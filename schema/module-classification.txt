@@ -811,6 +811,7 @@ web web/src/views/session/files core
 web web/src/views/session/terminal core
 web web/src/views/settings core
 web web/src/views/settings-v2 core
+web web/src/views/settings-v2/layout-workbench core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core

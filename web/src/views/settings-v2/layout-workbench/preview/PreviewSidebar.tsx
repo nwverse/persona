@@ -1,0 +1,831 @@
+// Pure Sidebar / Rail 1:1 visual preview for InterfaceLayoutPreview (#28869 Phase 10-5).
+import { useState } from "react";
+import { t } from "../../../../i18n";
+import { IconButton, SidebarFoldChevron, cx } from "../../../../ui/atoms";
+import { Icon } from "../../../../ui/icons";
+import type { PageArrangement } from "../../../SidebarPageList";
+import { pageIconStyle } from "../../../SidebarParts";
+import type { ResolvedWorkbenchRegion } from "../../interface-layout-model";
+import {
+  createPickItem,
+  entryOf,
+  isEntryShown,
+  navPagePlacementId,
+  PreviewZone,
+} from "./previewShared";
+
+export interface PreviewSidebarProps {
+  assistantName: string;
+  regionsById: ReadonlyMap<string, ResolvedWorkbenchRegion>;
+  navArrangement: PageArrangement;
+  activeRegionId: string;
+  focusedItemId: string | null;
+  showHidden: boolean;
+  onSelectZone: (regionId: string, anchor: HTMLElement | null) => void;
+  onSelectItem: (regionId: string, itemId: string, anchor: HTMLElement | null) => void;
+}
+
+export function PreviewSidebar({
+  assistantName,
+  regionsById,
+  navArrangement,
+  activeRegionId,
+  focusedItemId,
+  showHidden,
+  onSelectZone,
+  onSelectItem,
+}: PreviewSidebarProps) {
+  const [moreNavOpen, setMoreNavOpen] = useState(false);
+
+  const sidebarHeaderRegion = regionsById.get("core/navigation.sidebar-header")!;
+  const sidebarConvRegion = regionsById.get("core/navigation.sidebar-conversations")!;
+  const sidebarAgentsRegion = regionsById.get("core/navigation.sidebar-agents")!;
+  const sidebarFooterRegion = regionsById.get("core/navigation.sidebar-footer")!;
+
+  const sidebarAsRail = sidebarHeaderRegion.variant === "rail";
+  const sidebarCompact = sidebarHeaderRegion.variant === "compact";
+  const pickItem = createPickItem(onSelectItem);
+  const shown = (entry: ReturnType<typeof entryOf>) => isEntryShown(entry, showHidden);
+
+  const sidebarHeaderButtons = sidebarHeaderRegion.items.filter(
+    (entry) =>
+      entry.item.id !== "core/navigation.switch-assistant" &&
+      entry.item.id !== "protected/sidebar.collapse" &&
+      (entry.visibility !== "hidden" || showHidden),
+  );
+  const sidebarCollapseEntry = sidebarHeaderRegion.items.find((entry) => entry.item.id === "protected/sidebar.collapse");
+
+  const convActionButtons = sidebarConvRegion.items.filter(
+    (e) =>
+      (e.item.id === "core/navigation.conversation-display" ||
+        e.item.id === "core/navigation.conversation-create") &&
+      (e.visibility !== "hidden" || showHidden),
+  );
+  const convStatusCountsEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-status-counts");
+  const convHoverCardEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-hover-card");
+  const convViewAllEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-view-all");
+  const convDirectionTodosEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-direction-todos");
+  const convDirectionDetailsEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-direction-details");
+  const convRowTodoTagEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-row-todo-tag");
+  const convRowMachineEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-row-machine");
+  const convRowOriginEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-row-origin");
+  const convRowTimestampEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-row-timestamp");
+  const convRowSecondaryHintsEntry = entryOf(sidebarConvRegion, "core/navigation.conversation-row-secondary-hints");
+  const convSectionEntries = sidebarConvRegion.items.filter((e) =>
+    e.item.id === "core/navigation.conversation-pinned-section" ||
+    e.item.id === "core/navigation.conversation-tag-groups" ||
+    e.item.id === "core/navigation.conversation-waiting-section" ||
+    e.item.id === "core/navigation.conversation-recent-section",
+  );
+
+  const agentsSectionEntry = entryOf(sidebarAgentsRegion, "core/navigation.sidebar-agents-section");
+  const agentsCountsEntry = entryOf(sidebarAgentsRegion, "core/navigation.sidebar-agents-counts");
+  const agentsPinnedChipEntry = entryOf(sidebarAgentsRegion, "core/navigation.sidebar-agents-pinned-chip");
+  const agentsDisplayEntry = entryOf(sidebarAgentsRegion, "core/navigation.sidebar-agents-display");
+  const agentsAddEntry = entryOf(sidebarAgentsRegion, "core/navigation.sidebar-agents-add");
+  const sidebarHistoryEntry = entryOf(sidebarAgentsRegion, "core/navigation.sidebar-history");
+  const sidebarTerminalEntry = entryOf(sidebarAgentsRegion, "core/navigation.sidebar-terminal");
+
+  const sidebarSpacesEntry = entryOf(sidebarFooterRegion, "core/navigation.sidebar-spaces");
+  const sidebarUsageEntry = entryOf(sidebarFooterRegion, "core/navigation.sidebar-usage");
+
+  const sampleRecentChats = [
+    { id: "c1", title: t("settings-ui-layout.sample_header_title"), time: "2m", active: true },
+    { id: "c2", title: t("settings-ui-layout.sample_recent_chat_2"), time: "18m", active: false },
+    { id: "c3", title: t("settings-ui-layout.sample_recent_chat_3"), time: "1h", active: false },
+    { id: "c4", title: t("settings-ui-layout.sample_recent_chat_4"), time: "3h", active: false },
+    { id: "c5", title: t("settings-ui-layout.sample_recent_chat_5"), time: "1d", active: false },
+  ];
+  const convLimit = sidebarConvRegion.limit ?? 5;
+  const shownChats = convLimit > 0 ? sampleRecentChats.slice(0, convLimit) : sampleRecentChats;
+
+  if (sidebarAsRail) {
+    return (
+      <div className="uil-real-sidebar-col" data-rail="true" data-testid="uil-preview-rail">
+        <PreviewZone
+          regionId="core/navigation.sidebar-header"
+          activeRegionId={activeRegionId}
+          focusedItemId={focusedItemId}
+          onSelectZone={onSelectZone}
+          className="flex h-full flex-col items-center gap-2 py-3"
+        >
+          {sidebarCollapseEntry && (
+            <div
+              data-ui-placement="protected/sidebar.collapse"
+              data-ui-protected="true"
+              data-ui-focused={focusedItemId === "protected/sidebar.collapse" ? "true" : undefined}
+              onClick={pickItem("core/navigation.sidebar-header", "protected/sidebar.collapse")}
+            >
+              <IconButton icon="sidebar" label={t("sidebar.expand")} onClick={() => {}} />
+            </div>
+          )}
+          <button
+            type="button"
+            className="uil-preview-avatar"
+            data-ui-placement="core/navigation.switch-assistant"
+            data-ui-protected="true"
+            data-ui-focused={focusedItemId === "core/navigation.switch-assistant" ? "true" : undefined}
+            onClick={pickItem("core/navigation.sidebar-header", "core/navigation.switch-assistant")}
+          >
+            {assistantName.slice(0, 1).toUpperCase()}
+          </button>
+          {sidebarHeaderButtons.map((entry) => (
+            <div
+              key={entry.item.id}
+              data-ui-placement={entry.item.id}
+              data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/navigation.sidebar-header", entry.item.id)}
+            >
+              <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} onClick={() => {}} />
+            </div>
+          ))}
+          <span className="my-1 h-px w-6 bg-line" aria-hidden="true" />
+          {navArrangement.top.slice(0, 4).map((page) => {
+            const itemId = navPagePlacementId(page.k);
+            return (
+              <div
+                key={page.k}
+                data-ui-placement={itemId}
+                data-ui-focused={focusedItemId === itemId ? "true" : undefined}
+                onClick={pickItem("core/navigation.sidebar-pages", itemId)}
+              >
+                <IconButton icon={page.icon} label={page.label} onClick={() => {}} />
+              </div>
+            );
+          })}
+          {shown(agentsAddEntry) && (
+            <div
+              className="mt-auto"
+              data-ui-placement="core/navigation.sidebar-agents-add"
+              data-ui-focused={focusedItemId === "core/navigation.sidebar-agents-add" ? "true" : undefined}
+              data-ui-ghost={showHidden && agentsAddEntry?.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/navigation.sidebar-agents", "core/navigation.sidebar-agents-add")}
+            >
+              <IconButton icon="plus" label={t("sidebar.new_agent")} onClick={() => {}} />
+            </div>
+          )}
+        </PreviewZone>
+      </div>
+    );
+  }
+
+  return (
+    <div className="uil-real-sidebar-col" data-testid="uil-preview-sidebar">
+      <div className={cx("flex h-full min-h-0 flex-col px-2.5 pt-2.5 pb-2", sidebarCompact && "gap-0.5")}>
+        {/* Sidebar Header */}
+        <PreviewZone
+          regionId="core/navigation.sidebar-header"
+          activeRegionId={activeRegionId}
+          focusedItemId={focusedItemId}
+          onSelectZone={onSelectZone}
+          className="mb-1.5 flex shrink-0 items-center justify-between gap-1 px-1 py-0.5"
+        >
+          <button
+            type="button"
+            className="flex min-w-0 items-center gap-2 rounded-row px-1.5 py-1 text-left hover:bg-hover"
+            data-ui-placement="core/navigation.switch-assistant"
+            data-ui-protected="true"
+            data-ui-focused={focusedItemId === "core/navigation.switch-assistant" ? "true" : undefined}
+            onClick={pickItem("core/navigation.sidebar-header", "core/navigation.switch-assistant")}
+          >
+            <span className="uil-preview-avatar">{assistantName.slice(0, 1).toUpperCase()}</span>
+            <span className="truncate text-meta font-semibold text-ink">{assistantName}</span>
+            <Icon name="chevron" size={12} className="shrink-0 text-ink-3" />
+          </button>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {sidebarHeaderButtons.map((entry) => (
+              <div
+                key={entry.item.id}
+                data-ui-placement={entry.item.id}
+                data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+                data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+                onClick={pickItem("core/navigation.sidebar-header", entry.item.id)}
+              >
+                <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={26} iconSize={14} onClick={() => {}} />
+              </div>
+            ))}
+            {sidebarCollapseEntry && (
+              <div
+                data-ui-placement="protected/sidebar.collapse"
+                data-ui-protected="true"
+                data-ui-focused={focusedItemId === "protected/sidebar.collapse" ? "true" : undefined}
+                onClick={pickItem("core/navigation.sidebar-header", "protected/sidebar.collapse")}
+              >
+                <IconButton icon="sidebar" label={t("sidebar.collapse")} size={26} iconSize={14} onClick={() => {}} />
+              </div>
+            )}
+          </div>
+        </PreviewZone>
+
+        <div className="uil-preview-sidebar-scroll">
+          {/* Sidebar Grouped Navigation (1:1 live from sidebar-pages.ts + SidebarParts pure store state) */}
+          <PreviewZone
+            regionId="core/navigation.sidebar-pages"
+            activeRegionId={activeRegionId}
+            focusedItemId={focusedItemId}
+            onSelectZone={onSelectZone}
+            className="mb-1.5 flex flex-col gap-px"
+          >
+            {navArrangement.top.map((page) => {
+              const itemId = navPagePlacementId(page.k);
+              return (
+                <button
+                  key={page.k}
+                  type="button"
+                  className="uil-preview-nav-row"
+                  data-ui-placement={itemId}
+                  data-ui-focused={focusedItemId === itemId ? "true" : undefined}
+                  onClick={pickItem("core/navigation.sidebar-pages", itemId)}
+                >
+                  <span className="inline-flex shrink-0 text-ink-3" style={pageIconStyle(page.color, false)}>
+                    <Icon name={page.icon} size={14} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{page.label}</span>
+                </button>
+              );
+            })}
+            {navArrangement.groups.map((grp) => (
+              <div key={grp.id} className="mt-0.5 flex flex-col gap-px" data-preview-nav-group={grp.id}>
+                <div className="flex items-center gap-1.5 px-2 py-0.5 text-submeta font-medium text-ink-3">
+                  <SidebarFoldChevron open size={10} stroke={2.2} />
+                  <span className="truncate">{grp.title || grp.id}</span>
+                </div>
+                <div className="flex flex-col gap-px pl-3">
+                  {grp.pages.map((page) => {
+                    const itemId = navPagePlacementId(page.k);
+                    return (
+                      <button
+                        key={page.k}
+                        type="button"
+                        className="uil-preview-nav-row"
+                        data-ui-placement={itemId}
+                        data-ui-focused={focusedItemId === itemId ? "true" : undefined}
+                        onClick={pickItem("core/navigation.sidebar-pages", itemId)}
+                      >
+                        <span className="inline-flex shrink-0 text-ink-3" style={pageIconStyle(page.color, false)}>
+                          <Icon name={page.icon} size={14} />
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{page.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+            {navArrangement.more.length > 0 && (
+              <div className="mt-0.5 flex flex-col gap-px">
+                <button
+                  type="button"
+                  data-preview-more-toggle="true"
+                  className="flex items-center gap-1.5 rounded-row px-2 py-0.5 text-left text-submeta font-medium text-ink-3 hover:bg-hover"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setMoreNavOpen((v) => !v);
+                  }}
+                >
+                  <SidebarFoldChevron open={moreNavOpen} size={10} stroke={2.2} />
+                  <span>{t("settings-ui-layout.nav_group_more")}</span>
+                  <span className="ml-auto tabular-nums">{navArrangement.more.length}</span>
+                </button>
+                {moreNavOpen && (
+                  <div className="flex flex-col gap-px pl-3">
+                    {navArrangement.more.map((page) => {
+                      const itemId = navPagePlacementId(page.k);
+                      return (
+                        <button
+                          key={page.k}
+                          type="button"
+                          className="uil-preview-nav-row"
+                          data-ui-placement={itemId}
+                          data-ui-focused={focusedItemId === itemId ? "true" : undefined}
+                          onClick={pickItem("core/navigation.sidebar-pages", itemId)}
+                        >
+                          <span className="inline-flex shrink-0 text-ink-3" style={pageIconStyle(page.color, false)}>
+                            <Icon name={page.icon} size={14} />
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">{page.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </PreviewZone>
+
+          {/* Sidebar Conversation List */}
+          <PreviewZone
+            regionId="core/navigation.sidebar-conversations"
+            activeRegionId={activeRegionId}
+            focusedItemId={focusedItemId}
+            onSelectZone={onSelectZone}
+            className="mt-1 flex flex-col gap-1 border-t border-line pt-2"
+          >
+            <div className="flex items-center justify-between gap-1 px-2">
+              <span className="truncate text-meta font-semibold text-ink">{t("sidebar.persona_chats")}</span>
+              <div className="flex shrink-0 items-center gap-0.5">
+                {shown(convStatusCountsEntry) && (
+                  <button
+                    type="button"
+                    className="uil-preview-status-counts"
+                    data-ui-placement="core/navigation.conversation-status-counts"
+                    data-ui-focused={focusedItemId === "core/navigation.conversation-status-counts" ? "true" : undefined}
+                    data-ui-ghost={showHidden && convStatusCountsEntry?.visibility === "hidden" ? "true" : undefined}
+                    onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-status-counts")}
+                  >
+                    {t("settings-ui-layout.sample_sidebar_conv_status")}
+                  </button>
+                )}
+                {convActionButtons.map((entry) => (
+                  <div
+                    key={entry.item.id}
+                    data-ui-placement={entry.item.id}
+                    data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+                    data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+                    onClick={pickItem("core/navigation.sidebar-conversations", entry.item.id)}
+                  >
+                    <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={22} iconSize={12} onClick={() => {}} />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="uil-preview-nav-row uil-preview-nav-row-active"
+              data-ui-placement="protected/sidebar.main-chat"
+              data-ui-protected="true"
+              data-ui-focused={focusedItemId === "protected/sidebar.main-chat" ? "true" : undefined}
+              onClick={pickItem("core/navigation.sidebar-conversations", "protected/sidebar.main-chat")}
+            >
+              <Icon name="home" size={14} className="shrink-0 text-ink" />
+              <span className="min-w-0 flex-1 truncate font-medium text-ink">{t("settings-ui-layout.item_sidebar_main_chat")}</span>
+            </button>
+
+            {/* Ordered conversation subsections: Pinned, Tag Groups, Waiting, Recent */}
+            {convSectionEntries.map((sectionEntry) => {
+              if (!shown(sectionEntry)) return null;
+              const isSectionGhost = showHidden && sectionEntry.visibility === "hidden";
+
+              if (sectionEntry.item.id === "core/navigation.conversation-pinned-section") {
+                return (
+                  <div
+                    key={sectionEntry.item.id}
+                    className="flex flex-col gap-px pl-1.5"
+                    data-ui-placement={sectionEntry.item.id}
+                    data-ui-focused={focusedItemId === sectionEntry.item.id ? "true" : undefined}
+                    data-ui-ghost={isSectionGhost ? "true" : undefined}
+                    onClick={pickItem("core/navigation.sidebar-conversations", sectionEntry.item.id)}
+                  >
+                    <div className="flex items-center gap-1 px-1.5 py-0.5 text-submeta font-semibold text-ink-3">
+                      <span className="truncate">{t("sidebar.pinned_section")}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1 rounded-row px-1.5 py-1 text-label text-ink-2">
+                      {shown(convDirectionTodosEntry) && (
+                        <button
+                          type="button"
+                          className="uil-preview-micro-icon"
+                          data-ui-placement="core/navigation.conversation-direction-todos"
+                          data-ui-focused={focusedItemId === "core/navigation.conversation-direction-todos" ? "true" : undefined}
+                          data-ui-ghost={showHidden && convDirectionTodosEntry?.visibility === "hidden" ? "true" : undefined}
+                          aria-label={t("settings-ui-layout.item_sidebar_conv_direction_todos")}
+                          onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-direction-todos")}
+                        >
+                          <SidebarFoldChevron open size={8} stroke={2.4} />
+                        </button>
+                      )}
+                      <span className="uil-preview-dot uil-preview-dot-working" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_pinned_chat")}</span>
+                      {shown(convRowSecondaryHintsEntry) && (
+                        <button
+                          type="button"
+                          className="uil-preview-inline-chip text-status-needs-ink"
+                          data-ui-placement="core/navigation.conversation-row-secondary-hints"
+                          data-ui-focused={focusedItemId === "core/navigation.conversation-row-secondary-hints" ? "true" : undefined}
+                          data-ui-ghost={showHidden && convRowSecondaryHintsEntry?.visibility === "hidden" ? "true" : undefined}
+                          onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-row-secondary-hints")}
+                        >
+                          {t("settings-ui-layout.sample_pinned_hint")}
+                        </button>
+                      )}
+                    </div>
+                    {shown(convDirectionTodosEntry) && (
+                      <div
+                        className="ml-3.5 flex flex-col gap-px border-l border-line pl-2"
+                        data-ui-ghost={showHidden && convDirectionTodosEntry?.visibility === "hidden" ? "true" : undefined}
+                      >
+                        <button
+                          type="button"
+                          className="uil-preview-subrow"
+                          data-ui-placement="core/navigation.conversation-direction-todos"
+                          data-ui-focused={focusedItemId === "core/navigation.conversation-direction-todos" ? "true" : undefined}
+                          onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-direction-todos")}
+                        >
+                          <span className="uil-preview-dot uil-preview-dot-needs" aria-hidden="true" />
+                          <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_direction_todo")}</span>
+                        </button>
+                        {shown(convDirectionDetailsEntry) && (
+                          <button
+                            type="button"
+                            className="uil-preview-view-all py-0.5 pl-1"
+                            data-ui-placement="core/navigation.conversation-direction-details"
+                            data-ui-focused={focusedItemId === "core/navigation.conversation-direction-details" ? "true" : undefined}
+                            data-ui-ghost={showHidden && convDirectionDetailsEntry?.visibility === "hidden" ? "true" : undefined}
+                            onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-direction-details")}
+                          >
+                            <span className="truncate">{t("external-sources.direction_details")}</span>
+                            <Icon name="chevronRight" size={9} stroke={2.2} className="shrink-0" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              if (sectionEntry.item.id === "core/navigation.conversation-tag-groups") {
+                return (
+                  <div
+                    key={sectionEntry.item.id}
+                    className="flex flex-col gap-px pl-1.5"
+                    data-ui-placement={sectionEntry.item.id}
+                    data-ui-focused={focusedItemId === sectionEntry.item.id ? "true" : undefined}
+                    data-ui-ghost={isSectionGhost ? "true" : undefined}
+                    onClick={pickItem("core/navigation.sidebar-conversations", sectionEntry.item.id)}
+                  >
+                    <div className="flex items-center gap-1 px-1.5 py-0.5">
+                      <span className="uil-preview-tag-pill">
+                        <span>{t("settings-ui-layout.sample_tag_group_name")}</span>
+                        <SidebarFoldChevron open size={8} stroke={2.2} />
+                      </span>
+                    </div>
+                    <div className="ml-2 flex items-center gap-1.5 border-l-2 border-accent pl-2 py-0.5 text-label text-ink-2">
+                      <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_tag_group_chat")}</span>
+                    </div>
+                  </div>
+                );
+              }
+
+              if (sectionEntry.item.id === "core/navigation.conversation-waiting-section") {
+                return (
+                  <div
+                    key={sectionEntry.item.id}
+                    className="flex flex-col gap-px pl-1.5"
+                    data-ui-placement={sectionEntry.item.id}
+                    data-ui-focused={focusedItemId === sectionEntry.item.id ? "true" : undefined}
+                    data-ui-ghost={isSectionGhost ? "true" : undefined}
+                    onClick={pickItem("core/navigation.sidebar-conversations", sectionEntry.item.id)}
+                  >
+                    <div className="flex items-center gap-1 px-1.5 py-0.5 text-submeta font-semibold text-ink-3">
+                      <span className="truncate">{t("sidebar.waiting_chats")}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 rounded-row px-2 py-0.5 text-label text-ink-2">
+                      <span className="uil-preview-dot uil-preview-dot-needs" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_waiting_chat")}</span>
+                    </div>
+                  </div>
+                );
+              }
+
+              if (sectionEntry.item.id === "core/navigation.conversation-recent-section") {
+                return (
+                  <div
+                    key={sectionEntry.item.id}
+                    className="flex flex-col gap-px pl-1.5"
+                    data-ui-placement={sectionEntry.item.id}
+                    data-ui-focused={focusedItemId === sectionEntry.item.id ? "true" : undefined}
+                    data-ui-ghost={isSectionGhost ? "true" : undefined}
+                    onClick={pickItem("core/navigation.sidebar-conversations", sectionEntry.item.id)}
+                  >
+                    <div className="flex items-center justify-between gap-1 px-1.5 py-0.5">
+                      <span className="flex min-w-0 items-center gap-1 text-submeta font-semibold text-ink-3">
+                        <span className="truncate">{t("sidebar.recent_chats")}</span>
+                        <SidebarFoldChevron open size={9} stroke={2.2} />
+                      </span>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        {shown(convHoverCardEntry) && (
+                          <button
+                            type="button"
+                            className="uil-preview-hover-chip"
+                            data-ui-placement="core/navigation.conversation-hover-card"
+                            data-ui-focused={focusedItemId === "core/navigation.conversation-hover-card" ? "true" : undefined}
+                            data-ui-ghost={showHidden && convHoverCardEntry?.visibility === "hidden" ? "true" : undefined}
+                            title={t("settings-ui-layout.item_sidebar_conv_hover_card_desc")}
+                            onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-hover-card")}
+                          >
+                            <Icon name="read" size={10} />
+                            <span>{t("settings-ui-layout.item_sidebar_conv_hover_card")}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="uil-preview-row-more"
+                          data-testid="uil-preview-hover-card-trigger"
+                          data-active={activeRegionId === "core/navigation.sidebar-hover-card" ? "true" : undefined}
+                          aria-label={t("settings-ui-layout.slot_sidebar_hover_card")}
+                          title={t("settings-ui-layout.slot_sidebar_hover_card")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectZone("core/navigation.sidebar-hover-card", e.currentTarget);
+                          }}
+                        >
+                          <Icon name="sliders" size={10} />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex flex-col gap-px">
+                      {shownChats.map((chat, idx) => (
+                        <div
+                          key={chat.id}
+                          className={cx(
+                            "flex items-center justify-between gap-1 rounded-row px-2 text-label text-ink-2",
+                            sidebarConvRegion.variant === "compact" ? "py-0.5" : "py-1",
+                            chat.active && "bg-hover-2 text-ink",
+                          )}
+                        >
+                          <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+                          {idx === 1 && shown(convRowTodoTagEntry) && (
+                            <button
+                              type="button"
+                              className="uil-preview-meta-pill"
+                              data-ui-placement="core/navigation.conversation-row-todo-tag"
+                              data-ui-focused={focusedItemId === "core/navigation.conversation-row-todo-tag" ? "true" : undefined}
+                              data-ui-ghost={showHidden && convRowTodoTagEntry?.visibility === "hidden" ? "true" : undefined}
+                              aria-label={t("settings-ui-layout.item_sidebar_conv_row_todo_tag")}
+                              onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-row-todo-tag")}
+                            >
+                              <Icon name="todo" size={10} stroke={2} />
+                            </button>
+                          )}
+                          {idx === 1 && shown(convRowMachineEntry) && (
+                            <button
+                              type="button"
+                              className="uil-preview-meta-pill"
+                              data-ui-placement="core/navigation.conversation-row-machine"
+                              data-ui-focused={focusedItemId === "core/navigation.conversation-row-machine" ? "true" : undefined}
+                              data-ui-ghost={showHidden && convRowMachineEntry?.visibility === "hidden" ? "true" : undefined}
+                              onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-row-machine")}
+                            >
+                              {t("settings-ui-layout.sample_row_machine")}
+                            </button>
+                          )}
+                          {idx === 2 && shown(convRowOriginEntry) && (
+                            <button
+                              type="button"
+                              className="uil-preview-meta-pill"
+                              data-ui-placement="core/navigation.conversation-row-origin"
+                              data-ui-focused={focusedItemId === "core/navigation.conversation-row-origin" ? "true" : undefined}
+                              data-ui-ghost={showHidden && convRowOriginEntry?.visibility === "hidden" ? "true" : undefined}
+                              aria-label={t("settings-ui-layout.item_sidebar_conv_row_origin")}
+                              onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-row-origin")}
+                            >
+                              <Icon name="fork" size={10} stroke={2} />
+                            </button>
+                          )}
+                          {chat.active ? (
+                            <button
+                              type="button"
+                              className="uil-preview-row-more"
+                              data-testid="uil-preview-conv-menu-trigger"
+                              data-active={activeRegionId === "core/navigation.sidebar-conversation-menu" ? "true" : undefined}
+                              aria-label={t("settings-ui-layout.slot_sidebar_conv_menu")}
+                              title={t("settings-ui-layout.slot_sidebar_conv_menu")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectZone("core/navigation.sidebar-conversation-menu", e.currentTarget);
+                              }}
+                            >
+                              <Icon name="more" size={12} />
+                            </button>
+                          ) : shown(convRowTimestampEntry) ? (
+                            <button
+                              type="button"
+                              className="uil-preview-inline-chip text-ink-3"
+                              data-ui-placement="core/navigation.conversation-row-timestamp"
+                              data-ui-focused={focusedItemId === "core/navigation.conversation-row-timestamp" ? "true" : undefined}
+                              data-ui-ghost={showHidden && convRowTimestampEntry?.visibility === "hidden" ? "true" : undefined}
+                              onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-row-timestamp")}
+                            >
+                              {chat.time}
+                            </button>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              }
+              return null;
+            })}
+
+            {shown(convViewAllEntry) && (
+              <div className="pl-1.5">
+                <button
+                  type="button"
+                  className="uil-preview-view-all"
+                  data-ui-placement="core/navigation.conversation-view-all"
+                  data-ui-focused={focusedItemId === "core/navigation.conversation-view-all" ? "true" : undefined}
+                  data-ui-ghost={showHidden && convViewAllEntry?.visibility === "hidden" ? "true" : undefined}
+                  onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-view-all")}
+                >
+                  <span className="truncate">{t("sidebar.view_all_chats")}</span>
+                  <Icon name="chevronRight" size={10} stroke={2.2} className="shrink-0" />
+                  <span className="ml-auto shrink-0 tabular-nums">24</span>
+                </button>
+              </div>
+            )}
+          </PreviewZone>
+
+          {/* Sidebar Agents + History + Terminal */}
+          <PreviewZone
+            regionId="core/navigation.sidebar-agents"
+            activeRegionId={activeRegionId}
+            focusedItemId={focusedItemId}
+            onSelectZone={onSelectZone}
+            className="mt-1.5 flex flex-col gap-1 border-t border-line pt-2"
+          >
+            {shown(agentsSectionEntry) && (
+              <div
+                className="flex flex-col gap-0.5"
+                data-ui-ghost={showHidden && agentsSectionEntry?.visibility === "hidden" ? "true" : undefined}
+              >
+                <div className="flex items-center gap-1 px-2">
+                  <button
+                    type="button"
+                    className="flex min-w-0 flex-1 items-center gap-1 rounded-row py-0.5 text-left text-meta font-semibold text-ink hover:text-ink"
+                    data-ui-placement="core/navigation.sidebar-agents-section"
+                    data-ui-focused={focusedItemId === "core/navigation.sidebar-agents-section" ? "true" : undefined}
+                    data-ui-ghost={showHidden && agentsSectionEntry?.visibility === "hidden" ? "true" : undefined}
+                    onClick={pickItem("core/navigation.sidebar-agents", "core/navigation.sidebar-agents-section")}
+                  >
+                    <span className="truncate">Agents</span>
+                    <SidebarFoldChevron open size={10} stroke={2.2} className="shrink-0 text-ink-3" />
+                  </button>
+                  {shown(agentsCountsEntry) && (
+                    <button
+                      type="button"
+                      className="uil-preview-agents-tally"
+                      data-ui-placement="core/navigation.sidebar-agents-counts"
+                      data-ui-focused={focusedItemId === "core/navigation.sidebar-agents-counts" ? "true" : undefined}
+                      data-ui-ghost={showHidden && agentsCountsEntry?.visibility === "hidden" ? "true" : undefined}
+                      title={t("settings-ui-layout.item_sidebar_agents_counts")}
+                      onClick={pickItem("core/navigation.sidebar-agents", "core/navigation.sidebar-agents-counts")}
+                    >
+                      <span className="uil-preview-tally-part">
+                        <span className="uil-preview-dot uil-preview-dot-needs" aria-hidden="true" />
+                        <span>2</span>
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="uil-preview-tally-part">
+                        <span className="uil-preview-dot uil-preview-dot-working" aria-hidden="true" />
+                        <span>6</span>
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="uil-preview-tally-part">
+                        <span className="uil-preview-dot uil-preview-dot-done" aria-hidden="true" />
+                        <span>3</span>
+                      </span>
+                    </button>
+                  )}
+                  {shown(agentsPinnedChipEntry) && (
+                    <button
+                      type="button"
+                      className="uil-preview-agents-chip"
+                      data-ui-placement="core/navigation.sidebar-agents-pinned-chip"
+                      data-ui-focused={focusedItemId === "core/navigation.sidebar-agents-pinned-chip" ? "true" : undefined}
+                      data-ui-ghost={showHidden && agentsPinnedChipEntry?.visibility === "hidden" ? "true" : undefined}
+                      title={t("settings-ui-layout.item_sidebar_agents_pinned_chip")}
+                      onClick={pickItem("core/navigation.sidebar-agents", "core/navigation.sidebar-agents-pinned-chip")}
+                    >
+                      <Icon name="pin" size={11} stroke={2} />
+                      <span>2</span>
+                    </button>
+                  )}
+                  {shown(agentsDisplayEntry) && (
+                    <div
+                      data-ui-placement="core/navigation.sidebar-agents-display"
+                      data-ui-focused={focusedItemId === "core/navigation.sidebar-agents-display" ? "true" : undefined}
+                      data-ui-ghost={showHidden && agentsDisplayEntry?.visibility === "hidden" ? "true" : undefined}
+                      onClick={pickItem("core/navigation.sidebar-agents", "core/navigation.sidebar-agents-display")}
+                    >
+                      <IconButton icon="more" label={t("settings-ui-layout.item_sidebar_agents_display")} size={22} iconSize={12} onClick={() => {}} />
+                    </div>
+                  )}
+                  {shown(agentsAddEntry) && (
+                    <div
+                      data-ui-placement="core/navigation.sidebar-agents-add"
+                      data-ui-focused={focusedItemId === "core/navigation.sidebar-agents-add" ? "true" : undefined}
+                      data-ui-ghost={showHidden && agentsAddEntry?.visibility === "hidden" ? "true" : undefined}
+                      onClick={pickItem("core/navigation.sidebar-agents", "core/navigation.sidebar-agents-add")}
+                    >
+                      <IconButton icon="plus" label={t("settings-ui-layout.item_sidebar_agents_add")} size={22} iconSize={12} onClick={() => {}} />
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 rounded-row px-2 py-1 text-label text-ink-2">
+                  <span className="uil-preview-dot uil-preview-dot-working" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_sidebar_agent_row")}</span>
+                  <span className="shrink-0 text-submeta text-ink-3 tabular-nums">1m</span>
+                </div>
+              </div>
+            )}
+
+            {shown(sidebarHistoryEntry) && (
+              <button
+                type="button"
+                className="uil-preview-nav-row"
+                data-ui-placement="core/navigation.sidebar-history"
+                data-ui-focused={focusedItemId === "core/navigation.sidebar-history" ? "true" : undefined}
+                data-ui-ghost={showHidden && sidebarHistoryEntry?.visibility === "hidden" ? "true" : undefined}
+                onClick={pickItem("core/navigation.sidebar-agents", "core/navigation.sidebar-history")}
+              >
+                <Icon name="activity" size={14} className="shrink-0 text-ink-3" />
+                <span className="min-w-0 flex-1 truncate">{t("work-entry.title")}</span>
+              </button>
+            )}
+
+            {shown(sidebarTerminalEntry) && (
+              <button
+                type="button"
+                className="uil-preview-nav-row"
+                data-ui-placement="core/navigation.sidebar-terminal"
+                data-ui-focused={focusedItemId === "core/navigation.sidebar-terminal" ? "true" : undefined}
+                data-ui-ghost={showHidden && sidebarTerminalEntry?.visibility === "hidden" ? "true" : undefined}
+                onClick={pickItem("core/navigation.sidebar-agents", "core/navigation.sidebar-terminal")}
+              >
+                <Icon name="terminal" size={14} className="shrink-0 text-ink-3" />
+                <span className="min-w-0 flex-1 truncate">{t("sidebar.nav_shell")}</span>
+              </button>
+            )}
+          </PreviewZone>
+        </div>
+
+        {/* Sidebar Footer: Spaces + Model Usage Strip (pure presentational, zero fetches) */}
+        <PreviewZone
+          regionId="core/navigation.sidebar-footer"
+          activeRegionId={activeRegionId}
+          focusedItemId={focusedItemId}
+          onSelectZone={onSelectZone}
+          className="mt-1.5 flex shrink-0 flex-col gap-1 border-t border-line pt-1.5"
+        >
+          {shown(sidebarSpacesEntry) && (
+            <button
+              type="button"
+              className="uil-preview-nav-row"
+              data-ui-placement="core/navigation.sidebar-spaces"
+              data-ui-focused={focusedItemId === "core/navigation.sidebar-spaces" ? "true" : undefined}
+              data-ui-ghost={showHidden && sidebarSpacesEntry?.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/navigation.sidebar-footer", "core/navigation.sidebar-spaces")}
+            >
+              <Icon name="layers" size={14} className="shrink-0 text-ink-3" />
+              <span className="min-w-0 flex-1 truncate">{t("sidebar.spaces")}</span>
+              <span className="shrink-0 text-submeta text-ink-3 tabular-nums">2</span>
+            </button>
+          )}
+          {shown(sidebarUsageEntry) && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                className="uil-preview-usage-strip min-w-0 flex-1"
+                data-ui-placement="core/navigation.sidebar-usage"
+                data-ui-focused={focusedItemId === "core/navigation.sidebar-usage" ? "true" : undefined}
+                data-ui-ghost={showHidden && sidebarUsageEntry?.visibility === "hidden" ? "true" : undefined}
+                aria-label={t("settings-ui-layout.item_sidebar_usage")}
+                onClick={pickItem("core/navigation.sidebar-footer", "core/navigation.sidebar-usage")}
+              >
+                <span className="uil-preview-usage-item">
+                  <span className="uil-preview-usage-ring uil-preview-usage-ring-green" aria-hidden="true" />
+                  <span className="uil-preview-usage-name">Codex</span>
+                  <span className="uil-preview-usage-win">7d</span>
+                  <span className="uil-preview-usage-pct uil-preview-usage-pct-green">50%</span>
+                </span>
+                <span className="uil-preview-usage-sep" aria-hidden="true" />
+                <span className="uil-preview-usage-item">
+                  <span className="uil-preview-usage-ring uil-preview-usage-ring-orange" aria-hidden="true" />
+                  <span className="uil-preview-usage-name">Antigravity</span>
+                  <span className="uil-preview-usage-win">7d</span>
+                  <span className="uil-preview-usage-pct uil-preview-usage-pct-orange">47%</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="uil-preview-row-more shrink-0"
+                data-testid="uil-preview-usage-popover-trigger"
+                data-active={activeRegionId === "core/usage.popover" ? "true" : undefined}
+                aria-label={t("settings-ui-layout.slot_usage_popover")}
+                title={t("settings-ui-layout.slot_usage_popover")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectZone("core/usage.popover", e.currentTarget);
+                }}
+              >
+                <Icon name="sliders" size={11} />
+              </button>
+            </div>
+          )}
+        </PreviewZone>
+      </div>
+    </div>
+  );
+}

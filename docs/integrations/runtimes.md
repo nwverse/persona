@@ -1360,7 +1360,7 @@ The next independent turn after compaction checks a fresh list. Guest and Inbox 
 before MCP attachment. A completed model turn can also resume native OAuth recovery from its outage pause
 (#21466). If interactive authentication times out, the companion replaces that worker.
 
-With `assistant.sota_tool_surface` enabled, the compact main-conversation catalog uses the budget declared to Persona
+With `assistant.sota_tool_surface` enabled, compact catalogs in the main conversation and direction chats use the budget declared to Persona
 and the proxy forwards every selected tool with Antigravity's eager-load hint. Antigravity refreshes its list after
 `notifications/tools/list_changed`. A turn that has already sent its model declarations can still call a newly opened
 tool through `persona_tool_call`; subsequent turns can use the tool's original schema directly.
