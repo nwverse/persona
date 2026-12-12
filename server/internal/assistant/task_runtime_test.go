@@ -85,12 +85,8 @@ func TestStageTaskRuntimeLandedDoesNotWaitForDeploy(t *testing.T) {
 		t.Fatalf("report runtime: %+v", result)
 	}
 	at := time.Now().UTC()
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), TodoPRStatus{URL: pr, State: "merged", CheckedAt: at}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.applyRuntimeDeploy(ctx, todoNow(s, task.ID), pr, deployResult{State: deployOut, Hub: oldHub}, at.Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), TodoPRStatus{URL: pr, State: "merged", CheckedAt: at}))
+	mustDo(t, s.applyRuntimeDeploy(ctx, todoNow(s, task.ID), pr, deployResult{State: deployOut, Hub: oldHub}, at.Add(time.Second)))
 	got := todoNow(s, task.ID)
 	if got.Phase != assistantwire.TaskPhaseReviewing || got.WaitState != nil || got.DoneAt != nil ||
 		got.Delivery == nil || got.Delivery.State != deliveryMerged || got.Delivery.Gate != "" {
@@ -176,6 +172,7 @@ func TestDoneStructuredDeliveryIgnoresProseAndModelHints(t *testing.T) {
 
 func TestStageTaskRuntimeFromPRAndDeployment(t *testing.T) {
 	s, _, task := newSupervisedService(t)
+	setDeliveryGate(t, s, deliveryGateLive)
 	ctx := t.Context()
 	const pr = "https://github.com/example/app/pull/12"
 	s.setTaskStage(ctx, task.ID, "develop", pr)
@@ -239,9 +236,7 @@ func TestStageTaskRuntimeFromPRAndDeployment(t *testing.T) {
 	want(assistantwire.TaskPhaseWaiting, "deploy", deliveryMerged, pr)
 
 	// A delayed successful comparison cannot replace the newer observation.
-	if err := s.applyRuntimeDeploy(ctx, task, pr, deployResult{State: deployIn, Hub: newHub}, at.Add(-time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyRuntimeDeploy(ctx, task, pr, deployResult{State: deployIn, Hub: newHub}, at.Add(-time.Minute)))
 	want(assistantwire.TaskPhaseWaiting, "deploy", deliveryMerged, pr)
 }
 
