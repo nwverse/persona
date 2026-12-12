@@ -159,7 +159,7 @@ export function pageGroups(pages: readonly { group?: { id: string; title: string
 }
 
 /** The pages split into their groups, in order, and what waits under More (drawn at the end of Pages). */
-export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], prefs: SidebarPrefs): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
+export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], prefs: SidebarPrefs, omitted?: ReadonlySet<string>): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
   const { shown, more, keys } = arrangePages(pages, prefs);
   const groups = pageGroups(pages, prefs);
   const ids = new Set(groups.map((g) => g.id));
@@ -167,7 +167,13 @@ export function arrangeSections<T extends { k: string; group?: { id: string; tit
     const moved = prefs.assign?.[p.k];
     return moved !== undefined && ids.has(moved) ? moved : p.group && ids.has(p.group.id) ? p.group.id : "";
   };
-  return { sections: groups.map((g) => ({ ...g, pages: shown.filter((p) => groupOf(p) === g.id) })), more, keys };
+  const visible = (key: string) => !omitted?.has(key) || isProtectedNavPage(key);
+  const listed = omitted?.size ? shown.filter((page) => visible(page.k)) : shown;
+  return {
+    sections: groups.map((group) => ({ ...group, pages: listed.filter((page) => groupOf(page) === group.id) })),
+    more: omitted?.size ? more.filter((page) => visible(page.k)) : more,
+    keys: omitted?.size ? keys.filter(visible) : keys,
+  };
 }
 
 // ── the stored choices ───────────────────────────────────
