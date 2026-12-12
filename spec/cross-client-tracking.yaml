@@ -401,8 +401,11 @@ items:
         status: shipped
         note: Validates the v17 chart fields, fills the value of a missing point, and fits extension views for older clients.
       web:
-        status: gap
-        note: Receives fitted charts until the renderer advertises UI v17.
+        status: shipped
+        note: >-
+          Advertises UI v17 and renders reference lines and bands, mixed series kinds, independent left and right
+          axes and units, and missing-point gaps with dash readouts. Legacy single-axis charts keep their existing
+          renderer and right-side tick layout.
       ios:
         status: gap
         note: Receives fitted charts until the renderer advertises UI v17.
