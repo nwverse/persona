@@ -2392,6 +2392,40 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `computer.elicit` paths call; and `mcpWaitParams` and `pushMCPInteraction`, the package's `Params` and
   `PushInteraction` under the names their callers use. The root's `mcp_wait_test.go` drives the calls through a whole
   `Service` and reads the reporter through `hooks.go`; the reporter's own tests are the package's, on a fake `Notify`.
+- **The side chats** are `assistant/aside` (#7891): `POST /api/v1/assistant/conversations/{id}/aside`, which opens
+  a read-only side chat beside an assistant conversation (`docs/assistant/assistant.md` "Side chats"): it refuses
+  before anything is noted (no question, one too long, a conversation that cannot have one, a node that does not
+  announce side chats), notes the side's origin before the node copies the conversation, and sends the owner's
+  question as the copy's first message, or, when the node makes no copy, starts a new conversation told the record;
+  and `POST .../aside/promote`, which turns an idle side question into an ordinary conversation. `aside.go` and
+  `aside_promote.go` moved with the codemod (`server/scripts/assistant_extract/aside.map` has the replay command and
+  the hand edits), and the root keeps no file for them. The side chats' authority stays in the root's
+  `aside_policy.go` (the source a side acts for, its tools and its supervision), and so does the origin book's write
+  of a promotion (`promotedAsideOrigin`). Its one state is the tests' stand-in for the nodes' announcement: the
+  `Service` holds the component in the field that held it, made on first use through `s.asides()`
+  (`aside_policy.go`, with its `Host` over `platform.Base` and `platform.Routes`: the request's language, a side's
+  parent, the conversation's computer read with the settings at each call, whether it is a guest's, the background
+  supervisor or a meeting's room, the origin book's note and read and a promotion's write, the physical devices'
+  announcement, and a conversation's start). The root keeps `DeviceAssistantAside` as a forwarder for
+  `logical_calls.go`; `OriginAside` is `conversationhistory`'s, which `origins.go` forwards. The root's side chat
+  tests stay in the root: they open side chats on a whole `Service`, with its origin book, its tools and its relays,
+  through `hooks.go`; the routes, the refusals, a copy, a new conversation and the promotion are the component's own
+  tests, on a fake `Host`.
+- **The auth relay** is `assistant/authrelay` (#7891, `docs/operations/auth-relay.md`): before an authorization link
+  an Agent stopped at goes on a card, the extension whose `auth_relay` contribution names it is asked to complete it
+  with the account it is signed in with, once the link's source checks out (one of the user's own computers, a session
+  known there, and a command of that session's last turn that printed the link as it is). `agents_auth_relay.go`
+  moved with the codemod (`server/scripts/assistant_extract/authrelay.map` has the replay command and the hand edits),
+  and the root keeps no file for it. It holds no state, so the root makes it at each use through `s.authRelay()` and
+  the `Service` gains no field; the accessor and the `Host` adapter are in `agents_work.go`, beside the triage's texts
+  and its turn rule. Its `Host` is `platform.Base` and methods for the extensions as its `Relayer` (the adapter
+  makes the type assertion on the `Service`'s extensions, so no root type is in the `Host`), the manager's devices
+  (nil without a fleet, when the relay asks the `Base`'s `Device`), a send to a session, a work event, and the
+  triage's rule for a session still on the turn that ended (`agents_work.go`'s, not copied). `agents_work_act.go`
+  calls the component's `Relay` itself, with no forwarder left. The root's `agents_auth_relay_test.go` triages a
+  stopped turn on a whole `Service` and reads a member hub's computer's kind through `hooks.go`, and
+  `TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices` reads the package too; the printed link's check, the
+  link's source, what the card says and the notice are the component's own tests, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
