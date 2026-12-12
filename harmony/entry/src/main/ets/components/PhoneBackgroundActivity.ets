@@ -9,7 +9,7 @@ import { resolveBackgroundStallPresentation } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
 import { i18n } from '@kit.LocalizationKit';
 import { phoneWhenText } from '../core/PhoneDate';
-import { isMeaningfulTime, parseTimeMs } from '../core/TimeRule';
+import { isMeaningfulTime } from '../core/TimeRule';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { PersonaSheetHeader } from '../design/NormalizedPrimitives';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
@@ -43,7 +43,8 @@ interface AuditTime {
 }
 
 // Keep Go's RFC3339Nano precision without storing epoch nanoseconds in a JavaScript number.
-function auditTime(stamp: string): AuditTime {
+function auditTime(stamp: string | number): AuditTime {
+  if (typeof stamp === 'number') return { at: stamp < 100000000000 ? stamp * 1000 : stamp, nanosWithinMs: 0 };
   const fraction = /\.(\d{1,9})(Z|[+-]\d\d:\d\d)$/.exec(stamp);
   if (!fraction) return { at: Date.parse(stamp), nanosWithinMs: 0 };
   const digits = fraction[1].padEnd(9, '0');
@@ -269,14 +270,14 @@ export struct PhoneBackgroundActivity {
 
   @Computed get records(): BackgroundRecord[] {
     const records: BackgroundRecord[] = this.rounds.map((round: BoundRow<BackgroundRound>): BackgroundRecord => {
-      let at = round.value.start;
+      let latest: AuditTime = { at: round.value.start, nanosWithinMs: 0 };
       for (const item of round.value.items) {
-        const rawTime = item.ts;
-        const time = typeof rawTime === 'number' ? (rawTime < 100000000000 ? rawTime * 1000 : rawTime) :
-          typeof rawTime === 'string' ? parseTimeMs(rawTime) : Number.NaN;
-        if (isMeaningfulTime(time) && (!isMeaningfulTime(at) || time > at)) at = time;
+        const stamp = item.ts;
+        if (typeof stamp !== 'string' && typeof stamp !== 'number') continue;
+        const time = auditTime(stamp);
+        if (isMeaningfulTime(time.at) && (!isMeaningfulTime(latest.at) || compareAuditTime(time, latest) > 0)) latest = time;
       }
-      return { key: round.key, at, nanosWithinMs: 0, round };
+      return { key: round.key, at: latest.at, nanosWithinMs: latest.nanosWithinMs, round };
     });
     const rounds = this.rounds.map((binding: BoundRow<BackgroundRound>) => binding.value);
     for (const binding of this.eventRows) {
@@ -298,9 +299,9 @@ export struct PhoneBackgroundActivity {
     });
   }
 
-  private auditWhen(at: number): string {
-    const locale = this.model.language && this.model.language !== 'default' ? this.model.language : i18n.getSystemLanguage();
-    return isMeaningfulTime(at) ? phoneWhenText(at, Date.now(), locale) : '';
+  private auditWhen(at: string | number): string {
+    const locale = this.model.language && this.model.language !== 'default' ? this.model.language : i18n.System.getSystemLanguage();
+    return phoneWhenText(at, Date.now(), locale);
   }
 
   @Builder auditRecord(item: Record<string, Object>, at: number) {
@@ -408,8 +409,7 @@ export struct PhoneBackgroundActivity {
     const row = this.listed(agent);
     const data = row?.data() || {};
     const at = Wire.text(data, 'activity_at') || Wire.text(data, 'updated_at');
-    const locale = this.model.language && this.model.language !== 'default' ? this.model.language : i18n.getSystemLanguage();
-    return phoneWhenText(at, Date.now(), locale) || tr('activity_no_motion');
+    return this.auditWhen(at) || tr('activity_no_motion');
   }
 
   private isActiveDispatchStage(item: Record<string, Object>): boolean {

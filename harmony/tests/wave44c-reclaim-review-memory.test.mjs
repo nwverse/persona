@@ -5,7 +5,7 @@ import test from 'node:test';
 import { resolveArkTSImport } from './support/arkts-import.mjs';
 import { parseWorkspaceInventory, parseWorkspaceRemoval, reclaimBlockerKey } from '../entry/src/main/ets/core/AgentWorktree.ts';
 import { blockedDecisionChoice, resolveBlockedDecisionRound } from '../entry/src/main/ets/core/CardActions.ts';
-import { isMeaningfulTime, parseTimeMs } from '../entry/src/main/ets/core/TimeRule.ts';
+import { isMeaningfulTime } from '../entry/src/main/ets/core/TimeRule.ts';
 import { utf8ByteLength } from '../entry/src/main/ets/core/CountsView.ts';
 import { activityFeedRound } from '../entry/src/main/ets/core/BackgroundActivity.ts';
 import { buildConversationFeedPath, extractFeedPlansIndex, hydrateFeedItemsWithPlans } from '../entry/src/main/ets/core/FeedTailProtocol.ts';
@@ -243,8 +243,7 @@ test('mixed background records use the last activity of each round and put zero 
   const source = read('components/PhoneBackgroundActivity.ets');
   const {auditTime, compareAuditTime} = auditTimeHelpers(source);
   const method = between(source, 'get records()', '  private auditWhen');
-  const Projection = new Function('Wire','isMeaningfulTime','parseTimeMs','activityFeedRound','auditTime','compareAuditTime',
-    'return ' + stripTypeScriptTypes('class Timeline {' + method + '}'))(Wire,isMeaningfulTime,parseTimeMs,activityFeedRound,auditTime,compareAuditTime);
+  const Projection = component(method, {Wire, isMeaningfulTime, activityFeedRound, auditTime, compareAuditTime});
   const page = new Projection();
   const date = '2025-06-16T12:00:00Z', start=Date.parse(date);
   page.rounds=[{key:'round',value:{id:'r',start,until:start+10000,items:[{ts:start/1000+8}]}}];
@@ -256,13 +255,28 @@ test('mixed background records use the last activity of each round and put zero 
   assert.deepEqual(page.records.map(item=>item.key), ['custom','new','round','report','mid','old']);
 });
 
+test('a transcript round and feed events in the same millisecond follow their actual wire instants', () => {
+  const source = read('components/PhoneBackgroundActivity.ets');
+  const Page = component(between(source, 'get records()', '  private auditWhen'), {
+    Wire, isMeaningfulTime, activityFeedRound, ...auditTimeHelpers(source)
+  });
+  const stamp = nanos => '2025-06-16T12:00:00.123' + nanos + 'Z';
+  const event = (key, nanos) => ({key, value: {id: key, kind: 'notice', at: stamp(nanos)}});
+  const page = Object.assign(new Page(), {
+    rounds: [{key: 'round', value: {id: 'r', start: Date.parse(stamp('000000')), items: [
+      {ts: stamp('000007')}, {ts: stamp('000002')}, {ts: '0001-01-01T00:00:00Z'}
+    ]}}], eventRows: [event('older', '000006'), event('newer', '000008')]
+  });
+  assert.deepEqual(page.records.map(record => record.key), ['newer', 'round', 'older']);
+});
+
 test('paged audit records keep the Hub nanosecond order and reverse ID ties only at the same instant', async () => {
   const source = read('components/PhoneBackgroundActivity.ets');
   const {auditTime, compareAuditTime} = auditTimeHelpers(source);
   const Page = component(between(source, '  private async readFeed(', '  private async older(') +
     between(source, 'get records()', '  private auditWhen'), {
     Wire, conversationFeedPath: buildConversationFeedPath, extractFeedPlansIndex, hydrateFeedItemsWithPlans,
-    reconcileBoundRows, isMeaningfulTime, parseTimeMs, activityFeedRound, auditTime, compareAuditTime
+    reconcileBoundRows, isMeaningfulTime, activityFeedRound, auditTime, compareAuditTime
   });
   const event = (id, at) => ({id, at, kind: 'notice'});
   const first = event('z', '2025-06-16T12:00:00.12345678Z');
