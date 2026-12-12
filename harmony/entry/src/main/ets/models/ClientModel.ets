@@ -121,8 +121,8 @@ import {
 import type { TraySyncDecision, TraySyncSnapshot } from './AssistantTrays';
 import type { ConversationTray } from './ConversationTrayWire';
 import { HubRepository, segment } from './HubRepository';
-import { conversationHeaderPatch, conversationPlacementPatch, conversationPlacementReset } from '../core/ConversationPlacements';
-import type { ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
+import { composerModelVariantPatch, conversationHeaderPatch, conversationPlacementPatch, conversationPlacementReset } from '../core/ConversationPlacements';
+import type { ComposerModelChoice, ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
 import { savedPromptPlacementPatch, savedPromptPlacementReset } from '../core/SavedPromptPlacements';
 import { savedPromptsConcernsManager } from '../core/SavedPrompts';
 import type { UIPlacementChoice, UIPlacementFormFactor } from '../core/UIPlacementProjection';
@@ -3427,6 +3427,13 @@ export class ClientModel {
     const read = this.publicPlacementRead;
     if (!read || !this.connected || this.viewerRole !== 'full') return;
     const patch = conversationPlacementPatch(read, formFactor, section, id, choice);
+    if (patch) await this.placementReads.patch(patch);
+  }
+
+  async editComposerModelVariant(formFactor: UIPlacementFormFactor, choice: ComposerModelChoice): Promise<void> {
+    const read = this.publicPlacementRead;
+    if (!read || !this.connected || this.viewerRole !== 'full') return;
+    const patch = composerModelVariantPatch(read, formFactor, choice);
     if (patch) await this.placementReads.patch(patch);
   }
 
