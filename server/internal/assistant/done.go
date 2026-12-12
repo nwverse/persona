@@ -235,16 +235,7 @@ func (s *Service) lastTwoTurns(ctx context.Context, machine, sid string) (earlie
 	return earlier, last, true
 }
 
-// splitLastTurn splits items at the last turn's prompt (the last user message not queued, as the node counts turns):
-// all of them are the last turn when no prompt is among them.
-func splitLastTurn(items []proto.Item) (earlier, last []proto.Item) {
-	for i := len(items) - 1; i > 0; i-- {
-		if it := items[i]; it.Role == "user" && it.Kind == proto.KindText && !it.Queued && strings.TrimSpace(it.Text) != "" {
-			return items[:i], items[i:]
-		}
-	}
-	return nil, items
-}
+var splitLastTurn = turnread.SplitLastTurn
 
 const userStoppedNotice = turnread.UserStoppedNotice
 
@@ -526,15 +517,15 @@ func judgeTaskDoneWith(ctx context.Context, m jsonModel, in taskDoneInput) (task
 // autoFinishTask: t's receipt went out (its agents all stopped). work is when one of them last started a turn. The
 // judge records delivery and waiting state when it finds the work finished; it never closes the todo.
 func (s *Service) autoFinishTask(t Todo, work time.Time, worked bool) {
-	s.autoFinishTaskMode(t, work, worked, true)
+	s.autoFinishTaskMode(t, work, worked, true, nil)
 }
 
 // autoFinishTaskRetry is the supervision sweep's deferred pass. Its backoff replaces another inline three-second wait.
 func (s *Service) autoFinishTaskRetry(t Todo, work time.Time, worked bool) {
-	s.autoFinishTaskMode(t, work, worked, false)
+	s.autoFinishTaskMode(t, work, worked, false, nil)
 }
 
-func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immediateRetry bool) {
+func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immediateRetry bool, recovery *taskTurn) {
 	ctx, cancel := context.WithTimeout(context.Background(), taskDoneTimeout)
 	defer cancel()
 	if skip := autoDoneSkip(t, work, worked); skip != "" {
@@ -551,6 +542,9 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 		work = t.CreatedAt
 	}
 	if !s.taskCompletionCurrent(ctx, t, work) {
+		return
+	}
+	if recovery != nil && !s.failedJudgmentCurrent(ctx, t, *recovery) {
 		return
 	}
 	if e, ok := s.turnOf(ctx, t.ID); ok && e.Work.Equal(work) && e.deferredAction() != nil {
@@ -590,7 +584,15 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 		}
 		return
 	}
-	if deferred, judgedErr := s.deferTaskDoneJudgment(stateCtx, t, work, err); deferred {
+	if recovery != nil {
+		if !s.failedJudgmentCurrent(stateCtx, t, *recovery) {
+			return
+		}
+		if (err != nil && c.Verdict != verdictNeedsUser) || c.reasonKey == checkReasonNoReply || c.reasonKey == checkReasonAgyUnlinked {
+			s.deferFailedJudgmentProbe(stateCtx, t.ID, recovery.Judged)
+			return
+		}
+	} else if deferred, judgedErr := s.deferTaskDoneJudgment(stateCtx, t, work, err); deferred {
 		return
 	} else {
 		err = judgedErr
@@ -711,6 +713,10 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	}
 	if !worked {
 		work = t.CreatedAt
+	}
+	// Restore the wait before the side-turn judgment can raise a supervisor signal.
+	if err == nil && worked && c.Verdict == verdictNotDone && c.reasonKey == checkReasonSideTurn {
+		s.restoreParkAfterSideTurn(ctx, t.ID, work)
 	}
 	if err == nil && c.Verdict == verdictDone && t.Supervision.state(t) != reviewUserCheck &&
 		t.Supervision.Supervisor != "" && t.Origin != "" && !s.agentSupervised(t) &&

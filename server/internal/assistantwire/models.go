@@ -190,12 +190,27 @@ const (
 	CapabilityModelOverrideWrites = "model_override_writes_v1"
 )
 
+// Switch all models (model-switch-all.schema.json, docs/assistant/model-config.md "Switch all models").
+const (
+	ModelSwitchAllPath          = "/api/v1/model-config/switch-all"
+	ModelSwitchSourcesPath      = "/api/v1/model-config/switch-sources"
+	ModelConversationPicksPath  = "/api/v1/model-config/conversation-picks"
+	RouteModelSwitchAll         = "POST " + ModelSwitchAllPath
+	RouteModelSwitchSources     = "GET " + ModelSwitchSourcesPath
+	RouteModelConversationPicks = "GET " + ModelConversationPicksPath
+	ModelSwitchAllBodyMax       = 4096
+	CapabilityModelSwitchAll    = "model_switch_all_v1"
+)
+
 // modelRoutes are the model configuration's routes the assistant answers (models_routes.go,
 // models_launchers_routes.go there).
 var modelRoutes = []string{
 	"GET /api/v1/model-config",
 	RouteModelOverrideReset,
 	RouteModelOverrideRestore,
+	RouteModelSwitchAll,
+	RouteModelSwitchSources,
+	RouteModelConversationPicks,
 	"GET /api/v1/model-config/health",
 	"PUT /api/v1/model-config/purpose-fallbacks",
 	"GET /api/v1/model-config/purposes/{id}",

@@ -122,9 +122,11 @@ type Settings struct {
 	PromptWorkerSlim *bool `json:"prompt_worker_slim,omitempty"`
 	// ApprovalMirrorMain shows eligible non-main assistant permission cards in Main too. Nil is on;
 	// changing it applies to new cards, and every existing copy still resolves with its authoritative card.
-	ApprovalMirrorMain   *bool `json:"approval_mirror_main,omitempty"`
-	ApprovalPlainExplain *bool `json:"approval_plain_explain,omitempty"`
-	CrossSpaceBorrow     *bool `json:"cross_space_borrow_enabled,omitempty"` // spaceborrow (#29609); nil is off
+	ApprovalMirrorMain            *bool `json:"approval_mirror_main,omitempty"`
+	ApprovalPlainExplain          *bool `json:"approval_plain_explain,omitempty"`
+	ApprovalInlinePreview         *bool `json:"approval_inline_preview,omitempty"`
+	ApprovalInlinePreviewMaxChars *int  `json:"approval_inline_preview_max_chars,omitempty"`
+	CrossSpaceBorrow              *bool `json:"cross_space_borrow_enabled,omitempty"` // spaceborrow (#29609); nil is off
 	// ApprovalMirrorTools replaces the write-tool allowlist for new main-conversation and direct-bot
 	// copies. Nil uses the default; an empty list disables both routes. Existing copies still finish.
 	ApprovalMirrorTools    *[]string `json:"approval_mirror_tools,omitempty"`
@@ -239,6 +241,9 @@ type Settings struct {
 	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off; autonomous turns it
 	// on whatever is saved, without rewriting it (promptRuntimeSlimOn).
 	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
+	// PromptDirect: stored false keeps the standard prompt profile under autonomous; unset or true there is the direct
+	// profile, and guided ignores it (directPromptOn).
+	PromptDirect *bool `json:"prompt_direct,omitempty"`
 	// AgentNotesDispatch, AgentNotesDispatchBytes and AgentBackgroundSearch are unset by default: off, 8 KiB, off.
 	AgentNotesDispatch      *bool `json:"agent_notes_dispatch,omitempty"`
 	AgentNotesDispatchBytes *int  `json:"agent_notes_dispatch_bytes,omitempty"`
@@ -284,6 +289,7 @@ type Settings struct {
 	AgentsHighlights *bool `json:"agents_highlights,omitempty"`
 	// TimelineHighlights enables experimental important-turn markers on the chat timeline (#18813). nil is off (the default).
 	TimelineHighlights *bool `json:"timeline_highlights,omitempty"`
+	ReadableWorkRows   *bool `json:"readable_work_rows,omitempty"`
 	// CollaborationRoles opts this assistant into collaboration roles and compact handoff (#26447).
 	CollaborationRoles   *bool  `json:"collaboration_roles,omitempty"`
 	VisualAnswersDensity string `json:"visual_answers_density,omitempty"`
@@ -735,6 +741,13 @@ func (v Settings) promptRuntimeSlimOn() bool {
 	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptRuntimeSlim)
 }
 
+// directPromptOn is whether the main conversation has the direct prompt profile (docs/assistant/assistant.md "Prompt
+// profiles"): under autonomous unless prompt_direct is stored false, never under guided. It supersedes
+// promptRuntimeSlimOn for the assistant directory's instruction file.
+func (v Settings) directPromptOn() bool {
+	return autonomy.PromptDirectSetting(v.OrchestrationPolicy, v.PromptDirect)
+}
+
 // promptWorkerSlimOn gives newly started task workers their slim first instruction: when saved on, or under autonomous.
 func (v Settings) promptWorkerSlimOn() bool {
 	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptWorkerSlim)
@@ -886,27 +899,8 @@ func persistentOwnerActionCardsOn(v Settings) bool {
 	return v.PersistentOwnerActionCards != nil && *v.PersistentOwnerActionCards
 }
 
-// ownerApprovalPhrases returns the exact affirmative replies in effect. Nil
-// means the documented defaults; an explicitly empty list disables chat
-// approval without touching ordinary Allow/Deny cards or existing grants.
 func ownerApprovalPhrases(v Settings) ([]string, error) {
-	phrases := v.OwnerApprovalPhrases
-	if phrases == nil {
-		phrases = defaultOwnerApprovalPhrases
-	}
-	seen := map[string]bool{}
-	out := make([]string, 0, len(phrases))
-	if len(phrases) > 8 {
-		return nil, errors.New("owner_reply_approval_phrases accepts at most 8 phrases")
-	}
-	for _, phrase := range phrases {
-		if phrase == "" || strings.TrimSpace(phrase) != phrase || len([]rune(phrase)) > 32 || seen[phrase] {
-			return nil, errors.New("owner_reply_approval_phrases must contain unique, trimmed phrases of 1–32 characters")
-		}
-		seen[phrase] = true
-		out = append(out, phrase)
-	}
-	return out, nil
+	return settings.OwnerApprovalPhrasesWithDefaults(v.OwnerApprovalPhrases, defaultOwnerApprovalPhrases)
 }
 
 func ownerApprovalPhrase(v Settings, text string) bool {
@@ -914,36 +908,11 @@ func ownerApprovalPhrase(v Settings, text string) bool {
 		return false
 	}
 	phrases, err := ownerApprovalPhrases(v)
-	if err != nil {
-		return false // invalid persisted configuration fails closed
-	}
-	text = ownerApprovalFoldLatin(strings.TrimSpace(text))
-	for _, phrase := range phrases {
-		if text == ownerApprovalFoldLatin(phrase) {
-			return true
-		}
-	}
-	return false
-}
-
-// ownerApprovalFoldLatin folds ASCII Latin capitals only. Unicode simple
-// folding would make distinct non-Latin code points (for example long s and s)
-// authorize one another, which is broader than an exact reply.
-func ownerApprovalFoldLatin(text string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= 'A' && r <= 'Z' {
-			return r + ('a' - 'A')
-		}
-		return r
-	}, text)
+	return err == nil && settings.OwnerApprovalPhrase(phrases, text)
 }
 
 func ownerApprovalPhrasesForView(v Settings) []string {
-	phrases, err := ownerApprovalPhrases(v)
-	if err != nil {
-		return v.OwnerApprovalPhrases
-	}
-	return phrases
+	return settings.OwnerApprovalPhrasesForView(v.OwnerApprovalPhrases, defaultOwnerApprovalPhrases)
 }
 
 func (s *Service) interjectBackground(ctx context.Context) bool {
@@ -1298,28 +1267,30 @@ type assistantView struct {
 	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
 	// InternalFleetAutonomy is manager.json's assistant.internal_fleet_autonomy in effect (read only: the settings
 	// page shows the switch's state here, and only PUT /api/v1/settings/fleet-autonomy changes it).
-	InternalFleetAutonomy     bool                             `json:"internal_fleet_autonomy"`
-	ApprovalPlainExplain      bool                             `json:"approval_plain_explain"`
-	PromptWorkerSlim          bool                             `json:"prompt_worker_slim"`
-	ApprovalMirrorMain        bool                             `json:"approval_mirror_main"`
-	ApprovalMirrorTools       []string                         `json:"approval_mirror_tools"`
-	IdleAutoCompact           bool                             `json:"idle_auto_compact"`
-	IdleAutoCompactMinutes    int                              `json:"idle_auto_compact_minutes"`
-	IdleAutoCompactTokens     int                              `json:"idle_auto_compact_tokens"`
-	MainAutoCompactTokens     int                              `json:"main_auto_compact_tokens"`
-	MainAutoCompactTurnEnd    bool                             `json:"main_auto_compact_turn_end"`
-	IdleAutoRotate            bool                             `json:"idle_auto_rotate"`
-	IdleAutoRotateMinutes     int                              `json:"idle_auto_rotate_minutes"`
-	IdleAutoRotateTurns       int                              `json:"idle_auto_rotate_turns"`
-	IdleAutoRotateDays        int                              `json:"idle_auto_rotate_days"`
-	AgyIdleAutoCompact        bool                             `json:"agy_idle_auto_compact"`
-	AgyIdleAutoCompactMinutes int                              `json:"agy_idle_auto_compact_minutes"`
-	AgyIdleAutoCompactTokens  int                              `json:"agy_idle_auto_compact_tokens"`
-	CacheKeepalive            bool                             `json:"cache_keepalive"`
-	CacheKeepaliveMinutes     int                              `json:"cache_keepalive_minutes"`
-	CacheKeepaliveMax         int                              `json:"cache_keepalive_max"`
-	CacheKeepaliveCloudCode   assistantwire.CloudCodeKeepalive `json:"cache_keepalive_cloud_code"`
-	IdleReleaseMinutes        int                              `json:"idle_release_minutes"`
+	InternalFleetAutonomy         bool                             `json:"internal_fleet_autonomy"`
+	ApprovalInlinePreview         bool                             `json:"approval_inline_preview"`
+	ApprovalInlinePreviewMaxChars int                              `json:"approval_inline_preview_max_chars"`
+	ApprovalPlainExplain          bool                             `json:"approval_plain_explain"`
+	PromptWorkerSlim              bool                             `json:"prompt_worker_slim"`
+	ApprovalMirrorMain            bool                             `json:"approval_mirror_main"`
+	ApprovalMirrorTools           []string                         `json:"approval_mirror_tools"`
+	IdleAutoCompact               bool                             `json:"idle_auto_compact"`
+	IdleAutoCompactMinutes        int                              `json:"idle_auto_compact_minutes"`
+	IdleAutoCompactTokens         int                              `json:"idle_auto_compact_tokens"`
+	MainAutoCompactTokens         int                              `json:"main_auto_compact_tokens"`
+	MainAutoCompactTurnEnd        bool                             `json:"main_auto_compact_turn_end"`
+	IdleAutoRotate                bool                             `json:"idle_auto_rotate"`
+	IdleAutoRotateMinutes         int                              `json:"idle_auto_rotate_minutes"`
+	IdleAutoRotateTurns           int                              `json:"idle_auto_rotate_turns"`
+	IdleAutoRotateDays            int                              `json:"idle_auto_rotate_days"`
+	AgyIdleAutoCompact            bool                             `json:"agy_idle_auto_compact"`
+	AgyIdleAutoCompactMinutes     int                              `json:"agy_idle_auto_compact_minutes"`
+	AgyIdleAutoCompactTokens      int                              `json:"agy_idle_auto_compact_tokens"`
+	CacheKeepalive                bool                             `json:"cache_keepalive"`
+	CacheKeepaliveMinutes         int                              `json:"cache_keepalive_minutes"`
+	CacheKeepaliveMax             int                              `json:"cache_keepalive_max"`
+	CacheKeepaliveCloudCode       assistantwire.CloudCodeKeepalive `json:"cache_keepalive_cloud_code"`
+	IdleReleaseMinutes            int                              `json:"idle_release_minutes"`
 
 	AutoFreshSegment *assistantwire.AutoFreshSegmentSettings `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
@@ -1373,6 +1344,7 @@ type assistantView struct {
 	IntegrationsV2               bool     `json:"integrations_v2"`
 	AgentsHighlights             bool     `json:"agents_highlights"`
 	TimelineHighlights           bool     `json:"timeline_highlights"`
+	ReadableWorkRows             bool     `json:"readable_work_rows"`
 	CollaborationRoles           bool     `json:"collaboration_roles"`
 	VisualAnswersDensity         string   `json:"visual_answers_density"`
 	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
@@ -1506,13 +1478,15 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
 	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
-		InternalFleetAutonomy: s.hello(ctx).Assistant.InternalFleetAutonomy,
-		TodoReadMetadata:      todoReadMetadataOf(v),
-		ApprovalPlainExplain:  v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
-		PromptWorkerSlim:      v.promptWorkerSlimOn(),
-		ApprovalMirrorMain:    quietOn(v.ApprovalMirrorMain),
-		ApprovalMirrorTools:   approvalMirrorToolNames(v),
-		StartRequestedTasks:   quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
+		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
+		TodoReadMetadata:              todoReadMetadataOf(v),
+		ApprovalPlainExplain:          v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
+		PromptWorkerSlim:              v.promptWorkerSlimOn(),
+		ApprovalMirrorMain:            quietOn(v.ApprovalMirrorMain),
+		ApprovalInlinePreview:         quietOn(v.ApprovalInlinePreview),
+		ApprovalInlinePreviewMaxChars: proto.ApprovalInlinePreviewMaxChars(v.ApprovalInlinePreviewMaxChars),
+		ApprovalMirrorTools:           approvalMirrorToolNames(v),
+		StartRequestedTasks:           quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
 		HerdrTerminalReclaim:      quietOn(v.HerdrTerminalReclaim),
 		HerdrTerminalGraceMinutes: herdrTerminalGraceMinutes(v),
 		RecordingTextDays:         recordingTextDaysOf(v), MinutesDays: kb.MinutesDaysFor(minutesDaysSetting(v), recordingTextDaysOf(v)),
@@ -1560,6 +1534,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntegrationsV2:                  integrationsV2CompatibilityValue,
 		AgentsHighlights:                v.agentsHighlightsOn(),
 		TimelineHighlights:              v.timelineHighlightsOn(),
+		ReadableWorkRows:                settings.BoolOn(v.ReadableWorkRows),
 		CollaborationRoles:              v.collaborationRolesOn(),
 		VisualAnswersDensity:            settings.VisualAnswersDensityMode(v.VisualAnswersDensity),
 		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),

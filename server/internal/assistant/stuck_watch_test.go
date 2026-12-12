@@ -344,6 +344,7 @@ func TestStuckOfOpenTasks(t *testing.T) {
 		{name: "handed out under an hour ago", edit: func(t *Todo) { t.CreatedAt = now.Add(-50 * time.Minute) }},
 		{name: "its agent stopped long ago", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} },
 			agents: []proto.Session{session(proto.StateIdle, 70*time.Minute)}, want: stuckStopped},
+		{name: "its agent waits for a usage limit reset", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} }, agents: []proto.Session{limitTurn("s1", now.Add(time.Hour), false)}},
 		{name: "its agent was closed", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} }, want: stuckStopped},
 		{name: "working with no progress for over an hour", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} },
 			agents: []proto.Session{session(proto.StateWorking, 65*time.Minute)}, want: stuckNoProgress},
@@ -395,8 +396,7 @@ func TestStuckOfOpenTasks(t *testing.T) {
 	}
 }
 
-// An open supervised task with no Agent progress for over an hour wakes its supervisor, then the main conversation
-// 30 minutes later; parking it until a time still to come ends the stretch and wakes nobody.
+// An open supervised task with no Agent progress for over an hour wakes its supervisor, then the main conversation 30 minutes later; parking it until a time still to come ends the stretch and wakes nobody.
 func TestStuckWatchWakesForASilentOpenTaskThenEscalates(t *testing.T) {
 	s, _ := newQuietService(t)
 	ctx := context.Background()
@@ -503,6 +503,46 @@ func TestQueuedStuckRechecksHandlingAndRestartBeforeWatch(t *testing.T) {
 				if s.stuckSignalHolds(t.Context(), superviseSignal{Todo: todo.ID, Kind: kind, Key: key}) {
 					t.Fatalf("%s survived %s before watch reconciliation", kind, action)
 				}
+			}
+		})
+	}
+}
+
+func TestUserCheckSuppressesQueuedAndFreshStuck(t *testing.T) {
+	s, _, todo := newSupervisedService(t)
+	holdDigest(s)
+	now := time.Now().UTC()
+	for _, cause := range []string{stuckOverdue, stuckStopped} {
+		t.Run(cause, func(t *testing.T) {
+			s.updateStuckLedger(t.Context(), func(doc *stuckLedger) bool {
+				doc.Incidents = map[string]*stuckIncident{todo.ID: {Key: cause, Cause: cause, WokeAt: now}}
+				return true
+			})
+			setState := func(state string) {
+				t.Helper()
+				if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool {
+					v.State = state
+					return true
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			signals := []superviseSignal{
+				{Todo: todo.ID, Kind: sigStuck, Key: cause},
+				{Todo: todo.ID, Kind: sigStuckEscalated, Key: "escalated@" + cause},
+			}
+			setState(reviewRework)
+			if !s.stuckSignalHolds(t.Context(), signals[0]) {
+				t.Fatal("fixture must have a live stuck incident")
+			}
+			setState(reviewUserCheck)
+			for _, g := range signals {
+				if _, ok := s.digestEntryRecheck(t.Context(), g, "", true); ok {
+					t.Fatalf("%s survived user verification", g.Kind)
+				}
+			}
+			if got := s.stuckWatch(t.Context(), now.Add(2*time.Hour), nil); len(got) != 0 {
+				t.Fatalf("watch emitted during owner verification: %+v", got)
 			}
 		})
 	}

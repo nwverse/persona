@@ -61,6 +61,7 @@ func newOverrideRig(t *testing.T) *overrideRig {
 	f := newFakeHub().withMachine()
 	f.ownModels = true
 	f.hello.ModelOverrideWrites = true
+	f.hello.ModelSwitchAll = true
 	f.hello.Models.AI = aiwire.Config{API: "messages", BaseURL: "https://models.example.invalid", APIKey: "fixture-api-key", Model: "claude-configured"}
 	f.hello.Assistant.Machines = []string{"server", "inbox"}
 	f.hello.Models.InboxAgentMachine = "inbox"

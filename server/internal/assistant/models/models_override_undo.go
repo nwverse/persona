@@ -25,6 +25,16 @@ type overrideUndo struct {
 	Manager   assistantwire.ManagerID `json:"manager"`
 	ExpiresAt time.Time               `json:"expires_at"`
 	Rows      []overrideUndoRow       `json:"rows"`
+	// Tiers: the Agent presets a Switch all models changed (models_switch_tiers.go); absent from a reset's receipt.
+	Tiers *overrideUndoTiers `json:"tiers,omitempty"`
+}
+
+// overrideUndoTiers is what a Switch all models changed in the active profile's Agent presets: the profile, the model
+// profile catalog's database row revision after the switch, and each changed preset as it was.
+type overrideUndoTiers struct {
+	Profile       string               `json:"profile"`
+	AfterRevision int64                `json:"after_row_revision"`
+	Before        map[string]ModelTier `json:"before"`
 }
 
 type overrideUndoRow struct {
@@ -83,7 +93,8 @@ func (c *Component) openOverrideUndo(receipt assistantwire.ModelOverrideUndoRece
 	mac := hmac.New(sha256.New, key)
 	mac.Write(raw)
 	var undo overrideUndo
-	if !hmac.Equal(tag, mac.Sum(nil)) || json.Unmarshal(raw, &undo) != nil || undo.Manager != c.overrideManager() || len(undo.Rows) == 0 {
+	if !hmac.Equal(tag, mac.Sum(nil)) || json.Unmarshal(raw, &undo) != nil || undo.Manager != c.overrideManager() ||
+		len(undo.Rows) == 0 && (undo.Tiers == nil || len(undo.Tiers.Before) == 0) {
 		return overrideUndo{}, errOverrideUndoInvalid
 	}
 	if !now.Before(undo.ExpiresAt) {
@@ -95,13 +106,22 @@ func (c *Component) openOverrideUndo(receipt assistantwire.ModelOverrideUndoRece
 // Prepare the receipt before writing so failure to seal it cannot leave a successful reset without Undo.
 // The settings revision trigger advances every updated database row by one.
 func (p *overridePlan) undoFor(planned []assistantwire.ModelOverridePlanned, now time.Time) overrideUndo {
-	undo := overrideUndo{Manager: p.live.c.overrideManager(), ExpiresAt: now.Add(overrideUndoLifetime), Rows: make([]overrideUndoRow, 0, len(planned))}
+	ids := make([]assistantwire.ModelPurposeID, 0, len(planned))
 	for _, plan := range planned {
-		id := string(plan.ID)
+		ids = append(ids, plan.ID)
+	}
+	return p.undoForRows(ids, now)
+}
+
+// undoForRows is the receipt for the planned changes of ids. A row the write creates gets database revision 1.
+func (p *overridePlan) undoForRows(ids []assistantwire.ModelPurposeID, now time.Time) overrideUndo {
+	undo := overrideUndo{Manager: p.live.c.overrideManager(), ExpiresAt: now.Add(overrideUndoLifetime), Rows: make([]overrideUndoRow, 0, len(ids))}
+	for _, plan := range ids {
+		id := string(plan)
 		row, _ := p.purpose(id)
 		change := p.changes[id]
 		undo.Rows = append(undo.Rows, overrideUndoRow{
-			ID: plan.ID, AfterRevision: change.row.revision + 1, Parents: overrideParents(row), Before: change.before,
+			ID: plan, AfterRevision: change.row.revision + 1, Parents: overrideParents(row), Before: change.before,
 		})
 	}
 	return undo
@@ -119,6 +139,11 @@ func (p *overridePlan) planRestore(undo overrideUndo) (assistantwire.ModelOverri
 		}
 		if saved.revision != entry.AfterRevision {
 			return out, ErrModelConflict
+		}
+	}
+	if undo.Tiers != nil {
+		if err := p.planRestoreTiers(*undo.Tiers, &out); err != nil {
+			return out, err
 		}
 	}
 	catalog, err := c.projectInheritance(p.live, p.inputs, false)
