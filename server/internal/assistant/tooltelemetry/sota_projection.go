@@ -30,14 +30,23 @@ func (c Catalog) projectSOTASurface(scene toolfold.Scene, p pins, declared func(
 		foldadapt.ApplyVisibilityRule(&visibility, c.visibility.Roles[assistantwire.ToolVisibilityRole(scene.Name())], now)
 	}
 	client, source, language := assistantwire.SOTAClientBudget{}, assistantwire.CapabilityBudgetReference, c.language
+	observed := scene == toolfold.SceneMain && c.mainBudget.session != ""
+	adapt := func(tools []proto.Tool, language string, denied ...string) []proto.Tool {
+		return foldadapt.Surface(scene, tools, language, denied...)
+	}
+	if observed && !c.mainBudget.sceneAware {
+		adapt = foldadapt.MainSurface
+	}
 	var permitted []proto.Tool
 	if visibility.Mode != assistantwire.ToolVisibilityFailClosed {
-		permitted = foldadapt.Surface(scene, visibility.Filter(c.tools, compat.MCPToolIdentity), language, visibility.Denylist...)
-		if scene == toolfold.SceneMain && c.mainBudget.session != "" {
+		if observed {
 			client, source = c.mainBudget.client, assistantwire.CapabilityBudgetSession
 			if c.mainBudget.tools != nil {
 				permitted, language = c.mainBudget.tools, c.mainBudget.language
 			}
+		}
+		if permitted == nil {
+			permitted = adapt(visibility.Filter(c.tools, compat.MCPToolIdentity), language, visibility.Denylist...)
 		}
 	}
 	metaBytes := 0
@@ -64,7 +73,7 @@ func (c Catalog) projectSOTASurface(scene toolfold.Scene, p pins, declared func(
 		requested = append(requested, toolfold.NewSOTACandidate(tool.Name, size, string(mode), locked))
 		defaults = append(defaults, toolfold.NewSOTACandidate(tool.Name, size, "", locked))
 	}
-	for _, tool := range foldadapt.Surface(scene, c.tools, language) {
+	for _, tool := range adapt(c.tools, language) {
 		if _, seen := sizes[tool.Name]; !seen {
 			tool = toolschema.SOTADefinition(tool, language)
 			sizes[tool.Name], definitions[tool.Name] = weighted(tool), tool

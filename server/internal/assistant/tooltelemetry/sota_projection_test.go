@@ -131,6 +131,51 @@ func TestCompactUsageUsesFreshOwnedSessionBudget(t *testing.T) {
 	}
 }
 
+func TestCompactMainProjectionKeepsNegotiatedDispatchSchemaAfterRevisionChange(t *testing.T) {
+	tools := prompts.WireTools([]string{"task_plan"}, true)
+	visibility := assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}
+	base := NewCatalog(tools, nil, &assistantwire.ToolVisibilityPolicies{}, true, false, "exclude")
+	for _, tc := range []struct {
+		name       string
+		sceneAware bool
+	}{
+		{"original peer", false},
+		{"scene-aware peer", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			component := New("owner", func() Database { return nil }, t.Logf)
+			client := &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetCodex, BudgetBytes: 12_000,
+				Advertised: &assistantwire.SOTAClientAdvertisement{Session: "main", Revision: "old", UsedBytes: 7000}}
+			sampled := append([]proto.Tool{{Name: "old_catalog_only"}}, tools...)
+			reply := map[string]any{"tools": sampled, "revision": "old"}
+			if tc.sceneAware {
+				component.ApplySOTASurface(t.Context(), toolfold.SceneMain, reply, visibility, "main", "en", client, nil)
+			} else {
+				component.ApplyMainSurface(t.Context(), reply, visibility, "main", "en", client, nil)
+			}
+			if component.budget.get("main", time.Now()).advertisement == nil {
+				t.Fatal("fixture did not record the previous advertisement")
+			}
+			catalog := base.WithSOTASurface(component, true, "main", "en", func(string) bool { return false })
+			now := time.Now()
+			projection := catalog.projectSOTASurface(toolfold.SceneMain, nil, nil, now)
+			if projection.budget.Source != assistantwire.CapabilityBudgetSession || projection.state.BudgetBytes() != client.BudgetBytes || projection.budget.Profiles[0].LastAdvertised != nil {
+				t.Fatalf("fallback did not keep the negotiated limit and clear the old advertisement: %+v", projection.budget)
+			}
+			if _, found := projection.definitions["old_catalog_only"]; found {
+				t.Fatal("fallback reused the old catalog")
+			}
+			inspection, found, err := catalog.inspectCompactTool(toolfold.DispatchTool, toolfold.SceneMain, nil, nil, now)
+			if err != nil || !found || strings.Contains(inspection.InputSchema, `"todo_id"`) != tc.sceneAware {
+				t.Fatalf("fallback exposed the wrong dispatch schema: %s (%v)", inspection.InputSchema, err)
+			}
+			if inspection.Breakdown.TotalBytes != projection.sizes[toolfold.DispatchTool] {
+				t.Fatal("inspection and usage measured different dispatch schemas")
+			}
+		})
+	}
+}
+
 func TestCompactAssistantProjectionUsesScenePolicies(t *testing.T) {
 	now := time.Now()
 	tools := prompts.WireTools([]string{"task_plan", "leader_progress", "agent_send"}, true)

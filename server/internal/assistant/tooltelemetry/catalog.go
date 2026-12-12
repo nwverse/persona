@@ -34,7 +34,7 @@ func (c Catalog) WithMainSurface(component *Component, enabled bool, session, la
 	if c.sotaMain && component != nil {
 		c.mainBudget = component.budget.get(session, time.Now())
 		if c.mainBudget.session != "" && currentRevision != nil && !currentRevision(c.mainBudget.revision) {
-			// Keep the recent client limit while waiting for its new list. The
+			// Keep the recent client limit and schema capability while waiting for its new list. The
 			// prior revision's declarations and confirmed totals are stale.
 			c.mainBudget.tools, c.mainBudget.advertisement = nil, nil
 		}

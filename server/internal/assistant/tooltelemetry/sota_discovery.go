@@ -25,6 +25,7 @@ type mainBudgetObservation struct {
 	revision      string
 	seenAt        time.Time
 	client        assistantwire.SOTAClientBudget
+	sceneAware    bool
 	tools         []proto.Tool
 	language      string
 	advertisement *assistantwire.CapabilityBudgetAdvertisement
@@ -34,7 +35,7 @@ func validBudgetObservation(client *assistantwire.SOTAClientBudget) bool {
 	return client != nil && client.Client.Valid() && client.BudgetBytes >= 0 && client.BudgetBytes <= 128_000
 }
 
-func (c *mainBudgetCache) observe(session, revision, lang string, client *assistantwire.SOTAClientBudget, tools []proto.Tool, full bool, now time.Time) {
+func (c *mainBudgetCache) observe(session, revision, lang string, client *assistantwire.SOTAClientBudget, sceneAware bool, tools []proto.Tool, full bool, now time.Time) {
 	if session == "" || !validBudgetObservation(client) {
 		return
 	}
@@ -42,10 +43,10 @@ func (c *mainBudgetCache) observe(session, revision, lang string, client *assist
 	defer c.mu.Unlock()
 	identity := *client
 	identity.Advertised = nil
-	same := c.current.session == session && c.current.revision == revision && c.current.client == identity
+	same := c.current.session == session && c.current.revision == revision && c.current.client == identity && c.current.sceneAware == sceneAware
 	if full {
 		if !same {
-			c.current = mainBudgetObservation{session: session, revision: revision, client: identity}
+			c.current = mainBudgetObservation{session: session, revision: revision, client: identity, sceneAware: sceneAware}
 		}
 		c.current.tools, c.current.language = slices.Clone(tools), lang
 	} else if !same {
@@ -93,7 +94,7 @@ func (c *Component) applySOTASurface(ctx context.Context, scene toolfold.Scene, 
 	tools, full := reply["tools"].([]proto.Tool)
 	if !full {
 		if scene == toolfold.SceneMain && reply["unchanged"] == true {
-			c.budget.observe(session, revision, lang, client, nil, false, time.Now())
+			c.budget.observe(session, revision, lang, client, sceneAware, nil, false, time.Now())
 		}
 		return
 	}
@@ -124,6 +125,6 @@ func (c *Component) applySOTASurface(ctx context.Context, scene toolfold.Scene, 
 		reply["sota_loading"] = hints
 	}
 	if scene == toolfold.SceneMain {
-		c.budget.observe(session, revision, lang, client, tools, true, time.Now())
+		c.budget.observe(session, revision, lang, client, sceneAware, tools, true, time.Now())
 	}
 }
