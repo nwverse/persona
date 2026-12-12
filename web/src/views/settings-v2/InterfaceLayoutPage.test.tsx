@@ -1712,6 +1712,119 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     assertValidWireOp(patches[0].operations[0]!);
   });
 
+  it("shows automatic placement for a bundled header with no accepted actions or limit", async () => {
+    const snapshot = makeSnapshot();
+    snapshot.layout.baseline = [];
+    await seedLivePlacements(snapshot);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const card = host.querySelector<HTMLElement>('[data-feed-slot="core/conversation.header"]')!;
+    expect(card.querySelector("[data-limit-value]")?.textContent).toBe("Automatic");
+    expect(card.querySelector("[data-limit-step]:enabled")).toBeNull();
+  });
+
+  const headerRegion = "core/conversation.header";
+  const sidebarRegion = "core/navigation.sidebar-conversations";
+  const tabsRegion = "core/navigation.mobile-tab-bar";
+  it.each([
+    [sidebarRegion, 3, "3", undefined, 5],
+    [sidebarRegion, 10, "10", 8, 12],
+    [sidebarRegion, 12, "12", 8, 0],
+    [sidebarRegion, 20, "20", 12, 0],
+    [sidebarRegion, 0, "All", 12, undefined],
+    [headerRegion, 0, "All → More (0)", undefined, 2],
+    [headerRegion, 1, "1", 0, 2],
+    [headerRegion, 3, "3", 2, 4],
+    [headerRegion, 6, "6", 5, undefined],
+    [headerRegion, 9, "9", 6, undefined],
+    [headerRegion, undefined, "Unlimited", 6, undefined],
+    [tabsRegion, 0, "Unlimited", 5, undefined],
+  ] as const)(
+    "steps through %s from limit %s in catalog order in both editors", async (region, limit, label, lower, higher) => {
+      const snapshot = makeSnapshot({ withSecondEntry: true });
+      if (region === headerRegion) {
+        snapshot.layout.baseline[0]!.limit = limit;
+      } else {
+        const bucket: UIPlacementBucket = region === sidebarRegion ? sidebarConversationBucket(limit) : {
+          region_id: uIPlacementRegionID(region), scope: uIPlacementScope("compact"), limit,
+          entries: [{ id: uIPlacementID("core/navigation.phone-messages"), visibility: "pinned", binding: { hosts: ["web"] } }],
+        };
+        snapshot.layout.baseline.push(bucket);
+        snapshot.recommendation.baseline.push(bucket);
+      }
+      const { patches } = await seedLivePlacements(snapshot);
+      await act(async () => root.render(<InterfaceLayoutPage />));
+      await flush();
+      if (region === tabsRegion) {
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click());
+        await flush();
+      }
+      const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region}"]`)!;
+      expect(card.querySelector("[data-limit-value]")?.textContent).toBe(label);
+      await act(async () => host.querySelector<HTMLElement>(`[data-uil-slot="${region}"]`)!.click());
+      await flush();
+      expect(document.querySelector("[data-rpop-limit-value]")?.textContent).toBe(label);
+      for (const [step, expected] of [["inc", higher], ["dec", lower]] as const) {
+        const button = document.querySelector<HTMLButtonElement>(`[data-rpop-limit-step="${step}"]`)!;
+        expect(button.disabled).toBe(expected === undefined);
+        expect(card.querySelector<HTMLButtonElement>(`[data-limit-step="${step}"]`)!.disabled).toBe(button.disabled);
+        if (expected === undefined) continue;
+        await act(async () => button.click());
+        await flush();
+        expect(patches.at(-1)?.operations).toEqual([
+          { op: "set_limit", target: { region_id: region, scope: region === tabsRegion ? "web:compact" : "web:regular" }, limit: expected },
+        ]);
+      }
+    },
+  );
+
+  it("keeps chat chrome visibility editable without offering cross-host moves", async () => {
+    const snapshot = makeSnapshot();
+    const region_id = uIPlacementRegionID("core/conversation.chrome");
+    const rail = uIPlacementID("core/conversation.nav-rail");
+    const topics = uIPlacementID("core/conversation.topics-bar");
+    const goal = uIPlacementID("core/conversation.goal-bar");
+    const bucket: UIPlacementBucket = {
+      region_id, scope: uIPlacementScope("global"),
+      entries: [rail, topics].map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } })),
+    };
+    snapshot.layout.baseline.push(bucket);
+    snapshot.layout.overrides.push({ region_id, scope: uIPlacementScope("web:regular"), order: [topics, rail] });
+    snapshot.recommendation.baseline.push({ ...bucket, entries: [
+      ...bucket.entries!, { id: goal, visibility: "pinned", binding: { hosts: ["web"] } },
+    ] });
+    const chrome = WORKBENCH_REGIONS.find((region) => region.id === region_id)!;
+    const resolved = resolveWorkbenchRegion(chrome, snapshot, uIPlacementScope("web:regular"), "regular");
+    expect(resolved.region.containerKind).toBe("content_surface");
+    const { patches } = await seedLivePlacements(snapshot);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region_id}"]`)!;
+    expect(card.querySelector('[draggable="true"], .uil-drag-handle')).toBeNull();
+    expect(card.querySelector<HTMLElement>("[data-deck-row]")?.dataset.deckRow).toBe(rail);
+    expect(buildReorderOps(region_id, [rail, topics], topics, rail)).toEqual([]);
+    expect(buildAdoptAndReorderOps(snapshot, region_id, [rail, topics, goal], [goal], goal, rail)).toEqual([]);
+    await act(async () => host.querySelector<HTMLElement>(`[data-uil-slot="${region_id}"]`)!.click());
+    await flush();
+    const popover = document.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
+    expect(popover.querySelector('[draggable="true"], [data-rpop-move], .uil-rpop-grip')).toBeNull();
+    await act(async () => popover.querySelector<HTMLButtonElement>(`[data-rpop-vis="${rail}:hidden"]`)!.click());
+    await flush();
+    expect(patches[0]?.operations).toEqual([expect.objectContaining({ op: "set_visibility", visibility: "hidden" })]);
+  });
+
+  function sidebarConversationBucket(limit: number): UIPlacementBucket {
+    return {
+      region_id: uIPlacementRegionID("core/navigation.sidebar-conversations"),
+      scope: uIPlacementScope("global"),
+      limit,
+      entries: [
+        { id: uIPlacementID("core/navigation.conversation-display"), visibility: "pinned", binding: { hosts: ["web"] } },
+        { id: uIPlacementID("core/navigation.conversation-create"), visibility: "pinned", binding: { hosts: ["web"] } },
+      ],
+    };
+  }
+
   async function openHeaderQuickEdit() {
     const snap = makeSnapshot({
       withSecondEntry: true,
@@ -1722,15 +1835,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
         entries: [{ id: TASKS_ID, visibility: "more" }],
       }],
     });
-    const sidebar: UIPlacementBucket = {
-      region_id: uIPlacementRegionID("core/navigation.sidebar-conversations"),
-      scope: uIPlacementScope("global"),
-      limit: 5,
-      entries: [
-        { id: uIPlacementID("core/navigation.conversation-display"), visibility: "pinned", binding: { hosts: ["web"] } },
-        { id: uIPlacementID("core/navigation.conversation-create"), visibility: "pinned", binding: { hosts: ["web"] } },
-      ],
-    };
+    const sidebar = sidebarConversationBucket(5);
     snap.layout.baseline.push(sidebar);
     snap.recommendation.baseline.push(sidebar);
 

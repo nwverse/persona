@@ -207,13 +207,24 @@ func (s *Service) channelDetail(ctx context.Context, id string) (channel.Detail,
 	return s.channelDetailFrom(ctx, read), true, nil
 }
 
+func channelSettingsURL(v channel.View) string {
+	switch {
+	case v.ID == channel.Feishu:
+		return "settings/connectors/feishu-bot"
+	case v.ID != channel.App && v.Source == channel.SourcePlugin && v.Plugin != "":
+		return "settings/plugins/" + v.Plugin
+	default:
+		return ""
+	}
+}
+
 func (s *Service) channelDetailFrom(ctx context.Context, read channelRead) channel.Detail {
 	v := read.view
 	d := channel.Detail{
 		View:           v,
 		Conversations:  slices.Clone(read.prefs.Recent),
 		TargetOverride: read.targetOverride(),
-		SettingsURL:    legacyChannelSettingsURL(v),
+		SettingsURL:    channelSettingsURL(v),
 	}
 	switch v.ID {
 	case channel.Feishu:

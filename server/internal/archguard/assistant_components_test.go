@@ -72,6 +72,9 @@ var componentHooks = []struct {
 	{"internal/assistant/savedplaces/hooks.go", 2},
 	// the root's busy Lark /agent conversation test: the one switch it queues (#7891)
 	{"internal/assistant/larkagentmodel/hooks.go", 1},
+	// the root's scheduled work queue test: the settings of the shared resources' definitions and of a resource's
+	// mirror it seeds (#7891)
+	{"internal/assistant/sharedresources/hooks.go", 2},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +
