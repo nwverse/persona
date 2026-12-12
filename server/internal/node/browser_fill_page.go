@@ -118,26 +118,39 @@ function __personaSecretModeInit(sockPath, refs, frames) {
     if (!modules) modules = { net: await import("node:net"), crypto: await import("node:crypto") };
     const nonce = "f" + modules.crypto.randomBytes(16).toString("hex");
     await nativeApply(rawFocus, raw, [target]);
+    // Focus is followed into open shadow roots and same-origin frames. A frame of another origin is marked for the
+    // node to fill inside when the manager sent the items' websites (frames); otherwise it is refused, its origin,
+    // read from its src, only a hint for the message.
     const tagged = await nativeApply(rawEvaluate, raw, [(a) => {
       let doc = document, el = doc.activeElement;
-      while (el && (el.tagName === "IFRAME" || el.tagName === "FRAME")) {
+      for (;;) {
+        if (el && el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+        if (!el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME")) break;
         let inner = null;
         try { inner = el.contentDocument; } catch (e) {}
         if (!inner) {
-          if (!a.frames) return "frame";
-          el.setAttribute(a.attr, a.nonce); // the frame that holds the focus: the node fills inside it, or refuses
-          return "inframe";
+          if (a.frames) {
+            el.setAttribute(a.attr, a.nonce); // the frame that holds the focus: the node fills inside it, or refuses
+            return { code: "inframe" };
+          }
+          let origin = "";
+          try { origin = new URL(el.src, location.href).origin; } catch (e) {}
+          return { code: "frame", origin: origin === location.origin || origin === "null" ? "" : String(origin).slice(0, 200) };
         }
         doc = inner;
         el = doc.activeElement;
       }
-      if (!el || el === doc.body || el === doc.documentElement) return "none";
+      if (!el || el === doc.body || el === doc.documentElement) return { code: "none" };
       el.setAttribute(a.attr, a.nonce);
-      return "ok";
+      return { code: "ok" };
     }, { attr: targetAttr, nonce, frames: framesAsked }]);
-    if (tagged === "frame") throw new nativeError("secret: the field is inside a frame from another site; Persona fills only the page's own frames");
-    if (tagged !== "ok" && tagged !== "inframe") throw new nativeError("secret: that target could not be focused");
-    const answer = await ask({ label, nonce, ref, otp: opts.otp === true, frame: tagged === "inframe" });
+    const code = tagged && tagged.code;
+    if (code === "frame") {
+      const origin = typeof tagged.origin === "string" && tagged.origin !== "" ? " (" + tagged.origin + ")" : "";
+      throw new nativeError("secret: the field is inside a frame of another origin" + origin + "; Persona fills only frames of the page's own origin");
+    }
+    if (code !== "ok" && code !== "inframe") throw new nativeError("secret: that target could not be focused");
+    const answer = await ask({ label, nonce, ref, otp: opts.otp === true, frame: code === "inframe" });
     if (!answer || answer.ok !== true) {
       const e = new nativeError("secret: " + nativeString(answer && answer.error || "not filled"));
       e.code = answer && answer.code || "secret_fill_failed";

@@ -447,7 +447,15 @@ func fillRefusal(code string, outcome map[string]any, site string, types []strin
 		origin, _ := outcome["origin"].(string)
 		return fmt.Sprintf("the field is on %s, not on %s, the site the user approved: nothing was filled", clipText(origin, 200), site)
 	case "element":
-		return "only an <input> field takes a secret"
+		tag, _ := outcome["tag"].(string)
+		if tag == "" {
+			tag = "element"
+		}
+		got := "<" + clipText(tag, 40)
+		if t, _ := outcome["type"].(string); t != "" {
+			got += fmt.Sprintf(" type=%q", clipText(t, 40))
+		}
+		return "after focusing that target, focus was on a " + got + ">, not an <input>: target the <input> itself (for example input[type=password]) and try again"
 	case "type":
 		got, _ := outcome["type"].(string)
 		return fmt.Sprintf("this value goes only into a field of type %s, not %q", strings.Join(types, ", "), clipText(got, 40))
@@ -523,10 +531,10 @@ func runFillScript(ctx context.Context, bin string, script []byte) (map[string]a
 	return outcome, nil
 }
 
-// clearFills empties every field a secret went into, in the session's pages (their frames of the same origin included,
-// and every frame the page's session reaches when a fill went into a frame of another origin), and takes the
-// screenshot to shot when there is one: the end of a call that filled, or before the next call when that did not
-// finish. The count of fields it emptied, and whether every page could be read.
+// clearFills empties every field a secret went into, in the session's pages (their open shadow roots and frames of the
+// same origin included, and every frame the page's session reaches when a fill went into a frame of another origin),
+// and takes the screenshot to shot when there is one: the end of a call that filled, or before the next call when
+// that did not finish. The count of fields it emptied, and whether every page could be read.
 func clearFills(ctx context.Context, bin, session, shot string) (int, error) {
 	frames := browserFillMemory.hasFrames(session)
 	cctx, cancel := context.WithTimeout(ctx, fillStepTimeout)
@@ -569,14 +577,14 @@ func fillScript(session, label, nonce, site string, value []byte, types []string
     let origin = "", top = "";
     try { origin = el.ownerDocument.location.origin; top = location.origin; } catch (e) {}
     if (origin !== a.site || top !== a.site) return refuse({ code: "site", origin: origin !== a.site ? origin : top });
-    if (el.tagName !== "INPUT") return refuse({ code: "element" });
+    if (el.tagName !== "INPUT") return refuse({ code: "element", tag: String(el.tagName), type: String(el.getAttribute("type") || "") });
     const type = String(el.getAttribute("type") || "text").toLowerCase();
     if (!a.types.includes(type)) return refuse({ code: "type", type });
     if (el.disabled || el.readOnly) return refuse({ code: "disabled" });
     return { code: "ok" };
   }, __in);
   if (!where || where.code !== "ok") {
-    __say({ error: where && where.code || "gone", origin: where && where.origin, type: where && where.type });
+    __say({ error: where && where.code || "gone", origin: where && where.origin, tag: where && where.tag, type: where && where.type });
   } else {
     const __value = `)
 	enc := json.NewEncoder(&b)
@@ -589,7 +597,8 @@ func fillScript(session, label, nonce, site string, value []byte, types []string
       if (!el) return { code: "gone" };
       el.removeAttribute(a.targetAttr);
       el.setAttribute(a.attr, "1");
-      const focused = el.ownerDocument.activeElement;
+      let focused = el.ownerDocument.activeElement;
+      while (focused && focused.shadowRoot && focused.shadowRoot.activeElement) focused = focused.shadowRoot.activeElement;
       if (focused && focused !== el && "value" in focused) focused.setAttribute(a.attr, "1");
       return { code: el.value.length === a.n ? "ok" : "short" };
     }, Object.assign({ n: `)
@@ -604,10 +613,14 @@ func fillScript(session, label, nonce, site string, value []byte, types []string
 	return b.Bytes()
 }
 
-// fillFindJS finds the element marked attr=nonce in a document or its frames of the same site (page JavaScript).
+// fillFindJS finds the element marked attr=nonce in a document, its open shadow roots or its frames of the same site
+// (page JavaScript).
 const fillFindJS = `function find(doc, attr, nonce) {
   const el = doc.querySelector("[" + attr + "=\"" + nonce + "\"]");
   if (el) return el;
+  for (const host of doc.querySelectorAll("*")) {
+    if (host.shadowRoot) { const x = find(host.shadowRoot, attr, nonce); if (x) return x; }
+  }
   for (const f of doc.querySelectorAll("iframe,frame")) {
     let inner = null;
     try { inner = f.contentDocument; } catch (e) {}
@@ -616,7 +629,7 @@ const fillFindJS = `function find(doc, attr, nonce) {
   return null;
 }`
 
-// fillEmptyJS empties the fields marked attr in a document and its frames of the same origin, and counts them (page
+// fillEmptyJS empties the fields marked attr in a document, its open shadow roots and its frames of the same origin, and counts them (page
 // JavaScript).
 const fillEmptyJS = `function empty(doc, attr) {
   let n = 0;
@@ -633,6 +646,7 @@ const fillEmptyJS = `function empty(doc, attr) {
     el.removeAttribute(attr);
     n++;
   }
+  for (const host of doc.querySelectorAll("*")) if (host.shadowRoot) n += empty(host.shadowRoot, attr);
   for (const f of doc.querySelectorAll("iframe,frame")) {
     let inner = null;
     try { inner = f.contentDocument; } catch (e) {}

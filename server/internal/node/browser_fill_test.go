@@ -172,7 +172,7 @@ func newFakeEgo(t *testing.T, p1 string) *fakeEgo {
 		{"id": "q", "name": "q", "type": "search"},
 		{"id": "show", "tag": "BUTTON", "reveal": "pw"},
 		{"id": "go", "tag": "BUTTON", "navigate": fillSite + "/home"},
-		{"tag": "IFRAME", "id": "widget", "origin": "https://widget.example", "fields": []map[string]any{{"id": "wpw", "name": "wpw", "type": "password"}}},
+		{"tag": "IFRAME", "id": "widget", "origin": "https://widget.example", "src": "https://widget.example/sign-in", "fields": []map[string]any{{"id": "wpw", "name": "wpw", "type": "password"}}},
 		// A sign-in form served from another host of the site (browser_fill_frame_test.go), and a frame of another
 		// site, which runs in a renderer of its own.
 		{"tag": "IFRAME", "id": "signin", "origin": fillFrameSite, "fields": []map[string]any{
@@ -364,7 +364,8 @@ func TestBrowserFillRefusesTheWrongSiteFieldOrReference(t *testing.T) {
 		{"another site", "https://login.example.net/", `await page.fill("#pw", {secret: "op://Personal/Example Login/password"});`, "site"},
 		{"not a password field", fillSite + "/", `await page.fill("#q", {secret: "op://Personal/Example Login/password"});`, "type"},
 		{"a user name into a password field", fillSite + "/", `await page.fill("#pw", {secret: "op://Personal/Example Login/username"});`, "type"},
-		{"a frame of another site", fillSite + "/", `await page.fill("#wpw", {secret: "op://Personal/Example Login/password"});`, "frame"},
+		{"a frame of another site", fillSite + "/", `await page.fill("#wpw", {secret: "op://Personal/Example Login/password"});`, "frame of another origin (https://widget.example)"},
+		{"focus on a button", fillSite + "/", `await page.fill("#show", {secret: "op://Personal/Example Login/password"});`, "focus was on a <BUTTON>, not an <input>"},
 		{"a reference not approved", fillSite + "/", `const r = "op://Personal/Other/password"; await page.fill("#pw", {secret: r});`, "string literal"},
 		{"a reference built at run time", fillSite + "/", `await page.fill("#pw", {secret: "op://Personal/Example Login/" + "password "});`, "string literal"},
 	} {
@@ -394,6 +395,35 @@ func TestBrowserFillRefusesTheWrongSiteFieldOrReference(t *testing.T) {
 }
 
 func anyString(v any) string { s, _ := v.(string); return s }
+
+// A field in an open shadow root: focus shows on its host in the document, and the fill and the clearing find the
+// field inside.
+func TestBrowserFillReachesAFieldInAnOpenShadowRoot(t *testing.T) {
+	ego := newFakeEgo(t, fillSite+"/")
+	n := fillTestNode(t)
+	state := ego.read()
+	p1 := state["pages"].(map[string]any)["p1"].(map[string]any)
+	p1["fields"] = append(p1["fields"].([]any), map[string]any{"id": "signin", "tag": "SIGN-IN",
+		"shadow": []map[string]any{{"id": "spw", "name": "spw", "type": "password"}}})
+	ego.write(state)
+	_, out, err := callWithFills(t, n, `await page.fill("#spw", {secret: "op://Personal/Example Login/password"}); return 1;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(out)
+	noValues(t, "the result", string(raw))
+	if out["error"] != nil || out["secret_fills"] != float64(1) || out["secret_fields_cleared"] != float64(1) {
+		t.Fatalf("result %s; want one field filled and cleared", raw)
+	}
+	logRaw, _ := os.ReadFile(ego.logf)
+	if !strings.Contains(string(logRaw), `"id":"spw"`) {
+		t.Fatalf("fills seen by the fake: %s", logRaw)
+	}
+	stateRaw, _ := os.ReadFile(ego.state)
+	if strings.Contains(string(stateRaw), fillTestPassword) {
+		t.Fatal("the field in the shadow root still holds the value after the call")
+	}
+}
 
 func TestBrowserFillTicketWorksOnce(t *testing.T) {
 	newFakeEgo(t, fillSite+"/")
