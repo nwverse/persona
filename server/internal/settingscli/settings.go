@@ -1,4 +1,8 @@
-package hubcli
+// Package settingscli is personad's `settings` command: an owner previews or applies a shared setting (the Web fonts)
+// through the hub's REST API. It links the hub client, so it stays out of the hub's own program (internal/hubcli).
+//
+//persona:layer application
+package settingscli
 
 import (
 	"context"
