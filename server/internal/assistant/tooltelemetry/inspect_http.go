@@ -43,7 +43,7 @@ func (c *Component) inspectRoute(handle func(string, http.HandlerFunc), catalog 
 }
 
 func (c *Component) serveToolInspection(w http.ResponseWriter, ctx context.Context, catalog Catalog, name string, scene toolfold.Scene, declared func(string) toolfold.Sensitivity) {
-	compact := scene == toolfold.SceneMain && catalog.sotaMain
+	compact := catalog.compactSurface(scene)
 	tool, ok := catalog.tool(name)
 	if !compact && !ok {
 		apierr.WriteCode(w, http.StatusNotFound, "capability_tool_unknown", i18n.Err("assistant-capabilities.inspect_tool_not_found"))
@@ -56,7 +56,7 @@ func (c *Component) serveToolInspection(w http.ResponseWriter, ctx context.Conte
 	}
 	var out assistantwire.CapabilityToolInspection
 	if compact {
-		out, ok, err = catalog.inspectCompactTool(name, p, declared, time.Now())
+		out, ok, err = catalog.inspectCompactTool(name, scene, p, declared, time.Now())
 	} else {
 		out, err = catalog.inspectTool(tool, scene, p, declared, time.Now())
 	}
