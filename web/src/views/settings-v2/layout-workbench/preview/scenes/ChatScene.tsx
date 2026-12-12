@@ -811,7 +811,7 @@ export function ChatScene({
                 )}
               </div>
 
-              <div className="flex min-w-0 shrink flex-wrap items-center gap-1">
+              <div className="flex min-w-0 shrink flex-wrap items-center gap-1" data-composer-slot="in-composer">
                 {composerPinned.filter(({ id }) => id !== "core/composer.open-attachments" && !(composer.leadingPermission && id === "core/composer.permission-mode")).map(previewControl)}
                 <div
                   data-ui-placement="protected/composer.send"
@@ -837,7 +837,7 @@ export function ChatScene({
             onSelectZone={onSelectZone}
             className="mt-1"
           >
-            <div className="uil-preview-status-bar" data-testid="uil-preview-composer-status-bar">
+            <div className="uil-preview-status-bar" data-testid="uil-preview-composer-status-bar" data-composer-slot="bottom-bar">
               {bottom.map(previewControl)}
             </div>
           </PreviewZone>
