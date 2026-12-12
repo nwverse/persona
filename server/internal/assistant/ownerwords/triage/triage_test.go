@@ -133,7 +133,7 @@ func newWorld(t *testing.T, answer func(prompts.OwnerWordsTriageInput) string) *
 	host := &ownerwordstest.TriageHost{FakeBase: platformtest.NewBase(t), Database: st, Model: client}
 	host.SetHello(assistantwire.Hello{Locale: string(i18n.En)})
 	host.SetTriageSetting("true")
-	return &world{st: st, host: host, model: model, t: triage.New(host)}
+	return &world{st: st, host: host, model: model, t: triage.New(host, host)}
 }
 
 // run starts the triage's loop until the test ends, and returns once the loop has looked at the (empty) queue and

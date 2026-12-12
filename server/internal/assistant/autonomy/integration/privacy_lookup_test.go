@@ -19,7 +19,7 @@ import (
 // this manager's fleet does not follow: only that lookup asks for it (the session.get route resolves it by id, and
 // finds none), while the card's own title check reads the followed machines' rows.
 func TestPrivacySpaceIsAskedOnlyOfAutonomousCallers(t *testing.T) {
-	for _, tier := range []string{settings.OrchestrationGuided, settings.OrchestrationModelLed, settings.OrchestrationAutonomous} {
+	for _, tier := range []string{settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed, settings.OrchestrationAutonomous} {
 		t.Run(tier, func(t *testing.T) {
 			svc, hub, _ := seedTrustedService(t, tier)
 			hub.mu.Lock()

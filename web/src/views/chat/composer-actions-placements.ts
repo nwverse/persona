@@ -19,6 +19,7 @@ export const COMPOSER_ACTIONS_ENTRY_IDS = [
   "core/composer.reference-file",
   "core/composer.reference-session",
   "core/composer.reference-skill",
+  "core/composer.permission-mode",
 ] as const satisfies readonly WebUIPlacementEntryID[];
 
 export type ComposerActionEntryID = (typeof COMPOSER_ACTIONS_ENTRY_IDS)[number];
@@ -30,12 +31,16 @@ export type ComposerPlusMenuEntryID =
   | "core/composer.reference-session"
   | "core/composer.reference-skill";
 
-export type ComposerToolbarEntryID = Exclude<ComposerActionEntryID, "core/composer.open-attachments" | "core/composer.context-meter">;
+export type ComposerToolbarEntryID = Exclude<
+  ComposerActionEntryID,
+  "core/composer.open-attachments" | "core/composer.context-meter" | "core/composer.permission-mode"
+>;
 
 export type ComposerOverflowToolbarEntryID =
   | "core/composer.model"
   | "module/voice/dictation"
-  | "core/composer.context-meter";
+  | "core/composer.context-meter"
+  | "core/composer.permission-mode";
 
 export interface ContextMeterOverflowHandle {
   label: string;
@@ -83,6 +88,7 @@ export const COMPOSER_ACTIONS_DEFAULTS: Readonly<Record<ComposerActionEntryID, U
   "core/composer.reference-file": "more",
   "core/composer.reference-session": "more",
   "core/composer.reference-skill": "more",
+  "core/composer.permission-mode": "pinned",
 };
 
 export const composerActionsPlacementBinding = {
@@ -99,6 +105,8 @@ export interface ResolvedComposerActionsPlacements {
   showOpenAttachments: boolean;
   /** True when ContextMeter under the composer should render. */
   showContextMeter: boolean;
+  /** True when PermissionPicker (`leading`) should render directly on the composer bar. */
+  showPermissionMode: boolean;
   /** Right-cluster toolbar entries (`model`, `dictation`, and any promoted `+`-menu shortcuts) in projected order. */
   toolbarOrder: readonly ComposerToolbarEntryID[];
   /** Toolbar-default entries (`model`, `dictation`, `context-meter`) placed in `more`, rendered in the `+` overflow. */
@@ -149,6 +157,9 @@ function buildResolved(
     if (id === "core/composer.context-meter" && vis === "more") {
       overflowToolbarOrder.push(id);
     }
+    if (id === "core/composer.permission-mode" && vis === "more") {
+      overflowToolbarOrder.push(id);
+    }
   }
 
   const openVisibility = visibility["core/composer.open-attachments"];
@@ -166,6 +177,7 @@ function buildResolved(
     order,
     showOpenAttachments,
     showContextMeter: visibility["core/composer.context-meter"] === "pinned",
+    showPermissionMode: visibility["core/composer.permission-mode"] === "pinned",
     toolbarOrder,
     overflowToolbarOrder,
     pinnedMenuActions,

@@ -1,6 +1,6 @@
-Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need write mode, readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
+Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo wins. Lookup only for repo work. See persona-work references/task-plan.md.
 
-`wait_seconds` observes inline up to 50s after dispatch: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
+wait_seconds only observes one immediate dispatch for up to 50s: completed(reply for this input), question(interaction_id), timeout/cancelled/unavailable/interrupted/failed, and known input/session IDs. task_review applies. Older nodes time out.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -17,6 +17,10 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
     "supervisor": {
       "type": "string",
       "description": "leader id; omit: planner"
+    },
+    "preview_parents": {
+      "type": "boolean",
+      "description": "Read-only parent suggestions with evidence."
     },
     "tasks": {
       "type": "array",
@@ -42,6 +46,7 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
             "type": "string",
             "description": "goal, bounds, facts"
           },
+          "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {
             "type": "boolean",
             "description": "default false; true: no project/direction memory in prompt"
@@ -52,7 +57,7 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
           },
           "machine": {
             "type": "string",
-            "description": "machine id"
+            "description": "id"
           },
           "machine_policy": {
             "type": "string",
@@ -129,8 +134,7 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
           },
           "multi_issue_report": {"type":"boolean","description":"needs findings"},
           "readonly": {
-            "type": "boolean",
-            "description": "true: no writes"
+            "type": "boolean"
           },
           "work_mode": {
             "type": "string",
@@ -144,7 +148,7 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
           },
           "user_requested": {
             "type": "boolean",
-            "description": "only if the user's last message asked"
+            "description": "only if user's last message asked"
           },
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
           "why": {
@@ -174,7 +178,7 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
           "due": {"type": "string", "description": "RFC3339 or 2h/3d"},
           "continues": {
             "type": "string",
-            "description": "original todo id; needs continues_why"
+            "description": "same delivery; original todo id with continues_why"
           },
           "scope_revision": {
             "type": "string",
@@ -228,7 +232,7 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
           },
           "audience": {
             "type": "string",
-            "description": "autonomous for caller, human for owner review",
+            "description": "autonomous: caller; human: owner review",
             "enum": [
               "human",
               "autonomous"
@@ -239,14 +243,14 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
           },
           "part_of": {
             "type": "string",
-            "description": "parent request todo"
+            "description": "matter root for separately accepted work"
           },
           "after": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "prerequisite pieces"
+            "description": "start prerequisites only"
           },
           "todo_id": {
             "type": "string",

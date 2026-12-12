@@ -245,7 +245,7 @@ func TestAssistantRunnerReclaimsWhatAnEarlierNodeLeft(t *testing.T) {
 	for _, left := range []string{"running", "names"} {
 		t.Run(left, func(t *testing.T) {
 			f := cliTestBash(t)
-			dir, err := os.MkdirTemp("", "nrr-")
+			dir, err := os.MkdirTemp("/tmp", "nrr-") // its runners' unix socket paths stay short (macOS)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -264,11 +264,11 @@ func TestAssistantRunnerReclaimsWhatAnEarlierNodeLeft(t *testing.T) {
 				if err := p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := f.n.prepareRunnerProcess(ctx, id, runnerproto.Resources{}, false); err == nil {
+				if _, err := f.n.prepareRunnerProcess(ctx, id, id, runnerproto.Resources{}, false); err == nil {
 					t.Fatal("a second launch reclaimed a runner this process owns")
 				}
 				// The node process that launched it is gone: nothing of this process owns the runner any more.
-				runnerSlots.release(id, p.runner)
+				runnerSlots.release(p.runner)
 			} else {
 				leaveOwnerlessRunnerNames(t, dir, id)
 			}
@@ -354,7 +354,8 @@ func TestRunnerStartHandlesADataFolderTooLongForItsSockets(t *testing.T) {
 		}
 		return
 	}
-	_, err := n.prepareRunnerProcess(context.Background(), newUUID(), runnerproto.Resources{}, true)
+	id := newUUID()
+	_, err := n.prepareRunnerProcess(context.Background(), id, id, runnerproto.Resources{}, true)
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != "data_dir_too_long" {
 		t.Fatalf("error = %v, want data_dir_too_long", err)

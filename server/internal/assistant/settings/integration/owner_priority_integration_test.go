@@ -14,7 +14,7 @@ import (
 )
 
 type ownerPriorityStore struct {
-	*bundleIntegrationStore
+	*boardIntegrationStore
 }
 
 func (*ownerPriorityStore) FeedConversations(context.Context, []string, []string) (map[string][]string, error) {
@@ -67,8 +67,8 @@ func TestPrioritizeOwnerRequestsCatalogAndLocalization(t *testing.T) {
 
 func TestOwnerRequestedProvenanceOverrideAndViewRankingHTTP(t *testing.T) {
 	hub := newBatchTestHub("en", true, assistant.Device{ID: "server", Name: "Server", Home: "/home/dev", Online: true})
-	store := &ownerPriorityStore{bundleIntegrationStore: newBundleIntegrationStore()}
-	svc := newBundleIntegrationService(t, hub, store, "")
+	store := &ownerPriorityStore{boardIntegrationStore: newBoardIntegrationStore()}
+	svc := newBoardIntegrationService(t, hub, store)
 
 	// 1. Default setting is OFF (100% backward compatible).
 	if readPrioritizeOwnerRequestsHTTP(t, svc) {

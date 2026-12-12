@@ -136,6 +136,36 @@ func TestOwnerPresentSkipsWhenLiveOwnerCardAlreadyPending(t *testing.T) {
 	}
 }
 
+func TestOwnerPresentAndIdleKeepTheCurrentDecisionCard(t *testing.T) {
+	s, _, todo := newSupervisedService(t)
+	holdDigest(s)
+	args := rolloutDecision()
+	args["why_owner"] = whyOnlyOwnerKnow
+	reviewTask(t, s, todo.ID, args)
+	waitFor(t, "the decision card", func() bool { return listedAsk(t, s, todo.ID) != nil })
+	cur := todoNow(s, todo.ID)
+	key, _, ok := ownerPresentTodoWait(cur)
+	if !ok {
+		t.Fatal("fixture must be eligible for a presence reminder")
+	}
+	s.ownerAppeared(t.Context(), "app_online", "")
+	s.ownerAppeared(t.Context(), "app_online", "")
+	s.ownerWaits.mu.Lock()
+	_, notified := s.ownerWaits.notified[key]
+	s.ownerWaits.mu.Unlock()
+	if notified {
+		t.Fatal("presence claimed another wake for the current decision")
+	}
+	for _, g := range []superviseSignal{
+		{Todo: todo.ID, Kind: sigOwnerPresent, Key: key},
+		{Todo: todo.ID, Kind: sigIdle, Key: "old-stop"},
+	} {
+		if _, ok := s.digestEntryRecheck(t.Context(), g, "", true); ok {
+			t.Fatalf("queued %s can still wake the supervisor", g.Kind)
+		}
+	}
+}
+
 // The triage's wake (ownerwords/triage/wake.go, #29394) goes to the task's supervisor as a supervision message with its
 // text; each one is its own entry, so a second one waiting with the first does not replace it, and a later one is told
 // although the task's Agent said nothing new meanwhile.
@@ -156,4 +186,19 @@ func TestOwnerWordsWakeTellsTheTasksSupervisor(t *testing.T) {
 	waitFor(t, "the supervisor told both", func() bool { return told("go ahead", "not on Friday") })
 	h.WakeSupervisor(todo.ID, "line:3", "the owner said: Monday then")
 	waitFor(t, "the supervisor told the third", func() bool { return told("Monday then") })
+}
+
+// A standing instruction (#29466) goes to the direction's leader conversation as the same message with no task; a
+// conversation that leads no direction (the main one) is not told.
+func TestOwnerWordsTellsALeaderWithoutATask(t *testing.T) {
+	s, f, _ := newLeaderService(t)
+	h, ctx := ownerWordsHost{s: s}, context.Background()
+	if h.TellLeader(ctx, "conv1", "line:1", "not a leader") || !h.TellLeader(ctx, "lead1", "line:2", "the owner said: MR review paused") {
+		t.Fatal("TellLeader told the main conversation, or not the leader")
+	}
+	told := func() bool {
+		all := strings.Join(sentTextsTo(f, "lead1"), "\n")
+		return strings.Contains(all, "signal=owner_words") && strings.Contains(all, "MR review paused")
+	}
+	waitFor(t, "the leader told", told)
 }

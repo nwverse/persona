@@ -8,6 +8,7 @@
 package parkconsent
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +19,40 @@ import (
 // supervisor asked to postpone, so otherwise agreeing is what it judged and what the card recommends.
 func RecommendNow(reason string, until, due time.Time) bool {
 	return PastDue(until, due) || PrefersNow(reason)
+}
+
+// Under orchestration_policy=autonomous the owner has handed the scheduling of supervised work to their supervisors,
+// so a trusted supervisor's own reversible postponement with a known wake time is parked without a consent card
+// (assistant/park_delay_consent.go). Autonomous holds the limits past which it still asks the owner.
+const (
+	// AutonomousMaxAhead is the furthest wake time a postponement takes without the owner: a longer pause is a
+	// priority call, not a scheduling detail.
+	AutonomousMaxAhead = 72 * time.Hour
+	// AutonomousMaxChain is how many internal postponements in a row, with no agent turn in between, a task takes
+	// without the owner: repeated self-postponement is "stuck, not waiting", which the re-park limits exist for.
+	AutonomousMaxChain = 2
+	// ConsentWake is the wake condition the hub fills in for an internal delay that gave none, for the consent card.
+	ConsentWake = "The owner decides whether to postpone; after consent, the recorded time arrives"
+	// AutonomousWake replaces ConsentWake on a postponement parked without a card, since no owner is asked.
+	AutonomousWake = "The recorded time arrives and the supervisor resumes its own next step"
+)
+
+// Autonomous reports whether a supervisor's internal postponement to until, asked for at now, may park without the
+// owner under the autonomous tier: until is set and at most AutonomousMaxAhead away, not past due (a deadline the task
+// was given on purpose; zero: none), and the task has fewer than AutonomousMaxChain internal postponements in a row
+// (chain). The tier and who is asking are the caller's to check.
+func Autonomous(until, now, due time.Time, chain int) bool {
+	return !until.IsZero() && until.Sub(now) <= AutonomousMaxAhead && !PastDue(until, due) && chain < AutonomousMaxChain
+}
+
+// AutonomousNote is what the supervisor's tool answer adds when its postponement parked without the owner (parked).
+func AutonomousNote(parked bool) string {
+	if !parked {
+		return ""
+	}
+	return fmt.Sprintf(" This was your own postponement under the autonomous tier, so it was parked without asking "+
+		"the owner; the task shows the reason and the wake time. A postponement past the task's due time, more than %d "+
+		"hours ahead, or more than %d in a row still asks the owner.", int(AutonomousMaxAhead.Hours()), AutonomousMaxChain)
 }
 
 // PastDue reports whether until is after due, a deadline the task was given on purpose; the zero due is none.

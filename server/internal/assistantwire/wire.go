@@ -17,7 +17,7 @@ import (
 // Hello is manager.hello's answer, and manager.updated's params (the answer again when it changed): what the hub
 // knows that the manager needs (its machines, the cards' switches, the push timings, the user's language). The
 // manager's own sections (Owner, OwnerNotes, Agents, KB, the models but Launchers, a card's wait) are not sent by a hub
-// that knows config.own: the manager lays its manager.json over the hello (assistant/ownconfig.go); an older hub still
+// that knows config.own: the manager lays its manager.json over the hello (assistant/ownconfig); an older hub still
 // sends its hub.json's, which a manager.json section replaces. Its own settings are its own (Profile).
 type Hello struct {
 	Owner string `json:"owner"`
@@ -42,6 +42,10 @@ type Hello struct {
 	KB *KBSettings `json:"kb,omitempty"`
 	// Models is what hub.json says about models (models.go).
 	Models HubModels `json:"models,omitzero"`
+	// ModelOverrideWrites means this hub relays the two manager-scoped model override commands.
+	ModelOverrideWrites bool `json:"model_override_writes,omitempty"`
+	// ModelSwitchAll means this hub relays Switch all models to the selected manager.
+	ModelSwitchAll bool `json:"model_switch_all,omitempty"`
 	// Locale is the user's language (zh-Hans / en / ja, docs/protocol/i18n.md): the assistant answers in it. "" (an older hub)
 	// is zh-Hans.
 	Locale string `json:"locale,omitempty"`
@@ -180,8 +184,8 @@ type Placement struct {
 	// InternalFleetAutonomy enables audited cardless execution for strictly internal, reversible operations across
 	// the owner's confirmed paired fleet (allowlisted settings, guarded model profile/config edits, confirmed-fleet
 	// task plans, idle agent archive-close, and non-unattended internal schedules/watches without run_if).
-	// It is set only by manager.json (read by ownconfig.go and toggled via the owner-only settings route), never by
-	// hub hello payloads or persona_settings; absent is off.
+	// It is set only by manager.json (read by assistant/ownconfig and toggled via the owner-only settings route), never
+	// by hub hello payloads or persona_settings; absent is off.
 	InternalFleetAutonomy bool `json:"internal_fleet_autonomy,omitempty"`
 	// SupervisionBatchMinutes is manager.json's administrator-pinned routine supervision interval. Nil leaves the
 	// assistant's saved setting in effect; an explicit zero pins immediate delivery through the legacy cadence.

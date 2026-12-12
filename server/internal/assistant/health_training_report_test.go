@@ -9,12 +9,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/workouts"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func trainingReportFixture(t *testing.T) (*Service, *fakeHub, *db.DB, schedule.Task, WorkoutReport) {
+func trainingReportFixture(t *testing.T) (*Service, *fakeHub, *db.DB, schedule.Task, workouts.WorkoutReport) {
 	t.Helper()
 	needsHealthModule(t)
 	d := strengthReportTestDB(t)
@@ -36,7 +37,7 @@ func trainingReportFixture(t *testing.T) (*Service, *fakeHub, *db.DB, schedule.T
 	w.Start, w.End = midnight.Add(-30*time.Minute), midnight.Add(40*time.Minute)
 	w.EnabledAt = w.Start.Add(-time.Hour)
 	w.Duration = w.End.Sub(w.Start).Seconds()
-	if err := s.acceptWorkout(t.Context(), w); err != nil {
+	if err := s.workouts().AcceptForTest(t.Context(), w); err != nil {
 		t.Fatal(err)
 	}
 	task, ok := taskByID(s, "workout-"+w.ID)
@@ -141,7 +142,7 @@ func TestNonStrengthReportUnchanged(t *testing.T) {
 			if absent {
 				w.Activity = assistantwire.WorkoutActivityStrength
 			}
-			if err := s.acceptWorkout(context.Background(), w); err != nil {
+			if err := s.workouts().AcceptForTest(context.Background(), w); err != nil {
 				t.Fatal(err)
 			}
 			task, ok := taskByID(s, "workout-"+w.ID)
@@ -154,7 +155,7 @@ func TestNonStrengthReportUnchanged(t *testing.T) {
 			if _, err := s.store().Setting(t.Context(), healthtell.TrainingChatSetting, &kept); err != nil {
 				t.Fatal(err)
 			}
-			got, selectedDay := s.workoutPromptNow(t.Context(), task)
+			got, selectedDay := s.workouts().PromptNow(t.Context(), task)
 			if got.Prompt != task.Prompt || selectedDay != "" {
 				t.Fatal("ordinary stored prompt changed")
 			}

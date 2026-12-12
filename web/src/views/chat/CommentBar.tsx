@@ -499,6 +499,7 @@ export function CommentBar({
             {cleanContext}
           </span>
           {onJumpToSource && (
+            // ui-placement-ok: returns from a comment to its source
             <button
               type="button"
               data-comment-jump
@@ -514,6 +515,7 @@ export function CommentBar({
             </button>
           )}
           {docked && (
+            // ui-placement-ok: cancels the docked comment editor
             <button
               type="button"
               aria-label={t("chat-comments.cancel")}
@@ -606,12 +608,14 @@ export function CommentBar({
                 case "core/message.selection-copy":
                   return (
                     <span key={id} data-ui-placement={id} className="inline-flex">
+                      {/* ui-placement-ok: projected copy-selection action */}
                       <IconButton icon="copy" label={t("chat-comments.copy_selection")} className={selectionButtonClass} onClick={() => void copySelection(selectionText!, selectionRange)} />
                     </span>
                   );
                 case "core/message.selection-share":
                   return (
                     <span key={id} data-ui-placement={id} className="inline-flex">
+                      {/* ui-placement-ok: projected share-selection action */}
                       <IconButton
                         icon="share"
                         label={t("chat-comments.share_image")}
@@ -623,6 +627,7 @@ export function CommentBar({
                 case "core/message.selection-translate":
                   return (
                     <span key={id} data-ui-placement={id} className="inline-flex">
+                      {/* ui-placement-ok: projected translate-selection action */}
                       <IconButton
                         icon="translate"
                         label={t("chat-comments.translate_selection")}
@@ -636,6 +641,7 @@ export function CommentBar({
                 case "core/message.selection-ask-on-side":
                   return (
                     <span key={id} data-ui-placement={id} className="inline-flex">
+                      {/* ui-placement-ok: projected side-question action */}
                       <IconButton
                         icon="sideSessions"
                         label={sideQuestionLabel!}
@@ -648,6 +654,7 @@ export function CommentBar({
                 case "core/message.selection-add-image":
                   return (
                     <span key={id} data-ui-placement={id} className={cx("inline-flex", compactSelection && "max-xs:hidden")}>
+                      {/* ui-placement-ok: projected selection image attachment */}
                       <IconButton
                         icon="image"
                         label={t("chat-comments.add_images")}
@@ -667,6 +674,7 @@ export function CommentBar({
           }} />
         )}
         {onDelete && (
+          // ui-placement-ok: deletes the comment being edited
           <button
             type="button"
             data-comment-delete
@@ -683,6 +691,7 @@ export function CommentBar({
             <Icon name="trash" size={13} />
           </button>
         )}
+        {/* ui-placement-ok: submits the comment editor */}
         <button
           type="button"
           data-comment-save
@@ -705,8 +714,10 @@ export function CommentBar({
             <span className="text-submeta font-semibold text-ink-2">{t("chat-comments.translation")}</span>
             <div className="flex items-center gap-1" onPointerDown={keepSelection} onMouseDown={keepSelection}>
               {preview.kind === "ready" && (
+                // ui-placement-ok: copies the currently open translation
                 <IconButton icon="copy" label={t("chat-comments.copy_translation")} className={selectionButtonClass} onClick={() => void copyText(preview.text)} />
               )}
+              {/* ui-placement-ok: closes the translation preview */}
               <IconButton icon="x" label={t("common.close")} className={selectionButtonClass} onClick={(event) => {
                 if (event.detail === 0) translateButton.current?.focus({ preventScroll: true });
                 closeTranslation();
@@ -719,6 +730,7 @@ export function CommentBar({
             {preview.kind === "failed" && (
               <div className="flex flex-wrap items-center justify-between gap-1" onPointerDown={keepSelection} onMouseDown={keepSelection}>
                 <p role="alert" className="text-red">{t("chat-messageactions.translation_failed")}</p>
+                {/* ui-placement-ok: retries the failed translation */}
                 <Button tone="quiet" size="sm" onClick={() => { void startTranslation(); }}>{t("chat-chatview.retry")}</Button>
               </div>
             )}

@@ -15,8 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/phonetools"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -64,6 +67,7 @@ func (s *Service) mcpCatalog(ctx context.Context, assistant bool) ([]proto.Tool,
 	if assistant {
 		tools = append(tools, s.Tools(ctx)...)
 		tools = append(tools, assistantOnly...)
+		tools = s.borrowArgs(ctx, tools) // conversation_read's borrow_space, while it is on (conversations.go)
 		if s.externalRunSupervisionEnabled(ctx) {
 			tools = withClubAgentTodoArgs(tools) // todo_id / todo_title on club_agent_start and club_agent_send (club_agent_runs.go)
 		}
@@ -230,7 +234,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
 	}
 	if _, room, err := s.roomOf(ctx, machine, session); guest && err == nil && room {
-		return guestTools(s.meetingRoomTools(), allowed), nil
+		return meetingtools.FilterListed(s.meetingRoomTools(), s.mcpTools(ctx, true), allowed), nil
 	}
 	if !guest {
 		if guestHint {
@@ -400,7 +404,10 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		if assistant || !s.agentKnowledgeAllowed(ctx, machine, session) {
 			return proto.TextResult("unknown tool "+name, true)
 		}
-		return s.agentKnowledgeCall(ctx, name, args)
+		cfg := s.settings(ctx)
+		background := cfg.AgentBackgroundSearch != nil && *cfg.AgentBackgroundSearch
+		typed := (background || s.settings(ctx).NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
+		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background)
 	}
 	callerSpace := s.agentCallerSpace(ctx, machine, session)
 	// Attach the conversation's caller-space/guest policy to the dispatch context. The manager enforces it against
@@ -493,7 +500,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return s.dispatchTool(ctx, machine, session, name, args)
 	}
 	// Per-conversation tools (not in Tools; handlers enforce eligibility) and the assistant's own tools.
-	if assistant && (name == spaceStateTool || name == inboxreconcile.ToolName || name == hometerm.ToolName || slices.Contains(healthToolNames, name) || s.isOwnTool(ctx, toolfold.SOTAAuthority(name))) {
+	if assistant && (name == spaceStateTool || name == spacereview.ToolName || name == inboxreconcile.ToolName || name == hometerm.ToolName || slices.Contains(healthToolNames, name) || s.isOwnTool(ctx, toolfold.SOTAAuthority(name))) {
 		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	switch {
@@ -600,53 +607,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 				space:     phoneNotifySpace,
 			})
 		}
-		return phoneCreateResultWithSource(name, res)
+		return phonetools.CreateResultWithSource(name, res)
 	}
 	return proto.TextResult("unknown tool "+name, true)
-}
-
-// phoneCreateResultWithSource carries the hub's executing-device attribution into the JSON that quick-result cards
-// parse. Payload source claims are removed before attested values are added. Failures, malformed responses and
-// unrelated tools keep their original content; legacy and queued payloads without source claims stay byte-identical.
-func phoneCreateResultWithSource(tool string, res proto.ToolResult) proto.ToolResult {
-	if tool != "phone_calendar_create_event" && tool != "phone_reminders_create" || res.IsError {
-		return res
-	}
-	sourceName := strings.TrimSpace(res.SourceDeviceName)
-	sourcePlatform := strings.TrimSpace(res.SourceDevicePlatform)
-	res.SourceDeviceName, res.SourceDevicePlatform = sourceName, sourcePlatform
-	res.Content = slices.Clone(res.Content)
-	for i, content := range res.Content {
-		var payload map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(content.Text), &payload); err != nil || payload == nil {
-			continue
-		}
-		var state string
-		queued := payload["state"] != nil && json.Unmarshal(payload["state"], &state) == nil && state == "queued"
-		_, hasName := payload["source_device_name"]
-		_, hasPlatform := payload["source_device_platform"]
-		if (queued || sourceName == "" && sourcePlatform == "") && !hasName && !hasPlatform {
-			continue
-		}
-		delete(payload, "source_device_name")
-		delete(payload, "source_device_platform")
-		if !queued {
-			if sourceName != "" {
-				raw, _ := json.Marshal(sourceName)
-				payload["source_device_name"] = raw
-			}
-			if sourcePlatform != "" {
-				raw, _ := json.Marshal(sourcePlatform)
-				payload["source_device_platform"] = raw
-			}
-		}
-		text, err := json.Marshal(payload)
-		if err != nil {
-			continue
-		}
-		res.Content[i].Text = string(text)
-	}
-	return res
 }
 
 // mailAttachment answers a node's mail.attachment: the bytes of the attachment mail_save_attachment saves on that
@@ -700,12 +663,13 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 			return cfg, err
 		}
 	}
-	cfg.OutboundVoiceGate = outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx))
+	st := s.settings(ctx)
+	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars)
 	var extraDirs func(context.Context) []string
 	if s.knowledge != nil {
 		extraDirs = s.knowledge.ExtraDirs
 	}
-	return s.commandGate.MachineProfile(ctx, cfg, s.sameMachine(machine, s.settings(ctx).MachineID), extraDirs), nil
+	return s.commandGate.MachineProfile(ctx, cfg, s.sameMachine(machine, st.MachineID), extraDirs), nil
 }
 
 // assistantSummary is the text a gated command's card shows, as its plugin names what the ids are; false: none.

@@ -1,5 +1,5 @@
-import { harmonyPlacementRows, placementVisibilityPatch, projectUIPlacements } from './UIPlacementProjection';
-import type { UIPlacementChoice, UIPlacementFormFactor, UIPlacementRegion, UIPlacementRow } from './UIPlacementProjection';
+import { harmonyPlacementRows, nativePlacementActions, placementResetPatch, placementVisibilityPatch, projectUIPlacements } from './UIPlacementProjection';
+import type { NativePlacementActions, UIPlacementChoice, UIPlacementFormFactor, UIPlacementOption, UIPlacementRegion, UIPlacementRow } from './UIPlacementProjection';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
 import type { UIPlacementPatch, UIPlacementVisibility } from '../models/UIPlacementsWire';
@@ -82,4 +82,66 @@ export function conversationHeaderRows(read: UIPlacementRead | undefined, formFa
 export function conversationHeaderPatch(read: UIPlacementRead, formFactor: UIPlacementFormFactor,
   id: ConversationHeaderAction, choice: UIPlacementChoice): UIPlacementPatch | undefined {
   return placementVisibilityPatch(read, headerRegion(headerActions(formFactor)), formFactor, id, choice);
+}
+
+export type ConversationPlacementSection = 'header' | 'messages' | 'composer';
+
+const messageActions: readonly UIPlacementOption[] = [
+  { id: 'core/message.copy', label: 'copy', defaultVisibility: 'more' },
+  { id: 'core/message.use-as-context', label: 'use_as_context', defaultVisibility: 'more' },
+  { id: 'core/message.translate', label: 'reply_translate', defaultVisibility: 'pinned' },
+  { id: 'core/message.turn-usage', label: 'reply_cost_title', defaultVisibility: 'pinned' },
+  { id: 'core/message.edit', label: 'edit', defaultVisibility: 'more' },
+  { id: 'core/message.star', label: 'star_message', defaultVisibility: 'more' },
+  { id: 'core/message.fork', label: 'branch_chat', defaultVisibility: 'more' },
+  { id: 'core/message.rewind-conversation', label: 'rewind_to_here', defaultVisibility: 'more' },
+  { id: 'core/message.rewind-code', label: 'rewind_code_chat', defaultVisibility: 'more' },
+  { id: 'core/message.quote', label: 'chat_lift_quote', defaultVisibility: 'more' },
+  { id: 'core/message.forward', label: 'chat_forward_action', defaultVisibility: 'more' },
+  { id: 'core/message.select-text', label: 'chat_lift_select', defaultVisibility: 'more' },
+];
+
+const composerActions: readonly UIPlacementOption[] = [
+  { id: 'core/composer.open-attachments', label: 'attach', defaultVisibility: 'pinned' },
+  { id: 'core/composer.model', label: 'model', defaultVisibility: 'pinned' },
+  { id: 'module/voice/dictation', label: 'phone_chat_dictation', defaultVisibility: 'pinned' },
+  { id: 'core/composer.expand', label: 'phone_chat_expand_editor', defaultVisibility: 'pinned' },
+  { id: 'core/composer.attach-local', label: 'conversation_layout_attach_local', defaultVisibility: 'more' },
+  { id: 'core/composer.reference-file', label: 'conversation_layout_reference_file', defaultVisibility: 'more' },
+  { id: 'core/composer.reference-session', label: 'conversation_layout_reference_session', defaultVisibility: 'more' },
+];
+
+function actionOptions(section: 'messages' | 'composer'): readonly UIPlacementOption[] {
+  return section === 'messages' ? messageActions : composerActions;
+}
+
+function placementRegion(section: ConversationPlacementSection, formFactor: UIPlacementFormFactor): UIPlacementRegion {
+  if (section === 'header') return headerRegion(headerActions(formFactor));
+  return {
+    id: section === 'messages' ? 'core/message.footer' : 'core/composer.actions',
+    entries: actionOptions(section).map((action: UIPlacementOption) => action.id),
+    variants: [],
+  };
+}
+
+export function conversationActionLayout(read: UIPlacementRead | undefined, formFactor: UIPlacementFormFactor,
+  section: 'messages' | 'composer'): NativePlacementActions {
+  return nativePlacementActions(read, placementRegion(section, formFactor), formFactor, actionOptions(section), section === 'messages');
+}
+
+export function conversationPlacementRows(read: UIPlacementRead | undefined, formFactor: UIPlacementFormFactor,
+  status: UIPlacementEditorStatus, section: ConversationPlacementSection): UIPlacementRow[] {
+  if (section === 'header') return conversationHeaderRows(read, formFactor, status);
+  return harmonyPlacementRows(read, placementRegion(section, formFactor), formFactor, status, actionOptions(section),
+    conversationActionLayout(read, formFactor, section));
+}
+
+export function conversationPlacementPatch(read: UIPlacementRead, formFactor: UIPlacementFormFactor,
+  section: ConversationPlacementSection, id: string, choice: UIPlacementChoice): UIPlacementPatch | undefined {
+  return placementVisibilityPatch(read, placementRegion(section, formFactor), formFactor, id, choice);
+}
+
+export function conversationPlacementReset(read: UIPlacementRead, formFactor: UIPlacementFormFactor,
+  section: ConversationPlacementSection): UIPlacementPatch | undefined {
+  return placementResetPatch(read, placementRegion(section, formFactor), formFactor);
 }

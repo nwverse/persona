@@ -725,8 +725,11 @@ func probeAgyWrapperUsageCLI(ctx context.Context, launcher agyUsageLauncher) (pr
 	if runErr != nil && !errors.As(runErr, &exit) {
 		return empty, agyUsageCLIFailed
 	}
+	if runErr == nil && stdout.dropped > 0 {
+		return empty, agyUsageCLIFailed
+	}
 	sampledAt := agyUsageNow().UTC()
-	windows, result := parseAgyUsageCLI(stdout.buf, stderr.buf, runErr == nil && stdout.dropped == 0, sampledAt)
+	windows, result := parseAgyUsageCLI(stdout.buf, stderr.buf, runErr == nil, sampledAt)
 	if result != agyUsageCLIRead {
 		return empty, result
 	}
@@ -745,7 +748,7 @@ func parseAgyUsageCLI(stdout, stderr []byte, exited bool, now time.Time) ([]prot
 		DisplayName string                        `json:"displayName"`
 		Buckets     agyQuotaList[json.RawMessage] `json:"buckets"`
 	}
-	var env struct {
+	type cliUsageEnv struct {
 		Status  string `json:"status"`
 		Command *struct {
 			Name string `json:"name"`
@@ -755,10 +758,12 @@ func parseAgyUsageCLI(stdout, stderr []byte, exited bool, now time.Time) ([]prot
 			} `json:"data"`
 		} `json:"command"`
 	}
+	var env cliUsageEnv
 	decoded := false
 	for line := range agyJSONCandidates(stdout) {
-		env.Command = nil
-		if json.Unmarshal(line, &env) == nil && env.Command != nil && env.Command.Name == "usage" {
+		var cand cliUsageEnv
+		if json.Unmarshal(line, &cand) == nil && cand.Command != nil && cand.Command.Name == "usage" {
+			env = cand
 			decoded = true
 			break
 		}
@@ -779,7 +784,8 @@ func parseAgyUsageCLI(stdout, stderr []byte, exited bool, now time.Time) ([]prot
 	return agyQuotaWindows(groups, decodeAgyCLIBucket, now), agyUsageCLIRead
 }
 
-// agyJSONCandidates yields the whole output, then each line that starts an object from the last one up.
+// agyJSONCandidates yields the whole output, each line that starts an object from the last one up,
+// and finally multi-line column-0 JSON objects (e.g. pretty-printed JSON preceded by shell startup output).
 func agyJSONCandidates(out []byte) func(func([]byte) bool) {
 	return func(yield func([]byte) bool) {
 		out = bytes.TrimSpace(out)
@@ -790,6 +796,33 @@ func agyJSONCandidates(out []byte) func(func([]byte) bool) {
 		for i := len(lines) - 1; i >= 0; i-- {
 			if line := bytes.TrimSpace(lines[i]); bytes.HasPrefix(line, []byte("{")) && !yield(line) {
 				return
+			}
+		}
+		lineStarts := make([]int, len(lines))
+		off := 0
+		for i, l := range lines {
+			lineStarts[i] = off
+			off += len(l) + 1
+		}
+		for i := len(lines) - 1; i >= 0; i-- {
+			if !bytes.HasPrefix(lines[i], []byte("{")) || bytes.HasSuffix(bytes.TrimSpace(lines[i]), []byte("}")) {
+				continue
+			}
+			start := lineStarts[i]
+			var obj json.RawMessage
+			dec := json.NewDecoder(bytes.NewReader(out[start:]))
+			if dec.Decode(&obj) != nil {
+				continue
+			}
+			end := start + int(dec.InputOffset())
+			if end > len(out) {
+				continue
+			}
+			rest := bytes.TrimLeft(out[end:], " \t\r")
+			if len(rest) == 0 || rest[0] == '\n' {
+				if !yield(obj) {
+					return
+				}
 			}
 		}
 	}
@@ -1172,10 +1205,13 @@ func enrichLegacyAgyUsage(a *proto.UsageAccount, accountKey *string, now time.Ti
 
 func cachedAgyUserStatus(now time.Time) (agyUserIdentity, bool) {
 	agyIdentityCache.mu.Lock()
-	if agyIdentityCache.checked && now.Sub(agyIdentityCache.at) < agyStatusCacheTTL {
-		val := agyIdentityCache.value
-		agyIdentityCache.mu.Unlock()
-		return val, val.name != "" || val.accountKey != ""
+	if agyIdentityCache.checked {
+		age := now.Sub(agyIdentityCache.at)
+		if age >= 0 && age < agyStatusCacheTTL {
+			val := agyIdentityCache.value
+			agyIdentityCache.mu.Unlock()
+			return val, val.name != "" || val.accountKey != ""
+		}
 	}
 	agyIdentityCache.mu.Unlock()
 
@@ -1355,7 +1391,7 @@ func cleanAgyText(s string, maxBytes int) string {
 
 // Older companions used the account label as the title. Keep that metadata without changing identity keys.
 func normalizeAgyUsageTitle(a *proto.UsageAccount) {
-	if !isAgyUsageProvider(a.Provider) {
+	if a.ReadingSource == proto.UsageReadingLocalFile || !isAgyUsageProvider(a.Provider) {
 		return
 	}
 	a.AccountLabel = cleanAgyText(agyUsageLabel(*a), 128)

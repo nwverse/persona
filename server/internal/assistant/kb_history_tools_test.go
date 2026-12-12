@@ -277,7 +277,7 @@ func TestHistoryConfigFromManagerJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &c); err != nil {
 		t.Fatal(err)
 	}
-	h := c.over(Hello{}).KB.History
+	h := c.Over(Hello{}).KB.History
 	if !h.On() || len(h.Sources) != 2 || h.Sources[0].Name != "zeta" || h.Sources[1].Name != "alpha" {
 		t.Fatalf("history %+v", h)
 	}
@@ -294,7 +294,7 @@ func TestHistoryConfigFromManagerJSON(t *testing.T) {
 		if err := json.Unmarshal([]byte(off), &c); err != nil {
 			t.Fatal(err)
 		}
-		if c.over(Hello{}).KB.History.On() {
+		if c.Over(Hello{}).KB.History.On() {
 			t.Fatalf("%s is on", off)
 		}
 	}

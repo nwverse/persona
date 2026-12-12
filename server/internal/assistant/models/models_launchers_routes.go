@@ -477,6 +477,7 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 	}
 	hidden := s.HiddenLaunchers(ctx)
 	stored := s.StoredLaunchers(ctx)
+	decl := s.ExecDecl(ctx)
 	agentByLauncher := make(map[string]string, len(launchers))
 	for _, l := range launchers {
 		if l.Name != "" && agentByLauncher[l.Name] == "" {
@@ -525,13 +526,15 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 			chosen = ordered[0]
 		}
 		resolvedModel, resolvedEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(chosen.cand), true, stored)
+		resolvedEffort = decl.tierDisplayEffort(machine, chosen.cand, resolvedModel, resolvedEffort)
 		var fallbacks []string
 		for i, c := range list {
 			if i == chosen.index {
 				continue
 			}
 			fbModel, fbEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(c), true, stored)
-			if label := formatResolvedCandidateSummary(c, fbModel, fbEffort); label != "" {
+			c.Effort = decl.tierDisplayEffort(machine, c, fbModel, fbEffort)
+			if label := formatResolvedCandidateSummary(c, fbModel, c.Effort); label != "" {
 				fallbacks = append(fallbacks, label)
 			}
 		}
@@ -540,7 +543,7 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 			Name:           name,
 			Candidate:      chosen.index,
 			ResolvedModel:  cmp.Or(resolvedModel, chosen.cand.Model),
-			ResolvedEffort: cmp.Or(resolvedEffort, chosen.cand.Effort),
+			ResolvedEffort: resolvedEffort,
 			FallbackModels: fallbacks,
 		})
 	}
@@ -688,7 +691,7 @@ func (c *Component) MachineLauncherRoutes() {
 		}
 		if purpose == "" || purpose == "agent.new" {
 			// where a start that keeps the default opens, when the computer starts New Agents as Orca chats (#17650)
-			if opens := c.host.OrcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
+			if opens := c.orcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
 				out["default_opens"] = opens
 			}
 			usable := make([]assistantwire.ConfiguredLauncher, 0, len(shown))

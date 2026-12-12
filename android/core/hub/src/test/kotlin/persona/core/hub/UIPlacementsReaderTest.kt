@@ -271,6 +271,17 @@ class UIPlacementsReaderTest {
         assertEquals(UIPlacementRevision("back-online"), ready().layout.revision)
     }
 
+    @Test fun a404OnThePublicRouteDropsTheCachedPreviewAndBlocksEdits() = withHub {
+        request("GET")
+        val previous = ready()
+        getReply.set(MockResponse().setResponseCode(404))
+        reader.refresh()
+        request("GET")
+        assertNull(reader.state.first { it.access == UIPlacementAccess.Unsupported }.snapshot)
+        assertEquals(UIPlacementEditResult.Unavailable, reader.edit(previous, visibilityEdit()))
+        assertNoRequests()
+    }
+
     @Test fun historicalHubDoesNotReceivePlacementRequests() = withHub(capable = false) {
         val state = reader.state.first { it.access == UIPlacementAccess.Unsupported }
         assertNull(state.snapshot)

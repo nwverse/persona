@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -715,7 +716,7 @@ func (s *Service) storedThreadBindingForTest(id, key string) threadBindingRef {
 	defer s.chans.mu.Unlock()
 	s.loadChannelsLocked(context.Background())
 	p := s.chans.prefsForUpdate(id)
-	ref := threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadIdleTTL(p.ThreadIdleHours)}
+	ref := threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelroute.ThreadIdleTTL(p.ThreadIdleHours)}
 	if p.ThreadTopics != nil {
 		ref.topic = p.ThreadTopics.Aliases[key]
 		ref.generation = p.ThreadTopics.Entities[ref.topic].Generation
@@ -727,7 +728,8 @@ func (s *Service) seedThreadBinding(id, key, machine, session string) bool {
 	s.chans.mu.Lock()
 	s.loadChannelsLocked(context.Background())
 	p := s.chans.prefsForUpdate(id)
-	ref, err := s.resolveThreadTopicLocked(threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadsKeepFor}, p, threadRouteKeys{primary: key}, s.saveChannelsLocked)
+	keys := channelroute.For(channel.View{Capabilities: channel.Capabilities{Threads: true}}, "").Keys(channel.Message{Thread: key})
+	ref, err := s.resolveThreadTopicLocked(threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadsKeepFor}, p, keys, s.saveChannelsLocked)
 	s.chans.mu.Unlock()
 	return err == nil && s.refreshThreadBinding(ref, machine, session)
 }

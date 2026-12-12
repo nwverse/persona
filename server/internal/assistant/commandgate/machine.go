@@ -14,7 +14,9 @@ import (
 // lark-cli's default profile, and an absolute bin is looked up there by its base name.
 func ForOtherMachine(cfg proto.AssistantLark) proto.AssistantLark {
 	out := proto.AssistantLark{Rules: cfg.Rules, Policy: cfg.Policy, OutboundVoiceGate: cfg.OutboundVoiceGate,
-		WriteBoundary: cfg.WriteBoundary}
+		WriteBoundary:                 cfg.WriteBoundary,
+		ApprovalInlinePreview:         cfg.ApprovalInlinePreview,
+		ApprovalInlinePreviewMaxChars: cfg.ApprovalInlinePreviewMaxChars}
 	for _, g := range cfg.Gates {
 		if !g.Relay || g.BaseEnv == "" || g.SocketEnv == "" {
 			continue

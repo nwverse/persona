@@ -94,7 +94,7 @@ func (r *Registry) startOneLocked(c Connector) {
 		r.startWorker(running, func() { rn.Run(ctx) })
 	}
 	if e, ok := c.(Events); ok {
-		r.startWorker(running, func() { watchOne(ctx, id, e, run.changed, run.logf, run.backoff) })
+		r.startWorker(running, func() { watchOne(ctx, id, e, c.Manifest(), run.changed, run.logf, run.backoff) })
 	}
 }
 
@@ -109,7 +109,7 @@ func (r *Registry) startWorker(running *connectorRun, f func()) {
 // watchBackoff is the restart backoff of the Watches of one Start.
 type watchBackoff struct{ first, last, healthy time.Duration }
 
-func watchOne(ctx context.Context, id string, e Events, changed func(id string, scope Scope), logf func(string, ...any),
+func watchOne(ctx context.Context, id string, e Events, manifest Manifest, changed func(id string, scope Scope), logf func(string, ...any),
 	b watchBackoff) {
 	wait := b.first
 	for ctx.Err() == nil {
@@ -127,6 +127,23 @@ func watchOne(ctx context.Context, id string, e Events, changed func(id string, 
 			return
 		case <-time.After(wait):
 		}
+		NotifyWatchGap(ctx, manifest, func(scope Scope) { changed(id, scope) })
 		wait = min(wait*2, b.last)
+	}
+}
+
+// NotifyWatchGap asks the usual cursor readers to reconcile a watch gap once
+// per declared scope. A program proxy can implement more than it declares.
+func NotifyWatchGap(ctx context.Context, m Manifest, changed func(Scope)) {
+	for _, pair := range []struct {
+		cap   Capability
+		scope Scope
+	}{{CapChats, ScopeChats}, {CapItems, ScopeItems}, {CapInbox, ScopeInbox}} {
+		if ctx.Err() != nil {
+			return
+		}
+		if m.Has(pair.cap) {
+			changed(pair.scope)
+		}
 	}
 }

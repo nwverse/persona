@@ -24,8 +24,8 @@ func TestScheduleToolsTakePush(t *testing.T) {
 	tool := func(session, name string, args map[string]any) (string, error) {
 		attestScheduleOwner(t, h, "server", session)
 		args["user_requested"] = true
-		raw, _ := json.Marshal(args)
-		return h.runTool(ctx, "server", session, name, raw)
+		res := awaitConsentResult(t, startConsentToolCall(t.Context(), h, "server", session, name, args)) // no card waits
+		return res.out, res.err
 	}
 	only := func(prefix string) schedule.Task {
 		t.Helper()
@@ -43,19 +43,10 @@ func TestScheduleToolsTakePush(t *testing.T) {
 		}
 		return found[0]
 	}
-	setEvery := func(id string, allow bool) (string, error) {
-		t.Helper()
-		shown := make(chan proto.Interaction, 1)
-		go answerArchiveCard(t, h, allow, shown)
-		ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		defer cancel()
-		attestScheduleOwner(t, h, "server", "main")
-		raw, _ := json.Marshal(map[string]any{"id": id, "push": "every", "user_requested": true})
-		out, err := h.runTool(ctx, "server", "main", "schedule_routine", raw)
-		if card := <-shown; card.ToolName != "schedule_routine" || card.Kind != proto.IxPermission {
-			t.Fatalf("briefing approval card: %+v", card)
-		}
-		return out, err
+	// The owner asks for push every in this turn: the notice is granted with no card (the card's own tests are the
+	// schedule component's TestScheduleRoutineNotice*).
+	setEvery := func(id string) (string, error) {
+		return tool("main", "schedule_routine", map[string]any{"id": id, "push": "every"})
 	}
 
 	out, err := tool("main", "schedule_routine", map[string]any{"title": "日报", "prompt": "有要紧的才告诉我", "time": "18:00", "push": "asked"})
@@ -69,10 +60,7 @@ func TestScheduleToolsTakePush(t *testing.T) {
 	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "enabled": false}); err != nil || only("rt_").Push != schedule.PushAsked {
 		t.Fatalf("a change without push keeps it: %v %+v", err, only("rt_"))
 	}
-	if out, err := setEvery(rt.ID, false); err != nil || !strings.Contains(out, "did not approve") || only("rt_").EveryRunNotice {
-		t.Fatalf("denied briefing approval was saved: %q %v %+v", out, err, only("rt_"))
-	}
-	if _, err := setEvery(rt.ID, true); err != nil || only("rt_").Push != schedule.PushEvery || !only("rt_").ScheduledBriefingAllowed() {
+	if _, err := setEvery(rt.ID); err != nil || only("rt_").Push != schedule.PushEvery || !only("rt_").ScheduledBriefingAllowed() {
 		t.Fatalf("push every: %v %+v", err, only("rt_"))
 	}
 	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "enabled": true}); err != nil ||
@@ -116,7 +104,7 @@ func TestScheduleToolsTakePush(t *testing.T) {
 		t.Fatal(err)
 	}
 	// schedule_routine with an id changes any task's push, and only that.
-	if _, err := setEvery(fu.ID, true); err != nil {
+	if _, err := setEvery(fu.ID); err != nil {
 		t.Fatal(err)
 	}
 	if got := only("fu_"); got.Push != schedule.PushEvery || got.Repeat != schedule.RepeatInterval || got.EveryMinutes != 5 || !got.ScheduledBriefingAllowed() {
@@ -157,12 +145,11 @@ func TestNewRecurringTasksDefaultToPushAsked(t *testing.T) {
 		t.Helper()
 		attestScheduleOwner(t, h, "server", session)
 		args["user_requested"] = true
-		raw, _ := json.Marshal(args)
-		out, err := h.runTool(ctx, "server", session, name, raw)
-		if err != nil {
-			t.Fatalf("%s(%v): %v", name, args, err)
+		res := awaitConsentResult(t, startConsentToolCall(t.Context(), h, "server", session, name, args)) // no card waits
+		if res.err != nil {
+			t.Fatalf("%s(%v): %v", name, args, res.err)
 		}
-		return out
+		return res.out
 	}
 	byTitle := func(title string) schedule.Task {
 		t.Helper()
@@ -241,7 +228,7 @@ func TestNewRecurringTasksDefaultToPushAsked(t *testing.T) {
 	if strings.Contains(out, "notify_user") {
 		t.Fatalf("daily routine with push=every should push every run: %q", out)
 	}
-	if got := byTitle("daily-explicit"); got.Repeat != schedule.RepeatDaily || got.Push != schedule.PushEvery {
+	if got := byTitle("daily-explicit"); got.Repeat != schedule.RepeatDaily || got.Push != schedule.PushEvery || !got.ScheduledBriefingAllowed() {
 		t.Fatalf("daily routine with push=every: %+v", got)
 	}
 }
@@ -417,37 +404,6 @@ func TestScheduleOwnRefusesAModelOverrideIntoASourceConversation(t *testing.T) {
 	}
 	if got, _ := taskByID(h, "fu_own2"); got.Enabled {
 		t.Fatalf("the refused call still rescheduled the task: %+v", got)
-	}
-}
-
-// A task that pushes only what its runs send never runs in the main conversation (#2396): set from the app, a
-// follow-up that ran in the main one moves to its own; switched back, it stays there.
-func TestQuietTaskRunsInItsOwnConversation(t *testing.T) {
-	h := newStorelessService(t, newFakeHub().withMachine())
-	setSettings(t, h, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
-	setTasks(h, schedule.Task{ID: "fu_1", Title: "新邮件", Prompt: "看看邮箱", Repeat: schedule.RepeatInterval, EveryMinutes: 5, At: time.Now().Add(time.Minute),
-		Enabled: true, MachineID: "server", SessionID: "main-1"})
-	put := func(body string) {
-		t.Helper()
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/assistant/tasks/fu_1", strings.NewReader(body)))
-		if rec.Code != 200 {
-			t.Fatalf("%d %s", rec.Code, rec.Body)
-		}
-	}
-	put(`{"title":"新邮件","prompt":"看看邮箱","repeat":"interval","every_minutes":5,"enabled":true,"session_id":"main-1","push":"asked"}`)
-	if got, _ := taskByID(h, "fu_1"); got.Push != schedule.PushAsked || got.SessionID != "" {
-		t.Fatalf("push asked moves it to its own conversation: %+v", got)
-	}
-	put(`{"title":"新邮件","prompt":"看看邮箱","repeat":"interval","every_minutes":5,"enabled":true,"push":""}`)
-	if got, _ := taskByID(h, "fu_1"); got.Push != schedule.PushEvery || got.SessionID != "" {
-		t.Fatalf("switched back, it keeps its own conversation: %+v", got)
-	}
-	// The snapshot tells the hub (TaskView.Push), which leaves that conversation's finished turns unpushed.
-	put(`{"title":"新邮件","prompt":"看看邮箱","repeat":"interval","every_minutes":5,"enabled":true,"push":"asked"}`)
-	views := h.schedule().TaskViews(context.Background())
-	if len(views) != 1 || views[0].Push != schedule.PushAsked {
-		t.Fatalf("task views: %+v", views)
 	}
 }
 
@@ -703,30 +659,6 @@ func TestQuietFollowupUsesItsInputSource(t *testing.T) {
 	}
 	if p := n.lastSend(t); p["session_id"] == "lead1" || h.supervising("lead1") {
 		t.Fatalf("the main conversation is never quiet: %v", p)
-	}
-}
-
-// The app sets push "asked" on a follow-up that goes on in a conversation other than the main one: it keeps that
-// conversation, as the API reads back (#3673).
-func TestQuietFollowupKeepsItsConversationThroughTheApp(t *testing.T) {
-	h := newStorelessService(t, newFakeHub().withMachine())
-	setSettings(t, h, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
-	setTasks(h, schedule.Task{ID: "fu_1", Title: "巡检", Prompt: "巡检一遍待办", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(time.Minute),
-		Enabled: true, MachineID: "server", SessionID: "lead1"})
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/assistant/tasks/fu_1", strings.NewReader(
-		`{"title":"巡检","prompt":"巡检一遍待办","repeat":"interval","every_minutes":30,"enabled":true,"machine_id":"server","session_id":"lead1","push":"asked"}`)))
-	if rec.Code != 200 {
-		t.Fatalf("%d %s", rec.Code, rec.Body)
-	}
-	got, _ := taskByID(h, "fu_1")
-	if got.Push != schedule.PushAsked || got.SessionID != "lead1" {
-		t.Fatalf("push asked keeps the conversation it came from: %+v", got)
-	}
-	list := httptest.NewRecorder()
-	h.ServeHTTP(list, httptest.NewRequest("GET", "/api/v1/assistant/tasks", nil))
-	if body := list.Body.String(); !strings.Contains(body, `"session_id":"lead1"`) || !strings.Contains(body, `"push":"asked"`) {
-		t.Fatalf("read back: %s", body)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -119,6 +120,8 @@ func (o *socketOwner) adoptSocket(path string, f *os.File, identity string) erro
 	return nil
 }
 
+// The three-field ticket cannot identify the socket at the attach path.
+// Probe the path before recording its directory entry as the inherited binding.
 func inheritedResidentTransport(config LocalConfig) (*ResidentTransport, bool, error) {
 	path := config.AttachPath
 	ticket := os.Getenv(residentHandoverEnv)
@@ -174,9 +177,30 @@ func inheritedResidentTransport(config LocalConfig) (*ResidentTransport, bool, e
 		_ = lock.Close()
 		return invalid()
 	}
+	conn, probeErr := net.DialTimeout("unix", path, socketProbeWait)
+	if probeErr == nil {
+		_ = conn.Close()
+	}
+	refused := connectionRefused(probeErr)
+	if refused {
+		binding = nil
+	}
 	t := newResidentTransport(config, lock)
-	t.sockets.installLocked(&socketBinding{path: path, ln: ul, boundFileInfo: binding})
-	t.inheritedSockets(sockets, listenerFD, lockFD)
+	o := t.sockets
+	if err := o.write(context.Background(), socketLockWait, func() error {
+		o.installLocked(&socketBinding{path: path, ln: ul, boundFileInfo: binding})
+		t.inheritedSockets(sockets, listenerFD, lockFD)
+		if refused {
+			if _, err := o.repairAttachLocked(path, "after handover"); err != nil {
+				// Keep the inherited listener while the watchdog retries the path.
+				fmt.Fprintf(os.Stderr, "node: %v\n", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Close()
+		return nil, true, err
+	}
 	return t, true, nil
 }
 

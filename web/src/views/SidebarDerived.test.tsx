@@ -19,7 +19,7 @@ vi.hoisted(() => {
 
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
-import { getState, refreshAssistant, reset, upsertSession } from "../lib/store";
+import { getState, patchAssistant, refreshAssistant, reset, upsertSession } from "../lib/store";
 import { sidebarDerivedNav, writeSidebarDerivedNav } from "../lib/labs";
 import { t } from "../i18n";
 import type { Session } from "../lib/types";
@@ -117,6 +117,32 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     });
     await flush();
 
+    expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
+  });
+
+  it("follows assistant.sidebar_derived_nav from the server over stale localStorage", async () => {
+    await refreshAssistant();
+    writeSidebarDerivedNav(true);
+
+    await act(async () => {
+      patchAssistant({ sidebar_derived_nav: false });
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    await flush();
+    expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
+
+    await act(async () => {
+      patchAssistant({ sidebar_derived_nav: true });
+    });
+    await flush();
+    expect([...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) => el.getAttribute("data-primary-tab"))).toEqual([
+      "chats", "dispatched", "local",
+    ]);
+
+    await act(async () => {
+      patchAssistant({ sidebar_derived_nav: false });
+    });
+    await flush();
     expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
   });
 

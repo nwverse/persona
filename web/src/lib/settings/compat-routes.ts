@@ -55,7 +55,7 @@ const ANCHORED_CATEGORIES = {
   appearance: [
     "appearance", "theme", "text-size", "surface-style", "glass-translucency", "theme-color", "extension-theme",
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages",
-    "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "conversation-topics-bar", "nav-rail-side",
+    "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
     "recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage",
   ],
   "interface-layout": ["interface-layout"],
@@ -72,7 +72,8 @@ const ANCHORED_CATEGORIES = {
     "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
     "delivery-gate",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
-    "orchestration-policy", "claude-interactive", "model-led-bundle", "triage", "triage-decide", "triage-auto-continue",
+    "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim",
+    "claude-interactive", "triage", "triage-decide", "triage-auto-continue",
     "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
   ],
   safety: [
@@ -114,7 +115,7 @@ function tabRoute(tab: string | null): SettingsV2Route | undefined {
 /** Read a Settings address after removing the app's base path. The page still owns its detail query parameters. */
 export function resolveSettingsV2Route(
   { pathname, search, hash }: Pick<URL, "pathname" | "search" | "hash">,
-  { taskWorkspace = false } = {},
+  { taskWorkspace = false, fallbackToGeneral = true } = {},
 ): SettingsV2Route | null {
   if (pathname !== "/settings" && !pathname.startsWith("/settings/")) return null;
   const query = new URLSearchParams(search);
@@ -129,6 +130,7 @@ export function resolveSettingsV2Route(
   }
 
   const route = tabRoute(tab);
+  if (!fallbackToGeneral && !route && (tab || !anchor || !ANCHORS.has(anchor))) return null;
   const selected = route ?? { category: "general" };
   if (!anchor) return selected;
   if (tab === "task-workspace") {

@@ -173,7 +173,7 @@ func (h scheduleHost) IsInboxModelCall(ctx context.Context, machine string, sess
 }
 
 func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool {
-	return h.s.isInternalScheduleCaller(ctx, machine, session)
+	return h.s.notifyGate().IsInternalScheduleCaller(ctx, machine, session)
 }
 
 func (h scheduleHost) IsPageRoutineSession(ctx context.Context, session string) bool {
@@ -193,7 +193,7 @@ func (h scheduleHost) KeepTrainingChat(ctx context.Context, day string, ref Sess
 }
 
 func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
-	return h.s.keepWorkoutReceipt(ctx, t)
+	return h.s.workouts().KeepReceipt(ctx, t)
 }
 
 func (h scheduleHost) Knowledge() *knowledge.Component { return h.s.knowledge }
@@ -406,7 +406,7 @@ func (h scheduleHost) WaitPreparedCard(ctx context.Context, ix proto.Interaction
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
 
 func (h scheduleHost) WorkoutPromptNow(ctx context.Context, t schedule.Task) (schedule.Task, string) {
-	return h.s.workoutPromptNow(ctx, t)
+	return h.s.workouts().PromptNow(ctx, t)
 }
 
 func (h scheduleHost) WriteAgedDecisionBrief(run schedule.ScheduleRun, task schedule.Task) {
@@ -588,7 +588,49 @@ func (s *Service) startTaskConversation(ctx context.Context, t schedule.Task, te
 	if text == "" {
 		sp.Text, sp.Source = "", nil // a native thread is created before its first prompt; no provenance block yet
 	}
-	return s.startConversation(ctx, sp)
+	sess, err := s.startConversation(ctx, sp)
+	if err != nil {
+		return sess, err
+	}
+	return s.seedTaskConversationPick(ctx, sess, t, ex), nil
+}
+
+// seedTaskConversationPick gives a new task conversation the task's own model as its initial model pick when the task
+// pins launcher / model / effort (a saved task model record) or runs a tier. The composer on every client reads the
+// conversation pick first, so it shows the model the task actually runs; a manual reply typed in the chat keeps it
+// through the normal pick path. The scheduled run itself still sends its explicit task binding on every round and is
+// unaffected by this pick. A task without its own binding keeps the #9296 rule (origin "task" follows Main chat),
+// and an existing pick is never overwritten (e.g. a reconciled start or an owner choice).
+func (s *Service) seedTaskConversationPick(ctx context.Context, sess proto.Session, t schedule.Task, ex schedule.TaskExecution) proto.Session {
+	if sess.SessionID == "" || sess.MachineID == "" || sess.Launcher == "" || ex.Launcher == "" {
+		return sess
+	}
+	explicit := t.Tier != ""
+	if !explicit {
+		record, err := s.models().ModelRecord(ctx, "task."+t.ID)
+		if err != nil {
+			s.logf("task %s: read its model record before seeding the conversation pick: %v", t.ID, err)
+			return sess
+		}
+		explicit = record.Binding != (ModelBinding{})
+	}
+	if !explicit {
+		return sess
+	}
+	if _, ok, err := s.models().ReadModelPick(ctx, sess.MachineID, sess.SessionID); err != nil {
+		s.logf("task %s: read the conversation pick before seeding: %v", t.ID, err)
+		return sess
+	} else if ok {
+		return sess
+	}
+	// Use the session's settled values rather than ex's asked ones: FinishModel may normalize an effort variant or
+	// drop a model the launcher does not carry, and KeepStartPick only persists a pick that matches what ran. It also
+	// stamps sess.ModelPick for the immediate push.
+	s.models().KeepStartPick(ctx, &sess, sess.Launcher, sess.Model, sess.Effort, "", "", true)
+	if sess.ModelPick == nil {
+		s.logf("task %s: its start settled off the asked %s/%s; no conversation pick seeded", t.ID, ex.Launcher, ex.Model)
+	}
+	return sess
 }
 
 // callDevice makes a device call: through the logical conversation layer, the local fleet or the hub. It retries only

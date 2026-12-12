@@ -40,7 +40,7 @@ The user's decision: extensions, connectors and chat bots all belong to the **ma
 
 **What the hub does**:
 
-- Forwards these routes **to the manager as-is**: it runs each HTTP exchange on a stream over `/api/v1/bus/relay` (`extensions.accept`), so SSE and WebSocket are still streams. A stream carries one request at a time and stays open for the next (HTTP keep-alive, `server/internal/hub/extensions_relays.go`), so only a request that finds no idle stream pays for a new one: `extensions.accept` and the manager's WebSocket, several round trips between the two machines. The hub keeps up to 4 idle streams per manager for 90 s and pings them every 15 s, closing one that does not answer. It closes them when the manager's bus connection ends or is replaced, and the next connection gets new ones. A WebSocket always gets a new stream and closes it when it ends; a request cut short (its client went away, its credential was revoked) closes its stream. Who is asking goes in `X-Persona-*` headers (device, role, whether it is the owner using the main token locally, admin UI session, language, address); any of these headers sent by the client are stripped, and the hub's credentials are not forwarded. Extension pages in the admin UI are forwarded only through the admin UI route group (with the admin session header).
+- Forwards these routes **to the manager as-is**: it runs each HTTP exchange on a stream over `/api/v1/bus/relay` (`extensions.accept`), so SSE and WebSocket are still streams. A stream carries one request at a time and stays open for the next (HTTP keep-alive, `server/internal/hub/extensions_relays.go`), so only a request that finds no idle stream pays for a new one: `extensions.accept` and the manager's WebSocket, several round trips between the two machines. The hub keeps up to 4 idle streams per manager for 90 s and pings them every 15 s, closing one that does not answer. It closes them when the manager's bus connection ends or is replaced, and the next connection gets new ones. A WebSocket always gets a new stream and closes it when it ends; a request cut short (its client went away, its credential was revoked) closes its stream. Who is asking goes in `X-Persona-*` headers (device, role, whether it is the owner using the main token locally, admin UI session, language, address); any of these headers sent by the client are stripped, and the hub's credentials are not forwarded: its query credentials `token` and `sig` are taken off the query (by the hub, and `token` again by the manager), so an extension's own query parameter must never be named either. Extension pages in the admin UI are forwarded only through the admin UI route group (with the admin session header).
 - When an extension token hits one of the hub's own routes, the hub asks the manager (`extensions.authorize`: the token's hash, the hub route pattern), and the manager says whose token it is and whether that scope is granted. The table is `extwire.RouteScopes` (`TestRouteScopes` still guards it).
 - Keeps the manager's last report (also stored under the hub's own key `hub.extensions_report`, used after a hub restart before the manager reports): the `features` in hello, `computer` / `browser` in the machine list, screen ports. It forwards by the extensions' API prefixes, and for sends that declare receipts, the hub still records the receipts.
 - What its own features need, it asks through `extensions.hub_call`: GitHub sign-in (avatar tiers) and the manager's `persona_settings` (mailboxes, each source's own triage rules). The node's MCP tools (`mcp.tools` / `mcp.call`), the extension wording on gate command cards, and `assistant.lark` belong to the manager (`docs/server/machines.md` ("Who handles computer events")): the assistant's `fleet_tools.go` asks the extensions directly in the same process (`extmgr`'s `AgentTools`, `CallTool`, `AssistantSummary`, `AssistantLark`, in the same order as before), bypassing the hub; if the caller stops waiting (the node cancels the call), the card it was waiting on is withdrawn too. Model config belongs to the assistant (`docs/assistant/model-config.md`). What it needs from extensions (providers, the voice extension's model, extensions that need a triage model, quota plugins: `app.call plugins.*`) and what extensions need from it (`models.usable`, `models.launcher_http`, `models.launchers`) are asked directly inside the manager's process, bypassing the hub (`extmgr/models_link.go`, `launcherquota.go`).
@@ -134,7 +134,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
 | `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `sensitivity?` (`normal`/`outward`/`high`), `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
 | `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections rendered into the main assistant directory's `CLAUDE.md` / `AGENTS.md` in the owner's language; see "Assistant prompt sections (`prompt_sections`, #13401)" |
-| `ui` (version 15) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
+| `ui` (version 16) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
@@ -1012,7 +1012,7 @@ The schema is `schema/extension/device_relay.schema.json`; the Go SDK exposes `e
 {"permissions":{"hub":["transcription"]}}
 ```
 
-Code: `extmgr/extension_transcription.go`, `assistant/extension_transcribe.go`, `assistantwire/transcription_rpc.go`.
+Code: `extmgr/extension_transcription.go`, `assistant/exttranscribe/extension_transcribe.go`, `assistantwire/transcription_rpc.go`.
 
 ### Assistant conversations (#1288)
 
@@ -3276,10 +3276,12 @@ manifest can ask for four things. A hub from before them refuses the manifest, s
   query, fragment, extra path or other case is refused like any non-https link. The web has no such page, so it shows a
   localized note to open it on the Android phone instead of opening anything.
 - **`open_url: "persona://compose?prompt=<quick prompt id>&text=<url-encoded prompt text>"`** from an action: Web,
-  iOS, Android and HarmonyOS put the prompt in the owning assistant's main composer as an editable draft. When the
-  assistant has no main conversation, the client opens its new-chat composer with the draft. The id and text must
-  exactly match one of the extension's enabled `quick` prompts. The link allows an empty path or a single trailing
-  slash, and exactly one `prompt` and one `text` query field.
+  Android and HarmonyOS open a new conversation (`/persona/new` on Web) and prefill an editable draft, leaving the
+  main conversation's draft untouched. If New chat is already open, they replace its draft in place. Apple clients
+  still use the owning assistant's main conversation, or a new chat if there is none, pending PR 2 of #30168.
+  No client sends the prompt automatically. The id and text must exactly match one of the
+  extension's enabled `quick` prompts. The link allows an empty path or a single trailing slash, and exactly one
+  `prompt` and one `text` query field.
 
 Code: `extension/configured.go`, `extension/egress` (`Target`, `dialConfigured`, `Proxy.Check`), `extmgr/extension_settings_check.go`,
 `sdk/go/ext/settings_check.go`; the Web prefill is `web/src/lib/extension-ui.ts`, `web/src/lib/settings-prefill.ts`,
@@ -3367,6 +3369,14 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   official office package's skill, which the hub sends with `granted` and which then takes the place of the built-in and of a
   user's skill of that name (`docs/assistant/office.md` "From the office extension").
   In the skill list their source is `plugin`. One extension's skills total at most 8 MB.
+  **Write a skill's approval wording tier-neutral**: a `SKILL.md` describes how to use its tools, what each write does and
+  where its risk lies (what cannot be undone, what leaves the owner's hands), not who approves it. Do not write "every
+  write must first be confirmed on the user's phone": whether a write shows a card is decided at run time by the owner's
+  orchestration tier (`assistant.orchestration_policy`), `connector_gate`, `confirm_always`, write policies and the hub's
+  gates, never by the skill's text. Under `guided` such a write still shows its card; under `autonomous` the assistant is
+  told that a skill's approval wording does not override the tier, calls the tool, and the hub's autonomous gate either
+  runs it with an audit entry or keeps the owner's card (`docs/assistant/todos.md` "Autonomous extension writes"). An
+  older skill that still says it keeps working unchanged.
 - `instructions`: a markdown file in the package, appended after the assistant's CLAUDE.md (starting with `<!-- plugin <id> -->`).
 - `gate`: a JSON file in the package, a **command gate** (#1468): a command in the extension's skills that calls an HTTP API as the user (`<command> METHOD PATH [BODY] [curl args]`; the command carries its own credentials).
   Every time the assistant calls it via Bash, the node reads the command and, call by call, allows / asks for confirmation on the phone / denies by rule (`node/larkgate.go`), the same gate as lark-cli:
@@ -3774,7 +3784,8 @@ Quota extensions contribute `quota` and answer a launcher's quota (`docs/integra
 
 **Gateway account inventory** (#4576): extensions that accepted `usage_gateways` can read all accounts of the account-pool gateways among the hub's usage sources (`usage.sources[]` in the manager's `manager.json`), not limited to the accounts one launcher key can reach:
 
-- `usage.gateway_accounts {}` → `{sources: [{id, name, type, checked_at, error, listed, complete}], accounts: [{source, account_id, name, provider, plan, plan_raw, plan_display_name, status, schedulable, reason, cooldown_until, windows: [{kind, scope, scoped_model, used_ratio, limit, remaining, resets_at}], checked_at, cached, stale}]}`.
+- `usage.gateway_accounts {}` → `{sources: [{id, name, type, checked_at, error, listed, complete}], accounts: [{source, account_id, name, provider, plan, plan_raw, plan_display_name, status, schedulable, reason, cooldown_until, windows: [{kind, scope, scoped_model, used_ratio, limit, remaining, resets_at}], model_availability?: [{model, selectable, state, capability, reason, cooldown_until, available_at, checked_at, stale, public_models}], checked_at, cached, stale}]}`.
+  `model_availability` is absent or empty when the gateway gave no per-model answer; its entries and the matching rules are documented in `docs/server/usage-windows.md` ("The gateway's account list").
   What the fields mean, where the windows of disabled accounts come from, what `reason` keeps and the limits: see `docs/server/usage-windows.md` ("The gateway's account list").
 - It returns what the manager last read (one round every 5 minutes by default) and **never asks the gateway on its behalf**; with no sources it returns `{sources: [], accounts: []}`. The response contains no admin key and no gateway address.
 - Without `usage_gateways` it returns `permission_denied`; older hubs do not know this method (`unknown_method`) and do not know this permission either (a manifest that lists it fails to install).
@@ -3879,7 +3890,7 @@ Integrations and catalog cards.
 | `table` (UI version 3) | `columns: [{title, align?}]` (1–8 columns), `rows: [[text]]` (at most 100 rows), `caption?` | Table |
 | `empty` (UI version 3) | `title`, `detail?`, `icon?`, `button?: {title, action}` | Empty state |
 | `loading` (UI version 3) | `title?` | Loading |
-| `header` (UI version 4) | `title`, `subtitle?`, `badges?`, `facts?: [{label?, value, icon?}]`, `avatar?` | A detail page header, see "UI version 4" below |
+| `header` (UI version 4) | `title`, `subtitle?`, `badges?`, `facts?: [{label?, value, icon?}]`, `avatar?` or `thumbnail?` (UI version 16) | A detail page header with at most one picture. See [Header thumbnails](#ui-version-16-header-thumbnails) |
 | `breadcrumb` (UI version 4) | `crumbs: [{title, action?}]` | Breadcrumb bar |
 | `file_tree` (UI version 4) | `entries: [{path, kind?, status?, additions?, deletions?, comments?, badge?}]`, `selected?`, `action?`, `expand?` | File tree |
 | `code` (UI version 4) | `text`, `path?`, `language?`, `start_line?`, `highlight?`, `truncated?`, `load?` | The code of one file |
@@ -4179,7 +4190,7 @@ If you do not want to see an extension's entries and cards: disable the extensio
 
 ### Compatibility
 
-**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). The `ui` extension point reports version 15 in `hub.extension_points.ui` in `initialize`.
+**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). The hub reports version 16 in `hub.extension_points.ui` in `initialize`.
 
 `progress.style` is an unversioned drawing hint: an app that does not recognize it keeps drawing a bar, so it needs no UI version bump or downgrade. Native stream does not accept this field.
 
@@ -4475,8 +4486,8 @@ A widget draws none of version 6 yet: the hub gives it what an app of version 5 
 ### Pictures through the hub (`ui.image`, #2301)
 
 A `ref` is the extension's own name for a picture (a camera, a map) that the app could not reach itself: the phone is often outside the home network,
-and loading it directly would mean giving the app the device's token. For an app of UI version 6 the hub writes, after `Fit`, next to every `ref`
-(`image.src`, `row.thumbnail`, avatars, `Tile.image`, in a view and in an action's `items`) a `path` of its own:
+and loading it directly would mean giving the app the device's token. From UI version 6 the hub writes, after `Fit`, next to every remaining `ref`
+(`image.src`, `row.thumbnail`, `header.thumbnail` from version 16, avatars, `Tile.image`, in a view and in an action's `items`) a `path` of its own:
 
 ```
 path  = /api/v1/extensions/{id}/-/image/{token}
@@ -4948,6 +4959,32 @@ A `code` component can follow the names in it the way an IDE does. The app sends
 **An older app or a native stream** (`downgrade13`, `server/internal/extension/ui_v13.go`): the hub leaves `navigate` out; the code is drawn as before. An extension that offers navigation draws the same choices another way too (an outline, a usages list, a search) for those apps.
 
 **The web** (`web/src/views/extensions/CodeViews.tsx`, keys and values in `web/src/lib/code-navigate.ts`) reads the click's position with `caretPositionFromPoint` (`caretRangeFromPoint` where that is missing) and the keys from the caret or selection in the code; the code's tooltip lists the keys. The Apple and Android apps still say `12`, so they get the code without it.
+
+## UI version 16: header thumbnails
+
+Use `header.thumbnail` for a cover, `header.avatar` for a person, or omit both. Supplying both is invalid even when the
+client cannot show the cover. The title and other details should make sense without a picture.
+
+```json
+{
+  "type": "header",
+  "title": "Field recordings",
+  "subtitle": "Sounds of the coast",
+  "thumbnail": {"ref": "coast-cover", "aspect": "wide"},
+  "badges": [{"text": "New"}],
+  "facts": [{"label": "Tracks", "value": "8"}]
+}
+```
+
+This is the same `Thumbnail` as `row.thumbnail` (`wire.Component.Thumbnail` in Go). `aspect` is optional: `wide` or
+`square`. Supply exactly one source: a credential-free HTTPS `url` or a `ref` served by `ui.image`. Only the hub writes
+`path`. The same [image checks, signed paths and cache](#pictures-through-the-hub-uiimage-2301) apply.
+
+Send the field only when the hub advertises `hub.extension_points.ui` ≥ 16. For `context.ui_version` 4–15, the hub
+removes the thumbnail from headers in views and in-place action results, leaving the title, subtitle, badges, facts
+and surrounding actions intact. Earlier rules still apply: versions 1–3 get text and a row per fact, and versions
+below 5 redraw instead of receiving replacement items. Native stream protocol 1 does not accept `header.thumbnail`.
+See [the complete view](../../schema/extension/examples/View.v16-header-thumbnail.json).
 
 ## System-level placements (#1858)
 
@@ -6368,6 +6405,13 @@ can set addresses, keys and switches; admin has a switch too:
 | `tts_sample_rate` | Optional fallback PCM sample rate (`8000`–`48000` Hz) when the TTS response omits a rate header. Also accepted in manager.json |
 | Secret `key` | API key sent as `Authorization: Bearer`; encrypted with `secret.key` in `plugin_secrets`, write-only, endpoint reports only "set" |
 | Secret `tts_key` | Optional Bearer key sent to the form's `tts_url`; write-only secret in `plugin_secrets` (never manager.json). Kept when `tts_url` changes or is cleared, as `key` is when `url` is (#17843, #28946) |
+| `avatar_url` | Optional talking-head avatar service's start endpoint (`http://` or `https://`, no userinfo, query or fragment; #29340, `docs/assistant/voice.md` 5.13). Empty: no avatar. Form only. The avatar's portrait comes from `GET <avatar_url>/poster` when the service has it (5.13, "Poster") |
+| `avatar_dialect` | How the session starts and ends at the service: `generic` (default, the only one in v1); another value warns `avatar_dialect` and leaves the avatar off |
+| `avatar_id` | Optional avatar id at the service (`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`, else warns `avatar_id` and is not sent) |
+| `avatar_room_url` | The LiveKit server (`ws://` or `wss://`) where calls meet the avatar; its RoomService is called on the same host over `http(s)://` |
+| `avatar_video` | `<max side>@<fps>` asked of the service, default `720@25` (128–1920, 1–60; else warns `avatar_video`) |
+| Secret `avatar_key` | Optional key sent only to `avatar_url` and its `/poster` (`generic`: `Authorization: Bearer`) |
+| Secrets `avatar_room_api_key`, `avatar_room_api_secret` | The LiveKit server's API key and secret: they sign each call's room tokens on the hub's machine and are never sent. Without both (or without `avatar_room_url`) the avatar is off with warning `avatar_room_keys` |
 
 `ssh`, `key_file`, `key_command`, an explicit `tools` and additional upstreams are manager.json-only (`key_command` executes on the hub machine). Additional upstreams do not fit the deliberately restricted entry-list shape or its current web-only editing support, so the form still exposes the one upstream above.
 The form's upstream has no `tools` switch, so it is auto: it declares the function tools and drops them only if the service refuses them (#1420). To keep them off, configure that upstream in manager.json with `"tools": false` instead.

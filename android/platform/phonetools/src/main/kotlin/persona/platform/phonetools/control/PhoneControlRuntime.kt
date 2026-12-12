@@ -37,8 +37,11 @@ import java.util.concurrent.ConcurrentHashMap
  *   state), registered again whenever one of those inputs changes and after every reconnect, and retried with backoff
  *   when the socket refuses the frame. Turning the switch off unregisters it and ends any running task.
  * - Calls run with the relay's deadline; a relay cancel cancels the call. A task holds a keep-alive lease
- *   ([onKeepAliveLeaseChanged]) so the hub connection survives the person switching apps, and a task whose hub stays
- *   away past [disconnectGraceMs] is ended on the phone.
+ *   ([onKeepAliveLeaseChanged]) so the hub connection survives the person switching apps. When the hub goes away the
+ *   task is paused at once, and ended on the phone if it stays away past [disconnectGraceMs].
+ * - While a task runs, [TaskStatusOverlay] shows its status with the person's controls (pause, take over, hand back,
+ *   stop), and a request for the person (`waiting_on_phone`) is also posted as a notification
+ *   ([PhoneControlNotifications]).
  */
 class PhoneControlRuntime(
     context: Context,
@@ -58,6 +61,7 @@ class PhoneControlRuntime(
     screenFactoryOverride: (() -> ScreenPort)? = null,
     deviceStateProviderOverride: DeviceControlStateProvider? = null,
     private val disconnectGraceMs: Long = DISCONNECT_GRACE_MS,
+    overlayFactory: ((TaskOverlayActions) -> TaskStatusOverlay)? = { actions -> TaskStatusOverlay(context.applicationContext, actions) },
 ) : AutoCloseable {
 
     private val appContext = context.applicationContext
@@ -68,6 +72,16 @@ class PhoneControlRuntime(
     private val keepAliveActive = MutableStateFlow(false)
     private val inFlightJobs = ConcurrentHashMap<String, Job>()
     private var disconnectGraceJob: Job? = null
+    private val notifications = PhoneControlNotifications(appContext)
+    private val overlay: TaskStatusOverlay? = if (automation) null else overlayFactory?.invoke(OverlayActions())
+    private val notificationHandler = PhoneControlNotificationHandler { action, taskId ->
+        if (taskId.isEmpty() || taskId != executor.activeTaskId) return@PhoneControlNotificationHandler
+        val _ = when (action) {
+            PhoneControlNotifications.ACTION_TAKE_OVER -> executor.takeOverFromPhone()
+            PhoneControlNotifications.ACTION_STOP -> executor.stopFromPhone()
+            else -> false
+        }
+    }
 
     @Volatile
     private var registered = false
@@ -87,6 +101,7 @@ class PhoneControlRuntime(
             secure = km?.isDeviceSecure ?: false,
             helperAvailable = PhoneControlAccessibilityService.instance.value != null,
             userUnlocked = um?.isUserUnlocked ?: true,
+            overlayActive = overlay?.isShowing ?: false,
             residentConnection = resident.value,
             permissions = permissionsProvider(),
             safetyPolicy = currentSafetyConfig(),
@@ -102,9 +117,13 @@ class PhoneControlRuntime(
         deviceStateProvider = deviceStateProvider,
         onSessionLifecycle = ::handleSessionLifecycle,
         handedOutCodes = PhoneControlGateState.notificationBuffer::consumedCodes,
+        onOverlayUpdate = { summary -> overlay?.update(summary) },
+        onAttention = ::showAttention,
+        copy = OverlayCopy.fromResources(appContext),
     )
 
     init {
+        PhoneControlNotificationBridge.register(notificationHandler)
         PhoneControlGateState.update(master = isEffectiveEnabled(), otp = settings.allowNotificationOtpAutoLogin.value)
         scope.launch {
             combine(settings.remoteControlEnabled, settings.allowNotificationOtpAutoLogin) { master, otp ->
@@ -124,7 +143,10 @@ class PhoneControlRuntime(
             transport.discardPending(CHANNEL)
             registered = false
             if (hello == null) {
-                if (executor.hasActiveSession) startDisconnectGraceTimer()
+                if (executor.hasActiveSession) {
+                    executor.pauseForDisconnect()
+                    startDisconnectGraceTimer()
+                }
                 return@collectLatest
             }
             cancelDisconnectGraceTimer()
@@ -251,6 +273,49 @@ class PhoneControlRuntime(
         }
     }
 
+    private fun showAttention(request: AttentionRequest?) {
+        if (request == null) {
+            notifications.cancelAttention()
+        } else if (!automation) {
+            val _ = notifications.showAttention(request, appLabel(request.app))
+        }
+    }
+
+    private fun appLabel(packageName: String?): String? {
+        if (packageName.isNullOrBlank()) return null
+        return runCatching {
+            val pm = appContext.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString()
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    /** The overlay's buttons, on the main thread. */
+    private inner class OverlayActions : TaskOverlayActions {
+        override fun onPause() {
+            val _ = executor.togglePauseFromPhone()
+        }
+
+        override fun onResume() {
+            val _ = executor.togglePauseFromPhone()
+        }
+
+        override fun onTakeOver() {
+            val _ = executor.takeOverFromPhone()
+        }
+
+        override fun onHandBack() {
+            val _ = executor.handBackFromPhone()
+        }
+
+        override fun onFullScreen() {
+            val _ = executor.switchToFullScreenFromPhone()
+        }
+
+        override fun onStop() {
+            val _ = executor.stopFromPhone()
+        }
+    }
+
     private fun handleSessionLifecycle(active: Boolean, terminal: Boolean) {
         cancelDisconnectGraceTimer()
         when {
@@ -296,7 +361,10 @@ class PhoneControlRuntime(
     }
 
     override fun close() {
+        PhoneControlNotificationBridge.unregister(notificationHandler)
         tearDown(sendUnregister = registered)
+        overlay?.close()
+        notifications.cancelAttention()
         PhoneControlGateState.resetForShutdown()
         job.cancel()
         transport?.discardPending(CHANNEL)

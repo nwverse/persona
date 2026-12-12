@@ -172,7 +172,7 @@ func TestInfoAccessRoutesAreTheUsers(t *testing.T) {
 	if err := s.tagConversation(context.Background(), "main-0000-0000", []string{categoryFinance}, infoTaggedByModel, ""); err != nil {
 		t.Fatal(err)
 	}
-	if cats, _ := s.conversationCategories(context.Background(), "main-0000-0000"); len(cats) != 0 {
+	if cats, _, _ := infoTagOf(s).CategoryState(context.Background(), "main-0000-0000"); len(cats) != 0 {
 		t.Fatalf("after a model tag: %v", cats)
 	}
 }

@@ -157,7 +157,24 @@ In a private assistant or Agent conversation, ask to search the source by name. 
 
 An Agent on a personal computer that Persona has linked to an open dispatched task can use `kb_agent_search` and `kb_agent_read` to look up notes the owner has shared, including notes from other projects. A fresh archive shares nothing. To publish a note, write a new standalone UTF-8 file named `agent-notes.md` (up to 16 KiB) in the existing `projects/<slug>/` or `topics/<slug>/` entry under the knowledge archive on the manager's computer. Use it for the parts of a project summary, timeline or topic that you would put in a coding Agent's prompt. Review the text and remove private quotes, people's names and source links before publishing. Generated summaries, timelines and topic points can contain those details and stay private by default.
 
-The search matches a literal substring of the shared note or its entry slug. It returns paths for the read tool and indicates when it stopped at its work limit. The tools read the file in place, so updating or deleting it changes subsequent calls. Previously returned text remains in the Agent's transcript. Calls can read only the shared note filenames in the two permitted categories.
+The search matches a literal substring of the shared note or its entry slug. It returns paths for the read tool and indicates when it stopped at its work limit. The tools read the file in place, so updating or deleting it changes subsequent calls. Previously returned text remains in the Agent's transcript. The owner's rules take precedence over the task brief and yield to the owner's explicit decisions and approvals. If unsure, the Agent should stop and ask.
+
+Owners who dispatch coding Agents can enable `assistant.agent_notes_dispatch` in `persona_settings`. A note can specify when to carry its full Markdown body:
+
+```yaml
+---
+agent_notes:
+  always: true
+  repos: [example/widget]
+  dirs: ["**/widget-*"]
+---
+```
+
+The first message for an eligible `task_plan` or `agent_start` dispatch includes one block. It carries `always` notes first, then notes matching the final workspace's Git origin (a repository path such as `example/widget` or one prefixed with its host) or directory (including ancestor directories), and then notes named by project or topic slug in the optional `agent_notes` list on the start or plan item. Within each group notes follow path order. The dispatcher can name a note without frontmatter. The full notes share a budget of 8192 bytes (8 KiB) by default, including their headings and separators. Use `assistant.agent_notes_dispatch_bytes` in `persona_settings` to read or change the budget with owner confirmation. It accepts whole numbers from 1024 to 32768 bytes inclusive. The corresponding integer field in `GET` and `PUT /api/v1/assistant` is `agent_notes_dispatch_bytes`. Other notes appear in an index by path and title, using the slug if the note has no opening title. Whole notes that exceed the remaining budget appear in the index and count toward the omission notice. Every new dispatch reads the latest published files.
+
+`assistant.agent_background_search` adds matching project and topic `summary.md` files to search. Turn it on only for Agents that should see generated summaries, which may contain details drawn from private sources. Search opens only project and topic summaries up to 16 KiB and never opens chat archives, people, mail, recordings, timelines, or source records. Each `kind: "background"` result includes its text, file modification time and a reminder that it can be outdated and ranks below the owner's rules. The read tool continues to read only published `agent-notes.md` files.
+
+Both switches default to false and can also be changed with the corresponding unprefixed boolean fields in `PUT /api/v1/assistant`. With either switch enabled, eligible search responses also include `results` with `kind: "rule"` for published notes. The original `paths` array continues to contain paths that can be passed to the read tool. With both switches off, the response retains its original shape and dispatch adds no notes block.
 
 Exclusions are case-insensitive. Directory paths are relative to the configured folder with slash separators. Extension exclusions match filename suffixes. The node skips symlink entries and applies its ordinary remote-file protections. The manager keeps no index or archive of these folders. Text returned to a conversation is subject to that conversation's normal history and model processing. Restart the manager after editing this configuration, and reconnect the conversation’s tools if they were already loaded. Removing an entry and restarting revokes subsequent knowledge-folder calls. The tools are off by default and unavailable when the knowledge base is disabled.
 
@@ -1033,8 +1050,15 @@ chat's progress, each Agent's last words, to-do conclusions) and chat summaries,
 - **Distill** (`kb/topic_distill.go`, prompt `kb/topic_distill`): a project is due once its timeline has 8 new lines, or fewer and it has been quiet 30 minutes; a chat (not P3, with
   real people, `HasPeople`) once its summary changed and it was last distilled more than 12 hours ago. One call takes up to 6 KB of a project's timeline lines from where the last one
   stopped (each clipped to 600 characters, oldest first), or a chat's summary (clipped to 6 KB, not split), plus the names, aliases and one lines of the 80 biggest topics, and
-  returns at most 12 candidates, each with a topic name and a path. The sizes keep a call's answer well inside its 3-minute deadline also on a model that writes 30–40 tokens a
-  second (#4350: with 12 KB and 25 points a third of the calls ran out of time). A project call that ran out of time, or whose answer did not fit even in twice the room, is tried
+  returns at most 12 candidates, each with a topic name and a path. The sizes keep a call's answer well inside its 6-minute deadline (`topicModelTimeout`) also on a model that writes
+  30–40 tokens a second (#4350: with 12 KB and 25 points a third of the calls ran out of the 3 minutes they had then). The input starts with the
+  owner's today (in their zone), which the prompt reads dates without a year against (a chat's summary writes "12-04"), and each candidate's `when`
+  is kept between the source's earliest day (a project stretch's first line, a chat's oldest day file) and today (`distillWhen`): a date after
+  today goes a year back when that lands it in range. A date before the source goes whole years forward the same way only when the text the
+  call sent does not write its year and month together ("2025-03-10", "2025/3/10", "2025.03", or the CJK year and month marks): then the year was the model's guess. One the
+  text writes out stays as it is, because the earliest day may be later than the source's real first day (text retention, `kb.text_days`,
+  removes a chat's oldest day files). Any other date out of range, like a missing one, becomes today. A point dated a year early would
+  otherwise sort as old and be the first to go when a topic is over its limit. A project call that ran out of time, or whose answer did not fit even in twice the room, is tried
   again (after the usual wait) with half the lines it carried, at least 2, halving again while it keeps failing; a success lifts the cap. A name matching a topic's name or alias (`normName`, as projects match) files it there; a new name opens a topic, at most 4 a call and 150 in all (the
   rest of that call's points for new topics are dropped and logged). How far a source was read is its mark, `.topics.json` in its directory: a project's line count and the size of
   `log.md` when it read to the end (an unchanged size means nothing new, and the timeline is not read again), a chat's summary hash. The first pass over existing timelines is the

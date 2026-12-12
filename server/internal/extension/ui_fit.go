@@ -126,6 +126,9 @@ func fit(v *View, slot UISlot, uiVersion int, unsupported []string, native bool,
 				}
 				continue
 			}
+			if uiVersion < 16 && e.Type == wire.ComponentHeader {
+				e.Thumbnail = nil
+			}
 			items = append(items, e)
 		}
 		if len(items) == 0 && len(s.Items) > 0 && s.Footer == "" {

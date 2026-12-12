@@ -2993,6 +2993,8 @@ export interface HeaderComponent {
   badges?: Badge[];
   facts?: Fact[];
   avatar?: Avatar;
+  /** A cover in place of an avatar. Older apps get the header without the cover. */
+  thumbnail?: Thumbnail;
 }
 
 /**
@@ -4035,8 +4037,8 @@ export interface Avatar {
 }
 
 /**
- * A small picture at the row's start: an https image the app loads without any credentials, or (UI version 6) a ref
- * the extension serves (ui.image) through the hub; exactly one of url and ref.
+ * A small picture at the start of a row or header: an https image the app loads without any credentials, or (UI
+ * version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
  */
 export interface Thumbnail {
   url?: string;
@@ -7401,6 +7403,26 @@ export interface ChannelMessage {
    * ones continue it. Without it, or without threads, the message goes to the channel's target.
    */
   thread?: string;
+  /**
+   * Initial tags for a newly opened non-main conversation. The hub trims whitespace and drops blank and repeated
+   * tags.
+   */
+  default_tags?: string[];
+  /**
+   * A collaboration tier in the active model profile for a newly opened non-main conversation. If it cannot be used,
+   * the hub keeps the channel's normal model defaults.
+   */
+  tier?: string;
+  /**
+   * Preferred online computer for a newly opened non-main conversation. If unavailable, the hub tries
+   * candidate_machines before the normal default computer.
+   */
+  machine_id?: string;
+  /**
+   * Candidate computers for a newly opened non-main conversation. The hub prefers the eligible online computer with
+   * the most headroom, and uses the normal default computer if no candidate can be used.
+   */
+  candidate_machines?: string[];
   /** What it had that the channel cannot bring, for people (a voice message, a sticker). */
   unsupported?: string[];
 }
@@ -7856,6 +7878,8 @@ export interface KBProjectSource {
 export interface KBProjectFreshness {
   needs_review: boolean;
   timeline_end: number;
+  /** SHA-256 of the timeline prefix through timeline_end, when available. */
+  timeline_hash?: string;
   evidence?: KBProjectEvidenceRef[];
   fields: Record<string, KBProjectFieldFreshness>;
 }

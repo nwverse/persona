@@ -26,11 +26,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.SavedPromptsEvent
 import persona.core.contracts.UIPlacementAccess
+import persona.core.contracts.UIPlacementEdit
 import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementSnapshot
-import persona.core.contracts.UIPlacementVisibilityEdit
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
 import persona.core.contracts.api.AssistantManagerChoice
@@ -141,7 +141,7 @@ class UIPlacementsReader internal constructor(
         }
     }
 
-    override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementVisibilityEdit): UIPlacementEditResult {
+    override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult {
         val session = active.value ?: return UIPlacementEditResult.Unavailable
         // An edit survives closing Settings. A socket or assistant change retires its request and response.
         return try {
@@ -170,7 +170,7 @@ class UIPlacementsReader internal constructor(
             readLatest()
         }
 
-        suspend fun save(preview: UIPlacementSnapshot, change: UIPlacementVisibilityEdit): UIPlacementEditResult = requests.withLock {
+        suspend fun save(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult = requests.withLock {
             val shown = state.value
             if (!current || shown.access != UIPlacementAccess.Ready) return@withLock UIPlacementEditResult.Unavailable
             if (shown.snapshot !== preview) return@withLock UIPlacementEditResult.Conflict
@@ -197,7 +197,7 @@ class UIPlacementsReader internal constructor(
             val loaded = try {
                 read(socket, owner)
             } catch (failure: IOException) {
-                if (source.assistant != null && (failure as? HubFailure)?.status == 404 && current) {
+                if ((failure as? HubFailure)?.status == 404 && current) {
                     editor.value = UIPlacementEditorState(access = UIPlacementAccess.Unsupported, assistant = source.assistant)
                     return
                 }

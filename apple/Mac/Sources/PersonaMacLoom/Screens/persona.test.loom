@@ -6,6 +6,25 @@ test "opens the first Persona chat and its transcript" {
     expect(element("item-i1").exists && element("item-i5").exists)
 }
 
+test "opens a requested assistant conversation kept outside the machine list" {
+    set(params: ["sid": "older"], requestedChat: ["machine_id": "hub", "session_id": "older", "title": "Reading list", "assistant": true])
+    handle("appear")
+    advance(50)
+    expect(state("selected").session_id == "older")
+    expect(element("chat-older").exists)
+    expectCall("hub.watch", args: ["hub", "older"], count: 1)
+    expectCall("hub.get", args: ["/api/v1/sessions/hub/older/items?turns=2&limit=80&lazy_images=1&fold_work=1"], count: 1)
+}
+
+test "uses the assistant roster when another machine lists the same conversation id" {
+    set(params: ["sid": "main-2"], requestedChat: ["machine_id": "second", "session_id": "main-2", "title": "Reading list", "assistant": true])
+    handle("appear")
+    advance(50)
+    expect(state("selected").machine_id == "second")
+    expect(count(where(state("chats"), "session_id", "main-2")) == 1)
+    expectCall("hub.watch", args: ["second", "main-2"], count: 1)
+}
+
 test "only the words of the user and the assistant are bubbles" {
     handle("appear")
     advance(50)

@@ -13,6 +13,7 @@ import { AssistantModelSheet } from './AssistantModelSheet';
 export struct SessionComposerModeChip {
   @Require @Param model: ClientModel;
   @Param active: boolean = false;
+  @Param showButton: boolean = true;
   @Param openMenuRequest: number = 0;
   @Event onMenu: (open: boolean) => void = () => {};
   @Local modes: SessionComposerModes = new SessionComposerModes();
@@ -257,7 +258,7 @@ export struct SessionComposerModeChip {
 
   build() {
     Row() {
-      if (this.eligible()) Button({ type: ButtonType.Normal }) {
+      if (this.eligible() && this.showButton) Button({ type: ButtonType.Normal }) {
         Row({ space: 4 }) {
           if (this.modes.pendingSwitch(this.model)) {
             SymbolGlyph($r('sys.symbol.clock')).fontSize('12vp').fontColor([Colors.link])
@@ -295,6 +296,8 @@ export struct SessionComposerModeChip {
         }.constraintSize({ maxWidth: '100%' }).justifyContent(FlexAlign.End)
       }.constraintSize({ minHeight: 44, maxWidth: '100%' }).padding({ left: 3, right: 3 }).backgroundColor(Color.Transparent)
         .accessibilityText(this.description()).id('chat.composer.mode').onClick(() => this.begin())
+        .bindMenu(this.opened, this.menu, { placement: Placement.TopRight, onDisappear: () => this.close() })
+      else if (this.eligible()) Column().width(Tokens.divider).height(Tokens.divider)
         .bindMenu(this.opened, this.menu, { placement: Placement.TopRight, onDisappear: () => this.close() })
 
       Column().width(0).height(0).bindSheet($$this.custom, this.customModel(), {

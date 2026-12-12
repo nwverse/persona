@@ -101,7 +101,7 @@ type Host interface {
 	IsInboxAgent(sessionID string) bool
 	// IsInboxModelCall is Service.isInboxModelCall (1 uses).
 	IsInboxModelCall(ctx context.Context, machine string, session string, originHint string) bool
-	// IsInternalScheduleCaller is Service.isInternalScheduleCaller (2 uses).
+	// IsInternalScheduleCaller is the notify gate's IsInternalScheduleCaller (notifygate.Component) (2 uses).
 	IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool
 	// IsPageRoutineSession is the page routines' IsSession (pageroutine.Component) (1 uses).
 	IsPageRoutineSession(ctx context.Context, session string) bool
@@ -113,7 +113,7 @@ type Host interface {
 	KeepNoticeLater(to string, src string, title string, text string) (int, bool)
 	// KeepTrainingChat is Tell Health's KeepTrainingChat (assistant/healthtell).
 	KeepTrainingChat(ctx context.Context, day string, ref assistantwire.SessionRef, replace bool)
-	// KeepWorkoutReceipt is Service.keepWorkoutReceipt (2 uses).
+	// KeepWorkoutReceipt is the workout uploads' KeepReceipt (assistant/workouts) (2 uses).
 	KeepWorkoutReceipt(ctx context.Context, t Task) error
 	// Knowledge is the knowledge component itself, Service.knowledge (2 uses): a task's knowledge-base hint names its
 	// Dir, and the evening briefing's preflight checks that Get answers.
@@ -246,7 +246,7 @@ type Host interface {
 	WaitPreparedCard(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error)
 	// WorkEntry is Service.workEntry (2 uses).
 	WorkEntry(k [2]string) (db.SessionWork, bool)
-	// WorkoutPromptNow is Service.workoutPromptNow (1 uses).
+	// WorkoutPromptNow is the workout uploads' PromptNow (assistant/workouts) (1 uses).
 	WorkoutPromptNow(ctx context.Context, t Task) (Task, string)
 	// WriteAgedDecisionBrief is Service.writeAgedDecisionBrief (1 uses).
 	WriteAgedDecisionBrief(run ScheduleRun, task Task)
@@ -271,7 +271,7 @@ type Host interface {
 	PageWriteError(err error) error
 	// ProviderRecoveryAt is when a provider's outage named in a turn error is over (usage_limit.go).
 	ProviderRecoveryAt(raw, decorated proto.Session, text string, anchor, now time.Time) (time.Time, bool)
-	// RunHold is how long a run waits for the owner to be away (relay_presence.go).
+	// RunHold is how long a run waits for the owner to be away (relay_drain.go).
 	RunHold(present map[string]time.Time, t Task, due, now time.Time) time.Duration
 	// SameTurn: c is still at the turn that began at turnAt (agents_work.go).
 	SameTurn(c proto.Session, turnAt time.Time) bool

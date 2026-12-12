@@ -7,6 +7,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // readApp pumps the app's frames until it hangs up.
@@ -46,12 +47,13 @@ func (c *conversation) readApp() {
 			continue
 		}
 		var msg struct {
-			Type             string `json:"type"`
-			Text             string `json:"text"`
-			ID               string `json:"id"`
-			ClearDraft       string `json:"clear_draft"`
-			On               bool   `json:"on"`
-			EchoCancellation *bool  `json:"echo_cancellation"`
+			Type             string                         `json:"type"`
+			Text             string                         `json:"text"`
+			ID               string                         `json:"id"`
+			ClearDraft       string                         `json:"clear_draft"`
+			On               bool                           `json:"on"`
+			EchoCancellation *bool                          `json:"echo_cancellation"`
+			Artifacts        []prompts.VoiceMeetingArtifact `json:"artifacts"`
 		}
 		if json.Unmarshal(b, &msg) != nil {
 			continue
@@ -63,6 +65,7 @@ func (c *conversation) readApp() {
 		case "interrupt":
 			c.mu.Lock()
 			now := time.Now()
+			c.cancelMeetingHoldingLocked()
 			c.dropAudio, c.lastAudio, c.cutAt = true, now, time.Time{}
 			c.pace.playEnd = now // the app drops what it had not played
 			c.barge = barge{}
@@ -70,7 +73,7 @@ func (c *conversation) readApp() {
 				c.ttsCutLocked(now, false) // clear and closeReply happen right below
 			}
 			c.closeAsst()
-			c.sendApp(map[string]any{"type": "clear"})
+			c.clearApp()
 			c.closeReply(true)
 			c.mu.Unlock()
 		case "text":
@@ -99,6 +102,10 @@ func (c *conversation) readApp() {
 			}
 		case "talk":
 			c.talkFrame(msg.On) // a Talk span opens or closes (meeting.go)
+		case "meeting_context":
+			c.meetingContextFrame(msg.Artifacts) // live shared meeting materials (meeting.go)
+		case "avatar_view":
+			c.avatarView(msg.On) // the app shows the avatar's video or stops (avatar_stage.go)
 		case "hold":
 			c.holdFrame(msg.On) // the call goes on hold or comes back (suspend.go, #9290)
 		case "resend":
@@ -197,11 +204,12 @@ func (c *conversation) cutIn(now time.Time, voiced bool, n int) {
 		return
 	}
 	c.logf("the user cut in on the model (%v of voice): its speech is dropped", talked.Round(10*time.Millisecond))
+	c.cancelMeetingHoldingLocked()
 	c.barge = barge{}
 	c.dropAudio, c.lastAudio, c.cutAt = true, now, now
 	c.pace.playEnd = now // the app drops what it had not played
 	c.closeAsst()
-	c.sendApp(map[string]any{"type": "clear"})
+	c.clearApp()
 	c.closeReply(true)
 }
 
@@ -225,13 +233,15 @@ func (c *conversation) confirmCutIn(now time.Time, by string) {
 }
 
 // ttsCutIn drops the TTS speech the user cut in on (mu held); why is what told, for the log, with how far into the
-// speech the app was (as the extension sent it) or that none of it had come yet.
+// speech the app was (as the extension sent it) or that none of it had come yet. The avatar's speech comes at real
+// time, so between two of its packets the app may have nothing queued (jitter): its reply is still under way.
 func (c *conversation) ttsCutIn(now time.Time, why string) {
 	into := "before its audio"
-	if now.Before(c.pace.playEnd) && !c.ttsRunAt.IsZero() {
+	if (now.Before(c.pace.playEnd) || c.avatarHeard()) && !c.ttsRunAt.IsZero() {
 		into = logDur(now.Sub(c.ttsRunAt)).String() + " into its speech"
 	}
 	c.logf("the user cut in on the model (%s, %s): TTS speech is dropped", why, into)
+	c.cancelMeetingHoldingLocked()
 	c.barge = barge{}
 	c.pace.playEnd = now // the app drops what it had not played
 	c.ttsCutLocked(now, true)

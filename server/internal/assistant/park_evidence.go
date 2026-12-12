@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -33,7 +34,7 @@ type ParkEvidence struct {
 	NextActor string `json:"next_actor,omitempty"`
 	// WatchFallback records a timed recheck whose command watch required approval.
 	WatchFallback assistantwire.WatchFallbackReason `json:"watch_fallback,omitempty"`
-	// InteractionID is an external_event's existing pending owner request, verified against this task's worker.
+	// InteractionID names an existing pending owner request.
 	InteractionID string                        `json:"interaction_id,omitempty"`
 	Deploy        *parkDeployment               `json:"deploy_contains,omitempty"`
 	PREvent       string                        `json:"pr_event,omitempty"`
@@ -56,6 +57,16 @@ type ParkContact struct {
 	SentAt  time.Time `json:"sent_at"`
 	Request string    `json:"request"`
 	Status  string    `json:"status"`
+}
+
+func parkContactURL(raw string) bool {
+	if parkSourceURL(raw) {
+		return true
+	}
+	u, err := url.Parse(raw)
+	return len(raw) <= 2000 && err == nil && u.Scheme == "larkx" && u.Hostname() != "" &&
+		strings.Trim(u.Path, "/") != "" && u.User == nil &&
+		strings.IndexFunc(raw, unicode.IsSpace) < 0
 }
 
 func (e *ParkEvidence) clone() *ParkEvidence {
@@ -91,7 +102,15 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	e := input.clone()
 	e.Kind, e.Target, e.URL, e.Wake = strings.TrimSpace(e.Kind), strings.TrimSpace(e.Target), strings.TrimSpace(e.URL), strings.TrimSpace(e.Wake)
 	e.InteractionID = strings.TrimSpace(e.InteractionID)
+	e.NextActor = strings.TrimSpace(e.NextActor)
 	e.RecordedBy, e.WatchFallback = "", ""
+	if e.Kind == "external_event" && e.InteractionID != "" && len(e.InteractionID) <= 200 && e.URL == "" &&
+		(e.NextActor == "" || e.NextActor == "owner") && e.PREvent == "" && e.Deploy == nil &&
+		e.Watch == nil && e.WakeOn == nil && e.Reply == nil && e.Contact == nil && !e.Ready &&
+		waitingOn == parkExternalEvent {
+		e.NextActor = "owner"
+		return e, nil
+	}
 	var missing []string
 	text := func(name, value string, limit int) {
 		if value == "" || utf8.RuneCountInString(value) > limit {
@@ -100,7 +119,6 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	}
 	text("evidence.target (the named person/reviewer or external object)", e.Target, 200)
 	text("evidence.wake (the observable change that ends this wait)", e.Wake, 600)
-	e.NextActor = strings.TrimSpace(e.NextActor)
 	switch e.NextActor {
 	case nextActorExternal:
 	case nextActorInternal:
@@ -129,8 +147,8 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 			text("evidence.contact.channel", c.Channel, 100)
 			text("evidence.contact.sender", c.Sender, 200)
 			text("evidence.contact.request", c.Request, 600)
-			if !parkSourceURL(c.URL) {
-				missing = append(missing, "evidence.contact.url (an http(s) sent-message/receipt link, not a channel homepage)")
+			if !parkContactURL(c.URL) {
+				missing = append(missing, "evidence.contact.url (an http(s) or larkx sent-message/receipt link, not a channel homepage)")
 			}
 			if c.Status != "sent" {
 				missing = append(missing, "evidence.contact.status (must be sent, not draft, failed or unknown)")
@@ -195,7 +213,8 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 		}
 	}
 	if e.PREvent != "" && (!(e.Kind == parkExternalEvent && externalPREvent(e.PREvent) ||
-		e.Kind == "merge_review" && e.PREvent == prEventMerged) || githubParkPRURL(e.URL) == "" && (!otherReviewLink(e.URL) || e.PREvent == prEventTerminalOrReview)) {
+		e.Kind == "merge_review" && (e.PREvent == prEventMerged || e.PREvent == prEventTerminalOrReview && schedule.BareMergeRequestURL(e.URL))) ||
+		githubParkPRURL(e.URL) == "" && !schedule.BareMergeRequestURL(e.URL) && (!otherReviewLink(e.URL) || e.PREvent == prEventTerminalOrReview)) {
 		missing = append(missing, "evidence.pr_event (PR/MR URL: merged or terminal states; terminal_or_review requires GitHub, otherwise use watch)")
 	}
 	if d := e.Deploy; d != nil {
@@ -209,12 +228,13 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 
 // verifyParkInteraction binds a park only to a live request of its own worker. Releasing the worker does not resolve
 // its request; dismissing the link or a failed start does make it ineligible. Projection checks liveness again on every read.
-func (s *Service) verifyParkInteraction(t Todo, e *ParkEvidence) error {
+func (s *Service) verifyParkInteraction(ctx context.Context, t Todo, self string, e *ParkEvidence) error {
 	if e == nil || e.InteractionID == "" {
 		return nil
 	}
 	ix, ok := s.pendingIx(e.InteractionID)
-	if !ok {
+	if !ok || e.NextActor == "owner" && (ix.Delegating || s.directoryHiddenSession(ix.MachineID, ix.SessionID) ||
+		ix.TodoID != "" && string(ix.TodoID) != t.ID) {
 		return fmt.Errorf("evidence.interaction_id %q is not a pending owner request", e.InteractionID)
 	}
 	for _, a := range t.Agents {
@@ -222,7 +242,10 @@ func (s *Service) verifyParkInteraction(t Todo, e *ParkEvidence) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("evidence.interaction_id %q is not a pending owner request of task %s's worker", e.InteractionID, t.ID)
+	if e.NextActor == "owner" && ix.SessionID == self && (self == supervisorOf(t) || self == s.settings(ctx).Main) {
+		return nil
+	}
+	return fmt.Errorf("evidence.interaction_id %q is not a pending owner request for task %s", e.InteractionID, t.ID)
 }
 
 func parkSourceURL(raw string) bool { return schedule.ParkSourceURL(raw) }

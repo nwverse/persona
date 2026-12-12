@@ -96,7 +96,8 @@ export struct TitleSessionActionsMenu {
             ForEach(chatMenuItemsForGroup(this.actions, group), (item: ChatActionEntry) => {
               MenuItem({ content: item.title, symbolStartIcon: item.symbol ? new SymbolGlyphModifier(item.symbol) : undefined })
                 .constraintSize({ minHeight: Tokens.touch }).onClick(() => item.action()).id(item.identity || '')
-            }, (item: ChatActionEntry, index: number) => String(this.revision) + ':' + group + ':' + String(index) + ':' + (item.identity || ''))
+            }, (item: ChatActionEntry, index: number) => String(this.revision) + ':' + group + ':' + String(index) +
+              ':' + (item.identity || '') + ':' + item.title + ':' + String(item.symbol?.id))
           }
         }
       }, (group: ChatMenuGroup) => String(this.revision) + ':' + group)

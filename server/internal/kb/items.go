@@ -748,12 +748,7 @@ func (e *Engine) List(kind, tag string) []Entry {
 	}
 	switch kind {
 	case KindProject:
-		catalog := e.projectSourceLookup()
-		for _, p := range e.Store.Projects() {
-			if has(p.Tags) && p.Live() {
-				out = append(out, e.projectEntry(p, catalog))
-			}
-		}
+		return e.listProjectEntries(has)
 	case KindChat:
 		for _, c := range e.Store.Chats() {
 			if has(c.Tags) {
@@ -787,6 +782,20 @@ func (e *Engine) List(kind, tag string) []Entry {
 		}
 	case KindTopic:
 		return e.listTopics(has) // the biggest first: topics carry no importance of their own
+	}
+	Rank(out)
+	return out
+}
+
+func (e *Engine) listProjectEntries(has func([]string) bool) []Entry {
+	e.Store.metaMu.Lock()
+	defer e.Store.metaMu.Unlock()
+	catalog := e.projectSourceLookup()
+	var out []Entry
+	for _, project := range e.Store.Projects() {
+		if has(project.Tags) && project.Live() {
+			out = append(out, e.projectEntry(project, catalog))
+		}
 	}
 	Rank(out)
 	return out

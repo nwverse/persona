@@ -1,4 +1,5 @@
 import Foundation
+import PersonaModuleAPI
 import Testing
 @testable import Persona
 import PersonaWire
@@ -6,6 +7,35 @@ import PersonaWire
 /// Forwarding a message (#3807, docs/protocol/protocol.md "Forwarded messages"): the block as spec/fixtures/forward
 /// writes and reads it, what of a message it carries, where it may go, and the targets remembered.
 struct ForwardTests {
+    @MainActor @Test func messageShortcutsRequireDeviceChoicesAndRemainEligible() {
+        let menu = MessageMenu()
+        menu.forward = { _ in }
+        let bar = MessageBarInfo(id: "answer", text: "Example reply", isUser: false, pending: false)
+        let region = MessageFooterPlacement.region
+        let copy = MessageFooterPlacement.copy.id
+        let forward = MessageFooterPlacement.forward.id
+        let accepted = UIPlacementBucket(scope: UIPlacementScope("global"), regionId: region.id, entries: [
+            UIPlacementEntry(id: copy, binding: .init(hosts: ["ios"]), visibility: .pinned),
+            UIPlacementEntry(id: forward, binding: .init(hosts: ["ios"]), visibility: .more)
+        ])
+        var layout = UIPlacementLayout(baseline: [accepted])
+        let recommendation = UIPlacementRecommendation(baseline: [accepted])
+        let initial = UIPlacementProjection(layout: layout, recommendation: recommendation, scope: .iPhone, region: region)
+        #expect(MessageActionBar.actions(for: bar, menu: menu, placement: initial, pinned: true).isEmpty)
+        #expect(MessageActionBar.actions(for: bar, menu: menu, placement: initial).contains { $0.placement == .copy })
+
+        layout.overrides = [UIPlacementBucket(scope: UIPlacementScope("ios:compact"), regionId: region.id, entries: [
+            UIPlacementEntry(id: copy, visibility: .pinned), UIPlacementEntry(id: forward, visibility: .hidden)
+        ])]
+        let phone = UIPlacementProjection(layout: layout, recommendation: recommendation, scope: .iPhone, region: region)
+        let tablet = UIPlacementProjection(layout: layout, recommendation: recommendation, scope: .iPad, region: region)
+        #expect(MessageActionBar.actions(for: bar, menu: menu, placement: phone, pinned: true).map(\.placement) == [.copy])
+        let more = MessageActionBar.actions(for: bar, menu: menu, placement: phone).map(\.placement)
+        #expect(!more.contains(.copy) && !more.contains(.forward))
+        #expect(more.contains(.shareImage))
+        #expect(MessageActionBar.actions(for: bar, menu: menu, placement: tablet, pinned: true).isEmpty)
+    }
+
     private static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
     private struct Fixtures: Decodable {

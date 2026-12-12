@@ -229,9 +229,14 @@ func TestVoiceManifest(t *testing.T) {
 	if parsed.Kind() != "voice" || parsed.Name != i18n.T(i18n.En, "hub-voice_extension.manifest_name") || !parsed.Permissions.FullHub() || !slices.Equal(parsed.Activation(), []string{extension.OnStartup}) {
 		t.Fatalf("%+v", parsed)
 	}
-	if len(parsed.Secrets) != 2 || parsed.Secrets[0].Name != voiceSecretKey || parsed.Secrets[0].Required ||
-		parsed.Secrets[1].Name != voiceTTSSecretKey || parsed.Secrets[1].Required {
+	wantSecrets := append([]string{voiceSecretKey, voiceTTSSecretKey}, voiceAvatarSecrets...)
+	if len(parsed.Secrets) != len(wantSecrets) {
 		t.Fatalf("the keys are optional secrets: %+v", parsed.Secrets)
+	}
+	for i, name := range wantSecrets {
+		if parsed.Secrets[i].Name != name || parsed.Secrets[i].Required {
+			t.Fatalf("the keys are optional secrets: %+v", parsed.Secrets)
+		}
 	}
 	schema, err := extension.ParseSchema(parsed.Configuration)
 	if err != nil {
@@ -241,7 +246,9 @@ func TestVoiceManifest(t *testing.T) {
 		`{"url":"ws://gateway.example.com:8080/v1/live"}`,
 		`{"tts_url":"https://tts.example.com","tts_model":"default","tts_default_voice":"af_heart","tts_sample_rate":24000}`,
 		`{"tts_url":"http://127.0.0.1:8880/prefix/v1/audio/speech","tts_model":"org/model-v1","tts_sample_rate":8000}`,
-		`{"tts_url":"http://[::1]:8880","tts_sample_rate":48000}`} {
+		`{"tts_url":"http://[::1]:8880","tts_sample_rate":48000}`,
+		`{"avatar_url":"https://avatar.example.com/launch","avatar_dialect":"generic","avatar_id":"anna","avatar_room_url":"wss://rooms.example.com","avatar_video":"720@25"}`,
+		`{"avatar_url":"http://127.0.0.1:8790/launch","avatar_room_url":"ws://127.0.0.1:7880"}`} {
 		if err := schema.Check(json.RawMessage(ok)); err != nil {
 			t.Errorf("%s: %v", ok, err)
 		}
@@ -251,7 +258,10 @@ func TestVoiceManifest(t *testing.T) {
 		`{"tools":true}`, `{"providers":[]}`, `{"key":"in the config"}`, `{"tts_key":"in the config"}`,
 		`{"tts_url":"wss://tts.example.com"}`, `{"tts_url":"https://"}`, `{"tts_url":"https://user:pass@tts.example.com"}`,
 		`{"tts_url":"https://tts.example.com?k=1"}`, `{"tts_model":"has space"}`,
-		`{"tts_default_voice":"has space"}`, `{"tts_sample_rate":7999}`, `{"tts_sample_rate":48001}`} {
+		`{"tts_default_voice":"has space"}`, `{"tts_sample_rate":7999}`, `{"tts_sample_rate":48001}`,
+		`{"avatar_url":"wss://avatar.example.com"}`, `{"avatar_url":"https://user:pass@avatar.example.com"}`,
+		`{"avatar_dialect":"acme"}`, `{"avatar_id":"has space"}`, `{"avatar_room_url":"https://rooms.example.com"}`,
+		`{"avatar_video":"720p"}`, `{"avatar_key":"in the config"}`, `{"avatar_room_api_secret":"in the config"}`} {
 		if err := schema.Check(json.RawMessage(bad)); err == nil {
 			t.Errorf("%s: taken", bad)
 		}
@@ -261,15 +271,23 @@ func TestVoiceManifest(t *testing.T) {
 		if got := ts.Secret(l, parsed.Secrets[1]); got.Title != i18n.T(l, "hub-voice_extension.manifest_tts_key_title") {
 			t.Errorf("%s tts_key title = %q", l, got.Title)
 		}
-		loc := ts.Schema(l, schema)
-		var foundTTSURL bool
-		for _, f := range loc.Fields {
-			if f.Name == "tts_url" {
-				foundTTSURL = f.Title == i18n.T(l, "hub-voice_extension.manifest_tts_url_title")
+		for i, name := range voiceAvatarSecrets {
+			if got := ts.Secret(l, parsed.Secrets[2+i]); got.Title != i18n.T(l, "hub-voice_extension.manifest_"+name+"_title") {
+				t.Errorf("%s %s title = %q", l, name, got.Title)
 			}
 		}
-		if !foundTTSURL {
-			t.Errorf("%s tts_url field not translated", l)
+		loc := ts.Schema(l, schema)
+		var foundTTSURL, foundAvatarURL bool
+		for _, f := range loc.Fields {
+			switch f.Name {
+			case "tts_url":
+				foundTTSURL = f.Title == i18n.T(l, "hub-voice_extension.manifest_tts_url_title")
+			case "avatar_url":
+				foundAvatarURL = f.Title == i18n.T(l, "hub-voice_extension.manifest_avatar_url_title")
+			}
+		}
+		if !foundTTSURL || !foundAvatarURL {
+			t.Errorf("%s tts_url or avatar_url field not translated", l)
 		}
 	}
 	if m := voiceManifest(h, v, "talk", "语音"); m.ID != "talk" || m.Name != "语音" || m.Items("voice")[0] != "talk" {

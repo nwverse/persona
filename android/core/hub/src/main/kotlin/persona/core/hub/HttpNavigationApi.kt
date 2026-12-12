@@ -33,7 +33,8 @@ class HttpNavigationApi(
                 if (!isCurrent()) throw CancellationException("Pairing changed")
                 response.body?.string().orEmpty()
             }
-            NavigationFetchResult.Loaded(NavigationWire.decodePagesResponse(raw))
+            val record = NavigationWire.decode(raw)
+            NavigationFetchResult.Loaded(record.pages, record.sidebarOmitted)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: HubFailure) {
@@ -50,7 +51,8 @@ class HttpNavigationApi(
                 if (!isCurrent()) throw CancellationException("Pairing changed")
                 response.body?.string().orEmpty()
             }
-            NavigationSaveResult.Saved(NavigationWire.decodePagesResponse(raw) ?: pages)
+            val record = NavigationWire.decode(raw)
+            NavigationSaveResult.Saved(record.pages ?: pages, record.sidebarOmitted)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: HubFailure) {

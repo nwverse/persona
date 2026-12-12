@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -434,6 +436,7 @@ type Followup struct {
 
 // ScheduleRun is one entry of the history: a task that ran, failed to start, or was skipped.
 type ScheduleRun struct {
+	TodoID                string                  `json:"todo_id,omitempty"` // one-off association, without a progress assessment
 	TodoProgress          *ScheduleTodoAssessment `json:"todo_progress,omitempty"`
 	Conversation          string                  `json:"conversation,omitempty"` // source / resumed / new
 	ConversationReason    string                  `json:"conversation_reason,omitempty"`
@@ -599,7 +602,7 @@ type Schedule struct {
 	// Sending: tasks whose run is being sent right now (runTask), so two can't go into one conversation at once.
 	Sending     map[string]bool           `json:"-"`
 	StateDrafts map[string]TaskStateDraft `json:"-"`
-	// held: by task, until when its due run waits for the owner (runDue, relay_presence.go runHold); in memory only.
+	// held: by task, until when its due run waits for the owner (runDue, relay_drain.go runHold); in memory only.
 	held map[string]time.Time
 	// Inflight: runs started by the scheduler that have not recorded their result yet.
 	Inflight      sync.WaitGroup `json:"-"`
@@ -1430,7 +1433,7 @@ func (c *Component) scheduleOwn(ctx context.Context, machine, sessionID, title s
 				t.ID, t.Label(), RuleText(t, loc), next.In(loc).Format("01-02 15:04 Mon"), Until(next))
 		default:
 			// Only within the app's range (checkTask); a longer one stays a one-off, and so does one waiting for a reply.
-			if d, ok := relative(atArg); !isSOTAOnce(applyCtx) && effectiveEvery == 0 && cron.IsZero() && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= MaxEvery*time.Minute {
+			if d, ok := relative(atArg); !isSOTAOnce(applyCtx) && t.TodoID == "" && link.id == nil && effectiveEvery == 0 && cron.IsZero() && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= MaxEvery*time.Minute {
 				effectiveEvery = int(d.Minutes())
 			}
 			applyAt := at
@@ -2074,32 +2077,6 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		return t, nil
 	}
 
-	var noticeBefore string
-	if approveNotice {
-		proposal := args
-		if a.ID != "" {
-			prev, ok := s.ScheduledTask(ctx, a.ID)
-			if !ok || prev.Space != space {
-				return "", fmt.Errorf("no task %q (list_followups lists them)", a.ID)
-			}
-			noticeBefore = prev.NoticeBasis()
-			proposal, _ = json.Marshal(map[string]any{"changes": args, "saved_title": prev.Title, "saved_prompt": prev.Prompt})
-		}
-		askedAt := time.Now().UTC()
-		answer, err := s.host.Ask(ctx, proto.Interaction{
-			ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
-			ToolName: "schedule_routine", ToolInput: proposal, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
-			Summary:   "Allow this routine to send its briefing even in low-distraction mode?",
-			CreatedAt: askedAt, ExpiresAt: askedAt.Add(s.host.SettingCardWait()),
-		})
-		if err != nil {
-			return "", err
-		}
-		if !answer.UserAllowed() {
-			return "The owner did not approve the briefing notification. The routine was not changed.", nil
-		}
-	}
-
 	// Prepare and validate the candidate task before showing any confirmation card
 	// so invalid arguments, missing IDs, or owner-only restrictions fail immediately.
 	mayBeMain := s.mayBeMainNow(ctx)
@@ -2154,6 +2131,9 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		}
 	}
 	if hasOld && old.Space != space {
+		if approveNotice { // the briefing notice is granted only to a routine of the caller's own space
+			return "", fmt.Errorf("no task %q (list_followups lists them)", a.ID)
+		}
 		if err := s.host.ConfirmOutboundOrErr(ctx, machine, self, "", "", "schedule_routine", strings.TrimSpace(a.Title+"\n"+a.Prompt), "update routine "+textfmt.FirstNonEmpty(title, old.Title, old.ID), args, "the routine was not changed"); err != nil {
 			return "", err
 		}
@@ -2200,7 +2180,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				sc.Mu.Unlock()
 				return "", errors.New("page_id: retry updating this dashboard routine")
 			}
-			if approveNotice && prev.NoticeBasis() != noticeBefore {
+			if approveNotice && prev.NoticeBasis() != old.NoticeBasis() {
 				sc.Mu.Unlock()
 				if checkStale {
 					return "", approvalops.ErrStale
@@ -2345,19 +2325,6 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	touchesRecurring := !hasOld || old.Repeat != RepeatOnce || candidate.Repeat != RepeatOnce
 	needsConsent := touchesRecurring && !isPurePause && !isDraftPage && !isNoOpEdit
 
-	if !needsConsent {
-		if runIf != nil && !unchangedRunIf {
-			approved, err := s.ApproveRoutineCheck(ctx, machine, self, runIf)
-			if err != nil {
-				return "", err
-			}
-			if !approved {
-				return "The owner did not approve the pre-run command. The routine was not changed.", nil
-			}
-		}
-		return commitRoutine(ctx, false)
-	}
-
 	action := recurringConsentCreate
 	var prevCopy *Task
 	var targetTitle string
@@ -2383,7 +2350,18 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		Previous:      prevCopy,
 		NewRunIf:      newRunIf,
 	}
-	if s.ownerExplicitlyRequestedRecurring(ctx, consentReq) {
+	// One server-side reading of this turn answers both cards below: a change the owner asked for in so many words
+	// (the check user_requested needs to skip the consent card) needs neither, and push "every" then records the
+	// low-distraction notice grant as an approved card would (applyRoutineArgs).
+	ownerAsked := (needsConsent || approveNotice) && s.ownerExplicitlyRequestedRecurring(ctx, consentReq)
+	if approveNotice && !ownerAsked {
+		if allowed, err := s.askBriefingNotice(ctx, machine, self, args, prevCopy); err != nil {
+			return "", err
+		} else if !allowed {
+			return "The owner did not approve the briefing notification. The routine was not changed.", nil
+		}
+	}
+	if !needsConsent || ownerAsked {
 		if newRunIf != nil {
 			approved, err := s.ApproveRoutineCheck(ctx, machine, self, runIf)
 			if err != nil {
@@ -2407,6 +2385,23 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	return s.confirmRecurringTask(ctx, consentReq, func(applyCtx context.Context, _ proto.Resolution) (string, error) {
 		return commitRoutine(applyCtx, true)
 	})
+}
+
+// askBriefingNotice asks the owner on a card whether a routine set to push "every" may send its briefing even in
+// low-distraction mode; prev is the saved routine an edit changes (nil for a new one).
+func (s *Component) askBriefingNotice(ctx context.Context, machine, self string, args json.RawMessage, prev *Task) (bool, error) {
+	proposal := args
+	if prev != nil {
+		proposal, _ = json.Marshal(map[string]any{"changes": args, "saved_title": prev.Title, "saved_prompt": prev.Prompt})
+	}
+	askedAt := time.Now().UTC()
+	answer, err := s.host.Ask(ctx, proto.Interaction{
+		ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
+		ToolName: "schedule_routine", ToolInput: proposal, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
+		Summary:   "Allow this routine to send its briefing even in low-distraction mode?",
+		CreatedAt: askedAt, ExpiresAt: askedAt.Add(s.host.SettingCardWait()),
+	})
+	return err == nil && answer.UserAllowed(), err
 }
 
 var launcherName = lazyre.New(`^[A-Za-z_][A-Za-z0-9_-]*$`)
@@ -2687,7 +2682,7 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 	if err != nil {
 		return // this turn is skipped: a task run now could not be marked as run
 	}
-	// A run that goes into a conversation the owner is talking in waits (relay_presence.go runHold): it stays due,
+	// A run that goes into a conversation the owner is talking in waits (relay_drain.go runHold): it stays due,
 	// nothing of it is consumed or recorded, and nextDue looks again when the hold ends.
 	held := map[string]time.Time{}
 	busyHeldActive := map[string]struct{}{}
@@ -3112,6 +3107,9 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	loc, kb := c.host.Location(ctx), c.host.KbReady(ctx)
 	run := ScheduleRun{Kind: t.Kind(), RefID: t.ID, Title: t.Label(), Due: due.UTC(), At: time.Now().UTC(), Manual: manual, Status: RunOK,
 		Retried: retried, Of: now.UTC(), transientAttempt: transientAttempt}
+	if t.Repeat == RepeatOnce {
+		run.TodoID = t.TodoID
+	}
 	if !c.sched.Begin(t.ID) { // the same task is being sent right now ("Run now" as it came due)
 		if t.TodoID != "" && t.Repeat != RepeatOnce {
 			run.TodoProgress = &ScheduleTodoAssessment{TodoID: t.TodoID, State: "pending"}
@@ -3270,8 +3268,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			if err == nil {
 				c.NoteRound(m.ID, t.SessionID, t.ID, t.RunGrantBasis, time.Now(), briefingSnapshot) // before it is sent: its turn may plan at once (schedule_grant.go)
 				c.host.ClearConversationOriginDevice(t.SessionID)
-				before, beforeOK := c.lastItemID(ctx, t.MachineID, t.SessionID)
-				dispatch.baseline = scheduledrun.NewBaseline(before, beforeOK)
+				dispatch.baseline = c.scheduledRunBaseline(ctx, t.MachineID, t.SessionID)
 				if err = c.host.Call(ctx, m.ID, assistantwire.DeviceAssistantSend, params, nil); err != nil {
 					c.EndRound(m.ID, t.SessionID, t.ID)
 				}
@@ -3367,8 +3364,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			preparationFailed := err != nil // no task text has been sent while building the model parameters
 			if err == nil {
 				c.NoteRound(m.ID, t.RunSessionID, t.ID, t.RunGrantBasis, time.Now(), briefingSnapshot)
-				before, beforeOK := c.lastItemID(ctx, t.RunMachineID, t.RunSessionID)
-				dispatch.baseline = scheduledrun.NewBaseline(before, beforeOK)
+				dispatch.baseline = c.scheduledRunBaseline(ctx, t.RunMachineID, t.RunSessionID)
 				if err = c.ResumeOwn(ctx, m.ID, t.RunSessionID, params, t.PromptSelections); err != nil {
 					c.EndRound(m.ID, t.RunSessionID, t.ID)
 				}
@@ -3598,7 +3594,19 @@ func (c *Component) stateWithoutManagerCards(machine, id string) (state string, 
 // that is only still working is not told (it ends by itself) and clears the mark, as does one no longer waiting. A
 // muted conversation is not pushed. A quiet task (pushesOnlyAsked) is pushed all the same, as its failed runs are
 // (run_failed): this says it did not run, not what it found.
+//
+// TellWaitingSkip is the run-id-less entry point for callers that do not know the skipped run's id; the log then infers
+// the run by session/time, which cannot see RunSkipped (RunForSession excludes it) and can attach the notice to the
+// previous run. Production skip paths use TellWaitingSkipRun with the recorded ScheduleRun.ID.
 func (s *Component) TellWaitingSkip(ctx context.Context, t Task, m assistantwire.Device) {
+	s.TellWaitingSkipRun(ctx, t, m, "")
+}
+
+// TellWaitingSkipRun is TellWaitingSkip carrying the exact ScheduleRun.ID of the skipped occurrence. The id is pushed
+// through to the notification record so it displays the skipped run (status skipped), never the earlier run the
+// session/time inference would pick. The notification id is deterministic per run so a redelivered or retried tell for
+// the same occurrence updates one record instead of duplicating it. An empty runID keeps the legacy random id.
+func (s *Component) TellWaitingSkipRun(ctx context.Context, t Task, m assistantwire.Device, runID string) {
 	if t.PageID != "" {
 		s.host.PageStatusChanged(t.PageID)
 		return
@@ -3632,16 +3640,32 @@ func (s *Component) TellWaitingSkip(ctx context.Context, t Task, m assistantwire
 	}
 	skipTitle := i18n.T(l, "assistant-schedule.waiting_skipped", i18n.Args{"name": name})
 	skipBody := i18n.T(l, "assistant-schedule.waiting_skipped_body")
-	notifID := "ntf_" + randomHex(8)
+	notifID := waitingSkipNotifID(runID)
 	_ = s.host.PushRoutine(ctx, cardScheduleSkipped, assistantwire.Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
-		Title: skipTitle, Body: skipBody}, t.ID, name, "", assistantwire.NotificationRunStatusSkipped, t.Space, true) // the task's own space: "" is the main one
+		Title: skipTitle, Body: skipBody}, t.ID, name, runID, assistantwire.NotificationRunStatusSkipped, t.Space, true) // the task's own space: "" is the main one
+}
+
+// waitingSkipNotifID derives the deterministic notification id for one skipped run. Run ids are unique per recorded
+// occurrence, so the digest names that occurrence; a run without an id keeps the per-push random id of the legacy path.
+func waitingSkipNotifID(runID string) string {
+	if runID == "" {
+		return "ntf_" + randomHex(8)
+	}
+	sum := sha256.Sum256([]byte("schedule-waiting-skip:" + runID))
+	return "ntf_skip_" + hex.EncodeToString(sum[:12])
 }
 
 func (c *Component) SkipRun(run ScheduleRun, why error) error {
+	_, err := c.SkipRunID(run, why)
+	return err
+}
+
+// SkipRunID records the skip and returns the persisted ScheduleRun.ID, including the id RecordRun assigns when the
+// caller left it empty, so a follow-up notice can attach to exactly this skipped run.
+func (c *Component) SkipRunID(run ScheduleRun, why error) (string, error) {
 	run.Status, run.Error = RunSkipped, i18n.Localize(why, c.host.Lang(context.Background())) // the history keeps it in the user's language
 	run.NotReady = errors.Is(why, c.host.ErrNotReady())
-	c.RecordRun(run)
-	return why
+	return c.RecordRun(run), why
 }
 
 const RunWatchTimeout = 30 * time.Minute
@@ -3686,7 +3710,7 @@ func (c *Component) startScheduledRunTracked(run ScheduleRun, t Task, m *assista
 		if dispatch.waitID != "" {
 			dispatch.watching = true
 			wctx, cancel := context.WithTimeout(db.Background(context.Background()), 5*time.Second)
-			if err := c.markScheduledDispatchWatching(wctx, dispatch.waitID, dispatch.token, run, m.Name, t.promptRunID, t.QuietOK, t.StateRunKey, t.StateNote.Rev()); err != nil {
+			if err := c.markScheduledDispatchWatching(wctx, dispatch.waitID, dispatch.token, run, m.Name, t.promptRunID, t.QuietOK, t.StateRunKey, t.StateNote.Rev(), dispatch.baseline); err != nil {
 				c.host.Logf("mark scheduled dispatch %s watching: %v", dispatch.waitID, err)
 			}
 			cancel()
@@ -4219,6 +4243,19 @@ func (c *Component) lastItemID(ctx context.Context, machine, sid string) (string
 	return it.ID, ok
 }
 
+// scheduledRunBaseline fingerprints both transcript position and retained error before the prompt is sent. The error
+// evidence travels with the durable dispatch so a rebuilt watch does not have to guess whether the first error it sees
+// is old or a fast failure of the new turn.
+func (c *Component) scheduledRunBaseline(ctx context.Context, machine, sid string) scheduledrun.Baseline {
+	before, beforeOK := c.lastItemID(ctx, machine, sid)
+	var beforeError *string
+	if session, ok := c.ownSession(ctx, machine, sid); ok {
+		beforeError = new(string)
+		*beforeError = session.TurnError
+	}
+	return scheduledrun.NewBaseline(before, beforeOK, beforeError)
+}
+
 // stillEnded: the turn read as items is still where the conversation stands, idle with the same last item. Asked
 // right before a run is failed as silent: a turn that went on meanwhile (the model was slow to its first token) is
 // not failed, its task not run again over it.
@@ -4267,10 +4304,12 @@ var apiErrorMarkers = assistantwire.APIErrorMarkers
 // CutOff: an agent's answer is the model API error that ended its turn.
 func CutOff(answer string) bool { return assistantwire.CutOff(answer) }
 
-// ApiErrorText: what Claude Code answers when the model call itself failed (an error card in the app).
+// ApiErrorText: what Claude Code answers when the model call itself failed (an error card in the app). Only a marker
+// at the start of the answer is the runtime's own error; a report that quotes or discusses one is ordinary prose.
 func ApiErrorText(text string) bool {
+	text = strings.TrimSpace(text)
 	for _, marker := range apiErrorMarkers {
-		if strings.Contains(text, marker) {
+		if strings.HasPrefix(text, marker) {
 			return true
 		}
 	}

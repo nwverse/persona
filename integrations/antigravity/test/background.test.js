@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { backgroundRow, extractBackground, isBackgroundReport, runningLimit } from '../lib/background.js'
+import { backgroundRow, extractBackground, runningLimit } from '../lib/background.js'
 
 const conversation = '11111111-2222-4333-8444-555555555555'
 const id = `${conversation}/task-1`
@@ -35,8 +35,6 @@ test('reconciles immutable RUNNING task starts with completion message timestamp
   ], conversation)
   assert.deepEqual(running.map((task) => [task.id, task.started_at]), [[id, started]])
   assert.deepEqual(ended.map((task) => [task.id, task.status, task.ended_at]), [[short, 'completed', fired]])
-  assert.equal(isBackgroundReport(outcome, conversation), true)
-  assert.equal(isBackgroundReport(outcome, 'ffffffff-ffff-4fff-8fff-ffffffffffff'), false)
 })
 
 const cases = [

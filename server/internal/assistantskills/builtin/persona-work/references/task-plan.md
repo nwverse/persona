@@ -2,6 +2,8 @@
 
 Use `task_plan(tasks, supervisor?, wait_seconds?)` within Persona's approval and supervision flow. If planning is unavailable or refused, report the blocker and keep the request pending.
 
+When the matter is unclear, call `task_plan` with the proposed tasks and `preview_parents: true`. The receipt lists possible matter roots and their evidence. Check scope before dispatch. Use `continues` and `continues_why` for the original delivery, `part_of` for a new separately accepted delivery under the same matter, and `after` only for a prerequisite. For independent work, leave `part_of` unset. If the duplicate guard finds separate work with a shared reference, explain the scope difference using `distinct_from`. Dispatch with a second call that omits `preview_parents`.
+
 ## Before planning
 
 - Check machines, existing Agents and the owner's preferences. Use the owner's repository URL or path when given, and resolve `machine` and `cwd` separately from bindings.
@@ -41,6 +43,7 @@ Use `task_plan(tasks, supervisor?, wait_seconds?)` within Persona's approval and
 ## Brief and completion
 
 - `title` names the deliverable. `prompt` holds the goal, bounds and new facts, and the manager adds project context, criteria and rules. `context` holds extra facts outside project background. `skip_project_memory: true` leaves project and direction memory out of the prompt.
+- `agent_notes`: project or topic note slugs whose full text joins the Agent's first message when the owner has turned on `assistant.agent_notes_dispatch`, within that block's byte budget; with the switch off it adds nothing.
 - Writable tasks need `done_when` (up to 6 checkable results, shared with the Agent; ignored with `continues`). Read-only tasks need `goal`; a writable task's goal defaults to its title.
 - `out_of_bounds`: optional forbidden actions or areas, one per entry (up to 6).
 - `completion_mode` (new task): `inherit` uses the assistant settings, `draft` is a draft artifact, `ready` is ready for review, `landed` is merged or published, `verified` is confirmed live.

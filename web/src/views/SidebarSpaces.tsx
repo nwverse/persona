@@ -14,6 +14,8 @@ import { CURRENT_ROW, GroupCount, Section, type GoFn, type RegFn } from "./Sideb
 import { NavRow, SessionRow } from "./SidebarRows";
 import { useSpaceConversations } from "./spaces/conversations";
 
+import { NAV_SIDEBAR_SPACES } from "./sidebar-placements";
+
 const SpaceMdEditor = lazy(() => import("./spaces/SpaceMdEditor").then((m) => ({ default: m.SpaceMdEditor })));
 
 const SPACE_CHATS_INITIAL = 5;
@@ -33,7 +35,7 @@ export function SidebarSpaces({ route, reg, hover, activeKey, go }: { route: Rou
 
   const newSpaceRoute: Route = { name: "track-new" };
   return (
-    <>
+    <div data-ui-placement={NAV_SIDEBAR_SPACES}>
       <Section
         top
         title={t("sidebar.spaces")}
@@ -75,7 +77,7 @@ export function SidebarSpaces({ route, reg, hover, activeKey, go }: { route: Rou
           <SpaceMdEditor open slug={editingSlug} onClose={() => setEditingSlug(null)} />
         </Suspense>
       )}
-    </>
+    </div>
   );
 }
 

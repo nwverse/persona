@@ -66,24 +66,24 @@ type sessionState struct {
 	Pane                   string   `json:"pane,omitempty"`
 	// PersonaTab reports that Pane was opened by Persona itself (not adopted via Run Agent Here), so a herdr restart
 	// that drops pane metadata tokens can safely restore persona_tab while the Agent is live there.
-	PersonaTab              bool                          `json:"persona_tab,omitempty"`
-	Launcher                string                        `json:"launcher"`
-	Model                   string                        `json:"model,omitempty"`
-	ModelFingerprint        string                        `json:"model_fingerprint,omitempty"`
-	ModelEffort             string                        `json:"model_effort,omitempty"`
-	CodexStartTier          string                        `json:"codex_start_tier,omitempty"`
-	ModelFromRecovery       bool                          `json:"model_from_recovery,omitempty"` // Model came from automatic recovery, not an explicit pick (#15622)
-	TaskExecution           bool                          `json:"task_execution,omitempty"`      // the last Assistant input used strict scheduled execution
-	RuntimeAssistant        bool                          `json:"runtime_assistant,omitempty"`   // the node started or addressed it as an assistant conversation
-	Origin                  string                        `json:"origin,omitempty"`              // manager-recorded conversation source, for model-call authorization
-	OriginKnown             bool                          `json:"origin_known,omitempty"`        // manager explicitly decided origin; false on pre-upgrade records
-	ConfigDir               string                        `json:"config_dir,omitempty"`
-	Cwd                     string                        `json:"cwd"`
-	TaskID                  string                        `json:"task_id,omitempty"`
-	WorkspaceID             string                        `json:"workspace_id,omitempty"`
-	WorkspaceHost           string                        `json:"workspace_host,omitempty"`
-	WorkspaceLabel          string                        `json:"workspace_label,omitempty"`
-	IsMain                  bool                          `json:"is_main,omitempty"`
+	PersonaTab        bool   `json:"persona_tab,omitempty"`
+	Launcher          string `json:"launcher"`
+	Model             string `json:"model,omitempty"`
+	ModelFingerprint  string `json:"model_fingerprint,omitempty"`
+	ModelEffort       string `json:"model_effort,omitempty"`
+	CodexStartTier    string `json:"codex_start_tier,omitempty"`
+	ModelFromRecovery bool   `json:"model_from_recovery,omitempty"` // Model came from automatic recovery, not an explicit pick (#15622)
+	TaskExecution     bool   `json:"task_execution,omitempty"`      // the last Assistant input used strict scheduled execution
+	RuntimeAssistant  bool   `json:"runtime_assistant,omitempty"`   // the node started or addressed it as an assistant conversation
+	Origin            string `json:"origin,omitempty"`              // manager-recorded conversation source, for model-call authorization
+	OriginKnown       bool   `json:"origin_known,omitempty"`        // manager explicitly decided origin; false on pre-upgrade records
+	ConfigDir         string `json:"config_dir,omitempty"`
+	Cwd               string `json:"cwd"`
+	TaskID            string `json:"task_id,omitempty"`
+	WorkspaceID       string `json:"workspace_id,omitempty"`
+	WorkspaceHost     string `json:"workspace_host,omitempty"`
+	WorkspaceLabel    string `json:"workspace_label,omitempty"`
+	IsMain            bool   `json:"is_main,omitempty"`
 	// IsLeader attests the conversation is a current direction lead (assistant.leaders) as the
 	// manager decides, symmetric with IsMain. It gates the manager's idle/turn-end compaction
 	// state on the node; a request that merely carries an idle_compaction policy cannot set it.
@@ -170,6 +170,9 @@ type sessionState struct {
 	// GuestKind is a guest conversation's kind: "" for an extension's, guestMeeting for a meeting's room
 	// (assistant_guest.go), whose every process loads none of the owner's setup either.
 	GuestKind string `json:"guest_kind,omitempty"`
+	// GuestWebRead records whether a meeting room guest was explicitly granted WebFetch in addition to
+	// WebSearch by the hub. Absent or false keeps meeting rooms on WebSearch only.
+	GuestWebRead *bool `json:"guest_web_read,omitempty"`
 	// GuestRoomID records the deterministic new_session_id pre-registered by the manager for a meeting room running
 	// on a guest-isolated runtime under a runtime-owned session ID, so MCP calls resolve the room from turn 1.
 	GuestRoomID string `json:"guest_room_id,omitempty"`
@@ -912,6 +915,10 @@ func (s *stateFile) put(id string, v sessionState) bool {
 			v.GuestKind = k
 		} else if old.GuestKind != "" {
 			v.GuestKind = old.GuestKind
+		}
+		if old.GuestWebRead != nil {
+			wr := *old.GuestWebRead
+			v.GuestWebRead = &wr
 		}
 		if old.GuestRoomID != "" {
 			v.GuestRoomID = old.GuestRoomID

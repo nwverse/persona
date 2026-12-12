@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
 import { adminCatalog } from "./catalog";
-import { addUsageSource, attributeSessionOwner, bindManagerOwner, createOwnerSubject, editUsageSource, enrollDeviceOwner, getAdminSessions, getDeviceOwner, getManagerOwner, getOwnerSubjects, getOwnerSubjectsOverview, getUsageSources, inspectSessionOwnership, removeUsageSource, renameOwnerSubject, revokeAdminShare, saveUsageSettings, testUsageSource, unbindManagerOwner, addLinkMachine, addServiceMachine, adminApi, AdminError, errorText, handleLoginRequired, getExtensions, getMarkets, installExtension, linkPair, previewExtension, repairConnector, resetExtensionRoot, setCenter, setCsrf, setTransport, uninstallExtension, uploadExtension, withdrawDeviceOwner } from "./api";
+import { addUsageSource, attributeSessionOwner, bindManagerOwner, createOwnerSubject, editUsageSource, enrollDeviceOwner, getAdminManagers, getAdminSessions, getDeviceOwner, getManagerOwner, getOwnerSubjects, getOwnerSubjectsOverview, getUsageSources, inspectSessionOwnership, removeUsageSource, renameOwnerSubject, revokeAdminShare, saveUsageSettings, testUsageSource, unbindManagerOwner, addLinkMachine, addServiceMachine, adminApi, AdminError, errorText, handleLoginRequired, getExtensions, getMarkets, installExtension, linkPair, previewExtension, repairConnector, resetExtensionRoot, setCenter, setCsrf, setTransport, uninstallExtension, uploadExtension, withdrawDeviceOwner } from "./api";
 
 type Call = { url: string; init: RequestInit };
 
@@ -175,6 +175,44 @@ describe("extensions", () => {
     expect((await getExtensions()).extensions.map((e) => e.id)).toEqual(["b"]);
     expect((await getMarkets()).map((m) => m.extensions)).toEqual([2]);
     expect(calls.map((c) => c.url)).toEqual(["/api/v1/admin/extensions", "/api/v1/admin/plugins", "/api/v1/admin/plugins/-/markets"]);
+  });
+
+  it("loads the admin assistant roster and degrades cleanly on older hubs returning 404", async () => {
+    setCsrf("tok");
+    const calls = stub(200, {
+      managers: [{ id: "assistant", name: "Persona", online: true, default: true, builtin: true }],
+      default: "assistant",
+    });
+    expect(await getAdminManagers()).toEqual({
+      managers: [{ id: "assistant", name: "Persona", online: true, default: true, builtin: true }],
+      default: "assistant",
+    });
+    expect(calls[0].url).toBe("/api/v1/admin/managers");
+    expect(calls[0].init.method).toBe("GET");
+    const headers = calls[0].init.headers as Record<string, string>;
+    expect(headers["X-Persona-Manager"]).toBeUndefined();
+    expect(headers["X-Persona-CSRF"]).toBeUndefined();
+
+    stub(404, { error: "not found" });
+    expect(await getAdminManagers()).toBeNull();
+
+    stub(503, { error: "store unavailable" });
+    await expect(getAdminManagers()).rejects.toMatchObject({ status: 503 });
+  });
+
+  it.each([
+    { lang: "en", offline: "currently offline", unknown: "No assistant with this ID", invalid: "isn't valid" },
+    { lang: "zh-Hans", offline: "当前离线", unknown: "找不到该助手", invalid: "助手参数无效" },
+    { lang: "ja", offline: "オフラインです", unknown: "アシスタントが見つかりません", invalid: "アシスタント指定が正しくありません" },
+  ])("maps assistant routing error codes to plain language in $lang", async ({ lang, offline, unknown, invalid }) => {
+    await initI18n(lang, adminCatalog);
+    try {
+      expect(errorText(new AdminError(503, "raw", { code: "assistant_offline" }))).toContain(offline);
+      expect(errorText(new AdminError(404, "raw", { code: "no_manager" }))).toContain(unknown);
+      expect(errorText(new AdminError(400, "raw", { code: "invalid_manager" }))).toContain(invalid);
+    } finally {
+      await initI18n("zh-Hans", adminCatalog);
+    }
   });
 });
 

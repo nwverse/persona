@@ -39,7 +39,7 @@ public struct UIPlacementHello: Decodable, Sendable {
     }
 }
 
-/// Per-pairing placement state for one native region. The last good projection stays usable for the same
+/// Per-pairing placement state for the regions owned by one layout. The last good projection stays usable for the same
 /// owner while it is offline. Editing requires both a current snapshot and a writer for that pairing.
 @MainActor @Observable
 public final class UIPlacementReader {
@@ -81,16 +81,28 @@ public final class UIPlacementReader {
         }
     }
 
-    public private(set) var projection: UIPlacementProjection?
+    public var projection: UIPlacementProjection? { projection(in: defaultRegion) }
+    private var projections: [UIPlacementRegionID: UIPlacementProjection] = [:]
     @ObservationIgnored public var onProjectionChanged: (() -> Void)?
     @ObservationIgnored public var onEditorChanged: (() -> Void)?
+    private var hasCurrentProjection = false
     private var status: Status = .loading {
-        didSet { if oldValue != status { onEditorChanged?() } }
+        didSet {
+            switch status {
+            case .legacyHub, .unavailable, .readOnly:
+                if hasCurrentProjection { hasCurrentProjection = false }
+            case .ready:
+                if !hasCurrentProjection { hasCurrentProjection = true }
+            case .loading, .saving:
+                break
+            }
+            if oldValue != status { onEditorChanged?() }
+        }
     }
     private var feedback: Feedback? {
         didSet { if oldValue != feedback { onEditorChanged?() } }
     }
-    private var entries: [UIPlacementID: UIPlacementProjection.EditEntry] = [:]
+    private var entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]] = [:]
     @ObservationIgnored private var owner: UIPlacementOwnerRef?
     @ObservationIgnored private var document: Document?
     @ObservationIgnored private var read: Read?
@@ -102,11 +114,26 @@ public final class UIPlacementReader {
     @ObservationIgnored private var pendingRevision: UIPlacementRevision?
     @ObservationIgnored private var readAfterSave = false
     private let scope: AppleUIPlacementScope
-    private let region: UIPlacementRegion
+    private let defaultRegion: UIPlacementRegionID
+    private let regions: [UIPlacementRegion]
 
-    public init(scope: AppleUIPlacementScope, region: UIPlacementRegion) {
+    public convenience init(scope: AppleUIPlacementScope, region: UIPlacementRegion) {
+        self.init(scope: scope, region: region, additionalRegions: [])
+    }
+
+    public init(scope: AppleUIPlacementScope, region: UIPlacementRegion, additionalRegions: [UIPlacementRegion]) {
         self.scope = scope
-        self.region = region
+        defaultRegion = region.id
+        regions = [region] + additionalRegions
+    }
+
+    public func projection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
+        projections[region]
+    }
+
+    /// A surface that falls back to native placement when editing is unavailable can use the current projection.
+    public func currentProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
+        hasCurrentProjection ? projection(in: region) : nil
     }
 
     @discardableResult
@@ -168,14 +195,20 @@ public final class UIPlacementReader {
         readAfterSave = false
         feedback = nil
         install(nil)
+        if hasCurrentProjection { hasCurrentProjection = false }
         status = .loading
     }
 
-    public func editor(for id: UIPlacementID? = nil) -> Editor {
-        let entry = id.flatMap { entries[$0] }
-        return Editor(status: status == .ready && (write == nil || (id != nil && entry == nil)) ? .readOnly : status,
-                      visibility: id.flatMap { projection?.visibility(of: $0) },
-                      hasOverride: entry?.hasOverride == true,
+    public func editor(for id: UIPlacementID? = nil, in region: UIPlacementRegionID? = nil) -> Editor {
+        let region = region ?? defaultRegion
+        let editable = entries[region]
+        let entry = id.flatMap { editable?[$0] }
+        let isOrdered = regions.contains { $0.id == region && !$0.defaultOrder.isEmpty }
+        let unavailable = id != nil ? entry == nil : isOrdered && editable?.isEmpty != false
+        return Editor(status: status == .ready && (write == nil || unavailable) ? .readOnly : status,
+                      visibility: id.flatMap { projection(in: region)?.visibility(of: $0) },
+                      hasOverride: id == nil ? editable?.values.contains { $0.hasOverride || $0.hasOrderOverride } == true
+                          : entry?.hasOverride == true,
                       canRetry: status == .unavailable && canRead,
                       feedback: feedback)
     }
@@ -192,30 +225,75 @@ public final class UIPlacementReader {
         if status == .saving { readAfterSave = true } else { reread() }
     }
 
-    public func edit(_ edit: Edit, entry id: UIPlacementID) async {
-        guard status == .ready, let write, let read, let document, let entry = entries[id] else { return }
-        let layout = document.layout
-        let target = UIPlacementTarget(scope: UIPlacementScope(scope.rawValue), regionId: region.id, id: id)
+    public func edit(_ edit: Edit, entry id: UIPlacementID, in region: UIPlacementRegionID? = nil) async {
+        guard status == .ready, let document,
+              let region = regions.first(where: { $0.id == region ?? defaultRegion }),
+              let entry = entries[region.id]?[id] else { return }
+        let target = target(id, in: region.id)
         let operations: [UIPlacementOp]
         switch edit {
         case .setVisibility(let visibility):
-            guard UIPlacementVisibility.all.contains(visibility) else { return }
-            var batch: [UIPlacementOp] = []
-            if entry.requiresAdoption {
-                batch.append(.adoptRecommendation(UIPlacementAdoptRecommendation(
-                    revision: layout.revision, recommendationDigest: document.recommendation.digest,
-                    confirmed: [UIPlacementConfirmation(target: target, leaf: .binding)]
-                )))
-            }
-            batch.append(.setVisibility(UIPlacementSetVisibility(target: target, visibility: visibility)))
-            operations = batch
+            guard !region.protectedEntries.contains(id), UIPlacementVisibility.all.contains(visibility) else { return }
+            operations = adoption(in: region, editing: id, document: document)
+                + [.setVisibility(UIPlacementSetVisibility(target: target, visibility: visibility))]
         case .restoreDefault:
             guard entry.hasOverride else { return }
             operations = [.clearOverride(UIPlacementClearOverride(target: target, leaf: .visibility))]
         }
 
+        await apply(operations)
+    }
+
+    public func moveBefore(_ id: UIPlacementID, before anchor: UIPlacementID, in region: UIPlacementRegionID) async {
+        guard status == .ready, let document, id != anchor,
+              let registration = regions.first(where: { $0.id == region }), !registration.defaultOrder.isEmpty,
+              entries[region]?[id] != nil, entries[region]?[anchor] != nil else { return }
+        await apply(adoption(in: registration, editing: id, document: document)
+            + [.moveBefore(UIPlacementMoveBefore(target: target(id, in: region), beforeId: anchor))])
+    }
+
+    private func adoption(in region: UIPlacementRegion, editing id: UIPlacementID, document: Document) -> [UIPlacementOp] {
+        let ids = region.defaultOrder.isEmpty ? [id] : region.defaultOrder
+        let missing = ids.filter { entries[region.id]?[$0]?.requiresAdoption == true }
+        guard !missing.isEmpty else { return [] }
+        // Adopt the ordered region together. New IDs receive their recommended positions while existing IDs
+        // keep the order already accepted by this device or inherited from a broader scope.
+        let bindings = missing.map { UIPlacementConfirmation(target: target($0, in: region.id), leaf: .binding) }
+        let order = region.defaultOrder.filter { entries[region.id]?[$0]?.requiresOrderAdoption == true }
+            .map { UIPlacementConfirmation(target: target($0, in: region.id), leaf: .order) }
+        return [.adoptRecommendation(UIPlacementAdoptRecommendation(
+            revision: document.layout.revision, recommendationDigest: document.recommendation.digest, confirmed: bindings + order
+        ))]
+    }
+
+    private func target(_ id: UIPlacementID, in region: UIPlacementRegionID) -> UIPlacementTarget {
+        UIPlacementTarget(scope: UIPlacementScope(scope.rawValue), regionId: region, id: id)
+    }
+
+    /// Clears this device's choices while preserving the accepted bindings and the other scopes.
+    public func restoreDefaults(in region: UIPlacementRegionID) async {
+        guard status == .ready, let entries = entries[region] else { return }
         let generation = self.generation
-        let patch = UIPlacementPatch(owner: layout.owner, revision: layout.revision, operations: operations)
+        let operations: [UIPlacementOp] = entries.keys.sorted { $0.rawValue < $1.rawValue }.flatMap { id in
+            let entry = entries[id]
+            let target = target(id, in: region)
+            var result: [UIPlacementOp] = []
+            if entry?.hasOverride == true { result.append(.clearOverride(.init(target: target, leaf: .visibility))) }
+            if entry?.hasOrderOverride == true { result.append(.clearOverride(.init(target: target, leaf: .order))) }
+            return result
+        }
+        // The protocol accepts 64 operations per PATCH. Saved prompt libraries may be larger.
+        let limit = 64
+        for start in stride(from: 0, to: operations.count, by: limit) {
+            await apply(Array(operations[start..<min(start + limit, operations.count)]))
+            guard self.generation == generation, status == .ready, feedback == nil else { return }
+        }
+    }
+
+    private func apply(_ operations: [UIPlacementOp]) async {
+        guard !operations.isEmpty, status == .ready, let write, let read, let document else { return }
+        let generation = self.generation
+        let patch = UIPlacementPatch(owner: document.layout.owner, revision: document.layout.revision, operations: operations)
         feedback = nil
         status = .saving
         let task = Task {
@@ -300,9 +378,9 @@ public final class UIPlacementReader {
     private func install(_ answer: Snapshot?) {
         document = answer?.document
         entries = answer?.entries ?? [:]
-        let value = answer?.projection
-        guard value != projection else { return }
-        projection = value
+        let value = answer?.projections ?? [:]
+        guard value != projections else { return }
+        projections = value
         onProjectionChanged?()
     }
 
@@ -313,18 +391,18 @@ public final class UIPlacementReader {
 
     private struct Snapshot: Sendable {
         let document: Document
-        let projection: UIPlacementProjection
-        let entries: [UIPlacementID: UIPlacementProjection.EditEntry]
+        let projections: [UIPlacementRegionID: UIPlacementProjection]
+        let entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]]
     }
 
     private func snapshot(_ data: Data, for owner: UIPlacementOwnerRef,
                           using recommendation: UIPlacementRecommendation? = nil) async throws -> Snapshot {
-        try await Self.decode(data, for: owner, using: recommendation, scope: scope, region: region)
+        try await Self.decode(data, for: owner, using: recommendation, scope: scope, regions: regions)
     }
 
     @concurrent private static func decode(_ data: Data, for owner: UIPlacementOwnerRef,
                                            using recommendation: UIPlacementRecommendation?, scope: AppleUIPlacementScope,
-                                           region: UIPlacementRegion) async throws -> Snapshot {
+                                           regions: [UIPlacementRegion]) async throws -> Snapshot {
         let document: Document
         if let recommendation {
             let receipt = try JSON.decoder.decode(UIPlacementReceipt.self, from: data)
@@ -335,10 +413,14 @@ public final class UIPlacementReader {
         guard document.layout.owner == owner, !document.layout.revision.rawValue.isEmpty else {
             throw CocoaError(.coderInvalidValue)
         }
-        let projection = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
-                                               scope: scope, region: region)
-        let entries = UIPlacementProjection.editEntries(layout: document.layout, recommendation: document.recommendation,
-                                                        scope: scope, region: region)
-        return Snapshot(document: document, projection: projection, entries: entries)
+        var projections: [UIPlacementRegionID: UIPlacementProjection] = [:]
+        var entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]] = [:]
+        for region in regions {
+            projections[region.id] = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
+                                                           scope: scope, region: region)
+            entries[region.id] = UIPlacementProjection.editEntries(layout: document.layout, recommendation: document.recommendation,
+                                                                  scope: scope, region: region)
+        }
+        return Snapshot(document: document, projections: projections, entries: entries)
     }
 }

@@ -10,6 +10,94 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestCanonicalUserCheckUsesCalmFinishedPlacement(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	reviewed := now.Add(-72 * time.Hour)
+	canonical := &assistantwire.TodoDisplayState{Section: "pending_review", Lifecycle: "open", ExecutionState: "needs_review"}
+	f := Facts{
+		ID: "todo_user_check", Title: "Finished research", CreatedAt: reviewed.Add(-time.Hour), UpdatedAt: reviewed,
+		Canonical: canonical,
+		Supervision: &Supervision{Supervisor: "conv_lead", State: reviewUserCheck, UpdatedAt: reviewed,
+			Reviews: []Review{{At: reviewed, Verdict: reviewAccepted}}},
+		Ask:      &Ask{Verdict: "Please verify", AskedAt: reviewed.Add(time.Minute)},
+		Agents:   []Agent{{MachineID: "computer", SessionID: "worker"}},
+		Sessions: []proto.Session{{MachineID: "computer", SessionID: "worker", Status: proto.StatusInterrupted, State: "unknown"}},
+	}
+	assertCalm := func(v assistantwire.TodoSummary) {
+		t.Helper()
+		if v.Phase != assistantwire.TodoPhaseReady || v.Section != assistantwire.TodoListSectionJustFinished ||
+			v.Reason != assistantwire.TodoReasonFinishedUnseen {
+			t.Fatalf("user_check view = %+v, want calm just-finished verification", v)
+		}
+		if counts := Counts([]Facts{f}, []assistantwire.TodoSummary{v}); counts.NeedsYou != 0 || counts.InProgress != 0 {
+			t.Fatalf("user_check counts = %+v, want no needs-you or in-progress work", counts)
+		}
+	}
+	assertCalm(View(f, now))
+
+	// The accepted review itself is sufficient when the older row has no separate verification ask, including
+	// the legacy non-canonical projection (a deliberate extension of the existing ask-based finished placement).
+	f.Ask = nil
+	assertCalm(View(f, now))
+	legacy := f
+	legacy.Canonical = nil
+	assertCalm(View(legacy, now))
+
+	// A recent sighting stays in Just finished with the same 24-hour transition deadline as every other
+	// finished-recent row; push and stale-list readers depend on NextChangeAt.
+	recentSeen := now.Add(-2 * time.Hour)
+	f.SeenAt = &recentSeen
+	if v := View(f, now); v.Reason != assistantwire.TodoReasonFinishedRecent ||
+		!v.NextChangeAt.Equal(recentSeen.Add(justFinishedFor)) {
+		t.Fatalf("recently seen user_check view = %+v, want finished_recent with 24h deadline", v)
+	}
+	if p := place(&f, now); p.boardSection != "pending_review" {
+		t.Fatalf("just-finished user_check board section = %q, want pending_review", p.boardSection)
+	}
+
+	// Once the finished work has been seen for more than a day, it becomes a calm item to tick, not running work.
+	seen := reviewed.Add(2 * time.Hour)
+	f.SeenAt = &seen
+	if v := View(f, now); v.Phase != assistantwire.TodoPhaseTodo || v.Section != assistantwire.TodoListSectionTodo ||
+		v.Reason != assistantwire.TodoReasonFinishedSeen {
+		t.Fatalf("seen user_check view = %+v, want finished-seen to-do", v)
+	}
+	if p := place(&f, now); p.boardSection != "todo" {
+		t.Fatalf("finished-seen user_check board section = %q, want todo", p.boardSection)
+	}
+
+	// Step totals survive the early placement return.
+	closedAt := reviewed.Add(time.Hour)
+	withSteps := f
+	withSteps.Steps = []Facts{{ID: "todo_child", CreatedAt: reviewed, DoneAt: &closedAt}}
+	if v := View(withSteps, now); v.Steps == nil || v.Steps.Total != 1 || v.Steps.Done != 1 {
+		t.Fatalf("user_check steps = %+v, want 1/1", v.Steps)
+	}
+
+	// Supervisor review is not personal verification and keeps the established pending-review projection.
+	pending := f
+	pending.Supervision = &Supervision{Supervisor: "conv_lead", State: reviewPending, UpdatedAt: reviewed}
+	if v := View(pending, now); v.Phase != assistantwire.TodoPhaseWorking || v.Section != assistantwire.TodoListSectionWorking ||
+		v.Reason != assistantwire.TodoReasonPersonaWorking {
+		t.Fatalf("supervisor pending_review view = %+v, want unchanged working projection", v)
+	}
+
+	// A genuinely active later run is not hidden by an older personal-verification review.
+	active := f
+	active.Sessions = []proto.Session{{MachineID: "computer", SessionID: "worker", Status: proto.StatusWorking, State: proto.StateWorking}}
+	if v := View(active, now); v.Section != assistantwire.TodoListSectionWorking || v.Reason != assistantwire.TodoReasonPersonaWorking ||
+		v.Line == nil || !v.Line.HasKey(assistantwire.TodoLineKeyPersonaWorking) {
+		t.Fatalf("active later work was hidden by user_check: %+v", v)
+	}
+
+	external := f
+	external.TodosV2 = true
+	external.ExternalRun = &assistantwire.TodoExternalRun{Status: assistantwire.TodoExternalRunStatusRunning}
+	if v := View(external, now); v.Section != assistantwire.TodoListSectionWorking {
+		t.Fatalf("active external run was hidden by user_check: %+v", v)
+	}
+}
+
 func TestCanonicalDecisionLaterPreservesIndependentAgentRequest(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	askedAt := now.Add(-time.Minute)

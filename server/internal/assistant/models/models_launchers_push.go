@@ -199,6 +199,9 @@ func zshrcLauncherSnapshot(devices []assistantwire.Device, seen map[string][]pro
 // ZshrcLaunchersLastSeen answers the persisted snapshot without asking a node, and whether one existed. Sync's state
 // stays empty until a refresh has one, while its persisted shell, rc file and time still describe the last answer.
 func (c *Component) ZshrcLaunchersLastSeen(ctx context.Context, preloaded ...assistantwire.Device) ([]ZshrcLaunchers, bool) {
+	if snapshot, ok := inheritanceSnapshotFrom(ctx); ok {
+		return snapshot.launchers, snapshot.known
+	}
 	st := &c.models
 	st.ZshrcMu.Lock()
 	seen, states := st.Zshrc, st.ZshrcSync
@@ -279,6 +282,9 @@ func (c *Component) RefreshZshrcLaunchers(ctx context.Context, only ...string) {
 // (refresh, or nothing seen since the assistant started; the node caches a minute). Each machine gets
 // launcherSyncTimeout, and its Sync says whether its list came in now.
 func (c *Component) ZshrcLaunchers(ctx context.Context, refresh bool, only ...string) []ZshrcLaunchers {
+	if snapshot, ok := inheritanceSnapshotFrom(ctx); ok {
+		return snapshot.launchers
+	}
 	st := &c.models
 	st.ZshrcMu.Lock()
 	seen, states := st.Zshrc, st.ZshrcSync

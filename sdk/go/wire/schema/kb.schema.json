@@ -305,6 +305,7 @@
       "properties": {
         "needs_review": {"type": "boolean"},
         "timeline_end": {"type": "integer", "x-go-type": "int64"},
+        "timeline_hash": {"type": "string", "description": "SHA-256 of the timeline prefix through timeline_end, when available."},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/KBProjectEvidenceRef"}},
         "fields": {"type": "object", "additionalProperties": {"$ref": "#/$defs/KBProjectFieldFreshness"}}
       },

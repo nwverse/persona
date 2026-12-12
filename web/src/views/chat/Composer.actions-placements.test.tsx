@@ -710,4 +710,81 @@ describe("Composer + ComposerPanel + ContextMeter live `core/composer.actions` i
     expect(host.querySelector("[data-composer-panel]")).toBeNull();
     expect(host.querySelector("[data-dictation-control]")).not.toBeNull();
   });
+
+  it("projects core/composer.permission-mode across unadopted pinned, more overflow, and hidden (#28869 Phase 8-2)", async () => {
+    const permNode = <button type="button" data-testid="permission-picker">Default</button>;
+
+    // 1. Unadopted fallback keeps permission-mode pinned on the composer bar.
+    await act(async () => {
+      root.render(
+        <Composer
+          draftKey="m1/s-perm"
+          placeholder="Message…"
+          machineId="m1"
+          leading={permNode}
+          onSend={async () => true}
+        />,
+      );
+    });
+    expect(host.querySelector('[data-testid="permission-picker"]')).not.toBeNull();
+
+    // 2. Setting permission-mode to `more` moves it from the bar into `+` overflow.
+    const withPermBaseline = (vis: "pinned" | "more" | "hidden") => {
+      const base = makePublicSnapshot({
+        revision: `rev-perm-${vis}`,
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id: COMPOSER_ACTIONS_REGION,
+            entries: [{ id: uIPlacementID("core/composer.permission-mode"), visibility: vis }],
+          },
+        ],
+      });
+      const permEntry = {
+        id: uIPlacementID("core/composer.permission-mode"),
+        visibility: "pinned" as const,
+        binding: { hosts: ["web"] },
+      };
+      base.layout.baseline[0].entries = [...(base.layout.baseline[0].entries ?? []), permEntry];
+      base.recommendation.baseline[0].entries = [...(base.recommendation.baseline[0].entries ?? []), permEntry];
+      return base;
+    };
+
+    installMockHub({ getPublic: () => withPermBaseline("more") });
+    await connectHub(true);
+    await act(async () => {
+      root.render(
+        <Composer
+          draftKey="m1/s-perm"
+          placeholder="Message…"
+          machineId="m1"
+          leading={permNode}
+          onSend={async () => true}
+        />,
+      );
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="permission-picker"]')).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>("[data-composer-plus]")!.click());
+    await flush();
+    expect(host.querySelector('[data-composer-overflow] [data-ui-placement="core/composer.permission-mode"]')).not.toBeNull();
+
+    // 3. Setting permission-mode to `hidden` omits it from both bar and `+` overflow while Send stays reachable.
+    installMockHub({ getPublic: () => withPermBaseline("hidden") });
+    await connectHub(true);
+    await act(async () => {
+      root.render(
+        <Composer
+          draftKey="m1/s-perm"
+          placeholder="Message…"
+          machineId="m1"
+          leading={permNode}
+          onSend={async () => true}
+        />,
+      );
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="permission-picker"]')).toBeNull();
+    expect(host.querySelector('[data-testid="composer-send"]')).not.toBeNull();
+  });
 });
