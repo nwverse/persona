@@ -1,4 +1,5 @@
 {
+  "canvas_stage_aria": "Interface preview canvas — drag to pan, Ctrl or Command + scroll to zoom",
   "conflict_refreshed": "This layout changed on another device and has been refreshed to the latest state.",
   "conv_menu_preview_empty": "All actions hidden",
   "copy_scope_done": "Copied layout to {target}",
@@ -1065,7 +1066,8 @@
   "vis_pinned": "Show",
   "vis_tab_hidden": "Unpin",
   "vis_tab_pinned": "Pin",
-  "zoom_fit": "Click to reset zoom to fit",
+  "zoom_fit": "Fit to canvas and center (reset zoom & pan)",
+  "zoom_fit_aria": "Zoom {percent}%, click to fit and center canvas",
   "zoom_in": "Zoom in",
   "zoom_out": "Zoom out"
 }

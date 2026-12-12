@@ -21,6 +21,19 @@ export interface RegionEditorBodyProps {
   controller: WorkbenchController;
 }
 
+function limitNeighbors(options: readonly number[], limit: number | undefined) {
+  const index = limit === undefined ? -1 : options.indexOf(limit);
+  if (index >= 0) return { lower: options[index - 1], higher: options[index + 1] };
+  if (limit === undefined || limit === 0) return { lower: options.at(-1), higher: undefined };
+
+  const allLast = options.at(-1) === 0;
+  const counts = allLast ? options.slice(0, -1) : options;
+  return {
+    lower: counts.findLast((count) => count < limit),
+    higher: counts.find((count) => count > limit) ?? (allLast ? 0 : undefined),
+  };
+}
+
 export function RegionLimitStepper({ resolved, controller, popover = false }: {
   resolved: ResolvedWorkbenchRegion;
   controller: WorkbenchController;
@@ -32,8 +45,7 @@ export function RegionLimitStepper({ resolved, controller, popover = false }: {
   const header = region.id === "core/conversation.header";
   const automatic = header && limit === undefined && !liveEntryIds.length;
   const editable = controller.status.canWritePlacements && hubBacked && !automatic;
-  const lower = options.findLast((option) => limit === undefined || option < limit);
-  const higher = options.find((option) => limit !== undefined && option > limit);
+  const { lower, higher } = limitNeighbors(options, limit);
   const value = limit ?? (automatic ? "auto" : "unlimited");
   const label = automatic ? t("execution.automatic")
     : limit === undefined ? t("settings-ui-layout.limit_unlimited")

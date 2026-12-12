@@ -209,11 +209,29 @@ func (p HubPolicy) checkExtensions(s hubSnapshotWire) []proto.HubUpgradeCheck {
 	return results
 }
 
+type ClientCompatibility struct{ reason string }
+
+func ClientCompatible() ClientCompatibility { return ClientCompatibility{"compatible"} }
+func ClientTooOld() ClientCompatibility     { return ClientCompatibility{"app_too_old"} }
+func HubTooOld() ClientCompatibility        { return ClientCompatibility{"hub_too_old"} }
+
+func (p HubPolicy) CheckClient(hubProtocol, build, clientProtocol, minHubProtocol int) ClientCompatibility {
+	floors := p.rules.Client
+	switch {
+	case floors.MinClientProtocol > 0 && clientProtocol < floors.MinClientProtocol,
+		floors.MinAppBuild > 0 && build < floors.MinAppBuild:
+		return ClientTooOld()
+	case hubProtocol < minHubProtocol:
+		return HubTooOld()
+	default:
+		return ClientCompatible()
+	}
+}
+
 func (p HubPolicy) checkClients(s hubSnapshotWire) []proto.HubUpgradeCheck {
 	var initiating, active, offline bool
 	for _, client := range s.Clients {
-		if client.Build >= p.rules.Client.MinAppBuild && client.Protocol >= p.rules.Client.MinClientProtocol &&
-			client.MinHubProtocol <= s.Protocol {
+		if p.CheckClient(s.Protocol, client.Build, client.Protocol, client.MinHubProtocol) == ClientCompatible() {
 			continue
 		}
 		switch {

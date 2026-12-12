@@ -14,11 +14,13 @@
 package callerror
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -35,6 +37,52 @@ func Delivered(err error) string {
 		return ""
 	}
 	return d.Delivered
+}
+
+// WithStartupDelivery restores delivery evidence lost by older nodes at the RPC
+// boundary. Only refusals that precede the input write can supply missing evidence.
+// A transport failure or an explicit delivery result always takes precedence.
+func WithStartupDelivery(err error) error {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, rpc.ErrDropped) || errors.Is(err, rpc.ErrClosed) {
+		return err
+	}
+	code, message := "", err.Error()
+	var data map[string]json.RawMessage
+	var re *rpc.Error
+	if errors.As(err, &re) {
+		code, message = re.Code, re.Message
+		if len(re.Data) > 0 && json.Unmarshal(re.Data, &data) != nil {
+			return err
+		}
+		if _, explicit := data["delivered"]; explicit && Delivered(err) != "none" {
+			return err
+		}
+	}
+	switch code {
+	case assistantwire.CodeAssistantStartFailed, assistantwire.CodeCodexWriterBusy, proto.CodeClaudeMissing, proto.CodeLauncherMissing:
+		if data["delivered"] != nil {
+			return err
+		}
+	case "", "internal", "-32600":
+		// The legacy codexError wire text is "codex: thread <id> ... (-32600)".
+		// Neither an arbitrary invalid request nor a mention of a writer is proof.
+		text := strings.ToLower(strings.TrimSpace(message))
+		invalidRequest := code == "-32600" || strings.HasSuffix(text, "(-32600)") ||
+			strings.HasPrefix(text, "-32600 ") || strings.HasPrefix(text, "-32600:")
+		if !invalidRequest || !strings.Contains(text, "already has an active writer") {
+			return err
+		}
+		code = assistantwire.CodeCodexWriterBusy
+	default:
+		return err
+	}
+	if data == nil {
+		data = make(map[string]json.RawMessage)
+	}
+	data["delivered"] = json.RawMessage(`"none"`)
+	raw, _ := json.Marshal(data)
+	return &rpc.Error{Code: code, Message: message, Data: raw}
 }
 
 // ProfileRefused: the node refused a config_dir because the launcher runs another agent than Claude Code, before

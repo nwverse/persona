@@ -1,4 +1,5 @@
 {
+  "canvas_stage_aria": "レイアウトプレビューキャンバス：ドラッグで移動、Ctrl または Command + スクロールで拡大・縮小",
   "conflict_refreshed": "他の端末でレイアウトが更新されたため、最新状態に再読み込みしました。",
   "conv_menu_preview_empty": "すべての項目が非表示です",
   "copy_scope_done": "レイアウトを「{target}」にコピーしました",
@@ -1063,7 +1064,8 @@
   "vis_pinned": "表示",
   "vis_tab_hidden": "解除",
   "vis_tab_pinned": "固定",
-  "zoom_fit": "クリックで自動倍率に戻す",
+  "zoom_fit": "画面に合わせて中央にリセット（倍率と位置を戻す）",
+  "zoom_fit_aria": "現在の倍率 {percent}%、クリックで画面に合わせて中央にリセット",
   "zoom_in": "拡大",
   "zoom_out": "縮小"
 }

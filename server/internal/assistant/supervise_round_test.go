@@ -415,9 +415,9 @@ func TestRoundToolSet(t *testing.T) {
 			t.Errorf("the round lacks %s", n)
 		}
 	}
-	// task_decided confirms the owner's answer a decision_reply entry brings; todo_list is where the snapshot sends it for
-	// the tasks it leaves out.
-	for _, n := range []string{"task_decided", "todo_list", "todo_get", "task_review", "notify_user"} {
+	// task_decided confirms the owner's answer a decision_reply entry brings; task_list (and its legacy alias todo_list)
+	// is where the snapshot sends it for the tasks it leaves out.
+	for _, n := range []string{"task_decided", "task_list", "task_get", "todo_list", "todo_get", "task_review", "notify_user"} {
 		if !slices.Contains(round, n) {
 			t.Errorf("the round lacks %s", n)
 		}
