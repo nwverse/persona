@@ -107,6 +107,11 @@ func (d *historyDriver) completion(source string, p *Plan, info *assistantwire.A
 			if err != nil || !cache.Done || (u.Read && u.Days > 0 && e != nil && !cache.covers(e.CutoffFor(u.Days))) {
 				return ""
 			}
+			// The last search page can be durable before the plan update,
+			// even if every listed chat already finished.
+			if u.Read && len(unlistedChats(p, cache.Anchors)) > 0 {
+				return ""
+			}
 		}
 	}
 	return state
@@ -356,7 +361,7 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 			return halt(true, "anchors_unreadable")
 		}
 	}
-	work, days, err := d.sourceWork(ctx, e, requeueAll, info.HistoryFill)
+	work, days, err := d.sourceWork(ctx, e, anchors, requeueAll, info.HistoryFill)
 	if err != nil {
 		return err
 	}
@@ -378,7 +383,7 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 			search = &historyAnchorSearch{cache: anchors, zone: e.Store.Zone()}
 			// Keep the full status mirror, but only schedule independent reads.
 			work = slices.DeleteFunc(work, personal)
-		} else if slices.ContainsFunc(work, personal) {
+		} else {
 			if err := d.addUnlisted(ctx, anchors); err != nil {
 				return err
 			}
@@ -410,7 +415,7 @@ workLoop:
 				// Reconcile the updated plan and checkpoints. Never release chats
 				// deferred during this run a second time.
 				search = nil
-				work, _, err = d.sourceWork(ctx, e, false, "")
+				work, _, err = d.sourceWork(ctx, e, anchors, false, "")
 				if err != nil {
 					return err
 				}
@@ -497,9 +502,8 @@ workLoop:
 }
 
 // sourceWork restores the queue and its status mirror from authoritative chat
-// checkpoints. Only the initial load can consume deferred releases. Include
-// all personal cutoffs in the search horizon, even for chats currently waiting.
-func (d *historyDriver) sourceWork(ctx context.Context, e *kb.Engine, requeueAll bool, fill string) ([]historyWork, int, error) {
+// checkpoints. Only the initial load can consume deferred releases.
+func (d *historyDriver) sourceWork(ctx context.Context, e *kb.Engine, anchors *historyAnchorsCache, requeueAll bool, fill string) ([]historyWork, int, error) {
 	p, _, err := LoadPlan(d.data, d.source)
 	if err != nil || p == nil {
 		return nil, 0, halt(false, "plan_gone")
@@ -507,41 +511,38 @@ func (d *historyDriver) sourceWork(ctx context.Context, e *kb.Engine, requeueAll
 	sel, ret := Selection(e)
 	var work []historyWork
 	days := 0
-	if d.info.HistoryAnchors {
+	if anchors != nil {
 		if u := unlistedNeed(sel, ret, d.source); u.Read {
 			days = u.Days
 		}
 	}
 	mirror := map[string]historyChatStatus{}
 	for _, r := range planReading(*p, sel, ret) {
-		if !r.need.Whole {
-			days = max(days, r.need.Days)
-		}
 		w := historyWork{chat: r.chat, id: kb.ChatID(r.chat.FiledAs, r.chat.ID), need: r.need}
 		st, err := d.loadState(e, w)
 		if err != nil {
 			return nil, 0, halt(true, "state_unreadable", "chat", historyHash(d.key, w.chat.FiledAs, w.chat.ID))
 		}
 		ref := historyHash(d.key, w.chat.FiledAs, w.chat.ID)
-		if st.Finished() {
-			mirror[ref] = chatProgress(st)
-			continue
-		}
-		if st.State == kb.HistoryDeferred {
-			release := requeueAll || fill != "" && st.DeferredFill != "" && st.DeferredFill != fill
-			if !release {
-				mirror[ref] = chatProgress(st)
-				continue
-			}
+		if st.State == kb.HistoryDeferred && (requeueAll || fill != "" && st.DeferredFill != "" && st.DeferredFill != fill) {
 			// Both manual and mode-based releases enforce the same visibility boundary.
 			releaseDeferred(&st)
 			if err := d.saveState(ctx, e, w, &st); err != nil {
 				return nil, 0, err
 			}
 		}
+		mirror[ref] = chatProgress(st)
+		active := !st.Finished() && st.State != kb.HistoryDeferred
+		// An unfinished search must still converge for completion(). Once
+		// complete, only a runnable personal read can extend its horizon.
+		if anchors != nil && !r.need.Whole && (!anchors.Done || active) {
+			days = max(days, r.need.Days)
+		}
+		if !active {
+			continue
+		}
 		w.retryAt = st.RetryAt
 		work = append(work, w)
-		mirror[ref] = chatProgress(st)
 	}
 	d.replaceChatProgress(mirror)
 	return work, days, nil

@@ -92,10 +92,9 @@ func (d *historyDriver) loadState(e *kb.Engine, w historyWork) (kb.HistoryState,
 			Deferred: st.Deferred}
 	}
 	if !st.Finished() {
-		// A whole read may have buffered context for retention. If the owner
-		// narrows it during search, that buffer is not a personal scan in
-		// progress. Preserve the empty filter used for visibility rechecks.
-		if d.info.HistoryAnchors && !w.need.Whole && st.Plan != nil && st.Plan.Whole && st.Filter != nil && st.Filter.Read > 0 {
+		// A whole read can advance its cursor without buffering any messages.
+		// Only an empty filter with no cursor signals a visibility recheck.
+		if d.info.HistoryAnchors && !w.need.Whole && st.Plan != nil && st.Plan.Whole && (st.Cursor != "" || st.Filter != nil && st.Filter.Read > 0) {
 			st.Cursor, st.Filter = "", nil
 		}
 		need := w.need

@@ -300,3 +300,206 @@ func TestWholeNarrowedDuringAnchorSearch(t *testing.T) {
 		t.Fatalf("narrowed chat: %+v, %v", st, ht.src.calls)
 	}
 }
+
+// Simulate a restart after the last search save but before the plan save.
+func TestCompletedSearchRecoversMissingChat(t *testing.T) {
+	for _, state := range []string{kb.HistoryRunning, kb.HistoryDone} {
+		t.Run(state, func(t *testing.T) {
+			src := directChat(45)
+			ht := newHistoryTest(t, src)
+			src.info.HistoryAnchors = true
+			p := ht.plan(true, nil)
+			sel, ret := Selection(ht.e)
+			need := Need(sel, ret, testSource, *chatOf(p, "a"))
+			st := kb.HistoryState{Source: testSource, State: state, Mode: kb.HistoryFull, Plan: &need}
+			if state == kb.HistoryRunning {
+				st.Cursor = "30"
+			}
+			if err := ht.e.Store.PutHistoryState(kb.ChatID(testSource, "a"), st); err != nil {
+				t.Fatal(err)
+			}
+			cut := ht.e.CutoffFor(unlistedNeed(sel, ret, testSource).Days)
+			cache := &historyAnchorsCache{Source: testSource, Done: true, Since: cut,
+				Years:   []historyAnchorYear{{Year: ht.clock.Now().Year(), Since: cut, Until: ht.clock.Now(), Done: true, Hits: 1}},
+				Anchors: []connectorwire.HistoryAnchor{{Chat: "missing", Position: "5", Mention: true}}}
+			saveAnchorJournalTestCache(t, ht.data, cache, 0)
+			ht.run()
+			p, ok, err := LoadPlan(ht.data, testSource)
+			if err != nil || !ok || p.ApprovedAt != nil || chatOf(p, "missing") == nil || chatOf(p, "missing").Kind != Unlisted ||
+				len(ht.notices) != 1 || src.pages != 0 || src.count("anchors") != 0 || ht.state("a").Cursor != st.Cursor {
+				t.Fatalf("missing approval check on restart: %+v, %v, %v", p, err, src.calls)
+			}
+		})
+	}
+}
+
+func TestWholeCursorClearedWithoutBufferedContext(t *testing.T) {
+	for _, mode := range []string{"empty page", "zero context"} {
+		t.Run(mode, func(t *testing.T) {
+			ht := interleavedHistory(t)
+			if mode == "zero context" {
+				ht.selection(func(s *kb.Selection) {
+					r := s.Messages.Rules[kb.RuleMine]
+					r.Context = intPtr(0)
+					s.Messages.Rules[kb.RuleMine] = r
+				})
+			}
+			ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				if n == 1 && mode == "empty page" {
+					return connectorwire.HistoryPage{More: true, Older: "9000"}, nil, true
+				}
+				if n > 1 && q.Chat == "a" && (q.Around != "5" || ht.state("a").Cursor != "" || ht.src.count("anchors") != 3) {
+					t.Fatalf("whole cursor leaked into personal read: %+v, %+v", q, ht.state("a"))
+				}
+				return connectorwire.HistoryPage{}, nil, false
+			}
+			answer := ht.src.anchorHook
+			ht.src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
+				page, err, ok := answer(q)
+				if q.Cursor == "" {
+					st := ht.state("a")
+					if mode == "empty page" && (st.Cursor != "9000" || st.Filter == nil || st.Filter.Read != 0) ||
+						mode == "zero context" && (st.Cursor != "30" || st.Filter != nil) {
+						t.Fatalf("unexpected whole checkpoint: %+v", st)
+					}
+					ht.item("a", "anchor")
+					page.Anchors = append(page.Anchors, connectorwire.HistoryAnchor{Chat: "a", Position: "5", Mention: true})
+				}
+				return page, err, ok
+			}
+			ht.run()
+			if st := ht.state("a"); st.State != kb.HistoryDone || st.Cursor != "" || st.Positions == nil || ht.src.count("page a") != 2 {
+				t.Fatalf("missing personal window: %+v, %v", st, ht.src.calls)
+			}
+		})
+	}
+}
+
+// The approved four-day plan starts with a narrower three-day selection.
+// Changing it after the first whole page must start a search before any window.
+func TestWholeNarrowedStartsSearch(t *testing.T) {
+	src := directChat(45)
+	ht := newHistoryTest(t, src)
+	src.info.HistoryAnchors = true
+	setDays := func(days int) {
+		ht.selection(func(s *kb.Selection) {
+			s.History = map[string]kb.HistorySelection{testSource: {BackDays: &days}}
+		})
+	}
+	setDays(4)
+	ht.plan(true, nil)
+	setDays(3)
+	cut := ht.e.CutoffFor(3)
+	cache := &historyAnchorsCache{Source: testSource, Since: cut, Done: true, Years: historyYears(ht.clock.Now(), cut, time.UTC)}
+	for i := range cache.Years {
+		y := &cache.Years[i]
+		y.Done, y.Hits, y.Periods = true, 1, nil
+	}
+	saveAnchorJournalTestCache(t, ht.data, cache, 0)
+	src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		if n == 1 {
+			if src.count("anchors") != 0 || q.Around != "" {
+				t.Fatal("search already active before narrowing")
+			}
+			setDays(4)
+			ht.item("a", "anchor")
+		} else {
+			c, err := loadHistoryAnchors(ht.data, testSource)
+			if err != nil || !c.covers(ht.e.CutoffFor(4)) || q.Around != "5" {
+				t.Fatalf("read before extended coverage: %+v, %v", q, err)
+			}
+		}
+		return connectorwire.HistoryPage{}, nil, false
+	}
+	src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
+		return connectorwire.HistoryAnchors{Anchors: []connectorwire.HistoryAnchor{{Chat: "a", Position: "5", Mention: true}}}, nil, true
+	}
+	ht.run()
+	if src.count("anchors") == 0 || src.pages != 2 || ht.state("a").State != kb.HistoryDone {
+		t.Fatalf("missing search or window: %v", src.calls)
+	}
+}
+
+func TestWholeWritesBeforeResumingJournalMonth(t *testing.T) {
+	src := directChat(45)
+	ht := newHistoryTest(t, src)
+	src.info.HistoryAnchors = true
+	ht.plan(true, nil)
+	now := ht.clock.Now()
+	start := time.Date(now.Year()-2, 1, 1, 0, 0, 0, 0, time.UTC)
+	cache := &historyAnchorsCache{Source: testSource, Since: start, Years: historyYears(now, start, time.UTC)}
+	// Leave one month unfinished in the middle year. Its cursor and hit
+	// are in a delta, while the completed months are in the snapshot.
+	for i := range cache.Years {
+		y := &cache.Years[i]
+		for j := range y.Periods {
+			y.Periods[j].Done = true
+		}
+		aggregateHistoryAnchorYear(y)
+	}
+	y := &cache.Years[1]
+	month := &y.Periods[4]
+	month.Done = false
+	aggregateHistoryAnchorYear(y)
+	saveAnchorJournalTestCache(t, ht.data, cache, 0)
+	month.Cursor = "resume-month"
+	cache.addAnchor(connectorwire.HistoryAnchor{Chat: "a", Position: "8", At: month.Since, Mine: true})
+	month.Hits = 1
+	aggregateHistoryAnchorYear(y)
+	saveAnchorJournalTestCache(t, ht.data, cache, 1)
+	if cache.Format != historyAnchorFormat || cache.appendBytes == 0 {
+		t.Fatal("missing journal delta")
+	}
+	src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
+		if !q.Since.Equal(month.Since) || !q.Until.Equal(month.Until) || q.Cursor != "resume-month" ||
+			ht.state("a").Cursor != "30" || !slices.Equal(ht.kept("a"), span(30, 44)) {
+			t.Fatalf("replayed a completed month or delayed the first whole page: %+v", q)
+		}
+		return connectorwire.HistoryAnchors{}, nil, true
+	}
+	ht.run()
+	got, err := loadHistoryAnchors(ht.data, testSource)
+	if err != nil || !got.Done || len(got.Anchors) != 1 || got.Years[1].Hits != 1 ||
+		src.count("anchors") != 1 || !slices.Equal(ht.kept("a"), span(0, 44)) {
+		t.Fatalf("journal resume: %+v, %v, %v", got, err, src.calls)
+	}
+}
+
+func TestInactivePersonalReadsDoNotExtendCompletedSearch(t *testing.T) {
+	for _, state := range []string{kb.HistoryDone, kb.HistoryDeferred} {
+		t.Run(state, func(t *testing.T) {
+			src := directChat(45)
+			ht := newHistoryTest(t, src)
+			src.info.HistoryAnchors = true
+			src.chats = append(src.chats, connectorwire.HistoryChat{ID: "g", Kind: "group", Source: "other"})
+			ht.selection(func(s *kb.Selection) {
+				s.Messages.Sources = map[string]map[string]kb.MessageRule{testSource: {
+					kb.RuleMine: {On: true, Days: intPtr(3)}, kb.RuleMentions: {On: true, Days: intPtr(3)},
+				}}
+			})
+			p := ht.plan(true, nil)
+			sel, ret := Selection(ht.e)
+			need := Need(sel, ret, testSource, *chatOf(p, "g"))
+			if !need.Personal || need.Days <= 3 || unlistedNeed(sel, ret, testSource).Days != 3 {
+				t.Fatal("expected a longer personal horizon")
+			}
+			st := kb.HistoryState{Source: "other", State: state, Mode: kb.HistoryAnchor, Plan: &need}
+			if err := ht.e.Store.PutHistoryState(kb.ChatID("other", "g"), st); err != nil {
+				t.Fatal(err)
+			}
+			cut := ht.e.CutoffFor(3)
+			cache := &historyAnchorsCache{Source: testSource, Done: true, Since: cut,
+				Years: []historyAnchorYear{{Year: ht.clock.Now().Year(), Since: cut, Until: ht.clock.Now(), Done: true}}}
+			saveAnchorJournalTestCache(t, ht.data, cache, 0)
+			src.anchorHook = func(connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
+				t.Fatal("inactive chat reopened a completed search")
+				return connectorwire.HistoryAnchors{}, nil, true
+			}
+			ht.run()
+			ht.run()
+			if ht.d.status(testSource).State != state || src.pages != 3 || src.count("page g") != 0 {
+				t.Fatalf("inactive chat changed status or work: %+v, %v", ht.d.status(testSource), src.calls)
+			}
+		})
+	}
+}
