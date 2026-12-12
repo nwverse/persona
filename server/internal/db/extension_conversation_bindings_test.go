@@ -35,6 +35,39 @@ func readBinding(t *testing.T, store *DB, key ExtensionConversationKey, status s
 	return row
 }
 
+func TestExtensionBindingSameSessionAcrossMachines(t *testing.T) {
+	store, _ := historyDB(t)
+	ctx := t.Context()
+	var widened bool
+	if err := store.pool.QueryRow(ctx, `SELECT indisunique AND indnkeyatts = 2 AND indpred IS NOT NULL
+		AND pg_get_indexdef(indexrelid, 1, false) = 'machine_ref'
+		AND pg_get_indexdef(indexrelid, 2, false) = 'logical_conversation_id'
+		FROM pg_index WHERE indexrelid = 'extension_binding_active_conversation'::regclass`).Scan(&widened); err != nil || !widened {
+		t.Fatalf("active conversation index: %v, %v", widened, err)
+	}
+	key, other := bindingKey("obj_aaaa"), bindingKey("obj_bbbb")
+	first := bindingRoot(t, store, "shared")
+	second := assistantwire.SessionRef{MachineID: "another", SessionID: first.SessionID}
+	if err := store.AdoptConversation(ctx, second.MachineID, second.SessionID, "another-segment", "codex", "another-history"); err != nil {
+		t.Fatal(err)
+	}
+	revision, err := store.CreateExtensionConversationBinding(ctx, key, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	occupied, err := store.CreateExtensionConversationBinding(ctx, other, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UnbindExtensionConversation(ctx, other, occupied); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReplaceExtensionConversationBinding(ctx, key, revision, second); err != nil {
+		t.Fatal(err)
+	}
+	readBinding(t, store, key, "active", second)
+}
+
 func TestExtensionBindingLifecycle(t *testing.T) {
 	store, _ := historyDB(t)
 	ctx := t.Context()
