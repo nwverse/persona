@@ -496,6 +496,21 @@ describe("Sidebar collapsible pinned tag groups", () => {
     expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 1 }));
   });
 
+  it("keeps a fold independent when a group name matches an object property", async () => {
+    assistantBody.conversation_groups = [{ tag: "constructor", color: "green" }, { tag: "trip", color: "blue" }];
+    assistantBody.conversations = [conv("main", "Persona"), conv("code", "Code", { tags: ["constructor"] }), conv("trip", "Trip", { tags: ["trip"] })];
+    await renderSidebar();
+    expect(groupLinks("constructor")).toEqual(["code"]);
+    act(() => groupToggle("constructor")!.click());
+    await flush();
+    expect(groupToggle("constructor")?.getAttribute("aria-expanded")).toBe("false");
+    expect(groupLinks("trip")).toEqual(["trip"]);
+    act(() => root.render(<Sidebar route={{ name: "persona", sid: "code" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(groupToggle("constructor")?.getAttribute("aria-expanded")).toBe("true");
+    expect(localStorage.getItem("fold:" + tagGroupFoldKey("constructor"))).toBe("1");
+  });
+
   it("excludes folded pinned tag groups from Persona chats header tally and restores them on expand or active-chat reveal", async () => {
     assistantBody.leaders = [];
     assistantBody.conversation_tag_filters = ["planning", "trip"];
