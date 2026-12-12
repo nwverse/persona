@@ -25,5 +25,6 @@
   "screen_named": "{name} 的屏幕",
   "screen_enlarge": "使用浏览器全屏",
   "screen_restore": "退出全屏",
-  "screen_window": "在新窗口打开"
+  "screen_window": "在新窗口打开",
+  "workspace": "工作台"
 }

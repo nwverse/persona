@@ -17,6 +17,7 @@ import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/lab
 import { CODE_PROJECTS_LABS_ID, codeProjectsLabsSource } from "../../lib/labs-code-projects";
 import { SIDEBAR_DERIVED_NAV_ID, sidebarDerivedNavLabsSource } from "../../lib/labs-sidebar-derived-nav";
 import { VERIFY_DRAWER_LABS_ID, verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
+import { WORKSPACE_LABS_ID, workspaceLabsSource } from "../../lib/labs-workspace";
 import { todoDetailLayoutLabsSource } from "../../lib/labs-todo-detail-layout";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { sessionInsightsLabsSource } from "../../lib/labs-session-insights";
@@ -42,6 +43,7 @@ const terminalLocalOutput = terminalLocalOutputLabsSource();
 const keepPlace = sidebarKeepPlaceLabsSource();
 const codeProjects = codeProjectsLabsSource();
 const verifyDrawer = verifyDrawerLabsSource();
+const sideWorkspace = workspaceLabsSource();
 const todoDetail = todoDetailLayoutLabsSource();
 const reviewReport = reviewReportLabsSource();
 const sessionInsights = sessionInsightsLabsSource();
@@ -120,6 +122,7 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
       <div key={CODE_PROJECTS_LABS_ID} className="mb-6"><ConfigurationForm source={codeProjects} tocTitle={labTocTitle} /></div>
       <div key={`${SIDEBAR_DERIVED_NAV_ID}:${manager}`} className="mb-6"><ConfigurationForm source={sidebarDerivedNavLabsSource(manager)} tocTitle={labTocTitle} /></div>
       <div key={VERIFY_DRAWER_LABS_ID} data-settings-group="verify-drawer-lab" className="mb-6"><ConfigurationForm source={verifyDrawer} tocTitle={labTocTitle} /></div>
+      <div key={WORKSPACE_LABS_ID} data-settings-group="side-workspace-lab" className="mb-6"><ConfigurationForm source={sideWorkspace} tocTitle={labTocTitle} /></div>
       <div key={reviewReport.key} data-settings-group="review-report-lab" className="mb-6"><ConfigurationForm source={reviewReport} tocTitle={labTocTitle} /></div>
       <div key={sessionInsights.key} data-settings-group="session-insights-lab" className="mb-6"><ConfigurationForm source={sessionInsights} tocTitle={labTocTitle} /></div>
     </>

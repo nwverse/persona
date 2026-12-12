@@ -25,5 +25,6 @@
   "screen_named": "{name}'s screen",
   "screen_enlarge": "Use browser full screen",
   "screen_restore": "Exit full screen",
-  "screen_window": "Open in a new window"
+  "screen_window": "Open in a new window",
+  "workspace": "Workspace"
 }

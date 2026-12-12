@@ -161,5 +161,10 @@
   "session_insights_title": "新しいチャットステータス行とセッションインサイト",
   "session_insights_hint": "チャット下部のフッターをカスタマイズ可能な1行ステータスバーに置き換え、拡張されたセッションインサイトを表示します。",
   "session_insights_activation": "開いているチャットおよび新しく開くチャットに即時反映されます。",
-  "session_insights_rollback": "いつでもオフにして従来のフッターとインサイト表示に戻せます。チャットやデータはそのまま保持されます。"
+  "session_insights_rollback": "いつでもオフにして従来のフッターとインサイト表示に戻せます。チャットやデータはそのまま保持されます。",
+  "area_side_panel": "サイドパネル",
+  "side_workspace_title": "右側のワークスペース",
+  "side_workspace_hint": "Agent のチャットの横で、右側のパネルにこの Agent のファイル・ターミナル・画面のタブと、メッセージから開いたもの用のタブが付きます。タブを切り替えても、それぞれ前の場所のままです。",
+  "side_workspace_activation": "すぐに。次に Agent のチャットの横で右側のパネルを開いたときからタブになります。",
+  "side_workspace_rollback": "オフにすると、パネルを 1 つずつ開く元の形に戻ります。開いていた内容は失われません。"
 }
