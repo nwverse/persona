@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -44,6 +45,7 @@ type agentWaitState struct {
 }
 
 const (
+	defaultAgentWait              = time.Hour
 	agentWaitOutcomeHit           = "hit"
 	agentWaitOutcomeTimeout       = "timeout"
 	agentWaitOutcomeFailed        = "failed"
@@ -151,7 +153,7 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 			return waitUntilExistingAnswer(t.ID, p), nil
 		}
 	}
-	if t.Supervision.State == reviewPending || t.Supervision.State == reviewNeedsUser {
+	if taskapp.OwnerActionHeld(t.Supervision.state(t)) {
 		return "", errors.New("the task is already waiting for supervisor review or an owner decision; wait for that outcome instead of registering another external wait")
 	}
 	if r := latestAgentWaitReview(t); r != nil && s.canonical(r.AgentWait.Machine) == machine && r.AgentWait.Session == session && r.AgentWait.Outcome == "" && r.AgentWait.WakeSentAt.IsZero() && !r.AgentWait.Fallback {
@@ -291,7 +293,7 @@ func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) 
 		e.URL, e.PREvent, e.Deploy = "", "", nil
 	}
 	if a.Until == "" {
-		a.Until = "1h"
+		a.Until = defaultAgentWait.String()
 	}
 	return readPark(a.Reason, a.Until, parkExternalEvent, e, now)
 }
@@ -342,6 +344,12 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 	}
 	if _, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 		if !canSupersede(cur) {
+			return false
+		}
+		// Owner verification is the current action too: a worker wait must not install a competing park while the
+		// owner is checking the result. It is a standalone fence so a concurrent takeover admission can rewrite the
+		// park guard above without dropping this check.
+		if cur.Supervision != nil && cur.Supervision.State == reviewUserCheck {
 			return false
 		}
 		targetErr = verifyParkTarget(cur, target)

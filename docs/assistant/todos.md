@@ -377,7 +377,16 @@ notes, timestamps, quiet preference and any external run. Read task detail for l
 state and related records.
 
 The assistant's `task_create` and `task_update` tools also take `waiting_on`: what the task waits for outside it (a
-deploy, a reply), saved as its external wait; an empty one clears it. Their replies add `status`, and the receipts of
+deploy, a reply), saved as its external wait; an empty one clears it.
+
+For a to-do that has never had an Agent, an outside wait with no prerequisite or existing observed park gets a
+durable supervisor recheck at its due time, or after the same one-hour default as `wait_until`. Repeating the same
+wait retains its deadline. Link another to-do via `after` or `task_gates` to receive the existing dependency wake
+when it completes. A supervisor can register an observed park through `task_review`. Clearing the wait or assigning
+an Agent supersedes the automatic recheck. The owning conversation's task snapshot includes these waiting to-dos
+under the existing detail and prompt budgets.
+
+The tools' replies add `status`, and the receipts of
 `todo_create` and `todo_update` end with the same line: the status the owner now sees for the task. For an outside wait
 the receipt uses the Tasks row's phase-plus-reason wording ("Waiting · the deploy"); a dependency wait names the blocking
 prerequisite titles ("Waiting · Blocked by …"), matching the row's structure and blocker wording. Other states (idle,
@@ -1535,6 +1544,13 @@ tasks, newer/superseding decisions, revoked quotes, unrelated conversations and 
 are refused. Missing old words cannot be reconstructed from an Agent's claim.
 
 ## Parked tasks
+
+**An unrelated turn can restore a park.** When an Agent starts a turn that ends a park, the completion check may
+classify its last reply as a side turn (`check_side_turn`, "the last reply did not report this task"). The hub
+restores the review that turn ended when its deadline is still ahead and the recorded wait condition is still
+pending. The review records the restoration time and keeps its start, deadline, reason, and evidence. The
+side-turn check is cleared, and `parked_due` keeps its original key and deadline. Agent-owned waits, handoffs,
+expired parks, and parks whose events already landed follow their existing paths.
 
 **External PR events (#9775, #18954).** Set `evidence.pr_event: "merged"` on an `external_event` or
 `merge_review` park to wait for this exact GitHub PR to merge. For other `external_event` waits, use `terminal` when merge or
