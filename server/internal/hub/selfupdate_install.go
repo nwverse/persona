@@ -113,12 +113,14 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target, token strin
 	u.running = true
 	u.nowBy = upgradeRequester{}
 	u.opGen++
+	state := "downloading"
 	if r.Development != nil {
 		u.reserveDevelopmentLocked(ctx)
-		u.setLocked("building", "", "")
-	} else {
-		u.setLocked("downloading", "", "")
+		if r.Source == "" {
+			state = "building"
+		}
 	}
+	u.setLocked(state, "", "")
 	u.now = now
 	u.mu.Unlock()
 	go u.installCandidate(ctx, false, r, approval)
@@ -133,6 +135,7 @@ func (u *updater) installLatestDevelopment(ctx, resolveCtx context.Context) {
 	if u.attempt.cancelling {
 		u.recordCancelledLocked(ctx, updateRecord{FromVersion: u.h.version, Source: "web-dev", Started: started})
 	} else if err == nil {
+		u.discardDevelopmentStageLocked(r)
 		u.carryPreflightLocked(r)
 		u.release, u.blocked, u.lastCheck = r, nil, time.Now()
 		if u.candidateNewer(r) {
@@ -218,8 +221,11 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		u.finishDevelopmentLocked()
 		u.running, u.now = false, false
 		u.busy = nil
-		if r.Development != nil && r.Development.BackupID != "" {
-			u.release = nil // A failed restore is not the latest main candidate.
+		if r.Development != nil && (r.Development.BackupID != "" || u.release != nil && u.release.Source != "") {
+			u.release = nil
+			if u.clientConfirmation != nil {
+				u.setPreflightLocked(nil, preflightResult{})
+			}
 		}
 		u.mu.Unlock()
 		u.broadcastStatus()
@@ -242,13 +248,12 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
-		if err := u.buildDevelopment(ctx, r); err != nil {
-			fail(err)
-			return
+		if r.Source == "" {
+			if err := u.buildDevelopment(ctx, r); err != nil {
+				fail(err)
+				return
+			}
 		}
-		u.mu.Lock()
-		u.release = r
-		u.mu.Unlock()
 		if auto && u.developmentHold(r.Manifest) != "" {
 			fail(errors.New(u.developmentHold(r.Manifest)))
 			return
@@ -312,14 +317,58 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
-		u.removeDevelopmentBuild(r)
 		u.mu.Lock()
-		r.Source = ""
-		u.mu.Unlock() // downloads are private staged copies now, including across exec
+		u.release = r
+		u.mu.Unlock()
+	}
+	preflightProgram := bin
+	if len(m.HubPreflight) != 0 && programs["persona-hub"] != "" {
+		if self, err := u.self(); err == nil && isProgram(self, "persona-hub") {
+			preflightProgram = programs["persona-hub"]
+		}
+	}
+	preflight := func() bool {
+		result := u.candidatePreflight(ctx, r, preflightProgram)
+		if err := ctx.Err(); err != nil {
+			fail(err)
+			return false
+		}
+		cutover = result.plan
+		u.mu.Lock()
+		selection := r
+		if samePreflightCandidate(u.release, r) {
+			selection = u.release
+		}
+		risk := u.setPreflightLocked(selection, result)
+		if risk == proto.HubUpgradeRiskClientCompatWarning && (auto || approval == nil || approval != u.clientConfirmation) {
+			if r.Development == nil {
+				u.removeDownloads(staged)
+			}
+			u.release = selection
+			u.finishDevelopmentLocked()
+			u.running, u.now, u.busy, u.nowBy = false, false, nil, upgradeRequester{}
+			u.setLocked("available", "", "")
+			u.mu.Unlock()
+			u.broadcastStatus()
+			if auto {
+				u.noteHeld(parent)
+			}
+			return false
+		}
+		u.mu.Unlock()
+		if risk == proto.HubUpgradeRiskHardBlock {
+			err := errUpgradePreflight
+			if result.problem != "" {
+				err = i18n.Err("hub-selfupdate." + result.problem)
+			}
+			fail(err)
+			return false
+		}
+		return true
 	}
 	// Wait until nothing the restart would interrupt is going on (or the user said "Update now").
 	waitStarted := time.Now()
-	for {
+	for first := true; ; first = false {
 		if err := ctx.Err(); err != nil {
 			fail(err)
 			return
@@ -331,6 +380,9 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		u.mu.Unlock()
 		if len(busy) == 0 || now {
 			break
+		}
+		if first && r.Development != nil && !preflight() {
+			return
 		}
 		if auto && !autoOn {
 			fail(errUpdateAgain)
@@ -368,45 +420,6 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
-	}
-	preflightProgram := bin
-	if len(m.HubPreflight) != 0 && programs["persona-hub"] != "" {
-		if self, err := u.self(); err == nil && isProgram(self, "persona-hub") {
-			preflightProgram = programs["persona-hub"]
-		}
-	}
-	preflight := func() bool {
-		result := u.candidatePreflight(ctx, r, preflightProgram)
-		cutover = result.plan
-		u.mu.Lock()
-		selection := r
-		if samePreflightCandidate(u.release, r) {
-			selection = u.release
-		}
-		u.setPreflightLocked(selection, result)
-		risk := u.candidateRiskLocked(selection)
-		if risk == proto.HubUpgradeRiskClientCompatWarning && (auto || approval == nil || approval != u.clientConfirmation) {
-			u.release = selection
-			u.finishDevelopmentLocked()
-			u.running, u.now, u.busy, u.nowBy = false, false, nil, upgradeRequester{}
-			u.setLocked("available", "", "")
-			u.mu.Unlock()
-			u.broadcastStatus()
-			if auto {
-				u.noteHeld(parent)
-			}
-			return false
-		}
-		u.mu.Unlock()
-		if risk == proto.HubUpgradeRiskHardBlock {
-			err := errUpgradePreflight
-			if result.problem != "" {
-				err = i18n.Err("hub-selfupdate." + result.problem)
-			}
-			fail(err)
-			return false
-		}
-		return true
 	}
 	if !preflight() {
 		return

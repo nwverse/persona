@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -918,6 +919,11 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 					}
 					artifacts := t.TempDir()
 					script := []byte(fmt.Sprintf("#!/bin/sh\necho %s\necho 'channel release, build %d'\n", input["version"], input["build"]))
+					if failure != "upgrade_policy" {
+						script = bytes.Replace(script, []byte("#!/bin/sh\n"), []byte(`#!/bin/sh
+if [ "$1" = hub ]; then echo '{"format":1,"checks":[]}'; exit; fi
+`), 1)
+					}
 					os.WriteFile(filepath.Join(artifacts, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), gz(script), 0600)
 					// The prepared feed can include another registered computer's platform.
 					// It must come from this build even when fleet auto-update is off.
@@ -929,6 +935,7 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 					if err != nil {
 						return err
 					}
+					manifest.Protocol, manifest.HubPreflight = proto.Protocol, json.RawMessage(`{"format":1}`)
 					if failure == "upgrade_policy" {
 						manifest.HubPreflight = json.RawMessage(`{"format":1,"client":{"min_app_build":1}}`)
 					}

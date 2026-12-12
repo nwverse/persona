@@ -322,6 +322,7 @@ func (u *updater) routes(api *http.ServeMux) {
 			// Not saved: an update waiting for idle and the view sent to the apps keep acting on the stored choice.
 			u.settings = prev
 		} else if u.settings.Source != prev.Source {
+			u.discardDevelopmentStageLocked(nil)
 			u.release, u.blocked, u.lastCheck = nil, nil, time.Time{}
 			u.upgradeFor, u.upgradeProblem = nil, ""
 			u.releaseRead, u.refreshTried = time.Time{}, time.Time{}

@@ -61,10 +61,6 @@ func migrationContractFindings(check func(db.Sets) ([]db.MigrationContractViolat
 	return checks, nil
 }
 
-func preflightBlocked(checks []proto.HubUpgradeCheck) bool {
-	return installupgrade.DecideHubUpgrade(checks, nil) != ""
-}
-
 func (u *updater) candidateRiskLocked(r *update.Published) proto.HubUpgradeRisk {
 	if r != nil && r == u.upgradeFor && u.upgradeStatus != nil {
 		return u.upgradeStatus.Risk
@@ -107,10 +103,10 @@ func (u *updater) confirmationTokenLocked() string {
 	return confirmation.token
 }
 
-func (u *updater) setPreflightLocked(r *update.Published, result preflightResult) {
+func (u *updater) setPreflightLocked(r *update.Published, result preflightResult) proto.HubUpgradeRisk {
 	old := u.upgradeStatus
 	if old != nil && old.Attempt != nil {
-		return // an on-disk attempt owns the status while it requires recovery
+		return proto.HubUpgradeRiskHardBlock
 	}
 	var id proto.HubUpgradeCandidateID
 	same := samePreflightCandidate(u.upgradeFor, r)
@@ -122,7 +118,7 @@ func (u *updater) setPreflightLocked(r *update.Published, result preflightResult
 			id = proto.HubUpgradeCandidateID(installupgrade.NewCandidateID().String())
 		}
 	} else if old == nil || old.CandidateID == "" {
-		return
+		return ""
 	} else {
 		r = nil
 	}
@@ -140,6 +136,7 @@ func (u *updater) setPreflightLocked(r *update.Published, result preflightResult
 			u.upgradeStatus.NewlyIncompatibleCount++
 		}
 	}
+	return u.upgradeStatus.Risk
 }
 
 // A checksum refresh may replace the pointer without changing what the operator selected.
@@ -183,7 +180,7 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 	}
 	m := r.Manifest
 	var activeHub *db.DB
-	if u.h != nil && (bin != "" || r.Development == nil) {
+	if u.h != nil {
 		// A running Hub already has its active pool. Use its actual database for the generation check.
 		activeHub, _ = u.h.store.(*db.DB)
 	}
@@ -194,7 +191,7 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 	if err != nil {
 		return unavailable(err)
 	}
-	candidateCommand := !policy.Empty()
+	candidateCommand := policy.Declared()
 	policy = policy.WithClientFloors(m.MinAppBuild, m.MinClientProtocol)
 	ctx, cancel := context.WithTimeout(ctx, updateRequestLimit)
 	defer cancel()
@@ -236,8 +233,6 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 			if len(contractChecks) != 0 {
 				return preflightResult{checks: contractChecks, problem: "upgrade_database", plan: result.plan}
 			}
-		} else {
-			candidateCommand = true
 		}
 	}
 	if policy.Empty() && !candidateCommand {
@@ -262,7 +257,7 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 			return unavailable(err)
 		}
 	}
-	if candidateCommand && (bin != "" || r.Development == nil) {
+	if candidateCommand {
 		if bin == "" {
 			dir, err := os.MkdirTemp("", "persona-hub-preflight-")
 			if err != nil {
@@ -276,8 +271,7 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 		}
 		result.checks, err = installupgrade.RunHubPreflight(ctx, bin, policy, snapshot)
 	} else {
-		// A release may raise a client floor without opting in to the command. Development
-		// preview can only evaluate known requirements until the pinned programs are built.
+		// A release may raise a client floor without opting in to the command.
 		result.checks = policy.Evaluate(snapshot)
 	}
 	if err != nil {

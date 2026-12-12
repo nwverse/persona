@@ -1067,6 +1067,9 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 			v.Latest.UpdatedAt = r.Development.UpdatedAt
 			v.Latest.BackupID = r.Development.BackupID
 			v.Latest.Newer = u.candidateNewer(r)
+			if v.Latest.Newer && r.Source == "" {
+				v.Latest.Notes = su(l, "compatibility_after_build")
+			}
 			v.Latest.Bad = v.Latest.Bad || slices.Contains(u.settings.DevelopmentBad, r.Development.Commit)
 			if r.Manifest.Ancestors != "" {
 				v.Latest.Held = u.developmentHold(r.Manifest)
@@ -1097,7 +1100,7 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		v.ConfirmClientCompat = u.confirmationTokenLocked()
 	}
 	v.State = controlledUpdateState(v.State, v.Upgrade)
-	if u.candidateRiskLocked(u.release) == proto.HubUpgradeRiskHardBlock {
+	if v.Upgrade != nil && v.Upgrade.Attempt == nil && v.Upgrade.Risk == proto.HubUpgradeRiskHardBlock {
 		v.CanUpdate = false
 		v.Error = su(l, "upgrade_checks_blocked")
 		if u.upgradeProblem != "" {

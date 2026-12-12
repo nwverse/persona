@@ -23,6 +23,10 @@ import (
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
+func preflightBlocked(checks []proto.HubUpgradeCheck) bool {
+	return installupgrade.DecideHubUpgrade(checks, nil) != ""
+}
+
 func TestUndeclaredCandidatePreflightDoesNoWork(t *testing.T) {
 	// A bare updater has no network, configuration, client inventory, executable or database.
 	u := new(updater)
