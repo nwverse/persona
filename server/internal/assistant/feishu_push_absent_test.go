@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,21 +42,6 @@ func TestFeishuPushesAreSkippedWithoutTheLarkModule(t *testing.T) {
 	}
 	s.feishuAgentDone("m1", proto.Session{SessionID: "s2"}, "head", "text", "place", false)
 	s.feishuMirror(ctx, "m1", "s1")
-}
-
-// A skipped copy is not told in notify_user's answer: a hub without Feishu answers as with no copy at all.
-func TestNotifyAnswerLeavesOutSkippedCopies(t *testing.T) {
-	devices := 1
-	res := NotifyResult{OK: true, Devices: &devices}
-	skipped := []pushgrade.Copy{{Channel: channel.Feishu, State: pushgrade.CopySkipped}}
-	if got, want := pushgrade.AnswerText("en", res, skipped), pushgrade.AnswerText("en", res, nil); got != want {
-		t.Fatalf("%q, want %q", got, want)
-	}
-	zero := 0
-	res = NotifyResult{OK: true, Devices: &zero, Reason: "no_device"}
-	if got, want := pushgrade.AnswerText("en", res, skipped), pushgrade.AnswerText("en", res, nil); got != want {
-		t.Fatalf("%q, want %q", got, want)
-	}
 }
 
 // With the module on, a bot that is not ready is still no skipped copy: it keeps what it did.

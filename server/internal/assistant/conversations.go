@@ -178,7 +178,7 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 			v.Leaders = slices.DeleteFunc(slices.Clone(before), func(l string) bool { return l == id })
 		}
 		return nil
-	}, func(ctx context.Context, st Store, v Settings) error {
+	}, func(ctx context.Context, st Store, profile storedSettings) error {
 		if ended {
 			batch, ok := st.(interface {
 				PutSettings(context.Context, map[string]any) error
@@ -186,8 +186,8 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 			if !ok {
 				return errors.New("archiving a direction needs atomic settings storage")
 			}
-			s.directionRolesChanged(ctx, before, v.Leaders)
-			if err := batch.PutSettings(ctx, map[string]any{settingsKey: v, archivedKey: next}); err != nil {
+			s.directionRolesChanged(ctx, before, profile.Value().Leaders)
+			if err := batch.PutSettings(ctx, map[string]any{settingsKey: profile, archivedKey: next}); err != nil {
 				return err
 			}
 		} else if changed {

@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/outboxcli"
 	"github.com/nwverse/persona/server/internal/recordingcli"
 	"github.com/nwverse/persona/server/internal/selfprofile"
+	"github.com/nwverse/persona/server/internal/settingscli"
 
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/extension/sourcevalidate"
@@ -181,7 +182,7 @@ func main() {
 	case "kb": // `personad kb put-doc`: credential-free owner KB write through the local node (internal/kbcli)
 		os.Exit(kbcli.Main(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	case "settings":
-		err = hubcli.Settings(ctx, os.Args[2:], os.Stdout)
+		err = settingscli.Settings(ctx, os.Args[2:], os.Stdout)
 	case "backup":
 		err = backup.Run(ctx, os.Args[2:], os.Stdout, os.Stderr)
 	case "release":

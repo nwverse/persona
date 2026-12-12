@@ -241,25 +241,9 @@ func (s *Service) registerBackgroundRoundFork(ctx context.Context, machine, fork
 // from the in-memory settings cache (or store when uncached) without calling s.hub.Hello, avoiding re-entrant hub
 // lock deadlocks during in-flight DeviceCall callbacks and avoiding hot-path allocations.
 func (s *Service) cachedBackgroundSettings(ctx context.Context) (base, bgMachine, cfgMachine, mainID string) {
-	b := &s.prefs
-	b.mu.Lock()
-	loaded := b.cached != nil
-	if loaded {
-		base = b.cached.BackgroundSupervisor
-		bgMachine = b.cached.BackgroundSupervisorMachineID
-		cfgMachine = b.cached.MachineID
-		mainID = b.cached.Main
-	}
-	b.mu.Unlock()
-	if loaded {
-		return base, bgMachine, cfgMachine, mainID
-	}
-	if s.store() == nil {
-		return "", "", "", ""
-	}
-	v, ok := s.settingsLastGood(ctx)
-	if !ok {
-		return "", "", "", ""
+	v, loaded := s.cachedSettingsRead()
+	if !loaded && s.store() != nil {
+		v, _ = s.settingsLastGood(ctx)
 	}
 	return v.BackgroundSupervisor, v.BackgroundSupervisorMachineID, v.MachineID, v.Main
 }
