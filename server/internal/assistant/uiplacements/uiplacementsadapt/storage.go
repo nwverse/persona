@@ -15,12 +15,13 @@ type storedLayout struct {
 }
 
 type storedBucket struct {
-	Scope    assistantwire.UIPlacementScope         `json:"scope"`
-	RegionID assistantwire.UIPlacementRegionID      `json:"region_id"`
-	Entries  []settingshape.Preserving[storedEntry] `json:"entries,omitempty"`
-	Order    []assistantwire.UIPlacementID          `json:"order,omitempty"`
-	Limit    *int                                   `json:"limit,omitempty"`
-	Variant  assistantwire.UIPlacementVariantID     `json:"variant,omitempty"`
+	Scope           assistantwire.UIPlacementScope         `json:"scope"`
+	RegionID        assistantwire.UIPlacementRegionID      `json:"region_id"`
+	Entries         []settingshape.Preserving[storedEntry] `json:"entries,omitempty"`
+	Order           []assistantwire.UIPlacementID          `json:"order,omitempty"`
+	StatusPositions []int                                  `json:"composer_status_positions,omitempty"`
+	Limit           *int                                   `json:"limit,omitempty"`
+	Variant         assistantwire.UIPlacementVariantID     `json:"variant,omitempty"`
 }
 
 type storedEntry struct {
@@ -82,7 +83,8 @@ func mergeBuckets(before []settingshape.Preserving[storedBucket], after []assist
 		bucket := old[bucketKey{w.Scope, w.RegionID}]
 		value := storedBucket{
 			Scope: w.Scope, RegionID: w.RegionID, Order: w.Order, Limit: w.Limit, Variant: w.Variant,
-			Entries: mergeEntries(bucket.Value().Entries, w.Entries),
+			StatusPositions: bucket.Value().StatusPositions,
+			Entries:         mergeEntries(bucket.Value().Entries, w.Entries),
 		}
 		next = append(next, bucket.With(value))
 	}
