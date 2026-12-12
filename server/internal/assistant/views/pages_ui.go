@@ -705,7 +705,7 @@ func drawPageWith(p *db.AssistantPageRow, sub string, last *db.AssistantPageActi
 	if watch != nil && emptyPageView(p.View) {
 		sub = ""
 	} else {
-		root, err := wire.ParseAgentPage(p.View)
+		root, err := wire.ParseStoredAgentPage(p.View)
 		if err != nil {
 			return drawBrokenPage(p, l)
 		}

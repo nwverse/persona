@@ -805,7 +805,7 @@ func (c *Component) RedrawPageOffer(ctx context.Context, p *db.AssistantPageRow,
 		return
 	}
 	if v == nil && HasNonNullJSON(p.View) && !bytes.Equal(bytes.TrimSpace(p.View), []byte("{}")) {
-		v, _ = wire.ParseAgentPage(p.View)
+		v, _ = wire.ParseStoredAgentPage(p.View)
 	}
 	var watch *wire.PageWatch
 	if HasNonNullJSON(p.Watch) {

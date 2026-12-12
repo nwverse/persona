@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -72,7 +71,7 @@ func (c *Component) kickPages() {
 
 // tap is the owner tapping one of page p's own actions.
 func (r *pageRequest) tap(ctx context.Context, p *db.AssistantPageRow) (extension.ActionResult, error) {
-	root, err := wire.ParseAgentPage(p.View)
+	root, err := wire.ParseStoredAgentPage(p.View)
 	if err != nil {
 		return r.pageResult(ctx, p, "", pageWord(r.l, "changed"))
 	}
@@ -97,7 +96,7 @@ func (r *pageRequest) tap(ctx context.Context, p *db.AssistantPageRow) (extensio
 	}
 	switch {
 	case selected.Open != "":
-		if u, err := url.Parse(selected.Open); err == nil && u.Scheme == "https" && u.Host != "" {
+		if wire.CheckAgentPageOpen(selected.Open) == nil {
 			return extension.ActionResult{OpenURL: selected.Open}, nil
 		}
 		return extension.ActionResult{Toast: pageWord(r.l, "open_link")}, nil
