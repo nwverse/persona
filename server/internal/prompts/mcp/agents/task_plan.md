@@ -76,7 +76,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "cwd": {
             "type": "string",
-            "description": "{{if eq .Lang \"en\"}}absolute or ~/ dir; optional in a Space{{else if eq .Lang \"ja\"}}絶対パスまたは ~/。Space では省略可{{else}}绝对路径或 ~/ 目录；空间会话可省略{{end}}"
+            "description": "{{if eq .Lang "en"}}absolute or ~/ dir; optional in a Space{{else if eq .Lang "ja"}}絶対パスまたは ~/。Space では省略可{{else}}绝对路径或 ~/ 目录；空间会话可省略{{end}}"
           },
           "workspace": {
             "type": ["string", "object"],

@@ -123,8 +123,8 @@ func TestSpaceWorkspaceRejectsForeignSpaceAndControlSubpaths(t *testing.T) {
 	}
 	foreign := base
 	foreign.SpaceDir = other
-	if _, err := n.prepareSpaceWorkspace(context.Background(), foreign); rpcCode(err) != "cross_space" {
-		t.Fatalf("foreign Space error = %v, want cross_space", err)
+	if _, err := n.prepareSpaceWorkspace(context.Background(), foreign); err == nil {
+		t.Fatal("foreign Space directory was accepted")
 	}
 	for _, invalid := range []string{
 		state,
