@@ -70,7 +70,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			s.live.turnRecall.BeginTurn(p.SessionID, dedup)
 			return s.contextResult(ctx, p, text, "", false)
 		}
-		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), leaderDirect, mainKnown, func() string {
+		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), leaderDirect, mainKnown, p.MachineID, p.SessionID, func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		switch {
@@ -211,11 +211,12 @@ func (s *Service) notePromptProfile(session string, c prompts.AssistantContext) 
 // which tool this one reads the profile's tiers with (tierLookup; asked only when the profile in use has tiers, and
 // nil or "" keeps what each tier is for in the snapshot).
 func (s *Service) contextSnapshot(ctx context.Context, scope string, background bool, lookup func() string) string {
-	return s.contextSnapshotWithSourceSync(ctx, scope, background, false, lookup)
+	text, _ := s.contextSnapshotRev(ctx, scope, background, false, false, true, "", "", lookup)
+	return text
 }
 
 func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope string, background, main bool, lookup func() string) string {
-	text, _ := s.contextSnapshotRev(ctx, scope, background, main, false, true, lookup)
+	text, _ := s.contextSnapshotRev(ctx, scope, background, main, false, true, "", "", lookup)
 	return text
 }
 
@@ -223,7 +224,8 @@ func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope strin
 // (contextRevisions). leaderDirect: a direction leader under the direct prompt profile (leaderDirectOn), which gets
 // the direct snapshot of its scope. notified: the conversation is positively in the main space, so its snapshot may
 // list the notifications sent there (a conversation whose space could not be told gets none: it may be another's).
-func (s *Service) contextSnapshotRev(ctx context.Context, scope string, background, main, leaderDirect, notified bool, lookup func() string) (string, int64) {
+// machine/self ("" for none known) mark the questions this conversation itself asked.
+func (s *Service) contextSnapshotRev(ctx context.Context, scope string, background, main, leaderDirect, notified bool, machine, self string, lookup func() string) (string, int64) {
 	cs := &s.live
 	cs.mu.Lock()
 	snap, at, took, most, slowest := cs.snap, cs.at, cs.took, cmp.Or(cs.wait, snapshotWait), cmp.Or(cs.slowest, snapshotSlowest)
@@ -296,6 +298,7 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		rev = cs.rev.readLive(func() {})
 	}
 	out = livesnapshot.Scope(out, scope)
+	out.Asked = livesnapshot.MarkAskedBy(out.Asked, machine, self)
 	if background {
 		out = backgroundSnapshot(out)
 	}
