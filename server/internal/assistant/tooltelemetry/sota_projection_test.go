@@ -337,6 +337,81 @@ func TestCompactDiscoveryUsesScenePinOverrides(t *testing.T) {
 	}
 }
 
+func TestCompactDiscoveryUsesLegacyTaskPins(t *testing.T) {
+	store := testDatabase(t)
+	component := New("owner", func() Database { return store }, t.Logf)
+	_, err := component.savePins(t.Context(), false, []assistantwire.CapabilityPin{
+		{Kind: assistantwire.CapabilityTool, Name: "todo_create", Scene: "*", Mode: assistantwire.CapabilityFolded},
+		{Kind: assistantwire.CapabilityTool, Name: "todo_update", Scene: "main", Mode: assistantwire.CapabilityPinned},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := prompts.WireTools([]string{"task_create", "task_update", "task_list", "task_get"}, true)
+	for _, tc := range []struct {
+		scene    toolfold.Scene
+		requests map[string]assistantwire.CapabilityPinMode
+	}{
+		{toolfold.SceneMain, map[string]assistantwire.CapabilityPinMode{
+			"task_create": assistantwire.CapabilityFolded, "task_update": assistantwire.CapabilityPinned,
+		}},
+		{toolfold.SceneLeader, map[string]assistantwire.CapabilityPinMode{
+			"task_create": assistantwire.CapabilityFolded,
+		}},
+	} {
+		reply := map[string]any{"tools": tools}
+		component.ApplySOTASurface(t.Context(), tc.scene, reply, assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}, "session", "en", nil, nil)
+		loading, ok := reply["sota_loading"].([]assistantwire.SOTALoadingHint)
+		if !ok {
+			t.Fatalf("%s: no loading hints for legacy task pins: %v", tc.scene, reply)
+		}
+		got := make(map[string]assistantwire.CapabilityPinMode, len(loading))
+		for _, hint := range loading {
+			if toolfold.LegacyTaskTool(hint.Name) {
+				t.Fatalf("%s: discovery still advertises legacy %s", tc.scene, hint.Name)
+			}
+			got[hint.Name] = hint.Requested
+		}
+		for name, want := range tc.requests {
+			if got[name] != want {
+				t.Errorf("%s: %s requested %q, want %q (all hints: %v)", tc.scene, name, got[name], want, got)
+			}
+		}
+	}
+}
+
+func TestInspectCompactToolUsesLegacyTaskPins(t *testing.T) {
+	now := time.Now()
+	tools := prompts.WireTools([]string{"task_create", "task_update", "task_list", "task_get"}, true)
+	component := New("owner", func() Database { return nil }, t.Logf)
+	catalog := NewCatalog(tools, nil, &assistantwire.ToolVisibilityPolicies{}, true, false, "exclude").WithSOTASurface(component, true, "", "en", nil)
+	p := pins{
+		{capabilityKey{assistantwire.CapabilityTool, "todo_create"}, "*"}:    assistantwire.CapabilityFolded,
+		{capabilityKey{assistantwire.CapabilityTool, "todo_update"}, "main"}: assistantwire.CapabilityPinned,
+	}
+	for _, tc := range []struct {
+		name, tool string
+		state      assistantwire.CapabilityLoadingState
+		pin        assistantwire.CapabilityPinMode
+	}{
+		{"legacy wildcard fold", "task_create", assistantwire.CapabilityStateFolded, assistantwire.CapabilityFolded},
+		{"legacy scene pin", "task_update", assistantwire.CapabilityStateEager, assistantwire.CapabilityPinned},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok, err := catalog.inspectCompactTool(tc.tool, toolfold.SceneMain, p, nil, now)
+			if err != nil || !ok {
+				t.Fatalf("inspect %s: %v, found=%t", tc.tool, err, ok)
+			}
+			if got.PinOverride != tc.pin || got.EffectiveState != tc.state {
+				t.Fatalf("%s inherited %s/%s, want %s/%s", tc.tool, got.PinOverride, got.EffectiveState, tc.pin, tc.state)
+			}
+		})
+	}
+	if got, _, err := catalog.inspectCompactTool("task_update", toolfold.SceneLeader, p, nil, now); err != nil || got.PinOverride != assistantwire.CapabilityPinDefault {
+		t.Fatalf("a Main-only legacy pin leaked into Leader: %+v (%v)", got, err)
+	}
+}
+
 func TestCompactUsageUsesDiscoveredDemandAfterRequiredCapacity(t *testing.T) {
 	now := time.Now()
 	tools := prompts.LocalizeWireTools(prompts.WireTools([]string{"ask_user", "agent_send"}, true), "en")
