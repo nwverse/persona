@@ -317,7 +317,7 @@ func TestTaskPlanReadonlyRoleEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cache := map[string]rolePolicyLookup{}
+	cache := s.models().PlanRoles(s.collaborationRolesEnabled)
 	write := PlanTask{Tier: "guarded", Permission: "bypassPermissions", Machine: "box", Cwd: "/code/app"}
 	if err := s.enforceReadonlyRole(ctx, &write, cache); err == nil {
 		t.Fatal("an explicit write dispatch on a read-only role was accepted")

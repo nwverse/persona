@@ -56,48 +56,15 @@ func (s *Service) toolTaskPlanFrom(ctx context.Context, machine, sessionID strin
 	return s.taskPlanFrom(ctx, machine, sessionID, args, nil)
 }
 
-// rolePolicyLookup caches one plan's role lookup, so several tasks naming the same role read the catalog once.
-type rolePolicyLookup struct {
-	name  string
-	tier  models.ModelTier
-	found bool
-}
-
-// enforceReadonlyRole applies a read-only collaboration role's contract while the plan is made: a task that names a
-// write capability or permission mode is refused before a card exists, and one that names neither is locked to the
-// read-only capability. The same contract is enforced again at the start (models.resolveLaunch), so a catalog change
-// between the card and Start cannot widen it. A catalog read failure here is not made a plan failure: the start's
-// resolution reports it.
-func (s *Service) enforceReadonlyRole(ctx context.Context, t *PlanTask, cache map[string]rolePolicyLookup) error {
+// enforceReadonlyRole locks t to Plan when it names a read-only collaboration role, or refuses its write request
+// (models.PlanRoles.LockReadonly).
+func (s *Service) enforceReadonlyRole(ctx context.Context, t *PlanTask, roles *models.PlanRoles) error {
 	tier := strings.TrimSpace(t.Tier)
-	if tier == "" && !s.collaborationRolesEnabled(ctx) {
-		return nil
+	if locked, err := roles.LockReadonly(ctx, tier, t.Capability, t.Permission, t.Readonly); err != nil || !locked {
+		return err
 	}
-	lookup, cached := cache[tier]
-	if !cached {
-		name, roleTier, found, err := s.models().RolePolicy(ctx, tier)
-		if err != nil {
-			return nil
-		}
-		lookup = rolePolicyLookup{name: name, tier: roleTier, found: found}
-		cache[tier] = lookup
-	}
-	if !lookup.found || !lookup.tier.Readonly {
-		return nil
-	}
-	if !t.Readonly {
-		if request := models.WriteIntent(t.Capability, t.Permission, ""); request != "" {
-			return i18n.Err("assistant-model_profiles.err_role_readonly_write", i18n.Args{
-				"tier": i18n.Verbatim(lookup.name), "request": i18n.Verbatim(request),
-			})
-		}
-	}
-	t.Tier = tier
-	t.Readonly = true
-	t.Capability = "readonly"
-	t.Permission = "plan"
 	planned := "plan"
-	t.CallerPermission = &planned
+	t.Tier, t.Readonly, t.Capability, t.Permission, t.CallerPermission = tier, true, "readonly", "plan", &planned
 	return nil
 }
 
@@ -197,7 +164,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	reused := map[string]bool{}
 	modes := map[string]string{} // each computer's Claude Code default mode, read once for this plan
-	rolePolicies := map[string]rolePolicyLookup{}
+	rolePolicies := s.models().PlanRoles(s.collaborationRolesEnabled)
 	dispatchSession := sessionID
 	if scope != nil && scope.task.Origin != "" {
 		dispatchSession = scope.task.Origin
