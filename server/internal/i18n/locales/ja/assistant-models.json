@@ -227,5 +227,8 @@
   "switch_skip_no_active_profile": "使用中のモデルプロファイルがないため、切り替える Agent プリセットはありません。",
   "switch_skip_balanced_kept": "そのままにします。このプリセットは複数のモデルに作業を分けます。",
   "switch_skip_keeps_its_agent": "自分の Agent のままです。デフォルトは別の種類の Agent を使います。",
-  "switch_skip_inheritor": "このデフォルトに従う「{use}」が動かなくならないよう、スキップしました。"
+  "switch_skip_inheritor": "このデフォルトに従う「{use}」が動かなくならないよう、スキップしました。",
+  "err_direction_pin_lead": "モデルを固定できるのは方向リードの会話だけです。",
+  "err_direction_pin_provider": "このサーバーが認識している Agent ランチャーと、実行できるモデルと思考レベルを選んでください。",
+  "switch_skip_pinned_direction": "この方向リードは自分のモデルを固定しています。"
 }

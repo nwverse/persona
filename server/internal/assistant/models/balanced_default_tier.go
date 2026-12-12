@@ -30,7 +30,7 @@ func (c *Component) DefaultBalancedTier(ctx context.Context) string {
 func balancedDefaultTierOf(p *ModelProfile) string {
 	ok := func(name string) bool {
 		t, found := p.Tiers[name]
-		return found && t.Balanced && t.Policy() == assistantwire.CandidatePolicyPace && len(t.List()) >= 2
+		return found && workingBalancedPool(t)
 	}
 	for _, name := range balancedTierPreference {
 		if ok(name) {
@@ -58,4 +58,19 @@ func (c *Component) autoBalancedPreset(ctx context.Context, req LaunchResolveReq
 		return ""
 	}
 	return c.DefaultBalancedTier(ctx)
+}
+
+// workingBalancedPool reports whether t is a balanced pool that can work as one: marked balanced, paced, with two or
+// more candidates. checkModelTiers refuses a tier marked balanced that is not, on every write path.
+func workingBalancedPool(t ModelTier) bool {
+	return t.Balanced && t.Policy() == assistantwire.CandidatePolicyPace && len(t.List()) >= 2
+}
+
+// keepBalanced reports whether an edit from a client that does not show balanced pools (the collaboration role editor,
+// an older PUT without balanced) keeps previous's mark: only while the edited tier can still be one. An edit that makes
+// it ordered or leaves one candidate ends the pool, as the client meant, rather than failing or storing a mark that does
+// nothing.
+func keepBalanced(edited, previous ModelTier) bool {
+	edited.Balanced = previous.Balanced
+	return workingBalancedPool(edited)
 }

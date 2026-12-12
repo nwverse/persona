@@ -395,7 +395,7 @@ func acceptanceFollowUpParts(followUp Todo) []string {
 	for _, line := range strings.FieldsFunc(followUp.Notes, func(r rune) bool {
 		return r == '\n' || r == '\r' || r == ';' || r == '；' || r == '.' || r == '。' || r == '!' || r == '！' || r == '?' || r == '？'
 	}) {
-		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-*#0123456789.)、 "))
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-*#0123456789.)、 ")) // i18n-ignore: list markers matched in the notes
 		if line != "" {
 			parts = append(parts, line)
 		}

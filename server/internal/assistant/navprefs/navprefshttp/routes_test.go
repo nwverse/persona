@@ -131,25 +131,36 @@ func TestNavigationOnDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(store.Close)
-	var before json.RawMessage
-	had, err := store.Setting(ctx, Key, &before)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { // the lane's database is shared: put back what was there
-		if had {
-			_ = store.PutSetting(context.Background(), Key, before)
-		} else {
-			_ = store.PutSetting(context.Background(), Key, map[string]any{})
+	for _, key := range []string{Key, sidebarOmittedKey} {
+		var before json.RawMessage
+		had, err := store.Setting(ctx, key, &before)
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
+		t.Cleanup(func() {
+			if had {
+				_ = store.PutSetting(context.Background(), key, before)
+			} else {
+				_, _ = store.TakeSetting(context.Background(), key, &before)
+			}
+		})
+	}
 	s, _ := navigationService(t, store)
-	if code, got := navigationCall(t, s, "PUT", `{"start":"p:example-today/today"}`, roleFull); code != http.StatusOK || got["start"] != "p:example-today/today" {
+	if code, got := navigationCall(t, s, "PUT", `{"start":"p:example-today/today","sidebar_omitted":["inbox"]}`, roleFull); code != http.StatusOK || got["start"] != "p:example-today/today" {
 		t.Fatalf("PUT: %d %v", code, got)
 	}
 	again, _ := navigationService(t, store)
-	if code, got := navigationCall(t, again, "GET", "", roleFull); code != http.StatusOK || got["start"] != "p:example-today/today" {
+	if code, got := navigationCall(t, again, "GET", "", roleFull); code != http.StatusOK || got["start"] != "p:example-today/today" || fmt.Sprint(got["sidebar_omitted"]) != "[inbox]" {
 		t.Fatalf("another service on the database read %d %v", code, got)
+	}
+	if code, got := navigationCall(t, again, "PATCH", `{"op":"omit_page","page":"knowledge"}`, roleFull); code != http.StatusOK || fmt.Sprint(got["sidebar_omitted"]) != "[inbox kb]" {
+		t.Fatalf("edit stored mask: %d %v", code, got)
+	}
+	if err := store.PutSetting(ctx, Key, map[string]string{"start": "tasks"}); err != nil {
+		t.Fatal(err)
+	}
+	if code, got := navigationCall(t, s, "GET", "", roleFull); code != http.StatusOK || got["start"] != "tasks" || fmt.Sprint(got["sidebar_omitted"]) != "[inbox kb]" {
+		t.Fatalf("after a legacy database write: %d %v", code, got)
 	}
 }
 

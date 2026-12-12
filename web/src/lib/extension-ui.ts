@@ -16,7 +16,7 @@ import { imageLoadable } from "./extension-ui-v6";
 import { readV6 } from "./extension-ui-v6-read";
 import { isHttps, isObject, readAction, readPush } from "./extension-ui-read";
 import { decodeSettingsPrefill } from "./settings-prefill";
-import { t } from "../i18n";
+import { currentLanguage, t } from "../i18n";
 import type { Comment, Hunk, Thread, TreeEntry } from "./code-view";
 import type { UIColor, UIImageSource, UIRowAction, UIRowControl, UISpark, UITile } from "./extension-ui-v6";
 import { HEALTH_INTAKE_UI } from "./health-intake-ui";
@@ -487,7 +487,7 @@ export interface UIContextSent extends UIContext {
   unsupported?: string[];
 }
 
-/** The context sent: the place's, with the browser's time zone and language. */
+/** The context sent: the place's, with the browser's time zone and the app's language. */
 export function uiContext(context?: UIContext): UIContextSent {
   let tz: string | undefined;
   try {
@@ -495,7 +495,7 @@ export function uiContext(context?: UIContext): UIContextSent {
   } catch {
     tz = undefined;
   }
-  const locale = typeof navigator !== "undefined" ? navigator.language || undefined : undefined;
+  const locale = currentLanguage() || undefined;
   // REST headers identify the Web renderer. Keep the desktop surface hint in
   // the existing render context for compatibility with older hubs and pages.
   const platform = typeof window !== "undefined" && window.personaDesktop ? "desktop" : CLIENT_PLATFORM;
@@ -597,7 +597,7 @@ export function submitValues(view: UIView | null | undefined, values: Record<str
  * drawn for); `settings`: an intent to open its own settings, with optional prefill. The host owns the destination.
  * `ask`: the text for the assistant's main conversation (open_url persona://ask?text=…), taken only from the manager's
  * own subscription pages (`extension` SUBSCRIPTIONS_UI, docs/extensions/subscriptions.md "Pages"); `compose`: the text
- * of one of this extension's own quick prompts, to put in the main conversation's composer without sending it
+ * of one of this extension's own quick prompts, to prefill a new conversation without sending it
  * (open_url persona://compose?prompt=<id>&text=<text>, docs/extensions/extensions.md "Declarative UI").
  */
 export function outcome(

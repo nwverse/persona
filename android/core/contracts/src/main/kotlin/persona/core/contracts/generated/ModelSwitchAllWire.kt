@@ -310,12 +310,13 @@ sealed interface ModelSwitchSkipCode {
     data object NoActiveProfile : ModelSwitchSkipCode { override val raw: String = "no_active_profile" }
     data object BalancedKept : ModelSwitchSkipCode { override val raw: String = "balanced_kept" }
     data object KeepsItsAgent : ModelSwitchSkipCode { override val raw: String = "keeps_its_agent" }
+    data object PinnedDirection : ModelSwitchSkipCode { override val raw: String = "pinned_direction" }
 
     /** A value this app does not know, kept as it came. */
     data class Unknown(override val raw: String) : ModelSwitchSkipCode
 
     companion object {
-        val ALL: List<ModelSwitchSkipCode> = listOf(ModelSwitchSkipCode.AlreadyMatches, ModelSwitchSkipCode.Incompatible, ModelSwitchSkipCode.ReadOnly, ModelSwitchSkipCode.TriageInUse, ModelSwitchSkipCode.LauncherRequired, ModelSwitchSkipCode.InvalidModel, ModelSwitchSkipCode.NoActiveProfile, ModelSwitchSkipCode.BalancedKept, ModelSwitchSkipCode.KeepsItsAgent)
+        val ALL: List<ModelSwitchSkipCode> = listOf(ModelSwitchSkipCode.AlreadyMatches, ModelSwitchSkipCode.Incompatible, ModelSwitchSkipCode.ReadOnly, ModelSwitchSkipCode.TriageInUse, ModelSwitchSkipCode.LauncherRequired, ModelSwitchSkipCode.InvalidModel, ModelSwitchSkipCode.NoActiveProfile, ModelSwitchSkipCode.BalancedKept, ModelSwitchSkipCode.KeepsItsAgent, ModelSwitchSkipCode.PinnedDirection)
 
         fun of(raw: String): ModelSwitchSkipCode = when (raw) {
             "already_matches" -> ModelSwitchSkipCode.AlreadyMatches
@@ -327,6 +328,7 @@ sealed interface ModelSwitchSkipCode {
             "no_active_profile" -> ModelSwitchSkipCode.NoActiveProfile
             "balanced_kept" -> ModelSwitchSkipCode.BalancedKept
             "keeps_its_agent" -> ModelSwitchSkipCode.KeepsItsAgent
+            "pinned_direction" -> ModelSwitchSkipCode.PinnedDirection
             else -> ModelSwitchSkipCode.Unknown(raw)
         }
     }
@@ -456,4 +458,37 @@ data class ModelSwitchAllResult(
      */
     val conversations: List<ModelConversationPick>,
     @SerialName("undo_receipt") val undoReceipt: ModelOverrideUndoReceipt? = null,
+)
+
+/**
+ * A model a direction lead pinned for itself and the Agents it starts. Switch all models never changes it.
+ */
+@Serializable
+data class ModelDirectionPin(
+    /**
+     * The direction lead's conversation.
+     */
+    @SerialName("direction_id") val directionId: SessionID,
+    /**
+     * A launcher provider, such as launcher.claude.
+     */
+    val provider: String,
+    val model: String? = null,
+    val effort: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+)
+
+@Serializable
+data class ModelDirectionPins(
+    val pins: List<ModelDirectionPin>,
+)
+
+/**
+ * The body of PUT /api/v1/model-config/direction-pins/{direction}.
+ */
+@Serializable
+data class ModelDirectionPinRequest(
+    val provider: String,
+    val model: String? = null,
+    val effort: String? = null,
 )

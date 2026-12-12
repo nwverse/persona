@@ -27,6 +27,7 @@ import { resetModulesForTest } from "../../core/module-host";
 import { forgetModuleSwitches, MODULE_SWITCH_KEY } from "../../core/module-switch";
 import { initI18n } from "../../i18n";
 import { loadPages } from "../../lib/lazy-page";
+import { chooseManager, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { clearBinding, getConfigured, isShortcutsHeld, resetAllBindings } from "../../lib/shortcuts";
 import { readSettingsFocusMode, writeSettingsFocusMode } from "../../lib/settings/focus-mode";
 import { readSettingsScrollMode, writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
@@ -102,6 +103,7 @@ afterEach(async () => {
   act(() => root.unmount());
   appShell.remove();
   resetModulesForTest();
+  resetManagerChoice();
   resetAllBindings();
   localStorage.clear();
   forgetModuleSwitches();
@@ -411,6 +413,81 @@ describe("Settings v2 shell behavior", () => {
     expect(host.querySelector("[data-settings-v2-stream]")).toBeNull();
   });
 
+  async function openSettings(url: string) {
+    history.replaceState(null, "", url);
+    await act(async () => root.render(<SettingsV2Shell onToggleSidebar={() => {}} />));
+  }
+
+  async function leaveSettings() {
+    history.replaceState(null, "", "/persona");
+    await act(async () => root.render(null));
+  }
+
+  it("reopens the last desktop category without pushing history or losing Safe UI", async () => {
+    await openSettings("/settings");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="shortcuts"]')!.click());
+    await leaveSettings();
+    const length = history.length;
+    await openSettings("/settings/?safe_ui=1");
+    expect(location.pathname + location.search).toBe("/settings?tab=shortcuts&safe_ui=1");
+    expect(history.length).toBe(length);
+    expect(host.querySelector('[data-settings-row="shortcuts-all"]')).not.toBeNull();
+  });
+
+  it.each([
+    ["?tab=models&view=uses", '[data-models-page="uses"]'],
+    ["?tab=hub&page=recovery", '[data-settings-v2-page="hub-recovery"]'],
+    ["?tab=automation&sub=admission", '[data-settings-v2-page="automation-admission"]'],
+  ])("restores the page shown by %s", async (search, selector) => {
+    setRosterDefault("assistant");
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 404 }));
+    await openSettings(`/settings${search}`);
+    expect(host.querySelector(selector)).not.toBeNull();
+    await leaveSettings();
+    await openSettings("/settings");
+    expect(host.querySelector(selector)).not.toBeNull();
+  });
+
+  it.each(["/settings?tab=general", "/settings/appearance", "/settings#theme", "/settings?page=recovery"])(
+    "leaves the explicit destination %s alone", async (destination) => {
+      await openSettings("/settings?tab=shortcuts");
+      await leaveSettings();
+      await openSettings(destination);
+      expect(location.pathname + location.search + location.hash).toBe(destination);
+      expect(host.querySelector('[data-settings-row="shortcuts-all"]')).toBeNull();
+    },
+  );
+
+  it("does not reopen another assistant's integration after leaving Settings", async () => {
+    await openSettings("/settings?tab=integrations&integration=builtin:mail");
+    await leaveSettings();
+    chooseManager("work");
+    await openSettings("/settings");
+    expect(location.search).toBe("?tab=integrations");
+  });
+
+  it("remembers the settled integration, never a conflicting link or sign-in return", async () => {
+    await openSettings("/settings/connectors/mail?code=auth&state=nonce");
+    await leaveSettings();
+    await openSettings("/settings?tab=integrations&manager=work&integration=ext:demo@other");
+    await leaveSettings();
+    await openSettings("/settings");
+    expect(location.search).toBe("?tab=integrations&integration=builtin%3Amail");
+  });
+
+  it("stays on the phone index after backing out of a restored page", async () => {
+    mediaState.phone = true;
+    await openSettings("/settings?tab=shortcuts");
+    await leaveSettings();
+    await openSettings("/settings");
+    expect(host.querySelector('[data-settings-row="shortcuts-all"]')).not.toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>("header button")!.click());
+    expect(host.querySelector("[data-settings-v2-mobile-list]")).not.toBeNull();
+    await leaveSettings();
+    await openSettings("/settings");
+    expect(host.querySelector("[data-settings-v2-mobile-list]")).not.toBeNull();
+  });
+
   it("renders crisp mobile category list and detail back stack on narrow viewports", async () => {
     mediaState.phone = true;
     history.replaceState(null, "", "/settings");
@@ -634,6 +711,7 @@ describe("Settings v2 shell behavior", () => {
 
     expect(location.search).toBe("?tab=memory");
     expect(host.querySelector('[data-settings-v2-tab="memory"]')?.getAttribute("aria-current")).toBe("page");
+    expect(JSON.parse(localStorage.getItem("persona.settings.lastPage")!)).toMatchObject({ href: "/settings?tab=memory" });
 
     await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-scroll-mode-toggle]")!.click());
     await flush();
