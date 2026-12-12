@@ -1,6 +1,8 @@
 package uiplacementsadapt
 
 import (
+	"slices"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
@@ -68,7 +70,7 @@ type bucketKey struct {
 }
 
 // Merge the recognized leaves by key at every array boundary. Each preserved object retains its own unknown
-// members. A cleared entry stays addressable by ID even when it has no remaining recognized leaves.
+// members. A cleared entry with unknown members stays addressable by ID.
 func mergeBuckets(before []settingshape.Preserving[storedBucket], after []assistantwire.UIPlacementBucket) []settingshape.Preserving[storedBucket] {
 	old := make(map[bucketKey]settingshape.Preserving[storedBucket], len(before))
 	for _, bucket := range before {
@@ -95,6 +97,7 @@ func mergeEntries(before []settingshape.Preserving[storedEntry], after []assista
 	next := make([]settingshape.Preserving[storedEntry], 0, len(after))
 	for _, w := range after {
 		entry := old[w.ID]
+		delete(old, w.ID)
 		value := storedEntry{ID: w.ID, Visibility: w.Visibility, Slot: w.Slot, Variant: w.Variant}
 		if w.Binding != nil {
 			var binding settingshape.Preserving[assistantwire.UIPlacementBinding]
@@ -105,6 +108,19 @@ func mergeEntries(before []settingshape.Preserving[storedEntry], after []assista
 			value.Binding = &binding
 		}
 		next = append(next, entry.With(value))
+	}
+	if len(old) != 0 {
+		position := 0
+		for _, previous := range before {
+			id := previous.Value().ID
+			if _, cleared := old[id]; cleared {
+				if len(previous.UnknownNames()) == 0 {
+					continue
+				}
+				next = slices.Insert(next, position, previous.With(storedEntry{ID: id}))
+			}
+			position++
+		}
 	}
 	return next
 }
