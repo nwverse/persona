@@ -1,4 +1,9 @@
-package assistant
+// Package behaviorevents is the owner's behavior event stream (#30416): who answered a question card, recorded through
+// the store, and GET /api/v1/assistant/entries?behavior_after=… that reads the store's redacted events back. The
+// assistant's card flow and its entries route hand it the store; a store without the two methods keeps no events.
+//
+//persona:layer application
+package behaviorevents
 
 import (
 	"context"
@@ -10,11 +15,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (service *Service) recordAskBehavior(ctx context.Context, card proto.Interaction, by string) {
-	store, ok := service.store().(interface {
+// RecordAnswer records who answered card (by is the resolution's AnsweredBy: "" the owner, the default, the
+// assistant, anything else the system) when store keeps behavior events; logf reports a failure without its details.
+func RecordAnswer(ctx context.Context, store any, card proto.Interaction, by string, logf func(string, ...any)) {
+	recorder, ok := store.(interface {
 		RecordAskBehavior(context.Context, string, string, string, string) error
 	})
 	if !ok {
@@ -29,29 +37,31 @@ func (service *Service) recordAskBehavior(ctx context.Context, card proto.Intera
 	case proto.AnsweredByAssistant:
 		actor = "agent"
 	}
-	if err := store.RecordAskBehavior(ctx, card.MachineID, card.SessionID, card.ID, actor); err != nil {
-		service.logf("entries: could not record answer event")
+	if err := recorder.RecordAskBehavior(ctx, card.MachineID, card.SessionID, card.ID, actor); err != nil {
+		logf("entries: could not record answer event")
 	}
 }
 
-func (service *Service) behaviorEvents(response http.ResponseWriter, request *http.Request) {
-	if !requestrole.OwnFullDevice(request) || request.Header.Get(RoleHeader) == "" {
+// Serve answers GET /api/v1/assistant/entries?behavior_after=<cursor>[&limit=<1-200>] with store's events, for the
+// owner's full device only.
+func Serve(response http.ResponseWriter, request *http.Request, store any) {
+	if !requestrole.OwnFullDevice(request) || request.Header.Get(assistantwire.RoleHeader) == "" {
 		apierr.Write(response, http.StatusForbidden, requestrole.ErrAnswerOnly)
 		return
 	}
-	after, limit, err := behaviorQuery(request.URL.RawQuery)
+	after, limit, err := query(request.URL.RawQuery)
 	if err != nil {
 		apierr.Write(response, http.StatusBadRequest, err)
 		return
 	}
-	store, ok := service.store().(interface {
+	reader, ok := store.(interface {
 		AssistantBehavior(context.Context, int64, int) (json.RawMessage, error)
 	})
 	if !ok {
 		apierr.Write(response, http.StatusServiceUnavailable, errors.New("behavior events unavailable"))
 		return
 	}
-	out, err := store.AssistantBehavior(request.Context(), after, limit)
+	out, err := reader.AssistantBehavior(request.Context(), after, limit)
 	if err != nil {
 		apierr.Write(response, http.StatusInternalServerError, errors.New("behavior events unavailable"))
 		return
@@ -59,7 +69,7 @@ func (service *Service) behaviorEvents(response http.ResponseWriter, request *ht
 	apierr.WriteJSON(response, out)
 }
 
-func behaviorQuery(raw string) (int64, int, error) {
+func query(raw string) (int64, int, error) {
 	invalid := errors.New("expected behavior_after and optional limit (1-200)")
 	query, err := url.ParseQuery(raw)
 	if err != nil {

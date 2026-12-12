@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/behaviorevents"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -109,7 +110,7 @@ func (s *Service) ledgerCardDecisions(ctx context.Context, ix proto.Interaction,
 		return nil
 	}
 	if ix.ID != "" && len(r.Answers) > 0 {
-		s.recordAskBehavior(ctx, ix, r.AnsweredBy)
+		behaviorevents.RecordAnswer(ctx, s.store(), ix, r.AnsweredBy, s.logf)
 	}
 	if r.AnsweredBy != "" || status != "resolved" {
 		return nil
