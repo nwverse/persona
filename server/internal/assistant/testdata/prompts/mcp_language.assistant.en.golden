@@ -2969,21 +2969,25 @@
   },
   {
     "name": "conversations_list",
-    "description": "List your Persona conversations, newest activity first: id, title, tags, last activity, main/running state and last-message gist. Archived ones need `include_archived`; this conversation is marked. Use it to identify the user's conversation before reading, renaming, archiving, tagging or messaging it.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "List your conversations, newest activity first: id, title, tags, last activity, main/running/this marks, last-message gist. Find one here before acting on it.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
         "query": {
           "type": "string",
-          "description": "case-insensitive match on title or last message"
+          "description": "title or last message, any case"
         },
         "tag": {
           "type": "string",
-          "description": "exact tag to match"
+          "description": "exact tag"
         },
         "include_archived": {
           "type": "boolean",
-          "description": "include archived conversations (marked as such)"
+          "description": "include archived"
+        },
+        "former_main": {
+          "type": "boolean",
+          "description": "Main chat only: main chats replaced by Clear context or New main chat, newest first (max 10). IDs and times only; conversation_read if needed."
         },
         "limit": {
           "type": "integer",

@@ -50,7 +50,7 @@
   "mcp_tools.assistant#conversation_send": 763,
   "mcp_tools.assistant#conversation_tags_set": 613,
   "mcp_tools.assistant#conversation_unarchive": 312,
-  "mcp_tools.assistant#conversations_list": 710,
+  "mcp_tools.assistant#conversations_list": 702,
   "mcp_tools.assistant#conversations_switch": 915,
   "mcp_tools.assistant#decision_record": 519,
   "mcp_tools.assistant#decisions_query": 470,
