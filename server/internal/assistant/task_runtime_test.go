@@ -94,12 +94,13 @@ func TestStageTaskRuntimeLandedDoesNotWaitForDeploy(t *testing.T) {
 			got.Phase, got.WaitState, got.Delivery, got.DoneAt)
 	}
 	_, p, err := s.todosViewed(ctx, false)
-	if err != nil {
-		t.Fatal(err)
+	mustDo(t, err)
+	if fact := p.facts[0]; fact.WorkModeNow != assistantwire.WorkModeCoordinate || fact.RequiresDeployment {
+		t.Fatalf("projection work=%q requires deployment=%t", fact.WorkModeNow, fact.RequiresDeployment)
 	}
-	if fact := p.facts[0]; fact.WorkModeNow != assistantwire.WorkModeCoordinate ||
-		fact.CompletionModeNow != assistantwire.CompletionModeLanded {
-		t.Fatalf("projection did not read the current brief modes: work=%q completion=%q", fact.WorkModeNow, fact.CompletionModeNow)
+	setDeliveryGate(t, s, deliveryGateLive)
+	if got := todoNow(s, task.ID); !got.observedDeploymentWait() {
+		t.Fatalf("landed bypassed the live floor: %+v", got.Delivery)
 	}
 }
 
