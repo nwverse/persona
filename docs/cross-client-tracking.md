@@ -69,7 +69,7 @@
 | [published-pages-owner-device-enrollment](#published-pages-owner-device-enrollment) | `P2` | `sync-fix` | `shipped` | `shipped` | `gap` | `n/a` | `gap` |
 | [meeting-bot-attendance-switch](#meeting-bot-attendance-switch) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [cursor-agent-acp-runtime](#cursor-agent-acp-runtime) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
-| [collaboration-role-contract](#collaboration-role-contract) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [collaboration-role-contract](#collaboration-role-contract) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -1107,16 +1107,16 @@
    - Persist and validate `delegation_mode` (prefer/always) and `readonly` on a role or Agent preset, keeping omitted fields for older clients.
    - Resolve a read-only role to the read-only capability and Plan mode, refusing an explicit write dispatch before start.
    - Expose fallback strategy, delegation mode, read-only and role permission in the Web role editor, and mark non-default policies on the role list.
-   - Add native role-editor controls and run their platform verification in separate follow-up PRs.
+   - Add the same role-editor controls and list tags on iOS and macOS, with the unified chat role card and dispatch attempts kept in the work fold; Android and HarmonyOS follow in their own PRs.
 2. **Impact**: People can say how a role should fall back, when work should be handed to it, and be sure a read-only role cannot be widened by a dispatch.
 3. **Rollout**: Optional role fields with existing defaults; untouched roles and saved profiles keep their current behavior, and the existing Collaboration roles Labs switch still gates the UI.
 4. **Client status**:
    - **Server** (`experiment`): Wire, live role and profile persistence, persona_settings, approval diff and the shared launch resolver enforce the contract; Go tests cover refusal, auto-lock, compatibility and ordered/pace picks.
    - **Web** (`experiment`): Role editor and list controls with en/zh-Hans/ja strings and a non-blocking fallback-diversity hint; TypeScript, Vitest and production builds verified.
-   - **iOS** (`gap`): Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
+   - **iOS** (`experiment`): Role editor and list carry fallback strategy, delegation, read-only and permission controls with en/zh-Hans/ja strings; chat uses one role activity card, keeps dispatch attempts in the work fold and drops a spawned child's duplicate handoff row. Simulator builds and persona tests verified.
    - **Android** (`gap`): Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
    - **Harmony** (`gap`): Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
-5. **Exit bar**: Server and Web ship together; iOS, Android and HarmonyOS add and verify the same role controls in their own PRs.
+5. **Exit bar**: Server and Web ship together; iOS adds and verifies the same role controls and chat card; Android and HarmonyOS follow in their own PRs.
 6. **Evidence**:
    - Issues: [#30331](https://github.com/nwverse/persona/issues/30331)
-   - Paths: `server/internal/assistantwire/model_profiles.go`, `server/internal/assistant/models/tier_pick.go`, `server/internal/assistant/models/launch_catalog.go`, `server/internal/assistant/tasks_plan.go`, `server/internal/assistant/task_spawn.go`, `web/src/views/settings/CollaborationRoleEditor.tsx`, `web/src/views/settings/CollaborationRoles.tsx`, `web/src/lib/collaboration-roles.ts`, `docs/assistant/model-profiles.md`
+   - Paths: `server/internal/assistantwire/model_profiles.go`, `server/internal/assistant/models/tier_pick.go`, `server/internal/assistant/models/launch_catalog.go`, `server/internal/assistant/tasks_plan.go`, `server/internal/assistant/task_spawn.go`, `web/src/views/settings/CollaborationRoleEditor.tsx`, `web/src/views/settings/CollaborationRoles.tsx`, `web/src/lib/collaboration-roles.ts`, `apple/Shared/ModelRoles.swift`, `apple/Shared/ModelProfiles.swift`, `apple/Persona/Views/Settings/CollaborationRoleDraft.swift`, `apple/Persona/Views/Settings/CollaborationRolesViews.swift`, `apple/Persona/Views/Chat/SubagentCard.swift`, `docs/assistant/model-profiles.md`
