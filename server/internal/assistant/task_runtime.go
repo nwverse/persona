@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -231,7 +232,10 @@ func prNeedsWork(p TodoPRStatus) bool {
 }
 
 func (st todoStage) runtimeFacts(in runtimeInputs) taskapp.RuntimeFacts {
-	facts := taskapp.NewRuntimeFacts(in.gate())
+	missing := slices.ContainsFunc(linkedRepoGateInputs(in.bound, nil), func(repo repoGateRepo) bool {
+		return repo.IsTarget && len(repo.PRs) == 0
+	})
+	facts := taskapp.NewRuntimeFacts(in.gate(), missing)
 	task := Todo{PRURL: st.PR, PRs: st.PRs, PRStatus: st.PRStatus, OtherPRs: st.otherPRFacts()}
 	for _, url := range deliveryPRURLsExcept(task, in.bound, in.excluded) {
 		status, _ := todoObservedPRState(task, url)

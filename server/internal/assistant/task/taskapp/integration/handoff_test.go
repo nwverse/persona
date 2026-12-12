@@ -221,7 +221,7 @@ func TestResolveHandoffTaskIDAndEdgeDetectors(t *testing.T) {
 
 func TestRuntimeFactsWithoutPrimaryURL(t *testing.T) {
 	for _, state := range []string{"open", "merged", "closed"} {
-		facts := taskapp.NewRuntimeFacts(taskapp.DeliveryGateMerged)
+		facts := taskapp.NewRuntimeFacts(taskapp.DeliveryGateMerged, false)
 		if phase, _ := facts.ResolveProviderRuntimeTransition(""); phase != "" {
 			t.Fatalf("absent primary changed phase to %q", phase)
 		}

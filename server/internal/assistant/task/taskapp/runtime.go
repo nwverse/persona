@@ -151,6 +151,7 @@ func RuntimeStageForPhase(phase wire.TaskPhase) string {
 
 type RuntimeFacts struct {
 	requiresDeployment bool
+	missingTargetPR    bool
 	prs                []runtimePR
 }
 
@@ -160,8 +161,8 @@ type runtimePR struct {
 	deploy, hub, reason string
 }
 
-func NewRuntimeFacts(effectiveGate string) RuntimeFacts {
-	return RuntimeFacts{requiresDeployment: effectiveGate == DeliveryGateLive}
+func NewRuntimeFacts(effectiveGate string, missingTargetPR bool) RuntimeFacts {
+	return RuntimeFacts{requiresDeployment: effectiveGate == DeliveryGateLive, missingTargetPR: missingTargetPR}
 }
 
 func (facts *RuntimeFacts) Observe(url, state, checks string, needsWork bool, deploy, hub, reason string, merged bool) {
@@ -188,6 +189,9 @@ func (facts RuntimeFacts) ResolveRuntimeDelivery() (state, gate, unblock string)
 	if len(facts.prs) == 0 {
 		return "", "", ""
 	}
+	if facts.missingTargetPR {
+		return "pr", "", ""
+	}
 	live := true
 	for _, pr := range facts.prs {
 		if pr.state != "merged" {
@@ -206,7 +210,7 @@ func (facts RuntimeFacts) ResolveRuntimeDelivery() (state, gate, unblock string)
 
 func (facts RuntimeFacts) ResolveProviderRuntimeTransition(checksReason string) (wire.TaskPhase, *wire.TaskWaitState) {
 	var checks string
-	open, unread := false, false
+	open, unread := false, facts.missingTargetPR
 	for _, pr := range facts.prs {
 		switch pr.state {
 		case "closed":

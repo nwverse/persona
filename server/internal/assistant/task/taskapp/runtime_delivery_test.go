@@ -21,7 +21,7 @@ func TestRuntimeDeliveryPolicyMatrix(test *testing.T) {
 	} {
 		for _, observation := range []string{"out", "not_in", "in", ""} {
 			test.Run(string(scenario.mode)+"/"+scenario.floor+"/"+observation, func(test *testing.T) {
-				facts := NewRuntimeFacts(EffectiveDeliveryGate(scenario.floor, scenario.mode))
+				facts := NewRuntimeFacts(EffectiveDeliveryGate(scenario.floor, scenario.mode), false)
 				facts.Observe("first", "merged", "", false, observation, "build", "deployment pending", false)
 				state, gate, actor := facts.ResolveRuntimeDelivery()
 				phase, wait := facts.ResolveProviderRuntimeTransition("checks pending")
@@ -60,7 +60,7 @@ func TestRuntimeDeliveryRequiresAllObservations(test *testing.T) {
 		{"merged", "", "in", "build", "live", wire.TaskPhaseReviewing, false},
 	} {
 		for _, reverse := range []bool{false, true} {
-			facts := NewRuntimeFacts(DeliveryGateLive)
+			facts := NewRuntimeFacts(DeliveryGateLive, false)
 			for _, first := range []bool{reverse, !reverse} {
 				if first {
 					facts.Observe("first", "merged", "", false, "in", "build", "", true)
@@ -77,10 +77,22 @@ func TestRuntimeDeliveryRequiresAllObservations(test *testing.T) {
 	}
 }
 
+func TestMissingTargetPreventsPartialDelivery(test *testing.T) {
+	for _, build := range []string{"in", "out"} {
+		facts := NewRuntimeFacts(DeliveryGateLive, true)
+		facts.Observe("first", "merged", "", false, build, "build", "not deployed", true)
+		state, gate, _ := facts.ResolveRuntimeDelivery()
+		phase, wait := facts.ResolveProviderRuntimeTransition("checks")
+		if state != "pr" || gate != "" || phase != "" || wait != nil {
+			test.Fatalf("build=%s: missing target advanced to %s %q %s %+v", build, state, gate, phase, wait)
+		}
+	}
+}
+
 func TestRuntimeWaitRequiresMatchingEvidence(test *testing.T) {
 	const first = "https://github.com/example/app/pull/1"
 	const second = "https://github.com/example/app/pull/2"
-	facts := NewRuntimeFacts(DeliveryGateMerged)
+	facts := NewRuntimeFacts(DeliveryGateMerged, false)
 	facts.Observe(first, "merged", "", false, "out", "build", "deploy", true)
 	facts.Observe(second, "open", "pending", false, "", "", "", false)
 	wait := providerWait(first, "Wait for the reviewer")
