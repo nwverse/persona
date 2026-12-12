@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/githubdiag"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -280,12 +281,7 @@ func (s *Service) deployGateText(ctx context.Context, r deployResult) string {
 	return i18n.T(l, "assistant-reports.deploy_gate_unknown")
 }
 
-func shortSHA(sha string) string {
-	if len(sha) > 8 {
-		return sha[:8]
-	}
-	return sha
-}
+func shortSHA(sha string) string { return textfmt.Short(sha) }
 
 // heldDelivery is the delivery of work the check holds short of deployed.
 func (s *Service) heldDelivery(ctx context.Context, r deployResult, previouslyMerged bool) TodoDelivery {

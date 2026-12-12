@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/roundread"
@@ -642,14 +643,14 @@ func (tb *treeBuild) treeDeadlines() {
 		}
 	}
 	asks := &tb.s.askTodos
-	asks.mu.Lock()
-	tb.result.partial = tb.result.partial || !asks.loaded
-	for _, ask := range asks.list {
-		if !ask.ByDefault && ask.held(tb.now) {
-			tb.noteTreeDeadline(ask.ClaimedAt.Add(askClaimHold))
+	asks.Lock()
+	tb.result.partial = tb.result.partial || !asks.Loaded()
+	for _, ask := range asks.List() {
+		if !ask.ByDefault && ask.Held(tb.now) {
+			tb.noteTreeDeadline(ask.ClaimedAt.Add(askround.ClaimHold))
 		}
 	}
-	asks.mu.Unlock()
+	asks.Unlock()
 	tb.s.accept.mu.Lock()
 	tb.result.partial = tb.result.partial || !tb.s.accept.loaded
 	tb.s.accept.mu.Unlock()

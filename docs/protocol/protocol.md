@@ -453,6 +453,13 @@ The authenticated WS `hello.features` lists server capabilities. Trusted `/healt
   - `ui_placements_v1` when the Hub can route placement edits and the connected public layout owner supports them.
     The full-access WebSocket hello supplies `ui_placements_owner` even when the owner is away. Each connected
     Manager's `ui_placements_v1` in the roster independently advertises support for its private route.
+  - `ui_placements_entry_presentation_v1` only beside `ui_placements_v1`, while the same live connection of the public
+    layout owner names both in its `manager.hello` capabilities; the default Manager's list and extension reports
+    cannot add it (#28869). Clients then send `?view=ui_placements_entry_presentation_v1` on every GET and PATCH of
+    `/api/v1/navigation/placements` to read and edit the Composer entry presentation view; without the query the
+    resource stays V1. Both views share one revision and the owner's invalidations; adoption uses the selected
+    view's recommendation digest. The private route does not take the view: the Manager rejects it as an invalid
+    operation, and the Hub answers 503 `ui_placements_unavailable` to a `view` request the owner cannot serve.
   - `health_intake` only while the default manager is connected and names it in its `manager.hello` capabilities (an extension's report cannot add it): built-in water and protein records, daily totals, undo markers and the changes feed (see "Health intake"). Clients check this feature before offering intake controls; an older hub may refuse a watch request with 403 rather than 404.
   - `health_strength` only while the default manager names it in its `manager.hello`: strength exercises, sets, drafts, managed cards and pages under the reserved `-health-intake` id (see "Strength training"). Extension reports cannot enable it. It follows the Health module, independently of whether the owner added strength training.
   - `starred_messages` means the hub relays the starred-message routes. Clients load the index only after seeing the feature. A selected assistant from before those routes answers 404.

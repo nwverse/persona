@@ -984,6 +984,8 @@ type SuperviseEntry struct {
 	AgentSendIncomplete bool
 	// DriftCheck carries a read-only [Drift Check] advisory block attached in model_led supervision.
 	DriftCheck string
+	// DeliveryEvidence carries the automatic PR/gate/commit verification summary for review and done-report signals.
+	DeliveryEvidence string
 }
 
 // SuperviseTodoReady describes an open, unstarted to-do whose prerequisites are settled.
