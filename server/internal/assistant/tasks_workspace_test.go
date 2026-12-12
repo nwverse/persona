@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
+
 func workspacePlan(t *testing.T, s *Service, choice string) *TaskPlan {
 	t.Helper()
 	args := `{"tasks":[{"title":"Fix login","prompt":"Fix login and add tests","machine":"box","cwd":"/code/app","permission":"bypassPermissions"`
