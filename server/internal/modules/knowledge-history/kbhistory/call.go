@@ -333,6 +333,7 @@ func (d *historyDriver) call(ctx context.Context, pc *historyPacer, method, fili
 		((method == "history" && !d.useLocalHistoryPace()) ||
 			(method == "history_anchors" && d.localAnchorSeedDisabled)) {
 		pc = d.remotePacer
+		pc.nextCall = time.Time{}
 		out.pacer = pc
 	}
 	v := pc.observe(method, took, d.now())

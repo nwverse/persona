@@ -53,7 +53,7 @@ func TestLocalAnchorSeedFastPaginationUnlocksPersonalChatsAndRemoteCompletes(t *
 
 	ht := newHistoryTest(t, src)
 	ht.cfg.Sources[0].Profile = historyProfileCareful
-	ht.cfg.Sources[0].PageLimit = 0 // defaults: 100 local, 50 remote
+	ht.cfg.Sources[0].PageLimit = 0 // defaults: 200 local, 50 remote
 	noQuiet := assistantwire.KBRange{0, 0}
 	ht.cfg.Sources[0].QuietPeriodsPerDay = &noQuiet
 	ht.selection(func(s *kb.Selection) {
@@ -591,6 +591,140 @@ func TestLocalAnchorSeedMissingFillGuardChargesRemotePacerAndAbortsSeed(t *testi
 	}
 	if cache.LocalSeed != nil && cache.LocalSeed.Done {
 		t.Fatalf("LocalSeed.Done must stay false after contract violation: %+v", cache.LocalSeed)
+	}
+}
+
+// TestLocalAnchorSeedMissingFillGuardClearsPreScheduledRemoteNextCall verifies that when a violating fill="local"
+// anchor response omits Fill=="local" without triggering a slow rest (v.rest == 0, both for a normal-duration call
+// and a single slow call), charging it back to remotePacer clears any pre-scheduled remotePacer.nextCall so the
+// immediately following remote stepAnchors call waits a full remote interval (including any doubled multiplier) after
+// the violating call finishes instead of firing with a 0ms or compressed gap, while leaving localPacer unpolluted.
+func TestLocalAnchorSeedMissingFillGuardClearsPreScheduledRemoteNextCall(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		took           time.Duration
+		minRemoteDelay time.Duration
+		wantRemoteMult float64
+	}{
+		{
+			name:           "normal_duration_rest_zero",
+			took:           1500 * time.Millisecond,
+			minRemoteDelay: 2 * time.Second,
+			wantRemoteMult: 1,
+		},
+		{
+			name:           "single_slow_rest_zero",
+			took:           2500 * time.Millisecond,
+			minRemoteDelay: 4 * time.Second,
+			wantRemoteMult: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const total = 40
+			start := recentStart(total, time.Minute)
+			dmMsgs := historyConv("dm", total, start, time.Minute, 20)
+			groupMsgs := historyConv("g1", total, start, time.Minute, 25)
+
+			src := &fakeHistory{
+				info: assistantwire.ArchiveSource{
+					ID:                  testSource,
+					History:             true,
+					HistoryAnchors:      true,
+					HistoryLocalAnchors: true,
+					HistoryFill:         "local",
+				},
+				chats: []connectorwire.HistoryChat{
+					{ID: "dm", Kind: "dm"},
+					{ID: "g1", Kind: "group"},
+				},
+				convs: map[string][]kb.SourceMessage{
+					"dm": dmMsgs,
+					"g1": groupMsgs,
+				},
+			}
+
+			ht := newHistoryTest(t, src)
+			ht.cfg.Sources[0].Profile = historyProfileCareful
+			ht.cfg.Sources[0].PageLimit = 0
+			noQuiet := assistantwire.KBRange{0, 0}
+			ht.cfg.Sources[0].QuietPeriodsPerDay = &noQuiet
+			ht.selection(func(s *kb.Selection) {
+				days := 3
+				s.History = map[string]kb.HistorySelection{
+					testSource: {BackDays: &days, Messages: historyMessages(t, intPtr(2), intPtr(0), false)},
+				}
+			})
+			ht.plan(true, map[string]string{"dm": "full", "g1": "anchor"})
+
+			localCalls := 0
+			var violatingFinish time.Time
+			var firstDMPage time.Time
+			var firstRemoteAnchor time.Time
+
+			src.hook = func(_ int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				if q.Chat == "dm" && firstDMPage.IsZero() {
+					firstDMPage = src.clock.Now()
+				}
+				return connectorwire.HistoryPage{}, nil, false
+			}
+			src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
+				if q.Fill == "local" {
+					localCalls++
+					if localCalls > 1 {
+						t.Fatalf("local seed continued after missing Fill:\"local\" response: call %d %+v", localCalls, q)
+					}
+					ht.clock.Advance(tc.took)
+					violatingFinish = ht.clock.Now()
+					return connectorwire.HistoryAnchors{
+						Anchors: []connectorwire.HistoryAnchor{{Chat: "g1", Position: "25", Mine: true, At: groupMsgs[25].At}},
+						Next:    "must-not-follow",
+						More:    true,
+						Fill:    "", // contract violation with v.rest == 0
+					}, nil, true
+				}
+				if firstRemoteAnchor.IsZero() {
+					firstRemoteAnchor = src.clock.Now()
+				}
+				return connectorwire.HistoryAnchors{
+					Anchors: []connectorwire.HistoryAnchor{{Chat: "g1", Position: "25", Mine: true, At: groupMsgs[25].At}},
+				}, nil, true
+			}
+
+			ht.run()
+
+			if localCalls != 1 {
+				t.Fatalf("expected exactly 1 local seed attempt before abort, got %d", localCalls)
+			}
+			if firstDMPage.IsZero() {
+				t.Fatal("whole dm chat never read")
+			}
+			if dmDelay := firstDMPage.Sub(violatingFinish); dmDelay >= 2*time.Second {
+				t.Fatalf("local whole dm chat stalled %v after violating local seed; localPacer was polluted", dmDelay)
+			}
+			if firstRemoteAnchor.IsZero() {
+				t.Fatal("remote anchor search never ran")
+			}
+			if remoteDelay := firstRemoteAnchor.Sub(violatingFinish); remoteDelay < tc.minRemoteDelay {
+				t.Fatalf("first remote anchor ran %v after violating finish, want >= %v (stale remotePacer.nextCall not cleared)", remoteDelay, tc.minRemoteDelay)
+			}
+			st := ReadStatus(ht.data)[testSource]
+			if st.Pace == nil || st.Pace.Mult < tc.wantRemoteMult {
+				t.Fatalf("remote pace mult = %+v, want >= %v", st.Pace, tc.wantRemoteMult)
+			}
+			if st.LocalPace != nil && st.LocalPace.Mult > 1 {
+				t.Fatalf("local pace mult unexpectedly increased: %+v", st.LocalPace)
+			}
+			cache, err := loadHistoryAnchors(ht.data, testSource)
+			if err != nil {
+				t.Fatalf("load final cache: %v", err)
+			}
+			if !cache.Done {
+				t.Fatal("remote anchor search did not finish")
+			}
+			if cache.LocalSeed != nil && cache.LocalSeed.Done {
+				t.Fatalf("LocalSeed.Done must stay false after contract violation: %+v", cache.LocalSeed)
+			}
+		})
 	}
 }
 
