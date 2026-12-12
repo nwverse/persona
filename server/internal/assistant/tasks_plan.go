@@ -369,7 +369,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if fitOK {
 			targetPtr = &fitMachine
 		}
-		resolved, pick, fit, _, err := s.resolvePlanTask(ctx, &preview, launchadapt.DraftFromTaskPlan, nil, targetPtr)
+		resolved, pick, fit, params, err := s.resolvePlanTask(ctx, &preview, launchadapt.DraftFromTaskPlan, nil, targetPtr)
 		if err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
@@ -401,11 +401,16 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if fitOK {
 				targetPtr = &fitMachine
 			}
-			if resolved, _, fit, _, err = s.resolvePlanTask(ctx, t, launchadapt.DraftFromTaskPlan, nil, targetPtr); err != nil {
+			if resolved, _, fit, params, err = s.resolvePlanTask(ctx, t, launchadapt.DraftFromTaskPlan, nil, targetPtr); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
 		} else {
 			t.Resolved = preview.Resolved
+		}
+		// The Antigravity companion runs nothing but agy: a task that names it for another kind of launcher is refused
+		// here, before any task is created, as agent_start refuses it, not when the task starts (#30253).
+		if err := models.CheckHostLauncher(params, fit); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		t.noteWhy(models.FormatLaunchNotices(resolved, s.lang(ctx)))
 		if resolved.SwappedLauncher() {
