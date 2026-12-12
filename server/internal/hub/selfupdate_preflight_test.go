@@ -28,10 +28,10 @@ func TestUndeclaredCandidatePreflightDoesNoWork(t *testing.T) {
 	u := new(updater)
 	r := &update.Published{Manifest: &update.Manifest{Protocol: 99}}
 	ctx := t.Context()
-	if findings, reason := u.candidatePreflight(ctx, r, ""); len(findings) != 0 || reason != "" {
-		t.Fatalf("ordinary update: %v %q", findings, reason)
+	if result := u.candidatePreflight(ctx, r, ""); len(result.checks) != 0 || result.problem != "" {
+		t.Fatalf("ordinary update: %+v", result)
 	}
-	if n := testing.AllocsPerRun(100, func() { _, _ = u.candidatePreflight(ctx, r, "") }); n != 0 {
+	if n := testing.AllocsPerRun(100, func() { _ = u.candidatePreflight(ctx, r, "") }); n != 0 {
 		t.Fatalf("ordinary update allocated %g times", n)
 	}
 }
@@ -102,7 +102,7 @@ func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 	h, _, _, _ := updatingHub(t, p, update.Release)
 	token := "jd_" + randomHex(24)
 	store := newMeshStore()
-	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{ID: "dev_update", Role: roleFull, Kind: "phone"}, hashToken(token)); err != nil {
+	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{ID: "dev_update", Name: "Test phone", Role: roleFull, Kind: "phone"}, hashToken(token)); err != nil {
 		t.Fatal(err)
 	}
 	h.store = store
@@ -177,13 +177,28 @@ func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 		len(finding.Affected) != 1 || finding.Affected[0] != proto.HubUpgradeAffectedInitiatingClient {
 		t.Fatalf("older client finding: %+v", finding)
 	}
-	request(http.MethodPost, updatePath, `{"now":true}`, http.StatusConflict)
-	request(http.MethodGet, updatePath, "", http.StatusOK)
+	conflict := request(http.MethodPost, updatePath, `{"now":true}`, http.StatusConflict)
+	details := request(http.MethodGet, updatePath, "", http.StatusOK)
+	for _, view := range []updateView{check, conflict, details} {
+		status := view.Upgrade
+		if status == nil || status.NewlyIncompatibleCount != 1 || len(status.AffectedClients) != 1 ||
+			status.AffectedClients[0].Name != "Test phone" || !status.AffectedClients[0].Online || status.AffectedClients[0].Build != "12" {
+			t.Fatalf("missing authorized device details: %+v", status)
+		}
+	}
+	watch := "jd_" + randomHex(24)
+	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{ID: "dev_watch", Role: roleAnswer, Kind: "watch"}, hashToken(watch)); err != nil {
+		t.Fatal(err)
+	}
+	auth = "Bearer " + watch
+	request(http.MethodGet, updatePath, "", http.StatusForbidden)
+	request(http.MethodPost, updatePath+"/check", `{}`, http.StatusForbidden)
+	auth = "Bearer " + token
 
 	// The same authenticated connection can still negotiate, and its new report changes the next preflight.
 	hello(2)
 	check = request(http.MethodPost, updatePath+"/check", `{"preview":true}`, http.StatusOK)
-	if !check.CanUpdate || check.Upgrade != nil && len(check.Upgrade.Checks) != 0 {
+	if !check.CanUpdate || check.Upgrade != nil && (len(check.Upgrade.Checks) != 0 || len(check.Upgrade.AffectedClients) != 0 || check.Upgrade.Risk != "") {
 		t.Fatalf("compatible client preflight: %+v", check)
 	}
 }

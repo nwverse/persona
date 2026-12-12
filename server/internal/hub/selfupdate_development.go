@@ -382,10 +382,9 @@ func (u *updater) checkDevelopment(ctx context.Context) (*update.Published, erro
 	if err != nil {
 		return nil, err
 	}
-	var checks []proto.HubUpgradeCheck
-	var problem string
+	var preflight preflightResult
 	if u.candidateNewer(r) {
-		checks, problem = u.candidatePreflight(ctx, r, "")
+		preflight = u.candidatePreflight(ctx, r, "")
 	}
 	if err := u.admitUpdate(); err != nil {
 		return nil, err
@@ -393,7 +392,7 @@ func (u *updater) checkDevelopment(ctx context.Context) (*update.Published, erro
 	u.mu.Lock()
 	if !u.updateActiveLocked() {
 		u.release, u.blocked, u.lastCheck = r, nil, time.Now()
-		u.setPreflightLocked(r, checks, problem)
+		u.setPreflightLocked(r, preflight)
 	}
 	u.mu.Unlock()
 	return r, nil

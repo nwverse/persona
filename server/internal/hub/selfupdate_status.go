@@ -44,6 +44,8 @@ func publicUpgradeStatus(s *proto.HubUpgradeStatus) *proto.HubUpgradeStatus {
 	}
 	if upgradeOpaqueID.MatchString(s.CandidateID.String()) {
 		out.CandidateID = s.CandidateID
+		out.NewlyIncompatibleCount = max(0, s.NewlyIncompatibleCount)
+		out.PreviouslyIncompatibleCount = max(0, s.PreviouslyIncompatibleCount)
 		for _, c := range s.Checks {
 			if !c.Category.Valid() || !c.Severity.Valid() {
 				continue

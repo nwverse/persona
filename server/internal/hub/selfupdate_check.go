@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -170,15 +169,14 @@ func (u *updater) checkMode(ctx context.Context, preview bool) (*update.Publishe
 		}
 	}
 	var blocked error
-	var checks []proto.HubUpgradeCheck
-	var problem string
+	var preflight preflightResult
 	if err == nil {
 		blocked = u.unreplaced(r.Manifest)
 		u.mu.Lock()
 		active := u.updateActiveLocked()
 		u.mu.Unlock()
 		if !active && u.h.build.Newer(r.Manifest.Build) {
-			checks, problem = u.candidatePreflight(ctx, r, "")
+			preflight = u.candidatePreflight(ctx, r, "")
 		}
 		if err := u.admitUpdate(); err != nil {
 			u.setCheckState("idle", "")
@@ -190,7 +188,7 @@ func (u *updater) checkMode(ctx context.Context, preview bool) (*update.Publishe
 	if err == nil {
 		u.release, u.releaseRead, u.blocked = r, u.lastCheck, blocked
 		if !u.updateActiveLocked() {
-			u.setPreflightLocked(r, checks, problem)
+			u.setPreflightLocked(r, preflight)
 		}
 	}
 	u.mu.Unlock()
