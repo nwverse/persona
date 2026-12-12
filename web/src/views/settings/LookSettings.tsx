@@ -1,17 +1,19 @@
 // Settings › Advanced › Appearance's "Theme color", "Font" and "Sidebar icons" (#13398), and General's "Text size"
 // (ui/look.ts; the app's ThemeColorPicker and StyleSettingsPage's "Text size"), plus General's "Recent chats in the
 // sidebar" (lib/sidebar-recent.ts). Moving the rows changed no component and no browser storage key.
-import { useId, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
+import { useContext, useId, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
 import { t } from "../../i18n";
 import { Button, cx } from "../../ui/atoms";
 import { pageToken } from "../../ui/extension-theme";
 import { setTone, TONES, toneToken, useTone, type Scheme, type Tone } from "../../ui/tone";
 import { useActiveExtensionTheme } from "../../ui/ExtensionThemePicker";
+import { contentThemeKey } from "../../ui/extension-theme-choice";
+import { PaletteContext } from "../../ui/extension-theme-provider";
 import { Icon } from "../../ui/icons";
 import {
-  ACCENT_PRESETS, accentTokens, PRESET_COLORS, setAccentChoice, setGlassTranslucency, setSurfaceStyle, setTextSize,
-  SURFACE_STYLES, TEXT_SIZES, useAccentChoice, useGlassTranslucency, usePersonaAccent, useSurfaceStyle, useTextSize,
-  type AccentChoice, type Pair, type SurfaceStyle, type TextSize,
+  ACCENT_PRESETS, accentTokens, PRESET_COLORS, setAccentChoice, setGlassTranslucency, setReplyHighlight, setSurfaceStyle, setTextSize,
+  SURFACE_STYLES, TEXT_SIZES, useAccentChoice, useGlassTranslucency, usePersonaAccent, useReplyHighlight, useSurfaceStyle, useTextSize,
+  type AccentChoice, type Pair, type ReplyHighlight, type SurfaceStyle, type TextSize,
   TRAY_HEIGHTS, setTrayHeight, useTrayHeight, type TrayHeight,
 } from "../../ui/look";
 import { RECENT_COUNTS, setRecentCount, useRecentCount } from "../../lib/sidebar-recent";
@@ -46,7 +48,7 @@ import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { Slider } from "../../ui/Slider";
-import { AgentIconPreview, PhoneNavPreviews, SidebarConversationTreePreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
+import { AgentIconPreview, PhoneNavPreviews, ReplyHighlightPreview, SidebarConversationTreePreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
 import { CompactRowHints, Row, settingsFieldClass, Switch } from "./SettingsParts";
 import { FONT_FALLBACKS, FONT_PRESETS, FONT_SERIF, fontFamily, quoteFont, setBrowserFonts, useFontSettings, validFontFamily, type FontChoice, type FontKind, type FontPreference } from "../../ui/font-preference";
 import { useFontAvailability } from "../../ui/font-availability";
@@ -114,6 +116,32 @@ export function ThemeColorPicker() {
         })}
       </div>
       {extension && <p className="mt-2.5 text-[11.5px] leading-relaxed text-ink-3">{t("ui-look.extension_over", { name: extension.name })}</p>}
+    </div>
+  );
+}
+
+/** Markdown colors are a reading preference, not part of the interface accent. */
+export function ReplyHighlightRow() {
+  const value = useReplyHighlight();
+  const label = t("ui-look.reply_highlight");
+  const palette = useContext(PaletteContext);
+  const contentTheme = palette.content.find((theme) => contentThemeKey(theme) === palette.selected);
+  const extension = useActiveExtensionTheme() ?? contentTheme;
+  return (
+    <div data-settings-row="reply-highlight">
+      <Row label={label} hint={t("ui-look.reply_highlight_hint")} wrapHint wrapLabel stackOnNarrow>
+        <Segmented<ReplyHighlight>
+          label={label}
+          value={value}
+          options={[
+            { v: "off", label: t("ui-look.reply_highlight_off") },
+            { v: "auto", label: t("ui-look.reply_highlight_auto") },
+          ]}
+          onChange={setReplyHighlight}
+        />
+      </Row>
+      <ReplyHighlightPreview selected={value === "auto" && !extension} />
+      {extension && <p className="px-4 pb-2 text-[11.5px] leading-relaxed text-ink-3">{t("ui-look.reply_highlight_extension_over", { name: extension.name })}</p>}
     </div>
   );
 }
