@@ -387,6 +387,12 @@ var movedClusters = []struct {
 	// check does not read: listed, they keep out a function of either name.
 	{"assistant", "assistant/webfonts", []string{"web_fonts"}, []string{"webSansKey", "webMonoKey", "webFontChoice",
 		"webFonts", "webFontPreset", "readWebFonts", "webFontRoutes"}},
+	// The machine resources read (#7891, #29570): GET /api/v1/assistant/machine-resources, a leaf shaped like
+	// admissionapi whose one-method Host (the root's machines_list.go, which keeps the snapshots) hands over wire values
+	// only. The row lists no names: the package exports Host and RegisterRoutes, which the root does not declare;
+	// roleScoped stays the root's (handler.go), and machineResourcesRoutes is a Service method, which the check does
+	// not read.
+	{"assistant", "assistant/machineresources", []string{"machine_resources_routes"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
