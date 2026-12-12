@@ -127,6 +127,10 @@ func TestInvalidEntryChoicesDoNotCreateAnAmbiguousCatalog(t *testing.T) {
 	}
 }
 
+func entryVariantPointer(value assistantwire.UIPlacementEntryVariantID) *assistantwire.UIPlacementEntryVariantID {
+	return &value
+}
+
 func TestPresentationRejectsEntireBatch(t *testing.T) {
 	rec := presentationCatalog()
 	current, err := uiplacementsadapt.Initialize(uiplacementsadapt.Record{}, presentationOwner(), "first", rec.Baseline)
@@ -141,12 +145,12 @@ func TestPresentationRejectsEntireBatch(t *testing.T) {
 		"protected visibility":   {Op: "set_visibility", Target: &entry, Visibility: "hidden"},
 		"unlisted slot":          {Op: "set_slot", Target: &entry, Slot: "outside"},
 		"empty slot":             {Op: "set_slot", Target: &entry},
-		"unlisted variant":       {Op: "set_entry_variant", Target: &entry, EntryVariant: new(assistantwire.UIPlacementEntryVariantID("dense"))},
+		"unlisted variant":       {Op: "set_entry_variant", Target: &entry, EntryVariant: entryVariantPointer("dense")},
 		"missing variant":        {Op: "set_entry_variant", Target: &entry},
-		"empty variant":          {Op: "set_entry_variant", Target: &entry, EntryVariant: new(assistantwire.UIPlacementEntryVariantID)},
+		"empty variant":          {Op: "set_entry_variant", Target: &entry, EntryVariant: entryVariantPointer("")},
 		"region slot":            {Op: "set_slot", Target: &region, Slot: "inline"},
 		"entry as region":        {Op: "set_variant", Target: &entry, Variant: "dense"},
-		"region as entry":        {Op: "set_entry_variant", Target: &region, EntryVariant: new(assistantwire.UIPlacementEntryVariantID("ring"))},
+		"region as entry":        {Op: "set_entry_variant", Target: &region, EntryVariant: entryVariantPointer("ring")},
 		"region clear with ID":   {Op: "clear_override", Target: &entry, Leaf: "variant"},
 		"entry clear without ID": {Op: "clear_override", Target: &region, Leaf: "entry_variant"},
 		"inapplicable clear":     {Op: "clear_override", Target: &other, Leaf: "slot"},
@@ -184,7 +188,7 @@ func TestEntryChoicesInheritPerLeafAndHonorExplicitEmptyLists(t *testing.T) {
 	target := assistantwire.UIPlacementTarget{Scope: "web:regular", RegionID: "core/actions", ID: "core/item"}
 	patchLayout(t, current, rec, "second", assistantwire.UIPlacementOp{Op: "set_slot", Target: &target, Slot: "inline"})
 	for _, operation := range []assistantwire.UIPlacementOp{
-		{Op: "set_entry_variant", Target: &target, EntryVariant: new(assistantwire.UIPlacementEntryVariantID("ring"))},
+		{Op: "set_entry_variant", Target: &target, EntryVariant: entryVariantPointer("ring")},
 		{Op: "set_visibility", Target: &target, Visibility: "hidden"},
 		{Op: "adopt_recommendation", Revision: "first", RecommendationDigest: rec.Digest,
 			Confirmed: []assistantwire.UIPlacementConfirmation{{Target: target, Leaf: "entry_variant"}}},
