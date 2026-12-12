@@ -24,7 +24,7 @@ func TestTodosV2SettingsBroadcastOnlyAfterEffectiveChanges(t *testing.T) {
 	st := &memStore{}
 	const manager = "m-0c0c0c"
 	s := New(Options{ID: manager, Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.tpush.after = func(time.Duration, func()) {} // observe the settings event separately from the settled to-do event
+	s.tpush.SetAfter(func(time.Duration, func()) {}) // observe the settings event separately from the settled to-do event
 	for _, tc := range []struct {
 		body  string
 		code  int

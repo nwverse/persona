@@ -46,6 +46,27 @@ test('a retained message footer refreshes the affected row when live content cha
   change('core/message.copy', () => { footer.actions[4] = { ...footer.actions[4], enabled: false }; });
 });
 
+test('the compact picker shortens the label but still announces the current model, effort and pending state', () => {
+  const chip = component('SessionComposerModeChip');
+  const methods = ['level', 'pickerLabel', 'effortLabel', 'description'].map(name => member(chip, 'private ' + name + '('));
+  const Picker = new Function('tr', stripTypeScriptTypes('class Picker {\n' + methods.join('\n') + '\n}') + '\nreturn Picker;')(
+    key => key === 'model' ? 'Model' : key);
+  const picker = Object.assign(new Picker(), { modes: {
+    modelName: () => 'Sample model', currentEffort: () => 'high', pendingEffort: () => 'medium',
+    pendingSwitch: () => undefined, usesAssistantPicker: () => false,
+  } });
+  assert.deepEqual([picker.pickerLabel(), picker.effortLabel()], ['Sample model', 'high']);
+  assert.equal(picker.description(), 'Sample model high pending medium');
+  picker.compact = true;
+  assert.deepEqual([picker.pickerLabel(), picker.effortLabel()], ['Model', '']);
+  assert.equal(picker.description(), 'Model Sample model high pending medium');
+  picker.compact = false;
+  picker.modes.modelName = () => '';
+  assert.equal(picker.pickerLabel(), '');
+  picker.modes.usesAssistantPicker = () => true;
+  assert.equal(picker.pickerLabel(), 'Model');
+});
+
 test('live composer availability adds and removes only the corresponding pinned tool', () => {
   const source = component('ConversationComposerTools');
   assert.match(source, /ForEach\(this\.visibleTools,/);

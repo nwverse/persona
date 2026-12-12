@@ -757,13 +757,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(exposedBefore).toContain(CONVERSATION_TASKS);
     expect(host.querySelector(`[data-ui-placement="${CONVERSATION_TASKS}"]`)).not.toBeNull();
 
-    // Zoom all the way up to 100%
+    // Zoom all the way up past 100% to the 200% ceiling (MAX_SCALE = 2.0)
     const zoomIn = host.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-in"]')!;
-    for (let i = 0; i < 12 && !zoomIn.disabled; i++) {
+    for (let i = 0; i < 20 && !zoomIn.disabled; i++) {
       await act(async () => zoomIn.click());
     }
     await flush();
-    expect(canvas.dataset.zoom).toBe("100");
+    expect(canvas.dataset.zoom).toBe("200");
+    expect(zoomIn.disabled).toBe(true);
 
     const headerAfter = host.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
     expect(headerAfter.dataset.logicalWidth).toBe(logicalBefore);

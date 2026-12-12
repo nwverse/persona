@@ -14,6 +14,7 @@ export struct SessionComposerModeChip {
   @Require @Param model: ClientModel;
   @Param active: boolean = false;
   @Param showButton: boolean = true;
+  @Param compact: boolean = false;
   @Param openMenuRequest: number = 0;
   @Event onMenu: (open: boolean) => void = () => {};
   @Local modes: SessionComposerModes = new SessionComposerModes();
@@ -73,12 +74,22 @@ export struct SessionComposerModeChip {
     return ['auto', 'low', 'medium', 'high', 'xhigh', 'max'].includes(key) ? tr(key) : key;
   }
 
+  private pickerLabel(): string {
+    if (this.compact) return tr('model');
+    return this.modes.modelName(this.model) || (this.modes.usesAssistantPicker(this.model) ? tr('model') : '');
+  }
+
+  private effortLabel(): string {
+    return this.compact ? '' : this.level(this.modes.currentEffort(this.model));
+  }
+
   private description(): string {
     const pendingSw = this.modes.pendingSwitch(this.model);
     if (pendingSw) {
       return tr('engine_switch_agent_pending_note').replace('{target}', pendingSw.launcher);
     }
     return [
+      this.compact ? tr('model') : '',
       this.modes.modelName(this.model),
       this.level(this.modes.currentEffort(this.model)),
       this.modes.pendingEffort(this.model) ? tr('pending') + ' ' + this.level(this.modes.pendingEffort(this.model)) : ''
@@ -272,8 +283,8 @@ export struct SessionComposerModeChip {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .flexShrink(1)
           } else {
-            if (this.modes.modelName(this.model) || this.modes.usesAssistantPicker(this.model)) {
-              Text(this.modes.modelName(this.model) || tr('model'))
+            if (this.pickerLabel()) {
+              Text(this.pickerLabel())
                 .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -283,8 +294,8 @@ export struct SessionComposerModeChip {
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .flexShrink(1)
             }
-            if (this.modes.currentEffort(this.model)) {
-              Text(this.level(this.modes.currentEffort(this.model)))
+            if (this.effortLabel()) {
+              Text(this.effortLabel())
                 .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('label'))
                 .maxFontScale(Tokens.typeMaxScale('label'))
@@ -294,7 +305,8 @@ export struct SessionComposerModeChip {
             if (this.modes.pendingEffort(this.model)) SymbolGlyph($r('sys.symbol.clock')).fontSize('12vp').fontColor([Colors.secondary])
           }
         }.constraintSize({ maxWidth: '100%' }).justifyContent(FlexAlign.End)
-      }.constraintSize({ minHeight: 44, maxWidth: '100%' }).padding({ left: 3, right: 3 }).backgroundColor(Color.Transparent)
+      }.constraintSize({ minHeight: 44, minWidth: this.compact ? Tokens.touch : undefined, maxWidth: '100%' })
+        .padding({ left: 3, right: 3 }).backgroundColor(Color.Transparent)
         .accessibilityText(this.description()).id('chat.composer.mode').onClick(() => this.begin())
         .bindMenu(this.opened, this.menu, { placement: Placement.TopRight, onDisappear: () => this.close() })
       else if (this.eligible()) Column().width(Tokens.divider).height(Tokens.divider)

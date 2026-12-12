@@ -7,7 +7,7 @@ import { WORKBENCH_DOMAINS, WORKBENCH_REGIONS } from "../interface-layout-catalo
 import { COPY_TARGET_OPTIONS, resolveEffectiveScope } from "../interface-layout-model";
 import { HistoryPopover } from "./HistoryPopover";
 import { RestoreAllDialog } from "./RestoreAllDialog";
-import { MAX_SCALE, MIN_SCALE, ZOOM_STEP } from "./useStageScale";
+import { MAX_SCALE, MIN_SCALE } from "./useStageScale";
 import type { WorkbenchController } from "./useWorkbenchController";
 import { scopeLabelFor } from "./useWorkbenchNavigation";
 
@@ -18,7 +18,9 @@ export interface WorkbenchToolbarProps {
   previewDark: boolean;
   effectiveScale: number;
   zoomPercent: number;
-  setCustomScale: (scale: number | null) => void;
+  isViewModified: boolean;
+  onStepZoom: (direction: -1 | 1) => void;
+  onResetView: () => void;
 }
 
 export function WorkbenchToolbar({
@@ -26,7 +28,9 @@ export function WorkbenchToolbar({
   previewDark,
   effectiveScale,
   zoomPercent,
-  setCustomScale,
+  isViewModified,
+  onStepZoom,
+  onResetView,
 }: WorkbenchToolbarProps) {
   const { navigation, layout, restore, status, history, edits } = controller;
   const {
@@ -404,7 +408,7 @@ export function WorkbenchToolbar({
               aria-label={t("settings-ui-layout.zoom_out")}
               title={t("settings-ui-layout.zoom_out")}
               disabled={effectiveScale <= MIN_SCALE + 0.005}
-              onClick={() => setCustomScale(Math.max(MIN_SCALE, Math.round((effectiveScale - ZOOM_STEP) * 100) / 100))}
+              onClick={() => onStepZoom(-1)}
             >
               <Icon name="minus" size={11} stroke={2.2} />
             </button>
@@ -412,8 +416,10 @@ export function WorkbenchToolbar({
               type="button"
               className="uil-zoom-readout"
               data-testid="uil-zoom-reset"
+              data-modified={isViewModified ? "true" : undefined}
+              aria-label={t("settings-ui-layout.zoom_fit_aria", { percent: zoomPercent })}
               title={t("settings-ui-layout.zoom_fit")}
-              onClick={() => setCustomScale(null)}
+              onClick={onResetView}
             >
               {zoomPercent}%
             </button>
@@ -424,7 +430,7 @@ export function WorkbenchToolbar({
               aria-label={t("settings-ui-layout.zoom_in")}
               title={t("settings-ui-layout.zoom_in")}
               disabled={effectiveScale >= MAX_SCALE - 0.005}
-              onClick={() => setCustomScale(Math.min(MAX_SCALE, Math.round((effectiveScale + ZOOM_STEP) * 100) / 100))}
+              onClick={() => onStepZoom(1)}
             >
               <Icon name="plus" size={11} stroke={2.2} />
             </button>

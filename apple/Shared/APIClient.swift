@@ -590,15 +590,23 @@ nonisolated struct APIClient: Sendable {
     /// fake transport, which has no headers.
     func conditionalGet(_ path: String, query: [String: String], etag: String?,
                         header: String?) async throws -> (data: Data?, etag: String?, header: String?) {
+        let wanted = header.map { [$0] } ?? []
+        let answer = try await conditionalGet(path, query: query, etag: etag, headers: wanted)
+        return (answer.data, answer.etag, header.flatMap { answer.headers[$0] })
+    }
+
+    /// `conditionalGet` returning several response headers, including a 304's. The fake transport has no headers.
+    func conditionalGet(_ path: String, query: [String: String], etag: String?,
+                        headers: [String]) async throws -> (data: Data?, etag: String?, headers: [String: String]) {
         if requestRoute != nil {
             let routed = try await preparedForRequest()
-            return try await routed.conditionalGet(path, query: query, etag: etag, header: header)
+            return try await routed.conditionalGet(path, query: query, etag: etag, headers: headers)
         }
         try Self.refuseReplayed(path, query)
         if transport != nil || config.isDemo {
             var q = query
             if let etag { q["If-None-Match"] = etag }
-            do { return (try await request("GET", path, query: q), nil, nil) } catch let e as APIError where e.status == 304 { return (nil, etag, nil) }
+            do { return (try await request("GET", path, query: q), nil, [:]) } catch let e as APIError where e.status == 304 { return (nil, etag, [:]) }
         }
         var req = URLRequest(url: url(path, query: query), timeoutInterval: 30)
         config.authorize(&req)
@@ -610,7 +618,10 @@ nonisolated struct APIClient: Sendable {
         for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
         let (data, resp) = try await config.session(for: req, otherwise: Self.uncachedSession).data(for: req, delegate: redirects) // our own cache: URLSession's would hide the 304
         let http = resp as? HTTPURLResponse
-        let extra = header.flatMap { http?.value(forHTTPHeaderField: $0) }
+        var extra: [String: String] = [:]
+        for name in headers {
+            if let value = http?.value(forHTTPHeaderField: name) { extra[name] = value }
+        }
         if http?.statusCode == 304 { return (nil, etag, extra) }
         return (try checked(data, resp, requestID: requestID, path: path), http?.value(forHTTPHeaderField: "ETag"), extra)
     }
