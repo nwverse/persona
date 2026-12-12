@@ -347,10 +347,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", fmt.Errorf("task %s was not handed out from this conversation", t.ID)
 		}
 	}
-	var deliveryRecheckGuard *db.TodoReviewGuard
-	if a.Verdict == reviewAccepted && pendingDeliveryRecheck(t.Supervision) != nil {
-		deliveryRecheckGuard, err = s.confirmAcceptanceRecheck(ctx, t, a.DeliveryReviewKey)
-		if err != nil {
+	rechecking := a.Verdict == reviewAccepted && pendingDeliveryRecheck(t.Supervision) != nil
+	if rechecking {
+		if err := s.confirmAcceptanceRecheck(ctx, t, a.DeliveryReviewKey); err != nil {
 			return "", err
 		}
 		a.UserCheck = true // the supervisor rechecks delivery; the owner still owns Pass.
@@ -542,18 +541,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", err
 		}
 	}
-	if verdict == reviewAccepted && a.UserCheck && t.DoneAt != nil {
-		if t.Supervision != nil && a.Outcome != outcomeCannot {
-			var err error
-			if modelLed {
-				err = taskapp.ModelLedReviewCriteriaError(t.Supervision.DoneWhen, note, a.Checks)
-			} else {
-				err = taskapp.CompleteReviewCriteriaError(t.Supervision.DoneWhen, a.Checks)
-			}
-			if err != nil {
-				return "", err
-			}
-		}
+	var pendingGuard *db.TodoReviewGuard
+	if a.UserCheck {
+		guard := delivery.guard(db.TodoReviewGuard{})
+		pendingGuard = &guard
+	}
+	if a.UserCheck && t.DoneAt != nil {
 		if err := s.reopenTodo(ctx, t.ID); err != nil {
 			return "", err
 		}
@@ -785,9 +778,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			reviewEvidence = reviewDeliveryEvidence(ctx, s, t, verdict == reviewRework)
 		}
 		v, ledgerChanged, err = s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
-			if deliveryRecheckGuard != nil {
+			if rechecking {
 				pending := pendingDeliveryRecheck(v)
-				if pending == nil || pending.Key != a.DeliveryReviewKey {
+				if pending == nil || pending.Key != a.DeliveryReviewKey || deliveryRecheckKey(ownerDeliveryReview(v).At, delivery) != pending.Key {
 					findingErr = db.ErrTodoDeliveryChanged
 					return false
 				}
@@ -920,7 +913,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				v.Reviews = v.Reviews[len(v.Reviews)-20:]
 			}
 			return true
-		}, closing, db.TodoSupervisionGuard{Run: run, Delivery: deliveryRecheckGuard})
+		}, closing, db.TodoSupervisionGuard{Run: run, Delivery: pendingGuard})
 		if followUpInvalid {
 			return "", deferredScopeError(a.FollowUpTodoID)
 		}
@@ -931,8 +924,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		closing.row, err = s.commitReviewedTodo(ctx, t.ID, closing, nil, false)
 		closing.closed = closing.row != nil
 	}
+	if rechecking && errors.Is(findingErr, db.ErrTodoDeliveryChanged) {
+		err = findingErr
+	}
 	if err != nil {
-		if deliveryRecheckGuard != nil && (errors.Is(err, db.ErrTodoDeliveryChanged) || errors.Is(err, db.ErrTodoRepositoryRevision)) {
+		if rechecking && (errors.Is(err, db.ErrTodoDeliveryChanged) || errors.Is(err, db.ErrTodoRepositoryRevision)) {
 			if retryErr := s.requestAcceptanceRecheck(ctx, t.ID); retryErr != nil {
 				s.logf("task %s: refresh acceptance recheck: %v", t.ID, retryErr)
 			}

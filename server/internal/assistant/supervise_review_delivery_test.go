@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -123,7 +124,7 @@ func TestDeliveryGateRetriesWhenCompletionModeChangesDuringVerification(t *testi
 	}
 	setMode("landed")
 	s.deploy.forge = scopeChangeForge{forge, func() { setMode("verified") }}
-	if _, err := s.qualifyDelivery(ctx, todoNow(s, todo.ID)); err == nil || !strings.Contains(err.Error(), "changed its completion mode") {
+	if _, err := s.qualifyDelivery(ctx, todoNow(s, todo.ID)); !errors.Is(err, db.ErrTodoDeliveryChanged) {
 		t.Fatalf("review used stale delivery checks: %v", err)
 	}
 }
@@ -170,7 +171,7 @@ func TestAcceptedNeedsTheTasksPRLive(t *testing.T) {
 				}
 				if tc.extra["outcome"] == outcomeCannot {
 					review := triageLatestReview(got.Supervision)
-					if _, ready, err := s.prerequisiteSatisfied(t.Context(), got, true, true); err != nil || ready || !review.Cannot || review.VerifiedDelivery != nil || review.DeliveryVerification != nil {
+					if _, ready, err := s.prerequisiteSatisfied(t.Context(), got, true, true); err != nil || ready || !review.Cannot || review.VerifiedDelivery != nil || review.DeliveryVerification != nil || !acceptAskStale(&acceptAsk{AskedAt: todo.CreatedAt}, got) {
 						t.Fatalf("cannot counted as delivery: %+v, %v", review, err)
 					}
 				}
@@ -440,7 +441,7 @@ func TestDefaultMergedDeliveryGate(t *testing.T) {
 	if got := s.deliveryGate(t.Context()); got != deliveryGateMerged {
 		t.Fatalf("default delivery_gate = %q, want %q", got, deliveryGateMerged)
 	}
-	s.setTaskStage(t.Context(), todo.ID, "review", ownDeliveryPR)
+	s.setTaskStage(t.Context(), todo.ID, "review", "https://github.com/o/r/pull/21")
 	s.deploy.forge = &fakeForge{}
 	if _, err := acceptReview(s, todo.ID, nil); err == nil || !strings.Contains(err.Error(), "not merged") || !strings.Contains(err.Error(), "external_event") || !strings.Contains(err.Error(), "someone_else") || !strings.Contains(err.Error(), "pr_event=terminal") {
 		t.Fatalf("missing merge wait guidance: %v", err)
@@ -538,13 +539,11 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		}, &fakeForge{merged: false})
 		s2.setTaskStage(context.Background(), prOnlyTodo.ID, "review", "https://github.com/o/r/pull/21")
 		checks := []ReviewCheck{{Criterion: "仅提交草稿 PR 并附测试日志", Met: true, Evidence: "draft PR #21"}}
-		setDeliveryGate(t, s2, deliveryGateLive)
-		if _, err := acceptReview(s2, prOnlyTodo.ID, map[string]any{"checks": checks}); err == nil || !strings.Contains(err.Error(), "not merged") {
-			t.Fatalf("PR-only task bypassed live gate: %v", err)
-		}
-		setDeliveryGate(t, s2, deliveryGateMerged)
-		if _, err := acceptReview(s2, prOnlyTodo.ID, map[string]any{"checks": checks}); err == nil || !strings.Contains(err.Error(), "not merged") {
-			t.Fatalf("PR-only prose changed the inherited gate: %v", err)
+		for _, gate := range []string{deliveryGateLive, deliveryGateMerged} {
+			setDeliveryGate(t, s2, gate)
+			if _, err := acceptReview(s2, prOnlyTodo.ID, map[string]any{"checks": checks}); err == nil || !strings.Contains(err.Error(), "not merged") {
+				t.Fatalf("PR-only prose bypassed %s: %v", gate, err)
+			}
 		}
 		if _, err := runJSON(t, s2, "conv1", "task_scope", map[string]any{
 			"todo_id": prOnlyTodo.ID, "change": "Deliver a draft PR", "why": "The scope is a draft", "completion_mode": "draft",
@@ -558,17 +557,13 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 			"title": "Fix bug #42", "prompt": "Fix issue #42", "done_when": []string{"Issue #42 closed"},
 		}, &fakeForge{merged: true, sha: mergeSHA, issueStateErr: fmt.Errorf("%w: no gh auth", errGitHubUnconfigured)}, repository.LinkInput{URL: "https://github.com/o/r/issues/42"})
 		checks := []ReviewCheck{{Criterion: "Issue #42 closed", Met: true, Evidence: "verified"}}
-		setDeliveryGate(t, s, deliveryGateLive)
-		if res, err := acceptReview(s, todo.ID, map[string]any{"checks": checks}); err == nil ||
-			(!strings.Contains(err.Error(), "暂时无法验证") && !strings.Contains(err.Error(), "temporarily cannot be verified")) {
-			t.Fatalf("live gate did not fail closed on unconfigured GitHub issue: res=%q err=%v", res, err)
-		}
-		if got := todoNow(s, todo.ID); got.DoneAt != nil {
-			t.Fatal("task closed under live gate despite unconfigured GitHub issue check")
-		}
-		setDeliveryGate(t, s, deliveryGateMerged)
-		if _, err := acceptReview(s, todo.ID, map[string]any{"checks": checks}); err == nil || !strings.Contains(err.Error(), "github.com") || todoNow(s, todo.ID).DoneAt != nil {
-			t.Fatalf("merged gate needs a verified issue: %v", err)
+		for _, gate := range []string{deliveryGateLive, deliveryGateMerged} {
+			setDeliveryGate(t, s, gate)
+			_, err := acceptReview(s, todo.ID, map[string]any{"checks": checks})
+			if err == nil || !strings.Contains(err.Error(), "github.com") || todoNow(s, todo.ID).DoneAt != nil ||
+				(!strings.Contains(err.Error(), "暂时无法验证") && !strings.Contains(err.Error(), "temporarily cannot be verified")) {
+				t.Fatalf("%s gate needs a verified issue: %v", gate, err)
+			}
 		}
 	})
 

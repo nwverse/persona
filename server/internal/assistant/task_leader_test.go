@@ -735,7 +735,7 @@ func TestTaskLeaderReviewsItsWorkers(t *testing.T) {
 	}
 	// accepted: closed by the leader's review, with no card to the user.
 	accept := map[string]any{"todo_id": w2.ID, "verdict": "accepted", "note": "测试通过", "checks": completeReviewChecks(todoNow(s, w2.ID))}
-	s.setTaskStage(ctx, w2.ID, "review", ownDeliveryPR)
+	s.setTaskStage(ctx, w2.ID, "review", "https://github.com/o/r/pull/21")
 	s.deploy.forge = &fakeForge{}
 	refused("unmerged worker PR", review("s1", accept), "not merged")
 	s.deploy.forge = &fakeForge{merged: true, sha: mergeSHA}

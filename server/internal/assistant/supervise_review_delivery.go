@@ -26,6 +26,7 @@ func (s *Service) deliveryGateForMode(ctx context.Context, mode assistantwire.Co
 
 // reviewDelivery identifies the delivery inputs used outside the closure transaction.
 type reviewDelivery struct {
+	Gate           string                       `json:"gate,omitempty"`
 	RepoRevision   *int64                       `json:"repo_revision,omitempty"`
 	Stage          *db.TodoReviewStage          `json:"stage,omitempty"`
 	CompletionMode assistantwire.CompletionMode `json:"completion_mode,omitempty"`
@@ -38,7 +39,11 @@ func (p *reviewDelivery) guard(g db.TodoReviewGuard) db.TodoReviewGuard {
 	return g
 }
 
-func (p *reviewDelivery) checkCompletion(row db.TaskBriefRow) error {
+func (p *reviewDelivery) checkCompletion(row db.TaskBriefRow, raw json.RawMessage) error {
+	var settings Settings
+	if err := json.Unmarshal(raw, &settings); err != nil {
+		return err
+	}
 	var brief taskBrief
 	if len(row.Brief) > 0 {
 		if err := json.Unmarshal(row.Brief, &brief.rec); err != nil {
@@ -48,21 +53,34 @@ func (p *reviewDelivery) checkCompletion(row db.TaskBriefRow) error {
 			return err
 		}
 	}
-	if brief.contract().CompletionMode != p.CompletionMode {
+	mode := brief.contract().CompletionMode
+	if mode != p.CompletionMode || !taskapp.DeliveryGateCovers(p.Gate, taskapp.EffectiveDeliveryGate(deliveryGateOf(settings), mode)) {
 		return db.ErrTodoDeliveryChanged
 	}
 	return nil
 }
 
+func (s *Service) deliveryProof(ctx context.Context, t Todo, mode assistantwire.CompletionMode, revision *int64) (*reviewDelivery, error) {
+	profile, ok := s.savedProfile(ctx, true)
+	if !ok {
+		return nil, errors.New("delivery settings could not be read; retry the review")
+	}
+	return &reviewDelivery{Gate: taskapp.EffectiveDeliveryGate(deliveryGateOf(profile.Value()), mode), CompletionMode: mode,
+		RepoRevision: revision, Stage: &db.TodoReviewStage{PR: t.PRURL, PRs: slices.Clone(t.PRs)}}, nil
+}
+
 func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery, error) {
 	brief, _ := s.committedBriefOfTodo(t.ID)
 	mode := brief.CompletionModeNow
-	gate := s.deliveryGateForMode(ctx, mode)
 	links, issues, excluded, revision, err := s.todoLinkedDeliveryRefs(ctx, t.ID, t.PRURL)
 	if err != nil {
 		return nil, err
 	}
-	proof := &reviewDelivery{CompletionMode: mode, RepoRevision: revision, Stage: &db.TodoReviewStage{PR: t.PRURL, PRs: slices.Clone(t.PRs)}}
+	proof, err := s.deliveryProof(ctx, t, mode, revision)
+	if err != nil {
+		return nil, err
+	}
+	gate := proof.Gate
 	if gate == deliveryGateOff && !taskapp.RequiresDeliveryPR(mode) {
 		return proof, nil
 	}
@@ -112,10 +130,8 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 			}
 		}
 	}
-	if s.todoDB() == nil {
-		if current, _ := s.committedBriefOfTodo(t.ID); current.CompletionModeNow != mode {
-			return nil, fmt.Errorf("task %s changed its completion mode during delivery verification. Read its current brief and retry the review", t.ID)
-		}
+	if err := s.checkLocalDelivery(ctx, t.ID, proof); err != nil {
+		return nil, err
 	}
 	return proof, nil
 }
