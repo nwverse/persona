@@ -91,6 +91,7 @@ go server/internal/assistant core
 go server/internal/assistant/a2acontinuation core
 go server/internal/assistant/a2adirectory core
 go server/internal/assistant/a2ahop core
+go server/internal/assistant/acceptgap core
 go server/internal/assistant/admissionapi core
 go server/internal/assistant/admissionline core
 go server/internal/assistant/admissionline/integration core
@@ -136,6 +137,7 @@ go server/internal/assistant/channelroute core
 go server/internal/chatsearch core
 go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
+go server/internal/assistant/codexgoal core
 go server/internal/assistant/codexq core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
