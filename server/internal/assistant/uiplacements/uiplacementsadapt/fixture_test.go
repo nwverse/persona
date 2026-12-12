@@ -28,6 +28,60 @@ func fixtures[T any](t *testing.T, name string) []T {
 	return table.Cases
 }
 
+func TestComposerBehaviorAcrossAvailabilityChanges(t *testing.T) {
+	type history struct {
+		Name     string
+		Baseline []assistantwire.UIPlacementBucket
+		Before   []assistantwire.UIPlacementID
+	}
+	for _, sample := range fixtures[history](t, "behavior") {
+		t.Run(sample.Name, func(t *testing.T) {
+			row, err := uiplacementsadapt.Initialize(uiplacementsadapt.Record{}, presentationOwner(), "first", sample.Baseline)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row.EntryPresentation = true
+			catalog := assistantwire.UIPlacementRecommendation{Digest: "offline", Baseline: []assistantwire.UIPlacementBucket{}}
+			offline, err := uiplacementsadapt.Read(row, catalog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, bucket := range offline.Effective {
+				if len(bucket.Entries) != 0 {
+					t.Fatalf("unavailable entries still rendered: %+v", bucket)
+				}
+			}
+			catalog.Digest, catalog.Baseline = "available", uiplacementsadapt.ComposerBaseline(sample.Baseline)
+			online, err := uiplacementsadapt.Read(row, catalog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entries []assistantwire.UIPlacementEntry
+			for _, bucket := range sample.Baseline {
+				entries = append(entries, bucket.Entries...)
+			}
+			want := []assistantwire.UIPlacementBucket{}
+			if len(entries) != 0 {
+				want = append(want, assistantwire.UIPlacementBucket{Scope: "global", RegionID: "core/composer.actions", Entries: entries, Order: sample.Before})
+			}
+			if !reflect.DeepEqual(offline.Layout, online.Layout) || !reflect.DeepEqual(online.Layout.Baseline, want) {
+				t.Fatalf("availability changed accepted intent: offline %+v, online %+v, want %+v", offline.Layout, online.Layout, want)
+			}
+			var ids []assistantwire.UIPlacementID
+			for _, bucket := range online.Effective {
+				if bucket.Scope == "global" {
+					for _, entry := range bucket.Entries {
+						ids = append(ids, entry.ID)
+					}
+				}
+			}
+			if !slices.Equal(ids, sample.Before) {
+				t.Fatalf("reactivated order = %v, want %v", ids, sample.Before)
+			}
+		})
+	}
+}
+
 func matchJSON(t *testing.T, got, want json.RawMessage) {
 	t.Helper()
 	decode := func(raw json.RawMessage) any {

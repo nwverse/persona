@@ -151,13 +151,14 @@ import {
   NAV_SIDEBAR_AGENTS_SECTION,
   NAV_SIDEBAR_HISTORY,
   NAV_SIDEBAR_TERMINAL,
+  NAV_THEME,
   projectSidebarAgents,
   projectSidebarConversations,
   projectSidebarFooter,
   projectSidebarHeader,
   type ProjectedSidebarAgents,
 } from "./sidebar-placements";
-import { SidebarFullscreenButton } from "./SidebarFullscreenButton";
+import { SIDEBAR_HEADER_BTN, SIDEBAR_HEADER_LABELED, SidebarFullscreenButton, SidebarThemeButton } from "./SidebarFullscreenButton";
 // Declared in the files split out of this one; re-exported so the files that import them from here stay as they are.
 export { useNavPages, type NavPage } from "./SidebarParts";
 export { AgentRow, PersonaRow, SessionRow, ShellRow } from "./SidebarRows";
@@ -170,8 +171,8 @@ export { SidebarRail } from "./SidebarRail";
 const HerdrNoticesContent = lazyPage(() => import("./agents/HerdrNotices").then((m) => m.HerdrNotices));
 const SidebarSpacesLazy = lazy(() => import("./SidebarSpaces").then((m) => ({ default: m.SidebarSpaces })));
 /** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
-function drawnWhenIn(Content: LazyPageComponent<object>, report: string) {
-  return memo(function DrawnWhenIn() {
+function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: string) {
+  return memo(function DrawnWhenIn(props: P) {
     const [ready, setReady] = useState(Content.ready);
     useEffect(() => {
       if (ready) return;
@@ -184,7 +185,7 @@ function drawnWhenIn(Content: LazyPageComponent<object>, report: string) {
         live = false;
       };
     }, [ready]);
-    return ready ? <Content /> : null;
+    return ready ? <Content {...props} /> : null;
   });
 }
 export const HerdrNotices = drawnWhenIn(HerdrNoticesContent, "herdr_notices");
@@ -603,18 +604,30 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       <div className="px-2.5 pt-2.5">
         {/* the head: the assistant, then search (⌘K) as an icon beside it, then the fold to the rail; the main chat is
             Persona chats' first row (a phone's drawer keeps its icon here, where the rows are further down) */}
-        <div className={cx("flex items-center gap-0.5", hideCollapse ? "mb-1" : "mb-2")}>
+        <div className={cx("flex items-center gap-0.5", headerPlacement.barOrder.some((id) => headerPlacement.variants[id] === "icon-label") && "flex-wrap", hideCollapse ? "mb-1" : "mb-2")}>
           <div className="min-w-0 flex-1" data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
           {!hideCollapse && headerPlacement.barOrder.map((id) => {
             if (id === NAV_SEARCH_CHATS) {
+              const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
               return (
                 // ui-placement-ok: projected sidebar search
-                <button key={id} type="button" data-ui-placement={id} onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} ${searchHint}`} className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-control text-ink-2 transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]">
-                  <Icon name="search" size={16} stroke={1.8} />
+                <button
+                  key={id}
+                  type="button"
+                  data-ui-placement={id}
+                  data-ui-variant={labeled ? "icon-label" : undefined}
+                  onClick={onSearch}
+                  aria-label={t("sidebar.search_sessions")}
+                  title={`${t("sidebar.search_sessions")} ${searchHint}`}
+                  className={cx(SIDEBAR_HEADER_BTN, "text-ink-2", labeled ? SIDEBAR_HEADER_LABELED : "size-7")}
+                >
+                  <Icon name="search" size={labeled ? 14 : 16} stroke={1.8} className="shrink-0" />
+                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.search_sessions")}</span>}
                 </button>
               );
             }
             if (id === NAV_OPEN_SPLIT) {
+              const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
               return (
                 // ui-placement-ok: projected split-view action
                 <button
@@ -622,6 +635,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   type="button"
                   data-sidebar-split-btn
                   data-ui-placement={id}
+                  data-ui-variant={labeled ? "icon-label" : undefined}
                   aria-label={t("sidebar.open_split")}
                   aria-current={route.name === "split" ? "page" : undefined}
                   title={t("sidebar.open_split")}
@@ -629,17 +643,18 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                     navigate({ name: "split" });
                     onNavigate?.();
                   }}
-                  className={cx(
-                    "touch-hit flex size-7 shrink-0 items-center justify-center rounded-control transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]",
-                    route.name === "split" ? "bg-hover text-ink" : "text-ink-2",
-                  )}
+                  className={cx(SIDEBAR_HEADER_BTN, labeled ? SIDEBAR_HEADER_LABELED : "size-7", route.name === "split" ? "bg-hover text-ink" : "text-ink-2")}
                 >
-                  <Icon name="grid" size={15} stroke={1.8} />
+                  <Icon name="grid" size={labeled ? 14 : 15} stroke={1.8} className="shrink-0" />
+                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.open_split")}</span>}
                 </button>
               );
             }
+            if (id === NAV_THEME) {
+              return <SidebarThemeButton key={id} placementId={id} />;
+            }
             if (id === NAV_FULLSCREEN) {
-              return <SidebarFullscreenButton key={id} placementId={id} />;
+              return <SidebarFullscreenButton key={id} placementId={id} variant={headerPlacement.variants[NAV_FULLSCREEN]} />;
             }
             return null;
           })}
@@ -670,7 +685,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
         ) : (
           <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} />
         )}
-        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} /></Suspense>}
+        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} variant={footerPlacement.spacesVariant} /></Suspense>}
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
           .map((g) => <PageGroup key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
@@ -876,7 +891,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       {/* hub update notice (#30097): quiet single-line footer strip, outside every fold */}
       {active && <HubNoticeLine onNavigate={onNavigate} />}
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
-      {footerPlacement.showUsage && <SidebarUsage />}
+      {footerPlacement.showUsage && <SidebarUsage variant={footerPlacement.usageVariant} />}
     </aside>
     </InSidebarRoot.Provider>
     </SidebarConversationsPlacementContext.Provider>
