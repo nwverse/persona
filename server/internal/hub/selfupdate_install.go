@@ -24,10 +24,10 @@ import (
 
 // begin starts an update the user asked for; now skips waiting for idle ("Update now" in the second confirmation).
 func (u *updater) begin(ctx context.Context, now bool) error {
-	return u.beginTarget(ctx, now, "")
+	return u.beginTarget(ctx, now, "", "")
 }
 
-func (u *updater) beginTarget(ctx context.Context, now bool, target string) error {
+func (u *updater) beginTarget(ctx context.Context, now bool, target, token string) error {
 	if err := u.admitUpdate(); err != nil {
 		return err
 	}
@@ -39,11 +39,11 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target string) erro
 		u.mu.Unlock()
 		return errUpdateBusy
 	}
-	if !(target == "latest" && u.developmentLocked()) && u.candidateBlockedLocked(u.release) {
-		u.mu.Unlock()
-		return errUpgradePreflight
-	}
 	if u.updateActiveLocked() {
+		if token != "" {
+			u.mu.Unlock()
+			return errUpdateBusy
+		}
 		if now {
 			u.now = true
 			u.nowBy = upgradeRequestedBy(ctx)
@@ -55,7 +55,15 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target string) erro
 		u.mu.Unlock()
 		return i18n.Err("hub-selfupdate.err_development_recovery")
 	}
-	if target == "latest" && u.developmentLocked() {
+	var approval *clientConfirmation
+	if token != "" || u.candidateBlockedLocked(u.release) {
+		if token == "" || token != u.confirmationTokenLocked() {
+			u.mu.Unlock()
+			return errUpgradePreflight
+		}
+		approval = u.clientConfirmation
+	}
+	if target == "latest" && u.developmentLocked() && approval == nil {
 		u.running, u.now = true, now
 		u.nowBy = upgradeRequester{}
 		u.opGen++
@@ -68,7 +76,7 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target string) erro
 		return nil
 	}
 	r := u.release
-	if !u.candidateNewer(r) {
+	if !u.candidateNewer(r) && !(approval != nil && r.Development != nil && r.Development.BackupID != "") {
 		u.mu.Unlock()
 		return errNoUpdate
 	}
@@ -95,6 +103,13 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target string) erro
 	}
 	// Reserve the selected object before returning, so a settings write or second
 	// trigger cannot change the candidate between acceptance and goroutine start.
+	if approval != nil {
+		if approval != u.clientConfirmation || u.confirmationTokenLocked() != token {
+			u.mu.Unlock()
+			return errUpgradePreflight
+		}
+		approval.token = ""
+	}
 	u.running = true
 	u.nowBy = upgradeRequester{}
 	u.opGen++
@@ -106,7 +121,7 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target string) erro
 	}
 	u.now = now
 	u.mu.Unlock()
-	go u.installCandidate(ctx, false, r)
+	go u.installCandidate(ctx, false, r, approval)
 	return nil
 }
 
@@ -122,7 +137,7 @@ func (u *updater) installLatestDevelopment(ctx, resolveCtx context.Context) {
 		u.release, u.blocked, u.lastCheck = r, nil, time.Now()
 		if u.candidateNewer(r) {
 			u.mu.Unlock()
-			u.installCandidate(ctx, false, r)
+			u.installCandidate(ctx, false, r, nil)
 			return
 		}
 		u.setLocked("idle", "", "")
@@ -153,10 +168,10 @@ func (u *updater) install(ctx context.Context, auto bool) {
 		u.reserveDevelopmentLocked(ctx)
 	}
 	u.mu.Unlock()
-	u.installCandidate(ctx, auto, r)
+	u.installCandidate(ctx, auto, r, nil)
 }
 
-func (u *updater) installCandidate(parent context.Context, auto bool, candidate *update.Published) {
+func (u *updater) installCandidate(parent context.Context, auto bool, candidate *update.Published, approval *clientConfirmation) {
 	ctx := parent
 	u.mu.Lock()
 	if u.attempt != nil {
@@ -360,26 +375,40 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			preflightProgram = programs["persona-hub"]
 		}
 	}
-	preflight := func() error {
+	preflight := func() bool {
 		result := u.candidatePreflight(ctx, r, preflightProgram)
 		cutover = result.plan
-		selection := candidate
-		if r.Development != nil {
-			selection = r
-		}
 		u.mu.Lock()
-		u.setPreflightLocked(selection, result)
-		u.mu.Unlock()
-		if preflightBlocked(result.checks) {
-			if result.problem != "" {
-				return i18n.Err("hub-selfupdate." + result.problem)
-			}
-			return errUpgradePreflight
+		selection := r
+		if samePreflightCandidate(u.release, r) {
+			selection = u.release
 		}
-		return nil
+		u.setPreflightLocked(selection, result)
+		risk := u.candidateRiskLocked(selection)
+		if risk == proto.HubUpgradeRiskClientCompatWarning && (auto || approval == nil || approval != u.clientConfirmation) {
+			u.release = selection
+			u.finishDevelopmentLocked()
+			u.running, u.now, u.busy, u.nowBy = false, false, nil, upgradeRequester{}
+			u.setLocked("available", "", "")
+			u.mu.Unlock()
+			u.broadcastStatus()
+			if auto {
+				u.noteHeld(parent)
+			}
+			return false
+		}
+		u.mu.Unlock()
+		if risk == proto.HubUpgradeRiskHardBlock {
+			err := errUpgradePreflight
+			if result.problem != "" {
+				err = i18n.Err("hub-selfupdate." + result.problem)
+			}
+			fail(err)
+			return false
+		}
+		return true
 	}
-	if err := preflight(); err != nil {
-		fail(err)
+	if !preflight() {
 		return
 	}
 	if r.Development != nil && cutover.Empty() {
@@ -394,8 +423,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
-		if err := preflight(); err != nil {
-			fail(err)
+		if !preflight() {
 			return
 		}
 	}

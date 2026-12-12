@@ -174,7 +174,9 @@ type updater struct {
 	upgradeStatus       *proto.HubUpgradeStatus // immutable snapshot, protected by mu
 	upgradeFor          *update.Published       // the selection the checks belong to
 	upgradeProblem      string                  // localized key for a declared check that could not run
-	controlledBoot      *update.Pending         // set by boot before loading config or opening the database
+	clientConfirmation  *clientConfirmation
+	lastClientNotice    map[clientImpact]struct{}
+	controlledBoot      *update.Pending // set by boot before loading config or opening the database
 	cutoverShutdown     atomic.Pointer[update.Pending]
 	requestCutoverStop  context.CancelFunc
 
@@ -958,6 +960,7 @@ type updateView struct {
 
 	DevelopmentProgress *update.DevelopmentProgress `json:"development_progress,omitempty"`
 	Upgrade             *proto.HubUpgradeStatus     `json:"upgrade,omitempty"`
+	ConfirmClientCompat string                      `json:"confirm_client_compat,omitempty"`
 	// Layers is the status of the hub, its managers and its computers, redacted: codes and counts only. The titles and
 	// refs are in GET /api/v1/hub/update/layers/{id} (selfupdate_layers.go).
 	Layers *assistantwire.RedactedUpdateLayers `json:"layers,omitempty"`
@@ -1090,6 +1093,9 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		}
 	}
 	v.Upgrade = u.upgradeStatus
+	if v.CanUpdate {
+		v.ConfirmClientCompat = u.confirmationTokenLocked()
+	}
 	v.State = controlledUpdateState(v.State, v.Upgrade)
 	if u.candidateRiskLocked(u.release) == proto.HubUpgradeRiskHardBlock {
 		v.CanUpdate = false

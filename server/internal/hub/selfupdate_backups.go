@@ -160,6 +160,6 @@ func (u *updater) beginDevelopmentRestore(ctx context.Context, id string) error 
 	u.opGen++
 	u.reserveDevelopmentLocked(ctx)
 	u.setLocked("applying_backup", "", "")
-	go u.installCandidate(ctx, false, r)
+	go u.installCandidate(ctx, false, r, nil)
 	return nil
 }

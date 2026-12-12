@@ -970,7 +970,7 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				}
 			}
 			if failure == "upgrade_policy" {
-				if err := u.beginTarget(t.Context(), true, "latest"); err != nil {
+				if err := u.beginTarget(t.Context(), true, "latest", ""); err != nil {
 					t.Fatal(err)
 				}
 				waitForUpdate(t, u, "latest preflight refusal", func() bool { return u.view().State == "failed" })

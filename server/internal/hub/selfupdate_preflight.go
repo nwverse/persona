@@ -79,8 +79,32 @@ func (u *updater) candidateBlockedLocked(r *update.Published) bool {
 type preflightResult struct {
 	checks  []proto.HubUpgradeCheck
 	clients []proto.HubUpgradeClient
+	impact  map[clientImpact]struct{}
 	problem string
 	plan    installupgrade.CutoverPlan
+}
+
+type clientImpact struct {
+	id, platform, version, build string
+	protocol, minimumHub         int
+}
+
+type clientConfirmation struct {
+	impact  map[clientImpact]struct{}
+	token   string
+	expires time.Time
+}
+
+func (u *updater) confirmationTokenLocked() string {
+	confirmation := u.clientConfirmation
+	if confirmation == nil || u.updateActiveLocked() || u.candidateRiskLocked(u.release) != proto.HubUpgradeRiskClientCompatWarning {
+		return ""
+	}
+	if confirmation.token == "" || !time.Now().Before(confirmation.expires) {
+		confirmation.token = randomHex(16)
+		confirmation.expires = time.Now().Add(15 * time.Minute)
+	}
+	return confirmation.token
 }
 
 func (u *updater) setPreflightLocked(r *update.Published, result preflightResult) {
@@ -89,8 +113,9 @@ func (u *updater) setPreflightLocked(r *update.Published, result preflightResult
 		return // an on-disk attempt owns the status while it requires recovery
 	}
 	var id proto.HubUpgradeCandidateID
+	same := samePreflightCandidate(u.upgradeFor, r)
 	if len(result.checks) != 0 || len(result.clients) != 0 {
-		if old != nil && samePreflightCandidate(u.upgradeFor, r) {
+		if old != nil && same {
 			id = old.CandidateID
 		}
 		if id == "" {
@@ -103,6 +128,10 @@ func (u *updater) setPreflightLocked(r *update.Published, result preflightResult
 	}
 	u.upgradeFor, u.upgradeProblem = r, result.problem
 	u.setUpgradeStatusLocked(id, result.checks, nil)
+	if u.upgradeStatus.Risk == proto.HubUpgradeRiskClientCompatWarning &&
+		(!same || u.clientConfirmation == nil || !maps.Equal(u.clientConfirmation.impact, result.impact)) {
+		u.clientConfirmation = &clientConfirmation{impact: result.impact}
+	}
 	u.upgradeStatus.AffectedClients = slices.Clone(result.clients)
 	for _, app := range result.clients {
 		if app.PreviouslyIncompatible {
@@ -115,14 +144,16 @@ func (u *updater) setPreflightLocked(r *update.Published, result preflightResult
 
 // A checksum refresh may replace the pointer without changing what the operator selected.
 func samePreflightCandidate(a, b *update.Published) bool {
-	if a == nil || b == nil || a.Source != b.Source {
+	if a == nil || b == nil || a.Source != b.Source || (a.Development == nil) != (b.Development == nil) ||
+		a.Development != nil && a.Development.BackupID != b.Development.BackupID {
 		return false
 	}
 	am, bm := a.Manifest, b.Manifest
+	equalFiles := func(left, right map[string]update.File) bool { return maps.Equal(left, right) }
 	return am.Build == bm.Build && am.Commit == bm.Commit && am.Version == bm.Version &&
 		am.MinAppBuild == bm.MinAppBuild && am.MinClientProtocol == bm.MinClientProtocol && am.Protocol == bm.Protocol &&
 		bytes.Equal(am.HubPreflight, bm.HubPreflight) && maps.Equal(am.Files, bm.Files) &&
-		maps.EqualFunc(am.Programs, bm.Programs, func(a, b map[string]update.File) bool { return maps.Equal(a, b) })
+		maps.EqualFunc(am.Programs, bm.Programs, equalFiles) && maps.EqualFunc(am.Nodes, bm.Nodes, equalFiles)
 }
 
 func (u *updater) carryPreflightLocked(r *update.Published) {
@@ -213,7 +244,8 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 		return result
 	}
 	if policy.ReadsClients() {
-		result.clients, err = u.collectUpgradeClients(ctx, &snapshot, policy, m.Protocol)
+		result.impact = make(map[clientImpact]struct{})
+		result.clients, err = u.collectUpgradeClients(ctx, &snapshot, policy, m.Protocol, result.impact)
 		if err != nil {
 			return unavailable(err)
 		}
@@ -327,7 +359,7 @@ func (h *Hub) upgradeDeviceNames(ctx context.Context, now time.Time) (map[string
 	return names, nil
 }
 
-func (u *updater) collectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnapshot, policy installupgrade.HubPolicy, protocol int) ([]proto.HubUpgradeClient, error) {
+func (u *updater) collectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnapshot, policy installupgrade.HubPolicy, protocol int, impact map[clientImpact]struct{}) ([]proto.HubUpgradeClient, error) {
 	now := time.Now()
 	apps, ok := u.h.clientAppSnapshot(ctx, now)
 	if !ok {
@@ -352,6 +384,9 @@ func (u *updater) collectUpgradeClients(ctx context.Context, snapshot *installup
 		}
 		if policy.CheckClient(protocol, build, app.ClientProtocol, app.MinHubProtocol) == installupgrade.ClientCompatible() {
 			return
+		}
+		if !previous {
+			impact[clientImpact{id, app.Platform, app.Version, app.Build, app.ClientProtocol, app.MinHubProtocol}] = struct{}{}
 		}
 		row := proto.HubUpgradeClient{Name: name, Platform: app.Platform, Version: app.Version, Build: app.Build, Online: active, PreviouslyIncompatible: previous}
 		if !active {
