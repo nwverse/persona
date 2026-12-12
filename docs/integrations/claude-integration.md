@@ -44,6 +44,37 @@ For Persona-started sessions, node state records the launcher. Manually started 
 if exactly one launcher matches both base URL and model, use it; otherwise, if exactly one launcher has that base URL (runtime-selected model, displayed as `(claude-choose)`), use it too.
 Leave other cases blank (multiple launchers share a base URL with no model match, or no base URL), without guessing between candidates. Listing sessions does not wait for the launcher list, which requires a login shell: use cache, refresh expired cache in background. The first list after node startup may therefore lack inferred launchers.
 
+## Third-party MCP exposure for Agents (#29958)
+
+A Persona-started Claude Code Agent receives Persona's `--mcp-config`, but that flag alone does not stop Claude Code from also loading the user, profile, project and local MCP registrations. Since #29958 the Claude Code terminal start, herdr resume command and launcher-switch command add `--strict-mcp-config` for a session whose recorded policy is not `inherit`. Strict mode ignores those other sources and loads only the explicit `--mcp-config` values: Persona's generated file and, for an allowlist rule, the filtered file described below. The main assistant's own start, guest and supervision isolation, and one-shot `model.run` are separate paths and are unchanged.
+
+The optional owner-controlled policy file is `agent-mcp-policy.json` in the Node directory (`~/.persona/agent-mcp-policy.json` on the default layout):
+
+```json
+{
+  "default": {"mode": "persona_only"},
+  "launchers": {
+    "desktop-automation": {"mode": "allowlist", "servers": ["example-desktop"]},
+    "legacy-browser": {"mode": "inherit"}
+  },
+  "workspaces": [
+    {"prefix": "~/work/example", "mode": "allowlist", "servers": ["example-desktop"]},
+    {"prefix": "/srv/release", "mode": "inherit"}
+  ]
+}
+```
+
+- `persona_only` is the default for a **new** session when the file or a rule is absent. It loads no third-party MCP server.
+- `allowlist` names server IDs. The Node resolves the launcher's actual `CLAUDE_CONFIG_DIR` (a pinned profile, a managed/shell launcher environment, `claude_start_dir`, or the default `~/.claude.json`) and reads that global config. Registered `projects` entries are searched from the working directory up through ancestors, so a task in a subdirectory still finds the owner's project-local definitions. The Node keeps only the requested IDs and writes a private `0600` `mcp-allow-<hash>.json` beside the Node state. Environment values stay in that file rather than the process arguments. A missing, disabled or malformed entry is not added and is named in the Node log without its environment values.
+- A repository `<cwd>/.mcp.json` is less trusted than the owner's `.claude.json`: it may add an allowed ID only when no user/project-local definition of that name exists, and only after the matching project record enables project MCP servers (`enabledMcpjsonServers` contains the ID or `enableAllProjectMcpServers` is true) and does not list it in `disabledMcpjsonServers`. Thus a repository file cannot hijack a trusted same-name command or bypass the project trust decision. `disabledMcpjsonServers` applies only to `.mcp.json`; `disabledMcpServers` applies to the `.claude.json` user/local definitions. Calls to allowed third-party tools still use the existing permission flow; the allowlist exposes definitions, it does not approve their calls.
+- `inherit` is the explicit escape hatch: no strict flag and no filtered config, exactly the previous behavior for that launcher or workspace.
+
+A workspace prefix may use `~`; after expansion it must be absolute. It matches the directory and its descendants. Precedence is the longest matching workspace prefix, then the exact launcher name, then `default`. The launcher rule therefore lets a task opt into a dependency by choosing that launcher; a workspace rule covers every task started in that directory. A launcher can also add its own explicit `--mcp-config` file: strict mode still loads it because it was passed explicitly, which is another per-launcher declaration. A repository cannot add its own rule: only this Node-local file can widen the exposure. Malformed JSON, an unknown mode or server name, or an invalid prefix is logged and fails closed to `persona_only` for that start.
+
+The resolved policy is stored in the Agent's session state. Resuming, switching launchers, or rebuilding herdr's resume command keeps it, and later edits to the policy file do not silently change an existing session. A session row written before this field existed has no policy and resumes as `inherit`, so an already-running or historical task is not cut off by the upgrade; start a new Agent to pick up the secure default. An unknown external CLI resume has no Persona row and uses the configured default because Persona is creating a new process for it.
+
+**Runtime support.** The shared policy type and precedence are runtime-neutral, and the Go launch boundary is where other adapters will read the same session policy. It is currently enforced for native Claude Code terminal sessions. Codex terminal/app-server sessions, Antigravity, OpenCode, Kiro, Grok, Paseo and other engine runtimes keep their existing MCP discovery until their launch adapters implement the equivalent isolation; do not infer coverage from the Claude flag. Their adapters must preserve the same legacy-resume and explicit-allow semantics before the support matrix is widened.
+
 ## Running-session speed
 
 The web model panel offers Standard and Fast in eligible Claude Code terminal sessions on supported versions and
@@ -1596,7 +1627,7 @@ Blocked-without-fallback wording currently follows the model-service-error path 
 - Chat: iOS `Views/Chat/APIErrorCard.swift`, web `web/src/lib/api-errors.ts`, Android `core/domain/.../lines/ApiErrors.kt` recognize `API Error:` prefix. Unknown status code becomes Model Request Failed; transient not false offers Retry, sending `继续` (“Continue”, `ChatView.swift`). Unchanged context likely gets blocked again.
 - Manager: `assistant/fleet.go` `turnError` uses `assistantwire.CutOff` / `APIErrorMarkers` to classify last sentence as TurnError. Push (`hub/machine.go`) is “⚠️ Title” + “Interrupted by a Model Service Error: <original text>”.
 - Tasks: receipt `state: "interrupted"`, summary Interrupted by a Model Service Error (`assistant/tasks_follow.go`, `assistantwire.InterruptedSummary`); Continue card sends `继续` (“Continue”, `continueTask` in `tasks_start.go`); main-chat `prompts/assistant/task_notice.md` says interrupted by model service error.
-- Task-manager triage (`assistant/agents_work_turns.go` `triageRules`): `transientError` → `WaitTransient`; Auto Continue **automatically sends `继续` (“Continue”)**, at most maxRetries. Otherwise Model Service Error, Needs Your Attention card. Whether refusal text contains `transientError` keywords (upstream, network, `api_error`…) is unverified. **If so, blocked messages are currently automatically retried**; the first PR must prevent this (Verification Pending below).
+- Task-manager triage (`assistant/agents_work_turns.go` `triageRules`): `models.TransientError` → `WaitTransient`; Auto Continue **automatically sends `继续` (“Continue”)**, at most maxRetries. Otherwise Model Service Error, Needs Your Attention card. Whether refusal text contains `models.TransientError` keywords (upstream, network, `api_error`…) is unverified. **If so, blocked messages are currently automatically retried**; the first PR must prevent this (Verification Pending below).
 - Scheduled tasks / follow-ups (`assistant/schedule/schedule.go` `watchScheduledRun`): `lastTurnAPIError` matches final sentence by `APIErrorMarkers` prefixes. Synthetic reply beginning API Error **always** matches, regardless of keywords. Run recorded failed, push Scheduled Task Failed: <original>, **same prompt rerun after 3 minutes** (`docs/assistant/assistant.md`, “Failure and retry”). This automatic resend definitely exists and must also be prevented in first PR.
 - To-do task cards: web `web/src/lib/todos.ts` `interruptedAgent` / `interruption()` (`views/assistant/Tasks.tsx`), Android `Tasks.kt` `Interruption.of` and `Models.kt` `Session.interrupted` derive Interrupted from session.turn_error. Unrecognized `parseAPIError` gives Model Request Failed; `canContinue` true offers Continue. Clients currently ignore turn_error_kind.
 
@@ -1627,7 +1658,7 @@ Use the same copy on iOS / web / Android. Do not put wording in hub Go: notice t
 | Main-chat task notice (`task_notice.md`) | Unchanged | Blocked by Claude's Safety Checks (Waiting for User Decision); prompt explicitly forbids rephrasing / resending for user |
 | To-do task card | Unchanged | Web `todos.ts` interruption / `todoStatus`, Android `Tasks.kt` Interruption / `Session.interrupted` check `turn_error_kind == "refusal"` first: Blocked by Claude's Safety Checks, **no Continue**, Open Chat |
 | Scheduled tasks / follow-ups | Unchanged | `watchScheduledRun` detects refusal-ended turn by `Item.refusal` / `TurnErrorKind == "refusal"`, not text prefix; record blocked, **no retry**. Push Scheduled Task Blocked: <title> + Blocked by Claude's Safety Checks; No Answer (<category>), no original text |
-| Task-manager triage | Unaffected | `triageRules` checks `TurnErrorKind == "refusal"` **before** `transientError`: `WaitUser` card Blocked by Claude's Safety Checks: <category>, I'll Handle It (opens chat) / Leave It for Now. No `WaitTransient`, automatic Continue, or judging-model call |
+| Task-manager triage | Unaffected | `triageRules` checks `TurnErrorKind == "refusal"` **before** `models.TransientError`: `WaitUser` card Blocked by Claude's Safety Checks: <category>, I'll Handle It (opens chat) / Leave It for Now. No `WaitTransient`, automatic Continue, or judging-model call |
 
 Old clients show notice's Chinese text. Synthetic text without `API Error:` prefix (Parsing above) becomes ordinary text without Retry.
 Old web / Android task cards ignore `turn_error_kind` and still show Interrupted + Continue; this needs client updates.
@@ -1668,7 +1699,7 @@ Variable injection when disabled:
 - New system rows, partly internal fields, may be renamed. Use fields only when available; otherwise display original text, without error or dropped row.
 - **Verification pending**, before implementation with sanitized real excerpts in `server/internal/transcript/testdata`, text replaced by placeholders:
   1. Actual keys for both system rows, scope / category values; full synthetic-reply shape (always `stop_reason: "refusal"`? always `<synthetic>` model?).
-  2. Does refusal text match `transientError` and cause current automatic Continue?
+  2. Does refusal text match `models.TransientError` and cause current automatic Continue?
   3. Does `--resume` retain fallback model? Does `/model` restoration cause immediate refusal / fallback next turn?
   4. Behavior with custom `ANTHROPIC_BASE_URL` gateways, API keys, Bedrock / Vertex launchers; whether target model exists at gateway (otherwise ordinary API error).
   5. Earliest `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` version; assignment + function forwarding in zsh / bash / fish.

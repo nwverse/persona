@@ -72,7 +72,7 @@ func AfterExplicitEmpty() []Edit {
 	return append(out, Edit{http.MethodPost, Rename, `{"from":"planning","to":"plans","expected_conversation_groups":[]}`, 404})
 }
 func BatchOnly() []Edit {
-	return []Edit{{http.MethodPut, Groups, `{"conversation_groups":` + Planning + `,"expected_conversation_groups":` + Planning + `}`, 500}, {http.MethodPut, Move, Trip, 500}, {http.MethodPost, Rename, `{"from":"planning","to":"trip","expected_conversation_groups":` + Planning + `}`, 500}}
+	return []Edit{{http.MethodPut, Groups, `{"conversation_groups":` + Planning + `,"expected_conversation_groups":` + Planning + `}`, http.StatusBadRequest}, {http.MethodPut, Move, Trip, http.StatusBadRequest}, {http.MethodPost, Rename, `{"from":"planning","to":"trip","expected_conversation_groups":` + Planning + `}`, http.StatusBadRequest}}
 }
 
 // RaceMove changes one durable row after the move captured its revisions, or fails

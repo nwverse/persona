@@ -4,7 +4,9 @@
 // (SettingsV2Entry.tsx, preloadShownSettingsPage), before its first render.
 import { stripBase } from "../../lib/base";
 import { lazyPage } from "../../lib/lazy-page";
+import { chosenManager } from "../../lib/manager-choice";
 import { resolveSettingsV2Route, type SettingsCategoryId } from "../../lib/settings/compat-routes";
+import { restoredSettingsPage } from "./last-page";
 
 export { GeneralPage } from "./GeneralPage";
 export const AppearancePage = lazyPage<{ onOpenInterfaceLayout?: () => void }>(() =>
@@ -54,11 +56,12 @@ const PAGE_OF: { [C in Exclude<SettingsCategoryId, "general">]: { preload: () =>
 /** Starts loading the page the current Settings address shows. A guess only: the shell still picks the page it draws,
  *  and a wrong guess costs one chunk the reader may open next anyway. */
 export function preloadShownSettingsPage(loc: Pick<Location, "pathname" | "search" | "hash"> = location): void {
-  const route = resolveSettingsV2Route({ pathname: stripBase(loc.pathname), search: loc.search, hash: loc.hash });
+  const { pathname, search, hash } = restoredSettingsPage(loc, chosenManager()) ?? loc;
+  const route = resolveSettingsV2Route({ pathname: stripBase(pathname), search, hash });
   if (!route) return;
   const category = route.category;
   if (category === "general") return; // in the shell's chunk
-  const query = new URLSearchParams(loc.search);
+  const query = new URLSearchParams(search);
   const sub = query.get("purpose") ?? query.get("page") ?? query.get("sub");
   const page =
     category === "automation" && (sub === "admission" || route.anchor === "admission")

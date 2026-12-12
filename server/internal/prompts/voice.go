@@ -71,6 +71,18 @@ type VoiceCard struct {
 
 func RenderVoiceInstructions(d VoiceInstructions) string { return render("voice/instructions", d) }
 
+// VoiceMeetingArtifact is a shared document, link, file, or image captured in the meeting, summarized for the
+// realtime voice layer inside <agent_output> so it knows what is currently on screen or shared in chat.
+type VoiceMeetingArtifact struct {
+	N       int    `json:"n,omitempty"`
+	Kind    string `json:"kind,omitempty"`   // doc | link | image | file
+	Source  string `json:"source,omitempty"` // magic_share | chat
+	Title   string `json:"title,omitempty"`
+	Sharer  string `json:"sharer,omitempty"`
+	Active  bool   `json:"active,omitempty"`
+	Snippet string `json:"snippet,omitempty"`
+}
+
 // VoiceMeeting is what the realtime model of a meeting call is told (voice/meeting, #3862 phase 4,
 // docs/assistant/meeting-minutes.md "Phase 4: realtime voice in the meeting"): it speaks in front of the room and hands every
 // question to the meeting's room conversation. Others hear it, so it takes only the owner's name and the language:
@@ -81,12 +93,17 @@ type VoiceMeeting struct {
 	Owner string // "" is the word for "user" in Lang
 	// Assistant is what the owner calls the assistant, also the name the room calls it by; "" is Persona.
 	Assistant string
+	// WakeNames are names people in the meeting may use to address Persona (e.g. the bot's display name on the
+	// meeting platform alongside Persona / the configured assistant name). Empty falls back to Assistant.
+	WakeNames []string
 	// Tool: the session declares delegate_task, its only tool; false: the model delegates (a dialect without tools).
 	Tool bool
 	// Title is the room conversation's title; Recent its last questions and answers, oldest first (user: the owner's
 	// question, assistant: the room's answer). Both inside <agent_output>.
 	Title  string
 	Recent []VoiceLine
+	// Artifacts are shared documents, links, and media captured in the meeting so far (inside <agent_output>).
+	Artifacts []VoiceMeetingArtifact
 	// History: what this call said before its upstream dropped, or before the app picked the call up again (its own
 	// captions), oldest first.
 	History []VoiceLine
@@ -99,6 +116,17 @@ type VoiceMeeting struct {
 }
 
 func RenderVoiceMeeting(d VoiceMeeting) string { return render("voice/meeting", d) }
+
+// VoiceMeetingContext is a silent live update telling the realtime voice model what documents or links are now
+// shared in the meeting (voice/meeting_context), boxed inside <agent_output>.
+type VoiceMeetingContext struct {
+	Lang      string
+	Artifacts []VoiceMeetingArtifact
+}
+
+func RenderVoiceMeetingContext(d VoiceMeetingContext) string {
+	return render("voice/meeting_context", d)
+}
 
 // VoiceReport is what the voice model is told when a turn handed to the main conversation is over, or stops to wait for
 // the user (voice/report). Its first sentence and the <agent_output> block around the answer are the wording measured

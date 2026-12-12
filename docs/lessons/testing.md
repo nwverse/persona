@@ -1,5 +1,12 @@
 # Lessons: testing and validation
 
+- A dropped commit reply calls for two tests (#29283). Drop the reply after PostgreSQL commits, then separately hold
+  COMMIT in a deferred trigger and return the transport error while PostgreSQL still holds the rows. Reuse the same
+  warmed service for both reads, before and after releasing COMMIT. A plain SELECT in between can cache the old version
+  indefinitely even though the final database rows are correct. Verify from a separate connection that recovery does not write.
+  After a definite conflict, check the losing manager's next filtered GET as well as the winning rows: a stale list
+  supplied by the client and a revision race inside the transaction can both leave an old publication visible.
+
 - When a JSONL diagnostic reports a physical line number (#21886), test invalid bytes as well as invalid JSON.
   A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
   inside the numbered row loop so both failures identify the damaged line without an incomplete report.

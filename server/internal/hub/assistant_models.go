@@ -9,6 +9,16 @@ import (
 )
 
 func (h *Hub) forwardModelOverrideWrite(w http.ResponseWriter, r *http.Request) {
+	h.forwardManagerModelWrite(w, r, assistantwire.CapabilityModelOverrideWrites)
+}
+
+// forwardModelSwitchAll relays Switch all models like the override commands: only to the Manager the request names,
+// and only when that Manager says it answers it, so a client asking an older Manager gets 404 and hides the entry.
+func (h *Hub) forwardModelSwitchAll(w http.ResponseWriter, r *http.Request) {
+	h.forwardManagerModelWrite(w, r, assistantwire.CapabilityModelSwitchAll)
+}
+
+func (h *Hub) forwardManagerModelWrite(w http.ResponseWriter, r *http.Request, capability string) {
 	if !userDeviceWrite(principalOf(r.Context())) && (!legacyAppOwner(r.Context()) || forwardedLocal(r)) {
 		writeErr(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
 		return
@@ -26,7 +36,7 @@ func (h *Hub) forwardModelOverrideWrite(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if h.busConnOf(id) != nil && h.busWithCapability(id, assistantwire.CapabilityModelOverrideWrites) == nil {
+	if h.busConnOf(id) != nil && h.busWithCapability(id, capability) == nil {
 		writeErr(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
 		return
 	}

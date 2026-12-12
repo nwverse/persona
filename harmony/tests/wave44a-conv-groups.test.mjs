@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { registerSidebarGroupHost } from './support/sidebar-group-host.mjs';
 import test from 'node:test';
 import { GROUP_COLORS, groupNameError, groupTagChoices, movedConversationTags, readConversationGroups, sidebarGroups } from '../entry/src/main/ets/core/ConversationGroups.ts';
 import { filterSidebarConversationRows, preserveReorderedNavigationKeys, SIDEBAR_PAGES_MAX } from '../entry/src/main/ets/core/SidebarNavigation.ts';
@@ -10,47 +11,7 @@ import { isDeletedConversation } from '../entry/src/main/ets/core/RemovalRules.t
 const root = new URL('../entry/src/main/ets/', import.meta.url);
 const source = path => readFileSync(new URL(path, root), 'utf8');
 
-// Run the component handlers and repository/journal on the host, replacing only their platform dependencies.
-const nativeImports = ['@kit.ArkUI', '@kit.ArkTS', '../platform/HubTransport', '../platform/LocalStore',
-  '../design/Colors', '../design/Symbols', '../design/Tokens', '../design/Strings',
-  '../models/ClientModel', '../models/ToastCenter', '../platform/Haptics', './DeviceLook', './DirectionBranch'];
-registerHooks({
-  resolve(spec, context, next) {
-    if (nativeImports.includes(spec)) return { url: 'wave44a:native', shortCircuit: true };
-    if (spec.startsWith('.') && context.parentURL?.includes('/main/ets/')) {
-      for (const ext of ['.ets', '.ts']) {
-        const url = new URL(spec + ext, context.parentURL);
-        if (existsSync(url)) return { url: url.href, shortCircuit: true };
-      }
-    }
-    return next(spec, context);
-  },
-  load(url, context, next) {
-    if (url === 'wave44a:native') return { format: 'module', shortCircuit: true, source: `
-      export const toasts = [], deviceLook = { sidebarConversationTreeEnabled: false };
-      export const DirectionBranchContents = {}, DirectionBranchControl = {}, DirectionBranchStatus = {};
-      export const util = { generateRandomUUID() { throw Error('group write did not supply its own operation ID'); } };
-      export class HttpFailure extends Error { constructor(status, code, resultUnknown, resultPending) {
-        super(code); Object.assign(this, { status, code, resultUnknown, resultPending });
-      } }
-      export class HubTransport {} export class EndpointConfig {} export class LocalStore {}
-      export const toastCenter = Object.fromEntries(['success', 'info', 'error'].map(kind => [kind, (...args) => toasts.push([kind, ...args])]));
-      export const Haptics = { tap() {}, selection() {}, error() {} }, tr = key => key, trError = tr;
-      export const Colors = {}, Symbols = {}, Tokens = {}, ClientModel = {}, SymbolGlyphModifier = {},
-        CapsuleSegmentButtonV2 = {}, LengthMetrics = {}, SegmentButtonV2Items = {};
-    ` };
-    if (!url.endsWith('.ets')) return next(url, context);
-    let code = readFileSync(new URL(url), 'utf8');
-    if (/\/(SidebarConversationGroups|SidebarDirectionEntry|ConversationGroupEditorSheet|PhoneRecentChatMenu)\.ets$/.test(url)) {
-      // Each builder/build block closes at its declaration indentation; keep all non-UI methods intact.
-      code = code.replace(/^  (?:@Builder [^\n]*|build\(\) \{)\n[\s\S]*?^  \}/gm, '')
-        .replace(/@ComponentV2\s+/g, '').replace(/\bstruct /g, 'class ').replace(/@Monitor\([^)]*\)\s*/g, '');
-    }
-    if (url.endsWith('/SidebarConversationGroups.ets')) code += '\nexport { ConversationGroupHeadingMenu, ConversationGroupRowMenu };';
-    code = code.replace(/@(ObservedV2|Trace|Computed|Require|Param|Once|Local|Event|BuilderParam)\s+/g, '');
-    return { format: 'module', source: stripTypeScriptTypes(code), shortCircuit: true };
-  }
-});
+registerSidebarGroupHost();
 
 const { ConversationGroupActions, ChatActionTarget, GroupEditorTarget } = await import('../entry/src/main/ets/models/AllChatActions.ets');
 const { ResourceRow, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
@@ -61,7 +22,7 @@ const { SidebarGroupList, SidebarConversationGroups, ConversationGroupHeadingMen
 const { PhoneRecentChatMenu, stepRecentConversation } = await import('../entry/src/main/ets/components/PhoneRecentChatMenu.ets');
 const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
 const { BoundRow, reconcileBoundRows } = await import('../entry/src/main/ets/models/RowBinding.ets');
-const { toasts, deviceLook } = await import('wave44a:native');
+const { toasts, deviceLook, HttpFailure } = await import('wave44a:native');
 const { ConversationGroupEditorSheet } = await import('../entry/src/main/ets/components/ConversationGroupEditorSheet.ets');
 const { ScheduledChatOrigins, SidebarTaskHistory } = await import('../entry/src/main/ets/models/AssistantRecentChats.ets');
 const nextTurn = () => new Promise(done => setImmediate(done));
@@ -72,7 +33,7 @@ function chat(id, tags = [], fields = {}) {
   return ResourceRow.from({ session_id: id, machine_id: 'computer', title: id, tags, ...fields }, 'conversation');
 }
 
-async function fixture(rows = [chat('chat/1', ['note', 'One'])], profile = { conversation_groups: [one, two], conversation_groups_conditional: true }) {
+async function fixture(rows = [chat('chat/1', ['note', 'One'])], profile = { conversation_groups: [one, two], conversation_groups_conditional: true }, clientFields = {}) {
   const state = { profile: structuredClone(profile), calls: [], reads: 0, generation: 1, refreshes: 0 };
   const repo = {
     transport: {}, isDefaultManager: () => true,
@@ -103,7 +64,7 @@ async function fixture(rows = [chat('chat/1', ['note', 'One'])], profile = { con
     mainMachineId: 'computer', conversations: rows, conversationOrder: [], assistantSettingsRevision: 0,
     scope: () => 'group/' + client.profile.manager, connectionGeneration: () => state.generation,
     owns: (gen, scope) => gen === state.generation && scope === client.scope(), repo: () => repo, observeEvents: () => () => {},
-    refresh: async () => { state.refreshes++; }, operationBlocked: () => false
+    refresh: async () => { state.refreshes++; }, operationBlocked: () => false, ...clientFields
   };
   const actions = new ConversationGroupActions();
   actions.bind(client);
@@ -125,8 +86,8 @@ const PageProjection = new Function('Wire', 'reconcileBoundRows', 'filterSidebar
   'isDeletedConversation', 'return ' + stripTypeScriptTypes('class PageProjection {\n' + pageMethods + '\n}'))(
   Wire, reconcileBoundRows, filterSidebarConversationRows, isSidebarDerivedNavEnabled, isDeletedConversation);
 
-async function orderView(rows = [chat('a'), chat('b'), chat('beyond-recent', ['One'])], saved = []) {
-  const f = await fixture(rows), { client, state } = f;
+async function orderView(rows = [chat('a'), chat('b'), chat('beyond-recent', ['One'])], saved = [], clientFields = {}) {
+  const f = await fixture(rows, undefined, clientFields), { client, state } = f;
   const view = new SidebarConversationGroups(), tree = new DirectionTreeModel();
   const page = Object.assign(new PageProjection(), { model: client, sidebarMounted: true, wide: () => false,
     sidebarGroups: new SidebarGroupList(), sidebarTaskHistory: new SidebarTaskHistory(), sidebarDirectionTree: tree,
@@ -134,7 +95,7 @@ async function orderView(rows = [chat('a'), chat('b'), chat('beyond-recent', ['O
   view.model = client; view.actions = f.actions; view.tree = tree;
   client.conversationOrder = saved.slice();
   state.rosterVisits = 0;
-  client.conversations = new Proxy(rows, { get(array, prop, receiver) {
+  client.conversations = new Proxy(client.conversations, { get(array, prop, receiver) {
     if (typeof prop === 'string' && /^\d+$/.test(prop)) state.rosterVisits++;
     return Reflect.get(array, prop, receiver);
   } });
@@ -223,17 +184,22 @@ test('the sidebar can create its first group without a chat; incomplete and lega
   });
 });
 
+function groupRepository(manager, transport) {
+  const values = new Map();
+  const local = { get: async k => values.get(k) || '', put: async (k, v) => values.set(k, v), remove: async k => values.delete(k) };
+  return new HubRepository({ managerId: manager, hubId: 'test-hub' }, local, () => {}, manager, transport);
+}
+
 test('every group route passes its exact snapshot, manager and own stable v4 ID through the real repository and journal', async () => {
   const { client, actions, target, snapshot } = await fixture();
-  const calls = [], values = new Map();
-  const local = { get: async key => values.get(key) || '', put: async (key, value) => values.set(key, value), remove: async key => values.delete(key) };
+  const calls = [];
   const transport = { async request(path, method, raw, id, _max, _timeout, headers) {
     calls.push({ path, method, body: raw ? JSON.parse(raw) : null, id, headers });
     if (method === 'GET') return JSON.stringify({ manager: 'default-desk', conversation_groups: [], conversation_groups_conditional: true });
     assert.equal(repo.mutations.record(id)?.state, 'pending');
     return JSON.stringify({ ok: true, changed: true });
   } };
-  const repo = new HubRepository({ managerId: '', hubId: 'test-hub' }, local, () => {}, '', transport);
+  const repo = groupRepository('', transport);
   client.profile.manager = ''; client.rosterDefaultId = 'default-desk'; client.repo = () => repo;
   actions.bind(client); await nextTurn();
   assert.equal(await actions.move(snapshot(), target(client.conversations[0]), 'One', 'blue'), '');
@@ -641,17 +607,21 @@ test('Undo compares the exact post-Ungroup list, including empty; concurrent add
   assert.equal(last.state.reads, 1);
 });
 
-test('a superseded settings read cannot overwrite a newer authoritative snapshot', async () => {
-  const { actions, owner, state } = await fixture();
+test('a superseded settings read cannot overwrite newer group headings or member bindings', async () => {
+  const { actions, owner, state, client, view, project } = await orderView([chat('member', ['One'])]);
   const first = Promise.withResolvers(), second = Promise.withResolvers();
   let n = 0;
   state.get = () => (++n === 1 ? first : second).promise;
   const earlier = actions.refresh(owner), later = actions.refresh(owner);
-  second.resolve({ conversation_groups: [two], conversation_groups_conditional: true });
+  const reply = tag => ({ manager: 'desk', conversation_groups: [group(tag)], conversation_groups_conditional: true,
+    conversations: [{ machine_id: 'computer', session_id: 'member', tags: [tag] }] });
+  second.resolve(reply('Newer'));
   assert.equal(await later, true);
-  first.resolve({ conversation_groups: [], conversation_groups_conditional: true });
-  assert.equal(await earlier, false);
-  assert.deepEqual(actions.groups, [two]);
+  const landed = client.conversations;
+  first.resolve(reply('Superseded'));
+  assert.equal(await earlier, false); project();
+  assert.equal(client.conversations, landed);
+  assert.deepEqual(view.sections.map(s => [s.group.tag, idsOf(s.rows)]), [['Newer', ['member']]]);
   assert.deepEqual(state.calls, []);
 });
 
@@ -770,7 +740,6 @@ test('the organizer preserves disabled slots while reserving capacity for every 
   const stored = Array.from({ length: SIDEBAR_PAGES_MAX }, (_, i) => 'plugin' + i);
   const output = preserveReorderedNavigationKeys(stored, ['mine', 'other']);
   assert.deepEqual(output, stored.slice(0, -2).concat(['mine', 'other']));
-  assert.match(source('components/NavigationOrderSheet.ets'), /preserveReorderedNavigationKeys\(normalizeNavigationOrderList\(prev.order\), reordered\)/);
 });
 
 test('both shell layouts mount the same sections, and all four locales include labels for the complete palette', () => {
@@ -789,6 +758,154 @@ test('both shell layouts mount the same sections, and all four locales include l
     const { string } = JSON.parse(readFileSync(new URL('../resources/' + locale + '/element/wave44a_conv_groups.json', root)));
     assert.deepEqual(new Set(string.map(entry => entry.name)), used);
     assert.ok(string.every(entry => entry.value.trim()));
+  }
+});
+
+test('the unfiltered assistant GET after a 409 binds the peer-renamed member to the sidebar without another roster publication', async t => {
+  const manager = 'assistant', machine = 'mac', main = 'conv-a-0001', member = 'conv-b-0002';
+  const profile = tag => ({ manager, machine_id: machine, main, conversation_groups: [group(tag)], conversation_groups_conditional: true,
+    conversations: [[main, 'misc'], [member, 'keep']].map(([session_id, ordinary]) =>
+      ({ machine_id: machine, session_id, assistant: true, title: session_id, status: 'idle', tags: [tag, ordinary] })) });
+  const before = profile('planning'), winner = profile('plans');
+  const calls = [];
+  let response = before;
+  const repo = groupRepository(manager, { async request(path, method, body, id, _max, _timeout, headers) {
+    calls.push([method, path, id, body, headers]);
+    if (method === 'GET' && path === '/api/v1/assistant') return JSON.stringify(response);
+    assert.equal(method, 'PUT'); assert.equal(path, listPath);
+    assert.deepEqual(JSON.parse(body), { conversation_groups: [], expected_conversation_groups: before.conversation_groups });
+    const detail = 'conversation groups changed';
+    throw Object.assign(new HttpFailure(409, 'conflict', false, false), { rawBody: JSON.stringify({ code: 'conflict', error: detail }), userMessage: detail });
+  } });
+  const rows = before.conversations.map(r => chat(r.session_id, r.tags, { ...r, manager, title: 'Local title', unread: true }));
+  const { client, view, project, state } = await orderView(rows, [member], {
+    repo: () => repo, profile: { id: 'group', manager }, mainId: main, mainMachineId: machine
+  });
+  const sections = () => view.sections.map(s => [s.group.tag, idsOf(s.rows)]);
+  assert.deepEqual(sections(), [['planning', [member]]]);
+  const retained = view.sections[0].rows[0];
+  response = winner; // The peer committed. Our heading still carries the old list.
+  const menu = Object.assign(new ConversationGroupHeadingMenu(), { actions: view.actions, action: view.groupAction, tag: 'planning',
+    current: view.menuGuard(view.actions.owner) });
+  toasts.length = 0; await menu.ungroup();
+  assert.deepEqual(toasts, [['error', 'request_updated']]);
+  project(); await nextTurn(); project(); // busy cleared, then the scoped GET landed (the shell's two monitor callbacks).
+  assert.deepEqual(calls.map(([method, path]) => [method, path]), [['GET', '/api/v1/assistant'], ['PUT', listPath], ['GET', '/api/v1/assistant']]);
+  for (const [method, , id, body, headers] of calls) {
+    assert.deepEqual(headers, { 'X-Persona-Manager': manager });
+    if (method === 'GET') assert.deepEqual([id, body], ['', '']);
+    else { assert.match(id, receiptId); assert.equal(repo.mutations.record(id).state, 'failed'); }
+  }
+  assert.equal(state.refreshes, 0);
+  t.diagnostic(`after GET: sections=${JSON.stringify(sections())}, recent=${JSON.stringify(idsOf(view.recent))}, tags=${JSON.stringify(retained.value.data().tags)}`);
+  assert.deepEqual(sections(), [['plans', [member]]]);
+  assert.deepEqual(idsOf(view.recent), []);
+  assert.equal(view.sections[0].rows[0], retained);
+  assert.equal(retained.value, client.conversations[1]);
+  assert.deepEqual(retained.value.data(), { ...rows[1].data(), tags: ['plans', 'keep'] });
+  assert.deepEqual(client.conversations[0].data().tags, ['plans', 'misc']);
+  assert.deepEqual(rows[1].data().tags, ['planning', 'keep'], 'do not mutate a previously published row');
+});
+
+test('a group reread merges only the tag facts of matching conversations not retagged since dispatch', async () => {
+  const [member, newer, cleared, unlisted, otherMachine, otherManager, otherHub, removed] = [
+    chat('member', ['One', 'ordinary']), chat('retagged', ['One']), chat('cleared', ['One']), chat('unlisted', ['One']),
+    chat('member', ['other machine'], { machine_id: 'other' }), chat('member', ['other manager'], { manager: 'elsewhere' }),
+    chat('member', ['other hub']), chat('removed', ['One'])
+  ];
+  otherHub.group = 'another-hub';
+  otherManager.manager = 'desk'; // The broad roster stamps the selected profile; retain the wire row's manager fence too.
+  const malformed = chat('malformed', ['ordinary']);
+  const { actions, client, owner, state } = await fixture([member, newer, cleared, unlisted, otherMachine, otherManager, otherHub, removed, malformed]);
+  const gate = Promise.withResolvers(); state.get = () => gate.promise;
+  const reading = actions.refresh(owner);
+  const changedTitle = chat('member', ['One', 'ordinary'], { title: 'New title', pending_interactions: 2, archived: true });
+  const retagged = chat('retagged', ['newer edit']);
+  const added = chat('added', ['local']);
+  client.conversations = [retagged, changedTitle, otherMachine, otherManager, otherHub, cleared, unlisted, added, malformed];
+  const localData = changedTitle.data();
+  const reply = { manager: 'desk', machine_id: 'computer', conversation_groups: [two], conversation_groups_conditional: true,
+    conversations: [{ session_id: 'member', tags: ['Two', 'ordinary'], title: 'Old title' },
+      { session_id: 'member', manager: 'elsewhere', tags: ['foreign'] }, { session_id: 'malformed', tags: ['wrong', 7] },
+      ...['retagged', 'removed', 'added'].map(session_id => ({ session_id, tags: ['stale'] })),
+      { session_id: 'cleared' }] }; // proto.Session omits tags when the returned conversation has no tags.
+  gate.resolve(reply);
+  assert.equal(await reading, true);
+  assert.deepEqual(client.conversations.map(r => r.session), [newer, member, otherMachine, otherManager, otherHub, cleared, unlisted, added, malformed].map(r => r.session));
+  assert.deepEqual(client.conversations[1].data(), { ...localData, tags: ['Two', 'ordinary'] });
+  assert.deepEqual(actions.tags(client.conversations[5]), []);
+  for (const [i, row] of [[0, retagged], [2, otherMachine], [3, otherManager], [4, otherHub], [6, unlisted], [7, added], [8, malformed]])
+    assert.equal(client.conversations[i], row);
+  const landed = client.conversations;
+  state.get = () => ({ ...reply, conversations: [reply.conversations[0]] });
+  assert.equal(await actions.refresh(owner), true);
+  assert.equal(client.conversations, landed, 'identical membership does not republish the roster');
+});
+
+test('a read-only manager can report tags but cannot clear an omitted or malformed field or enable edits', async () => {
+  const [tagged, empty, absent, malformed] = ['tagged', 'empty', 'absent', 'malformed'].map(id => chat(id, ['keep']));
+  const { actions, client, snapshot, state } = await fixture([tagged, empty, absent, malformed], {
+    manager: 'desk', machine_id: 'computer', conversation_groups: [one], conversation_groups_conditional: false,
+    conversations: [{ session_id: 'tagged', tags: ['One'] }, { session_id: 'empty', tags: [] },
+      { session_id: 'absent' }, { session_id: 'malformed', tags: ['One', 42] }] });
+  assert.deepEqual(client.conversations.map(row => actions.tags(row)), [['One'], [], ['keep'], ['keep']]);
+  assert.equal(client.conversations[2], absent); assert.equal(client.conversations[3], malformed);
+  assert.equal(snapshot(), undefined); assert.equal(state.calls.length, 0);
+});
+
+test('a rename or move cannot change a row whose wire owner differs from the roster stamp', async () => {
+  const local = chat('local', ['One', 'keep']), foreign = chat('foreign', ['One'], { manager: 'elsewhere' });
+  foreign.manager = 'desk'; // An ordinary refresh stamps the selected manager on the display row.
+  const { actions, client, target, state, snapshot } = await fixture([local, foreign]);
+  assert.equal(await actions.rename(snapshot(), 'One', 'First'), '');
+  assert.deepEqual(actions.tags(client.conversations[0]), ['First', 'keep']);
+  assert.equal(client.conversations[1], foreign);
+  assert.deepEqual(actions.tags(foreign), ['One']);
+  assert.equal(await actions.move(snapshot(), target(foreign), 'Two'), 'request_updated');
+  assert.equal(state.calls.length, 1);
+});
+
+test('a confirmed move keeps a newer title and unread state without dropping the move', async () => {
+  const { actions, client, target, state, snapshot } = await fixture();
+  const ack = Promise.withResolvers(); state.change = () => ack.promise;
+  const moving = actions.move(snapshot(), target(client.conversations[0]), 'Two');
+  const newer = chat('chat/1', ['note', 'One'], { title: 'New title', unread: true });
+  client.conversations = [newer];
+  ack.resolve({ ok: true, changed: true });
+  assert.equal(await moving, '');
+  assert.deepEqual(client.conversations[0].readData(), { ...newer.readData(), tags: ['note', 'Two'] });
+  assert.deepEqual(actions.tags(newer), ['note', 'One']);
+});
+
+test('a no-op move does not publish a predicted tag list and rereads without another write', async () => {
+  const { actions, client, target, state, snapshot } = await fixture();
+  const original = client.conversations[0];
+  state.change = () => ({ ok: true, changed: false });
+  state.profile.conversations = [{ session_id: 'chat/1', machine_id: original.machine, tags: ['Two', 'peer note'] }];
+  assert.equal(await actions.move(snapshot(), target(original), 'Two'), '');
+  assert.equal(client.conversations[0], original);
+  actions.bind(client); await nextTurn();
+  assert.deepEqual(actions.tags(client.conversations[0]), ['Two', 'peer note']);
+  assert.equal(state.reads, 2); assert.equal(state.calls.length, 1);
+});
+
+test('a group reread for a retired or mismatched owner cannot publish membership', async () => {
+  for (const change of ['generation', 'manager', 'repository', 'reply manager']) {
+    const row = chat('member', ['One']);
+    const { actions, client, owner, state } = await fixture([row]);
+    const gate = Promise.withResolvers(); state.get = () => gate.promise;
+    const reading = actions.refresh(owner);
+    if (change === 'generation') state.generation++;
+    if (change === 'manager') client.profile.manager = 'other';
+    if (change === 'repository') { const repo = { ...client.repo() }; client.repo = () => repo; }
+    if (change !== 'reply manager') { state.get = undefined; actions.bind(client); await nextTurn(); }
+    const roster = client.conversations;
+    gate.resolve({ manager: change === 'reply manager' ? 'other' : 'desk', conversation_groups: [two], conversation_groups_conditional: true,
+      conversations: [{ session_id: 'member', machine_id: 'computer', tags: ['Two'] }] });
+    assert.equal(await reading, false, change);
+    assert.deepEqual(actions.groups, [one, two], change);
+    assert.equal(client.conversations, roster, change);
+    assert.deepEqual(actions.tags(row), ['One'], change);
   }
 });
 

@@ -51,9 +51,10 @@ func init() { Routes = append(Routes, todoRoutes...) }
 // quiet (#1731: no pushes, badges or Live
 // Activity; those of quiet tasks open or done in the last week). Small, whole every time.
 type TodoReport struct {
-	Links     []TodoLink   `json:"links"`
-	Completed []TodoLink   `json:"completed,omitempty"` // display-only ownership; never active work or supervision
-	Quiet     []SessionRef `json:"quiet,omitempty"`
+	Links     []TodoLink                 `json:"links"`
+	Completed []TodoLink                 `json:"completed,omitempty"` // display-only ownership; never active work or supervision
+	Quiet     []SessionRef               `json:"quiet,omitempty"`
+	Origins   map[string]proto.WorkState `json:"origins,omitempty"` // origin conversation -> unified todo counts (#29846)
 }
 
 // TodoLink is one session association: active in Links, display-only history in Completed.

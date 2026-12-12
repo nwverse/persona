@@ -45,13 +45,18 @@ struct MorePage: View {
     @State private var showingMessages = false
 
     var body: some View {
-        let cards = Self.cards(model: model)
-        let pins = TabPins.shown(in: cards.main + cards.away)
+        let catalog = Self.cards(model: model)
+        let pins = TabPins.shown(in: catalog.main + catalog.away)
         let pages = ShellTabBar.messagesPlacement(on: model) == .more
-            ? cards.main + [Self.messagesCard] : cards.main
+            ? catalog.main + [Self.messagesCard] : catalog.main
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        let cards = Self.visibleCards(main: pages, away: catalog.away, omitting: SidebarNavigationController.shared.snapshot.sidebarOmitted)
+        #else
+        let cards = (main: pages, away: catalog.away)
+        #endif
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
-                grid(Self.matching(pages, query), pins: pins)
+                grid(Self.matching(cards.main, query), pins: pins)
                 let away = Self.matching(cards.away, query)
                 if !away.isEmpty {
                     Text("shell.more.putAway", comment: "The More tab's last group: pages the user put away on the web's sidebar")
@@ -240,6 +245,13 @@ struct MorePage: View {
     }
 
     #if os(iOS) && canImport(PersonaNavigationSchedules)
+    /// Apply omissions to both grids after resolving pins from the complete catalog.
+    static func visibleCards(main: [Card], away: [Card], omitting omitted: Set<NavigationPageID>) -> (main: [Card], away: [Card]) {
+        guard !omitted.isEmpty else { return (main, away) }
+        func included(_ card: Card) -> Bool { SidebarNavigationCatalog.showsEntry(card.id, omitting: omitted) }
+        return (main.filter(included), away.filter(included))
+    }
+
     private static func card(_ page: SidebarNavigationCatalog.PageItem, place: ExtensionUIPlace?, model: AppModel) -> Card? {
         let id = page.id.rawValue
         switch page.id {

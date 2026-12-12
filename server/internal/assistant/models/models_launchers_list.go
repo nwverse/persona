@@ -488,7 +488,18 @@ func (c *Component) readPickerLaunchers(ctx context.Context, machine, host strin
 
 func (c *Component) pickerLaunchersFrom(ctx context.Context, machine string, ls []proto.Launcher) []assistantwire.ConfiguredLauncher {
 	discovered := make([]assistantwire.ConfiguredLauncher, 0, len(ls))
+	var counts map[string]int
+	if slices.ContainsFunc(ls, func(launcher proto.Launcher) bool { return launcher.ProfileID != "" }) {
+		counts = make(map[string]int)
+		active, _ := c.host.NodeSessionsWhere(machine, proto.ActiveAgySession)
+		for _, session := range active {
+			counts[session.Launcher]++
+		}
+	}
 	for _, l := range ls {
+		if proto.IsAgyAccountLauncher(l.Name) {
+			l.ActiveSessions = counts[l.Name]
+		}
 		discovered = append(discovered, assistantwire.ConfiguredLauncher{Launcher: l})
 	}
 	return SessionLaunchers(discovered, c.host.Hello(ctx).Models.Launchers[machine])
@@ -809,6 +820,9 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 		return res, err
 	}
 	l, managed := s.ManagedNamed(ctx, name)
+	if res.Agent == "" && managed && l.AgentType() == "agy" {
+		res.Agent = "agy"
+	}
 	if managed && canSyncGatewayModels(l) && (res.Agent == "" || res.Agent == l.AgentType()) {
 		l, _ = s.gatewayModelSnapshot(ctx, l, false, false)
 		if l.GatewayCatalog != nil {
@@ -826,7 +840,11 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 	} else {
 		l.GatewayCatalog = nil
 	}
-	res = s.oneRowPerModel(ctx, name, s.presetModels(ctx, machine, name, res, l, managed))
+	// Antigravity accepts only its own concrete IDs. Channel aliases also carry
+	// gateway recommendations, which cannot add to or rename the runtime rows.
+	if res.Agent != "agy" {
+		res = s.oneRowPerModel(ctx, name, s.presetModels(ctx, machine, name, res, l, managed))
+	}
 	res = s.ApplyChannelModelEdges(ctx, name, res)
 	claude := res.Agent == "" || res.Agent == "claude"
 	var saved map[string]proto.ProviderModel

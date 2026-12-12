@@ -12,16 +12,31 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// GroupStore can rename a group in settings and every accepted channel message in the same transaction.
+// A settings-only adapter cannot prove that a different manager has not accepted a message.
+type GroupStore interface {
+	settings.RevisionStore
+	CompareSettingsWithPendingAdmissions(context.Context, map[string]int64, map[string]any, func([]byte, []byte) ([]byte, []byte, error)) (map[string]int64, bool, error)
+}
+
+func GroupWritesSupported(st platform.Store) bool {
+	_, ok := st.(GroupStore)
+	return ok
+}
+
 // EditHost connects a private proposal to the manager's actual profile type P, routing, cache and notifications.
 // TagTarget resolves a live conversation against the supplied profile and returns the deletion-ledger revision.
 // Only legacy tag edits omit the store and profile there. InstallGroupProfile is called only after a successful CAS.
 type EditHost[P any] interface {
 	platform.Base
 	ValidConversationID(string) bool
-	GroupFields(*P) (*[]assistantwire.ConversationGroup, *[]string)
+	GroupFields(P) ([]assistantwire.ConversationGroup, []string)
+	WithGroupFields(P, []assistantwire.ConversationGroup, []string) P
 	LegacyGroups(context.Context) []assistantwire.ConversationGroup
 	TagTarget(context.Context, settings.RevisionStore, *P, string, string) (string, int64, error)
+	CompareGroupRename(context.Context, GroupStore, map[string]int64, map[string]any, string, string) (map[string]int64, bool, error)
 	InstallGroupProfile(context.Context, settings.RevisionStore, *P)
+	InvalidateGroupProfile(int64)
 	GroupsChanged(context.Context)
 }
 
@@ -29,10 +44,10 @@ type EditHost[P any] interface {
 type Editor[P any] struct {
 	host   EditHost[P]
 	change sync.Locker
-	book   *Book
+	book   *Book[P]
 }
 
-func NewEditor[P any](host EditHost[P], change sync.Locker, book *Book) Editor[P] {
+func NewEditor[P any](host EditHost[P], change sync.Locker, book *Book[P]) Editor[P] {
 	return Editor[P]{host: host, change: change, book: book}
 }
 
@@ -40,10 +55,11 @@ func (e Editor[P]) ValidConversationID(id string) bool { return e.host.ValidConv
 
 type proposal[P any] struct {
 	store    settings.RevisionStore
+	compare  func(context.Context, map[string]int64, map[string]any) (map[string]int64, bool, error)
 	expected map[string]int64
 	profile  P
-	saved    *[]assistantwire.ConversationGroup
-	filters  *[]string
+	saved    []assistantwire.ConversationGroup
+	filters  []string
 	records  Records
 }
 
@@ -52,7 +68,7 @@ func (e Editor[P]) read(ctx context.Context, st platform.Store) (*proposal[P], e
 	if !ok {
 		return nil, errors.New("conversation group writes require a revision-capable manager store")
 	}
-	p := &proposal[P]{store: rs}
+	p := &proposal[P]{store: rs, compare: rs.CompareSettingsRevisions}
 	// Neither row comes from the cache. The JSON profile's revision does not cover the separate attention digest.
 	profileRev, _, err := rs.SettingWithRevision(ctx, settings.ProfileKey, &p.profile)
 	if err != nil {
@@ -66,11 +82,24 @@ func (e Editor[P]) read(ctx context.Context, st platform.Store) (*proposal[P], e
 		p.records = Records{}
 	}
 	p.expected = map[string]int64{settings.ProfileKey: profileRev, BookKey: bookRev}
-	p.saved, p.filters = e.host.GroupFields(&p.profile)
+	p.saved, p.filters = e.host.GroupFields(p.profile)
 	return p, nil
 }
 
-func (p *proposal[P]) groups() []assistantwire.ConversationGroup { return Groups(*p.saved, *p.filters) }
+func (e Editor[P]) readGroup(ctx context.Context) (*proposal[P], GroupStore, error) {
+	st := e.host.Store()
+	if st == nil {
+		return nil, nil, errors.New("no database")
+	}
+	rs, ok := st.(GroupStore)
+	if !ok {
+		return nil, nil, errGroupsUnsupported
+	}
+	p, err := e.read(ctx, rs)
+	return p, rs, err
+}
+
+func (p *proposal[P]) groups() []assistantwire.ConversationGroup { return Groups(p.saved, p.filters) }
 
 func (e Editor[P]) target(ctx context.Context, p *proposal[P], machine, id string) (string, error) {
 	machine, rev, err := e.host.TagTarget(ctx, p.store, &p.profile, machine, id)
@@ -93,20 +122,34 @@ func (e Editor[P]) commit(ctx context.Context, p *proposal[P], writeProfile bool
 func (e Editor[P]) applyLocked(ctx context.Context, p *proposal[P], writeProfile bool, records Records) error {
 	values := make(map[string]any, 2)
 	if writeProfile {
+		p.profile = e.host.WithGroupFields(p.profile, p.saved, p.filters)
 		values[settings.ProfileKey] = &p.profile
 	}
 	if records != nil {
 		values[BookKey] = records
 	}
-	_, saved, err := p.store.CompareSettingsRevisions(ctx, p.expected, values)
+	_, saved, err := p.compare(ctx, p.expected, values)
 	if err != nil {
-		return err
+		if _, rollback := errors.AsType[*db.SettingsRollbackError](err); rollback || len(values) == 0 {
+			return err
+		}
+		// A plain read could still see the pre-COMMIT versions. Remember each affected
+		// row's revision, not the proposed values: recovery is read-only.
+		if records != nil {
+			e.book.invalidateLocked(p.expected[BookKey])
+		}
+		if writeProfile {
+			e.host.InvalidateGroupProfile(p.expected[settings.ProfileKey])
+		}
+		e.host.Logf("conversation tag write unconfirmed: %v", err)
+		return errWriteUnconfirmed
 	}
 	if !saved {
-		return ErrGroupsChanged
+		return e.book.refuseStale()
 	}
 	if records != nil {
-		e.book.records = records
+		e.book.replaceLocked(records)
+		e.book.pending = nil
 	}
 	if writeProfile {
 		e.host.InstallGroupProfile(ctx, p.store, &p.profile)
@@ -123,25 +166,25 @@ func (e Editor[P]) saveGroup(ctx context.Context, p *proposal[P]) (bool, error) 
 }
 
 func (e Editor[P]) ReplaceGroups(ctx context.Context, expected, next []assistantwire.ConversationGroup) (bool, error) {
-	p, err := e.read(ctx, e.host.Store())
+	p, _, err := e.readGroup(ctx)
 	if err != nil {
 		return false, err
 	}
 	if expected == nil || next == nil || !slices.Equal(p.groups(), expected) {
-		return false, ErrGroupsChanged
+		return false, e.book.refuseStale()
 	}
 	// An explicit [] disables projection from filters; it is different from an absent saved list.
-	if *p.saved != nil && slices.Equal(*p.saved, next) {
+	if p.saved != nil && slices.Equal(p.saved, next) {
 		return false, nil
 	}
-	*p.saved = slices.Clone(next)
+	p.saved = slices.Clone(next)
 	return e.saveGroup(ctx, p)
 }
 
 const byUser = "user"
 
 func (e Editor[P]) MoveConversationToGroup(ctx context.Context, id, group, color string, expected []assistantwire.ConversationGroup) (bool, error) {
-	p, err := e.read(ctx, e.host.Store())
+	p, _, err := e.readGroup(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -151,7 +194,7 @@ func (e Editor[P]) MoveConversationToGroup(ctx context.Context, id, group, color
 	}
 	groups := p.groups()
 	if expected == nil || !slices.Equal(groups, expected) {
-		return false, ErrGroupsChanged
+		return false, e.book.refuseStale()
 	}
 	before := p.records[id].tags()
 	next, err := Moved(before, groups, group)
@@ -159,7 +202,7 @@ func (e Editor[P]) MoveConversationToGroup(ctx context.Context, id, group, color
 		return false, err
 	}
 	if group != "" && indexOf(groups, group) < 0 {
-		*p.saved, err = NormalizeGroups(append(slices.Clone(groups), assistantwire.ConversationGroup{Tag: group, Color: color}))
+		p.saved, err = NormalizeGroups(append(slices.Clone(groups), assistantwire.ConversationGroup{Tag: group, Color: color}))
 		if err != nil {
 			return false, err
 		}
@@ -175,13 +218,13 @@ func (e Editor[P]) RenameGroup(ctx context.Context, from, to string, expected []
 	if _, err := NormalizeGroups([]assistantwire.ConversationGroup{{Tag: to}}); err != nil {
 		return false, err
 	}
-	p, err := e.read(ctx, e.host.Store())
+	p, rs, err := e.readGroup(ctx)
 	if err != nil {
 		return false, err
 	}
 	groups := p.groups()
 	if expected == nil || !slices.Equal(groups, expected) {
-		return false, ErrGroupsChanged
+		return false, e.book.refuseStale()
 	}
 	i := indexOf(groups, from)
 	if i < 0 {
@@ -194,9 +237,13 @@ func (e Editor[P]) RenameGroup(ctx context.Context, from, to string, expected []
 		return false, ErrGroupExists
 	}
 	groups[i].Tag = to
-	*p.saved = groups
-	if filters, changed := Renamed(*p.filters, from, to); changed {
-		*p.filters = filters
+	p.saved = groups
+	if filters, changed := Renamed(p.filters, from, to); changed {
+		p.filters = filters
+	}
+	// The host includes any pending sources of membership in the same compare-and-save.
+	p.compare = func(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error) {
+		return e.host.CompareGroupRename(ctx, rs, expected, values, from, to)
 	}
 	for id, r := range p.records {
 		if tags, changed := Renamed(r.tags(), from, to); changed {

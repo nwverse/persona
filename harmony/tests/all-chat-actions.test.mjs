@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {registerHooks,stripTypeScriptTypes} from 'node:module';
 import test from 'node:test';
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 
 registerHooks({
   resolve(spec,ctx,next) {
-    if(spec==='./Wire'&&ctx.parentURL?.endsWith('AllChatActions.ets'))return{url:new URL('./Wire.ets',ctx.parentURL).href,shortCircuit:true};
+    if(spec.startsWith('.') && ctx.parentURL?.includes('/entry/src/main/ets/models/')) return resolveArkTSImport(spec,ctx.parentURL);
     return next(spec,ctx);
   },
   load(url,ctx,next) {

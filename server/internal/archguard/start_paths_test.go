@@ -76,7 +76,7 @@ var supervisedStarts = map[string]string{
 var startOptOuts = map[string]string{
 	"openAside":                 "the owner's side chat has independent history; explicitly dispatched work uses the source conversation's supervision (aside_policy.go)",
 	"startBotRun":               "a Lark message (or the owner's /read in a group) opening a conversation: the user's own conversation",
-	"dispatchChannelTurn":       "a plugin channel's message opens the user's own conversation",
+	"startChannelConversation":  "a plugin channel's message opens the user's own conversation",
 	"request":                   "the hub bus's assistant.start: an app opening a conversation for the user",
 	"startRoutes":               "the apps' POST /api/v1/assistant/conversations: the user started it by hand (assistant.agent_tasks makes it a task when on)",
 	"executeInteractiveTurn":    "the same app start admitted with defer_start and run from the turn queue (interactive_turn.go): the user started it by hand",
@@ -84,6 +84,7 @@ var startOptOuts = map[string]string{
 	"startChatAgent":            "the Lark bot's start card: the user started the Agent by hand in the chat",
 	"handoffMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
+	"draftReplyWithAgent":       "an inbox event's on-demand drafting agent: its result is the draft in the inbox, which the user reviews",
 	"runTaskOnce":               "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them (schedule/schedule.go)",
 	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",
 	"startSessionReview":        "an explicit independent reviewer: its source session's owner asked for it and answers its result card",

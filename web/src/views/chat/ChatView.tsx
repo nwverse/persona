@@ -138,6 +138,8 @@ import {
   type ChatHeaderPlacement,
 } from "./conversation-header-placements";
 import { projectConversationChrome } from "./conversation-chrome-placements";
+import { ComposerLayout, ComposerStatus } from "./composer-layout/host";
+import { resolveComposerLayout } from "./composer-layout/resolve";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "./ModelPill";
 import { mainDefault, subscribeModelLists, switchRefused } from "../../lib/session-models";
@@ -153,6 +155,7 @@ import { doneSideAsk, shownSide, showSide, sidesPanelOf, toggleSides, useSideAsk
 import { ASSISTANT_ASIDE_FEATURE, askOnTheSide, btwQuestion, canAskOnTheSide, isAside, openSideQuestion } from "../../lib/side-chat";
 import { statusWords } from "./running-status-words";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
+import { useAssistantTokenSpeed } from "../../lib/assistant-token-speed";
 import { latestPlan, usePlanClosed, usePlanOutOfView, withSessionPlan } from "./latest-plan";
 import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
@@ -289,6 +292,7 @@ const CommentMarks = lazy(() => import("./CommentMarks").then((m) => ({ default:
 const TranscriptWindowPager = lazy(() => import("./TranscriptWindowPager"));
 // Recovery cards are rare: their rendering and words load only when the session actually carries a fallback record.
 const ModelFallbackCard = lazy(() => import("./ModelFallbackCard").then((m) => ({ default: m.ModelFallbackCard })));
+const AgyQuotaNotice = lazy(() => import("./AgyQuotaNotice").then((m) => ({ default: m.AgyQuotaNotice })));
 // A message the assistant keeps after it could not go in (#10194) is rare: its status line, Retry and Delete load only in
 // a conversation that holds one (#10357). Until they are in it shows as the owner's bubble alone, so it never blinks out.
 const SessionReviewMenuItem = lazyPage(() => import("./SessionReviewMenuItem").then((m) => m.SessionReviewMenuItem));
@@ -509,6 +513,11 @@ export type PanelChrome = {
   title?: string;
   sub?: string;
   beside?: React.ReactNode;
+  /** At the start of the header, before the title: the controls of the page the chat is a pane of (the Tasks page's
+   *  pane toggles, #30043). */
+  lead?: React.ReactNode;
+  /** A small line above the title: what the chat belongs to while that is not on screen (the Tasks page's task, #30043). */
+  eyebrow?: React.ReactNode;
 } & (
   | { kind: "agent"; items?: [] | [MenuItem] }
   | { kind: "task"; items?: MenuItem[] }
@@ -1098,6 +1107,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // "Rewind to here" and in-place bubble editing (#2436, #18238, #22457): capability-driven across Agent and Assistant chats.
   // Live block code changes on every turn without re-rendering every message's actions; localized lazily off the first screen.
   const isAssistantChat = Boolean(assistant || session?.assistant);
+  const composerLayout = useMemo(() => resolveComposerLayout(publicPlacements, phoneViewport ? "compact" : "regular", isAssistantChat ? "assistant" : "agent"),
+    [publicPlacements, phoneViewport, isAssistantChat]);
   // the replies' shell code blocks offer Put in terminal on a hub that opens My terminals, never to a read-only link;
   // the button checks the rest (docs/web/web.md "Put in terminal")
   const homeTerminals = useStore((s) => s.features.includes(HOME_FEATURE)) && !readOnlySession;
@@ -3397,6 +3408,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // A Persona chat on either route — the Persona tab's prop, or on the generic /s route the session's own assistant
   // flag — so the dock never repeats its foreground turn (#6230). Background work keeps the bar either way.
   const dockBarShown = !compactingOnly && (!isAssistantMode || backgroundOnly);
+  const assistantTokenSpeed = useAssistantTokenSpeed();
+  const assistantSpeedShown = !compactingOnly && isAssistantMode && !backgroundOnly && assistantTokenSpeed;
   const runningWorking = !withdrawnTail && (state === "working" || awaiting || streaming);
   // The dock handles foreground feedback until the timed work capsule appears. A turn with no expandable work
   // can use that feedback without adding an empty row to the transcript.
@@ -3928,14 +3941,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // a narrow row keeps them at its start, clear of the time's card
   const wideRow = useMedia("(min-width: 640px)");
   const centrePills = inBarRow && wideRow;
-  const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || canStopBackgroundRound) ? (
+  const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
       <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
-        startedAt={runStart} clock={barClock.current} plain={isAssistantMode} step={step}
+        startedAt={runStart} clock={assistantSpeedShown ? false : barClock.current} plain={isAssistantMode}
+        showSpeed={isAssistantMode ? assistantTokenSpeed : undefined}
+        items={assistantSpeedShown ? tr.items : undefined}
+        step={step}
         background={!backgroundState || backgroundState.kind === "workflow" ? background : null}
         wait={wait} subtasks={subtasks} command={command}
-        hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)}
-        backgroundRound={canStopBackgroundRound} onStop={canStopForeground || canStopBackgroundRound ? interrupt : undefined}
+        hideForegroundVerb={assistantSpeedShown ? true : Boolean(dockTurnClock && clocks > 0)}
+        backgroundRound={canStopBackgroundRound}
+        onStop={(!isAssistantMode && canStopForeground) || canStopBackgroundRound ? interrupt : undefined}
         stopping={stopping} onShown={setBarShown} />
     </Suspense>
   ) : null;
@@ -4247,6 +4264,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const agentCompactBlocked = Boolean(composerDisabled || composerBlocked || hasTaskRoute);
   // Assistant compaction calls the hub HTTP endpoint directly, so composer send disables (e.g. offlineLine) do not gate it.
   const compactBlocked = isAssistant ? Boolean(gate.blocked) : agentCompactBlocked;
+  const childReadOnly = !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat;
+  const showComposerControls = !readOnlySession && !readOnlyContinue && !childReadOnly;
+  const statusProps = !stoppedLine && !readOnlyTakeover && session ? {
+    session, assistant: isAssistant, items: earlier.liveItems, onJumpToItem: jumpToTopicItem, compactBlocked,
+    onCompact: isAssistant || agentCompactBlocked ? undefined : compactSession, showSource: !readOnlyContinue,
+  } : null;
   const hubSupportsAssistantCompact = useStore((s) => hubHas(s.features, COMPACT_FEATURE));
   const compactResend = compactResendSupport(session, {
     assistant,
@@ -4831,7 +4854,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {chatBar.bar("dock")}
         {/* the error the chat stopped on, right over the composer as cindy places it (#5313); keyed by the error, so a new
             one opens with its details folded */}
-        {bannerError && (
+        {session?.turn_error_kind === "usage_limit" && (session.launcher === "agy" || session.launcher?.startsWith("agy@")) && bannerError ? (
+          <Suspense fallback={null}>
+            <AgyQuotaNotice key={`${mid}/${sid}/${errorKey(bannerError)}`} session={session} assistant={isAssistant}
+              limit={bannerError.id === limitOn ? limitLine : undefined}
+              canPick={!readOnlySession && !archivedHere && !session.guest} onDismiss={dismissBanner}
+            />
+          </Suspense>
+        ) : bannerError && (
           <ErrorBanner
             key={errorKey(bannerError)}
             line={bannerError}
@@ -4850,7 +4880,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         )}
         {/* a logical conversation's input that has not gone in (#17431), or a kept message waiting on running background
             tasks: never an idle chat that swallowed a message */}
-        {!detached && keptUndelivered.some((m) => m.reason || (m.state === "waiting" && !m.computer && m.blocker === "background_tasks")) && (
+        {!detached && !viewingHistory && keptUndelivered.some((m) => m.reason || (m.state === "waiting" && !m.computer && m.blocker === "background_tasks")) && (
           <PageBoundary page="undelivered">
             <Suspense fallback={null}><DeliveryBanner mid={mid} sid={sid} list={keptUndelivered} compacting={compacting} /></Suspense>
           </PageBoundary>
@@ -4890,6 +4920,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             />
           </Suspense>
         )}
+        <ComposerLayout.Provider value={composerLayout}>
+        <ComposerStatus.Provider value={(entry) => statusProps && <Suspense fallback={null}><AgentStatusLine {...statusProps} entry={entry} /></Suspense>}>
         {readOnlySession ? (
           <div role="status" data-readonly-session-composer className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
             <span className="min-w-0 flex-1 break-words">{t("chat-chatview.readonly_session_notice")}</span>
@@ -4898,7 +4930,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           <Suspense fallback={null}><ReadOnlyAgentLine session={session} onResumed={retryDetail} /></Suspense>
         ) : stoppedLine && !stoppedTakeover ? (
           <Suspense fallback={null}><StoppedAgentLine mid={mid} sid={sid} onTerminal={openTerminal} reason={session?.read_only_reason} session={session} /></Suspense>
-        ) : !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat ? (
+        ) : childReadOnly && session ? (
           <div role="status" data-subagent-readonly-line className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
             <span className="min-w-0 flex-1 break-words">{sourceSubtitle(session) || session.read_only_reason || t("chat-chatview.view_only")}</span>
           </div>
@@ -4923,7 +4955,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               agent={session?.agent}
               uploadDest={session?.space === "health" ? "health" : undefined}
               working={foregroundWorking}
-              needsYou={state === "needs_you"}
+              needsYou={state === "needs_you" && deliveryMode === "queue"}
               deliveryMode={deliveryMode}
               onSend={send}
               onSendNow={session && (session.capabilities?.queue_send_now ?? (assistant || (((session.agent === "claude" || session.agent === "agy" || session.agent === "codex")) && session.source_kind !== "runtime"))) ? sendQueueNow : undefined}
@@ -4934,7 +4966,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               onStop={canStopForeground ? interrupt : undefined}
               // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
               // the bar has none (Persona's conversations, a narrow screen)
-              stopInBar={Boolean(running && canStopForeground && runningWorking)}
+              stopInBar={Boolean(dockBarShown && running && canStopForeground && runningWorking)}
               stopping={stopping}
               commands={commands}
               suggestion={session?.suggestion}
@@ -4954,20 +4986,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           )}
         </CollapsibleComposer>
         )}
-        {!stoppedLine && !readOnlyTakeover && session && (
+        </ComposerStatus.Provider>
+        {statusProps && (
           <Suspense fallback={null}>
-            <AgentStatusLine
-              key={draftKey}
-              session={session}
-              assistant={isAssistant}
-              items={earlier.liveItems}
-              onJumpToItem={jumpToTopicItem}
-              compactBlocked={compactBlocked}
-              onCompact={isAssistant || agentCompactBlocked ? undefined : compactSession}
-              showSource={!readOnlyContinue}
-            />
+            <AgentStatusLine key={draftKey} {...statusProps} leading={showComposerControls && leading} trailing={showComposerControls && trailing} />
           </Suspense>
         )}
+        </ComposerLayout.Provider>
         </div>
       </div>
       </ViewLayer>
@@ -5263,7 +5288,7 @@ export const Header = memo(function Header({
   }, []);
   const publicPlacements = usePublicUIPlacements();
   const projectedPlacements = useMemo(() => publicPlacements &&
-    projectConversationHeaderPlacements(publicPlacements.layout, publicPlacements.recommendation), [publicPlacements]);
+    projectConversationHeaderPlacements(publicPlacements.layout, publicPlacements.recommendation, publicPlacements.effective), [publicPlacements]);
   // A rail and a phone drawer have no assistant head beside the page. Older hubs have a product head instead.
   const headBesidePage = !narrow && sidebarShown(layout) && !sidebarRail(layout) && identity !== null;
   const menu = useMenu();
@@ -5681,6 +5706,9 @@ export const Header = memo(function Header({
     projectedPlacements,
   );
   const toolbarHasTerminal = toolbar.some((action) => action.key === CONVERSATION_TERMINAL);
+  const terminalVariant = projectedPlacements?.[compactHeaderWidth ? "compact" : "regular"].entries.find(
+    (entry) => entry.id === CONVERSATION_TERMINAL,
+  )?.variant;
   const overflowMenuItems: MenuItem[] = overflow.flatMap((action) => {
     // Agent sessions keep their rich archive row (busy detail + hairline) inside chatArchiveItems when placed in More.
     if (action.key === CONVERSATION_ARCHIVE && !assistant && session) return [];
@@ -5833,12 +5861,14 @@ export const Header = memo(function Header({
           <TimelineHighlightsMenuItem onItem={setImportantItems} onOpen={onImportantTurns} />
         </Suspense>
       )}
-      <header ref={headerRef} className="@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
+      <header ref={headerRef} data-chat-header className="@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
       <div className={headerSlot(Boolean(topCenter), "start")}>
         {onToggleSidebar && <ChatSidebarButton session={session} counted={!topCenter} onClick={onToggleSidebar} />}
         {chrome && panelHeader.backButton}
+        {chrome?.lead}
       </div>
-      <div data-chat-title-row className={cx("flex min-w-0 flex-1 items-center gap-0.5", Boolean(topCenter) && "max-lg:hidden")}>
+      <EyebrowStack eyebrow={chrome?.eyebrow}>
+      <div data-chat-title-row className={cx("flex min-w-0", !chrome?.eyebrow && "flex-1", "items-center gap-0.5", Boolean(topCenter) && "max-lg:hidden")}>
         {pinned && !assistant && <span role="img" aria-label={t("chat-chatview.pinned")} title={t("chat-chatview.pinned")} className="mr-1 flex shrink-0 text-ink-3"><Icon name="pin" size={13} /></span>}
         {session?.loop && !assistant && <LoopMark session={session} now={now} onOpen={() => openBackgroundPanel(session.machine_id, session.session_id)} />}
         {session && !assistant && <AgentDeviceMark session={session} machineName={machineName} />}
@@ -5879,6 +5909,7 @@ export const Header = memo(function Header({
         )}
         {!editing && session && !assistant && <BackgroundStallHint session={session} className="ml-1.5 max-w-56 shrink rounded-full px-1.5 py-0.5 text-label @max-[800px]:hidden" />}
       </div>
+      </EyebrowStack>
       {topCenter && <div className="flex min-w-0 flex-1 justify-center lg:hidden">{topCenter}</div>}
       <div className={headerSlot(Boolean(topCenter), "end")}>
       {/* Manual mark as read (#7356): opening it left it Unread; this is how it stops being */}
@@ -5918,18 +5949,36 @@ export const Header = memo(function Header({
       {/* at every width, a press away (the owner, 2026-12-04): on a phone too, beside the ⋯ rather than in it */}
       {screenOffered && <IconButton icon="monitor" label={t("chat-chatview.screen")} onClick={openScreen} active={screenOpen} />}
       {/* the terminal: one button to the other view at every width (cindy's terminal is one of its right sidebar's tabs) */}
-      {view && onView && !toolbarHasTerminal && (
+      {view && onView && !toolbarHasTerminal && (terminalVariant === "icon-label" ? (
+        <ChatHeaderActions action={{
+          key: CONVERSATION_TERMINAL,
+          icon: view === "chat" ? "terminal" : "chat",
+          label: t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat"),
+          variant: "icon-label",
+          attentionDot: (view === "term" ? viewDot : termDot) ? { title: t("chat-chatview.terminal_waits_you"), terminalWaits: view === "chat" } : undefined,
+          onSelect: flipView,
+        }} />
+      ) : (
         <span className="relative flex shrink-0" title={(view === "term" ? viewDot : termDot) ? t("chat-chatview.terminal_waits_you") : undefined}>
           <IconButton icon={view === "chat" ? "terminal" : "chat"} label={t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat")} onClick={flipView} />
           {(view === "term" ? viewDot : termDot) && <span aria-hidden data-terminal-waits={view === "chat" || undefined} className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </span>
-      )}
-      {openPanelTerminal && !toolbarHasTerminal && (
+      ))}
+      {openPanelTerminal && !toolbarHasTerminal && (terminalVariant === "icon-label" ? (
+        <ChatHeaderActions action={{
+          key: CONVERSATION_TERMINAL,
+          icon: "terminal",
+          label: t("lib-terminals.terminal"),
+          variant: "icon-label",
+          attentionDot: termDot ? { title: t("chat-chatview.terminal_waits_you"), terminalWaits: true } : undefined,
+          onSelect: openPanelTerminal,
+        }} />
+      ) : (
         <span className="relative flex shrink-0" title={termDot ? t("chat-chatview.terminal_waits_you") : undefined}>
           <IconButton icon="terminal" label={t("lib-terminals.terminal")} onClick={openPanelTerminal} />
           {termDot && <span aria-hidden data-terminal-waits className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </span>
-      )}
+      ))}
       {!chrome && actions}
       {showTakeoverButton && session &&
         <Suspense fallback={null}><TakeoverAction key={`${session.machine_id}:${session.session_id}`} session={session} /></Suspense>}
@@ -6067,6 +6116,12 @@ export function spaceAgentsItem(others: Session[], open: () => void): MenuItem {
     state: others.some((s) => stateOf(s) === "needs_you") ? "needs_you" : undefined,
     onSelect: open,
   };
+}
+
+/** A pane's eyebrow line (PanelChrome.eyebrow) stacked above the header's title row; without one, the row alone. */
+function EyebrowStack({ eyebrow, children }: { eyebrow?: React.ReactNode; children: React.ReactNode }) {
+  if (!eyebrow) return <>{children}</>;
+  return <div data-chat-eyebrow-stack className="flex min-w-0 flex-1 flex-col justify-center">{eyebrow}{children}</div>;
 }
 
 /** The header's side slots around a switch in its middle (narrow screens, header.ts); wide, or without one, no boxes

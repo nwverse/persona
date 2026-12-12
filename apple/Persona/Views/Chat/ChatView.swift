@@ -251,6 +251,9 @@ struct ChatView: View {
     @State private var cardSources = CardSources()
     /// The assistant's pager over the composer and its To Decide entry (#12831).
     @State private var dock = QuestionDockState()
+    /// The composer's @ list is open (`MentionMenuOpen`): the cards over the composer step aside until it closes, as on the
+    /// new conversation's page; above the keyboard the cards, the list and the composer do not fit together.
+    @State private var mentionOpen = false
     @Environment(\.openSpace) private var openSpace
     @State private var link: LinkTarget?
     /// ⋯ › Preview's list of the session's dev servers, and the one picked there, opened once the list is gone (#150).
@@ -1960,8 +1963,14 @@ struct ChatView: View {
             .equatable()
             .modifier(WorkHeadReport(id: id, moved: workHeadMoved))
         case .workStep(let group, let item, let first):
-            WorkStepView(item: item, first: first, plan: line.plan).equatable()
-                .unfolding(stepUnfolding(group))
+            Group {
+                if let collaboration = line.collaborationTrace {
+                    CollaborationTraceRow(collaboration: collaboration, parent: shownKey, first: first)
+                } else {
+                    WorkStepView(item: item, first: first, plan: line.plan).equatable()
+                }
+            }
+            .unfolding(stepUnfolding(group))
         case .agentOut(_, let call):
             // A card of its own (no rail on the timeline: the line above is shut).
             Group {
@@ -3750,19 +3759,26 @@ struct ChatView: View {
         let tasks = TasksStore.shared
         // What waits for the owner, one card at a time behind To Decide (#12831): the conversation's own cards and its tasks'.
         let own = dockCards
-        QuestionDock(own: own, conversation: conversation, room: footerRoom, state: dock, inCall: model.voice?.isLive(on: key) ?? false)
-            .environment(\.cardSources, cardSources)
-            .task(id: CardSourceInputs(cards: own.map(\.id), count: store.items.count, last: store.items.last?.id)) {
-                if !own.isEmpty { findCardSources() }
-            }
-        DraftReader(key: key) { typed in
-            if let range = TaskMentionList.mention(in: typed) {
-                TaskMentionList(conversation: conversation) { todo in
-                    withAnimation(Theme.Motion.state) {
-                        var draft = model.drafts[key] ?? ""
-                        draft.removeSubrange(range)
-                        model.drafts[key] = draft
-                        tasks.routes[conversation] = todo.id
+        if !mentionOpen {
+            QuestionDock(own: own, conversation: conversation, room: footerRoom, state: dock, inCall: model.voice?.isLive(on: key) ?? false)
+                .environment(\.cardSources, cardSources)
+                .task(id: CardSourceInputs(cards: own.map(\.id), count: store.items.count, last: store.items.last?.id)) {
+                    if !own.isEmpty { findCardSources() }
+                }
+                .transition(.opacity)
+        }
+        // The shell's composer has its @ list right over it and the tasks lead it (`ComposerMentionMenu`); a composer with no
+        // list of its own (visionOS's) keeps this one, the same compact list.
+        if !usesShellComposer {
+            DraftReader(key: key) { typed in
+                if let range = TaskMentionList.mention(in: typed) {
+                    TaskMentionList(conversation: conversation, query: String(typed[range].dropFirst())) { todo in
+                        withAnimation(Theme.Motion.state) {
+                            var draft = model.drafts[key] ?? ""
+                            draft.removeSubrange(range)
+                            model.drafts[key] = draft
+                            tasks.routes[conversation] = todo.id
+                        }
                     }
                 }
             }
@@ -3772,7 +3788,11 @@ struct ChatView: View {
             // Needs You (always visible), In Progress and neutral Wrap Up in one row (#3393, #16165); Finished opens
             // from the tray header instead of staying persistent on the collapsed bar.
             if !NativeTemplateStore.shared.plainMainChat {
-                AssistantActionBar(conversation: conversation, key: key, computer: computerActivity, dock: dock, dockOwn: own)
+                // It steps aside with the cards while the @ list is open: above the keyboard they do not fit together.
+                if !mentionOpen {
+                    AssistantActionBar(conversation: conversation, key: key, computer: computerActivity, dock: dock, dockOwn: own)
+                        .transition(.opacity)
+                }
                 // When using `ShellComposerBar`, task routing lives in `ComposerTopSlot` fused to the composer's top edge.
                 if !usesShellComposer { RouteChip(conversation: conversation) }
             }
@@ -3883,7 +3903,7 @@ struct ChatView: View {
                     ModuleViews(place: .chatFooter, context: .init(from: key, activity: computerActivity))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if !cardsDocked, !pendingCards.isEmpty { footerPendingCards() }
+                if !cardsDocked, !pendingCards.isEmpty, !mentionOpen { footerPendingCards() }
                 // The latest question the assistant answered here (#544), until put away; Session Info lists them all.
                 if let answered = model.delegated(for: key).last {
                     DelegatedCard(answer: answered)
@@ -4048,7 +4068,13 @@ struct ChatView: View {
                  openAssistantModel: openAssistantModel)
             // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
             // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
-            .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI))
+            .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI)
+            // The page's height for the @ list, which takes at most 40% of it (the object, read only by the open list).
+            .environment(\.mentionRoom, footerRoom)
+            .onPreferenceChange(MentionMenuOpen.self) { open in
+                guard open != mentionOpen else { return }
+                withAnimation(Theme.Motion.standard) { mentionOpen = open }
+            })
     }
 
     /// The agent's "while you were away" recap shown open, while it is the newest thing in the chat and has not been
@@ -7588,7 +7614,18 @@ struct Composer: View, Equatable {
         get { model.drafts[key] ?? "" }
         nonmutating set { model.drafts[key] = newValue }
     }
-    private var textBinding: Binding<String> { Binding(get: { text }, set: { text = $0 }) }
+    /// The draft as the field edits it. A hardware Return or Tab that reached the draft instead of the field's key
+    /// handler right after the open @ list's word picks its row, and the draft keeps what it was (`MentionMenuKeys`).
+    private var textBinding: Binding<String> {
+        Binding(get: { text }, set: { new in
+            if mentionKeys.takesTypedPick(from: text, to: new, hardware: MentionMenuKeys.hardwareKeyboard,
+                                          composing: TypedText.composingFocused, keyHeld: MentionMenuKeys.lineBreakKeyHeld) {
+                MentionTypedPick.restoreField(text, over: new)
+                return
+            }
+            text = new
+        })
+    }
     /// The failure notice Retry was tapped on: its note stays hidden (the host takes Continue, the list follows).
     @State private var retried: String?
     @State private var picks: [PhotosPickerItem] = []
@@ -7615,6 +7652,8 @@ struct Composer: View, Equatable {
     @State private var attachPanel = AttachPanel()
     @State private var mentionFilter: MentionSource.Filter?
     #endif
+    /// The @ list's hardware keys, and the @word it was put away for (Escape, a swipe down; `MentionMenuKeys`).
+    @State private var mentionKeys = MentionMenuKeys()
     @State private var selection: TextSelection?
     @State private var declarations = ExtensionTextContributions()
     @State private var confirmClear = false
@@ -7935,6 +7974,17 @@ struct Composer: View, Equatable {
         return MentionToken.at(text, selection: selection)
     }
 
+    /// The @word whose list is up: the keyboard's, unless Escape or a swipe down put its list away. Hiding the keyboard,
+    /// deleting the @, sending and another conversation close it with the @word itself.
+    private var mentionShown: MentionToken? {
+        mentionToken.flatMap { mentionKeys.shows($0) ? $0 : nil }
+    }
+
+    /// The field's ↑ ↓ Return and Escape while the @ list is up (`MentionMenuKeys`).
+    private var mentionListKeys: ComposerListKeys? {
+        mentionShown.map { ComposerListKeys(keys: mentionKeys, token: $0) }
+    }
+
     /// What the @ list offers here: this chat's files and its session's folder, then Persona's workspaces and the other
     /// sessions. The frozen Mac and visionOS composers keep their existing resources.
     private var mentionSource: MentionSource {
@@ -7953,7 +8003,9 @@ struct Composer: View, Equatable {
         return MentionSource(machine: key.machineRef, cwd: session?.cwd,
                              files: { MentionRows.usedPaths(model.chat(key).items) }, except: key,
                              workspaces: filter == nil && offersWorkspaceMentions, roles: filter == nil && offersRoleMentions,
-                             rolesOnly: !usesShellComposer, directions: directions, filter: filter)
+                             rolesOnly: !usesShellComposer, directions: directions, filter: filter,
+                             // Persona's conversation: its tasks lead the list (they had a panel of their own above it).
+                             tasks: filter == nil && assistantChrome && usesShellComposer ? key.sessionID : nil)
     }
 
     private var offersRoleMentions: Bool { model.collaborationRolesEnabled(for: key) }
@@ -8118,6 +8170,7 @@ struct Composer: View, Equatable {
         let inCall = voice?.isLive(on: key) ?? false
         let session = model.session(key)
         let showsUltracodeLost = session.map { Ultracode.lostShown($0, features: model.features(key.group)) } == true
+        let showsAgyQuota = !status.isActive && session.map(AgyQuotaNotice.applies) == true
         let showsModelFallback = session.flatMap { ModelFallbackText.card($0, headless: $0.assistant == true) } != nil
         let showsVoiceEnded = voice != nil && !inCall && voice?.showsEnded(on: key) == true
         let activeSuggestion = inCall ? nil : suggestion
@@ -8141,7 +8194,7 @@ struct Composer: View, Equatable {
                 backgroundTasksBlocked: session?.undelivered?.contains(where: \.isBackgroundBlocked) == true
             ),
             advisories: .init(
-                modelFallback: showsModelFallback,
+                modelFallback: showsModelFallback && !showsAgyQuota,
                 ultracodeLost: showsUltracodeLost,
                 compaction: model.compactionNote(key) != nil,
                 pushHealth: isMain && PushHealthStore.shared.notice(group: key.group) != nil,
@@ -8222,7 +8275,10 @@ struct Composer: View, Equatable {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             // After an upstream refusal the session runs on a fallback model (#4489): which, and the way back.
-            if allowAdvisory(.modelFallback), let s = session, s.modelFallback != nil {
+            if showsAgyQuota, let s = session {
+                AgyQuotaNotice(key: key, session: s, pickAccount: s.canSend ? openAssistantModel : nil)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if allowAdvisory(.modelFallback), let s = session, s.modelFallback != nil {
                 ModelFallbackCard(key: key, session: s, working: status.isActive)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -8269,8 +8325,9 @@ struct Composer: View, Equatable {
                     SlashMenu(rows: slash) { pickSlash($0, promptEpoch: epoch) }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                if let token = mentionToken {
-                    ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource, quote: quoteMention)
+                if let token = mentionShown {
+                    ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource, keys: mentionKeys,
+                                        quote: quoteMention)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -8353,6 +8410,7 @@ struct Composer: View, Equatable {
                 #if os(iOS)
                 .environment(\.composerPlacement, composerPlacement)
                 #endif
+                .environment(\.composerListKeys, mentionListKeys)
             } else if AppStyle.current.usesBeautifulUI {
                 // The BeautifulUI style's prompt bar; every other style keeps the original input line. Its direct
                 // model action opens the main chat's Change Model sheet, including on macOS (#6542).
@@ -8528,7 +8586,14 @@ struct Composer: View, Equatable {
         #endif
         .animation(Theme.Motion.standard, value: suggestion)
         .animation(Theme.Motion.standard, value: slashRows.isEmpty)
-        .animation(Theme.Motion.standard, value: mentionToken == nil)
+        .animation(Theme.Motion.standard, value: mentionShown == nil)
+        .preference(key: MentionMenuOpen.self, value: mentionShown != nil)
+        // Another @word, or none (deleted, sent, the keyboard gone): a list put away for the last one opens again.
+        .onChange(of: mentionToken?.start) { _, start in
+            // Marked text hides the list without ending its @word: a list put away stays away once the words are confirmed.
+            if !TypedText.composingFocused { mentionKeys.follow(start) }
+        }
+        .onChange(of: key) { _, _ in mentionKeys.follow(nil) }
         .onChange(of: focused) { _, f in onFocus?(f) }
         .onDisappear { if focused { onFocus?(false) } } // gone with the keyboard (a subagent opened, another pane)
         .modifier(CompactionTracking(key: key))
@@ -9342,6 +9407,8 @@ struct ChatLine: Identifiable {
     /// An upstream refusal's reason on a model-change divider whose switch the refusal's fallback names (#24333).
     var refusalReason: String?
     var plan: ChatPlan?
+    /// A dispatch attempt inside an open work line, drawn as a quiet role row instead of an ordinary tool row.
+    var collaborationTrace: CollaborationCall?
     /// The first visible line of a photo-only or wake exchange (`ChatLines.flatLines`).
     var startsExchange = false
     /// Set on the exchange's process rows before arranging them for display.
@@ -9615,9 +9682,7 @@ struct WorkStepView: View, Equatable {
                     .padding(.vertical, WorkCardSlice.timeline ? Theme.Space.s : Theme.Space.m)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background { WorkCardSlice(top: first, bottom: false) }
-        .overlay(alignment: .top) { if !first { WorkCardSlice.separator } }
+        .workStepSlice(WorkStepSlice(first: first))
     }
 }
 
@@ -9708,6 +9773,25 @@ struct WorkStepView: View, Equatable {
         }
         handlers.openLink(url)
         return .handled
+    }
+}
+
+/// The card slice around one step of an open work line: only the first step rounds the top, and each later step draws
+/// the hairline in the gap above it. Ordinary steps and a role's dispatch trace row share it so the expanded card has no
+/// surface gap between them.
+nonisolated struct WorkStepSlice: Equatable, Sendable {
+    var first: Bool
+    var top: Bool { first }
+    var bottom: Bool { false }
+    var separator: Bool { !first }
+}
+
+extension View {
+    /// Draws `slice`'s card edges with the same timeline/AppStyle decision as `WorkCardSlice`.
+    func workStepSlice(_ slice: WorkStepSlice) -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .background { WorkCardSlice(top: slice.top, bottom: slice.bottom) }
+            .overlay(alignment: .top) { if slice.separator { WorkCardSlice.separator } }
     }
 }
 

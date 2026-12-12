@@ -186,13 +186,7 @@ func (h settingsHost) SaveTierProfiles(ctx context.Context, live bool, edit func
 }
 
 func (h settingsHost) CheckEditedTiers(ctx context.Context, tiers map[string]assistantwire.ModelTier, edited string, before *assistantwire.ModelTier) error {
-	if err := h.s.models().CheckSettingsRoleTiers(ctx, tiers, edited, before); err != nil {
-		return err
-	}
-	if tier, ok := tiers[edited]; ok {
-		return models.CheckTierModel(edited, tier, before)
-	}
-	return nil
+	return h.s.models().CheckSettingsRoleTiers(ctx, tiers, edited, before)
 }
 
 func (h settingsHost) ManagedTierLaunchers(ctx context.Context) iter.Seq2[string, bool] {

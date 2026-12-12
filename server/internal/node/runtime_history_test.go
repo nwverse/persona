@@ -107,3 +107,43 @@ func TestAssistantSessionsNamesClaudeProcAgent(t *testing.T) {
 		t.Fatalf("sessions.list row Agent = %q, want claude", s.Agent)
 	}
 }
+
+func TestTraexLiveAndHistoryLaunchOrigin(t *testing.T) {
+	n, _, _ := herdrNode(t)
+	now := time.Now().UTC()
+	const owned = "01a10000-0000-7000-8000-000000000101"
+	const resumed = "01a10000-0000-7000-8000-000000000102"
+	const older = "01a10000-0000-7000-8000-000000000103"
+	const external = "01a10000-0000-7000-8000-000000000104"
+	want := map[string]bool{owned: true, resumed: false, older: true, external: false}
+	threads := map[string]codexAppThread{}
+	for id := range want {
+		threads[id] = codexAppThread{ID: id, Source: "cli", Cwd: "/synthetic/project", UpdatedAtMs: now.Add(-time.Minute).UnixMilli()}
+	}
+	previous := traexThreadsForHome
+	traexThreadsForHome = func(string) map[string]codexAppThread { return threads }
+	t.Cleanup(func() { traexThreadsForHome = previous })
+	n.state.put(owned, sessionState{Launcher: "traex"})
+	n.state.put(resumed, sessionState{Launcher: "traex", ExternalResume: true})
+	n.state.rememberOlderStarts([]string{older})
+
+	for _, only := range []bool{false, true} {
+		n.personaStartedSessionsOnly.Store(only)
+		live := map[string]bool{}
+		for _, row := range n.visibleSessions(n.traexSessions(nil)) {
+			live[row.SessionID] = row.StartedByPersona
+		}
+		history := map[string]bool{}
+		ans := historyCall(t, n, map[string]any{"source": historySourceTraex, "since": now.Add(-time.Hour).Format(time.RFC3339Nano)})
+		for _, row := range ans.Rows {
+			history[row.Session.SessionID] = row.Session.StartedByPersona
+		}
+		for source, rows := range map[string]map[string]bool{"live": live, "history": history} {
+			for id, origin := range want {
+				if got, present := rows[id]; present != (!only || origin) || got != origin {
+					t.Errorf("%s only=%v id=%s: present=%v origin=%v, want present=%v origin=%v", source, only, id, present, got, !only || origin, origin)
+				}
+			}
+		}
+	}
+}

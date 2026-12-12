@@ -3,6 +3,7 @@ package kb
 import (
 	"crypto/rand"
 	"path/filepath"
+	"strings"
 )
 
 type replaySummaryIntent struct {
@@ -19,15 +20,51 @@ func (s *Store) beginUnkeyedSummaryWrite(kind, id string) error {
 	return archiveWrite(s.summaryGenerationPath(kind, id), []byte("write:"+rand.Text()))
 }
 
+func replaySummaryBody(kind, summary string) []byte {
+	if kind == KindTopic {
+		return []byte(summary)
+	}
+	return []byte(strings.TrimSpace(summary) + "\n")
+}
+
+func (s *Store) saveInitialReplay(path, kind, id, summary string, receipt *opReplayEntry) error {
+	if summary == "" || (kind != KindProject && kind != KindChat) {
+		return saveOpReplay(path, *receipt)
+	}
+	if kind == KindProject {
+		id = receipt.ProjectTarget.Slug
+	}
+	s.lockArchive()
+	defer s.unlockArchive()
+	old, exists, err := readRegularFileStrict(s.path(kind, id, "summary.md"))
+	if err != nil {
+		return err
+	}
+	generation, _, err := readRegularFileStrict(s.summaryGenerationPath(kind, id))
+	if err != nil {
+		return err
+	}
+	receipt.Summary = &replaySummaryIntent{
+		BeforeHash:       replaySummaryHash(old, exists),
+		BeforeGeneration: string(generation),
+		TargetHash:       evidenceHash(replaySummaryBody(kind, summary)),
+	}
+	return saveOpReplay(path, *receipt)
+}
+
+func replaySummaryHash(body []byte, exists bool) string {
+	if exists {
+		return evidenceHash(body)
+	}
+	return ""
+}
+
 func (s *Store) reserveReplaySummary(kind, id string, edit replayMetadataEdit, old, next []byte, exists bool) (bool, error) {
 	receipt := edit.receipt
 	if receipt == nil {
 		return false, ErrReplayCorruptReceipt
 	}
-	currentHash := ""
-	if exists {
-		currentHash = evidenceHash(old)
-	}
+	currentHash := replaySummaryHash(old, exists)
 	targetHash := evidenceHash(next)
 	intent := receipt.Summary
 	if intent != nil && intent.TargetHash != targetHash {
@@ -38,6 +75,8 @@ func (s *Store) reserveReplaySummary(kind, id string, edit replayMetadataEdit, o
 			return false, nil
 		}
 		intent = nil
+	} else if intent == nil {
+		return false, nil
 	}
 
 	path := s.summaryGenerationPath(kind, id)

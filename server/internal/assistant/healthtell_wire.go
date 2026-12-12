@@ -13,9 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Tell Health's side of the root package (#7891, internal/assistant/healthtell): the component on first use, the Host
-// it reaches the rest of the assistant through, the failure push with its card source, and the routes' name service.go
-// calls.
+// Tell Health's side of the root package (#7891, internal/assistant/healthtell): the component on first use, whose
+// route service.go's New binds, the Host it reaches the rest of the assistant through, and the failure push with its
+// card source.
 
 // healthTellRef is the Service's healthTells field: Tell Health, made at its first use.
 type healthTellRef = atomic.Pointer[healthtell.Component]
@@ -30,9 +30,6 @@ func (s *Service) healthTell() *healthtell.Component {
 	s.healthTells.CompareAndSwap(nil, healthtell.New(healthTellHost{s, s, s}))
 	return s.healthTells.Load()
 }
-
-// healthTellRoutes serves Tell Health's route (service.go).
-func (s *Service) healthTellRoutes() { s.healthTell().Routes() }
 
 // healthTellHost is Tell Health's Host: the Service it forwards to, held in a field (platform_host.go says why).
 type healthTellHost struct {

@@ -478,6 +478,11 @@ data class SessionCapabilities(
 @Serializable(with = WorkStateSerializer::class)
 data class WorkState(
     val phase: String = "",
+    /** Unified child-work counts (#29846): managed todos, native subagents, workflows and child sessions. */
+    val running: Int? = null,
+    @SerialName("needs_you") val needsYou: Int? = null,
+    val failed: Int? = null,
+    @SerialName("done_recent") val doneRecent: Int? = null,
     @SerialName("just_finished") val justFinished: Boolean = false,
     val on: String? = null,
     val line: String? = null,

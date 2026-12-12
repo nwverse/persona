@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"path"
 	"slices"
 	"testing"
@@ -417,6 +418,405 @@ func TestPersonalTodoMaterialRevisionClasses(t *testing.T) {
 						t.Fatalf("permutation %v produced %s, want %s", order, got, want)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestNormalizePersonalTodoMaterialRefQuery(t *testing.T) {
+	for _, test := range []struct{ input, want string }{
+		{"https://WWW.YouTube.com/watch/?v=b&from=chat#t=2", "https://www.youtube.com/watch?v=b"},
+		{"https://news.ycombinator.com/item?gclid=x&id=91", "https://news.ycombinator.com/item?id=91"},
+		{"https://example.com/pages/viewpage.action?UTM_SOURCE=x&pageId=24&fbclid=y", "https://example.com/pages/viewpage.action?pageId=24"},
+		{"https://example.com/index.php?title=One%20Two&spm=1", "https://example.com/index.php?title=One+Two"},
+		{"https://example.com/?z=&tag=p&b=x%2By&tag=a&tag=p&flag", "https://example.com?b=x%2By&flag=&tag=a&tag=p&tag=p&z="},
+		{"https://example.com/?tag=a&tag=p&tag=p&flag=&z=&b=x%2by", "https://example.com?b=x%2By&flag=&tag=a&tag=p&tag=p&z="},
+		{"https://example.com/?v=1&format=x;y&x=%FF&opaque=%oops&from=old", "https://example.com?format=x%3By&opaque=%25oops&v=1&x=%FF"},
+		{"https://h/p?bad=%zz &from=x", "https://h/p?bad=%25zz+"},
+		{"HTTPS://H/p?bad%zz=%zz%20%7a&bad%25zz=a b&FROM=%zz  ", "https://h/p?bad%25zz=%25zz+z&bad%25zz=a+b"},
+		{"https://h/p?bad=x\x00y&from=x\t", "https://h/p?bad=x\x00y&from=x"},
+		{"https://h/a%2F/?a=%0A&from=x", "https://h/a%2F?a=%0A"},
+		{"HTTPS://H:443/p%2f?v=B", "https://h/p%2f?v=B"},
+		{"http://H:80/p%2F?v=B", "http://h/p%2F?v=B"},
+		{"https://H:8443/p%2F?v=B", "https://h:8443/p%2F?v=B"},
+		{"HTTPS://WWW.GitHub.com/Acme/Example/pull/007/?utm_source=chat", "https://github.com/acme/example/pull/7"},
+		{"http://www.github.com/Acme/Example/issues/7/?from=chat", "https://github.com/acme/example/issues/7"},
+		{"https://github.com/acme/example/pull/7?commit_id=A", "https://github.com/acme/example/pull/7?commit_id=A"},
+		{"https://github.com/acme/example/pull/7/files/?tag=z&commit_id=A&tag=a&from=chat", "https://github.com/acme/example/pull/7/files?commit_id=A&tag=a&tag=z"},
+		{"https://github.com/acme/example/pull/7/commits/AbC%2F?commit_id=B", "https://github.com/acme/example/pull/7/commits/AbC%2F?commit_id=B"},
+		{"https://docs.feishu.cn/docx/Doc?from=chat&v=1", "https://docs.feishu.cn/docx/Doc"},
+		{"https://docs.LarkSuite.com/wiki/Doc/?from=new&id=1", "https://docs.larksuite.com/wiki/Doc"},
+		{"https://larkoffice.com/minutes/Doc?from=old", "https://larkoffice.com/minutes/Doc"},
+		{"https://feishu.cn/wiki/space?id=1", "https://feishu.cn/wiki/space?id=1"},
+		{"https://feishu.cn.example.com/docx/Doc?id=1", "https://feishu.cn.example.com/docx/Doc?id=1"},
+		{" opaque:source?group=one ", "opaque:source?group=one"},
+	} {
+		if got := NormalizePersonalTodoMaterialRef(test.input); got != test.want {
+			t.Errorf("normalize(%q) = %q, want %q", test.input, got, test.want)
+		}
+		if got := NormalizePersonalTodoMaterialRef(test.want); got != test.want {
+			t.Errorf("normalize(%q) = %q on second pass", test.want, got)
+		}
+	}
+}
+
+func TestPersonalTodoMaterialQueryMergeLaws(t *testing.T) {
+	const trials = 20_000
+	random := rand.New(rand.NewPCG(29832, 9))
+	sources := [][3]string{
+		{"https://www.youtube.com/watch?v=one&tag=a&tag=z", "https://www.youtube.com/watch?tag=z&tag=a&v=one&utm_source=sample", "https://www.youtube.com/watch"},
+		{"https://www.youtube.com/watch?v=two", "https://www.youtube.com/watch?gclid=sample&v=two", "https://www.youtube.com/watch"},
+		{"https://news.ycombinator.com/item?id=10", "https://news.ycombinator.com/item?from=chat&id=10", "https://news.ycombinator.com/item"},
+		{"https://news.ycombinator.com/item?id=11", "https://news.ycombinator.com/item?id=11&spm=sample", "https://news.ycombinator.com/item"},
+		{"https://github.com/acme/example/pull/7/files?commit_id=A", "https://github.com/acme/example/pull/7/files?utm_medium=example&commit_id=A", "https://github.com/acme/example/pull/7"},
+		{"https://github.com/acme/example/pull/7/files?commit_id=B", "https://github.com/acme/example/pull/7/files?from=chat&commit_id=B", "https://github.com/acme/example/pull/7"},
+		{"HTTPS://WWW.GITHUB.COM/Acme/Example/pull/7", "http://github.com/acme/example/pull/007?spm=x", "https://github.com/acme/example/pull/7"},
+		{"https://github.com/acme/example/pull/7/commits/AbC?commit_id=A", "https://github.com/acme/example/pull/7/commits/AbC?commit_id=A&gclid=x", "https://github.com/acme/example/pull/7"},
+		{"https://github.com:443/acme/example/pull/7/files?commit_id=A", "https://github.com/acme/example/pull/7/files?commit_id=A", "https://github.com/acme/example/pull/7"},
+		{"https://github.com:8443/acme/example/pull/7/files?commit_id=B", "https://github.com:8443/acme/example/pull/7/files?commit_id=B&from=chat", "https://github.com/acme/example/pull/7"},
+		{"HTTPS://H:443/p%2F?v=B", "https://h/p%2F?v=B&from=chat", "https://h/p"},
+		{"https://gitlab.com/Group/Sub/App/merge_requests/42/diffs?commit_id=A", "https://gitlab.com/group/sub/app/-/merge_requests/42/diffs?commit_id=A", "https://gitlab.com/group/sub/app/-/merge_requests/42"},
+		{"https://www.gitlab.com:443/group/app/merge_requests/42/diffs?commit_id=B", "https://www.gitlab.com/group/app/merge_requests/42/diffs?commit_id=B&from=chat", "https://gitlab.com/group/app/-/merge_requests/42/diffs?commit_id=A"},
+		{"https://forge.example:8443/acme/app/pulls/42/files?commit_id=B", "https://forge.example:8443/acme/app/pulls/42/files?from=chat&commit_id=B", "https://forge.example/acme/app/pulls/42"},
+		{"https://h/p?bad=%zz &from=x", " HTTPS://H/p?bad=%25zz+&utm_medium=example \t", "https://h/p"},
+		{"https://h/p?bad=x\x00y&from=x", "https://h/p?bad=x\x00y&from=x\t", "https://h/p?bad=x\x00y&from=x"},
+		{"https://h/p?bad=%zz&from=x ", "HTTPS://H/p?from=x&bad=%25zz", "https://h/p"},
+		{"https://docs.feishu.cn/docx/Doc", "https://docs.feishu.cn/docx/Doc?from=new&id=1", "https://docs.feishu.cn/docx/Doc"},
+		{"https://docs.feishu.cn/docx/Doc", "https://docs.feishu.cn/wiki/Alias?from=old", "https://docs.feishu.cn/docx/Doc"},
+	}
+	revisions := []string{"", "r1", "rev:01", "r2", "sha-one", "sha-two"}
+	digests := []string{"", "digest-a", "digest-b"}
+	randomBatch := func() json.RawMessage {
+		batch := make(map[string]any)
+		for index := range 1 + random.IntN(3) {
+			source := sources[random.IntN(len(sources))]
+			receipt := personalTodoMaterialReceipt{
+				URL: source[random.IntN(2)], CanonicalRef: source[random.IntN(len(source))],
+				ReadRevision: revisions[random.IntN(len(revisions))], DigestID: digests[random.IntN(len(digests))],
+			}
+			if random.IntN(3) != 0 {
+				receipt.VerifiedAt = new(time.Unix(int64(random.IntN(3)), 0).UTC())
+			}
+			mapKey := fmt.Sprintf("receipt-%d", index)
+			if random.IntN(4) == 0 {
+				mapKey = receipt.CanonicalRef
+				receipt.CanonicalRef = ""
+			}
+			entry := struct {
+				personalTodoMaterialReceipt
+				Note string `json:"extra"`
+			}{receipt, digests[random.IntN(len(digests))]}
+			if random.IntN(4) == 0 {
+				raw, err := json.Marshal(entry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch[mapKey] = json.RawMessage(bytes.ReplaceAll(raw, []byte(`"digest_id":`), []byte(`"DIGEST_ID":`)))
+			} else {
+				batch[mapKey] = entry
+			}
+		}
+		out, err := json.Marshal(batch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	merge := func(left, right json.RawMessage) json.RawMessage {
+		t.Helper()
+		result, err := mergePersonalTodoMaterialReceipts(left, right)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	for trial := range trials {
+		first, second, third := randomBatch(), randomBatch(), randomBatch()
+		arbitrary := make([]byte, random.IntN(48))
+		component := make([]byte, len(arbitrary))
+		const queryBytes = "abZ012%&=+; :/?#[]%zF\t\n\u00a0"
+		for index := range arbitrary {
+			arbitrary[index] = byte(random.IntN(256))
+			component[index] = queryBytes[random.IntN(len(queryBytes))]
+		}
+		for _, ref := range append(sources[random.IntN(len(sources))][:], string(arbitrary), "HTTPS://H/p?"+string(component)+"&from=x") {
+			once := NormalizePersonalTodoMaterialRef(ref)
+			if twice := NormalizePersonalTodoMaterialRef(once); once != twice {
+				t.Fatalf("trial %d: normalize(%q) = %q, second pass = %q", trial, ref, once, twice)
+			}
+		}
+		normalized, err := NormalizePersonalTodoMaterialReceipts(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pair := merge(first, second)
+		for _, check := range []struct {
+			law       string
+			got, want json.RawMessage
+		}{
+			{"commutativity", merge(second, first), pair},
+			{"associativity", merge(first, merge(second, third)), merge(pair, third)},
+			{"idempotence", merge(first, first), normalized},
+			{"normalization before merge", merge(normalized, second), pair},
+		} {
+			if !bytes.Equal(check.got, check.want) {
+				t.Fatalf("trial %d: %s failed for %s, %s, %s: got %s, want %s",
+					trial, check.law, first, second, third, check.got, check.want)
+			}
+		}
+	}
+	t.Logf("%d random receipt triples, 0 violations across 4 merge laws and URL normalization idempotence", trials)
+}
+
+func TestPersonalTodoMaterialQueryUpsertFencesLegacyDigest(t *testing.T) {
+	for _, test := range []struct{ base, query, legacy string }{
+		{"https://www.youtube.com/watch", "v", "https://www.youtube.com/watch"},
+		{"https://news.ycombinator.com/item", "id", "https://news.ycombinator.com/item"},
+		{"https://github.com/acme/example/pull/7/files", "commit_id", "https://github.com/acme/example/pull/7"},
+		{"https://h/p%2F", "escaped_slash", "https://h/p"},
+		{"https://github.com:8443/acme/example/pull/7/files", "port_view", "https://github.com/acme/example/pull/7"},
+		{"https://gitlab.com/group/app/-/merge_requests/7/diffs", "gitlab_commit",
+			"https://gitlab.com/group/app/-/merge_requests/7/diffs?gitlab_commit=2"},
+	} {
+		t.Run(test.query, func(t *testing.T) {
+			d := open(t)
+			ctx := t.Context()
+			now := time.Now().UTC()
+			row := TodoRow{ID: "receipt-source", Title: "Review", CreatedAt: now, UpdatedAt: now}
+			if err := d.CreatePersonalTodo(ctx, row, PersonalTodoFieldsEdit{}); err != nil {
+				t.Fatal(err)
+			}
+			first := test.base + "?" + test.query + "=1"
+			second := test.base + "?" + test.query + "=2"
+			legacy, err := json.Marshal(map[string]personalTodoMaterialReceipt{test.legacy: {
+				URL: first + "&from=old", CanonicalRef: test.legacy, ReadRevision: "r1", DigestID: "first",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.pool.Exec(ctx, `UPDATE pt_items SET material_receipts = $2 WHERE todo_id = $1`, row.ID, string(legacy)); err != nil {
+				t.Fatal(err)
+			}
+			update := func(ref, digest string) {
+				t.Helper()
+				raw, err := json.Marshal(map[string]personalTodoMaterialReceipt{ref: {
+					URL: ref, CanonicalRef: NormalizePersonalTodoMaterialRef(ref), ReadRevision: "r1", DigestID: digest,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := d.EditTodo(ctx, row.ID, TodoEdit{
+					PersonalFields: &PersonalTodoFieldsEdit{MaterialReceipts: raw},
+				}, now.Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertDigests := func(firstDigest, secondDigest string) {
+				t.Helper()
+				details, err := d.PersonalTodoDetails(ctx, []string{row.ID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				normalized, err := NormalizePersonalTodoMaterialReceipts(details[row.ID].MaterialReceipts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var receipts map[string]personalTodoMaterialReceipt
+				if err := json.Unmarshal(normalized, &receipts); err != nil {
+					t.Fatal(err)
+				}
+				if len(receipts) != 2 || receipts[first].DigestID != firstDigest || receipts[second].DigestID != secondDigest ||
+					receipts[first].URL != first+"&from=old" || receipts[second].ReadRevision != "r1" {
+					t.Fatalf("digests crossed query identities: %s", normalized)
+				}
+			}
+			update(second, "")
+			assertDigests("", "")
+			update(second+"&utm_campaign=test", "second")
+			assertDigests("", "second")
+			update(first+"&from=old", "first-reverified")
+			assertDigests("first-reverified", "second")
+		})
+	}
+}
+
+func TestPersonalTodoMaterialLegacyRekeyDropsAmbiguousDigest(t *testing.T) {
+	const base = "https://www.youtube.com/watch"
+	const oldURL, newURL = base + "?v=A", base + "?v=B"
+	for _, test := range []struct {
+		name, ref, wantDigest string
+		aliases               []string
+	}{
+		{"no aliases left after collision", base, "", nil},
+		{"only same-source aliases left", base, "", []string{"", newURL + "&utm_medium=chat"}},
+		{"different query", base, "", []string{oldURL, newURL + "&from=old"}},
+		{"old map key only", "", "", nil},
+		{"previously stripped alias", base, "", []string{base}},
+		{"already bound to the exact key", newURL, "digest-a", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			verified := time.Unix(100, 0).UTC()
+			raw, err := json.Marshal(map[string]personalTodoMaterialReceipt{base: {
+				URL: newURL, CanonicalRef: test.ref, ReadRevision: "r1", DigestID: "digest-a", URLAliases: test.aliases,
+				VerifiedAt: &verified,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := func(receipts json.RawMessage, key string) string {
+				t.Helper()
+				var stored map[string]personalTodoMaterialReceipt
+				if err := json.Unmarshal(receipts, &stored); err != nil {
+					t.Fatal(err)
+				}
+				if len(stored) != 1 || stored[key].CanonicalRef != key || stored[key].URL != newURL ||
+					stored[key].ReadRevision != "r1" || stored[key].VerifiedAt == nil || !stored[key].VerifiedAt.Equal(verified) {
+					t.Fatalf("receipt was not keyed to %q: %s", key, receipts)
+				}
+				return stored[key].DigestID
+			}
+			normalized, err := NormalizePersonalTodoMaterialReceipts(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := digest(normalized, newURL); got != test.wantDigest {
+				t.Fatalf("legacy rekey digest = %q, want %q: %s", got, test.wantDigest, normalized)
+			}
+			again, err := NormalizePersonalTodoMaterialReceipts(normalized)
+			if err != nil || !bytes.Equal(again, normalized) {
+				t.Fatalf("rekey normalization was not idempotent: %s, %v", again, err)
+			}
+			if test.wantDigest == "" {
+				fresh, err := json.Marshal(map[string]personalTodoMaterialReceipt{newURL: {
+					URL: newURL, CanonicalRef: newURL, ReadRevision: "r1", DigestID: "digest-z", VerifiedAt: &verified,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				merged, err := mergePersonalTodoMaterialReceipts(normalized, fresh)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := digest(merged, newURL); got != "digest-z" {
+					t.Fatalf("fresh digest lost after migration: %s", merged)
+				}
+			}
+		})
+	}
+}
+
+func TestPersonalTodoMaterialHistoricalRekeysFenceDigests(t *testing.T) {
+	for _, test := range []struct{ name, oldKey, source, want string }{
+		{"encoded slash", "https://h/p", "https://h/p%2F?v=B", "https://h/p%2F?v=B"},
+		{"encoded slashes and default HTTPS port", "https://h:443/p", "HTTPS://H:443/p%2f%2F/?v=B", "https://h/p%2f%2F?v=B"},
+		{"default HTTP port and key spelling", "http://h/p", "HTTP://H:80/p%2F?v=B", "http://h/p%2F?v=B"},
+		{"encoded slash without query", "https://h/p", "https://h/p%2F", "https://h/p%2F"},
+		{"GitHub default port", "https://github.com/acme/example/pull/7", "https://github.com:443/acme/example/pull/7/files?commit_id=B", "https://github.com/acme/example/pull/7/files?commit_id=B"},
+		{"historically portless GitHub root", "https://github.com/acme/example/pull/7", "https://github.com:8443/acme/example/pull/7/files?commit_id=B", "https://github.com:8443/acme/example/pull/7/files?commit_id=B"},
+		{"GitLab TaskLink root", "https://gitlab.com/group/sub/app/-/merge_requests/42", "https://gitlab.com/Group/Sub/App/merge_requests/42/diffs?tab=changes", "https://gitlab.com/Group/Sub/App/merge_requests/42/diffs?tab=changes"},
+		{"generic TaskLink root", "https://codeberg.org/owner/repo/pulls/12", "https://codeberg.org/Owner/Repo/pulls/12/files?commit_id=B", "https://codeberg.org/Owner/Repo/pulls/12/files?commit_id=B"},
+		{"other historical map key", "opaque:old-source", "https://h/p?v=B", "https://h/p?v=B"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			canonicalRefs := []string{""}
+			if test.oldKey != "opaque:old-source" {
+				canonicalRefs = append(canonicalRefs, test.oldKey)
+			}
+			for _, canonical := range canonicalRefs {
+				entry := personalTodoMaterialReceipt{URL: test.source, CanonicalRef: canonical, ReadRevision: "r1", DigestID: "digest-a"}
+				raw, err := json.Marshal(map[string]personalTodoMaterialReceipt{test.oldKey: entry})
+				if err != nil {
+					t.Fatal(err)
+				}
+				normalized, err := NormalizePersonalTodoMaterialReceipts(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got map[string]personalTodoMaterialReceipt
+				if err := json.Unmarshal(normalized, &got); err != nil {
+					t.Fatal(err)
+				}
+				if len(got) != 1 || got[test.want].CanonicalRef != test.want || got[test.want].URL != test.source ||
+					got[test.want].ReadRevision != "r1" || got[test.want].DigestID != "" {
+					t.Errorf("old map key %q, canonical_ref %q: rekey did not fence the old digest: %s", test.oldKey, canonical, normalized)
+					continue
+				}
+				entry.CanonicalRef, entry.DigestID = test.want, "digest-b"
+				fresh, err := json.Marshal(map[string]personalTodoMaterialReceipt{test.want: entry})
+				if err != nil {
+					t.Fatal(err)
+				}
+				merged, err := mergePersonalTodoMaterialReceipts(normalized, fresh)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fresh, err = NormalizePersonalTodoMaterialReceipts(fresh)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(merged, fresh) {
+					t.Fatalf("fresh evidence for %q was lost: %s", test.want, merged)
+				}
+			}
+		})
+	}
+}
+
+func TestPersonalTodoMaterialMixedCaseDigestStaysFenced(t *testing.T) {
+	for _, test := range []struct {
+		name, raw, want string
+	}{
+		{"reported input", `{"https://h/p":{"url":"https://h/p%2F?v=B","read_revision":"r1","DIGEST_ID":"digest-a"}}`,
+			`{"https://h/p%2F?v=B":{"canonical_ref":"https://h/p%2F?v=B","read_revision":"r1","url":"https://h/p%2F?v=B"}}`},
+		{"all known field variants and an extension", `{"https://h/p":{"URL":"https://h/p%2F?v=B","Canonical_Ref":"https://h/p","READ_REVISION":"r1",
+			"DiGeSt_Id":"digest-a","Verified_At":"2026-12-11T13:01:00Z","URL_Aliases":["https://h/other"],"EXTRA":{"KeY":"value"}}}`,
+			`{"https://h/p%2F?v=B":{"EXTRA":{"KeY":"value"},"canonical_ref":"https://h/p%2F?v=B","read_revision":"r1","url":"https://h/p%2F?v=B","url_aliases":["https://h/other"],"verified_at":"2026-12-11T13:01:00Z"}}`},
+		{"digest already bound to the target", `{"https://h/p%2F?v=B":{"url":"https://h/p%2F?v=B","canonical_ref":"https://h/p%2F?v=B","DIGEST_ID":"digest-b"}}`,
+			`{"https://h/p%2F?v=B":{"canonical_ref":"https://h/p%2F?v=B","digest_id":"digest-b","url":"https://h/p%2F?v=B"}}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			first, err := NormalizePersonalTodoMaterialReceipts(json.RawMessage(test.raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := NormalizePersonalTodoMaterialReceipts(first)
+			if err != nil || string(first) != test.want || string(second) != test.want {
+				t.Fatalf("first=%s second=%s err=%v; both passes must produce %s", first, second, err, test.want)
+			}
+		})
+	}
+}
+
+func TestPersonalTodoMaterialTaskLinkViewRekeysFenceDigests(t *testing.T) {
+	for _, test := range []struct {
+		name, explicit, link, want, digest string
+	}{
+		{"GitLab sibling view", "https://gitlab.com/group/app/-/merge_requests/7/diffs?commit_id=A", "https://gitlab.com/group/app/-/merge_requests/7/diffs?commit_id=B",
+			"https://gitlab.com/group/app/-/merge_requests/7/diffs?commit_id=B", ""},
+		{"self-hosted legacy portless root", "https://forge.example/acme/app/pulls/7", "https://forge.example:8443/acme/app/pulls/7/files?commit_id=B",
+			"https://forge.example:8443/acme/app/pulls/7/files?commit_id=B", ""},
+		{"different forge instance", "https://forge.example:9443/acme/app/pulls/7/files?commit_id=A", "https://forge.example:8443/acme/app/pulls/7/files?commit_id=B",
+			"https://forge.example:9443/acme/app/pulls/7/files?commit_id=A", "digest-a"},
+		{"Feishu alias", "https://docs.feishu.cn/docx/Doc", "https://docs.feishu.cn/wiki/Alias?from=chat",
+			"https://docs.feishu.cn/docx/Doc", "digest-a"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]personalTodoMaterialReceipt{test.explicit: {
+				URL: test.link, CanonicalRef: test.explicit, ReadRevision: "r1", DigestID: "digest-a",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			normalized, err := NormalizePersonalTodoMaterialReceipts(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var receipts map[string]personalTodoMaterialReceipt
+			if err := json.Unmarshal(normalized, &receipts); err != nil {
+				t.Fatal(err)
+			}
+			if got := receipts[test.want]; len(receipts) != 1 || got.CanonicalRef != test.want || got.URL != test.link || got.DigestID != test.digest {
+				t.Fatalf("want key %q with digest %q: %s", test.want, test.digest, normalized)
 			}
 		})
 	}

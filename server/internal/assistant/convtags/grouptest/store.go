@@ -56,6 +56,12 @@ func (s *Store) CompareSettingsRevisions(ctx context.Context, expected map[strin
 	}
 	return s.commit(ctx, expected, values)
 }
+
+// This in-memory store has no channel admission rows; its complete rename transaction checks only settings.
+func (s *Store) CompareSettingsWithPendingAdmissions(ctx context.Context, expected map[string]int64, values map[string]any, _ func([]byte, []byte) ([]byte, []byte, error)) (map[string]int64, bool, error) {
+	return s.CompareSettingsRevisions(ctx, expected, values)
+}
+
 func (s *Store) commit(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -65,7 +71,7 @@ func (s *Store) commit(ctx context.Context, expected map[string]int64, values ma
 		}
 	}
 	if err := s.MemStore.PutSettings(ctx, values); err != nil {
-		return nil, false, err
+		return nil, false, &db.SettingsRollbackError{Err: err}
 	}
 	if s.revs == nil {
 		s.revs = map[string]int64{}

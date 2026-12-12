@@ -32,10 +32,12 @@ var (
 	ErrTagTooLong = i18n.Err("assistant-conversation_tags.tag_too_long", i18n.Args{"max": TagMaxRunes})
 	ErrTagTooMany = i18n.Err("assistant-conversation_tags.too_many", i18n.Args{"max": TagsMax})
 
-	errFiltersTooMany = errors.New("too many conversation tag filters")
-	errGroupsTooMany  = i18n.Err("assistant-conversation_tags.groups_too_many", i18n.Args{"max": GroupsMax})
-	errGroupColor     = errors.New("unknown conversation group color")
-	errGroupName      = i18n.Err("assistant-conversation_tags.group_name_empty")
+	errFiltersTooMany    = errors.New("too many conversation tag filters")
+	errGroupsTooMany     = i18n.Err("assistant-conversation_tags.groups_too_many", i18n.Args{"max": GroupsMax})
+	errGroupColor        = errors.New("unknown conversation group color")
+	errGroupName         = i18n.Err("assistant-conversation_tags.group_name_empty")
+	errGroupsUnsupported = i18n.Err("http-status.method_not_allowed")
+	errWriteUnconfirmed  = i18n.Err("rpc-errors.in_doubt")
 
 	// ErrGroupsChanged reports that the client's ordered group snapshot or an underlying revision no longer matches.
 	ErrGroupsChanged = errors.New("conversation groups changed")

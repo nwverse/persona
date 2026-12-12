@@ -10,8 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The entity graph's side of the root package (internal/assistant/entitylinks): the component and its Host, and the
-// root's names for what service.go and bus.go call.
+// The entity graph's side of the root package (internal/assistant/entitylinks): the component, whose routes
+// service.go's New binds, its Host, and the root's names for what bus.go calls.
 
 // entityLinks is the Service's entity graph: the peer resources and links, their routes, and the links a session start
 // asks for (internal/assistant/entitylinks). It holds no state, so each use makes it on the Service, a Service a test
@@ -48,9 +48,6 @@ func (h entityLinksHost) TodoWriter(r *http.Request) bool { return todoWriter(r)
 
 // errEntityNotFound is the graph's ErrNotFound, under the name bus.go's entities.session_links case reads.
 var errEntityNotFound = entitylinks.ErrNotFound
-
-// entityLinksRoutes serves the graph's routes (entitylinks.Component.Routes), as service.go's New calls it.
-func (s *Service) entityLinksRoutes() { s.entityLinks().Routes() }
 
 // attachSessionStartLinks keeps the links a session start asked for (entitylinks.Component.AttachStartLinks), as
 // bus.go's entities.session_links case calls it.

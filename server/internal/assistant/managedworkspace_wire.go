@@ -34,14 +34,14 @@ func (h managedWorkspaceHost) ManagerIdentity() string       { return h.s.manage
 func (h managedWorkspaceHost) TaskStartOnWay(id string) bool { return h.s.taskStartOnWay(id) }
 
 func (s *Service) workspaceRetentionWriter(value taskworkspace.Retention, digestTouched bool) profileSave {
-	return func(ctx context.Context, w settings.ProfileEdit, profile Settings) error {
+	return func(ctx context.Context, w settings.ProfileEdit, profile storedSettings) error {
 		saved, err := s.managedWorkspace().RetentionEdit(ctx, w.Store(), value, time.Now())
 		if err != nil {
 			return err
 		}
 		var digest *int
 		if digestTouched {
-			digest = profile.attentionDigest
+			digest = profile.Value().attentionDigest
 		}
 		return w.PutWithDigest(ctx, map[string]any{settingsKey: profile, taskworkspace.RetentionSettingKey: saved}, digest)
 	}

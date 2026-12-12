@@ -26,24 +26,27 @@ type ParkWatchRow struct {
 
 // ParkWatchCondition is the requested observation; defaults are fixed on admission.
 type ParkWatchCondition struct {
-	Machine  string `json:"machine"`
-	Command  string `json:"command"`
-	Interval int    `json:"interval_s,omitempty"`
-	Timeout  int    `json:"timeout_s,omitempty"`
-	Trigger  string `json:"trigger"`
-	ExitCode int    `json:"exit_code,omitempty"`
-	Match    string `json:"match,omitempty"`
-	Risk     string `json:"risk,omitempty"`
+	Machine    string   `json:"machine"`
+	Command    string   `json:"command"`
+	Interval   int      `json:"interval_s,omitempty"`
+	Timeout    int      `json:"timeout_s,omitempty"`
+	Trigger    string   `json:"trigger"`
+	ExitCode   int      `json:"exit_code,omitempty"`
+	Match      string   `json:"match,omitempty"`
+	MatchAny   []string `json:"match_any,omitempty"`
+	MatchRegex string   `json:"match_regex,omitempty"`
+	Risk       string   `json:"risk,omitempty"`
 }
 
 type ParkWatchObservation struct {
-	Baseline    string                              `json:"baseline,omitempty"`
-	CheckedAt   time.Time                           `json:"checked_at,omitzero"`
-	Result      proto.RoutineCheckResult            `json:"result"`
-	Failure     *assistantwire.TodoWaitWatchFailure `json:"failure,omitempty"`
-	Failures    int                                 `json:"failures,omitempty"`
-	FailureTold bool                                `json:"failure_told,omitempty"`
-	Hit         bool                                `json:"hit,omitempty"`
+	Baseline        string                              `json:"baseline,omitempty"`
+	CheckedAt       time.Time                           `json:"checked_at,omitzero"`
+	Result          proto.RoutineCheckResult            `json:"result"`
+	Failure         *assistantwire.TodoWaitWatchFailure `json:"failure,omitempty"`
+	Failures        int                                 `json:"failures,omitempty"`
+	FailureTold     bool                                `json:"failure_told,omitempty"`
+	FailureTerminal bool                                `json:"failure_terminal,omitempty"`
+	Hit             bool                                `json:"hit,omitempty"`
 }
 
 // Older observations stored a string error. Only storage reads accept that shape;

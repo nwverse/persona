@@ -3,6 +3,7 @@ package settings
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -13,6 +14,8 @@ const ProfileKey = "assistant"
 var ErrProfileConflict = i18n.Err("extension-status.settings_moved")
 
 // RevisionStore checks all expected rows in the transaction that writes the values. PutSettings alone cannot do this.
+// A stale revision returns false, nil. For write errors, only db.SettingsRollbackError proves nothing committed;
+// a disconnected adapter may not have received the transaction result.
 type RevisionStore interface {
 	platform.Store
 	SettingWithRevision(context.Context, string, any) (int64, bool, error)
@@ -22,6 +25,20 @@ type RevisionStore interface {
 func Conditional(st platform.Store) bool {
 	_, ok := st.(RevisionStore)
 	return ok
+}
+
+// WaitForWrite orders the next read after an unacknowledged COMMIT on this row. Comparing
+// one expected-only key waits for its writer (including a first insert at revision zero).
+// Match and mismatch both allow a fresh read; a lock or transport error does not.
+func WaitForWrite(ctx context.Context, st platform.Store, key string, before int64) error {
+	rs, ok := st.(RevisionStore)
+	if !ok {
+		return errors.New("cannot establish the outcome of the settings write")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_, _, err := rs.CompareSettingsRevisions(ctx, map[string]int64{key: before}, nil)
+	return err
 }
 
 // DigestStore holds the attention digest outside the JSON profile. The two can change independently.

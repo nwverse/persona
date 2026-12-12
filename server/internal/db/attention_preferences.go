@@ -20,6 +20,22 @@ func (d *DB) SettingsWithAttentionDigest(ctx context.Context, key string, out an
 	return minutes, err
 }
 
+// SettingsPairWithAttentionDigest reads both settings and the optional digest under one statement snapshot.
+// Missing rows leave the caller's zero values intact; a read never inserts either row.
+func (d *DB) SettingsPairWithAttentionDigest(ctx context.Context, profileKey, companionKey string, profile, companion any) (*int, error) {
+	var p, c []byte
+	var minutes *int
+	err := d.pool.QueryRow(ctx, `SELECT (SELECT value FROM settings WHERE key=$1),
+		(SELECT value FROM settings WHERE key=$2), (SELECT digest_window_minutes FROM tw_attention_prefs WHERE singleton)`, profileKey, companionKey).Scan(&p, &c, &minutes)
+	if err == nil && p != nil {
+		err = json.Unmarshal(p, profile)
+	}
+	if err == nil && c != nil {
+		err = json.Unmarshal(c, companion)
+	}
+	return minutes, err
+}
+
 // SettingsWithAttentionDigestRevision also returns the profile's row revision from the same snapshot.
 // Either row may be absent: revision zero and a nil digest are independent.
 func (d *DB) SettingsWithAttentionDigestRevision(ctx context.Context, key string, out any) (revision int64, digest *int, err error) {

@@ -123,6 +123,16 @@ func writeResult(w http.ResponseWriter, changed bool, err error) {
 		apierr.WriteJSON(w, assistantwire.ConversationGroupAnswer{OK: true, Changed: changed})
 		return
 	}
+	if errors.Is(err, errWriteUnconfirmed) {
+		body := apierr.CodeBody(w, http.StatusBadGateway, assistantwire.CodeAssistantInDoubt, errWriteUnconfirmed)
+		body["delivered"], body["retryable"] = "unknown", false
+		apierr.WriteBody(w, http.StatusBadGateway, body)
+		return
+	}
+	if errors.Is(err, errGroupsUnsupported) {
+		apierr.WriteCode(w, http.StatusBadRequest, "unsupported", errGroupsUnsupported)
+		return
+	}
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code == "conversation_deleted" {
 		apierr.Call(w, err)

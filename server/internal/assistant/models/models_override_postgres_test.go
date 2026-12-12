@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -26,6 +27,14 @@ type overrideTestHost struct {
 	*inheritanceTestHost
 	triagePlugins []string
 	triageErr     error
+	leads         map[string]bool // direction leads (direction_pins.go)
+	acrossAgents  bool            // assistant.follow_defaults_across_agents
+}
+
+func (h *overrideTestHost) IsDirectionLead(_ context.Context, sid string) bool { return h.leads[sid] }
+func (h *overrideTestHost) FollowAcrossAgents(context.Context) bool            { return h.acrossAgents }
+func (h *overrideTestHost) DirectionLeads(context.Context) []string {
+	return slices.Sorted(maps.Keys(h.leads))
 }
 
 func (h *overrideTestHost) AppCall(ctx context.Context, app, method string, params, out any) error {
@@ -61,6 +70,7 @@ func newOverrideRig(t *testing.T) *overrideRig {
 	f := newFakeHub().withMachine()
 	f.ownModels = true
 	f.hello.ModelOverrideWrites = true
+	f.hello.ModelSwitchAll = true
 	f.hello.Models.AI = aiwire.Config{API: "messages", BaseURL: "https://models.example.invalid", APIKey: "fixture-api-key", Model: "claude-configured"}
 	f.hello.Assistant.Machines = []string{"server", "inbox"}
 	f.hello.Models.InboxAgentMachine = "inbox"

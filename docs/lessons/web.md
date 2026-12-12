@@ -31,6 +31,16 @@ decoding, and carry the line separately through the file panel and its nested Ma
 a filename is not a source suffix. Keep `file:` acceptance scoped to a known machine or file viewer, and reject
 remote URI authorities; a file on a remote node must never launch an editor on the browser's computer.
 
+For POSIX file links (#30460), check both the rendered destination and the click. A styled label can survive
+after the Markdown URL filter drops its target. Convert local file URIs only for links in machine-backed views.
+Keep the path encoded until path resolution and leave automatic image loading and shared content unchanged.
+
+For linked video (#30495), the click can precede both the preview and its signed URL. Keep playback intent
+outside the remembered panel. Consume it once when the matching video mounts, and discard it on navigation.
+An autoplay attribute would also apply to restored panels and to sources refreshed after the user paused.
+Match the click against the requested path (#30510). The node can expand a home directory shortcut in the
+returned path, which is the right path to stream but may differ from the selection.
+
 ## Prove a command read-only on the server, not with a page tokenizer (#27351)
 
 The approval card's read-only title and one-click Allow came from a regular-expression tokenizer in
@@ -1652,6 +1662,12 @@ current sign-in. Test with a different assistant selected and let a retired read
 
 - A hover moment that several charts share re-renders whatever owns it on every `pointermove`. The machine page kept it in the page component, so each move rendered the page, the now tiles and all four charts, and every chart built each `points` string again (two `toFixed` a point, about 360 points a range): 20 moves cost 20 page renders and 71,505 `toFixed` calls. Keep the moment in the smallest component that renders everything following it (`Charts` in `views/machines/MachineDetail.tsx`), and draw what does not depend on it as `memo` layers (`YGrid` / `Lines` in `MetricChart.tsx`, `ThroughputLayers` / `HitRateLine` in `UsageSection.tsx`).
 - A memo holds only on stable props: memoized series, formatters at module level (an inline `(v) => ...` is new every render), primitives instead of a fresh `{ value, label }`, and memoized derived arrays (`kinds` filtered on each render recomputed the usage chart's layers on every move). Pin it in jsdom by counting `Number.prototype.toFixed` calls or renders over 20 moves, and compare the SVG markup before and after the change to show the look did not move.
+
+## A finger on a chart reads it; the drawer and the history stay out (health charts)
+
+- A touch read-out cleared on `pointerleave` vanishes the moment the finger lifts: a touch fires `pointerleave` right after `pointerup`. Clear on leave only for a mouse; keep a finger's last read-out until a `pointerdown` outside the plot, a `pointercancel` (the page took the drag for scrolling), a `scroll` anywhere (a capturing, passive listener on the document: scroll does not bubble) or a redraw with other labels.
+- `touch-action: pan-y` alone does not make a sideways drag the chart's. The drawer's root listener took it (mark the plot `[data-chart-hit]` so `yields` in `lib/drawer.ts` leaves it), and once nothing cancelled the move, Chromium read the drag as a swipe back through the history and left the page. Cancel `touchmove` on the plot only once the drag is decided sideways (8px from where the finger went down, `dragAxis`, then locked for the touch; a non-passive listener of its own: React's are passive). Deciding on the first move lets a small sideways wobble cancel a whole upright scroll on a browser that reports every move.
+- A line chart forced to zero squashes values far from it (a weight between 67 and 69 kg) into a flat line at the top. `valueAxis` hugs a line's values when zero is further away than they spread; bars and areas keep zero. Rounding the ends to a coarse step (a compact chart's two ticks) can carry them back to zero, so finer steps are tried until the axis stays off it; a compact chart then draws no zero line.
 
 ## Manual mail drafts belong to their manager and item (#1252)
 

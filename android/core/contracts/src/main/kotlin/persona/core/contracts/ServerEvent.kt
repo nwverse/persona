@@ -4,8 +4,9 @@ package persona.core.contracts
 
 import persona.core.contracts.generated.UIPlacementOwnerRef
 
+import persona.core.contracts.api.NavigationRecord
+import persona.core.contracts.api.NavigationWire
 import persona.core.contracts.api.SidebarPrefs
-import persona.core.contracts.api.decodeSidebarPrefsOrNull
 import persona.core.contracts.stream.NativeStreamSchema
 import persona.core.contracts.generated.CountsView
 import persona.core.contracts.generated.ExtensionNotification
@@ -348,14 +349,16 @@ data class ModelProfileChangedEvent(val manager: String? = null) : ServerEvent
 
 /**
  * The hub's navigation record changed (`PUT /api/v1/navigation`, docs/protocol/protocol.md "Navigation"):
- * carries whichever of `start`, `pages`, and `overview` changed so every device updates at once.
+ * carries the changed fields so every device updates at once.
  */
-@Serializable
-data class NavigationEvent(
-    val start: String? = null,
-    val pages: SidebarPrefs? = null,
-    val overview: JsonElement? = null,
-) : ServerEvent
+data class NavigationEvent(val record: NavigationRecord) : ServerEvent {
+    constructor(start: String? = null, pages: SidebarPrefs? = null, overview: JsonElement? = null) :
+        this(NavigationRecord(start = start, pages = pages, overview = overview))
+
+    val start get() = record.start
+    val pages get() = record.pages
+    val overview get() = record.overview
+}
 
 /** Broadcast when the default manager updates the Workspace Board (`server/internal/assistant/workspace_board.go`). */
 @Serializable
@@ -406,12 +409,6 @@ private fun decodeWorkspaceBoardEvent(obj: JsonObject): WorkspaceBoardEvent = Wo
 private fun decodeWorkspaceBoardSettingsEvent(obj: JsonObject): WorkspaceBoardSettingsEvent = WorkspaceBoardSettingsEvent(
     enabled = (obj["enabled"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull,
     manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
-)
-
-private fun decodeNavigationEvent(obj: JsonObject): NavigationEvent = NavigationEvent(
-    start = (obj["start"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
-    pages = decodeSidebarPrefsOrNull(obj["pages"]),
-    overview = obj["overview"]?.takeUnless { it is JsonNull },
 )
 
 /** A malformed optional extension payload degrades to the ordinary alert instead of dropping the whole event. */
@@ -483,6 +480,9 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 require(it.testId.isNotBlank() && it.dueAt.isNotBlank() && it.sentAt.isNotBlank())
             }
             "delta" -> input.json.decodeFromJsonElement<DeltaEvent>(obj)
+            "live" -> input.json.decodeFromJsonElement<LiveEvent>(obj).also {
+                require(it.machineId.isNotBlank() && it.sessionId.isNotBlank()) { "A live event names its session" }
+            }
             "screen" -> input.json.decodeFromJsonElement<ScreenEvent>(obj)
             "tool_call" -> input.json.decodeFromJsonElement<ToolCallEvent>(obj)
             "hook_event" -> input.json.decodeFromJsonElement<HookEvent>(obj)
@@ -499,7 +499,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "assistant_pages" -> AssistantPagesEvent
             "assistant_settings" -> input.json.decodeFromJsonElement<AssistantSettingsChangedEvent>(obj)
             "model_profile" -> input.json.decodeFromJsonElement<ModelProfileChangedEvent>(obj)
-            "navigation" -> decodeNavigationEvent(obj)
+            "navigation" -> NavigationEvent(NavigationWire.decode(JsonObject(obj - "type")))
             "workspace_board" -> decodeWorkspaceBoardEvent(obj)
             "workspace_board_settings" -> decodeWorkspaceBoardSettingsEvent(obj)
             "task_plan" -> input.json.decodeFromJsonElement<TaskPlanEvent>(obj)
@@ -561,6 +561,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is ExtensionAuthEvent -> "extension_auth" to output.json.encodeToJsonElement(value)
             is LockTestEvent -> "lock_test" to output.json.encodeToJsonElement(value)
             is DeltaEvent -> "delta" to output.json.encodeToJsonElement(value)
+            is LiveEvent -> "live" to output.json.encodeToJsonElement(value)
             is ScreenEvent -> "screen" to output.json.encodeToJsonElement(value)
             is ToolCallEvent -> "tool_call" to output.json.encodeToJsonElement(value)
             is HookEvent -> "hook_event" to output.json.encodeToJsonElement(value)
@@ -571,7 +572,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
             is StarredMessagesEvent -> "assistant_starred" to output.json.encodeToJsonElement(value)
             is ConversationTopicsEvent -> "conversation_topics" to output.json.encodeToJsonElement(value)
-            is NavigationEvent -> "navigation" to output.json.encodeToJsonElement(value)
+            is NavigationEvent -> "navigation" to NavigationWire.json(value.record)
             is WorkspaceBoardEvent -> "workspace_board" to output.json.encodeToJsonElement(value)
             is WorkspaceBoardSettingsEvent -> "workspace_board_settings" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())

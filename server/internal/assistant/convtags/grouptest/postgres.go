@@ -12,11 +12,23 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 )
 
-// ObservedPair reads both values and revisions in one statement on an independent session.
+// ObservedPair requires both rows to exist in the same committed snapshot.
 func ObservedPair(t *testing.T, c *pgx.Conn) [2]Row {
 	t.Helper()
+	rows := ObservedOptionalPair(t, c)
+	if rows[0].Rev == 0 || rows[1].Rev == 0 {
+		t.Fatal("expected both profile and membership rows")
+	}
+	return rows
+}
+
+// ObservedOptionalPair reads both values and revisions in one statement on an independent session.
+// A missing row is the zero Row, distinct from a stored JSON null.
+func ObservedOptionalPair(t *testing.T, c *pgx.Conn) [2]Row {
+	t.Helper()
 	var rows [2]Row
-	if err := c.QueryRow(t.Context(), `SELECT p.value::text, p.revision, b.value::text, b.revision FROM settings p, settings b WHERE p.key=$1 AND b.key=$2`, settings.ProfileKey, convtags.BookKey).Scan(&rows[0].JSON, &rows[0].Rev, &rows[1].JSON, &rows[1].Rev); err != nil {
+	if err := c.QueryRow(t.Context(), `SELECT coalesce(p.value::text,''), coalesce(p.revision,0), coalesce(b.value::text,''), coalesce(b.revision,0)
+		FROM (VALUES (1)) AS seed(n) LEFT JOIN settings p ON p.key=$1 LEFT JOIN settings b ON b.key=$2`, settings.ProfileKey, convtags.BookKey).Scan(&rows[0].JSON, &rows[0].Rev, &rows[1].JSON, &rows[1].Rev); err != nil {
 		t.Fatal(err)
 	}
 	return rows

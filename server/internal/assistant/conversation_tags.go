@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 )
 
 type tagsHost struct {
@@ -19,27 +20,53 @@ type tagsHost struct {
 	s *Service
 }
 
-func (s *Service) tagEditor() convtags.Editor[Settings] {
-	return convtags.NewEditor[Settings](tagsHost{s, s}, &s.prefs.change, &s.tags)
+func (s *Service) tagEditor() convtags.Editor[storedSettings] {
+	return convtags.NewEditor[storedSettings](tagsHost{s, s}, &s.prefs.change, &s.tags)
 }
 
 func (tagsHost) ValidConversationID(id string) bool { return validSessionID(id) }
-func (tagsHost) GroupFields(v *Settings) (*[]assistantwire.ConversationGroup, *[]string) {
-	return &v.ConversationGroups, &v.ConversationTagFilters
+func (tagsHost) GroupFields(record storedSettings) ([]assistantwire.ConversationGroup, []string) {
+	v := record.Value()
+	return v.ConversationGroups, v.ConversationTagFilters
 }
+func (tagsHost) WithGroupFields(record storedSettings, groups []assistantwire.ConversationGroup, filters []string) storedSettings {
+	v := record.Value()
+	v.ConversationGroups, v.ConversationTagFilters = groups, filters
+	return record.With(v)
+}
+
+// stageConversationDefaultTagsLocked keeps a new channel conversation's defaults in the
+// transaction that delivers its receipt. The profile write lock precedes the channel and tag books.
+func (s *Service) stageConversationDefaultTagsLocked(ctx context.Context, st Store, run *channel.Run, tags []string, save func(map[string]int64, convtags.Records) (bool, error)) error {
+	return s.tagEditor().CommitDefaultsLocked(ctx, st, run.MachineID, run.SessionID, tags, titleByAssistant, save)
+}
+
 func (h tagsHost) LegacyGroups(ctx context.Context) []assistantwire.ConversationGroup {
 	return h.s.settings(ctx).ConversationGroups
 }
 
+// The accepted message and its saved first turn both supply defaults after recovery.
+func (tagsHost) CompareGroupRename(ctx context.Context, st convtags.GroupStore, expected map[string]int64, values map[string]any, from, to string) (map[string]int64, bool, error) {
+	return st.CompareSettingsWithPendingAdmissions(ctx, expected, values, func(payload, checkpoint []byte) ([]byte, []byte, error) {
+		var err error
+		payload, err = convtags.RenameStoredTags(payload, []string{"Message", "default_tags"}, from, to)
+		if err != nil {
+			return nil, nil, err
+		}
+		checkpoint, err = convtags.RenameStoredTags(checkpoint, []string{"turn", "start", "default_tags"}, from, to)
+		return payload, checkpoint, err
+	})
+}
+
 // Route from the same private profile the write guards, not an earlier cached route. Live targets guard the deletion
 // ledger too, even when another manager is the first to insert it. Legacy tag-only edits have no revision store.
-func (h tagsHost) TagTarget(ctx context.Context, st settings.RevisionStore, profile *Settings, machine, id string) (string, int64, error) {
+func (h tagsHost) TagTarget(ctx context.Context, st settings.RevisionStore, profile *storedSettings, machine, id string) (string, int64, error) {
 	s := h.s
 	if machine == "" {
 		if profile == nil {
 			machine = s.directionMachineNow(ctx, id)
 		} else {
-			machine = s.directionMachine(ctx, s.effective(ctx, *profile), id)
+			machine = s.directionMachine(ctx, s.effective(ctx, profile.Value()), id)
 		}
 	}
 	if machine == "" || !validSessionID(id) {
@@ -63,7 +90,7 @@ func (h tagsHost) TagTarget(ctx context.Context, st settings.RevisionStore, prof
 
 // Only the JSON profile and tags committed together. Refresh just the independent digest, from that same store.
 // A read outage after commit expires the cache, but must not report that the durable mutation failed.
-func (h tagsHost) InstallGroupProfile(ctx context.Context, st settings.RevisionStore, profile *Settings) {
+func (h tagsHost) InstallGroupProfile(ctx context.Context, st settings.RevisionStore, profile *storedSettings) {
 	digest, err := settings.ReadDigest(ctx, st)
 	b := &h.s.prefs
 	b.mu.Lock()
@@ -72,11 +99,21 @@ func (h tagsHost) InstallGroupProfile(ctx context.Context, st settings.RevisionS
 	if err != nil {
 		at = time.Time{}
 		if b.cached != nil {
-			digest = b.cached.attentionDigest
+			digest = b.cached.Value().attentionDigest
 		}
 	}
-	profile.attentionDigest = digest
-	b.cached, b.at = profile, at
+	*profile = withProfileDigest(*profile, digest)
+	b.cached, b.at, b.pending = profile, at, nil
+	b.gen++
+	b.writeGen = b.gen
+}
+
+// Keep the last confirmed retention and other settings. Only a settled read may mark them fresh again.
+func (h tagsHost) InvalidateGroupProfile(before int64) {
+	b := &h.s.prefs
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.at, b.pending = time.Time{}, &before
 	b.gen++
 }
 
@@ -85,6 +122,39 @@ func (h tagsHost) GroupsChanged(ctx context.Context) {
 		Type: assistantwire.SettingsChangedEventType, Manager: assistantwire.ManagerID(h.s.managerIdentity()),
 	})
 	h.s.settingsChanged(ctx)
+}
+
+// Capture groups and membership together. Reading them never publishes a snapshot or retries a write.
+func (s *Service) settingsAndMembership(ctx context.Context) (Settings, convtags.Membership, bool) {
+	st, ok := s.store().(settings.RevisionStore)
+	if !ok {
+		v, ok := s.settingsLastGood(ctx)
+		return v, convtags.Membership{}, ok && s.tags.LegacyViewOK()
+	}
+	b := &s.prefs
+	b.change.Lock()
+	defer b.change.Unlock()
+	for retry := false; ; retry = true {
+		b.mu.Lock()
+		mark, pending := b.profileReadMark, b.pending
+		fresh := !retry && time.Since(b.at) < settingsFresh && time.Since(b.pairedAt) < settingsFresh
+		b.mu.Unlock()
+		started := time.Now()
+		p, members, err := s.tags.View(ctx, st, mark.cached, fresh, pending, func(p *storedSettings, d *int) (*storedSettings, bool) {
+			*p = withProfileDigest(*p, d)
+			return b.publishRead(mark, p, started, true)
+		})
+		if err != nil {
+			s.logf("read conversation groups and members: %v", err)
+			return Settings{}, convtags.Membership{}, false
+		}
+		if p != nil {
+			return p.Value(), members, true
+		}
+		if ctx.Err() != nil {
+			return Settings{}, convtags.Membership{}, false
+		}
+	}
 }
 
 func (s *Service) conversationTagsRecords() (convtags.Records, bool) {

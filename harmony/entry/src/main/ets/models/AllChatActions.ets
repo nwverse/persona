@@ -1,5 +1,7 @@
 import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
+import { memberKey, memberRowKey, reportedTags, sameTags, tagsStillMatch, withConversationTags } from './ConversationMembership';
+import type { RosterMembershipRead } from './ConversationMembership';
 import type { HubRepository } from './HubRepository';
 import { GROUP_COLORS, GROUPS_MAX, groupNameError, makeConversationGroup, movedConversationTags, readConversationGroups } from '../core/ConversationGroups.ts';
 import type { ConversationGroup, GroupColor } from '../core/ConversationGroups.ts';
@@ -11,9 +13,11 @@ export class ChatActionTarget {
   scope: string;
   machine: string;
   session: string;
+  readonly membership: string;
   key: string;
   constructor(client: ClientModel,row: ResourceRow) {
     this.client=client; this.generation=client.connectionGeneration(); this.scope=client.scope();
+    this.membership=memberRowKey(client.profile.id, client.profile.manager || client.rosterDefaultId, row);
     this.machine=row.machine; this.session=row.session || row.id;
     this.key=JSON.stringify([this.scope,this.generation,this.machine,this.session]);
   }
@@ -277,6 +281,10 @@ const groupSettingsPath = '/api/v1/assistant';
 const groupSettingsWritePath = '/api/v1/assistant/conversation-groups';
 const groupRenamePath = '/api/v1/assistant/conversation-groups/rename';
 
+function membershipKey(owner: GroupOwner, row: ResourceRow): string {
+  return memberRowKey(owner.client.profile.id, owner.manager, row);
+}
+
 @ObservedV2
 export class ConversationGroupActions {
   @Trace owner?: GroupOwner;
@@ -309,10 +317,10 @@ export class ConversationGroupActions {
   private indexRows(rows: readonly ResourceRow[]): void {
     if (rows === this.indexedRows) return;
     const bySession = new Map<string, ResourceRow[]>();
+    const owner = this.owner;
     for (const row of rows) {
       const id = row.session || row.id;
-      if (!id || (row.group && row.group !== this.owner?.client.profile.id) ||
-          (row.manager && row.manager !== this.owner?.client.profile.manager)) continue;
+      if (!owner || !membershipKey(owner, row)) continue;
       const matches = bySession.get(id);
       if (matches) matches.push(row);
       else bySession.set(id, [row]);
@@ -336,7 +344,13 @@ export class ConversationGroupActions {
 
   async refresh(owner: GroupOwner): Promise<boolean> {
     if (!this.current(owner) || this.busy) return false;
-    const seq = ++this.readSequence;
+    const seq = ++this.readSequence, roster = owner.client.rosterMembershipRead;
+    roster?.trackPublications();
+    const before = new Map<string, string>();
+    for (const row of owner.client.conversations) {
+      const key = membershipKey(owner, row);
+      if (key) before.set(key, row.raw);
+    }
     const valid = (): boolean => this.current(owner) && seq === this.readSequence;
     try {
       const result = await owner.request(groupSettingsPath, 'GET', {}, valid);
@@ -344,6 +358,7 @@ export class ConversationGroupActions {
       const manager = Wire.text(result, 'manager');
       if (manager && manager !== owner.manager) throw new Error('request_updated');
       const snapshot = readConversationGroups(result);
+      if (owner.manager) this.acceptMembership(owner, before, result, snapshot.supported, roster);
       this.groups = snapshot.groups;
       this.supported = snapshot.supported;
       this.loadFailed = false;
@@ -353,6 +368,37 @@ export class ConversationGroupActions {
       if (valid()) { this.loadFailed = true; this.supported = false; }
       return false;
     }
+  }
+
+  /** The group GET owns membership, not roster identity, order or any other conversation fields. */
+  private acceptMembership(owner: GroupOwner, before: Map<string, string>, result: Record<string, Object>, complete: boolean,
+    roster?: RosterMembershipRead): void {
+    const membership = new Map<string, string[]>(), defaultMachine = Wire.text(result, 'machine_id');
+    for (const item of Wire.rows(result, 'conversations')) {
+      const manager = Wire.text(item, 'manager') || Wire.text(item, 'manager_id');
+      const machine = Wire.text(item, 'machine_id') || defaultMachine, session = Wire.text(item, 'session_id');
+      if (!machine || !session || (manager && manager !== owner.manager)) continue;
+      const tags = reportedTags(item, complete);
+      if (tags) membership.set(memberKey(owner.client.profile.id, owner.manager, machine, session), tags);
+    }
+    if (!membership.size) return;
+    const client = owner.client, waiting = new Set(membership.keys());
+    let changed = false;
+    const rows = client.conversations.map(row => {
+      const key = membershipKey(owner, row), next = membership.get(key), original = before.get(key);
+      if (!next) return row;
+      waiting.delete(key);
+      // The overlapping roster may have published between dispatch and reply. That is not a later local edit.
+      if (!roster?.didPublish(row) && (original === undefined ||
+          !tagsStillMatch(row, original) && !sameTags(reportedTags(row.readData(), true), next))) return row;
+      roster?.observe(key, next);
+      const updated = withConversationTags(row, next);
+      if (updated !== row) changed = true;
+      return updated;
+    });
+    // A cold roster can still introduce this row. Remember its tags without creating or reviving the chat.
+    if (roster) for (const key of waiting) roster.observe(key, membership.get(key)!);
+    if (changed) client.conversations = rows;
   }
 
   current(owner: GroupOwner | undefined): boolean { return !!owner && owner === this.owner && owner.active(); }
@@ -368,18 +414,21 @@ export class ConversationGroupActions {
 
   chatRow(owner: GroupOwner, target: ChatActionTarget): ResourceRow | undefined {
     if (!this.current(owner) || owner.client !== target.client || owner.generation !== target.generation ||
-        owner.scope !== target.scope || !target.session) return undefined;
+        owner.scope !== target.scope || !target.membership) return undefined;
     const client = owner.client, id = target.session, config = Wire.parse(client.sidebarConfig);
     if (id === client.mainId || id === Wire.text(config, 'background_supervisor') || Wire.strings(config, 'leaders').includes(id)) return undefined;
     this.indexRows(client.conversations);
     const matches = this.rowsBySession.get(id) || [];
     if (matches.length !== 1) return undefined;
     const row = matches[0], data = row.readData();
-    return row.machine === target.machine && row.kind === 'conversation' && !Wire.bool(data, 'archived') &&
+    return membershipKey(owner, row) === target.membership && !Wire.bool(data, 'archived') &&
       !Wire.bool(data, 'deleted') && Wire.text(data, 'origin').trim() !== 'aside' ? row : undefined;
   }
 
-  tags(row: ResourceRow): string[] { return this.pendingTags.get(row.key()) || Wire.strings(row.readData(), 'tags'); }
+  tags(row: ResourceRow): string[] {
+    const pending = this.owner && this.pendingTags.size ? this.pendingTags.get(membershipKey(this.owner, row)) : undefined;
+    return pending || Wire.strings(row.readData(), 'tags');
+  }
 
   private async write(snapshot: GroupActionSnapshot, path: string, method: string, body: Record<string, Object>,
     groups: ConversationGroup[], tags: Map<string, string[]>, admit: () => boolean): Promise<string> {
@@ -391,7 +440,8 @@ export class ConversationGroupActions {
     const operationId = generateClientUuidV4();
     const originalRows = new Map<string, string>();
     if (tags.size) for (const row of owner.client.conversations) {
-      if (tags.has(row.key())) originalRows.set(row.key(), row.raw);
+      const key = membershipKey(owner, row);
+      if (tags.has(key)) originalRows.set(key, row.raw);
     }
     const requestSequence = ++this.readSequence;
     this.groups = groups;
@@ -407,16 +457,23 @@ export class ConversationGroupActions {
       const answer = await owner.request(path, method, body, valid, acknowledged, operationId);
       if (!this.current(owner) || this.readSequence !== requestSequence) return 'request_updated';
       if (!acknowledged(answer)) throw new Error('result_unknown');
-      if (tags.size) {
-        // Publish immutable rows so existing bindings also see the move. Preserve unrelated fields and newer tag edits.
-        owner.client.conversations = owner.client.conversations.map(row => {
-          const next = tags.get(row.key());
-          if (!next || originalRows.get(row.key()) !== row.raw) return row;
-          const copy = row.copy(), data = row.data();
-          data['tags'] = next;
-          copy.raw = JSON.stringify(data);
-          return copy;
-        });
+      if (tags.size || path === groupRenamePath) {
+        // A receipt never supplies replacement tags for a roster read. Reconcile on the next bind, even for an
+        // apparently empty rename: a peer may have tagged a chat we have not seen yet.
+        this.seenRevision = -1;
+        const roster = owner.client.rosterMembershipRead;
+        if (roster) for (const key of tags.keys()) roster.forget(key);
+        if (tags.size && answer['changed'] === true) {
+          let changed = false;
+          const rows = owner.client.conversations.map(row => {
+            const key = membershipKey(owner, row), next = tags.get(key), original = originalRows.get(key);
+            if (!next || original === undefined || !tagsStillMatch(row, original)) return row;
+            const updated = withConversationTags(row, next);
+            if (updated !== row) changed = true;
+            return updated;
+          });
+          if (changed) owner.client.conversations = rows;
+        }
       }
       return '';
     } catch (problem) {
@@ -497,7 +554,7 @@ export class ConversationGroupActions {
     const body = Wire.payload(['group'], [tag]);
     if (creating) body['color'] = newColor!;
     const pending = new Map<string, string[]>();
-    pending.set(row.key(), tags);
+    pending.set(membershipKey(owner, row), tags);
     return this.write(snapshot, groupSettingsPath + '/conversations/' + encodeURIComponent(target.session) + '/group',
       'PUT', body, next, pending, () => !!this.chatRow(owner, target));
   }
@@ -512,9 +569,10 @@ export class ConversationGroupActions {
     const groups = snapshot.groups.map((group): ConversationGroup => group.tag === from ? makeConversationGroup(to, group.color) : group);
     const pending = new Map<string, string[]>();
     for (const row of owner.client.conversations) {
-      if (row.group && row.group !== owner.client.profile.id || row.manager && row.manager !== owner.manager) continue;
+      const key = membershipKey(owner, row);
+      if (!key) continue;
       const tags = this.tags(row);
-      if (tags.includes(from)) pending.set(row.key(), Array.from(new Set(tags.map(tag => tag === from ? to : tag))));
+      if (tags.includes(from)) pending.set(key, Array.from(new Set(tags.map(tag => tag === from ? to : tag))));
     }
     return this.write(snapshot, groupRenamePath, 'POST', Wire.payload(['from', 'to'], [from, to]), groups, pending, () => true);
   }

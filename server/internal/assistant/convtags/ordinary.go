@@ -110,13 +110,70 @@ func (e Editor[P]) replaceLegacy(ctx context.Context, st platform.Store, machine
 		if err := st.PutSetting(ctx, BookKey, records); err != nil {
 			return false, err
 		}
-		b.records = records
+		b.replaceLocked(records)
 		return true, nil
 	}()
 	if changed {
 		e.host.Publish(ctx)
 	}
 	return changed, err
+}
+
+// CommitDefaultsLocked adds defaults only to an untagged, newly started conversation. The caller
+// holds the profile write lock and settles its receipt against the profile, tag book and deletion ledger.
+// An ambiguous commit invalidates the cache rather than publishing an unconfirmed proposal.
+func (e Editor[P]) CommitDefaultsLocked(ctx context.Context, st platform.Store, machine, id string, tags []string, by string, save func(map[string]int64, Records) (bool, error)) error {
+	normalized, err := NormalizeTags(tags)
+	if err != nil {
+		return err
+	}
+	e.book.mu.Lock()
+	defer e.book.mu.Unlock()
+	var expected map[string]int64
+	var records Records
+	var groups []assistantwire.ConversationGroup
+	if settings.Conditional(st) {
+		p, err := e.read(ctx, st)
+		if err != nil {
+			return err
+		}
+		machine, err = e.target(ctx, p, machine, id)
+		if err != nil {
+			return err
+		}
+		expected, records, groups = p.expected, p.records, p.groups()
+	} else { // A legacy store cannot rename a group. Still refuse a known deletion.
+		if _, _, err := e.host.TagTarget(ctx, nil, nil, machine, id); err != nil {
+			return err
+		}
+		var profile P
+		if _, err := st.Setting(ctx, settings.ProfileKey, &profile); err != nil {
+			return err
+		}
+		saved, filters := e.host.GroupFields(profile)
+		groups = Groups(saved, filters)
+		records, err = readBook(ctx, st)
+		if err != nil {
+			return err
+		}
+	}
+	var write Records
+	if records[id] == nil && len(normalized) > 0 {
+		records.put(machine, id, OneGroup(nil, normalized, groups), by)
+		write = records
+	}
+	ack, err := save(expected, write)
+	switch {
+	case ack && err == nil:
+		e.book.replaceLocked(records)
+	case !ack && err != nil && write != nil && expected != nil:
+		// The transaction may still hold its write lock. A plain read could cache the pre-commit book.
+		e.book.invalidateLocked(expected[BookKey])
+	default:
+		// A confirmed receipt isn't a fresh read of membership; another manager may have renamed it.
+		e.book.replaceLocked(nil)
+	}
+	return err
 }
 
 // Drop cleans up after the tombstone is durable. DELETE may retry a conflict, and publishes when all cleanup is done.
@@ -138,7 +195,7 @@ func (e Editor[P]) Drop(ctx context.Context, id string) error {
 			delete(p.records, id)
 			return e.applyLocked(ctx, p, false, p.records)
 		}
-		e.book.records = p.records
+		e.book.replaceLocked(p.records)
 		return nil
 	}
 	records, err := readBook(ctx, st)
@@ -151,6 +208,6 @@ func (e Editor[P]) Drop(ctx context.Context, id string) error {
 			return err
 		}
 	}
-	e.book.records = records
+	e.book.replaceLocked(records)
 	return nil
 }

@@ -33,7 +33,7 @@ func groupCache(t *testing.T, s *Service) groupCacheState {
 	defer s.prefs.mu.Unlock()
 	var digest *int
 	if s.prefs.cached != nil {
-		digest = s.prefs.cached.attentionDigest
+		digest = s.prefs.cached.Value().attentionDigest
 	}
 	return groupCacheState{s.prefs.gen, s.prefs.at, g.JSON(t, s.prefs.cached), g.JSON(t, records), g.JSON(t, digest), loaded}
 }

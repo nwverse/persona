@@ -88,6 +88,25 @@ PR and exact Agent-owned `deploy_contains` wait can resume that Agent with a
 skipped-deployment result. Other parked tasks still follow normal supervisor
 routing. Unmatched events remain in the Inbox. This command sends no phone push.
 
+## Shared Web fonts
+
+A signed-in owner can inspect or preview the two shared Appearance choices. Supply a token file, never a token on the command line.
+The last command writes only the interface choice and verifies the returned value. A browser override still wins.
+
+```sh
+personad settings fonts --hub "$HUB" --token-file "$TOKEN_FILE"
+personad settings fonts --hub "$HUB" --token-file "$TOKEN_FILE" sans jetbrains
+personad settings fonts --hub "$HUB" --token-file "$TOKEN_FILE" --apply sans jetbrains
+```
+
+Keep the previous value from the output for rollback. Apply it to the same role, or choose `default` to reset it.
+Use `personad settings fonts -h` for available presets. Only `custom` takes a family name.
+
+In the default Assistant, use `persona_settings` with `action: "list", query: "web.fonts"`, then `get` on
+`web.fonts.sans` or `web.fonts.mono`. For example, `{"action":"set","key":"web.fonts.sans","value":{"preset":"jetbrains"}}`
+asks the owner to approve the shared change. The card expires if the choice has changed. Read it again before proposing another change.
+Use `scope: "device"` for per-device theme, language and text size. No device token is needed in an assistant conversation.
+
 ## Commands and exit codes
 
 ```

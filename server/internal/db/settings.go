@@ -432,6 +432,13 @@ func (d *DB) CompareSetting(ctx context.Context, key string, revision int64, val
 // ErrSettingRevisionConflict is returned by an error-only write when its expected revision is stale.
 var ErrSettingRevisionConflict = errors.New("setting revision conflict")
 
+// SettingsRollbackError means a revision transaction definitely did not commit. An adapter that
+// loses the result must not mark its own transport error as a rollback.
+type SettingsRollbackError struct{ Err error }
+
+func (e *SettingsRollbackError) Error() string { return e.Err.Error() }
+func (e *SettingsRollbackError) Unwrap() error { return e.Err }
+
 // SettingWithRevision decodes a manager setting and returns its monotonic row revision (0 and false when absent).
 func (d *DB) SettingWithRevision(ctx context.Context, key string, out any) (int64, bool, error) {
 	if d.sets == HubSet {
@@ -491,6 +498,20 @@ func (d *DB) CompareSettingsRevisions(ctx context.Context, expected map[string]i
 
 // after runs in the same transaction, and only if all revisions match. Its error also rolls back the settings.
 func (d *DB) compareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any, after func(pgx.Tx) error) (map[string]int64, bool, error) {
+	return d.settingsRevisionTransaction(ctx, expected, values, nil, after)
+}
+
+// Channel writers lock their receipts before their settings rows, including on cancellation.
+// Both hooks run inside the CAS transaction; a failed receipt or settings comparison rolls back both.
+func (d *DB) settingsRevisionTransaction(ctx context.Context, expected map[string]int64, values map[string]any, before, after func(pgx.Tx) error) (revs map[string]int64, saved bool, err error) {
+	// BeginTxFunc calls Commit only after the callback returns nil. Preserve the underlying cause,
+	// but never report rollback solely because that final call returned an error.
+	var committing bool
+	defer func() {
+		if err != nil && (!committing || commitRejected(err)) {
+			err = &SettingsRollbackError{Err: err}
+		}
+	}()
 	if d.sets == HubSet {
 		return nil, false, errors.New("compare settings revisions requires a manager database")
 	}
@@ -523,8 +544,13 @@ func (d *DB) compareSettingsRevisions(ctx context.Context, expected map[string]i
 		}
 	}
 	table, lease := d.settingsTable(), d.writerLease.Load()
-	revs := make(map[string]int64, len(keys))
-	err := pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+	revs = make(map[string]int64, len(keys))
+	err = pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if before != nil {
+			if err := before(tx); err != nil {
+				return err
+			}
+		}
 		if checkAbsent {
 			// PostgreSQL has no row to lock for a missing key. Only a read-only absence check needs this fence:
 			// inserts (including older binaries) take ROW EXCLUSIVE, and a checked *write* of a missing row
@@ -569,8 +595,11 @@ func (d *DB) compareSettingsRevisions(ctx context.Context, expected map[string]i
 			revs[key] = rev
 		}
 		if after != nil {
-			return after(tx)
+			if err := after(tx); err != nil {
+				return err
+			}
 		}
+		committing = true
 		return nil
 	})
 	if errors.Is(err, ErrSettingRevisionConflict) {
