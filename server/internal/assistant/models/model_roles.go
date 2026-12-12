@@ -275,6 +275,42 @@ func (c *Component) activeTiers(ctx context.Context, profile *ModelProfile, role
 	return profile, nil
 }
 
+// RolePolicy is the non-execution contract of one collaboration role: its read-only hard constraint, how work should
+// be delegated to it, and the permission mode its first candidate names as the role default.
+type RolePolicy struct {
+	Name           string
+	Readonly       bool
+	DelegationMode string
+	PermissionMode string
+}
+
+// RolePolicy returns the contract of a role by name or alias in the catalog a dispatch would use. An empty handle
+// names the effective default role when collaboration roles are enabled; with the experiment off an unnamed dispatch
+// uses the Agents binding rather than a role, so it has no role policy. An unknown role and a missing catalog are
+// (false, nil): the start itself names that failure.
+func (c *Component) RolePolicy(ctx context.Context, handle string) (RolePolicy, bool, error) {
+	profile, err := c.ActiveTiers(ctx)
+	if err != nil || profile == nil {
+		return RolePolicy{}, false, err
+	}
+	name := strings.TrimPrefix(strings.TrimSpace(handle), "@")
+	if name == "" {
+		if !c.collaborationRolesEnabled(ctx) {
+			return RolePolicy{}, false, nil
+		}
+		name = EffectiveDefaultRole(profile.Tiers, string(profile.DefaultRole))
+		if name == "" {
+			return RolePolicy{}, false, nil
+		}
+	}
+	own, ok := profile.LookupTier(name)
+	if !ok {
+		return RolePolicy{}, false, nil
+	}
+	tier := profile.Tiers[own]
+	return RolePolicy{Name: own, Readonly: tier.Readonly, DelegationMode: tier.Delegation(), PermissionMode: tier.PermissionMode}, true, nil
+}
+
 // RoleSnapshot enriches the live catalog with known model and effort defaults without probing nodes.
 func (c *Component) RoleSnapshot(ctx context.Context) (*ModelProfile, error) {
 	profile, err := c.ActiveTiers(ctx)
@@ -463,6 +499,9 @@ func (c *Component) editRole(ctx context.Context, catalog *liveRoleCatalog, id s
 		if input.Default != nil && *input.Default {
 			return i18n.Err("assistant-model_profiles.err_role_default_supervise")
 		}
+		if input.Readonly || strings.TrimSpace(input.DelegationMode) == assistantwire.DelegationModeAlways {
+			return i18n.Err("assistant-model_profiles.err_role_system_constraint", i18n.Args{"tier": SuperviseRole})
+		}
 		return c.saveSupervisionRole(ctx, catalog.supervision, input)
 	}
 	if input.Inherit {
@@ -510,13 +549,21 @@ func (c *Component) editRole(ctx context.Context, catalog *liveRoleCatalog, id s
 		if input.Aliases == nil {
 			tier.Aliases = previous.Aliases
 		}
-		if input.CandidatePolicy == "" {
+		if !input.candidatePolicySent {
 			tier.CandidatePolicy = previous.CandidatePolicy
+		}
+		if !input.delegationModeSent {
+			tier.DelegationMode = previous.DelegationMode
+		}
+		if !input.readonlySent {
+			tier.Readonly = previous.Readonly
 		}
 		tier.Balanced = tier.Balanced || keepBalanced(tier, *previous) // the role editor does not show balanced pools
 
 	}
-	if len(tier.Candidates) > 1 && tier.CandidatePolicy == "" && (previous == nil || len(previous.Candidates) < 2) {
+	// Older clients add candidates without a policy and expect the ordered fallback they always got. A client that
+	// sends the field (the Web editor always does) states its own choice, pace included.
+	if len(tier.Candidates) > 1 && tier.CandidatePolicy == "" && !input.candidatePolicySent && (previous == nil || len(previous.Candidates) < 2) {
 		tier.CandidatePolicy = CandidatePolicyOrdered
 	}
 	tiers[id] = tier

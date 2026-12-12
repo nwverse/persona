@@ -50,6 +50,50 @@ func (s *Service) toolTaskPlanFrom(ctx context.Context, machine, sessionID strin
 	return s.taskPlanFrom(ctx, machine, sessionID, args, nil)
 }
 
+// rolePolicyLookup caches one plan's role lookup, so several tasks naming the same role read the catalog once.
+type rolePolicyLookup struct {
+	policy models.RolePolicy
+	found  bool
+}
+
+// enforceReadonlyRole applies a read-only collaboration role's contract while the plan is made: a task that names a
+// write capability or permission mode is refused before a card exists, and one that names neither is locked to the
+// read-only capability. The same contract is enforced again at the start (models.resolveLaunch), so a catalog change
+// between the card and Start cannot widen it. A catalog read failure here is not made a plan failure: the start's
+// resolution reports it.
+func (s *Service) enforceReadonlyRole(ctx context.Context, t *PlanTask, cache map[string]rolePolicyLookup) error {
+	tier := strings.TrimSpace(t.Tier)
+	if tier == "" && !s.collaborationRolesEnabled(ctx) {
+		return nil
+	}
+	lookup, cached := cache[tier]
+	if !cached {
+		policy, found, err := s.models().RolePolicy(ctx, tier)
+		if err != nil {
+			return nil
+		}
+		lookup = rolePolicyLookup{policy: policy, found: found}
+		cache[tier] = lookup
+	}
+	if !lookup.found || !lookup.policy.Readonly {
+		return nil
+	}
+	if !t.Readonly {
+		if request := models.WriteIntent(t.Capability, t.Permission, ""); request != "" {
+			return i18n.Err("assistant-model_profiles.err_role_readonly_write", i18n.Args{
+				"tier": i18n.Verbatim(lookup.policy.Name), "request": i18n.Verbatim(request),
+			})
+		}
+	}
+	t.Tier = tier
+	t.Readonly = true
+	t.Capability = "readonly"
+	t.Permission = "plan"
+	planned := "plan"
+	t.CallerPermission = &planned
+	return nil
+}
+
 // taskPlanFrom is task_plan from sessionID: a conversation (scope nil), or the agent of the task leader's task in scope,
 // which plans workers beneath that task only and starts them at once (task_leader.go).
 func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, args json.RawMessage, scope *leaderScope) (result string, returnErr error) {
@@ -146,6 +190,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	reused := map[string]bool{}
 	modes := map[string]string{} // each computer's Claude Code default mode, read once for this plan
+	rolePolicies := map[string]rolePolicyLookup{}
 	quotaPreviews := make([]string, len(a.Tasks))
 	for i := range a.Tasks {
 		t := &a.Tasks[i]
@@ -159,6 +204,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		callerPermission := asked
 		t.CallerPermission = &callerPermission
+		if err := s.enforceReadonlyRole(ctx, t, rolePolicies); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		t.Continues, t.ContinuesWhy = strings.TrimSpace(t.Continues), clip(oneLine(t.ContinuesWhy), 300)
 		t.LauncherDefaultModel = false // the hub's: a tool call cannot import another start's native-default choice
 		t.StartPermission = ""
