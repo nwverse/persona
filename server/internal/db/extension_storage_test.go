@@ -23,7 +23,11 @@ func storageFixture(t *testing.T, d *DB, id string) (extension.Record, extension
 func storageFixtureAt(t *testing.T, d *DB, id string, at time.Time) (extension.Record, extension.StorageScope) {
 	t.Helper()
 	grant := &extension.StoragePermission{Patterns: []string{"state/*", "queue/*", "media/*"}, Queues: true, Blobs: true}
-	r := extension.Record{ID: id, Source: extension.SourceInstalled, Version: "1.0.0", Manifest: json.RawMessage(`{"id":"` + id + `"}`), Granted: extension.Permissions{Storage: grant}, Enabled: true, InstalledAt: at, UpdatedAt: at}
+	r := extension.Record{ID: id, Source: extension.SourceInstalled, Origin: "market:example/" + id, MarketKey: "fixture-key", Version: "1.0.0", Manifest: json.RawMessage(`{"id":"` + id + `"}`), Granted: extension.Permissions{Storage: grant}, Enabled: true, InstalledAt: at, UpdatedAt: at}
+	r.NewInstallation = true
+	if err := d.PrepareExtensionReinstall(t.Context(), &r); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.PutExtension(t.Context(), r); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +65,7 @@ func cleanupStorageFixture(t *testing.T, d *DB, ids ...string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		for _, id := range ids {
+			_, _ = d.pool.Exec(ctx, `DELETE FROM extension_retained_settings WHERE extension_key=$1`, id)
 			_, _ = d.pool.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE extension_key=$1`, id)
 			_, _ = d.pool.Exec(ctx, `DELETE FROM plugins WHERE id=$1`, id)
 		}
@@ -154,6 +159,22 @@ func TestStorageKeepDataRequiresAuthenticatedExplicitRestore(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].ID != retainedID {
 		t.Fatal(rows, err)
 	}
+	const replaceProvider = `UPDATE plugins SET market_key=$2,origin=$3,version=$4 WHERE id=$1`
+	for _, change := range []struct{ key, origin, version string }{
+		{"replacement", newRow.Origin, newRow.Version},
+		{newRow.MarketKey, "market:other/fixture-retained-store", newRow.Version},
+		{newRow.MarketKey, newRow.Origin, "2.0.0"},
+	} {
+		if _, err := d.pool.Exec(ctx, replaceProvider, row.ID, change.key, change.origin, change.version); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RestoreExtensionStorage(ctx, newScope, retainedID, requestID, fingerprint, fixtureInitial(), fixtureStorageUpdate("read")); !errors.Is(err, extension.ErrStorageScope) {
+			t.Fatalf("restored despite %+v: %v", change, err)
+		}
+	}
+	if _, err := d.pool.Exec(ctx, replaceProvider, row.ID, newRow.MarketKey, newRow.Origin, newRow.Version); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.RestoreExtensionStorage(ctx, newScope, retainedID, requestID, fingerprint, fixtureInitial(), fixtureStorageUpdate("read")); err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +197,42 @@ func TestStorageKeepDataRequiresAuthenticatedExplicitRestore(t *testing.T) {
 	}
 	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM extension_storage_spaces WHERE extension_key=$1`, row.ID).Scan(&count); err != nil || count != 0 {
 		t.Fatal("keep_data=0 left business records", count, err)
+	}
+}
+
+func TestStorageReinstallClaimsOnlyTheReviewedRetention(t *testing.T) {
+	database := open(t)
+	ctx := t.Context()
+	row, _ := storageFixture(t, database, "fixture-retained-cas")
+	cleanupStorageFixture(t, database, row.ID)
+	if err := database.DeleteExtensionRecordRetainingData(ctx, row, true); err != nil {
+		t.Fatal(err)
+	}
+	candidate := row
+	candidate.InstalledAt = row.InstalledAt.Add(time.Second)
+	if err := database.PutExtension(ctx, candidate); !errors.Is(err, extension.ErrIdentity) {
+		t.Fatalf("unreviewed retention: %v", err)
+	}
+	candidate.MarketKey = "different"
+	if err := database.PrepareExtensionReinstall(ctx, &candidate); !errors.Is(err, extension.ErrIdentity) {
+		t.Fatalf("changed signing key: %v", err)
+	}
+	candidate.MarketKey, candidate.Version = row.MarketKey, "1.1.0"
+	if err := database.PrepareExtensionReinstall(ctx, &candidate); err != nil {
+		t.Fatal(err)
+	}
+	replacement, _ := storageFixtureAt(t, database, row.ID, row.InstalledAt.Add(2*time.Second))
+	if err := database.DeleteExtensionRecordRetainingData(ctx, replacement, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.PutExtension(ctx, candidate); !errors.Is(err, extension.ErrIdentity) {
+		t.Fatalf("stale retention: %v", err)
+	}
+	if err := database.PrepareExtensionReinstall(ctx, &candidate); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.PutExtension(ctx, candidate); err != nil {
+		t.Fatal(err)
 	}
 }
 
