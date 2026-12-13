@@ -39,8 +39,11 @@ func TestWebBundlePrivilegedBackendProcess(t *testing.T) {
 						Type: "button", Title: "Open custom page", Action: &extension.UIAction{ID: "open", Push: &extension.Push{UI: "page"}},
 					}}}}}, nil
 				}
-				if method != "action" || p.Contribution != "page" || p.Platform != "web" || p.OwnerUIToken != "" {
+				if method != "action" || p.Contribution != "page" || p.OwnerUIToken != "" {
 					return nil, errors.New("unexpected bridge dispatch")
+				}
+				if p.Values["question"] == "viewer" {
+					return extension.ActionResult{Toast: p.Platform, View: &extension.View{State: string(p.ViewerDeviceID)}}, nil
 				}
 				return extension.ActionResult{Toast: p.Action, View: &extension.View{State: p.Values["question"]}}, nil
 			},
@@ -75,7 +78,8 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 		t.Fatal(err)
 	}
 	registerMachine(h, newMachine(h, MachineConfig{ID: "fixture-computer", Name: "Fixture computer"}))
-	ownerToken, device := randomToken(), randomToken()
+	ownerToken := randomToken()
+	device := "dev_" + hashToken(ownerToken)[:12]
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: device, Role: roleFull, Name: "Fixture device", Kind: "ios"}, hashToken(ownerToken)); err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +144,7 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 		}
 	}
 	addDev()
+	clientPlatform := ""
 	request := func(method, path string, body any) (int, string) {
 		t.Helper()
 		var data []byte
@@ -152,6 +157,8 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 		}
 		r.Header.Set("Authorization", "Bearer "+ownerToken)
 		r.Header.Set("Accept-Language", "en")
+		r.Header.Set(extwire.HeaderDevice, "dev_ffffffffffff")
+		r.Header.Set("X-Persona-Client", clientPlatform)
 		r.Header.Set(ManagerHeader, assistantwire.AssistantID)
 		resp, err := srv.Client().Do(r)
 		if err != nil {
@@ -221,6 +228,21 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 		}
 	}
 	valid := extwire.WebBundleActionRequest{WebBundleInstance: initial.Instance(), UserGesture: true, Payload: map[string]string{"question": "example input"}}
+	viewer := valid
+	viewer.Payload = map[string]string{"question": "viewer"}
+	checkViewer := func(query, platform, id string) {
+		t.Helper()
+		code, body := request(http.MethodPost, actionPath+"solve"+query, viewer)
+		var result extwire.WebBundleActionResponse
+		if code != http.StatusOK || json.Unmarshal([]byte(body), &result) != nil || result.Toast != platform || string(result.State) != id {
+			t.Fatalf("expected platform %q, viewer %q: %d %s", platform, id, code, body)
+		}
+	}
+	checkViewer("", "web", device)
+	clientPlatform = "android/1.0"
+	checkViewer("", "android", device)
+	checkViewer("?platform=ios", "ios", device)
+	clientPlatform = ""
 	for _, tc := range []struct {
 		name  string
 		alter func(*extwire.WebBundleActionRequest)
@@ -264,6 +286,7 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 	if personal {
 		browser := ownerToken
 		ownerToken = h.cfg.Token
+		checkViewer("", "web", "")
 		if code, body := request(http.MethodPost, actionPath+"solve", valid); code != http.StatusOK || !strings.Contains(body, `"toast":"solve"`) {
 			t.Fatalf("Hub token using the same personal grant: %d %s", code, body)
 		}

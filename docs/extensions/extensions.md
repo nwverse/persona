@@ -4182,7 +4182,9 @@ The host posts to `/api/v1/extensions/{id}/web-bundles/{page}/actions/{action}` 
 revision, page digest and backend artifact digest from the running instance, plus `user_gesture`, `confirmed`
 and `payload`. The manager checks the sealed tier and action contract and the Hub checks the live authorization.
 The manager admits up to eight requests per page in ten seconds. Requests and replies are bounded to 16 KiB.
-`ui.action` receives the page ID, action and payload as `values`. The guest promise resolves with the optional
+`ui.action` receives the page ID, action and payload as `values`. As on declarative pages, the host supplies the
+client platform (Web for older requests) and the authenticated viewing device ID when available. Neither comes
+from the guest payload. The guest promise resolves with the optional
 `toast` and `state` strings from the result, or `false` on refusal. A change to the verified backend retires
 the dependent privileged grants. With unchanged consent, the next open gets a fresh grant for the new artifact.
 
