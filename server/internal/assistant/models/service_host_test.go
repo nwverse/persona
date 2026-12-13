@@ -1537,9 +1537,9 @@ func externalPickFixture(t *testing.T) (*Component, *serviceHost, proto.Launcher
 	return s, f, l
 }
 
-// providerReadFailureStore is the root's (models_read_failure_test): only managed-provider reads fail; writes and
-// unrelated settings remain available. A selected read fails once, so an unchecked reread can appear healthy again.
-// The root's recover is in host_m8_test.go, beside the tests that call it.
+// providerReadFailureStore is the root's providerReadFaults with its store (models_read_failure_test): only
+// managed-provider reads fail; writes and unrelated settings remain available. A selected read fails once, so an
+// unchecked reread can appear healthy again. The root's recover is in host_m8_test.go, beside the tests that call it.
 type providerReadFailureStore struct {
 	*platformtest.MemStore
 	faultMu           sync.Mutex
