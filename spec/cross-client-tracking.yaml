@@ -2021,6 +2021,10 @@ items:
         - harmony/entry/src/main/ets/core/XiaoYiInteractiveCardState.ts
         - harmony/entry/src/main/ets/core/DelegateDecisions.ts
         - harmony/tests/wave27b-secrets-diff-delegate.test.mjs
+        - harmony/entry/src/main/ets/components/Conversation.ets
+        - harmony/entry/src/main/ets/components/InteractionHistoryPage.ets
+        - harmony/entry/src/main/ets/models/InteractionHistory.ets
+        - harmony/tests/interaction-history.test.mjs
         - harmony/tests/interaction-decision.test.mjs
         - harmony/tests/agent-decision-queue.test.mjs
         - harmony/tests/wave34c-xiaoyi2-lockscreen-liveform.test.mjs

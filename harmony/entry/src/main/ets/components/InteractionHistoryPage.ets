@@ -3,7 +3,7 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { ComposeListItemV2, ContentItemV2 } from '@kit.ArkUI';
 import { ClientModel } from '../models/ClientModel';
-import { InteractionHistoryEntry, InteractionHistoryModel } from '../models/InteractionHistory';
+import { InteractionHistoryEntry, InteractionHistoryModel, ReanswerSession } from '../models/InteractionHistory';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
 import { ReanswerSheet } from './DelegateViews';
 import type { DelegatedAnswer } from '../core/DelegateDecisions';
@@ -23,9 +23,7 @@ export struct InteractionHistoryPage {
   @Local history: InteractionHistoryModel = new InteractionHistoryModel();
   @Local inspectorOpen: boolean = false;
   @Local private reanswerOpen: boolean = false;
-  @Local private reanswerTarget: DelegatedAnswer | undefined = undefined;
-  @Local private reanswerBusy: boolean = false;
-  @Local private reanswerError: string = '';
+  @Local private reanswerTarget: ReanswerSession | undefined = undefined;
   @Local private env: NativeEnvironment = nativeEnvironment;
   private contextIdentity: string = '';
 
@@ -77,18 +75,11 @@ export struct InteractionHistoryPage {
     return parseDelegatedHistory([env], this.model.profile.id, entry.manager || this.model.profile.manager)[0];
   }
 
-  private async submitReanswer(changed: Record<string, string>): Promise<void> {
-    if (!this.reanswerTarget || this.reanswerBusy) return;
-    this.reanswerBusy = true;
-    this.reanswerError = '';
-    const err = await this.model.reanswerDelegated(this.reanswerTarget, changed);
-    this.reanswerBusy = false;
-    if (err) {
-      this.reanswerError = err;
-      return;
-    }
+  private async submitReanswer(session: ReanswerSession, changed: Record<string, string>): Promise<void> {
+    const current = (): boolean => this.active && this.reanswerOpen && this.reanswerTarget === session &&
+      session.matches(this.model);
+    if (!await session.submit(changed, current) || !current()) return;
     this.reanswerOpen = false;
-    this.reanswerTarget = undefined;
     try {
       this.getUIContext().getPromptAction().showToast({ message: tr('delegate_sent_toast') });
     } catch (_) {}
@@ -164,17 +155,19 @@ export struct InteractionHistoryPage {
     }.onClick(() => this.openEntry(entry)).id('interaction.history.' + entry.request.id)
   }
 
+  @Builder reanswerEditor(session: ReanswerSession) {
+    ReanswerSheet({
+      answer: session.answer,
+      reanswered: this.model.reansweredFor(session.answer.id),
+      busy: session.busy,
+      errorKey: session.error,
+      onSubmit: (changed: Record<string, string>) => { void this.submitReanswer(session, changed); },
+      onCancel: () => { if (this.reanswerTarget === session) this.reanswerOpen = false; }
+    })
+  }
+
   @Builder reanswerSheetContent() {
-    if (this.reanswerTarget) {
-      ReanswerSheet({
-        answer: this.reanswerTarget,
-        reanswered: this.model.reansweredFor(this.reanswerTarget.id),
-        busy: this.reanswerBusy,
-        errorKey: this.reanswerError,
-        onSubmit: (changed: Record<string, string>) => { void this.submitReanswer(changed); },
-        onCancel: () => { this.reanswerOpen = false; }
-      })
-    }
+    if (this.reanswerTarget) this.reanswerEditor(this.reanswerTarget)
   }
 
   private entryKey(entry: InteractionHistoryEntry): string {
@@ -219,8 +212,7 @@ export struct InteractionHistoryPage {
                 .onClick(() => {
                   const delegated = this.delegatedForEntry(entry);
                   if (!delegated) return;
-                  this.reanswerTarget = delegated;
-                  this.reanswerError = '';
+                  this.reanswerTarget = new ReanswerSession(this.model, delegated);
                   this.inspectorOpen = false;
                   this.reanswerOpen = true;
                 })
@@ -267,9 +259,7 @@ export struct InteractionHistoryPage {
           height: SheetSize.LARGE,
           showClose: true,
           onDisappear: () => {
-            this.reanswerTarget = undefined;
-            this.reanswerError = '';
-            this.reanswerBusy = false;
+            if (!this.reanswerOpen) this.reanswerTarget = undefined;
           }
         })
     }.width('100%').height('100%')

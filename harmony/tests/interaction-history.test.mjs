@@ -179,3 +179,64 @@ test('request failures and malformed history envelopes become safe page errors',
   assert.equal(malformed.history.error, 'failed');
   assert.deepEqual(malformed.history.rows, []);
 });
+
+test('an open reanswer sheet owns its answer while closing, and stale confirmations do not reach a new sheet', async () => {
+  const { ReanswerSession } = await import('../entry/src/main/ets/models/InteractionHistory.ets');
+  const { client, state } = fixture(() => ({}));
+  const answer = { id: 'layout', machineId: 'm1', sessionId: 's1', manager: 'work', reanswerable: true };
+  const changes = { 'Layout?': 'Board' };
+  let finish, calls = 0;
+  client.reanswerDelegated = async (target, edits) => {
+    assert.equal(target, answer);
+    assert.deepEqual(edits, changes);
+    calls++;
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const first = new ReanswerSession(client, answer);
+  assert.equal(first.matches({ ...client }), false);
+  let active = first;
+  const current = () => active === first;
+  const sent = first.submit(changes, current);
+  assert.equal(first.busy, true);
+  assert.equal(await first.submit(changes, current), false);
+  assert.equal(calls, 1);
+  active = new ReanswerSession(client, answer);
+  finish('');
+  assert.equal(await sent, false);
+  assert.equal(first.answer.id, 'layout');
+  assert.equal(active.busy, false);
+  assert.equal(active.error, '');
+  assert.equal(await first.submit(changes, current), false);
+  state.selected = session('s2');
+  assert.equal(await active.submit(changes, () => true), false);
+  state.selected = session();
+  state.scope = 'other';
+  assert.equal(await active.submit(changes, () => true), false);
+  assert.equal(calls, 1);
+});
+
+test('a failed reanswer leaves the same form retryable and success keeps its binding through dismissal', async () => {
+  const { ReanswerSession } = await import('../entry/src/main/ets/models/InteractionHistory.ets');
+  const { client } = fixture(() => ({}));
+  let attempts = 0;
+  client.reanswerDelegated = async () => ++attempts === 1 ? 'Retry' : '';
+  const sheet = new ReanswerSession(client, { id: 'q', machineId: 'm1', sessionId: 's1', manager: 'work', reanswerable: true });
+  assert.equal(await sheet.submit({ Q: 'A' }, () => true), false);
+  assert.equal(sheet.error, 'Retry');
+  assert.equal(sheet.busy, false);
+  assert.equal(await sheet.submit({ Q: 'A' }, () => true), true);
+  assert.equal(sheet.answer.id, 'q');
+  assert.equal(sheet.error, '');
+  assert.equal(await sheet.submit({ Q: 'A' }, () => true), false);
+  assert.equal(attempts, 2);
+});
+
+test('live and historical reanswer builders read a bound answer during the closing animation', () => {
+  for (const page of ['Conversation', 'InteractionHistoryPage']) {
+    const src = readFileSync(new URL('../entry/src/main/ets/components/' + page + '.ets', import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /reansweredFor\(this\.reanswerTarget\.id\)/);
+    assert.match(src, /@Builder reanswerEditor\(session: ReanswerSession\)/);
+    assert.match(src, /reansweredFor\(session\.answer\.id\)/);
+    assert.match(src, /this\.reanswerTarget === session/);
+  }
+});
