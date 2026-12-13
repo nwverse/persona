@@ -72,7 +72,7 @@ var avatarTones = []avatarTone{
 var avatarAsking = []string{"tilt", "thinking"}
 
 // avatarLeadEnds are what ends a reply's first sentence.
-const avatarLeadEnds = ".!?。！？…\n"
+const avatarLeadEnds = ".!?。！？…\n" // i18n-ignore: CJK sentence-end punctuation for tone detection, not UI text
 
 // avatarLead is text's opening: its first sentence with what ends it, at most avatarLeadMost runes, trimmed.
 func avatarLead(text string) string {
@@ -124,6 +124,7 @@ func avatarExpressionFor(text string, declared []string) string {
 		}
 		return firstDeclared(tone.names, declared)
 	}
+	// i18n-ignore: full-width question mark for tone detection, not UI text
 	if strings.HasSuffix(lead, "?") || strings.HasSuffix(lead, "？") {
 		return firstDeclared(avatarAsking, declared)
 	}
