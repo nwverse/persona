@@ -104,6 +104,19 @@ class JToastState {
 @Composable
 fun rememberToastState(): JToastState = remember { JToastState() }
 
+class SheetToastHosts {
+    private val hosts = mutableListOf<JToastState>()
+
+    internal fun attach(host: JToastState) { hosts.add(host) }
+    internal fun detach(host: JToastState) { hosts.remove(host) }
+
+    fun show(notice: FeedbackNotice, window: JToastState) {
+        (hosts.lastOrNull() ?: window).show(notice)
+    }
+}
+
+val LocalSheetToastHosts = staticCompositionLocalOf<SheetToastHosts?> { null }
+
 /** The list column that can host the window's toast at its bottom. */
 @Stable
 class ToastDockState {
