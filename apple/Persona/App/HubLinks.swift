@@ -97,6 +97,7 @@ final class HubLink: Identifiable {
         questionReads = pairings.isEmpty ? nil : ChatQuestionReads { [weak self] in self?.api }
     }
     #endif
+    var assistantModelPanels = AssistantModelPanelStore()
     /// Where requests go when the socket has not picked a hub yet: the group's first hub.
     @ObservationIgnored var fallback: ServerConfig
     @ObservationIgnored let snapshotRefresh = CoalescedRefresh()
@@ -143,6 +144,11 @@ final class HubLink: Identifiable {
         c.sessionsPageCounts = features.contains("sessions_page_counts")
         c.sessionsHierarchy = features.contains(ChildSessions.feature)
         c.sessionsCrossMachineHierarchy = features.contains(ChildSessions.crossMachineFeature)
+        c.onIncompatibility = { [weak live] compat, message in
+            Task { @MainActor in
+                live?.reportHTTPIncompatibility(compat, message: message)
+            }
+        }
         #if DEBUG
         c.transport = transportForTests
         #endif

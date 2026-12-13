@@ -55,8 +55,6 @@ data class AssistantSnapshot(
     val conversationOrder: List<String>? = null,
     /** Exact tag-filter entries/order; unsupported on a hub that omitted the field, automatic when its entries are null. */
     val conversationTagFilters: ConversationTagFilters = ConversationTagFilters.Unsupported,
-    /** Unified To-dos & Tasks flag (`todos_v2` on `GET /api/v1/assistant`, #14538); null when omitted by an older hub. */
-    val todosV2: Boolean? = null,
     /** Chat timeline highlights flag (`timeline_highlights` on `GET /api/v1/assistant`, #18813); null when omitted by an older hub. */
     val timelineHighlights: Boolean? = null,
     /** Agents Highlights tab flag (`agents_highlights` on `GET /api/v1/assistant`, #18803); null when omitted by an older hub. */
@@ -69,6 +67,13 @@ data class AssistantSnapshot(
     val collaborationRoles: Boolean? = null,
     /** Assistant-scoped Tasks Kernel preference. Absent on older assistants. */
     val tasksKernel: Boolean? = null,
+    /**
+     * Ordered ordinary pinned conversations for this manager (newest first, #31269).
+     * Independent of direction `leaders` and `preferences.pins.sessions`.
+     */
+    val conversationPins: List<ConversationPin> = emptyList(),
+    /** True only when the live hub and selected manager advertise `conversation_pins_supported: true` (#31269). */
+    val conversationPinsSupported: Boolean = false,
 ) {
     /**
      * What each current leader's row shows (the tree's `running` and `counts.needs_you`, #4352, #6626), by conversation
@@ -81,8 +86,6 @@ data class AssistantSnapshot(
     fun externalDirection(id: String): ExternalDirection? =
         if (directionTree != null) directionTree.direction(id)?.external else externalDirections[id]
 
-    /** Effective unified To-dos & Tasks mode; absent/null on older hubs safely degrades to false. */
-    val todosV2Enabled: Boolean get() = todosV2 == true
     val tasksKernelEnabled: Boolean get() = tasksKernel == true
     /** Effective chat timeline highlights mode; absent/null on older hubs safely degrades to false. */
     val timelineHighlightsEnabled: Boolean get() = timelineHighlights == true
@@ -115,7 +118,9 @@ interface AssistantRepository {
     suspend fun conversationTagFiltersUpdater(): suspend (ConversationTagFilters) -> Unit = {
         updateConversationTagFilters(it)
     }
-    /** Apply confirmed Labs flags from `GET`/`PUT /api/v1/assistant` to the matching assistant snapshot immediately. */
+    /** Capture the selected assistant for optimistic ordinary-pin updates and failure rollback. */
+    suspend fun conversationPinsUpdater(): suspend (List<ConversationPin>) -> Unit = {}
+    /** Apply confirmed assistant settings from `GET`/`PUT /api/v1/assistant` to the matching assistant snapshot immediately. */
     suspend fun applyAssistantConfig(owner: String, config: AssistantConfig) {}
     /**
      * Stage an archive or unarchive intent for [session] on the currently selected assistant, returning a completion
