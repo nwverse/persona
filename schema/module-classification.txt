@@ -54,6 +54,9 @@ module second-opinion
 module web-publishing
 
 # Module roots and independently packaged standard extensions.
+go server/extensions/cache-monitor cache-monitor
+go server/extensions/office/... office
+go server/extensions/second-opinion second-opinion
 go server/extensions/weekly-review weekly-review
 go server/internal/modules/*/... *
 go server/internal/modules/all core
@@ -74,6 +77,7 @@ go server/cmd/persona-manager core
 go server/cmd/persona-node core
 go server/cmd/persona-projects core
 go server/cmd/personad core
+go server/cmd/second-opinion second-opinion
 go server/cmd/weekly-review weekly-review
 go server/internal/acceptloop core
 go server/internal/agentprompt core
@@ -234,6 +238,7 @@ go server/internal/assistant/infotag core
 go server/internal/assistant/infotagwait core
 go server/internal/assistant/instprep core
 go server/internal/assistant/instprep/integration core
+go server/internal/assistant/integrationscompat core
 go server/internal/assistant/inturn core
 go server/internal/assistant/isolatedreview core
 go server/internal/assistant/kblark core
@@ -260,6 +265,7 @@ go server/internal/assistant/infotagcap core
 go server/internal/assistant/integrationcatalog core
 go server/internal/assistant/integrationcatalog/integration core
 go server/internal/assistant/lifecycle core
+go server/internal/assistant/limitwait core
 go server/internal/assistant/linkroles core
 go server/internal/assistant/livecalls core
 go server/internal/assistant/livesnapshot core
@@ -540,6 +546,9 @@ go server/internal/host core
 go server/internal/hub core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
+go server/internal/hub/federation core
+go server/internal/hub/httpauth core
+go server/internal/hub/publicshare core
 go server/internal/hub/transcripttext core
 go server/internal/hubcli core
 go server/internal/hubclient core
@@ -588,12 +597,14 @@ go server/internal/node core
 go server/internal/node/clipshare core
 go server/internal/node/diskmap core
 go server/internal/node/engineport core
+go server/internal/node/hookreceipt core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
 go server/internal/node/iphoneport core
 go server/internal/node/larkgateport core
 go server/internal/node/machdiag core
 go server/internal/node/managedworkspace core
+go server/internal/node/mcpcatalog core
 go server/internal/node/nodekit core
 go server/internal/node/readonlyguard core
 go server/internal/node/runtimeextras core
@@ -629,6 +640,7 @@ go server/internal/proxyproto core
 go server/internal/publicpage core
 go server/internal/pushcrypto core
 go server/internal/quota core
+go server/internal/quotacli core
 go server/internal/readonlycmd core
 go server/internal/recordingcli core
 go server/internal/recordingwire core
@@ -675,6 +687,7 @@ go server/internal/testkit core
 go server/internal/textfmt core
 go server/internal/textlang core
 go server/internal/tmux core
+go server/internal/todocli core
 go server/internal/tokenuse core
 go server/internal/toolcli core
 go server/internal/toolfold core
@@ -709,6 +722,7 @@ go server/scripts/transcribelive voice
 go server/internal/lark lark
 go server/internal/screen core
 go server/internal/protectedapps computer-use
+go server/internal/node/orcahost/... engines-extra
 go server/internal/orcart/... engines-extra
 
 # --- Apple ------------------------------------------------------------------------------------------------------
