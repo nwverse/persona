@@ -67,11 +67,12 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "shortcuts-all", "shortcuts-terminal", ...[...SHORTCUTS, ...LOCAL_SHORTCUTS].map((shortcut) => `shortcut-${shortcut.id}`),
   ]],
   ["labs", { category: "labs" }, [
-    "labs", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
+    "labs", "health-workspace-lab", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
     "configuration-assistant-timeline-highlights-timeline_highlights",
     "configuration-assistant-collaboration-roles-collaboration_roles",
     "configuration-assistant-agents-highlights-agents_highlights",
     "configuration-kb-topic-tree-topic_tree",
+    "configuration-assistant-health-strength-atlas-health_strength_atlas",
     "configuration-assistant-worktree-build-cache-worktree_build_cache", "configuration-terminal-renderer",
     "configuration-terminal-local-output-local_output",
     "configuration-sidebar-derived-nav-derived_nav",

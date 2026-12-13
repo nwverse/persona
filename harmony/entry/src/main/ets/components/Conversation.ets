@@ -189,9 +189,10 @@ import { ChatEdgeScrubOverlay } from './ChatEdgeScrubOverlay';
 import { ImportantTurnsSheet } from './ImportantTurnsSheet';
 import type { HighlightTurnItem } from '../core/TimelineHighlights';
 import { TimelineHighlightsStore, type HighlightJumpHost } from '../models/TimelineHighlightsStore';
+import { composerQueueRow, RelayDelivery, relayDeliveryKey } from '../models/RelayDelivery';
 import { canMutateQueueIndex, extractComposerQueue, mergeQueuedTakeBackDraft, queueKeepSwapped, queueKeepWithout } from '../core/ComposerQueue';
 import type { ComposerQueueState } from '../core/ComposerQueue';
-import { ComposerTopStrip } from './ComposerTopStrip';
+import { ComposerTopStrip, showRelayNotice } from './ComposerTopStrip';
 import { isVerifiedStarSource } from '../core/StarredMessages';
 import type { StarredSnapshot, StarredSource } from '../core/StarredMessages';
 import { starredStore, StarredStore } from '../models/StarredStore';
@@ -1510,6 +1511,7 @@ export struct Conversation {
   @Local composerFrameWidth: number = 0;
   @Local composerFrameHeight: number = 0;
   @Local private queueSendNowTarget: string = '';
+  @Local private relayDelivery: RelayDelivery = new RelayDelivery();
   @Local private starred: StarredStore = starredStore;
   @Local decisionPager: DecisionPager = new DecisionPager();
   @Local questions: QuestionWorkspace = new QuestionWorkspace();
@@ -3362,6 +3364,7 @@ export struct Conversation {
   }
   aboutToDisappear(): void {
     this.highlightsStore.dispose();
+    this.relayDelivery.invalidate();
     this.reanswerOpen = false;
     this.setComposerTextInputFocus(false, false);
     this.setComposerTextInputFocus(true, false);
@@ -4031,15 +4034,15 @@ export struct Conversation {
       }
     })
   }
-  @Builder workImages(message: ChatMessage, step: ToolInspectionStep) {
-    ForEach(step.images.slice(), (item: TranscriptItem) => {
+  @Builder workImages(message: ChatMessage, step: ToolInspectionStep, thumbnail?: TranscriptItem) {
+    ForEach(thumbnail ? [thumbnail] : step.images.slice(), (item: TranscriptItem) => {
       TranscriptImage({ model: this.model, itemId: item.id, active: this.active && message.ownerTarget === this.model.target(),
         sourceKey: this.imageKey(message, 'tool', item.id), galleryEntries: this.imageGallery,
         galleryIndex: this.imageIndex(message, 'tool', item.id),
-        maximumThumbnailWidth: Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
-        maximumThumbnailHeight: Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
-        sourceMachine: transcriptItemSourceMachine(item),
-        imageVersion: transcriptItemImageVersion(item),
+        maximumThumbnailWidth: thumbnail ? Tokens.toolThumbnailWidth : Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
+        maximumThumbnailHeight: thumbnail ? Tokens.toolThumbnailHeight : Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
+        fillTile: !!thumbnail, tileRadius: thumbnail ? Tokens.radiusBadge : -1, hideCornerBadge: !!thumbnail, label: thumbnail ? tr('image') : '',
+        sourceMachine: transcriptItemSourceMachine(item), imageVersion: transcriptItemImageVersion(item),
         onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
         onAskPersonaText:(text: string) => this.insertTextIntoDraft(text), onQuoteText:(text: string) => this.quoteTextFromImage(text),
         onCreateTodoText:(text: string): Promise<void> => this.createTodoFromSelection(text) })
@@ -4096,7 +4099,7 @@ export struct Conversation {
           beautifulStyle: this.model.style === 'beautiful',
           batch:entry.item.workBatch, batched:entry.item.message!.work!.inspectionSteps.length > inlineWorkLimit, continuation:entry.item.continuation, joinsNext:entry.item.joinsNext, liveSummary:entry.item.message!.liveSummary, providerRetry:entry.item.message!.providerRetry, expanded: entry.item.continuation || (entry.item.soleProcessGroup ? !this.closedSoloGroups.includes(entry.item.message!.id) : this.expanded.includes(entry.item.message!.id)),
           hold: (change: () => void): void => this.holdWorkReading(change),
-          images: (step: ToolInspectionStep): void => this.workImages(entry.item.message!, step),
+          images: (step: ToolInspectionStep, thumbnail?: TranscriptItem): void => this.workImages(entry.item.message!, step, thumbnail),
           ready: this.workReady, active: this.active, onToggle: () => {
             const message = entry.item.message!;
             if (!entry.item.soleProcessGroup) { this.toggleWork(message); return; }
@@ -5855,18 +5858,14 @@ export struct Conversation {
       .onAreaChange(() => this.measurePageSheet())
   }
   @Computed get composerQueueState(): ComposerQueueState {
-    const selected = this.model.selected;
-    if (!selected || !selected.id) return extractComposerQueue({});
-    const targetSession = selected.session || selected.id;
-    const pool = selected.kind === 'conversation' ? this.model.conversations : this.model.sessions;
-    const matched = pool.find((row: ResourceRow) =>
-      (row.session || row.id) === targetSession &&
-      (!selected.machine || row.machine === selected.machine) &&
-      (!selected.manager || row.manager === selected.manager)
-    );
-    const source = matched || selected;
-    return extractComposerQueue(source.data());
+    if (!this.model.selected.id) return extractComposerQueue({});
+    return extractComposerQueue(composerQueueRow(this.model).readData());
   }
+
+  @Computed get relayKey(): string { return this.composerAvailable() ? relayDeliveryKey(this.model) : ''; }
+  @Monitor('active', 'model', 'model.connected', 'model.selected', 'model.profile', 'model.viewerRole')
+  relayDestinationChanged(): void { this.relayDelivery.rebind(this.model, this.active); }
+
   @Computed get composerSuggestions(): ComposerSuggestionChip[] {
     if (!this.active || !this.composerAvailable() || this.model.draftLoading || !!this.model.draft.trim() ||
       this.sending || !!this.model.decision || this.model.canStop() || this.model.assistantReplyWorking()) {
@@ -6364,6 +6363,13 @@ export struct Conversation {
       if (this.composerQueueState.items.length > 0) {
         ComposerTopStrip({
           queue: this.composerQueueState,
+          relayKey: this.relayKey,
+          delivering: this.relayDelivery.busy(this.relayKey),
+          onDeliverRelays: (key: string) => {
+            const owner = this.model;
+            void this.relayDelivery.deliver(owner, key,
+              (): boolean => owner === this.model && this.sendCurrent() && !this.viewingHistory, showRelayNotice);
+          },
           busy: this.queueSendNowTarget !== '' && this.queueSendNowTarget === this.queueSendNowKey(),
           onSendNow: () => { void this.sendQueuedNow(); },
           onEditQueued: (index: number) => { void this.mutateQueued(index, 'edit'); },

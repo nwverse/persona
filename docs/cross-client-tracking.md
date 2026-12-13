@@ -24,7 +24,7 @@
 | [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `gap` |
 | [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [subscription-quota-account-label](#subscription-quota-account-label) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
-| [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
@@ -64,8 +64,8 @@
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `n/a` |
 | [model-switch-all](#model-switch-all) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `n/a` |
 | [model-pick-pin](#model-pick-pin) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `n/a` |
-| [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
-| [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
+| [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `experiment` |
+| [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `experiment` |
 | [question-option-previews](#question-option-previews) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `experiment` |
 | [published-pages-owner-device-enrollment](#published-pages-owner-device-enrollment) | `P2` | `sync-fix` | `shipped` | `shipped` | `gap` | `n/a` | `gap` |
 | [meeting-bot-attendance-switch](#meeting-bot-attendance-switch) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
@@ -183,17 +183,17 @@
    - Offer an owner-controlled Deliver now action for quiet and deferred relays without a throwaway message.
    - Parse both quiet and deferred sender labels and distinguish queue admission from execution.
 2. **Impact**: Owners can release quiet relays while preserving sender provenance and non-interrupting delivery.
-3. **Rollout**: Web action beside the existing queue summary; existing wake defaults stay unchanged. Native queue-strip controls remain follow-up work under issue 28393.
+3. **Rollout**: Web and HarmonyOS offer delivery beside the queue. Wake defaults stay unchanged. iOS and Android remain follow-up work.
 4. **Client status**:
    - **Server** (`experiment`): Owner-only endpoint atomically promotes kept rows and cancels deadlines; race-tested admission, rollback, reservations, and restart recovery pass. Not deployed.
    - **Web** (`experiment`): Guarded queue action and three-language feedback; 217 focused tests, production build, first-screen budget, and isolated light/dark narrow-screen checks pass. Two unrelated full-suite failures reproduce on the base.
    - **iOS** (`gap`): Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
    - **Android** (`gap`): Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
-   - **Harmony** (`gap`): No corresponding queue-strip action yet; the shared owner endpoint is available.
+   - **Harmony** (`experiment`): Owners can deliver quiet and deferred messages from the queue. The client reports admission and waits for the Hub to update the rows.
 5. **Exit bar**: Verify and ship the server and Web action, then add native queue-strip parity or record a product decision.
 6. **Evidence**:
-   - Issues: [#28393](https://github.com/nwverse/persona/issues/28393)
-   - Paths: `server/internal/assistantwire/relays_deliver.go`, `server/internal/assistant/keptwatch/deliver.go`, `web/src/views/chat/QueuePanel.tsx`, `docs/assistant/quiet-relay-delivery.md`
+   - Issues: [#28393](https://github.com/nwverse/persona/issues/28393), [#30926](https://github.com/nwverse/persona/issues/30926)
+   - Paths: `server/internal/assistantwire/relays_deliver.go`, `server/internal/assistant/keptwatch/deliver.go`, `web/src/views/chat/QueuePanel.tsx`, `docs/assistant/quiet-relay-delivery.md`, `harmony/entry/src/main/ets/components/ComposerTopStrip.ets`, `harmony/entry/src/main/ets/models/RelayDelivery.ets`, `harmony/tests/composer-queue-craft.test.mjs`
 
 ### park-watch-auto-approve
 
@@ -418,7 +418,7 @@
 5. **Exit bar**: Native clients scope integration reads and writes to the assistant, preserve drafts on `expected_revision` conflicts, and consume the Server projection contract.
 6. **Evidence**:
    - Issues: [#14802](https://github.com/nwverse/persona/issues/14802), [#22476](https://github.com/nwverse/persona/issues/22476), [#18024](https://github.com/nwverse/persona/issues/18024), [#28451](https://github.com/nwverse/persona/issues/28451)
-   - Paths: `server/internal/assistant/integrations_compat.go`, `server/internal/assistant/capability_routes.go`, `server/internal/assistant/channels_revision_test.go`, `server/internal/extmgr/extension_compat.go`, `web/src/lib/integrations-projection.ts`, `web/src/lib/extensions.ts`, `web/src/lib/channels.ts`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsClient.swift`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsStore.swift`, `apple/Persona/Features/Integrations/IntegrationsAdapter.swift`, `apple/Persona/Features/Integrations/IntegrationsView.swift`, `apple/Persona/Features/Integrations/IntegrationDetailView.swift`, `apple/Persona/Features/Integrations/IntegrationEditorSheet.swift`, `apple/Persona/Views/Settings/ChannelsModel.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/LabsState.kt`, `harmony/entry/src/main/ets/core/IntegrationsV2.ts`, `harmony/entry/src/main/ets/components/IntegrationsV2Page.ets`, `harmony/entry/src/main/ets/models/ManagementModel.ets`, `harmony/entry/src/main/ets/components/LabsSettingsPage.ets`, `harmony/entry/src/main/ets/components/SettingsPage.ets`
+   - Paths: `server/internal/assistant/integrationscompat/integrations_compat.go`, `server/internal/assistant/capability_routes.go`, `server/internal/assistant/channels_revision_test.go`, `server/internal/extmgr/extension_compat.go`, `web/src/lib/integrations-projection.ts`, `web/src/lib/extensions.ts`, `web/src/lib/channels.ts`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsClient.swift`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsStore.swift`, `apple/Persona/Features/Integrations/IntegrationsAdapter.swift`, `apple/Persona/Features/Integrations/IntegrationsView.swift`, `apple/Persona/Features/Integrations/IntegrationDetailView.swift`, `apple/Persona/Features/Integrations/IntegrationEditorSheet.swift`, `apple/Persona/Views/Settings/ChannelsModel.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/LabsState.kt`, `harmony/entry/src/main/ets/core/IntegrationsV2.ts`, `harmony/entry/src/main/ets/components/IntegrationsV2Page.ets`, `harmony/entry/src/main/ets/models/ManagementModel.ets`, `harmony/entry/src/main/ets/components/LabsSettingsPage.ets`, `harmony/entry/src/main/ets/components/SettingsPage.ets`
 
 ### counts-view
 
@@ -1019,11 +1019,11 @@
    - **Web** (`shipped`): `web/src/sharing/SharingDialog.tsx`, `web/src/sharing/model.ts`, the menu layout (`web/src/views/agent-menu-layout.ts`), and Settings › Hub › Sharing links (#26515). Share defaults to the `⋯` menu (including old-hub/fallback headers, #30772) unless explicitly pinned in Interface Layout.
    - **iOS** (`shipped`): `AgentSharingSheet`, `AgentSharingModel`, `AssistantTopBar`, `ChatView`, `AgentActionMenu`, and Settings › Hub › Sharing links (`SharingSiteSettingsView`) (#26838, #26899). On a phone's drawer bar (the Tab Bar and Sidebar layouts) a Persona conversation has no header Share button (#29040); the Share entry is still in the conversation's top area, as the title menu's first item. Agent sessions have no standalone top-bar Share button and open Share from the `⋯` menu (`agent-share`, #30772).
    - **Android** (`gap`): `AgentShareSheet` still follows the earlier flow (#26554).
-   - **Harmony** (`gap`): `AgentSharingSheet.ets` still follows the earlier flow (#26555).
+   - **Harmony** (`experiment`): One sheet checks links, catalog and sharing address on open. Settings and the sheet offer address setup. Persona has a header shortcut when space permits and Agent defaults to More per #30772. See #26769 for default and private sharing addresses.
 5. **Exit bar**: Every client opens one Share sheet from the conversation header that lists missing prerequisites with their fixes, sets the sharing address, shows links with Stop sharing, and previews Markdown losslessly.
 6. **Evidence**:
    - Issues: [#26515](https://github.com/nwverse/persona/issues/26515), [#26554](https://github.com/nwverse/persona/issues/26554), [#26555](https://github.com/nwverse/persona/issues/26555), [#26838](https://github.com/nwverse/persona/issues/26838)
-   - Paths: `server/internal/hub/sharing_site.go`, `server/internal/db/owner_subjects.go`, `web/src/sharing/SharingDialog.tsx`, `web/src/views/settings/SharingSiteSettings.tsx`, `docs/server/agent-sharing.md`, `apple/Persona/Features/AgentSharing/AgentSharingSheet.swift`, `apple/Persona/Views/Settings/SharingSiteSettingsView.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareSheet.kt`, `harmony/entry/src/main/ets/components/AgentSharingSheet.ets`
+   - Paths: `server/internal/hub/sharing_site.go`, `server/internal/db/owner_subjects.go`, `web/src/sharing/SharingDialog.tsx`, `web/src/views/settings/SharingSiteSettings.tsx`, `docs/server/agent-sharing.md`, `apple/Persona/Features/AgentSharing/AgentSharingSheet.swift`, `apple/Persona/Views/Settings/SharingSiteSettingsView.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareSheet.kt`, `harmony/entry/src/main/ets/components/AgentSharingSheet.ets`, `harmony/entry/src/main/ets/components/SharingAddress.ets`, `harmony/entry/src/main/ets/core/AgentSharing.ts`, `harmony/tests/share-opening.test.mjs`
 
 ### share-default-hub-address
 
@@ -1041,11 +1041,11 @@
    - **Web** (`shipped`): Accepts same-origin share links (`web/src/sharing/model.ts`), adds private-network guidance and one-click fix (`web/src/sharing/SharingDialog.tsx`), and makes separate sharing address optional with revert (`web/src/views/settings/SharingSiteSettings.tsx`) (#26752).
    - **iOS** (`shipped`): Accepts same-origin share links (`AgentSharePublicURLValidator`), reads `default_origin`/`private_network`/`source`, guides private-network hubs with one-click Use this address, and makes separate sharing address optional with Use hub address revert in Settings › Hub › Sharing links (#26838, #26899).
    - **Android** (`gap`): `AgentShareModel` and `AgentShareSheet` need `default_origin`, `private_network`, optional separate address, and `site_private_address` handling (#26768).
-   - **Harmony** (`gap`): `AgentSharing.ts` and `AgentSharingSheet.ets` need `default_origin`, `private_network`, optional separate address, and `site_private_address` handling (#26769).
+   - **Harmony** (`experiment`): Same-origin links work for both chat types. Share and Settings show the public address, distinguish private networks from an unavailable viewer, and offer an eligible current address or a return to the Hub default (#26769).
 5. **Exit bar**: Every client accepts same-origin share links, shares out of the box when the hub has a public address, treats a separate sharing address as optional, and explains private-network hubs with a one-click fix where available.
 6. **Evidence**:
    - Issues: [#26752](https://github.com/nwverse/persona/issues/26752), [#26768](https://github.com/nwverse/persona/issues/26768), [#26769](https://github.com/nwverse/persona/issues/26769), [#26838](https://github.com/nwverse/persona/issues/26838)
-   - Paths: `server/internal/hub/sharing_site.go`, `server/internal/hub/sharing_http.go`, `web/src/sharing/model.ts`, `web/src/sharing/SharingDialog.tsx`, `web/src/views/settings/SharingSiteSettings.tsx`, `docs/server/agent-sharing.md`, `apple/Persona/Features/AgentSharing/AgentSharingTypes.swift`, `apple/Persona/Views/Settings/SharingSiteSettingsView.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareModel.kt`, `harmony/entry/src/main/ets/core/AgentSharing.ts`
+   - Paths: `server/internal/hub/sharing_site.go`, `server/internal/hub/sharing_http.go`, `web/src/sharing/model.ts`, `web/src/sharing/SharingDialog.tsx`, `web/src/views/settings/SharingSiteSettings.tsx`, `docs/server/agent-sharing.md`, `apple/Persona/Features/AgentSharing/AgentSharingTypes.swift`, `apple/Persona/Views/Settings/SharingSiteSettingsView.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareModel.kt`, `harmony/entry/src/main/ets/core/AgentSharing.ts`, `harmony/entry/src/main/ets/components/AgentSharingSheet.ets`, `harmony/entry/src/main/ets/components/SharingAddress.ets`, `harmony/tests/share-opening.test.mjs`
 
 ### question-option-previews
 

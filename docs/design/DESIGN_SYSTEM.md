@@ -569,10 +569,10 @@ on-demand model panel, not the everyday Assistant home (#6887).
   controls that show the model pill's frame (`line-strong` border, `hover` fill) on hover or while open; the action is one
   dark 28 px circle (`ink` fill, `surface` icon, 40% when it can't be pressed): a filled plane for Send (**Queue message**
   while the Agent works or needs you), a 10 px square for Stop (never red), round voice in an idle empty box, the main
-  conversation's not-ready button as a pill in the same fill. With something typed while the Agent works, a second Stop
-  sits left of voice. Where the running status bar above shows **Interrupt Esc** (an Agent chat, from `sm`, 640 px, up),
-  the box draws neither Stop (the owner, 2026-12-02: two stops for one action); a narrow screen, where the bar hides its
-  Interrupt, and Persona's conversations, which have no bar, keep them. No @ or / button: typing them opens their menus. The model pill is the `trailing` slot and the
+  conversation's not-ready button as a pill in the same fill. During a foreground Agent turn at any screen width,
+  **Stop** replaces **Send** when the composer is empty. With a draft, **Queue message** stays in the Send slot
+  with **Stop** beside it. The Stop tooltip shows the **Esc** shortcut. Persona conversations keep their existing controls.
+  No @ or / button: typing them opens their menus. The model pill is the `trailing` slot and the
   picker the `leading` one, in an Agent chat and in a Persona chat (#5033; the new-chat page has no picker). The card is the
   `composer` container whose width sets the pill's and the picker's modes ("Model pill and unified model panel" in 3.8).
 - Web + / @ panel (#5324, #29907, `ComposerPanel.tsx`, `PickerMenu.tsx`): one panel for both entries, 480 px and never wider than the composer
@@ -668,15 +668,16 @@ on-demand model panel, not the everyday Assistant home (#6887).
 
 **Run status bar** (web, #5312; the owner asked on 2026-11-12 that it follow cindy's `RunningStatusBar` and
 `RunningTokenRatePopover`, and cindy wins over what this document said before; `web/src/views/chat/RunningStatusBar.tsx`,
-`docs/web/web.md` "Live status and streaming"). One row above the composer while a turn runs, 13 px medium, 8 px side and
-6 px vertical padding, its two sides 12 px apart:
+`docs/web/web.md` "Live status and streaming"). During a foreground Agent turn, the bar may show progress and
+elapsed time above the composer. It never duplicates the composer's **Stop** action. Background controls stay unchanged.
+The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical padding, and 12 px between sides.
 - Left: a 14 px mark (`--accent-ink` for normal work, `--ai` for background workflows, `--status-working` for retries) and a short state in `--ink-2` (or `--status-working` for retry headlines), truncating. The sparkle (layers while compacting, activity for
   background subtasks, retry while retrying, a 2.5-stroke check for **Done**). An Agent session says what the turn does in cindy's words
   ("Thinking…", "Generating…", "Editing files…", "Searching the web…", "Spawning a subagent…", "Bash running…",
   "Compacting context…", "Working…"); a Persona conversation says it in cindy's plain phases ("Thinking…", "Replying…",
   "Reading files…", "Updating files…", "Searching files…", "Searching the web…", "Reading web pages…", "Organizing the
   conversation…", "Working…") and never names a tool (super rules 0 and 4, section 5.6).
-- Single-verb foreground handoff (web): when an in-stream live `WorkGroup` (`web/src/views/chat/WorkGroup.tsx`, rendering `TurnStatusCapsule`) is mounted during normal online foreground execution, `RunningStatusBar` receives `hideForegroundVerb` and omits its duplicate left verb (right-aligning the single elapsed timer, token/speed button, and `Interrupt Esc`). It restores the left state automatically before the in-stream summary mounts, during model retries, while **Disconnected**, while compacting context, for background workflows/subtasks/commands, and for ✓ **Done**.
+- Single-verb foreground handoff (web): when an in-stream live `WorkGroup` (`web/src/views/chat/WorkGroup.tsx`, rendering `TurnStatusCapsule`) is mounted during normal online foreground execution, `RunningStatusBar` receives `hideForegroundVerb` and omits its duplicate left verb (right-aligning the single elapsed timer and token/speed button). It restores the left state automatically before the in-stream summary mounts, during model retries, while **Disconnected**, while compacting context, for background workflows/subtasks/commands, and for ✓ **Done**.
 - Unified turn status capsule (web, `web/src/views/chat/TurnStatusCapsule.tsx` cold `onDemand` shell + `web/src/views/chat/TurnStatusCapsuleBody.tsx` / `web/src/views/chat/turn-capsule.css`): pre-execution transport feedback (`Sending…`, `Preparing`, `Processing…`, `Waiting for the hub to come back`) and live foreground `WorkGroup` summaries share `TurnStatusCapsule`, whose lazy `TurnStatusCapsuleBody` upgrades the cold shell with `TurnStatusLeading`, vertical blur-roll `TurnStatusVerb`, and collapsible meta/disclosure slots with flat surface options configured in Web Settings › Appearance › **Processing & working status**:
   - Loading indicator (`persona.turn-loading-icon`): defaults to **Auto** (stores nothing; Persona avatar in Assistant chats, amber arc in Agents), with opt-in explicit choices (`Avatar`, `Amber Arc`, `Minimal Ring`, `Pixel Grid`, `Pulse Dot`).
   - Capsule background (`persona.turn-loading-surface`): defaults to **None** (`plain`, stores nothing; borderless inline layout), or opt-in flat `Capsule` (`1 px` `--line` border, `--surface` fill, zero shadows/bevels) or flat `Warm Glow` (subtle `7 %` `--status-working` mix over `--surface` with `18 %` border tint, zero drop shadows). Interactive chat capsules expand on coarse pointers via an invisible pseudo-element rather than stretching visible capsule borders, and reduced motion disables blur-roll and breathing keyframe animations.
@@ -3058,6 +3059,15 @@ no table knows shows its arguments as `key: value` lines, and a tool that operat
 (`RawInputToggle`; Android draws both on Glass, `ToolArguments` and `ComputerToolDetail`, with the same inline toggle,
 and Brief and Board keep the input as code with the reader's Raw input button). The cases both platforms follow are in
 `spec/fixtures/tool-names`. Details in `docs/lessons/ios.md`.
+
+HarmonyOS names MCP tools the same way (`harmony/entry/src/main/ets/core/ToolNaming.ts`, tested against the same
+fixture, #30953), and the Claude desktop app's in-app browser (`Claude_Browser`) by what each call did, as that app's own
+transcript reads: "Ran page script on localhost", "Captured page", "Zoomed in on 320, 0 to 800, 330", "Resized browser to
+390 x 844"; a group of them lists those actions once each with a count ("Ran page script 4 times, captured page, zoomed
+in, resized browser"), four at most and then "N more". The raw `mcp__server__tool` name stays in the step's detail sheet.
+A step whose result brought pictures back shows the first as a small tile at its row's end
+(`Tokens.toolThumbnailWidth` × `Tokens.toolThumbnailHeight`, 40 × 26 vp, before the row's chevron), and a closed group line the first two; each opens the
+conversation's photo viewer.
 
 A tool row says what its call came to when the node sends `outcome` (#4303, `docs/protocol/protocol.md` "Tool
 outcomes"). Only a call that ran and failed turns the row and its chip red, and its result says "Exit code N". A call

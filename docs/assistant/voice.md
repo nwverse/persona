@@ -1470,7 +1470,9 @@ avatar. It follows the service by itself: whatever portrait the service is switc
 and nobody uploads a picture. A service without it gives no poster, and every call is exactly as before.
 
 - **At the service** (`generic`): `GET <avatar_url>/poster` (`avatar_url` without its trailing `/`, then `/poster`),
-  with `?avatar_id=<avatar_id>` when one is set, `Authorization: Bearer <avatar_key>` when set,
+  with `?avatar_id=<avatar_id>` when one is set, `width=<width>&height=<height>` when `avatar_video` names the video's
+  width and height (so a portrait video gets a portrait poster; with only its longer side the service picks the
+  poster's shape), `Authorization: Bearer <avatar_key>` when set,
   `Accept: image/png, image/jpeg, image/webp`, and `If-None-Match: <the ETag it last answered>` when it gave one. The
   same client as the dialect's start: no redirect is followed, so the key goes to `avatar_url`'s origin only.
 
@@ -1515,6 +1517,66 @@ and nobody uploads a picture. A service without it gives no poster, and every ca
   own avatar as before. An app may keep the last poster for its next call, but forgets it when a call names none or
   its version does not load. The user's switch that hides the avatar still hides the whole frame.
 
+**Controls** (`avatar_controls.go`, `avatar_expression.go`; avatar controls v1, optional for the service). A service
+may declare the expressions it can show and the looks (appearance variants) it has, and the extension then drives
+them: an expression with each reply, and a look when the user asks for one. A service that declares none is sent none,
+and its calls are exactly as before; so are calls that did not negotiate the avatar, dictation and meeting calls, and
+calls while the avatar is off.
+
+- **Declared**: the generic dialect's start answer may carry `"controls": {"version": 1, "expressions": [...],
+  "variants": [{"id", "label"}], "variant": "<id>"}`. Only version 1 is read; expression names outside
+  `^[a-z][a-z0-9_]{0,31}$` and variant ids outside `^[a-z0-9][a-z0-9_-]{0,31}$` are left out (at most 32 of each), and
+  labels are not used. Each session is sent only what its own start answer declared; a dialect without that answer
+  declares none.
+- **How**: LiveKit RPC from the extension to the avatar participant, the same way as `lk.clear_buffer` (the SDK's
+  `PerformRpc` on a goroutine of its own: nothing waits for the answer): `persona.avatar.expression` `{"name"}` and
+  `persona.avatar.variant` `{"variant"}`, put on the session's sender in order with the replies' streams. The service
+  starts a message's effect where the session's `lk.audio_stream` had reached when the message came (both travel on
+  the reliable data channel); the SDK publishes the request from its own goroutine, so it may trail the stream's next
+  packet or two, about a frame of audio. A name the session did not declare is never sent; at most 10 messages a
+  second go to a session (more are dropped, and logged); an answer is waited for at most 2 s.
+- **Answers**: `{"ok": true}` is done. Any other answer (`unknown_expression`, `unknown_variant`, `busy`, …), no answer
+  in time, or a failure drops that one message. LiveKit's RPC error 1400 (the method is not supported there) stops
+  every control message for the rest of that session, logged once; the next session (a wake) is read again. None of
+  this ends the call or changes anything else in it.
+- **Expressions, which**: at most one per reply the avatar speaks, chosen by a fixed rule from the reply's opening (its
+  first sentence, at most 80 characters); nothing is asked of the model and nothing is added to what it is told. The
+  rule knows tones by cues in English, Chinese and Japanese and a few emoji: an apology or bad news shows nothing; a
+  surprise shows `surprised` (else `eyes_wide`); joy, thanks or a laugh `smile`; an answer that begins with yes `nod`
+  (else `smile`); thinking it over or hedging `thinking` (else `tilt`); an opening that asks the user something `tilt`
+  (else `thinking`). The first of a tone's names the service declared is sent; a reply with no cue sends none.
+- **Expressions, when**: with streaming TTS (5.10) the text is the TTS turn's, which comes before its audio: the
+  expression goes on the sender right before the reply's stream opens, so it lands on the reply's first audio and no
+  audio waits for it. On a call without TTS it is the upstream's caption of the reply, read only on a service that
+  marks its replies: when the caption's first sentence came before the reply's first audio, the expression goes right
+  before the stream as with TTS; otherwise it goes as soon as the sentence comes, onto the stream already open, and
+  starts where the reply's audio has reached at the avatar. A reply that waits for a clear's answer takes its
+  expression with it when it goes. A cut reply's expression that has not started is dropped at the avatar, as its
+  audio is.
+- **Looks**: an avatar call's upstream sessions declare the function tool `change_look` (`mcp/voice/change_look`) when
+  the service's last session declared more than one look, with those looks' ids as its `variant` choices (`enum`); with
+  the avatar on screen the instructions' avatar line adds that what it wears and the background can change when the
+  user asks ("What the model is told" below). A service that declared fewer, a session without tools (the provider
+  declares none, or refused them) or a call without the avatar has no such tool. When the model calls it (the user
+  asked for glasses, another background), the extension sends `persona.avatar.variant` at once if the current session
+  declared that look (it lands after the speech already sent to the avatar), and answers the call once the avatar has
+  answered (`voice/tool_result`): done; no such look (`unknown_look`, with the looks there are); not now
+  (`unavailable`: no session up, or its controls stopped); or not changed (`failed`, also when no answer came in 3 s).
+  The extension keeps no look of its own and asks for none at a session's start: the service keeps the last one as its
+  current variant, which its later sessions begin with and its poster shows. Looks are learnt from an avatar
+  session's start answer and offered only to the upstream sessions that start after it, and a call's first upstream
+  session starts beside its avatar session, nearly always before that answer: it declares the looks of the avatar's
+  session before (an earlier call's). So on the first avatar call after the extension starts, and on the first call
+  after the service is switched to a character with more than one look, the model cannot change looks: `change_look`
+  is declared only from that call's next session (a reconnect, a wake). From the second call it is declared from the
+  start. A switch from one character with several looks to another offers the earlier character's looks on that
+  first call; a look the current session did not declare is answered `unknown_look`, with the looks it did.
+- **Poster**: a look's answer naming a `poster` ETag other than the poster's the extension keeps asks for the poster
+  again, as at a call's start ("Poster" above), and the `avatar` frame then carries its new version.
+- **Log** (names and numbers only, never the reply's words): `avatar: session N takes controls: E expressions, L
+  looks`, one line per message `avatar ctl: <method> <name> -> ok|<error> in Nms`, `avatar: session N does not take
+  controls (RPC error 1400): none are sent to it from now on`, and `call C: change_look <id>: ok|<code>`.
+
 **The session** (`avatar_stage.go`, `avatar_link.go`, `avatar_dialects.go`):
 
 - Per call (and again on each wake), in parallel with the upstream's connect: the extension creates a room
@@ -1528,7 +1590,7 @@ and nobody uploads a picture. A service without it gives no poster, and every ca
 - `generic` dialect: `POST <avatar_url>` with `Authorization: Bearer <avatar_key>` when set and JSON
   `{"room_name","url","token","agent_identity","avatar_id","audio":{"sample_rate","channels":1},"video":{"max_side","fps","codec":"h264","width","height"}}`
   (`width` and `height` only when `avatar_video` names them; "Video size" above);
-  2xx with an optional `{"session_id","video":{"width","height"}}`. It ends with `DELETE <avatar_url>/<session_id>` when a session id came
+  2xx with an optional `{"session_id","video":{"width","height"}}` and `"controls"` ("Controls" above). It ends with `DELETE <avatar_url>/<session_id>` when a session id came
   (best effort, at most 2 s, beside the room's calls), then `RemoveParticipant` and `DeleteRoom` (each with its own
   5 s, so a hung service never keeps the room), which end any service. Redirects are not followed (the key goes to
   `avatar_url` only). LiveKit's example dispatcher (`POST /launch {room_name,url,token}`) takes it as is; extra fields
@@ -1556,8 +1618,11 @@ and nobody uploads a picture. A service without it gives no poster, and every ca
   - **None yet**: as if shown. The apps send their first after `ready`, so nothing at `start` says whether a call will
     be shown: the session is dialed then, beside the upstream's (above), and a call shown from the start keeps its
     first reply on the avatar. Both apps say right after `ready`, on or off, so a call that starts hidden drops the
-    dial it began and speaks its replies as voice. The iPhone app's `off` comes up to 1 s after `ready` when only the
-    call page's visibility explains it, so that a shown call never says `off` first. An iPhone app from before #30338
+    dial it began and speaks its replies as voice. An `off` that only the call page's visibility explains comes up to
+    1 s after `ready` (the iPhone app's call screen and the web page's stage both say whether they show the video only
+    after `ready`), so that a shown call never says `off` first: an `off` and then `on` would end the call's first
+    session and dial another. Voice only, Reduce Motion and an avatar that is `off` are known at `ready` and say `off`
+    at once. An iPhone app from before #30338
     says nothing until it shows the video: on its calls that start with Show Avatar off, Reduce Motion or the call page
     hidden, the avatar speaks as before until the app first shows it.
   - **`off`** (hidden): every reply that begins from then on is voice (PCM, `0x01`) straight to the app, and the call
@@ -1574,8 +1639,10 @@ and nobody uploads a picture. A service without it gives no poster, and every ca
   user's screen, the upstream session's instructions say so, in words that also hold for the still image the app
   shows without video: the screen shows its image, an animated face made from a portrait whose lips move with its
   voice while the video plays; it cannot see the screen or change the face, does not know what the portrait looks
-  like, never says it is voice only, and mentions it only when asked or relevant. Without that, the instructions are
-  byte for byte a call's without the avatar, which say nothing about a face or about being voice only. When a session
+  like, never says it is voice only, and mentions it only when asked or relevant; a session that declares
+  `change_look` ("Controls" above) is also told that what it wears and the background can change when the user asks.
+  Without that, the instructions are byte for byte a call's without the avatar, which say nothing about a face or
+  about being voice only. When a session
   learns it depends on its dialect:
   - **Realtime** takes new instructions within a session: the line is in while the video is shown (the avatar `live`
     and the app's last `avatar_view` `on`), and the session is told again at each change by a `session.update` with

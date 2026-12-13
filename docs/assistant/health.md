@@ -324,16 +324,16 @@ Known limit: a gate proxy address does not know who calls it. A process in a hea
 ## Entering Health (#4329)
 
 The original rule from #4329 (implemented in #4385) resumed the latest health chat when one existed, falling back to the home when there was no history.
-#13273 changes the entry to open the **Health home** directly. The home is the first screen for the daily overview (#13176), with previous chats one tap away, and opens without waiting for the chat list. Returning to the latest chat takes one extra tap.
+#13273 changes the entry to open the **Health home** directly. Apple, Android, and the default Web layout open the overview with past chats one tap away. Web users can try the conversation and dashboard layout in Settings › Labs.
 
-- **Health**: opens the home whether or not there are previous chats. Its **Health Chats** list keeps open (not archived) chats newest first by last activity (`updated_at`), and tapping a row opens that chat.
-  The list is `GET /api/v1/assistant?space=health` with the pushed sessions carrying `space: "health"` over it; no endpoint of its own. Loading the list does not hold up entry; on the web a failed list says why in its section.
+- **Health overview**: opens the home whether or not there are previous chats. Its **Health Chats** list keeps open (not archived) chats newest first by last activity (`updated_at`), and tapping a row opens that chat.
+  The list is `GET /api/v1/assistant?space=health`; pushed sessions carry `space: "health"`.
 - **First message**: the home's input box starts a new health chat when sent, as **New Chat** does in the main space; merely opening the home creates no chat.
-- **New**: a health chat's header returns to the home. On the web a clock button next to it also lists past chats as a menu.
+- **New**: in the default Web and Apple layouts the health chat header returns to the home. With the Web trial on, New opens an independent starter.
 
 | Client | Where |
 | --- | --- |
-| Web | `/health` stays on the home; `/health/new` remains an alias for it. `HealthPage` / `Health` and the header buttons `HealthChatActions` are in `modules/health/Health.tsx`. With the module off, the same `/health…` and `/tracks/health…` addresses open the default-panel read-only archive for existing conversations, reports and memory. Tests: `entry.test.ts`, `Health.conversation.test.tsx`, `HealthReadOnly.test.tsx` |
+| Web | By default, `/health` and `/health/new` open the same Health overview. With the trial on, `/health` resumes the latest active chat once and replaces the history entry, and `/health/new` opens an independent starter. `HealthPage` selects the layout in `modules/health/Health.tsx`. With the module off, the same `/health…` and `/tracks/health…` addresses open the default-panel read-only archive for existing conversations, reports and memory. Tests: `entry.test.ts`, `Health.conversation.test.tsx`, `HealthReadOnly.test.tsx` |
 | iOS (iPhone and iPad) | the sidebar's **Health** opens the home, with all open health conversations listed newest first. `AssistantView.enterHealth()` synchronously returns to the root and presents the home; the embedded Sidebar layout selects Health as its page root. Entry does not wait for the conversation list. **New Chat** in a health conversation still returns to the home (`HealthModel.newOpensHealth`); the first message in its composer starts a new health conversation. `-openAssistantPage health` / `-openShellPage health` still open the home. Tests: `HealthModelTests`, `HealthEntryUITests`, the Health upload case in `TreeSwapFoldTests` |
 | Android | the assistant sidebar's **Health** opens the home immediately (`AssistantScreen.openHealth`); `HealthEntry.history` keeps its chat list ordered. See "Android entry point" below |
 
@@ -354,7 +354,7 @@ The manager stores four tables in Postgres:
 
 | Table | Meaning |
 | --- | --- |
-| `health_strength_exercises` | Name, aliases, primary/secondary muscles, equipment, weight rule and seat/settings note. Another machine is another exercise. Deleted exercises retain a tombstone. |
+| `health_strength_exercises` | Name, aliases, primary/secondary muscles, equipment, weight rule, seat/settings note and optional standard exercise link. Another machine is another exercise. Deleted exercises retain a tombstone. |
 | `health_strength_sets` | Confirmed exercise, kg, reps, warm-up flag, time and optional workout/draft. Idempotent IDs, undo tombstones and commit-ordered sequence numbers follow intake's rules. |
 | `health_strength_drafts` | Unconfirmed sets or a day's plan, revision, status and the current conversation/card/version. Drafts never count as sets. |
 | `health_strength_workouts` | Uploaded strength workout UUID, start/end and aggregate measurements. Other activities never enter this table. |
@@ -385,13 +385,27 @@ The server draws the following pages with existing declarative components, under
 - Overview puts pending drafts first, followed by exercises with last/best, this week's sets per primary muscle
   (excluding warm-ups), the latest session and the latest open plan. Management exposes name, settings and weight rule.
 - An exercise shows its seat note, weight rule, daily best weight or estimated one-rep max, and each set with its own
-  weight and reps, including warm-up and drop sets. History ranges are 30/90/365 days; Undo only accepts a listed set.
+  weight and reps, including warm-up and drop sets. History ranges are 30/90/365 days. Undo only accepts a listed set.
 - Adjust has kg steppers (2.5 per tap), reps steppers, an exercise choice, warm-up switch and add/remove controls for
   up to 40 sets. Below UI version 6 it displays a read-only list and an update hint.
 - Home shows today's or the latest session, a bar chart of working sets over the last seven owner-local days
   including today (excluding warm-ups and undone sets, with zero bars on empty days), and up to three records in the last 30 days.
   A record requires an earlier non-warm-up set and exceeds its best weight or estimated one-rep max
   (`weight × (1 + reps / 30)`).
+
+**Settings › Labs › Strength training muscle maps** is off by default and applies to the current default assistant's
+Health module. Enabling it refreshes the strength training pages on connected devices. Home shows recorded sets
+(including warm-ups) alongside a compact front and back muscle map. The overview highlights this week's working sets
+by primary muscle. One set can count for several muscles. Exercise details place the primary and secondary map after
+personal settings. A primary highlight takes precedence when the same muscle has both roles. Turning the trial off
+restores the original pages and keeps all stored links and personal records.
+
+A standard exercise link belongs to a personal exercise. Health first finds personal exercises by their own names and
+aliases. The reference picker then suggests standard exercises using English and Chinese names and equipment. The owner
+saves, changes or removes the link on the exercise page or in Manage exercises. Several machines may share one link,
+while keeping their own IDs, weight rules, settings and history. Linked exercises use the standard muscle groups in the
+reference and statistics. Other exercises use their personal muscle labels. The catalog and MuscleMap geometry are local.
+View version 14 and later can draw the map, while earlier clients retain the muscle text and history.
 
 `health_strength` broadcasts contain no health data and make open pages refresh. Removing the item retains its data
 and pages and permits existing cards to settle; new tool writes ask to add the item again. Workout reports fall back
@@ -615,11 +629,17 @@ Details, anchors and platform differences: `docs/apple/phone-tools.md`, "Every h
 
 ## Web entry point
 
-- A separate **Health** item in the sidebar opens the home at `/health` immediately ("Entering Health" above). `/health/new` remains an alias; a health chat's **New** goes to `/health`.
-- Home (`/health`, also `/health/new`): a one-line privacy note (chats and memory stay in the Health space, data is on your own hub, not a substitute for a doctor), data sources (Apple Health / Health Connect, via the phone's `phone_health_summary` / `phone_health_write_sample`; Persona must be open on the phone and authorized),
-  suggested questions (tap one to start a health chat with it), past health chats, health memory (view, delete).
-- Tapping a chat opens `/health/<id>`, the same chat page as other assistant chats; its input box asks health questions as the home's does ("Ask a health question…", `ChatView`'s `placeholder`), not the main chat's line.
-- Health chats no longer appear in the main chat's history list.
+By default, the sidebar's **Health** opens the original overview at `/health`, with Today, suggested questions, past chats, checkup reports, and Health memory. `/health/new` opens the same overview. A chat uses `/health/<id>`, and **New health chat** in that view returns to the overview. The intake and strength pages use the original return actions.
+
+**Health chat and dashboard** in Settings › Labs is off by default and applies immediately in the current browser (#30935). The trial uses the same chats, health records, and drafts. Turning it off restores the original overview and detail return actions. See [Labs](../web/web.md#labs) for the rollout.
+
+With the trial on:
+
+- The sidebar's **Health** opens `/health`. The dashboard and conversation list load together. The page resumes the latest active chat once and keeps showing it when other chats update. With no chat, the first send creates one. **New health chat** opens `/health/new` and creates a chat on the first send.
+- The clock opens **Health chats**. Opening a chat uses `/health/<id>` and the ordinary assistant conversation view. A message link can carry `?at=…`. Archived and deleted chats are excluded from the active list.
+- The dashboard follows the order of the owner's tracked items. Checkup reports, health memory, and data sources and privacy open on demand. **Manage Health** holds project ordering, the default model when available, and refresh.
+- The workspace uses the available content width. At 1280 px and above the dashboard uses the standard two-column layout, and from 1024 px it uses a compact column. From 768 px it opens as a side panel. On narrower screens the Today summary opens a full-screen dashboard over the conversation. Closing it preserves the chat, scroll position, and draft.
+- The intake and strength detail pages return to their originating Health entry when opened from Health. A standalone detail link returns to `/health`. Health chats stay out of the main chat's history list.
 
 
 Verification image removed; see the associated PR.

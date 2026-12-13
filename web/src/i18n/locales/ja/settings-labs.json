@@ -172,6 +172,13 @@
   "worktree_build_cache_rollback": "いつでもオフにできます。新しい worktree はそれぞれでキャッシュを作る動作に戻り、既存の worktree やコードは変更されません。",
   "worktree_build_cache_saved": "保存しました。新しい Git worktree にこの設定が使われます。",
   "worktree_build_cache_unsupported": "この設定を変更するにはアシスタントを更新してください。",
+  "health_strength_atlas_title": "筋力トレーニングの筋肉図",
+  "health_strength_atlas_hint": "標準種目で使う筋肉を確認し、自分の種目に関連付けられます。初期設定ではオフです。",
+  "health_strength_atlas_scope": "既定のアシスタントのヘルスケアに適用され、端末間で共有されます。",
+  "health_strength_atlas_activation": "設定を保存すると、筋力トレーニングの画面にすぐ反映されます。",
+  "health_strength_atlas_rollback": "オフにすると従来の画面に戻ります。種目の関連付け、器具の設定、セット、下書きは保持されます。",
+  "health_strength_atlas_saved": "筋力トレーニングの設定を保存しました。",
+  "health_strength_atlas_unsupported": "この試験機能を使うには、ヘルスケアを有効にして既定のアシスタントを更新してください。",
   "preview": "プレビュー",
   "preview_chart_title": "今週のアクセス数",
   "preview_chart_summary": "金曜日のアクセス数が最も多くなりました。",
@@ -179,5 +186,13 @@
   "session_insights_title": "新しいチャットステータス行とセッションインサイト",
   "session_insights_hint": "チャット下部のフッターをカスタマイズ可能な1行ステータスバーに置き換え、拡張されたセッションインサイトを表示します。",
   "session_insights_activation": "開いているチャットおよび新しく開くチャットに即時反映されます。",
-  "session_insights_rollback": "いつでもオフにして従来のフッターとインサイト表示に戻せます。チャットやデータはそのまま保持されます。"
+  "session_insights_rollback": "いつでもオフにして従来のフッターとインサイト表示に戻せます。チャットやデータはそのまま保持されます。",
+  "health_workspace_area": "ヘルス",
+  "health_workspace_title": "ヘルスチャットとダッシュボード",
+  "health_workspace_hint": "今日の進捗を確認しながら、ヘルスチャットを開いておけます。",
+  "health_workspace_activation": "このブラウザーのヘルスにすぐに反映されます。ヘルスを開くと、直近の利用可能なチャットが開き、ダッシュボードをすぐに確認できます。",
+  "health_workspace_rollback": "オフにすると元のヘルスの概要画面に戻ります。チャット、ヘルス記録、下書きは保持されます。",
+  "health_workspace_requires_health": "ヘルスが利用可能な場合は、設定 › 一般でオンにしてください。",
+  "health_workspace_preview_today": "今日",
+  "health_workspace_preview_chat": "ヘルスチャット"
 }

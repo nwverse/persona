@@ -172,6 +172,13 @@
   "worktree_build_cache_rollback": "随时可以关闭。关闭后新建的 worktree 会恢复为各自构建缓存，已有的 worktree 和代码不受影响。",
   "worktree_build_cache_saved": "已保存，新建的 Git worktree 将使用此设置。",
   "worktree_build_cache_unsupported": "请更新此助手后再修改该设置。",
+  "health_strength_atlas_title": "力量训练肌群图",
+  "health_strength_atlas_hint": "查看标准动作使用哪些肌群，并将标准动作关联到自己的动作。默认关闭。",
+  "health_strength_atlas_scope": "适用于当前默认助手的健康模块，各设备共用此设置。",
+  "health_strength_atlas_activation": "设置保存后，力量训练页面立即更新。",
+  "health_strength_atlas_rollback": "关闭后恢复原有页面，保留动作关联、器械设置、训练组和草稿。",
+  "health_strength_atlas_saved": "已保存力量训练设置。",
+  "health_strength_atlas_unsupported": "请启用健康模块并更新默认助手，以使用此功能。",
   "preview": "预览",
   "preview_chart_title": "本周访问量",
   "preview_chart_summary": "周五访问量最高。",
@@ -179,5 +186,13 @@
   "session_insights_title": "新版对话状态栏与会话洞察",
   "session_insights_hint": "将对话底部的多段信息整理为可自定义的单行状态栏，并提供更完整的会话洞察视图。",
   "session_insights_activation": "立即在当前及新打开的对话中生效。",
-  "session_insights_rollback": "随时关闭即可恢复原有的对话底部栏与洞察视图，不会影响任何对话或数据。"
+  "session_insights_rollback": "随时关闭即可恢复原有的对话底部栏与洞察视图，不会影响任何对话或数据。",
+  "health_workspace_area": "健康",
+  "health_workspace_title": "健康对话与仪表盘",
+  "health_workspace_hint": "查看今日进度时，可以继续查看健康对话。",
+  "health_workspace_activation": "立即在当前浏览器的健康空间生效。进入健康空间会打开最近的有效对话，你可以随时打开仪表盘。",
+  "health_workspace_rollback": "关闭后恢复原来的健康首页。对话、健康记录和草稿都会保留。",
+  "health_workspace_requires_health": "请先在「设置 › 通用」中启用健康。健康需要在当前助手中可用。",
+  "health_workspace_preview_today": "今天",
+  "health_workspace_preview_chat": "健康对话"
 }
