@@ -405,7 +405,7 @@ func TestACallGoesOnlyToAComputerThatCanTakeIt(t *testing.T) {
 		t.Fatalf("call: %v", err)
 	}
 	if m := machinesOf(d.takeCalls()); !slices.Equal(m, []string{"computer-c", "computer-d"}) {
-		t.Fatalf("called %v, want computer-c and then computer-d", m)
+		t.Fatalf("called %v, want computer-c and computer-d", m)
 	}
 
 	// An answer that is not one ends the call: the next computer is not asked.

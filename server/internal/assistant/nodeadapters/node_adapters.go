@@ -2,7 +2,8 @@
 // of them (repositorywire's repo-adapter methods). Each computer's inventory is cached for one node connection and
 // nodeRepoInventoryTTL; an adapter id a node lists twice, or an invalid registration, is dropped. A computer that went
 // offline keeps its registration only to say why its provider is off: only online registrations route a call or add
-// a host. The assistant root package holds the Cache in its Service and hands New the physical devices.
+// a host to an available provider. The assistant root package holds the Cache in its Service and hands New the
+// physical devices.
 //
 //persona:layer application
 package nodeadapters
