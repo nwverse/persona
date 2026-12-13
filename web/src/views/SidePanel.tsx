@@ -2,6 +2,7 @@
 // Wide screens (lg+) get a resizable column that pushes the page; narrower ones an overlay over the page.
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { closePanel, directoryPanelKey, openPanel, panelOpener, popPanel, SidePanelHeaderContext, usePanel, usePanelCanGoBack, type Panel } from "../lib/panel";
+import { SidesPanel } from "./side-panel-chunks";
 import { ComposerSurfaceContext } from "../lib/composer-collapse";
 import { activeComposer } from "../lib/links";
 import { returnFocus } from "../ui/overlay";
@@ -34,8 +35,6 @@ const AgentPanel = lazy(() => import("./assistant/TaskPanel").then((m) => ({ def
 const TerminalPanel = lazy(() => import("./session/TerminalPanel").then((m) => ({ default: m.TerminalPanel })));
 // a lead's Team (#5180): only on a lead's page, outside the first screen
 const TeamPanel = lazy(() => import("./chat/TeamPanel").then((m) => ({ default: m.TeamPanel })));
-// a session's Side sessions (#7944): the Team panel's layout, in the same chunk
-const SidesPanel = lazy(() => import("./chat/SideQuestionPanel").then((m) => ({ default: m.SidesPanel })));
 // an Agent's Background tasks (#5421): opened by hand, outside the first screen
 const BackgroundPanel = lazy(() => import("./chat/BackgroundPanel").then((m) => ({ default: m.BackgroundPanel })));
 // a subagent's full conversation (#14323): shares SessionOverview's lazy chunk so overview -> detail needs no extra load
@@ -351,6 +350,7 @@ export function SidePanelView({
       ref={asideRef}
       id={asideId}
       data-side-panel=""
+      data-panel-kind={panel.kind}
       data-panel-expanded={expanded || undefined}
       aria-label={panelLabel(panel)}
       inert={leaving || undefined}
@@ -506,8 +506,10 @@ function SidePanelBody({
   const activeWidthGenRef = useRef(widthGen);
   const depsRef = useRef(deps);
   const roomRef = useRef(room);
+  const narrowRef = useRef(narrow);
   const canGoBackRef = useRef(canGoBack);
   const readScopeTokenRef = useRef(readOuterScopeToken);
+  const extensionConversationRef = useRef(panel?.kind === "extension-conversation" ? panel.conversation : undefined);
 
   const capturedEpoch = scopeEpoch;
   const capturedScopeToken = outerScopeToken;
@@ -576,10 +578,14 @@ function SidePanelBody({
   useLayoutEffect(() => {
     depsRef.current = deps;
     roomRef.current = room;
+    narrowRef.current = narrow;
     canGoBackRef.current = canGoBack;
     activeWidthGenRef.current = widthGen;
     readScopeTokenRef.current = readOuterScopeToken;
     handleBackRef.current = handleBack;
+    if (panel) {
+      extensionConversationRef.current = panel.kind === "extension-conversation" ? panel.conversation : undefined;
+    }
   });
 
   useLayoutEffect(() => {
@@ -627,7 +633,11 @@ function SidePanelBody({
         || (activeEpochRef.current !== 0 && activeEpochRef.current !== openedEpoch)
       ) return;
       const cur = depsRef.current;
-      const opener = cur?.getOpener ? cur.getOpener() : panelOpener();
+      const convTarget = extensionConversationRef.current?.getReturnTarget();
+      extensionConversationRef.current = undefined;
+      const opener = cur?.getOpener
+        ? cur.getOpener()
+        : (convTarget?.opener?.isConnected ? convTarget.opener : null) ?? panelOpener();
       const phone = cur?.isPhone !== undefined
         ? (typeof cur.isPhone === "function" ? cur.isPhone() : cur.isPhone)
         : mediaMatches(PHONE);
@@ -638,6 +648,9 @@ function SidePanelBody({
           : () => activeComposer()?.focus();
       if (cur?.restoreFocus) cur.restoreFocus(el, opener, fallback);
       else returnFocus(el, opener, fallback);
+      if (narrowRef.current && convTarget?.scroll?.element.isConnected) {
+        convTarget.scroll.element.scrollTop = convTarget.scroll.top;
+      }
     };
   }, [open, scopeEpoch]);
 

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -140,9 +141,14 @@ func TestChannelReceiveDefaultsIgnoreFirstMainConversation(t *testing.T) {
 
 func requireChannelTags(t *testing.T, s *Service, id string, want ...string) {
 	t.Helper()
-	var records map[string]conversationTags
-	if _, err := s.store().Setting(t.Context(), conversationTagsKey, &records); err != nil || !slices.Equal(records[id].Tags, want) {
-		t.Fatalf("stored tags for %s = %v, want %v, err = %v", id, records[id].Tags, want, err)
+	var records convtags.Records
+	_, err := s.store().Setting(t.Context(), convtags.BookKey, &records)
+	var got []string
+	if rec := records[id]; rec != nil {
+		got = rec.Tags
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("stored tags for %s = %v, want %v, err = %v", id, got, want, err)
 	}
 }
 
@@ -455,33 +461,24 @@ func TestChannelReceiveSameThreadKeyInOtherChannelDoesNotWait(t *testing.T) {
 	}
 }
 
-type admissionClaimStore struct {
-	Store
-	channelAdmissionStore
-	once     sync.Once
-	observed chan bool
-	release  chan struct{}
-	s        *Service
-}
-
-func (st *admissionClaimStore) InsertChannelAdmission(ctx context.Context, row db.ChannelAdmission, settings map[string]any) (int64, error) {
-	if row.MessageID == "first" {
-		st.once.Do(func() {
-			// saveChannelStateLocked holds the book lock: the durable claim must already have its queue position.
-			st.observed <- len(st.s.chans.bindings.pending) == 1
-			<-st.release
-		})
-	}
-	return st.channelAdmissionStore.InsertChannelAdmission(ctx, row, settings)
-}
-
 func TestChannelReceiveClaimReservesBeforePersistence(t *testing.T) {
-	memory := &memStore{}
-	st := &admissionClaimStore{Store: memory, channelAdmissionStore: memory, observed: make(chan bool, 1), release: make(chan struct{})}
+	var s *Service
+	var once sync.Once
+	observed, release := make(chan bool, 1), make(chan struct{})
+	st := &memOver{memStore: &memStore{}}
+	st.insertChannelAdmission = func(ctx context.Context, row db.ChannelAdmission, settings map[string]any) (int64, error) {
+		if row.MessageID == "first" {
+			once.Do(func() {
+				// saveChannelStateLocked holds the book lock: the durable claim must already have its queue position.
+				observed <- len(s.chans.bindings.pending) == 1
+				<-release
+			})
+		}
+		return st.memStore.InsertChannelAdmission(ctx, row, settings)
+	}
 	s, _, h := admissionChannelService(t, true, st)
-	st.s = s
 	var claimRelease, startRelease sync.Once
-	defer claimRelease.Do(func() { close(st.release) })
+	defer claimRelease.Do(func() { close(release) })
 	defer startRelease.Do(func() { close(h.release) })
 	receive := func(id, text string) <-chan error {
 		done := make(chan error, 1)
@@ -493,7 +490,7 @@ func TestChannelReceiveClaimReservesBeforePersistence(t *testing.T) {
 	}
 	first := receive("first", "first request")
 	select {
-	case reserved := <-st.observed:
+	case reserved := <-observed:
 		if !reserved {
 			t.Error("seen claim persisted before thread admission was reserved")
 		}
@@ -501,7 +498,7 @@ func TestChannelReceiveClaimReservesBeforePersistence(t *testing.T) {
 		t.Fatal("claim never reached persistence")
 	}
 	later := receive("reset", "/new")
-	claimRelease.Do(func() { close(st.release) })
+	claimRelease.Do(func() { close(release) })
 	for _, done := range []<-chan error{first, later} {
 		select {
 		case err := <-done:

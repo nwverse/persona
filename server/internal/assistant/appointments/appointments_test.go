@@ -32,7 +32,7 @@ func (test *fixture) Appointment(context.Context, assistantwire.AppointmentInsta
 	return test.row, nil
 }
 
-func (test *fixture) AppointmentConflicts(context.Context, string, time.Time, time.Time) ([]time.Time, error) {
+func (test *fixture) AppointmentConflicts(context.Context, wire.AppointmentBinding, time.Time, time.Time) ([]time.Time, error) {
 	return []time.Time{}, nil
 }
 
@@ -93,6 +93,16 @@ func TestRejectsGuestAuthorityAndRetiredRuns(t *testing.T) {
 		if _, err := Request(ctx, "appointments.availability", json.RawMessage(raw), test, test, "", time.UTC, "en"); !errors.Is(err, invalid) {
 			t.Errorf("accepted %s: %v", raw, err)
 		}
+	}
+	const occurrence = `"occurrence":{"external_ref":"2026-W51","binding":"opaque","expected_due_at":"2026-12-14T12:00:00Z"}`
+	for _, fields := range []string{`"mode":"automatic","why":"review"`, `"mode":"automatic","todo_id":"x"`, `"mode":"immediate"`, `"mode":"manual","approved":true`} {
+		raw := json.RawMessage(`{` + occurrence + `,` + fields + `}`)
+		if _, err := Request(ctx, "appointments.ring", raw, test, test, "", time.UTC, "en"); !errors.Is(err, invalid) {
+			t.Errorf("accepted %s: %v", raw, err)
+		}
+	}
+	if _, err := Request(ctx, "appointments.status", json.RawMessage(`{`+occurrence+`,"call_id":"x","receipt":"opaque"}`), test, test, "", time.UTC, "en"); !errors.Is(err, invalid) {
+		t.Errorf("accepted a call ID: %v", err)
 	}
 	for _, caller := range []context.Context{t.Context(), assistantwire.WithAppointmentCaller(t.Context(), owner, func() bool { return false })} {
 		if _, err := Request(caller, "appointments.cancel", nil, test, test, "", time.UTC, "en"); !errors.Is(err, denied) {

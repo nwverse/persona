@@ -86,6 +86,20 @@ var componentHooks = []struct {
 	// the root's MCP wait tests: a push on a call's reporter, whether a context has one and whether a call is still
 	// live (#7891)
 	{"internal/assistant/mcpwaitreport/hooks.go", 3},
+	// the root's side chat tests: the question and the answer, the opening, a refusal's status and code, and the
+	// nodes' announcement (#7891)
+	{"internal/assistant/aside/hooks.go", 5},
+	// the root's member hub computer test: the kind it gives that computer (#7891)
+	{"internal/assistant/authrelay/hooks.go", 1},
+	// the root's attachment copy test: the most one attachment may weigh, which it goes one past (#7891)
+	{"internal/assistant/attachments/hooks.go", 1},
+	// the root's adapter inventory test: an inventory's expiry, so the next listing asks the computer again (#7891)
+	{"internal/assistant/nodeadapters/hooks.go", 1},
+	// the root's skill import tool tests: the tool's arguments they send and its answer they read (#7891)
+	{"internal/assistant/skillimport/hooks.go", 2},
+	// the root's quick capture tests: a sorting round on a store, a round's batch and the tries a capture gets; the
+	// root's storage checks test: the kinds and statuses a capture may have (#7891)
+	{"internal/assistant/captures/hooks.go", 5},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +

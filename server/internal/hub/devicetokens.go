@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -96,8 +97,9 @@ type principal struct {
 	extHash string
 	extAt   time.Time
 	// extAuthConn binds the verdict (or its legacy snapshot) to the connection that validated the route and token.
-	extAuthConn *busConn
-	extOwner    extwire.OwnerVerdict
+	extAuthConn        *busConn
+	extOwner           extwire.OwnerVerdict
+	notifyInstallation string
 	// extOpens, extScope: an extension's token opens the request's route (the manager said), else the scope it lacks.
 	extOpens bool
 	extScope string
@@ -331,22 +333,8 @@ func (h *Hub) touchDeviceToken(id string) {
 	}()
 }
 
-// answerReads and answerWrites are all an answer-only device may do: what the watch app does and has done, no more. A
-// GET is not harmless for being a GET (one reads any file of a computer, one runs a launcher), so none gets through for
-// its method. Something new the watch needs goes here.
-var (
-	answerReads = lazyre.New(`^/api/v1/(machines|sessions|sessions/archived|interactions|inbox|saved-agent-searches|workspace-board|workspace-board/activity(?:/[1-9][0-9]*)?|workspaces|sessions/[^/]+/[^/]+/items|` +
-		`assistant/health/intake|extensions/-/(widgets|shortcuts)|personas/nwverse/pet/[A-Za-z0-9_-][A-Za-z0-9._-]*\.(json|png))$`)
-	// The watch draws extensions' widgets on its faces and runs their shortcuts (docs/extensions/extensions.md "System-level placements").
-	// It also fetches the built-in Milk Frog's art for its row and face, and only that: pet/ of the nwverse package
-	// (docs/apple/persona.md "The Milk Frog on the watch"), not another package or an uploaded look.
-	// The watch can also tell Health (#14714), only on this exact POST path.
-	answerWrites = lazyre.New(`^/api/v1/(interactions/[^/]+/(resolve|choose)|sessions/[^/]+/[^/]+/(messages|seen|interrupt)|` +
-		`assistant/health/intake|assistant/health/tell|inbox/[^/]+/(done|reply|draft|suggestion)|extensions/[^/]+/-/(widget|shortcut)/[^/]+)$`)
-	answerPuts = lazyre.New(`^/api/v1/devices/[^/]+/widgets$`)
-	// answerKey is a key the watch can press on a screen card it could not read: a menu's number, Esc, Return.
-	answerKey = lazyre.New(`^([1-9]|esc|enter)$`)
-)
+// answerKey is a key the watch can press on a screen card it could not read: a menu's number, Esc, Return.
+var answerKey = lazyre.New(`^([1-9]|esc|enter)$`)
 
 func allowed(p principal, method, path string) bool {
 	switch p.Role {
@@ -361,10 +349,7 @@ func allowed(p principal, method, path string) bool {
 	case rolePeerPair:
 		return method == http.MethodPost && path == peerPairPath
 	case roleAnswer:
-		if method == http.MethodGet || method == http.MethodHead {
-			return answerReads.MatchString(path)
-		}
-		return method == http.MethodPost && answerWrites.MatchString(path) || method == http.MethodPut && answerPuts.MatchString(path)
+		return httpauth.AnswerAllowed(method, path)
 	}
 	return false
 }
@@ -373,7 +358,7 @@ func allowed(p principal, method, path string) bool {
 // terminal, pressing more than a menu's key, filling in a card's fields and making a tool's approval stand (always) are
 // for a full device. A screen card's own "don't ask again" is one of its options, and the watch shows it.
 func answerMayResolve(r proto.Resolution) bool {
-	if r.Text != "" || r.EditedText != "" || r.EditedFrom != "" || len(r.PreKeys) > 0 || r.Always || r.Message != "" || len(r.Values) > 0 || r.Action != "" || len(r.Content) > 0 {
+	if r.Text != "" || r.EditedText != "" || r.EditedFrom != "" || len(r.PreKeys) > 0 || r.Always || r.AlwaysAllow != nil || r.Message != "" || len(r.Values) > 0 || r.Action != "" || len(r.Content) > 0 {
 		return false
 	}
 	return len(r.Keys) == 0 || len(r.Keys) == 1 && answerKey.MatchString(r.Keys[0])

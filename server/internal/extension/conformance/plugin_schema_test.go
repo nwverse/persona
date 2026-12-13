@@ -135,7 +135,9 @@ var goTypes = map[string]any{
 	"KBPutSpeakerTurnsResult":    assistantwire.KBPutSpeakerTurnsResult{},
 	"KBReadRecordingAudioParams": assistantwire.KBReadRecordingAudioParams{},
 	"KBReadRecordingAudioResult": assistantwire.KBReadRecordingAudioResult{},
+	"KBAckRecordingAudioParams":  assistantwire.KBAckRecordingAudioParams{},
 	"KBRegenerateRecapParams":    assistantwire.KBRegenerateRecapParams{},
+	"KBAckRecordingAudioResult":  assistantwire.KBAckRecordingAudioResult{},
 	"KBRegenerateRecapResult":    assistantwire.KBRegenerateRecapResult{},
 	"KBOwner":                    assistantwire.KBOwner{},
 	// The selected import provider's reads (extmgr/extension_kb_provider.go): the manager decodes kb.sent_markers'
@@ -191,6 +193,11 @@ var goTypes = map[string]any{
 	"AppointmentBookParams":   wire.AppointmentBookParams{},
 	"AppointmentBooking":      wire.AppointmentBooking{},
 	"AppointmentOccurrence":   wire.AppointmentOccurrence{},
+
+	"AppointmentRingParams":   wire.AppointmentRingParams{},
+	"AppointmentRingResult":   wire.AppointmentRingResult{},
+	"AppointmentStatusParams": wire.AppointmentStatusParams{},
+	"AppointmentCallStatus":   wire.AppointmentCallStatus{},
 
 	"StylePlace":          assistantwire.TonePlace{},
 	"StyleResolution":     assistantwire.ToneResolution{},
@@ -293,6 +300,13 @@ var goTypes = map[string]any{
 	"MachinesPairLinkResult": wire.MachinesPairLinkResult{},
 	"MachinesStatusParams":   wire.MachinesStatusParams{},
 	"MachinesStatusResult":   wire.MachinesStatusResult{},
+	"MachineUsageParams":     wire.MachineUsageParams{},
+	"MachineUsageSnapshot":   wire.MachineUsageSnapshot{},
+	"ReviewRunParams":        wire.ReviewRunParams{},
+	"ReviewRunResult":        wire.ReviewRunResult{},
+	"SpeechProvider":         wire.SpeechProvider{},
+	"SpeechInfo":             wire.SpeechInfo{},
+	"SpeechSpeakParams":      wire.SpeechSpeakParams{},
 
 	// The manager decodes an extension's browser calls into the generated wire types and answers with them
 	// (extmgr/extension_browser.go).
@@ -364,7 +378,7 @@ var channelCalls = []string{channel.MReceive, channel.MStatus, channel.MSend, ch
 var kbCalls = []string{assistantwire.MethodKBList, assistantwire.MethodKBGet, assistantwire.MethodKBDay,
 	assistantwire.MethodKBSearch, assistantwire.MethodKBUpdate, assistantwire.MethodKBOwner, assistantwire.MethodKBRecent,
 	assistantwire.MethodKBPutRecording, assistantwire.MethodKBPutDoc,
-	assistantwire.MethodKBPutSpeakerTurns, assistantwire.MethodKBReadRecordingAudio, assistantwire.MethodKBRegenerateRecap,
+	assistantwire.MethodKBPutSpeakerTurns, assistantwire.MethodKBReadRecordingAudio, assistantwire.MethodKBAckRecordingAudio, assistantwire.MethodKBRegenerateRecap,
 	// The selected import provider's reads; extmgr answers them itself (extmgr/extension_kb_provider.go).
 	"kb.import_checkpoint", "kb.sent_markers",
 	"event." + assistantwire.EventKBChanged, "event." + assistantwire.EventKBForgotten}
@@ -390,7 +404,8 @@ var styleCalls = []string{assistantwire.MethodStyleResolve, assistantwire.Method
 	assistantwire.MethodStyleProposal}
 
 var appointmentCalls = []string{assistantwire.MethodAppointmentsAvailability, assistantwire.MethodAppointmentsBook,
-	assistantwire.MethodAppointmentsCancel, assistantwire.MethodAppointmentsFinish}
+	assistantwire.MethodAppointmentsCancel, assistantwire.MethodAppointmentsFinish,
+	assistantwire.MethodAppointmentsRing, assistantwire.MethodAppointmentsStatus}
 
 // The to-do events the hub tells the extensions granted todos.read (todos.schema.json).
 var todoCalls = []string{"event." + assistantwire.EventTodoChanged, "event." + assistantwire.EventTodoDecision}
@@ -494,6 +509,9 @@ func TestPluginSchemasFollowTheGoTypes(t *testing.T) {
 		}
 	}
 	defs["ConnectorInitParams"] = true
+	defs["SpeechProvider"] = true
+	defs["SpeechInfo"] = true
+	defs["SpeechSpeakParams"] = true
 	names := make([]string, 0, len(defs))
 	for d := range defs {
 		names = append(names, d)

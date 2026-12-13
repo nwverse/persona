@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/a2acontinuation"
 	"github.com/nwverse/persona/server/internal/assistant/a2adirectory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -111,7 +111,8 @@ func (t *a2aTask) view() a2aTaskView {
 		Priority: t.Priority, OwnerAuthorized: t.OwnerAuthorized, Interrupt: t.Interrupt, QueueAlerted: t.QueueAlerted,
 		Events: t.Events, Disconnected: t.Disconnected}
 	if r := t.Launch; r != nil && r.Resolved != nil {
-		out.Capability, out.PermissionMode, out.Notices = r.Resolved.Capability, r.Resolved.LegacyMode, r.Resolved.Notices
+		out.Capability = dispatchcap.DisplayCapability(r.Resolved.Capability, r.Resolved.LegacyMode)
+		out.PermissionMode, out.Notices = r.Resolved.LegacyMode, r.Resolved.Notices
 	}
 	if !relaypriority.A2ATerminal(t.State) {
 		for i := len(t.Events) - 1; i >= 0; i-- {
@@ -181,24 +182,20 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 				if err := s.workerRefusal(ctx, c.Ref.Machine, c.Ref.Session); err != nil {
 					return nil, err
 				}
-				launch = &a2aLaunch{CWD: a.CWD, Launcher: a.Launcher, Tier: strings.TrimSpace(a.Tier), PermissionMode: a.PermissionMode, Pending: true, Subagent: true}
+				launch = &a2aLaunch{
+					CWD: a.CWD, Launcher: a.Launcher, Runtime: strings.TrimSpace(a.Runtime), Channel: strings.TrimSpace(a.Channel),
+					Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort), Speed: strings.TrimSpace(a.Speed),
+					Capability: strings.TrimSpace(a.Capability), Tier: strings.TrimSpace(a.Tier), PermissionMode: strings.TrimSpace(a.PermissionMode), Pending: true, Subagent: true,
+				}
 			} else if err := s.a2aCanSendMessage(ctx, c.Ref, a.a2aRef, a.Text); err != nil {
 				return nil, err
-			}
-			if launch != nil {
-				launch.Runtime = strings.TrimSpace(a.Runtime)
-				launch.Channel = strings.TrimSpace(a.Channel)
-				launch.Model = strings.TrimSpace(a.Model)
-				launch.Effort = strings.TrimSpace(a.Effort)
-				launch.Speed = strings.TrimSpace(a.Speed)
-				launch.Capability = strings.TrimSpace(a.Capability)
 			}
 			var opts a2aSendOpts
 			if opts, err = s.a2aValidateSendOpts(ctx, c, a2aSendOpts{Priority: a.Priority, OwnerAuthorized: a.OwnerAuthorized, Interrupt: a.Interrupt}); err != nil {
 				return nil, err
 			}
 			if old, err := decodeA2A(st.A2ARequest(ctx, c.Owner, a.ID)); err == nil && old == nil && relaypriority.ValidA2AID(a.ID) && relaypriority.ValidA2AText(a.Text) &&
-				a.a2aRef != c.Ref && (launch != nil || !s.a2aTargetHiddenByPrivacy(ctx, c.Ref, a.a2aRef) && s.a2aAllowed(ctx, cfg, a.a2aRef)) {
+				(a.Context == "" || relaypriority.ValidA2AID(a.Context)) && a.a2aRef != c.Ref && (launch != nil || !s.a2aTargetHiddenByPrivacy(ctx, c.Ref, a.a2aRef) && s.a2aAllowed(ctx, cfg, a.a2aRef)) {
 				// A new hand-off, not a retry of one already made (a2aStart answers those). Resolve ONCE via
 				// DraftFromA2ASend -> launch.Resolve before confirmation and persistence so a2aLaunch reuses it.
 				where := a.CWD
@@ -376,16 +373,13 @@ func (s *Service) a2aConfirm(ctx context.Context, from, to a2aRef, newDescendant
 		label += " · " + where
 	}
 	ok, outcome, err := s.confirmOutboundTo(ctx, from.Machine, from.Session, to.Machine, to.Session, newDescendant, "a2a_send", text, label+"\n\n"+text, args)
-	if err != nil {
+	if err != nil || ok {
 		return err
 	}
-	if !ok && outcome == proto.OutcomeDeclined {
+	if outcome == proto.OutcomeDeclined {
 		return errA2ADeclined
 	}
-	if !ok {
-		return a2aUnanswered(outcome)
-	}
-	return nil
+	return a2aUnanswered(outcome)
 }
 
 func (s *Service) a2aCanSendMessage(ctx context.Context, from, to a2aRef, text string) error {
@@ -490,26 +484,19 @@ func (s *Service) a2aDiscover(ctx context.Context, cfg assistantwire.A2AConfig, 
 }
 
 func (s *Service) resolveA2ALaunch(ctx context.Context, cfg assistantwire.A2AConfig, caller, to a2aRef, contextID string, launch *a2aLaunch) error {
-	dev, ok := s.machineByName(ctx, to.Machine)
-	if launch == nil || to.Session != "" || contextID != "" || !ok || dev.ID != to.Machine || !s.a2aMachineAllowed(ctx, cfg, to.Machine) || !cfg.LaunchAllowed() {
-		return nil
+	dev, err := validateA2ALaunchTarget(s, ctx, cfg, caller, to, contextID, launch)
+	if err != nil {
+		return err
 	}
-	ceiling, reqPerm, reqCap := "readonly", strings.TrimSpace(launch.PermissionMode), strings.TrimSpace(launch.Capability)
-	if reqPerm != "" {
-		mode, err := s.a2aLaunchPermissionMode(ctx, caller, reqPerm)
-		if err != nil {
+	if !cfg.LaunchAllowed() {
+		return errA2ALaunchDisabled
+	}
+	ceiling, ceilingSource := s.callerCapabilityCeiling(ctx, caller.Machine, caller.Session)
+	launch.CallerCeiling, launch.CallerCeilingSource = ceiling, ceilingSource
+	if launch.PermissionMode != "" {
+		if launch.PermissionMode, err = s.a2aLaunchPermissionMode(ctx, caller, launch.PermissionMode); err != nil {
 			return err
 		}
-		launch.PermissionMode, reqPerm = mode, mode
-	}
-	if want := cmp.Or(reqCap, reqPerm); want != "" && want != "plan" && want != "readonly" {
-		if _, err := s.a2aLaunchPermissionMode(ctx, caller, want); err == nil {
-			ceiling = "full"
-		}
-	} else if _, err := s.a2aLaunchPermissionMode(ctx, caller, "bypassPermissions"); err == nil {
-		ceiling = "full"
-	} else if _, err := s.a2aLaunchPermissionMode(ctx, caller, "default"); err == nil {
-		ceiling = "workspace"
 	}
 	callerSpace := ""
 	if row, ok := s.a2aSessionRow(ctx, caller); ok {
@@ -517,7 +504,7 @@ func (s *Service) resolveA2ALaunch(ctx context.Context, cfg assistantwire.A2ACon
 	}
 	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
 		Draft:   assistantwire.LaunchDraftInput{Machine: to.Machine, Workdir: launch.CWD, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability, LegacyPermissionMode: launch.PermissionMode},
-		DraftFn: launchadapt.DraftFromA2ASend, Space: callerSpace, Target: &dev, IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, ParentMachine: caller.Machine, ParentSession: caller.Session, Outbound: "allowed"},
+		DraftFn: launchadapt.DraftFromA2ASend, EntryPoint: "a2a_send", Space: callerSpace, Target: &dev, IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, CeilingSource: ceilingSource, ParentMachine: caller.Machine, ParentSession: caller.Session, Outbound: "allowed"},
 	})
 	if err != nil {
 		var re *rpc.Error

@@ -1525,7 +1525,8 @@ type WebBundle struct {
 	Tier WebBundleTier `json:"tier"`
 	// A listed .html or .htm entry relative to the page directory.
 	Entry string `json:"entry"`
-	// Every file in the page directory, in ascending path order with each path listed once.
+	// Every sealed HTML, script, stylesheet, image, font or JSON file, in ascending path order with each path listed
+	// once.
 	Files []WebBundleFile `json:"files"`
 	// Privileged only. Exact extension action names that the page may request.
 	AllowedActions []string `json:"allowed_actions,omitempty"`
@@ -2037,10 +2038,13 @@ const (
 	HubCapabilityAssistantSessionPlaces        = "assistant_session_places"
 	HubCapabilityStyleCards                    = "style_cards"
 	HubCapabilityAppointments                  = "appointments"
+	HubCapabilityModelCandidateEffort          = "model_candidate_effort"
+	HubCapabilityAppointmentCalls              = "appointment_calls"
+	HubCapabilityModelCacheSystem              = "model_cache_system"
 )
 
 // HubCapabilities are the values of HubCapability, in order.
-var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments"}
+var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system"}
 
 // InitializeParams: what the hub sends first. The extension is under extension; hubs before the rename (#1844) send
 // it as plugin, newer hubs send both.
@@ -2330,6 +2334,27 @@ type ShortcutRunParams struct {
 type ShortcutResult struct {
 	Text string `json:"text,omitempty"`
 	View *View  `json:"view,omitempty"`
+}
+
+// NotifyOccurrenceKey: one durable acceptance per installation and key. Independent of notification replacement IDs.
+type NotifyOccurrenceKey string
+
+// String returns the ID as it is on the wire.
+func (v NotifyOccurrenceKey) String() string { return string(v) }
+
+// NotifyDestination: A review identified by its ISO week, never an application URL or path. N-1 projection retires
+// with #30273.
+type NotifyDestination struct {
+	Review string `json:"review"`
+}
+
+// NotifyResult: delivery selection for one notification. A duplicate was already accepted; its physical delivery is
+// not known.
+type NotifyResult struct {
+	Sent      bool   `json:"sent"`
+	Held      bool   `json:"held,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Duplicate bool   `json:"duplicate,omitempty"`
 }
 
 // NotifyAction: A button on an extension's notification (POST /api/v1/notify actions, at most 3). A tap runs
@@ -2985,6 +3010,8 @@ type View struct {
 	Sections []Section `json:"sections"`
 	// The extension's own, sent back with the next render or action; at most 16 KB.
 	State string `json:"state,omitempty"`
+	// Sensitive content: clients must not persist this view or its page state in a local cache.
+	NoCache bool `json:"no_cache,omitempty"`
 	// Draw again after this many seconds while on screen (30 at least; 0 never).
 	RefreshAfter int     `json:"refresh_after,omitempty"`
 	Search       *Search `json:"search,omitempty"`
@@ -8445,6 +8472,18 @@ type KBPutSpeakerTurnsResult struct {
 	Changed bool `json:"changed"`
 }
 
+// KBAckRecordingAudioParams: permanently close and delete all staged audio for a day recording. Requires the named
+// kb.ack_recording_audio grant. Echo the complete held snapshot from the last read after consuming it. If spans
+// changed, read again before acknowledging.
+type KBAckRecordingAudioParams struct {
+	ID   KBRecordingID `json:"id"`
+	Held [][]float64   `json:"held"`
+}
+
+type KBAckRecordingAudioResult struct {
+	ID KBRecordingID `json:"id"`
+}
+
 // KBReadRecordingAudioParams: kb.read_recording_audio (permission kb.read_recording_audio, granted by name only):
 // read the audio the hub holds for one recording. The id is a recording UUID; there is no path, chunk name or host
 // file parameter. from_seconds is a recording-time offset (default 0), rounded to the nearest PCM sample. max_bytes
@@ -8910,9 +8949,49 @@ const (
 // ModelRoles are the values of ModelRole, in order.
 var ModelRoles = []string{"user", "assistant"}
 
+// ModelEffort: A candidate's requested reasoning effort. off asks the provider to turn thinking off through each
+// protocol's standard no-thinking encoding; minimal is for protocols that express it, while low through max select a
+// level. The hub applies the model and provider catalog's compatibility rules and omits the result's effort when the
+// requested value cannot take effect.
+// A value this side does not know keeps its raw string and is not Valid.
+type ModelEffort string
+
+const (
+	ModelEffortOff     ModelEffort = "off"
+	ModelEffortMinimal ModelEffort = "minimal"
+	ModelEffortLow     ModelEffort = "low"
+	ModelEffortMedium  ModelEffort = "medium"
+	ModelEffortHigh    ModelEffort = "high"
+	ModelEffortXhigh   ModelEffort = "xhigh"
+	ModelEffortMax     ModelEffort = "max"
+)
+
+// ModelEfforts are the values of ModelEffort, in order.
+var ModelEfforts = []ModelEffort{ModelEffortOff, ModelEffortMinimal, ModelEffortLow, ModelEffortMedium, ModelEffortHigh, ModelEffortXhigh, ModelEffortMax}
+
+// Valid reports whether v is one of ModelEfforts.
+func (v ModelEffort) Valid() bool {
+	switch v {
+	case ModelEffortOff, ModelEffortMinimal, ModelEffortLow, ModelEffortMedium, ModelEffortHigh, ModelEffortXhigh, ModelEffortMax:
+		return true
+	}
+	return false
+}
+
+// ModelCandidate: one candidate model of model.complete with its optional reasoning effort. The models are tried in
+// list order, as with the legacy models field.
+type ModelCandidate struct {
+	// A model id offered by a provider the user configured in Settings › Model providers.
+	Model  string      `json:"model"`
+	Effort ModelEffort `json:"effort,omitempty"`
+}
+
 // ModelCompleteParams: model.complete (models): one answer to a conversation that starts and ends with the user's
 // turn, the turns alternating.
 type ModelCompleteParams struct {
+	// With hub capability model_cache_system, request an ephemeral cache breakpoint on the full nonempty system prompt
+	// including any rendered JSON schema. Only applies to Messages providers. Defaults to false.
+	CacheSystem bool `json:"cache_system,omitempty"`
 	// The system prompt.
 	System   string         `json:"system,omitempty"`
 	Messages []ModelMessage `json:"messages"`
@@ -8933,10 +9012,16 @@ type ModelCompleteParams struct {
 	// data {model}, nothing sent). One candidate that fails answers with its own error; when two or more all fail the
 	// error is model_candidates_failed. timeout_seconds bounds each candidate; the whole call stops at 600 seconds. The
 	// user can switch these lists off (the result then has no candidate) or replace them with a list of their own
-	// (candidate names the user's model) on the extension's purpose in Settings › Model configuration. Without models
-	// the call runs on the purpose's model, as it always did; a hub older than this field answers invalid_params
+	// (candidate names the user's model) on the extension's purpose in Settings › Model configuration. Without either
+	// list or a user override the call runs on the purpose's model; a hub older than this field answers invalid_params
 	// (unknown field "models").
 	Models []string `json:"models,omitempty"`
+	// Ordered candidate models with an optional per-candidate effort (hub capability model_candidate_effort). It is
+	// mutually exclusive with models, has 1 to 8 entries, and each model id appears at most once in the list. The same
+	// failover, timeout and user candidate-mode rules as models apply. When the purpose's candidate mode is off or
+	// custom, this request list is ignored exactly as models is. A hub without model_candidate_effort answers
+	// invalid_params (unknown field "candidates"); send models instead.
+	Candidates []ModelCandidate `json:"candidates,omitempty"`
 }
 
 // ModelUsage: what the call spent, every request of it together (a second try for json_schema included), as the
@@ -8958,10 +9043,14 @@ type ModelCompleteResult struct {
 	Model string `json:"model"`
 	// end_turn, or max_tokens when the answer was cut off.
 	StopReason string `json:"stop_reason"`
-	// What the call spent; with models, every attempt's requests together.
+	// What the call spent; including every candidate attempt.
 	Usage ModelUsage `json:"usage"`
-	// With models (or the user's own list): the candidate that answered.
+	// The model that answered from models, candidates or the user's own list.
 	Candidate string `json:"candidate,omitempty"`
+	// Only for a request that used candidates and whose answering candidate named an effort: the effective reasoning
+	// level for that call after the model and provider capability rules. Omitted when that candidate named no effort or
+	// the requested value could not take effect. Never added to a legacy models response.
+	Effort ModelEffort `json:"effort,omitempty"`
 	// The candidates that failed before it, in order.
 	Attempts []ModelAttempt `json:"attempts,omitempty"`
 }
@@ -8969,9 +9058,13 @@ type ModelCompleteResult struct {
 // ModelAttempt: A candidate that did not answer: its model, the error code it failed with (a ModelErrorCode; a reply
 // with no text is model_failed), what happened, how long it took and what it spent.
 type ModelAttempt struct {
-	Model   string `json:"model"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Model string `json:"model"`
+	// Only for a request that used candidates and this failed candidate named an effort: the effective reasoning level
+	// for its attempt. Omitted when it named no effort, could not be called, or the requested value could not take
+	// effect.
+	Effort  ModelEffort `json:"effort,omitempty"`
+	Code    string      `json:"code"`
+	Message string      `json:"message"`
 	// model_paused: when its connection lets go, an RFC 3339 time.
 	Until   string     `json:"until,omitempty"`
 	Seconds float64    `json:"seconds"`
@@ -10081,6 +10174,104 @@ type AssistantDataStatusResult struct {
 	Items []AssistantDataItem `json:"items"`
 }
 
+// UsageMachineID: the exact local computer ID selected by the owner for usage reads.
+type UsageMachineID string
+
+// String returns the ID as it is on the wire.
+func (v UsageMachineID) String() string { return string(v) }
+
+// MachineUsageParams: requires machines.usage.read by name and the exact local computer ID the owner saved in
+// usage_machine. No aliases, paths or remote targets. At most 256 bytes.
+type MachineUsageParams struct {
+	MachineID UsageMachineID `json:"machine_id"`
+}
+
+// MachineUsageSnapshot: the last seven days of local model requests, oldest first, counted once across copied
+// histories. At most 1 MiB. If truncated, only a recent suffix is present; do not report it as complete.
+type MachineUsageSnapshot struct {
+	AsOf      time.Time           `json:"as_of"`
+	Entries   []MachineUsageEntry `json:"entries"`
+	Truncated bool                `json:"truncated"`
+}
+
+// MachineUsageEngine is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type MachineUsageEngine string
+
+const (
+	MachineUsageEngineClaude   MachineUsageEngine = "claude"
+	MachineUsageEngineCodex    MachineUsageEngine = "codex"
+	MachineUsageEngineTraex    MachineUsageEngine = "traex"
+	MachineUsageEnginePi       MachineUsageEngine = "pi"
+	MachineUsageEngineOmp      MachineUsageEngine = "omp"
+	MachineUsageEngineOpencode MachineUsageEngine = "opencode"
+	MachineUsageEngineAgy      MachineUsageEngine = "agy"
+)
+
+// MachineUsageEngines are the values of MachineUsageEngine, in order.
+var MachineUsageEngines = []MachineUsageEngine{MachineUsageEngineClaude, MachineUsageEngineCodex, MachineUsageEngineTraex, MachineUsageEnginePi, MachineUsageEngineOmp, MachineUsageEngineOpencode, MachineUsageEngineAgy}
+
+// Valid reports whether v is one of MachineUsageEngines.
+func (v MachineUsageEngine) Valid() bool {
+	switch v {
+	case MachineUsageEngineClaude, MachineUsageEngineCodex, MachineUsageEngineTraex, MachineUsageEnginePi, MachineUsageEngineOmp, MachineUsageEngineOpencode, MachineUsageEngineAgy:
+		return true
+	}
+	return false
+}
+
+// MachineUsageModel is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type MachineUsageModel string
+
+const (
+	MachineUsageModelClaudeOpus48        MachineUsageModel = "claude-opus-4-8"
+	MachineUsageModelClaudeOpus47        MachineUsageModel = "claude-opus-4-7"
+	MachineUsageModelClaudeOpus46        MachineUsageModel = "claude-opus-4-6"
+	MachineUsageModelClaudeOpus45        MachineUsageModel = "claude-opus-4-5"
+	MachineUsageModelClaudeSonnet46      MachineUsageModel = "claude-sonnet-4-6"
+	MachineUsageModelClaudeSonnet45      MachineUsageModel = "claude-sonnet-4-5"
+	MachineUsageModelClaudeHaiku45       MachineUsageModel = "claude-haiku-4-5"
+	MachineUsageModelGpt5                MachineUsageModel = "gpt-5"
+	MachineUsageModelGpt51               MachineUsageModel = "gpt-5.1"
+	MachineUsageModelGpt52               MachineUsageModel = "gpt-5.2"
+	MachineUsageModelGpt53Codex          MachineUsageModel = "gpt-5.3-codex"
+	MachineUsageModelGpt52Codex          MachineUsageModel = "gpt-5.2-codex"
+	MachineUsageModelGpt54               MachineUsageModel = "gpt-5.4"
+	MachineUsageModelGpt54Mini           MachineUsageModel = "gpt-5.4-mini"
+	MachineUsageModelGemini25Pro         MachineUsageModel = "gemini-2.5-pro"
+	MachineUsageModelGemini25Flash       MachineUsageModel = "gemini-2.5-flash"
+	MachineUsageModelGemini3ProPreview   MachineUsageModel = "gemini-3-pro-preview"
+	MachineUsageModelGemini3FlashPreview MachineUsageModel = "gemini-3-flash-preview"
+	MachineUsageModelGemini31ProPreview  MachineUsageModel = "gemini-3.1-pro-preview"
+	MachineUsageModelOther               MachineUsageModel = "other"
+)
+
+// MachineUsageModels are the values of MachineUsageModel, in order.
+var MachineUsageModels = []MachineUsageModel{MachineUsageModelClaudeOpus48, MachineUsageModelClaudeOpus47, MachineUsageModelClaudeOpus46, MachineUsageModelClaudeOpus45, MachineUsageModelClaudeSonnet46, MachineUsageModelClaudeSonnet45, MachineUsageModelClaudeHaiku45, MachineUsageModelGpt5, MachineUsageModelGpt51, MachineUsageModelGpt52, MachineUsageModelGpt53Codex, MachineUsageModelGpt52Codex, MachineUsageModelGpt54, MachineUsageModelGpt54Mini, MachineUsageModelGemini25Pro, MachineUsageModelGemini25Flash, MachineUsageModelGemini3ProPreview, MachineUsageModelGemini3FlashPreview, MachineUsageModelGemini31ProPreview, MachineUsageModelOther}
+
+// Valid reports whether v is one of MachineUsageModels.
+func (v MachineUsageModel) Valid() bool {
+	switch v {
+	case MachineUsageModelClaudeOpus48, MachineUsageModelClaudeOpus47, MachineUsageModelClaudeOpus46, MachineUsageModelClaudeOpus45, MachineUsageModelClaudeSonnet46, MachineUsageModelClaudeSonnet45, MachineUsageModelClaudeHaiku45, MachineUsageModelGpt5, MachineUsageModelGpt51, MachineUsageModelGpt52, MachineUsageModelGpt53Codex, MachineUsageModelGpt52Codex, MachineUsageModelGpt54, MachineUsageModelGpt54Mini, MachineUsageModelGemini25Pro, MachineUsageModelGemini25Flash, MachineUsageModelGemini3ProPreview, MachineUsageModelGemini3FlashPreview, MachineUsageModelGemini31ProPreview, MachineUsageModelOther:
+		return true
+	}
+	return false
+}
+
+// MachineUsageEntry: non-overlapping token counts. Age and the preceding request gap in the same session are rounded
+// up to milliseconds. Gap is capped at seven days and absent for a first request. Custom model IDs become other.
+type MachineUsageEntry struct {
+	Engine     MachineUsageEngine `json:"engine"`
+	Model      MachineUsageModel  `json:"model"`
+	AgeMs      int64              `json:"age_ms"`
+	GapMs      *int64             `json:"gap_ms,omitempty"`
+	Input      int64              `json:"input"`
+	Output     int64              `json:"output"`
+	CacheRead  int64              `json:"cache_read"`
+	CacheWrite int64              `json:"cache_write"`
+}
+
 // MachinesPairLinkParams: machines.pair_link (machines.pair): request a one-time persona://link?... pairing link for
 // a pending link computer.
 type MachinesPairLinkParams struct {
@@ -10967,6 +11158,27 @@ type SurfaceStreamEnvelope struct {
 	// True while streaming or aborted; becomes false only on a Hub-verified surface_commit with registered: true.
 	Readonly bool                `json:"readonly"`
 	Frame    *SurfaceStreamFrame `json:"frame,omitempty"`
+}
+
+// SpeechProvider: configuration.x-speech-provider: the installation's own fixed secret name, never its value.
+// Optionally bind the host's meeting switch to one declared transcription id.
+type SpeechProvider struct {
+	Credential           string `json:"credential"`
+	MeetingTranscription string `json:"meeting_transcription,omitempty"`
+}
+
+// SpeechInfo: GET /speech/{id}/info. A nonempty setup reason means the provider cannot speak yet.
+type SpeechInfo struct {
+	Protocol int    `json:"protocol"`
+	Rate     int    `json:"rate"`
+	Setup    string `json:"setup,omitempty"`
+}
+
+// SpeechSpeakParams: POST /speech/{id}/speak. The response streams mono PCM16 little-endian audio.
+type SpeechSpeakParams struct {
+	Text  string `json:"text"`
+	Voice string `json:"voice,omitempty"`
+	Lang  string `json:"lang,omitempty"`
 }
 
 // TranscriptionErrorCode: error.code of the transcription calls besides permission_denied (data {scope:
@@ -12528,6 +12740,89 @@ type InboxScopeChannelsResult struct {
 	Channels []InboxScopeChannel `json:"channels,omitempty"`
 }
 
+// ReviewTicket: single-use authority for the source of this live read-tool invocation. Never store or forward it.
+type ReviewTicket string
+
+// String returns the ID as it is on the wire.
+func (v ReviewTicket) String() string { return string(v) }
+
+// ReviewPlanID is an ID.
+type ReviewPlanID string
+
+// String returns the ID as it is on the wire.
+func (v ReviewPlanID) String() string { return string(v) }
+
+// ReviewTodoID is an ID.
+type ReviewTodoID string
+
+// String returns the ID as it is on the wire.
+func (v ReviewTodoID) String() string { return string(v) }
+
+// ReviewSource: the host takes exactly one target and optional tracked paths from the original tool arguments, never
+// from review.run. Other tool arguments are private to the program.
+type ReviewSource struct {
+	PlanID       ReviewPlanID `json:"plan_id,omitempty"`
+	TodoID       ReviewTodoID `json:"todo_id,omitempty"`
+	ContextFiles []string     `json:"context_files,omitempty"`
+}
+
+// ReviewRunParams: requires review.run by name. One isolated, tool-free call on a host snapshot. Instructions are at
+// most 8192 UTF-8 bytes. No user messages, model choice, session, paths or quota overrides.
+type ReviewRunParams struct {
+	Ticket          ReviewTicket `json:"ticket"`
+	Instructions    string       `json:"instructions"`
+	MaxOutputTokens int          `json:"max_output_tokens"`
+}
+
+// ReviewSourceKind is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type ReviewSourceKind string
+
+const (
+	ReviewSourceKindPlan     ReviewSourceKind = "plan"
+	ReviewSourceKindDecision ReviewSourceKind = "decision"
+)
+
+// ReviewSourceKinds are the values of ReviewSourceKind, in order.
+var ReviewSourceKinds = []ReviewSourceKind{ReviewSourceKindPlan, ReviewSourceKindDecision}
+
+// Valid reports whether v is one of ReviewSourceKinds.
+func (v ReviewSourceKind) Valid() bool {
+	switch v {
+	case ReviewSourceKindPlan, ReviewSourceKindDecision:
+		return true
+	}
+	return false
+}
+
+type ReviewFileReceipt struct {
+	Path      string `json:"path"`
+	Sha256    string `json:"sha256"`
+	BytesRead int    `json:"bytes_read"`
+	Truncated bool   `json:"truncated"`
+}
+
+// ReviewSnapshot: receipt for the reviewed target and the exact bytes sent. The raw document and file contents stay
+// with the host and its configured reviewer.
+type ReviewSnapshot struct {
+	Kind        ReviewSourceKind    `json:"kind"`
+	ContentHash string              `json:"content_hash"`
+	Files       []ReviewFileReceipt `json:"files"`
+}
+
+// ReviewRunResult: advisory text for this invocation only. Usage is persisted before dispatch and resets at the
+// owner's next local midnight.
+type ReviewRunResult struct {
+	Snapshot  ReviewSnapshot `json:"snapshot"`
+	Text      string         `json:"text"`
+	Truncated bool           `json:"truncated"`
+	Provider  string         `json:"provider"`
+	Model     string         `json:"model"`
+	Used      int            `json:"used"`
+	Limit     int            `json:"limit"`
+	ResetsAt  time.Time      `json:"resets_at"`
+}
+
 // MCPToolArguments: the model's arguments for one tool call: a JSON object the tool's input_schema describes. The hub
 // forwards the bytes unread; the program decodes them against the schema it declared.
 // It stays opaque: The model's arguments, an object the tool's input_schema describes; the hub forwards them unread.
@@ -12553,6 +12848,7 @@ func (v MCPToolRequestID) String() string { return string(v) }
 type MCPToolCallParams struct {
 	Contribution MCPToolName      `json:"contribution"`
 	Args         MCPToolArguments `json:"args,omitempty"`
+	ReviewTicket ReviewTicket     `json:"review_ticket,omitempty"`
 	// The calling conversation's information categories (health, finance, relationships, emotion, legal_id); empty is
 	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
 	// confirms a write stays the hub's decision.
@@ -13058,7 +13354,8 @@ type StyleProposalStatus struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-// AppointmentRef: the program's reference, private to this installation.
+// AppointmentRef: the program's reference, private to this installation. Keep it across moves and use a fresh one
+// after cancellation.
 type AppointmentRef string
 
 // String returns the ID as it is on the wire.
@@ -13070,7 +13367,7 @@ type AppointmentBinding string
 // String returns the ID as it is on the wire.
 func (v AppointmentBinding) String() string { return string(v) }
 
-// AppointmentApprovalID: the owner's confirmation card for this exact request.
+// AppointmentApprovalID: the owner's confirmation card or a single-use host authorization for this exact request.
 type AppointmentApprovalID string
 
 // String returns the ID as it is on the wire.
@@ -13132,21 +13429,126 @@ type AppointmentBookParams struct {
 	ApprovalID    AppointmentApprovalID `json:"approval_id,omitempty"`
 }
 
-// AppointmentOccurrence: cancel or finish only this occurrence. Refresh availability after a conflict; moving the
-// real to-do invalidates a stale request.
+// AppointmentOccurrence: act only on this occurrence. Refresh availability after a conflict; moving the real to-do
+// invalidates a stale request.
 type AppointmentOccurrence struct {
-	ExternalRef   AppointmentRef     `json:"external_ref"`
+	ExternalRef AppointmentRef `json:"external_ref"`
+	// Optional navigation target within the program. Never grants access to an appointment.
+	NavigationRef AppointmentRef     `json:"navigation_ref,omitempty"`
 	Binding       AppointmentBinding `json:"binding"`
 	ExpectedDueAt time.Time          `json:"expected_due_at"`
+}
+
+// AppointmentCallReceipt: opaque receipt for an admitted call, not an urgent call ID.
+type AppointmentCallReceipt string
+
+// String returns the ID as it is on the wire.
+func (v AppointmentCallReceipt) String() string { return string(v) }
+
+// AppointmentRingMode is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type AppointmentRingMode string
+
+const (
+	AppointmentRingModeAutomatic AppointmentRingMode = "automatic"
+	AppointmentRingModeManual    AppointmentRingMode = "manual"
+)
+
+// AppointmentRingModes are the values of AppointmentRingMode, in order.
+var AppointmentRingModes = []AppointmentRingMode{AppointmentRingModeAutomatic, AppointmentRingModeManual}
+
+// Valid reports whether v is one of AppointmentRingModes.
+func (v AppointmentRingMode) Valid() bool {
+	switch v {
+	case AppointmentRingModeAutomatic, AppointmentRingModeManual:
+		return true
+	}
+	return false
+}
+
+// AppointmentRingOutcome is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type AppointmentRingOutcome string
+
+const (
+	AppointmentRingOutcomePending  AppointmentRingOutcome = "pending"
+	AppointmentRingOutcomeAccepted AppointmentRingOutcome = "accepted"
+	AppointmentRingOutcomeQuiet    AppointmentRingOutcome = "quiet"
+	AppointmentRingOutcomeBusy     AppointmentRingOutcome = "busy"
+	AppointmentRingOutcomeNoDevice AppointmentRingOutcome = "no_device"
+)
+
+// AppointmentRingOutcomes are the values of AppointmentRingOutcome, in order.
+var AppointmentRingOutcomes = []AppointmentRingOutcome{AppointmentRingOutcomePending, AppointmentRingOutcomeAccepted, AppointmentRingOutcomeQuiet, AppointmentRingOutcomeBusy, AppointmentRingOutcomeNoDevice}
+
+// Valid reports whether v is one of AppointmentRingOutcomes.
+func (v AppointmentRingOutcome) Valid() bool {
+	switch v {
+	case AppointmentRingOutcomePending, AppointmentRingOutcomeAccepted, AppointmentRingOutcomeQuiet, AppointmentRingOutcomeBusy, AppointmentRingOutcomeNoDevice:
+		return true
+	}
+	return false
+}
+
+// AppointmentCallState is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type AppointmentCallState string
+
+const (
+	AppointmentCallStateRinging  AppointmentCallState = "ringing"
+	AppointmentCallStateAnswered AppointmentCallState = "answered"
+	AppointmentCallStateMissed   AppointmentCallState = "missed"
+	AppointmentCallStateEnded    AppointmentCallState = "ended"
+)
+
+// AppointmentCallStates are the values of AppointmentCallState, in order.
+var AppointmentCallStates = []AppointmentCallState{AppointmentCallStateRinging, AppointmentCallStateAnswered, AppointmentCallStateMissed, AppointmentCallStateEnded}
+
+// Valid reports whether v is one of AppointmentCallStates.
+func (v AppointmentCallState) Valid() bool {
+	switch v {
+	case AppointmentCallStateRinging, AppointmentCallStateAnswered, AppointmentCallStateMissed, AppointmentCallStateEnded:
+		return true
+	}
+	return false
+}
+
+// AppointmentRingParams: automatic admission is once in [due, due + 10 minutes). Manual requests require a fresh
+// owner decision: repeat with the returned approval_id. The optional conversation brief is never attributed to the
+// owner.
+type AppointmentRingParams struct {
+	Occurrence AppointmentOccurrence `json:"occurrence"`
+	Mode       AppointmentRingMode   `json:"mode"`
+	ApprovalID AppointmentApprovalID `json:"approval_id,omitempty"`
+	Brief      string                `json:"brief,omitempty"`
+}
+
+// AppointmentRingResult: host acceptance is not proof of physical delivery. Pending carries an approval_id; accepted
+// and no_device carry a receipt.
+type AppointmentRingResult struct {
+	Outcome    AppointmentRingOutcome `json:"outcome"`
+	ApprovalID AppointmentApprovalID  `json:"approval_id,omitempty"`
+	Receipt    AppointmentCallReceipt `json:"receipt,omitempty"`
+}
+
+type AppointmentStatusParams struct {
+	Occurrence AppointmentOccurrence  `json:"occurrence"`
+	Receipt    AppointmentCallReceipt `json:"receipt"`
+}
+
+type AppointmentCallStatus struct {
+	Found bool                 `json:"found"`
+	State AppointmentCallState `json:"state,omitempty"`
 }
 
 // AppointmentBooking: book returns pending with approval_id until approved. booked carries binding and due_at. A
 // deleted or no longer timed personal to-do is cancelled.
 type AppointmentBooking struct {
-	State      AppointmentState      `json:"state"`
-	ApprovalID AppointmentApprovalID `json:"approval_id,omitempty"`
-	Binding    AppointmentBinding    `json:"binding,omitempty"`
-	DueAt      time.Time             `json:"due_at,omitzero"`
+	State       AppointmentState      `json:"state"`
+	ExternalRef AppointmentRef        `json:"external_ref,omitempty"`
+	ApprovalID  AppointmentApprovalID `json:"approval_id,omitempty"`
+	Binding     AppointmentBinding    `json:"binding,omitempty"`
+	DueAt       time.Time             `json:"due_at,omitzero"`
 }
 
 // requiredJSONComponent preserves required fields only inside stream payloads.
@@ -13975,6 +14377,8 @@ var newDef = map[string]func() any{
 	"ShortcutRequest":                 func() any { return new(ShortcutRequest) },
 	"ShortcutRunParams":               func() any { return new(ShortcutRunParams) },
 	"ShortcutResult":                  func() any { return new(ShortcutResult) },
+	"NotifyDestination":               func() any { return new(NotifyDestination) },
+	"NotifyResult":                    func() any { return new(NotifyResult) },
 	"NotifyAction":                    func() any { return new(NotifyAction) },
 	"NotifyActionInput":               func() any { return new(NotifyActionInput) },
 	"ErrorFrame":                      func() any { return new(ErrorFrame) },
@@ -14321,6 +14725,8 @@ var newDef = map[string]func() any{
 	"KBUpdateResult":                  func() any { return new(KBUpdateResult) },
 	"KBPutSpeakerTurnsParams":         func() any { return new(KBPutSpeakerTurnsParams) },
 	"KBPutSpeakerTurnsResult":         func() any { return new(KBPutSpeakerTurnsResult) },
+	"KBAckRecordingAudioParams":       func() any { return new(KBAckRecordingAudioParams) },
+	"KBAckRecordingAudioResult":       func() any { return new(KBAckRecordingAudioResult) },
 	"KBReadRecordingAudioParams":      func() any { return new(KBReadRecordingAudioParams) },
 	"KBReadRecordingAudioResult":      func() any { return new(KBReadRecordingAudioResult) },
 	"KBRegenerateRecapParams":         func() any { return new(KBRegenerateRecapParams) },
@@ -14350,6 +14756,7 @@ var newDef = map[string]func() any{
 	"LeaderReportEvent":               func() any { return new(LeaderReportEvent) },
 	"ModelContentPart":                func() any { return new(ModelContentPart) },
 	"ModelMessage":                    func() any { return new(ModelMessage) },
+	"ModelCandidate":                  func() any { return new(ModelCandidate) },
 	"ModelCompleteParams":             func() any { return new(ModelCompleteParams) },
 	"ModelUsage":                      func() any { return new(ModelUsage) },
 	"ModelCompleteResult":             func() any { return new(ModelCompleteResult) },
@@ -14423,6 +14830,9 @@ var newDef = map[string]func() any{
 	"AssistantDataStatusParams":       func() any { return new(AssistantDataStatusParams) },
 	"AssistantDataItem":               func() any { return new(AssistantDataItem) },
 	"AssistantDataStatusResult":       func() any { return new(AssistantDataStatusResult) },
+	"MachineUsageParams":              func() any { return new(MachineUsageParams) },
+	"MachineUsageSnapshot":            func() any { return new(MachineUsageSnapshot) },
+	"MachineUsageEntry":               func() any { return new(MachineUsageEntry) },
 	"MachinesPairLinkParams":          func() any { return new(MachinesPairLinkParams) },
 	"MachinesPairLinkResult":          func() any { return new(MachinesPairLinkResult) },
 	"MachinesStatusParams":            func() any { return new(MachinesStatusParams) },
@@ -14485,6 +14895,9 @@ var newDef = map[string]func() any{
 	"UIPageSnapshot":                  func() any { return new(UIPageSnapshot) },
 	"SurfaceStreamFrame":              func() any { return new(SurfaceStreamFrame) },
 	"SurfaceStreamEnvelope":           func() any { return new(SurfaceStreamEnvelope) },
+	"SpeechProvider":                  func() any { return new(SpeechProvider) },
+	"SpeechInfo":                      func() any { return new(SpeechInfo) },
+	"SpeechSpeakParams":               func() any { return new(SpeechSpeakParams) },
 	"TranscriptionStartParams":        func() any { return new(TranscriptionStartParams) },
 	"TranscriptionStartResult":        func() any { return new(TranscriptionStartResult) },
 	"TranscriptionAudioParams":        func() any { return new(TranscriptionAudioParams) },
@@ -14582,6 +14995,11 @@ var newDef = map[string]func() any{
 	"InboxScopeChannelsParams":        func() any { return new(InboxScopeChannelsParams) },
 	"InboxScopeChannel":               func() any { return new(InboxScopeChannel) },
 	"InboxScopeChannelsResult":        func() any { return new(InboxScopeChannelsResult) },
+	"ReviewSource":                    func() any { return new(ReviewSource) },
+	"ReviewRunParams":                 func() any { return new(ReviewRunParams) },
+	"ReviewFileReceipt":               func() any { return new(ReviewFileReceipt) },
+	"ReviewSnapshot":                  func() any { return new(ReviewSnapshot) },
+	"ReviewRunResult":                 func() any { return new(ReviewRunResult) },
 	"MCPToolCallParams":               func() any { return new(MCPToolCallParams) },
 	"MCPToolDoParams":                 func() any { return new(MCPToolDoParams) },
 	"MCPToolCallResult":               func() any { return new(MCPToolCallResult) },
@@ -14604,6 +15022,10 @@ var newDef = map[string]func() any{
 	"AppointmentAvailability":         func() any { return new(AppointmentAvailability) },
 	"AppointmentBookParams":           func() any { return new(AppointmentBookParams) },
 	"AppointmentOccurrence":           func() any { return new(AppointmentOccurrence) },
+	"AppointmentRingParams":           func() any { return new(AppointmentRingParams) },
+	"AppointmentRingResult":           func() any { return new(AppointmentRingResult) },
+	"AppointmentStatusParams":         func() any { return new(AppointmentStatusParams) },
+	"AppointmentCallStatus":           func() any { return new(AppointmentCallStatus) },
 	"AppointmentBooking":              func() any { return new(AppointmentBooking) },
 }
 
@@ -14683,6 +15105,7 @@ var Calls = map[string]Call{
 	"kb.put_recording":                 {Name: "kb.put_recording", From: "program", Params: "KBPutRecordingParams", Result: "KBPutRecordingResult"},
 	"kb.put_doc":                       {Name: "kb.put_doc", From: "program", Params: "KBPutDocParams", Result: "KBPutDocResult"},
 	"kb.put_speaker_turns":             {Name: "kb.put_speaker_turns", From: "program", Params: "KBPutSpeakerTurnsParams", Result: "KBPutSpeakerTurnsResult"},
+	"kb.ack_recording_audio":           {Name: "kb.ack_recording_audio", From: "program", Params: "KBAckRecordingAudioParams", Result: "KBAckRecordingAudioResult"},
 	"kb.read_recording_audio":          {Name: "kb.read_recording_audio", From: "program", Params: "KBReadRecordingAudioParams", Result: "KBReadRecordingAudioResult"},
 	"kb.regenerate_recap":              {Name: "kb.regenerate_recap", From: "program", Params: "KBRegenerateRecapParams", Result: "KBRegenerateRecapResult"},
 	"event.kb.changed":                 {Name: "event.kb.changed", From: "hub", Params: "KBChangedEvent", Result: "", Event: true},
@@ -14709,6 +15132,7 @@ var Calls = map[string]Call{
 	"assistant.data_status":            {Name: "assistant.data_status", From: "program", Params: "AssistantDataStatusParams", Result: "AssistantDataStatusResult"},
 	"machines.pair_link":               {Name: "machines.pair_link", From: "program", Params: "MachinesPairLinkParams", Result: "MachinesPairLinkResult"},
 	"machines.status":                  {Name: "machines.status", From: "program", Params: "MachinesStatusParams", Result: "MachinesStatusResult"},
+	"machines.usage_snapshot":          {Name: "machines.usage_snapshot", From: "program", Params: "MachineUsageParams", Result: "MachineUsageSnapshot"},
 	"browser.machines":                 {Name: "browser.machines", From: "program", Params: "BrowserMachinesParams", Result: "BrowserMachinesResult"},
 	"browser.run":                      {Name: "browser.run", From: "program", Params: "BrowserRunParams", Result: "BrowserRunResult"},
 	"device.relay.devices":             {Name: "device.relay.devices", From: "program", Params: "DeviceRelayDevicesParams", Result: "DeviceRelayDevicesResult"},
@@ -14758,6 +15182,7 @@ var Calls = map[string]Call{
 	"schedule.run":                     {Name: "schedule.run", From: "hub", Params: "ScheduleRunParams", Result: "ScheduleRunResult"},
 	"inbox_scope.list":                 {Name: "inbox_scope.list", From: "hub", Params: "InboxScopeListParams", Result: "InboxScopeListResult"},
 	"inbox_scope.channels":             {Name: "inbox_scope.channels", From: "hub", Params: "InboxScopeChannelsParams", Result: "InboxScopeChannelsResult"},
+	"review.run":                       {Name: "review.run", From: "program", Params: "ReviewRunParams", Result: "ReviewRunResult"},
 	"mcp_tools.call":                   {Name: "mcp_tools.call", From: "hub", Params: "MCPToolCallParams", Result: "MCPToolCallResult"},
 	"mcp_tools.describe":               {Name: "mcp_tools.describe", From: "hub", Params: "MCPToolCallParams", Result: "MCPToolDescribeResult"},
 	"mcp_tools.do":                     {Name: "mcp_tools.do", From: "hub", Params: "MCPToolDoParams", Result: "MCPToolCallResult"},
@@ -14769,4 +15194,16 @@ var Calls = map[string]Call{
 	"appointments.book":                {Name: "appointments.book", From: "program", Params: "AppointmentBookParams", Result: "AppointmentBooking"},
 	"appointments.cancel":              {Name: "appointments.cancel", From: "program", Params: "AppointmentOccurrence", Result: "AppointmentBooking"},
 	"appointments.finish":              {Name: "appointments.finish", From: "program", Params: "AppointmentOccurrence", Result: "AppointmentBooking"},
+	"appointments.ring":                {Name: "appointments.ring", From: "program", Params: "AppointmentRingParams", Result: "AppointmentRingResult"},
+	"appointments.status":              {Name: "appointments.status", From: "program", Params: "AppointmentStatusParams", Result: "AppointmentCallStatus"},
 }
+
+const (
+	WebBundleFileBytesMost          = 2097152
+	WebBundleFilesMost              = 256
+	WebBundlePageBytesMost          = 2097152
+	WebBundlePayloadBytesMost       = 13631488
+	WebBundleActionBytesMost        = 16384
+	WebBundleQueryRequestBytesMost  = 65536
+	WebBundleQueryResponseBytesMost = 524288
+)
