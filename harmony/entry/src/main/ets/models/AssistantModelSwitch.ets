@@ -204,10 +204,9 @@ export class AssistantModelSwitchController {
   @Trace pendingSwitchTargetChannel: string = '';
   @Trace pendingSwitchTargetReason: string = '';
 
-  private uncertainOperationId: string = '';
-  private uncertainExpectedEpoch: number = 1;
+  @Trace private uncertainOperationId: string = '';
   private frozenSwitchPayload: Record<string, Object> | undefined = undefined;
-  private frozenSwitchOpId: string = '';
+  @Trace private frozenSwitchOpId: string = '';
   private pollTimer: number = -1;
   private sequence: number = 0;
   private targetKey: string = '';
@@ -272,6 +271,10 @@ export class AssistantModelSwitchController {
     this.segmentsEnabled = false;
     this.segmentEpoch = 1;
     this.supervisionRequired = false;
+    this.clearSwitchTarget();
+  }
+
+  private clearSwitchTarget(): void {
     this.activeSwitchOp = '';
     this.activeSwitchPhase = '';
     this.activeSwitchError = '';
@@ -289,7 +292,6 @@ export class AssistantModelSwitchController {
     this.frozenSwitchPayload = undefined;
     this.frozenSwitchOpId = '';
     this.uncertainOperationId = '';
-    this.uncertainExpectedEpoch = 1;
   }
 
   private clearPoll(): void {
@@ -469,7 +471,6 @@ export class AssistantModelSwitchController {
       }
       if (this.switchUncertain && this.activeSwitchOp) {
         this.uncertainOperationId = this.activeSwitchOp;
-        this.uncertainExpectedEpoch = this.segmentEpoch;
       }
       if (this.switchPending && this.activeSwitchOp) {
         this.schedulePoll(repo, cid, machineId, this.activeSwitchOp, seq);
@@ -661,9 +662,7 @@ export class AssistantModelSwitchController {
     this.mainCatalogCache = undefined;
     this.superviseCatalogCache = undefined;
     this.confirmSwitchOpen = false;
-    this.frozenSwitchPayload = undefined;
-    this.frozenSwitchOpId = '';
-    this.error = '';
+    this.clearSwitchTarget();
     if (client && row) {
       void this.load(client, row, true);
     }
@@ -818,6 +817,14 @@ export class AssistantModelSwitchController {
     }
   }
 
+  canRetrySwitch(): boolean {
+    // A status read carries the operation ID but not the original destination
+    // and options. Never reconstruct a retry from the current picker state.
+    return this.switchUncertain && !!this.frozenSwitchPayload && !!this.frozenSwitchOpId &&
+      this.uncertainOperationId === this.frozenSwitchOpId &&
+      Wire.text(this.frozenSwitchPayload, 'machine_id') === this.targetMachineId;
+  }
+
   async submitSwitch(
     client: ClientModel,
     row: ResourceRow,
@@ -827,14 +834,14 @@ export class AssistantModelSwitchController {
     const cid = this.conversationId(row);
     const sourceMachineId = row.machine || client.mainMachineId;
     const targetMachineId = (this.targetMachineId || sourceMachineId).trim();
-    const replayFrozen = retryExisting && !!this.frozenSwitchPayload && !!this.frozenSwitchOpId;
-    const targetLauncher = replayFrozen
+    if (retryExisting && !this.canRetrySwitch()) return false;
+    const targetLauncher = retryExisting
       ? Wire.text(this.frozenSwitchPayload!, 'launcher')
       : (this.pendingSwitchTargetLauncher || this.inspectedLauncher);
     if (!cid || !sourceMachineId || !targetMachineId || !targetLauncher || this.saving) return false;
     if (!this.current(this.sequence) || !this.sameConversation(client, row)) return false;
-    if (!replayFrozen) {
-      if ((retryExisting && !this.uncertainOperationId) || !this.canPickFromCatalog()) return false;
+    if (!retryExisting) {
+      if (!this.canPickFromCatalog()) return false;
       const targetOption = this.launchers.find((l: AssistantLauncherOption) => l.name === targetLauncher);
       if (targetOption && !this.launcherEligibleForRule(targetOption)) {
         this.confirmSwitchOpen = false;
@@ -850,13 +857,13 @@ export class AssistantModelSwitchController {
     let opId: string;
     let expectedEpoch: number;
     let reqBody: Record<string, Object>;
-    if (replayFrozen) {
+    if (retryExisting) {
       opId = this.frozenSwitchOpId;
       reqBody = this.frozenSwitchPayload!;
-      expectedEpoch = Math.max(1, Math.floor(Wire.number(reqBody, 'expected_epoch', this.uncertainExpectedEpoch)));
+      expectedEpoch = Math.max(1, Math.floor(Wire.number(reqBody, 'expected_epoch', 1)));
     } else {
-      opId = retryExisting && this.uncertainOperationId ? this.uncertainOperationId : util.generateRandomUUID();
-      expectedEpoch = retryExisting && this.uncertainOperationId ? this.uncertainExpectedEpoch : Math.max(1, this.segmentEpoch || 1);
+      opId = util.generateRandomUUID();
+      expectedEpoch = Math.max(1, this.segmentEpoch || 1);
       // Concrete launcher alias switches omit runtime and channel; the hub derives them from the launcher.
       reqBody = buildStrictSwitchRequest({
         operationId: opId,
@@ -904,7 +911,6 @@ export class AssistantModelSwitchController {
 
       if (this.switchUncertain) {
         this.uncertainOperationId = this.activeSwitchOp;
-        this.uncertainExpectedEpoch = expectedEpoch;
         this.switchPending = false;
         this.error = 'assistant_model_switch_uncertain';
         return false;
@@ -926,7 +932,6 @@ export class AssistantModelSwitchController {
       const errObj = e as Object as Record<string, Object>;
       if (Wire.bool(errObj, 'resultUnknown')) {
         this.uncertainOperationId = opId;
-        this.uncertainExpectedEpoch = expectedEpoch;
         this.switchUncertain = true;
         this.error = 'assistant_model_switch_uncertain';
       } else {
@@ -944,12 +949,12 @@ export class AssistantModelSwitchController {
     this.clearPoll();
     this.pollTimer = setTimeout(async () => {
       this.pollTimer = -1;
-      if (seq !== this.sequence) return;
+      if (!this.current(seq)) return;
       try {
         const res = await repo.call(
           '/api/v1/assistant/conversations/' + segment(cid) + '/switch/' + segment(opId) + '?machine_id=' + segment(machineId)
         );
-        if (seq !== this.sequence) return;
+        if (!this.current(seq)) return;
         const phase = Wire.text(res, 'phase');
         this.activeSwitchPhase = phase;
         this.activeSwitchError = Wire.text(res, 'error');

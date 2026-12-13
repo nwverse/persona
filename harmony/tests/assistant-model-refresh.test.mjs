@@ -294,3 +294,59 @@ test('a disconnect during a switch keeps the original operation for manual retry
   assert.equal(await c.submitSwitch(client, row('new'), true), false);
   assert.equal(repo.writes, 1);
 });
+
+test('a disconnected switch cannot be retried on a different computer after a failed status read', async () => {
+  const {controller: c, client, repo} = setup();
+  client.machineName = id => id;
+  const call = repo.call.bind(repo);
+  let missing = false;
+  const attempts = [];
+  repo.call = async (path, method, body, op) => {
+    if (method === 'POST') attempts.push({machine: body.machine_id, op});
+    if (missing && path.includes('/chat/segments?')) throw {status: 503};
+    return call(path, method);
+  };
+  await c.load(client, row());
+  c.setTargetMachine('first', client, row());
+  await tick();
+  await c.chooseModelOrStageSwitch(client, row(), 'claude', 'm-19');
+  assert.equal(c.confirmSwitchOpen, true);
+  const gate = repo.write = Promise.withResolvers();
+  const first = c.submitSwitch(client, row());
+  client.connected = false;
+  await c.load(client, row());
+  gate.reject({status: 403, resultUnknown: false});
+  assert.equal(await first, false);
+  client.connected = true;
+  client.gen++;
+  await c.load(client, row());
+  assert.ok(c.canRetrySwitch());
+  missing = true;
+  c.setTargetMachine('second', client, row());
+  await tick();
+  await c.submitSwitch(client, row(), true);
+  assert.deepEqual(attempts.map(x => x.machine), ['first']);
+  assert.equal(c.switchUncertain, false);
+  assert.equal(c.canRetrySwitch(), false);
+  assert.equal(c.pendingSwitchTargetLauncher, '');
+  assert.equal(c.pendingSwitchTargetModel, '');
+});
+
+test('an uncertain operation reported without the original payload permits status checks only', async () => {
+  const {controller: c, client, repo, requests} = setup();
+  const call = repo.call.bind(repo);
+  let phase = 'in_doubt';
+  repo.call = async (path, method) => path.includes('/chat/segments?')
+    ? {enabled: true, epoch: 5, switch: {operation_id: 'other-operation', phase}}
+    : call(path, method);
+  await c.load(client, row());
+  assert.ok(c.switchUncertain);
+  await c.submitSwitch(client, row(), true);
+  assert.equal(repo.writes, 0);
+  assert.equal(c.canRetrySwitch(), false);
+  phase = 'active';
+  await c.load(client, row(), true);
+  assert.equal(c.switchUncertain, false);
+  assert.ok(requests.every(r => r.verb === 'GET'));
+  assert.match(ui, /canRetrySwitch\(\) \? 'retry' : 'check_status'/);
+});

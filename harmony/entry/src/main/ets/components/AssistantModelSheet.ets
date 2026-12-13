@@ -261,13 +261,13 @@ export struct AssistantModelSheet {
 
             if (this.controller.switchUncertain) {
               Column({ space: Tokens.spaceS }) {
-                Text(tr('assistant_model_switch_uncertain'))
+                Text(tr(this.controller.canRetrySwitch() ? 'assistant_model_switch_uncertain' : 'inbox_write_pending'))
                   .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('secondary'))
                   .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.danger)
                   .width('100%')
-                Button(tr('retry'), { type: ButtonType.Capsule })
+                Button(tr(this.controller.canRetrySwitch() ? 'retry' : 'check_status'), { type: ButtonType.Capsule })
                   .fontSize(Tokens.typeSize('buttonPrimary', nativeEnvironment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('buttonPrimary'))
                   .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
@@ -276,7 +276,11 @@ export struct AssistantModelSheet {
                   .constraintSize({ minHeight: Tokens.touch })
                   .enabled(this.canReadCatalog())
                   .onClick(() => {
-                    void this.controller.submitSwitch(this.model, this.conversationRow, true);
+                    if (this.controller.canRetrySwitch()) {
+                      void this.controller.submitSwitch(this.model, this.conversationRow, true);
+                    } else {
+                      void this.controller.load(this.model, this.conversationRow, true);
+                    }
                   })
                   .id('assistant.model.retry_switch')
               }
