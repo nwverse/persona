@@ -280,11 +280,15 @@ func (c *conversation) startCallSession(ctx context.Context, up upLink, p *Provi
 // the rate of its audio. A failure closes up; the service's refusal is a *sessionRefused.
 func (c *conversation) startSession(ctx context.Context, up upLink, w wire, p *Provider, model, voice string,
 	in prompts.VoiceInstructions, tools []string, textOnly bool, onStarted ...func(event)) (int, error) {
+	in.Tags = c.expressionTags(in, textOnly)
 	instr, arts := c.instructionsWithArtifacts(in, tools)
 	decls := toolDecls(tools, c.meeting != nil, string(c.language()))
 	for i, d := range decls {
-		if d.Name == lookTool {
+		switch d.Name {
+		case lookTool:
 			decls[i] = lookDecl(d, c.pl.knownLooks()) // the looks the service has (avatar_controls.go)
+		case expressionTool:
+			decls[i] = expressionDecl(d, c.pl.knownExpressions()) // the expressions it shows
 		}
 	}
 	s := session{Model: model, Voice: voice, InputRate: p.inputRate(), Instructions: instr, Tools: decls, TextOnly: textOnly}
@@ -314,7 +318,8 @@ func (c *conversation) instructionsWithArtifacts(in prompts.VoiceInstructions, t
 		return fitMeeting(meetingInstructions(in, len(tools) > 0, continuous, wakeNames, artifacts)), artifacts
 	}
 	in.Tools = c.toolMode(tools)
-	in.Looks = in.Avatar && slices.Contains(tools, lookTool) // it can change the avatar's look (avatar_controls.go)
+	in.Looks = in.Avatar && slices.Contains(tools, lookTool)             // it can change the avatar's look (avatar_controls.go)
+	in.Expressions = in.Avatar && slices.Contains(tools, expressionTool) // it can show an expression when asked
 	return fitInstructions(in), nil
 }
 
@@ -522,8 +527,9 @@ func (c *conversation) toolSet() []string {
 	case c.version >= 2:
 		// Bound to a conversation: what hands work over goes to it (delegate_task); send_to_agent and ask_persona would
 		// go past it. The measured service hands nothing over without a tool (docs/lessons/voice.md "Other behavior").
-		// A call with the avatar whose service has looks to switch between can change them (change_look).
-		return c.withLookTool(boundTools)
+		// A call with the avatar whose service has looks to switch between can change them (change_look), and one whose
+		// service shows expressions can show one the user asks for (avatar_expression).
+		return c.withExpressionTool(c.withLookTool(boundTools))
 	case c.role == "" || c.role == roleFull:
 		return toolNames
 	}
@@ -729,11 +735,19 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		if strings.TrimSpace(e.text) != "" && !(c.tts != nil && c.ttsDropText) {
 			c.modelActed(time.Now())
 		}
+		if c.av != nil {
+			// The expression tag its line opens with, cut from its words before the captions, the lines and the TTS take
+			// them (avatar_expression.go); nothing goes on while the opening may still be one.
+			var pass bool
+			if e, pass = c.avatarTagged(e); !pass {
+				return nil
+			}
+		}
 		c.asstText(e.text, e.replace, e.final, e.name)
 		if c.tts != nil {
 			c.feedTTSLocked(e)
 		} else if c.av != nil && (e.name != "text" || !c.sawTranscript) {
-			c.avatarUpText(e.text, e.replace, e.final) // its expression (avatar_expression.go)
+			c.avatarUpText(e.text, e.tag, e.replace, e.final) // its expression (avatar_expression.go)
 		}
 	case evReply:
 		now := time.Now()
@@ -745,6 +759,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		c.reply, c.replyVoiced, c.silencedTurn = e.id, false, false
 		c.dropAudio, c.cutAt = false, time.Time{}
 		c.replying = true
+		c.avatarTagsReset() // its lines begin anew
 		if c.tts != nil {
 			if c.ttsCurGen != 0 {
 				c.endTTSTextLocked()
@@ -765,6 +780,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		wasSilenced := c.silencedTurn
 		c.dropAudio, c.cutAt, c.silencedTurn = false, time.Time{}, false
 		c.turnsEnd = true
+		c.avatarTagsReset()
 		c.replying = false
 		if c.createOwed {
 			c.createOwed = false
@@ -811,6 +827,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 			// either protocol (#4719): protocol 1's apps play behind the upstream the same way.
 			return nil
 		}
+		c.avatarTagsReset()
 		if c.tts != nil {
 			now := time.Now()
 			if c.ttsAlreadyCutLocked(now, e.id) {
