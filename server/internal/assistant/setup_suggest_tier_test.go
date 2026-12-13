@@ -179,6 +179,11 @@ func TestSetupBlockSuggestsNoTierWithoutTheBackgroundSupervisor(t *testing.T) {
 	if got := setupIDs(s.setupFor(ctx, now, loc, i18n.En, testWeb)); len(got) != 0 {
 		t.Fatalf("none made: %v", got)
 	}
+	// The main conversation named as the background supervisor: it is no background supervisor (setupTier).
+	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor = v.Main })
+	if got := setupIDs(s.setupFor(ctx, now, loc, i18n.En, testWeb)); len(got) != 0 {
+		t.Fatalf("main as the background supervisor: %v", got)
+	}
 	// There, but the reviews were the main conversation's.
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor = "bg" })
 	ev.events = tierReviews(now, "m", availability.SupervisorMain, "big-model", 2*setupTierMin, 0, 2*availability.SupervisionReopenWithin)
