@@ -64,6 +64,14 @@ func (c *toolVisibilityCache) prepareCatalog(id, digest string) {
 	maps.DeleteFunc(c.flights, func(k mcpFlightKey, _ *mcpDiscoverFlight) bool { return k.key.ForAssistant(id) })
 }
 
+// An outdated schema invalidates every discovery variant for this session.
+func (c *toolVisibilityCache) evictSession(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.snapshots.Evict(id)
+	maps.DeleteFunc(c.flights, func(k mcpFlightKey, _ *mcpDiscoverFlight) bool { return k.key.ForSession(id) })
+}
+
 func init() {
 	nodeRPC(assistantwire.NodeMCPVisibilityInvalidate, (*Node).invalidateToolVisibility)
 }

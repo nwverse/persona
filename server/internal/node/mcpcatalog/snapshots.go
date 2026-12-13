@@ -19,6 +19,7 @@ func (c *Snapshots) Len() int { return len(c.entries) }
 func (c *Snapshots) Prepare(id, digest string) {
 	maps.DeleteFunc(c.entries, func(k Key, e *entry) bool { return k.ForAssistant(id) && e.reply.CatalogDigest != digest })
 }
+func (k Key) ForSession(id string) bool   { return k.session == id }
 func (k Key) ForAssistant(id string) bool { return k.assistant && k.session == id }
 func (k Key) CompactFor(id string) bool   { return k.sota && k.session == id }
 
@@ -91,7 +92,7 @@ func (c *Snapshots) Evict(session string) {
 		return
 	}
 	for k := range c.entries {
-		if k.session == session {
+		if k.ForSession(session) {
 			delete(c.entries, k)
 		}
 	}
