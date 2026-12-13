@@ -442,6 +442,7 @@ go server/internal/assistant/traytell core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/turnread core
 go server/internal/assistant/turnrecovery core
+go server/internal/assistant/turnrecovery/integration core
 go server/internal/assistant/uiplacements core
 go server/internal/assistant/uiplacements/uiplacementsadapt core
 go server/internal/assistant/uiplacements/uiplacementshttp core
@@ -539,6 +540,7 @@ go server/internal/host core
 go server/internal/hub core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
+go server/internal/hub/publicshare core
 go server/internal/hub/transcripttext core
 go server/internal/hubcli core
 go server/internal/hubclient core

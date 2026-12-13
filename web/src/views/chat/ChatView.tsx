@@ -8,7 +8,7 @@ import { usePromptCacheExpired } from "../../lib/prompt-cache";
 import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import type { TextAnchor } from "../../lib/comments";
-import { attentionReason, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
+import { attentionReason, copyableSessionId, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
 import { conversationPage } from "../../lib/conversation-page";
 import { navigate, subscribeRoute, syncRouteAfterReplace, type SessionView } from "../../lib/router";
@@ -86,7 +86,7 @@ const PutInTerminal = lazy(() => import("./PutInTerminal").then((m) => ({ defaul
 import { scrollBehavior } from "../../ui/stream/motion";
 import { segmentChanges, shiftAbove, type SizeChange } from "./offscreen";
 import type { GlideOptions } from "./glide";
-import { AGENT_COMMANDS, Composer, type Outgoing } from "./Composer";
+import { AGENT_COMMANDS, Composer, StopButton, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
 import { CollapsedComposerModel } from "./CollapsedComposerModel";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, openPickerCommand } from "../../lib/composer-commands";
@@ -3937,7 +3937,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // one-line layout.
   const [barShown, setBarShown] = useState(false);
   const inBarRow = barShown && !short;
-  // centred on the row where there is room for them between two equal halves (from `sm` up, as the bar's Interrupt);
+  // centred on the row where there is room for them between two equal halves (from `sm` up);
   // a narrow row keeps them at its start, clear of the time's card
   const wideRow = useMedia("(min-width: 640px)");
   const centrePills = inBarRow && wideRow;
@@ -3952,7 +3952,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         wait={wait} subtasks={subtasks} command={command}
         hideForegroundVerb={assistantSpeedShown ? true : Boolean(dockTurnClock && clocks > 0)}
         backgroundRound={canStopBackgroundRound}
-        onStop={(!isAssistantMode && canStopForeground) || canStopBackgroundRound ? interrupt : undefined}
+        onStop={canStopBackgroundRound ? interrupt : undefined}
         stopping={stopping} onShown={setBarShown} />
     </Suspense>
   ) : null;
@@ -4948,9 +4948,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           disabled={composerDisabled}
           top={short ? undefined : queue}
           hideTopWhenCollapsed={!hasQueue}
+          collapsedAction={!isAssistantMode && foregroundWorking && canStopForeground
+            ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
           modelSummary={session ? <CollapsedComposerModel session={session} isAssistantChat={isAssistantChat} /> : undefined}
         >
-          {({ autoFocus, top }) => (
+          {({ autoFocus, top, collapsed }) => (
             <Composer
               draftKey={draftKey}
               commentImagesRef={commentImagesRef}
@@ -4967,10 +4969,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               onEditLastMessage={onEditLastMessage}
               loadingDraft={editingLast}
               // Persona's conversations too, the main one included (#1467): the node stops their turn like an agent's
-              onStop={canStopForeground ? interrupt : undefined}
-              // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
-              // the bar has none (Persona's conversations, a narrow screen)
-              stopInBar={Boolean(dockBarShown && running && canStopForeground && runningWorking)}
+              onStop={canStopForeground && !collapsed ? interrupt : undefined}
               stopping={stopping}
               commands={commands}
               suggestion={session?.suggestion}
@@ -5681,7 +5680,7 @@ export const Header = memo(function Header({
       menuKey: "sid",
       label: t("chat-chatview.copy_session_id"),
       icon: "copy",
-      onSelect: () => { void copyText(session.session_id); },
+      onSelect: () => { void copyText(copyableSessionId(session)); },
     });
   }
   if (session && !archived && offerSessionDelete(session, features)) {
