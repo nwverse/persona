@@ -62,7 +62,7 @@ export function WatchStallSettings({ manager, profile, onSaved }: {
     }
   };
 
-  const saveNumber = (field: keyof Draft, raw: string, key: keyof WatchStallProfile, min: number, max: number) => {
+  const saveNumber = (raw: string, key: keyof WatchStallProfile, min: number, max: number) => {
     const value = Number(raw);
     if (!Number.isInteger(value) || value < min || value > max) return;
     void savePatch({ [key]: value } as Partial<WatchStallProfile>);
@@ -76,7 +76,7 @@ export function WatchStallSettings({ manager, profile, onSaved }: {
         value={draft[field]} disabled={busy || readOnly || !on}
         aria-label={t(labelKey)}
         onChange={(e) => setDraft((d) => ({ ...d, [field]: e.target.value }))}
-        onBlur={(e) => saveNumber(field, e.target.value, key, min, max)}
+        onBlur={(e) => saveNumber(e.target.value, key, min, max)}
       />
     </Row>
   );
