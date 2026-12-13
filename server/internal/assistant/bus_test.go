@@ -153,7 +153,11 @@ func TestBusSnapshotWaitsForTheConnection(t *testing.T) {
 	onHello := b.client.OnHello
 	b.client.OnHello = func(res json.RawMessage) error {
 		err := onHello(res)
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-snapshots:
+			t.Error("snapshot reached the hub before the handshake completed")
+		case <-time.After(100 * time.Millisecond):
+		}
 		return err
 	}
 	st := &memStore{}

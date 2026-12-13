@@ -114,12 +114,16 @@ func TestSecondOpinionHandoff(test *testing.T) {
 	start()
 	ready := func() {
 		test.Helper()
-		deadline := time.Now().Add(15 * time.Second)
-		for !client.Available(ctx) {
-			if time.Now().After(deadline) {
-				test.Fatal("review extension unavailable")
+		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for !client.Available(wait) {
+			select {
+			case <-wait.Done():
+				test.Fatalf("review extension unavailable: %v", wait.Err())
+			case <-ticker.C:
 			}
-			time.Sleep(25 * time.Millisecond)
 		}
 	}
 	ready()
