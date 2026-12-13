@@ -20,8 +20,8 @@
   "delete_confirm": "Delete “{name}” and all its sets ({count})?",
   "last_best": "Last: {last} · Best: {best} kg",
   "set_count": "Sets: {count}",
-  "session_count": "Exercises: {exercises} · {sets} sets recorded",
-  "muscles": "Working sets per primary muscle this week",
+  "session_count": "Exercises: {exercises} · Sets: {sets}",
+  "muscles": "Sets per muscle this week (excluding warm-ups)",
   "last_session": "Latest session",
   "next_plan": "Next plan",
   "weight": "Weight (kg)",
@@ -109,5 +109,8 @@
   "catalog_cable_lat_pulldown": "Cable lat pulldown",
   "catalog_cable_seated_row": "Seated cable row",
   "catalog_machine_leg_press": "Machine leg press",
-  "catalog_barbell_back_squat": "Barbell back squat"
+  "catalog_barbell_back_squat": "Barbell back squat",
+  "atlas_session_count": "Exercises: {exercises} · {sets} sets recorded",
+  "atlas_muscles": "Working sets per primary muscle this week",
+  "sets": "Sets"
 }

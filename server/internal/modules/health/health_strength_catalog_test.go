@@ -43,6 +43,7 @@ func TestStrengthCatalogMatchesEquipmentAndMovement(t *testing.T) {
 
 func TestStrengthCatalogPageActionsPreserveExerciseAndToolContract(t *testing.T) {
 	s, d, ctx := strengthHarness(t)
+	s.h.(*fakeCore).strengthAtlas = true
 	e := createStrengthExercise(t, s, ctx, "stack")
 	p := strengthPageState{Page: "strength.exercise", Exercise: e.ID, Days: 30, Metric: "weight"}
 	key := "machine_incline_chest_press"
@@ -108,7 +109,7 @@ func TestStrengthMuscleDiagramContractAndHomeSize(t *testing.T) {
 	for _, page := range []string{"strength.home", "strength.overview", "strength.exercise"} {
 		for _, lang := range []i18n.Lang{i18n.En, i18n.Lang("zh-Hans"), i18n.Lang("ja")} {
 			p := strengthPageState{Page: page, Exercise: e.ID, Days: 30, Metric: "weight"}
-			view := drawStrengthPage(p, []assistantwire.StrengthExercise{e}, rows, nil, nil, now, time.UTC, lang, 14)
+			view := drawStrengthPage(p, []assistantwire.StrengthExercise{e}, rows, nil, nil, now, time.UTC, lang, 14, true)
 			if err := wire.CheckView(&view); err != nil {
 				t.Fatalf("%s/%s: %v", page, lang, err)
 			}

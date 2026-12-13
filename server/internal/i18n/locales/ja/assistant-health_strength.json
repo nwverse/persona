@@ -20,8 +20,8 @@
   "delete_confirm": "「{name}」と {count} セットの記録を削除しますか？",
   "last_best": "前回：{last} · 最高：{best} kg",
   "set_count": "{count} セット",
-  "session_count": "{exercises} 種目 · 記録したセットは {sets} 組",
-  "muscles": "今週の主な筋肉別の本セット数",
+  "session_count": "{exercises} 種目 · {sets} セット",
+  "muscles": "今週の筋群別セット数（ウォームアップを除く）",
   "last_session": "直近のトレーニング",
   "next_plan": "次のプラン",
   "weight": "重量（kg）",
@@ -109,5 +109,8 @@
   "catalog_cable_lat_pulldown": "ケーブル・ラットプルダウン",
   "catalog_cable_seated_row": "シーテッド・ケーブルロウ",
   "catalog_machine_leg_press": "マシン・レッグプレス",
-  "catalog_barbell_back_squat": "バーベル・バックスクワット"
+  "catalog_barbell_back_squat": "バーベル・バックスクワット",
+  "atlas_session_count": "{exercises} 種目 · 記録したセットは {sets} 組",
+  "atlas_muscles": "今週の主な筋肉別の本セット数",
+  "sets": "セット数"
 }

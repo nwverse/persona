@@ -110,6 +110,7 @@ type Host interface {
 	// Settings is nil when the manager has no store; IntakeStore and ImportStore are nil when its store keeps no intake.
 	Settings() Settings
 	IntakeStore() IntakeStore
+	StrengthAtlasEnabled(context.Context) bool
 	StrengthStore() StrengthStore
 	CardShown(context.Context, assistantwire.StrengthCard)
 	CardChanged(context.Context, assistantwire.StrengthCard)

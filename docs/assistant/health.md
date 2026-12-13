@@ -382,20 +382,23 @@ Deleting an exercise confirms its name and active set count, then tombstones it 
 The server draws the following pages with existing declarative components, under Health's shared reserved
 `-health-intake` page id (`docs/protocol/protocol.md`, "Strength training"):
 
-- Overview puts pending drafts first, followed by exercises with last/best, this week's primary muscle map and counts,
-  the latest session and the latest open plan. Each working set contributes once to each of its primary muscle groups,
-  so adding their counts can count the same set twice. Management exposes name, settings, weight rule and the exercise link.
-- An exercise shows its seat note and weight rule before the reference. The reference shows primary and secondary muscles,
-  with a primary highlight taking precedence when the same muscle has both roles. The page also shows daily best weight or
-  estimated one-rep max and each set with its own weight and reps, including warm-up and drop sets. History ranges are
-  30/90/365 days; Undo only accepts a listed set.
+- Overview puts pending drafts first, followed by exercises with last/best, this week's sets per primary muscle
+  (excluding warm-ups), the latest session and the latest open plan. Management exposes name, settings and weight rule.
+- An exercise shows its seat note, weight rule, daily best weight or estimated one-rep max, and each set with its own
+  weight and reps, including warm-up and drop sets. History ranges are 30/90/365 days. Undo only accepts a listed set.
 - Adjust has kg steppers (2.5 per tap), reps steppers, an exercise choice, warm-up switch and add/remove controls for
   up to 40 sets. Below UI version 6 it displays a read-only list and an update hint.
-- Home shows the latest session's recorded sets (including warm-ups) and a compact, read-only front and back muscle map.
-  The seven-day chart counts working sets, excludes warm-ups and undone sets, and includes today in the owner's time zone.
-  Empty days have zero bars. Home also shows up to three records in the last 30 days.
+- Home shows today's or the latest session, a bar chart of working sets over the last seven owner-local days
+  including today (excluding warm-ups and undone sets, with zero bars on empty days), and up to three records in the last 30 days.
   A record requires an earlier non-warm-up set and exceeds its best weight or estimated one-rep max
   (`weight × (1 + reps / 30)`).
+
+**Settings › Labs › Strength training muscle maps** is off by default and applies to the current default assistant's
+Health module. Enabling it refreshes the strength training pages on connected devices. Home shows recorded sets
+(including warm-ups) alongside a compact front and back muscle map. The overview highlights this week's working sets
+by primary muscle. One set can count for several muscles. Exercise details place the primary and secondary map after
+personal settings. A primary highlight takes precedence when the same muscle has both roles. Turning the trial off
+restores the original pages and keeps all stored links and personal records.
 
 A standard exercise link belongs to a personal exercise. Health first finds personal exercises by their own names and
 aliases. The reference picker then suggests standard exercises using English and Chinese names and equipment. The owner

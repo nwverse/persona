@@ -231,7 +231,7 @@ func TestStrengthPageManageChoiceCancelAndPagination(t *testing.T) {
 	p = strengthPageState{Page: "strength.overview", Manage: true, Days: 30, Metric: "weight"}
 	for _, offset := range []int{0, 30, 60, 10000} {
 		p.ExercisesOffset = offset
-		view := drawStrengthPage(p, es, rows, nil, nil, now, time.UTC, "en", 11)
+		view := drawStrengthPage(p, es, rows, nil, nil, now, time.UTC, "en", 11, false)
 		if err = wire.CheckView(&view); err != nil {
 			t.Fatal(offset, err)
 		}

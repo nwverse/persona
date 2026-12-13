@@ -80,6 +80,14 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 		return
 	}
 	ctx := r.Context()
+	atlas := s.h.StrengthAtlasEnabled(ctx)
+	if !atlas {
+		if strings.HasPrefix(req.Action, "catalog_") {
+			bad()
+			return
+		}
+		p.CatalogEdit = nil
+	}
 	l := i18n.FromRequest(r).Or(s.lang(ctx))
 	version := s.h.UIVersion()
 	if req.Context != nil {
@@ -437,7 +445,7 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 			return
 		}
 	}
-	view := drawStrengthPage(p, es, rows, drafts, d, now, loc, l, version)
+	view := drawStrengthPage(p, es, rows, drafts, d, now, loc, l, version, atlas)
 	if err = s.h.FitPage(&view, version, l); err != nil {
 		s.logf("strength page: %v", err)
 		intakeUnavailable(w)

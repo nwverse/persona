@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -163,6 +164,23 @@ func (h healthHost) FitPage(view *wire.View, version int, l i18n.Lang) error {
 }
 
 func (h healthHost) UIVersion() int { return extension.UIVersion }
+
+// A missing field tells Labs that this manager's Health module is unavailable.
+func (s *Service) healthStrengthAtlasView(v Settings) *bool {
+	if !s.healthOn() {
+		return nil
+	}
+	on := settings.BoolOn(v.HealthStrengthAtlas)
+	return &on
+}
+
+func (s *Service) healthStrengthAtlasChanged(ctx context.Context) {
+	s.event(ctx, map[string]any{"type": assistantwire.CapabilityHealthStrength})
+}
+
+func (h healthHost) StrengthAtlasEnabled(ctx context.Context) bool {
+	return settings.BoolOn(h.s.settings(ctx).HealthStrengthAtlas)
+}
 
 func (h healthHost) StrengthStore() healthhost.StrengthStore {
 	st, _ := h.s.store().(healthhost.StrengthStore)
