@@ -364,7 +364,8 @@ def ui_parity_failures(change, placement):
     """Read both sides of the placement contract from the candidate merge, not the checkout."""
     parity = placement.parity
     inputs = parity.SOURCES | {"scripts/ci/ui_placement_parity.py", "scripts/ci/ui_placement_ratchet.py"}
-    if not any(path in inputs or parity.web_binding(path) or parity.catalog_source(path) for path in change.touched):
+    if not any(path in inputs or path.startswith("scripts/ci/ui_governance/") or parity.web_binding(path)
+               or parity.catalog_source(path) for path in change.touched):
         return []
     tree = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.WEB_VIEWS, parity.CATALOG])
     candidates = tree.decode("utf-8", "surrogateescape").split("\0") + change.touched
@@ -387,28 +388,35 @@ def ui_placement_failures(change):
         return [], []  # The base predates the guard.
     import ui_placement_ratchet as placement
 
-    config = change.as_merged([rel, placement.REGIONS_REL])
+    inputs = [rel, placement.REGIONS_REL, placement.FROZEN, placement.CLASSIFICATION]
+    config = change.as_merged(inputs)
     if CONFLICT in config.values():
-        return [], ["UI placement configuration conflicts with the base"]
+        return ["UI placement configuration conflicts with the base"], []
     missing = [path for path, data in config.items() if data is None]
     if missing:
         return [f"{path}: the merge removes UI placement configuration" for path in missing], []
     try:
-        before = placement.parse_baseline(base_text.decode("utf-8"))
-        allowed = placement.parse_baseline(config[rel].decode("utf-8"))
-        old_regions = change.repo.blobs(change.base, [placement.REGIONS_REL])[placement.REGIONS_REL]
-        old_active = placement.migrated_hosts(placement.parse_regions(old_regions.decode("utf-8")))
-        active = placement.migrated_hosts(placement.parse_regions(config[placement.REGIONS_REL].decode("utf-8")))
-        failures, notes = placement.baseline_raises(before, allowed), []
+        config = {path: data.decode("utf-8") for path, data in config.items()}
+        previous = {path: data.decode("utf-8") for path, data in change.repo.blobs(change.base, inputs).items()}
+        allowed = placement.limits_for(config)
+        initial = None
+        if placement.FROZEN not in previous:
+            initial = {path: data.decode("utf-8") for path, data in change.repo.blobs(change.base, list(allowed)).items()}
+        before = placement.limits_for(previous, initial)
+        old_active = placement.migrated_hosts(placement.parse_regions(previous[placement.REGIONS_REL]))
+        active = placement.migrated_hosts(placement.parse_regions(config[placement.REGIONS_REL]))
+        old_covers = placement.core_web(previous[placement.CLASSIFICATION])
+        covers = placement.core_web(config[placement.CLASSIFICATION])
+        failures = placement.baseline_raises(before, allowed)
         failures.extend(ui_parity_failures(change, placement))
         edited = {p for p in before.keys() | allowed.keys() if before.get(p) != allowed.get(p)}
-        paths = sorted({p for p in change.touched if p in active or placement.legacy_source(p)}
+        paths = sorted({p for p in change.touched if p in active or placement.legacy_source(p) or covers(p) or old_covers(p)}
                        | edited | (old_active ^ active))
         required = placement.required_sources(active)
         base_files = change.repo.blobs(change.base, paths)
         for path, data in change.as_merged(paths).items():
             if data is CONFLICT:
-                notes.append(f"{path}: conflicts with the base; UI placement guard could not read the merge")
+                failures.append(f"{path}: conflicts with the base; UI placement guard could not read the merge")
                 continue
             if data is None:
                 if path in required:
@@ -417,12 +425,17 @@ def ui_placement_failures(change):
             if path in old_active - active:
                 failures.append(f"{placement.REGIONS_REL}: {path} loses its migrated guard")
                 continue
-            findings = placement.findings_for(path, data.decode("utf-8"), active)
+            if old_covers(path) and not covers(path) and path in base_files:
+                failures.append(f"{placement.CLASSIFICATION}: {path} loses its Core placement guard")
+                continue
             limit = allowed.get(path, {})
-            if path in base_files and (path in old_active or placement.legacy_source(path)):
-                limit = placement.held(path, limit, base_files[path].decode("utf-8"), old_active)
+            findings = placement.findings_for(path, data.decode("utf-8"), active, covers, limit)
+            if path not in base_files:
+                limit = {}
+            elif path in old_active or placement.legacy_source(path) or old_covers(path):
+                limit = placement.held(path, limit, base_files[path].decode("utf-8"), old_active, old_covers)
             failures.extend(placement.violations(path, findings, limit))
-        return failures, notes
+        return failures, []
     except (placement.PlacementError, UnicodeDecodeError) as error:
         raise CheckError(str(error)) from error
 

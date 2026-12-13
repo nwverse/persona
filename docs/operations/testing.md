@@ -372,6 +372,7 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | --- | --- | --- | --- | --- |
 | Fixed sleeps | `time.Sleep` calls per Go test file under `server/` and `sdk/go/` | `scripts/ci/sleep_baseline.json` | `scripts/ci/sleep_ratchet.py` (guards, check-fast, merge) | `--update` |
 | Web font sizes | hard-coded px font sizes per `web/src` file | `scripts/ci/web_font_baseline.json` | `scripts/ci/web_font_ratchet.py` (guards, merge) | `--update` |
+| Core UI placements | Raw actions in migrated Web hosts, legacy defaults, and inline exemptions in all Web Core production sources | `scripts/ci/ui_placement_baseline.json`, `spec/ui-governance/legacy_exemptions.json` | `scripts/ci/ui_placement_ratchet.py` (guards, merge) | `--update` |
 | Web design tokens | per `web/src` file and kind (token files exempt): hex colors, `rounded-[…]`, `shadow-[…]`, `duration-` / `delay-` / `ease-` / `animate-[…]`, and `sticky` beside `overflow-hidden` in one class list | `scripts/ci/web_token_baseline.json` | `scripts/ci/web_token_ratchet.py` (guards) | `--update` |
 | Web e2e waits | `networkidle` per browser end-to-end script (`scripts/test/*_e2e.py`, `web/e2e/`) | `scripts/ci/web_e2e_wait_baseline.json` | `scripts/ci/web_e2e_wait_ratchet.py` (guards) | `--update` |
 | Prompt language | CJK prompt templates without language handling | `scripts/ci/prompt_language_baseline.json` | `scripts/ci/prompt_language_ratchet.py` (guards) | `--update` |
