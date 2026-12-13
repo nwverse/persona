@@ -75,6 +75,75 @@ func TestConcurrentAppointmentCreationAndStaleWriters(t *testing.T) {
 	}
 }
 
+func TestLinkedAppointmentOwnerWrites(t *testing.T) {
+	database := open(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	owner := assistantwire.AppointmentInstallation{StorageID: "slot", Extension: "sample", InstalledAt: now}
+	ctx := assistantwire.WithAppointmentCaller(t.Context(), owner, func() bool { return true })
+	due := now.Add(time.Hour)
+	remind := due.Add(-time.Minute)
+	appointment := TodoAppointment{Owner: owner, Ref: "opaque", Binding: "binding", Approval: "approved"}
+	todo := TodoRow{ID: "todo_visit", Title: "Visit", CreatedAt: now, UpdatedAt: now, DueAt: &due, RemindAt: &remind,
+		ItemType: ItemTypePersonal, Appointment: &appointment}
+	if err := database.CreateTodo(ctx, todo); err != nil {
+		t.Fatal(err)
+	}
+	check := func() TodoAppointment {
+		t.Helper()
+		row, err := database.Appointment(ctx, owner, appointment.Ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		projection, err := database.GetTodo(ctx, todo.ID)
+		if err != nil || row.TodoID != todo.ID || row.Binding != appointment.Binding || row.Title != projection.Title ||
+			!sameMoment(row.DueAt, projection.DueAt) || !row.UpdatedAt.Equal(projection.UpdatedAt) || row.Done != (projection.DoneAt != nil) ||
+			!sameMoment(projection.RemindAt, &remind) {
+			t.Fatalf("appointment %+v and reminder %+v disagree: %v", row, projection, err)
+		}
+		return row
+	}
+	stale := check()
+	if _, changed, err := database.RetitleTodo(ctx, todo.ID, todo.Title, "Checkup", now.Add(time.Second)); err != nil || !changed {
+		t.Fatalf("retitle: %v %v", changed, err)
+	}
+	check()
+	if err := database.DeleteTodo(WithAppointmentGuard(ctx, stale), todo.ID); !errors.Is(err, ErrAppointmentChanged) {
+		t.Fatalf("stale deletion: %v", err)
+	}
+	if _, closed, err := database.AutoDoneTodo(ctx, todo.ID, "Completed", now.Add(2*time.Second), now, nil); err != nil || !closed {
+		t.Fatalf("completion: %v %v", closed, err)
+	}
+	check()
+	done := false
+	moved := due.Add(time.Hour)
+	if _, err := database.EditTodo(ctx, todo.ID, TodoEdit{Done: &done, SetDue: true, DueAt: &moved}, now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	rollback := errors.New("abort owner edit")
+	err := database.Transaction(ctx, func(tx pgx.Tx) error {
+		if _, err := EditTodoTx(ctx, tx, todo.ID, TodoEdit{SetDue: true, DueAt: &due}, now.Add(4*time.Second), testTodoState); err != nil {
+			return err
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) || !sameMoment(check().DueAt, &moved) {
+		t.Fatalf("partial reschedule after rollback: %v", err)
+	}
+	if _, err := database.pool.Exec(ctx, `INSERT INTO todos(id,title,item_type,due_at) VALUES
+		('other','Other','personal',$1), ('task','Task','task',$1), ('end','Later','task',$2)`, due, moved.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	conflicts, err := database.AppointmentConflicts(ctx, "", due, moved.Add(time.Hour))
+	if err != nil || len(conflicts) != 2 || !conflicts[0].Equal(due) || !conflicts[1].Equal(moved) {
+		t.Fatalf("mixed window: %v %v", conflicts, err)
+	}
+	conflicts, err = database.AppointmentConflicts(ctx, appointment.Binding, due, moved.Add(time.Hour))
+	if err != nil || len(conflicts) != 1 || !conflicts[0].Equal(due) {
+		t.Fatalf("linked self-conflict: %v %v", conflicts, err)
+	}
+}
+
 func TestAppointmentRetiredWhileWaitingForTodoLock(t *testing.T) {
 	database := open(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -96,7 +165,7 @@ func TestAppointmentRetiredWhileWaitingForTodoLock(t *testing.T) {
 	}
 	result := make(chan error, 1)
 	err = database.Transaction(ctx, func(tx pgx.Tx) error {
-		if _, err := LockTodoTx(ctx, tx, todo.ID); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM todos WHERE id=$1 FOR UPDATE`, todo.ID); err != nil {
 			return err
 		}
 		go func() { result <- database.DeleteTodo(WithAppointmentGuard(caller, bound), todo.ID) }()
