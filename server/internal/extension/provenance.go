@@ -3,20 +3,22 @@ package extension
 import (
 	"cmp"
 	"slices"
+
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
-type VerifiedProvenance struct{ kind string }
+type VerifiedProvenance struct{ kind extwire.WebBundleProvenance }
 
-func OfficialSigned() VerifiedProvenance   { return VerifiedProvenance{"official_signed"} }
-func ThirdPartySigned() VerifiedProvenance { return VerifiedProvenance{"third_party_signed"} }
-func Unsigned() VerifiedProvenance         { return VerifiedProvenance{"unsigned"} }
-func KeyRemoved() VerifiedProvenance       { return VerifiedProvenance{"key_removed"} }
-
-func (source VerifiedProvenance) String() string { return cmp.Or(source.kind, "invalid") }
-
-func (source VerifiedProvenance) Valid() bool {
-	return source == OfficialSigned() || source == ThirdPartySigned() || source == Unsigned()
+func OfficialSigned() VerifiedProvenance { return VerifiedProvenance{extwire.WebBundleOfficialSigned} }
+func ThirdPartySigned() VerifiedProvenance {
+	return VerifiedProvenance{extwire.WebBundleThirdPartySigned}
 }
+func Unsigned() VerifiedProvenance   { return VerifiedProvenance{extwire.WebBundleUnsigned} }
+func KeyRemoved() VerifiedProvenance { return VerifiedProvenance{"key_removed"} }
+
+func (source VerifiedProvenance) String() string { return cmp.Or(string(source.kind), "invalid") }
+
+func (source VerifiedProvenance) Valid() bool { return source.kind.Valid() }
 
 func verifiedSigner(spec, key string, trusted []string) VerifiedProvenance {
 	if IsOfficialMarket(spec) {

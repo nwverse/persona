@@ -15,7 +15,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -177,10 +176,9 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 	enable := func() extwire.WebBundleStatus {
 		t.Helper()
 		s := status()
-		if code, body := request(http.MethodPost, ownerPath+"/review", s.WebBundleIntent); code != http.StatusAccepted {
-			t.Fatalf("review: %d %s", code, body)
+		if s.State != extwire.WebBundlePendingOwner || s.Receipt != nil || s.Grant != nil {
+			t.Fatalf("expected a single owner decision: %+v", s)
 		}
-		eventually(t, 5*time.Second, "passing review", func() bool { return status().State == extwire.WebBundlePendingOwner })
 		if code, body := request(http.MethodPost, ownerPath+"/authorize", s.WebBundleIntent); code != http.StatusOK {
 			t.Fatalf("authorize: %d %s", code, body)
 		}
@@ -274,13 +272,10 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 	write(extension.ManifestFile, strings.Replace(manifest, `,"action_metadata":{"reset":{"destructive":true}}`, "", 1), 0o600)
 	addDev()
 	policyUpdate := status()
-	if policyUpdate.State != extwire.WebBundleUnreviewed || policyUpdate.Receipt != nil || policyUpdate.Grant != nil ||
+	if policyUpdate.State != extwire.WebBundlePendingOwner || policyUpdate.Receipt != nil || policyUpdate.Grant != nil ||
 		policyUpdate.Digest == initial.Digest || policyUpdate.ActivationID == initial.ActivationID ||
 		policyUpdate.PageRevision == initial.PageRevision || policyUpdate.BackendArtifactDigest != initial.BackendArtifactDigest {
-		t.Fatalf("a confirmation-only upgrade did not require a new review: %+v", policyUpdate)
-	}
-	if code, body := request(http.MethodPost, ownerPath+"/authorize", policyUpdate.WebBundleIntent); code != http.StatusConflict || !strings.Contains(body, extwire.CodeWebBundleNeedsPass) {
-		t.Fatalf("a confirmation-only upgrade reused a PASS receipt: %d %s", code, body)
+		t.Fatalf("weaker confirmation did not require owner consent: %+v", policyUpdate)
 	}
 	reviewedPolicy := enable()
 	if code, body := request(http.MethodPost, actionPath+"reset", valid); code != http.StatusConflict || !strings.Contains(body, extwire.CodeWebBundleStale) {
@@ -293,14 +288,14 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 	}
 	addDev()
 	upgraded := status()
-	if upgraded.State != extwire.WebBundleUnreviewed || upgraded.Digest == reviewedPolicy.Digest || upgraded.BackendArtifactDigest == reviewedPolicy.BackendArtifactDigest {
-		t.Fatalf("a backend-only upgrade kept its grant: %+v", upgraded)
+	if upgraded.State != extwire.WebBundleEnabled || upgraded.Grant == nil || upgraded.Grant.ID == reviewedPolicy.Grant.ID ||
+		upgraded.Digest == reviewedPolicy.Digest || upgraded.BackendArtifactDigest == reviewedPolicy.BackendArtifactDigest {
+		t.Fatalf("a backend-only upgrade did not rotate the grant: %+v", upgraded)
 	}
-	fresh := enable()
 	if code, body := request(http.MethodPost, actionPath+"solve", valid); code != http.StatusConflict {
 		t.Fatalf("stale action after fresh authorization: %d %s", code, body)
 	}
-	valid.WebBundleInstance = fresh.Instance()
+	valid.WebBundleInstance = upgraded.Instance()
 	for range 8 {
 		if code, body := request(http.MethodPost, actionPath+"solve", valid); code != http.StatusOK {
 			t.Fatalf("action within the page rate: %d %s", code, body)
@@ -309,7 +304,7 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 	if code, body := request(http.MethodPost, actionPath+"solve", valid); code != http.StatusTooManyRequests {
 		t.Fatalf("page rate limit: %d %s", code, body)
 	}
-	if code, body := request(http.MethodPost, ownerPath+"/revoke", fresh.WebBundleIntent); code != http.StatusOK {
+	if code, body := request(http.MethodPost, ownerPath+"/revoke", upgraded.WebBundleIntent); code != http.StatusOK {
 		t.Fatalf("revoke: %d %s", code, body)
 	}
 	if code, body := request(http.MethodPost, actionPath+"solve", valid); code != http.StatusConflict {
