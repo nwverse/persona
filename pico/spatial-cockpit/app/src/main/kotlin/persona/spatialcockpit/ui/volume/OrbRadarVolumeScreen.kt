@@ -69,7 +69,7 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 Text(
                     text = gazeMatch?.let { stringResource(R.string.ui_volume_gaze, it.agentName) }
@@ -88,7 +88,7 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
                 Button(
                     modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
                     enabled = isSpatialAudioOn,
-                    colors = toolbarButtonColors(if (isAmbientOn) SpatialPalette.CyanRunning else SpatialPalette.TextSecondary),
+                    colors = toolbarButtonColors(if (isAmbientOn) SpatialPalette.AccentInk else SpatialPalette.TextSecondary),
                     onClick = { coordinator.toggleAmbientAudio(!isAmbientOn) }
                 ) {
                     Text(

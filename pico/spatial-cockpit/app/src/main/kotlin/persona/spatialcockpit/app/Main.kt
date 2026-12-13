@@ -55,7 +55,7 @@ fun mainSpatialCockpitApp(scope: SpatialAppScope) = with(scope) {
     WindowContainer(
         id = CONTAINER_ORB_VOLUME_ID,
         form = Form.Volumetric,
-        defaultSize = WindowContainerSize(width = 920.dp, height = 540.dp, depth = 920.dp),
+        defaultSize = WindowContainerSize(width = 1180.dp, height = 540.dp, depth = 920.dp),
         resizeType = ContainerResizeType.ContentSize,
         worldScale = WorldScale.Fixed,
         enableMaterialBackground = false
@@ -63,7 +63,7 @@ fun mainSpatialCockpitApp(scope: SpatialAppScope) = with(scope) {
         PicoTheme {
             OrbRadarVolumeScreen(
                 modifier = Modifier.windowConstraints(
-                    width = 920.dp,
+                    width = 1180.dp,
                     height = 540.dp,
                     depth = 920.dp
                 )

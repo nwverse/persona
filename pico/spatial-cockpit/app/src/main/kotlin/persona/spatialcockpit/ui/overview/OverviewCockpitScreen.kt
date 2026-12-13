@@ -270,10 +270,10 @@ fun OverviewCockpitScreen(
         Toolbar(cornerSize = 32.dp) {
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val orbAccent = if (isOrbVolumeOpen) SpatialPalette.EmeraldCompleted else SpatialPalette.CyanRunning
+                val orbAccent = if (isOrbVolumeOpen) SpatialPalette.EmeraldCompleted else SpatialPalette.AccentInk
                 Button(
                     modifier = Modifier
                         .heightIn(min = SpatialPalette.HitMin)
@@ -328,11 +328,7 @@ fun OverviewCockpitScreen(
                                 style = StageStyle.Mixed
                             )
                             // A refused stage (another app holds the space, or the system says no) must not look like a dead button.
-                            if (result is OpenStageResult.Allowed) {
-                                // The orbs stand 1.35-1.44 m around the person, behind this window: step aside while the stage is
-                                // open. The stage brings the window back when it closes (this window is stopped meanwhile).
-                                coordinator.overviewMinimizedForStage = spatialNavigator.minimizeWindowContainer()
-                            } else {
+                            if (result !is OpenStageResult.Allowed) {
                                 Log.w("SpatialCockpit", "openStage($STAGE_MR_COMMAND_ID) -> $result")
                                 coordinator.reportStageUnavailable()
                             }
@@ -354,7 +350,7 @@ fun OverviewCockpitScreen(
                         .heightIn(min = SpatialPalette.HitMin)
                         .spatialHoverEffect()
                         .testTag("btn_voice_command"),
-                    colors = toolbarButtonColors(SpatialPalette.TealAccent),
+                    colors = toolbarButtonColors(SpatialPalette.AccentInk),
                     onClick = {
                         // A second tap ends listening instead of starting another recognizer.
                         if (voiceState.isListening) coordinator.stopVoice()
@@ -364,7 +360,7 @@ fun OverviewCockpitScreen(
                     Icon(
                         painter = painterResource(R.drawable.ic_mic),
                         contentDescription = null,
-                        tint = SpatialPalette.TealAccent,
+                        tint = SpatialPalette.AccentInk,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
@@ -397,13 +393,13 @@ fun OverviewCockpitScreen(
                         .heightIn(min = SpatialPalette.HitMin)
                         .spatialHoverEffect()
                         .testTag("btn_trigger_blocker_demo"),
-                    colors = toolbarButtonColors(SpatialPalette.AmberWaiting),
+                    colors = toolbarButtonColors(SpatialPalette.NeedsYou),
                     onClick = { coordinator.triggerNewConfirmationNow() }
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_bolt),
                         contentDescription = null,
-                        tint = SpatialPalette.AmberWaiting,
+                        tint = SpatialPalette.NeedsYou,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
@@ -441,7 +437,7 @@ private fun CockpitHeaderBar(
                 Text(
                     text = banner,
                     fontSize = CaptionSize,
-                    color = SpatialPalette.AmberWaiting,
+                    color = SpatialPalette.NeedsYou,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -450,21 +446,21 @@ private fun CockpitHeaderBar(
             Spacer(Modifier.width(16.dp))
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                MetricChip(stringResource(R.string.ui_metric_running), "${metrics.runningCount}", SpatialPalette.CyanRunning)
-                MetricChip(stringResource(R.string.ui_metric_waiting), "${metrics.waitingCount}", SpatialPalette.AmberWaiting)
+                MetricChip(stringResource(R.string.ui_metric_running), "${metrics.runningCount}", SpatialPalette.Working)
+                MetricChip(stringResource(R.string.ui_metric_waiting), "${metrics.waitingCount}", SpatialPalette.NeedsYou)
                 MetricChip(stringResource(R.string.ui_metric_completed), "${metrics.completedCount}", SpatialPalette.EmeraldCompleted)
                 MetricChip(
                     stringResource(R.string.ui_metric_saved_wait),
                     stringResource(R.string.ui_minutes_short, metrics.savedWaitMinutesEstimate),
-                    SpatialPalette.VioletAccent
+                    SpatialPalette.TextSecondary
                 )
 
                 Button(
                     modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
-                    colors = tonalButtonColors(SpatialPalette.AmberWaiting),
+                    colors = tonalButtonColors(SpatialPalette.NeedsYou),
                     onClick = onOpenQuickSubwindow
                 ) {
                     Text(
@@ -476,7 +472,7 @@ private fun CockpitHeaderBar(
 
                 Button(
                     modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
-                    colors = tonalButtonColors(SpatialPalette.CyanRunning),
+                    colors = tonalButtonColors(SpatialPalette.AccentInk),
                     onClick = onOpenAllBlockedWindows
                 ) {
                     Text(
@@ -497,7 +493,7 @@ private fun MetricChip(label: String, value: String, accent: Color) {
         modifier = Modifier
             .clip(RoundedCornerShape(12.dp))
             .background(SpatialPalette.GlassCardBg)
-            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .border(1.dp, SpatialPalette.GlassBorder, RoundedCornerShape(12.dp))
             .padding(horizontal = 14.dp, vertical = 6.dp)
     ) {
         Text(text = value, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = accent)
@@ -529,7 +525,7 @@ private fun GazeAndGestureSimulatorStrip(
                 text = stringResource(R.string.ui_gaze_lock_status, gazedName),
                 fontSize = BodySize,
                 fontWeight = FontWeight.Bold,
-                color = SpatialPalette.CyanRunning
+                color = SpatialPalette.AccentInk
             )
             Text(
                 text = trackingModeLabel,
@@ -571,7 +567,7 @@ private fun GazeAndGestureSimulatorStrip(
 
             Button(
                 modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
-                colors = tonalButtonColors(SpatialPalette.CoralFailed, SpatialPalette.CoralText),
+                colors = tonalButtonColors(SpatialPalette.CoralFailed),
                 onClick = onLeftPinchReject
             ) {
                 Text(stringResource(R.string.ui_pinch_reject), fontSize = ButtonLabelSize, fontWeight = FontWeight.Bold)
@@ -678,7 +674,7 @@ private fun ProjectGroupedOverviewList(
                     Text(
                         text = stringResource(R.string.ui_project_counts, project.runningCount, project.waitingCount),
                         fontSize = CaptionSize,
-                        color = if (project.waitingCount > 0) SpatialPalette.AmberWaiting else SpatialPalette.TextSecondary
+                        color = if (project.waitingCount > 0) SpatialPalette.NeedsYou else SpatialPalette.TextSecondary
                     )
                 }
 
@@ -719,18 +715,18 @@ private fun AgentSummaryCard(
     onDecision: (ConfirmationDecision) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val accent = SpatialPalette.statusTextColor(agent.status)
+    val accent = SpatialPalette.statusColor(agent.status)
     val borderColor = when {
         isGazed -> SpatialPalette.GazeHighlight
-        agent.status == AgentStatus.WAITING_CONFIRMATION -> SpatialPalette.AmberWaiting
+        agent.status == AgentStatus.WAITING_CONFIRMATION -> SpatialPalette.NeedsYou.copy(alpha = 0.45f)
         else -> SpatialPalette.GlassBorder
     }
 
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(SpatialPalette.GlassCardElevated)
-            .border(if (isGazed || agent.status == AgentStatus.WAITING_CONFIRMATION) 2.dp else 1.dp, borderColor, RoundedCornerShape(16.dp))
+            .border(if (isGazed || agent.status == AgentStatus.WAITING_CONFIRMATION) 2.dp else 1.dp, borderColor, RoundedCornerShape(14.dp))
             .spatialHoverEffect()
             .clickable { onFocusGaze() }
             .padding(16.dp)
@@ -909,7 +905,7 @@ private fun GatewayAndDemoSettingsPanel(
                         if (usingHttpAdapter) R.string.ui_gateway_current_http else R.string.ui_gateway_current_mock
                     ),
                     fontSize = CaptionSize,
-                    color = SpatialPalette.CyanRunning
+                    color = SpatialPalette.AccentInk
                 )
             }
             Spacer(Modifier.width(16.dp))
@@ -931,7 +927,7 @@ private fun GatewayAndDemoSettingsPanel(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
                 stringResource(R.string.ui_sim_speed, simulationSpeed),
@@ -947,7 +943,7 @@ private fun GatewayAndDemoSettingsPanel(
                 Button(
                     modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (selected) SpatialPalette.CyanRunning else SpatialPalette.NeutralFill,
+                        containerColor = if (selected) SpatialPalette.AccentInk else SpatialPalette.NeutralFill,
                         contentColor = if (selected) SpatialPalette.InkOnBright else Color.White
                     ),
                     onClick = { onChangeSpeed(spd) }
@@ -987,8 +983,7 @@ private fun QuickTriageSubwindow(
         // Subwindows are a fixed 360 dp wide (SubwindowDefaults.FixWidth): the cards inside use their compact layout.
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(720.dp)
+                .fillMaxSize()
                 .clip(RoundedCornerShape(20.dp))
                 .background(SpatialPalette.DeepSpaceBg)
                 .padding(14.dp)
@@ -1002,7 +997,7 @@ private fun QuickTriageSubwindow(
                     text = stringResource(R.string.ui_quick_review_title),
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
-                    color = SpatialPalette.AmberWaiting,
+                    color = SpatialPalette.NeedsYou,
                     modifier = Modifier.weight(1f)
                 )
                 IconButton(

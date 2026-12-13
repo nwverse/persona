@@ -3,7 +3,7 @@
 [简体中文](README.zh-CN.md)
 
 A PICO Spatial SDK 6.3.4 prototype for people who run several coding Agents at once. When an Agent stops to ask for a
-confirmation (a database migration, deleting a cache), its 3D orb pulses amber and an alert plays **from the direction
+confirmation (a database migration, deleting a cache), its 3D orb pulses blue and an alert plays **from the direction
 the orb sits in**. Turn toward the sound, look at the orb, and pinch with your right hand to allow, or with your left
 hand (or a two-hand twist) to decline; you can also say what to do.
 
@@ -20,7 +20,7 @@ for it, and it does not change any other build in this repository.
 | `orb_radar_volume` | `WindowContainer`, volumetric | 920 × 540 × 920 dp | 3D status orbs driven by ECS (`OrbPulseSystem`) |
 | `mr_command_stage` | `Stage`, mixed reality | 1.4 m arc, −52° to +52° | Orbs around your real desk with a compact HUD |
 
-- **Status colours**: cyan running, amber pulsing = needs you, green done, coral failed.
+- **Status colours**: orange running, blue pulsing = needs you, green done, coral failed.
 - **Directional alerts**: each orb carries an `ObjectAudioComponent` (inverse-square falloff, directivity). Without a
   3D container open, a stereo fallback pans the tone by `sin(azimuth)`.
 - **Gaze and gestures**: `EyeTrackingProvider` (falls back to `HMDTrackingProvider`) picks the orb within 17.5° of your

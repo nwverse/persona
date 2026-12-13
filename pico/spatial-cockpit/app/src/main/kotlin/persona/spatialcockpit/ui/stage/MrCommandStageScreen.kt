@@ -46,6 +46,7 @@ import com.pico.spatial.ui.design.Slider
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.platform.containers.closeStage
+import com.pico.spatial.ui.platform.containers.minimizeWindowContainer
 import com.pico.spatial.ui.platform.containers.restoreWindowContainer
 import persona.spatialcockpit.app.MAIN_WINDOW_ID
 import kotlinx.coroutines.launch
@@ -64,6 +65,10 @@ fun MrCommandStageScreen(
 
     LaunchedEffect(Unit) {
         coordinator.ensureStarted()
+        // Allowed means the request was accepted. PICO rejects minimize until the stage actually exists.
+        if (!coordinator.overviewMinimizedForStage) {
+            coordinator.overviewMinimizedForStage = context.minimizeWindowContainer(MAIN_WINDOW_ID)
+        }
     }
 
     // Leaving the stage must not leave the microphone listening.
@@ -71,7 +76,7 @@ fun MrCommandStageScreen(
         onDispose { coordinator.stopVoice() }
     }
 
-    // The overview minimized itself for the stage; the system restores a window only while a stage is still open.
+    // The stage minimized the overview; the system restores a window only while a stage is still open.
     fun restoreOverview() {
         if (!coordinator.overviewMinimizedForStage) return
         coordinator.overviewMinimizedForStage = false
@@ -108,7 +113,7 @@ fun MrCommandStageScreen(
                     text = gazeMatch?.let { stringResource(R.string.ui_stage_gaze_locked, it.agentName) }
                         ?: banner.resolve(),
                     fontSize = 17.sp,
-                    color = SpatialPalette.AmberWaiting
+                    color = SpatialPalette.NeedsYou
                 )
 
                 Spacer(Modifier.height(12.dp))
@@ -152,7 +157,7 @@ fun MrCommandStageScreen(
 
                         Button(
                             modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
-                            colors = tonalButtonColors(SpatialPalette.CoralFailed, SpatialPalette.CoralText),
+                            colors = tonalButtonColors(SpatialPalette.CoralFailed),
                             onClick = { coordinator.simulateGazePinchDecision(approve = false) }
                         ) {
                             Text(stringResource(R.string.ui_left_pinch_reject), fontSize = 16.sp, fontWeight = FontWeight.Bold)
@@ -161,7 +166,7 @@ fun MrCommandStageScreen(
 
                     Button(
                         modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
-                        colors = tonalButtonColors(SpatialPalette.TealAccent),
+                        colors = tonalButtonColors(SpatialPalette.AccentInk),
                         onClick = {
                             if (voiceState.isListening) coordinator.stopVoice()
                             else coordinator.startVoiceForTarget(context, null)

@@ -21,9 +21,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -46,72 +46,57 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 /**
  * Colours and sizes for dark glass panels read at about 1.75 m in a headset.
  *
- * Every text colour here keeps a WCAG AA contrast of at least 4.5:1 on the glass backgrounds (including the amber
+ * Every text colour here keeps a WCAG AA contrast of at least 4.5:1 on the glass backgrounds (including the blue
  * confirmation tint), and every filled button keeps 4.5:1 between its label and its fill.
  */
 object SpatialPalette {
-    // Slightly more opaque than the prototype so text stays readable over bright passthrough in the MR stage.
-    val DeepSpaceBg = Color(0xE60B1221)
-    val GlassCardBg = Color(0xCC131E33)
-    val GlassCardElevated = Color(0xE01A2842)
-    val GlassBorder = Color(0x3894A3B8)
+    // Web Overview dark tokens. The page stays translucent; inner surfaces bound passthrough contrast.
+    val DeepSpaceBg = Color(0xF2111113)
+    val GlassCardBg = Color(0xF5161618)
+    val GlassCardElevated = Color(0xFF1E1E21)
+    val GlassBorder = Color(0xFF353539)
+    val Inset = Color(0xFF101012)
 
-    val CyanRunning = Color(0xFF38BDF8)
-    val AmberWaiting = Color(0xFFFBBF24)
-    val AmberWaitingBg = Color(0x3DF59E0B)
-    val EmeraldCompleted = Color(0xFF34D399)
-    val CoralFailed = Color(0xFFF87171)
-
-    /** Coral for text and icons: plain [CoralFailed] falls below 4.5:1 on the amber confirmation tint. */
-    val CoralText = Color(0xFFFCA5A5)
-    val VioletAccent = Color(0xFFA78BFA)
-    val OrchidAccent = Color(0xFFC084FC)
-    val TealAccent = Color(0xFF2DD4BF)
-    val GazeHighlight = Color(0xFFFFF59D)
-
-    val TextPrimary = Color(0xFFF8FAFC)
-    val TextSecondary = Color(0xFFCBD5E1)
-    val TextMuted = Color(0xFF94A3B8)
-
-    /** Dark ink for labels on bright fills (emerald, cyan, amber): above 7:1 on each. */
-    val InkOnBright = Color(0xFF061325)
-
-    /** The one filled call to action of a panel when it is not an approval (white label, 6.3:1). */
-    val PrimaryFill = Color(0xFF4F46E5)
-
-    /** Neutral filled buttons (white label, above 7:1). */
-    val NeutralFill = Color(0xFF1E293B)
-    val NeutralStrongFill = Color(0xFF475569)
-
-    /** Tinted (tonal) button fill: accent text on the accent at this alpha stays above 4.5:1 on every glass layer. */
-    const val TONAL_ALPHA = 0.16f
+    val Working = Color(0xFFF0A66C)
+    val NeedsYou = Color(0xFF63ADFF)
+    val NeedsYouBg = Color(0x160A84FF)
+    val EmeraldCompleted = Color(0xFF67D894)
+    val CoralFailed = Color(0xFFFF929A)
+    val AccentInk = Color(0xFF7EC0FF)
+    val GazeHighlight = Color(0xFF3D9AFF)
+    val Attention = Color(0xFFF2BB6B)
+    val TextPrimary = Color(0xFFF5F5F7)
+    val TextSecondary = Color(0xFFA3A3AB)
+    val TextMuted = Color(0xFF92929B)
+    val InkOnBright = Color(0xFF111113)
+    val PrimaryFill = Color(0xFF0160C2)
+    val NeutralFill = Color(0xFF252529)
+    val NeutralStrongFill = Color(0xFF505059)
+    const val TONAL_ALPHA = 0.10f
 
     /** Interaction sizes from the repository's PICO guidance (gaze + pinch at about 1.75 m). */
     val HitMin = 60.dp
     val DestructiveGap = 24.dp
 
     fun statusColor(status: AgentStatus): Color = when (status) {
-        AgentStatus.RUNNING -> CyanRunning
-        AgentStatus.WAITING_CONFIRMATION -> AmberWaiting
+        AgentStatus.RUNNING -> Working
+        AgentStatus.WAITING_CONFIRMATION -> NeedsYou
         AgentStatus.COMPLETED -> EmeraldCompleted
         AgentStatus.FAILED -> CoralFailed
     }
 
-    /** [statusColor] for text on tinted glass. */
-    fun statusTextColor(status: AgentStatus): Color =
-        if (status == AgentStatus.FAILED) CoralText else statusColor(status)
-
-    fun statusColor4(status: AgentStatus): Color4 = when (status) {
-        AgentStatus.RUNNING -> Color4(0.18f, 0.75f, 0.98f, 1.0f)
-        AgentStatus.WAITING_CONFIRMATION -> Color4(1.0f, 0.72f, 0.12f, 1.0f)
-        AgentStatus.COMPLETED -> Color4(0.20f, 0.84f, 0.58f, 1.0f)
-        AgentStatus.FAILED -> Color4(0.97f, 0.35f, 0.38f, 1.0f)
+    // PBR inputs are linear, while Compose and the Web palette use sRGB.
+    fun statusColor4(status: AgentStatus): Color4 {
+        val linear = statusColor(status).convert(androidx.compose.ui.graphics.colorspace.ColorSpaces.LinearSrgb)
+        // A small neutral reflection keeps the shadow side legible against a dark room.
+        fun satin(channel: Float) = 0.085f + 0.915f * channel
+        return Color4(satin(linear.red), satin(linear.green), satin(linear.blue), 1f)
     }
 
     fun riskColor(risk: RiskLevel): Color = when (risk) {
-        RiskLevel.LOW -> CyanRunning
-        RiskLevel.MEDIUM -> AmberWaiting
-        RiskLevel.HIGH -> CoralText
+        RiskLevel.LOW -> AccentInk
+        RiskLevel.MEDIUM -> Attention
+        RiskLevel.HIGH -> CoralFailed
     }
 }
 
@@ -139,18 +124,13 @@ fun StatusOrbDot(status: AgentStatus, modifier: Modifier = Modifier) {
         modifier = modifier
             .size(14.dp)
             .clip(CircleShape)
-            .background(
-                Brush.radialGradient(
-                    colors = listOf(Color.White, color, color.copy(alpha = 0.45f))
-                )
-            )
-            .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+            .background(color)
     )
 }
 
 @Composable
 fun StatusPillBadge(status: AgentStatus) {
-    val color = SpatialPalette.statusTextColor(status)
+    val color = SpatialPalette.statusColor(status)
     Badge(
         badgeColor = BadgeDefaults.badgeColors(
             backgroundColor = SpatialPalette.statusColor(status).copy(alpha = SpatialPalette.TONAL_ALPHA),
@@ -182,14 +162,14 @@ fun ConfirmationActionCard(
     /** For the 360 dp Needs You subwindow: no button icons and no pinch hint, so both labels fit on one line. */
     compact: Boolean = false
 ) {
-    val borderCol = if (isGazed) Color(0xFFFFE082) else SpatialPalette.AmberWaiting
+    val borderCol = if (isGazed) SpatialPalette.GazeHighlight else SpatialPalette.GlassBorder
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(SpatialPalette.AmberWaitingBg)
-            .border(if (isGazed) 2.dp else 1.dp, borderCol, RoundedCornerShape(16.dp))
-            .padding(16.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(SpatialPalette.NeedsYouBg)
+            .border(if (isGazed) 2.dp else 1.dp, borderCol, RoundedCornerShape(14.dp))
+            .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -203,7 +183,7 @@ fun ConfirmationActionCard(
                 Icon(
                     painter = painterResource(R.drawable.ic_alert),
                     contentDescription = null,
-                    tint = SpatialPalette.AmberWaiting,
+                    tint = SpatialPalette.NeedsYou,
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(Modifier.width(8.dp))
@@ -215,7 +195,7 @@ fun ConfirmationActionCard(
                     ),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
-                    color = SpatialPalette.AmberWaiting
+                    color = SpatialPalette.NeedsYou
                 )
             }
             Spacer(Modifier.width(12.dp))
@@ -243,14 +223,14 @@ fun ConfirmationActionCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .background(Color(0x99060B14))
+                .background(SpatialPalette.Inset)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
             // The exact command is shown verbatim, never translated.
             Text(
                 text = confirmation.commandPreview,
                 fontSize = 15.sp,
-                color = Color(0xFF93C5FD)
+                color = SpatialPalette.AccentInk
             )
         }
         Spacer(Modifier.height(6.dp))
@@ -260,7 +240,7 @@ fun ConfirmationActionCard(
             color = SpatialPalette.TextSecondary
         )
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
         // One filled call to action (approve); reject is tinted and kept DestructiveGap away from it.
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -297,14 +277,14 @@ fun ConfirmationActionCard(
                     .heightIn(min = SpatialPalette.HitMin)
                     .spatialHoverEffect()
                     .testTag("reject_${confirmation.agentId}"),
-                colors = tonalButtonColors(SpatialPalette.CoralFailed, SpatialPalette.CoralText),
+                colors = tonalButtonColors(SpatialPalette.CoralFailed),
                 onClick = { onDecision(ConfirmationDecision.REJECT) }
             ) {
                 if (!compact) {
                     Icon(
                         painter = painterResource(R.drawable.ic_close),
                         contentDescription = null,
-                        tint = SpatialPalette.CoralText,
+                        tint = SpatialPalette.CoralFailed,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
@@ -313,7 +293,7 @@ fun ConfirmationActionCard(
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -334,11 +314,11 @@ fun ConfirmationActionCard(
                     .heightIn(min = SpatialPalette.HitMin)
                     .clip(RoundedCornerShape(12.dp))
                     .background(
-                        if (isGazed) SpatialPalette.CyanRunning.copy(alpha = 0.28f)
-                        else Color(0x33FFFFFF)
+                        if (isGazed) SpatialPalette.AccentInk.copy(alpha = 0.28f)
+                        else SpatialPalette.NeutralStrongFill
                     )
                     .spatialHoverEffect()
-                    .clickable { onFocusGaze() }
+                    .clickable(role = Role.Button) { onFocusGaze() }
                     .padding(horizontal = 16.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -346,7 +326,7 @@ fun ConfirmationActionCard(
                     text = stringResource(if (isGazed) R.string.ui_gaze_locked else R.string.ui_look_at_agent),
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
-                    // Primary text on both fills: cyan on the cyan tint drops to about 3:1.
+                    // Primary text on both fills: blue on the blue tint drops to about 3:1.
                     color = SpatialPalette.TextPrimary
                 )
             }

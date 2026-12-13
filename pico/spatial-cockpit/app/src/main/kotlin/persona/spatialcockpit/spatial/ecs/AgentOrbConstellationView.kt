@@ -46,6 +46,7 @@ import com.pico.spatial.core.ecs.resource.PhysicsMaterialResource
 import com.pico.spatial.core.ecs.resource.ShapeResource
 import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.Color4
+import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.content.SpatialView
@@ -55,6 +56,66 @@ import com.pico.spatial.ui.foundation.dsl.unregisterSystem
 import com.pico.spatial.ui.foundation.geometry.RotationAxis3D
 import com.pico.spatial.ui.foundation.gesture.detectSpatialRotateGesture
 import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
+
+/** One set of passive meshes per scene. Only the orbs above this rail accept input. */
+private class InstrumentRail(private val radius: Float) {
+    private val graphite = PhysicallyBasedMaterial.create(BlendingMode.OPAQUE).apply {
+        setBaseColor(Color4(0.23f, 0.23f, 0.26f, 1f))
+        setRoughness(0.42f)
+        setMetallic(0.38f)
+    }
+    private val pitch = EulerAngles(14f, 0f, 0f)
+    private val foot = MeshResource.createSphere(radius * 1.42f)
+    private val rim = MeshResource.createTorus(radius * 1.33f, radius * 1.24f)
+    private val link = MeshResource.createBox(Vector3(1f), 0f)
+    private val parts = mutableListOf<ModelEntity>()
+
+    fun add(root: Entity, position: Vector3, signal: UnlitMaterial) {
+        val base = Vector3(position.x, -radius, position.z)
+        fun mount(model: ModelEntity, transform: TransformComponent.() -> Unit) {
+            model.components[TransformComponent::class.java]?.apply(transform)
+            root.addChild(model)
+            parts.add(model)
+        }
+        mount(ModelEntity(foot, graphite)) {
+            eulerAngles = pitch
+            this.position = base
+            scaleVector = Vector3(1f, 0.12f, 1f)
+        }
+        mount(ModelEntity(rim, signal)) {
+            eulerAngles = pitch
+            this.position = Vector3(base.x, base.y + radius * 0.10f, base.z + radius * 0.025f)
+        }
+        val height = position.y - base.y - radius * 0.8f
+        if (height > 0f) mount(ModelEntity(link, graphite)) {
+            this.position = Vector3(base.x, base.y + height / 2, base.z)
+            scaleVector = Vector3(radius * 0.052f, height, radius * 0.052f)
+        }
+    }
+
+    fun connect(root: Entity, points: List<Vector3>) {
+        points.sortedBy { it.x }.zipWithNext { a, b ->
+            val dx = b.x - a.x
+            val dz = b.z - a.z
+            val model = ModelEntity(link, graphite)
+            model.components[TransformComponent::class.java]?.apply {
+                position = Vector3((a.x + b.x) / 2, -radius, (a.z + b.z) / 2)
+                scaleVector = Vector3(kotlin.math.hypot(dx, dz), radius * 0.055f, radius * 0.10f)
+                eulerAngles = EulerAngles(0f, Math.toDegrees(kotlin.math.atan2(-dz, dx).toDouble()).toFloat(), 0f)
+            }
+            root.addChild(model)
+            parts.add(model)
+        }
+    }
+
+    fun destroy() {
+        parts.forEach { if (it.valid) it.destroy() }
+        foot.close()
+        rim.close()
+        link.close()
+        graphite.close()
+    }
+}
 
 private class OrbNodeBundle(
     val agentId: String,
@@ -113,6 +174,8 @@ fun AgentOrbConstellationView(
     val gazeMatch by coordinator.gazeMatch.collectAsState()
 
     val rootEntity = remember { Entity() }
+    val orbRadius = if (isFullStage) 0.072f else 0.039f
+    val rail = remember { lazy { InstrumentRail(orbRadius) } }
     val ambientEntity = remember { Entity() }
     val nodeMap = remember { mutableMapOf<String, OrbNodeBundle>() }
     val entityToAgentId = remember { mutableMapOf<Entity, String>() }
@@ -136,6 +199,7 @@ fun AgentOrbConstellationView(
         OrbPulseSystemRegistry.acquire { registerSystem<OrbPulseSystem>() }
         onDispose {
             coordinator.audioEngine.unbindOwner(audioOwner)
+            if (rail.isInitialized()) rail.value.destroy()
             nodeMap.values.forEach { it.destroy() }
             nodeMap.clear()
             entityToAgentId.clear()
@@ -194,23 +258,24 @@ fun AgentOrbConstellationView(
             rootEntity.addChild(ambientEntity)
             coordinator.audioEngine.bindAmbientEntity(audioOwner, ambientEntity)
 
-            val distanceScale = if (isFullStage) 1.0f else 0.30f
-            val orbRadius = if (isFullStage) 0.072f else 0.046f
-            val ringMajor = if (isFullStage) 0.112f else 0.072f
-            val ringMinor = if (isFullStage) 0.007f else 0.005f
+            val distanceScale = if (isFullStage) 1.0f else 0.35f
+            val positions = mutableListOf<Vector3>()
+            // PICO expects outer and inner radii, not a centreline radius and tube thickness.
+            val outerRadius = orbRadius * 1.38f
+            val bandWidth = orbRadius * 0.065f
 
             agents.forEachIndexed { idx, agent ->
                 val posX = agent.spatialSlot.xMeters * distanceScale
-                val posY = if (isFullStage) agent.spatialSlot.yMeters else (0.02f * (idx % 2))
+                val posY = if (isFullStage) agent.spatialSlot.yMeters else (0.047f)
                 val posZ = if (isFullStage) agent.spatialSlot.zMeters else (agent.spatialSlot.zMeters * 0.22f + 0.26f)
 
                 val statusColor = SpatialPalette.statusColor4(agent.status)
                 val sphereMesh = MeshResource.createSphere(orbRadius)
                 val coreMat = PhysicallyBasedMaterial.create(BlendingMode.OPAQUE).apply {
                     setBaseColor(statusColor)
-                    setEmissiveColor(statusColor.times(0.55f))
-                    setRoughness(0.20f)
-                    setMetallic(0.18f)
+                    setEmissiveColor(statusColor.times(0.10f))
+                    setRoughness(0.24f)
+                    setMetallic(0.12f)
                 }
                 val orbEntity = ModelEntity(sphereMesh, coreMat)
                 orbEntity.components[TransformComponent::class.java]?.apply {
@@ -222,17 +287,14 @@ fun AgentOrbConstellationView(
                         statusOrdinal = agent.status.ordinal,
                         isHaloRing = false,
                         isGazeFocused = gazeMatch?.agentId == agent.id,
-                        baseX = posX,
-                        baseY = posY,
-                        baseZ = posZ,
                         phaseOffset = idx * 0.9f
                     )
                 )
                 orbEntity.components.set(
                     PointLightComponent(
                         statusColor,
-                        if (agent.status == AgentStatus.WAITING_CONFIRMATION) 320f else 120f,
-                        0.9f
+                        if (agent.status == AgentStatus.WAITING_CONFIRMATION) 12f else 4f,
+                        0.24f
                     )
                 )
 
@@ -246,12 +308,12 @@ fun AgentOrbConstellationView(
                     )
                 )
 
-                val torusMesh = MeshResource.createTorus(ringMajor, ringMinor)
-                val haloMat = UnlitMaterial.create(BlendingMode.ADD).apply {
+                val torusMesh = MeshResource.createTorus(outerRadius, outerRadius - bandWidth)
+                val haloMat = UnlitMaterial.create(BlendingMode.OPAQUE).apply {
                     setBaseColor(statusColor)
-                    setOpacity(0.85f)
-                    setDepthWrite(false)
                 }
+                positions.add(Vector3(posX, posY, posZ))
+                rail.value.add(rootEntity, positions.last(), haloMat)
                 val haloEntity = ModelEntity(torusMesh, haloMat)
                 haloEntity.components[TransformComponent::class.java]?.apply {
                     position = Vector3(posX, posY, posZ)
@@ -262,9 +324,6 @@ fun AgentOrbConstellationView(
                         statusOrdinal = agent.status.ordinal,
                         isHaloRing = true,
                         isGazeFocused = gazeMatch?.agentId == agent.id,
-                        baseX = posX,
-                        baseY = posY,
-                        baseZ = posZ,
                         phaseOffset = idx * 0.9f
                     )
                 )
@@ -303,7 +362,7 @@ fun AgentOrbConstellationView(
                     )
                 }
 
-                val tagOffset = if (isFullStage) 0.14f else 0.095f
+                val tagOffset = if (isFullStage) 0.17f else 0.092f
                 val tagEntity = attachments.entity("orb_tag_${agent.id}")?.apply {
                     components[TransformComponent::class.java]?.position =
                         Vector3(posX, posY + tagOffset, posZ)
@@ -323,6 +382,7 @@ fun AgentOrbConstellationView(
                     physicsMaterial = physMat
                 )
             }
+            rail.value.connect(rootEntity, positions)
         },
         update = { _, _ ->
             val currentGazedId = gazeMatch?.agentId
@@ -333,18 +393,14 @@ fun AgentOrbConstellationView(
 
                 bundle.coreMaterial.setBaseColor(col)
                 bundle.coreMaterial.setEmissiveColor(
-                    col.times(if (agent.status == AgentStatus.WAITING_CONFIRMATION) 0.90f else 0.45f)
+                    col.times(if (agent.status == AgentStatus.WAITING_CONFIRMATION) 0.24f else 0.14f)
                 )
                 bundle.haloMaterial.setBaseColor(
-                    if (isGazed) Color4(1f, 0.96f, 0.72f, 1f) else col
+                    if (isGazed) Color4(0.78f, 0.88f, 1f, 1f) else col
                 )
-                bundle.haloMaterial.setOpacity(
-                    if (agent.status == AgentStatus.WAITING_CONFIRMATION || isGazed) 0.95f else 0.55f
-                )
-
                 bundle.orbEntity.components[PointLightComponent::class.java]?.apply {
                     color = col
-                    intensity = if (agent.status == AgentStatus.WAITING_CONFIRMATION) 360f else 110f
+                    intensity = if (agent.status == AgentStatus.WAITING_CONFIRMATION) 12f else 4f
                 }
                 bundle.orbEntity.components[AgentOrbBehaviorComponent::class.java]?.apply {
                     statusOrdinal = agent.status.ordinal
@@ -374,7 +430,7 @@ fun AgentOrbConstellationView(
 
 @Composable
 private fun OrbFloatingTag(agent: AgentSession, isGazed: Boolean) {
-    val accent = SpatialPalette.statusTextColor(agent.status)
+    val accent = SpatialPalette.statusColor(agent.status)
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
@@ -392,7 +448,7 @@ private fun OrbFloatingTag(agent: AgentSession, isGazed: Boolean) {
             Spacer(Modifier.width(6.dp))
             Text(
                 text = agent.name,
-                fontSize = 17.sp,
+                fontSize = 21.sp,
                 fontWeight = FontWeight.Bold,
                 color = SpatialPalette.TextPrimary
             )
@@ -403,7 +459,7 @@ private fun OrbFloatingTag(agent: AgentSession, isGazed: Boolean) {
                 agent.spatialSlot.direction.resolve(),
                 agent.status.label.resolve()
             ),
-            fontSize = 14.sp,
+            fontSize = 17.sp,
             color = accent
         )
     }

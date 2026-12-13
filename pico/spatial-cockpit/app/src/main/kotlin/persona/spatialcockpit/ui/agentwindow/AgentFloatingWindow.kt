@@ -16,7 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.ui.text.style.TextAlign
+import com.pico.spatial.ui.design.TextFieldDefaults
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -253,23 +254,23 @@ fun WindowContainerScope.AgentFloatingWindow(
 
         Spacer(Modifier.height(12.dp))
 
-        // Quick replies scroll sideways: full sentences at headset size do not fit one row.
-        LazyRow(
+        // Wrap each instruction within its own target, including in the narrow window.
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            items(presets) { preset ->
+            presets.forEach { preset ->
                 Button(
-                    modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+                    modifier = Modifier.weight(1f).heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SpatialPalette.NeutralFill,
-                        contentColor = SpatialPalette.CyanRunning
+                        contentColor = SpatialPalette.AccentInk
                     ),
                     onClick = {
                         coordinator.sendCommand(agent.id, preset, CommandInputMode.QUICK_PRESET)
                     }
                 ) {
-                    Text(preset, fontSize = 16.sp)
+                    Text(preset, fontSize = 15.sp, textAlign = TextAlign.Center)
                 }
             }
         }
@@ -279,13 +280,19 @@ fun WindowContainerScope.AgentFloatingWindow(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Box(modifier = Modifier.weight(1f)) {
                 TextField(
                     value = inputText,
                     onValueChange = { inputText = it },
                     placeholder = { Text(stringResource(R.string.ui_command_placeholder, agent.name)) },
+                    colors = TextFieldDefaults.textFieldColors(
+                        textColor = SpatialPalette.TextPrimary,
+                        placeholderColor = SpatialPalette.TextSecondary,
+                        backgroundColor = SpatialPalette.NeutralFill,
+                        focusedColor = SpatialPalette.GazeHighlight
+                    ),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().heightIn(min = SpatialPalette.HitMin)
                 )
@@ -295,7 +302,7 @@ fun WindowContainerScope.AgentFloatingWindow(
                 modifier = Modifier
                     .heightIn(min = SpatialPalette.HitMin)
                     .spatialHoverEffect(),
-                colors = tonalButtonColors(SpatialPalette.TealAccent),
+                colors = tonalButtonColors(SpatialPalette.AccentInk),
                 onClick = {
                     // A second tap ends listening instead of starting another recognizer.
                     if (listeningHere) coordinator.stopVoice() else coordinator.startVoiceForTarget(context, agent.id)
@@ -306,7 +313,7 @@ fun WindowContainerScope.AgentFloatingWindow(
                     contentDescription = stringResource(
                         if (listeningHere) R.string.ui_voice_listening else R.string.ui_voice_input
                     ),
-                    tint = SpatialPalette.TealAccent,
+                    tint = SpatialPalette.AccentInk,
                     modifier = Modifier.size(22.dp)
                 )
             }
@@ -314,7 +321,7 @@ fun WindowContainerScope.AgentFloatingWindow(
             Button(
                 modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = SpatialPalette.CyanRunning,
+                    containerColor = SpatialPalette.AccentInk,
                     contentColor = SpatialPalette.InkOnBright
                 ),
                 onClick = {
@@ -364,8 +371,8 @@ private fun AgentUnavailablePanel(modifier: Modifier, onClose: () -> Unit) {
 private fun StepRowItem(step: AgentStep) {
     val dotColor = when (step.state) {
         StepState.COMPLETED -> SpatialPalette.EmeraldCompleted
-        StepState.ACTIVE -> SpatialPalette.CyanRunning
-        StepState.BLOCKED -> SpatialPalette.AmberWaiting
+        StepState.ACTIVE -> SpatialPalette.Working
+        StepState.BLOCKED -> SpatialPalette.NeedsYou
         StepState.FAILED -> SpatialPalette.CoralFailed
         StepState.PENDING -> SpatialPalette.TextMuted
     }
@@ -393,17 +400,17 @@ private fun StepRowItem(step: AgentStep) {
 @Composable
 private fun MessageBubbleRow(msg: ChatMessage) {
     val tagColor = when (msg.sender) {
-        MessageSender.USER -> SpatialPalette.CyanRunning
+        MessageSender.USER -> SpatialPalette.AccentInk
         MessageSender.AGENT -> SpatialPalette.EmeraldCompleted
-        MessageSender.TOOL -> SpatialPalette.AmberWaiting
-        MessageSender.SYSTEM -> SpatialPalette.OrchidAccent
+        MessageSender.TOOL -> SpatialPalette.NeedsYou
+        MessageSender.SYSTEM -> SpatialPalette.TextSecondary
     }
     val senderLabel = msg.sender.label.resolve()
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(Color(0x88131E33))
+            .background(SpatialPalette.GlassCardBg)
             .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
         Row(

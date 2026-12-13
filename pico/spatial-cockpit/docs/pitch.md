@@ -13,14 +13,14 @@
 - **Overview ahead**: the `DefaultWindowContainer` groups three projects (core engine, spatial client, automated QA) and
   shows five Agents' live steps and progress.
 - **Agent windows and the orb volume**: open two Agent windows, which slide out to either side with their own
-  conversation and tool streams, then the `Form.Volumetric` orb volume above the desk: cyan orbs breathe while Agents
-  code, an amber orb pulses fast when an Agent needs a decision.
+  conversation and tool streams, then the `Form.Volumetric` orb volume above the desk: orange orbs breathe while Agents
+  code, a blue orb pulses gently when an Agent needs a decision.
 
 ## 1:20–2:15 · The highlight: hear it, look, pinch, speak
 
 - **Directional alert**: enter the mixed-reality stage (or trigger a new request). A two-tone pulse comes from the right,
   +26°: without searching windows, you already know `Cipher-DB` is blocked on a high-risk table migration.
-- **Look and pinch to allow**: turn toward the amber orb and its ring locks on; a light right-hand pinch plays a chord,
+- **Look and pinch to allow**: turn toward the blue orb and its ring locks on; a light right-hand pinch plays a chord,
   the migration runs, and the "time saved" counter rises by 25 minutes. (A plain tap on a high-risk orb only focuses
   it; that is deliberate.)
 - **Decline and redirect**: `Atlas-API` at −52° asks to delete a cache. Look, pinch with the left hand (or twist with

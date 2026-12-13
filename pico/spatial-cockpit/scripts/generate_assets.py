@@ -122,7 +122,7 @@ def write_png(filepath: Path, width: int, height: int, color_type: int, raw_rows
     filepath.write_bytes(png_bytes)
 
 
-def generate_icons_stdlib(size: int = 512) -> None:
+def generate_icons_stdlib(size: int = 1024) -> None:
     cx_mid = size * 0.5
     cy_mid = size * 0.5
     max_r = size * 0.47
@@ -134,9 +134,9 @@ def generate_icons_stdlib(size: int = 512) -> None:
     comp_rows = bytearray()
 
     satellites = [
-        (size * 0.242, size * 0.420, size * 0.058, (52, 211, 153)),
-        (size * 0.500, size * 0.207, size * 0.058, (56, 189, 248)),
-        (size * 0.758, size * 0.420, size * 0.068, (251, 191, 36)),
+        (size * 0.242, size * 0.420, size * 0.058, (103, 216, 148)),
+        (size * 0.500, size * 0.207, size * 0.058, (240, 166, 108)),
+        (size * 0.758, size * 0.420, size * 0.068, (99, 173, 255)),
     ]
     core_r = size * 0.138
 
@@ -151,18 +151,10 @@ def generate_icons_stdlib(size: int = 512) -> None:
             dx = x - cx_mid
             dist = math.hypot(dx, dy)
 
-            # Background radial cosmic gradient + orbital rings
-            if dist <= max_r:
-                t = 1.0 - (dist / max_r)
-                br = int(14 + 30 * t)
-                bg_g = int(24 + 58 * t)
-                bb = int(48 + 112 * t)
-                if abs(dist - size * 0.254) < 2.2 or abs(dist - size * 0.371) < 2.2:
-                    br = min(255, br + 28)
-                    bg_g = min(255, bg_g + 64)
-                    bb = min(255, bb + 95)
-            else:
-                br, bg_g, bb = 12, 18, 34
+            # Opaque dark page with flat inset tracks; the launcher supplies the lighting.
+            br, bg_g, bb = 17, 17, 19
+            if abs(dist - size * 0.254) < 0.004 * size or abs(dist - size * 0.371) < 0.004 * size:
+                br, bg_g, bb = 80, 80, 89
             bg_rows.extend((br, bg_g, bb, 255))
 
             # SDF 0 smooth circular signed-distance ramp
@@ -174,7 +166,7 @@ def generate_icons_stdlib(size: int = 512) -> None:
             min_fg_edge = core_r - dist
             if dist <= core_r:
                 edge_blend = max(0.0, min(1.0, (core_r - dist) / 3.0))
-                fr, fg_c, fb = 56, 189, 248
+                fr, fg_c, fb = 61, 154, 255
                 if dist > core_r - 5.0:
                     fr, fg_c, fb = 224, 242, 254
                 fa = int(255 * edge_blend)
@@ -215,5 +207,5 @@ if __name__ == "__main__":
     write_mono_wav(ASSETS_AUDIO_DIR / "reject_low.wav", synth_reject_low())
     write_mono_wav(ASSETS_AUDIO_DIR / "complete_bell.wav", synth_complete_bell())
     write_mono_wav(ASSETS_AUDIO_DIR / "ambient_cockpit.wav", synth_ambient_cockpit(), sample_rate=22050)
-    generate_icons_stdlib(512)
+    generate_icons_stdlib()
     print("Generated 5 spatial WAV files and 5 3D icon PNG files using Python stdlib.")
