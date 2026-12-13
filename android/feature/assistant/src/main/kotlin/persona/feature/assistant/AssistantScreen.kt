@@ -903,7 +903,7 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
         AssistantProactiveScreen(
             onBack = { view.proactiveOpen.value = false }, onOpenConversation = openFromSchedule,
             onModelConfiguration = { purpose -> openModelConfiguration(purpose, managerChoice.shown) },
-            management = pageManagement, machines = inputs.machines,
+            management = pageManagement, machines = inputs.machines, owner = managerChoice.shown,
         )
         return
     }
@@ -1574,6 +1574,7 @@ private fun AssistantMainBodyContent(
                             (if (ctx.onMain && ctx.mainActions.newMain) ({ ctx.mainConversation.newMainOpen = true }) else null),
                         persona.feature.chat.LocalMainChatClear provides (if (ctx.onMain && ctx.mainActions.clear) ctx.mainChatClear else null),
                         persona.feature.chat.LocalMainChatGuidance provides ctx.readinessPreparation.guidance,
+                        persona.feature.chat.LocalMainChatBlocked provides (ctx.readinessPreparation.blocking != null),
                         persona.feature.chat.LocalComposerFocusAsk provides ctx.focusAsk,
                         persona.feature.chat.LocalAssistantChatPlaceholder provides chatPlaceholder,
                     ) {

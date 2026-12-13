@@ -391,9 +391,16 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertNotIn('if', job)
         checkout, check = job['steps']
         self.assertEqual(checkout['with']['fetch-depth'], '2')
+        self.assertEqual(checkout['with']['filter'], 'blob:none')
+        self.assertEqual(checkout['with']['sparse-checkout'], '/scripts/ci/')
+        self.assertEqual(checkout['with']['sparse-checkout-cone-mode'], 'false')
         self.assertEqual(checkout['with']['persist-credentials'], 'false')
         self.assertNotIn('if', check)
         self.assertNotIn('continue-on-error', check)
+        self.assertEqual(check['env']['PERSONA_UI_FETCH_TYPESCRIPT'], '1')
+        self.assertIn('"$base:scripts/ci"', check['run'])
+        self.assertIn('python3 -I -B "$RUNNER_TEMP/scripts/ci/changed_ratchets.py" --ui-only', check['run'])
+        self.assertNotRegex(check['run'], r'\b(?:npm|npx|node)\b')
 
     def test_standalone_scripts_checkout_can_merge_base_origin_main(self):
         root = Path(__file__).resolve().parents[2]
