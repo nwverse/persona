@@ -2,7 +2,10 @@
 import { describe, expect, it } from "vitest";
 import { buildVerifiedBundleAssets, detectImageMediaType, normalizeBundleAssetPath, relativeAssets, resolveBundlePath, verifyBundleImageDataUrl, workerResources } from "./bundle-assets";
 import { frameMessageFits, guestEvent } from "./host";
-import { LIMITS_CARD, LIMITS_EXTENSION_WEB } from "./limits";
+import {
+  ACTION_BYTES_MOST, BUNDLE_ASSETS_COUNT_MOST, BUNDLE_PAYLOAD_BYTES_MOST, LIMITS_CARD, LIMITS_EXTENSION_WEB,
+  QUERY_REQUEST_BYTES_MOST, QUERY_RESPONSE_BYTES_MOST,
+} from "./limits";
 import { BODY_ID } from "./protocol";
 import { drawnAttr, frameCsp, LimitError, safeCss, Sanitizer } from "./sanitize";
 
@@ -162,6 +165,16 @@ describe("Tier 1 extension Web sanitizer enhancements", () => {
     expect(drawnAttr("button", "", "popovertarget", "tile-tip")).toBe("tile-tip");
     expect(drawnAttr("button", "", "popovertargetaction", "toggle")).toBe("toggle");
     expect(drawnAttr("button", "", "popovertargetaction", "navigate")).toBeNull();
+  });
+
+  it("keeps sealed file, encoded load and per-call bridge limits separate from chat cards", () => {
+    expect(LIMITS_CARD.htmlBytesMost).toBe(64 * 1024);
+    expect(LIMITS_EXTENSION_WEB.htmlBytesMost).toBe(2 * 1024 * 1024);
+    expect(BUNDLE_ASSETS_COUNT_MOST).toBe(256);
+    expect(BUNDLE_PAYLOAD_BYTES_MOST).toBeGreaterThan(6 * LIMITS_EXTENSION_WEB.htmlBytesMost);
+    expect(ACTION_BYTES_MOST).toBe(16 * 1024);
+    expect(QUERY_REQUEST_BYTES_MOST).toBe(64 * 1024);
+    expect(QUERY_RESPONSE_BYTES_MOST).toBe(512 * 1024);
   });
 
   it("uses higher resource budgets for extension_web while still enforcing hard caps", () => {

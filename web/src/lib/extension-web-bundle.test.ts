@@ -70,6 +70,17 @@ describe("extension Web bundle Hub control endpoints", () => {
     await expect(client.loadBundle("fixture-web", "example", { digest })).rejects.toThrow();
   });
 
+  it("accepts the exact encoded limit and refuses one extra streamed byte without a length header", async () => {
+    const client = createHubWebBundleClient();
+    const body = JSON.stringify({ digest, revision: pageRevision, entry: "index.html", html: "", assets: {} });
+    const padded = body.padEnd(BUNDLE_PAYLOAD_BYTES_MOST, " ");
+    const read = (text: string) => new Response(text, { headers: { "Content-Type": "application/json" } });
+    const request = vi.spyOn(hub, "apiBlob").mockImplementation(async (_, init) => init!.readBlob!(read(padded)));
+    await expect(client.loadBundle("fixture-web", "example", { digest })).resolves.toMatchObject({ digest });
+    request.mockImplementationOnce(async (_, init) => init!.readBlob!(read(padded + " ")));
+    await expect(client.loadBundle("fixture-web", "example", { digest })).rejects.toThrow("exceeds blob limit");
+  });
+
   it("only sends bound owner decisions and projects the current capabilities", async () => {
     const request = vi.spyOn(hub, "api")
       .mockResolvedValueOnce(initial)
