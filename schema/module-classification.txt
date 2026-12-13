@@ -54,6 +54,7 @@ module second-opinion
 module web-publishing
 
 # Module roots and independently packaged standard extensions.
+go server/extensions/cache-monitor cache-monitor
 go server/extensions/office/... office
 go server/extensions/weekly-review weekly-review
 go server/internal/modules/*/... *
@@ -235,6 +236,7 @@ go server/internal/assistant/infotag core
 go server/internal/assistant/infotagwait core
 go server/internal/assistant/instprep core
 go server/internal/assistant/instprep/integration core
+go server/internal/assistant/integrationscompat core
 go server/internal/assistant/inturn core
 go server/internal/assistant/isolatedreview core
 go server/internal/assistant/kblark core
@@ -261,6 +263,7 @@ go server/internal/assistant/infotagcap core
 go server/internal/assistant/integrationcatalog core
 go server/internal/assistant/integrationcatalog/integration core
 go server/internal/assistant/lifecycle core
+go server/internal/assistant/limitwait core
 go server/internal/assistant/linkroles core
 go server/internal/assistant/livecalls core
 go server/internal/assistant/livesnapshot core
@@ -541,6 +544,7 @@ go server/internal/host core
 go server/internal/hub core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
+go server/internal/hub/federation core
 go server/internal/hub/publicshare core
 go server/internal/hub/transcripttext core
 go server/internal/hubcli core
@@ -596,6 +600,7 @@ go server/internal/node/iphoneport core
 go server/internal/node/larkgateport core
 go server/internal/node/machdiag core
 go server/internal/node/managedworkspace core
+go server/internal/node/mcpcatalog core
 go server/internal/node/nodekit core
 go server/internal/node/readonlyguard core
 go server/internal/node/runtimeextras core
