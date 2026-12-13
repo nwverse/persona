@@ -18,6 +18,7 @@ export interface ExtensionConversation {
   readonly intent: ConversationIntent;
   draft: string;
   isCurrent(): boolean;
+  openBoundSession(machine: string, session: string): Promise<boolean>;
 }
 
 export interface ExtensionConversationHost {
