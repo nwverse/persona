@@ -32,7 +32,7 @@ func (readerGateway) InviteKey() []byte { return []byte("fixture signing key") }
 
 func request(store Store, method, path string) *httptest.ResponseRecorder {
 	recorder := httptest.NewRecorder()
-	Serve(recorder, httptest.NewRequest(method, path, nil), store, readerGateway{})
+	new(Access).Serve(recorder, httptest.NewRequest(method, path, nil), store, readerGateway{})
 	return recorder
 }
 
@@ -55,7 +55,7 @@ func TestAdmissionBeforeLookup(t *testing.T) {
 	requireDenial(t, request(nil, http.MethodGet, path), 503, "unavailable")
 	for _, target := range []string{path, "/api/public/reviews/invalid"} {
 		response := httptest.NewRecorder()
-		Serve(response, httptest.NewRequest(http.MethodGet, target, nil), nil, readerGateway{deny: true})
+		new(Access).Serve(response, httptest.NewRequest(http.MethodGet, target, nil), nil, readerGateway{deny: true})
 		requireDenial(t, response, 429, "rate_limited")
 		if response.Header().Get("Retry-After") != "15" {
 			t.Fatal("missing ingress retry delay")
@@ -158,7 +158,7 @@ func TestFrozenReviewAndPrivateData(t *testing.T) {
 	protected.AddCookie(reviewerCookie(t, response))
 	protected.Header.Set("Authorization", "Bearer owner")
 	locked := httptest.NewRecorder()
-	Serve(locked, protected, store, readerGateway{})
+	new(Access).Serve(locked, protected, store, readerGateway{})
 	if locked.Code != 200 || !strings.Contains(locked.Body.String(), `"status":"passcode_required"`) || strings.Contains(locked.Body.String(), `"review"`) || strings.Contains(locked.Body.String(), `"comments"`) {
 		t.Fatalf("passcode gate: %d %s", locked.Code, locked.Body)
 	}
@@ -204,7 +204,7 @@ func TestInviteRevocationInvalidatesExistingSession(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.AddCookie(cookie)
 		response := httptest.NewRecorder()
-		Serve(response, req, store, readerGateway{})
+		new(Access).Serve(response, req, store, readerGateway{})
 		return response
 	}
 	for _, response := range []*httptest.ResponseRecorder{first, readAgain()} {
