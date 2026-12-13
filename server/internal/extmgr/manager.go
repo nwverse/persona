@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -61,6 +62,9 @@ type Devices interface {
 
 // Options are how the manager reaches what it needs.
 type Options struct {
+	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
+	BuiltinModuleAliases []string
+	ModuleAliasesChanged func()
 	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
 	// module on.
 	Modules moduleswitch.Set
@@ -150,6 +154,7 @@ type Options struct {
 
 // Manager is the extensions, connectors and bots as the manager runs them.
 type Manager struct {
+	localUsage machineUsageCache
 	// handoffRulesMu: one change of the hand-off rules at a time (secret_handoff_rules.go).
 	handoffRulesMu sync.Mutex
 	// ownerUITokens are the one-use owner tokens ui.action hands extensions granted assistant.entries.write
@@ -358,6 +363,9 @@ func New(opts Options) *Manager {
 	opts.Modules = moduleswitch.Set{}
 	h := &Manager{opts: opts, cfg: cfg, version: opts.Build.Version, build: opts.Build, store: opts.Store,
 		logger: log.New(logWriter(opts.Logf), "", 0)}
+	if prepare := usageProvider.Load(); prepare != nil {
+		h.localUsage.prepare = *prepare
+	}
 	h.moduleSwitch.Store(&modules)
 	h.secret = secretkey.NewWithFallback(h.secretKeyPath()) // and the old keys while a rotation keeps them
 	h.ruleStore = &settingRuleStore{h: h}

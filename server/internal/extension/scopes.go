@@ -34,9 +34,11 @@ const (
 	ScopeKBWrite                 = extwire.ScopeKBWrite
 	ScopeKBPutSpeakerTurns       = extwire.ScopeKBPutSpeakerTurns
 	ScopeKBReadRecordingAudio    = extwire.ScopeKBReadRecordingAudio
+	ScopeKBAckRecordingAudio     = extwire.ScopeKBAckRecordingAudio
 	ScopeKBRegenerateRecap       = extwire.ScopeKBRegenerateRecap
 	ScopeSentRead                = extwire.ScopeSentRead
 	ScopeMachinesRead            = extwire.ScopeMachinesRead
+	ScopeMachineUsageRead        = "machines.usage.read"
 	ScopeMachinesPair            = extwire.ScopeMachinesPair
 	ScopeLaunchersRead           = extwire.ScopeLaunchersRead
 	ScopeBrowserRun              = extwire.ScopeBrowserRun
@@ -73,11 +75,11 @@ const (
 )
 
 // HubScopes are the scopes, in the order the install screen lists them.
-var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBPutSpeakerTurns, ScopeKBReadRecordingAudio, ScopeKBRegenerateRecap, ScopeKBImportStatus, ScopeSentRead, ScopeInboxRead, ScopeInboxWrite, ScopeAgentsRead, ScopeAgentsAttention, ScopeAgentsControl,
+var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBPutSpeakerTurns, ScopeKBReadRecordingAudio, ScopeKBAckRecordingAudio, ScopeKBRegenerateRecap, ScopeKBImportStatus, ScopeSentRead, ScopeInboxRead, ScopeInboxWrite, ScopeAgentsRead, ScopeAgentsAttention, ScopeAgentsControl,
 	ScopeAgentsArchiveIdle, ScopeAgentsPermissionMode, ScopeMachinesRead, ScopeMachinesPair, ScopeLaunchersRead, ScopeBrowserRun, ScopeNotify, ScopePushGrading, ScopeAssistantAsk, ScopeSpaces, ScopeAssistantRead, ScopeAssistantMemoryRead, ScopeAssistantEntriesRead, ScopeAssistantEntriesWrite,
 	ScopeStyleRead, ScopeStyleWrite, ScopeAppointmentsRead, ScopeAppointmentsManage, ScopeAppointmentsCall, ScopeTodosRead, ScopeTodosWrite, ScopeTasksSchedule, ScopeDecisionsRaise, ScopeBotsFeishuIdentity, ScopeBotsFeishuHandoff, ScopeLeadersRead, ScopeLeadersWrite, ScopeAssistantDispatchPolicy, ScopeAssistantStartDefaults, ScopeDispatchGuard, ScopeModels,
 	ScopeTranscription, ScopeMarketRefreshOwn, ScopeAssistantEvents, ScopeConversationsQuietWrite, ScopeLarkMessagesRead, ScopeHealthArchiveRead,
-	ScopeActivityOwnerActivity, ScopeActivityOwnerWords, ScopeActivityAgentConclusions, ScopeActivityOwnerAgentWords, ScopeActivityChatDays, ScopeActivityProjectActivity, ScopeActivityMeetingMinutes}
+	ScopeMachineUsageRead, ScopeActivityOwnerActivity, ScopeActivityOwnerWords, ScopeActivityAgentConclusions, ScopeActivityOwnerAgentWords, ScopeActivityChatDays, ScopeActivityProjectActivity, ScopeActivityMeetingMinutes}
 
 // InEveryScope says whether a token of every scope (an extension granted the hub's full token the old way, hub_api,
 // that gets one of every scope instead) has scope s. Scopes whose authority must be agreed to by name are left out:
@@ -95,7 +97,7 @@ var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBPutSpeakerTurns, Scop
 // bots.feishu.handoff (which makes the bot write in a group and can interrupt the owner), and
 // health.archive.read (which reads the owner's Apple Health records), and
 // assistant.entries.write (which writes managed rulebook rules the owner's conversations follow), and
-// kb.put_speaker_turns / kb.read_recording_audio / kb.regenerate_recap (the recording enhancement RPCs), and
+// kb.put_speaker_turns / kb.read_recording_audio / kb.ack_recording_audio / kb.regenerate_recap (the recording enhancement RPCs), and
 // conversations.quiet_write (which leaves quiet bookkeeping notes in non-private assistant conversations), and
 // style.write (which proposes changes to the owner's tone cards for the owner to allow).
 // bots.feishu.identity stays in every scope: it names the bot and holds no secret. agents.attention stays too: it is
@@ -104,10 +106,10 @@ var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBPutSpeakerTurns, Scop
 // which every scope has (the built-in voice program reads its card that way); style.current, which reads every card and
 // binding, needs style.read granted by name.
 func InEveryScope(s string) bool {
-	if s == ScopeAppointmentsRead || s == ScopeAppointmentsManage || s == ScopeAppointmentsCall || strings.HasPrefix(s, ScopeDeviceRelayPrefix) || strings.HasPrefix(s, ScopeActivityReadPrefix) {
+	if s == ScopeMachineUsageRead || s == ScopeAppointmentsRead || s == ScopeAppointmentsManage || s == ScopeAppointmentsCall || strings.HasPrefix(s, ScopeDeviceRelayPrefix) || strings.HasPrefix(s, ScopeActivityReadPrefix) {
 		return false
 	}
-	return s != ScopeKBImportStatus && s != ScopeKBPutSpeakerTurns && s != ScopeKBReadRecordingAudio && s != ScopeKBRegenerateRecap && s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeLaunchersRead && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff && s != ScopeHealthArchiveRead && s != ScopeAssistantEntriesWrite && s != ScopeConversationsQuietWrite && s != ScopeStyleWrite
+	return s != ScopeKBImportStatus && s != ScopeKBPutSpeakerTurns && s != ScopeKBReadRecordingAudio && s != ScopeKBAckRecordingAudio && s != ScopeKBRegenerateRecap && s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeLaunchersRead && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff && s != ScopeHealthArchiveRead && s != ScopeAssistantEntriesWrite && s != ScopeConversationsQuietWrite && s != ScopeStyleWrite
 }
 
 // EveryScope is the scopes of a token of every scope (InEveryScope), in HubScopes' order.
@@ -129,6 +131,7 @@ var scopeTitles = map[string]string{
 	ScopeKBWrite:                 "scope_kb_write",
 	ScopeKBPutSpeakerTurns:       "scope_kb_put_speaker_turns",
 	ScopeKBReadRecordingAudio:    "scope_kb_read_recording_audio",
+	ScopeKBAckRecordingAudio:     "scope_kb_ack_recording_audio",
 	ScopeKBRegenerateRecap:       "scope_kb_regenerate_recap",
 	ScopeSentRead:                "scope_sent_read",
 	ScopeInboxRead:               "scope_inbox_read",
@@ -139,6 +142,7 @@ var scopeTitles = map[string]string{
 	ScopeAgentsArchiveIdle:       "scope_agents_archive_idle",
 	ScopeAgentsPermissionMode:    "scope_agents_permission_mode",
 	ScopeMachinesRead:            "scope_machines_read",
+	ScopeMachineUsageRead:        "scope_machine_usage_read",
 	ScopeMachinesPair:            "scope_machines_pair",
 	ScopeLaunchersRead:           "scope_launchers_read",
 	ScopeBrowserRun:              "scope_browser_run",

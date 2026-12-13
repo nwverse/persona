@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
+	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/machdiag"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -744,19 +745,19 @@ func serveStandalone(ctx context.Context, n *Node, config LocalConfig, in io.Rea
 	services, stopLocal := owner.startLocal(ctx, config, rh, nil, n.logf)
 	defer stopLocal()
 	// A hub that pings and then falls silent is gone (a half-open link, #30255): the connection ends so that this
-	// process exits and frees the sockets the hub's next node needs (hubWatch, stdio_stop.go).
-	hub, moves := newHubWatch(in, time.Now), n.ResidentSocket != ""
+	// process exits and frees the sockets the hub's next node needs (hubwatch.Watch).
+	hub, moves := hubwatch.New(in, time.Now), n.ResidentSocket != ""
 	n.onPeer = func(p *rpc.Peer) {
-		p.ObserveFrame = hub.observe
+		p.ObserveFrame = hub.Observe
 		if moves {
 			go n.moveToResident(ctx, p, func() { end(errMovedToResident) })
 		}
 	}
 	go n.watchHub(ctx, hub, hubSilence, end)
-	r, release := readUntilDone(ctx, hub)
+	r, release := hubwatch.ReadUntilDone(ctx, hub)
 	defer release()
 	err := n.Serve(ctx, r, out, services)
-	if cause := context.Cause(ctx); errors.Is(cause, errMovedToResident) || errors.Is(cause, errHubSilent) {
+	if cause := context.Cause(ctx); errors.Is(cause, errMovedToResident) || errors.Is(cause, hubwatch.ErrSilent) {
 		return nil
 	}
 	return err
@@ -1349,6 +1350,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		OnlyRunning      bool                          `json:"only_running"` // assistant.compact: refuse not_running rather than start the process
 		IsMain           bool                          `json:"is_main"`
 		IsLeader         bool                          `json:"is_leader"`
+		IncludeReference bool                          `json:"include_reference"`
+		ReferenceOnly    bool                          `json:"reference_only"`
 		SkipBackground   bool                          `json:"skip_background"`     // assistant.handoff: leave the background rounds out of the recent messages
 		MainCompact      int                           `json:"main_compact_window"` // assistant.send, session.send, assistant.warm: the main or a leader conversation's (model_config.go)
 		FollowsSetting   bool                          `json:"follows_setting"`
@@ -2987,7 +2990,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "assistant.compact": // the user compacting an assistant conversation, or the hub a meeting's room (assistant_compact.go)
 		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning, p.CompactOrigin))
 	case "assistant.handoff": // what a new main conversation is told about the old one
-		return n.assistantHandoff(ctx, p.SessionID, p.SkipBackground)
+		var h Handoff
+		var err error
+		if !p.ReferenceOnly {
+			h, err = n.assistantHandoff(ctx, p.SessionID, p.SkipBackground)
+		}
+		if err == nil && (p.IncludeReference || p.ReferenceOnly) {
+			h.NativeSessionID, h.TranscriptPath = n.handoffReference(p.SessionID)
+		}
+		return h, err
 	case "assistant.warm":
 		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions)))
 	case "assistant.memory":

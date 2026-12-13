@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/integrationscompat"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
@@ -303,6 +304,8 @@ type Settings struct {
 	VisualAnswersLane2B  *bool  `json:"visual_answers_lane2b,omitempty"`
 	// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264). nil is off (the default).
 	WorktreeBuildCache *bool `json:"worktree_build_cache,omitempty"`
+	// HealthStrengthAtlas enables the experimental exercise reference and muscle maps. Nil is off.
+	HealthStrengthAtlas *bool `json:"health_strength_atlas,omitempty"`
 	// SidebarDerivedNav enables the 3-tab Assistant sidebar and derived work navigation across clients (#25221). nil is off (the default).
 	SidebarDerivedNav *bool `json:"sidebar_derived_nav,omitempty"`
 	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
@@ -439,7 +442,7 @@ type Settings struct {
 	// BriefingWaits tunes the briefing's deterministic wait rows. Nil uses the supervision thresholds. Changes use
 	// persona_settings' owner approval or the allowlisted reversible-setting approval in modules.go.
 	BriefingWaits moduleValue `json:"briefing_waits,omitempty"`
-	// WeeklyReview sets when the module prepares a review and which sources it reads (#19125).
+	// WeeklyReview preserves the pre-cutover preference during profile updates (#30273).
 	WeeklyReview moduleValue `json:"weekly_review,omitempty"`
 	// Task Workspace stores its progress threshold, its default-off opt-in to automatic triage and its interval here.
 	ProgressAway            moduleValue `json:"progress_away_hours,omitempty"`
@@ -497,6 +500,10 @@ type Settings struct {
 	PromptContextDedup *bool `json:"prompt_context_dedup,omitempty"`
 	// ScheduleConclusionRelay relays scheduled runs' conclusions into the main conversation (#30415); on under autonomous.
 	ScheduleConclusionRelay *bool `json:"schedule_conclusion_relay,omitempty"`
+	// ScheduleLauncherFallback reruns a scheduled run that hit a usage limit or failed to start once on the next
+	// launcher of its role, and escalates repeated failures to the main conversation and the Inbox (#30414); on under
+	// autonomous.
+	ScheduleLauncherFallback *bool `json:"schedule_launcher_fallback,omitempty"`
 	// SupervisionBatchMinutes independently batches routine supervision per final recipient, anchored at its first
 	// routine signal. Nil or 0 preserves the legacy shared gather and spacing. Immediate signals bypass the batch.
 	SupervisionBatchMinutes *int `json:"supervision_batch_minutes,omitempty"`
@@ -1339,6 +1346,7 @@ type assistantView struct {
 	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
 	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
 	WorktreeBuildCache           bool     `json:"worktree_build_cache"`
+	HealthStrengthAtlas          *bool    `json:"health_strength_atlas,omitempty"`
 	SidebarDerivedNav            bool     `json:"sidebar_derived_nav"`
 	LabsSeen                     []string `json:"labs_seen"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
@@ -1433,6 +1441,8 @@ type assistantView struct {
 	PromptContextDedup  bool   `json:"prompt_context_dedup"`
 	// ScheduleConclusionRelay is in effect (autonomy.ScheduleConclusionRelaySetting).
 	ScheduleConclusionRelay bool `json:"schedule_conclusion_relay"`
+	// ScheduleLauncherFallback is in effect (autonomy.ScheduleLauncherFallbackSetting).
+	ScheduleLauncherFallback bool `json:"schedule_launcher_fallback"`
 }
 
 // view is GET /api/v1/assistant; withArchived lists archived conversations too (flagged `archived`). It lists the
@@ -1525,7 +1535,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		TodosV2FoldChildren:             v.todosV2FoldChildrenOn(),
 		TodosV2QuietHours:               v.todosV2QuietHours(),
 		TodosV2DigestWindowMinutes:      v.todosV2DigestWindowMinutes(),
-		IntegrationsV2:                  integrationsV2CompatibilityValue,
+		IntegrationsV2:                  integrationscompat.IntegrationsV2CompatibilityValue,
 		AgentsHighlights:                v.agentsHighlightsOn(),
 		TimelineHighlights:              v.timelineHighlightsOn(),
 		ReadableWorkRows:                settings.BoolOn(v.ReadableWorkRows),
@@ -1534,6 +1544,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
 		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
 		WorktreeBuildCache:              settings.BoolOn(v.WorktreeBuildCache),
+		HealthStrengthAtlas:             s.healthStrengthAtlasView(v),
 		SidebarDerivedNav:               settings.BoolOn(v.SidebarDerivedNav),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
@@ -1583,6 +1594,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		SupervisionTriage:              v.supervisionTriageOn(),
 		PromptContextDedup:             v.promptContextDedupOn(),
 		ScheduleConclusionRelay:        autonomy.ScheduleConclusionRelaySetting(v.OrchestrationPolicy, v.ScheduleConclusionRelay),
+		ScheduleLauncherFallback:       autonomy.ScheduleLauncherFallbackSetting(v.OrchestrationPolicy, v.ScheduleLauncherFallback),
 		NextSuggestions:                v.NextSuggestions != nil && *v.NextSuggestions}
 	if out.ConversationGroupsConditional && out.ConversationGroups == nil {
 		// An empty writable snapshot is [] on the wire. Leave the unset list in the stored profile alone.

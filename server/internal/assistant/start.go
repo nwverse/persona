@@ -856,6 +856,9 @@ type mainHandoff struct {
 	// For: the new main conversation it waits in, started without a message (Android starts it empty, then sends).
 	// A cleared external choice reserves this ID before its start, so retries cannot create another conversation.
 	For               string                     `json:"for,omitempty"`
+	FromEngine        string                     `json:"from_engine,omitempty"`
+	NativeSessionID   string                     `json:"native_session_id,omitempty"`
+	TranscriptPath    string                     `json:"transcript_path,omitempty"`
 	FromLauncher      string                     `json:"from_launcher,omitempty"`
 	FromModel         string                     `json:"from_model,omitempty"`
 	Summary           string                     `json:"summary,omitempty"`
@@ -1894,12 +1897,12 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if handled, err := s.larkAgentFollowsCurrentModel(ctx, machine, sid, p, lang); handled {
 		return err
 	}
-	if handled, err := s.logicalSendModel(ctx, machine, sid, p); handled {
-		return err
-	}
 	// A conversation Switch all models made follow the defaults does too, until a model is picked for it again.
 	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor ||
 		s.models().FollowsDefaults(ctx, machine, sid)
+	if handled, err := s.resolveLogicalSendModel(ctx, machine, sid, p, lang, supervisor, followsSetting); handled {
+		return err
+	}
 	inheritedLarkModel, _ := p[larkAgentInheritedModelKey].(bool)
 	delete(p, larkAgentInheritedModelKey)
 	askedEffort, _ := p["effort"].(string)
@@ -1922,9 +1925,12 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			return err
 		}
 	}
+	hasLeadPin := false
 	if !asked && !picked && supervisor {
-		if pin, ok := s.leadPinPick(ctx, machine, sid); ok { // a direction lead's pinned model (direction_pins_host.go)
-			return s.sendOnPick(ctx, machine, sid, p, pin, lang)
+		if _, hasLeadPin = s.models().DirectionModelPin(ctx, sid); hasLeadPin {
+			if pin, ok := s.leadPinPick(ctx, machine, sid); ok { // a direction lead's pinned model (direction_pins_host.go)
+				return s.sendOnPick(ctx, machine, sid, p, pin, lang)
+			}
 		}
 	}
 	l, pick, hasPick, usePick, err := s.models().ResolveSendPick(ctx, machine, sid, p, l, askedEffort, asked, picked, followsSetting)
@@ -1934,11 +1940,12 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if usePick {
 		return s.sendOnPick(ctx, machine, sid, p, pick, lang)
 	}
-	if l == "" && !picked && followsSetting && s.followHandoff(ctx, machine, sid, p) {
+	handedOff := false
+	if l == "" && !picked && followsSetting && !hasLeadPin && s.followHandoff(ctx, machine, sid, p) {
 		// Handed off to the defaults' other kind of agent (follow_handoff.go): the message waits in the switch's queue.
 		// It keeps what the conversation runs, as one that does not follow the setting, should the switch end without
 		// taking over and the message go to its own agent after all.
-		followsSetting = false
+		followsSetting, handedOff = false, true
 	}
 	if l == "" {
 		c, known := s.session(ctx, machine, sid)
@@ -1946,7 +1953,7 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			// Preserve existing runtime inheritance unless the main chat has its
 			// own binding, or its inherited binding already targets this runtime
 			// launcher with a configured model or effort.
-			if p["is_main"] != true {
+			if p["is_main"] != true || handedOff {
 				return nil
 			}
 			record, err := s.models().ModelRecord(ctx, models.PurposeMain)
@@ -1967,6 +1974,8 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			l = c.Launcher // no launcher picked: the one this conversation runs
 			if l != "" {
 				p["launcher"] = l
+			} else if handedOff {
+				return nil
 			}
 			// And the model it runs, so no pick keeps it; one that is no model id (Claude's "<synthetic>") is not.
 			if _, asked := p["model"]; !asked {
@@ -2282,7 +2291,7 @@ func (s *Service) prepareExternalSpace(ctx context.Context, machine string, p St
 		return ctx, p, nil, nil, err
 	}
 	p.NewSessionID = cmp.Or(p.NewSessionID, newGuestSessionID())
-	pick := models.ModelPick{MachineID: machine, Launcher: p.Launcher, Model: p.Model, Effort: p.Effort, Runtime: p.Runtime, Channel: p.Channel, At: time.Now().UTC()}
+	pick := models.ModelPick{MachineID: machine, Launcher: p.Launcher, Model: p.Model, Effort: p.Effort, Runtime: p.Runtime, Channel: p.Channel, At: time.Now().UTC(), Source: assistantwire.ModelPickSourceStart}
 	ctx = context.WithValue(ctx, externalSpaceStartKey{}, externalSpaceStart{machine: machine, session: p.NewSessionID, space: p.Space, pick: pick})
 	if err := s.models().SetModelPick(ctx, p.NewSessionID, &pick); err != nil {
 		return ctx, p, nil, nil, err

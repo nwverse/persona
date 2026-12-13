@@ -13,6 +13,11 @@ object PhoneControlGateState {
     /** Recent notifications for verification codes; memory only, cleared whenever control or OTP reading turns off. */
     val notificationBuffer: NotificationBuffer = NotificationBuffer()
 
+    /** Hides any live remote-control task overlay (for example when Safe Pause triggers). */
+    fun hideActiveOverlay() {
+        TaskStatusOverlay.hideActive()
+    }
+
     fun isMasterEnabled(): Boolean = masterEnabled.get()
 
     fun isOtpAllowed(): Boolean = otpAllowed.get()
@@ -25,7 +30,11 @@ object PhoneControlGateState {
     }
 
     fun update(master: Boolean, otp: Boolean) {
-        masterEnabled.set(master)
+        if (masterEnabled.getAndSet(master) != master) {
+            PhoneControlAccessibilityService.instance.value?.let { service ->
+                service.mainExecutor.execute { service.syncEditorFlag() }
+            }
+        }
         otpAllowed.set(otp)
         if (!master || !otp) {
             notificationBuffer.clear()
@@ -33,8 +42,6 @@ object PhoneControlGateState {
     }
 
     fun resetForShutdown() {
-        masterEnabled.set(false)
-        otpAllowed.set(true)
-        notificationBuffer.clear()
+        update(master = false, otp = true)
     }
 }

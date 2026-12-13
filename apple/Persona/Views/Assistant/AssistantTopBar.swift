@@ -194,15 +194,18 @@ struct AssistantTopBar: View {
                         leader: model.assistantLeaders.contains(key.sessionID),
                         origin: session?.origin
                     )
-                    assistantModelPanel = AssistantModelPanelModel(
+                    assistantModelPanel = model.assistantModelPanel(
                         key: key,
                         machine: session?.executionMachineRef ?? key.machineRef,
                         defaultRule: rule
                     )
                 }
             }
-            .sheet(isPresented: $showModelSheet, onDismiss: { assistantModelPanel = nil }) {
-                if let assistantModelPanel {
+            .sheet(isPresented: $showModelSheet, onDismiss: {
+                assistantModelPanel?.cancelSwitch()
+                assistantModelPanel = nil
+            }) {
+                if let assistantModelPanel, assistantModelPanel.key == key {
                     AssistantModelSheet(session: session, panel: assistantModelPanel)
                 }
             }
@@ -731,6 +734,7 @@ struct AssistantTopBar: View {
             Button { showModelSheet = true } label: {
                 Label(title, systemImage: Theme.Icon.model)
             }
+            .accessibilityIdentifier("assistantModel.openFromTopBar")
         } else {
             Menu {
                 Section("From the Next Message, Use") {
@@ -1106,8 +1110,11 @@ extension AppModel {
         if let s = UserDefaults.standard.string(forKey: "showPersonaState").flatMap(PersonaState.init(rawValue:)) { return s }
         #endif
         // Updating… is the hub answering again: not Offline.
-        let link = connection.shown
-        if link == .waitingForNetwork || link == .connecting || link == .rejected || machine(hubRef(machineID), inFront: inFront)?.online == false { return .offline }
+        let isLinkOffline: Bool = switch connection.shown {
+        case .waitingForNetwork, .connecting, .rejected, .appTooOld, .hubTooOld: true
+        case .online, .updating: false
+        }
+        if isLinkOffline || machine(hubRef(machineID), inFront: inFront)?.online == false { return .offline }
         guard let key, let session = session(key) else { return .idle }
         if session.state == .needsYou || !interactions(for: key).isEmpty { return .needsYou }
         guard session.state == .working else { return .idle }

@@ -240,6 +240,12 @@ func (h *Hub) KBPutSpeakerTurns(ctx context.Context, p wire.KBPutSpeakerTurnsPar
 	return callHub[wire.KBPutSpeakerTurnsResult](ctx, h, "kb.put_speaker_turns", p)
 }
 
+// KBAckRecordingAudio deletes a fully consumed day recording's staged PCM.
+// It requires the separately named kb.ack_recording_audio permission.
+func (h *Hub) KBAckRecordingAudio(ctx context.Context, p wire.KBAckRecordingAudioParams) (wire.KBAckRecordingAudioResult, error) {
+	return callHub[wire.KBAckRecordingAudioResult](ctx, h, "kb.ack_recording_audio", p)
+}
+
 // KBReadRecordingAudio reads bounded raw PCM16 16 kHz mono audio and the held spans. It needs the
 // kb.read_recording_audio scope, granted by name only. Missing audio returns audio_not_found; a gap at the requested
 // position returns no bytes and a next_from_seconds position.
@@ -315,6 +321,10 @@ func (h *Hub) MachinesPairLink(ctx context.Context, p wire.MachinesPairLinkParam
 // machines.pair; #12798).
 func (h *Hub) MachinesStatus(ctx context.Context, p wire.MachinesStatusParams) (wire.MachinesStatusResult, error) {
 	return callHub[wire.MachinesStatusResult](ctx, h, "machines.status", p)
+}
+
+func (h *Hub) MachineUsageSnapshot(ctx context.Context, params wire.MachineUsageParams) (wire.MachineUsageSnapshot, error) {
+	return callHub[wire.MachineUsageSnapshot](ctx, h, "machines.usage_snapshot", params)
 }
 
 // BrowserMachines lists computers that have a browser backend enabled (permission browser.run; #12866).
