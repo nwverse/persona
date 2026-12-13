@@ -16,14 +16,17 @@ type BatchCache[T any] struct {
 	nonEmpty func(T) bool
 	now      func() time.Time
 
-	mu       sync.Mutex
-	at       time.Time
-	goodAt   time.Time
-	lastGen  uint64
-	failed   bool
-	failures int
-	batch    T
-	reading  chan struct{}
+	mu             sync.Mutex
+	at             time.Time
+	goodAt         time.Time
+	lastGen        uint64
+	inv            uint64
+	lastInv        uint64
+	failed         bool
+	failures       int
+	batch          T
+	reading        chan struct{}
+	pendingRefresh bool
 }
 
 // NewBatchCache constructs a BatchCache. read returns the batch and whether any source
@@ -76,19 +79,51 @@ func (c *BatchCache[T]) Cached(ctx context.Context) T {
 	return b
 }
 
-// Wait blocks until any in-flight background refresh finishes or ctx is canceled.
-func (c *BatchCache[T]) Wait(ctx context.Context) error {
+// Invalidate marks the current cached batch stale immediately without waiting for the
+// periodic CacheFresh (60s) window or failure backoff to expire. The next Get or Cached
+// call triggers a fresh read.
+func (c *BatchCache[T]) Invalidate() {
 	c.mu.Lock()
-	reading := c.reading
+	c.inv++
 	c.mu.Unlock()
-	if reading == nil {
-		return nil
+}
+
+// NotifyChange invalidates the cached batch and non-blockingly kicks off a background
+// refresh immediately. Multiple notifications arriving while a refresh is already in
+// flight coalesce into a single follow-up read after the in-flight read completes.
+func (c *BatchCache[T]) NotifyChange(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	select {
-	case <-reading:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	c.mu.Lock()
+	c.inv++
+	if c.reading != nil {
+		c.pendingRefresh = true
+		c.mu.Unlock()
+		return
+	}
+	gen, inv := c.gen(), c.inv
+	done := make(chan struct{})
+	c.reading = done
+	c.mu.Unlock()
+	go c.runRead(context.WithoutCancel(ctx), gen, inv, done)
+}
+
+// Wait blocks until any in-flight background refresh (including a coalesced follow-up
+// refresh triggered by NotifyChange) finishes or ctx is canceled.
+func (c *BatchCache[T]) Wait(ctx context.Context) error {
+	for {
+		c.mu.Lock()
+		reading := c.reading
+		c.mu.Unlock()
+		if reading == nil {
+			return nil
+		}
+		select {
+		case <-reading:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
@@ -108,14 +143,14 @@ func (c *BatchCache[T]) current(ctx context.Context) (T, bool, chan struct{}) {
 		c.batch, c.goodAt = zero, time.Time{}
 	}
 	fresh := CacheRefreshWindow(c.failed, c.failures)
-	have := !c.at.IsZero() && c.lastGen == gen
+	have := !c.at.IsZero() && c.lastGen == gen && c.lastInv == c.inv
 	if have && now.Sub(c.at) < fresh {
 		return c.batch, true, nil
 	}
 	if c.reading == nil {
 		c.reading = make(chan struct{})
 		// The read is shared and outlives its caller (each source call has its own timeout).
-		go c.runRead(context.WithoutCancel(ctx), gen, c.reading)
+		go c.runRead(context.WithoutCancel(ctx), gen, c.inv, c.reading)
 	}
 	if have {
 		return c.batch, true, c.reading
@@ -124,7 +159,7 @@ func (c *BatchCache[T]) current(ctx context.Context) (T, bool, chan struct{}) {
 	return zero, false, c.reading
 }
 
-func (c *BatchCache[T]) runRead(ctx context.Context, gen uint64, done chan struct{}) {
+func (c *BatchCache[T]) runRead(ctx context.Context, gen, inv uint64, done chan struct{}) {
 	b, failed := c.read(ctx)
 	c.mu.Lock()
 	now := c.now()
@@ -147,7 +182,20 @@ func (c *BatchCache[T]) runRead(ctx context.Context, gen uint64, done chan struc
 		}
 		c.batch, c.failed, c.goodAt = b, true, time.Time{}
 	}
-	c.at, c.lastGen, c.reading = now, gen, nil
+	c.at, c.lastGen, c.lastInv = now, gen, inv
+	var nextDone chan struct{}
+	var nextGen, nextInv uint64
+	if c.pendingRefresh {
+		c.pendingRefresh = false
+		nextGen, nextInv = c.gen(), c.inv
+		nextDone = make(chan struct{})
+		c.reading = nextDone
+	} else {
+		c.reading = nil
+	}
 	c.mu.Unlock()
 	close(done)
+	if nextDone != nil {
+		go c.runRead(ctx, nextGen, nextInv, nextDone)
+	}
 }

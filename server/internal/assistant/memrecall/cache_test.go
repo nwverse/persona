@@ -228,3 +228,107 @@ func TestBatchCacheConcurrentReadsAndGenBump(t *testing.T) {
 		t.Fatalf("mid-read gen change: got=%v err=%v reads=%d", got, err, src.readCount(t, c))
 	}
 }
+
+// TestBatchCacheInvalidateAndNotifyChange verifies immediate single-event invalidation,
+// non-blocking push refresh, coalescing of concurrent notifications mid-read, preserved
+// 60s periodic polling after recovery, and preserved 10s->20s->30s failure backoff.
+func TestBatchCacheInvalidateAndNotifyChange(t *testing.T) {
+	ctx := context.Background()
+	errSlow := errors.New("slow")
+	src := &fakeBatchSource{
+		now:   time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC),
+		batch: []string{"entry-v1"},
+	}
+	c := NewBatchCache(src.read, src.generation, func(b []string) bool { return len(b) > 0 }, src.clock)
+
+	// 1. Prime cache; within 60s window no re-read happens.
+	if got, err := c.Get(ctx, time.Second, errSlow); err != nil || !slices.Equal(got, []string{"entry-v1"}) || src.readCount(t, c) != 1 {
+		t.Fatalf("initial read: got=%v err=%v reads=%d", got, err, src.readCount(t, c))
+	}
+
+	// 2. Lazy Invalidate() bypasses the 60s CacheFresh window on next Get without advancing clock.
+	src.mu.Lock()
+	src.batch = []string{"entry-v2"}
+	src.mu.Unlock()
+	c.Invalidate()
+	if got, err := c.Get(ctx, time.Second, errSlow); err != nil || !slices.Equal(got, []string{"entry-v2"}) || src.readCount(t, c) != 2 {
+		t.Fatalf("after Invalidate: got=%v err=%v reads=%d", got, err, src.readCount(t, c))
+	}
+
+	// 3. NotifyChange() refreshes asynchronously immediately and updates Cached() without advancing clock.
+	src.mu.Lock()
+	src.batch = []string{"entry-v3-after-mark-wrong"}
+	src.mu.Unlock()
+	c.NotifyChange(ctx)
+	if src.readCount(t, c) != 3 {
+		t.Fatalf("after NotifyChange: reads=%d, want 3", src.readCount(t, c))
+	}
+	if got := c.Cached(ctx); !slices.Equal(got, []string{"entry-v3-after-mark-wrong"}) {
+		t.Fatalf("Cached after NotifyChange = %v, want v3", got)
+	}
+
+	// 4. Normal 60s CacheFresh still holds after NotifyChange completes.
+	src.advance(59 * time.Second)
+	if got, err := c.Get(ctx, time.Second, errSlow); err != nil || !slices.Equal(got, []string{"entry-v3-after-mark-wrong"}) || src.readCount(t, c) != 3 {
+		t.Fatalf("within 60s after NotifyChange: got=%v err=%v reads=%d", got, err, src.readCount(t, c))
+	}
+
+	// 5. Burst of NotifyChange calls during an in-flight read coalesces into exactly one follow-up read.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	src.mu.Lock()
+	src.batch = []string{"entry-v4-mid"}
+	src.onRead = func(n int) {
+		if n == 4 {
+			close(started)
+			<-release
+		}
+	}
+	src.mu.Unlock()
+
+	c.NotifyChange(ctx)
+	<-started
+	src.mu.Lock()
+	src.batch = []string{"entry-v5-coalesced"}
+	src.mu.Unlock()
+	// Fire 3 rapid notifications while read #4 is blocked.
+	c.NotifyChange(ctx)
+	c.NotifyChange(ctx)
+	c.NotifyChange(ctx)
+	close(release)
+
+	if got, err := c.Get(ctx, 2*time.Second, errSlow); err != nil || !slices.Equal(got, []string{"entry-v5-coalesced"}) {
+		t.Fatalf("after coalesced burst: got=%v err=%v", got, err)
+	}
+	if n := src.readCount(t, c); n != 5 {
+		t.Fatalf("coalesced burst read count = %d, want 5 (1 in-flight + 1 coalesced follow-up)", n)
+	}
+
+	// 6. Failure on NotifyChange keeps prior good batch and enters normal 10s backoff;
+	// a new NotifyChange can still preempt backoff immediately once healthy again.
+	src.mu.Lock()
+	src.onRead = nil
+	src.batch, src.failed = nil, true
+	src.mu.Unlock()
+	c.NotifyChange(ctx)
+	if src.readCount(t, c) != 6 || c.Failures() != 1 {
+		t.Fatalf("failed NotifyChange: reads=%d failures=%d", src.readCount(t, c), c.Failures())
+	}
+	if got := c.Cached(ctx); !slices.Equal(got, []string{"entry-v5-coalesced"}) {
+		t.Fatalf("retained batch after failed NotifyChange = %v", got)
+	}
+	src.advance(9 * time.Second)
+	if _, _ = c.Get(ctx, time.Second, errSlow); src.readCount(t, c) != 6 {
+		t.Fatalf("backoff fired early: reads=%d, want 6", src.readCount(t, c))
+	}
+	src.mu.Lock()
+	src.batch, src.failed = []string{"entry-v6-recovered"}, false
+	src.mu.Unlock()
+	c.NotifyChange(ctx)
+	if src.readCount(t, c) != 7 || c.Failures() != 0 {
+		t.Fatalf("recovery NotifyChange: reads=%d failures=%d", src.readCount(t, c), c.Failures())
+	}
+	if got := c.Cached(ctx); !slices.Equal(got, []string{"entry-v6-recovered"}) {
+		t.Fatalf("recovered batch = %v, want v6", got)
+	}
+}

@@ -138,15 +138,20 @@ func TestMemorySourceOutlets(t *testing.T) {
 
 // fakeMemoryCaller answers memory.entries from pages by the cursor it is asked with ("" the first), or err.
 type fakeMemoryCaller struct {
-	pages map[string]json.RawMessage
-	err   error
-	asked []string
+	pages   map[string]json.RawMessage
+	err     error
+	asked   []string
+	contrib string
 }
 
 func (f *fakeMemoryCaller) Call(ctx context.Context, method string, params, out any) error {
 	p := params.(wire.MemoryEntriesParams)
 	f.asked = append(f.asked, p.After)
-	if method != "memory.entries" || p.Contribution != "memory" || p.Limit != 200 {
+	wantContrib := f.contrib
+	if wantContrib == "" {
+		wantContrib = "memory"
+	}
+	if method != "memory.entries" || p.Contribution != wantContrib || p.Limit != 200 {
 		return fmt.Errorf("asked %s %+v", method, p)
 	}
 	if f.err != nil {
@@ -506,5 +511,148 @@ func TestReadMemoryPagesMaxPagesBound(t *testing.T) {
 	pages, err := readMemoryPages(ctx, f, "memory", b)
 	if err != nil || len(pages) != 2 {
 		t.Fatalf("MaxPages=2: pages=%d err=%v", len(pages), err)
+	}
+}
+
+func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	ctx := context.Background()
+
+	installMem := func(id, contrib, name string) *extension.Extension {
+		dir := t.TempDir()
+		self, _ := os.Executable()
+		_ = os.MkdirAll(filepath.Join(dir, "bin"), 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "bin", "memory"), []byte("#!/bin/sh\nPERSONA_TEST_PLUGIN=memory exec "+self+" \"$@\"\n"), 0o755)
+		manifest := fmt.Sprintf(`{"manifest_version": 1, "id": %q, "name": %q, "version": "1.0.0",
+			"engines": {"plugin_protocol": 1}, "runtime": {"command": {%q: "bin/memory"}},
+			"contributes": {"memory_sources": [{"id": %q, "name": %q}]}}`,
+			id, name, runtime.GOOS+"-"+runtime.GOARCH, contrib, name)
+		_ = os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644)
+		installForTest(t, h, dir)
+		return h.extensions.reg.SnapshotExact(id)
+	}
+	pA := installMem("qa-mem-a", "memory-a", "QA Mem A")
+	pB := installMem("qa-mem-b", "memory-b", "QA Mem B")
+	plainPkg := declarativePackage(t, `{"manifest_version": 1, "id": "qa-plain-ext", "name": "QA Plain", "version": "1.0.0", "contributes": {"prompts": [{"id": "plain-about", "kind": "instructions", "file": "assistant/about.md"}]}}`)
+	_ = os.MkdirAll(filepath.Join(plainPkg, "assistant"), 0o755)
+	_ = os.WriteFile(filepath.Join(plainPkg, "assistant", "about.md"), []byte("qa plain note\n"), 0o644)
+	installForTest(t, h, plainPkg)
+	pPlain := h.extensions.reg.SnapshotExact("qa-plain-ext")
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	h.extensions.memory.now = func() time.Time { return now }
+
+	callerA := &fakeMemoryCaller{contrib: "memory-a", pages: map[string]json.RawMessage{
+		"": json.RawMessage(`{"entries": [{"id": "a-1", "text": "alpha v1", "status": "active"}], "tagged": true, "has_more": false}`),
+	}}
+	callerB := &fakeMemoryCaller{contrib: "memory-b", pages: map[string]json.RawMessage{
+		"": json.RawMessage(`{"entries": [{"id": "b-1", "text": "beta v1", "status": "active"}], "tagged": true, "has_more": false}`),
+	}}
+	h.extensions.memory.caller = func(ext string) memoryCaller {
+		switch ext {
+		case "qa-mem-a":
+			return callerA
+		case "qa-mem-b":
+			return callerB
+		default:
+			return nil
+		}
+	}
+
+	hpA := h.extensions.get("qa-mem-a")
+	hpPlain := h.extensions.get("qa-plain-ext")
+	notified := 0
+	h.OnMemorySourcesChanged(func(context.Context) { notified++ })
+
+	// 1. Initial full read polls both active sources.
+	reads := h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(reads) != 2 || len(callerA.asked) != 1 || len(callerB.asked) != 1 {
+		t.Fatalf("initial reads=%d askedA=%d askedB=%d", len(reads), len(callerA.asked), len(callerB.asked))
+	}
+
+	// 2. Non-memory extension, malformed JSON, and unknown contribution are safely ignored.
+	h.extensions.memoryChanged(hpPlain, pPlain, json.RawMessage(`{"data_generation": 1}`))
+	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{invalid`))
+	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "other", "data_generation": 1}`))
+	if notified != 0 {
+		t.Fatalf("ignored events notified=%d, want 0", notified)
+	}
+
+	// 3. Targeted memory.changed for qa-mem-a fires callback and re-reads ONLY qa-mem-a, reusing fresh qa-mem-b.
+	callerA.pages[""] = json.RawMessage(`{"entries": [{"id": "a-1", "text": "alpha v2 after mark_wrong", "status": "active"}], "tagged": true, "has_more": false}`)
+	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1, "reason": "mark_wrong"}`))
+	if notified != 1 {
+		t.Fatalf("after gen=1 notified=%d, want 1", notified)
+	}
+	reads = h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(reads) != 2 || len(callerA.asked) != 2 || len(callerB.asked) != 1 {
+		t.Fatalf("targeted read: reads=%d askedA=%d askedB=%d, want A=2 B=1", len(reads), len(callerA.asked), len(callerB.asked))
+	}
+	if reads[0].Pages[0].Entries[0].Text != "alpha v2 after mark_wrong" || reads[1].Pages[0].Entries[0].Text != "beta v1" {
+		t.Fatalf("unexpected targeted read contents: A=%+v B=%+v", reads[0].Pages, reads[1].Pages)
+	}
+
+	// 4. Duplicate or out-of-order data_generation is deduplicated.
+	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
+	if notified != 1 {
+		t.Fatalf("duplicate gen=1 notified=%d, want 1", notified)
+	}
+
+	// 5. Higher data_generation invalidates again; omitted contribution/generation also invalidates unconditionally.
+	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 2}`))
+	if notified != 2 {
+		t.Fatalf("gen=2 notified=%d, want 2", notified)
+	}
+	_ = h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(callerA.asked) != 3 || len(callerB.asked) != 1 {
+		t.Fatalf("after gen=2: askedA=%d askedB=%d, want A=3 B=1", len(callerA.asked), len(callerB.asked))
+	}
+	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{}`))
+	if notified != 3 {
+		t.Fatalf("empty params notified=%d, want 3", notified)
+	}
+	_ = h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(callerA.asked) != 4 || len(callerB.asked) != 1 {
+		t.Fatalf("after empty params: askedA=%d askedB=%d, want A=4 B=1", len(callerA.asked), len(callerB.asked))
+	}
+
+	// 6. Restarted runtime instance resets generation tracking so gen=1 is accepted again.
+	hpARestart := &hubExtension{id: "qa-mem-a"}
+	h.extensions.mu.Lock()
+	h.extensions.byID["qa-mem-a"] = hpARestart
+	h.extensions.mu.Unlock()
+	h.extensions.memoryChanged(hpARestart, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
+	if notified != 4 {
+		t.Fatalf("restarted gen=1 notified=%d, want 4", notified)
+	}
+	_ = h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(callerA.asked) != 5 || len(callerB.asked) != 1 {
+		t.Fatalf("after restart gen=1: askedA=%d askedB=%d, want A=5 B=1", len(callerA.asked), len(callerB.asked))
+	}
+
+	// 7. Periodic refresh (no memory.changed) reads ALL active sources, keeping legacy extensions 100% compatible.
+	callerB.pages[""] = json.RawMessage(`{"entries": [{"id": "b-1", "text": "beta v2", "status": "active"}], "tagged": true, "has_more": false}`)
+	reads = h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(callerA.asked) != 6 || len(callerB.asked) != 2 || reads[1].Pages[0].Entries[0].Text != "beta v2" {
+		t.Fatalf("periodic full read: askedA=%d askedB=%d B=%+v", len(callerA.asked), len(callerB.asked), reads[1].Pages)
+	}
+
+	// 8. When sibling cache exceeds memorySourceCacheFresh (60s), targeted refresh re-reads sibling too.
+	now = now.Add(memorySourceCacheFresh + time.Second)
+	h.extensions.memoryChanged(hpARestart, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 2}`))
+	_ = h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(callerA.asked) != 7 || len(callerB.asked) != 3 {
+		t.Fatalf("stale sibling during targeted read: askedA=%d askedB=%d, want A=7 B=3", len(callerA.asked), len(callerB.asked))
+	}
+
+	// Suppress unused pB check while verifying another extension's event works symmetrically.
+	hpB := h.extensions.get("qa-mem-b")
+	h.extensions.memoryChanged(hpB, pB, json.RawMessage(`{"reason": "delta"}`))
+	if notified != 6 {
+		t.Fatalf("qa-mem-b memory.changed notified=%d, want 6", notified)
+	}
+	_ = h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(callerA.asked) != 7 || len(callerB.asked) != 4 {
+		t.Fatalf("targeted B read: askedA=%d askedB=%d, want A=7 B=4", len(callerA.asked), len(callerB.asked))
 	}
 }
