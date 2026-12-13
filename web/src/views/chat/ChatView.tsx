@@ -30,7 +30,7 @@ import { SessionDetailNotice } from "../../ui/SessionDetailNotice";
 import { asBackgroundSupervisorCard, isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../lib/background-supervisor";
 import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markRead, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
-import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../../lib/ui-placements-client";
 import { useCodexThread, waitsForFirstMessage } from "../../lib/codex-waiting";
 import { useManualRead } from "../../lib/manual-read";
 import { foldRows } from "../../lib/folded-rows";
@@ -80,6 +80,8 @@ import { HOME_FEATURE } from "../../lib/shell-entry";
 const SessionRelationBar = lazy(() => import("./SessionRelationBar").then((m) => ({ default: m.SessionRelationBar })));
 const ArchivedNotice = lazy(() => import("../../ui/ArchivedNotice"));
 const TakeoverAction = lazy(() => import("./TakeoverAction"));
+// Its words are in the rest of the catalog: a chunk of its own keeps them (and the toggle) out of the first screen.
+const ChatWidthToggle = lazy(() => import("./ChatWidthToggle").then((m) => ({ default: m.ChatWidthToggle })));
 const ClosedTaskNotice = lazy(() => import("./ClosedTaskNotice"));
 // Put in terminal on a reply's shell code blocks (ui/code-terminal.ts): its own chunk, loaded once one is drawn
 const PutInTerminal = lazy(() => import("./PutInTerminal").then((m) => ({ default: m.PutInTerminal })));
@@ -709,6 +711,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const narrowPage = useMedia(NARROW);
   const phoneViewport = useMedia(PHONE);
   const publicPlacements = usePublicUIPlacements();
+  const readOnlyPlacements = usePublicUIPlacementsReadOnly();
+  const topicsLayout = useMemo(() => publicPlacements && !readOnlyPlacements
+    ? { base: publicPlacements, formFactor: phoneViewport ? "compact" : "regular" } as const
+    : undefined, [publicPlacements, readOnlyPlacements, phoneViewport]);
   const chromePlacements = useMemo(
     () => projectConversationChrome(publicPlacements, phoneViewport ? "compact" : "regular"),
     [publicPlacements, phoneViewport],
@@ -4434,8 +4440,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
       {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
-      {chromePlacements.showTopicsBar && isAssistant && !embedded && !notFound && (
+      {(!topicsLayout || chromePlacements.showTopicsBar) && isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
+          layout={topicsLayout}
           key={`${mid}/${sid}`}
           sid={sid}
           mid={mid}
@@ -4529,7 +4536,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       <div className="relative min-h-0 flex-1">
         <ChatActionsContext.Provider value={actions}>
         <div ref={scrollRef} onScroll={onScroll} data-chat-scroll data-chat-draft-key={draftKey} data-chat-context-window={detached || undefined} className="relative h-full overflow-y-auto [overflow-anchor:none]">
-          <div data-chat-content className="mx-auto flex w-full max-w-[880px] flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
+          <div data-chat-content className="mx-auto flex w-full max-w-(--chat-stream-max) flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
             {sectionScope && skillManager && <Suspense fallback={null}>
               <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} scope={sectionScope} history={live.history} onSection={setAutoFreshSection} />
             </Suspense>}
@@ -4769,7 +4776,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       <div
         data-chat-dock
         // The dock stays in normal flow: the upper box shrinks and scrolls before the composer; neither draws over the chat.
-        className="mx-auto flex min-h-0 max-h-(--dock-max) w-full max-w-[880px] flex-col gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2"
+        className="mx-auto flex min-h-0 max-h-(--dock-max) w-full max-w-(--chat-composer-max) flex-col gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2"
         style={{ "--dock-max": dockMax } as React.CSSProperties}
         onInput={pendingRecap ? dismissRecap : undefined}
         onFocus={onDockFocus}
@@ -5493,15 +5500,20 @@ export const Header = memo(function Header({
     });
   }
   if (overview) {
+    const showingSubagent = panelVisible && panel?.kind === "subagent";
     offeredHeaderActions.push({
       id: CONVERSATION_SESSION_OVERVIEW,
       overviewTrigger: true,
+      active: showingSubagent,
       pressed: overview.open,
       checked: overview.open,
       ariaDescription: running > 0 ? t("chat-chatview.background_running", { count: running }) : undefined,
       ariaControls: overview.open ? overview.id : undefined,
       badgeCount: running > 0 && !overview.open ? running : undefined,
-      onSelect: overview.toggle,
+      onSelect: () => {
+        if (showingSubagent) closePanel();
+        if (!showingSubagent || !overview.open) overview.toggle();
+      },
     });
   }
   if (showFiles) {
@@ -5926,6 +5938,7 @@ export const Header = memo(function Header({
         </Button>
       )}
       <ChatHeaderActions actions={toolbar} />
+      <Suspense fallback={null}><ChatWidthToggle /></Suspense>
       {team && (
         <span className="relative flex shrink-0">
           <IconButton icon="users" label={team.needs && !team.open ? t("chat-chatview.team_needs_you") : t("chat-chatview.team")} onClick={team.onToggle} active={team.open} />
