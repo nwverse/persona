@@ -241,9 +241,11 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 	if len(list) == 1 || pick.Reason == DispatchKept {
 		candidate := list[pick.Candidate]
 		var status launcherAvailabilityResult
+		var snapshot candidateHeadroom
 		if avail.taskDispatch && len(list) == 1 {
 			status = avail.CheckQuota(ctx, candidate.Launcher, candidate.Model)
 			check := avail.candidateCheck(ctx, candidate, status, pick.Policy)
+			snapshot = check.headroom
 			if !check.QuotaReset.IsZero() {
 				pick.Checks = []TierCandidateCheck{check}
 			}
@@ -260,7 +262,11 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 				status.target, status.agent = row.launcher, row.agent
 			}
 		}
-		h := headroomView(avail.headroom(ctx, candidate, status, pick.Policy))
+		// Role lookups without a target machine have no local usage context.
+		if avail.machine != "" && !snapshot.Known && !snapshot.Stale {
+			snapshot = avail.headroom(ctx, candidate, status, pick.Policy)
+		}
+		h := headroomView(snapshot)
 		pick.headroom = &h
 	}
 	pick.QuotaNote, pick.QuotaBlocked = pick.QuotaExplanation(s.host.Lang(ctx), avail.now)

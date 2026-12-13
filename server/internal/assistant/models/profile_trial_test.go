@@ -355,6 +355,10 @@ func (d *trialUsageReads) UsageAccounts(ctx context.Context) []proto.UsageAccoun
 func TestProfileTrialDispatchSnapshot(t *testing.T) {
 	ctx := context.Background()
 	s := newServiceOn(t, newFakeHub().withMachine(), newMemStoreL3())
+	putLaunchers(t, s,
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "claude", Agent: "claude"}},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex", Agent: "codex"}},
+	)
 	now := time.Now()
 	devs := &trialUsageReads{fleetDevsL3: &fleetDevsL3{accounts: []proto.UsageAccount{{ID: "sample", Provider: "claude", SampledAt: now, Windows: []proto.UsageWindow{paceAt(now, "5h", 300, time.Hour, 0, "")}}}}}
 	s.host.(*serviceHost).devs = devs
@@ -370,8 +374,12 @@ func TestProfileTrialDispatchSnapshot(t *testing.T) {
 		if err := json.Unmarshal(ModelRoutingOf(pick, "server").Detail, &detail); err != nil {
 			t.Fatal(err)
 		}
-		if h := detail.Headroom; h == nil || !h.Known || h.Stale || math.Abs(h.Percent-17) > 0.2 {
+		if h := detail.Headroom; h == nil || !h.Known || h.Stale || (reason == TierReasonOnly && math.Abs(h.Percent-17) > 0.2) ||
+			(reason == DispatchKept && (h.Percent != 0 || h.RecoversAt == nil || !h.RecoversAt.Equal(*devs.accounts[0].Windows[0].ResetsAt))) {
 			t.Fatalf("%s snapshot = %+v", reason, h)
+		}
+		if reason == TierReasonOnly {
+			devs.accounts[0].Windows[0].UsedPercent = 100
 		}
 		facts.Keep = &TierKeep{Prev: TaskDispatch{Tier: "dev", Candidate: 0, Of: 1, Launcher: "claude", Model: "m-a", Reason: DispatchFirst}}
 	}
@@ -382,11 +390,15 @@ func TestModelProfileMachinePreview(t *testing.T) {
 	st := newMemStoreL3()
 	s := newServiceOn(t, newFakeHub().withMachine(), st)
 	setSettings(t, s, func(v *rootSettings) { v.MachineID = "server" })
+	putLaunchers(t, s,
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "claude", Agent: "claude"}},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex", Agent: "codex"}},
+	)
 	now := time.Now()
 	account := func(id, provider string, used float64) proto.UsageAccount {
 		return proto.UsageAccount{ID: id + "-" + provider, Provider: provider, MachineIDs: []wireids.MachineID{wireids.MachineID(id)}, SampledAt: now, Windows: []proto.UsageWindow{paceAt(now, "5h", 300, 4*time.Hour, used, "")}}
 	}
-	s.host.(*serviceHost).devs = &fleetDevsL3{accounts: []proto.UsageAccount{account("server", "claude", 70), account("server", "codex", 0), account("other", "claude", 100), account("other", "codex", 0)}}
+	s.host.(*serviceHost).devs = &fleetDevsL3{accounts: []proto.UsageAccount{account("server", "claude", 60), account("server", "codex", 0), account("other", "claude", 100), account("other", "codex", 0)}}
 	tier := ModelTier{Launcher: "claude", Model: "m-a", Candidates: []TierCandidate{{Launcher: "claude", Model: "m-a"}, {Launcher: "codex", Model: "m-b"}}}
 	balanced := tier
 	balanced.Balanced = true
