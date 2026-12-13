@@ -54,6 +54,7 @@
 /sdk/go/ @chyroc @szupzj18
 /server/ @chyroc @szupzj18
 /server/extensions/
+/server/cmd/second-opinion/
 /server/cmd/volc/
 /server/cmd/weekly-review/
 /server/internal/lark/
@@ -73,7 +74,6 @@
 /server/internal/modules/phone-extra/
 /server/internal/modules/recording/
 /server/internal/modules/screen-share/
-/server/internal/modules/second-opinion/
 /server/internal/modules/task-workspace/
 /server/internal/modules/voice/
 /server/internal/modules/web-publishing/
