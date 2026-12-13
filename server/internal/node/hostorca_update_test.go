@@ -56,7 +56,7 @@ func TestOrcaUpdateInventoryCompletes(t *testing.T) {
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "")) // a shell
 			o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x"))
 			if name == "not-running" {
-				h.c = &orcart.Client{MetaPath: t.TempDir() + "/missing.json"}
+				h.c.MetaPath = t.TempDir() + "/missing.json"
 			}
 			out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus)
 			if err != nil || !out.Complete {
