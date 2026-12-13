@@ -391,45 +391,28 @@ func TestChangedDeliveryRequestWriteFailureRemainsRetryable(t *testing.T) {
 
 func TestOwnerPassAllowsLegacyMissingProofWhenDeliveryQualifies(t *testing.T) {
 	missingProof := func(review *TaskReview) { review.VerifiedDelivery = nil }
+	preSnapshot := func(review *TaskReview) {
+		proof := review.VerifiedDelivery
+		proof.DeliverySnapshot, proof.DeliveryPRs, proof.DeliveryIssues = false, nil, nil
+	}
 	for _, tc := range []struct {
-		name        string
-		merged      bool
-		forgeErr    error
-		mutateProof func(*TaskReview)
-		wantCode    int
-		wantDone    bool
-		wantRecheck bool
-		wantNoForge bool
-		live        bool
+		name                           string
+		merged                         bool
+		forgeErr                       error
+		mutateProof                    func(*TaskReview)
+		wantCode                       int
+		wantRecheck, wantNoForge, live bool
 	}{
-		{name: "legacy missing proof with merged PR", merged: true, mutateProof: missingProof, wantCode: http.StatusOK, wantDone: true},
-		{name: "inherited live with commitless hub", live: true, merged: true, mutateProof: missingProof, wantCode: http.StatusOK, wantDone: true},
-		{
-			name:   "legacy missing Gate and snapshot with merged PR",
-			merged: true,
-			mutateProof: func(r *TaskReview) {
-				r.VerifiedDelivery.Gate = ""
-				r.VerifiedDelivery.DeliverySnapshot = false
-				r.VerifiedDelivery.DeliveryPRs = nil
-				r.VerifiedDelivery.DeliveryIssues = nil
-			},
-			wantCode: http.StatusOK,
-			wantDone: true,
-		},
-		{
-			name:   "pre-snapshot proof with unchanged repo revision skips forge",
-			merged: true,
-			mutateProof: func(r *TaskReview) {
-				r.VerifiedDelivery.DeliverySnapshot = false
-				r.VerifiedDelivery.DeliveryPRs = nil
-				r.VerifiedDelivery.DeliveryIssues = nil
-			},
-			wantCode:    http.StatusOK,
-			wantDone:    true,
-			wantNoForge: true,
-		},
+		{name: "legacy missing proof with merged PR", merged: true, mutateProof: missingProof, wantCode: http.StatusOK},
+		{name: "inherited live with commitless hub", live: true, merged: true, mutateProof: missingProof, wantCode: http.StatusOK},
+		{name: "missing gate and snapshot", merged: true, wantCode: http.StatusOK, mutateProof: func(review *TaskReview) {
+			preSnapshot(review)
+			review.VerifiedDelivery.Gate = ""
+		}},
+		{name: "pre-snapshot proof skips forge", merged: true, mutateProof: preSnapshot, wantCode: http.StatusOK, wantNoForge: true},
 		{name: "unmerged PR still blocks", mutateProof: missingProof, wantCode: http.StatusUnprocessableEntity, wantRecheck: true},
 		{name: "unavailable forge is retryable", forgeErr: errors.New("github unavailable"), mutateProof: missingProof, wantCode: http.StatusServiceUnavailable},
+		{name: "GitHub not connected", forgeErr: errGitHubUnconfigured, mutateProof: missingProof, wantCode: http.StatusUnprocessableEntity},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -457,8 +440,11 @@ func TestOwnerPassAllowsLegacyMissingProofWhenDeliveryQualifies(t *testing.T) {
 				t.Fatalf("Pass=%d %s, want %d", rec.Code, rec.Body.String(), tc.wantCode)
 			}
 			cur := todoNow(s, todo.ID)
-			if (cur.DoneAt != nil) != tc.wantDone {
-				t.Fatalf("done=%v, want %v", cur.DoneAt != nil, tc.wantDone)
+			if (cur.DoneAt != nil) != (tc.wantCode == http.StatusOK) {
+				t.Fatalf("unexpected closure after Pass: done=%v", cur.DoneAt)
+			}
+			if tc.forgeErr == errGitHubUnconfigured && (!strings.Contains(rec.Body.String(), "delivery_gate") || !askOf(s, todo.ID).AcceptedAt.IsZero()) {
+				t.Fatalf("missing recovery guidance or consumed Pass: %s", rec.Body.String())
 			}
 			if (pendingDeliveryRecheck(cur.Supervision) != nil) != tc.wantRecheck {
 				t.Fatalf("recheck=%v, want %v", pendingDeliveryRecheck(cur.Supervision) != nil, tc.wantRecheck)

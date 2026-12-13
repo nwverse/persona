@@ -1,6 +1,7 @@
 package taskapp
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -51,6 +52,17 @@ func DeliveryPRs(links []repository.TaskLink, stage []string, excluded map[strin
 		}
 	}
 	return CollectDeliveryPRs(candidates, key)
+}
+
+func DeliverySnapshotKeys(urls []string, normalize func(string) string) []string {
+	var keys []string
+	for _, raw := range urls {
+		if url := strings.TrimSpace(raw); url != "" {
+			keys = append(keys, cmp.Or(normalize(url), url))
+		}
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
 }
 
 func RequiresDeliveryPR(mode assistantwire.CompletionMode) bool {

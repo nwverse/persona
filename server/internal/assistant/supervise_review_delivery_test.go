@@ -252,6 +252,16 @@ func TestAcceptedLocalDeployWithDisplayPR(t *testing.T) {
 	}
 }
 
+func TestDeliveryHostSetupGuidance(t *testing.T) {
+	service := withKnowledge(&Service{hub: &fakeHub{}})
+	for _, cause := range []error{errGitHubUnconfigured, errGitLabTokenUnreadable, &repository.ProviderError{Code: "not_signed_in"}, errReviewUnsupported} {
+		err := service.deliveryUnavailable(t.Context(), "task", "PR", fmt.Errorf("lookup: %w", cause))
+		if !errors.Is(err, cause) || !strings.Contains(err.Error(), "reference") || !strings.Contains(err.Error(), "delivery_gate") {
+			t.Errorf("missing recovery guidance for %v: %v", cause, err)
+		}
+	}
+}
+
 func TestAcceptedUnavailableDoesNotCallWorkUnfinished(t *testing.T) {
 	s, todo := deliveryReviewService(t, &fakeForge{err: errors.New("verification unavailable")}, &runningHub{commit: oldHub}, false)
 	_, err := acceptReview(s, todo.ID, nil)
@@ -569,7 +579,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 			setDeliveryGate(t, s, gate)
 			_, err := acceptReview(s, todo.ID, map[string]any{"checks": checks})
 			if err == nil || !strings.Contains(err.Error(), "github.com") || todoNow(s, todo.ID).DoneAt != nil ||
-				(!strings.Contains(err.Error(), "暂时无法验证") && !strings.Contains(err.Error(), "temporarily cannot be verified")) {
+				!strings.Contains(err.Error(), "reference") || !strings.Contains(err.Error(), "delivery_gate") {
 				t.Fatalf("%s gate needs a verified issue: %v", gate, err)
 			}
 		}
