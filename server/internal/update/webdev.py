@@ -102,6 +102,8 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("extensions/run/", "excluded", False, False, "extension_run", "Extension sockets and work directories are recreated on launch."),
     RuntimePathSpec("plugins/cache/", "excluded", False, False, "legacy_extension_cache", "Download cache at the former extension location."),
     RuntimePathSpec("plugins/run/", "excluded", False, False, "legacy_extension_run", "Transient process directories at the former extension location."),
+    RuntimePathSpec("health-assets/catalog/", "excluded", False, False, "health_catalog", "Downloaded public exercise demonstrations survive in place."),
+    RuntimePathSpec("managers/*/health-assets/catalog/", "excluded", False, False, "manager_health_catalog", "Downloaded public exercise demonstrations for a local Manager survive in place."),
     RuntimePathSpec("managers/*/cache/", "excluded", False, False, "manager_cache", "Derived images and other rebuildable Manager caches."),
     RuntimePathSpec("managers/*/manager.log*", "excluded", False, False, "manager_logs", "Local Manager service logs are operational diagnostics."),
     RuntimePathSpec("managers/*/manager.json.tmp-*", "excluded", False, False, "manager_config_staging", "An unfinished atomic write of the Manager configuration."),
@@ -156,6 +158,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("node-switch.*", "excluded", False, False, "node_switch", "Local Node service switch lock and retained service preimage."),
     RuntimePathSpec("machine-uid", "excluded", False, False, "node_machine_uid", "Stable machine identity that belongs to the Node."),
     RuntimePathSpec("node-signing.json", "excluded", False, False, "node_signing", "Local Node signing preferences belong to that computer."),
+    RuntimePathSpec("cwd-todos.json", "excluded", False, False, "todo_bindings", "Local CLI directory bindings are independent of Hub and Manager upgrades."),
     RuntimePathSpec("report-outbox/", "excluded", False, False, "worker_report_outbox", "Node-local worker report transport; replayed after reconnect and never restored over newer reports."),
     RuntimePathSpec("node-spool.jsonl*", "excluded", False, False, "node_spool", "Resident Node delivery queue is replayed by that Node."),
     RuntimePathSpec("owner-lines.json*", "excluded", False, False, "node_owner_lines", "Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node."),
@@ -389,6 +392,15 @@ def stream_digest(stream, on_read=None):
     return h.hexdigest()
 
 
+def compress_program(source, archive):
+    checksum = hashlib.sha256()
+    with gzip.open(archive, "wb", compresslevel=zlib.Z_BEST_SPEED) as dst:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            checksum.update(chunk)
+            dst.write(chunk)
+    return checksum.hexdigest()
+
+
 def write_json(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2)
@@ -479,9 +491,21 @@ def checkout_candidate(cache, source, commit):
          "origin", f"+{commit}:refs/heads/candidate"])
     run([*git, "worktree", "prune", "--expire=now"])
     run([*git, "worktree", "add", "--detach", "--no-checkout", str(source), commit])
-    run(["git", "sparse-checkout", "set", "--cone", *BUILD_PATHS], source)
+    # Older Git needs init for cone mode and leaves the cache's core.bare in the shared
+    # config when it enables per-worktree settings. Override it only for this checkout.
+    run(["git", "--work-tree=.", "sparse-checkout", "init", "--cone"], source)
+    run(["git", "config", "--worktree", "core.bare", "false"], source)
+    run(["git", "sparse-checkout", "set", *BUILD_PATHS], source)
     run(["git", "checkout", "--detach", commit], source)
     return run(["git", "rev-list", f"--max-count={HISTORY_LIMIT}", commit], source, output=True).splitlines()
+
+
+def cache_is_intact(cache):
+    try:
+        run(["git", "--git-dir", str(cache), "fsck", "--connectivity-only", "--no-dangling"])
+    except subprocess.CalledProcessError:
+        return False
+    return True
 
 
 def prepare_source(root, commit):
@@ -493,6 +517,8 @@ def prepare_source(root, commit):
             if run(["git", "--git-dir", str(cache), "rev-parse", "--is-bare-repository"], output=True).strip() == "true":
                 return checkout_candidate(cache, source, commit)
         except subprocess.CalledProcessError:
+            if cache_is_intact(cache):
+                raise
             if source.exists():
                 shutil.rmtree(source)
         shutil.rmtree(cache)
@@ -500,7 +526,15 @@ def prepare_source(root, commit):
     return checkout_candidate(cache, source, commit)
 
 
+def lower_priority():
+    nice = getattr(os, "nice", None)
+    if nice is not None:
+        with contextlib.suppress(OSError):
+            nice(10)
+
+
 def build(request, progress=None):
+    lower_priority()
     progress = progress or Progress("building")
     progress.step("fetch")
     commit = request["candidate"]["commit"]
@@ -544,9 +578,12 @@ def build_artifacts(request, progress):
         raise ValueError("unsupported Hub platform")
     dist = run(["go", "tool", "dist", "list"], server, env, output=True)
     available = {p.replace("/", "-") for p in dist.splitlines() if re.fullmatch(r"[a-z0-9]+/[a-z0-9]+", p)}
+    managers = set(request.get("manager_platforms", ())) | {request["platform"]}
     targets = []
-    for platform in sorted((set(request["platforms"]) | {request["platform"]}) & available):
-        programs = ["personad", "persona-node", "persona-manager"]
+    for platform in sorted((set(request["platforms"]) | managers) & available):
+        programs = ["personad", "persona-node"]
+        if platform in managers:
+            programs.append("persona-manager")
         if platform == request["platform"]:
             programs.append("persona-hub")
         targets.extend((program, platform) for program in programs)
@@ -577,10 +614,10 @@ def build_artifacts(request, progress):
             run([sys.executable, str(root / "macsign.py"), "binary", str(binary), str(installed),
                  str(runtime), program, "--fallback", str(hub)])
         archive = artifacts / (binary.name + ".gz")
-        with binary.open("rb") as src, gzip.open(archive, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+        with binary.open("rb") as src:
+            native = compress_program(src, archive)
         entry = {"name": archive.name, "size": archive.stat().st_size,
-                 "sha256": digest(archive), "binary_sha256": digest(binary)}
+                 "sha256": digest(archive), "binary_sha256": native}
         if program == "personad":
             manifest["files"][platform] = entry
         elif program == "persona-node":
@@ -1568,7 +1605,7 @@ def archive_history(scope, excluded, target, progress):
     by_name = {}
     links = {}
     root_paths = {f"root-{i}": str(root).rstrip("/") + "/" for i, root in enumerate(scope.roots)}
-    with tarfile.open(target, "w:gz", dereference=False, copybufsize=1024 * 1024) as archive:
+    with tarfile.open(target, "w:gz", compresslevel=zlib.Z_BEST_SPEED, dereference=False, copybufsize=1024 * 1024) as archive:
         for path, name, _ in history_entries(scope, excluded, declared):
             info = archive.gettarinfo(str(path), name)
             if info is None:
@@ -1732,12 +1769,7 @@ def archive_programs(sources, temporary, manifest):
         else:
             if compare_host:
                 source.seek(0)
-            with gzip.open(artifact, "wb") as dst:
-                checksum = hashlib.sha256()
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    checksum.update(chunk)
-                    dst.write(chunk)
-                native = checksum.hexdigest()
+            native = compress_program(source, artifact)
             manifest["files"][artifact.name] = digest(artifact)
         if program_stamp(source) != stamp:
             raise ValueError("installed program changed during backup")
@@ -1844,6 +1876,7 @@ def snapshot(request, progress=None):
                         sync_dir(store)
                     if cancelled and snapshot_error is None:
                         raise InterruptedError()
+            lower_priority()
             progress.step("archive_programs")
             archive_programs(sources, temporary, manifest)
             handles.close()

@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "Review criteria/findings/scope. Waits: evidence.wake_on (replies) or evidence.watch (CI/release/approval; no model). No Monitor/sleep polling over 10m. Rules: persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
+  "description": "Review criteria/findings/scope; evidence.wake_on for replies. Park external waits with evidence.watch. Avoid Monitor/sleep polling. Rules: persona-work references/task-review.md. needs_user also needs prior_decision (or none) and new_context. 方案/建议：开落地子待办或发卡问是否落地。",
   "input_schema": {
     "type": "object",
     "required": [
@@ -110,7 +110,7 @@
           "properties": {
             "criterion": {
               "type": "string",
-              "description": "exact text or unique prefix…"
+              "description": "done_when text or unique prefix"
             },
             "index": {
               "type": "integer",
@@ -175,8 +175,7 @@
         "enum": [
           "done",
           "cannot"
-        ],
-        "description": "default done"
+        ]
       },
       "headline": {
         "type": "string",
@@ -227,17 +226,25 @@
       },
       "until": {
         "type": "string",
-        "description": "duration/RFC3339"
+        "description": "duration/RFC3339; default 2h for URLs, else 24h"
       },
       "recheck_url_if_approval_required": {
         "type": "string",
-        "description": "job URL; set until"
+        "description": "Job URL for recheck; requires until."
       },
       "link": {
         "type": "string"
       },
       "recommend": {
         "type": "string"
+      },
+      "prior_decision": {
+        "type": "string",
+        "description": "needs_user: earlier owner decision and date, or \"none\""
+      },
+      "new_context": {
+        "type": "string",
+        "description": "needs_user: what changed or why the prior decision does not cover this"
       },
       "why_owner": {
         "type": "string",
@@ -269,7 +276,7 @@
             },
             "grants_execute": {
               "type": "boolean",
-              "description": "owner choice allows default writes"
+              "description": "choice allows default writes."
             },
             "follow_up_message": {
               "type": "object",
@@ -341,7 +348,7 @@
       "deferred_scope": {
         "type": "string",
         "maxLength": 600,
-        "description": "Accepted only; no follow-up: needs_user unless user_check"
+        "description": "Accepted only; no follow-up unless user_check."
       },
       "follow_up_todo_id": {
         "type": "string"
@@ -381,7 +388,7 @@
               "internal",
               "owner"
             ],
-            "description": "owner: card ID or needs_user"
+            "description": "date needs consent; owner: card or needs_user"
           },
           "url": {
             "type": "string",
@@ -561,7 +568,7 @@
                 }
               }
             },
-            "description": "reply wake; from req in groups"
+            "description": "wake on reply (from req in groups)"
           },
           "reply": {
             "type": "object",

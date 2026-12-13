@@ -51,6 +51,14 @@ func fakeSlot(name string) int {
 	if name == "bad-standby" {
 		return 1
 	}
+	if name == "gate-standby" && s.Standby {
+		if addr := os.Getenv("HUBEDGE_TEST_STANDBY_ADDR"); addr != "" {
+			if c, err := net.DialTimeout("tcp", addr, 2*time.Second); err == nil {
+				_, _ = io.ReadAll(c)
+				_ = c.Close()
+			}
+		}
+	}
 	if s.Standby {
 		if err := s.StandbyReady(context.Background()); err != nil {
 			return 0
@@ -74,6 +82,8 @@ func fakeSlot(name string) int {
 		s.Failed(err.Error())
 		return 1
 	}
+	var busy atomic.Bool
+	s.SetIdle(func() bool { return !busy.Load() })
 	var websockets sync.WaitGroup
 	srv := &http.Server{ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, localKey{}, c.LocalAddr().String())
@@ -93,10 +103,23 @@ func fakeSlot(name string) int {
 			return
 		case "/crash":
 			os.Exit(1)
+		case "/busy":
+			busy.Store(r.URL.Query().Get("on") == "1")
+			fmt.Fprintf(w, "busy=%v", busy.Load())
+			return
 		case "/switch":
 			q := r.URL.Query()
 			expect, _ := strconv.ParseInt(q.Get("expect"), 10, 64)
-			err := s.Switch(context.Background(), q.Get("to"), "", q.Get("kind"), expect)
+			var err error
+			if q.Get("idle") == "1" {
+				err = s.SwitchIfIdle(context.Background(), q.Get("to"), "", q.Get("kind"), expect)
+			} else {
+				err = s.Switch(context.Background(), q.Get("to"), "", q.Get("kind"), expect)
+			}
+			if errors.Is(err, ErrBusy) {
+				fmt.Fprint(w, "switch: busy")
+				return
+			}
 			fmt.Fprintf(w, "switch: %v", err)
 			return
 		}
@@ -231,6 +254,27 @@ func TestRelaySaysWhom(t *testing.T) {
 	if len(f) != 4 || !strings.HasPrefix(f[2], "127.0.0.1:") || f[3] != strings.TrimPrefix(te.url, "http://") {
 		t.Fatalf("GET / = %q, want v1 <slot> 127.0.0.1:<port> %s", body, strings.TrimPrefix(te.url, "http://"))
 	}
+}
+
+func TestStatusTracksTheResidentEdgeFileAcrossSwitches(t *testing.T) {
+	te := startEdge(t, "v1", nil)
+	first := te.binary("v1")
+	_, err := Switch(te.control, te.binary("v2"), first, time.Minute, nil)
+	requireNoError(t, err)
+	check := func(want bool) {
+		t.Helper()
+		st, err := Status(te.control)
+		requireNoError(t, err)
+		if st.EdgeReplaced != want || st.Build != 2 {
+			t.Fatalf("status after switch = %+v, want edge replaced %t and serving build 2", st, want)
+		}
+	}
+	check(false)
+	next := filepath.Join(te.dir, "replacement")
+	requireNoError(t, os.WriteFile(next, []byte("new image"), 0700))
+	requireNoError(t, os.Rename(next, first))
+	check(true)
+	te.waitFor("v2")
 }
 
 // A switch moves the route to the new binary with no request refused or failed meanwhile.

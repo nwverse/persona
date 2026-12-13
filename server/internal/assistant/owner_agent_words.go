@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -100,6 +101,39 @@ func (h ownerWordsHost) AgentSessions(machine string, since time.Time) []proto.S
 	return rows
 }
 
+func (h ownerWordsHost) ActivityVisible(ctx context.Context, session proto.Session) bool {
+	return !h.activityReader().hides(ctx, session)
+}
+
+func (h ownerWordsHost) activityReader() conversationReader {
+	return conversationReader{service: h.s, excludeSensitive: true}
+}
+
+func (h ownerWordsHost) ActivityConversations(ctx context.Context) (map[[2]string]string, error) {
+	list, main, err := h.activityReader().list(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	titles := make(map[[2]string]string, len(list))
+	for _, session := range list {
+		titles[[2]string{session.MachineID, session.SessionID}] = conversationName(session, main)
+	}
+	return titles, nil
+}
+
+func (h ownerWordsHost) ActivityAgent(ctx context.Context, machine, session string) (string, string, bool) {
+	row, listed := h.s.nodeSession(machine, session)
+	fleet, known := h.s.fleetMachine(machine)
+	if !listed || runSpace(row) != "" || assistantRow(row, fleet, known) || row.IsSubagent || row.LogicalPlaceholder || row.IsDeleted() || !h.ActivityVisible(ctx, row) {
+		return "", "", false
+	}
+	return ownTitle(row), row.Cwd, true
+}
+
+func (h ownerWordsHost) ActivityKnowledge(ctx context.Context) (*kb.Engine, error) {
+	return h.s.knowledge.Get(ctx)
+}
+
 // OwnersOwn: a call from one of the owner's own conversations: not a guest, none that writes to other people, never
 // the hub's own run (which names no conversation).
 func (h ownerWordsHost) OwnersOwn(ctx context.Context) bool {
@@ -150,7 +184,7 @@ func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map
 }
 
 func (h ownerWordsHost) StartConversation(ctx context.Context, text string, src *proto.MessageSource, title string) (string, string, error) {
-	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: OriginTask, Source: src})
+	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: OriginTask, OriginRef: progress.Purpose, Source: src})
 	if err == nil {
 		h.s.titleSet(c.MachineID, c.SessionID, title, titleByAssistant)
 	}

@@ -208,8 +208,10 @@ The Hub keeps Git objects in `update/development/repo-cache.git`, separate from 
 Each build fetches the pinned commit with up to 1,024 levels of history and checks out the Web and
 server inputs in a new detached worktree. The build holds the cache lock while it uses that worktree
 so a concurrent repair cannot remove its Git objects. The installer discards the build directory after
-staging. The next build prunes its Git registration and rebuilds an unusable cache once. Checking for
-updates still fetches only commit metadata and never waits for the build lock.
+staging. The next build prunes its Git registration. If a fetch or checkout fails, the helper
+checks the local Git object graph and rebuilds the cache once only if that check fails. A network
+failure leaves a healthy cache in place for the next attempt. Checking for updates still fetches
+only commit metadata and never waits for the build lock.
 
 The private Web build runs its usual prebuild privacy check against an index of the checked-out
 inputs, captured before dependency installation. Repository hooks, CI and release scans still check
@@ -263,7 +265,8 @@ a late release response cannot overwrite a development selection or active insta
 
 Ordinary automatic/manual updates wait for the shared Hub idle check before backup and switching:
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
-Non-waiting `ask_user` cards alone do not hold it; running turns and blocked terminals still do.
+Non-waiting `ask_user` cards and persistent exact owner-action proposal cards alone do not hold it;
+running turns, blocked terminals and other approvals still do.
 A manual attempt stops waiting after two hours; it does not force a restart at that deadline.
 Choosing **Update now** explicitly bypasses this Hub wait and can interrupt local or connection-owned
 conversations. Independent remote resident-node conversations can survive a Hub reconnection.
@@ -273,10 +276,13 @@ Link/connector node updates retain their own idle and commit checks; direct SSH 
 replaces the program and restarts the node, so it can interrupt work. See [node-update.md](node-update.md).
 
 The compile gate runs `npm ci` and `npm run build:development` for Web, generates runtime packages,
-then runs tagged `go build`. Package targets include the Hub's platform, the last known
-OS and architecture of computers across all owners, and the reported platforms of connected
-independent assistants. Machines on the same platform share a build. The Hub also builds
-its own `persona-hub` and `persona-manager` programs. Web assets
+then runs tagged `go build`. Package targets include the Hub's platform and the last known
+OS and architecture of registered computers and independent assistants across all owners.
+The Hub uses the last handshake for an offline assistant, even if no computer shares its platform.
+Machines on the same platform share `personad` and `persona-node` builds. The Hub builds
+`persona-manager` for itself and the independent assistants, and `persona-hub` only for itself.
+The build helper requests a nice increment of 10 when supported. Its tools inherit that
+priority; the running Hub does not. Web assets
 are embedded and precompressed. No full tests, vet, mobile builds, release publication or hosted
 CI are required. The development command retains TypeScript, Vite, WebAssembly, localization
 and asset-graph checks, but skips the release's first-screen/idle performance budgets. The
@@ -319,8 +325,10 @@ Writers remain paused across **all** database dumps and the file archive. A dump
 PostgreSQL header and pass `pg_restore --list`. Once the helper saves the effective database
 connections and opens the selected program files, it runs the resume hook or requests and
 waits for the Hub's built-in resume acknowledgement. The open files preserve the selected
-binaries across atomic replacements. Compression, SHA-256 hashing of staged data and programs,
-verification, publication and retention all run with writers resumed under the snapshot lock.
+binaries across atomic replacements. Only after writers resume does the backup helper request
+the same nice increment as the build. It then compresses programs, hashes staged data, verifies
+the snapshot, publishes it and applies retention under the snapshot lock. Executables and the
+history archive use level-one gzip to trade some disk space for faster packing.
 Each private snapshot directory is synced, published and verified before cleanup. Credentials
 remain inside private config/key backups (0700 directories, 0600 files), never in receipts or
 the API. `database-0.dump` is the Hub; subsequent dumps follow sorted manager config paths,
@@ -1112,7 +1120,7 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      before that point uses the saved preimages to recover the previous program set. Update history and bad versions live in Postgres.
 4. **Wait for idle** (check every 30 seconds; also do not restart while redeploying a machine): automatic and manual are the same: **restart only when the assistant and every Agent are idle**, with no time-of-day restriction (user, 2026-11-02).
    - Idle = no session working or waiting for the user's answer (both assistant chats and Agents in herdr count). If they never become idle, never install; keep the download ready.
-   - A chat that waits only on the assistant's `ask_user` cards asked without waiting (`wait: false`, or a question that let go of its turn) is idle for this: no turn waits on them and they outlive a restart, so a card that is up for two hours does not hold the update (`hub/selfupdate_install.go` `updateBusy`, #7392; `docs/assistant/assistant.md`, "Asking without holding the turn"). A running turn, a blocked terminal, any other card of that chat, or a card the hub was not shown still holds it.
+   - A chat that waits only on the assistant's `ask_user` cards asked without waiting (`wait: false`, or a question that let go of its turn) or on persistent exact owner-action batch/item proposals is idle for this: no turn waits on those cards and restart recovery restores them, so they do not hold the update (`hub/selfupdate_install.go` `updateBusy`, #7392, #30725; `docs/assistant/assistant.md`, "Asking without holding the turn"). A running turn, a blocked terminal, any other card of that chat, or a card the hub was not shown still holds it.
    - For a manual update, the App shows "what is still busy" (which chats, on which machine), and offers **Update Now** in a second confirmation:
      the confirmation states, "This interrupts anything waiting on the hub (the assistant's current turn, uploads in progress, terminal connections). Agents in herdr aren't affected and reconnect on their own."
      After confirmation, skip waiting for idle; all other steps (verification, rollback) stay the same.
@@ -1214,10 +1222,11 @@ The journal stays on the installation when an upgrade snapshot is restored.
     followed by a second confirmation explaining what will be interrupted (the assistant's current turn, uploads in progress, terminal connections; Agents in herdr are unaffected);
     Development explains why it will not update itself; Docker shows the command to run on the NAS, with copy;
   - **Update Hub Automatically** toggle (release builds only, on by default);
+  - **Hide server update notices** toggle (available whenever the Hub reports `hide_update_notice`, off by default, synced across all clients through the Hub's `hub_update` settings). When enabled, routine update banners (`available`, `new_image`, `auto_on`, and `client_compat_paused` / `AutoPaused`) are suppressed on every client, while blocking compatibility alerts (`appTooOld`, `hubTooOld`), in-progress update notices (`updating`), and rollback notices (`rolled_back`) continue to appear. Older Hubs that omit `hide_update_notice` keep the toggle hidden and default to `false`;
   - personad on each computer: version, **Mismatch** if not from the same deployment as the hub; open the machine page for **Redeploy**;
   - **Update History**: last 10 attempts, result (updated / rolled back / **Update failed** / **Not installed automatically**), automatic attempts marked, from/to versions, time, rollback and held-update reasons.
   - Old hub (no `/api/v1/hub/update`): explain that install.sh must be run once on the hub machine to update it.
-- Android Settings has the same items (**Hub Version**, `HubUpdatePage`, see `../android/android.md`, "Hub version"); Android does not yet have the row at the top of Agents.
+- Android Settings has the same items (**Hub Version**, `HubUpdatePage`, see `../android/android.md`, "Hub version"); the same hub notice row sits at the top of the Agents list.
 - **On Apple, a row at the top of Agents** (`HubNoticeRow`, same position and appearance as **Persona is signed in on your Mac**, hidden while searching): only one at a time, most important first:
   1. App too old (its build number is below the hub's `min_app_build`): "This app is too old for this hub. Update it in TestFlight", cannot dismiss;
   2. Hub too old (`protocol` below what the App requires; old hubs that do not report it count as 0): "The hub is out of date; some features won't work", dismissed with × and not shown again;
@@ -1378,11 +1387,11 @@ scenario follows the Hub's rebuilt package index through a standalone Manager's 
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, process}` (`update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
+| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, hide_update_notice, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, process}` (`update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
 | GET | `/api/v1/hub/errors/summary` | Read-only error totals and redacted groups, with full credentials. See "Running since and errors" below. |
 | POST | `/api/v1/hub/update/check` | Check immediately. An optional `{"preview": true}` refreshes status without automatic installation. |
 | POST | `/api/v1/hub/update` | Start an update or confirm a client warning. On Web development, `{"target": "latest"}` resolves the latest commit under reservation. `{"now": true}` skips only the idle wait. |
-| PUT | `/api/v1/hub/update/settings` | `{auto}`; `{auto_notice_seen: true}`; `{auto_update_nodes: true\|false}` |
+| PUT | `/api/v1/hub/update/settings` | `{auto}`; `{auto_notice_seen: true}`; `{auto_update_nodes: true\|false}`; `{hide_update_notice: true\|false}` (changing `hide_update_notice` broadcasts `hub_update` to connected clients) |
 | GET | `/api/v1/hub/update/history` | Update history, newest first |
 | GET | `/api/v1/skills` | Skills on the machine running the assistant: `[{name, description, source: user\|builtin\|plugin}]` |
 | WS event | `hub_update` | Shared status with the public fields below, pushed to open clients when state or progress changes |
