@@ -1,4 +1,4 @@
-// Package readonlyguard holds the node's pure pre-execution read-only tool classifier,
+// Package readonlyguard holds the node's pre-execution read-only tool classifier,
 // project-local Claude plan settings helpers, and plan-then mode validation.
 //
 //persona:layer library
@@ -28,7 +28,7 @@ const ProjectPlansDirectory = ".persona/plans"
 func ShouldDeny(toolName string, toolInput json.RawMessage, cwd string) bool {
 	switch toolName {
 	case "Bash":
-		return !readonlycmd.Safe(toolInput, cwd)
+		return !readonlycmd.SafeForDispatch(toolInput, cwd)
 	case "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit", "ExitPlanMode":
 		return true
 	default:

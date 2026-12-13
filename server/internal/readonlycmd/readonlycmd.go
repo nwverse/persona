@@ -1,6 +1,4 @@
-// Package readonlycmd tells whether a Bash command is a strictly read-only inspection (git show/diff/log, gh pr view,
-// rg/grep/cat inside the workspace), for the capability step of a card's route (docs/assistant/unified-entry.md, "One
-// route for every card"). It fails closed on anything it cannot read.
+// Package readonlycmd classifies Bash inspections for permission cards and read-only dispatches.
 //
 //persona:layer library
 package readonlycmd
@@ -20,6 +18,23 @@ import (
 // within the task workspace). It fails closed on any unparseable syntax, command substitution,
 // output redirection, inline environment override, mutating subcommand, dangerous flag, or credential path.
 func Safe(raw json.RawMessage, cwd string) bool {
+	return workspaceCard.safe(raw, cwd)
+}
+
+type scope uint8
+
+const (
+	workspaceCard scope = iota
+	nodeDispatch
+)
+
+// SafeForDispatch checks a read-only tool call on the executing node. Only here
+// can we resolve local paths and allow browsing beyond the card workspace.
+func SafeForDispatch(raw json.RawMessage, cwd string) bool {
+	return nodeDispatch.safe(raw, cwd)
+}
+
+func (policy scope) safe(raw json.RawMessage, cwd string) bool {
 	if len(raw) == 0 {
 		return false
 	}
@@ -44,14 +59,14 @@ func Safe(raw json.RawMessage, cwd string) bool {
 		if hasUnsafeReadonlyShellExpansion(seg.Text) {
 			return false
 		}
-		if !safeReadonlyRedirect(seg.Redirect) {
+		if seg.Redirect != "" && (policy == nodeDispatch || !safeReadonlyRedirect(seg.Redirect)) {
 			return false
 		}
 		// Reject inline VAR=val overrides (GIT_PAGER, GIT_EXTERNAL_DIFF, etc.) and wrappers (env/exec/command).
 		if shellcmd.CommandIndex(seg.Words, map[string]string{}) != 0 {
 			return false
 		}
-		if !safeReadonlySegment(seg.Words, cwd) {
+		if !policy.safeReadonlySegment(seg.Words, cwd) {
 			return false
 		}
 	}
@@ -134,16 +149,24 @@ func matchesLongFlagPrefix(flag, blocked string, minLen int) bool {
 	return len(flag) >= minLen && strings.HasPrefix(blocked, flag)
 }
 
-func safeReadonlySegment(words []string, cwd string) bool {
+func (policy scope) safeReadonlySegment(words []string, cwd string) bool {
+	if policy == nodeDispatch {
+		if metadataOnly(words) {
+			return true
+		}
+		if words[0] == "find" {
+			return safeFind(words[1:], cwd)
+		}
+	}
 	switch words[0] {
 	case "git":
 		return safeReadonlyGit(words[1:], cwd)
 	case "gh":
 		return safeReadonlyGH(words[1:])
 	case "rg":
-		return safeReadonlySearch(words[1:], cwd, true)
+		return policy.safeReadonlySearch(words[1:], cwd, true)
 	case "grep", "egrep", "fgrep":
-		return safeReadonlySearch(words[1:], cwd, false)
+		return policy.safeReadonlySearch(words[1:], cwd, false)
 	case "sort":
 		return safeReadonlySort(words[1:], cwd)
 	case "uniq":
@@ -201,23 +224,23 @@ func safeReadonlySegment(words []string, cwd string) bool {
 	case "true", "false":
 		return len(words) == 1
 	case "cat":
-		return safeReadonlyFileTool(words[1:], cwd, false, false, false, nil)
+		return policy.safeReadonlyFileTool(words[1:], cwd, false, false, false, nil)
 	case "head":
-		return safeReadonlyFileTool(words[1:], cwd, false, false, false, map[string]bool{
+		return policy.safeReadonlyFileTool(words[1:], cwd, false, false, false, map[string]bool{
 			"-n": true, "-c": true, "--lines": true, "--bytes": true,
 		})
 	case "tail":
-		return safeReadonlyFileTool(words[1:], cwd, true, false, false, map[string]bool{
+		return policy.safeReadonlyFileTool(words[1:], cwd, true, false, false, map[string]bool{
 			"-n": true, "-c": true, "--lines": true, "--bytes": true,
 		})
 	case "ls":
 		// Do not include --color (optional =WHEN only, never consumes the next token) or -w / -I
 		// (take no argument on BSD/macOS ls). Reject -L/-H/--dereference symlink following.
-		return safeReadonlyFileTool(words[1:], cwd, false, false, true, map[string]bool{
+		return policy.safeReadonlyFileTool(words[1:], cwd, false, false, true, map[string]bool{
 			"--ignore": true, "--time-style": true, "--sort": true, "--format": true, "--width": true,
 		})
 	case "wc":
-		return safeReadonlyFileTool(words[1:], cwd, false, true, false, nil)
+		return policy.safeReadonlyFileTool(words[1:], cwd, false, true, false, nil)
 	case "pwd":
 		for _, a := range words[1:] {
 			if a != "-L" && a != "-P" {
@@ -990,8 +1013,8 @@ func safeReadonlyGH(args []string) bool {
 	return true
 }
 
-func safeReadonlySearch(args []string, cwd string, isRG bool) bool {
-	if readonlyGuardedDir(cwd) {
+func (policy scope) safeReadonlySearch(args []string, cwd string, isRG bool) bool {
+	if !policy.readPath(".", cwd) {
 		return false
 	}
 	valueFlags := map[string]bool{
@@ -1144,15 +1167,15 @@ func safeReadonlySearch(args []string, cwd string, isRG bool) bool {
 		pos = pos[1:]
 	}
 	for _, p := range pos {
-		if !safeReadonlyPath(p, cwd) {
+		if !policy.readPath(p, cwd) {
 			return false
 		}
 	}
 	return true
 }
 
-func safeReadonlyFileTool(args []string, cwd string, noFollow, rejectFiles0, noDeref bool, valueFlags map[string]bool) bool {
-	if readonlyGuardedDir(cwd) {
+func (policy scope) safeReadonlyFileTool(args []string, cwd string, noFollow, rejectFiles0, noDeref bool, valueFlags map[string]bool) bool {
+	if !policy.readPath(".", cwd) {
 		return false
 	}
 	endOfFlags := false
@@ -1198,7 +1221,7 @@ func safeReadonlyFileTool(args []string, cwd string, noFollow, rejectFiles0, noD
 				continue
 			}
 		}
-		if !safeReadonlyPath(a, cwd) {
+		if !policy.readPath(a, cwd) {
 			return false
 		}
 	}
@@ -1875,7 +1898,7 @@ func readonlyGuardedTarget(arg, cwd string) bool {
 	return false
 }
 
-func safeReadonlyPath(arg, cwd string) bool {
+func validPathSyntax(arg, cwd string) bool {
 	if arg == "" || strings.ContainsRune(arg, '\x00') {
 		return false
 	}
@@ -1889,6 +1912,13 @@ func safeReadonlyPath(arg, cwd string) bool {
 		if seg == ".." || readonlyCredentialSegment(seg) {
 			return false
 		}
+	}
+	return true
+}
+
+func safeReadonlyPath(arg, cwd string) bool {
+	if !validPathSyntax(arg, cwd) {
+		return false
 	}
 	if filepath.IsAbs(arg) {
 		if cwd == "" || !filepath.IsAbs(cwd) {
