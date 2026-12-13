@@ -123,6 +123,40 @@ class ModelSwitchAllModelTest {
         assertEquals(listOf("PUT lead-2 launcher.claude claude-default", "DELETE lead-2"), hub.pinCalls)
     }
 
+    // The hub replaces a whole pin on PUT, so editing one keeps the effort it was pinned with (#30537 review).
+    @Test fun editingAPinKeepsItsEffort() = runTest {
+        val hub = SwitchAllFakeHub().apply {
+            pins = mutableListOf(ModelDirectionPin(SessionID("lead-1"), "launcher.claude", "claude-default", "high"))
+            leads = listOf(ModelDirectionLead(SessionID("lead-1"), "Release lead", pinned = true))
+            picks = emptyList()
+        }
+        val m = model(hub)
+        m.loadSources(); m.loadPins()
+        m.editPin(ModelPinDraft("lead-1", "Release lead", "launcher.claude", "claude-small", effort = "high"))
+        val saved = m.savePin { if (it == "launcher.claude") "Claude Code" else it }
+        assertEquals(listOf(ModelDirectionPinRequest("launcher.claude", "claude-small", "high")), hub.pinRequests)
+        assertEquals(listOf("Release lead", "Claude Code · claude-small · high"), saved?.args)
+        assertEquals("high", m.state.value.pins?.pins?.single()?.effort)
+    }
+
+    // The hub keeps a former lead's pin but skips only current leads, so only theirs count (#30537 review); a
+    // former lead's own pinned pick counts as a conversation, and an older hub without leads counts every pin.
+    @Test fun countsOnlyCurrentLeadsPins() = runTest {
+        val hub = SwitchAllFakeHub().apply {
+            pins = mutableListOf(ModelDirectionPin(SessionID("lead-1"), "launcher.claude"), ModelDirectionPin(SessionID("former"), "launcher.claude"))
+            leads = listOf(ModelDirectionLead(SessionID("lead-1"), "Release lead", pinned = true))
+            picks = listOf(conversationPick("former", "Old direction", true), conversationPick("lead-1", "Release lead", true, ModelConversationRole.Supervisor))
+        }
+        val m = model(hub)
+        m.loadPins()
+        assertEquals(1, m.state.value.pinnedDirections)
+        assertEquals(1, m.state.value.pinnedConversations)
+        hub.leads = null
+        m.loadPins()
+        assertEquals(2, m.state.value.pinnedDirections)
+        assertEquals(0, m.state.value.pinnedConversations)
+    }
+
     @Test fun onlyLauncherSourcesThatAreUpCanBePinned() = runTest {
         val m = model(SwitchAllFakeHub())
         m.loadSources()
@@ -165,5 +199,52 @@ class ModelSwitchAllModelTest {
         assertFalse(m.state.value.conversationsOpen)
         m.toggleConversations()
         assertTrue(m.state.value.conversationsOpen)
+    }
+
+    // Audit A8: balanced pool mode requires 2-3 sources (at least 2 launcher/managed), sends sources[], and hides on older hubs.
+    @Test fun balancedModeRequiresTwoLaunchersSendsSourcesAndHidesOnOlderHub() = runTest {
+        val oldHub = SwitchAllFakeHub().apply { balancedSourcesSupported = false }
+        val oldModel = model(oldHub)
+        oldModel.loadSources()
+        assertFalse(oldModel.state.value.balancedSupported)
+        assertFalse(oldModel.state.value.isBalanced)
+
+        val hub = SwitchAllFakeHub().apply {
+            switchAnswer = { req ->
+                persona.core.contracts.api.ModelSwitchAllOutcome.Done(
+                    switchResult(req.dryRun).copy(willCreateProfile = true, activeProfileId = "balanced", activeProfileName = "Balanced"),
+                )
+            }
+        }
+        val m = model(hub)
+        m.loadSources()
+        assertTrue(m.state.value.balancedSupported)
+        // Default mode stays Single.
+        assertEquals(ModelSwitchAllMode.Single, m.state.value.choice.mode)
+        m.pickMode(ModelSwitchAllMode.Balanced)
+        assertTrue(m.state.value.isBalanced)
+        assertFalse(m.state.value.canPreview)
+        m.toggleBalancedSource("launcher.claude")
+        assertFalse(m.state.value.canPreview)
+        m.toggleBalancedSource("launcher.codex")
+        m.pickBalancedModel("launcher.claude", "claude-default")
+        assertTrue(m.state.value.canPreview)
+
+        m.preview()
+        val req = hub.requests.last()
+        assertEquals("launcher.claude", req.provider)
+        assertEquals(true, req.includeTiers)
+        assertEquals(listOf(
+            ModelSwitchSourceTarget("launcher.claude", model = "claude-default"),
+            ModelSwitchSourceTarget("launcher.codex"),
+        ), req.sources)
+        assertTrue(m.state.value.canApply)
+        assertTrue(m.apply())
+        assertEquals(listOf(
+            ModelSwitchSourceTarget("launcher.claude", model = "claude-default"),
+            ModelSwitchSourceTarget("launcher.codex"),
+        ), hub.requests.last().sources)
+        m.undo()
+        assertEquals(listOf(ModelOverrideUndoReceipt("receipt-1")), hub.restored)
     }
 }
