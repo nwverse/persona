@@ -1,4 +1,5 @@
 {
   "prior": "Earlier decision: {text}",
-  "changed": "What changed: {text}"
+  "changed": "What changed: {text}",
+  "none_recorded": "No earlier decision recorded."
 }
