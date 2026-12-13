@@ -14,12 +14,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestTraexAssistantKeepsAppsDisabled(t *testing.T) {
+func TestTraexAssistantFeatureFlags(t *testing.T) {
 	n := codexTestNode(t)
 	args, _ := n.traexAssistantArgs("proc-test", "")
-	if !slices.Contains(args, "features.apps=false") {
-		t.Fatalf("TRAE Assistant args lack the Apps opt-out: %q", args)
-	}
+	checkAssistantCodexFeatures(t, args, map[string]string{
+		"memories": "--disable", "apps": "--disable", "tool_call_mcp_elicitation": "--enable",
+		"request_permissions_tool": "--disable", "skill_mcp_dependency_install": "--disable",
+		"hooks": "--disable", "plugins": "--disable",
+	})
 }
 
 func TestTraexAssistantCommandUsesShellFlag(t *testing.T) {
