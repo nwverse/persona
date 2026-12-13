@@ -1,3 +1,4 @@
+import { MeetingAttendanceRow } from './MeetingAttendanceRow';
 import { ProjectMemoryCard } from './MemoryDreamingCard';
 import { phoneWhenText } from '../core/PhoneDate';
 import { isMeaningfulTime } from '../core/TimeRule';
@@ -3145,6 +3146,10 @@ export struct KnowledgeWorkspacePage {
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
+          }
+          if (this.activeRecordingMeta()!.deviceLabelKey === 'supervision_device_lark') {
+            MeetingAttendanceRow({ model: this.model, recording: this.workspace.selected, detail: this.workspace.detail,
+              visible: this.visible })
           }
         }
         .width('100%')
