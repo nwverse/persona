@@ -241,6 +241,22 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.run_guard()[0], 1)
         self.assertIn("ui-placement-ok:", "\n".join(changed_ratchets.check(self.root, base, head)[0]))
 
+    def test_concise_arrow_scope_and_dynamic_labels_are_stable_across_formatting(self):
+        body = '<>{/* ui-placement-ok: go back */}<button onClick={choose}>{backLabel}</button></>'
+        self.freeze(f"const First = () => ({body});")
+        self.write(HOST, f"const First = () => {body};")
+        self.assertEqual(self.run_guard()[0], 0)
+        self.write(HOST, f"const Second = () => {body};")
+        self.assertEqual(self.run_guard()[0], 1)
+        self.write(HOST, f"const First = () => ({body.replace('backLabel', 'deleteLabel')});")
+        self.assertEqual(self.run_guard()[0], 1)
+
+    def test_plain_comments_inside_a_button_do_not_change_its_label(self):
+        source = 'const view = <>{/* ui-placement-ok: host */}<button>Back</button></>;'
+        self.freeze(source)
+        self.write(HOST, source.replace(">Back", ">{/* label */}Back"))
+        self.assertEqual(self.run_guard()[0], 0)
+
     def test_initial_freeze_uses_only_the_base_not_proposed_exemptions(self):
         self.git("init", "-qb", "main")
         self.write(HOST, CONTROL)

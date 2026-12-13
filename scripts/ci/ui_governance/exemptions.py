@@ -84,6 +84,11 @@ def owners(words, ends):
             continue
         if body in ends:
             yield body, ends[body], words[at + 1]
+        elif words[body:body + 1] == ["<"]:
+            stop = body
+            while stop < len(words) and words[stop] not in {";", "}", "const", "export", "function"}:
+                stop = ends.get(stop, stop) + 1
+            yield body - 1, stop, words[at + 1]
 
 
 def anchor(value):
@@ -120,8 +125,12 @@ def signature(tag, attrs, words, end):
             fields.append(f"{name}={value}")
     if words[end] == ">" and not {"label", "aria-label", "testId", "data-testid"}.intersection(attrs):
         start = end + 1
+        while words[start:start + 2] == ["{", "}"]:
+            start += 2
         if words[start:start + 2] == ["{", "t"]:
             fields.append(anchor(words[start + 1:start + 5]))
+        elif words[start:start + 1] == ["{"] and words[start + 2:start + 3] == ["}"]:
+            fields.append("{" + words[start + 1] + "}")
         else:
             while start < len(words) and words[start] not in {"<", "{"}:
                 fields.append(words[start])
