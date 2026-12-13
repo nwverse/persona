@@ -196,7 +196,7 @@ func testDecisionScratchScreenshotHTTP(t *testing.T, alias bool) {
 		t.Fatal("fixture requires a host machine")
 	}
 	waitsForReview(t, s, f, todo.ID, "Ready for review.")
-	reviewTask(t, s, todo.ID, map[string]any{
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "reason": "Choose the release.", "why_owner": whyIrreversible,
 		"recommend": "Approve", "cost_of_waiting": "None.",
 		"options":         []map[string]any{{"label": "Approve", "leads_to": "Ships."}, {"label": "Hold", "leads_to": "Waits."}},
@@ -296,7 +296,7 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 			waitsForReview(t, s, f, todo.ID, "Dashboard redesign verified with screenshots and benchmark metrics.")
 			beforePosts := len(posts())
 
-			res := reviewTask(t, s, todo.ID, map[string]any{
+			res := reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict":         "needs_user",
 				"why_owner":       whyIrreversible,
 				"headline":        "Dashboard visual checks passed — ship redesigned analytics view to production?",
@@ -485,8 +485,8 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 			}
 			q, _ := listed["question"].(string)
 			for _, want := range []string{"LCP (p95)", "https://preview.example.com/staging", "Overview (pre-uploaded)"} {
-				if head, _ := listed["headline"].(string); !strings.Contains(q, want) || head == "" || strings.Contains(head, want) || listed["detail"] != nil {
-					t.Errorf("todoAsk question %q, headline %q, detail %v: want visual plain summary %q in the question alone (#23229)", q, head, listed["detail"], want)
+				if head, detail := stringOf(listed["headline"]), stringOf(listed["detail"]); !strings.Contains(q, want) || head == "" || strings.Contains(head, want) || strings.Contains(detail, want) || !strings.Contains(detail, "none in fixture") {
+					t.Errorf("todoAsk question %q, headline %q, detail %q: want visual plain summary %q in the question alone (#23229), the detail only the decision brief", q, head, detail, want)
 				}
 			}
 		})
@@ -926,7 +926,7 @@ func TestVisualEvidenceRetryPersistsImgKeyOnTransientPostError(t *testing.T) {
 	})
 
 	waitsForReview(t, s, f, todo.ID, "Ready for retry test.")
-	reviewTask(t, s, todo.ID, map[string]any{
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       whyIrreversible,
 		"headline":        "Retry persistence check?",
@@ -1197,7 +1197,7 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 		waitsForReview(t, s, f, todo.ID, "Ready.")
 		beforePosts := len(posts())
 
-		reviewTask(t, s, todo.ID, map[string]any{
+		reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       whyIrreversible,
 			"headline":        "Verify escaped visual payload?",

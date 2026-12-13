@@ -1816,7 +1816,7 @@ struct VoiceDeps { var api: () -> APIClient?                 // Refetch each con
 - **Launch arguments** (add all to `scripts/release/debug_switches.txt`, ensure no Swift-identifier collision):
   - `-showVoiceSample listening|speaking|working|paused|asking|approval|refused|plan_feedback|unprompted|ended|setup`: no socket/mic, fake states; may combine `-openSession`. `unprompted` (#5904): an instruction the user-speech gate held back, with "Send Anyway" (its `ready` lists `speech_gate`, as every sample's does);
   - `-openVoice YES`: real mock flow (starts the voice chat in the app once the page offers a call, whatever the device: on the iPhone the phone icon itself places a system call, #9887).
-  - `-showCallFallback YES` (#9887): the Simulator's stand-in for the system's calls refuses every Start, so the iPhone's phone icon falls back to the voice chat in the app, with its line. `-openVoice silent`: the same real socket, bar and thread with no microphone or speaker (`VoiceSample.SilentAudio` reports playing for as long as the received PCM lasts): on a simulator whose Mac does not let it record, `-openVoice YES` ends after the 3-second probe with "Something went wrong with the microphone or speaker" (6.4, lessons "The iOS voice mode", #5029), so such a simulator walks the flow this way.
+  - `-showCallFallback YES` (#9887): the Simulator's stand-in for the system's calls refuses every Start, so the iPhone's phone icon falls back to the voice chat in the app, with its line. `-openVoice silent`: the same real socket, bar and thread with no microphone or speaker (`SilentVoiceAudio` in `apple/Persona/Voice/SilentVoiceAudio.swift` reports playing for as long as the received PCM lasts): on a simulator whose Mac does not let it record, `-openVoice YES` ends after the 3-second probe with "Something went wrong with the microphone or speaker" (6.4, lessons "The iOS voice mode", #5029), so such a simulator walks the flow this way.
 - **Mock**: new scripts/mock/voice_mock.py, imported by `mock_hub.py` with `MOCK_VOICE=1`, avoiding other PR edits there.
   - Add voice in `/api/v1/extensions`, `/info`, `/models`, `/voices`, `purposes/plugin.voice`;
   - `/ws` sends a scripted sequence: `ready` → partial-to-final captions → `run` from sending to working → `link paused/live` → `ask` → `run refused(input_draft)` → `run done`; `interrupt` returns `clear`;
@@ -1886,9 +1886,16 @@ A call through the system's call UI (LiveCommunicationKit) is a `VoiceConversati
 
 The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.md` "The avatar's video".
 
-- **Negotiation**: only a system call (`.call`, the one with a call screen) offers it, in every `start`:
-  `"avatar":{"video":["h264"],"audio":["opus"]}`. Nothing else changes unless `ready.features` lists `avatar`
-  (`VoiceAvatar.negotiated`, again on every connection). Without it the binary frames are the extension's PCM as before.
+- **Negotiation**: a system call (`.call`, the one with a call screen) and an iPad's voice chat in the app (#30533, its
+  avatar in a column beside the conversation) offer it, in every `start`: `"avatar":{"video":["h264"],"audio":["opus"]}`.
+  Nothing else changes unless `ready.features` lists `avatar` (`VoiceAvatar.negotiated`, again on every connection).
+  Without it the binary frames are the extension's PCM as before.
+- **Shape and poster** (#30533): `ready.avatar.video` and `avatar.video` give the box its shape until a picture decodes,
+  then the pictures' own size does; with neither, a square (a frame without `video` keeps the last size said). The
+  poster's version (`ready.avatar.poster`, `avatar.poster`) is fetched once per version from
+  `GET …/avatar/poster?v=<version>`, decoded off the main actor and kept per extension for the next call; the box shows
+  it wherever it would show the app's own picture (5.13 "In the app"). Display modes (Full Screen, Side by Side, Voice
+  Only, the web's) and where each goes: `docs/apple/calls.md` "The avatar's video".
 - **Audio** (`VoiceOpusDecoder`): with the avatar every binary frame on `/ws` starts with its type byte
   (`VoiceAvatarWire`, values as 5.13 gives them; others are skipped); PCM goes to the player as before, an Opus packet
   is decoded by the system's decoder (`AVAudioConverter`, 48 kHz mono in, PCM16 at the call's output rate out) and
@@ -1916,4 +1923,4 @@ The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.m
 - **Mock**: `scripts/mock/voice_mock.py` has the avatar on demand (`/mock/voice2?avatar=on`; `avatar_video=stop|on`,
   `avatar_reply=on|off|pcm|late`, `avatar_answer=<ms>|none`, `avatar_pause=<ms>` (the pause between words 1 s into each
   reply's voice, 500 ms by default; `/mock/voice2` says `avatar_pausing` while one is in it), `avatar_state=lost`,
-  `avatar_loss=1`, `avatar=failed`), from `scripts/mock/avatar/fixture.bin` (a made-up face and hum, `make_fixture.sh`).
+  `avatar_loss=1`, `avatar=failed`), from `scripts/mock/avatar/fixture.bin` (abstract shapes and a hum, `make_fixture.sh`).

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -283,8 +284,10 @@ func actor(r *http.Request) string {
 // says so (extwire.HeaderOwner): its credentials stay with it.
 func (h *Manager) fromThisMachine(r *http.Request) bool { return principalOf(r.Context()).Owner }
 
+const extensionRequestMost = extension.ConfigMost + extension.SecretMost + 4096
+
 func readExtensionJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	if err := json.NewDecoder(io.LimitReader(r.Body, extension.ConfigMost+extension.SecretMost+4096)).Decode(v); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, extensionRequestMost)).Decode(v); err != nil {
 		writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
 		return false
 	}
@@ -358,6 +361,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	h.authRoutes(api, full)
 	h.eventGrantRoutes(api, full)
 	h.assistantDataRoutes(api, full)
+	h.workspaceRoutes(api, full)
 	// Installing, upgrading and removing run or delete code on this machine: the master token over loopback only.
 	owner := func(f http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -704,9 +708,17 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			return
 		}
 		id, q, who := r.PathValue("id"), r.URL.Query(), actorOr(r, "personad extension")
+		keepData := true
+		if values, present := q["keep_data"]; present {
+			if len(values) != 1 || !slices.Contains([]string{"1", "0", "true", "false"}, values[0]) {
+				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", i18n.Err("configuration.bad_request"))
+				return
+			}
+			keepData = values[0] == "1" || values[0] == "true"
+		}
 		// cascade=1: the extensions that depend on it are switched off (else 409 has_dependents); members=1: a pack's
 		// members go with it.
-		h.uninstallOp(w, r, id, uninstallOptions{keepData: q.Get("keep_data") == "1", members: q.Get("members") == "1", cascade: q.Get("cascade") == "1", owner: h.fromThisMachine(r), failureStatus: http.StatusBadRequest, actor: who}, q.Get("async") == "1")
+		h.uninstallOp(w, r, id, uninstallOptions{keepData: keepData, members: q.Get("members") == "1", cascade: q.Get("cascade") == "1", owner: h.fromThisMachine(r), failureStatus: http.StatusBadRequest, actor: who}, q.Get("async") == "1")
 	})
 
 	// A plugin's program on a computer: the app's requests to it (extension_nodes.go).
@@ -729,15 +741,28 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
 			return
 		}
-		end, err := hp.proc.BeginHTTP(r.Context())
-		if err != nil {
+		if err := h.dispatchHTTP(hp, w, r); err != nil {
 			writeExtensionResponseErr(w, r, http.StatusBadGateway, fmt.Errorf("plugin %s is not answering: %w", id, err))
-			return
 		}
-		defer end()
-		h.setCallerHeaders(r) // who is calling, as the hub found it (extension_caller.go)
-		hp.serveExtensionHTTP(w, r)
 	})
+}
+
+func (manager *Manager) dispatchHTTP(runtime *hubExtension, out http.ResponseWriter, req *http.Request) error {
+	end, err := runtime.proc.BeginHTTP(req.Context())
+	if err != nil {
+		return err
+	}
+	defer end()
+	if req.Context().Value(installationHTTP{}) != nil {
+		ctx, cancel := context.WithTimeout(req.Context(), host.ReadyWithin)
+		defer cancel()
+		if err := runtime.proc.Wait(ctx); err != nil {
+			return err
+		}
+	}
+	manager.setCallerHeaders(req)
+	runtime.serveExtensionHTTP(out, req)
+	return nil
 }
 
 // listCtx is list with the request's context (for what needs the database).
