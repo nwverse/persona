@@ -656,6 +656,9 @@ func (h *Manager) authorize(a extwire.Authorize) extwire.Authorized {
 		}
 	}
 	out.OK, out.Scope = e.opens(pattern, a.Path)
+	if out.OK && out.Scope == extwire.ScopeNotify {
+		out.NotifyInstallation = e.notifyInstallation
+	}
 	// Ledger grants are checked live, even for a credential issued before revocation.
 	if out.Scope == extwire.ScopeAssistantEntriesRead {
 		allowed, _ := h.EntriesReadAccess(e.extension)
@@ -943,6 +946,7 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 		assistantOnly = append(assistantOnly, extAssistantTools...)
 		// A memory extension's read tools reach the assistant's conversations around the hub's filter (memory_sources.go).
 		agents, assistantOnly = h.withoutMemoryReads(agents), h.withoutMemoryReads(assistantOnly)
+		assistantOnly = append(assistantOnly, h.workspaceTools(ctx)...)
 	}
 	for _, list := range [][]proto.Tool{agents, assistantOnly} {
 		for i, t := range list {
@@ -965,6 +969,13 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 			result, handled = proto.TextResult(errAssistantOffline.Error(), true), true
 		}
 	}()
+	if operation := connector.WorkspaceOperation(name); operation != "" {
+		main, guest, known := connector.ToolCallScopeOf(ctx)
+		if !assistant || !known || !main || guest {
+			return workspaceRefused(), true
+		}
+		return h.callWorkspace(ctx, asker{machine, session}, name, args, operation), true
+	}
 	if assistant && h.memoryWithheld(name) { // memory_sources.go
 		return memoryWithheldResult(name), true
 	}
