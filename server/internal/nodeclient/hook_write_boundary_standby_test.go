@@ -49,8 +49,13 @@ func TestHookWriteBoundaryRefusesWritesInStandby(t *testing.T) {
 			input, _ := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "tool_name": tc.tool,
 				"tool_input": map[string]any{"command": "touch notes.txt", "file_path": "notes.txt"}})
 			got := Hook(ctx, input, "w1:p1")
-			if err := <-answered; err != nil {
-				t.Fatal(err)
+			select {
+			case err := <-answered:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("the hook never reached the node socket")
 			}
 			if !tc.deny {
 				if got != nil {

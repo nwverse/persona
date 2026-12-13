@@ -130,7 +130,7 @@ func (s *standby) answer(req sockRequest) any {
 	case "hook":
 		var in hookInput
 		if json.Unmarshal(req.Input, &in) != nil {
-			return map[string]any{"output": nil}
+			return map[string]any{"output": nil, "standby": true}
 		}
 		if spooled(in, req) {
 			s.keep("hook", req)

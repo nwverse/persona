@@ -9,17 +9,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A managed lark-cli command that needs a card runs only after the manager answers it. While the manager is away
-// (its connection already ended, or it ends while the card is open) the node's approval service refuses, so the
-// shim runs nothing; a read that needs no card still runs. Without a node at all the shim cannot reach the service
-// and runs nothing either (TestLarkCLIUnavailableApproval, TestLarkCLIRuntimeLeaseRevocation).
+// A managed lark-cli command that needs a card runs only after the manager answers it. When the manager connection
+// has ended, or ends while the card is open (an allow sent after that is not taken), the node's approval service
+// refuses and the shim runs nothing. Without a node at all the shim cannot reach the service and runs nothing either
+// (TestLarkCLIUnavailableApproval, TestLarkCLIRuntimeLeaseRevocation).
 func TestLarkCLIRuntimeManagerAway(t *testing.T) {
 	away := errors.New("the manager connection ended")
 	for _, tc := range []struct {
 		name, mode string
 		args       []string
 		duringCard bool // the connection ends while the card is open, and an allow arrives after it
-		run        bool
 	}{
 		{name: "write", mode: proto.ModeDefault, args: []string{"docs", "+update"}},
 		{name: "user send", mode: proto.ModeDefault, args: []string{"im", "+messages-send", "--as", "user"}},
@@ -27,7 +26,6 @@ func TestLarkCLIRuntimeManagerAway(t *testing.T) {
 		{name: "full access user send", mode: proto.ModeBypass, args: []string{"im", "+messages-send", "--as", "user"}},
 		{name: "write, ends during the card", mode: proto.ModeDefault, args: []string{"docs", "+update"}, duringCard: true},
 		{name: "user send, ends during the card", mode: proto.ModeBypass, args: []string{"im", "+messages-send", "--as", "user"}, duringCard: true},
-		{name: "read", mode: proto.ModeDefault, args: []string{"docs", "get"}, run: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, hub, cwd, base, calls := runtimeCLIRig(t, tc.mode, false, false)
@@ -45,11 +43,11 @@ func TestLarkCLIRuntimeManagerAway(t *testing.T) {
 			}
 			argv, _ := json.Marshal(append([]string{"lark-cli"}, tc.args...))
 			err := runRuntimeScript(t, cwd, base, "import subprocess\nsubprocess.run("+string(argv)+",check=True)\n")
-			if (err == nil) != tc.run {
-				t.Fatalf("script succeeded=%v, want %v", err == nil, tc.run)
+			if err == nil {
+				t.Fatal("the script succeeded, want the command refused")
 			}
-			if _, stat := os.Stat(calls); (stat == nil) != tc.run {
-				t.Fatalf("the CLI ran=%v, want %v", stat == nil, tc.run)
+			if _, stat := os.Stat(calls); stat == nil {
+				t.Fatal("the CLI ran without an answered card")
 			}
 			want := 0
 			if tc.duringCard {

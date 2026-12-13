@@ -18,10 +18,13 @@ import (
 func TestStandbyKeepsTheWriteBoundaryClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name, boundary string
+		session        any
 		deny           bool
 	}{
-		{name: "write boundary", boundary: "1", deny: true},
-		{name: "no write boundary", boundary: ""},
+		{name: "write boundary", boundary: "1", session: reportSession, deny: true},
+		{name: "no write boundary", boundary: "", session: reportSession},
+		// Metadata standby cannot decode (the client reads only the event and tool) still says nothing checked it.
+		{name: "write boundary, undecodable metadata", boundary: "1", session: 7, deny: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, err := os.MkdirTemp("", "sb")
@@ -41,7 +44,8 @@ func TestStandbyKeepsTheWriteBoundaryClosed(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = l.Close() })
-			sb := newStandby(openSpool(filepath.Join(dir, spoolFile)), t.Logf)
+			sp := openSpool(filepath.Join(dir, spoolFile))
+			sb := newStandby(sp, t.Logf)
 			sb.healthy = time.Now().Add(-time.Hour) // away for longer than the hold: nothing is told to retry
 			go func() {
 				for {
@@ -53,11 +57,14 @@ func TestStandbyKeepsTheWriteBoundaryClosed(t *testing.T) {
 				}
 			}()
 
-			in, _ := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "session_id": reportSession, "tool_name": "Bash",
+			in, _ := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "session_id": tc.session, "tool_name": "Bash",
 				"cwd": "/work/project", "tool_input": map[string]any{"command": "touch /work/project/notes.txt"}})
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			out := nodeclient.Hook(ctx, in, "w1:p1")
+			if tc.session == reportSession && len(sp.load()) != 1 {
+				t.Fatalf("standby kept %d hook events, want the one it answered", len(sp.load()))
+			}
 			if !tc.deny {
 				if out != nil {
 					t.Fatalf("hook printed %s, want nothing (the terminal decides)", out)

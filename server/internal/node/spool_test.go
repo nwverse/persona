@@ -84,6 +84,9 @@ func TestStandbyAnswers(t *testing.T) {
 	if r := reply(hookReq("PreToolUse", "Bash", nil)); r["retry"] != nil || r["output"] != nil || r["standby"] != true {
 		t.Fatalf("a Bash PreToolUse is not held, and says nothing checked it: %v", r)
 	}
+	if r := reply(sockRequest{Kind: "hook", Input: json.RawMessage(`{"hook_event_name":"PreToolUse","tool_name":"Bash","session_id":7}`)}); r["output"] != nil || r["standby"] != true {
+		t.Fatalf("an undecodable hook says nothing checked it: %v", r)
+	}
 	if r := reply(hookReq("PreToolUse", "AskUserQuestion", nil)); r["retry"] != nil {
 		t.Fatalf("a question PreToolUse is not held: %v", r)
 	}
