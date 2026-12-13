@@ -23,10 +23,11 @@ Three boundaries govern prompt language; they are the repository's steady state,
    quotations, identifiers, recorded decisions and the owner's words remain data: do not translate or rewrite them.
    Protocol markers, enum values and other parser-bound literals keep their exact bytes.
 
-The policy applies to new and refactored prompts. The historical migration in #5976 and the compatibility sections
-below stay valid for the prompts they already localized: their empty-language branches and existing goldens may
-remain byte-for-byte while those prompts are not otherwise changed. That compatibility is not a model for new
-prompts: a new template may not add `if .Language` / `if eq .Lang` instruction branches or CJK instruction text.
+The policy applies to new and refactored prompts. The historical migration in #5976 and the Agent migration in
+#6268, with the compatibility sections below, stay valid for the prompts they already localized: their
+empty-language branches and existing goldens may remain byte-for-byte while those prompts are not otherwise
+changed. That compatibility is not a model for new prompts: a new template may not add `if .Language` /
+`if eq .Lang` instruction branches or CJK instruction text.
 Use `answerLanguage(hello.Locale)` for the owner's native language name (`English`, empty for zh-Hans), or the
 existing i18n-code `Lang` pattern where the caller already uses it. An output-language clause belongs only where
 the prompt produces user-facing prose; pure model instructions stay English. A hint alone is not evidence that
