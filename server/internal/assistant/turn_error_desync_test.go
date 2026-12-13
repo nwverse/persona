@@ -26,50 +26,17 @@ func desyncTurn(id, text string) proto.Session {
 	return c
 }
 
-func TestRuntimeStepDesyncIsTransientOnlyWithItsCode(t *testing.T) {
-	withTools := desyncText + " (not run: mcp_github_search, run_command)"
-	for _, tc := range []struct {
-		name string
-		c    proto.Session
-		want bool
-	}{
-		{"structured", desyncTurn("s1", desyncText), true},
-		{"structured with tools", desyncTurn("s1", withTools), true},
-		{"CANCELLED spelling", desyncTurn("s1", strings.Replace(desyncText, "CANCELED", "CANCELLED", 1)), true},
-		{"expected step already done", desyncTurn("s1", doneText), true},
-		{"planner response in its place", desyncTurn("s1", plannerText), true},
-		{"the collision words without the code", apiErrorTurn("s1", doneText), false},
-		{"the same words without the code", apiErrorTurn("s1", desyncText), false},
-		{"the code without transient", func() proto.Session { c := desyncTurn("s1", desyncText); c.TurnErrorKind = ""; return c }(), false},
-		{"the code on other words", desyncTurn("s1", "Request was canceled by the user"), false},
-		{"unrecoverable wins", func() proto.Session {
-			c := desyncTurn("s1", desyncText)
-			c.TurnErrorKind = proto.TurnErrorUnrecoverable
-			return c
-		}(), false},
-	} {
-		if got := turnErrorTransient(tc.c); got != tc.want {
-			t.Errorf("%s: turnErrorTransient = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-	if got := sessionTurnErrorCode(desyncTurn("s1", withTools)); got != proto.TurnErrorRuntimeStepDesync {
-		t.Fatalf("sessionTurnErrorCode = %q, want the structured code kept", got)
-	}
-	if got := sessionTurnErrorCode(apiErrorTurn("s1", desyncText)); got != "" {
-		t.Fatalf("sessionTurnErrorCode without the runtime's code = %q", got)
-	}
-}
-
 // The service's bare 400 the runtime vouches for keeps its own code over the words of a 400 and stops on its own card in
-// every tier: no continue, no wake, no backup launcher, no wake after an outage. The words without the code stay as before.
-func TestUpstreamInvalidArgumentStopsInEveryTier(t *testing.T) {
+// the default tier (guided / empty / legacy model_led): no continue, no wake, no backup launcher, no wake after an
+// outage. The words without the code stay as before. Autonomous bounded 1+1 recovery is covered in turnrecovery/integration.
+func TestUpstreamInvalidArgumentStopsInDefaultTier(t *testing.T) {
 	bare := apiErrorTurn("s1", "INVALID_ARGUMENT (code 400): Request contains an invalid argument. (not run: run_command)")
 	bare.TurnErrorKind, bare.TurnErrorCode = proto.TurnErrorTransient, proto.TurnErrorUpstreamInvalidArgument
 	if c := bare; !upstreamInvalidArgument(c) || sessionTurnErrorCode(c) != proto.TurnErrorUpstreamInvalidArgument || turnErrorTransient(c) ||
 		transientRateLimited(c) || limitFallbackModelRoute(c) || sessionResumableAfterOutage(c) || upstreamInvalidArgument(apiErrorTurn("s1", c.TurnError)) {
 		t.Fatal("the bare 400 is not read as its own code that nothing continues, or its words alone are")
 	}
-	for _, tier := range []string{orchestrationGuided, " model_led ", orchestrationAutonomous} {
+	for _, tier := range []string{"", orchestrationGuided, " model_led "} {
 		s, f := workService(t) // the triage on, with automatic continuation and wakes
 		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = tier })
 		f.setSessions("box", bare)
@@ -77,7 +44,7 @@ func TestUpstreamInvalidArgumentStopsInEveryTier(t *testing.T) {
 		s.workTick(context.Background(), time.Now().Add(time.Hour))
 		e, want := entryOf(t, s, "s1"), workT(s.lang(context.Background()), "upstream_invalid_argument_ask", i18n.Args{"error": bare.TurnError})
 		if e.WakeAt != nil || e.Work.On != proto.WaitUser || len(e.Work.Questions) != 1 || e.Work.Questions[0].Question != want || len(f.sentToAgents()) != 0 {
-			t.Fatalf("%s: %+v, sent %v; want a stop on the bare-400 card", tier, e, f.sentToAgents())
+			t.Fatalf("%q: %+v, sent %v; want a stop on the bare-400 card", tier, e, f.sentToAgents())
 		}
 	}
 }

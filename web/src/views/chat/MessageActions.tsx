@@ -166,6 +166,7 @@ export function MessageActions({
   ttftMs,
   replyModel,
   translationSource,
+  translationId,
   textLang,
   loadFull,
   starSource,
@@ -207,6 +208,9 @@ export function MessageActions({
   replyModel?: string;
   /** A hub-paged reply must load all its words before translation, without changing its in-flight identity. */
   translationSource?: ReplyTranslationSource;
+  /** The reply as the browser remembers its translation (lib/reply-translation-memory.ts replyTranslationId): one left
+   *  showing shows again when the reply is drawn again (its chat opened again, scrolled back into view, the page reloaded). */
+  translationId?: string;
   /** The reply's language as the hub tells it (Item.text_lang): one already in the interface language gets Translate in
    *  its menus rather than a button under it (#21695). */
   textLang?: string;
@@ -222,8 +226,8 @@ export function MessageActions({
   className?: string;
 }) {
   const [selecting, setSelecting] = useState(false);
-  const translation = useReplyTranslation(text, translationSource);
   const canTranslate = bar && !isUser && Boolean(text.trim());
+  const translation = useReplyTranslation(text, translationSource, canTranslate && !disabled ? translationId : undefined);
   // A reply already in the interface language has no Translate button, only Translate in its menus; the button comes
   // back while a translation runs or shows, to stop it or go back to the original (#21695).
   const translateButton = canTranslate && (offersTranslation(textLang) || translation.shown || translation.pending || translation.streaming);
@@ -439,7 +443,9 @@ export function MessageActions({
           // a selection inside the message (the browser's menu copies it), a link, a picture or code: the browser's own
           const sel = getSelection();
           if (sel && !sel.isCollapsed && sel.anchorNode && e.currentTarget.contains(sel.anchorNode)) return;
-          if ((e.target as Element).closest?.("a, img, pre")) return;
+          // The Mac shell also offers playback and Finder on the inline video itself.
+          const target = e.target as Element;
+          if (target.closest?.("a, img, pre") || (window.personaDesktop?.platform === "darwin" && target.closest?.("video"))) return;
           e.preventDefault();
           openAt(e.clientX, e.clientY);
         }}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Conclusion cards (#1226, docs/extensions/bots.md "Conclusions"): the owner hands out many tasks and wants one thing of
@@ -164,14 +164,20 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 	c := botcard.NewCard(title, color, clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).Tag(i18n.T(l, "assistant-reports.tag_conclusion"), botcard.Neutral)
 	// The goal, where it is now (with how far the work went out) and the evidence below (#3218).
 	now := botcard.EscapeMarkdown(verdictText(l, &a, delivery))
-	if live := liveText(l, s.todoStages(ctx)[t.ID]); live != "" {
-		now += " · " + botcard.EscapeMarkdown(live)
+	notice := acceptedDeliveryNotice(l, t)
+	if notice == "" || delivery != nil && delivery.State == deliveryLive {
+		if live := liveText(l, s.todoStages(ctx)[t.ID]); live != "" {
+			now += " · " + botcard.EscapeMarkdown(live)
+		}
 	}
 	c.Markdown(i18n.T(l, "assistant-reports.goal_head", i18n.Args{"goal": botcard.EscapeMarkdown(clip(oneLine(t.Title), 80)), "now": now}))
 	// The criteria and how each ended stay on the task's page, not on the card (#10380): the card leads with the result,
 	// and names only what was not met, so a shortfall is never hidden behind "Done".
 	if line := notMetLine(l, s.resultOfTodo(t.ID)); line != "" {
 		c.Markdown(line)
+	}
+	if notice != "" {
+		c.Markdown(botcard.EscapeMarkdown(strings.TrimSpace(notice)))
 	}
 	if len(a.Links) == 0 && a.Link != "" {
 		c.Markdown(i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(a.Link, 80)) + "](" + a.Link + ")"}))
@@ -792,23 +798,7 @@ func lastAgent(t Todo) TodoAgent {
 	return t.Agents[len(t.Agents)-1]
 }
 
-// validWebURL returns raw trimmed when it is a well-formed http(s) URL with a non-empty host; "" otherwise.
-func validWebURL(raw string) string {
-	u := strings.TrimSpace(raw)
-	if u == "" || urlRe.FindString(u) != u {
-		return ""
-	}
-	parsed, err := url.Parse(u)
-	if err != nil || parsed.Host == "" {
-		return ""
-	}
-	switch strings.ToLower(parsed.Scheme) {
-	case "http", "https":
-		return u
-	default:
-		return ""
-	}
-}
+func validWebURL(raw string) string { return textfmt.ValidWebURL(raw) }
 
 // todoRepositoryDeliveryPR returns the first canonical delivery PR/MR URL saved in task id's repository bindings.
 // It reads saved bindings without mutating state and skips reference-role links.
@@ -958,6 +948,11 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 		return s.takeRecordedRecommendation(ctx, id, t, &a, row, msg)
 	}
 	if a.Check == "" && a.OutsideID == "" {
+		if !a.AskedAt.IsZero() {
+			if err := s.requireUnrecordedDecision(ctx, id, a.AskedAt); err != nil {
+				return acceptResult{}, err
+			}
+		}
 		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
 		if _, err := s.relayToTask(sendCtx, cmp.Or(t.Origin, supervisorOf(t)), id, msg, a.Recommend, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(&a, cur)

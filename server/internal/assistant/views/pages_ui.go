@@ -86,9 +86,15 @@ type PageStore interface {
 	MarkAssistantPageRefresh(context.Context, string, string, time.Time) (*db.AssistantPageRow, error)
 	ClearAssistantPageRefresh(context.Context, string, time.Time) (*db.AssistantPageRow, bool, error)
 	AddAssistantPageReading(context.Context, db.NewAssistantPageReading) (*db.AssistantPageRow, *db.AssistantPageReadingRow, error)
+	PatchAssistantPage(context.Context, db.AssistantPageUpdate, db.ApplyPagePatch, string, []byte, []byte) (*db.AssistantPageRow, bool, error)
 	AssistantPageReadings(context.Context, string, int) ([]db.AssistantPageReadingRow, error)
 	AssistantPagesReadings(context.Context, []string, int) (map[string][]db.AssistantPageReadingRow, error)
 	GrantAssistantPageData(context.Context, db.AssistantPageGrantRow) (*db.AssistantPageGrantRow, error)
+	GrantAssistantPageSlots(context.Context, db.AssistantPageGrantRow, int64) (*db.AssistantPageGrantRow, error)
+	WithAssistantPageSlots(context.Context, string, string, func(context.Context, *db.AssistantPageRow, json.RawMessage) error) error
+	WithAssistantPageReading(context.Context, func(context.Context) (*db.AssistantPageRow, error)) error
+	BindAssistantPageRoutineWithGrant(context.Context, string, string, time.Time, string) (*db.AssistantPageRow, bool, error)
+	DiscardAssistantPageRefresh(context.Context, *db.AssistantPageRow) error
 	RevokeAssistantPageData(context.Context, string, string, string) (bool, error)
 	HasAssistantPageDataGrant(context.Context, string, string, string) (bool, error)
 	AssistantPageGrants(context.Context, string) ([]db.AssistantPageGrantRow, error)
@@ -213,10 +219,11 @@ func pagePlace(id, title, icon, color string) extmgr.UIPlace {
 // it draws (p, "" the page itself), the page's version it was drawn from (v: a confirmed action on another one is
 // confirmed again) and the owner's form. Rev identifies the snapshot displayed in version history.
 type PageState struct {
-	P    string `json:"p"`
-	V    int64  `json:"v"`
-	Form string `json:"form,omitempty"`
-	Rev  int64  `json:"rev,omitempty"`
+	Exposure int64  `json:"exposure,omitempty"`
+	P        string `json:"p"`
+	V        int64  `json:"v"`
+	Form     string `json:"form,omitempty"`
+	Rev      int64  `json:"rev,omitempty"`
 }
 
 func readPageState(raw string) PageState {
@@ -376,6 +383,8 @@ func (r *pageRequest) page(ctx context.Context, id string) (extension.ActionResu
 		return r.ownerAction(ctx, id, action, arg)
 	case "persona.retry":
 		return r.retry(ctx, p, arg)
+	case "persona.slots", "persona.slot", "persona.revoke":
+		return r.pageSlotAction(ctx, p, action, arg)
 	case "persona.refresh", "persona.pause", "persona.resume", "persona.alert", "persona.overview":
 		return r.pageWatchAction(ctx, p, action)
 	}
@@ -417,6 +426,16 @@ func (r *pageRequest) pageResult(ctx context.Context, p *db.AssistantPageRow, su
 		v = drawBrokenPage(p, r.l)
 		if err := r.fit(&v); err != nil {
 			return extension.ActionResult{}, err
+		}
+	}
+	if state := readPageState(v.State); state.V == p.Version && state.Form == "" {
+		if store, ok := r.st.(interface {
+			RecordPageExposure(context.Context, string, int64) (int64, error)
+		}); ok {
+			if cursor, err := store.RecordPageExposure(ctx, p.ID, p.Version); err == nil {
+				state.Exposure = cursor
+				v.State = state.Encode()
+			}
 		}
 	}
 	return extension.ActionResult{View: &v, Toast: toast}, nil
@@ -492,11 +511,13 @@ func (r *pageRequest) ownerAction(ctx context.Context, from, action, id string) 
 			return r.pageResult(ctx, p, "", toast("renamed"))
 		}
 	case "persona.remove":
-		p, changed, err = r.st.RemoveAssistantPage(ctx, id, db.AssistantPageRemovedByOwner, r.now)
+		err = r.s.pages.events.refresh.changeSlots(ctx, id, pageRoutineBinding{}, true, func(locked context.Context) error {
+			var err error
+			p, changed, err = r.st.RemoveAssistantPage(locked, id, db.AssistantPageRemovedByOwner, r.now)
+			return err
+		})
 		if err == nil {
 			if changed {
-				r.s.cancelPageRefresh(id)
-				_, _, _ = r.st.ClearAssistantPageRefresh(ctx, id, r.now)
 				r.s.host.PageRoutineRemoved(ctx, id, p.RoutineID)
 				r.s.pageOverviewChanged(p)
 			}
@@ -705,7 +726,7 @@ func drawPageWith(p *db.AssistantPageRow, sub string, last *db.AssistantPageActi
 	if watch != nil && emptyPageView(p.View) {
 		sub = ""
 	} else {
-		root, err := wire.ParseAgentPage(p.View)
+		root, err := wire.ParseStoredAgentPage(p.View)
 		if err != nil {
 			return drawBrokenPage(p, l)
 		}

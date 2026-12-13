@@ -33,8 +33,6 @@ func TestDefaultIdentityPromptsUnchanged(t *testing.T) {
 		{"assistant/guest_claude_md", RenderAssistantGuestClaudeMD},
 		{"assistant/context", RenderAssistantContext},
 		{"assistant/outbound_tone_adapt", RenderAssistantOutboundToneAdapt},
-		{"assistant/weekly_review_narrative", RenderWeeklyReviewNarrative},
-		{"assistant/weekly_review_meeting", RenderWeeklyReviewMeetingBrief},
 		{"bot/message", RenderBotMessage},
 		{"channel/message", RenderChannelMessage},
 		{"inbox/agent", RenderInboxAgent},
@@ -87,6 +85,10 @@ var identityAdded = []string{
 	"AssistantClaudeMD.SOTAToolSurface", "AssistantClaudeMD.WriteBoundary",
 	"InboxAgent.RichContext",
 	"InboxAgent.ResponseTier", "InboxAgent.ReusedFromChat", "InboxAgent.PreviousTitle", "InboxAgent.RecentChatMatters",
+	"VoiceInstructions.Avatar",
+	// The direct prompt profile renders its own templates (assistant_direct_test.go); off, these render as before.
+	"AssistantClaudeMD.Direct", "AssistantContext.Direct",
+	"VoiceMeeting.WakeNames", "VoiceMeeting.Artifacts",
 }
 
 // identityWords are the strings fillIdentity picks from: the values the prompts branch on, and text that tests escaping.

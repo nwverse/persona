@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/chatexport"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kbcli"
 	"github.com/nwverse/persona/server/internal/modelhttp"
@@ -24,8 +25,11 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/outboxcli"
+	"github.com/nwverse/persona/server/internal/quotacli"
 	"github.com/nwverse/persona/server/internal/recordingcli"
 	"github.com/nwverse/persona/server/internal/selfprofile"
+	"github.com/nwverse/persona/server/internal/settingscli"
+	"github.com/nwverse/persona/server/internal/todocli"
 
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/extension/sourcevalidate"
@@ -56,7 +60,8 @@ func buildInfo() update.Build {
 	return b
 }
 
-var usage = `usage:
+func usageText() string {
+	return `usage:
 ` + nodecmd.LaunchUsage + `
 ` + hubcli.Usage + `
   personad hub tailcat-key  print the built-in manager's tailcat key (created the first time), for "node tailcat init --hub"
@@ -83,32 +88,31 @@ var usage = `usage:
   personad supervise [--manager-only [--hub <hub address>]]
                            the hub and the built-in manager side by side in one container, each started again when it
                            stops (the hub image runs it; docs/operations/docker.md)
-  personad extension …      extensions on the hub's machine: list, install, upgrade, rollback, enable, disable, config,
+` + builtinext.ProgramUsage("personad") + `  personad extension …      extensions on the hub's machine: list, install, upgrade, rollback, enable, disable, config,
                            secret, uninstall, markets (docs/extensions/extensions.md "Command line"; personad extension for the details;
                            also personad ext …, and personad plugin … as before)
 ` + nodecmd.SysmonUsage + `
 ` + outboxcli.Usage + `
+` + todocli.Usage + `
 ` + chatexport.Usage + `
 ` + recordingcli.Usage + `
 ` + agentsend.Usage + `
+` + quotacli.Usage + `
   personad kb put-doc --id <id> --title <title> --body <text>|--body-file <path|-> [options]
                            write a controlled knowledge-base document as the owner through this machine's Persona node
                            (no token; personad kb put-doc -h; docs/assistant/knowledge.md "Command line")
+  personad settings …        list, inspect or change assistant settings and Labs (personad settings -h)
+  personad settings fonts …  inspect, preview or apply shared Web font choices (personad settings fonts -h)
   personad backup create|inspect|verify|restore …
                            verified whole-install backup and staged recovery (personad backup <command> -h)
+  personad profile export …
+                           ` + i18n.T(i18n.Terminal(), "profile-cli.short") + ` (personad profile help)
   personad release manifest|verify|check-next …
                            the publisher's release manifest and checks (scripts/release/publish.sh, docs/operations/hub-update.md "Public publishing")
   personad update-watch <pending>
                            the watchdog the hub starts over its own update (docs/operations/hub-update.md "Updating")
   personad upgrade check   check this build against the local Hub databases (read only)
   personad version [-v]     the version; -v adds the channel and build number`
-
-// usageText is usage with the lines of the built-in modules' programs this build has (internal/builtinext), before
-// the extension commands.
-func usageText() string {
-	const at = "  personad extension …"
-	head, tail, _ := strings.Cut(usage, at)
-	return head + builtinext.ProgramUsage("personad") + at + tail
 }
 
 func isHelpArg(a string) bool {
@@ -141,8 +145,15 @@ func main() {
 		stop()
 		os.Exit(sandbox.Run(os.Args[2:], os.Stderr))
 	}
-	if os.Args[1] == "upgrade" { // a read-only command must also stay clear of the profile writer
+	switch os.Args[1] { // a read-only command must also stay clear of the profile writer
+	case "upgrade":
 		finish(hubcli.Upgrade(ctx, os.Args[2:], os.Stdout))
+		return
+	case "profile":
+		finish(runProfile(ctx, os.Args[2:], os.Stdout))
+		return
+	case "quota":
+		finish(quotacli.Run(ctx, os.Args[2:], os.Stdout))
 		return
 	}
 	selfprofile.Start(os.Args[1]) // only with PERSONA_PROFILE_DIR (docs/operations/profiling.md)
@@ -169,6 +180,8 @@ func main() {
 			break
 		}
 		err = usageError(versionUsage)
+	case "todo":
+		err = todocli.Run(ctx, os.Args[2:], os.Stdin, os.Stdout)
 	case "outbox":
 		err = outboxcli.Run(ctx, os.Args[2:], os.Stdout)
 	case "agent":
@@ -179,6 +192,8 @@ func main() {
 		err = recordingcli.Run(ctx, os.Args[2:], os.Stdout)
 	case "kb": // `personad kb put-doc`: credential-free owner KB write through the local node (internal/kbcli)
 		os.Exit(kbcli.Main(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	case "settings":
+		err = settingscli.Settings(ctx, os.Args[2:], os.Stdout)
 	case "backup":
 		err = backup.Run(ctx, os.Args[2:], os.Stdout, os.Stderr)
 	case "release":
@@ -241,8 +256,15 @@ func main() {
 
 // finish reports how a command ended: a usage mistake with exit 2, -h with 0, any other error fatally.
 func finish(err error) {
+	if errors.Is(err, settingscli.ErrProtected) {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(3)
+	}
 	if errors.Is(err, agentsend.ErrUnconfirmed) || errors.Is(err, hubcli.ErrUpgradeCheck) {
 		os.Exit(1) // the command already printed its result
+	}
+	if errors.Is(err, quotacli.ErrUnavailable) {
+		os.Exit(2) // the command already printed its result
 	}
 	var ue usageError
 	if errors.As(err, &ue) { // a usage mistake: what to type instead, exit 2 like the other usage mistakes

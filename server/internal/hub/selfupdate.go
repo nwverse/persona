@@ -27,7 +27,7 @@ import (
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
-// The hub updating itself to the publisher's release (docs/operations/hub-update.md"Updates"): check the manifest every hour, download and verify, wait until the assistant and every agent are idle, swap the binary (keeping the old
+// The hub updating itself to the publisher's release (docs/operations/hub-update.md"Updating"): check the manifest every hour, download and verify, wait until the assistant and every agent are idle, swap the binary (keeping the old
 // one), restart into the new one, and count it a success only once the machines that were connected are back;
 // otherwise go back to the old binary, by the new process itself or by the old one's watchdog. A build that went
 // back is not tried again automatically. Then the nodes follow, through deploy.go.
@@ -96,6 +96,7 @@ type updateSettings struct {
 	AutoUpdateNodes            *bool          `json:"auto_update_nodes,omitempty"` // nil: use the startup configuration
 	Auto                       *bool          `json:"auto,omitempty"`              // nil: on (the default)
 	AutoNoticeSeen             bool           `json:"auto_notice_seen"`
+	HideUpdateNotice           bool           `json:"hide_update_notice,omitempty"`
 	Bad                        []int64        `json:"bad,omitempty"` // builds that went back: not installed automatically again
 	History                    []updateRecord `json:"history,omitempty"`
 }
@@ -174,7 +175,9 @@ type updater struct {
 	upgradeStatus       *proto.HubUpgradeStatus // immutable snapshot, protected by mu
 	upgradeFor          *update.Published       // the selection the checks belong to
 	upgradeProblem      string                  // localized key for a declared check that could not run
-	controlledBoot      *update.Pending         // set by boot before loading config or opening the database
+	clientConfirmation  *clientConfirmation
+	lastClientNotice    map[clientImpact]struct{}
+	controlledBoot      *update.Pending // set by boot before loading config or opening the database
 	cutoverShutdown     atomic.Pointer[update.Pending]
 	requestCutoverStop  context.CancelFunc
 
@@ -218,12 +221,30 @@ func newUpdater(h *Hub) *updater {
 	transport.Proxy = u.proxyFor
 	if h.slot != nil {
 		u.exec = u.slotExec
+		h.slot.SetIdle(u.canHandoverIdle)
 		u.handover = func(ctx context.Context, target string, build int64) error {
-			return h.slot.Switch(ctx, target, "", hubedge.KindUpdate, build)
+			u.mu.Lock()
+			now := u.now
+			u.mu.Unlock()
+			if now {
+				return h.slot.Switch(ctx, target, "", hubedge.KindUpdate, build)
+			}
+			return h.slot.SwitchIfIdle(ctx, target, "", hubedge.KindUpdate, build)
 		}
 		u.edgeConfirmed = h.slot.Confirmed
 	}
 	return u
+}
+
+// canHandoverIdle answers the edge's last-moment idle recheck before releasing this slot for an update.
+func (u *updater) canHandoverIdle() bool {
+	u.mu.Lock()
+	now := u.now
+	u.mu.Unlock()
+	if now {
+		return true
+	}
+	return len(u.h.updateBusy()) == 0
 }
 
 // slotExec is how a slot (the edge started it, hub_edge.go) runs the binary at path instead of exec'ing it: once it
@@ -589,6 +610,11 @@ func (u *updater) recordRolledBack(ctx context.Context) {
 	if ok, err := update.Load(update.RolledBackPath(u.dir), &rb); err != nil || !ok {
 		return
 	}
+	// Do not report a rollback while the build that failed to roll back is still the one serving; the old build
+	// records it when it actually runs.
+	if rb.ToBuild != 0 && rb.ToBuild == u.h.build.Number {
+		return
+	}
 	if err := u.record(ctx, updateRecord{FromVersion: rb.FromVersion, ToVersion: rb.ToVersion, ToBuild: rb.ToBuild, Started: rb.Started,
 		Ended: rb.At, Result: "rolled_back", Reason: rb.Reason, Auto: rb.Auto, Source: pendingSource(update.Pending{Development: rb.Development}), Commit: pendingCommit(update.Pending{Development: rb.Development}), Backup: rb.Backup}); err != nil {
 		return // Keep the marker until the history and bad-build list have been saved.
@@ -635,7 +661,9 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 				if dbOK {
 					why = su(l, "reason_machines_missing", i18n.Args{"machines": strings.Join(missing, su(l, "list_sep"))})
 				}
-				u.rollback(p, why)
+				if err := u.rollback(p, why); err != nil {
+					u.settleFailedRollback(ctx, p, why, err)
+				}
 				return
 			}
 		}
@@ -820,6 +848,33 @@ func (u *updater) rollback(p update.Pending, reason string) error {
 	return nil
 }
 
+// settleFailedRollback finishes an update whose rollback could not start so the serving build keeps serving, the
+// state settles to failed instead of staying confirming forever, and the owner is told.
+func (u *updater) settleFailedRollback(ctx context.Context, p update.Pending, reason string, rollbackErr error) {
+	if u.edgeConfirmed != nil {
+		u.edgeConfirmed()
+	}
+	l := u.h.userLang()
+	msg := su(l, "rollback_failed", i18n.Args{
+		"to":     p.ToVersion,
+		"from":   p.FromVersion,
+		"reason": reason,
+		"error":  rollbackErr.Error(),
+	})
+	_ = u.record(ctx, updateRecord{
+		FromVersion: p.FromVersion, ToVersion: p.ToVersion, ToBuild: p.ToBuild,
+		Started: p.Started, Ended: time.Now(), Result: "failed", Reason: msg,
+		Auto: p.Auto, Source: pendingSource(p), Commit: pendingCommit(p), Backup: p.Backup,
+	})
+	u.mu.Lock()
+	u.confirmed = true
+	u.setLocked("failed", "", msg)
+	u.mu.Unlock()
+	u.broadcastStatus()
+	u.notify(su(l, "push_failed_title"), msg)
+	u.h.logf("update: %s -> %s rollback failed (%v); staying on %s", p.FromVersion, p.ToVersion, rollbackErr, p.ToVersion)
+}
+
 // updateNodes publishes the confirmed build's packages where Redeploy and standalone Managers can find them. The builds of
 // version from that carry no version file go aside first, whether node updates are on or off: only the release's own
 // builds may pass for the hub's version (#1825; a platform the release does not carry, #12958).
@@ -933,31 +988,33 @@ func (u *updater) setLocked(state, progress, errText string) {
 
 // updateView is GET /api/v1/hub/update.
 type updateView struct {
-	CanCancel       bool                      `json:"can_cancel"`
-	Cancelling      bool                      `json:"cancelling"`
-	SupportsPreview bool                      `json:"supports_preview"`
-	Source          string                    `json:"source"`
-	Development     *developmentView          `json:"development,omitempty"`
-	Backup          *update.DevelopmentBackup `json:"backup,omitempty"`
-	Version         string                    `json:"version"`
-	Build           int64                     `json:"build"`
-	Channel         string                    `json:"channel"`
-	CanUpdate       bool                      `json:"can_update"`
-	Why             string                    `json:"why_not,omitempty"`
-	Latest          *latestView               `json:"latest,omitempty"`
-	State           string                    `json:"state"`
-	Progress        string                    `json:"progress,omitempty"`
-	Busy            []busyItem                `json:"busy"`
-	Error           string                    `json:"error,omitempty"`
-	Auto            bool                      `json:"auto"`
-	AutoUpdateNodes bool                      `json:"auto_update_nodes"`
-	AutoNotice      bool                      `json:"auto_notice"`
-	LastCheck       *time.Time                `json:"last_check,omitempty"`
-	Confirmed       bool                      `json:"confirmed"`
-	Image           *imageView                `json:"image,omitempty"` // a Docker hub's image
+	CanCancel        bool                      `json:"can_cancel"`
+	Cancelling       bool                      `json:"cancelling"`
+	SupportsPreview  bool                      `json:"supports_preview"`
+	Source           string                    `json:"source"`
+	Development      *developmentView          `json:"development,omitempty"`
+	Backup           *update.DevelopmentBackup `json:"backup,omitempty"`
+	Version          string                    `json:"version"`
+	Build            int64                     `json:"build"`
+	Channel          string                    `json:"channel"`
+	CanUpdate        bool                      `json:"can_update"`
+	Why              string                    `json:"why_not,omitempty"`
+	Latest           *latestView               `json:"latest,omitempty"`
+	State            string                    `json:"state"`
+	Progress         string                    `json:"progress,omitempty"`
+	Busy             []busyItem                `json:"busy"`
+	Error            string                    `json:"error,omitempty"`
+	Auto             bool                      `json:"auto"`
+	AutoUpdateNodes  bool                      `json:"auto_update_nodes"`
+	AutoNotice       bool                      `json:"auto_notice"`
+	HideUpdateNotice bool                      `json:"hide_update_notice"`
+	LastCheck        *time.Time                `json:"last_check,omitempty"`
+	Confirmed        bool                      `json:"confirmed"`
+	Image            *imageView                `json:"image,omitempty"` // a Docker hub's image
 
 	DevelopmentProgress *update.DevelopmentProgress `json:"development_progress,omitempty"`
 	Upgrade             *proto.HubUpgradeStatus     `json:"upgrade,omitempty"`
+	ConfirmClientCompat string                      `json:"confirm_client_compat,omitempty"`
 	// Layers is the status of the hub, its managers and its computers, redacted: codes and counts only. The titles and
 	// refs are in GET /api/v1/hub/update/layers/{id} (selfupdate_layers.go).
 	Layers *assistantwire.RedactedUpdateLayers `json:"layers,omitempty"`
@@ -1003,7 +1060,7 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 	v := updateView{SupportsPreview: true, Version: u.h.version, Build: u.h.build.Number, Channel: u.h.build.Channel, CanUpdate: selfUpdates,
 		CanCancel: u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
 		State: u.state, Progress: u.progress, Busy: u.busy, Error: u.errText, Auto: u.settings.auto() && selfUpdates,
-		AutoNotice: selfUpdates && !u.settings.AutoNoticeSeen, Confirmed: u.confirmed,
+		AutoNotice: selfUpdates && !u.settings.AutoNoticeSeen, HideUpdateNotice: u.settings.HideUpdateNotice, Confirmed: u.confirmed,
 		AutoUpdateNodes: u.nodesEnabledLocked(), UpdateURL: source.url, UpdateFrom: source.from, UpdateProxy: proxyShown(source.proxy),
 		Process: u.h.process(time.Now())}
 	if p := u.developmentProgress; p != nil && p.Phase == u.state {
@@ -1064,6 +1121,9 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 			v.Latest.UpdatedAt = r.Development.UpdatedAt
 			v.Latest.BackupID = r.Development.BackupID
 			v.Latest.Newer = u.candidateNewer(r)
+			if v.Latest.Newer && r.Source == "" {
+				v.Latest.Notes = su(l, "compatibility_after_build")
+			}
 			v.Latest.Bad = v.Latest.Bad || slices.Contains(u.settings.DevelopmentBad, r.Development.Commit)
 			if r.Manifest.Ancestors != "" {
 				v.Latest.Held = u.developmentHold(r.Manifest)
@@ -1090,8 +1150,11 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		}
 	}
 	v.Upgrade = u.upgradeStatus
+	if v.CanUpdate {
+		v.ConfirmClientCompat = u.confirmationTokenLocked()
+	}
 	v.State = controlledUpdateState(v.State, v.Upgrade)
-	if u.candidateBlockedLocked(u.release) {
+	if v.Upgrade != nil && v.Upgrade.Attempt == nil && v.Upgrade.Risk == proto.HubUpgradeRiskHardBlock {
 		v.CanUpdate = false
 		v.Error = su(l, "upgrade_checks_blocked")
 		if u.upgradeProblem != "" {

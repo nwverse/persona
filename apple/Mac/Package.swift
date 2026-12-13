@@ -23,13 +23,17 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../Packages/PersonaWire"),
+        .package(path: "../Packages/PersonaNavigationSchedules"),
         .package(path: "../Packages/PersonaModuleAPI"),
         .package(url: "https://github.com/TelegramMessenger/Loom.git", revision: loomRevision),
     ],
     targets: [
         .target(
             name: "PersonaMacKit",
-            dependencies: [.product(name: "PersonaWire", package: "PersonaWire")],
+            dependencies: [
+                .product(name: "PersonaWire", package: "PersonaWire"),
+                .product(name: "PersonaNavigationSchedules", package: "PersonaNavigationSchedules"),
+            ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(

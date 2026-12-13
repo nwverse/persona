@@ -22,10 +22,13 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
+	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/chatsearch"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -148,6 +151,10 @@ func (d *fleetDevs) Has(id string) bool {
 	defer d.mu.Unlock()
 	return d.machines[id] != nil
 }
+
+func (d *fleetDevs) NodeAnnounced(_, capability string) bool {
+	return capability == nodeproto.ParkWatch
+}
 func (d *fleetDevs) SetKeep(map[string][]string) {}
 
 func (d *fleetDevs) CallNode(_ context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
@@ -162,6 +169,8 @@ func (d *fleetDevs) CallNode(_ context.Context, id, method string, params json.R
 	d.mu.Unlock()
 	if call == nil {
 		switch method {
+		case proto.MethodWatchCheck:
+			return json.Marshal(proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("0", 64)})
 		case DeviceSessionsList:
 			d.mu.Lock()
 			list := append([]proto.Session(nil), n.sessions...)
@@ -840,6 +849,140 @@ func (m *fleetMem) SeenTimes(context.Context) (map[[2]string]time.Time, error) {
 }
 
 var _ fleetStore = (*fleetMem)(nil)
+
+// fleetOver is fleetMem with some methods replaced, the shared type of the tests' slow, failing or watched fleet stores
+// (each type that embeds fleetMem costs the test binary a compiled wrapper per method): a func field set runs instead
+// of the method of its name, and passes through by calling the fleetMem itself; a nil one runs fleetMem's own.
+type fleetOver struct {
+	*fleetMem
+	setting            func(ctx context.Context, key string, out any) (bool, error)
+	putSetting         func(ctx context.Context, key string, v any) error
+	insertInteraction  func(ctx context.Context, ix proto.Interaction) error
+	finishInteraction  func(ctx context.Context, id, status string, res *proto.Resolution) error
+	finishOccurrence   func(ctx context.Context, ix proto.Interaction, status string, res *proto.Resolution) (bool, bool, error)
+	interactionOutcome func(ctx context.Context, id string) (string, *proto.Resolution, error)
+	interactionRecord  func(ctx context.Context, id string) (*db.InteractionRecord, error)
+	interactions       func(ctx context.Context, machine, session string, limit int) ([]db.InteractionRecord, error)
+	interactionsPage   func(ctx context.Context, q db.InteractionQuery) (db.InteractionPage, error)
+	allowAlways        func(ctx context.Context, session, tool string, keys []string) error
+	alwaysAllowed      func(ctx context.Context, session string, keys []string) (bool, error)
+	markSeen           func(ctx context.Context, machine, session string, at time.Time) error
+	seenTimes          func(ctx context.Context) (map[[2]string]time.Time, error)
+	createTaskPlan     func(ctx context.Context, p db.TaskPlanRow) error
+	taskPlan           func(ctx context.Context, id string) (*db.TaskPlanRow, error)
+	taskPlans          func(ctx context.Context, conversation string) ([]db.TaskPlanRow, error)
+	taskPlansByID      func(ctx context.Context, ids []string) ([]db.TaskPlanRow, error)
+	updateTaskPlan     func(ctx context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error)
+}
+
+func (o *fleetOver) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if o.setting != nil {
+		return o.setting(ctx, key, out)
+	}
+	return o.fleetMem.Setting(ctx, key, out)
+}
+func (o *fleetOver) PutSetting(ctx context.Context, key string, v any) error {
+	if o.putSetting != nil {
+		return o.putSetting(ctx, key, v)
+	}
+	return o.fleetMem.PutSetting(ctx, key, v)
+}
+func (o *fleetOver) InsertInteraction(ctx context.Context, ix proto.Interaction) error {
+	if o.insertInteraction != nil {
+		return o.insertInteraction(ctx, ix)
+	}
+	return o.fleetMem.InsertInteraction(ctx, ix)
+}
+func (o *fleetOver) FinishInteraction(ctx context.Context, id, status string, res *proto.Resolution) error {
+	if o.finishInteraction != nil {
+		return o.finishInteraction(ctx, id, status, res)
+	}
+	return o.fleetMem.FinishInteraction(ctx, id, status, res)
+}
+func (o *fleetOver) FinishInteractionOccurrence(ctx context.Context, ix proto.Interaction, status string, res *proto.Resolution) (bool, bool, error) {
+	if o.finishOccurrence != nil {
+		return o.finishOccurrence(ctx, ix, status, res)
+	}
+	return o.fleetMem.FinishInteractionOccurrence(ctx, ix, status, res)
+}
+func (o *fleetOver) InteractionOutcome(ctx context.Context, id string) (string, *proto.Resolution, error) {
+	if o.interactionOutcome != nil {
+		return o.interactionOutcome(ctx, id)
+	}
+	return o.fleetMem.InteractionOutcome(ctx, id)
+}
+func (o *fleetOver) InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error) {
+	if o.interactionRecord != nil {
+		return o.interactionRecord(ctx, id)
+	}
+	return o.fleetMem.InteractionRecord(ctx, id)
+}
+func (o *fleetOver) Interactions(ctx context.Context, machine, session string, limit int) ([]db.InteractionRecord, error) {
+	if o.interactions != nil {
+		return o.interactions(ctx, machine, session, limit)
+	}
+	return o.fleetMem.Interactions(ctx, machine, session, limit)
+}
+func (o *fleetOver) InteractionsPage(ctx context.Context, q db.InteractionQuery) (db.InteractionPage, error) {
+	if o.interactionsPage != nil {
+		return o.interactionsPage(ctx, q)
+	}
+	return o.fleetMem.InteractionsPage(ctx, q)
+}
+func (o *fleetOver) AllowAlways(ctx context.Context, session, tool string, keys []string) error {
+	if o.allowAlways != nil {
+		return o.allowAlways(ctx, session, tool, keys)
+	}
+	return o.fleetMem.AllowAlways(ctx, session, tool, keys)
+}
+func (o *fleetOver) AlwaysAllowed(ctx context.Context, session string, keys []string) (bool, error) {
+	if o.alwaysAllowed != nil {
+		return o.alwaysAllowed(ctx, session, keys)
+	}
+	return o.fleetMem.AlwaysAllowed(ctx, session, keys)
+}
+func (o *fleetOver) MarkSeen(ctx context.Context, machine, session string, at time.Time) error {
+	if o.markSeen != nil {
+		return o.markSeen(ctx, machine, session, at)
+	}
+	return o.fleetMem.MarkSeen(ctx, machine, session, at)
+}
+func (o *fleetOver) SeenTimes(ctx context.Context) (map[[2]string]time.Time, error) {
+	if o.seenTimes != nil {
+		return o.seenTimes(ctx)
+	}
+	return o.fleetMem.SeenTimes(ctx)
+}
+func (o *fleetOver) CreateTaskPlan(ctx context.Context, p db.TaskPlanRow) error {
+	if o.createTaskPlan != nil {
+		return o.createTaskPlan(ctx, p)
+	}
+	return o.fleetMem.CreateTaskPlan(ctx, p)
+}
+func (o *fleetOver) TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error) {
+	if o.taskPlan != nil {
+		return o.taskPlan(ctx, id)
+	}
+	return o.fleetMem.TaskPlan(ctx, id)
+}
+func (o *fleetOver) TaskPlans(ctx context.Context, conversation string) ([]db.TaskPlanRow, error) {
+	if o.taskPlans != nil {
+		return o.taskPlans(ctx, conversation)
+	}
+	return o.fleetMem.TaskPlans(ctx, conversation)
+}
+func (o *fleetOver) TaskPlansByID(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	if o.taskPlansByID != nil {
+		return o.taskPlansByID(ctx, ids)
+	}
+	return o.fleetMem.TaskPlansByID(ctx, ids)
+}
+func (o *fleetOver) UpdateTaskPlan(ctx context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
+	if o.updateTaskPlan != nil {
+		return o.updateTaskPlan(ctx, id, from, to, tasks, at)
+	}
+	return o.fleetMem.UpdateTaskPlan(ctx, id, from, to, tasks, at)
+}
 
 // fleetTest is a manager with the fleet on: s, its devices d, its hub f, its store st.
 type fleetTest struct {
@@ -3083,6 +3226,48 @@ func (r *restoreMem) ResumableInteractions(context.Context) ([]proto.Interaction
 	return out, nil
 }
 
+// restoreOver is restoreMem with some methods replaced, as fleetOver is fleetMem: a func field set runs instead of the
+// method of its name, a nil one runs restoreMem's own.
+type restoreOver struct {
+	*restoreMem
+	expireStale       func(ctx context.Context) ([]proto.Interaction, []proto.Interaction, error)
+	setting           func(ctx context.Context, key string, out any) (bool, error)
+	finishInteraction func(ctx context.Context, id, status string, res *proto.Resolution) error
+	finishOccurrence  func(ctx context.Context, ix proto.Interaction, status string, res *proto.Resolution) (bool, bool, error)
+	interactionRecord func(ctx context.Context, id string) (*db.InteractionRecord, error)
+}
+
+func (o *restoreOver) ExpireStaleInteractions(ctx context.Context) ([]proto.Interaction, []proto.Interaction, error) {
+	if o.expireStale != nil {
+		return o.expireStale(ctx)
+	}
+	return o.restoreMem.ExpireStaleInteractions(ctx)
+}
+func (o *restoreOver) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if o.setting != nil {
+		return o.setting(ctx, key, out)
+	}
+	return o.restoreMem.Setting(ctx, key, out)
+}
+func (o *restoreOver) FinishInteraction(ctx context.Context, id, status string, res *proto.Resolution) error {
+	if o.finishInteraction != nil {
+		return o.finishInteraction(ctx, id, status, res)
+	}
+	return o.restoreMem.FinishInteraction(ctx, id, status, res)
+}
+func (o *restoreOver) FinishInteractionOccurrence(ctx context.Context, ix proto.Interaction, status string, res *proto.Resolution) (bool, bool, error) {
+	if o.finishOccurrence != nil {
+		return o.finishOccurrence(ctx, ix, status, res)
+	}
+	return o.restoreMem.FinishInteractionOccurrence(ctx, ix, status, res)
+}
+func (o *restoreOver) InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error) {
+	if o.interactionRecord != nil {
+		return o.interactionRecord(ctx, id)
+	}
+	return o.restoreMem.InteractionRecord(ctx, id)
+}
+
 // slowEndMem holds the first interaction outcome write until release is closed, so a test can act inside it.
 type slowEndMem struct {
 	*fleetMem
@@ -3768,19 +3953,7 @@ func (s *logicalRouteMemStore) routePending(id string) (bool, bool) {
 // use, and an observer connection to it.
 func openObservedTestDB(t *testing.T, opts ...db.OpenOption) (*db.DB, *pgx.Conn, string) {
 	t.Helper()
-	ctx, url := t.Context(), newMigratedDatabase(t, db.ManagerSet)
-	allOpts := append([]db.OpenOption{db.WithStrictReentrant(), db.WithLogf(t.Logf)}, opts...)
-	database, err := db.Open(ctx, url, db.ManagerSet, allOpts...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	obs, err := pgx.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = obs.Close(context.Background()) })
-	return database, obs, url
+	return pooltest.OpenObserved(t, newMigratedDatabase(t, db.ManagerSet), opts...)
 }
 
 func countIdleInTx(t *testing.T, ctx context.Context, obs *pgx.Conn, pids []int32) int {
@@ -4692,7 +4865,7 @@ func parkFor(t *testing.T, s *Service, id, what, on, until string) {
 		case parkExternalEvent:
 			kind, target, sourceURL, wake = "external_event", "the upstream release", "https://example.com/releases/next", "The upstream release is published"
 		case parkDate:
-			kind, target, wake = "date", "the agreed date", "The recorded date arrives"
+			kind, target, sourceURL, wake = "date", "the agreed date", "https://example.com/events/agreed-window", "The recorded date arrives"
 			at, err := parseParkUntil(until, time.Now())
 			if err != nil {
 				t.Fatal(err)
@@ -4796,7 +4969,7 @@ func testParkEvidence(kind, target, sourceURL, wake string) map[string]any {
 		evidence["url"], evidence["ready"] = sourceURL, true
 		evidence["contact"] = map[string]any{"channel": "GitHub review request", "url": "https://example.com/messages/43", "sender": "task supervisor",
 			"sent_at": time.Now().Add(-time.Minute).UTC().Format(time.RFC3339), "request": "Please review and merge this ready change.", "status": "sent"}
-	case "external_event":
+	case "external_event", "date":
 		evidence["url"] = sourceURL
 	}
 	return evidence
@@ -4902,6 +5075,11 @@ func spaceA2ACall(t *testing.T, s *Service, from a2aRef, tool string, args map[s
 }
 
 func processMemA2A(t *testing.T, s *Service, st *memA2AStore, cfg assistantwire.A2AConfig, id string) *a2aTask {
+	t.Helper()
+	return a2aProcessOne(t, s, st, cfg, id)
+}
+
+func a2aProcessOne(t *testing.T, s *Service, st a2aStore, cfg assistantwire.A2AConfig, id string) *a2aTask {
 	t.Helper()
 	ctx := t.Context()
 	task, err := decodeA2A(st.A2AGet(ctx, id))
@@ -5253,4 +5431,78 @@ func (st *failTodoLoadStore) ListTodos(ctx context.Context) ([]db.TodoRow, error
 		}
 	}
 	return nil, errors.New("the todo book is unavailable")
+}
+
+// parkEvidenceArgs uses the public tool's JSON contract so these tests still
+// compile against the pre-change production code. It lives in the untagged
+// fleet testkit because both fleet- and channels_ext-shard tests reference it.
+func parkEvidenceArgs(kind string) map[string]any {
+	e := map[string]any{"kind": kind, "next_actor": "external", "target": "reviewer-a", "wake": "The named reviewer replies in the linked thread"}
+	a := map[string]any{"verdict": "parked", "reason": "The requested review is outside the Agent's control",
+		"waiting_on": "someone_else", "until": "3d", "evidence": e}
+	switch kind {
+	case "person_reply", "merge_review":
+		e["contact"] = map[string]any{"channel": "project discussion", "url": "https://example.org/messages/request-1",
+			"sender": "requester-a", "sent_at": time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano),
+			"request": "Please review the ready change and reply in this thread", "status": "sent"}
+		if kind == "merge_review" {
+			e["ready"], e["url"] = true, "https://github.com/example/project/pull/42"
+		}
+	case "external_event":
+		a["waiting_on"] = "external_event"
+		e["target"], e["url"], e["wake"] = "upstream check run 42", "https://example.org/checks/42", "The bound check run completes"
+	case "date":
+		a["waiting_on"], a["until"] = "date", time.Now().UTC().Add(72*time.Hour).Format(time.RFC3339Nano)
+		e["target"], e["url"], e["wake"] = "the announced application window", "https://example.org/announcements/applications", "The recorded opening date arrives"
+	}
+	return a
+}
+
+// resourceDefinitionsKey and resourceMirrorKey are the shared resources' settings of the definitions and of a
+// resource's mirror, which orchestration_policy_test.go seeds (internal/assistant/sharedresources' test hooks).
+const resourceDefinitionsKey = sharedresources.DefinitionsSettingKey
+
+func resourceMirrorKey(id string) string { return sharedresources.MirrorSettingKey(id) }
+
+func stringOf(v any) string { s, _ := v.(string); return s }
+
+func (ft *fleetTest) watchAttribution(id string, first error, want int) {
+	ft.s.fleet.mu.Lock()
+	p := ft.s.fleet.interactions[id]
+	ft.s.fleet.mu.Unlock()
+	attempts := 0
+	ft.f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
+		}
+		if m["steer"] != true || !cardreceipt.IsAttribution(proto.Item{Role: "user", Kind: proto.KindText, Text: stringOf(m["text"])}) {
+			return nil, nil
+		}
+		attempts++
+		if p.codex {
+			if _, ok := ft.s.pendingIx(id); ok {
+				ft.t.Error("attributed before settlement")
+			}
+		} else {
+			released := false
+			select {
+			case <-p.resolved:
+				released = true
+			default:
+			}
+			if released != (attempts > 1) {
+				ft.t.Errorf("attempt %d, released=%v", attempts, released)
+			}
+		}
+		if attempts == 1 {
+			return nil, first
+		}
+		return map[string]any{}, nil
+	})
+	ft.t.Cleanup(func() {
+		if attempts != want {
+			ft.t.Errorf("attribution attempts=%d want %d", attempts, want)
+		}
+	})
 }

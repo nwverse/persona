@@ -126,6 +126,7 @@ func TestTriageInheritanceUpgradeCommitsProfilesRollbacksAndMarkerTogether(t *te
 	host.hello.Models.AI = ai.Config{API: "responses", BaseURL: "https://global.example.invalid", APIKeyFile: "global-key", Model: "old-model", ReasoningEffort: "low"}
 	s := newServiceOn(t, host, d)
 	sparse := assistantwire.ModelBinding{Model: "user-model"}
+	putLaunchers(t, s, apiProviderL1(t, s, "background", "messages"))
 	background := assistantwire.ModelBinding{Provider: "launcher.background", Model: "background-model"}
 	selected := assistantwire.ModelBinding{Provider: "legacy.triage", Model: sparse.Model, Effort: "low"}
 	profiles := ModelProfiles{Revision: 7, Profiles: []ModelProfile{

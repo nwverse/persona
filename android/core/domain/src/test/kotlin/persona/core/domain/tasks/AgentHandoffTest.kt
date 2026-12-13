@@ -82,7 +82,8 @@ class AgentHandoffTest {
         )
         assertEquals("launcher missing", broken.single().failure)
         assertEquals(false, broken.single().ended)
-        val removed = taskHandoffs(null, PlannedHandoff("plan/1", "Removed task", todoId = "removed"), HandoffWake.Created, mapOf(plan.id to plan), loaded = true)
+        val removed = taskHandoffs(null, PlannedHandoff("plan/1", "Removed task", todoId = "removed"), HandoffWake.Created, mapOf(plan.id to plan), loaded = true,
+            sync = HandoffTodoSync(loaded = true, legacyRefetchDone = true, legacyElapsedMs = HANDOFF_TODO_LEGACY_GRACE_MS))
         assertEquals(true, removed.single().ended)
         assertNull(removed.single().todoId)
         assertEquals("Removed task", removed.single().title)
@@ -106,6 +107,26 @@ class AgentHandoffTest {
         val cards = taskHandoffs(todo(doneAt = at), null, HandoffWake.Created, emptyMap())
         assertEquals(true, cards.single().ended)
         assertEquals("task", cards.single().todoId)
+    }
+
+    @Test fun theCurrentTodoCanClearAPlanPrerequisiteWait() {
+        val planned = PlannedHandoff("plan/0", "Send report", todoId = "task",
+            prerequisiteWait = PrerequisiteWait(listOf("Write report")))
+        val pending = taskHandoffs(null, planned, HandoffWake.Created, emptyMap(), loaded = false).single()
+        assertEquals(listOf("Write report"), pending.prerequisiteWait?.titles)
+
+        val current = todo().copy(prerequisites = emptyList())
+        val cleared = taskHandoffs(current, planned, HandoffWake.Created, emptyMap()).single()
+        assertNull(cleared.prerequisiteWait)
+    }
+
+    @Test fun olderHubsUseLoadedOpenPrerequisitesAndKeepUnknownBlockersUnnamed() {
+        val oldTask = todo().copy(after = listOf("open", "complete"), prerequisiteBlockers = listOf("unloaded"))
+        val open = todo("open", "Write report")
+        val complete = todo("complete", "Read notes", doneAt = at)
+        assertEquals(listOf("Write report"), oldTask.prerequisiteWait(mapOf(open.id to open, complete.id to complete))?.titles)
+        assertEquals(emptyList<String>(), oldTask.prerequisiteWait(mapOf(complete.id to complete))?.titles)
+        assertNull(oldTask.copy(prerequisiteBlockers = null).prerequisiteWait(mapOf(open.id to open.copy(doneAt = at))))
     }
 
     @Test fun aShortIdKeepsALongOneToCindyShape() {

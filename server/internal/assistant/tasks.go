@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -253,6 +254,8 @@ type PlanTask struct {
 	// start_error_code / start_error_args), for a card to offer its remedy (#1642). ErrorArgs' launcher is the launcher
 	// that start ran, added by the hub when the refusal does not name it, also with no code (ranLauncher, #10365).
 	TodoID string `json:"todo_id,omitempty"`
+	// TodoWriteSeq is the to-do write high-water mark when this task acquired TodoID. Hub-owned and optional for old rows.
+	TodoWriteSeq uint64 `json:"todo_write_seq,omitempty"`
 	// CoveredBy and Skipped record when a planned task was skipped or automatically reconciled because existing work
 	// already covered it. Both are hub-owned; incoming tool arguments clear them.
 	CoveredBy *assistantwire.PlanTaskCoveredBy `json:"covered_by,omitempty"`
@@ -311,6 +314,9 @@ type PlanTask struct {
 	rememberKind bool
 	// task_spawn preserves the caller's mode instead of applying a fresh task's Claude-family permission default.
 	preservePermission bool
+	// spawnedSubagent marks a worker-spawned child session (task_spawn): never serialized, and suppresses
+	// parent-feed startup notices that belong only to primary task starts.
+	spawnedSubagent bool
 	// freshRerun is set only by the owner handoff route after resolving the task's original request.
 	freshRerun bool
 	// handoffLauncherSwitch marks a continuation whose launcher or agent kind changed (not only machine);
@@ -508,6 +514,9 @@ type tasksState struct {
 	// (todo_id, takeTodoForTask: taking). A message on the card that would start another waits for that one and goes
 	// to the agent it started (routeAfterStart).
 	retrying map[string]*taskStart
+	// starting: the agent_start calls on their way, for the duplicate hints of other conversations' starts
+	// (startDuplicates); under its own lock.
+	starting duphints.Starts
 	// taking: the start a plan taking a to-do over claimed, by to-do, ended with its reusing hold (releaseTakenTodo).
 	taking map[string]*taskStart
 	// outcomes: the completions whose outcome was recorded (todo_outcome.go, outcomeKey).
@@ -803,6 +812,9 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 		return FeedItem{}, true, nil
 	}
 	it = FeedItem{ID: id, Conversation: conversation, At: at.UTC(), Kind: kind, Ref: ref}
+	if kind == feedTask || kind == feedPlan {
+		it.TodoWriteSeq = s.trevision.writes.Load()
+	}
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
@@ -942,7 +954,7 @@ func (s *Service) rawFeed(ctx context.Context, conversation string, since time.T
 			return nil, err
 		}
 		for _, r := range rows {
-			items = append(items, FeedItem(r))
+			items = append(items, feedwindow.FeedItemOfRow(r))
 		}
 	}
 	return items, nil
@@ -1293,7 +1305,7 @@ func (s *Service) aliasTaskWorktreeStatus(machine, srcDir, aliasDir string) {
 func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 	dir := taskRunDir(*t)
 	t.Repo, t.repoOf = "", t.Machine+"\x00"+proto.NodeClean(dir)
-	if t.scratchWorkspace() {
+	if t.scratchWorkspace() || t.spaceWorkspace() {
 		return
 	}
 	st := t.cwdStatus
@@ -1480,7 +1492,7 @@ func (s *Service) taskRoutes() {
 			s.writePlanStartErr(w, r, err)
 			return
 		}
-		s.recordSecondOpinionPlanOutcome(ctx, p, modapi.SecondOpinionActionApprovedAsIs)
+		s.recordSecondOpinionPlanOutcome(ctx, p, assistantwire.SecondOpinionActionApprovedAsIs)
 		out := map[string]any{"plan": s.planWithSpace(r.Context(), p)}
 		if p.State == planDismissed && p.Resolution == planResolutionCovered {
 			out["auto_covered"] = true
@@ -1508,7 +1520,7 @@ func (s *Service) taskRoutes() {
 			planErr(w, err)
 			return
 		}
-		s.recordSecondOpinionPlanOutcome(r.Context(), p, modapi.SecondOpinionActionRejected)
+		s.recordSecondOpinionPlanOutcome(r.Context(), p, assistantwire.SecondOpinionActionRejected)
 		apierr.WriteJSON(w, map[string]any{"plan": s.planWithSpace(r.Context(), p)})
 	})
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/retry", assistantwire.RouteTaskRetry, func(w http.ResponseWriter, r *http.Request) {

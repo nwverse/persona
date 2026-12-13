@@ -81,10 +81,7 @@ func (s *Service) retireModelLedPolicy(ctx context.Context) {
 	if !moved || err != nil {
 		return
 	}
-	b.mu.Lock()
-	b.at = time.Time{} // read them again
-	b.gen++
-	b.mu.Unlock()
+	b.profile.Invalidate(nil)
 	b.modelLedRetired.Store(true)
 	s.logf("assistant: settings: orchestration_policy model_led was retired; it is guided now")
 }
@@ -265,7 +262,7 @@ func (s *Service) tryAutonomousAgentCard(ctx context.Context, ix proto.Interacti
 }
 
 func (s *Service) tryAutonomousPhoneWrite(ctx context.Context, machine, session, name string, args json.RawMessage) (*autonomyPlanAudit, bool) {
-	if !autonomy.IsPhoneWriteTool(name) {
+	if !autonomy.IsPhoneWriteTool(name) || s.isRoom(session) {
 		return nil, false
 	}
 	caller := s.autonomousCaller(ctx, machine, session)
@@ -535,6 +532,12 @@ func (s *Service) setMaxReworkRounds(ctx context.Context, raw json.RawMessage) (
 
 func prioritizeOwnerRequestsOf(v Settings) bool {
 	return v.PrioritizeOwnerRequests != nil && *v.PrioritizeOwnerRequests
+}
+
+// coveredByTaskOn reports whether the opt-in covered-by relation (#31238) is enabled. Nil/false keeps the historical
+// follow-up and internal-date-park behavior exactly.
+func coveredByTaskOn(v Settings) bool {
+	return v.CoveredByTask != nil && *v.CoveredByTask
 }
 
 func (s *Service) verifiedOwnerRequestTurn(ctx context.Context, machine, session string) bool {

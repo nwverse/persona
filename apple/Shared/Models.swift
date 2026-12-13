@@ -821,6 +821,13 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
     /// has an Allow Everything (`StartModes.listed`). Nil for Claude Code's launchers, which take its five, for the
     /// others, which take none, and from an older computer.
     var permissionModes: [String]? = nil
+    /// Agy launchers the node tracks by profile: which Antigravity account/profile this launcher runs under, if any.
+    /// Older nodes and non-Agy launchers leave this out; a bare "agy" launcher also has no profile id.
+    var profileID: String? = nil
+    /// Where this Agy launcher keeps its OAuth credentials ("file" or "keychain"); nil from older nodes.
+    var isolationMode: String? = nil
+    /// Running Agy sessions this launcher has (quota consumption, health records, cross-account gating); nil from older nodes.
+    var activeSessions: Int? = nil
     var id: String { name }
     /// What the pickers show: its display name, the built-in CLI's name on older hubs, or its startup name.
     var title: String {
@@ -892,6 +899,9 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
         case promptOptional = "prompt_optional"
         case runHere = "run_here"
         case permissionModes = "permission_modes"
+        case profileID = "profile_id"
+        case isolationMode = "isolation_mode"
+        case activeSessions = "active_sessions"
     }
 }
 
@@ -913,6 +923,9 @@ nonisolated extension Launcher {
         source = try c.decodeIfPresent(String.self, forKey: .source)
         runHere = try c.decodeIfPresent(Bool.self, forKey: .runHere)
         permissionModes = (try? c.decodeIfPresent([String].self, forKey: .permissionModes)) ?? nil
+        profileID = try c.decodeIfPresent(String.self, forKey: .profileID)
+        isolationMode = try c.decodeIfPresent(String.self, forKey: .isolationMode)
+        activeSessions = try c.decodeIfPresent(Int.self, forKey: .activeSessions)
     }
 }
 
@@ -1305,16 +1318,20 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
     var effortModels: [String: String]? = nil
     /// Default planner/executor role models reported for Antigravity Orchestrator catalog entries.
     var orchestrator: OrchestratorSpec? = nil
+    /// The model's native context window in tokens, as the upstream catalog row says it. 0 or nil: unknown
+    /// (older runtimes and some gateways leave this out; Claude Code defaults to 200K when unknown).
+    var contextWindow: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, name, description, resolved, efforts, custom, aliases, orchestrator
         case isDefault = "default", defaultEffort = "default_effort", effortOptions = "effort_options", effortModels = "effort_models"
+        case contextWindow = "context_window"
     }
 
     init(id: String, name: String, description: String? = nil, resolved: String? = nil, isDefault: Bool = false,
          efforts: [String]? = nil, defaultEffort: String? = nil, custom: Bool = false, aliases: [String]? = nil,
          effortModels: [String: String]? = nil, orchestrator: OrchestratorSpec? = nil,
-         effortOptions: [ModelEffortOption]? = nil) {
+         effortOptions: [ModelEffortOption]? = nil, contextWindow: Int? = nil) {
         self.id = id
         self.name = name
         self.description = description
@@ -1327,6 +1344,7 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         self.aliases = aliases
         self.effortModels = effortModels
         self.orchestrator = orchestrator
+        self.contextWindow = contextWindow
     }
 
     init(from decoder: Decoder) throws {
@@ -1343,6 +1361,7 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         aliases = try c.decodeIfPresent([String].self, forKey: .aliases)
         effortModels = try c.decodeIfPresent([String: String].self, forKey: .effortModels)
         orchestrator = try c.decodeIfPresent(OrchestratorSpec.self, forKey: .orchestrator)
+        contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
     }
 
     /// Selectable effort IDs: server-supplied `effortOptions` verbatim when present, else `efforts`.
@@ -2824,6 +2843,12 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
 nonisolated struct WorkState: Codable, Hashable, Sendable {
     /// working / blocked / done.
     var phase: String
+    /// Unified child-work counts (#29846): managed todos, native subagents, workflows and child sessions.
+    /// A counts-only object from a newer hub keeps an empty `phase`.
+    var running: Int? = nil
+    var needsYou: Int? = nil
+    var failed: Int? = nil
+    var doneRecent: Int? = nil
     /// What a blocked one waits on: user (a decision), agent, external (a deploy, CI, a time), transient (a model error).
     var on: String? = nil
     /// One line for the lists: what it waits for, or what it concluded.
@@ -2850,12 +2875,18 @@ nonisolated struct WorkState: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case phase, on, line, wait, then, attempts, max, deferred, agent, artifacts, closeout
+        case running, failed
+        case needsYou = "needs_you", doneRecent = "done_recent"
         case wakeAt = "wake_at", resetsAt = "resets_at", justFinished = "just_finished"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         phase = try c.decode(String.self, forKey: .phase)
+        running = try c.decodeIfPresent(Int.self, forKey: .running)
+        needsYou = try c.decodeIfPresent(Int.self, forKey: .needsYou)
+        failed = try c.decodeIfPresent(Int.self, forKey: .failed)
+        doneRecent = try c.decodeIfPresent(Int.self, forKey: .doneRecent)
         on = try c.decodeIfPresent(String.self, forKey: .on)
         line = try c.decodeIfPresent(String.self, forKey: .line)
         wait = try c.decodeIfPresent(String.self, forKey: .wait)
@@ -3588,6 +3619,10 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
     /// The task lists the run's calls left (docs/protocol/protocol.md「Folded work」 `fold.tasks`), in order: the chat's plan
     /// while its TodoWrite is folded away (`ChatPlan.latest`, #5602).
     var tasks: [FoldTasks]? = nil
+    /// The full plan as of the last result in the fold that changed it.
+    var planSnapshot: PlanSnapshot? = nil
+    /// The earlier start to fetch when an overlapping, shorter fold was replaced by this plan-bearing fold.
+    var retainedFromSeq: Int? = nil
     /// The hub proved this supervision round is user-visible, even while its visibility tools are folded away.
     var supervisionUser: Bool? = nil
     /// The files the run's successful edits changed (docs/protocol/protocol.md「Folded work」 `fold.changes`):
@@ -3603,6 +3638,8 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case items, tools, thoughts, until, images, tasks, changes, usage, botmux, calls
         case toolViews = "tool_views"
+        case planSnapshot = "plan_snapshot"
+        case retainedFromSeq = "retained_from_seq"
         case supervisionUser = "supervision_user"
         case throughSeq = "through_seq", throughID = "through_id"
     }
@@ -3610,7 +3647,7 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
     init(items: Int, tools: Int, thoughts: Int, until: Date? = nil, throughSeq: Int, throughID: String,
          images: [FoldImage]? = nil, tasks: [FoldTasks]? = nil, supervisionUser: Bool? = nil,
          changes: [FoldChange]? = nil, usage: [TokenUsage]? = nil, toolViews: [FoldToolView]? = nil,
-         botmux: [BotmuxMessage]? = nil) {
+         botmux: [BotmuxMessage]? = nil, planSnapshot: PlanSnapshot? = nil) {
         self.items = items
         self.tools = tools
         self.thoughts = thoughts
@@ -3619,6 +3656,7 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
         self.throughID = throughID
         self.images = images
         self.tasks = tasks
+        self.planSnapshot = planSnapshot
         self.supervisionUser = supervisionUser
         self.changes = changes
         self.usage = usage
@@ -3637,6 +3675,8 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
         throughID = (try? c.decodeIfPresent(String.self, forKey: .throughID)) ?? ""
         images = try? c.decodeIfPresent([FoldImage].self, forKey: .images)
         tasks = try? c.decodeIfPresent([FoldTasks].self, forKey: .tasks)
+        planSnapshot = try c.decodeIfPresent(PlanSnapshot.self, forKey: .planSnapshot)
+        retainedFromSeq = try c.decodeIfPresent(Int.self, forKey: .retainedFromSeq)
         supervisionUser = try? c.decodeIfPresent(Bool.self, forKey: .supervisionUser)
         changes = try? c.decodeIfPresent([FoldChange].self, forKey: .changes)
         usage = try? c.decodeIfPresent([TokenUsage].self, forKey: .usage)
@@ -3654,6 +3694,8 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
         try c.encode(throughID, forKey: .throughID)
         try c.encodeIfPresent(images, forKey: .images)
         try c.encodeIfPresent(tasks, forKey: .tasks)
+        try c.encodeIfPresent(planSnapshot, forKey: .planSnapshot)
+        try c.encodeIfPresent(retainedFromSeq, forKey: .retainedFromSeq)
         try c.encodeIfPresent(supervisionUser, forKey: .supervisionUser)
         try c.encodeIfPresent(changes, forKey: .changes)
         try c.encodeIfPresent(usage, forKey: .usage)
@@ -3903,6 +3945,8 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var source: JSONValue? = nil
     /// kind == .toolResult: what the call came to. Nil from older nodes.
     var outcome: ToolOutcome? = nil
+    /// The full plan as of this tool result, when the call changed it.
+    var planSnapshot: PlanSnapshot? = nil
     /// kind == .notice: an upstream refusal, drawn as a line of its own after the exchange (#4489, `RefusalNotice`).
     var modelRefusal: ModelRefusal? = nil
     /// Text belonging to the work summary, including when the node sends it unfolded.
@@ -3940,6 +3984,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
              clientMsgID = "client_msg_id", supervisionUser = "supervision_user"
         case toolViews = "tool_views"
+        case planSnapshot = "plan_snapshot"
         case beforeCompact = "before_compact", retiredSegment = "retired_segment", branchGroup = "branch_group", branchRef = "branch_ref"
     }
 

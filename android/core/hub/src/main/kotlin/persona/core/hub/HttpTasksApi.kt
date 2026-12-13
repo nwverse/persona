@@ -75,6 +75,7 @@ import persona.core.contracts.generated.ExtensionViewChangedError
 private const val START_ANSWER_READ_TIMEOUT_SECONDS = 30L
 private const val TODO_REVISION_FEATURE = "todo_revision"
 private const val TODO_REVISION_HEADER = "X-Persona-Todos-Revision"
+private const val TODO_WRITE_SEQ_HEADER = "X-Persona-Todo-Write-Seq"
 private const val TODO_CLOSED_LIMIT = "50"
 private const val MAX_TODO_IMAGE_DOWNLOAD_BYTES = 8L * 1024L * 1024L
 private const val OP_ID_HEADER = "X-Persona-Op-Id"
@@ -158,8 +159,8 @@ class HttpTasksApi internal constructor(
     }
 
     private sealed interface StreamGetResult<out T> {
-        data class NotModified(val revision: String?, val etag: String?) : StreamGetResult<Nothing>
-        data class Ok<T>(val value: T, val revision: String?, val etag: String?) : StreamGetResult<T>
+        data class NotModified(val revision: String?, val etag: String?, val writeSeq: Long? = null) : StreamGetResult<Nothing>
+        data class Ok<T>(val value: T, val revision: String?, val etag: String?, val writeSeq: Long? = null) : StreamGetResult<T>
     }
 
     /**
@@ -184,12 +185,13 @@ class HttpTasksApi internal constructor(
             )
             requestWithOptions(path, "GET", null, options).use { response ->
                 val revision = response.header(TODO_REVISION_HEADER)?.takeIf(String::isNotBlank)
+                val writeSeq = response.header(TODO_WRITE_SEQ_HEADER)?.toLongOrNull()
                 val etag = response.header("ETag")?.takeIf(String::isNotBlank)
                 if (response.code == 304 && ifNoneMatch != null) {
-                    return@withPermit StreamGetResult.NotModified(revision, etag)
+                    return@withPermit StreamGetResult.NotModified(revision, etag, writeSeq)
                 }
                 if (!response.isSuccessful) throw HubFailure.from(response)
-                StreamGetResult.Ok(decodeStream(response, deserializer, empty), revision, etag)
+                StreamGetResult.Ok(decodeStream(response, deserializer, empty), revision, etag, writeSeq)
             }
         }
     }
@@ -204,7 +206,7 @@ class HttpTasksApi internal constructor(
         is StreamGetResult.NotModified -> error("Unexpected 304 without If-None-Match")
     }
 
-    private suspend fun isTodoRevisionCurrent(revision: String): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun isTodoRevisionCurrent(revision: String): Pair<Boolean, Long?> = withContext(Dispatchers.IO) {
         try {
             requestWithOptions(
                 path("todos", "revision"),
@@ -215,14 +217,16 @@ class HttpTasksApi internal constructor(
                     buffered = false,
                     allowNotModified = true,
                 ),
-            ).use { it.code == 304 }
+            ).use {
+                (it.code == 304) to it.header(TODO_WRITE_SEQ_HEADER)?.toLongOrNull()
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: HubFailure) {
             if (failure.kind == HubError.PairingExpired) throw failure
-            false
+            false to null
         } catch (_: Exception) {
-            false
+            false to null
         }
     }
 
@@ -298,8 +302,12 @@ class HttpTasksApi internal constructor(
             closedNextCursor?.takeIf { closedHasMore != false && it.isNotBlank() }
                 ?.let { TodoHistoryCursor(null, it) },
         )
-        return TodoListSnapshot(todos, counts, sharedBlockers.orEmpty(), cursors)
+        return TodoListSnapshot(todos, counts, sharedBlockers.orEmpty(), cursors, todoWriteSeq)
     }
+
+    /** Preserve snapshot identity on an unchanged 304 for callers and [todoList]'s cache check. */
+    private fun TodoListSnapshot.withWriteSeq(seq: Long?): TodoListSnapshot =
+        if (seq == null || seq == todoWriteSeq) this else copy(todoWriteSeq = seq)
 
     private suspend fun fetchTodosStreaming(cached: CachedTodoList?, supportsRevision: Boolean): CachedTodoList {
         suspend fun fetch(bounded: Boolean): CachedTodoList {
@@ -314,12 +322,15 @@ class HttpTasksApi internal constructor(
                     val previous = requireNotNull(sameRead)
                     // An answer with no revision may be partial or have raced an update. Its ETag still applies.
                     previous.copy(
+                        snapshot = previous.snapshot.withWriteSeq(result.writeSeq),
                         revision = result.revision.takeIf { supportsRevision },
                         etag = result.etag ?: previous.etag,
                     )
                 }
                 is StreamGetResult.Ok -> CachedTodoList(
-                    snapshot = result.value.snapshot(),
+                    snapshot = result.value.snapshot().copy(
+                        todoWriteSeq = result.writeSeq ?: result.value.todoWriteSeq,
+                    ),
                     bounded = bounded,
                     revision = result.revision.takeIf { supportsRevision },
                     etag = result.etag,
@@ -347,8 +358,13 @@ class HttpTasksApi internal constructor(
             val supportsRevision = features?.value?.contains(TODO_REVISION_FEATURE) == true
             val cached = cachedTodoList
             val revision = cached?.revision
-            if (cached != null && revision != null && supportsRevision && isTodoRevisionCurrent(revision)) {
-                return@withLock cached.snapshot
+            if (cached != null && revision != null && supportsRevision) {
+                val (current, writeSeq) = isTodoRevisionCurrent(revision)
+                if (current) {
+                    val snapshot = cached.snapshot.withWriteSeq(writeSeq)
+                    if (snapshot !== cached.snapshot) cachedTodoList = cached.copy(snapshot = snapshot)
+                    return@withLock snapshot
+                }
             }
             val fetched = fetchTodosStreaming(cached, supportsRevision)
             if (fetched.snapshot !== cached?.snapshot) {
@@ -796,6 +812,27 @@ class HttpTasksApi internal constructor(
         stamped(JsonCodec.decodeFromJsonElement(call(path("todos", todoId, "start", "answer"), "POST", buildJsonObject {
             put("choice", choice)
         }, slow = true)["todo"] ?: error("no todo in the answer")))
+
+    override suspend fun checkTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "check", parkAt)
+    }
+
+    override suspend fun stopTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "stop", parkAt)
+    }
+
+    private suspend fun controlTaskWatch(todoId: String, action: String, parkAt: String) {
+        try {
+            call(path("todos", todoId, "watch", action), "POST", buildJsonObject {
+                put("park_at", parkAt)
+            })
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+                throw persona.core.contracts.api.TaskWatchUnsupportedException()
+            }
+            throw failure
+        }
+    }
 
     override suspend fun acceptTask(todoId: String, askedAt: String) {
         call(path("todos", todoId, "accept"), "POST", buildJsonObject { put("asked_at", askedAt) })

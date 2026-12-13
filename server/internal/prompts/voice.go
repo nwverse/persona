@@ -40,6 +40,22 @@ type VoiceInstructions struct {
 	// TTS: external streaming TTS speaks this call's text output (#17843); includes voice/tts_after_ack so the
 	// model stays quiet after a brief barge-in acknowledgement instead of adding an unprompted follow-up line.
 	TTS bool
+	// Avatar: the user's screen shows the call's avatar (docs/assistant/voice.md 5.13 "What the model is told"), an
+	// animated face made from a portrait that speaks with this voice; adds voice/avatar after the identity line. false:
+	// the instructions are byte for byte those of a call without the avatar.
+	Avatar bool
+	// Looks: the session declares change_look (the avatar's service has looks to switch between, 5.13 "Controls"):
+	// voice/avatar adds that the look can change when the user asks. Only with Avatar.
+	Looks bool
+	// Expressions: the session declares avatar_expression (the avatar's service shows expressions, 5.13 "Controls"):
+	// voice/avatar says an expression or a gesture the user asks for is that tool's, instead of that the expression
+	// cannot change. Only with Avatar.
+	Expressions bool
+	// Tags are the expression names the avatar's service declared, on a session whose text output streaming TTS speaks
+	// (5.13 "Controls"): voice/avatar_tags tells the model to open a reply that shows one with its name as a tag
+	// ("[smile] …"), which the call cuts from the reply's words, and voice/avatar no longer says the expression cannot
+	// change. Only with Avatar; none adds nothing.
+	Tags []string
 }
 
 // VoiceTarget is the conversation a call is bound to, as its session starts (voice/target, docs/assistant/voice.md "Context for the
@@ -67,6 +83,18 @@ type VoiceCard struct {
 
 func RenderVoiceInstructions(d VoiceInstructions) string { return render("voice/instructions", d) }
 
+// VoiceMeetingArtifact is a shared document, link, file, or image captured in the meeting, summarized for the
+// realtime voice layer inside <agent_output> so it knows what is currently on screen or shared in chat.
+type VoiceMeetingArtifact struct {
+	N       int    `json:"n,omitempty"`
+	Kind    string `json:"kind,omitempty"`   // doc | link | image | file
+	Source  string `json:"source,omitempty"` // magic_share | chat
+	Title   string `json:"title,omitempty"`
+	Sharer  string `json:"sharer,omitempty"`
+	Active  bool   `json:"active,omitempty"`
+	Snippet string `json:"snippet,omitempty"`
+}
+
 // VoiceMeeting is what the realtime model of a meeting call is told (voice/meeting, #3862 phase 4,
 // docs/assistant/meeting-minutes.md "Phase 4: realtime voice in the meeting"): it speaks in front of the room and hands every
 // question to the meeting's room conversation. Others hear it, so it takes only the owner's name and the language:
@@ -77,12 +105,17 @@ type VoiceMeeting struct {
 	Owner string // "" is the word for "user" in Lang
 	// Assistant is what the owner calls the assistant, also the name the room calls it by; "" is Persona.
 	Assistant string
+	// WakeNames are names people in the meeting may use to address Persona (e.g. the bot's display name on the
+	// meeting platform alongside Persona / the configured assistant name). Empty falls back to Assistant.
+	WakeNames []string
 	// Tool: the session declares delegate_task, its only tool; false: the model delegates (a dialect without tools).
 	Tool bool
 	// Title is the room conversation's title; Recent its last questions and answers, oldest first (user: the owner's
 	// question, assistant: the room's answer). Both inside <agent_output>.
 	Title  string
 	Recent []VoiceLine
+	// Artifacts are shared documents, links, and media captured in the meeting so far (inside <agent_output>).
+	Artifacts []VoiceMeetingArtifact
 	// History: what this call said before its upstream dropped, or before the app picked the call up again (its own
 	// captions), oldest first.
 	History []VoiceLine
@@ -95,6 +128,17 @@ type VoiceMeeting struct {
 }
 
 func RenderVoiceMeeting(d VoiceMeeting) string { return render("voice/meeting", d) }
+
+// VoiceMeetingContext is a silent live update telling the realtime voice model what documents or links are now
+// shared in the meeting (voice/meeting_context), boxed inside <agent_output>.
+type VoiceMeetingContext struct {
+	Lang      string
+	Artifacts []VoiceMeetingArtifact
+}
+
+func RenderVoiceMeetingContext(d VoiceMeetingContext) string {
+	return render("voice/meeting_context", d)
+}
 
 // VoiceReport is what the voice model is told when a turn handed to the main conversation is over, or stops to wait for
 // the user (voice/report). Its first sentence and the <agent_output> block around the answer are the wording measured
@@ -311,12 +355,17 @@ func RenderVoiceSpoken(d VoiceSpoken) string { return render("voice/spoken", d) 
 // framing measured to keep the model from doing what it says (docs/lessons/voice.md row 5).
 type VoiceToolResult struct {
 	Lang string
-	Tool string // search_knowledge | list_agents | send_to_agent (another name: unknown_tool)
+	// search_knowledge | list_agents | send_to_agent | change_look | avatar_expression (another name: unknown_tool)
+	Tool string
 	// Code: "" it worked; bad_args (the arguments are not what the tool takes); unknown_tool; failed (Reason: the hub's
-	// words, when it said).
+	// words, when it said). change_look also: unknown_look (Looks are the ones there are), unavailable (no avatar
+	// session that switches looks now). avatar_expression also: unknown_expression (Expressions are the ones there
+	// are), unavailable (no avatar session that shows expressions now); its "" is sent, not answered.
 	Code, Reason string
 	Hits         []VoiceHit   // search_knowledge
 	Agents       []VoiceAgent // list_agents
+	Looks        []string     // change_look: the avatar's looks, by their ids
+	Expressions  []string     // avatar_expression: the expressions the avatar's session shows, by their names
 }
 
 // VoiceHit is a line the knowledge base search found.

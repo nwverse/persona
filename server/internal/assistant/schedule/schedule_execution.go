@@ -446,6 +446,7 @@ var errTaskEditGone = i18n.Err("assistant-schedule.gone")
 func taskEditConfig(t Task) Task {
 	t.RunMachineID, t.RunSessionID, t.RunLauncher, t.RunExecution = "", "", "", nil
 	t.LastRun, t.StatusRun = time.Time{}, time.Time{}
+	t.LastPhase, t.LastPhaseAt = "", time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
 	// A run recorded while the edit is validated may extend the empty-answer streak; MergeTaskEditRuntime keeps it.
@@ -492,6 +493,7 @@ func MergeTaskEditRuntime(task *Task, before, current Task) error {
 	task.RunMachineID, task.RunSessionID = current.RunMachineID, current.RunSessionID
 	task.RunLauncher, task.RunExecution = current.RunLauncher, current.RunExecution
 	task.LastRun, task.StatusRun = current.LastRun, current.StatusRun
+	task.LastPhase, task.LastPhaseAt = current.LastPhase, time.Time{}
 	task.LastSessionID, task.LastStatus, task.LastError = current.LastSessionID, current.LastStatus, current.LastError
 	task.TodoProgress = current.TodoProgress
 	if task.EmptyAnswerFails == before.EmptyAnswerFails && task.EmptyAnswerUntil.Equal(before.EmptyAnswerUntil) {
@@ -578,8 +580,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 			}
 			if saved {
 				sc.tasksRev = revs[TasksKey]
-				sc.Tasks = curTasks
-				sc.persistedTasks = cloneTasks(curTasks)
+				sc.acceptTasks(curTasks)
 				return nil
 			}
 			var freshTasks []Task
@@ -602,8 +603,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 		c.host.ObserveStoreWriteErr(err)
 		return err
 	}
-	sc.Tasks = tasks
-	sc.persistedTasks = cloneTasks(tasks)
+	sc.acceptTasks(tasks)
 	return nil
 }
 
@@ -635,9 +635,14 @@ type taskRunModel struct {
 
 // taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order. A task
 // on a tier resolves it after the locks are released: a tier with several candidates asks the computer which one can
-// start (tier_pick.go), and the tier's pick stands as the run's own choice.
-func (c *Component) taskRunSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
+// start (tier_pick.go), and the tier's pick stands as the run's own choice. A launcher fallback rerun passes the
+// launcher it starts on instead.
+func (c *Component) taskRunSnapshot(ctx context.Context, t Task, fallback *assistantwire.ModelBinding) (Task, taskRunModel, error) {
 	t, model, err := c.taskRecordSnapshot(ctx, t)
+	if fallback != nil {
+		// A launcher fallback rerun starts on the launcher it was given (schedule_launcher_fallback.go).
+		return t, taskRunModel{effective: *fallback, override: *fallback}, err
+	}
 	if err != nil || t.Tier == "" {
 		return t, model, err
 	}

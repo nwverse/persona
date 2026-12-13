@@ -1,20 +1,23 @@
 // The small call window (#20700, docs/web/web.md "Voice chat"): who, what the voice does and for how long, Mute and End,
 // drawn by React into the Document Picture-in-Picture window's own document (../outside.ts opens it, copies the page's
-// styles into it, tries to resize when avatar mode changes, and closes it when the call ends). Adapts smoothly to the
-// window's actual height so neither toggling the avatar on in a short 340x96 strip nor toggling it off in a tall
-// 296x356 window leaves a squished square or a lone floating row.
+// styles into it, tries to resize when the avatar comes or goes or changes shape, and closes it when the call ends).
+// With the avatar it is a portrait window: the picture (its own shape, ../avatar-layout.ts pipAvatarWindow, 240 px
+// wide) over one row of the call's name and buttons, the picture the Interrupt button while the voice speaks. Adapts to
+// the window's actual height, so a short window keeps the one-row strip and a tall one without the avatar a card.
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../../i18n";
-import { cx, useNow } from "../../../ui/atoms";
+import { useNow } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { barStatus } from "../bar-line";
 import { useVoiceSnapshot } from "../calls";
 import { liveClock } from "../live-clock";
 import type { Outside } from "../outside";
-import { avatarFallbackBackdrop, VoiceOrb } from "./VoiceBar";
+import { bannerPicture, fillPicture } from "../avatar-layout";
+import { AvatarPicture } from "./AvatarPoster";
+import { VoiceOrb } from "./VoiceBar";
 
-/** Minimum PiP window height (CSS px) to stack a large square or tall audio card above the control strip. */
+/** Minimum PiP window height (CSS px) to stack the picture or a tall audio card above the control strip. */
 export const PIP_TALL_MIN_HEIGHT = 160;
 
 /** Draws the call into window `w`; the returned function takes it out (the window closing). */
@@ -69,8 +72,11 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
     return () => targetWin.removeEventListener?.("resize", onResize);
   }, [targetWin]);
 
-  // Keep the avatar frame mounted (showing the orb when avatarState goes "off") while negotiated, enabled and unreduced.
-  const avatarActive = Boolean(snap && snap.avatarNegotiated && snap.avatarEnabled && !reducedMotion);
+  // Keep the avatar frame mounted (showing the poster, or the orb, when avatarState goes "off") while negotiated and
+  // enabled; under reduced motion only with a poster, which it shows still (docs/assistant/voice.md 5.13 "Poster").
+  const posterState = snap?.avatarPosterState ?? "none";
+  const posterURL = posterState === "ready" ? (snap?.avatarPoster ?? null) : null;
+  const avatarActive = Boolean(snap && snap.avatarNegotiated && snap.avatarEnabled && (!reducedMotion || posterURL));
   const pipVisible = avatarActive && docVisible;
 
   useEffect(() => {
@@ -85,7 +91,6 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
   const status = barStatus({ phase: snap.phase, link: snap.link, muted: snap.muted, working: false, tool: snap.tools.at(-1)?.label });
   const showing = Boolean(snap.avatarShowing);
   const tall = winHeight >= PIP_TALL_MIN_HEIGHT;
-  const dim = status.orb === "muted" || status.orb === "paused" || status.orb === "ended";
 
   const muteBtn = (
     <button
@@ -162,31 +167,8 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
         data-avatar-showing={showing ? "true" : "false"}
         className="flex h-screen items-center gap-2.5 bg-page px-2.5 text-ink"
       >
-        <div className="relative aspect-square h-[min(72px,calc(100vh-16px))] shrink-0 overflow-clip rounded-control border border-line bg-inset shadow-hairline">
-          <div
-            data-testid="voice-pip-avatar-fallback"
-            aria-hidden={showing || undefined}
-            className={cx(
-              "absolute inset-0 flex items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none",
-              showing ? "pointer-events-none opacity-0" : "opacity-100",
-            )}
-            style={{ background: avatarFallbackBackdrop(dim) }}
-          >
-            <div className="w-[68%]">
-              <VoiceOrb call={o.call} phase={status.orb} variant="stage" onInterrupt={() => o.call.interruptSpeech()} decorative={showing} />
-            </div>
-          </div>
-          <canvas
-            ref={setCanvasEl}
-            role="img"
-            data-testid="voice-pip-avatar-canvas"
-            aria-label={t("voice.avatar_label")}
-            aria-hidden={!showing || undefined}
-            className={cx(
-              "absolute inset-0 size-full transition-opacity duration-200 ease-out motion-reduce:transition-none",
-              showing ? "opacity-100" : "pointer-events-none opacity-0",
-            )}
-          />
+        <div className="relative aspect-square h-[min(72px,calc(100vh-16px))] shrink-0 overflow-clip rounded-stage shadow-hairline">
+          <AvatarPicture call={o.call} snap={snap} phase={status.orb} posterURL={posterURL} fit={bannerPicture} orbClass="w-[68%]" canvasRef={setCanvasEl} testID="voice-pip-avatar" />
         </div>
         <div className="min-w-0 flex-1">
           <div className="truncate text-meta font-semibold">{o.label}</div>
@@ -206,35 +188,8 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
       data-avatar-showing={showing ? "true" : "false"}
       className="flex h-screen flex-col bg-page text-ink"
     >
-      <div className="flex min-h-0 flex-1 p-2.5 pb-2">
-        <div className="flex size-full items-center justify-center [container-type:size]">
-          <div className="relative aspect-square w-[min(100cqw,100cqh)] shrink-0 overflow-clip rounded-card border border-line bg-inset shadow-card">
-            <div
-              data-testid="voice-pip-avatar-fallback"
-              aria-hidden={showing || undefined}
-              className={cx(
-                "absolute inset-0 flex items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none",
-                showing ? "pointer-events-none opacity-0" : "opacity-100",
-              )}
-              style={{ background: avatarFallbackBackdrop(dim) }}
-            >
-              <div className="w-[56%] max-w-[144px]">
-                <VoiceOrb call={o.call} phase={status.orb} variant="stage" onInterrupt={() => o.call.interruptSpeech()} decorative={showing} />
-              </div>
-            </div>
-            <canvas
-              ref={setCanvasEl}
-              role="img"
-              data-testid="voice-pip-avatar-canvas"
-              aria-label={t("voice.avatar_label")}
-              aria-hidden={!showing || undefined}
-              className={cx(
-                "absolute inset-0 size-full transition-opacity duration-200 ease-out motion-reduce:transition-none",
-                showing ? "opacity-100" : "pointer-events-none opacity-0",
-              )}
-            />
-          </div>
-        </div>
+      <div className="relative min-h-0 flex-1">
+        <AvatarPicture call={o.call} snap={snap} phase={status.orb} posterURL={posterURL} fit={fillPicture} orbClass="w-[56%] max-w-[144px]" canvasRef={setCanvasEl} testID="voice-pip-avatar" />
       </div>
       <div className="flex shrink-0 items-center gap-2 border-t border-line bg-surface px-3 py-2">
         <div className="min-w-0 flex-1">

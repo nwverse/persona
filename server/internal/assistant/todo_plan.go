@@ -49,6 +49,7 @@ func (t *Todo) setPlan(row db.TodoRow) {
 	t.ConversationID = row.ConversationID
 	t.WaitingKind, t.WaitingOn = row.WaitingKind, row.WaitingOn
 	t.SplitFrom, t.MergedInto = row.SplitFrom, row.MergedInto
+	t.CoveredBy = row.CoveredBy
 	t.ItemType = row.ItemType
 	t.Quiet = row.Quiet
 }
@@ -76,6 +77,7 @@ func (t *Todo) keepPlan(row *db.TodoRow) {
 	row.ConversationID = t.ConversationID
 	row.WaitingKind, row.WaitingOn = t.WaitingKind, t.WaitingOn
 	row.SplitFrom, row.MergedInto = t.SplitFrom, t.MergedInto
+	row.CoveredBy = t.CoveredBy
 	row.ItemType = t.ItemType
 	row.Quiet = t.Quiet
 }
@@ -462,18 +464,17 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		}
 		row = &r
 	}
-	var beforeWrite func(*Todo) bool
 	var hold error
-	if closeGuard != nil && s.todoDB() == nil || e.Origin != nil {
-		beforeWrite = func(live *Todo) bool {
-			if closeGuard != nil && s.todoDB() == nil {
-				hold = closeGuard(*live)
-			}
-			if hold == nil && e.Origin != nil {
-				live.Origin = row.Origin
-			}
-			return hold == nil
+	wasOpen := false
+	beforeWrite := func(live *Todo) bool {
+		wasOpen = live.DoneAt == nil
+		if closeGuard != nil && s.todoDB() == nil {
+			hold = closeGuard(*live)
 		}
+		if hold == nil && e.Origin != nil {
+			live.Origin = row.Origin
+		}
+		return hold == nil
 	}
 	out, doneKeys, applied := s.setTodoRow(id, *row, beforeWrite)
 	unlock()
@@ -488,13 +489,15 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		if cur.failedStart() && !out.failedStart() {
 			s.republishTodoPlan(ctx, cur)
 			if row.DoneAt != nil {
+				s.evaluateTodoAfterDependents(ctx, id)
 				s.evaluateParentCloseoutForChild(ctx, id)
 			}
 		}
 	}
-	if cur.DoneAt == nil && row.DoneAt != nil {
-		// Done by the user: what the task came to goes in its decisions and its projects' timelines (#2820). cur
-		// still has the agents that were working on it.
+	if wasOpen && row.DoneAt != nil {
+		// Done by THIS edit (the live row was open under the writer lock just before): what the task came to goes in
+		// its decisions and its projects' timelines (#2820). cur still has the agents that were working on it. A close
+		// that won first leaves wasOpen false, so its own edit tells and this one's mark cannot silence it (#18759).
 		var runningReviewID string
 		if out.Supervision != nil && out.Supervision.AutoReview != nil && out.Supervision.AutoReview.State == autoRunning {
 			runningReviewID = out.Supervision.AutoReview.ID
@@ -511,9 +514,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		s.askTodoClosed(context.WithoutCancel(ctx), id, row.Title) // a question's to-do closed unanswered (ask_todo.go)
 		maySatisfyAfter := row.StartError == "" && row.DoneBy != db.DoneByCancelled
 		s.onTodoWorkspaceReleased(ctx, cur, maySatisfyAfter)
-		if maySatisfyAfter {
-			s.evaluateTodoAfterDependents(ctx, id)
-		}
+		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)
 	}
 	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWorkAt != nil ||

@@ -5,6 +5,12 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable @SerialName("persona.core.navigation.AssistantRoute") data object AssistantRoute : NavKey
+/** Global Overview Home route opened from the sidebar's top-level Overview (`home`) entry (`/overview`). */
+@Serializable @SerialName("persona.core.navigation.OverviewRoute") data object OverviewRoute : NavKey
+/** Hub-wide Workspace Board route (`/workspace-board`). */
+@Serializable @SerialName("persona.core.navigation.WorkspaceBoardRoute") data object WorkspaceBoardRoute : NavKey
+/** Scheduled Tasks / Routines screen (`/routines`). */
+@Serializable @SerialName("persona.core.navigation.SidebarScheduleRoute") data object SidebarScheduleRoute : NavKey
 @Serializable @SerialName("persona.core.navigation.StarredMessagesRoute") data object StarredMessagesRoute : NavKey
 @Serializable @SerialName("persona.core.navigation.UsageCalendarRoute") data object UsageCalendarRoute : NavKey
 @Serializable @SerialName("persona.core.navigation.AgentsRoute") data object AgentsRoute : NavKey
@@ -84,7 +90,7 @@ data class InboxItemUiRoute(val itemId: String, val extensionId: String, val uiI
     val manager: String,
     val todoId: String,
 ) : NavKey
-@Serializable enum class SettingsPage { Diagnostics, Readiness, Notifications, PhoneData, Appearance, Devices, About, Pairing, ClaudeCode, ModelConfig, Hubs, Persona, Extensions, Mail, Feishu, Channels, HubUpdate, Translation, Triage, Capsule, Language, Codex, Agy, Providers, Storage, Desktops, Managers, FeishuBot, Sent, Connectors, AgentSettings, NotificationBackground, KnowledgeSelection, StandingAuthorizations, DigitalAssistant, SidebarPages, General, Advanced, Integrations, Labs }
+@Serializable enum class SettingsPage { Diagnostics, Readiness, Notifications, PhoneData, Appearance, Devices, About, Pairing, ClaudeCode, ModelConfig, Hubs, Persona, Extensions, Mail, Feishu, Channels, HubUpdate, Translation, Triage, Capsule, Language, Codex, Agy, Providers, Storage, Desktops, Managers, FeishuBot, Sent, Connectors, AgentSettings, NotificationBackground, KnowledgeSelection, StandingAuthorizations, DigitalAssistant, SidebarPages, General, Advanced, Integrations, Labs, InterfaceLayout }
 @Serializable @SerialName("persona.core.navigation.SettingsPageRoute") data class SettingsPageRoute(val page: SettingsPage) : NavKey
 
 enum class AppTab { Persona, Agents }

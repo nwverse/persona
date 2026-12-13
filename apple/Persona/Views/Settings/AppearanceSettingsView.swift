@@ -2,7 +2,7 @@ import BeautifulUI
 import SwiftUI
 
 // Settings › Appearance (2026-11-01): laid out like Connectors, one row per thing that changes how the app looks
-// (Avatar, Theme Color, Interface Style, Light & Dark on iPhone and iPad), each opening its own page; the first three are apart (docs/apple/ios.md「设计语言」).
+// (Avatar, Theme Color, Interface Style, Light & Dark on iPhone and iPad), each opening its own page; the first three are apart (docs/apple/ios.md「Design language」).
 // Glow While Replying is a switch in place, not a page: it is one on/off choice (iOS only, `ComposerGlow`); so are
 // Reply Animation after it (`ReplyMotion`, #26224) and Return Key Sends, the composer's other choice (iOS only,
 // `ReturnSends`, #8178).
@@ -64,7 +64,7 @@ struct AppearanceSection: View {
                 .settingsListRow(SettingsPage.layout)
                 .accessibilityIdentifier("settings-layout-page")
                 NavigationLink(value: SettingsPage.conversationLayout) {
-                    SettingsRow(title: String(localized: "Conversation Layout"), symbol: Theme.Icon.terminal, tint: Theme.Hue.orange, look: .oneLine)
+                    SettingsRow(title: String(localized: "Interface Layout"), symbol: Theme.Icon.terminal, tint: Theme.Hue.orange, look: .oneLine)
                 }
                 .settingsListRow(SettingsPage.conversationLayout)
                 .accessibilityIdentifier("settings-conversation-layout")
@@ -147,6 +147,30 @@ struct AppearanceSection: View {
         model.textSize == .standard ? model.style.title : String(localized: "\(model.style.title) · Text \(model.textSize.title)")
     }
 }
+
+#if os(iOS)
+struct SidebarConversationTreeSettingsSection: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let title = String(localized: "Expand tasks & agents in sidebar")
+        Section {
+            SettingsSwitchRow(
+                title: title,
+                detail: String(localized: "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. Off by default. Saved on this device only."),
+                symbol: Theme.Icon.sidebar,
+                tint: Theme.Hue.teal,
+                accessibilityID: "settings-sidebar-conversation-tree",
+                isOn: Binding(get: { model.sidebarConversationTreeEnabled }, set: { model.setSidebarConversationTreeEnabled($0) })
+            )
+            .bareListRow()
+            SidebarConversationTreeSettingsPreview(title: title, enabled: model.sidebarConversationTreeEnabled)
+        } header: {
+            SettingsHeading(String(localized: "Icons & Navigation"))
+        }
+    }
+}
+#endif
 
 /// Settings › Appearance › Avatar: Persona's name, face, status dot, logo and home screen icon (its colors are the Theme Color Match Avatar).
 struct PersonaSettingsPage: View {

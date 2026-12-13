@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -665,7 +667,7 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 		case "dialog_open":
 			key, args = dialogOpenWords(m)
 		case "engine_missing":
-			key, args = engineMissingWords(m)
+			key, args = engineMissingWords(l, m)
 		case proto.MachineUnhealthy:
 			if p, ok := machineProblemOf(m); ok {
 				key, args = machineProblemWords(p)
@@ -809,6 +811,10 @@ var rpcFailureKeys = map[string]string{
 	"send_now_unsupported":  "rpc-errors.send_now_unsupported",
 	"send_now_unrecognized": "rpc-errors.send_now_unrecognized", // #2467
 	"send_now_in_doubt":     "rpc-errors.in_doubt",
+	// a T3 Code thread's held queue sent now (node/t3codebridge_queue.go, #30129)
+	"t3code_send_now_unmovable": "rpc-errors.t3code_send_now_unmovable",
+	"t3code_send_now_unchecked": "rpc-errors.t3code_send_now_unchecked",
+	"t3code_send_now_access":    "rpc-errors.t3code_send_now_access",
 	// queued messages edited where no pane takes the keys: a Claude in its desktop app, a background one (#12789)
 	"queue_edit_unsupported": "rpc-errors.queue_edit_unsupported",
 	// a new agent's worktree (#6115)
@@ -1052,9 +1058,18 @@ var engineMissingKeys = map[string]string{
 // noEngineRefusal): there is no engine to name.
 const engineNoneReason = "none"
 
-// engineMissingWords is the key and arguments of an engine_missing refusal whose data says which engine and why
-// (engineMissingKeys), or that there is none (engineNoneReason); "" for one that does not.
-func engineMissingWords(data map[string]any) (string, i18n.Args) {
+// engineSwitchKeys word an engine_missing refusal that also names the other engines the computer has (data
+// available, node/control.go workspaceFor, #31300): those engines and where to switch to one, instead of only
+// installing the missing one.
+var engineSwitchKeys = map[string]string{
+	"unavailable":  "rpc-errors.engine_unavailable_switch",
+	"start_failed": "rpc-errors.engine_start_failed_switch",
+}
+
+// engineMissingWords is the key and arguments, in l, of an engine_missing refusal whose data says which engine and
+// why (engineMissingKeys), and which other engines the computer has (engineSwitchKeys), or that there is none
+// (engineNoneReason); "" for one that does not.
+func engineMissingWords(l i18n.Lang, data map[string]any) (string, i18n.Args) {
 	engine, _ := data["engine"].(string)
 	reason, _ := data["reason"].(string)
 	if reason == engineNoneReason {
@@ -1064,7 +1079,25 @@ func engineMissingWords(data map[string]any) (string, i18n.Args) {
 	if name == "" || engineMissingKeys[reason] == "" {
 		return "", nil
 	}
+	if others := otherEngineNames(data["available"], engine); len(others) > 0 && engineSwitchKeys[reason] != "" {
+		return engineSwitchKeys[reason], i18n.Args{"engine": name,
+			"available": strings.Join(others, i18n.T(l, "rpc-errors.engine_list_separator"))}
+	}
 	return engineMissingKeys[reason], i18n.Args{"engine": name}
+}
+
+// otherEngineNames are the names of the engines an engine_missing refusal's data available lists, other than the
+// refused engine; ones this hub does not know are left out (a newer node).
+func otherEngineNames(available any, refused string) []string {
+	list, _ := available.([]any)
+	var names []string
+	for _, v := range list {
+		id, _ := v.(string)
+		if name := proto.EngineNames[id]; name != "" && id != refused && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // notDeliveredKeys word the node's generic not_delivered refusal by reason (node/sendsafe.go deliveryRefusal), and a
@@ -1162,8 +1195,9 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 		key = openElsewhereKeys[where]
 	}
 	if code == "engine_missing" {
-		if k, a := engineMissingWords(body); k != "" {
-			key, args["engine"] = k, a["engine"]
+		if k, a := engineMissingWords(l, body); k != "" {
+			key = k
+			maps.Copy(args, a) // the engine, and the other engines the computer has (#31300)
 		}
 	}
 	if code == "not_running" {

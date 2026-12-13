@@ -1661,7 +1661,7 @@ struct PermissionForm: View {
                 Text(tool).font(Theme.Font.secondaryStrong)
             }
             if let settings = interaction.settingsApprovalDiff {
-                SettingsApprovalDiffView(diff: settings)
+                CardSettingsDiff(diff: settings, title: tool)
             } else if let diff = PermissionDiff(interaction) {
                 PermissionDiffView(diff: diff, key: interaction.id)
             } else if interaction.format == "markdown" {
@@ -1752,7 +1752,7 @@ struct AgentPermissionForm: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let settings = interaction.settingsApprovalDiff {
-                SettingsApprovalDiffView(diff: settings)
+                CardSettingsDiff(diff: settings, title: tool)
             } else if let diff = PermissionDiff(interaction) {
                 PermissionDiffView(diff: diff, key: interaction.id)
             } else if interaction.format == "markdown" {
@@ -2920,7 +2920,7 @@ struct BUIPermissionForm: View {
     /// A file tool's change as the chat draws it (`PermissionDiffView`); any other tool's command or path in a box.
     @ViewBuilder private var command: some View {
         if let settings = interaction.settingsApprovalDiff {
-            SettingsApprovalDiffView(diff: settings)
+            CardSettingsDiff(diff: settings, title: interaction.toolDisplayName ?? String(localized: "Tool"))
         } else if let diff = PermissionDiff(interaction) {
             PermissionDiffView(diff: diff, key: interaction.id)
         } else {

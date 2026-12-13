@@ -1,3 +1,4 @@
+import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 import { lazy, Suspense, useId, useMemo } from "react";
 import { inboxForwardFallback, isRelayContext, sourceLabel } from "../../lib/message-source";
 import { parseUserText } from "../../lib/turns";
@@ -10,7 +11,7 @@ import { useCollaborationRole } from "../../lib/use-collaboration-role";
 import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
-import { parseSupervisionPrompt, supervisionTriggerLabel } from "./supervision-prompt";
+import { readSupervisionPrompt, supervisionFallbackText, supervisionTriggerLabel } from "./supervision-prompt";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { useClamped } from "../../ui/use-clamped";
@@ -72,16 +73,24 @@ export function SourceMessage(props: SourceProps) {
   return <RelayedSourceMessage {...props} />;
 }
 
+/** The words of a supervision input without a reader for it, without the markup written for the model. */
+function supervisionWords(text: string): string {
+  const { title, body } = supervisionFallbackText(text);
+  return [title, body].filter(Boolean).join("\n\n");
+}
+
 function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { activity: NonNullable<SourceProps["roleActivity"]> }) {
   const { scope, manager } = useChatContext();
   const detail = useId();
   const [open, setOpen] = useExpanded(`${scope}source:${msg.id}`);
   const input = msg.injected?.detail || msg.rawInput?.find((item) => item.kind === "text")?.text || msg.text;
-  const tasks = useMemo(() => parseSupervisionPrompt(input), [input]);
-  const task = tasks?.[0];
+  const prompt = useMemo(() => readSupervisionPrompt(input), [input]);
+  const task = prompt?.tasks[0];
+  const rpgIcons = useRpgRoleIcons();
   const builtInName = t("chat-messages.source_supervision");
   const role = useCollaborationRole(true, { handle: "supervise", builtInName, engine: activity.launcher }, manager);
-  const title = tasks && tasks.length > 1 ? t("chat-supervision.activity_tasks", { count: tasks.length })
+  // A stored digest may list only its first tasks: the title counts them all.
+  const title = prompt && prompt.count > 1 ? t("chat-supervision.activity_tasks", { count: prompt.count })
     : task ? (task.signal === "review" ? t("chat-supervision.activity_review", { title: task.title })
       : t("chat-supervision.activity_task", { title: task.title, signal: supervisionTriggerLabel(task) }))
     : t("chat-supervision.activity_title");
@@ -94,14 +103,14 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
     return () => setOpen(false);
   });
   return <section className={cx("min-w-0 overflow-hidden", ROLE_ACTIVITY_SURFACE)} data-role-activity-card data-message-source="supervision" data-items={ids.join(" ")}>
-    <CollaborationHeader kind="role" roleActivity name={role.name} title={title} running={activity.live} failed={activity.failed}
+    <CollaborationHeader leading={rpgIcons && <rpgIcons.RpgRoleIcon role="watcher-eye" size={26} decorative />} kind="role" roleActivity name={role.name} title={title} running={activity.live} failed={activity.failed}
       binding={roleActivityBinding(role.engine, activity.model)} meta={clock(msg.ts)} open={open} controls={detail} onToggle={() => setOpen((value) => !value)} />
     <div id={detail} hidden={!open} className="flex min-w-0 flex-col gap-2 border-t border-line px-3.5 py-2.5">
       {open && <>
         <Suspense fallback={null}>
-          {tasks || msg.rawInput?.length ? <SupervisionInput embedded items={msg.rawInput ?? []} mid={mid} sid={sid}
-            tasks={msg.rawInput?.some((item) => item.full_size) ? undefined : tasks} />
-            : <MarkdownOnDemand text={keepLineBreaks(input || msg.injected?.line || "")} mid={mid} small />}
+          {prompt || msg.rawInput?.length ? <SupervisionInput embedded items={msg.rawInput ?? []} mid={mid} sid={sid}
+            prompt={msg.rawInput?.some((item) => item.full_size) ? undefined : prompt} />
+            : <MarkdownOnDemand text={keepLineBreaks(supervisionWords(input || msg.injected?.line || ""))} mid={mid} small />}
         </Suspense>
         {conversation && <button type="button" className="self-start text-label text-accent-ink hover:underline"
           onClick={() => openSourceConversation(conversation)}>{t("chat-messages.open_source_conversation", { name: role.name ?? builtInName })}</button>}
@@ -141,10 +150,12 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   });
   const label = sourceLabel(promoted && !source.title && msg.injected?.title ? { ...source, title: msg.injected.title } : source);
   const role = source.kind === "supervision";
+  const rpgIcons = useRpgRoleIcons();
   const fallback = promoted && source.kind === "notice" && inboxForwardFallback(msg.text);
   const header = role ? `@${label}` : fallback ? `${t("assistant-tasks.inbox_forward_status_fallback")} · ${label}` : label;
   const headerClass = cx("chat-source-label", role && "text-accent-ink", promoted && "min-w-0");
   const contexts = (parsed?.contexts ?? msg.contexts).filter((context) => context.kind !== "message-source" && !isRelayContext(context));
+  const caption = role && rpgIcons ? <span className="inline-flex items-center gap-1.5"><rpgIcons.RpgRoleIcon role="watcher-eye" size={26} decorative />{header}</span> : header;
   const sourceHeader = (!msg.continuedSource || promoted) && (source.conversation_id ? (
     <button
       type="button"
@@ -154,9 +165,9 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
       aria-label={t("chat-messages.open_source_conversation", { name: label })}
       onClick={() => openSourceConversation(source.conversation_id!)}
     >
-      {header}
+      {caption}
     </button>
-  ) : <span className={headerClass} title={header}>{header}</span>);
+  ) : <span className={headerClass} title={header}>{caption}</span>);
   const toggle = (long || promoted) && <DisclosureButton kind="full" open={open}
     className={promoted ? "ml-auto shrink-0 whitespace-nowrap" : undefined} controls={promoted ? detail : undefined}
     onToggle={() => {

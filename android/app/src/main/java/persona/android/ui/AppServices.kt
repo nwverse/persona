@@ -23,6 +23,7 @@ import persona.feature.agents.AgentsDependencies
 import persona.feature.agents.AgentsPreferences
 import persona.platform.notify.HubService
 import persona.platform.phonetools.PhoneToolsRuntime
+import persona.platform.phonetools.control.shell.PrivilegedShellController
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.io.File
@@ -121,6 +122,7 @@ class AppServices @Inject constructor(
     private val hubGroups: HubGroups,
     private val hubUpdates: persona.core.contracts.api.HubUpdates,
     private val computers: ComputerPairing,
+    private val privilegedShell: PrivilegedShellController,
 ) {
     private val app = application as PersonaApp
     /** Terminal, files, chat actions and machine metrics of every hub group (docs/android/android.md "Multiple hubs"). */
@@ -175,6 +177,7 @@ class AppServices @Inject constructor(
                     PhoneToolsRuntime(app, data.scope, requireNotNull(data.credentials.deviceId), socket, it, data.coroutineScope,
                         simulator = android.os.Build.FINGERPRINT.contains("generic"), automation = automation,
                         relayTransport = deviceRelayTransport,
+                        privilegedShell = privilegedShell,
                         onControlKeepAliveChanged = { active ->
                             if (active) {
                                 if (!HubService.runningState.value) controlStartedHubService = HubService.start(app)
@@ -305,6 +308,7 @@ class AppServices @Inject constructor(
             download = { _, _ -> error(AppText.get(R.string.app_error_demo_no_data)) })
         val conversations = RealAssistantRepository(demo.inboxConnection, local.sessions, scope, snapshots, localPreferences)
         mode.edit().putBoolean("demo", true).apply()
+        app.quota.demoChanged()
         mutableSession.value = ShellSession(demo.hubScope.path, demo, local.sessions, local.chats, local.interactions,
             messages, conversations, localInbox.forPages(), AgentsPreferences(listPreferences, localPreferences), demo = demo,
             sidebarNavigation = SidebarNavigationRepository(api = null, connection = null, scope = scope, snapshots = snapshots))
@@ -322,6 +326,7 @@ class AppServices @Inject constructor(
 
     fun exitDemo() {
         mode.edit().putBoolean("demo", false).apply()
+        app.quota.demoChanged()
         mutableSession.value = null
         demoJob?.cancel()
         demoJob = null

@@ -5,9 +5,10 @@
   "description": "An agent's plan as it stood right after one plan call (#29553, docs/integrations/agent-goal.md \"Plan\"): the node counts it with the rules that make Session.plan, from the whole transcript, and sends it as Item.plan_snapshot on the call's result and as Fold.plan_snapshot on a folded run. Clients draw it; they do not fold the calls themselves.",
   "x-out": {
     "go": "server/internal/proto/plan_snapshot_gen.go",
-    "ts": "web/src/lib/plan-snapshot-wire.ts"
+    "ts": "web/src/lib/plan-snapshot-wire.ts",
+    "swift": "apple/Packages/PersonaWire/Sources/PersonaWire/PlanSnapshotWire.swift"
   },
-  "x-guard": ["swift", "kotlin", "arkts", "rust"],
+  "x-guard": ["kotlin", "arkts", "rust"],
   "$defs": {
     "PlanSnapshotItemID": {
       "type": "string",

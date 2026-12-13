@@ -185,6 +185,8 @@ export class DemoRoster {
   features: string[] = [];
   mainId: string = '';
   leaders: string[] = [];
+  pinnedConversations: DemoRecord[] = [];
+  conversationPinsSupported: boolean = true;
   machines: ResourceRow[] = [];
   sessions: ResourceRow[] = [];
   conversations: ResourceRow[] = [];
@@ -412,6 +414,7 @@ export class DemoRepository extends HubRepository {
   private demoWatchesTimestamps: Map<string, DemoRecord> = new Map();
   private alwaysGrantsByConversation: Map<string, DemoRecord[]> = new Map();
   private leaderIds: string[] = [];
+  private pinnedConversationsData: DemoRecord[] = [];
   private transcripts: Map<string, DemoRecord[]> = new Map();
   private pinsData: DemoRecord = {};
   private mutesData: DemoRecord = {};
@@ -421,7 +424,6 @@ export class DemoRepository extends HubRepository {
   private interactionsData: DemoRecord[] = [];
   private todoDecisionsData: Map<string, DemoRecord[]> = new Map();
   private nextSuggestionsEnabled: boolean = true;
-  private todosV2Flag: boolean = true;
   private timelineHighlightsFlag: boolean = false;
   private tasksKernelFlag: boolean = false;
   private intelligentUIV1Flag: boolean = false;
@@ -554,7 +556,6 @@ export class DemoRepository extends HubRepository {
   reset(): void {
     this.defaultChatPermission='default';this.inboxModelBinding={};this.inboxModelRevision=0;
     this.nextSuggestionsEnabled = true; this.settledRuleSuggestions = new Set(); this.todoDecisionsData = new Map();
-    this.todosV2Flag = true;
     this.timelineHighlightsFlag = false;
     this.tasksKernelFlag = false;
     this.intelligentUIV1Flag = false;
@@ -801,6 +802,7 @@ export class DemoRepository extends HubRepository {
     this.fileModes.set('/demo/Notes/release-checklist.md', 0o644);
     this.starredData = [];
     this.leaderIds = [];
+    this.pinnedConversationsData = [];
     this.standingRevision = 1;
     this.initDemoWatches();
     this.standingData = [
@@ -1723,6 +1725,8 @@ export class DemoRepository extends HubRepository {
 
   roster(): DemoRoster {
     const roster = new DemoRoster(); roster.features = this.features.slice(); roster.mainId = this.mainId; roster.leaders = this.leaderIds.slice();
+    roster.pinnedConversations = cloneRecords(this.pinnedConversationsData);
+    roster.conversationPinsSupported = true;
     if (this.tasksKernelFlag) roster.features.push('modules', 'module.personal-todos');
     roster.machines = copyRows([this.machineData()], 'machine'); roster.sessions = copyRows(this.activeSessions(), 'session');
     roster.conversations = copyRows(this.conversationsData.filter((c: DemoRecord) => !Wire.text(c, 'space')), 'conversation'); roster.todos = copyRows(this.todosData, 'todo');
@@ -1808,7 +1812,6 @@ export class DemoRepository extends HubRepository {
     return this.history(row);
   }
 
-  todosV2Enabled(): boolean { return this.todosV2Flag; }
   timelineHighlightsEnabled(): boolean { return this.timelineHighlightsFlag; }
   tasksKernelEnabled(): boolean { return this.tasksKernelFlag; }
   intelligentUIV1Enabled(): boolean { return this.intelligentUIV1Flag; }
@@ -2213,8 +2216,6 @@ export class DemoRepository extends HubRepository {
         'owner_reply_approval',
         'persistent_owner_action_cards',
         'owner_reply_approval_phrases',
-        'todos_v2',
-        'expected_todos_v2',
         'timeline_highlights',
         'expected_timeline_highlights',
         'tasks_kernel',
@@ -2238,14 +2239,6 @@ export class DemoRepository extends HubRepository {
       const keys = Object.keys(body);
       if (!keys.length || keys.some((k: string) => !allowed.includes(k))) {
         throw new HttpFailure(400, 'demo_invalid_input');
-      }
-      if (Wire.has(body, 'expected_todos_v2')) {
-        if (typeof body['expected_todos_v2'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');
-        if (body['expected_todos_v2'] !== this.todosV2Flag) throw new HttpFailure(409, 'configuration_conflict');
-      }
-      if (Wire.has(body, 'todos_v2')) {
-        if (typeof body['todos_v2'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');
-        this.todosV2Flag = body['todos_v2'] === true;
       }
       if (Wire.has(body, 'expected_timeline_highlights')) {
         if (typeof body['expected_timeline_highlights'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');
@@ -2418,6 +2411,8 @@ export class DemoRepository extends HubRepository {
           'labs_seen',
           'settings_revision',
           'leaders',
+          'pinned_conversations',
+          'conversation_pins_supported',
           'conversation_order',
           'conversations'
         ],
@@ -2431,7 +2426,7 @@ export class DemoRepository extends HubRepository {
           this.ownerReplyApproval,
           this.persistentOwnerActionCards,
           this.ownerReplyApprovalPhrases.slice(),
-          this.todosV2Flag,
+          true,
           this.timelineHighlightsFlag,
           this.tasksKernelFlag,
           this.intelligentUIV1Flag,
@@ -2448,6 +2443,8 @@ export class DemoRepository extends HubRepository {
           this.labsSeenData.slice(),
           'demo-settings-' + String(this.assistantSettingsRev),
           this.leaderIds.slice(),
+          cloneRecords(this.pinnedConversationsData),
+          true,
           this.demoConversationOrder.slice(),
           cloneRecords(convs)
         ]
@@ -2660,9 +2657,57 @@ export class DemoRepository extends HubRepository {
       if (!conv) throw new HttpFailure(404, 'demo_chat_not_found');
       if (Wire.bool(conv, 'main')) throw new HttpFailure(400, 'cannot_pin_main');
       const next = this.leaderIds.filter((entry: string) => entry !== id);
-      if (parts[3] === 'make') next.push(id);
+      if (parts[3] === 'make') {
+        next.push(id);
+        this.pinnedConversationsData = this.pinnedConversationsData.filter((entry: DemoRecord) => Wire.text(entry, 'conversation_id') !== id);
+      }
       this.leaderIds = next;
       return demoRecord(['ok', 'leaders'], [true, this.leaderIds.slice()]);
+    }
+    if (parts.length === 4 && parts[1] === 'directions' && parts[3] === 'end-and-pin' && method === 'POST') {
+      const id = parts[2];
+      const conv = this.conversationsData.find((item: DemoRecord) => (Wire.text(item, 'session_id') || Wire.text(item, 'id')) === id);
+      if (!conv) throw new HttpFailure(404, 'demo_chat_not_found');
+      if (Wire.bool(conv, 'main')) throw new HttpFailure(409, 'conversation_role_conflict');
+      if (Wire.bool(conv, 'archived')) throw new HttpFailure(409, 'conversation_archived');
+      const alreadyPinned = this.pinnedConversationsData.some((entry: DemoRecord) => Wire.text(entry, 'conversation_id') === id);
+      const isLead = this.leaderIds.includes(id);
+      if (!isLead && alreadyPinned) {
+        return demoRecord(['conversation_id', 'ended', 'pinned', 'changed'], [id, false, true, false]);
+      }
+      if (!isLead) throw new HttpFailure(409, 'not_a_direction');
+      if (!alreadyPinned && this.pinnedConversationsData.length >= 50) throw new HttpFailure(409, 'conversation_pin_limit');
+      this.leaderIds = this.leaderIds.filter((entry: string) => entry !== id);
+      if (!alreadyPinned) {
+        this.pinnedConversationsData = [
+          demoRecord(['conversation_id', 'machine_id'], [id, Wire.text(conv, 'machine_id', DEMO_MACHINE)]),
+          ...this.pinnedConversationsData
+        ];
+      }
+      return demoRecord(['conversation_id', 'ended', 'pinned', 'changed'], [id, true, true, true]);
+    }
+    if (parts.length === 4 && parts[1] === 'conversations' && parts[3] === 'pin' && (method === 'POST' || method === 'DELETE')) {
+      const id = parts[2];
+      const conv = this.conversationsData.find((item: DemoRecord) => (Wire.text(item, 'session_id') || Wire.text(item, 'id')) === id);
+      if (!conv) throw new HttpFailure(404, 'demo_chat_not_found');
+      if (method === 'DELETE') {
+        const before = this.pinnedConversationsData.length;
+        this.pinnedConversationsData = this.pinnedConversationsData.filter((entry: DemoRecord) => Wire.text(entry, 'conversation_id') !== id);
+        return demoRecord(['conversation_id', 'pinned', 'changed'], [id, false, this.pinnedConversationsData.length !== before]);
+      }
+      if (Wire.bool(conv, 'main') || this.leaderIds.includes(id) || Wire.text(conv, 'origin').trim() === 'aside') {
+        throw new HttpFailure(409, 'conversation_role_conflict');
+      }
+      if (Wire.bool(conv, 'archived')) throw new HttpFailure(409, 'conversation_archived');
+      if (this.pinnedConversationsData.some((entry: DemoRecord) => Wire.text(entry, 'conversation_id') === id)) {
+        return demoRecord(['conversation_id', 'pinned', 'changed'], [id, true, false]);
+      }
+      if (this.pinnedConversationsData.length >= 50) throw new HttpFailure(409, 'conversation_pin_limit');
+      this.pinnedConversationsData = [
+        demoRecord(['conversation_id', 'machine_id'], [id, Wire.text(conv, 'machine_id', DEMO_MACHINE)]),
+        ...this.pinnedConversationsData
+      ];
+      return demoRecord(['conversation_id', 'pinned', 'changed'], [id, true, true]);
     }
     if (parts.length === 4 && parts[1] === 'conversations' && parts[3] === 'always' && method === 'GET') {
       const id = parts[2];
@@ -2714,6 +2759,10 @@ export class DemoRepository extends HubRepository {
       if (Wire.bool(conv, 'main')) throw new HttpFailure(400, 'cannot_archive_main');
       const archived = parts[3] === 'archive';
       conv['archived'] = archived;
+      if (archived) {
+        this.leaderIds = this.leaderIds.filter((entry: string) => entry !== parts[2]);
+        this.pinnedConversationsData = this.pinnedConversationsData.filter((entry: DemoRecord) => Wire.text(entry, 'conversation_id') !== parts[2]);
+      }
       conv['updated_at'] = '2026-11-27T09:10:00Z';
       return demoRecord(['ok', 'archived'], [true, archived]);
     }
@@ -3589,6 +3638,7 @@ export class DemoRepository extends HubRepository {
           Wire.text(body, 'permission_mode'), ''
         ]
       );
+      task['tags'] = Wire.strings(body, 'tags');
       this.demoScheduledTasksData.push(task);
       return demoRecord(['task'], [cloneRecord(task)]);
     }
@@ -3617,6 +3667,7 @@ export class DemoRepository extends HubRepository {
       updated['cron_text'] = repeat === 'cron' ? ('Cron ' + cron.trim()) : '';
       if (Wire.has(body, 'enabled')) updated['enabled'] = Wire.bool(body, 'enabled', true);
       if (Wire.has(body, 'push')) updated['push'] = Wire.text(body, 'push');
+      if (Wire.has(body, 'tags')) updated['tags'] = Wire.strings(body, 'tags');
       this.demoScheduledTasksData = this.demoScheduledTasksData.map((t: DemoRecord) => t === existing ? updated : t);
       return demoRecord(['task'], [cloneRecord(updated)]);
     }
@@ -4100,7 +4151,7 @@ export class DemoRepository extends HubRepository {
       const id = parts[1];
       const found = this.weeklyReviewsData.get(id);
       if (!found) throw new HttpFailure(404, 'not_found');
-      // Strict DisallowUnknownFields check matching server/internal/modules/weekly-review/routes.go
+      // Strict DisallowUnknownFields check matching server/extensions/weekly-review/http.go
       const allowedKeys: string[] = ['choice', 'at'];
       for (const k of Object.keys(body)) {
         if (!allowedKeys.includes(k)) throw new HttpFailure(400, 'weekly-review.pick_invalid');

@@ -77,9 +77,12 @@ func (s *Tools) Call(ctx context.Context, name string, args json.RawMessage) (st
 	}
 	switch name {
 	case "kb_history_status":
-		var a struct{ Source string }
+		var a struct {
+			Source string `json:"source"`
+			Chats  bool   `json:"chats"`
+		}
 		_ = json.Unmarshal(args, &a)
-		return s.historyStatusText(ctx, l, e, cfg, a.Source), nil
+		return s.historyStatusText(ctx, l, e, cfg, a.Source, a.Chats), nil
 	case "kb_history_stop":
 		var a struct{ Reason string }
 		_ = json.Unmarshal(args, &a)
@@ -124,8 +127,9 @@ func (s *Tools) Call(ctx context.Context, name string, args json.RawMessage) (st
 		return b.String(), nil
 	case "kb_history_resume":
 		var a struct {
-			Source string `json:"source"`
-			Slow   bool   `json:"slow"`
+			Source          string `json:"source"`
+			Slow            bool   `json:"slow"`
+			RequeueDeferred bool   `json:"requeue_deferred"`
 		}
 		_ = json.Unmarshal(args, &a)
 		if a.Source == "" {
@@ -135,7 +139,7 @@ func (s *Tools) Call(ctx context.Context, name string, args json.RawMessage) (st
 		if msg != "" {
 			return msg, nil
 		}
-		return s.historyResume(ctx, l, e, sources[0], a.Slow)
+		return s.historyResume(ctx, l, e, sources[0], a.Slow, a.RequeueDeferred)
 	}
 	return "", fmt.Errorf("no tool %q", name)
 }
@@ -344,12 +348,21 @@ func (s *Tools) ListChats(ctx context.Context, data, source string) ([]connector
 	d.log(line)
 	line.At, line.Source = d.now().UTC(), source
 	d.setStatus(source, func(st *SourceStatus) { st.LastCall = &line; st.Calls++ })
-	if took > VerySlow {
+	limit := VerySlow
+	if d.cfg != nil {
+		if src, ok := d.cfg(ctx).Source(source); ok {
+			limit = verySlowThreshold(src.VerySlowMS, limit)
+		}
+	}
+	if took > limit {
 		why := NewReason("very_slow", "method", "history_chats", "ms", strconv.FormatInt(took.Milliseconds(), 10), "limit",
-			strconv.FormatInt(VerySlow.Milliseconds(), 10), "minutes", "0")
+			strconv.FormatInt(limit.Milliseconds(), 10), "minutes", "0")
 		why.Code = "very_slow_list"
 		d.log(LogLine{Event: "slow", historyReason: why})
-		d.setStatus(source, func(st *SourceStatus) { st.LastSlow = &Event{At: d.now().UTC(), historyReason: why} })
+		d.setStatus(source, func(st *SourceStatus) {
+			st.LastSlow = &Event{At: d.now().UTC(), historyReason: why}
+			st.RemoteLastSlow = st.LastSlow
+		})
 	}
 	if err != nil {
 		if o, code := Classify(err); o == StopIt {
@@ -522,8 +535,9 @@ func (s *Tools) historyStop(ctx context.Context, l i18n.Lang, data, words string
 }
 
 // historyResume approves the source's plan as the selection reads it now, removes STOP and, with slow, keeps the
-// slowest pace for two hours.
-func (s *Tools) historyResume(ctx context.Context, l i18n.Lang, e *kb.Engine, src assistantwire.KBHistorySource, slow bool) (string, error) {
+// slowest pace for two hours. requeue (optional, for older callers) also puts every deferred conversation back into
+// the active queue at its preserved cursor.
+func (s *Tools) historyResume(ctx context.Context, l i18n.Lang, e *kb.Engine, src assistantwire.KBHistorySource, slow bool, requeue ...bool) (string, error) {
 	data := e.Store.Dir
 	p, ok, err := LoadPlan(data, src.Name)
 	if err != nil {
@@ -543,6 +557,36 @@ func (s *Tools) historyResume(ctx context.Context, l i18n.Lang, e *kb.Engine, sr
 	if err := SavePlan(data, p); err != nil {
 		return "", err
 	}
+	requeued := 0
+	requeueRequested := len(requeue) > 0 && requeue[0]
+	requeuePending := false
+	if requeueRequested {
+		// Never write chat state files while the driver holds its single-writer lock. A busy import consumes the
+		// marker at its next safe requeue point; only a free lock lets this call requeue directly.
+		lock, _, lerr := lockHistory(data, s.Host.Instance, now)
+		switch {
+		case errors.Is(lerr, errHistoryLocked), errors.Is(lerr, errHistoryLeased):
+			requeuePending = true
+			if err := updateStatus(data, src.Name, (*SourceStatus).requestRequeue); err != nil {
+				return "", err
+			}
+		case lerr != nil:
+			return "", lerr
+		default:
+			observed := ReadStatus(data)[src.Name]
+			_ = lock.beat(now, src.Name)
+			func() {
+				defer lock.release()
+				requeued, err = requeueDeferredChats(e, src.Name, *p, sel, ret, now)
+				if err == nil && observed.RequeueDeferred {
+					err = updateStatus(data, src.Name, func(st *SourceStatus) { st.acknowledgeRequeue(observed) })
+				}
+			}()
+			if err != nil {
+				return "", err
+			}
+		}
+	}
 	if err := RemoveStop(data); err != nil {
 		return "", err
 	}
@@ -552,26 +596,93 @@ func (s *Tools) historyResume(ctx context.Context, l i18n.Lang, e *kb.Engine, sr
 		if st.Pace != nil { // a person looked: the two hours of pausing count from now; rests asked for still hold
 			st.Pace.PausedSince = time.Time{}
 		}
-		if st.State == "stopped" {
+		if st.LocalPace != nil {
+			st.LocalPace.PausedSince = time.Time{}
+		}
+		if st.State == "stopped" || (requeued > 0 && st.State == "deferred") {
 			st.State = "idle"
 		}
 	})
 	_ = AppendLog(data, s.Host.Location(ctx), LogLine{At: now, Source: src.Name, Event: "resume",
-		historyReason: NewReason("resume", "pace", map[bool]string{true: "slow", false: "normal"}[slow])})
+		historyReason: NewReason("resume", "pace", map[bool]string{true: "slow", false: "normal"}[slow],
+			"requeued", strconv.Itoa(requeued))})
 	s.Host.Wake()
 	key := "assistant-kb_history.resume_done"
 	if slow {
 		key = "assistant-kb_history.resume_done_slow"
 	}
 	out := i18n.T(l, key, i18n.Args{"source": src.Name})
+	if requeued > 0 {
+		out += "\n" + i18n.T(l, "assistant-kb_history.resume_requeued", i18n.Args{"count": requeued})
+	}
+	if requeuePending {
+		out += "\n" + i18n.T(l, "assistant-kb_history.resume_requeue_pending")
+	}
 	if src.SearchIndexNeeded() && !historyIndexed(e) {
 		out += "\n" + i18n.T(l, "assistant-kb_history.needs_index")
 	}
 	return out, nil
 }
 
+// requeueDeferredChats returns deferred conversations of the approved plan to running with the read/write counters intact. Only a deferred state whose saved plan still covers what the
+// selection reads now is requeued; a widened selection already starts over on its own.
+func requeueDeferredChats(e *kb.Engine, source string, p Plan, sel *kb.Selection, ret kb.Retention, now time.Time) (int, error) {
+	released, err := releaseDeferredChats(context.Background(), e, source, p, sel, ret, now)
+	return len(released), err
+}
+
+func releaseDeferredChats(ctx context.Context, e *kb.Engine, source string, p Plan, sel *kb.Selection, ret kb.Retention, now time.Time) ([]historyWork, error) {
+	var released []historyWork
+	key, err := LogKey(e.Store.Dir)
+	if err != nil {
+		return nil, err
+	}
+	d := &historyDriver{data: e.Store.Dir, source: source, key: key}
+	for _, r := range planReading(p, sel, ret) {
+		if err := ctx.Err(); err != nil {
+			return released, err
+		}
+		id := kb.ChatID(r.chat.FiledAs, r.chat.ID)
+		st, ok, err := e.Store.HistoryState(id)
+		if err != nil {
+			return released, err
+		}
+		if !ok || st.State != kb.HistoryDeferred || !Covers(st.Plan, r.need) {
+			continue
+		}
+		if !d.matchesCheckpoint(st, r.chat) {
+			return released, errCheckpointOwner
+		}
+		releaseDeferred(&st)
+		st.UpdatedAt = now
+		if err := e.Store.PutHistoryState(id, st); err != nil {
+			return released, err
+		}
+		d.recordChatProgress(r.chat.FiledAs, r.chat.ID, st)
+		released = append(released, historyWork{chat: r.chat, id: id, need: r.need})
+	}
+	return released, nil
+}
+
+func writeHistoryPace(b *strings.Builder, l i18n.Lang, at func(time.Time) string, label string, pace *historyPaceState, slow *Event) {
+	if pace == nil && slow == nil {
+		return
+	}
+	interval := i18n.T(l, "assistant-kb_history.status_interval_unknown")
+	if pace != nil && pace.Mult > 0 {
+		interval = i18n.T(l, "assistant-kb_history.status_interval", i18n.Args{"mult": strconv.FormatFloat(pace.Mult, 'g', 5, 64)})
+	}
+	last := i18n.T(l, "assistant-kb_history.status_no_slow")
+	if slow != nil {
+		// A slow reason can include the multiplier at the time. Only show the current one.
+		last = i18n.T(l, "assistant-kb_history.status_slow_request", i18n.Args{
+			"method": slow.Args["method"], "ms": slow.Args["ms"], "at": at(slow.At)})
+	}
+	b.WriteString(label + " " + interval + " " + last + "\n")
+}
+
 // historyStatusText is each configured source's state, progress, pace and last events.
-func (s *Tools) historyStatusText(ctx context.Context, l i18n.Lang, e *kb.Engine, cfg *assistantwire.KBHistory, only string) string {
+func (s *Tools) historyStatusText(ctx context.Context, l i18n.Lang, e *kb.Engine, cfg *assistantwire.KBHistory, only string, chats ...bool) string {
 	data := e.Store.Dir
 	sel, ret := Selection(e)
 	switch {
@@ -609,8 +720,10 @@ func (s *Tools) historyStatusText(ctx context.Context, l i18n.Lang, e *kb.Engine
 			state = why
 		case "widened": // reads more than approved: it waits for the owner (the next round takes the approval back)
 			state = "not_approved"
-		case "done":
-			state = "done"
+		case "done", "error":
+			state = why
+		case "deferred":
+			state = "deferred"
 		}
 		if state == "" {
 			state = "idle"
@@ -627,11 +740,14 @@ func (s *Tools) historyStatusText(ctx context.Context, l i18n.Lang, e *kb.Engine
 				b.WriteString(i18n.T(l, "assistant-kb_history.plan_not_approved") + "\n")
 			}
 			b.WriteString(historyProgress(l, data, src.Name, p, sel, ret) + "\n")
+			for _, line := range historyChatStatusLines(l, data, p, sel, ret, len(chats) > 0 && chats[0]) {
+				b.WriteString(line + "\n")
+			}
 		}
 		if sp := speed[src.Name]; sp.calls > 0 {
 			b.WriteString(i18n.T(l, "assistant-kb_history.status_speed", i18n.Args{"calls": sp.calls, "messages": sp.messages}) + "\n")
 		}
-		if !st.Until.IsZero() && (state == "resting" || state == "quiet" || state == "paused") {
+		if !st.Until.IsZero() && (state == "resting" || state == "quiet" || state == "paused" || state == "retry_wait") {
 			b.WriteString(i18n.T(l, "assistant-kb_history.status_until", i18n.Args{"at": at(st.Until)}) + "\n")
 		}
 		switch {
@@ -640,10 +756,17 @@ func (s *Tools) historyStatusText(ctx context.Context, l i18n.Lang, e *kb.Engine
 		case st.SlowUntil.After(time.Now()):
 			b.WriteString(i18n.T(l, "assistant-kb_history.status_slow_until", i18n.Args{"at": at(st.SlowUntil)}) + "\n")
 		}
+		writeHistoryPace(&b, l, at, i18n.T(l, "assistant-kb_history.status_remote"), st.Pace, st.RemoteLastSlow)
+		writeHistoryPace(&b, l, at, i18n.T(l, "assistant-kb_history.status_local"), st.LocalPace, st.LocalLastSlow)
+		// Older snapshots have no track attribution. Never infer it from the current fill mode.
+		var legacySlow *Event
+		if st.RemoteLastSlow == nil && st.LocalLastSlow == nil {
+			legacySlow = st.LastSlow
+		}
 		for _, ev := range []struct {
 			key string
 			e   *Event
-		}{{"status_last_slow", st.LastSlow}, {"status_last_pause", st.LastPause}, {"status_last_stop", st.LastStop}} {
+		}{{"status_last_slow", legacySlow}, {"status_last_pause", st.LastPause}, {"status_last_stop", st.LastStop}} {
 			if ev.e != nil {
 				b.WriteString(i18n.T(l, "assistant-kb_history."+ev.key, i18n.Args{"reason": historyReasonText(l, ev.e.historyReason), "at": at(ev.e.At)}) + "\n")
 			}
@@ -661,8 +784,8 @@ func (s *Tools) historyStatusText(ctx context.Context, l i18n.Lang, e *kb.Engine
 
 func historyStateKey(state string) string {
 	switch state {
-	case "running", "resting", "quiet", "paused", "stopped", "done", "idle", "unavailable", "needs_search_index", "no_plan",
-		"not_approved", "plan_unreadable", "selection_unavailable":
+	case "running", "retry_wait", "resting", "quiet", "paused", "stopped", "done", "idle", "unavailable", "needs_search_index", "no_plan",
+		"not_approved", "plan_unreadable", "selection_unavailable", "deferred", "error", "unreadable", "pending":
 		return state
 	}
 	return "idle"
@@ -671,7 +794,7 @@ func historyStateKey(state string) string {
 // historyProgress counts the chats the selection reads by state, with what was read and written, and names a few in
 // error.
 func historyProgress(l i18n.Lang, data, source string, p *Plan, sel *kb.Selection, ret kb.Retention) string {
-	var done, todo, paused, failed, unreadable, read, written int
+	var done, todo, paused, deferred, retrying, failed, unreadable, read, written, deferredPages int
 	var errs []string
 	for _, r := range planReading(*p, sel, ret) {
 		c := r.chat
@@ -680,6 +803,7 @@ func historyProgress(l i18n.Lang, data, source string, p *Plan, sel *kb.Selectio
 		if ok {
 			read += hs.Read
 			written += hs.Written
+			deferredPages += hs.Deferred
 		}
 		switch {
 		case !ok || hs.Finished() && !Covers(hs.Plan, r.need):
@@ -693,18 +817,72 @@ func historyProgress(l i18n.Lang, data, source string, p *Plan, sel *kb.Selectio
 			}
 		case hs.State == kb.HistoryUnreadable:
 			unreadable++
+		case hs.State == kb.HistoryDeferred && Covers(hs.Plan, r.need):
+			deferred++
+		case hs.State == kb.HistoryRunning && hs.Retries > 0 && Covers(hs.Plan, r.need):
+			retrying++
 		case hs.State == kb.HistoryPaused:
 			paused++
 		default:
 			todo++
 		}
 	}
-	out := i18n.T(l, "assistant-kb_history.status_progress", i18n.Args{"done": done, "todo": todo, "paused": paused, "errors": failed,
-		"unreadable": unreadable, "read": read, "written": written})
+	out := i18n.T(l, "assistant-kb_history.status_progress", i18n.Args{"done": done, "todo": todo, "paused": paused, "deferred": deferred,
+		"retrying": retrying, "errors": failed, "unreadable": unreadable, "read": read, "written": written, "deferred_pages": deferredPages})
 	if len(errs) > 0 {
 		out += "\n" + i18n.T(l, "assistant-kb_history.status_errors", i18n.Args{"chats": strings.Join(errs, ", ")})
 	}
 	return out
+}
+
+// historyStatusChatsMost is how many deferred conversations the status answer names unless chats:true asks for
+// every conversation. The counts of all of them are always in status.json and in the summary.
+const historyStatusChatsMost = 20
+
+// historyChatStatusLines is the per-conversation reconciliation view. By default it names the deferred chats; all
+// true lists every chat of the plan with its read, written and deferred counts.
+func historyChatStatusLines(l i18n.Lang, data string, p *Plan, sel *kb.Selection, ret kb.Retention, all bool) []string {
+	var lines []string
+	deferredTotal, listed := 0, 0
+	for _, r := range planReading(*p, sel, ret) {
+		c := r.chat
+		var hs kb.HistoryState
+		ok, _ := ReadJSONFile(StatePathFor(data, kb.ChatID(c.FiledAs, c.ID)), &hs)
+		if !ok {
+			hs.State = "pending"
+		}
+		isDeferred := hs.State == kb.HistoryDeferred && Covers(hs.Plan, r.need)
+		if !all && !isDeferred {
+			continue
+		}
+		if !all {
+			deferredTotal++
+			if listed >= historyStatusChatsMost {
+				continue
+			}
+		}
+		state := hs.State
+		if state == "" {
+			state = "pending"
+		}
+		reason := hs.DeferredReason
+		if reason == "" && hs.State == kb.HistoryError {
+			reason = hs.LastError
+		}
+		args := i18n.Args{"name": OrText(c.Name, c.ID), "id": c.ID, "state": i18n.T(l, "assistant-kb_history.state_"+historyStateKey(state)),
+			"read": hs.Read, "written": hs.Written, "deferred": hs.Deferred, "reason": reason}
+		key := "assistant-kb_history.status_chat_counts"
+		if reason != "" {
+			key = "assistant-kb_history.status_chat_counts_reason"
+		}
+		lines = append(lines, i18n.T(l, key, args))
+		listed++
+	}
+	if !all && deferredTotal > listed {
+		lines = append(lines, i18n.T(l, "assistant-kb_history.status_chats_more",
+			i18n.Args{"count": deferredTotal - listed}))
+	}
+	return lines
 }
 
 type historyRate struct{ calls, messages int }

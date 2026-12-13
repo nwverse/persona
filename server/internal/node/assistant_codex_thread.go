@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,9 +19,45 @@ const codexAssistantClient = "persona"
 
 var errCodexAssistantThreadUnresolved = errors.New("cannot resolve the Codex assistant's raw thread ID")
 
+type codexThreadOptions struct {
+	mode          string
+	compactLimit  int
+	compactPrompt string
+}
+
+func (c *codexConn) assistantMCPNames() []string {
+	names := []string{"persona"}
+	if !c.p.personaMCPOnly {
+		names = append(names, compat.MCPServer)
+	}
+	return names
+}
+
+func (n *Node) codexAssistantConfig(key string, servers []string, opts codexThreadOptions) map[string]any {
+	config := map[string]any{
+		"shell_environment_policy.inherit":                 "all",
+		"shell_environment_policy.ignore_default_excludes": true,
+	}
+	for _, server := range servers {
+		prefix := "mcp_servers." + server + "."
+		config[prefix+"command"] = n.bin
+		config[prefix+"args"] = []string{"mcp"}
+		config[prefix+"env"] = assistantMCPEnv(key, n.dir)
+		config[prefix+"tool_timeout_sec"] = codexToolTimeout
+		config[prefix+"startup_timeout_sec"] = 30
+	}
+	if opts.compactLimit > 0 {
+		config["model_auto_compact_token_limit"] = opts.compactLimit
+	}
+	if opts.compactPrompt != "" {
+		config["compact_prompt"] = opts.compactPrompt
+	}
+	return config
+}
+
 // start does the handshake and opens the thread: thread/start for a new conversation (Codex picks the id),
 // thread/resume for an existing one.
-func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, startupMode ...string) error {
+func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, startup ...codexThreadOptions) error {
 	n := c.p.ownerOr(c.n)
 	var init struct {
 		CodexHome string `json:"codexHome"`
@@ -55,10 +92,11 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.call(ctx, "skills/extraRoots/set", map[string]any{"extraRoots": []string{filepath.Join(cwd, ".claude", "skills")}}, nil); err != nil {
 		n.logger.Printf("assistant codex: skills root: %v", err)
 	}
-	mode := n.codexPermissionMode(id)
-	if len(startupMode) > 0 && startupMode[0] != "" {
-		mode = startupMode[0]
+	var opts codexThreadOptions
+	if len(startup) > 0 {
+		opts = startup[0]
 	}
+	mode := firstNonEmpty(opts.mode, n.codexPermissionMode(id))
 	params := map[string]any{"cwd": cwd}
 	if c.p.agent == traexAgent {
 		mode = traexPermissionMode(c.p.origin, mode)
@@ -70,15 +108,19 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		approval, sandbox := codexPolicy(mode)
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
 	}
-	writeBoundary := c.p.agent == "codex" && c.p.model.IsMain && c.p.origin != originInbox && !n.assistantLark(ctx).WriteBoundary.IsZero()
-	if writeBoundary {
-		if err := c.trustBoundaryHook(ctx, cwd, params); err != nil {
-			return err
+	writeBoundary := c.p.agent == "codex" && c.p.model.IsMain && c.p.origin != originInbox && n.codexBoundaryApplies(ctx, c.p.writeLaunchPolicy)
+	if c.p.agent == "codex" {
+		config := n.codexAssistantConfig(c.key, c.assistantMCPNames(), opts)
+		if writeBoundary {
+			if err := c.trustBoundaryHook(ctx, cwd, config); err != nil {
+				return err
+			}
 		}
+		params["config"] = config
 	}
 	if writeBoundary && !codexModeIsReadOnly(mode) {
 		params["approvalPolicy"], params["approvalsReviewer"] = "on-request", "user"
-		roots, err := n.codexBoundaryRoots(ctx, true, cwd)
+		roots, err := n.codexBoundaryRoots(ctx, true, cwd, c.p.writeLaunchPolicy)
 		if err != nil {
 			return err
 		}
@@ -130,13 +172,13 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		params["threadId"] = rawID
 		params["excludeTurns"] = true
 	}
-	if err := c.call(ctx, method, params, &res); err != nil {
+	if err := c.openAssistantThread(ctx, method, params, &res); err != nil {
 		if resume && isCodexArchivedError(err) {
 			n.logger.Printf("assistant codex %s: thread is archived, unarchiving once and retrying resume", short(id))
 			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": rawID}, nil); unarchiveErr != nil {
 				return fmt.Errorf("codex thread %s is archived and could not be unarchived: %w", short(id), unarchiveErr)
 			}
-			if retryErr := c.call(ctx, method, params, &res); retryErr != nil {
+			if retryErr := c.openAssistantThread(ctx, method, params, &res); retryErr != nil {
 				return retryErr
 			}
 		} else {
@@ -191,6 +233,11 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			return errors.New("TRAE CLI did not attest the requested approval and sandbox policy")
 		}
 	}
+	if c.p.runner != nil && sessionID != id {
+		if err := runnerSlots.bindSession(c.p.runner, appServerRunnerSlot(n.dir, sessionID)); err != nil {
+			return err
+		}
+	}
 	c.mu.Lock()
 	c.threadID = res.Thread.ID
 	c.speedModel = res.Model
@@ -215,6 +262,33 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		c.nameGates(sessionID)
 	}
 	return nil
+}
+
+// openAssistantThread gives a writer outside this node's runner table a brief chance to exit.
+// A retry here only opens the thread. The assistant has not sent any user input.
+func (c *codexConn) openAssistantThread(ctx context.Context, method string, params map[string]any, out any) error {
+	err := c.call(ctx, method, params, out)
+	if method != "thread/resume" || c.p.agent != "codex" {
+		return err
+	}
+	busy := codexWriterConflict(err)
+	if busy == nil {
+		return err
+	}
+	retry, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	for _, delay := range [...]time.Duration{100 * time.Millisecond, 200 * time.Millisecond} {
+		select {
+		case <-retry.Done():
+			return busy
+		case <-time.After(delay):
+		}
+		err = c.call(retry, method, params, out)
+		if busy = codexWriterConflict(err); busy == nil {
+			return err
+		}
+	}
+	return busy
 }
 
 // isCodexArchivedError reports whether err is a Codex app-server JSON-RPC error indicating that the target thread
@@ -298,7 +372,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	thread, turn := c.threadID, c.turnID
 	c.mu.Unlock()
 	_, main := n.writeBoundaryMain(sessionID)
-	writeBoundary := c.p.agent == "codex" && (main || isMain) && c.p.origin != originInbox && !n.assistantLark(ctx).WriteBoundary.IsZero()
+	writeBoundary := c.p.agent == "codex" && (main || isMain) && c.p.origin != originInbox && n.codexBoundaryApplies(ctx, c.p.writeLaunchPolicy)
 	if writeBoundary {
 		if err := c.attestBoundaryHook(ctx, thread); err != nil {
 			return err
@@ -325,21 +399,19 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		if mode != proto.ModeBypass {
 			params["approvalsReviewer"] = "user"
 		}
-		params["capabilities"] = map[string]any{"mcpServers": c.traexMCPNames(), "skills": nil}
+		params["capabilities"] = map[string]any{"mcpServers": c.assistantMCPNames(), "skills": nil}
 	}
 	if mode != "" {
 		approval, _ := codexPolicy(mode)
 		params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(mode, c.memDir)
 	}
-	if writeBoundary {
-		if !codexModeIsReadOnly(mode) {
-			params["approvalPolicy"], params["approvalsReviewer"] = "on-request", "user"
-		}
-		roots, err := n.codexBoundaryRoots(ctx, true, c.p.cwd)
+	if writeBoundary && !codexModeIsReadOnly(mode) { // a read-only turn writes nothing: no roots to look up
+		params["approvalPolicy"], params["approvalsReviewer"] = "on-request", "user"
+		roots, err := n.codexBoundaryRoots(ctx, true, c.p.cwd, c.p.writeLaunchPolicy)
 		if err != nil {
 			return err
 		}
-		if len(roots) > 0 && !codexModeIsReadOnly(mode) {
+		if len(roots) > 0 {
 			params["approvalPolicy"], params["sandboxPolicy"] = "on-request", codexBoundaryPolicy(roots)
 		}
 	}

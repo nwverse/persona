@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -16,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -31,119 +31,6 @@ import (
 func (s *Service) claimChannelMessage(id, msg string) (bool, error) {
 	admission, err := s.admitChannelMessage(context.Background(), id, channel.Message{ID: msg}, "")
 	return admission != nil, err
-}
-
-func (m *memStore) HasChannelAdmission(_ context.Context, id, messageID string) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.hasChannelAdmissionLocked(id, messageID), nil
-}
-
-func (m *memStore) hasChannelAdmissionLocked(id, messageID string) bool {
-	for _, r := range m.channelAdmissions {
-		if r.Channel == id && r.MessageID == messageID {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *memStore) InsertChannelAdmission(ctx context.Context, r db.ChannelAdmission, settings map[string]any) (int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.hasChannelAdmissionLocked(r.Channel, r.MessageID) {
-		return 0, nil
-	}
-	if err := m.PutSettings(ctx, settings); err != nil {
-		return 0, err
-	}
-	if m.channelAdmissions == nil {
-		m.channelAdmissions = make(map[int64]db.ChannelAdmission)
-	}
-	r.Seq, r.State = int64(len(m.channelAdmissions)+1), assistantwire.ChannelAccepted
-	m.channelAdmissions[r.Seq] = r
-	return r.Seq, nil
-}
-
-func (m *memStore) PendingChannelAdmissions(_ context.Context) ([]db.ChannelAdmissionRef, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []db.ChannelAdmissionRef
-	for _, seq := range slices.Sorted(maps.Keys(m.channelAdmissions)) {
-		if r := m.channelAdmissions[seq]; r.State == assistantwire.ChannelAccepted {
-			out = append(out, r.ChannelAdmissionRef)
-		}
-	}
-	return out, nil
-}
-
-func (m *memStore) ChannelAdmission(_ context.Context, seq int64) (db.ChannelAdmission, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r, ok := m.channelAdmissions[seq]
-	if !ok {
-		return db.ChannelAdmission{}, errors.New("no channel receipt")
-	}
-	return r, nil
-}
-
-func (m *memStore) UpdateChannelAdmission(ctx context.Context, r db.ChannelAdmission, settings map[string]any) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	old := m.channelAdmissions[r.Seq]
-	if old.State != assistantwire.ChannelAccepted || old.Revision != r.Revision {
-		return false, nil
-	}
-	if err := m.PutSettings(ctx, settings); err != nil {
-		return false, err
-	}
-	if r.State != assistantwire.ChannelAccepted {
-		r.Payload = nil
-	}
-	r.Revision++
-	m.channelAdmissions[r.Seq] = r
-	return true, nil
-}
-
-func (m *memStore) CancelChannelAdmissions(ctx context.Context, id string, settings map[string]any) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.PutSettings(ctx, settings); err != nil {
-		return err
-	}
-	for seq, r := range m.channelAdmissions {
-		if r.Channel != id {
-			continue
-		}
-		if r.State == assistantwire.ChannelAccepted {
-			r.State, r.Payload, r.Checkpoint = assistantwire.ChannelFailed, nil, nil
-		}
-		r.Notice = ""
-		r.Revision++
-		m.channelAdmissions[seq] = r
-	}
-	return nil
-}
-
-func (m *memStore) ChannelAdmissionNotices(context.Context) ([]db.ChannelAdmissionNotice, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []db.ChannelAdmissionNotice
-	for _, seq := range slices.Sorted(maps.Keys(m.channelAdmissions)) {
-		if r := m.channelAdmissions[seq]; r.Notice != "" {
-			out = append(out, db.ChannelAdmissionNotice{Seq: seq, Channel: r.Channel, ReplyTo: r.MessageID, Text: r.Notice})
-		}
-	}
-	return out, nil
-}
-
-func (m *memStore) ClearChannelAdmissionNotice(_ context.Context, seq int64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r := m.channelAdmissions[seq]
-	r.Notice = ""
-	m.channelAdmissions[seq] = r
-	return nil
 }
 
 func openChannelDB(t *testing.T, dsn string) *db.DB {
@@ -196,7 +83,7 @@ func exampleChannelSink(f *fakeHub, maxText int) *[]map[string]any {
 func endedRunHub(t *testing.T) (*Service, *pagedHub, *[]map[string]any, *channel.Run, func(time.Duration)) {
 	t.Helper()
 	f := newFakeHub().withMachine()
-	h := &pagedHub{fakeHub: f, page: 50, full: map[string]string{}, items: []proto.Item{
+	h := &pagedHub{Hub: f, page: 50, full: map[string]string{}, items: []proto.Item{
 		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "查一下", ClientMsgID: "examplechat-m9"},
 		{ID: "t2", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu1", ToolName: "Bash"},
 		{ID: "r3", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1", Text: "ok"},
@@ -208,13 +95,19 @@ func endedRunHub(t *testing.T) (*Service, *pagedHub, *[]map[string]any, *channel
 	f.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Assistant: true})
 	r := &channel.Run{ID: "examplechat_m9", Channel: "examplechat", MachineID: "server", SessionID: "s1", ReplyTo: "m9",
 		MsgIDs: []string{"examplechat-m9"}, Started: now.Add(-time.Minute), Seen: true}
-	prog := &chanLive{mu: newChanMutex(), checking: newChanMutex(), done: make(chan struct{})}
+	liveRun(s, r, &chanLive{})
+	return s, h, sent, r, func(d time.Duration) { now = now.Add(d) }
+}
+
+// liveRun keeps r among the channels' runs with prog as its live state, as a watched run has.
+func liveRun(s *Service, r *channel.Run, prog *chanLive) *chanLive {
+	prog.mu, prog.checking, prog.done = newChanMutex(), newChanMutex(), make(chan struct{})
 	s.chans.mu.Lock()
+	defer s.chans.mu.Unlock()
 	s.loadChannelStateLocked(context.Background())
 	s.chans.st.Runs = append(s.chans.st.Runs, r)
 	s.chans.live = map[string]*chanLive{r.ID: prog}
-	s.chans.mu.Unlock()
-	return s, h, sent, r, func(d time.Duration) { now = now.Add(d) }
+	return prog
 }
 
 func sentText(sent []map[string]any) string {
@@ -455,7 +348,7 @@ func queuedRunHub(t *testing.T, status string) (*Service, *[]map[string]any, *ch
 	}
 	r.MsgIDs, r.Probe = []string{"wechat-9"}, "全新的排队问题"
 	r.Started = s.chans.now().Add(-channel.QueuedMost - time.Minute)
-	h.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: status})
+	h.Hub.(*fakeHub).setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: status})
 	return s, sent, r
 }
 
@@ -496,7 +389,7 @@ func waitUntil(t *testing.T, ok func() bool) {
 // pagedHub answers session.items a page at a time after the seq asked (more_after while more follow) and session.item
 // whole: the transcript a run's answer is read from over the bus.
 type pagedHub struct {
-	*fakeHub
+	Hub
 	items []proto.Item
 	page  int
 	full  map[string]string
@@ -528,7 +421,7 @@ func (h *pagedHub) DeviceCall(ctx context.Context, p assistantwire.DeviceCall) (
 	case p.Method == "session.item" && a.SessionID == "s1":
 		return json.Marshal(proto.Item{ID: a.ItemID, Role: "assistant", Kind: proto.KindText, Text: h.full[a.ItemID]})
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 // sentOnce are the client_msg_ids of the messages that went into a conversation, in order.
@@ -548,7 +441,7 @@ func sentOnce(f *fakeHub) []string {
 
 // Hold the first start outside the fake's lock, as a slow node would.
 type threadAdmissionHub struct {
-	*fakeHub
+	Hub
 	starts    atomic.Int32
 	entered   chan struct{}
 	release   chan struct{}
@@ -580,15 +473,15 @@ func (h *threadAdmissionHub) DeviceCall(ctx context.Context, p DeviceCall) (json
 			h.once.Do(func() { close(h.second) })
 		}
 	}
-	raw, err := h.fakeHub.DeviceCall(ctx, p)
+	raw, err := h.Hub.DeviceCall(ctx, p)
 	if isStart && err == nil {
 		var r struct {
 			SessionID string `json:"session_id"`
 		}
 		_ = json.Unmarshal(raw, &r)
-		h.fakeHub.mu.Lock()
-		h.fakeHub.sessions[p.Device] = append(h.fakeHub.sessions[p.Device], proto.Session{SessionID: r.SessionID, MachineID: p.Device, Assistant: true})
-		h.fakeHub.mu.Unlock()
+		h.Hub.(*fakeHub).mu.Lock()
+		h.Hub.(*fakeHub).sessions[p.Device] = append(h.Hub.(*fakeHub).sessions[p.Device], proto.Session{SessionID: r.SessionID, MachineID: p.Device, Assistant: true})
+		h.Hub.(*fakeHub).mu.Unlock()
 	}
 	return raw, err
 }
@@ -611,7 +504,7 @@ func newThreadAdmissionHub(threads bool) (*fakeHub, *threadAdmissionHub) {
 		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin, Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: 4000, Threads: threads, Asks: channel.AsksNone}}}}, nil
 	})
 	f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	h := &threadAdmissionHub{fakeHub: f, entered: make(chan struct{}), release: make(chan struct{}), second: make(chan struct{})}
+	h := &threadAdmissionHub{Hub: f, entered: make(chan struct{}), release: make(chan struct{}), second: make(chan struct{})}
 	return f, h
 }
 
@@ -715,7 +608,7 @@ func (s *Service) storedThreadBindingForTest(id, key string) threadBindingRef {
 	defer s.chans.mu.Unlock()
 	s.loadChannelsLocked(context.Background())
 	p := s.chans.prefsForUpdate(id)
-	ref := threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadIdleTTL(p.ThreadIdleHours)}
+	ref := threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelroute.ThreadIdleTTL(p.ThreadIdleHours)}
 	if p.ThreadTopics != nil {
 		ref.topic = p.ThreadTopics.Aliases[key]
 		ref.generation = p.ThreadTopics.Entities[ref.topic].Generation
@@ -727,7 +620,8 @@ func (s *Service) seedThreadBinding(id, key, machine, session string) bool {
 	s.chans.mu.Lock()
 	s.loadChannelsLocked(context.Background())
 	p := s.chans.prefsForUpdate(id)
-	ref, err := s.resolveThreadTopicLocked(threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadsKeepFor}, p, threadRouteKeys{primary: key}, s.saveChannelsLocked)
+	keys := channelroute.For(channel.View{Capabilities: channel.Capabilities{Threads: true}}, "").Keys(channel.Message{Thread: key})
+	ref, err := s.resolveThreadTopicLocked(threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadsKeepFor}, p, keys, s.saveChannelsLocked)
 	s.chans.mu.Unlock()
 	return err == nil && s.refreshThreadBinding(ref, machine, session)
 }
@@ -1123,17 +1017,11 @@ func cotHub(t *testing.T, refuse bool) (*Service, *[]map[string]any, *[]string) 
 
 func cotRun(s *Service) (*channel.Run, *chanLive) {
 	r := &channel.Run{ID: "fb_m1", Channel: channel.Feishu, MachineID: "server", SessionID: "c1", ReplyTo: "om_m1", Label: "Persona", Started: time.Now()}
-	prog := &chanLive{mu: newChanMutex(), checking: newChanMutex(), done: make(chan struct{}), items: []proto.Item{
+	return r, liveRun(s, r, &chanLive{items: []proto.Item{
 		{ID: "a", Role: "assistant", Kind: proto.KindThinking, Text: "想一想"},
 		{ID: "b", Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu1", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ls"}`)},
 		{ID: "c", Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1"},
-	}, steps: []string{"运行 `ls`"}}
-	s.chans.mu.Lock()
-	s.loadChannelStateLocked(context.Background())
-	s.chans.st.Runs = append(s.chans.st.Runs, r)
-	s.chans.live = map[string]*chanLive{r.ID: prog}
-	s.chans.mu.Unlock()
-	return r, prog
+	}, steps: []string{"运行 `ls`"}})
 }
 
 const (

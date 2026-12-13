@@ -63,20 +63,22 @@ The `fs` subview opens Files on the addressed computer. Switching computers star
 - `at` names one message to land on (`?at=<item id>`; Claude's ids hold `#`, written `%23`).
 - `text` puts words in that conversation's message box, never sends them ("Prefilled text" below). The web and the desktop
   app apply it; the iPhone and Android drop it for now and open the page.
-- Settings tabs are the web's (`web/src/views/settings/nav.ts`): `general`, `persona`, `prompts`, `notifications`,
-  `models`, `agents`, `channels`, `connectors`, `sources`, `extensions`, `shortcuts`, `advanced`, `devices`, `hub`, `managers`,
-  `knowledge`, `avatar`, `labs`. Four have an item key: `models` → `purpose`, `channels` → `channel`, `extensions` →
-  `extension`, `connectors` → `connector`. An extension's settings are `/settings?tab=extensions&extension=<id>`. An
-  unknown tab opens Settings. The iPhone opens the page it has for a tab, else Settings.
+- Settings tabs are the web's (`web/src/views/settings/nav.ts`; `DEEP_SETTINGS_TABS` in `web/src/lib/deep-links.ts`
+  keeps the deep-link table in step with it): `general`, `appearance`, `messaging`, `persona`, `prompts`, `notifications`,
+  `models`, `agents`, `integrations`, `channels`, `connectors`, `sources`, `extensions`, `shortcuts`, `advanced`, `devices`,
+  `hub`, `managers`, `knowledge`, `avatar`, `labs`. Six have an item key: `models` → `purpose`, `channels` → `channel`,
+  `connectors` → `connector`, `sources` → `state`, `extensions` → `extension`, `integrations` → `integration`. An
+  extension's settings are `/settings?tab=extensions&extension=<id>`. An unknown tab opens Settings. The iPhone opens
+  the page it has for a tab, else Settings.
 - The assistant's pages (Dashboards, `docs/assistant/dashboards.md`) are an extension's pages under the reserved id
   `-pages`: the Dashboards index is `/extension/-pages/index`, one page `/extension/-pages/pg_0123456789abcdef`
   (`persona://open/extension/-pages/pg_0123456789abcdef`). The apps draw them over HTTP only, never the native page
   stream, and take the header's title from the drawn page, so a page not pinned in the sidebar shows its title, not
   its id.
 - A page the iPhone has no screen for opens in the in-app web card, as any other link to the hub does.
-- **Not in the table**: every other path on the hub (`/admin`, `/share/…`, `/screen/…`, the web's own pages such as
-  `/overview` or `/history`). The iPhone and Android open them in the web card; the web and the desktop app treat them
-  as their own pages.
+- **Not in the table**: every other path on the hub (`/admin`, `/share/…`, `/screen/…`, and web-only pages such as
+  `/history`). The iPhone and Android open paths without a native screen in the web card; the web and the desktop app
+  treat them as their own pages.
 
 ### Older forms every client keeps accepting
 
@@ -128,7 +130,8 @@ The same `text=` works on the hub's web links (`<public_url>/persona?text=…`) 
   a notice says why. Control characters other than line breaks and tabs, and bidirectional overrides, are removed.
 - **Once.** The text is taken off the address as soon as it is applied, so a reload, Back or a copied address does not
   fill the box again. It is applied once the conversation's box is on screen (after the main conversation is known),
-  and it lands even while sending is off (offline, a message on its way).
+  and it lands even while sending is off (offline, a message on its way). On the web the code that applies it is a small
+  chunk of its own, asked for only by an address that carries `text=` (`web/src/views/assistant/link-text-apply.ts`).
 - **Where.** Only the three paths above; on every other page `text` is dropped like any key the row does not list.
   Links the hub writes never carry it.
 
@@ -152,10 +155,10 @@ checks; none of them is ever written by the hub's link builder.
 | `persona://pair?url=&token=` | pairs the app with a hub | asks "Connect to <host>?" first (#9929) |
 | `persona://link?…`, `persona://peer?…`, `persona://connector?…` | a computer's, a linked hub's, a connector's pairing | not for this device; pasted where they belong |
 | `persona://password-login?state=&code=` | finishes a sign-in | its `state` |
-| `persona://browser-login?hub=&request=` | a browser asks to sign in (the web sign-in page's code) | read only by the app's own scanner in device settings (Settings › Advanced › Devices & Pairing › Devices on Apple; Settings › Devices on Android); opened as a link it signs nothing in ([protocol.md](protocol.md) "Browser QR sign-in") |
+| `persona://browser-login?hub=&request=` | a browser asks to sign in (the web sign-in page's code) | read only by the app's own scanner in device settings (Settings › Devices & Persona Server › Devices & Pairing › Devices on Apple; Settings › Advanced › Devices on Android); opened as a link it signs nothing in ([protocol.md](protocol.md) "Browser QR sign-in") |
 | `persona://shortcut-callback/…` | a Shortcut Persona ran came back | its token |
 | `persona://ask?text=`, `persona://sources-graph` | the subscriptions pages' actions | only from those pages |
-| `persona://compose?prompt=&text=` | an extension page's own quick prompt, into the assistant's composer without sending (Web, iOS, Android and HarmonyOS) | only that extension's declared quick prompt; id and text must match it exactly |
+| `persona://compose?prompt=&text=` | all clients open the owning assistant's New chat (`/persona/new` on Web) with an editable draft, or replace its text in place if already open. Nothing is sent and the main conversation's draft stays untouched | only that extension's declared quick prompt; id and text must match it exactly |
 | `persona://widget/<kind>`, `persona://record…`, `persona://allday?action=` | Home Screen widgets, Live Activities, watch complications | Persona's own surfaces |
 | `persona://inbox/<id>/source` | an extension's link back to the Inbox item it is drawn for | only that item (`checkOpenURL`) |
 | `persona://tracks/<machine>/<space>/<session>` | the `space-conversations` extension opens an existing assistant conversation | only that extension; bounded ASCII path segments, no query, fragment or credentials; Health and arbitrary internal routes refused |
@@ -188,9 +191,13 @@ checks; none of them is ever written by the hub's link builder.
   which applies the table; the desktop app itself only refuses malformed links and drops query keys no row lists, in
   both app-link forms (`persona://open<path>` and `persona://open?route=`; #9931, #10281). It hands `text` on only for
   the three Persona conversation paths, one value of at most 8,192 characters (`desktop/src/urls.ts`).
-- **Android**: `core/navigation` `HubLinks` reads paired hubs' web links, canonical and older app links, and every
-  route-table row. Cold starts and links in messages use the same native destinations. An app link's `hub` selects its
-  paired group; the page opens after that group's session is ready. Action links keep their own parsers (#9932).
+- **Android**: `core/navigation` `HubLinks` reads paired hubs' web links, canonical and older app links, every
+  route-table row, and Android's additional registered native screens (`/overview`, `/starred`, `/workspace-board`,
+  `/routines`, `/personal-todos`, `/space/<machine>/<space>`, `/terminal`, `/terminal/<machine>/<id>`, and
+  `/subscriptions`). `AndroidManifest.xml` declares every `persona://` page host (`open`, `session`, `task`, `kb`,
+  `settings`, `extension`) alongside action hosts. Cold starts and links in messages use the same native destinations.
+  An app link's `hub` selects its paired group; the page opens after that group's session is ready. Action links keep
+  their own parsers (#9932).
 - **The hub**: one builder writes every path in the table, and the web link from `public_url` (#9927). Push payloads
   keep their typed keys (`machine_id`, `session_id`, `todo`, …), which each app maps to the same pages.
 

@@ -7,7 +7,7 @@ import { splitInlineTrailer } from "./inline-mentions";
 
 import { t } from "../i18n";
 import { errorSignature, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
-import { foldCompactions, isCompaction, isCompactionCommand } from "./compaction";
+import { foldCompactions, isCompaction, isCompactionCommand, isStandaloneCompaction } from "./compaction";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
@@ -83,7 +83,7 @@ export interface SideRequest {
 export const SIDE_REQUEST_KIND = "side-conversation";
 const SIDE_MARKER = /<persona-side-conversation\s*\/>[^\S\n]*\n?/g;
 
-/** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending video"). */
+/** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending videos"). */
 export interface AttachedFile {
   kind: string; // video | audio | image | file
   path: string; // on the session's machine
@@ -878,6 +878,16 @@ function supervisionDisposition(ordered: Item[], results: ReadonlyMap<string, It
   return silent ? "silent" : undefined;
 }
 
+/** A successful explicit P1 notify_user without the owner's words: the round graded itself background news. */
+function sentBackgroundNews(ordered: readonly Item[], results: ReadonlyMap<string, Item>): boolean {
+  return ordered.some((use) => {
+    if (use.kind !== "tool_use" || !use.tool_use_id) return false;
+    const { bareName, input } = readPersonaToolCall(use);
+    const result = results.get(use.tool_use_id);
+    return bareName === "notify_user" && !!result && !result.is_error && backgroundNewsNotice(input);
+  });
+}
+
 export function supervisionVisible(ordered: Item[], results: ReadonlyMap<string, Item>, live: boolean, routineMainRelay = false, attentionReply?: string): boolean {
   const disposition = supervisionDisposition(ordered, results, live);
   return disposition === "user" || !live && hasBackgroundReply(ordered, routineMainRelay || disposition === "silent", attentionReply);
@@ -979,10 +989,11 @@ export function buildBlocks(items: readonly Item[], background = false, wide = f
       continue;
     }
     // a compaction is a divider of its own after the exchange; in the middle of work (more of it follows) it stays a
-    // step of that work, so an auto-compaction does not split the exchange
+    // step of that work, so an auto-compaction does not split the exchange. A standalone compaction (/compact, manual,
+    // or idle) always closes the exchange before it so post-checkpoint continuation never swallows the prior answer.
     if (isCompaction(it)) {
       const next = items[i + 1];
-      if (cur && next && !isUserInput(next)) {
+      if (cur && next && !isUserInput(next) && !isStandaloneCompaction(it)) {
         add(cur, it);
         continue;
       }
@@ -1199,7 +1210,12 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
     // An absorbed round's final reply is the owner's answer: show it instead of folding it into Background activity.
     const answersOwner = round.absorbed && !round.live && hasBackgroundReply(round.ordered, false);
     const needsAttention = attentionReply !== undefined && round.ordered.some((i) => i.id === attentionReply);
-    if (fullFold && !round.ownerVisible && !answersOwner && !waitingOnOwner && !needsAttention && disposition !== "user") {
+    // A finished relay round whose final reply is substantive stays readable, as with push grading off, on the other
+    // clients and in the hub's finished push, unless the owner opted in to folding routine relay replies, the round
+    // settled silent, or the model itself graded it background news (docs/assistant/assistant.md "Background rounds").
+    const relayReply = relay && !round.live && !opts.foldRoutineRelayReplies && disposition === undefined &&
+      hasBackgroundReply(round.ordered, false) && !sentBackgroundNews(round.ordered, results);
+    if (fullFold && !round.ownerVisible && !answersOwner && !waitingOnOwner && !needsAttention && !relayReply && disposition !== "user") {
       // Undefined for anything fail-visible: such a round falls through to the older rules and stays open.
       const fold = backgroundFoldCategory({ items: round.ordered, source: round.source, results });
       if (fold) {

@@ -26,6 +26,7 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -56,8 +57,16 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantSearchHit
 import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.LeaderCounts
+import persona.core.contracts.api.NavigationWire
+import persona.core.contracts.api.SidebarNavigationState
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
+import persona.core.navigation.ChatRoute
+import persona.core.navigation.ConversationKind
+import persona.core.navigation.InboxItemRoute
+import persona.core.navigation.InboxRoute
+import persona.core.navigation.RouteInput
+import persona.core.navigation.Router
 import java.io.File
 import java.time.Instant
 import kotlinx.coroutines.runBlocking
@@ -117,6 +126,53 @@ class AssistantDrawerShotsTest {
         return bitmap
     }
 
+    @Test fun omissionsHideOnlyEntriesInBothDrawersAndLeaveInboxRoutesAvailable() {
+        val record = NavigationWire.decode("""{
+            "pages":{"hidden":["todos","kb"],"shown":["p:ext/notes"]},
+            "sidebar_omitted":["inbox","kb","p:ext/notes","settings"]
+        }""")
+        val navigation = SidebarNavigationState(requireNotNull(record.pages), requireNotNull(record.sidebarOmitted))
+        var regular by mutableStateOf(false)
+        var dark by mutableStateOf(false)
+        var scale by mutableFloatStateOf(1f)
+        var opened = false
+        rule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale)) {
+                PersonaTheme(darkTheme = dark, reduceMotion = true) {
+                    Box(Modifier.testTag("shot").width(400.dp).height(760.dp).background(PersonaTheme.palette.background)) {
+                        AssistantDrawer("", {}, ConversationGroups(main, emptyList(), emptyList()),
+                            active = null, hasMain = true, onEnd = null, onMain = {}, onOpen = {}, onInfo = {},
+                            onNew = {}, onSettings = { opened = true }, onOverview = {}, onTodos = {}, onInbox = {}, inboxCount = 5,
+                            fullWindowSearch = regular, shadedPlace = AssistantSidebarShade.Inbox, navigation = navigation,
+                            pages = listOf(NavItem("extension:ext/notes", "Notes", PhIcons.PuzzlePiece, groupId = "work", groupTitle = "Work")))
+                    }
+                }
+            }
+        }
+        rule.onNodeWithTag("sidebar-more-toggle").performClick()
+        for (wide in listOf(false, true)) {
+            rule.runOnIdle { regular = wide }
+            rule.onAllNodesWithText("收件箱").assertCountEquals(0)
+            rule.onAllNodesWithText("Notes").assertCountEquals(0)
+            rule.onAllNodesWithText("Work").assertCountEquals(0)
+            rule.onAllNodesWithTag("sidebar-more-item-kb").assertCountEquals(0)
+            rule.onNodeWithTag("sidebar-more-item-todos").assertExists()
+            rule.onNodeWithTag("sidebar-more-item-settings").performClick()
+            assertTrue(opened)
+            opened = false
+            for (night in listOf(false, true)) for (size in listOf(1f, 2f)) {
+                rule.runOnIdle { dark = night; scale = size }
+                capture("omitted-${if (wide) "list" else "grid"}-${if (night) "dark" else "light"}-$size")
+            }
+        }
+        val router = Router()
+        assertEquals(InboxRoute, router.parse(RouteInput.DeepLink("persona://open/inbox"))?.key)
+        assertEquals(InboxItemRoute("item"), router.parse(RouteInput.DeepLink("persona://open?target=inbox&item=item"))?.key)
+        assertEquals(InboxRoute, router.parse(RouteInput.Internal(InboxRoute))?.key)
+        val notification = RouteInput.Notification("machine/assistant", ConversationKind.Assistant)
+        assertEquals(ChatRoute("machine", "assistant", ConversationKind.Assistant), router.parse(notification)?.key)
+    }
+
     @Test fun drawsTheDrawerInEveryStyle() {
         var style by mutableStateOf(AppStyle.Glass)
         var dark by mutableStateOf(false)
@@ -167,7 +223,7 @@ class AssistantDrawerShotsTest {
         assertTrue(settingsTapped)
         rule.onNodeWithTag("sidebar-more-toggle").performClick()
         // The leader is the 常驻 group; every other chat waits under one row, which opens the list in place (#4331).
-        rule.onNodeWithText("常驻").assertExists()
+        rule.onNodeWithText("方向").assertExists()
         rule.onNodeWithText("周报草稿").assertExists()
         rule.onAllNodesWithText("整理收件箱").assertCountEquals(0)
         rule.onNodeWithText("全部对话（2）").performScrollTo().performClick()
@@ -329,7 +385,7 @@ class AssistantDrawerShotsTest {
                 }
             }
         }
-        rule.onNodeWithText("常驻").assertExists()
+        rule.onNodeWithText("方向").assertExists()
         rule.onNodeWithText("增长").assertExists()
         // what waits on you in words, never 「在做 N」 (#6626: what runs is the spinner)
         rule.onNodeWithText("等你 1").assertExists()
@@ -690,7 +746,7 @@ class AssistantDrawerShotsTest {
         }
         val top = { text: String -> rule.onNodeWithText(text).fetchSemanticsNode().boundsInRoot.top }
         rule.onNodeWithText("最近").assertExists()
-        assertTrue("常驻 › 最近 › 全部对话", top("常驻") < top("最近") && top("最近") < top("整理收件箱") && top("周末去哪儿") < top("全部对话（3）"))
+        assertTrue("方向 › 最近 › 全部对话", top("方向") < top("最近") && top("最近") < top("整理收件箱") && top("周末去哪儿") < top("全部对话（3）"))
         rule.onNodeWithText("收件箱分身").assertExists()
         rule.onNodeWithContentDescription("收件箱", useUnmergedTree = true).assertExists()
         for (s in AppStyle.entries) for (d in listOf(false, true)) {
@@ -799,13 +855,14 @@ class AssistantDrawerShotsTest {
         // background supervisor (3 minutes ago) is first (main conversation's menu lives on the header home icon).
         rule.onAllNodesWithContentDescription("对话操作")[2].performClick()
         rule.onNodeWithText("拷贝会话 ID").assertExists()
-        rule.onAllNodesWithText("设为常驻").assertCountEquals(0)
+        rule.onAllNodesWithText("设为方向…").assertCountEquals(0)
+        rule.onAllNodesWithText("置顶").assertCountEquals(0)
         rule.onAllNodesWithText("归档").assertCountEquals(0)
         rule.onAllNodesWithText("结束…").assertCountEquals(0)
         rule.onNodeWithText("拷贝会话 ID").performClick()
         // any other chat there keeps its whole menu
         rule.onAllNodesWithContentDescription("对话操作")[3].performClick()
-        rule.onNodeWithText("设为常驻").assertExists()
+        rule.onNodeWithText("设为方向…").assertExists()
         rule.onNodeWithText("归档").assertExists()
         rule.onNodeWithText("结束…").assertExists()
     }
@@ -837,7 +894,8 @@ class AssistantDrawerShotsTest {
         showRecentBackgroundSupervisor()
         rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("拷贝会话 ID").assertExists()
-        rule.onAllNodesWithText("设为常驻").assertCountEquals(0)
+        rule.onAllNodesWithText("设为方向…").assertCountEquals(0)
+        rule.onAllNodesWithText("置顶").assertCountEquals(0)
         rule.onAllNodesWithText("归档").assertCountEquals(0)
         rule.onAllNodesWithText("重命名…").assertCountEquals(0)
         rule.onAllNodesWithText("编辑标签…").assertCountEquals(0)
@@ -845,7 +903,7 @@ class AssistantDrawerShotsTest {
         rule.onNodeWithText("拷贝会话 ID").performClick()
         // An ordinary Recent row keeps the same management actions.
         rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
-        rule.onNodeWithText("设为常驻").assertExists()
+        rule.onNodeWithText("设为方向…").assertExists()
         rule.onNodeWithText("归档").assertExists()
         rule.onNodeWithText("重命名…").assertExists()
         rule.onNodeWithText("编辑标签…").assertExists()

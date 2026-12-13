@@ -1,5 +1,23 @@
 # Lessons: hub / node and networking
 
+## Identity a node reports must not outrank trust the owner gives (2026-12-13, #31251)
+
+The manager merged hub.json entries by the `machine_uid` their nodes report, and never looked at which entries still
+waited to be confirmed. A computer added from a phone that the hub already had under an older id was merged into that
+entry the moment it connected: its unconfirmed link carried the confirmed computer's calls, its card left the apps'
+list so nothing could ask "Is it yours?", and a day later the pending entry expired and took the only working
+credentials with it.
+
+- Two rules written at different times each read "the same computer" their own way. When one keys on something the
+  other side reports about itself, check it against every rule that keys on what the owner decided.
+- A pending entry is a computer of its own until confirmed. The manager holds the whole rule (`waits`): it does not
+  group the entry on its uid, and it leaves the uid off the entry's card, because the hub lists one card a uid
+  (`dedupeMachinesByUID`). Fixing the grouping alone still hid the card. The rule stays where the grouping is decided,
+  so an older hub shows the card too and the hub's root package does not grow.
+- Assert such a state after the uids are known. Right after a first connection the entries are separate anyway, so a
+  test that only waits for "two machines" passes without the fix; start merged, mark one pending, and wait for the
+  split.
+
 ## Scope requested reconnects to the peer that closed (2026-12-10, #28449)
 
 An SSH update closes its current RPC peer before waiting for the replacement. Treat that close as planned using a
@@ -521,6 +539,10 @@ The local node package lookup trusted `personad-<os>-<arch>` and `persona-node-<
 ## An update waits only for what its restart interrupts (2026-11-13, #6364)
 
 A node update counted every session on the computer as busy: working, background tasks, running subagents, questions on the phone. On a computer whose terminal Agents always run a background workflow it never went through, and the queued update survived hub restarts. The resident node restarts by exec in place and stops only its own headless conversations (`ResidentReload.Prepare`); terminal Agents are other processes and keep running. Before adding a wait in front of a restart, list what that restart actually stops and wait for that, as the hub self-update's `updateBusy` does. When the rule lives on both sides of a connection, gate the new rule on a capability: the hub's lighter wait in front of an old node's strict commit check would re-send the whole build on every refusal. And let the side that enforces the rule report its verdict rather than have the other side rebuild it from rows: the hub first rebuilt the node's check from `sessions.list` rows, but a node never marks its headless rows `Assistant` (the hub's assistant manager adds that later), so the hub saw a busy main chat as idle and re-sent the build until it settled. The node now answers `update_busy`.
+
+## A wait for idle that says nothing (2026-12-12, #29965)
+
+An automatic update of a node started over ssh waited for idle, asking every 2 seconds and logging nothing; every hub restart cancelled it with one line ("deferred: context canceled") and the next hub began again. For days the computer stayed on its old build and nobody could tell which session held it: Claude Code in the user's own tmux panes and a Paseo daemon's Agent, none of them a descendant of the node, counted as work the restart would cut because the rule left out only the terminal hosts it named. A wait that can last hours logs when it starts and on whom, when that changes (rate-limited, not every look), and how long it waited and on whom when it ends. And what a restart interrupts is decided by whose process a session is, as the node already says where each one runs (`source_kind`, `host`), not by the hosts the rule happens to list.
 
 ## A saved position that fails must be able to expire (2026-11-13, #6310)
 
@@ -1047,6 +1069,25 @@ A shallow `blob:none` fetch still downloads the commit's trees. Fetch the SHA ca
 and read its committer date with `git log -1 --format=%cI <sha>`. Even `git show -s` can ask the promisor remote for a
 missing tree. Check the metadata repository's object store after the timestamp read to catch either source of tree downloads.
 
+## Check the objects a sparse build actually fetches (#30505)
+
+An absent directory does not prove its blobs stayed remote. The privacy scanner opens every indexed Go module
+and reads missing tracked files from Git. For a private Web development build, index the fresh worktree separately
+before `npm ci`; otherwise the scan can fail on an omitted module or fetch every skipped blob. Test with filtering
+enabled on the fixture remote and inspect the object store without asking Git to fetch a missing object.
+
+A failed fetch does not prove the cache is corrupt (#30851). Check local connectivity only on failure:
+`git fsck --connectivity-only` accepts promised blobs but catches damaged shallow history that
+`git rev-parse --is-bare-repository` alone misses.
+
+## Recheck the artifact the owner approved (#30273)
+
+A development commit is not a compatibility declaration. Read the compiled contract from the built binary,
+retain the verified packages across a client warning, and never resolve the moving branch on confirmation.
+Compare affected credential identities and reported versions, not counts or display names. A new device can
+replace another without changing the count. Recheck after the backup too: a cancelled check is a cancellation,
+not evidence that the candidate failed.
+
 ## Model connection tests must match the runtime (#1732)
 
 A successful connection probe can still hide a request the model server will reject: exercise the same output-token field and its narrowly scoped fallback as the runtime. Parse SSE events rather than individual `data:` lines, including multiline events and CRLF, and test empty, truncated, refused, and errored replies separately.
@@ -1282,6 +1323,14 @@ Pitfalls, odd behavior, and the trade-offs made at the time (formerly "Lessons" 
 - Transcript scans consume file offsets and reply deduplication IDs. Looking up launcher ownership before persisted session state is available permanently assigns those replies to the unknown launcher; later state loading cannot repair the consumed history.
 - Start the first full usage scan only after a successful state load, not merely after the load attempt finishes. On a failed load, preserve the hub's previous window rather than publishing unknown attribution: the meter waits until a later try on the same connection (`reloadState`) loads the state, or the connection ends. Cancellation must release the waiting meter.
 - Regressions use synthetic transcripts and a captured RPC writer, with historical and current replies in the first report; no real transcript directories or hub database are needed.
+
+## Partition usage before discarding session identity (#24058)
+
+A project bucket can hold several leaders or workers. Partition it at the same point as the deduplicated request,
+including later increments of that request. Keep the original bucket authoritative and check all five counters
+before accepting a partition. Directory re-splits cannot recover ownership and must leave attributed rows intact.
+Deleting the whole file window before replay also loses credited counts. Compare keys in the write transaction
+and discard only missing rows. Test that a filing change leaves each owner's counts intact, even when the sum agrees.
 
 ## One silent address must not take the whole dial (2026-11-08, #1181)
 
@@ -1686,7 +1735,7 @@ with stale inputs.
 - `docker pull --platform linux/amd64 <image>` replaces the local same-name tag with amd64; later `docker run` without `--platform` uses emulation.
   After testing, restore with `docker pull --platform linux/arm64 <image>`.
 
-## persona-link passive mode and node service (docs/operations/link.md ("Passive mode", "Installing the node service"), 2026-11-02)
+## persona-link passive mode and node service (docs/operations/link.md ("Passive mode", "Install the node service"), 2026-11-02)
 
 - Link only relays node streams; remote updates belong in node RPC (#1158, `docs/operations/node-update.md`). Each attach creates a new `Node`, so update exclusion and installation transactions must belong to the resident process; closing the current RPC doesn't restart resident node. Shut down the resident service only after the success response is actually written; a separate recovery process rolls back if the new version can't start. Old nodes don't know the update protocol and need one local upgrade first; version mismatch alone mustn't enable a deployment button.
 - **Record the backup's version after executable drift** (#15686). A resident still running V1 can have V2 on disk.
@@ -2137,6 +2186,11 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 ## ego cookies (2026-11-04, #1304)
 
 - **`task.cdp` permits only Target / Browser**: cookies use page `page.cdp("Network.setCookies" / "getAllCookies" / "deleteCookies")`; `Storage.getCookies` reports "task.cdp only supports Target. and Browser. commands".
+- **Every `page.cdp` call makes ego forget the page's snapshot refs** (2026-12-12, #30246): ego treats raw protocol calls
+  as possibly mutating and saves the page's refs as stale, so another process's later `@N` fails with "Stale ref". A
+  node process that uses `page.cdp` mid-call (a secret fill inside a frame) costs the script its refs; keep it off the
+  common path, and `page.evaluate` (the main world, no reset) where that is enough. `page.cdp` reaches only frames in
+  the page's renderer: a frame of another site has a target of its own.
 - **ego-browser error output may echo the script**: cookie values are in the script, so report only exit code on error, never stdout / stderr back to hub.
 - **Use `byOwnDevice` (`extmgr/helpers.go`) for "the user themselves"**: hub.json pairing tokens have full role too, but CLI and assistant processes hold them; credential operations require tokens with device ids.
 - **Go nil slices become `null` in JS** (2026-11-05, #1926): list/clear with no cookies to import marshaled a nil slice as `const set = null`,
@@ -2543,6 +2597,10 @@ The release manifest is read only during self-update, with no later fallback: `n
 "hub has no personad for `<os>/<arch>`" if absent; repeated Redeploy fails. If an old platform binary remains from the previous release, it sends that old version and mismatch persists.
 Now download every platform in the release manifest (four, matching `deploy.sh` and images); the hub platform's node binary is the same as hub itself, so reuse that download.
 For any download/build list derived from current runtime state, consider objects appearing only after update.
+
+The same applies to independent assistants in Web development builds (#30851). A live connection list misses
+offline assistants, and no computer may share their platform. Use the last handshake in `bus_identities` and
+prefer a newer live report for the same identity. Removing the identity also removes its build target.
 
 ## A hub-only update left node builds that passed for the new version (2026-11-09, #1825)
 
@@ -3624,6 +3682,8 @@ is not evidence of isolation.
 
 - Register non-session runner RPCs through `nodeRPC` in the resource domain file. Adding a case to `Node.handleMethod` bypasses the domain registration rule and fails the central-list freeze even when the node package tests pass. Include the architecture-guard shard when adding a node RPC.
 
+- A lane wake is an invitation. Keep the reservation under the same resource lock as admission, and mint the fencing token only on claim. An MCP retry can replay an old successful receipt after expiry or preemption. Read the original lease again before returning a cached grant. A delayed process probe must still match the token, renewal deadline and process start mark it observed (#30065).
+
 ## A switch outcome does not mean its sweep released every row lock (#15138)
 
 `logicalSweep` starts background reconciliation; a batch reaching `switched` does not join that goroutine.
@@ -3841,3 +3901,23 @@ initial Node configuration take their module flags from the default manager.
   block SSH relays indefinitely or hand a detached listener descriptor across `exec`. Log each repair reason once
   (both in the watchdog and in `PrepareExec`/`Exec`) and deduplicate repeated watchdog error logs per path so an
   unrepairable foreign entry logs once instead of repeating every 15 seconds.
+
+## A standalone stdio node does not notice a half-open hub link (2026-12-12, #30255)
+
+When no resident node runs, the hub's ssh session runs `personad node --stdio` directly. If the TCP path goes half-open,
+the hub misses its pings, closes its side and redials, but the old node is still blocked on stdin (#23087 explains why a
+read on it cannot be cut). It keeps its hook and runtime sockets until sshd's `ClientAliveInterval` probes end the session,
+which takes minutes at the defaults. Meanwhile every redial starts a new standalone node, which finds those sockets still
+served and exits with `preserving <path>: a node is already listening`, so the computer stays offline. Killing the old
+process frees the sockets and the next redial succeeds within seconds. A resident node does not have this problem, since
+a new connection replaces the old one.
+
+Until the node ends a connection whose hub has gone silent, set `ClientAliveInterval 30` and `ClientAliveCountMax 3` in that
+computer's sshd config. To confirm the case, look for `a node is already listening` in the hub's offline line for that
+computer.
+
+## A compatibility refusal must precede bookkeeping and replay (#30273)
+
+Looking up a device token used to schedule a `last_seen` write. A handler-level rejection could therefore change a
+row even on a GET. Keep lookup read-only and touch the credential only after admission. For sockets, exercise a
+valid resume cursor with an event waiting: an empty log cannot tell a rejected handshake from an accidental replay.

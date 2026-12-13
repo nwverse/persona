@@ -478,6 +478,11 @@ data class SessionCapabilities(
 @Serializable(with = WorkStateSerializer::class)
 data class WorkState(
     val phase: String = "",
+    /** Unified child-work counts (#29846): managed todos, native subagents, workflows and child sessions. */
+    val running: Int? = null,
+    @SerialName("needs_you") val needsYou: Int? = null,
+    val failed: Int? = null,
+    @SerialName("done_recent") val doneRecent: Int? = null,
     @SerialName("just_finished") val justFinished: Boolean = false,
     val on: String? = null,
     val line: String? = null,
@@ -1178,6 +1183,13 @@ data class Item(
     /** The client message id of the message sent from a phone that this item came from (#968): its text, images,
      *  queued copy, or the notice it became. Older hubs never send it. */
     @SerialName("client_msg_id") val clientMsgId: String? = null,
+    /**
+     * Claude Code took this message back before answering it (Esc, or Interrupt from an app, before any reply):
+     * set by the node on every item of the message (its words and its pictures); absent on older hubs and ordinary
+     * items (defaults to false). Kept in the store, never drawn as a sent message or allowed to start a turn
+     * (docs/protocol/protocol.md "Withdrawn messages", #24231, #24370).
+     */
+    @SerialName("withdrawn") val withdrawn: Boolean = false,
     /** On a notice: the context was compacted here (Claude Code's compact_boundary); the chat draws it as a divider. */
     val compact: CompactBoundary? = null,
     /** A message Persona typed in for the model (a task's notice, a scheduled run…), not by the user; the hub marks it
@@ -1307,6 +1319,8 @@ data class ModelPick(
     val effort: String? = null,
     val runtime: String? = null,
     val channel: String? = null,
+    /** Pinned (feature `assistant_model_pick_pin`): Switch all models never makes the conversation follow the defaults. */
+    val pinned: Boolean = false,
 ) {
     override fun toString(): String = buildString {
         append("ModelPick(launcher=").append(launcher)
@@ -1316,6 +1330,7 @@ data class ModelPick(
             append(", runtime=").append(runtime)
             append(", channel=").append(channel)
         }
+        if (pinned) append(", pinned=true")
         append(')')
     }
 }

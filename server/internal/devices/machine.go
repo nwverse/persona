@@ -159,6 +159,7 @@ type Machine struct {
 	flaps                      int
 	timings                    tailcatTimings
 	deployRetry                time.Duration // how long a node update waits before asking a busy node again (tests: shorter)
+	deployIdleLogEvery         time.Duration // how often at most the wait for idle logs a change of what holds it (deploy_idle.go)
 	reconnectGrace             time.Duration // shown as it was this long after its node disconnected (warm.go; tests: shorter)
 	reloadUntil                time.Time     // a resident announced exec; never extends display/reconnect grace
 	storeWait                  time.Duration // how long a node event waits on the store (nodeStoreWait; tests: shorter)
@@ -256,7 +257,7 @@ type Machine struct {
 
 func newMachine(d *Devices, cfg MachineConfig) *Machine {
 	m := &Machine{cfg: cfg, d: d, watched: map[string]bool{}, lastSeq: map[string]int{}, kick: make(chan struct{}, 1),
-		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, reconnectGrace: reconnectGrace,
+		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, deployIdleLogEvery: deployIdleLogEvery, reconnectGrace: reconnectGrace,
 		linkUp: make(chan struct{}, 1), first: make(chan struct{}), attWake: make(chan struct{}, 1), storeWait: nodeStoreWait}
 	m.setName(cfg.Name)
 	if dial := d.opts.DialNode; dial != nil {
@@ -1293,6 +1294,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	case proto.EventModeRestart: // what became of a queued restart into a mode (mode_changes.go)
 		m.onModeRestart(params)
 		return // the manager's alone
+	case proto.EventModeObserved: // a runtime observed a mode different from the request (mode_changes.go)
+		m.onModeObserved(params)
+		return // the manager's alone
 	case "claude.dirs":
 		m.rememberClaudeDirs(params)
 	case proto.EventEnginesChanged: // what the node found of its engines changed since node.info (node/orcaengine.go)
@@ -1391,7 +1395,12 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		return answer, nil
 	case "usage.features": // what this manager keeps of the usage a node meters (usage_projects.go)
 		// temp_dirs: a temporary folder by its path, resolved like any directory (#16827), not only as :temp.
-		return map[string]any{"dirs": true, "temp_dirs": true}, nil
+		features := map[string]any{"dirs": true, "temp_dirs": true}
+		// The memory-only fallback keeps no membership data.
+		if _, ok := m.d.usageStore().(usageBatchStore); ok && m.d.opts.UsageOwners != nil {
+			features["sessions"] = true
+		}
+		return features, nil
 	case "usage.resplit.status": // the last week split by directory once (usage_resplit.go)
 		return m.d.usageResplitStatus(ctx, m.cfg.ID, params, time.Now())
 	case "usage.resplit":

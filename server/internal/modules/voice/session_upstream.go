@@ -65,11 +65,12 @@ func (c *conversation) connect(woken bool) error {
 	}
 	style := tone()
 	c.mu.Lock()
-	snap, waiting, hasTTS := c.snap, c.waiting(), c.tts != nil
+	snap, waiting, hasTTS, avatar := c.snap, c.waiting(), c.tts != nil, c.avatarAtStart(c.w)
 	c.mu.Unlock()
 	in := prompts.VoiceInstructions{
 		Lang: string(c.language()), Owner: c.pl.cfg.Owner, Assistant: style.AssistantName, ToneCard: style.Block,
 		Notes: c.pl.cfg.Notes, History: clipHistory(history), Target: snap, Waiting: waiting, Paused: woken, TTS: hasTTS,
+		Avatar: avatar,
 	}
 	tools := c.toolSet()
 	var rate int
@@ -90,6 +91,8 @@ func (c *conversation) connect(woken bool) error {
 		return errors.New("closed")
 	}
 	c.up, c.ready, c.connectedAt = up, true, time.Now()
+	c.avatarTellLocked() // the avatar went live or off while the session started
+	c.meetingContextTellLocked()
 	c.dictationPartial = partial
 	c.textOnly = textOnly
 	gen := c.gen
@@ -131,7 +134,7 @@ func (c *conversation) connect(woken bool) error {
 		} else if c.version >= 2 {
 			ready["protocol"], ready["features"], ready["target"] = infoProtocol, features, c.target.frame()
 			if c.av != nil { // the call negotiated the avatar (avatar_stage.go)
-				ready["features"], ready["avatar"] = append(slices.Clone(features), "avatar"), c.av.readyFrame()
+				ready["features"], ready["avatar"] = append(slices.Clone(features), "avatar"), c.av.readyFrame(c.pl.posters.version())
 			}
 		}
 		c.sendApp(ready)
@@ -277,19 +280,47 @@ func (c *conversation) startCallSession(ctx context.Context, up upLink, p *Provi
 // the rate of its audio. A failure closes up; the service's refusal is a *sessionRefused.
 func (c *conversation) startSession(ctx context.Context, up upLink, w wire, p *Provider, model, voice string,
 	in prompts.VoiceInstructions, tools []string, textOnly bool, onStarted ...func(event)) (int, error) {
-	s := session{Model: model, Voice: voice, InputRate: p.inputRate(), Instructions: c.instructions(in, tools),
-		Tools: toolDecls(tools, c.meeting != nil, string(c.language())), TextOnly: textOnly}
+	in.Tags = c.expressionTags(in, textOnly)
+	instr, arts := c.instructionsWithArtifacts(in, tools)
+	decls := toolDecls(tools, c.meeting != nil, string(c.language()))
+	for i, d := range decls {
+		switch d.Name {
+		case lookTool:
+			decls[i] = lookDecl(d, c.pl.knownLooks()) // the looks the service has (avatar_controls.go)
+		case expressionTool:
+			decls[i] = expressionDecl(d, c.pl.knownExpressions()) // the expressions it shows
+		}
+	}
+	s := session{Model: model, Voice: voice, InputRate: p.inputRate(), Instructions: instr, Tools: decls, TextOnly: textOnly}
+	c.avatarToldAt(up, w, in, tools, s.Instructions)
+	if c.meeting != nil {
+		c.meetingContextToldAt(up, in, tools, arts)
+	}
 	return startUpstream(ctx, up, w, p, s, onStarted...)
 }
 
 // instructions are what a session that declares tools is told: voice/instructions, or a meeting call's voice/meeting
 // (only the owner's name of in's owner fields, never their notes).
+//
+// Locking rule: instructions acquires c.mu for meeting calls and MUST NEVER be called with c.mu held.
 func (c *conversation) instructions(in prompts.VoiceInstructions, tools []string) string {
+	s, _ := c.instructionsWithArtifacts(in, tools)
+	return s
+}
+
+func (c *conversation) instructionsWithArtifacts(in prompts.VoiceInstructions, tools []string) (string, []prompts.VoiceMeetingArtifact) {
 	if c.meeting != nil {
-		return fitMeeting(meetingInstructions(in, len(tools) > 0, c.meeting.continuous))
+		c.mu.Lock()
+		continuous := c.meeting.continuous
+		wakeNames := slices.Clone(c.meeting.wakeNames)
+		artifacts := slices.Clone(c.meeting.artifacts)
+		c.mu.Unlock()
+		return fitMeeting(meetingInstructions(in, len(tools) > 0, continuous, wakeNames, artifacts)), artifacts
 	}
 	in.Tools = c.toolMode(tools)
-	return fitInstructions(in)
+	in.Looks = in.Avatar && slices.Contains(tools, lookTool)             // it can change the avatar's look (avatar_controls.go)
+	in.Expressions = in.Avatar && slices.Contains(tools, expressionTool) // it can show an expression when asked
+	return fitInstructions(in), nil
 }
 
 // startUpstream sends session s's start on up and waits for the service to start it: the rate of its audio. A failure
@@ -496,7 +527,9 @@ func (c *conversation) toolSet() []string {
 	case c.version >= 2:
 		// Bound to a conversation: what hands work over goes to it (delegate_task); send_to_agent and ask_persona would
 		// go past it. The measured service hands nothing over without a tool (docs/lessons/voice.md "Other behavior").
-		return boundTools
+		// A call with the avatar whose service has looks to switch between can change them (change_look), and one whose
+		// service shows expressions can show one the user asks for (avatar_expression).
+		return c.withExpressionTool(c.withLookTool(boundTools))
 	case c.role == "" || c.role == roleFull:
 		return toolNames
 	}
@@ -666,6 +699,11 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		}
 		if !c.turnsEnd && c.replyAudio.chunks > 0 && now.Sub(c.replyAudio.lastAt) > 1500*time.Millisecond {
 			c.finishReplyAudio(false) // upstream sends no turn-end signal: flush the earlier reply after a quiet gap
+			if c.meeting != nil && c.meeting.continuous {
+				c.noteMeetingReplyStartLocked(now)
+			}
+		} else if c.meeting != nil && c.meeting.continuous && c.meeting.questionEndAt.IsZero() {
+			c.noteMeetingReplyStartLocked(now)
 		}
 		c.speakOut(now, len(e.audio), !now.Before(c.pace.playEnd))
 		if c.outSpace == nil || cap(c.out) <= 64 || cap(c.out)-len(c.out) > 32 {
@@ -697,18 +735,31 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		if strings.TrimSpace(e.text) != "" && !(c.tts != nil && c.ttsDropText) {
 			c.modelActed(time.Now())
 		}
+		if c.av != nil {
+			// The expression tag its line opens with, cut from its words before the captions, the lines and the TTS take
+			// them (avatar_expression.go); nothing goes on while the opening may still be one.
+			var pass bool
+			if e, pass = c.avatarTagged(e); !pass {
+				return nil
+			}
+		}
 		c.asstText(e.text, e.replace, e.final, e.name)
 		if c.tts != nil {
 			c.feedTTSLocked(e)
+		} else if c.av != nil && (e.name != "text" || !c.sawTranscript) {
+			c.avatarUpText(e.text, e.tag, e.replace, e.final) // its expression (avatar_expression.go)
 		}
 	case evReply:
+		now := time.Now()
 		if c.tts != nil {
-			c.confirmCutIn(time.Now(), "the model's next reply") // the speech before it, before this reply is under way
+			c.confirmCutIn(now, "the model's next reply") // the speech before it, before this reply is under way
 		}
+		c.noteMeetingReplyStartLocked(now)
 		c.signals, c.turnsEnd = true, true
 		c.reply, c.replyVoiced, c.silencedTurn = e.id, false, false
 		c.dropAudio, c.cutAt = false, time.Time{}
 		c.replying = true
+		c.avatarTagsReset() // its lines begin anew
 		if c.tts != nil {
 			if c.ttsCurGen != 0 {
 				c.endTTSTextLocked()
@@ -729,6 +780,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		wasSilenced := c.silencedTurn
 		c.dropAudio, c.cutAt, c.silencedTurn = false, time.Time{}, false
 		c.turnsEnd = true
+		c.avatarTagsReset()
 		c.replying = false
 		if c.createOwed {
 			c.createOwed = false
@@ -765,6 +817,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		}
 		c.closeAsst()
 	case evInterrupted:
+		c.cancelMeetingHoldingLocked()
 		if e.id != "" {
 			c.signals = true
 		}
@@ -774,6 +827,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 			// either protocol (#4719): protocol 1's apps play behind the upstream the same way.
 			return nil
 		}
+		c.avatarTagsReset()
 		if c.tts != nil {
 			now := time.Now()
 			if c.ttsAlreadyCutLocked(now, e.id) {
@@ -930,6 +984,8 @@ func (c *conversation) lost(gen int, why error) {
 	c.count(func(l *callLog) { l.reconnects++ })
 	c.gen++
 	c.ready = false
+	c.cancelMeetingHoldingLocked()
+	c.cancelUnvoicedHoldingTurnLocked()
 	c.replying, c.createOwed = false, false // that session's reply, and what waited on it
 	old := c.up
 	c.up = nil

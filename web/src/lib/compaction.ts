@@ -102,6 +102,14 @@ export function isCompaction(it: Item): boolean {
   return it.kind === "notice" && Boolean(it.compact);
 }
 
+/** A compaction started on its own (/compact command, manual or idle trigger), not mid-turn auto-compaction. */
+export function isStandaloneCompaction(it: Item): boolean {
+  if (!isCompaction(it)) return false;
+  const trigger = it.compact?.trigger;
+  if (trigger === "manual" || trigger === "idle") return true;
+  return Boolean(it.compact?.notes?.some((n) => n.trim() === COMMAND_TEXT));
+}
+
 /**
  * One compaction is one item: the /compact that asked for it (before the boundary, or after it as claude -p writes it), the boundary, the summary after it and Claude Code's idle
  * note fold into the boundary (its `compact`, the texts in `notes`). A summary whose boundary is on an older page
@@ -159,13 +167,31 @@ export function foldCompactions(items: Item[]): Item[] {
   return out;
 }
 
-const TRIGGERS: Record<string, string> = { manual: t("lib-compaction.trigger_manual"), auto: t("lib-compaction.trigger_auto"), idle: t("lib-compaction.trigger_idle") };
+const TRIGGER_KEYS: Record<string, string> = {
+  manual: "lib-compaction.trigger_manual",
+  auto: "lib-compaction.trigger_auto",
+  idle: "lib-compaction.trigger_idle",
+};
+
+/** Localizes known hub compaction notice strings for display without altering transcript parsing. */
+export function compactionNoteText(note: string): string {
+  switch (note.trim()) {
+    case COMPACTED_TEXT:
+      return t("lib-compaction.note_compacted");
+    case CONTINUED_TEXT:
+      return t("lib-compaction.note_continued");
+    case COMMAND_TEXT:
+      return t("lib-compaction.note_command");
+    default:
+      return note;
+  }
+}
 
 /** The divider's words: "the above was compacted · manual · 181K tokens before" (the parts that are known). */
 export function compactionLabel(c: Item["compact"]): string {
   const parts = [t("lib-compaction.compacted_above")];
-  const trigger = c?.trigger ? TRIGGERS[c.trigger] : undefined;
-  if (trigger) parts.push(trigger);
+  const triggerKey = c?.trigger ? TRIGGER_KEYS[c.trigger] : undefined;
+  if (triggerKey) parts.push(t(triggerKey));
   if (c?.pre_tokens && c.pre_tokens > 0) parts.push(t("lib-compaction.tokens_before", { tokens: formatTokens(c.pre_tokens) }));
   return parts.join(" · ");
 }

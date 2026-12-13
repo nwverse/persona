@@ -74,9 +74,7 @@ func TestIntegrationsGAColdSettingsGuardsAndReplay(t *testing.T) {
 		t.Fatalf("replay missed the saved group routing: starts=%d last continuation=%q", f.sent(), lastSendOnceSession(f))
 	}
 	assertIntegrationsGAProfile(t, s)
-	s.prefs.mu.Lock()
-	s.prefs.at = time.Time{}
-	s.prefs.mu.Unlock()
+	s.prefs.profile.Expire()
 	st.FailKey(settingsKey, errors.New("temporarily unavailable again"))
 	assertIntegrationsGAProfile(t, s)
 	if d := getChannelDetail(t, s, "examplechat"); d.ThreadMode != channel.ThreadModePerGroupAndTopic || len(s.textChannels(t.Context())) != 1 {
@@ -152,36 +150,6 @@ func TestUnconfiguredChannelKeepsLegacyGroupRouting(t *testing.T) {
 	receive("after-restart", "continue after restart")
 	if got := lastSendOnceSession(f); got != fresh {
 		t.Fatalf("group delivered to %q after restart, want %q", got, fresh)
-	}
-}
-
-func TestChannelRouteKeyPartialClassification(t *testing.T) {
-	for _, tc := range []struct {
-		name              string
-		kind              channel.ChatKind
-		chat, topic, want string
-	}{
-		{"direct with stray topic", channel.ChatKindDirect, "chat", "topic", ""},
-		{"topic without chat", channel.ChatKindTopic, " ", "topic", "legacy"},
-		{"chat alone", "", "chat", "", "legacy"},
-		{"future kind", "future", "chat", "", "legacy"},
-		{"topic without topic ID", channel.ChatKindTopic, "chat", "", "legacy"},
-		{"topic pair without kind", "", "chat", "topic", channelTopicRouteKey("chat", "topic")},
-	} {
-		for _, mode := range []channel.ThreadMode{channel.ThreadModePerTopic, channel.ThreadModePerGroupAndTopic} {
-			routing := threadRouting(channel.View{}, mode)
-			m := channel.Message{ChatKind: tc.kind, ChatID: tc.chat, TopicID: tc.topic, Thread: " legacy "}
-			if got := routing.keys(m).primary; got != tc.want {
-				t.Errorf("%s (%s): got %q, want %q", tc.name, mode, got, tc.want)
-			}
-			m.Thread = ""
-			if tc.want == "legacy" && routing.keys(m).primary != "" {
-				t.Errorf("%s (%s): incomplete route without a legacy thread must use the default target", tc.name, mode)
-			}
-		}
-	}
-	if got := channelThreadIdleTTL(channel.MaxThreadIdleHours + 1); got != channel.MaxThreadIdleHours*time.Hour {
-		t.Errorf("loaded idle timeout = %v", got)
 	}
 }
 

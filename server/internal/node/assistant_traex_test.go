@@ -14,6 +14,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestTraexAssistantFeatureFlags(t *testing.T) {
+	n := codexTestNode(t)
+	args, _ := n.traexAssistantArgs("proc-test")
+	checkAssistantCodexFeatures(t, args, map[string]string{
+		"memories": "--disable", "apps": "--disable", "tool_call_mcp_elicitation": "--enable",
+		"request_permissions_tool": "--disable", "skill_mcp_dependency_install": "--disable",
+		"hooks": "--disable", "plugins": "--disable",
+	})
+}
+
 func TestTraexAssistantCommandUsesShellFlag(t *testing.T) {
 	const shell = "/bin/zsh" // On macOS a login shell loads PATH from .zprofile.
 	n := codexTestNode(t)
@@ -61,7 +71,7 @@ func TestTraexAssistantStartAndResumeWire(t *testing.T) {
 				if mode.resume {
 					id = testThread
 				}
-				if err := c.start(t.Context(), id, cwd, mode.resume, perm.mode); err != nil {
+				if err := c.start(t.Context(), id, cwd, mode.resume, codexThreadOptions{mode: perm.mode}); err != nil {
 					t.Fatal(err)
 				}
 				n.noteModes(testThread, perm.mode, "low")
@@ -77,7 +87,7 @@ func TestTraexAssistantStartAndResumeWire(t *testing.T) {
 					if err := json.Unmarshal(sent[0].Params, &got); err != nil {
 						t.Fatal(err)
 					}
-					if got["approvalPolicy"] != perm.wantApproval || got["approvalsReviewer"] != perm.wantReviewer || got["model"] != "gpt-6.2-sol" {
+					if got["config"] != nil || got["approvalPolicy"] != perm.wantApproval || got["approvalsReviewer"] != perm.wantReviewer || got["model"] != "gpt-6.2-sol" {
 						t.Fatalf("%s policy/model: %+v", method, got)
 					}
 					if method == "thread/resume" && (got["threadId"] != testThread || got["excludeTurns"] != true) {
@@ -92,10 +102,13 @@ func TestTraexAssistantStartAndResumeWire(t *testing.T) {
 						}
 					}
 				}
-				args, _ := n.traexAssistantArgs("proc-fixture", "xhigh")
+				args, _ := n.traexAssistantArgs("proc-fixture")
 				command := n.traexAssistantCommand("/bin/bash", traexAgent, args)
 				joined := strings.Join(command.Args, " ")
-				for _, want := range []string{"traex app-server --stdio", "PERSONA_ASSISTANT", "PERSONA_HOME", "proc-fixture", `model_reasoning_effort="xhigh"`} {
+				if strings.Contains(joined, "model_reasoning_effort=") {
+					t.Error("turn effort leaked into app-server startup arguments")
+				}
+				for _, want := range []string{"traex app-server --stdio", "PERSONA_ASSISTANT", "PERSONA_HOME", "proc-fixture"} {
 					if !strings.Contains(joined, want) {
 						t.Errorf("start args missing %q", want)
 					}

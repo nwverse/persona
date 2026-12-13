@@ -31,6 +31,8 @@ import (
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
+	"github.com/nwverse/persona/server/internal/node/hookreceipt"
+	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/machdiag"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -52,6 +54,7 @@ type Node struct {
 	pollDirNames             pollDirNamesCache
 	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
 	agyModelPool             *agyModelRunPool
+	agyProfileCalls          map[string]map[chan struct{}]context.CancelFunc
 	segmentStarts            segmentStarts
 	segmentInputs            segmentInputs
 	segmentAuth              segmentAuthLocks
@@ -97,6 +100,7 @@ type Node struct {
 	decided decisions
 	// questions: AskUserQuestion calls shared by the terminal and the phone (questioncalls.go).
 	questions questionCalls
+	receipts  hookreceipt.Queue
 	// closeoutBriefs: what the manager said to tell each starting session of the closeout's form (closeout_start.go).
 	closeoutBriefs closeoutBriefs
 	// desktopSeen: when someone was found attending a session in Claude's desktop app (claudedesktop_unread.go).
@@ -172,6 +176,8 @@ type Node struct {
 	external *externalAdapterRegistry
 	// repoAdapters holds the machine-local repository registrations read at startup.
 	repoAdapters *repoAdapterRegistry
+	// deliveryVerifiers holds optional fixed gate-status commands read from the node-local trusted config.
+	deliveryVerifiers *deliveryVerifierRegistry
 	// externalStarts contains cancelable initialization only, never the lifetime of an established conversation.
 	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
@@ -549,6 +555,21 @@ type Node struct {
 	larkCfg      proto.AssistantLark
 	larkCfgAt    time.Time
 	larkCfgTryAt time.Time // the last attempt to refresh it, kept even when that failed
+
+	// writeLaunchKept: the write boundary a conversation's process was started with, kept for its replacement while
+	// the node has no policy to go by (keptWriteLaunchPolicy, launchWritePolicy).
+	writeLaunchKept map[string]proto.AssistantWriteBoundary
+
+	// writeSeed is the recorded boundary this Node took at start, until a fetch replaces it (write_boundary_seed.go).
+	writeSeed writeSeedState
+
+	// writeRecordSeq is writeRecordSequence's number for this Node's last committed fetch (recordWriteBoundary).
+	writeRecordSeq int64
+
+	// larkCfgFetched says what larkCfg holds came from a fetch, this connection's or one handed over to it: only then
+	// is there anything for an invalidation to make unusable.
+	larkCfgFetched bool
+
 	// Explicit invalidation and transport replacement discard old allow rules. A pull commits only at the generation it started at.
 	larkCfgGen                uint64
 	larkWriteGeneration       int64
@@ -684,11 +705,18 @@ func New(version string) (*Node, error) {
 	// process replacement's startup mcp.json write keeps the confirmed namespace
 	// policy instead of briefly rewriting the dual legacy registration.
 	n.seedHubPersonaContracts()
+	// The write boundary last recorded on this computer, until a fetch succeeds (write_boundary_seed.go): a main
+	// conversation started before the manager answers does not start without it.
+	n.seedWriteBoundaryPolicy()
+	n.loadWriteBoundaryStarts() // and the conversations it started protected (write_boundary_starts.go)
 	if n.external, err = loadExternalAdapterRegistry(); err != nil {
 		n.logger.Printf("external adapter: configuration unavailable")
 	}
 	if n.repoAdapters, err = loadRepoAdapterRegistry(dir); err != nil {
 		n.logger.Printf("repository adapter configuration rejected: %v", err)
+	}
+	if n.deliveryVerifiers, err = loadDeliveryVerifierRegistryFromEnv(); err != nil {
+		n.logger.Printf("delivery verifier configuration rejected: %v", err)
 	}
 	if n.uid, err = LoadMachineUID(dir); err != nil {
 		n.logger.Printf("machine uid: %v", err) // the hubs then treat this computer as theirs alone
@@ -737,13 +765,20 @@ func serveStandalone(ctx context.Context, n *Node, config LocalConfig, in io.Rea
 	rh.autoCompanions = n.autoCompanions
 	services, stopLocal := owner.startLocal(ctx, config, rh, nil, n.logf)
 	defer stopLocal()
-	if n.ResidentSocket != "" {
-		n.onPeer = func(p *rpc.Peer) { go n.moveToResident(ctx, p, func() { end(errMovedToResident) }) }
+	// A hub that pings and then falls silent is gone (a half-open link, #30255): the connection ends so that this
+	// process exits and frees the sockets the hub's next node needs (hubwatch.Watch).
+	hub, moves := hubwatch.New(in, time.Now), n.ResidentSocket != ""
+	n.onPeer = func(p *rpc.Peer) {
+		p.ObserveFrame = hub.Observe
+		if moves {
+			go n.moveToResident(ctx, p, func() { end(errMovedToResident) })
+		}
 	}
-	r, release := readUntilDone(ctx, in)
+	go n.watchHub(ctx, hub, hubSilence, end)
+	r, release := hubwatch.ReadUntilDone(ctx, hub)
 	defer release()
 	err := n.Serve(ctx, r, out, services)
-	if errors.Is(context.Cause(ctx), errMovedToResident) {
+	if cause := context.Cause(ctx); errors.Is(cause, errMovedToResident) || errors.Is(cause, hubwatch.ErrSilent) {
 		return nil
 	}
 	return err
@@ -1062,17 +1097,31 @@ func (n *Node) recoverAssistantTasksAfterConfig(ctx context.Context, send func(i
 func (n *Node) recoverAssistantSend(ctx context.Context, id, text string) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
+	launcher, execution, err := n.recoveryExecution(ctx, id)
+	if err != nil {
+		return err
+	}
+	_, err = n.assistantSend(ctx, id, "", launcher, text, nil, "", "", execution)
+	return err
+}
+
+// recoveryExecution is how lost-task recovery starts conversation id: the manager's decision, or without one, the
+// stored origin and, whether it is the main conversation, startsAsMain's answer (the stored mark or the boundary kept
+// for it), so a protected main conversation is not recovered without its write boundary.
+func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelExecution, error) {
 	launcher, execution, answered := n.assistantModelDecision(ctx, id)
 	if !answered || !execution.OriginKnown {
 		st, ok := n.state.get(id)
 		if !ok || !st.OriginKnown {
-			return errors.New("manager origin attestation unavailable; lost tasks kept for retry")
+			return "", modelExecution{}, errors.New("manager origin attestation unavailable; lost tasks kept for retry")
 		}
+		execution.IsMain = n.startsAsMain(id, st.IsMain, execution, answered)
 		execution.Origin, execution.OriginKnown = st.Origin, true
+	} else if !execution.IsMain {
+		n.forgetWriteLaunchKept(id) // the manager's word that it is not the main conversation
 	}
 	execution.OriginDecisionRequired = true
-	_, err := n.assistantSend(ctx, id, "", launcher, text, nil, "", "", execution)
-	return err
+	return launcher, execution, nil
 }
 
 // writeClaudeConfig writes the files the sessions Persona starts load (hooks, MCP, skills; generatedFiles).
@@ -1251,6 +1300,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ProcFingerprint         string                         `json:"proc_fingerprint"`
 		SupervisionInstructions *string                        `json:"supervision_instructions"`
 		SupervisionRole         *assistantwire.SupervisionRole `json:"supervision_role"`
+		DirectLeader            bool                           `json:"direct_leader"`
 		StyleInstructions       *string                        `json:"style_instructions"`
 		StoppedBackgroundTasks  []string                       `json:"stopped_background_tasks"`
 		ConfigDir               string                         `json:"config_dir"`
@@ -1315,8 +1365,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		DeferMCP         bool                          `json:"defer_mcp"` // a supervised agy start links its role before MCP and the first prompt
 		Title            *string                       `json:"title"`
 		PermissionMode   string                        `json:"permission_mode"`
-		PlanThen         string                        `json:"plan_then"`     // session.start in plan mode: the mode after its plan (planthen.go)
-		SecretTicket     string                        `json:"secret_ticket"` // session.start: a hand-off's values for this new Claude Code start (secretenv.go)
+		EnforceReadonly  bool                          `json:"enforce_readonly"` // hub-resolved readonly capability, independent of the legacy permission mode (Y1)
+		PlanThen         string                        `json:"plan_then"`        // session.start in plan mode: the mode after its plan (planthen.go)
+		SecretTicket     string                        `json:"secret_ticket"`    // session.start: a hand-off's values for this new Claude Code start (secretenv.go)
 		Effort           string                        `json:"effort"`
 		Orchestrator     *proto.OrchestratorConfig     `json:"orchestrator"`
 		Exec             *proto.ExecTurn               `json:"exec"` // assistant.send / warm: the spec the turn runs (proto.ExecTurn)
@@ -1333,6 +1384,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		CompactOrigin    string                        `json:"compact_origin,omitempty"`
 		OnlyRunning      bool                          `json:"only_running"` // assistant.compact: refuse not_running rather than start the process
 		IsMain           bool                          `json:"is_main"`
+		IncludeReference bool                          `json:"include_reference"`
+		ReferenceOnly    bool                          `json:"reference_only"`
 		SkipBackground   bool                          `json:"skip_background"`     // assistant.handoff: leave the background rounds out of the recent messages
 		MainCompact      int                           `json:"main_compact_window"` // assistant.send, session.send, assistant.warm: the main or a leader conversation's (model_config.go)
 		FollowsSetting   bool                          `json:"follows_setting"`
@@ -2031,6 +2084,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if managerID != nil {
 			n.assistantManagerID.Store(managerID)
+			n.confirmWriteBoundarySeed(*managerID) // a recorded boundary of another manager is not gone by
+			n.recordHeldWriteBoundary()
 		}
 		if c.PrivateNetwork != nil && *c.PrivateNetwork {
 			stopTailcat()
@@ -2193,7 +2248,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// What a start in that host can run (the manager's New Agent and its starts, #8140): where it is an engine
 			// runtime that runs only its own launchers, its providers and what starts elsewhere whatever the host.
 			if h := n.exclusiveRuntime(withStartHost(ctx, p.Host)); h != nil {
-				ls := n.engineHostLaunchers(h)
+				ls := n.withAgyProfileLaunchers(n.engineHostLaunchers(h))
 				if withDesktop, added := n.withDesktopLauncher(ls); added {
 					ls = withDesktop
 				}
@@ -2211,8 +2266,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			launcherCache.Lock()
 			ls = launcherCache.list
 			launcherCache.Unlock()
+			ls = n.withAgyProfileLaunchers(ls)
 		} else {
 			ls, err = n.launchers(ctx, forced)
+		}
+		if !forced && slices.ContainsFunc(ls, func(l proto.Launcher) bool { return l.Source == agyProfileSource }) {
+			err = nil
 		}
 		bl := n.runtimes.launchers()
 		if len(bl) > 0 {
@@ -2452,7 +2511,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := n.startHealthRefusal(ctx, p.Cwd); err != nil {
 			return nil, err
 		}
-		if p.ResumeSessionID == "" {
+		// A launcher may append rules to the first message. Machine rules alone must never start a turn.
+		hasInput := strings.TrimSpace(p.Prompt) != "" || strings.TrimSpace(p.TaskInstructions) != "" ||
+			strings.TrimSpace(p.TaskAttachments) != "" || len(p.Images) > 0
+		if p.ResumeSessionID == "" && hasInput {
 			p.TaskInstructions = n.agentStartRules(p.TaskInstructions)
 		}
 		speed, err := n.prepareSessionStartSpeed(ctx, p.Speed, p.Launcher, p.AgentType, p.Host, p.ResumeSessionID)
@@ -2707,12 +2769,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// Only Claude Code has a session id before it starts; another agent picks its own (start_agent.go).
 		asyncAgent := n.startAgentType(p.Launcher, p.AgentType)
 		if p.Async && p.ResumeSessionID == "" && asyncAgent == "claude" {
-			s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})
+			s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})
 			return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 		}
 		r := resumed{cwd: p.Cwd, launcher: p.Launcher, mode: p.PermissionMode, effort: p.Effort, tab: tab,
 			taskID: p.TaskID, workspaceID: p.WorkspaceID, workspaceLabel: p.WorkspaceLabel,
-			execution: modelExecution{ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace}}
+			execution: modelExecution{ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace}}
 		if p.ResumeSessionID == "" {
 			r.execution.CompactHandoffID = p.CompactHandoffID
 		}
@@ -2823,15 +2885,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if p.SessionID != "" {
 				return nil, errors.New("only a new conversation can be started as a guest")
 			}
-			if err := checkGuestTools(p.Guest.Tools); err != nil {
-				return nil, err
-			}
 			switch p.Guest.Kind {
 			case "", guestMeeting:
 			default:
 				return nil, fmt.Errorf("unknown guest kind %q", p.Guest.Kind)
 			}
-			sctx = withGuestKind(sctx, p.Guest.Tools, p.Guest.Kind)
+			if err := checkGuestToolsForKind(p.Guest.Kind, p.Guest.Tools); err != nil {
+				return nil, err
+			}
+			sctx = withGuestSpec(sctx, p.Guest.Tools, p.Guest.Kind, p.Guest.WebRead)
 		}
 		var round *roundResult
 		if p.SuperviseRound && p.SessionID != "" && p.NewSessionID == "" && p.Guest == nil {
@@ -2872,7 +2934,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}()
 		}
 		send := func() (string, error) {
-			return n.assistantSend(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withStyle(p.StyleInstructions))
+			return n.assistantSend(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
 		}
 		if p.NewSessionID == "" && p.SessionID == "" && opts.ClientMsgID != "" {
 			// A new conversation's first message with its client_msg_id (one a person's own app opened, the manager's
@@ -2964,9 +3026,17 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "assistant.compact": // the user compacting an assistant conversation, or the hub a meeting's room (assistant_compact.go)
 		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning, p.CompactOrigin))
 	case "assistant.handoff": // what a new main conversation is told about the old one
-		return n.assistantHandoff(ctx, p.SessionID, p.SkipBackground)
+		var h Handoff
+		var err error
+		if !p.ReferenceOnly {
+			h, err = n.assistantHandoff(ctx, p.SessionID, p.SkipBackground)
+		}
+		if err == nil && (p.IncludeReference || p.ReferenceOnly) {
+			h.NativeSessionID, h.TranscriptPath = n.handoffReference(p.SessionID)
+		}
+		return h, err
 	case "assistant.warm":
-		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withStyle(p.StyleInstructions)))
+		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions)))
 	case "assistant.memory":
 		var a memoryOp
 		if err := json.Unmarshal(params, &a); err != nil {
@@ -3042,7 +3112,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					if !syntheticSegment {
 						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
 					}
-					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject || a2aPriorityFrom(ctx).Interrupt, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withStyle(p.StyleInstructions))
+					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject || a2aPriorityFrom(ctx).Interrupt, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
 					return err
 				}
 				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, ""); isGuest {
@@ -3219,20 +3289,43 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return ok(err)
 			}
 		}
+		if err := n.switchingRefusal(p.SessionID); err != nil { // as keys says it, before the turn's state
+			return nil, err
+		}
+		// Resolve once, then judge the agent on that actual route. paneFor may discover a host agent or an outside
+		// tmux Claude that the first lookup did not know; both need the same no-Esc-on-idle guard (#10827).
+		pane, err := n.paneFor(ctx, p.SessionID)
 		over := n.turnOver(p.SessionID) // before the key: the Escape itself may end a turn
-		var qPath string
-		var qStat os.FileInfo
-		if !over {
-			if qPath = n.transcriptPath(p.SessionID); qPath != "" {
-				qStat, _ = os.Stat(qPath)
+		background := over && n.backgroundRuns(p.SessionID)
+		settled := false
+		if err == nil {
+			if a, ok := n.agent(p.SessionID); ok {
+				settled = !n.escStops(ctx, p.SessionID, a)
+			} else if c, ok := n.outsideClaude(p.SessionID); ok && outsidePane(c) == pane {
+				settled = !n.outsideEscStops(ctx, pane, c)
+				// There is no host agent for turnOver here: Claude's own idle/shell status proves the foreground is over.
+				// Keep the background-specific result on this route too, instead of reporting plain not_running (#10828).
+				background = settled && n.backgroundRuns(p.SessionID)
 			}
 		}
-		err := n.keys(ctx, p.SessionID, []string{"esc"}, "")
-		if err == nil && over && n.backgroundRuns(p.SessionID) {
-			// The Escape went to an idle prompt and the background work goes on: said, not claimed as an interruption
-			// (#10828). The key is pressed whatever this finds, so a turn that does run is never left running.
-			err = refusal(proto.CodeTurnOverBackground, i18n.T(i18n.From(ctx), "rpc-errors."+proto.CodeTurnOverBackground), nil)
-		} else if err == nil && !over && qPath != "" {
+		if settled {
+			if background {
+				// No Escape goes into a finished turn's box (#10827), but a background command still running is not a
+				// successful interruption either: keep #10828's explicit outcome and terminal recovery instruction.
+				return ok(refusal(proto.CodeTurnOverBackground, i18n.T(i18n.From(ctx), "rpc-errors."+proto.CodeTurnOverBackground), nil))
+			}
+			return map[string]any{"ok": true, "settled": true, "not_running": true}, nil
+		}
+		var qPath string
+		var qStat os.FileInfo
+		if qPath = n.transcriptPath(p.SessionID); qPath != "" {
+			qStat, _ = os.Stat(qPath)
+		}
+		n.dropSuggestion(p.SessionID)
+		if err == nil {
+			err = n.sendKeys(ctx, pane, "esc")
+		}
+		if err == nil && qPath != "" {
 			n.forgetMeta(qPath)
 			n.notifySessionsSoon()
 			if qStat != nil {
@@ -3910,7 +4003,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			WorkGuideMD       string                             `json:"work_guide_md"`
 			WorkGuideFeatures nodeproto.WorkGuideFeatures        `json:"work_guide_features"`
 			ViewsGuideMD      string                             `json:"views_guide_md"`
-			SettingsV2        bool                               `json:"settings_v2"`
+			SettingsV2        *bool                              `json:"settings_v2"`
 			// NonClaude carries runtime-neutral instructions.
 			NonClaude nodeproto.AssistantInstructionVariants `json:"non_claude_instructions"`
 			// ExtensionInstructionsIndex carries opt-in indexed extension instructions and managed reference files.
@@ -3934,6 +4027,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// Categories are the default information categories of the directory's track ([] for general), which its
 			// processes get as PERSONA_CATEGORIES (categories_env.go); nil from a manager that does not say them.
 			Categories *[]string `json:"categories"`
+			// PromptProfile is "direct" for the manager's direct prompt profile (direct_prompt.go); "" is standard.
+			// SupervisionReference is the main conversation's complete supervision policy under it.
+			PromptProfile        string `json:"prompt_profile"`
+			SupervisionReference string `json:"supervision_reference"`
 		}
 		if err := json.Unmarshal(params, &a); err != nil || a.Dir == "" || strings.Contains(a.Dir, "..") {
 			return nil, fmt.Errorf("bad assistant dir")
@@ -3989,7 +4086,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
-			settingsV2: a.SettingsV2, trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts}
+			settingsSkill: a.SettingsV2 == nil || *a.SettingsV2,
+			trackKind:     trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
+			direct: a.Space == nil && a.PromptProfile == promptProfileDirect}
 		n.mu.Unlock()
 		var need []string
 		if a.PluginSkills != nil {
@@ -4052,6 +4151,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		if err := writeIfChanged(filepath.Join(dir, assistantInstructionMode), []byte(mode)); err != nil {
+			return nil, err
+		}
+		if err := writeSupervisionReference(dir, a.PromptProfile, a.SupervisionReference); err != nil {
 			return nil, err
 		}
 		if err := writeAssistantInstructionFiles(dir, a.ClaudeMD, nonClaudeMD); err != nil {

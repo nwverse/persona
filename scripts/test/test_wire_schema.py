@@ -254,6 +254,28 @@ def machine_handoffs():
         yield "MachineHandoffJob", f"{where}.expected.job", c["expected"]["job"]
 
 
+def model_inheritance():
+    fixture = json.loads((FIXTURES / "model-inheritance/catalogs.json").read_text())
+    catalog = fixture["inheritance"]
+    yield "ModelInheritanceCatalog", "catalog", {
+        key: catalog[key] for key in ("layout_version", "overrides_revision", "counts")
+    }
+    for row in catalog["purposes"]:
+        yield "ModelPurposeInheritance", row["id"], row["inheritance"]
+    yield "ModelPurposeInheritance", "purpose detail", fixture["detail"]["purpose"]["inheritance"]
+    commands = json.loads((FIXTURES / "model-inheritance/commands.json").read_text())
+    for definition, samples in commands.items():
+        for i, sample in enumerate(samples):
+            yield definition, f"commands.json {definition}[{i}]", sample
+
+
+def model_switch_all():
+    commands = json.loads((FIXTURES / "model-switch-all/commands.json").read_text())
+    for definition, samples in commands.items():
+        for i, sample in enumerate(samples):
+            yield definition, f"model-switch-all/commands.json {definition}[{i}]", sample
+
+
 def plan_starts():
     """(definition, sample) of every open-plan start presentation plan-start expects (#17853)."""
     for where, c in domain_cases("plan-start"):
@@ -339,7 +361,11 @@ def session_clear_support():
 
 def hub_upgrade_statuses():
     for where, c in domain_cases("hub-upgrade"):
-        if status := c["event"]["update"].get("upgrade"):
+        if "http" in c:
+            yield "HubUpgradeStatus", where, c["http"]["upgrade"]
+        elif status := c["event"]["update"].get("upgrade"):
+            if "affected_clients" in status:
+                raise AssertionError(f"{where}: device details must not enter hub_update")
             yield "HubUpgradeStatus", where, status
 
 
@@ -381,6 +407,9 @@ def ui_placements():
         ):
             for key, definition in members.items():
                 yield definition, f"{c['name']}.{side}.{key}", c[side][key]
+    for case in cases("ui-placements/entry-presentation.json"):
+        yield "UIPlacementRecommendation", f"{case['name']}.input.recommendation", case["input"]["recommendation"]
+        yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
 
 
 SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
@@ -397,6 +426,8 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,
            "machine-handoff.schema.json": machine_handoffs, "map-tiles.schema.json": map_tiles, "memory-dream.schema.json": memory_dream_statuses, "memory-dream-proposals.schema.json": memory_dream_proposals, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
+           "model-inheritance.schema.json": model_inheritance,
+           "model-switch-all.schema.json": model_switch_all,
            "recents.schema.json": recent_setups, "session-clear-support.schema.json": session_clear_support,
            "speech-setup.schema.json": speech_setups,
            "urgent-call.schema.json": urgent_call_values,
@@ -628,6 +659,24 @@ class WireSchema(unittest.TestCase):
             raw = case["input"]
             with self.subTest(scope=raw):
                 self.assertEqual(re.fullmatch(scope["pattern"], raw) is not None, case["valid"])
+
+    def test_ui_placement_entry_presentation(self):
+        docs = wire_schemas()
+        name = "ui-placements.schema.json"
+        defs = docs[name]["$defs"]
+        validator = ext.Validator(docs)
+        sample = cases("ui-placements/entry-presentation.json")[0]["input"]
+        choice = sample["recommendation"]["entry_choices"][0]
+        for key in ("scope", "region_id", "id"):
+            with self.subTest(missing=key):
+                incomplete = {field: value for field, value in choice.items() if field != key}
+                self.assertTrue(validator.errors(defs["UIPlacementEntryChoices"], incomplete, name))
+        for tag, field in (("set_slot", "slot"), ("set_entry_variant", "variant")):
+            with self.subTest(op=tag):
+                operation = {"op": tag, "target": {key: choice[key] for key in ("scope", "region_id", "id")}}
+                self.assertTrue(validator.errors(defs["UIPlacementOp"], operation, name))
+                self.assertTrue(validator.errors(defs["UIPlacementOp"], operation | {field: ""}, name))
+                self.assertEqual(validator.errors(defs["UIPlacementOp"], operation | {field: "future-mode"}, name), [])
 
     def test_places_carry_the_list_counts(self):
         for where, c in domain_cases("todo-counts"):

@@ -29,6 +29,7 @@ if os.environ.get("MOCK_PASEO_NOT_LOADED"):
     os.environ.setdefault("MOCK_PASEO", "1")
 # MOCK_TEAM=1 (#5180) builds on MOCK_TAB_PANES's tab of three: it adds a worker's request, a third worker and a stopped pane.
 MOCK_TEAM = bool(os.environ.get("MOCK_TEAM"))
+# MOCK_MODEL_ROLES lives in scripts/mock/model_roles_mock.py (the switch freeze, #12737).
 if MOCK_TEAM:
     os.environ.setdefault("MOCK_TAB_PANES", "1")
 NOW = datetime.now(timezone.utc)
@@ -2416,7 +2417,7 @@ if os.environ.get("MOCK_AGENTS_SORT_BY_ACTIVITY") in ("0", "1"):
 if os.environ.get("MOCK_AGENTS_SORT") in AGENTS_SORTS:
     AGENTS_DISPLAY["sort"] = os.environ["MOCK_AGENTS_SORT"]
     AGENTS_DISPLAY["sort_by_activity"] = AGENTS_DISPLAY["sort"] == "updated"
-# GET /api/v1/agents/botmux-owner-candidates (server/internal/assistant/agents_botmux_owner.go): made-up union_ids only
+# GET /api/v1/agents/botmux-owner-candidates (server/internal/assistant/botmuxowner/agents_botmux_owner.go): made-up union_ids only
 BOTMUX_OWNER_CANDIDATES = [{"union_id": "on_0123456789abcdef0123456789abcdef", "bots": 3, "sole": 3, "machines": 1}]
 
 
@@ -2640,7 +2641,7 @@ ASSISTANT += [] if os.environ.get("MOCK_HEALTH_EMPTY") else [
     health_sess("hlth0003-0000-4000-8000-000000000003", "步数目标", 60 * 70, "最近 7 天平均 7,860 步，离每天 8,000 步差一点。"),
     health_sess("hlth0004-0000-4000-8000-000000000004", "今天吃了什么", 15, "今天吃了 1,830 kcal，还能吃 420 kcal。"),
 ]
-# The health space's reports/ (docs/assistant/health.md"Health reports"): originals with their records, an original not summarized yet,
+# The health space's reports/ (docs/assistant/health.md"Checkup reports"): originals with their records, an original not summarized yet,
 # a record alone (a photo sent in a conversation).
 HEALTH_REPORT_RECORD = "报告日期：2026-10-28\n机构：示例体检中心\n类型：年度体检\n\n| 项目 | 结果 | 单位 | 参考范围 | 异常 |\n| --- | --- | --- | --- | --- |\n| 总胆固醇 | 5.8 | mmol/L | < 5.2 | 偏高 |\n| 低密度脂蛋白 | 3.6 | mmol/L | < 3.4 | 偏高 |\n| 空腹血糖 | 5.1 | mmol/L | 3.9–6.1 | |\n\n结论：血脂略高，建议三个月后复查。\n"
 
@@ -3089,6 +3090,7 @@ def assistant_state(space="", archived=False):
         out.update({k: cfg[k] for k in ("meeting_quiet_minutes", "meeting_limit_minutes", "meeting_quiet_auto_end") if k in cfg})
     if MOCK_LEADERS and not space:
         out["leaders"] = MOCK_LEADERS
+    # collaboration_roles is added by model_roles_mock.py's assistant_state wrapper (MOCK_MODEL_ROLES).
     return out
 
 
@@ -9191,7 +9193,9 @@ if MOCK_TASKS:
     # =pair: one task (the widget fix) and one agent opened by hand that waits for the user (the photo sync; the
     # /orders agent and the unit tests' go idle), the main conversation's dock with a task pill and an agent pill (#1113);
     # =many: four more tasks going on (working, needing you, two still opening), for a dock wider than the screen;
-    # =long: only two tasks whose titles are wider than a pill.
+    # =long: only two tasks whose titles are wider than a pill;
+    # =mentions: forty more tasks (forty-six in all, forty open) for the composer's @ list, which stays a compact list
+    # over the composer that scrolls and closes (PersonaUITests/TaskMentionMenuTests).
     # Without it the dock has the four tasks not done and, after them, the two agents opened by hand (photo sync, /orders).
     _dock = os.environ.get("MOCK_TASKS_DOCK", "")
     if _dock == "2":
@@ -9214,6 +9218,20 @@ if MOCK_TASKS:
             dict(_task_todo("todo_task_pay", "接入支付回调", "", "macbook", "", "/Users/me/code/shop-api", 1, "plan_mock_2"), agents=[]),
             dict(_task_todo("todo_task_skeleton", "首页加骨架屏", "", "macbook", "", "/Users/me/code/weather", 1, "plan_mock_2"), agents=[]),
         ]
+    elif _dock == "mentions":
+        # Their Agents are the mock's own sessions, so each row has a computer and a folder: the idle PR review's and the
+        # finished blog move's, and task 12 the photo sync's (needs you), task 24 the /orders one's (working). Every fifth
+        # title is long (its row truncates it), every seventh task is done (the @ list leaves it out until a typed word
+        # matches it).
+        _places = [("macbook", REVIEW, "/Users/me/code/weather"), ("studio", BLOG, "/Users/me/code/blog")]
+        for _i in range(1, 41):
+            _mid, _sid, _cwd = {12: ("studio", PHOTOS, "/Users/me/code/photo-sync"),
+                                24: ("server", ORDERS, "/home/me/code/shop-api")}.get(_i, _places[_i % len(_places)])
+            _title = f"Agent task {_i:02d}" + (": move settings sync to the new store and keep the old one readable" if _i % 5 == 0 else "")
+            _t = _task_todo(f"todo_task_mention_{_i:02d}", _title, "", _mid, _sid, _cwd, 60 + _i, "plan_mock_2")
+            if _i % 7 == 0:
+                _t["done_at"] = ago(minutes=30 + _i)
+            TODOS_INIT.append(_t)
     elif _dock == "long":  # only two tasks whose titles are wider than a pill, side by side (#3010: their capsules overlapped)
         TODOS_INIT[:] = [t for t in TODOS_INIT if t.get("origin") != ASK1] + [
             dict(_task_todo("todo_task_long1", "Apple 端支持后台工作流：任务卡、通知、实时活动和手表", "", "macbook", "",
@@ -9274,6 +9292,7 @@ if MOCK_TASKS:
     # plan_mock_1 also starts the release notes.
     if os.environ.get("MOCK_TASK_BATCH") == "1":
         TASK_PLANS["plan_mock_1"]["tasks"].append(_ptask("整理发布说明", True, "只读：只看这周合并的 PR。", "todo_task_release"))
+    # MOCK_MODEL_ROLES's ordered-review resolved task moves to model_roles_mock.py.
 
     def _feed(fid, minutes, kind, ref, body=None):
         return {"id": fid, "conversation": ASK1, "at": ago(minutes=minutes), "kind": kind, "ref": ref, "body": body or {}}
@@ -9705,6 +9724,7 @@ if MOCK_TASKS:
         + tool("mcp__persona__task_plan", {"tasks": []}, "Plan plan_mock_3 is on the user's screen as a card.", 2)
         + [it("assistant", "text", 1.9, text="这个要改代码，计划在下面，你点开始就开。")]
     )
+    # MOCK_MODEL_ROLES's successful review spawn and failed agent_start move to model_roles_mock.py.
     # MOCK_INJECTED=1: what the hub typed in for the model (docs/protocol/protocol.md "Messages injected by Persona"): the release-notes
     # task's notice after its receipt (unmarked, as an older hub sends it: the apps read the text) and the assistant's
     # answer, then a daily task's run marked by the hub (injected); the apps draw each as one centered line.
@@ -10971,6 +10991,8 @@ if os.environ.get("MOCK_ASSISTANT_CARDS") == "run":
              "tool_input": {"action": "set", "key": "model_profiles." + _name, "value": _to},
              "summary": "性能 · %s：（无） → %s — 备用：主账号没额度时代替" % (_name, _to),
              "always_honored": False})
+
+# MOCK_AUTO_ALLOW=1's extension-write card moves to scripts/mock/sent_ledger_mock.py's domain register (#30587).
 
 if os.environ.get("MOCK_IPHONE_ASK") == "1":  # an iphone_do step the node says needs approval (docs/extensions/iphone.md)
     INTERACTIONS.append(
@@ -14236,7 +14258,7 @@ for _i in range(int(os.environ.get("MOCK_INBOX_EXTRA", "0"))):
                   "started_at": ago(hours=3, minutes=_i), "updated_at": ago(hours=3, minutes=_i), "tier": "fyi", "read": False,
                   "mail": {"account_id": "acc1", "mailbox": "INBOX", "uids": [900 + _i], "from": {"name": "示例商城", "email": "shop@example.com"}}})
 
-# MOCK_INBOX_EVENTS=1: inbox events (docs/assistant/inbox.md"Events, handling chains, and suggestions"): the list is scripts/mock/inbox_events.json, one
+# MOCK_INBOX_EVENTS=1: inbox events (docs/assistant/inbox.md"Events and handling chain"): the list is scripts/mock/inbox_events.json, one
 # item per state (a reply suggestion, Urgent preparing, waiting, an Agent working, an agent suggestion, failed, a
 # conclusion in FYI, noise, done by a self-reply and by the manager), its times shifted so `as_of` is now. POST /api/v1/inbox/{id}/suggestion acts as
 # the hub does (409 suggestion_stale on another version); GET /mock/inbox_events/bump?id=<item> puts a new suggestion
@@ -15020,6 +15042,8 @@ def lark_churn(feed, rounds, ms, new=False, inbox=False):
                 pass
         LARK_CHURN["rounds"] = k + 1
 
+
+# The collaboration-role catalog (MOCK_MODEL_ROLES) moved to scripts/mock/model_roles_mock.py (#30373, #30464).
 
 
 # Unified model configuration uses only made-up providers and purposes.
@@ -18923,10 +18947,13 @@ def port_listening(port):
 
 # MOCK_LINKS=1: links in the Persona tab's main conversation and in an inbox item, to open in the link sheet
 # (docs/android/android.md "Terminal and links"): a plain web page, a persona:// link that only navigates, and a javascript: link that is dropped.
+# The main conversation also links to /mock/app-handoff, a test page with three ways to open a maps:// URL.
 if os.environ.get("MOCK_LINKS") == "1":
+    # Use IPv4-mapped loopback so the chat opens the fixture as a webpage instead of forwarding a machine's dev port.
     ITEMS[ASK1] = ITEMS[ASK1] + [it("assistant", "text", 1, text=(
         "资料在 [示例页面](https://example.com/) 里；要看那个 Agent 就点 [这里](persona://session/macbook/" + RICH +
-        ")。这个不会打开：[脚本](javascript:alert(1))。"))]
+        ")。这个不会打开：[脚本](javascript:alert(1))。\n\n"
+        f"[App handoff test page](http://[::ffff:127.0.0.1]:{PORT}/mock/app-handoff)"))]
     INBOX.insert(0, {"id": "mail:links:1", "source": "mail", "kind": "mail", "account": "work", "account_name": "工作邮箱",
                      "title": "评审材料", "sender": "Lucy Wang", "preview": "材料在 https://example.org/ ，评审前看一下",
                      "count": 1, "started_at": ago(minutes=8), "updated_at": ago(minutes=8), "tier": "action",
@@ -27975,6 +28002,24 @@ class H(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(data)
             return True
         if p == "/mock/share-page": return self.send_share_page()
+        if p == "/mock/app-handoff":
+            page = b"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>App handoff</title></head>
+<body>
+<p id="page-state">Ready to open Maps</p>
+<p><a href="maps://?q=Cupertino"
+      onclick="document.getElementById('page-state').textContent = 'Maps link selected'">Open Maps link</a></p>
+<p><button type="button" onclick="location.href = 'maps://?q=Cupertino'">Open Maps with script</button></p>
+<p><a href="maps://?q=Cupertino" target="_blank">Open Maps in new window</a></p>
+</body>
+</html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if p == "/mock/sent_to": return self.send_json({"sent": SENT_TO})
         if p == "/mock/lark_reads": return self.send_json({"reads": LARK_READS})
         if p == "/mock/mail_sent": return self.send_json({"sent": MAIL_SENT})
@@ -28185,6 +28230,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(report)
             return self.send_json(assistant_state(q.get("space", [""])[0], q.get("archived", [""])[0] == "1"))
         if rule_suggestions_area(self, "GET", p): return  # the standing authorizations Always granted
+        # /api/v1/model-roles is answered by model_roles_mock.py's domain route (404 without MOCK_MODEL_ROLES).
         if p == "/api/v1/model-config": return self.send_json(listed_model_configuration(cron_lang(self.headers.get("Accept-Language"))))
         if p == "/api/v1/model-config/purposes/" + SUPERVISE_PURPOSE and (own := supervise_model_purpose()):
             return self.send_json(own)
@@ -29762,8 +29808,11 @@ class H(BaseHTTPRequestHandler):
             mid = body.get("machine_id") or ASSISTANT_CONFIG["machine_id"]
             home = next((m.get("home") for m in MACHINES if m["id"] == mid), None)
             session.update(machine_id=mid, **({"cwd": home + "/.persona/assistant"} if home and mid != "server" else {}))
-            session.update(status="working", state="working", updated_at=now, launcher=body.get("launcher") or "claude",
-                           permission_mode=body.get("permission_mode") or "", effort=body.get("effort") or "")
+            # An empty prompt with no images opens it with no first message (a call from the new-conversation page,
+            # docs/assistant/voice.md 6.14): idle, and no first line.
+            empty = not prompt.strip() and not body.get("images")
+            session.update(status="idle" if empty else "working", state="idle" if empty else "working", updated_at=now,
+                           launcher=body.get("launcher") or "claude", permission_mode=body.get("permission_mode") or "", effort=body.get("effort") or "")
             listed = next((m for m in LAUNCHER_MODELS.get(session["launcher"], {}).get("models", [])
                            if m.get("id") == (body.get("model") or engine_default_model(session["launcher"]))), {})
             tiers = listed.get("service_tiers") or []
@@ -29789,7 +29838,10 @@ class H(BaseHTTPRequestHandler):
                     if sid in subscribed:
                         try: send({"type": "items", "machine_id": mid, "session_id": sid, "items": first, **span(first, 0)})
                         except Exception: pass
-            threading.Timer(float(os.environ.get("MOCK_ASSISTANT_TRANSCRIPT_SECONDS", "1")), written).start()
+            if empty:
+                ITEMS[sid] = []
+            else:
+                threading.Timer(float(os.environ.get("MOCK_ASSISTANT_TRANSCRIPT_SECONDS", "1")), written).start()
             return self.send_json({"session": session})
         if p.endswith("/messages") and not os.environ.get("MOCK_SEND_REFUSE"):  # sent messages, once per client_msg_id
             body = json.loads(self.last_body or b"{}")
@@ -33335,6 +33387,10 @@ MODEL_PICK_HOME = "claude"  # the launcher-list default a reset restores
 MODEL_PICK_DEFAULT = MODEL_PICK_HOME
 MODEL_PICK_DEFAULT_MODELS = {}  # a launcher-list default's model other than opus / gpt-5.5 (MOCK_MODEL_LEVELS)
 MODEL_PICK_LOG = []
+MODEL_PICK_SWITCH_REQUESTS = []
+MODEL_PICK_SWITCH_LEDGER = {}
+MODEL_PICK_SWITCH_OPTIONS = {}
+MODEL_PICK_SWITCH_EPOCH = 1
 MODEL_PICK_SHARED = os.environ.get("MOCK_ASSISTANT_LAUNCHER_FIXTURE") == "1"
 MODEL_PICK_SHARED_UNAVAILABLE = []
 MODEL_PICK_LAUNCHERS = [
@@ -33609,9 +33665,13 @@ def model_speed_modes(handler, p, body):
 
 
 def model_pick_reset():
-    global MODEL_PICK_DEFAULT
+    global MODEL_PICK_DEFAULT, MODEL_PICK_SWITCH_EPOCH
     MODEL_PICK_DEFAULT = MODEL_PICK_HOME
     model_speed_reset()
+    MODEL_PICK_SWITCH_REQUESTS.clear()
+    MODEL_PICK_SWITCH_LEDGER.clear()
+    MODEL_PICK_SWITCH_OPTIONS.clear()
+    MODEL_PICK_SWITCH_EPOCH = 1
     for s in ASSISTANT:
         s.pop("model_pick", None)
     if MODEL_PICK_MODE == "picked":
@@ -33627,13 +33687,23 @@ def model_pick_reset():
 def model_pick_route(handler, p, body):
     """MOCK_MODEL_PICK: the main chat's launchers with `unavailable`, PUT / DELETE …/conversations/{id}/model. False otherwise."""
     if not MODEL_PICK_MODE: return False
-    global MODEL_PICK_DEFAULT
+    global MODEL_PICK_DEFAULT, MODEL_PICK_SWITCH_EPOCH
     query = parse_qs(urlparse(handler.path).query)
     lang = cron_lang(handler.headers.get("Accept-Language"))
     if p == "/mock/model_pick":
         if query.get("reset"):
             model_pick_reset()
             if not query.get("speed"): push_machine(ASSISTANT_CONFIG["machine_id"])
+        if MODEL_PICK_MODE == "switch":
+            if query.get("advance_switch_epoch") == ["1"]:
+                MODEL_PICK_SWITCH_EPOCH += 1
+            phase = query.get("first_switch_phase", ["preparing" if query.get("save_first_switch") == ["1"] else ""])[0]
+            if phase in ("preparing", "accepted", "rejected") and MODEL_PICK_SWITCH_REQUESTS:
+                first = MODEL_PICK_SWITCH_REQUESTS[0]
+                MODEL_PICK_SWITCH_LEDGER[first["operation_id"]] = (first, phase)
+            for option in ("fail_segments", "refuse_next_switch", "fail_next_model_put"):
+                if option in query:
+                    MODEL_PICK_SWITCH_OPTIONS[option] = query[option] == ["1"]
         if query.get("speed"):
             model_speed_configure(query["speed"][0])
             push_machine(ASSISTANT_CONFIG["machine_id"])
@@ -33646,7 +33716,40 @@ def model_pick_route(handler, p, body):
                 main["rev"] = (main.get("rev") or 0) + 1
             push_machine(ASSISTANT_CONFIG["machine_id"])
         return handler.send_json({"requests": MODEL_PICK_LOG, "default": MODEL_PICK_DEFAULT,
-                                  "speed_requests": MODEL_SPEED_LOG}) or True
+                                  "speed_requests": MODEL_SPEED_LOG,
+                                  **({"switch_requests": MODEL_PICK_SWITCH_REQUESTS} if MODEL_PICK_MODE == "switch" else {})}) or True
+    if MODEL_PICK_MODE == "switch":
+        main = "/api/v1/assistant/conversations/" + ASK1
+        if handler.command == "GET":
+            if p == main + "/segments":
+                if MODEL_PICK_SWITCH_OPTIONS.get("fail_segments"):
+                    return handler.send_json({"error": "Segments unavailable"}, 504) or True
+                return handler.send_json({"enabled": True, "epoch": MODEL_PICK_SWITCH_EPOCH}) or True
+            if p.startswith(main + "/switch/"):
+                op = MODEL_PICK_SWITCH_LEDGER.get(p.rsplit("/", 1)[-1])
+                if not op or query.get("machine_id") != ["server"]:
+                    return handler.send_json({"error": "Operation not found"}, 404) or True
+                request, phase = op
+                return handler.send_json({"operation_id": request["operation_id"], "expected_epoch": request["expected_epoch"],
+                                          "phase": phase}) or True
+        if p == main + "/switch" and handler.command == "POST":
+            switch = json.loads(body or b"{}")
+            MODEL_PICK_SWITCH_REQUESTS.append(switch)
+            if MODEL_PICK_SWITCH_OPTIONS.pop("refuse_next_switch", False):
+                return handler.send_json({"error": "Connection refused", "delivered": "none"}, 409) or True
+            if len(MODEL_PICK_SWITCH_REQUESTS) == 1:
+                return handler.send_json({"error": "Switch response lost", "delivered": "unknown"}, 504) or True
+            old = MODEL_PICK_SWITCH_LEDGER.get(switch["operation_id"])
+            if old is not None:
+                previous, phase = old
+                if previous != switch:
+                    return handler.send_json({"error": "Retry changed the operation", "delivered": "none"}, 409) or True
+            else:
+                if switch["expected_epoch"] != MODEL_PICK_SWITCH_EPOCH:
+                    return handler.send_json({"error": "Epoch changed", "delivered": "none"}, 409) or True
+                phase = "preparing"
+                MODEL_PICK_SWITCH_LEDGER[switch["operation_id"]] = (switch, phase)
+            return handler.send_json({"operation_id": switch["operation_id"], "phase": phase}) or True
     if handler.command == "GET" and re.fullmatch(r"/api/v1/machines/[^/]+/launchers", p) and query.get("purpose") == ["assistant"]:
         return handler.send_json({
             "launchers": [dict(l) for l in MODEL_PICK_LAUNCHERS],
@@ -33666,11 +33769,22 @@ def model_pick_route(handler, p, body):
     s = next((x for x in ASSISTANT if x["session_id"] == m.group(1)), None)
     if s is None: return handler.send_json({"error": "conversation not found"}, 404) or True
     req = json.loads(body or b"{}") if handler.command == "PUT" else {}
-    MODEL_PICK_LOG.append({"method": handler.command, "session_id": s["session_id"], **{k: req[k] for k in ("launcher", "model", "effort") if k in req}})
+    MODEL_PICK_LOG.append({"method": handler.command, "session_id": s["session_id"], **{k: req[k] for k in ("launcher", "model", "effort", "pinned") if k in req}})
+    # {"pinned"} alone pins or unpins the pick (assistant_model_pick_pin); a conversation without a pick has nothing to pin.
+    if handler.command == "PUT" and "pinned" in req and not any(req.get(k) for k in ("launcher", "model", "effort")):
+        if not s.get("model_pick"):
+            return handler.send_json({"error": "This conversation has no model of its own to pin"}, 400) or True
+        s["model_pick"] = {k: v for k, v in s["model_pick"].items() if k != "pinned"}
+        if req["pinned"]:
+            s["model_pick"]["pinned"] = True
+        push_machine(s["machine_id"])
+        return handler.send_json({"ok": True, "model_pick": s["model_pick"]}) or True
     if handler.command == "DELETE":
         s.pop("model_pick", None)
         push_machine(s["machine_id"])
         return handler.send_json({"ok": True}) or True
+    if MODEL_PICK_MODE == "switch" and MODEL_PICK_SWITCH_OPTIONS.pop("fail_next_model_put", False):
+        return handler.send_json({"error": "Model pick failed"}, 502) or True
     launcher = req.get("launcher") or ""
     if launcher == "far-gw":
         return handler.send_json({"error": MODEL_PICK_REASONS["launcher_out_of_scope"][lang], "code": "launcher_out_of_scope"}, 409) or True
@@ -33682,6 +33796,8 @@ def model_pick_route(handler, p, body):
     if launcher == "sonnetcc" and req.get("model"):
         return handler.send_json({"error": "sonnetcc sets its own model"}, 400) or True
     pick = {k: req[k] for k in ("launcher", "model", "effort") if req.get(k)}
+    if req.get("pinned") is True or ("pinned" not in req and (s.get("model_pick") or {}).get("pinned")):
+        pick["pinned"] = True  # a pinned pick stays pinned when another model is picked
     s["model_pick"] = pick
     push_machine(s["machine_id"])
     return handler.send_json({"ok": True, "model_pick": pick}) or True
@@ -33701,7 +33817,12 @@ _features_without_model_pick = features
 
 
 def features():
-    return _features_without_model_pick() + (["assistant_model_pick", "assistant_start_service_tier"] if MODEL_PICK_MODE else [])
+    base = _features_without_model_pick()
+    if MODEL_PICK_MODE:
+        base += ["assistant_model_pick", "assistant_model_pick_pin", "assistant_start_service_tier"]
+    if MODEL_PICK_MODE == "switch":
+        base += ["assistant_segments"]
+    return base
 
 
 _features_without_start_remedies = features
@@ -33721,6 +33842,7 @@ MOCK_HELP.append("MOCK_TOOL_SEARCH=1  普通主对话的 tool_search_unsupported
 
 MOCK_HELP.append("MOCK_MODEL_PICK=1|picked|otherkind  Persona 对话自己的模型（#5033）：features 带 assistant_model_pick；主对话的启动器（?purpose=assistant）带默认和 unavailable"
                  "（一个 Responses 直连 API、一个不对这台电脑开放的服务商）；PUT / DELETE /api/v1/assistant/conversations/{id}/model 记下或清掉 model_pick。"
+                 "PUT 只带 {\"pinned\"} 时固定或取消固定这个选择（assistant_model_pick_pin），没有选择时 400；"
                  "picked：第二个对话一开始就有自己的选择；otherkind：当前主对话跑 Codex、默认仍是 Claude（#4662）。"
                  "GET /mock/model_pick 看请求，?reset=1 复原；?default=claude|codex|gone 改启动器列表的默认。"
                  "reset=1&speed=idle|working|no-tier|ack|pending|refusal|timeout：主对话的 Codex 当前 Speed；speed_requests 记每个 /modes 的 method/path/body；"

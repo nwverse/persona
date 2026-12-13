@@ -367,6 +367,7 @@ struct SettingsView: View {
             p.append(SettingsPage.meetingTapes)
         }
         else if d.string(forKey: "openKnowledgeSelection") != nil { p.append(SettingsPage.knowledgeSelection) } // (rule | chat | doc: with that sheet)
+        else if d.string(forKey: "openAppearance") == "appearance" { p.append(SettingsPage.appearance) }
         else if d.string(forKey: "openAppearance") == "layout" { p.append(SettingsPage.layout) } // Layout (#2530)
         else if d.string(forKey: "openAppearance") == "conversationLayout" { p.append(SettingsPage.conversationLayout) }
         else if d.string(forKey: "openAppearance") == "navigation" { p.append(SettingsPage.navigation) } // Navigation (#6332)
@@ -429,7 +430,7 @@ enum SettingsPage: Hashable {
     case devExport
     /// Settings › About › Replay a Meeting Tape (Developing Persona, #10589).
     case meetingTapes
-    /// Settings › Session Triage (docs/assistant/agent-work.md「开关」).
+    /// Settings › Session Triage (docs/assistant/agent-work.md「Switches」).
     case triage
     /// Assistant Profile › Standing Authorizations (#7002): the go-aheads Persona answers for the owner, each revocable.
     case standingAuthorizations
@@ -999,7 +1000,7 @@ struct AppGlyph: View {
     }
 }
 
-/// The first screen (docs/assistant/onboarding.md 4.5「首屏」, #4195): what Persona is, one button that pairs (scan the hub's code;
+/// The first screen (docs/assistant/onboarding.md 4.5「First screen」): what Persona is, one button that pairs (scan the hub's code;
 /// the Mac pastes the link), "No hub yet?" (the public getting-started page, when the build has its address), the demo,
 /// and Other ways for the rest — typing the address, an SSH tunnel, the command line. No command on the screen itself.
 struct WelcomeView: View {

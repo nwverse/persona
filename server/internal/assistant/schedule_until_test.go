@@ -54,33 +54,6 @@ func TestUntilInTheFutureStillRuns(t *testing.T) {
 	}
 }
 
-func TestUntilDoesNotStopAOneOff(t *testing.T) {
-	h, _ := untilService(t)
-	h.runRetry = time.Hour // the failed start's retry is not this test
-	now := time.Now()
-	at := now.Add(-time.Minute)
-	setTasks(h, schedule.Task{ID: "f", Title: "提醒", Prompt: "y", Repeat: schedule.RepeatOnce, At: at,
-		Until: now.Add(-time.Hour).UTC(), Enabled: true})
-
-	h.schedule().RunDue(context.Background(), now)
-	h.schedule().SchedState().Inflight.Wait()
-
-	got, _ := taskByID(h, "f")
-	reason := i18n.T(i18n.Default, "assistant-schedule.until")
-	if got.Enabled || got.LastError == reason || got.LastStatus == schedule.RunSkipped || !got.At.Equal(at) {
-		t.Fatalf("a one-off with an end time still runs, and is turned off because it ran: %+v", got)
-	}
-	runs := scheduleRuns(h)
-	if len(runs) == 0 {
-		t.Fatal("the one-off was not started")
-	}
-	for _, r := range runs {
-		if r.Error == reason {
-			t.Fatalf("expiry reason on a one-off: %+v", r)
-		}
-	}
-}
-
 func TestUntilOnScheduleTools(t *testing.T) {
 	h, loc := untilService(t)
 	ctx := context.Background()

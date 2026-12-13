@@ -9,7 +9,7 @@ import { resolveSidebarDirections, sidebarConversations } from "../../lib/direct
 import { directionExternal, directionLabel, useCachedDirectionNames } from "../../lib/direction-names";
 import { forwardURL } from "../../lib/forward-block";
 import { sameManager } from "../../lib/manager-choice";
-import { byPrefix, workspaceContext, workspaceDetail, workspaceMatches, workspaceTitle } from "../../lib/mentions-panel";
+import { byPrefix, foldSearch, workspaceContext, workspaceDetail, workspaceMatches, workspaceTitle } from "../../lib/mentions-panel";
 import { loadMentionRepositories, repositoryMentionRows, type MentionRepository } from "../../lib/mentions-repositories";
 import { machineWithHub } from "../../lib/mesh";
 import { getSession, useStore } from "../../lib/store";
@@ -148,7 +148,7 @@ function directionCandidates(assistant: AssistantInfo, live: readonly Session[],
           return { kind: "context", title: name, url: forwardURL(mid, sid, ""), text: text.join("\n"), attrs };
         },
       },
-      search: [name, title, id, sid].map((value) => value.toLowerCase()),
+      search: [name, title, id, sid].map((value) => foldSearch(value)),
     }];
   });
 }
@@ -169,25 +169,29 @@ function AssistantComposerPanelInner({
   const workspaces = useWorkspaces(wantWorkspaces, controlledWorkspaces, loadWorkspaces);
   const repositories = useRepositories(panelProps.source?.repositories, owner, controlledRepositories, loadRepositories);
 
-  const assistant = useMemo<AssistantMentions>(() => ({
-    rows: (query: string) => {
-      const q = query.trim().toLowerCase();
-      const hits = directions.filter(({ search }) => search.some((value) => value.includes(q))).map(({ row }) => row);
-      const out: MentionRow[] = byPrefix(hits, (row) => row.name, q);
-      if (wantWorkspaces) {
-        const name = machineName ?? ((id: string) => machineWithHub(id, machines));
-        for (const w of workspaceMatches(workspaces ?? [], query, name)) {
-          out.push({ kind: "workspace", id: `workspace:${w.id}`, name: workspaceTitle(w), detail: workspaceDetail(w, name), workspace: w, toContext: () => ({ kind: "workspace", ...workspaceContext(w, name) }) });
+  const assistant = useMemo<AssistantMentions>(() => {
+    const resolveMachineName = machineName ?? (machines.length ? (id: string) => (machines.some((m) => m.id === id) ? machineWithHub(id, machines) : "") : undefined);
+    return {
+      rows: (query: string) => {
+        const q = foldSearch(query.trim());
+        const hits = directions.filter(({ search }) => search.some((value) => value.includes(q))).map(({ row }) => row);
+        const out: MentionRow[] = byPrefix(hits, (row) => row.name, q);
+        if (wantWorkspaces) {
+          const name = machineName ?? ((id: string) => machineWithHub(id, machines));
+          for (const w of workspaceMatches(workspaces ?? [], query, name)) {
+            out.push({ kind: "workspace", id: `workspace:${w.id}`, name: workspaceTitle(w), detail: workspaceDetail(w, name), workspace: w, toContext: () => ({ kind: "workspace", ...workspaceContext(w, name) }) });
+          }
         }
-      }
-      if (wantRepositories) {
-        out.push(...repositoryMentionRows(repositories ?? [], query));
-      }
-      return out;
-    },
-    browsingRows: wantRepositories ? (query: string) => repositoryMentionRows(repositories ?? [], query) : undefined,
-    loading: Boolean((wantWorkspaces && workspaces === null) || (wantRepositories && repositories === null)),
-  }), [directions, wantWorkspaces, wantRepositories, machines, machineName, workspaces, repositories]);
+        if (wantRepositories) {
+          out.push(...repositoryMentionRows(repositories ?? [], query));
+        }
+        return out;
+      },
+      browsingRows: wantRepositories ? (query: string) => repositoryMentionRows(repositories ?? [], query) : undefined,
+      machineName: resolveMachineName,
+      loading: Boolean((wantWorkspaces && workspaces === null) || (wantRepositories && repositories === null)),
+    };
+  }, [directions, wantWorkspaces, wantRepositories, machines, machineName, workspaces, repositories]);
 
   return <ComposerPanel {...panelProps} assistant={assistant} />;
 }

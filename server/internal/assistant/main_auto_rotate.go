@@ -6,7 +6,9 @@ import (
 	"maps"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -157,7 +159,7 @@ func (s *Service) idleRotationSession(ctx context.Context, ref SessionRef, now t
 		(row.Status != proto.StatusIdle && row.Status != proto.StatusDone) || row.Compaction.Running() ||
 		row.State == proto.StateWorking || row.State == proto.StateNeedsYou || row.State == proto.StateOffline || row.State == proto.StateUnknown || row.PendingInteractions > 0 ||
 		row.BackgroundWorking || backgroundRunning(row) || len(row.Queued) > 0 ||
-		(row.Undelivered != nil && len(*row.Undelivered) > 0) {
+		logicalrow.HasPendingInput(&row) {
 		return row, false
 	}
 	last := row.UpdatedAt
@@ -184,7 +186,7 @@ func (s *Service) idleRotationSession(ctx context.Context, ref SessionRef, now t
 func (s *Service) putAwayIdleMain(ctx context.Context, rotation *idleMainRotation) error {
 	ref := rotation.ref
 	_, err := s.updateSettingsSave(ctx, func(v *Settings) error {
-		*v = s.effective(ctx, *v)
+		*v = s.profileDefaults(ctx, *v)
 		if !isMainSession(*v, ref.MachineID, ref.SessionID) {
 			return &rpc.Error{Code: "main_changed", Message: i18n.T(s.lang(ctx), "assistant-start.main_changed")}
 		}
@@ -194,13 +196,7 @@ func (s *Service) putAwayIdleMain(ctx context.Context, rotation *idleMainRotatio
 		markMainAway(v, ref.MachineID, ref.SessionID, rotation.handoff.Until)
 		v.MainRotatedFrom = &ref
 		return nil
-	}, func(ctx context.Context, st Store, v Settings) error {
-		batch, ok := st.(interface {
-			PutSettings(context.Context, map[string]any) error
-		})
-		if !ok {
-			return errors.New("main chat rotation needs atomic settings storage")
-		}
+	}, func(ctx context.Context, w settings.ProfileEdit, profile storedSettings) error {
 		b := &s.archived
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -209,7 +205,7 @@ func (s *Service) putAwayIdleMain(ctx context.Context, rotation *idleMainRotatio
 		}
 		archived := maps.Clone(b.m)
 		archived[ref.SessionID] = &convArchived{MachineID: ref.MachineID, At: rotation.handoff.Until, By: titleByUser}
-		if err := batch.PutSettings(ctx, map[string]any{settingsKey: v, archivedKey: archived, mainHandoffKey: rotation.handoff}); err != nil {
+		if err := w.Put(ctx, map[string]any{settingsKey: profile, archivedKey: archived, mainHandoffKey: rotation.handoff}); err != nil {
 			return err
 		}
 		b.m = archived

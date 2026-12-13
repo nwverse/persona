@@ -1,7 +1,9 @@
 package hub
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -125,16 +127,17 @@ func (u *updater) routes(api *http.ServeMux) {
 			return
 		}
 		var body struct {
-			Now    bool   `json:"now"`
-			Target string `json:"target"`
+			Now                 bool   `json:"now"`
+			Target              string `json:"target"`
+			ConfirmClientCompat string `json:"confirm_client_compat"`
 		}
-		// No body (or one that does not decode) is an ordinary update; only an oversized one is refused.
-		if err := decodeJSONBody(w, r, &body, 4<<10); bodyTooLarge(err) {
-			writeBodyErr(w, err, err)
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
+		if err != nil || len(bytes.TrimSpace(raw)) > 0 && (checkUniqueObjectKeys(raw) != nil || json.Unmarshal(raw, &body) != nil) {
+			writeBodyErr(w, err, i18n.Err("http-status.bad_request"))
 			return
 		}
 		// The update outlives this request: it runs on the hub's own context.
-		if err := u.beginTarget(context.WithoutCancel(r.Context()), body.Now, body.Target); err != nil {
+		if err := u.beginTarget(context.WithoutCancel(r.Context()), body.Now, body.Target, body.ConfirmClientCompat); err != nil {
 			u.writeUpdateConflict(w, r, err)
 			return
 		}
@@ -146,10 +149,11 @@ func (u *updater) routes(api *http.ServeMux) {
 			return
 		}
 		var body struct {
-			Source          *string `json:"source"`
-			Auto            *bool   `json:"auto"`
-			AutoNoticeSeen  *bool   `json:"auto_notice_seen"`
-			AutoUpdateNodes *bool   `json:"auto_update_nodes"`
+			Source           *string `json:"source"`
+			Auto             *bool   `json:"auto"`
+			AutoNoticeSeen   *bool   `json:"auto_notice_seen"`
+			AutoUpdateNodes  *bool   `json:"auto_update_nodes"`
+			HideUpdateNotice *bool   `json:"hide_update_notice"`
 			// Declarative snapshot settings only: a folder and a count, never a
 			// command. An empty folder restores the recommended default.
 			DevelopmentBackupDirectory *string `json:"development_backup_directory"`
@@ -313,20 +317,29 @@ func (u *updater) routes(api *http.ServeMux) {
 		if body.AutoNoticeSeen != nil {
 			u.settings.AutoNoticeSeen = *body.AutoNoticeSeen
 		}
+		if body.HideUpdateNotice != nil {
+			u.settings.HideUpdateNotice = *body.HideUpdateNotice
+		}
 		err := u.saveLocked(r.Context())
-		publishSourceChange := false
+		publishStatusChange := false
 		if err != nil {
 			// Not saved: an update waiting for idle and the view sent to the apps keep acting on the stored choice.
 			u.settings = prev
-		} else if u.settings.Source != prev.Source {
-			u.release, u.blocked, u.lastCheck = nil, nil, time.Time{}
-			u.upgradeFor, u.upgradeProblem = nil, ""
-			u.releaseRead, u.refreshTried = time.Time{}, time.Time{}
-			u.setLocked("idle", "", "")
-			u.androidNote, u.behindNote = "", ""
-			if u.upgradeStatus != nil {
-				publishSourceChange = true
-				u.setUpgradeStatusLocked("", nil, u.upgradeStatus.Attempt)
+		} else {
+			if u.settings.HideUpdateNotice != prev.HideUpdateNotice {
+				publishStatusChange = true
+			}
+			if u.settings.Source != prev.Source {
+				u.discardDevelopmentStageLocked(nil)
+				u.release, u.blocked, u.lastCheck = nil, nil, time.Time{}
+				u.upgradeFor, u.upgradeProblem = nil, ""
+				u.releaseRead, u.refreshTried = time.Time{}, time.Time{}
+				u.setLocked("idle", "", "")
+				u.androidNote, u.behindNote = "", ""
+				if u.upgradeStatus != nil {
+					publishStatusChange = true
+					u.setUpgradeStatusLocked("", nil, u.upgradeStatus.Attempt)
+				}
 			}
 		}
 		u.mu.Unlock()
@@ -337,7 +350,7 @@ func (u *updater) routes(api *http.ServeMux) {
 		if body.AutoUpdateNodes != nil {
 			u.h.queueDevicesConfig(*body.AutoUpdateNodes)
 		}
-		if publishSourceChange {
+		if publishStatusChange {
 			u.broadcastStatus()
 		}
 		writeJSON(w, u.viewIn(u.h.requestLang(r)))

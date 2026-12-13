@@ -74,6 +74,7 @@ import { useWebShells } from "../settings/WebShellPicker";
 import { AssistantScopeBar } from "./AssistantScopeBar";
 import { CategoryContent, type CategoryNavigationOptions } from "./CategoryContent";
 import type { ContinuousScrollApi } from "./ContinuousScrollStream";
+import { clearLastSettingsPage, hasExplicitDestination, restoredSettingsPage, writeLastSettingsPage } from "./last-page";
 import {
   categoryHint,
   categoryLabel,
@@ -94,12 +95,14 @@ const ContinuousScrollStream = lazyPage(() =>
 /** Minimum scroller width (px) to show the Settings v2 right-rail TOC without cramping forms or clipping labels. */
 export const SETTINGS_V2_TOC_RAIL_MIN_WIDTH = 840;
 
-function readLoc() {
+function readLoc(restored: URL | null = null) {
+  const current = restored ?? location;
   return {
-    path: stripBase(location.pathname),
-    search: location.search,
-    hash: location.hash,
+    path: stripBase(current.pathname),
+    search: current.search,
+    hash: current.hash,
     state: history.state as unknown,
+    restored,
   };
 }
 
@@ -116,13 +119,6 @@ function buildV2Href(
   return preserveSafeUi(`/settings?${q.toString()}${hash}`, location);
 }
 
-function hasExplicitDestination(path: string, search: string, hash: string): boolean {
-  const q = new URLSearchParams(search);
-  if (q.get("tab") || q.get("page")) return true;
-  if (path !== "/settings" && path !== "/settings/") return true;
-  return hash.length > 1;
-}
-
 export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const moduleStates = useModuleStates();
   const phone = useMedia(SHEET_QUERY);
@@ -134,7 +130,10 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const scrollMode = useSyncExternalStore(subscribeSettingsScrollMode, readSettingsScrollMode, () => false);
   const focusMode = useSyncExternalStore(subscribeSettingsFocusMode, readSettingsFocusMode, () => false);
 
-  const [loc, setLoc] = useState(readLoc);
+  const [loc, setLoc] = useState(() => readLoc(restoredSettingsPage(location, picked)));
+  useLayoutEffect(() => {
+    if (loc.restored) history.replaceState(loc.state, "", loc.restored);
+  }, [loc]);
   const queryParams = useMemo(() => new URLSearchParams(loc.search), [loc.search]);
   const linkedManager = queryParams.get("manager") ?? undefined;
   const [query, setQuery] = useState("");
@@ -165,14 +164,6 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const searchInputRef = useRef<HTMLInputElement>(null);
   const streamApiRef = useRef<ContinuousScrollApi>(null);
   const contentId = useId();
-
-  useLayoutEffect(() => {
-    if (!integrationAddress) return;
-    const destination = redirectIntegrationAddress(loc.search, loc.hash, loc.path, integrationAddress);
-    if (!destination) return;
-    history.replaceState(history.state, "", BASE + destination);
-    setLoc(readLoc());
-  }, [integrationAddress, loc.search, loc.path, loc.hash]);
 
   // Toggle outer desktop sidebar visibility only when full-screen focus mode is explicitly enabled on desktop.
   useLayoutEffect(() => {
@@ -241,12 +232,23 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
 
   const previousPick = useRef(picked);
   useLayoutEffect(() => {
-    if (previousPick.current === picked) return;
+    const changed = previousPick.current !== picked;
     previousPick.current = picked;
-    if (routeCategory !== "integrations" || integrationUnavailable) return;
-    history.replaceState(categoryState(history.state), "", BASE + buildV2Href("integrations"));
-    setLoc(readLoc());
-  }, [picked, routeCategory, integrationUnavailable]);
+    if (integrationUnavailable) return;
+    if (changed && routeCategory === "integrations") {
+      history.replaceState(categoryState(history.state), "", BASE + buildV2Href("integrations"));
+      setLoc(readLoc());
+      return;
+    }
+    const redirect = integrationAddress && redirectIntegrationAddress(loc.search, loc.hash, loc.path, integrationAddress);
+    if (redirect) {
+      history.replaceState(history.state, "", BASE + redirect);
+      setLoc(readLoc());
+      return;
+    }
+    if (listed) clearLastSettingsPage();
+    else writeLastSettingsPage(loc, picked);
+  }, [loc, listed, picked, routeCategory, integrationUnavailable, integrationAddress]);
 
   useEffect(() => {
     if (!streamActive) setSpiedCategory(null);

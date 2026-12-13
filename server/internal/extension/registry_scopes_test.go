@@ -9,8 +9,50 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+func TestMachineUsageRequiresSeparateConsent(t *testing.T) {
+	const scope = "machines.usage.read"
+	legacy := &Manifest{ID: "example", Version: "1.0.0", Permissions: Permissions{HubAPI: true}}
+	installed := &Extension{Manifest: legacy, Full: legacy, Record: Record{Granted: legacy.Permissions, GrantedDigest: Digest(legacy)}}
+	next := &Manifest{ID: legacy.ID, Version: "1.1.0", Permissions: Permissions{Hub: []string{scope}}}
+	if legacy.Permissions.Covers(next.Permissions) || slices.Contains(EveryScope(), scope) || !MorePermissions(installed, next) {
+		t.Fatal("legacy hub access must not cover machine usage")
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		title, ok := ScopeTitleIn(lang, scope)
+		if !ok || title == "" || !slices.ContainsFunc(AddedIn(lang, legacy, next), func(line PermissionLine) bool {
+			return line.Key == "hub" && strings.Contains(line.Detail, title)
+		}) {
+			t.Errorf("%s: missing machine usage consent", lang)
+		}
+	}
+}
+
+func TestActivityScopesRequireSeparateConsent(t *testing.T) {
+	legacy := &Manifest{ID: "example", Version: "1.0.0", Permissions: Permissions{HubAPI: true}}
+	installed := &Extension{Manifest: legacy, Full: legacy, Record: Record{Granted: legacy.Permissions, GrantedDigest: Digest(legacy)}}
+	for _, selector := range wire.ActivityReadParamsSelectors {
+		scope := ScopeActivityReadPrefix + string(selector)
+		next := &Manifest{ID: "example", Version: "1.1.0", Permissions: Permissions{Hub: []string{scope}}}
+		if !MorePermissions(installed, next) {
+			t.Errorf("legacy grant carried %s on upgrade", scope)
+		}
+		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+			title, ok := ScopeTitleIn(lang, scope)
+			if !ok || title == "" || strings.Contains(title, "extension-permissions.") {
+				t.Fatalf("%s: missing title for %s", lang, scope)
+			}
+			for _, lines := range [][]PermissionLine{ExplainIn(lang, next), AddedIn(lang, legacy, next)} {
+				if !slices.ContainsFunc(lines, func(line PermissionLine) bool { return line.Key == "hub" && strings.Contains(line.Detail, title) }) {
+					t.Errorf("%s: %s missing from consent", lang, scope)
+				}
+			}
+		}
+	}
+}
 
 func TestRegistryScopeAndSubscriberSnapshots(t *testing.T) {
 	r := NewRegistry(t.TempDir(), nil, nil, 1)
@@ -119,7 +161,8 @@ func TestRegistrySnapshotKeepsProcessState(t *testing.T) {
 // push.grading, assistant.start_defaults, decisions.raise, dispatch.guard and market.refresh_own); the install screen still lists each.
 func TestEveryScopeLeavesOutThePermissionMode(t *testing.T) {
 	every := EveryScope()
-	excluded := []string{ScopeKBImportStatus, ScopeKBPutSpeakerTurns, ScopeKBReadRecordingAudio, ScopeKBRegenerateRecap, ScopeAgentsArchiveIdle, ScopeAgentsPermissionMode, ScopePushGrading, ScopeAssistantStartDefaults, ScopeDecisionsRaise, ScopeDispatchGuard, ScopeMachinesPair, ScopeLaunchersRead, ScopeBrowserRun, ScopeMarketRefreshOwn, ScopeSpaces, ScopeTasksSchedule, ScopeLarkMessagesRead, ScopeBotsFeishuHandoff, ScopeHealthArchiveRead, ScopeAssistantEntriesWrite, ScopeConversationsQuietWrite, ScopeStyleWrite}
+	excluded := []string{ScopeKBImportStatus, ScopeKBPutSpeakerTurns, ScopeKBReadRecordingAudio, ScopeKBAckRecordingAudio, ScopeKBRegenerateRecap, ScopeAgentsArchiveIdle, ScopeAgentsPermissionMode, ScopePushGrading, ScopeAssistantStartDefaults, ScopeDecisionsRaise, ScopeDispatchGuard, ScopeMachinesPair, ScopeLaunchersRead, ScopeBrowserRun, ScopeMarketRefreshOwn, ScopeSpaces, ScopeTasksSchedule, ScopeLarkMessagesRead, ScopeBotsFeishuHandoff, ScopeHealthArchiveRead, ScopeAssistantEntriesWrite, ScopeConversationsQuietWrite, ScopeStyleWrite, ScopeAppointmentsRead, ScopeAppointmentsManage, ScopeAppointmentsCall,
+		ScopeMachineUsageRead, ScopeReviewRun, ScopeSpeechProvide, ScopeActivityOwnerActivity, ScopeActivityOwnerWords, ScopeActivityAgentConclusions, ScopeActivityOwnerAgentWords, ScopeActivityChatDays, ScopeActivityProjectActivity, ScopeActivityMeetingMinutes}
 	for _, named := range excluded {
 		if slices.Contains(every, named) || !slices.Contains(HubScopes, named) || InEveryScope(named) {
 			t.Fatalf("every scope has %s: %v", named, every)
@@ -304,5 +347,43 @@ func TestDeviceRelayNamedChannelScopeIsolationAndConsent(t *testing.T) {
 	upgradeAB := &Manifest{ID: "example", Version: "1.2.0", Permissions: Permissions{Hub: []string{chA, chB}}}
 	if !MorePermissions(installedA, upgradeAB) {
 		t.Fatal("adding a second device.relay channel must require consent")
+	}
+}
+
+// A setting the extensions the user granted a scope by name keep (the tone cards' internal_sources): an extension that
+// holds the scope only through the legacy full-hub grant, a disabled or broken one, and a value that is no list of
+// strings count for nothing; each string comes once, sorted.
+func TestRegistryGrantedSettingStrings(t *testing.T) {
+	r := NewRegistry(t.TempDir(), nil, nil, 1)
+	write := Permissions{Hub: []string{ScopeStyleWrite}}
+	for _, tc := range []struct {
+		id              string
+		grant           Permissions
+		enabled         bool
+		problem, config string
+	}{
+		{"cards", write, true, "", `{"internal_sources":["lark","larksync"],"months":3}`},
+		{"other", write, true, "", `{"internal_sources":["mail","lark"]}`},
+		{"reader", Permissions{Hub: []string{ScopeStyleRead}}, true, "", `{"internal_sources":["wechat"]}`},
+		{"legacy", Permissions{HubAPI: true}, true, "", `{"internal_sources":["wechat"]}`},
+		{"disabled", write, false, "", `{"internal_sources":["wechat"]}`},
+		{"broken", write, true, "incompatible", `{"internal_sources":["wechat"]}`},
+		{"wrong", write, true, "", `{"internal_sources":"wechat"}`},
+		{"unset", write, true, "", ``},
+	} {
+		m := &Manifest{ID: tc.id, Version: "1.0.0", Permissions: Permissions{Hub: []string{ScopeStyleRead, ScopeStyleWrite}}}
+		if err := r.AddBuiltin(m, t.TempDir(), tc.enabled); err != nil {
+			t.Fatal(err)
+		}
+		r.mu.Lock()
+		r.extensions[tc.id].Record.Granted, r.extensions[tc.id].Problem = tc.grant, tc.problem
+		r.extensions[tc.id].Record.Config = json.RawMessage(tc.config)
+		r.mu.Unlock()
+	}
+	if got := r.GrantedSettingStrings(ScopeStyleWrite, "internal_sources"); !slices.Equal(got, []string{"lark", "larksync", "mail"}) {
+		t.Fatalf("internal sources: %q", got)
+	}
+	if got := r.GrantedSettingStrings(ScopeStyleWrite, "missing"); len(got) != 0 {
+		t.Fatalf("a setting no extension has: %q", got)
 	}
 }

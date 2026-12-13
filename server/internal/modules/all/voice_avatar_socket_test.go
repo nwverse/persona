@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"log"
 	"net"
@@ -34,12 +36,25 @@ import (
 // leaves of the query (the hub takes its own credentials, ?token= and ?sig=, and the manager takes ?token= again).
 // ?call=<ready.avatar.token> names the call and opens the socket; a ?token= never reaches the extension, so it names
 // none. Neither the manager's log nor the extension's carries the call's token.
+//
+// The avatar's poster goes the same way (5.13 "Poster"): the call's start has the extension ask the avatar service for
+// it, and GET …/avatar/poster through the manager answers it with its ETag and headers, and 304 to that ETag.
 func TestAvatarVideoSocketThroughTheManager(t *testing.T) {
 	logs := &lockedLog{}
+	portrait := tinyPNG(t)
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/launch/poster" { // a port prober on this machine is not the app's
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(portrait)
+	}))
+	t.Cleanup(service.Close)
 	cfg, err := voice.Merge(voice.Sources{HubJSON: []byte(`{"providers":[{"id":"dev","dialect":"fake"}]}`),
 		// An avatar set up whose room is nowhere: the session does not start, and the call's video socket is there all
-		// the same (its video would come once the avatar is live).
-		Form:             []byte(`{"avatar_url":"http://127.0.0.1:1/launch","avatar_room_url":"ws://127.0.0.1:1"}`),
+		// the same (its video would come once the avatar is live). Its service answers only the poster.
+		Form:             []byte(`{"avatar_url":"` + service.URL + `/launch","avatar_room_url":"ws://127.0.0.1:1"}`),
 		AvatarRoomAPIKey: "lk-key", AvatarRoomAPISecret: "lk-secret"})
 	if err != nil || !cfg.HasAvatar() {
 		t.Fatalf("config: %v, avatar %v", err, cfg.HasAvatar())
@@ -144,10 +159,58 @@ func TestAvatarVideoSocketThroughTheManager(t *testing.T) {
 			t.Fatalf("?%s: %d %v", q, res.StatusCode, body)
 		}
 	}
-	_ = conn.Close(websocket.StatusNormalClosure, "")
-	if strings.Contains(logs.String(), call) || strings.Contains(logs.String(), "device-secret") {
-		t.Fatalf("a log carries the call's token or the credential:\n%s", logs.String())
+	// The poster the call's start asked the service for, through the manager: 200 with its headers, then 304.
+	poster := mgr.URL + "/api/v1/extensions/talk/avatar/poster"
+	var got *http.Response
+	var body []byte
+	for got == nil {
+		res, err := http.Get(poster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		switch {
+		case res.StatusCode == http.StatusOK:
+			got, body = res, b
+		case dctx.Err() != nil:
+			t.Fatalf("no poster through the manager: %d %s", res.StatusCode, b)
+		default:
+			<-time.After(20 * time.Millisecond)
+		}
 	}
+	etag := got.Header.Get("ETag")
+	if !bytes.Equal(body, portrait) || got.Header.Get("Content-Type") != "image/png" || len(etag) != 18 ||
+		got.Header.Get("Cache-Control") != "private, no-cache" || got.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		got.Header.Get("Content-Security-Policy") != "default-src 'none'" {
+		t.Fatalf("the poster through the manager: %v (%d bytes)", got.Header, len(body))
+	}
+	req, _ := http.NewRequest(http.MethodGet, poster, nil)
+	req.Header.Set("If-None-Match", etag)
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusNotModified || res.Header.Get("ETag") != etag {
+		t.Fatalf("If-None-Match its ETag through the manager: %d %v", res.StatusCode, res.Header)
+	}
+
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+	if out := logs.String(); strings.Contains(out, call) || strings.Contains(out, "device-secret") ||
+		strings.Contains(out, strings.TrimPrefix(service.URL, "http://")) {
+		t.Fatalf("a log carries the call's token, the credential or the avatar service's address:\n%s", out)
+	}
+}
+
+// tinyPNG is a 4×4 PNG: an avatar service's portrait.
+func tinyPNG(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := png.Encode(&b, image.NewGray(image.Rect(0, 0, 4, 4))); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
 }
 
 // sessionHub is a hub with one idle agent session (m/a1) and nothing else: enough for a call bound to it to start.

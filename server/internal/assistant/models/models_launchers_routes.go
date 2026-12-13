@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -471,12 +472,17 @@ type PickerTier struct {
 // (agy > Claude family > other non-Codex > Codex fallback). Tiers with no candidate the machine has (a direct API
 // provider is in no machine's list) or whose latest check failed are omitted.
 func (s *Component) PickerTiers(ctx context.Context, machine string, launchers []assistantwire.ConfiguredLauncher) (*ModelProfile, []PickerTier) {
+	return s.pickerTiersForPurpose(ctx, machine, launchers, "")
+}
+
+func (s *Component) pickerTiersForPurpose(ctx context.Context, machine string, launchers []assistantwire.ConfiguredLauncher, purpose string) (*ModelProfile, []PickerTier) {
 	p, err := s.ActiveTiers(ctx)
 	if err != nil || p == nil {
 		return nil, nil
 	}
 	hidden := s.HiddenLaunchers(ctx)
 	stored := s.StoredLaunchers(ctx)
+	decl := s.ExecDecl(ctx)
 	agentByLauncher := make(map[string]string, len(launchers))
 	for _, l := range launchers {
 		if l.Name != "" && agentByLauncher[l.Name] == "" {
@@ -506,6 +512,11 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 			}
 			if slices.Contains(hidden, c.Launcher) {
 				if hiddenList, known, usable := s.hiddenLauncherInventory(ctx, machine, c.Launcher); usable { // hidden still runs (#4661)
+					if purpose == PurposeAgent {
+						if fit, _ := s.MainChatFit(context.WithValue(ctx, InboxAssistantFitKey{}, true), machine, c.Launcher); fit != MainChatFits {
+							continue
+						}
+					}
 					agent := s.CandidateAgentLookup(ctx, machine, hiddenList, known)(c.Launcher)
 					matched = append(matched, matchedCandidate{index: i, cand: c, agent: agent})
 					if t.Policy() == CandidatePolicyOrdered || len(list) <= 1 {
@@ -525,13 +536,15 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 			chosen = ordered[0]
 		}
 		resolvedModel, resolvedEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(chosen.cand), true, stored)
+		resolvedEffort = decl.tierDisplayEffort(machine, chosen.cand, resolvedModel, resolvedEffort)
 		var fallbacks []string
 		for i, c := range list {
 			if i == chosen.index {
 				continue
 			}
 			fbModel, fbEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(c), true, stored)
-			if label := formatResolvedCandidateSummary(c, fbModel, fbEffort); label != "" {
+			c.Effort = decl.tierDisplayEffort(machine, c, fbModel, fbEffort)
+			if label := formatResolvedCandidateSummary(c, fbModel, c.Effort); label != "" {
 				fallbacks = append(fallbacks, label)
 			}
 		}
@@ -540,7 +553,7 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 			Name:           name,
 			Candidate:      chosen.index,
 			ResolvedModel:  cmp.Or(resolvedModel, chosen.cand.Model),
-			ResolvedEffort: cmp.Or(resolvedEffort, chosen.cand.Effort),
+			ResolvedEffort: resolvedEffort,
 			FallbackModels: fallbacks,
 		})
 	}
@@ -617,6 +630,18 @@ func (c *Component) MachineLauncherRoutes() {
 					unavailable = c.mainChatUnavailable(ctx, mid, all, list, c.host.RequestLang(r))
 				}
 			}
+		case PurposeAgent:
+			callCtx := ctx
+			if refresh {
+				callCtx = WithLauncherRefresh(ctx)
+			}
+			all, err = c.PickerLaunchersOn(callCtx, mid, "")
+			if err == nil {
+				list, err = c.inboxLaunchersOf(ctx, mid, all)
+				if err == nil {
+					unavailable = c.purposeUnavailable(ctx, mid, PurposeAgent, all, list, c.host.RequestLang(r))
+				}
+			}
 		default:
 			callCtx := ctx
 			if refresh {
@@ -686,24 +711,27 @@ func (c *Component) MachineLauncherRoutes() {
 		if unavailable != nil {
 			out["unavailable"] = unavailable
 		}
-		if purpose == "" || purpose == "agent.new" {
-			// where a start that keeps the default opens, when the computer starts New Agents as Orca chats (#17650)
-			if opens := c.host.OrcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
-				out["default_opens"] = opens
+		if purpose == "" || purpose == "agent.new" || purpose == PurposeAgent {
+			if purpose == "" || purpose == "agent.new" {
+				// where a start that keeps the default opens, when the computer starts New Agents as Orca chats (#17650)
+				if opens := c.orcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
+					out["default_opens"] = opens
+				}
 			}
 			usable := make([]assistantwire.ConfiguredLauncher, 0, len(shown))
 			for _, l := range shown {
 				usable = append(usable, l.ConfiguredLauncher)
 			}
-			if p, tiers := c.PickerTiers(ctx, mid, usable); len(tiers) > 0 {
+			if p, tiers := c.pickerTiersForPurpose(ctx, mid, usable, purpose); len(tiers) > 0 {
 				out["tiers"], out["tiers_profile"] = tiers, map[string]string{"id": p.ID, "name": p.Name}
 			}
 		}
-		if purpose == "" || purpose == "agent.new" || purpose == "assistant" || purpose == PurposeSupervise {
+		if purpose == "" || purpose == "agent.new" || purpose == "assistant" || purpose == PurposeSupervise || purpose == PurposeAgent {
 			// The launchers whose latest check failed, and the providers left out here for their
 			// own-service rule (#8109), as the main chat's has them: listed off, with why
 			lang := c.host.RequestLang(r)
-			skipped := append(unavailable, UnhealthyUnavailable(lang, textfmt.FirstNonEmpty(d.Name, mid), left)...)
+			skipped := slices.Clone(unavailable)
+			skipped = append(skipped, UnhealthyUnavailable(lang, textfmt.FirstNonEmpty(d.Name, mid), left)...)
 			if purpose == "" || purpose == "agent.new" {
 				skipped = append(skipped, c.ownServiceSkipped(ctx, mid, list, lang)...)
 			}
@@ -735,10 +763,12 @@ func (c *Component) MachineLauncherRoutes() {
 			return
 		}
 		models := c.WithCustomModels(ctx, mid, r.PathValue("name"), res)
+		limits, pending := c.LauncherModelQuotaView(ctx, mid, r.PathValue("name"), models)
 		apierr.WriteJSON(w, struct {
 			proto.LauncherModels
-			UnavailableModels map[string]*time.Time `json:"unavailable_models,omitempty"`
-		}{models, c.LauncherModelQuotaView(ctx, mid, r.PathValue("name"), models)})
+			UnavailableModels  map[string]*time.Time `json:"unavailable_models,omitempty"`
+			PendingQuotaModels []string              `json:"pending_quota_models,omitempty"`
+		}{models, limits, pending})
 	})
 	c.customModelRoutes()
 	c.host.Handle("GET /api/v1/launchers/presets", func(w http.ResponseWriter, r *http.Request) {
@@ -845,7 +875,31 @@ func writeLauncherModelsErr(w http.ResponseWriter, err error) {
 		apierr.WriteCode(w, http.StatusNotFound, proto.CodeNodeOutdated, i18n.Err("assistant-models_launchers.err_node_outdated"))
 		return
 	}
+	var re *rpc.Error
+	if errors.As(err, &re) && (re.Code == "internal" || re.Code == "") {
+		if msg := launcherModelHint(i18n.OfWriter(w), re.Message); msg != "" {
+			body := apierr.CallStatusBody(w, http.StatusBadGateway, err)
+			body["user_message"] = msg
+			apierr.WriteBody(w, http.StatusBadGateway, body)
+			return
+		}
+	}
 	apierr.Call(w, err)
+}
+
+// Older companions report these failures as text. Keep arbitrary CLI output out of the picker.
+func launcherModelHint(lang i18n.Lang, message string) string {
+	switch message {
+	case "agy uses a Gemini API key provider but GEMINI_API_KEY is not set for the Persona companion",
+		"GEMINI_API_KEY is not set. Set it on the managed agy launcher or companion.":
+		return i18n.T(lang, "assistant-models_launchers.err_gemini_key")
+	}
+	if status, ok := strings.CutPrefix(message, "Gemini provider model list answered HTTP "); ok {
+		if code, err := strconv.Atoi(status); err == nil && code >= 400 && code <= 599 && len(status) == 3 {
+			return i18n.T(lang, "assistant-models_launchers.err_gemini_http", i18n.Args{"status": status})
+		}
+	}
+	return ""
 }
 
 const claudeSettingsReadTimeout = 2 * time.Second

@@ -39,6 +39,7 @@ import { LatestReplyId } from "./latest-message-time";
 import { LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts } from "./LazyTurnExtras";
 import { MessageActions } from "./MessageActions";
+import { replyTranslationId } from "../../lib/reply-translation-memory";
 import { resolveSelectionToolbarPlacements } from "./selection-toolbar-placements";
 
 export type MessagePanel = Extract<Panel, { kind: "message" }>;
@@ -534,6 +535,7 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
                   messageId={role === "user" ? id : undefined}
                   starSource={starSource}
                   textLang={role === "assistant" ? sourceItem?.text_lang : undefined}
+                  translationId={role === "assistant" && id ? replyTranslationId(mid, sid, id, sourceItem?.source_fingerprint) : undefined}
                 >
                   <div
                     ref={contentRef}

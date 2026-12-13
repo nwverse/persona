@@ -47,6 +47,8 @@ import {
 import { TaskDetailView } from "./TaskDetailView";
 import { TasksRailToggle } from "./TasksRailToggle";
 import { useTasksRailCollapsed, useTasksSplitWidth } from "./tasks-split-layout";
+import { clearShownTaskAgents, useTaskPaneLayout } from "./tasks-session-layout";
+import { taskRowHover, TaskRowHoverHost } from "./TaskRowHover";
 import { TasksViewSwitcher, type TasksViewMode } from "./TasksViewSwitcher";
 import { projectTasksBoardToolbar, TASKS_BOARD_FIND } from "./tasks-board-toolbar-placements";
 import "./tasks-core.css";
@@ -168,6 +170,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const quickInputRef = useRef<HTMLInputElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const detailHostRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const loadingMoreRef = useRef(false);
@@ -184,6 +187,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     containerRef: bodyRef,
     observeKey: !narrow && !workspaceMounted && !isRailCollapsed,
   });
+
+  // the detail and the session pane right of the tree (#30043), from the room the detail's host has
+  const panes = useTaskPaneLayout(detailHostRef, narrow, `${Boolean(selectedId)}:${narrow}`);
+  // an Agent picked with Show here is kept while the Tasks page is open
+  useEffect(() => clearShownTaskAgents, []);
 
   const chooseViewMode = useCallback((next: TasksViewMode) => {
     setViewMode(next);
@@ -583,6 +591,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
       onToggleSidebar={onToggleSidebar}
       railCollapsed={isRailCollapsed}
       onToggleRail={!narrow ? rail.toggle : undefined}
+      panes={panes}
     />
   ) : (
     detailPlaceholderElement
@@ -825,6 +834,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                               data-terminal={isTerminal ? "true" : "false"}
                               data-task-row={task.id}
                               onClick={() => selectTask(task)}
+                              {...taskRowHover({ id: task.id, manager: task.manager, title: task.title })}
                             >
                               <div className="tasks-core-row-head">
                                 <span
@@ -976,10 +986,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
         />
 
         {showDetailPane && selectedId && (
-          <div key="tasks-shared-detail" className="tasks-core-detail-host">
+          <div key="tasks-shared-detail" ref={detailHostRef} className="tasks-core-detail-host">
             {detailPaneElement}
           </div>
         )}
+        <TaskRowHoverHost />
       </div>
     </div>
   );

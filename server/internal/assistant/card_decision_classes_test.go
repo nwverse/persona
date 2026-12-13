@@ -21,12 +21,12 @@ import (
 )
 
 // TestAllAssistantPushesTagCardSource guards every non-test push/deliver call site in internal/assistant and in the
-// models, views, schedule and urgentcall components (internal/assistant/models, internal/assistant/views,
-// internal/assistant/schedule and internal/assistant/urgentcall, which push through their Host, #23574, #23800,
-// #23799, #28063) so no new untagged owner push can quietly slip into card ledger category 0.
+// models, views, schedule, urgentcall and memorymerge components (internal/assistant/<component>, which push through
+// their Host, #23574, #23800, #23799, #28063; memorymerge's Host has platform.Base's Push, #7891) so no new untagged
+// owner push can quietly slip into card ledger category 0.
 func TestAllAssistantPushesTagCardSource(t *testing.T) {
 	fset := token.NewFileSet()
-	for _, dir := range []string{".", "models", "views", "schedule", "urgentcall"} {
+	for _, dir := range []string{".", "models", "views", "schedule", "urgentcall", "memorymerge"} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -171,7 +171,7 @@ func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 		wantSrc  string
 		wantKind int
 	}{
-		{"assistant.delivery_gate", "live", cardSettingsDirection, cardCatDirection},
+		{"assistant.review_sample_percent", 99, cardSettingsDirection, cardCatDirection},
 		{"assistant.notes", "Prefer concise answers.", cardSettingsOwnerKnows, cardCatOwnerKnows},
 		{"assistant.outbound_identity", "user", cardSettingsOutward, cardCatOutward},
 		{"assistant.meeting_transcription_default", "hub", cardSettingsMoney, cardCatMoney},
@@ -372,11 +372,12 @@ func TestAskEscalateWhyOwnerSplitsLedgerCategories(t *testing.T) {
 				return p != nil && p.route != nil
 			})
 			raw, _ := json.Marshal(map[string]any{
-				"todo_id":   e.todo.ID,
-				"reason":    "Needs owner decision",
-				"recommend": "A",
-				"why_owner": tc.whyOwner,
-				"p0":        true,
+				"todo_id":        e.todo.ID,
+				"reason":         "Needs owner decision",
+				"recommend":      "A",
+				"why_owner":      tc.whyOwner,
+				"p0":             true,
+				"prior_decision": "none", "new_context": "new case",
 			})
 			if _, err := e.s.toolAskEscalate(context.Background(), "lead1", raw); err != nil {
 				t.Fatalf("toolAskEscalate(%s): %v", tc.whyOwner, err)

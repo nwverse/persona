@@ -6,6 +6,46 @@ const item = (id: string, text: string, fields: Partial<Item> = {}): Item => ({ 
 const reported = normalizeContextBreakdown({ source: "exact", system_and_rules: 100, tools_and_mcp: 200, conversation: 400, tool_outputs: 300, auto_compact_threshold: 800 }, 1000)!;
 
 describe("context inspector projection", () => {
+  it("distinguishes missing telemetry from zero, including recorded labels without measurements", () => {
+    const partial = normalizeContextBreakdown({ source: "estimated", conversation: 3000, tool_outputs: 37000, free: 60000 }, 100000)!;
+    const data = buildContextInspector([item("s", "Recorded event", { role: "system" })], partial);
+    expect(data.breakdown.partial).toBe(true);
+    expect(data.buckets.filter(b => b.unavailable).map(b => b.key)).toEqual(["system_and_rules", "tools_and_mcp", "persona_context"]);
+    expect(data.breakdown.occupiedTokens).toBe(40000);
+    expect(data.breakdown.freeShare).toBe(60);
+    const zero = normalizeContextBreakdown({ source: "estimated", system_and_rules: 0, tools_and_mcp: 0, conversation: 3000, tool_outputs: 37000 }, 100000)!;
+    const known = buildContextInspector([], zero);
+    expect(known.breakdown.partial).toBe(false);
+    expect(known.buckets[0]).toMatchObject({ tokens: 0, unavailable: false });
+    expect(known.buckets[1]).toMatchObject({ tokens: 0, unavailable: false });
+  });
+
+  it("separates results from calls without inflating the weight of an injected block", () => {
+    const items = [
+      item("u", '<persona-context kind="memory">note</persona-context>hello'),
+      item("call", "question", { role: "assistant", kind: "tool_use", tool_name: "read", tool_use_id: "c" }),
+      item("output", "answer", { kind: "tool_result", tool_use_id: "c" }),
+    ];
+    const data = buildContextInspector(items, reported, 1000, true);
+    const [, , persona, conversation, outputs] = data.buckets;
+    expect(data.breakdown.occupiedTokens).toBe(1000);
+    expect(persona.tokens + conversation.tokens).toBe(400);
+    expect(conversation.segments.map(s => s.id)).toEqual(["u", "call"]);
+    expect(outputs).toMatchObject({ key: "tool_outputs", tokens: 300, segments: [{ id: "output", label: "read", tokens: 300 }] });
+    expect(segmentPreview(outputs.segments[0]).text).toBe("answer");
+    expect(data.top.find(s => s.id === "output")?.bucket).toBe("tool_outputs");
+    const lessOutput = normalizeContextBreakdown({ source: "estimated", conversation: 400, tool_outputs: 0 }, 1000)!;
+    expect(buildContextInspector(items, lessOutput, 1000, true).buckets[2].tokens).toBe(persona.tokens);
+  });
+
+  it("uses the current window reading for headroom when only some sources report counts", () => {
+    const data = normalizeContextBreakdown({ source: "estimated", conversation: 9000 }, 100000, 40000)!;
+    expect(data.freeTokens).toBe(60000);
+    expect(data.segments[0].windowShare).toBeCloseTo(9);
+    const split = buildContextInspector([], data, 100000, true);
+    expect(split.buckets.find(b => b.key === "tool_outputs")?.unavailable).toBe(true);
+  });
+
   it("conserves reported totals, marks attribution estimated and preserves the compact threshold", () => {
     const data = buildContextInspector([item("u", '<persona-context kind="memory" title="Saved context">remember this</persona-context>hello')], reported);
     expect(data.breakdown.occupiedTokens).toBe(1000);

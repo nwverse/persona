@@ -79,6 +79,56 @@ public nonisolated struct UIPlacementVariantID: RawRepresentable, Codable, Hasha
     }
 }
 
+/// An opaque position within a region offered for an entry.
+/// It encodes as the bare string.
+public nonisolated struct UIPlacementSlotID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// An opaque presentation variant for one entry, independent of the region variant.
+/// It encodes as the bare string.
+public nonisolated struct UIPlacementEntryVariantID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 /// An opaque write precondition bound to the layout owner. Compare for equality.
 /// It encodes as the bare string.
 public nonisolated struct UIPlacementRevision: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
@@ -286,17 +336,23 @@ public nonisolated struct UIPlacementEntry: Codable, Hashable, Sendable {
     public var id: UIPlacementID
     public var binding: UIPlacementBinding?
     public var visibility: UIPlacementVisibility?
+    public var slot: UIPlacementSlotID?
+    public var variant: UIPlacementEntryVariantID?
 
-    public init(id: UIPlacementID = UIPlacementID(""), binding: UIPlacementBinding? = nil, visibility: UIPlacementVisibility? = nil) {
+    public init(id: UIPlacementID = UIPlacementID(""), binding: UIPlacementBinding? = nil, visibility: UIPlacementVisibility? = nil, slot: UIPlacementSlotID? = nil, variant: UIPlacementEntryVariantID? = nil) {
         self.id = id
         self.binding = binding
         self.visibility = visibility
+        self.slot = slot
+        self.variant = variant
     }
 
     enum CodingKeys: String, CodingKey {
         case id
         case binding
         case visibility
+        case slot
+        case variant
     }
 
     public init(from decoder: Decoder) throws {
@@ -304,6 +360,71 @@ public nonisolated struct UIPlacementEntry: Codable, Hashable, Sendable {
         self.id = (try? c.decodeIfPresent(UIPlacementID.self, forKey: .id)) ?? UIPlacementID("")
         self.binding = try? c.decodeIfPresent(UIPlacementBinding.self, forKey: .binding)
         self.visibility = try? c.decodeIfPresent(UIPlacementVisibility.self, forKey: .visibility)
+        self.slot = try? c.decodeIfPresent(UIPlacementSlotID.self, forKey: .slot)
+        self.variant = try? c.decodeIfPresent(UIPlacementEntryVariantID.self, forKey: .variant)
+    }
+}
+
+/// UIPlacementIndentAnchor: a closed set of values.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementIndentAnchor: Codable, Hashable, Sendable {
+    case disclosure
+    case dot
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementIndentAnchor] = [.disclosure, .dot]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "disclosure": self = .disclosure
+        case "dot": self = .dot
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .disclosure: "disclosure"
+        case .dot: "dot"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// Region indentation in space.indentUnit steps. Each omitted field inherits independently; zero is explicit.
+public nonisolated struct UIPlacementIndent: Codable, Hashable, Sendable {
+    public var headingUnits: Int?
+    public var rowUnits: Int?
+    public var anchor: UIPlacementIndentAnchor?
+
+    public init(headingUnits: Int? = nil, rowUnits: Int? = nil, anchor: UIPlacementIndentAnchor? = nil) {
+        self.headingUnits = headingUnits
+        self.rowUnits = rowUnits
+        self.anchor = anchor
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case headingUnits = "heading_units"
+        case rowUnits = "row_units"
+        case anchor
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.headingUnits = try? c.decodeIfPresent(Int.self, forKey: .headingUnits)
+        self.rowUnits = try? c.decodeIfPresent(Int.self, forKey: .rowUnits)
+        self.anchor = try? c.decodeIfPresent(UIPlacementIndentAnchor.self, forKey: .anchor)
     }
 }
 
@@ -316,14 +437,16 @@ public nonisolated struct UIPlacementBucket: Codable, Hashable, Sendable {
     public var order: [UIPlacementID]?
     public var limit: Int?
     public var variant: UIPlacementVariantID?
+    public var indent: UIPlacementIndent?
 
-    public init(scope: UIPlacementScope = UIPlacementScope(""), regionId: UIPlacementRegionID = UIPlacementRegionID(""), entries: [UIPlacementEntry]? = nil, order: [UIPlacementID]? = nil, limit: Int? = nil, variant: UIPlacementVariantID? = nil) {
+    public init(scope: UIPlacementScope = UIPlacementScope(""), regionId: UIPlacementRegionID = UIPlacementRegionID(""), entries: [UIPlacementEntry]? = nil, order: [UIPlacementID]? = nil, limit: Int? = nil, variant: UIPlacementVariantID? = nil, indent: UIPlacementIndent? = nil) {
         self.scope = scope
         self.regionId = regionId
         self.entries = entries
         self.order = order
         self.limit = limit
         self.variant = variant
+        self.indent = indent
     }
 
     enum CodingKeys: String, CodingKey {
@@ -333,6 +456,7 @@ public nonisolated struct UIPlacementBucket: Codable, Hashable, Sendable {
         case order
         case limit
         case variant
+        case indent
     }
 
     public init(from decoder: Decoder) throws {
@@ -343,6 +467,7 @@ public nonisolated struct UIPlacementBucket: Codable, Hashable, Sendable {
         self.order = try? c.decodeIfPresent([UIPlacementID].self, forKey: .order)
         self.limit = try? c.decodeIfPresent(Int.self, forKey: .limit)
         self.variant = try? c.decodeIfPresent(UIPlacementVariantID.self, forKey: .variant)
+        self.indent = try? c.decodeIfPresent(UIPlacementIndent.self, forKey: .indent)
     }
 }
 
@@ -403,6 +528,99 @@ public nonisolated struct UIPlacementVariantChoices: Codable, Hashable, Sendable
     }
 }
 
+/// Presentation choices offered for one entry in a region and scope. These choices contribute to the recommendation
+/// digest.
+public nonisolated struct UIPlacementEntryChoices: Codable, Hashable, Sendable {
+    public var scope: UIPlacementScope
+    public var regionId: UIPlacementRegionID
+    public var id: UIPlacementID
+    public var slots: [UIPlacementSlotID]?
+    public var variants: [UIPlacementEntryVariantID]?
+    public var visibilities: [UIPlacementVisibility]?
+
+    public init(scope: UIPlacementScope = UIPlacementScope(""), regionId: UIPlacementRegionID = UIPlacementRegionID(""), id: UIPlacementID = UIPlacementID(""), slots: [UIPlacementSlotID]? = nil, variants: [UIPlacementEntryVariantID]? = nil, visibilities: [UIPlacementVisibility]? = nil) {
+        self.scope = scope
+        self.regionId = regionId
+        self.id = id
+        self.slots = slots
+        self.variants = variants
+        self.visibilities = visibilities
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case regionId = "region_id"
+        case id
+        case slots
+        case variants
+        case visibilities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.scope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .scope)) ?? UIPlacementScope("")
+        self.regionId = (try? c.decodeIfPresent(UIPlacementRegionID.self, forKey: .regionId)) ?? UIPlacementRegionID("")
+        self.id = (try? c.decodeIfPresent(UIPlacementID.self, forKey: .id)) ?? UIPlacementID("")
+        self.slots = try? c.decodeIfPresent([UIPlacementSlotID].self, forKey: .slots)
+        self.variants = try? c.decodeIfPresent([UIPlacementEntryVariantID].self, forKey: .variants)
+        self.visibilities = try? c.decodeIfPresent([UIPlacementVisibility].self, forKey: .visibilities)
+    }
+}
+
+/// Allowed indentation and native defaults for exactly one scope and region.
+public nonisolated struct UIPlacementIndentChoices: Codable, Hashable, Sendable {
+    public var scope: UIPlacementScope
+    public var regionId: UIPlacementRegionID
+    public var minHeadingUnits: Int
+    public var maxHeadingUnits: Int
+    public var defaultHeadingUnits: Int
+    public var minRowUnits: Int
+    public var maxRowUnits: Int
+    public var defaultRowUnits: Int
+    public var anchors: [UIPlacementIndentAnchor]
+    public var defaultAnchor: UIPlacementIndentAnchor
+
+    public init(scope: UIPlacementScope = UIPlacementScope(""), regionId: UIPlacementRegionID = UIPlacementRegionID(""), minHeadingUnits: Int = 0, maxHeadingUnits: Int = 0, defaultHeadingUnits: Int = 0, minRowUnits: Int = 0, maxRowUnits: Int = 0, defaultRowUnits: Int = 0, anchors: [UIPlacementIndentAnchor] = [], defaultAnchor: UIPlacementIndentAnchor = .unknown("")) {
+        self.scope = scope
+        self.regionId = regionId
+        self.minHeadingUnits = minHeadingUnits
+        self.maxHeadingUnits = maxHeadingUnits
+        self.defaultHeadingUnits = defaultHeadingUnits
+        self.minRowUnits = minRowUnits
+        self.maxRowUnits = maxRowUnits
+        self.defaultRowUnits = defaultRowUnits
+        self.anchors = anchors
+        self.defaultAnchor = defaultAnchor
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case regionId = "region_id"
+        case minHeadingUnits = "min_heading_units"
+        case maxHeadingUnits = "max_heading_units"
+        case defaultHeadingUnits = "default_heading_units"
+        case minRowUnits = "min_row_units"
+        case maxRowUnits = "max_row_units"
+        case defaultRowUnits = "default_row_units"
+        case anchors
+        case defaultAnchor = "default_anchor"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.scope = try c.decode(UIPlacementScope.self, forKey: .scope)
+        self.regionId = try c.decode(UIPlacementRegionID.self, forKey: .regionId)
+        self.minHeadingUnits = try c.decode(Int.self, forKey: .minHeadingUnits)
+        self.maxHeadingUnits = try c.decode(Int.self, forKey: .maxHeadingUnits)
+        self.defaultHeadingUnits = try c.decode(Int.self, forKey: .defaultHeadingUnits)
+        self.minRowUnits = try c.decode(Int.self, forKey: .minRowUnits)
+        self.maxRowUnits = try c.decode(Int.self, forKey: .maxRowUnits)
+        self.defaultRowUnits = try c.decode(Int.self, forKey: .defaultRowUnits)
+        self.anchors = try c.decode([UIPlacementIndentAnchor].self, forKey: .anchors)
+        self.defaultAnchor = try c.decode(UIPlacementIndentAnchor.self, forKey: .defaultAnchor)
+    }
+}
+
 /// Current recommendations and registered choices for this owner. Registered entries without a visible default appear
 /// as hidden. Newly available entries and implementations have no effect on an accepted baseline until adopted.
 public nonisolated struct UIPlacementRecommendation: Codable, Hashable, Sendable {
@@ -410,17 +628,23 @@ public nonisolated struct UIPlacementRecommendation: Codable, Hashable, Sendable
     public var digest: String
     public var baseline: [UIPlacementBucket]
     public var variantChoices: [UIPlacementVariantChoices]?
+    public var entryChoices: [UIPlacementEntryChoices]?
+    public var indentChoices: [UIPlacementIndentChoices]?
 
-    public init(digest: String = "", baseline: [UIPlacementBucket] = [], variantChoices: [UIPlacementVariantChoices]? = nil) {
+    public init(digest: String = "", baseline: [UIPlacementBucket] = [], variantChoices: [UIPlacementVariantChoices]? = nil, entryChoices: [UIPlacementEntryChoices]? = nil, indentChoices: [UIPlacementIndentChoices]? = nil) {
         self.digest = digest
         self.baseline = baseline
         self.variantChoices = variantChoices
+        self.entryChoices = entryChoices
+        self.indentChoices = indentChoices
     }
 
     enum CodingKeys: String, CodingKey {
         case digest
         case baseline
         case variantChoices = "variant_choices"
+        case entryChoices = "entry_choices"
+        case indentChoices = "indent_choices"
     }
 
     public init(from decoder: Decoder) throws {
@@ -428,6 +652,8 @@ public nonisolated struct UIPlacementRecommendation: Codable, Hashable, Sendable
         self.digest = (try? c.decodeIfPresent(String.self, forKey: .digest)) ?? ""
         self.baseline = (try? c.decodeIfPresent([UIPlacementBucket].self, forKey: .baseline)) ?? []
         self.variantChoices = try? c.decodeIfPresent([UIPlacementVariantChoices].self, forKey: .variantChoices)
+        self.entryChoices = try? c.decodeIfPresent([UIPlacementEntryChoices].self, forKey: .entryChoices)
+        self.indentChoices = try? c.decodeIfPresent([UIPlacementIndentChoices].self, forKey: .indentChoices)
     }
 }
 
@@ -458,7 +684,7 @@ public nonisolated struct UIPlacementTarget: Codable, Hashable, Sendable {
 }
 
 /// A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry
-/// has none. Order is addressed by entry. Limit and variant are addressed by region.
+/// has none. Order, slot and entry_variant are addressed by entry. Limit, variant and indent are addressed by region.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum UIPlacementLeaf: Codable, Hashable, Sendable {
     case binding
@@ -466,10 +692,13 @@ public nonisolated enum UIPlacementLeaf: Codable, Hashable, Sendable {
     case order
     case limit
     case variant
+    case slot
+    case entryVariant
+    case indent
     /// A value this app does not know, kept as it came.
     case unknown(String)
 
-    public static let all: [UIPlacementLeaf] = [.binding, .visibility, .order, .limit, .variant]
+    public static let all: [UIPlacementLeaf] = [.binding, .visibility, .order, .limit, .variant, .slot, .entryVariant, .indent]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -478,6 +707,9 @@ public nonisolated enum UIPlacementLeaf: Codable, Hashable, Sendable {
         case "order": self = .order
         case "limit": self = .limit
         case "variant": self = .variant
+        case "slot": self = .slot
+        case "entry_variant": self = .entryVariant
+        case "indent": self = .indent
         default: self = .unknown(rawValue)
         }
     }
@@ -489,6 +721,9 @@ public nonisolated enum UIPlacementLeaf: Codable, Hashable, Sendable {
         case .order: "order"
         case .limit: "limit"
         case .variant: "variant"
+        case .slot: "slot"
+        case .entryVariant: "entry_variant"
+        case .indent: "indent"
         case .unknown(let raw): raw
         }
     }
@@ -531,12 +766,15 @@ public nonisolated enum UIPlacementOp: Codable, Hashable, Sendable {
     case moveBefore(UIPlacementMoveBefore)
     case setLimit(UIPlacementSetLimit)
     case setVariant(UIPlacementSetVariant)
+    case setSlot(UIPlacementSetSlot)
+    case setEntryVariant(UIPlacementSetEntryVariant)
+    case setIndent(UIPlacementSetIndent)
     case clearOverride(UIPlacementClearOverride)
     case adoptRecommendation(UIPlacementAdoptRecommendation)
     /// A op this app does not know, or a variant it could not read: skipped when drawn.
     case unknown(op: String)
 
-    public static let ops = ["set_visibility", "move_before", "set_limit", "set_variant", "clear_override", "adopt_recommendation"]
+    public static let ops = ["set_visibility", "move_before", "set_limit", "set_variant", "set_slot", "set_entry_variant", "set_indent", "clear_override", "adopt_recommendation"]
 
     private enum TagKey: String, CodingKey {
         case tag = "op"
@@ -548,6 +786,9 @@ public nonisolated enum UIPlacementOp: Codable, Hashable, Sendable {
         case .moveBefore: "move_before"
         case .setLimit: "set_limit"
         case .setVariant: "set_variant"
+        case .setSlot: "set_slot"
+        case .setEntryVariant: "set_entry_variant"
+        case .setIndent: "set_indent"
         case .clearOverride: "clear_override"
         case .adoptRecommendation: "adopt_recommendation"
         case .unknown(let t): t
@@ -561,6 +802,9 @@ public nonisolated enum UIPlacementOp: Codable, Hashable, Sendable {
         case "move_before": self = (try? UIPlacementMoveBefore(from: decoder)).map { .moveBefore($0) } ?? .unknown(op: t)
         case "set_limit": self = (try? UIPlacementSetLimit(from: decoder)).map { .setLimit($0) } ?? .unknown(op: t)
         case "set_variant": self = (try? UIPlacementSetVariant(from: decoder)).map { .setVariant($0) } ?? .unknown(op: t)
+        case "set_slot": self = (try? UIPlacementSetSlot(from: decoder)).map { .setSlot($0) } ?? .unknown(op: t)
+        case "set_entry_variant": self = (try? UIPlacementSetEntryVariant(from: decoder)).map { .setEntryVariant($0) } ?? .unknown(op: t)
+        case "set_indent": self = (try? UIPlacementSetIndent(from: decoder)).map { .setIndent($0) } ?? .unknown(op: t)
         case "clear_override": self = (try? UIPlacementClearOverride(from: decoder)).map { .clearOverride($0) } ?? .unknown(op: t)
         case "adopt_recommendation": self = (try? UIPlacementAdoptRecommendation(from: decoder)).map { .adoptRecommendation($0) } ?? .unknown(op: t)
         default: self = .unknown(op: t)
@@ -573,6 +817,9 @@ public nonisolated enum UIPlacementOp: Codable, Hashable, Sendable {
         case .moveBefore(let v): try v.encode(to: encoder)
         case .setLimit(let v): try v.encode(to: encoder)
         case .setVariant(let v): try v.encode(to: encoder)
+        case .setSlot(let v): try v.encode(to: encoder)
+        case .setEntryVariant(let v): try v.encode(to: encoder)
+        case .setIndent(let v): try v.encode(to: encoder)
         case .clearOverride(let v): try v.encode(to: encoder)
         case .adoptRecommendation(let v): try v.encode(to: encoder)
         case .unknown: break
@@ -647,6 +894,7 @@ public nonisolated struct UIPlacementSetLimit: Codable, Hashable, Sendable {
     }
 }
 
+/// Set the variant of a region, not an individual entry.
 public nonisolated struct UIPlacementSetVariant: Codable, Hashable, Sendable {
     public var target: UIPlacementTarget
     public var variant: UIPlacementVariantID
@@ -665,6 +913,70 @@ public nonisolated struct UIPlacementSetVariant: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.target = (try? c.decodeIfPresent(UIPlacementTarget.self, forKey: .target)) ?? UIPlacementTarget()
         self.variant = (try? c.decodeIfPresent(UIPlacementVariantID.self, forKey: .variant)) ?? UIPlacementVariantID("")
+    }
+}
+
+public nonisolated struct UIPlacementSetSlot: Codable, Hashable, Sendable {
+    public var target: UIPlacementTarget
+    public var slot: UIPlacementSlotID
+
+    public init(target: UIPlacementTarget = UIPlacementTarget(), slot: UIPlacementSlotID = UIPlacementSlotID("")) {
+        self.target = target
+        self.slot = slot
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case target
+        case slot
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.target = (try? c.decodeIfPresent(UIPlacementTarget.self, forKey: .target)) ?? UIPlacementTarget()
+        self.slot = (try? c.decodeIfPresent(UIPlacementSlotID.self, forKey: .slot)) ?? UIPlacementSlotID("")
+    }
+}
+
+public nonisolated struct UIPlacementSetEntryVariant: Codable, Hashable, Sendable {
+    public var target: UIPlacementTarget
+    public var variant: UIPlacementEntryVariantID
+
+    public init(target: UIPlacementTarget = UIPlacementTarget(), variant: UIPlacementEntryVariantID = UIPlacementEntryVariantID("")) {
+        self.target = target
+        self.variant = variant
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case target
+        case variant
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.target = (try? c.decodeIfPresent(UIPlacementTarget.self, forKey: .target)) ?? UIPlacementTarget()
+        self.variant = (try? c.decodeIfPresent(UIPlacementEntryVariantID.self, forKey: .variant)) ?? UIPlacementEntryVariantID("")
+    }
+}
+
+/// Set the supplied indentation fields for a region. The target must omit the entry ID.
+public nonisolated struct UIPlacementSetIndent: Codable, Hashable, Sendable {
+    public var target: UIPlacementTarget
+    public var indent: UIPlacementIndent
+
+    public init(target: UIPlacementTarget = UIPlacementTarget(), indent: UIPlacementIndent = UIPlacementIndent()) {
+        self.target = target
+        self.indent = indent
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case target
+        case indent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.target = (try? c.decodeIfPresent(UIPlacementTarget.self, forKey: .target)) ?? UIPlacementTarget()
+        self.indent = (try? c.decodeIfPresent(UIPlacementIndent.self, forKey: .indent)) ?? UIPlacementIndent()
     }
 }
 

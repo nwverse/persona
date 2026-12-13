@@ -26,6 +26,8 @@ data class TodoListSnapshot(
     val counts: TodoCounts? = null,
     val sharedBlockers: List<TodoSharedBlocker> = emptyList(),
     val closedCursors: List<TodoHistoryCursor> = emptyList(),
+    /** Monotonic to-do write high-water mark; null from an older or mixed-manager hub. */
+    val todoWriteSeq: Long? = null,
 )
 
 /** An opaque continuation belongs to the manager whose list supplied it. */
@@ -36,6 +38,9 @@ data class TodoHistoryPage(val todos: List<Todo>, val nextCursor: String? = null
 
 /** The capability disappeared before a launcher-specific Retry; never turn it into a plain Retry. */
 class LauncherRetryUnsupportedException : UnsupportedOperationException("Launcher retry unavailable")
+
+/** The connected hub does not expose the parked-watch control routes (`watch/check`, `watch/stop`). */
+class TaskWatchUnsupportedException : UnsupportedOperationException("Task watch controls unavailable")
 
 /** Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md; docs/protocol/protocol.md "Tasks and the chat feed"). */
 interface TasksApi {
@@ -158,6 +163,12 @@ interface TasksApi {
     /** Answer a failed start's terminal question (feature `todo_start_answer`), returning the reopened to-do. */
     suspend fun answerTaskStart(todoId: String, choice: String): Todo =
         throw UnsupportedOperationException("Task start answers unavailable")
+    /** Request an immediate check for the displayed parked watch round (`POST /api/v1/todos/{id}/watch/check`). */
+    suspend fun checkTaskWatch(todoId: String, parkAt: String): Unit =
+        throw TaskWatchUnsupportedException()
+    /** Stop periodic checks for the displayed parked watch round (`POST /api/v1/todos/{id}/watch/stop`). */
+    suspend fun stopTaskWatch(todoId: String, parkAt: String): Unit =
+        throw TaskWatchUnsupportedException()
     /** Removes a task: its todo goes; its agents and their chats stay. */
     suspend fun removeTask(todoId: String)
     /** Accept only the owner's displayed round, never a newer ask under the same todo id. */

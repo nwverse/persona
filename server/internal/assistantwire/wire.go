@@ -42,6 +42,11 @@ type Hello struct {
 	KB *KBSettings `json:"kb,omitempty"`
 	// Models is what hub.json says about models (models.go).
 	Models HubModels `json:"models,omitzero"`
+	// ModelOverrideWrites means this hub relays the two manager-scoped model override commands.
+	ModelOverrideWrites bool `json:"model_override_writes,omitempty"`
+	// ModelSwitchAll means this hub relays Switch all models to the selected manager.
+	ModelSwitchAll    bool `json:"model_switch_all,omitempty"`
+	NotifyOccurrences bool `json:"notify_occurrences,omitempty"`
 	// Locale is the user's language (zh-Hans / en / ja, docs/protocol/i18n.md): the assistant answers in it. "" (an older hub)
 	// is zh-Hans.
 	Locale string `json:"locale,omitempty"`
@@ -82,9 +87,6 @@ type Hello struct {
 	// TodoAnswerDelivery means the hub takes EventTodoAnswerDelivery: it settles the receipts of answers the manager
 	// answered with delivered "pending" (#25289). An older hub never sends it, and drops the event.
 	TodoAnswerDelivery bool `json:"todo_answer_delivery,omitempty"`
-	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
-	// to the owner request and supports jobs executed entirely by the manager.
-	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
 	// QuietPush: the hub's push tiering switch (the low-distraction switch, docs/server/server.md) is on. The manager
 	// then holds back what is its own to send, by the same levels the hub filters pushes by: a supervised card is not
 	// handed to the owner on a timeout, a P1 escalation and conclusion / progress cards post nothing. An older hub never
@@ -271,6 +273,9 @@ type Device struct {
 	TodoCreationID bool `json:"todo_creation_id,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).
 	ScratchWorkspace bool `json:"scratch_workspace,omitempty"`
+	// SpaceWorkspace: this node supports managed sibling-isolated Space task directories
+	// (workspace.space.prepare). An older node still supports same-host scratch fallback.
+	SpaceWorkspace bool `json:"space_workspace,omitempty"`
 	// ClaudeVersion is Claude Code's version there ("" when it has none or never said): 设置 › 模型供应商's built-in
 	// claude lists the machines that have it.
 	ClaudeVersion string `json:"claude_version,omitempty"`

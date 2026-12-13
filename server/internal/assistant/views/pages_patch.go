@@ -3,6 +3,7 @@ package views
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,10 +28,64 @@ func (s *Component) pagePatchByWriter(ctx context.Context, st PageStore, c PageC
 	return s.pagePatch(ctx, st, p, db.AssistantPageWriter{Kind: db.AssistantPageByAgent, Machine: c.machine, Session: c.session}, in)
 }
 
+type pagePatchWrite struct {
+	*Component
+	writerItems bool
+	items       *db.AssistantPageRow
+}
+
+func (write *pagePatchWrite) pageWritten(updatedRow *db.AssistantPageRow) {
+	if write.writerItems {
+		write.items = updatedRow
+		return
+	}
+	write.Component.pageWritten(updatedRow)
+}
+
 // pagePatch writes a watch reading and/or replaces existing components of a kept, unpaused page's view by key.
 // Both writing conversations (ByAgent) and a bound routine's current run under its data-only grant (ByRoutine) pass
 // through here.
 func (c *Component) pagePatch(ctx context.Context, st PageStore, p *db.AssistantPageRow, writer db.AssistantPageWriter, in pageToolInput) (string, error) {
+	write := pagePatchWrite{Component: c}
+	if !HasNonNullJSON(in.Reading) {
+		if writer.Kind != db.AssistantPageByAgent {
+			return write.writePagePatch(ctx, st, p, writer, in)
+		}
+		write.writerItems = true
+	}
+	var reading *db.AssistantPageRow
+	var superseded int64
+	var result string
+	err := st.WithAssistantPageReading(ctx, func(locked context.Context) (*db.AssistantPageRow, error) {
+		var err error
+		result, err = write.writePagePatch(context.WithValue(locked, pendingPageReading{}, &reading), st, p, writer, in)
+		if err == nil && writer.Kind == db.AssistantPageByAgent {
+			row := reading
+			if row == nil {
+				row = write.items
+			}
+			superseded = c.pages.events.refresh.runBeforeWrite(row)
+		}
+		return reading, err
+	})
+	if err != nil {
+		return "", err
+	}
+	c.pages.events.refresh.supersedeTerminal(p.ID, superseded)
+	if reading != nil {
+		if writer.Kind == db.AssistantPageByAgent {
+			c.pageReadingCommitted(ctx, reading)
+		} else {
+			c.PageReadingWritten(ctx, reading)
+		}
+	}
+	if items := write.items; items != nil {
+		c.pageWritten(items)
+	}
+	return result, nil
+}
+
+func (c *pagePatchWrite) writePagePatch(ctx context.Context, st PageStore, p *db.AssistantPageRow, writer db.AssistantPageWriter, in pageToolInput) (string, error) {
 	switch {
 	case p.Status == db.AssistantPageDraft:
 		return "", PageWriteError(db.ErrAssistantPageNotKept)
@@ -50,79 +105,112 @@ func (c *Component) pagePatch(ctx context.Context, st PageStore, p *db.Assistant
 	writer.Note = note
 
 	hasReading := HasNonNullJSON(in.Reading)
-	hasItems := HasNonNullJSON(in.Items)
-
-	var storedReading json.RawMessage
-	if hasReading {
-		if len(p.Watch) == 0 {
-			return "", errors.New("reading: this page has no watch")
-		}
-		watch, err := wire.ParsePageWatch(p.Watch)
-		if err != nil {
-			return "", fmt.Errorf("watch: %w", err)
-		}
-		reading, err := wire.ParsePageReading(watch, in.Reading)
-		if err != nil {
-			return "", fmt.Errorf("invalid reading: %w", err)
-		}
-		storedReading, err = json.Marshal(reading)
-		if err != nil {
-			return "", err
+	var items []json.RawMessage
+	if HasNonNullJSON(in.Items) {
+		if err := json.Unmarshal(in.Items, &items); err != nil {
+			return "", fmt.Errorf("items: JSON array of components required: %w", err)
 		}
 	}
-
-	var patchedView json.RawMessage
-	var patchedCount int
-	if hasItems {
-		patchedView, patchedCount, err = patchPageViewItems(p.View, in.Items)
-		if err != nil {
-			return "", err
-		}
-	}
-
-	if !hasReading && patchedCount == 0 {
+	if !hasReading && len(items) == 0 {
 		return "", errors.New("patch requires at least one of reading or items")
 	}
 
-	now := time.Now()
-	row := p
-	if patchedView != nil {
-		row, err = st.UpdateAssistantPage(ctx, db.AssistantPageUpdate{
-			ID:       p.ID,
-			Expected: p.Version,
-			View:     patchedView,
-			By:       writer,
-			At:       now,
-		})
-		if err != nil {
-			return "", PageWriteError(err)
-		}
+	var expected int64
+	if in.ExpectedVersion != nil {
+		expected = *in.ExpectedVersion
 	}
-	if hasReading {
-		row, _, err = st.AddAssistantPageReading(ctx, db.NewAssistantPageReading{
-			PageID:    p.ID,
-			Reading:   storedReading,
-			AlertText: alertText,
-			Note:      note,
-			ByKind:    writer.Kind,
-			ByMachine: writer.Machine,
-			BySession: writer.Session,
-			At:        now,
-		})
-		if err != nil {
-			return "", PageWriteError(err)
-		}
-		c.PageReadingWritten(ctx, row)
+	key, request, err := patchIdentity(in, writer)
+	if err != nil {
+		return "", err
 	}
-	c.pageWritten(row)
+	if len(in.Items) == 0 && in.ExpectedVersion == nil && in.IdempotencyKey == "" {
+		reading, err := patchReading(p.Watch, in.Reading)
+		if err != nil {
+			return "", err
+		}
+		return c.appendReading(ctx, st, db.NewAssistantPageReading{
+			PageID: p.ID, Reading: reading, AlertText: alertText, Note: note, At: time.Now(),
+			ByKind: writer.Kind, ByMachine: writer.Machine, BySession: writer.Session,
+		})
+	}
+	update := db.AssistantPageUpdate{ID: p.ID, Expected: expected, By: writer, At: time.Now()}
+	apply := func(view, watch json.RawMessage) (json.RawMessage, json.RawMessage, error) {
+		reading, err := patchReading(watch, in.Reading)
+		if err != nil {
+			return nil, nil, err
+		}
+		patched, _, err := patchPageViewItems(view, items)
+		return patched, reading, err
+	}
+	row, replayed, err := st.PatchAssistantPage(ctx, update, apply, alertText, key, request)
+	if err != nil {
+		return "", PageWriteError(err)
+	}
+	if !replayed {
+		if hasReading {
+			c.PageReadingWritten(ctx, row)
+		}
+		c.pageWritten(row)
+	}
 	out := map[string]any{"id": row.ID, "version": row.Version, "updated_at": row.ContentAt}
 	if hasReading {
 		out["reading"] = true
 	}
-	if patchedCount > 0 {
-		out["patched"] = patchedCount
+	if len(items) > 0 {
+		out["patched"] = len(items)
 	}
 	return assistantwire.ToolJSON(out)
+}
+
+func (c *Component) appendReading(ctx context.Context, st PageStore, input db.NewAssistantPageReading) (string, error) {
+	row, _, err := st.AddAssistantPageReading(ctx, input)
+	if err != nil {
+		return "", PageWriteError(err)
+	}
+	c.PageReadingWritten(ctx, row)
+	c.pageWritten(row)
+	return assistantwire.ToolJSON(map[string]any{"id": row.ID, "version": row.Version, "updated_at": row.ContentAt, "reading": true})
+}
+
+func patchReading(rawWatch, rawReading json.RawMessage) (json.RawMessage, error) {
+	if !HasNonNullJSON(rawReading) {
+		return nil, nil
+	}
+	if len(rawWatch) == 0 {
+		return nil, errors.New("reading: this page has no watch")
+	}
+	watch, err := wire.ParsePageWatch(rawWatch)
+	if err != nil {
+		return nil, fmt.Errorf("watch: %w", err)
+	}
+	reading, err := wire.ParsePageReading(watch, rawReading)
+	if err != nil {
+		return nil, fmt.Errorf("invalid reading: %w", err)
+	}
+	return json.Marshal(reading)
+}
+
+func patchIdentity(in pageToolInput, writer db.AssistantPageWriter) ([]byte, []byte, error) {
+	if in.IdempotencyKey == "" {
+		return nil, nil, nil
+	}
+	raw, err := json.Marshal([]any{writer.Kind, writer.Machine, writer.Session, in.ExpectedVersion, in.Items, in.Reading, in.Note, in.AlertText})
+	if err != nil {
+		return nil, nil, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var fields []any
+	if err := decoder.Decode(&fields); err != nil {
+		return nil, nil, err
+	}
+	raw, err = json.Marshal(fields)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := sha256.Sum256([]byte(in.IdempotencyKey))
+	request := sha256.Sum256(raw)
+	return key[:], request[:], nil
 }
 
 func HasNonNullJSON(raw json.RawMessage) bool {
@@ -144,11 +232,7 @@ type pageItemLoc struct {
 // patchPageViewItems replaces existing components in storedView (root view or detail pages) by key, requiring each
 // replacement to match an existing component's key and type, with at most pagePatchItemsMost replacements, and
 // holding the resulting view to the page floor (wire.ParseAgentPage).
-func patchPageViewItems(storedView, rawItems json.RawMessage) (json.RawMessage, int, error) {
-	var list []json.RawMessage
-	if err := json.Unmarshal(rawItems, &list); err != nil {
-		return nil, 0, fmt.Errorf("items: JSON array of components required: %w", err)
-	}
+func patchPageViewItems(storedView json.RawMessage, list []json.RawMessage) (json.RawMessage, int, error) {
 	if len(list) == 0 {
 		return nil, 0, nil
 	}
@@ -159,7 +243,7 @@ func patchPageViewItems(storedView, rawItems json.RawMessage) (json.RawMessage, 
 	if len(trimmedView) == 0 || bytes.Equal(trimmedView, []byte("{}")) || bytes.Equal(trimmedView, []byte("null")) {
 		return nil, 0, errors.New("items: this page has no view components to patch")
 	}
-	v, err := wire.ParseAgentPage(trimmedView)
+	v, err := wire.ParseStoredAgentPage(trimmedView)
 	if err != nil {
 		return nil, 0, fmt.Errorf("stored view: %w", err)
 	}
@@ -192,6 +276,14 @@ func patchPageViewItems(storedView, rawItems json.RawMessage) (json.RawMessage, 
 		var comp wire.Component
 		if err := json.Unmarshal(rawItem, &comp); err != nil {
 			return nil, 0, fmt.Errorf("items[%d]: %w", i, err)
+		}
+		replacement := wire.View{Sections: []wire.Section{{Items: []wire.Component{comp}}}}
+		for _, action := range wire.Actions(&replacement) {
+			if action.Open != "" {
+				if err := wire.CheckAgentPageOpen(action.Open); err != nil {
+					return nil, 0, fmt.Errorf("items[%d].action.%s.open: %w", i, action.ID, err)
+				}
+			}
 		}
 		if strings.TrimSpace(comp.Key) == "" {
 			return nil, 0, fmt.Errorf("items[%d]: key is required", i)
@@ -228,7 +320,7 @@ func patchPageViewItems(storedView, rawItems json.RawMessage) (json.RawMessage, 
 	if err != nil {
 		return nil, 0, err
 	}
-	checked, err := wire.ParseAgentPage(patched)
+	checked, err := wire.ParseStoredAgentPage(patched)
 	if err != nil {
 		return nil, 0, fmt.Errorf("items: patched view failed page floor: %w", err)
 	}

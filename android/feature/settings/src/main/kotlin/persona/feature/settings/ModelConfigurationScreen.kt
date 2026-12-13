@@ -97,6 +97,17 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
     // "New model provider" opens over this page (`debug.newProvider` opens it for captures).
     var adding by remember { mutableStateOf<String?>(if (providers != null) NewProviderPreview.take() else null) }
     var executionSubpage by rememberSaveable(owner) { mutableStateOf<String?>(null) }
+    // Switch all models (docs/assistant/model-config.md): its revision is always the catalog's latest, and a conflict reloads it.
+    // It always names its assistant, the default one included: the hub relays a model write (the switch, its preview,
+    // Undo) only to the Manager a request names, as the web client does (server/internal/hub/assistant_models.go).
+    val switchAll = remember(model, models, owner) {
+        ModelSwitchAllModel(models.forManager(owner), { model.state.value.catalog?.overridesRevision }, { model.load() })
+    }
+    val switchAllState by switchAll.state.collectAsState()
+    // The entry says how many directions and conversations are pinned (a switch leaves them alone); read once it can show.
+    val switchAllOffered = model.state.collectAsState().value.catalog?.switchAll == true
+    LaunchedEffect(switchAll, switchAllOffered) { if (switchAllOffered) switchAll.loadPins() }
+    var switchingAll by rememberSaveable(owner) { mutableStateOf(false) }
     var pendingChannel by remember(owner) { mutableStateOf<String?>(null) }
     LaunchedEffect(execution, owner) {
         val requested = ExecutionChannelNavigation.take()
@@ -117,6 +128,10 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
                 if (eventOwner == owner) rolesModel.load()
             }
         }
+    }
+    if (switchingAll) {
+        ModelSwitchAllPage(switchAll, onBack = { switchingAll = false })
+        return
     }
     if (executionSubpage == "runtimes" && execution != null) {
         RuntimesPage(execution = execution, onBack = { executionSubpage = null }, owner = owner)
@@ -204,6 +219,9 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
                     }
                 },
             )
+            if (catalog.switchAll && !catalog.overridesRevision.isNullOrBlank()) {
+                switchAllEntry(switchAllState, onOpen = { switchingAll = true }, onUndo = { scope.launch { switchAll.undo() } })
+            }
             if (rolesState != null && rolesScope != null) {
                 collaborationRolesSection(
                     state = rolesState,

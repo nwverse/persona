@@ -151,6 +151,8 @@ const (
 	// TodoRevisionHeader carries the manager's or merged hub's lightweight to-do validator on GET /api/v1/todos and
 	// GET /api/v1/todos/revision. It is separate from the full body's ETag.
 	TodoRevisionHeader = "X-Persona-Todos-Revision"
+	// TodoWriteSeqHeader carries the manager's monotonic to-do write high-water mark on the list and revision reads.
+	TodoWriteSeqHeader = "X-Persona-Todo-Write-Seq"
 	// CapabilityTodoPlaces: the manager answers GET /api/v1/todos/places, the To-dos sidebar's places with the list's
 	// counts (#10226, TodoPlaces). The hub lists the todo_places feature only while every manager whose to-dos it
 	// merges names it.
@@ -196,7 +198,7 @@ type ManagerStatus struct {
 // (update_layers.go). A state outside them, from a newer manager, is read as it came; the layers show it as blocked.
 type SwitchState string
 
-// The switch states: the closed set of manager-handover.md §11 ("State"). A new state is added there first.
+// The switch states: the closed set of manager-handover.md §11 ("Status layers schema"). A new state is added there first.
 const (
 	SwitchNotNeeded  SwitchState = "not_needed"
 	SwitchPending    SwitchState = "pending"
@@ -364,6 +366,10 @@ const (
 	// until compaction ends. Nothing was sent. The hub keeps an owner's message with an id (MethodKeepUndelivered);
 	// the manager sends it again once compaction settles (whether it succeeded or failed).
 	CodeConversationCompacting = "compacting"
+	// CodeAssistantStartFailed means the assistant could not start before its input was sent.
+	CodeAssistantStartFailed = "assistant_start_failed"
+	// CodeCodexWriterBusy means Codex refused to open a thread that has a writer. No input was delivered.
+	CodeCodexWriterBusy = "codex_writer_busy"
 	// CodeTaskDirectoryMissing distinguishes a missing directory from permission and validation failures.
 	CodeTaskDirectoryMissing = "task_directory_missing"
 	// CodeSupervisionRuntime means the runtime cannot receive separate supervision instructions. Nothing was sent.

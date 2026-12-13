@@ -35,6 +35,7 @@ type request struct {
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params,omitempty"`
 
+	seen           schemaViews
 	compactSurface bool // shape of the last tools/list reply sent to this caller
 	promoted       []string
 }
@@ -82,6 +83,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 		werr       error
 		watching   bool
 		advertised toolSnapshot
+		seen       = schemaViews{}
 		updates    listAdvertisement
 		opIDDedup  atomic.Bool
 		onCleanup  = afterInflightCleanup
@@ -147,6 +149,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 		key := idKey(req.ID)
 		call := &inflightCall{cancel: cancel}
 		mu.Lock()
+		req.seen = seen
 		req.compactSurface = advertised.SOTA != nil
 		if len(advertised.Promoted) > 0 {
 			req.promoted = directory.advertisedPromotions(advertised)
@@ -168,6 +171,8 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 			})
 			var promotion *sotaPromotion
 			rctx = context.WithValue(rctx, sotaPromotionKey{}, func(staged sotaPromotion) { promotion = &staged })
+			staged := schemaViews{}
+			rctx = context.WithValue(rctx, stagedSchemasKey{}, staged)
 			res, rerr := handle(rctx, version, req)
 			stopProgress() // no progress line after the answer
 			if onCleanup != nil {
@@ -194,7 +199,13 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 			if cancelled { // the client gave up on it: no answer (MCP: a cancelled request is not responded to)
 				return
 			}
-			reply := func(result any) bool { return write(response{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rerr}) }
+			reply := func(result any) bool {
+				ok := write(response{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rerr})
+				if ok && rerr == nil {
+					seen = seen.publish(staged)
+				}
+				return ok
+			}
 			switch {
 			case promotion != nil:
 				if directory.finishPromotion(*promotion, reply) {
@@ -204,6 +215,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 				latest := directory.current()
 				listed = &latest
 				opIDDedup.Store(latest.OpIDDedup)
+				staged.list(latest)
 				if reply(latest.listResult()) {
 					advertised = latest
 					updates.sent(latest)
@@ -520,6 +532,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		call := map[string]any{"kind": "mcp.call", "away_ok": true, "name": p.Name, "args": p.Arguments,
 			"session_id": sessionID(), "assistant": isAssistant(), "guest": isGuest(), "pane": nodeclient.HookPane(os.Getenv),
 			"op_id": newOpID()}
+		req.seen.attach(call, p.Name)
 		if compactSurface && p.Name == "schedule_followup" {
 			call["compact_schedule_once"] = true
 		}
@@ -562,6 +575,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			res = copied.answer(res)
 		}
 		appendFoldParams(&res, foldSchema)
+		appendCurrentSchema(ctx, p.Name, &res)
 		guardToolResult(p.Name, &res)
 		return toolResult(res), nil
 	}
@@ -706,6 +720,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 		"pane": nodeclient.HookPane(os.Getenv), "input": map[string]string{"revision": previous.Revision, "session": previous.Session}}
 	if !foldAliasMode() && isAssistant() {
 		req["with_sota_surface"] = true
+		req["with_sota_surface_scene"] = true
 		if budget := sotaState(ctx).clientBudget(); budget != nil {
 			req["sota_client"] = budget
 		}
@@ -750,6 +765,11 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 	// search and persona_tool_call dispatch by the original name still work.
 	aliasMode := foldAliasMode()
 	compact := res.Folding && res.SOTASurface && !aliasMode
+	scene := toolfold.SceneMain // Compact replies from older managers were main-only.
+	if res.SOTAScene != "" {
+		scene, _ = toolfold.ParseScene(res.SOTAScene)
+		compact = compact && scene.SupportsSOTASurface()
+	}
 	var languageSuffix string
 	if state, ok := ctx.Value(mcpLanguageKey{}).(*atomic.Pointer[string]); ok {
 		if lang := state.Load(); lang != nil && *lang == res.ToolLanguage {
@@ -835,7 +855,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 	if res.Folding && (len(tools) > 0 || len(foldEntries) > 0) {
 		if compact {
 			return sotaCatalog(ctx, toolSnapshot{Revision: res.Revision, Session: res.Session.String(),
-				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage}, tools, res.SOTALoading), nil
+				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage}, scene, tools, res.SOTALoading), nil
 		}
 		sortTools()
 		tools = append(tools, foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool))

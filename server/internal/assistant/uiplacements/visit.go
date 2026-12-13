@@ -29,6 +29,7 @@ func (s Sheet) Accept(v SheetVisitor) {
 type BucketVisitor interface {
 	VisitLocation(Scope, Key)
 	VisitStyle(opt.Option[Limit], opt.Option[Label])
+	VisitIndent(opt.Option[HeadingUnits], opt.Option[RowUnits], IndentAnchor)
 	VisitEntry(Entry)
 	VisitOrder(Key)
 }
@@ -38,6 +39,9 @@ func (b Bucket) Accept(v BucketVisitor) {
 	b.location.key.known()
 	v.VisitLocation(b.location.scope, b.location.key)
 	v.VisitStyle(b.style.limit, b.style.variant)
+	if indent := b.style.indent; indent != (Indent{}) {
+		v.VisitIndent(indent.heading, indent.row, indent.anchor)
+	}
 	for _, entry := range b.entries {
 		v.VisitEntry(entry)
 	}
@@ -48,13 +52,15 @@ func (b Bucket) Accept(v BucketVisitor) {
 
 // EntryVisitor receives one entry and its supplied leaves.
 type EntryVisitor interface {
-	VisitEntry(Key, opt.Option[Binding], opt.Option[Visibility])
+	VisitEntry(Key, opt.Option[Binding])
+	VisitPresentation(opt.Option[Visibility], opt.Option[Slot], opt.Option[EntryVariant])
 }
 
 // Accept visits the entry.
 func (e Entry) Accept(v EntryVisitor) {
 	e.key.known()
-	v.VisitEntry(e.key, e.binding, e.visibility)
+	v.VisitEntry(e.key, e.binding)
+	v.VisitPresentation(e.presentation.visibility, e.presentation.slot, e.presentation.variant)
 }
 
 // BindingVisitor receives the accepted group and its host applicability.

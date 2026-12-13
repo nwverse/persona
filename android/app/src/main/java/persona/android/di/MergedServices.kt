@@ -478,6 +478,16 @@ internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionF
     override suspend fun restore(machineId: String, trashIds: List<String>) = of(machineId).restore(machineId, trashIds)
     override fun reviewsChanges(machineId: String) = lookup(machineId)?.reviewsChanges(machineId) == true
     override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec) = of(machineId).review(machineId, cwd, target)
+    override fun previewsArchives(machineId: String) = lookup(machineId)?.previewsArchives(machineId) == true
+    override suspend fun archiveList(machineId: String, cwd: String, path: String) = of(machineId).archiveList(machineId, cwd, path)
+    override suspend fun downloadArchiveEntry(
+        machineId: String, cwd: String, path: String, entry: String, revision: String,
+        into: java.io.File, inline: Boolean, onProgress: (downloaded: Long, total: Long) -> Unit,
+    ) = of(machineId).downloadArchiveEntry(machineId, cwd, path, entry, revision, into, inline, onProgress)
+    override suspend fun downloadArchiveEntry(
+        machineId: String, cwd: String, path: String, entry: String, revision: String,
+        into: java.io.OutputStream, inline: Boolean, onProgress: (downloaded: Long, total: Long) -> Unit,
+    ) = of(machineId).downloadArchiveEntry(machineId, cwd, path, entry, revision, into, inline, onProgress)
 }
 
 /**
@@ -544,6 +554,19 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
             operationsFor(key.machineId).startCodexContinuation(key, info, operationId, todoId)
         override suspend fun codexContinuationOperation(key: SessionKey, operationId: String) =
             operationsFor(key.machineId).codexContinuationOperation(key, operationId)
+        override suspend fun fullDeviceAccess(machineId: String) = try {
+            operationsFor(machineId).fullDeviceAccess(machineId)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        override suspend fun previewSpaceClose(machineId: String, request: SpaceClosePreviewRequest) =
+            operationsFor(machineId).previewSpaceClose(machineId, request)
+        override suspend fun confirmSpaceClose(machineId: String, token: String) =
+            operationsFor(machineId).confirmSpaceClose(machineId, token)
+        override suspend fun undoSpaceClose(machineId: String, undoToken: String) =
+            operationsFor(machineId).undoSpaceClose(machineId, undoToken)
     }
     val assistant = states[chosen].operations?.assistant ?: states.firstNotNullOfOrNull { it.operations?.assistant }
     val creations = states.map { it.creation }

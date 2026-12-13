@@ -67,9 +67,11 @@ export function projectUIPlacements(
     const activeHosts = new Map<UIPlacementID, string[]>();
     let limit: number | undefined;
     let variant: UIPlacementBucket["variant"];
+    let indent: UIPlacementBucket["indent"];
     for (const bucket of layers) {
       limit = bucket.limit ?? limit;
       variant = bucket.variant ?? variant;
+      if (bucket.indent) indent = { ...indent, ...bucket.indent };
       for (const entry of bucket.entries ?? []) entries.set(entry.id, { ...entries.get(entry.id), ...entry });
     }
     for (const bucket of available.get(region_id) ?? []) {
@@ -83,8 +85,8 @@ export function projectUIPlacements(
       if (!entry?.binding || !entry.visibility || !hosts) return [];
       const visibility = parseUIPlacementVisibility(entry.visibility);
       if (typeof visibility !== "string") return [];
-      return [{ id, visibility, binding: { ...entry.binding, hosts: entry.binding.hosts.filter((host) => hosts.includes(host)) } }];
+      return [{ ...entry, visibility, binding: { ...entry.binding, hosts: entry.binding.hosts.filter((host) => hosts.includes(host)) } }];
     });
-    return { scope, region_id, entries: effective.length ? effective : undefined, limit, variant };
+    return { scope, region_id, entries: effective.length ? effective : undefined, limit, variant, indent };
   });
 }

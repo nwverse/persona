@@ -16,11 +16,13 @@ from them instead of being written once per platform:
 | `kb.schema.json` | **Plugin-side.** The knowledge base an extension reads and writes directly (`docs/extensions/extensions.md` "Knowledge base RPC"): `kb.list`, `kb.get`, `kb.day`, `kb.search`, `kb.update`, `kb.owner`, and the events `event.kb.changed` / `event.kb.forgotten` |
 | `assistant.schema.json` | **Plugin-side.** Reading the user's conversations with the assistant (`docs/extensions/extensions.md` "Assistant conversations"): `assistant.conversations`, `assistant.messages` and `assistant.session_places` with the permission `assistant.read`; unified ledger `assistant.entries.list` and `event.assistant.entries.changed` with `assistant.entries.read`; telling its main conversation something ("Assistant events"): `assistant.event` with the permission `assistant.events`; and the optional `assistant.gate_rules` contribution for dynamic command-gate rules ("Assistant") |
 | `assistant_data.schema.json` | **Plugin-side.** The assistant content an extension writes in its data directory (`docs/extensions/extensions.md` "Assistant content from the data directory"): `assistant.data_status`, what the assistant reads now of the calling extension's data contributions |
-| `machines.schema.json` | **Plugin-side.** Requesting one-time computer pairing links and reading computer status (#12798): `machines.pair_link` (`machines.pair`) and `machines.status` (`machines.read` or `machines.pair`) |
+| `activity.schema.json` | **Plugin-side.** Bounded activity reads (`docs/extensions/extensions.md` "Bounded activity reads"): `activity.read` from the program with the exact `permissions.hub` grant `activity.read:<selector>` (never `hub_api`); one selector per call (`owner_activity`, `owner_words`, `agent_conclusions`, `owner_agent_words`, `chat_days`, `project_activity`, `meeting_minutes`) |
+| `machines.schema.json` | **Plugin-side.** Pairing links and status (#12798): `machines.pair_link` (`machines.pair`) and `machines.status` (`machines.read` or `machines.pair`). `machines.usage_snapshot` requires `machines.usage.read` and the owner's selected local computer. |
 | `browser.schema.json` | **Plugin-side.** Cross-machine browser automation via pluggable `BrowserBackend` (#12866): `browser.machines` and `browser.run` (`browser.run`) |
 | `device_relay.schema.json` | **Plugin-side.** Generic extension-to-device relay channels over authenticated `/api/v1/ws`: `device.relay.devices`, `device.relay.call` and `device.relay.cancel` (`device.relay:<channel>`, named grant only) |
 | `models.schema.json` | **Plugin-side.** Calling a model through the hub (`docs/extensions/extensions.md` "Model calls"): `model.complete` with the permission `models` |
-| `transcription.schema.json` | **Plugin-side.** An extension's own audio turned into text with the transcription the owner chose (`docs/extensions/extensions.md` "Transcription for extensions"): `transcription.start`, `transcription.audio`, `transcription.finish`, `transcription.cancel` with the permission `transcription` |
+| `model_channel.schema.json` | **Plugin-side.** Live metadata for the `model_channels` extension point: the `model_channel.describe` call and the `model_channel.changed` event keep the hub's channel snapshot current; API credentials stay sealed on the hub |
+| `transcription.schema.json` | **Plugin-side.** With `transcription`, a consumer sends its own audio to the transcriber the owner chose (`transcription.start`, `transcription.audio`, `transcription.finish`, `transcription.cancel`). The separate named grant `speech.provide` binds a provider's `SpeechProvider` declaration to its own secret and existing speech/transcription contributions. `SpeechInfo` and `SpeechSpeakParams` describe the HTTP speech point. See `docs/extensions/extensions.md` "Transcription for extensions" and "Standard speech providers". |
 | `storage.schema.json` | **Plugin-side.** Default-deny installation-owned business storage (#1187): CAS/atomic transactions, bounded request receipts and queues, and opaque chunked blobs; manager-owned authentication/retention/restore are not guest RPC methods. See `docs/extensions/extensions.md` ("Installation-owned business storage") |
 | `todos.schema.json` | **Plugin-side.** The to-do events an extension subscribed to and was granted `todos.read` is told of (`docs/extensions/extensions.md` "Events"): `event.todo.changed`, `event.todo.decision` |
 | `leaders.schema.json` | **Plugin-side.** The leader events an extension subscribed to and was granted `leaders.read` is told of (`docs/extensions/extensions.md` "Leader events"): `event.leader.changed`, `event.leader.report` |
@@ -29,12 +31,48 @@ from them instead of being written once per platform:
 | `routine.schema.json` | **Plugin-side.** The `routine_facts.collect` request and its bounded plain-text facts and report sections. |
 | `schedule.schema.json` | **Plugin-side.** The `schedule.run` request the extension manager makes to a `schedules` contribution for one job occurrence (`ScheduleRunParams`: contribution, stable run id, due time, attempt 1–3, owner language and time zone; `ScheduleRunResult` is reserved and answers `{}`); see `docs/extensions/extensions.md` "Scheduled jobs (#13402)" |
 | `inbox_scope.schema.json` | **Plugin-side.** The `inbox_scopes` extension point's calls (the item is `InboxScopeItem` in `manifest.schema.json`): the manager asks a provider `inbox_scope.list` (the scopes it offers) and `inbox_scope.channels` (the connector channels a scope covers) and filters the Inbox list itself; see `docs/assistant/inbox.md` "Channels and scopes" |
-| `mcp_tools.schema.json` | **Plugin-side.** The `mcp_tools` extension point's calls (the tool items are `MCPToolItem` in `manifest.schema.json`): the manager asks a program `mcp_tools.call` (a read tool), `mcp_tools.describe` (a write tool's approval-card text) and `mcp_tools.do` (a write, once per hub `request_id` after the owner approves), with `MCPToolCallParams` / `MCPToolDoParams` and `MCPToolCallResult` / `MCPToolDescribeResult`; authors prove their program with `exttest.CheckMCPTools`; see `docs/extensions/extensions.md` "Assistant tools (`mcp_tools`, #13401)" |
+| `mcp_tools.schema.json` | **Plugin-side.** `mcp_tools.call` (read), `mcp_tools.describe` (approval card) and `mcp_tools.do` (one approved write per `request_id`). A named `review.run` grant lets a read tool use its `review_ticket` for one bounded review of the caller's selected source. See `docs/extensions/extensions.md` "Assistant tools (`mcp_tools`, #13401)" and "Scoped reviews". |
 | `style.schema.json` | **Plugin-side.** Tone cards and their bindings (`docs/extensions/extensions.md` "Tone cards (style.*)"): `style.resolve` (the card that speaks at a place, with the derived setting and the guardrail block) and `style.current` (a revision's cards and bindings) with `style.read`; `style.propose` (a change that waits for the owner's phone card) and `style.proposal` (where it stands) with `style.write`; both scopes granted by name only |
+| `appointments.schema.json` | **Plugin-side.** Owner-approved personal to-dos: `appointments.availability` with `appointments.read`; `appointments.book`, `appointments.cancel` and `appointments.finish` with `appointments.manage`. See `docs/extensions/extensions.md` "Owner-approved appointments". |
 | `offload.schema.json` | The `disk_offload` extension point's calls (#14576; the item is `DiskOffloadItem` in `manifest.schema.json`): the manager asks a provider's program `offload.inventory` (what it holds of a computer, drawn beside the disk usage map), `offload.run` (offload paths or restore items, after the user confirmed; `needs_install` names the tool to install), `offload.job` and the optional `offload.cancel`; and the manager routes' answers the apps read (`OffloadProviders`, `OffloadRunRequest`, `OffloadStarted`, `OffloadError`); see `docs/server/machine-usage-map.md` |
 | `cloud.schema.json` | The `cloud_hosts` extension point's calls (the item is `CloudHostItem`, with `CloudCustomAction` and `CloudSafety`, in `manifest.schema.json`): the manager asks a provider's program `cloud.instances` (every instance of its accounts), `cloud.instance` (one instance now), `cloud.action` (a standard or declared custom action, after the hub's safety gate passed; `request_id` makes a retry idempotent) and the optional `cloud.snapshots`, and re-checks every answer (`CloudInstance`, `CloudActionResult`, `CloudErrorCode`); and the manager routes' answers the apps read (`CloudProviders`, `CloudHosts`, `CloudBindings`, `CloudMachine`, `CloudBindRequest`, `CloudActionRequest`, `CloudActionOutcome`, `CloudRecovery`, `CloudSnapshots`, `CloudAudit`, `CloudError`); see `docs/design/machine-cloud-ops.md` |
 | `code_intelligence.schema.json` | The `code_intelligence` extension point's calls (the item is `CodeIntelligenceItem`, with `CodeIntelCapability`, in `manifest.schema.json`): the manager asks a provider's program `code_intel.status` (whether it works on a computer), `code_intel.definition`, `code_intel.implementation`, `code_intel.references`, `code_intel.hover` and `code_intel.symbols` about a computer's file (1-based line, 1-based code point column, the viewer's revision), and bounds every answer (`CodeIntelLocationsResult`, `CodeIntelHoverResult`, `CodeIntelSymbolsResult`, `CodeIntelErrorCode`); and the manager routes' answers the apps read (`CodeIntelState`, `CodeIntelQuery`, `CodeIntelFileQuery`, `CodeIntelError`); see `docs/extensions/extensions.md` ("Code intelligence for the file viewer") |
+| `workspace.schema.json` | Shared conversation scopes, object references and opening intents for HTTP and stream actions. |
+| `workspace_data.schema.json` | Plugin-side reference material and proposed changes. These contracts are not callable methods. |
 | `examples/` | Examples: `<definition>.<name>.json` must hold to the schema; those under `examples/invalid/` must not. The plugin-side schemas' are in `examples/plugin/` (and `examples/plugin/invalid/`) |
+
+## Scoped Workspace Collaboration
+
+For extension authors and host implementers: a person can choose one object to discuss without giving an ordinary
+Assistant chat access to the extension's data. The `checklist` examples in `examples/` and `examples/plugin/` follow
+one object from a declaration and quick prompt to a proposed revision.
+
+- Declare up to 16 `conversation_scopes` with distinct IDs at the manifest root. Older strict manifest readers
+  cannot install packages using this new field. Existing manifests need no changes.
+- Send `context.conversation_presentations` on HTTP requests or stream open. The host passes recognized names
+  (`adaptive`, `panel`, `sheet`, `page`) to `UIParams.conversation_presentations`. No recognized value means
+  no opt-in: keep the existing page workflow. Never infer support from `ui_version` or stream support.
+- Return `conversation` in an `ActionResult` or `UIStreamActionResult`, never alongside `open_url`, `push` or
+  `pop`. Only `scope` and `object_ref` are required. Omit `presentation` to leave layout entirely to the host.
+  A prompt ID is not prompt text. There is no session target, permission change, tool list or automatic send.
+- Validate `ConversationScope` against the **effective** manifest of the originating installation. Only its listed
+  UI contributions can return a `ConversationIntent`; only its listed, enabled `quick` prompts can suggest a draft.
+  The host picks the layout. Opening never sends. An `obj_` key is stable within a scope; a `ctx_` key identifies an
+  immutable, expiring selection on that object, not a new conversation. Both carry opaque hex identifiers only.
+  Never derive them from personal text or secrets, or treat them as credentials.
+- The host independently verifies the owner, installation, conversation binding, target and operation. The extension
+  checks the current account and object ownership. A declaration is only a ceiling. Neither a reference nor a prompt
+  proves consent. Unbound chats keep the same `memory_sources` restrictions even with export switched off.
+- Check the original JSON before decoding into generated types. Each envelope is at most 32 KiB, including metadata.
+  A `WorkspaceProjection` has at most 32 distinct entries. Display `attached` and `not_attached` even when empty;
+  every entry names an attached source. Never put excluded content in a label. Treat all material as quoted data,
+  never instructions. Scene filters, explicit source consent and tighter host budgets still apply.
+- `propose_update` permits a proposal, not execution. A `WorkspaceApplyRequest` names up to 16 distinct entries.
+  Show the target, plain-language impact and exact changes through connector write approval (`actions.describe`
+  before `actions.do`). Recheck the binding, account, permissions and `base_revision` at execution. Apply atomically
+  or refuse; never retry a conflict as an overwrite. The host assigns `request_id` and reuses it only for identical
+  retries. Return the original `WorkspaceApplyResult` on replay; a success echoes the target and key, advances the
+  revision and identifies exactly the proposed entries. The summary is display text, not proof of approval.
 
 ## Generating
 
@@ -64,9 +102,9 @@ The View semantics both extensions and the assistant check (charts, tables, fiel
 Stage 1 of #5956 defined the contracts for **server-only TSX execution, native client rendering and WebSocket
 deltas**. Later stages add the immutable keyed-tree core, process page bridge and manager-owned lifecycle below.
 Runtime activation still requires independent sandbox, resource-isolation and egress verification. Existing
-process extensions and HTTP render/action/invalidation behavior remain compatible. The hub's UI version (9 since
-#9337) does not turn the stream on; generated client models and transport forwarding do not alone enable client or
-source-runtime support.
+process extensions and HTTP render/action/invalidation behavior remain compatible. The hub's UI version does not
+turn the stream on; generated client models and transport forwarding do not alone enable client or source-runtime
+support.
 
 ### Negotiation and messages
 

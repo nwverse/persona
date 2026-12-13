@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import persona.core.designsystem.*
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -558,7 +559,7 @@ private fun SettingsPageContent(
             onOpenPage = ::open,
             onOpenExternalSources = openExternalSources,
         )
-        "external-sources" -> ExternalSourcesSettingsPage(api = externalSourcesApi, onBack = back, onOpenTodo = openTodo)
+        "external-sources" -> ExternalSourcesSettingsEntry(services, externalSourcesApi, assistant.id, back, openTodo, onNavigate)
         "connectors" -> JListPage(title = stringResource(R.string.settings_section_connectors), onBack = back) {
             connectorItems()
             if (openExternalSources != null) {
@@ -613,7 +614,9 @@ private fun SettingsPageContent(
                 machines = services.sessions.machines,
                 launchers = services.providers.takeUnless { services.demo }?.let { p -> { p.launchers() } },
                 onUpgrade = onNavigate?.let { navigate -> { market, ext -> navigate(persona.core.navigation.ExtensionCatalogRoute(market, ext, manager = extensionManager)) } },
-                trust = services.extensionTrust.takeUnless { services.demo }) }
+                trust = services.extensionTrust.takeUnless { services.demo },
+                models = services.models.takeUnless { services.demo },
+                onModel = onNavigate?.let { navigate -> { id, owner -> navigate(persona.core.navigation.ModelPurposeRoute(id, owner)) } }) }
             ?: ExtensionsPage(mine.extensions.takeUnless { services.demo }, back,
                 onExtension = { id, manager -> onNavigate?.invoke(persona.core.navigation.ExtensionRoute(id, manager = manager)) ?: run { extension = id; extensionManager = manager } },
                 onMarket = onNavigate?.let { navigate -> { navigate(persona.core.navigation.ExtensionMarketRoute) } },
@@ -715,7 +718,16 @@ private fun SettingsPageContent(
         "sent", "connectors/sent" -> SentAsYouPage(mine.sent.takeUnless { services.demo }, back,
             // A chat opens by its ids in the hub's group, as every other page's link to one does.
             onChat = onNavigate?.let { navigate -> { machine, session -> navigate(persona.core.navigation.ChatRoute(machine, session)) } })
-        "hub-update" -> HubUpdatePage(hubUpdates, machines, back, online = connection == ConnectionState.Online, onMachine = onNavigate, hubOps = rememberHubOpsApi(services))
+        "hub-update" -> HubUpdatePage(
+            updates = hubUpdates,
+            machines = machines,
+            onBack = back,
+            online = connection == ConnectionState.Online,
+            onMachine = onNavigate,
+            hubOps = rememberHubOpsApi(services),
+            hubIdentity = services.hubIdentity ?: services.hubAddress,
+            readSettings = services.readSettings.takeUnless { services.demo },
+        )
         "hubs" -> tunnelPage?.takeIf { services.tunnels != null }?.let { opened ->
             if (opened.startsWith("access:")) HubAccessPage(services.tunnels!!, opened.substringAfter(':'), onBack = { tunnelPage = null })
             else HubTunnelPage(services.tunnels!!, opened.substringAfter(':'),
@@ -731,23 +743,23 @@ private fun SettingsPageContent(
         "general" -> GeneralSettingsPage(services, translationValue, updateValue, detailKey, ::open, back, deviceFeedback)
         "advanced" -> AdvancedSettingsPage(services, detailKey, ::open, back, deviceFeedback)
         "labs" -> LabsPage(services, assistant, connection, onBack = back, footer = deviceFeedback)
-        "style" -> JListPage(title = stringResource(R.string.settings_style_title), onBack = back) {
-            item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
-            services.uiPlacements?.let { editor ->
-                item("conversation-header-placement") { ConversationHeaderPlacementSettings(editor, collapsible = true) }
-                item("message-footer-placement") { MessagePlacementSettings(editor) }
-                item("composer-tools-placement") { ComposerPlacementSettings(editor) }
-            }
-            item("saved-prompt-placement") {
-                SavedPromptPlacementSettings(assistant.roster.assistantDisplayName(assistant.id, LocalPersonaName.current), collapsible = true)
-            }
-            services.uiPlacements?.let { editor ->
-                secondaryPlacementGroups.forEach { group ->
-                    item(key = group.title) { SecondaryPagePlacementSettings(editor, group) }
+        "style" -> {
+            val layoutAvailable = services.hasInterfaceLayout()
+            JListPage(title = stringResource(R.string.settings_style_title), onBack = back) {
+                if (layoutAvailable) item("interface-layout") {
+                    JGroupItem(GroupPosition.Single, Modifier.padding(bottom = Tokens.Space.l)) {
+                        JRow(stringResource(R.string.settings_layout_title), subtitle = stringResource(R.string.settings_layout_detail),
+                            leadingIcon = PersonaIcons.options, titleLines = 2, subtitleLines = Int.MAX_VALUE,
+                            onClick = { open(SettingsPage.InterfaceLayout) })
+                    }
                 }
+                item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
+                item { deviceFeedback() }
             }
-            item { deviceFeedback() }
         }
+        "interface-layout" -> InterfaceLayoutSettingsPage(services.uiPlacements,
+            assistant.roster.assistantDisplayName(assistant.id, LocalPersonaName.current),
+            services.sidebarNavigation, services.sidebarOrganizerPages, onBack = back, onSidebar = { open(SettingsPage.SidebarPages) })
         "sidebar-pages" -> SidebarPagesSettingsPage(services.sidebarNavigation, services.sidebarOrganizerPages, onBack = back)
         "language" -> LanguagePage(onBack = back, footer = deviceFeedback)
         "persona" -> JListPage(title = stringResource(R.string.settings_avatar_title), onBack = back) {

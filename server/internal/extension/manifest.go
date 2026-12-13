@@ -51,12 +51,13 @@ type Manifest struct {
 	// Categories are explicit capability catalog slugs, with the primary category first.
 	Categories []assistantwire.IntegrationCategoryID `json:"categories,omitempty"`
 	// Clients describes where the extension's UI can be drawn. Omitted means all client platforms.
-	Clients          clientPlatforms            `json:"clients,omitempty"`
-	Engines          Engines                    `json:"engines,omitzero"`
-	Runtime          *Runtime                   `json:"runtime,omitempty"`
-	Node             *NodeRuntime               `json:"node,omitempty"`
-	ActivationEvents []string                   `json:"activation_events,omitempty"`
-	Contributes      map[string]json.RawMessage `json:"contributes,omitempty"`
+	Clients            clientPlatforms            `json:"clients,omitempty"`
+	Engines            Engines                    `json:"engines,omitzero"`
+	Runtime            *Runtime                   `json:"runtime,omitempty"`
+	Node               *NodeRuntime               `json:"node,omitempty"`
+	ActivationEvents   []string                   `json:"activation_events,omitempty"`
+	Contributes        map[string]json.RawMessage `json:"contributes,omitempty"`
+	ConversationScopes conversationScopes         `json:"conversation_scopes,omitempty"`
 	// OffByDefault are contributions ("<point>/<id>") that start switched off: at install, and at an upgrade for the
 	// ones the version before did not have (docs/extensions/extensions.md "Turning contributions on and off"). A connector's or a bound channel's
 	// switch is not the extension's, so they cannot be listed.
@@ -83,6 +84,14 @@ type Manifest struct {
 	// prepare call to the old program, a health check of the new one (docs/extensions/extensions.md "Backup before an
 	// upgrade"). Hubs before it refuse the manifest (strict).
 	Upgrade *upgradeSpec `json:"upgrade,omitempty"`
+}
+
+func (m *Manifest) ZeroConfig() bool {
+	if m.Auth != nil || slices.ContainsFunc(m.Secrets, func(secret SecretSpec) bool { return secret.Required }) {
+		return false
+	}
+	schema, err := ParseSchema(m.Configuration)
+	return err == nil && schema.Check(nil) == nil
 }
 
 // upgradeSpec is a manifest's upgrade object; it is read through BackupRequired, UpgradePrepare and

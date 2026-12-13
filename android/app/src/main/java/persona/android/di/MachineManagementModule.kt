@@ -22,7 +22,6 @@ import persona.core.hub.HttpComputerPairing
 import persona.core.hub.HttpHubUpdates
 import persona.core.hub.HttpHubManagers
 import persona.core.hub.HttpHubSent
-import persona.core.hub.HttpMachineManagement
 import persona.core.hub.HttpAgentTriage
 import persona.core.hub.HttpKnowledgeSelection
 import persona.core.hub.HttpExecutionConfig
@@ -77,10 +76,10 @@ object MachineManagementModule {
     // Subscription quota belongs to a hub: every open group's, each on its own hub, as the overview lists every group's machines.
     @Provides @Singleton fun machines(stacks: GroupStacks): MachineManagement = mergedMachineManagement(object : MachineRoutes {
         override suspend fun <T> on(machineId: String, call: suspend (MachineManagement) -> T): T =
-            stacks.use(GroupKeys.namespaceOf(machineId)) { call(HttpMachineManagement(it.connection).inGroup(it.names)) }
+            stacks.use(GroupKeys.namespaceOf(machineId)) { call(stacks.machines(it).inGroup(it.names)) }
     }, usage = {
         stacks.stacks.value.map { stack ->
-            GroupUsageRead(stack.namespace.orEmpty()) { stacks.use(stack.namespace) { HttpMachineManagement(it.connection).usageWindows() } }
+            GroupUsageRead(stack.namespace.orEmpty()) { stacks.use(stack.namespace) { stacks.machines(it).usageWindows() } }
         }
     })
 
@@ -133,20 +132,8 @@ object MachineManagementModule {
         override suspend fun document(id: String) = api().document(id)
     }
 
-    @Provides @Singleton fun models(runtime: ConnectionRuntime): ModelConfiguration = object : ModelConfiguration {
-        private fun api() = HttpModelConfiguration(runtime.connection())
-        override suspend fun catalog() = api().catalog()
-        override suspend fun purpose(id: String) = api().purpose(id)
-        override suspend fun save(purpose: ModelPurpose, draft: ModelConfigurationDraft) = api().save(purpose, draft)
-        override suspend fun providerModels(provider: String, refresh: Boolean, machine: String?) = api().providerModels(provider, refresh, machine)
-        override suspend fun profiles() = api().profiles()
-        override suspend fun applyProfile(id: String) = api().applyProfile(id)
-        override suspend fun rollbackProfile() = api().rollbackProfile()
-        override suspend fun saveProfile(id: String, input: ModelProfileSaveInput) = api().saveProfile(id, input)
-        override suspend fun deactivateProfile() = api().deactivateProfile()
-        override suspend fun deleteProfile(id: String, revision: Long?) = api().deleteProfile(id, revision)
-        override suspend fun clearProfiles(revision: Long?) = api().clearProfiles(revision)
-    }
+    @Provides @Singleton fun models(runtime: ConnectionRuntime): ModelConfiguration =
+        ForwardingModelConfiguration { HttpModelConfiguration(runtime.connection()) }
 
     @Provides @Singleton fun execution(runtime: ConnectionRuntime): ExecutionConfig = object : ExecutionConfig {
         private fun api() = HttpExecutionConfig(runtime.connection())
@@ -274,7 +261,7 @@ object MachineManagementModule {
             val connection = group?.connectionOrNull
             if (group == null || connection == null || group.data == null) flowOf(null) else extensionStreamBindings(connection) {
                 val data = checkNotNull(group.data)
-                "${group.id}:${data.scope.hubId}:${data.scope.pairingGeneration}" to (group.namespace ?: "primary")
+                data.scope.path to (group.namespace ?: "primary")
             }
         }
         // A source subscription saved, run or deleted (#2041) draws the subscription pages again, as an invalidate of theirs.
@@ -451,9 +438,19 @@ object MachineManagementModule {
         private fun api() = HttpHubUpdates(runtime.connection())
         override suspend fun status() = api().status()
         override suspend fun check() = api().check()
+        override suspend fun check(preview: Boolean) = api().check(preview)
         override suspend fun start(now: Boolean) = api().start(now)
+        override suspend fun start(now: Boolean, confirmClientCompat: String?) = api().start(now, confirmClientCompat)
         override suspend fun settings(auto: Boolean?, noticeSeen: Boolean?) = api().settings(auto, noticeSeen)
+        override suspend fun settings(auto: Boolean?, noticeSeen: Boolean?, hideUpdateNotice: Boolean?) =
+            api().settings(auto, noticeSeen, hideUpdateNotice)
+        override suspend fun settings(auto: Boolean?, noticeSeen: Boolean?, hideUpdateNotice: Boolean?, source: String?) =
+            api().settings(auto, noticeSeen, hideUpdateNotice, source)
+        override suspend fun cancel() = api().cancel()
         override suspend fun history() = api().history()
+        override suspend fun changelog(since: String?, lang: String?) = api().changelog(since, lang)
+        override suspend fun changelogSettings() = api().changelogSettings()
+        override suspend fun setChangelogAutoPopup(enabled: Boolean) = api().setChangelogAutoPopup(enabled)
     }
 
     // Settings › Managers (docs/assistant/managers.md): the selected group's hub, reading the list again on its `managers` pushes.

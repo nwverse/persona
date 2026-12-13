@@ -166,6 +166,8 @@ var readCallMethodList = []string{
 	"git.status",
 	"git.diff",
 	"git.log",
+	"delivery.gate_status",
+	"delivery.commit_exists",
 	"worktree.status",
 	"worktree.read_tracked",
 	"node.info",
@@ -611,6 +613,10 @@ var Routes = []string{
 	"POST /api/v1/machines/{mid}/storage/trash/undo",
 	"POST /api/v1/machines/{mid}/storage/trash/purge",
 	"GET /api/v1/machines/{mid}/claude-dirs",
+	"GET /api/v1/machines/{mid}/agy-profiles",
+	"POST /api/v1/machines/{mid}/agy-profiles",
+	"PATCH /api/v1/machines/{mid}/agy-profiles",
+	"DELETE /api/v1/machines/{mid}/agy-profiles",
 	"PUT /api/v1/machines/{mid}/claude-dirs/blocked",
 	// Blocked Codex home folders (#24650, internal/devices codexdirs.go).
 	"GET /api/v1/machines/{mid}/codex-dirs",
@@ -660,6 +666,7 @@ var MetricsRoutes = []string{
 	"GET /api/v1/usage/days",
 	"GET /api/v1/usage/day", // one day by machine and by model (usage_day.go)
 	"GET /api/v1/usage/hours",
+	"GET /api/v1/usage/directions",
 	"GET /api/v1/usage/projects",
 	"GET /api/v1/usage/projects/detail",
 }
@@ -721,3 +728,7 @@ const (
 	// is a HeldAnswer. Nothing was written to the node.
 	CodeHeld = "held"
 )
+
+// RefusalOtherManager is the "reason" in the data of a CodeNoDevice refusal of a machine the hub knows another manager
+// owns (not one it only assumes is the carrier's): asking again changes nothing until the machine changes hands.
+const RefusalOtherManager = "another_managers_machine"

@@ -9,14 +9,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/externalsources"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/phonetools"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
@@ -25,7 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -52,6 +55,8 @@ func (s *Service) mcpCatalog(ctx context.Context, assistant bool) ([]proto.Tool,
 	var agents, assistantOnly []proto.Tool
 	if s.ext != nil {
 		agents, assistantOnly = s.ext.AgentTools(ctx, assistant)
+		agents = webpublishadapt.HideNative(secondopinionadapt.HideNative(agents))
+		assistantOnly = webpublishadapt.HideNative(secondopinionadapt.HideNative(assistantOnly))
 	}
 	tools := append(s.phoneTools(ctx), agents...)
 	if !assistant {
@@ -65,7 +70,7 @@ func (s *Service) mcpCatalog(ctx context.Context, assistant bool) ([]proto.Tool,
 	if assistant {
 		tools = append(tools, s.Tools(ctx)...)
 		tools = append(tools, assistantOnly...)
-		tools = s.borrowArgs(ctx, tools) // conversation_read's borrow_space, while it is on (conversations.go)
+		tools = s.borrow().Args(ctx, tools) // conversation_read's borrow_space, while it is on (spaceborrow; the switch is borrowHost.Enabled)
 		if s.externalRunSupervisionEnabled(ctx) {
 			tools = withClubAgentTodoArgs(tools) // todo_id / todo_title on club_agent_start and club_agent_send (club_agent_runs.go)
 		}
@@ -79,7 +84,7 @@ func (s *Service) capabilityCatalog(ctx context.Context) tooltelemetry.Catalog {
 	space := exttools.FilterMainSpace(slices.Clone(tools), s.ext, "space")
 	visibility, _ := s.toolVisibilityPolicies(ctx)
 	return tooltelemetry.NewCatalog(tools, space, visibility, s.ToolFoldingOn(ctx), s.loadAllTools(ctx), s.ToolFoldingSensitiveMode(ctx), agents, assistantOnly).
-		WithMainSurface(s.fleet.telemetry, s.sotaToolSurfaceOn(ctx), s.settings(ctx).Main, s.toolLanguage(ctx), s.mcpChanges.MatchesRevision)
+		WithSOTASurface(s.fleet.telemetry, s.sotaToolSurfaceOn(ctx), s.settings(ctx).Main, s.toolLanguage(ctx), s.mcpChanges.MatchesRevision)
 }
 
 // phoneToolTries is how many times a tool list asks the hub for the phone's tools, phoneToolRetry apart, before it takes the ones the hub last listed (#6422); tests shorten the wait.
@@ -232,19 +237,22 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
 	}
 	if _, room, err := s.roomOf(ctx, machine, session); guest && err == nil && room {
-		return guestTools(s.meetingRoomTools(), allowed), nil
+		return meetingtools.FilterListed(s.meetingRoomTools(), s.mcpTools(ctx, true), allowed), nil
 	}
 	if !guest {
 		if guestHint {
 			return []proto.Tool{}, nil
 		}
 		if !assistant && toolSetOf(ctx) == assistantwire.ToolSetDesktop {
-			return webpublishadapt.AgentDiscoveryTools(ctx, s.moduleKernel(ctx).WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session), nil
+			return s.origins.publishing.AgentDiscoveryTools(ctx, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session), nil
 		}
 		if !assistant && session != "" {
 			if err := s.ensureTodosLoaded(ctx); err != nil {
 				return nil, err
 			}
+		}
+		if assistant && ctx.Value(asideCallerKey{}) == nil && s.agentCallerSpace(ctx, machine, session) == "" && !s.isBackgroundSession(ctx, session) {
+			ctx = connector.WithWorkspaceDiscovery(ctx, machine, session)
 		}
 		tools := s.mcpTools(ctx, assistant)
 		if !assistant {
@@ -259,12 +267,23 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = append(tools, toolsNamed([]string{expandEventTool})...)
 		}
 		if assistant {
+			replies, err := s.channelReplyTools(ctx, machine, session)
+			if err != nil {
+				return nil, err
+			}
+			tools = append(tools, replies...)
 			tools = append(tools, s.healthTools(ctx, machine, session)...)
 			tools = append(tools, s.externalSources().SourceTools(ctx, machine, session)...)
 			tools = append(tools, s.externalSources().WatchTools(ctx, machine, session)...)
+			if ctx.Value(asideCallerKey{}) == nil && s.isMainOn(ctx, machine, session) {
+				tools = append(tools, toolsNamed([]string{assistantwire.ResourceLaneControlTool})...)
+			}
 			tools = append(tools, s.homeTerminalTools(ctx, machine, session)...)
 			tools = append(tools, s.inboxReconcileTools(ctx, machine, session)...)
 			tools = exttools.FilterMainSpace(s.guardTools(ctx, machine, session, tools), s.ext, s.agentCallerSpace(ctx, machine, session))
+			if tool, ok := s.sessionReviews.scoped.Tool(ctx); ok && s.agentCallerSpace(ctx, machine, session) == "" {
+				tools = append(tools, tool)
+			}
 			tools = append(tools, s.spaceTools(ctx, machine, session)...) // space_state_update (track_space_md.go)
 		}
 		if !assistant {
@@ -273,18 +292,21 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			}
 			if lt := s.leaderTools(ctx, machine, session); len(lt) > 0 {
 				tools = append(tools, lt...)
-				if t, ok := s.moduleToolIfAvailable(ctx, modapi.SecondOpinionToolName); ok {
+				if t, ok := s.sessionReviews.scoped.Tool(ctx); ok && s.agentCallerSpace(ctx, machine, session) == "" {
 					tools = append(tools, t)
 				}
 			}
 			tools = append(tools, s.spawnTools(ctx, machine, session)...)
-			tools = append(tools, webpublishadapt.AgentDiscoveryTools(ctx, s.moduleKernel(ctx).WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session)...)
+			tools = append(tools, s.origins.publishing.AgentDiscoveryTools(ctx, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session)...)
 		}
 		cfg := s.a2aConfig(ctx)
 		_, hasA2A := s.a2aStore()
 		if hasA2A == nil && (session == "" && s.a2aMachineAllowed(ctx, cfg, s.canonical(machine)) ||
 			s.a2aToolAllowed(ctx, cfg, a2aRef{s.canonical(machine), session})) {
 			tools = append(tools, toolsNamed(assistantwire.A2AToolNames)...)
+			if !assistant && s.laneAgent(ctx, machine, session) {
+				tools = append(tools, toolsNamed([]string{assistantwire.ResourceLaneTool})...)
+			}
 		}
 		if assistant && toolSetOf(ctx) == toolSetSupervise {
 			tools = roundTools(tools)
@@ -380,6 +402,12 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
+	if assistantwire.IsResourceLaneTool(name) {
+		if ctx.Value(verifiedLaneCallerKey{}) != session || ctx.Value(asideCallerKey{}) != nil {
+			return proto.TextResult("lane tool requires a verified conversation", true)
+		}
+		return s.resourceTool(ctx, machine, session, name, args)
+	}
 	if slices.Contains(resourceToolNames, name) {
 		return s.resourceTool(ctx, machine, session, name, args)
 	}
@@ -411,24 +439,21 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	// Attach the conversation's caller-space/guest policy to the dispatch context. The manager enforces it against
 	// its own atomic offer resolution (extmgr/serve.go), so the assistant's discovery-time lookup and the manager's
 	// dispatch are not two independent authorization decisions a registry rebind can race.
-	_, callerGuest, _ := s.guestOf(ctx, machine, session)
+	_, callerGuest, guestErr := s.guestOf(ctx, machine, session)
 	ctx = connector.WithToolCallScope(ctx, callerSpace == "" && !callerGuest, callerGuest)
+	if webpublishadapt.Native(name) {
+		return proto.TextResult("unknown tool "+name, true)
+	}
 	extTool, extResult, extRefused := exttools.BeforeCall(s.ext, assistant, name, callerSpace)
 	if extRefused {
 		tooltelemetry.RecognizeTool(ctx, name)
 		return extResult // NotOfferedResult is already an error result with the exact sentence
 	}
 	if s.ext != nil { // the connectors', Cua's, ego's: ctx is the node's call (its caller going away withdraws a card)
-		if s.ext.ConnectorTool(name) || extTool { // a connector or an extension mcp_tools call is told where it comes from (connector_context.go)
+		if s.ext.ConnectorTool(name) || extTool || name == secondopinionadapt.Alias { // a connector or an extension mcp_tools call is told where it comes from (connector_context.go)
 			cc := s.connectorCallContext(ctx, session)
-			ownerCaller := false
-			if assistant && machine != "" && session != "" && !s.isRoom(session) {
-				if _, guest, err := s.guestOf(ctx, machine, session); err == nil && !guest {
-					ownerCaller = true
-				}
-			}
-			if ownerCaller {
-				if !s.isBackgroundSession(ctx, session) {
+			if assistant && machine != "" && session != "" && !s.isRoom(session) && guestErr == nil && !callerGuest {
+				if !s.isBackgroundSession(ctx, session) && (ctx.Value(asideCallerKey{}) == nil || connector.WorkspaceOperation(name) == "") {
 					cc.ConversationID = session
 				}
 				ctx = connector.WithOwnerCaller(ctx)
@@ -436,6 +461,14 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 				ctx = connector.WithoutOwnerCaller(ctx)
 			}
 			ctx = connector.WithCallContext(ctx, cc)
+		}
+		if name == secondopinionadapt.Alias || name == secondopinionadapt.Tool {
+			if !assistant {
+				if _, _, ok := s.leaderTask(ctx, machine, session); !ok {
+					return proto.TextResult("unknown tool "+name, true)
+				}
+			}
+			return s.sessionReviews.scoped.Call(ctx, machine, session, args, assistant)
 		}
 		callerMachine := machine
 		if name == "browser_fetch_download" {
@@ -471,18 +504,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if !assistant && name == "task_review" {
 		return s.leaderTaskReview(ctx, machine, session, args)
 	}
-	if !assistant && name == modapi.SecondOpinionToolName {
-		if _, _, ok := s.leaderTask(ctx, machine, session); ok {
-			if out, err, ran := s.runModuleTool(ctx, machine, session, name, args); ran {
-				if err != nil {
-					return proto.TextResult(err.Error(), true)
-				}
-				return proto.TextResult(out, false)
-			}
-		}
-		return proto.TextResult("unknown tool "+name, true)
-	}
-	if name == modapi.WebPublishToolName {
+	if name == assistantwire.ArtifactToolName {
 		ctx = webpublishadapt.WithNodeOrigin(ctx, origin)
 		if !assistant {
 			if out, err, ran := s.runModuleTool(ctx, machine, session, name, args); ran {
@@ -498,7 +520,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return s.dispatchTool(ctx, machine, session, name, args)
 	}
 	// Per-conversation tools (not in Tools; handlers enforce eligibility) and the assistant's own tools.
-	if assistant && (name == spaceStateTool || name == spacereview.ToolName || name == inboxreconcile.ToolName || name == hometerm.ToolName || slices.Contains(healthToolNames, name) || s.isOwnTool(ctx, toolfold.SOTAAuthority(name))) {
+	if assistant && (name == channelroute.ReplyTool || name == spaceStateTool || name == spacereview.ToolName || name == inboxreconcile.ToolName || name == hometerm.ToolName || slices.Contains(healthToolNames, name) || s.isOwnTool(ctx, toolfold.SOTAAuthority(name))) {
 		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	switch {
@@ -605,53 +627,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 				space:     phoneNotifySpace,
 			})
 		}
-		return phoneCreateResultWithSource(name, res)
+		return phonetools.CreateResultWithSource(name, res)
 	}
 	return proto.TextResult("unknown tool "+name, true)
-}
-
-// phoneCreateResultWithSource carries the hub's executing-device attribution into the JSON that quick-result cards
-// parse. Payload source claims are removed before attested values are added. Failures, malformed responses and
-// unrelated tools keep their original content; legacy and queued payloads without source claims stay byte-identical.
-func phoneCreateResultWithSource(tool string, res proto.ToolResult) proto.ToolResult {
-	if tool != "phone_calendar_create_event" && tool != "phone_reminders_create" || res.IsError {
-		return res
-	}
-	sourceName := strings.TrimSpace(res.SourceDeviceName)
-	sourcePlatform := strings.TrimSpace(res.SourceDevicePlatform)
-	res.SourceDeviceName, res.SourceDevicePlatform = sourceName, sourcePlatform
-	res.Content = slices.Clone(res.Content)
-	for i, content := range res.Content {
-		var payload map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(content.Text), &payload); err != nil || payload == nil {
-			continue
-		}
-		var state string
-		queued := payload["state"] != nil && json.Unmarshal(payload["state"], &state) == nil && state == "queued"
-		_, hasName := payload["source_device_name"]
-		_, hasPlatform := payload["source_device_platform"]
-		if (queued || sourceName == "" && sourcePlatform == "") && !hasName && !hasPlatform {
-			continue
-		}
-		delete(payload, "source_device_name")
-		delete(payload, "source_device_platform")
-		if !queued {
-			if sourceName != "" {
-				raw, _ := json.Marshal(sourceName)
-				payload["source_device_name"] = raw
-			}
-			if sourcePlatform != "" {
-				raw, _ := json.Marshal(sourcePlatform)
-				payload["source_device_platform"] = raw
-			}
-		}
-		text, err := json.Marshal(payload)
-		if err != nil {
-			continue
-		}
-		res.Content[i].Text = string(text)
-	}
-	return res
 }
 
 // mailAttachment answers a node's mail.attachment: the bytes of the attachment mail_save_attachment saves on that
@@ -705,12 +683,13 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 			return cfg, err
 		}
 	}
-	cfg.OutboundVoiceGate = outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx))
+	st := s.settings(ctx)
+	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars)
 	var extraDirs func(context.Context) []string
 	if s.knowledge != nil {
 		extraDirs = s.knowledge.ExtraDirs
 	}
-	return s.commandGate.MachineProfile(ctx, cfg, s.sameMachine(machine, s.settings(ctx).MachineID), extraDirs), nil
+	return s.commandGate.MachineProfile(ctx, cfg, s.sameMachine(machine, st.MachineID), extraDirs), nil
 }
 
 // assistantSummary is the text a gated command's card shows, as its plugin names what the ids are; false: none.

@@ -130,7 +130,7 @@ func (b *conversationSwitchBook) settle(state ConversationSwitchState) {
 
 // The book's own steps for the automatic batches outside it (the usage-limit fallback, limit_fallback.go; the
 // cross-machine failover, machine_fallback.go; the idle fresh_segment rotation, internal/assistant/autofresh; an
-// existing Lark /agent conversation's runtime change, models_lark_agent_existing.go): each holds the book while it
+// existing Lark /agent conversation's runtime change, internal/assistant/larkagentmodel): each holds the book while it
 // reads the state, adds a batch of its own and saves it, as executeConversationSwitches does.
 
 // Lock holds the book (Unlock lets it go).
@@ -198,6 +198,9 @@ type LogicalSwitchRequest struct {
 	ConfigDir          string `json:"config_dir,omitempty"`
 	AllowOfflineSource bool   `json:"allow_offline_source,omitempty"`
 	AutoFreshSegment   bool   `json:"auto_fresh_segment,omitempty"` // manager-owned receipt metadata
+	// FollowsDefault: a handoff of a conversation that follows the defaults onto their other kind of agent
+	// (follow_handoff.go). Manager-owned: the target segment then gets no model of its own.
+	FollowsDefault bool `json:"follows_default,omitempty"`
 }
 
 func (a *ConversationsSwitchArgs) validate(status bool) error {
@@ -642,6 +645,16 @@ func conversationSwitchBusyError(err error) bool {
 	return errors.As(err, &re) && re.Code == assistantwire.CodeConversationBusy
 }
 
+func (s *Component) agyFallbackStillAllowed(ctx context.Context, machine string, target models.ConversationExecution, row proto.Session) (allowed, known bool) {
+	if !proto.IsAgyAccountLauncher(target.Launcher) {
+		return s.host.Models().LimitFallbackStillAllowed(ctx, target.Launcher), true
+	}
+	if target.Machine != "" && target.Machine != machine {
+		return false, true
+	}
+	return s.host.Models().AgyFallbackStillAllowed(ctx, machine, target.Launcher, row)
+}
+
 func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.LogicalSwitchStore, state *ConversationSwitchState, batch *ConversationSwitchBatch, item *ConversationSwitchItem) bool {
 	if item.Cancel {
 		return s.runConversationSwitchCancel(ctx, st, batch.ID, item)
@@ -734,8 +747,20 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 	}
 	target := item.Target
 	target.PermissionMode = permission
+	if batch.Fallback != nil && proto.IsAgyAccountLauncher(current.Launcher) {
+		allowed, known := s.agyFallbackStillAllowed(ctx, current.Machine, target, row)
+		if !known {
+			return false
+		}
+		if !allowed {
+			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the Antigravity account fallback is no longer enabled"
+			return true
+		}
+	}
 	if level := s.host.Models().ExecDecl(ctx).ClassifySwitch(current, target); !item.FreshSegment && level != models.SwitchHandoff {
-		return s.runConversationSwitchInPlace(ctx, item, level)
+		if done, handoff := s.runConversationSwitchInPlace(ctx, item, level, row.Agent); !handoff {
+			return done
+		}
 	}
 	item.Level = models.SwitchHandoff
 	opReply, err := s.host.BeginLogicalSwitch(ctx, item.Machine, item.ConversationID, LogicalSwitchRequest{
@@ -776,23 +801,27 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 // runConversationSwitchInPlace switches item without a new segment (classifySwitch: live or resume): its target goes
 // on the conversation as its pick does, so the next turn runs on it in the same session and epoch, and the computer
 // switches the running process or restarts it on the same session. No summary is made, so it is switched at once.
-func (c *Component) runConversationSwitchInPlace(ctx context.Context, item *ConversationSwitchItem, level proto.SwitchLevel) bool {
-	_, err := c.host.Models().PickModel(ctx, item.ConversationID, item.Machine, proto.ModelPick{
+func (c *Component) runConversationSwitchInPlace(ctx context.Context, item *ConversationSwitchItem, level proto.SwitchLevel, agent string) (done, handoff bool) {
+	_, err := c.host.Models().PickModelWithSource(ctx, item.ConversationID, item.Machine, proto.ModelPick{
 		Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher,
 		Model: item.Target.Model, Effort: item.Target.Effort,
-	}, c.host.Lang(ctx))
+	}, c.host.Lang(ctx), assistantwire.ModelPickSourceSwitch)
 	if conversationSwitchBusyError(err) {
 		item.Outcome, item.Phase = Queued, ""
-		return false
+		return false, false
+	}
+	var refusal interface{ RefusalCode() string }
+	if agent == "agy" && level == models.SwitchResume && errors.As(err, &refusal) && refusal.RefusalCode() == "explicit_switch_required" {
+		return false, true
 	}
 	if err != nil {
 		item.Outcome, item.Phase, item.Reason = Refused, "rejected", err.Error()
-		return true
+		return true, false
 	}
 	item.Outcome, item.Phase, item.Reason, item.Level = Switched, "accepted", "", level
 	c.host.LogicalChanged()
 	c.host.HistoryWake()
-	return true
+	return true, false
 }
 
 // EpochAfter is the conversation's epoch once item switched: a handoff begins a new segment, a live switch or a

@@ -19,6 +19,19 @@ final class MockTransport: HubTransporting {
 }
 
 final class HubClientTests: XCTestCase {
+    func testSidebarOmissionsOnlyReadEntryPreferences() async throws {
+        let transport = MockTransport([
+            (200, #"{"pages":{"hidden":["todos"]},"sidebar_omitted":["settings","inbox"]}"#),
+            (200, #"{"pages":{"hidden":["inbox"]}}"#),
+        ])
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        let omitted = try await client.sidebarOmissions()
+        XCTAssertEqual(omitted, ["inbox"])
+        XCTAssertEqual(transport.requests.first?.url?.path, "/api/v1/navigation")
+        let legacy = try await client.sidebarOmissions()
+        XCTAssertEqual(legacy, [])
+    }
+
     func testPlacementReadUsesThePublicRouteAndOptsIntoInvalidations() async throws {
         let transport = MockTransport([(503, #"{"code":"assistant_offline"}"#)])
         let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
@@ -55,6 +68,20 @@ final class HubClientTests: XCTestCase {
         XCTAssertNil(request.value(forHTTPHeaderField: "X-Persona-Manager"))
         let data = try XCTUnwrap(request.httpBody)
         XCTAssertEqual(try JSON.decoder.decode(UIPlacementPatch.self, from: data), patch)
+    }
+
+    func testOnlyPublicPlacementsNegotiateTheViewOnReadAndWrite() async throws {
+        let transport = MockTransport(Array(repeating: (200, "{}"), count: 4))
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        let hello = UIPlacementHello(features: ["ui_placements_v1", "ui_placements_entry_presentation_v1"], owner: nil)
+        let manager = UIPlacementManagerID("assistant")
+        for patch in [nil, UIPlacementPatch()] {
+            _ = try await client.placements(patch, hello: hello)
+            _ = try await client.placements(patch, hello: hello, privateManager: manager)
+        }
+        let query = "view=ui_placements_entry_presentation_v1"
+        XCTAssertEqual(transport.requests.map { $0.url?.query }, [query, nil, query, nil])
+        XCTAssertEqual(transport.requests.map(\.httpMethod), ["GET", "GET", "PATCH", "PATCH"])
     }
 
     func testPrivatePlacementsAndPromptLibraryUseIndependentAssistantRoutes() async throws {
@@ -135,27 +162,37 @@ final class HubClientTests: XCTestCase {
     }
 
     func testSocketURLCarriesNoToken() {
-        let client = HubClient(base: URL(string: "https://hub.example.com:18663")!, token: "jd_1", transport: MockTransport([]))
+        let identity = HubClientIdentity(shortVersion: "1.4.0", build: "52")
+        let client = HubClient(base: URL(string: "https://hub.example.com:18663")!, token: "jd_1", transport: MockTransport([]), identity: identity)
         XCTAssertEqual(client.socketURL(features: ["counts_view", "managers"])?.absoluteString,
-                       "wss://hub.example.com:18663/api/v1/ws?features=counts_view,managers")
-        XCTAssertEqual(client.socketURL(features: [])?.absoluteString, "wss://hub.example.com:18663/api/v1/ws")
-        let plain = HubClient(base: URL(string: "http://192.0.2.10:18662/persona/")!, token: "jd_1", transport: MockTransport([]))
-        XCTAssertEqual(plain.socketURL(features: ["managers"])?.absoluteString, "ws://192.0.2.10:18662/persona/api/v1/ws?features=managers")
+                       "wss://hub.example.com:18663/api/v1/ws?features=counts_view,managers&client_protocol=2&min_hub_protocol=1&app_build=52")
+        XCTAssertEqual(client.socketURL(features: [])?.absoluteString,
+                       "wss://hub.example.com:18663/api/v1/ws?client_protocol=2&min_hub_protocol=1&app_build=52")
+        let plain = HubClient(base: URL(string: "http://192.0.2.10:18662/persona/")!, token: "jd_1", transport: MockTransport([]), identity: identity)
+        XCTAssertEqual(plain.socketURL(features: ["managers"])?.absoluteString,
+                       "ws://192.0.2.10:18662/persona/api/v1/ws?features=managers&client_protocol=2&min_hub_protocol=1&app_build=52")
     }
 
     func testSocketRequestSendsTheTokenInAHeader() throws {
-        let client = HubClient(base: URL(string: "https://hub.example.com:18663")!, token: "jd_1+/=", transport: MockTransport([]), language: "ja")
+        let identity = HubClientIdentity(shortVersion: "1.4.0", build: "52")
+        let client = HubClient(base: URL(string: "https://hub.example.com:18663")!, token: "jd_1+/=",
+                               transport: MockTransport([]), language: "ja", identity: identity)
         let request = try XCTUnwrap(client.socketRequest(features: ["counts_view"]))
-        XCTAssertEqual(request.url?.absoluteString, "wss://hub.example.com:18663/api/v1/ws?features=counts_view")
+        XCTAssertEqual(request.url?.absoluteString,
+                       "wss://hub.example.com:18663/api/v1/ws?features=counts_view&client_protocol=2&min_hub_protocol=1&app_build=52")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer jd_1+/=")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Language"), "ja")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Persona-Client"), "macos-app/1.4.0+52")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Persona-Client-Protocol"), "2")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Persona-Min-Hub-Protocol"), "1")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Persona-App-Build"), "52")
         XCTAssertNil(request.value(forHTTPHeaderField: "Sec-WebSocket-Protocol"), "the header alone authenticates, on hubs old and new")
         XCTAssertFalse(request.url?.absoluteString.contains("jd_1") ?? true, "the token stays out of the address")
 
         client.replaceToken("jd_2")
         let next = try XCTUnwrap(client.socketRequest(features: []))
         XCTAssertEqual(next.value(forHTTPHeaderField: "Authorization"), "Bearer jd_2", "a reconnect uses the current credential")
-        XCTAssertNil(next.url?.query)
+        XCTAssertEqual(next.url?.query, "client_protocol=2&min_hub_protocol=1&app_build=52")
     }
 
     func testWebURLKeepsTheQuery() {

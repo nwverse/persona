@@ -294,6 +294,7 @@ func (s *Service) renameConversation(ctx context.Context, c proto.Session, title
 		}
 	}
 	s.titleSet(c.MachineID, c.SessionID, title, by)
+	s.invalidateSpaceCatalog()
 	return nil
 }
 

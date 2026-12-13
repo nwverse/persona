@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -104,6 +105,16 @@ func (d ExecDecl) catalogView(machine string, lang i18n.Lang) []assistantwire.La
 
 func (d ExecDecl) executionCatalog(machine string, lang i18n.Lang) proto.ExecutionCatalog {
 	out := d.catalog(machine)
+	// Assistant offers Antigravity through its launcher catalog. A synthetic
+	// passthrough provider would expose every gateway recommendation as runnable.
+	if d.purpose == "assistant" {
+		for i := range out.Channels {
+			ch := &out.Channels[i]
+			if ch.Kind == proto.ChannelManaged && proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyPassthrough && slices.Contains(ch.Runtimes, "agy") {
+				ch.Runtimes = slices.DeleteFunc(slices.Clone(ch.Runtimes), func(r string) bool { return r == "agy" })
+			}
+		}
+	}
 	if machine != "" {
 		out.Verdicts = d.Verdicts(machine, lang)
 	}
@@ -133,7 +144,33 @@ func FormatLaunchFailure(f launch.Fail, lang i18n.Lang, reqArgs ...string) error
 	return formatLaunchFailure(f, lang, asked, rawModel, nil)
 }
 
-func formatLaunchFailure(f launch.Fail, lang i18n.Lang, asked, rawModel string, decl *ExecDecl) error {
+// planCapableLauncherNames lists this computer's Claude Code and Codex launchers in a stable order for the
+// plan-unsupported refusal. Desktop/app-only entries are excluded because their plan phase is not controllable here.
+func planCapableLauncherNames(list []proto.Launcher) string {
+	var names []string
+	for _, l := range list {
+		agent := cmp.Or(l.Agent, "claude")
+		if (agent != "claude" && agent != "codex") || l.Source == "claude_desktop" || l.Source == "codex_app" {
+			continue
+		}
+		names = append(names, l.Name)
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
+	if len(names) > 6 {
+		names = names[:6]
+	}
+	return cmp.Or(strings.Join(names, ", "), "—")
+}
+
+func formatLaunchFailure(f launch.Fail, lang i18n.Lang, asked, rawModel string, decl *ExecDecl, hints ...string) error {
+	ceilingSource, entryPoint := "", ""
+	if len(hints) > 0 {
+		ceilingSource = hints[0]
+	}
+	if len(hints) > 1 {
+		entryPoint = hints[1]
+	}
 	d := launchadapt.InspectFailure(f)
 	var launchers []string
 	if decl != nil && d.BlockReason == "readonly_unsupported" && d.Runtime == "codex" {
@@ -149,6 +186,7 @@ func formatLaunchFailure(f launch.Fail, lang i18n.Lang, asked, rawModel string, 
 	}
 	err := launchadapt.FormatFailureWithContext(f, assistantwire.LaunchFailureContext{
 		Lang: string(lang), Asked: asked, RawModel: rawModel, AgentLabel: KindName(d.Runtime), ReadonlyLaunchers: launchers,
+		CallerCeilingSource: ceilingSource, EntryPoint: entryPoint,
 	})
 	if d.Code == assistantwire.LaunchFailMachineUnavailable && d.BlockReason == "offline" {
 		return fmt.Errorf("%w: %s", apierr.ErrOffline, err.Error())
@@ -169,6 +207,9 @@ func (c *Component) PreflightTaskDraft(ctx context.Context, req LaunchResolveReq
 		return nil // a fixed task is checked by the caller after resolving its target
 	}
 	req.DraftFn, req.TaskDispatch = launchadapt.DraftFromTaskPlan, true
+	if req.EntryPoint == "" {
+		req.EntryPoint = "task_plan"
+	}
 	wire, _, err := c.ResolveLaunch(ctx, req)
 	if err != nil && req.Draft.Preset != "" {
 		_, pickErr := c.PickTierCandidate(ctx, req.Draft.Preset, TierFacts{
@@ -210,11 +251,14 @@ func IsEffortRefusal(err error) bool {
 }
 
 type LaunchResolveReq struct {
-	Draft          assistantwire.LaunchDraftInput
-	DraftFn        func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail]
-	Space          string
-	SpaceDefaults  *assistantwire.LaunchDefaultsInput
-	Caller         assistantwire.LaunchCallerInput
+	Draft         assistantwire.LaunchDraftInput
+	DraftFn       func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail]
+	Space         string
+	DirectionID   string // the direction lead the start is for, whose pin it follows (direction_pins.go)
+	SpaceDefaults *assistantwire.LaunchDefaultsInput
+	Caller        assistantwire.LaunchCallerInput
+	// EntryPoint names the dispatch tool for entry-specific refusal wording ("a2a_send", "agent_start", "task_plan").
+	EntryPoint     string
 	Keep           *TierKeep
 	TaskDispatch   bool `json:"-"`
 	DescribePreset bool
@@ -336,10 +380,16 @@ func (c *Component) hydrateExecDeclTarget(
 		al, ok := d.Alias(a)
 		return a != "" && a != "claude" && !proto.IsExternalLauncher(a) && (!ok || !slices.Contains(mr.Channels, al.Spec.Channel))
 	})
-	needLive := effHost != "" || wantModel != "" || wantRO || hasPreset || len(c.StoredLaunchers(ctx)) > 0 || missingAlias ||
+	// A start on the Antigravity companion reads the list for the companion's own launchers (resolveLaunch), a hidden
+	// one included, as HasAgyCompanion reads it.
+	unhidden := aliases
+	if companionHost(host) {
+		unhidden = append(slices.Clone(aliases), proto.HostAgy)
+	}
+	needLive := effHost != "" || companionHost(host) || wantModel != "" || wantRO || hasPreset || len(c.StoredLaunchers(ctx)) > 0 || missingAlias ||
 		slices.ContainsFunc(aliases, func(a string) bool { a = strings.TrimSpace(a); return a != "" && a != "claude" })
 	if exists && needLive {
-		lctx, cancel := context.WithTimeout(WithLauncherStartRead(WithUnhidden(ctx, aliases...)), c.host.AgentStartListTimeout())
+		lctx, cancel := context.WithTimeout(WithLauncherStartRead(WithUnhidden(ctx, unhidden...)), c.host.AgentStartListTimeout())
 		res, err := c.machineLauncherListing(lctx, machine, effHost)
 		if err == nil {
 			nodeLaunchers = res.Launchers
@@ -473,9 +523,48 @@ func (c *Component) managedAgy(ctx context.Context, machine, name string) bool {
 }
 
 func hasCompanionInList(list []proto.Launcher) bool {
-	return slices.ContainsFunc(list, func(l proto.Launcher) bool {
-		return compat.Source(l.Source) == proto.HostAgy && l.Agent == "agy"
-	})
+	return slices.ContainsFunc(list, companionLauncher)
+}
+
+// companionLauncher: l is one of the Antigravity companion's own launchers (source agy, agent agy).
+func companionLauncher(l proto.Launcher) bool {
+	return compat.Source(l.Source) == proto.HostAgy && l.Agent == "agy"
+}
+
+// companionHost: a start's host names the Antigravity companion, as launch.ParseHost reads it ("agy" or "companion").
+func companionHost(host string) bool {
+	host = strings.TrimSpace(host)
+	return strings.EqualFold(host, proto.HostAgy) || strings.EqualFold(host, "companion")
+}
+
+// companionLauncherIn is the launcher a start that names the Antigravity companion as its host, and no launcher, runs
+// on machine (its name for messages): the companion's own one in list. None, or several to choose from, is refused,
+// naming them, before anything starts (#30253).
+func companionLauncherIn(machine string, list []proto.Launcher) (string, error) {
+	var names []string
+	for _, l := range list {
+		if companionLauncher(l) && !slices.Contains(names, l.Name) {
+			names = append(names, l.Name)
+		}
+	}
+	switch len(names) {
+	case 1:
+		return names[0], nil
+	case 0:
+		return "", i18n.Err("assistant-tasks.launcher_companion_none", i18n.Args{"machine": machine})
+	}
+	return "", i18n.Err("assistant-tasks.launcher_companion_several", i18n.Args{"machine": machine, "launchers": strings.Join(names, ", ")})
+}
+
+// CheckHostLauncher refuses a start that names the companion for a launcher that does not start the Antigravity CLI:
+// the companion runs nothing else. An agent the hub could not tell ("") is the node's to judge.
+func CheckHostLauncher(params map[string]any, fit StartAgent) error {
+	if host, _ := params["host"].(string); host != proto.HostAgy || fit.Agent == "" || fit.Agent == "agy" {
+		return nil
+	}
+	launcher, _ := params["launcher"].(string)
+	return fmt.Errorf("host agy (the Antigravity companion) runs only the Antigravity CLI, and launcher %s runs %s: "+
+		"leave host out or pick an agy launcher", launcher, KindName(fit.Agent))
 }
 
 func (c *Component) HasAgyCompanion(ctx context.Context, machine string) bool {
@@ -521,6 +610,37 @@ func (c *Component) resolvedStartAgent(ctx context.Context, machine string, list
 
 // ResolveLaunch is the single unified server-side pipeline: draftFrom<entry> -> launch.Resolve -> ResolvedLaunchWire.
 func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+	allowTierEffortFallback := req.TaskDispatch && strings.TrimSpace(req.Draft.Launcher) == "" &&
+		strings.TrimSpace(req.Draft.Runtime) == "" && strings.TrimSpace(req.Draft.Channel) == "" &&
+		strings.TrimSpace(req.Draft.Model) == "" && strings.TrimSpace(req.Draft.Effort) == ""
+	var rejected map[int]string
+	var refusals []error
+	for {
+		wire, pick, err := c.resolveLaunch(ctx, req, allowTierEffortFallback, rejected)
+		if err == nil || !allowTierEffortFallback {
+			return wire, pick, err
+		}
+		if !IsEffortRefusal(err) || pick == nil || pick.Bypass {
+			if len(refusals) > 0 && pick == nil {
+				return wire, pick, errors.Join(refusals...)
+			}
+			return wire, pick, err
+		}
+		if rejected == nil {
+			rejected = make(map[int]string, pick.Of)
+		}
+		if _, alreadyRejected := rejected[pick.Candidate]; alreadyRejected {
+			return wire, pick, errors.Join(refusals...)
+		}
+		refusals = append(refusals, err)
+		rejected[pick.Candidate] = err.Error()
+		if len(rejected) >= pick.Of {
+			return wire, pick, errors.Join(refusals...)
+		}
+	}
+}
+
+func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, allowTierEffortFallback bool, rejected map[int]string) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	lang, draftIn := cmp.Or(req.Lang, c.RequestCtxLang(ctx)), req.Draft
 	targetMachine, targetDev, hasTargetDev := strings.TrimSpace(draftIn.Machine), assistantwire.Device{}, false
 	if req.Target != nil && (targetMachine == "" || req.Target.ID == targetMachine || strings.EqualFold(req.Target.Name, targetMachine)) {
@@ -530,60 +650,33 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	} else if targetMachine == "" && req.AllowUnlistedMachine {
 		targetMachine, draftIn.Machine = "_", "_"
 	}
-	var spaceDefs assistantwire.LaunchDefaultsInput
-	if req.SpaceDefaults != nil {
-		spaceDefs = *req.SpaceDefaults
-	} else if req.Space != "" {
-		spaceDefs = c.host.SpaceDispatchDefaults(ctx, req.Space)
+	sel, err := c.selectLaunch(ctx, &req, draftIn, targetMachine, rejected)
+	if err != nil {
+		return assistantwire.ResolvedLaunchWire{}, nil, err
 	}
-	rolesEnabled := !personStart(ctx) && !req.KeepLegacyDefaults && c.collaborationRolesEnabled(ctx)
-	var modelDefs assistantwire.LaunchDefaultsInput
-	if !rolesEnabled {
-		modelDefs = c.modelStartDefaults(ctx, req.SkipModelDefaults)
-	}
+	draftIn, spaceDefs, modelDefs, rolesEnabled := sel.draft, sel.spaceDefs, sel.modelDefs, sel.rolesEnabled
+	pick, presetInput, requestedPreset := sel.pick, sel.presetInput, sel.requestedPreset
 
-	var pick *TierPick
-	var presetInput *assistantwire.LaunchPresetInput
-	requestedPreset := draftIn.Preset
-	useDefaultRole := rolesEnabled && strings.TrimSpace(requestedPreset) == ""
-	if requestedPreset != "" || useDefaultRole {
-		facts := TierFacts{
-			Machine: targetMachine, Launcher: strings.TrimSpace(draftIn.Launcher), Model: strings.TrimSpace(draftIn.Model), Keep: req.Keep, TaskDispatch: req.TaskDispatch,
-			effectiveDefault: useDefaultRole, legacyLaunch: !rolesEnabled,
-			runtimeOverride: strings.TrimSpace(draftIn.Runtime), channelOverride: strings.TrimSpace(draftIn.Channel),
+	// A read-only collaboration role is a hard constraint, not a preference: it holds even when the caller names
+	// another launcher for the role. An explicit write request is refused before anything starts; otherwise the
+	// start is locked to the read-only capability instead of trusting a prompt.
+	roleReadonly := (req.TaskDispatch || req.DescribePreset) && pick != nil && pick.Name != "" && pick.Tier.Readonly
+	if roleReadonly {
+		if request := WriteIntent(draftIn.Capability, draftIn.LegacyPermissionMode, draftIn.PlanThen); request != "" {
+			return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("assistant-model_profiles.err_role_readonly_write", i18n.Args{
+				"tier": i18n.Verbatim(pick.Name), "request": i18n.Verbatim(request),
+			})
 		}
-		if rolesEnabled && (useDefaultRole || req.retryDefaultRole) && !hasLaunchSelection(facts.Launcher, facts.runtimeOverride, facts.channelOverride) {
-			facts.Launcher = strings.TrimSpace(spaceDefs.Launcher)
-			facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(spaceDefs.Runtime), strings.TrimSpace(spaceDefs.Channel)
+		if !readonlyPermissionMode(pick.Tier.PermissionMode) {
+			return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("assistant-model_profiles.err_role_readonly_permission", i18n.Args{
+				"tier": pick.Name, "mode": pick.Tier.PermissionMode,
+			})
 		}
-		picked, err := c.PickTierCandidate(ctx, draftIn.Preset, facts)
-		if err != nil {
-			return assistantwire.ResolvedLaunchWire{}, nil, err
-		}
-		if picked.Name == "" || (picked.Bypass && !rolesEnabled) {
-			draftIn.Preset = ""
-		} else {
-			pick, draftIn.Preset = &picked, picked.Name
-			if useDefaultRole {
-				requestedPreset = picked.Name
-			}
-			if draftIn.Model != "" && picked.ResolvedModel != "" {
-				draftIn.Model = picked.ResolvedModel
-			}
-			if !picked.Bypass {
-				pi := launchadapt.BuildPresetInput(assistantwire.PresetMergeInput{
-					Name: picked.Name, Description: picked.description, Launcher: picked.Tier.Launcher, Model: picked.Tier.Model,
-					Effort: picked.Tier.Effort, Speed: picked.Tier.Speed, PermissionMode: picked.Tier.PermissionMode,
-					Host: picked.Tier.StartHost(), CallerModel: draftIn.Model, IgnorePermission: req.IgnorePresetPermission,
-				})
-				if rolesEnabled {
-					pi.Runtime, pi.Channel = picked.Tier.Runtime, picked.Tier.Channel
-				}
-				presetInput = &pi
-			}
+		draftIn.ReadonlyWork, draftIn.Capability, draftIn.LegacyPermissionMode, draftIn.PlanThen = true, "readonly", "plan", ""
+		if presetInput != nil {
+			presetInput.Capability = "readonly"
 		}
 	}
-
 	selLauncher, selModel, presetLauncher, presetPerm := strings.TrimSpace(draftIn.Launcher), strings.TrimSpace(draftIn.Model), "", ""
 	if presetInput != nil {
 		presetLauncher, presetPerm = strings.TrimSpace(presetInput.Launcher), presetInput.Capability
@@ -597,6 +690,19 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		return sl.Name == effLauncher && sl.Kind == "api" && !MessagesAPI(sl.API)
 	}) {
 		return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("assistant-models.err_api_as_launcher")
+	}
+
+	var swapNotes []assistantwire.LaunchSwapNoteInput
+	if hasTargetDev && presetInput == nil && req.Keep == nil && !req.KeepLegacyDefaults {
+		selected := agyAccountFromDraft(draftIn, cmp.Or(selLauncher, spaceDefs.Launcher, modelDefs.Launcher))
+		if pooled, model := c.pooledAgyLauncher(ctx, targetMachine, selected, cmp.Or(selModel, spaceDefs.Model, modelDefs.Model)); pooled != "" {
+			draftIn.Launcher, draftIn.Model, draftIn.Channel = pooled, model, ""
+			selLauncher, selModel = pooled, model
+			swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{
+				Kind: assistantwire.LaunchSwapNoteStandIn, From: selected, To: pooled,
+				Text: apierr.StartInstead(lang, "", textfmt.FirstNonEmpty(targetDev.Name, targetMachine), &proto.StartInstead{Launcher: selected}, proto.Session{Launcher: pooled, Model: model}),
+			})
+		}
 	}
 
 	var preloaded []assistantwire.Device
@@ -632,7 +738,6 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		wantRO, req.AllowUnlistedMachine, presetInput != nil, aliases,
 	)
 
-	var swapNotes []assistantwire.LaunchSwapNoteInput
 	targetName := textfmt.FirstNonEmpty(targetDev.Name, targetMachine)
 	if defDesktop := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher); !personStart(ctx) && selLauncher == "" && draftIn.Runtime == "" && draftIn.Channel == "" &&
 		defDesktop != "" && c.desktopAppProvider(ctx, LauncherProvider(defDesktop)) {
@@ -668,7 +773,7 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 				modelDefs.Launcher = list[i].Name
 			}
 		} else if !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == asked }) {
-			if req.RequireLauncher || strings.TrimSpace(draftIn.Pool) != "" {
+			if req.RequireLauncher || proto.IsAgyAccountLauncher(asked) || strings.TrimSpace(draftIn.Pool) != "" {
 				return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("apierr-apierr.launcher_missing", i18n.Args{"machine": targetName, "launcher": asked})
 			}
 			kind := c.launcherKindOn(ctx, targetMachine, asked)
@@ -698,8 +803,32 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteStandIn, From: asked, To: standIn, Text: apierr.StartInstead(lang, proto.EngineNames[effHost], targetName, &proto.StartInstead{Launcher: asked, Model: dropped}, proto.Session{Launcher: standIn})})
 		}
 	}
+	if companionHost(draftIn.Host) && targetMachine != "" && selLauncher == "" && strings.TrimSpace(req.Draft.Preset) == "" &&
+		!hasLaunchSelection(draftIn.Launcher, draftIn.Runtime, draftIn.Channel) {
+		// A start that names the Antigravity companion as its host and no launcher, runtime, channel or preset runs the
+		// companion's own launcher: a default of another kind (a Claude Code launcher, say) never runs on the companion,
+		// and a planned task with one failed only when it started (#30253). A default that starts agy stays.
+		defL, defKind := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher), ""
+		if i := slices.IndexFunc(list, func(l proto.Launcher) bool { return l.Name == defL }); i >= 0 {
+			defKind = snapshotRuntime(list[i])
+		} else if defL != "" {
+			defKind = c.launcherKindOn(ctx, targetMachine, defL)
+		}
+		if defKind != "agy" {
+			to, err := companionLauncherIn(targetName, list)
+			if err != nil {
+				return assistantwire.ResolvedLaunchWire{}, pick, err
+			}
+			// The default's model and effort are its own kind's; the space's capability still holds.
+			spaceDefs, modelDefs = assistantwire.LaunchDefaultsInput{Capability: spaceDefs.Capability}, assistantwire.LaunchDefaultsInput{Launcher: to}
+			if defL != "" {
+				swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteStandIn, From: defL, To: to,
+					Text: i18n.T(lang, "assistant-tasks.launcher_companion_default", i18n.Args{"launcher": defL, "machine": targetName, "to": to})})
+			}
+		}
+	}
 	strict := cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher)
-	if strict == "" && req.RequireLauncher {
+	if strict == "" && (req.RequireLauncher || proto.IsAgyAccountLauncher(cmp.Or(spaceDefs.Launcher, modelDefs.Launcher))) {
 		strict = cmp.Or(spaceDefs.Launcher, modelDefs.Launcher)
 	}
 	launcherPresent := func(mr proto.MachineReadiness, name string) bool {
@@ -756,6 +885,9 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	d.Channels = RunnableRuntimes(d.Channels, d.Runtimes)
 	caller := req.Caller
 	caller.Ceiling = cmp.Or(strings.TrimSpace(caller.Ceiling), "full")
+	if roleReadonly {
+		caller.Ceiling = "readonly"
+	}
 	caller.PromptReadonly = caller.PromptReadonly || hostRuntime
 	_, shellChannel := proto.ShellChannelLauncher(strings.TrimSpace(draftIn.Channel))
 	// FailClosedReadonly (G19) skips the Antigravity companion/managed prompt-only soft grant for the dispatch
@@ -790,8 +922,45 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		c.loadChannelModels(ctx, &d, targetMachine, wire.LegacyLauncher, wire.Channel, effHost) {
 		wire, rf = resolve()
 	}
+	var effortAdjusted bool
+	if allowTierEffortFallback && pick != nil && !pick.Bypass && presetInput != nil && rf != nil {
+		failure := launchadapt.InspectFailure(rf)
+		levels := failure.SupportedEfforts
+		tierDefault := presetInput.Effort != "" || spaceDefs.Effort == "" && modelDefs.Effort == ""
+		if failure.Code == assistantwire.LaunchFailEffortUnsupported && tierDefault &&
+			(len(levels) == 0 || slices.Equal(levels, []string{"none"})) {
+			presetInput.Effort = "none"
+			wire, rf = resolve()
+			effortAdjusted = rf == nil
+		}
+	}
 	if rf != nil {
-		return assistantwire.ResolvedLaunchWire{}, pick, formatLaunchFailure(rf, lang, draftIn.Launcher, draftIn.Model, &d)
+		return assistantwire.ResolvedLaunchWire{}, pick, formatLaunchFailure(rf, lang, draftIn.Launcher, draftIn.Model, &d, caller.CeilingSource, req.EntryPoint)
+	}
+	if dispatchcap.IsPlanCapability(draftIn.Capability) && !dispatchcap.PlanRuntimeSupported(wire.Runtime) {
+		launchers := planCapableLauncherNames(list)
+		return assistantwire.ResolvedLaunchWire{}, pick, &assistantwire.LaunchRefusalError{
+			Code: assistantwire.LaunchFailRuntimeUnavailable,
+			Message: i18n.T(lang, "assistant-tasks.plan_launcher_unsupported", i18n.Args{
+				"launcher": cmp.Or(wire.LegacyLauncher, wire.Runtime), "machine": targetName,
+				"agent": KindName(wire.Runtime), "launchers": launchers,
+			}),
+		}
+	}
+	if pick != nil && (effortAdjusted || len(rejected) > 0 || allowTierEffortFallback && !pick.Bypass && wire.Effort == "none" && wire.WireEffort == "") {
+		pick.Tier.Effort = wire.Effort
+		if pick.Args == nil {
+			pick.Args = make(map[string]any)
+		}
+		key := "assistant-execution.tier_effort_fallback"
+		if wire.Effort == "none" && wire.WireEffort == "" {
+			key = "assistant-execution.tier_effort_none"
+		}
+		pick.Args["effort_routing_note"] = i18n.T(lang, key, i18n.Args{
+			"launcher": i18n.Verbatim(cmp.Or(wire.LegacyLauncher, wire.Runtime)),
+			"model":    i18n.Verbatim(cmp.Or(wire.EffectiveModel(), "—")),
+			"effort":   i18n.Verbatim(cmp.Or(wire.Effort, "—")),
+		})
 	}
 	if !personStart(ctx) && !shellChannel && wire.Runtime == "agy" && wire.Host == "" {
 		name := cmp.Or(wire.LegacyLauncher, wire.Runtime)
@@ -817,12 +986,139 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	return wire, pick, nil
 }
 
+// launchSelection is what a start chose before any computer is looked at: its draft (with the preset it joins), the
+// space's or a direction pin's defaults, the agent.new defaults, and the tier pick with its preset input.
+type launchSelection struct {
+	draft                assistantwire.LaunchDraftInput
+	spaceDefs, modelDefs assistantwire.LaunchDefaultsInput
+	rolesEnabled         bool
+	pick                 *TierPick
+	presetInput          *assistantwire.LaunchPresetInput
+	requestedPreset      string
+}
+
+// launcher is the launcher the selection starts before a computer's stand-ins: the draft's own, else the tier pick's,
+// else the space's or the direction pin's, else the agent.new default; "" when none names one.
+func (s launchSelection) launcher() string {
+	sel := strings.TrimSpace(s.draft.Launcher)
+	if sel == "" && s.presetInput != nil {
+		sel = strings.TrimSpace(s.presetInput.Launcher)
+	}
+	return cmp.Or(sel, strings.TrimSpace(s.spaceDefs.Launcher), strings.TrimSpace(s.modelDefs.Launcher))
+}
+
+// selectLaunch is the first step of resolveLaunch, which TaskStartLauncher shares so the two judge a start the same
+// way: own launcher, then the tier pick (the start's own tier, or under collaboration roles the default role), then a
+// direction pin or the space's defaults, then the profile's balanced pool, then agent.new. A direction pin sets
+// req.KeepLegacyDefaults and req.RequireLauncher for the rest of the resolve.
+func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, draftIn assistantwire.LaunchDraftInput, targetMachine string, rejected map[int]string) (launchSelection, error) {
+	var spaceDefs assistantwire.LaunchDefaultsInput
+	if req.SpaceDefaults != nil {
+		spaceDefs = *req.SpaceDefaults
+	} else if req.Space != "" {
+		spaceDefs = c.host.SpaceDispatchDefaults(ctx, req.Space)
+	}
+	// A direction lead's pin goes ahead of the space's and the model defaults for a start that chose no launcher, model,
+	// runtime, channel or preset itself (direction_pins.go). Without a pin nothing here changes.
+	pinned := false
+	if req.DirectionID != "" && !req.SkipModelDefaults {
+		chose := false
+		for _, v := range []string{draftIn.Preset, draftIn.Launcher, draftIn.Model, draftIn.Runtime, draftIn.Channel} {
+			chose = chose || strings.TrimSpace(v) != ""
+		}
+		if l, model, effort, ok := c.DirectionPinLauncher(ctx, req.DirectionID); ok && !chose {
+			spaceDefs.Launcher, spaceDefs.Model, spaceDefs.Effort, spaceDefs.Speed = l, model, effort, ""
+			spaceDefs.Runtime, spaceDefs.Channel = "", ""
+			req.KeepLegacyDefaults, req.RequireLauncher, pinned = true, true, true
+		}
+	}
+	rolesEnabled := !personStart(ctx) && !req.KeepLegacyDefaults && c.collaborationRolesEnabled(ctx)
+	var modelDefs assistantwire.LaunchDefaultsInput
+	if !rolesEnabled {
+		modelDefs = c.modelStartDefaults(ctx, req.SkipModelDefaults)
+	}
+	if pinned { // the agent.new default's model and effort are another launcher's
+		modelDefs.Model, modelDefs.Effort = "", ""
+	}
+	if !rolesEnabled && !pinned {
+		// A start that chose nothing itself joins the profile's balanced pool, when it has one (balanced_default_tier.go);
+		// a direction lead's pin comes first.
+		if tier := c.autoBalancedPreset(ctx, *req, draftIn, spaceDefs); tier != "" {
+			draftIn.Preset = tier
+		}
+	}
+
+	var pick *TierPick
+	var presetInput *assistantwire.LaunchPresetInput
+	requestedPreset := draftIn.Preset
+	useDefaultRole := rolesEnabled && strings.TrimSpace(requestedPreset) == ""
+	if requestedPreset != "" || useDefaultRole {
+		facts := TierFacts{
+			Machine: targetMachine, Launcher: strings.TrimSpace(draftIn.Launcher), Model: strings.TrimSpace(draftIn.Model), Keep: req.Keep, TaskDispatch: req.TaskDispatch,
+			effectiveDefault: useDefaultRole, legacyLaunch: !rolesEnabled,
+			runtimeOverride: strings.TrimSpace(draftIn.Runtime), channelOverride: strings.TrimSpace(draftIn.Channel),
+			effortRejected: rejected,
+		}
+		if rolesEnabled && (useDefaultRole || req.retryDefaultRole) && !hasLaunchSelection(facts.Launcher, facts.runtimeOverride, facts.channelOverride) {
+			facts.Launcher = strings.TrimSpace(spaceDefs.Launcher)
+			facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(spaceDefs.Runtime), strings.TrimSpace(spaceDefs.Channel)
+		}
+		picked, err := c.PickTierCandidate(ctx, draftIn.Preset, facts)
+		if err != nil {
+			return launchSelection{}, err
+		}
+		if picked.Name == "" || (picked.Bypass && !rolesEnabled) {
+			draftIn.Preset = ""
+		} else {
+			pick, draftIn.Preset = &picked, picked.Name
+			if useDefaultRole {
+				requestedPreset = picked.Name
+			}
+			if draftIn.Model != "" && picked.ResolvedModel != "" {
+				draftIn.Model = picked.ResolvedModel
+			}
+			if !picked.Bypass {
+				pi := launchadapt.BuildPresetInput(assistantwire.PresetMergeInput{
+					Name: picked.Name, Description: picked.description, Launcher: picked.Tier.Launcher, Model: picked.Tier.Model,
+					Effort: picked.Tier.Effort, Speed: picked.Tier.Speed, PermissionMode: picked.Tier.PermissionMode,
+					Host: picked.Tier.StartHost(), CallerModel: draftIn.Model, IgnorePermission: req.IgnorePresetPermission,
+				})
+				if rolesEnabled {
+					pi.Runtime, pi.Channel = picked.Tier.Runtime, picked.Tier.Channel
+				}
+				presetInput = &pi
+			}
+		}
+	}
+	return launchSelection{draft: draftIn, spaceDefs: spaceDefs, modelDefs: modelDefs, rolesEnabled: rolesEnabled,
+		pick: pick, presetInput: presetInput, requestedPreset: requestedPreset}, nil
+}
+
+// TaskStartLauncher is the launcher a queued task would start on machine, judged by the same selection ResolveLaunch
+// starts it with (selectLaunch), before that computer's stand-ins: placement's fallback must judge this launcher, or a
+// task that follows a direction pin, its space's default or the balanced pool gets recommended a computer without it.
+// req is the task's dispatch request without a target; a selection that names no launcher is the agent.new default.
+func (c *Component) TaskStartLauncher(ctx context.Context, req LaunchResolveReq, machine string) (string, error) {
+	if own := strings.TrimSpace(req.Draft.Launcher); own != "" {
+		return own, nil // the selection's first step, without rolling a tier pick it would bypass
+	}
+	req.TaskDispatch, req.Target = true, nil
+	draft := req.Draft
+	draft.Machine = machine
+	sel, err := c.selectLaunch(ctx, &req, draft, machine, nil)
+	if err != nil {
+		return "", err
+	}
+	return c.StartLauncher(ctx, sel.launcher()), nil
+}
+
 // FitTaskLaunch rechecks launch compatibility on the destination after placement reroutes a task.
 func (c *Component) FitTaskLaunch(ctx context.Context, req LaunchResolveReq, priorDefault string, explicitLauncher bool, params map[string]any) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	str := func(k string) string { v, _ := params[k].(string); return strings.TrimSpace(v) }
 	req.Draft.Workdir = cmp.Or(req.Draft.Workdir, str("cwd"))
 	req.Draft.Host = cmp.Or(req.Draft.Host, str("host"))
 	req.DraftFn, req.TaskDispatch, req.FailClosedReadonly = launchadapt.DraftFromTaskPlan, true, true
+	req.EntryPoint = cmp.Or(req.EntryPoint, "task_plan")
 	req.Caller = assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"}
 	req.RequireLauncher = req.Draft.Pool != "" || params["require_launcher"] == true
 	repick := priorDefault != "" && c.collaborationRolesEnabled(ctx)

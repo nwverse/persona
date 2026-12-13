@@ -126,7 +126,7 @@ func (n *Node) runtimeWorkerBoundToSession(h *runtimeConn, session string) bool 
 	if h == nil || !h.assistant() || session == "" {
 		return false
 	}
-	if isGuest, _, _, tools, _ := n.guestSessionInfo(session, ""); isGuest {
+	if isGuest, _, kind, tools, _ := n.guestSessionInfo(session, ""); isGuest {
 		if !runtimeSessionID(session) {
 			return false
 		}
@@ -138,7 +138,7 @@ func (n *Node) runtimeWorkerBoundToSession(h *runtimeConn, session string) bool 
 		if known && owner != h {
 			return false
 		}
-		if checkGuestTools(tools) == nil {
+		if checkGuestToolsForKind(kind, tools) == nil {
 			return owner == h && n.runtimeSupportsGuest(h)
 		}
 		return true
@@ -557,7 +557,7 @@ type assistantPrepareState struct {
 	connectors        []string
 	workGuide         bool
 	workGuideFeatures nodeproto.WorkGuideFeatures
-	settingsV2        bool
+	settingsSkill     bool
 	clis              map[string]string // command name → connector id
 	mcpMounts         assistantwire.AssistantMCPMounts
 	// trackKind is the kind of the directory's track as the manager last said it (assistant.prepare track_kind):
@@ -567,6 +567,8 @@ type assistantPrepareState struct {
 	// said them (assistant.prepare categories): its processes' PERSONA_CATEGORIES when categoriesKnown is true.
 	categories      string
 	categoriesKnown bool
+	// direct: the manager's direct prompt profile for this directory (assistant.prepare prompt_profile, direct_prompt.go).
+	direct bool
 }
 
 // assistantPrepareDir gives prepare and running sessions the same key, including symlinked data directories.
@@ -623,8 +625,8 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: not connected", 0)
 				}
 				var res proto.ToolResult
-				isGuest, _, _, guestTools, _ := n.guestSessionInfo(auth.sessionID, n.mcpCallerCwd(c, auth.sessionID))
-				if isGuest && (checkGuestTools(guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
+				isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(auth.sessionID, n.mcpCallerCwd(c, auth.sessionID))
+				if isGuest && (checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
 					return toolVisibilityDenied()
 				}
 				mcpSID := auth.sessionID
@@ -672,7 +674,11 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				}
 			} else if session == "" && c != nil {
 				if pid, err := peerPID(c); err == nil {
-					session, _ = n.runtimeAgentCaller(lineage(pid, parentPID), req, "")
+					line := lineage(pid, parentPID)
+					var inRuntime bool
+					if session, inRuntime = n.runtimeAgentCaller(line, req, ""); !inRuntime {
+						session = n.runtimeClaudeCaller(line)
+					}
 				}
 			}
 		}
@@ -684,9 +690,9 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				return toolVisibilityDenied()
 			}
 			var res proto.ToolResult
-			isGuest, _, _, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
+			isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
 			paneGuest := !isAsstCaller && req.SessionID == "" && req.Pane != "" && session == n.paneCaller(req.Pane)
-			if isGuest && ((!isAsstCaller && !paneGuest) || checkGuestTools(guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
+			if isGuest && ((!isAsstCaller && !paneGuest) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
 				return toolVisibilityDenied()
 			}
 			mcpSID := session
@@ -695,6 +701,9 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 			params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 				"assistant": assistant, "guest": isGuest}
+			if assistantwire.IsResourceLaneTool(req.Name) {
+				params["verified_lane_caller"] = true
+			}
 			if req.Name == assistantwire.ExpandEventTool {
 				params["verified_event_caller"] = true
 			}
@@ -831,8 +840,8 @@ func (n *Node) a2aAgentCallerCtx(ctx context.Context, pid int, parent func(int) 
 	// and sourcePermission attributes permissions to the nearest live Claude PID.
 	for _, ancestor := range line {
 		if c, ok := n.liveClaudeForPID(ancestor); ok {
-			if (claimed == "" || claimed == c.SessionID) && !n.isAssistantSession(c.SessionID) {
-				return c.SessionID
+			if id, ok := n.claudeCallerSession(c, parent); ok && (claimed == "" || claimed == id || claimed == c.SessionID) {
+				return id
 			}
 			return ""
 		}
@@ -848,6 +857,33 @@ func (n *Node) a2aAgentCallerCtx(ctx context.Context, pid int, parent func(int) 
 	if req.Pane != "" {
 		if id := n.paneCaller(req.Pane); id != "" && (claimed == "" || claimed == id) && !n.isAssistantSession(id) && n.paneMatchesHostProcesses(ctx, req.Pane, line) {
 			return id
+		}
+	}
+	return ""
+}
+
+// claudeCallerSession is the session live claude c calls as: its T3 Code thread (t3codeThreadOf), which Persona lists
+// and whose A2A tasks, to-dos and cards these are, else its own Claude session. Nothing the caller says picks it. ok is
+// false for an assistant conversation either way: its authority comes only from assistantCaller.
+func (n *Node) claudeCallerSession(c claudeProc, parent func(int) (int, error)) (string, bool) {
+	if n.isAssistantSession(c.SessionID) {
+		return "", false
+	}
+	if t := n.t3codeThreadOf(c, parent); t != "" {
+		return t, !n.isAssistantSession(t) && !n.runtimeAssistant(t)
+	}
+	return c.SessionID, true
+}
+
+// runtimeClaudeCaller is the T3 Code thread whose claude is the nearest one above an Agent tool's caller in line; ""
+// otherwise: the Agent tools need a session Persona lists, and a Claude session alone is none.
+func (n *Node) runtimeClaudeCaller(line []int) string {
+	for _, pid := range line {
+		if c, ok := n.liveClaudeForPID(pid); ok {
+			if id, ok := n.claudeCallerSession(c, parentPID); ok && id != c.SessionID {
+				return id
+			}
+			return ""
 		}
 	}
 	return ""
@@ -1215,7 +1251,7 @@ func (n *Node) skillSelection(cwd string) assistantskills.Selection {
 		state.workGuide = assistantskills.WorkGuideInstalled(filepath.Join(cwd, ".claude", "skills"))
 	}
 	return assistantskills.Selection{Connectors: slices.Clone(state.connectors), WorkGuide: state.workGuide,
-		WorkGuideFeatures: state.workGuideFeatures, SettingsV2: state.settingsV2}
+		WorkGuideFeatures: state.workGuideFeatures, SettingsSkill: state.settingsSkill}
 }
 
 // syncRuntimeSkillDir refreshes one runtime's native skills when an Assistant starts.

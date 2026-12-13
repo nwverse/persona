@@ -57,9 +57,12 @@ import (
 //   - It reads what a live thread waits on, so a thread that asks shows as Needs you, and raises its questions as cards.
 //     A card's answer, and a stop, in a thread above the ceiling of the bridge's session go with a full-access session
 //     signed in for that answer or stop and revoked after (t3codebridge_questions.go).
+//   - It lists each thread's queued messages, held ones included, on its row, and sends them now from the phone: a
+//     running turn is interrupted without stop, a held queue is taken out and sent again in order (t3codebridge_queue.go).
 //   - A thread on a Claude provider runs Claude Code through its SDK, so its conversation is a Claude transcript on this
 //     machine: its row names that transcript, read from the server's state database beside its state, so the thread is
-//     listed once and a message to the transcript goes to the thread (t3codebridge_transcripts.go).
+//     listed once and a message to the transcript goes to the thread (t3codebridge_transcripts.go). A thread on a Codex
+//     provider names its Codex thread the same way (codex_thread), so it is not listed again as Codex history.
 //
 // What T3 Code does not let the bridge do stays in T3 Code: approvals (its MCP tools cannot answer one), rewinds,
 // worktree management and changing a running thread's mode or effort.
@@ -408,7 +411,7 @@ type t3codeBridge struct {
 	// settings is the server's settings file, where T3 Code keeps its default model for all projects
 	// (t3codeAllProjectsDefault); "" when not known.
 	settings string
-	// stateDB is the server's state database, where T3 Code keeps the Claude session each thread runs
+	// stateDB is the server's state database, where T3 Code keeps the Claude session or Codex thread each thread runs
 	// (t3codeClaudeSessions); "" when not known. claude is what was read from it, used by refresh only.
 	stateDB string
 	claude  t3codeClaudeRead
@@ -424,6 +427,7 @@ type t3codeBridge struct {
 	asks     map[string]*t3codeAsk         // "<thread id>/<request id>" -> a question's card (t3codebridge_questions.go)
 	waiting  map[string]*t3codeWaiting     // Persona session_id -> a start with no first message (t3codebridge_waiting.go)
 	efforts  map[string]*t3codeEffort      // T3 thread id -> the thinking effort Persona started it with (t3codebridge_modes.go)
+	queues   map[string]t3codeQueueSeen    // T3 thread id -> its queued messages as last read (t3codebridge_queue.go)
 	pushed   string                        // last marshalled sessions list
 	// waitFile keeps the started waiting sessions across a restart of the bridge or the node (t3code-waiting.json
 	// beside the runtime socket; "" keeps none). keepMu orders its writes and guards kept, what was last written or read,
@@ -437,7 +441,8 @@ type t3codeBridge struct {
 	// the bridge's ceiling get no card (t3codebridge_questions.go). Guarded by mu.
 	fullAccessDownUntil time.Time
 
-	firstMu sync.Mutex // one first message to a waiting session at a time (t3codebridge_waiting.go)
+	firstMu     sync.Mutex             // one first message to a waiting session at a time (t3codebridge_waiting.go)
+	threadLocks map[string]*sync.Mutex // per-thread lock for sendNow / send / interrupt ordering (t3codebridge_queue.go)
 }
 
 // t3codeProject is a project as t3_project_list answers it (the fields the bridge reads).
@@ -476,16 +481,18 @@ type t3codeThreadListed struct {
 
 func newT3CodeBridge(mcp *t3codeMCP, conn net.Conn, logf func(string, ...any)) *t3codeBridge {
 	return &t3codeBridge{
-		mcp:      mcp,
-		conn:     conn,
-		logf:     logf,
-		wake:     make(chan struct{}, 1),
-		threadOf: map[string]string{},
-		projects: map[string]t3codeProject{},
-		threads:  map[string]t3codeThreadListed{},
-		asks:     map[string]*t3codeAsk{},
-		waiting:  map[string]*t3codeWaiting{},
-		efforts:  map[string]*t3codeEffort{},
+		mcp:         mcp,
+		conn:        conn,
+		logf:        logf,
+		wake:        make(chan struct{}, 1),
+		threadOf:    map[string]string{},
+		projects:    map[string]t3codeProject{},
+		threads:     map[string]t3codeThreadListed{},
+		asks:        map[string]*t3codeAsk{},
+		waiting:     map[string]*t3codeWaiting{},
+		efforts:     map[string]*t3codeEffort{},
+		queues:      map[string]t3codeQueueSeen{},
+		threadLocks: map[string]*sync.Mutex{},
 	}
 }
 
@@ -509,7 +516,8 @@ func (b *t3codeBridge) run(ctx context.Context, version string) error {
 		"agent":    "codex",
 		"version":  version,
 		"instance": newUUID(),
-		"caps":     map[string]any{"send": true, "steer": true, "interrupt": true, "start": true, "close": true, "rename": true},
+		"caps": map[string]any{"send": true, "steer": true, "interrupt": true, "start": true, "close": true, "rename": true,
+			"queue_send_now": true}, // its threads' queued messages, sent now (t3codebridge_queue.go)
 	}
 	if err := b.peer.Call(ctx, "runtime.hello", hello, nil); err != nil {
 		return fmt.Errorf("hello: %w", err)
@@ -547,6 +555,7 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 		return err
 	}
 	b.readPending(ctx, threads)
+	b.readQueues(ctx, threads)
 	claude := b.claudeSessions(ctx, threads)
 	defer b.syncQuestions(ctx, threads)
 	threadOf := map[string]string{}
@@ -567,6 +576,11 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 			if len(c.earlier) > 0 { // …and was the earlier ones' before (#26214)
 				row["earlier_transcripts"] = c.earlier
 			}
+		} else if c.codex != "" { // …or that Codex thread (runtimecodex.go)
+			row["codex_thread"] = c.codex
+		}
+		if q := b.queues[th.ThreadID].texts; len(q) > 0 { // T3 Code's queue: messages that wait for a turn (t3codebridge_queue.go)
+			row["queued"] = q
 		}
 		if own := opened[th.ThreadID]; own != "" { // its first message went to a waiting session: it goes on under that id
 			row["session_id"], sid = own, own

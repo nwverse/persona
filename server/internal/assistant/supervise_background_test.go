@@ -690,8 +690,11 @@ func TestExistingBackgroundStaysBuiltIn(t *testing.T) {
 	if !slices.Contains(keptSessions(cfg, nil, nil, nil, nil, nil), SessionRef{MachineID: "server", SessionID: "bg1"}) {
 		t.Fatal("the background supervisor is not kept listed")
 	}
-	if _, err := s.setArchived(ctx, "server", "bg1", true, titleByUser); !errors.Is(err, errArchiveBackground) {
-		t.Fatalf("archiving the background supervisor: %v", err)
+	if changed, err := s.setArchived(ctx, "server", "bg1", true, titleByUser); !errors.Is(err, errArchiveBackground) || changed || s.isArchived("bg1") {
+		t.Fatalf("archiving the background supervisor: changed=%t err=%v", changed, err)
+	}
+	if changed, err := s.setArchived(ctx, "box", "s1", true, titleByUser); err == nil || changed || s.isArchived("s1") {
+		t.Fatalf("archiving without a store: changed=%t err=%v", changed, err)
 	}
 	raw, _ := json.Marshal([]string{"bg1"})
 	if _, err := s.setLeaders(ctx, raw); err == nil || !strings.Contains(err.Error(), "background supervisor") {
@@ -1002,7 +1005,7 @@ func TestAsksOfMainSupervisedTasksUseMainLadder(t *testing.T) {
 	if _, ok := e.s.routedTo("ix1", "lead1", false); ok {
 		t.Fatal("a leader may answer a card of a task that is not its own")
 	}
-	res, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "要推到远端分支，需要你同意", "recommend": "允许"})
+	res, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": e.todo.ID, "reason": "要推到远端分支，需要你同意", "recommend": "允许"})
 	if err != nil || !strings.Contains(res, "1 card(s)") {
 		t.Fatalf("escalate: %s %v", res, err)
 	}
@@ -1099,9 +1102,7 @@ func TestBackgroundSupervisorModelPurpose(t *testing.T) {
 	}
 	// The catalog lists it once, after the other built-in uses but the two meeting purposes (#5806, #7980), as the one
 	// read by its own id: an app that still asks for it apart finds it listed and draws one row.
-	var catalog struct {
-		Purposes []models.ModelPurpose `json:"purposes"`
-	}
+	var catalog struct{ Purposes []models.ModelPurpose }
 	if r := modelRequest(s, "GET", "", ""); r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &catalog) != nil {
 		t.Fatalf("catalog: %d %s", r.Code, r.Body.String())
 	}
@@ -1109,7 +1110,9 @@ func TestBackgroundSupervisorModelPurpose(t *testing.T) {
 	if len(listed) != 1 || catalog.Purposes[len(catalog.Purposes)-6].ID != models.PurposeSupervise || catalog.Purposes[len(catalog.Purposes)-5].ID != purposeMeetingRoom {
 		t.Fatalf("the catalog's rows for it: %+v", listed)
 	}
-	if own := purposeOf(t, s, models.PurposeSupervise); !reflect.DeepEqual(listed[0], own) || own.Description == "" || own.Launch != "headless" {
+	own := purposeOf(t, s, models.PurposeSupervise)
+	own.Inheritance = nil // Compare the legacy fields shared by the catalog and detail.
+	if !reflect.DeepEqual(listed[0], own) || own.Description == "" || own.Launch != "headless" {
 		t.Fatalf("listed %+v, by its id %+v", listed[0], own)
 	}
 }
@@ -1117,7 +1120,10 @@ func TestBackgroundSupervisorModelPurpose(t *testing.T) {
 // A Persona-managed provider only the background supervisor runs on is not deleted underneath it: 409 with the
 // "still used" error naming the use, in the request's language, and nothing changed (#5806).
 func TestProviderOfBackgroundSupervisorIsNotDeleted(t *testing.T) {
-	s, _, _ := modelService(t)
+	s, f, _ := modelService(t)
+	f.mu.Lock()
+	f.launcherList = []proto.Launcher{{Name: "claude", Source: "builtin"}}
+	f.mu.Unlock()
 	ctx := context.Background()
 	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "supervise-only"}}, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "unused"}})
 	if uses, err := s.models().ProviderModelUses(ctx, "launcher.supervise-only"); err != nil || len(uses) != 0 {

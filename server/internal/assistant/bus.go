@@ -20,8 +20,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/navprefs/navprefshttp"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -220,11 +222,12 @@ func NewBusHub(o BusOptions) *BusHub {
 					if event == devicewire.EventConfig {
 						if svc := b.service(); svc != nil {
 							svc.invalidateDevicesList()
+							svc.ownershipMayHaveChanged()
 						}
 					}
 					return // the computers' (devices.go), in the order they came
 				}
-				if o.Extensions != nil && o.Extensions.Event(event, params) {
+				if ext := b.opts.Extensions; ext != nil && ext.Event(event, params) {
 					return // the extensions' (extensions.go)
 				}
 				b.queueEventFrom(conn, event, params)
@@ -250,20 +253,19 @@ func NewBusHub(o BusOptions) *BusHub {
 	}
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
-		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, devicewire.CapabilityTerminalOutput)
+		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
-		var pages *views.Component // nil before the assistant is made: the pages are offered anyway (views/pages_ui.go)
-		var features []string
-		if svc != nil {
-			pages = svc.viewsComp()
-			features = svc.moduleFeatures()
-		}
 		caps := withHealth(withRecording(withPools(slices.Clone(capabilities), svc), svc), svc)
-		if svc != nil && svc.uiPlacementsStore() != nil {
-			caps = append(caps, assistantwire.CapabilityUIPlacementsV1)
+		if svc == nil {
+			return views.WithPages(caps, id, nil), nil
 		}
-		return views.WithPages(caps, id, pages), features
+		caps = navprefshttp.WithSidebarVisibility(caps, svc.store())
+		if svc.uiPlacementsStore() != nil {
+			caps = append(caps, assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1)
+		}
+		return views.WithPages(caps, id, svc.viewsComp()), svc.moduleFeatures()
 	})
 	return b
 }
@@ -410,6 +412,9 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 		}
 	}
 	b.markHelloed()
+	if svc != nil {
+		svc.ownershipMayHaveChanged() // a reconnect's hello carries the machines; the hub sends no devices.config for them
+	}
 	// The outbox waits until what follows has reported the manager's state on this connection (its extensions, its
 	// cards): a card's push needs the card, an extension's live update the extension (outbox.go).
 	reported := b.newReport()
@@ -684,13 +689,48 @@ func (b *BusHub) Snapshot(ctx context.Context, s Snapshot) (SnapshotResult, erro
 // codedError is an error that came over the bus with a code: its message as the hub wrote it, its kind as the
 // assistant's code checks it (errors.Is).
 type codedError struct {
-	msg  string
-	code string // the hub's (assistantwire.Code…)
-	kind error
+	msg    string
+	code   string // the hub's (assistantwire.Code…)
+	reason string // the refusal's data reason, if any (devicewire.RefusalOtherManager)
+	kind   error
 }
 
 func (e *codedError) Error() string { return e.msg }
 func (e *codedError) Unwrap() error { return e.kind }
+
+// RefusalCode names a refusal that stays until something changes (conversationhistory.ClassifyReadFailure): a machine
+// another manager owns. Any other coded error is "".
+func (e *codedError) RefusalCode() string {
+	if e.code == assistantwire.CodeNoDevice && e.reason == devicewire.RefusalOtherManager {
+		return e.reason
+	}
+	return ""
+}
+
+// ownershipMayHaveChanged: the hub's machine config, this manager's own machines or a new hello may have moved a machine
+// to this manager. The search index then reads again, once, what such a machine refused while another manager had it.
+// It runs on its own goroutine: the hello it reads may still be on its way.
+func (s *Service) ownershipMayHaveChanged() {
+	search := s.search.Load()
+	if search == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(s.runCtx(), bus.HelloTimeout)
+		defer cancel()
+		var hello []string
+		var helloRead bool
+		search.RetryOwnershipRefusals(func(machine string) bool {
+			if s.devs != nil && s.devs.Has(machine) {
+				return true
+			}
+			if !helloRead {
+				hello, helloRead = s.hello(ctx).Assistant.Machines, true
+			}
+			return slices.Contains(hello, machine)
+		})
+	}()
+}
 
 // busError gives the hub's coded errors back their kind: a machine the hub does not have, one that is offline, a
 // node link that dropped, a stale snapshot. Other errors (a node's own coded refusal among
@@ -713,7 +753,13 @@ func busError(err error) error {
 	default:
 		return err
 	}
-	return &codedError{msg: re.Message, code: re.Code, kind: kind}
+	var data struct {
+		Reason string `json:"reason"`
+	}
+	if len(re.Data) > 0 {
+		_ = json.Unmarshal(re.Data, &data)
+	}
+	return &codedError{msg: re.Message, code: re.Code, reason: data.Reason, kind: kind}
 }
 
 // answer is request with the hub's coded errors given back their code: an answer the assistant could not give because
@@ -772,6 +818,10 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return nil
 	}
 	switch method {
+	case assistantwire.MethodAppointmentsAvailability, assistantwire.MethodAppointmentsBook,
+		assistantwire.MethodAppointmentsCancel, assistantwire.MethodAppointmentsFinish,
+		assistantwire.MethodAppointmentsRing, assistantwire.MethodAppointmentsStatus:
+		return appointmentHost{s}.request(ctx, method, params)
 	case assistantwire.MethodChangelogSummary:
 		return handleBusRequest(ctx, assistantwire.ChangelogSummaryMethod, decode, s.summarizeChangelog)
 	case assistantwire.MethodSettingsCopyTarget:
@@ -954,7 +1004,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	case assistantwire.MethodHealthDeep:
 		return handleBusRequest(ctx, assistantwire.HealthDeepMethod, decode,
 			func(ctx context.Context, _ buswire.None) (assistantwire.HealthDeepReport, error) {
-				return s.healthDeepReport(ctx, b.opts.Extensions), nil
+				return dbpools.HealthDeep(ctx, s.store(), b.opts.Extensions), nil
 			})
 	}
 	if out, ok, err := s.conversationsRequest(ctx, method, params); ok { // extensions' assistant.read (conversations_rpc.go)
@@ -1090,6 +1140,9 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				switch method {
 				case devicewire.MethodMachinesPut, devicewire.MethodMachinesRemove, devicewire.MethodEnginePut:
 					s.invalidateDevicesList()
+					if method != devicewire.MethodEnginePut {
+						s.ownershipMayHaveChanged()
+					}
 				}
 			}
 			if err != nil && (method == devicewire.MethodCall || method == devicewire.MethodReadCall) {
@@ -1352,6 +1405,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		}
 		// A computer just confirmed gets its keys (machine_trust.go).
 		s.invalidateDevicesList()
+		s.ownershipMayHaveChanged()
 		s.trustChanged(ctx, before, h.Assistant.Machines)
 		s.ProfileChanged(ctx) // the live context and the settings are read again
 		s.Resync(ctx)         // and the hub gets the profile in effect now (the default machine may be another)

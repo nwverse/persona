@@ -43,7 +43,7 @@ var strippedRelayHeaders = []string{
 	"Authorization", "Cookie", "X-Persona-Csrf", compat.HeaderName("X-Persona-CSRF"),
 	assistantwire.RoleHeader, assistantwire.ExtensionHeader, assistantwire.AdminHeader,
 	assistantwire.DeviceNameHeader, assistantwire.DeviceIDHeader, assistantwire.ClientHeader, assistantwire.PersonHeader,
-	assistantwire.UIPlacementHubHeader,
+	assistantwire.UIPlacementHubHeader, assistantwire.HealthCatalogHeader, assistantwire.ConversationPinsHeader,
 }
 
 // forwardHTTP passes r on to manager id as http.request and writes its answer.
@@ -85,6 +85,12 @@ func relayLimit(r *http.Request) int64 {
 			return assistantwire.StarredImportBodyMax
 		case assistantwire.AiSearchPath:
 			return assistantwire.AiSearchBodyMax
+		case assistantwire.ModelOverrideResetPath:
+			return assistantwire.ModelOverrideResetBodyMax
+		case assistantwire.ModelOverrideRestorePath:
+			return assistantwire.ModelOverrideRestoreBodyMax
+		case assistantwire.ModelSwitchAllPath:
+			return assistantwire.ModelSwitchAllBodyMax
 		}
 	}
 	return busHTTPLimit
@@ -363,6 +369,14 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		}
 	}
 	hdr.Set(assistantwire.RoleHeader, p.Role)
+	if r.URL.Path == "/api/v1/assistant" && p.Role == roleFull && p.Extension == "" {
+		hdr.Set(assistantwire.ConversationPinsHeader, "1")
+	}
+	if (r.Pattern == assistantwire.RouteHealthIntakeUI || r.Pattern == assistantwire.RouteHealthCatalogMedia) && p.Role == roleFull && p.Extension == "" {
+		if owner, err := h.defaultOwnerOrErr(ctx); err == nil && owner == id {
+			hdr.Set(assistantwire.HealthCatalogHeader, "1")
+		}
+	}
 	set(assistantwire.DeviceNameHeader, p.Name)
 	set(assistantwire.DeviceIDHeader, originDeviceID(ctx))
 	if rc := requestClientOf(ctx); rc.Platform != "" {
@@ -420,20 +434,27 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		return
 	}
 	if err != nil {
+		writeOffline := func() {
+			// Only delivery-aware forwarding distinguishes a dropped reply from non-dispatch.
+			if op, ok := w.(*clientOpWriter); send && ok {
+				op.managerNotDispatched = true
+			}
+			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+		}
 		var coded *rpc.Error
 		switch {
 		case !send && errors.Is(r.Context().Err(), context.Canceled):
 			// Only a caller cancel can mean 499. Sends retain their separate delivery states.
 			w.WriteHeader(statusClientClosedRequest)
 		case send && (errors.Is(err, rpc.ErrNotWritten) || errors.Is(err, rpc.ErrNotSent)):
-			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+			writeOffline()
 		case send && (errors.Is(err, errBusDropped) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)):
 			body := errorBody(http.StatusBadGateway, assistantwire.CodeAssistantInDoubt, errSendInDoubt)
 			body["error"] = i18n.Localize(errSendInDoubt, h.requestLang(r))
 			body["delivered"], body["retryable"] = "unknown", false
 			writeErrorBody(w, http.StatusBadGateway, body)
 		case errors.Is(err, errBusOffline):
-			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+			writeOffline()
 		case errors.As(err, &coded):
 			writeErrCode(w, http.StatusBadGateway, coded.Code, err)
 		default:
@@ -445,7 +466,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	res.Status = cmp.Or(res.Status, http.StatusOK)
 	// Reject invalid manager statuses before any of its headers or body reach the client.
 	if res.Status < http.StatusOK || res.Status > 599 {
-		h.logf("bus: [%s] http.request %s %s: answered HTTP status %d, the app gets 502", id, r.Method, r.URL.Path, res.Status)
+		h.logf("bus: [%s] http.request %s %s: answered HTTP status %d, the app gets 502", id, r.Method, loggedPath(r.URL.Path), res.Status)
 		writeErr(w, http.StatusBadGateway, fmt.Errorf("the manager answered HTTP status %d", res.Status))
 		return
 	}

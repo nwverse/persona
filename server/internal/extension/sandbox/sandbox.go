@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -270,7 +271,7 @@ func bwrapNamespaces() []string {
 func bwrapProbeArgs(pkg, data, run, trueBin string) []string {
 	args := []string{"--die-with-parent"}
 	args = append(args, bwrapNamespaces()...)
-	for _, d := range systemDirs {
+	for _, d := range sandboxSystemDirs() {
 		args = append(args, "--ro-bind-try", d, d)
 	}
 	args = append(args,
@@ -293,6 +294,57 @@ func bwrapProbeArgs(pkg, data, run, trueBin string) []string {
 // certificates, time zones) a program needs; never the user's home.
 var systemDirs = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/nix/store"}
 
+// boundSystemDirs is the part of systemDirs a Linux sandbox binds on the machine whose root directory is root ("/"
+// outside tests), and the entries it leaves out, each as "<entry> -> <real path>". bwrap follows a symlinked source, so
+// an entry that is a link brings its whole target in under the system name: with /opt -> /data on a data disk that also
+// holds home directories, a sandbox could read them at /opt/home/<user> (#31217). So an entry is bound when it is not
+// a link (or is missing: --ro-bind-try skips it), or when its real path is, or is inside, a system directory, as
+// merged-usr's /bin -> usr/bin is. Any other link is left out, and so is a dangling one (there is nothing to bind).
+func boundSystemDirs(root string) (bound, skipped []string) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		realRoot = root
+	}
+	for _, d := range systemDirs {
+		p := filepath.Join(root, d)
+		if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			bound = append(bound, d)
+			continue
+		}
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(realRoot, real)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			skipped = append(skipped, d+" -> "+real)
+			continue
+		}
+		if in := filepath.Join("/", rel); slices.ContainsFunc(systemDirs, func(s string) bool { return in == s || strings.HasPrefix(in, s+"/") }) {
+			bound = append(bound, d)
+		} else {
+			skipped = append(skipped, d+" -> "+in)
+		}
+	}
+	return bound, skipped
+}
+
+// loggedSystemDirSkips holds the skips sandboxSystemDirs has logged, so each is logged once per run.
+var loggedSystemDirSkips sync.Map
+
+// sandboxSystemDirs is boundSystemDirs on this machine; the first time a link is left out it says so in the log, so the
+// owner can see why a program under it is missing in the sandbox.
+func sandboxSystemDirs() []string {
+	bound, skipped := boundSystemDirs("/")
+	for _, s := range skipped {
+		if _, seen := loggedSystemDirSkips.LoadOrStore(s, true); !seen {
+			log.Printf("extension sandbox: not binding %s: a symlinked system directory whose target is not a system directory "+
+				"(it could hold home directories), so programs under it are unavailable to extensions", s)
+		}
+	}
+	return bound
+}
+
 // Linux is the command line that runs plan in bubblewrap (in a systemd scope with plan.Scope), and the environment it
 // adds. The program sees HTTP(S)_PROXY on its loopback (RunCommand carries it to plan.ProxySocket), HOME its data.
 func Linux(bwrap string, plan Plan) (string, []string, []string) {
@@ -301,7 +353,11 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 		launch = append(launch, "--development-limits")
 		launch = append(launch, plan.Development.args()...)
 	}
-	launch = append(launch, "--", plan.Command)
+	command := plan.Command
+	if command == plan.Self && !plan.Strict {
+		command = SelfPath
+	}
+	launch = append(launch, "--", command)
 	args := append(linuxSetup(plan), append([]string{"--"}, launch...)...)
 	args = append(args, plan.Args...)
 	proxy := "http://127.0.0.1:" + strconv.Itoa(ProxyPort)
@@ -337,6 +393,17 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 	return "systemd-run", append(scope, args...), env
 }
 
+// systemMounts are the namespaces and mounts every (not strict) Linux start makes before its own directories: the
+// system directories read-only, procfs, devices, and an empty /tmp and /run. ToolCheckArgs runs a machine's program
+// under the same ones before the hub reuses it (#31218).
+func systemMounts() []string {
+	args := bwrapNamespaces()
+	for _, d := range sandboxSystemDirs() {
+		args = append(args, "--ro-bind-try", d, d)
+	}
+	return append(args, "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run")
+}
+
 // linuxSetup is bwrap's options for plan, everything before the program: Linux runs the program after them, probe
 // runs true after them, so the probe tries what a start does.
 func linuxSetup(plan Plan) []string {
@@ -354,12 +421,13 @@ func linuxSetup(plan Plan) []string {
 		}
 		return append(args, "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "XDG_RUNTIME_DIR", "--remount-ro", "/", "--chdir", "/tmp")
 	}
-	args = append(args, bwrapNamespaces()...)
-	for _, d := range systemDirs {
-		args = append(args, "--ro-bind-try", d, d)
+	args = append(args, systemMounts()...)
+	workDir := plan.Data
+	if plan.Pkg != "" {
+		args = append(args, "--ro-bind", plan.Pkg, plan.Pkg)
+		workDir = plan.Pkg
 	}
-	args = append(args, "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
-		"--ro-bind", plan.Pkg, plan.Pkg,
+	args = append(args,
 		"--bind", plan.Data, plan.Data,
 		"--bind", plan.Run, plan.Run,
 		"--ro-bind", plan.Self, SelfPath,
@@ -373,7 +441,7 @@ func linuxSetup(plan Plan) []string {
 		// The sandbox's own root (the directories made for the mounts) read-only too: only its data, run and /tmp take
 		// writes.
 		"--remount-ro", "/",
-		"--chdir", plan.Pkg)
+		"--chdir", workDir)
 	return args
 }
 
@@ -439,6 +507,10 @@ func Darwin(plan Plan) (string, []string, []string) {
 		}
 		linkRule = "(allow file-read* " + strings.Join(lits, " ") + ")"
 	}
+	programRead := `(literal ` + q(real(plan.Command)) + `)`
+	if plan.Pkg != "" {
+		programRead = `(subpath ` + q(real(plan.Pkg)) + `)`
+	}
 	profile := strings.Join([]string{
 		"(version 1)",
 		"(allow default)",
@@ -448,7 +520,7 @@ func Darwin(plan Plan) (string, []string, []string) {
 		"(deny file-write*)",
 		`(allow file-write* (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `) (subpath "/dev"))`,
 		`(deny file-read* (subpath ` + q(real(home)) + `))`,
-		`(allow file-read* (subpath ` + q(real(plan.Pkg)) + `) (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `))`,
+		`(allow file-read* ` + programRead + ` (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `))`,
 		toolsRule(plan.Tools, real),
 		linkRule,
 	}, "\n")

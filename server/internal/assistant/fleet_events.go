@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -498,15 +499,29 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if !p.WithVisibility {
 			delete(out, "tool_visibility")
 		}
-		if p.WithSOTASurface && p.ToolSet != assistantwire.ToolSetDesktop && p.Assistant && !p.Guest && s.sotaToolSurfaceOn(ctx) && !s.isGuest(ctx, machine, session) &&
-			s.toolFoldingScene(ctx, machine, session, true, false, nil) == toolfold.SceneMain {
+		if p.CatalogOnly {
+			delete(out, "tools")
+			return out, true, nil
+		}
+		if p.ToolSet == assistantwire.ToolSetDesktop {
+			return out, true, nil
+		}
+		tools, full := out["tools"].([]proto.Tool)
+		guest := p.Guest || s.isGuest(ctx, machine, session)
+		folding := s.ToolFoldingOn(ctx)
+		compact := p.WithSOTASurface && p.Assistant && !guest && s.sotaToolSurfaceOn(ctx)
+		var scene toolfold.Scene
+		if compact || folding && full {
+			scene = s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
+		}
+		if compact && scene.SupportsSOTASurface() && p.WithSOTASurfaceScene {
+			s.fleet.telemetry.ApplySOTASurface(ctx, scene, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
+		} else if compact && scene == toolfold.SceneMain {
 			s.fleet.telemetry.ApplyMainSurface(ctx, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
-		} else if tools, ok := out["tools"].([]proto.Tool); ok && p.ToolSet != assistantwire.ToolSetDesktop {
+		} else if full {
 			// Legacy path defers only an assistant non-guest; with tool_folding on toolfold decides per Scene (Agents too).
-			guest := p.Guest || s.isGuest(ctx, machine, session)
 			deferring := p.Assistant && !guest
-			if s.ToolFoldingOn(ctx) {
-				scene := s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
+			if folding {
 				marked, folded := s.withToolFolding(ctx, session, scene, tools, deferring)
 				out["tools"] = marked
 				if folded {
@@ -528,6 +543,17 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = devicewire.WithSourcePermission(ctx, sp)
 		}
 		p = p.WithName(compat.MCPToolIdentity(p.Name()))
+		// Check the attested role before consulting receipts. A former main
+		// conversation cannot replay its board after the owner switches chats.
+		if assistantwire.IsResourceLaneTool(p.Name()) {
+			main := s.isMainOn(ctx, machine, p.SessionID())
+			if !p.VerifiedLaneCaller(main) || p.Origin() == OriginAside ||
+				main && !s.assistantCaller(ctx, machine, p.SessionID()) ||
+				!main && (!s.laneAgent(ctx, machine, p.SessionID()) || !s.a2aToolAllowed(ctx, s.a2aConfig(ctx), a2aRef{s.canonical(machine), p.SessionID()})) {
+				return proto.TextResult("lane tool requires a verified caller with the matching role", true), true, nil
+			}
+			ctx = context.WithValue(ctx, verifiedLaneCallerKey{}, p.SessionID())
+		}
 		if p.Name() == expandEventTool {
 			if !p.VerifiedEventCaller() || p.VisibilityUnattributed() || p.SessionID() == "" || p.Guest() {
 				return proto.TextResult("expand_event requires a verified conversation", true), true, nil
@@ -548,7 +574,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true), true, nil
 		}
-		if p.CompactScheduleOnce() && p.Name() == "schedule_followup" && scene == toolfold.SceneMain && !p.Guest() {
+		if p.CompactScheduleOnce() && p.Name() == "schedule_followup" && scene.SupportsSOTASurface() && !p.Guest() {
 			ctx = schedule.WithSOTAOnce(ctx)
 		}
 		ctx = s.mcpWaitContext(ctx, machine, p.CallIDString(), p.WaitUpdates())
@@ -556,7 +582,10 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if res, refused := s.guestRefuses(ctx, machine, p.SessionID(), p.Name(), p.Guest()); refused {
 			return res, true, nil
 		}
+		ctx = p.WithSchema(ctx, machine, scene, s.sessionMCPToolsChecked, s.toolLanguage, s.logf)
+		executed := false
 		run := s.fleet.telemetry.ObserveMCP(scene, p, func(ctx context.Context) proto.ToolResult {
+			executed = true
 			if id, handoff, err := s.handoffOf(ctx, machine, p.SessionID()); err == nil && handoff {
 				return s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args())
 			}
@@ -572,6 +601,17 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return res
 			}
 			if rec, room, err := s.roomOf(ctx, machine, p.SessionID()); err == nil && room {
+				if meetingtools.IsAllowedWorkTool(p.Name()) {
+					return meetingtools.DispatchWorkTool(ctx, s.lang(ctx), p.Name(), p.Args(), withOutwardReader, s.toolKB, func(cctx context.Context, name string, args json.RawMessage) proto.ToolResult {
+						var res proto.ToolResult
+						params := map[string]any{"name": name, "args": args}
+						mcpWaitParams(cctx, params)
+						if err := s.appCall(cctx, assistantwire.AppPhone, assistantwire.PhoneCall, params, &res); err != nil {
+							return proto.TextResult(err.Error(), true)
+						}
+						return res
+					}, func(t string) string { return outwardText(true, t) })
+				}
 				return s.roomToolCall(ctx, rec, p.Name(), p.Args())
 			}
 			session := s.guestEffectiveSession(ctx, machine, p.SessionID())
@@ -582,6 +622,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return res
 		})
 		res, err := s.fleet.mcpOps.Do(ctx, mcpdedup.StoreOf(s.store()), machine, p, run)
+		if !executed && err == nil && !res.IsError && p.Name() == assistantwire.ResourceLaneTool {
+			res = s.sharedResources().RecheckLane(ctx, s.canonical(machine), p.SessionID(), res)
+		}
 		return res, true, err
 	}
 	if reply, ok, err := s.kernel.Answer(ctx, method, params); ok { // module node methods (kb.cli_put_doc)
@@ -702,7 +745,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		}
 	case assistantwire.EventArtifactDraftSettled, assistantwire.EventArtifactStateSettled:
 		// Settlement belongs to the manager's port, including work admitted before a live switch.
-		if wp := s.moduleRuntime.Current().Kernel().WebPublish(); wp != nil {
+		if wp := s.origins.publishing; wp != nil {
 			wp.OnHubEvent(name, params)
 		}
 	default:

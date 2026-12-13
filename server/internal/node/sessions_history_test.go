@@ -557,6 +557,14 @@ func TestSessionsHistoryRestoresOriginForEndedContinuedAndExternalSessions(t *te
 		if s.Status != proto.StatusOffline {
 			t.Errorf("%s status = %q, want an ended/offline row", id, s.Status)
 		}
+		live := proto.Session{SessionID: id, StartedByPersona: id == resumedExternal}
+		n.decorateState(&live, false)
+		if live.StartedByPersona != owned {
+			t.Errorf("%s live origin = %v, want %v", id, live.StartedByPersona, owned)
+		}
+		if id == resumedExternal && live.Launcher != "claude" {
+			t.Errorf("external resume lost launcher: %q", live.Launcher)
+		}
 		if s.StartedByPersona != owned {
 			t.Errorf("%s started_by_persona = %v, want %v", id, s.StartedByPersona, owned)
 		}
