@@ -223,6 +223,41 @@ nonisolated struct ExtensionConversationDisplayState: Equatable, Sendable {
     }
 }
 
+/// Everyday-user copy keys for extension collaboration, kept free of internal engineering terms.
+nonisolated enum ExtensionConversationCopy {
+    static let allCatalogKeys: [String] = [
+        "Discussion [Extension Collaboration]",
+        "Open full conversation [Extension Collaboration]",
+        "Discussion context [Extension Collaboration]",
+        "Only accesses selected content [Extension Collaboration]",
+        "Shared here [Extension Collaboration]",
+        "Selected content from this page [Extension Collaboration]",
+        "Not shared [Extension Collaboration]",
+        "Other pages and unselected notes [Extension Collaboration]",
+        "Closing this panel keeps your page unchanged and never sends anything automatically. [Extension Collaboration]",
+        "Start a discussion about this content [Extension Collaboration]",
+        "Write a question or describe what you'd like to refine. Nothing is sent until you choose to send it. [Extension Collaboration]",
+        "Suggested starter [Extension Collaboration]",
+        "Use in draft [Extension Collaboration]",
+        "Message draft [Extension Collaboration]",
+        "Write your question or notes… [Extension Collaboration]",
+        "Draft stays saved while you remain on this page. [Extension Collaboration]",
+        "Draft saved locally; sending isn't connected yet. [Extension Collaboration]",
+        "Your draft is preserved below. [Extension Collaboration]",
+        "Draft kept safely here. Sending from this panel isn't connected yet. [Extension Collaboration]",
+        "This discussion is archived. You can continue reading its history. [Extension Collaboration]",
+        "Start new discussion [Extension Collaboration]",
+        "Discussion link needs an update [Extension Collaboration]",
+        "This item changed or the previous link expired. Your draft is safely kept below. [Extension Collaboration]",
+        "Reconnect [Extension Collaboration]",
+        "Live discussion isn't available here yet [Extension Collaboration]",
+        "Draft only. You can't send messages here yet. Leaving this page clears the draft. [Extension Collaboration]",
+        "Couldn't load this discussion [Extension Collaboration]",
+        "This action isn't connected in this view yet. Your draft remains saved. [Extension Collaboration]",
+        "Couldn't complete that right now. Your draft is still saved—please try again. [Extension Collaboration]",
+    ]
+}
+
 /// Page-scoped native presenter for extension conversations.
 /// Trivial `init()` keeps `@State` construction cheap (P3).
 @MainActor @Observable final class ExtensionConversationHostController: ExtensionConversationHost {
