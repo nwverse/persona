@@ -1,3 +1,4 @@
+import { requestHome } from '../core/RequestSource';
 import { turnChangesFromWork } from '../core/WorkPresentation';
 import type { HarmonyManagerCapabilitiesEntry } from '../core/IntegrationsV2';
 import { extractHarmonyManagerCapabilitiesEntry, supportsHarmonyCapabilitiesCatalog } from '../core/IntegrationsV2';
@@ -2169,13 +2170,16 @@ export class ClientModel {
     generation: number, scope: string, sequence: number): void {
     if (!this.owns(generation, scope) || this.target() !== target || sequence !== this.decisionRefreshSequence) return;
     const next: Decision[] = [], seen = new Set<string>(), previous = this.pendingDecisions;
-    const session = row.session || row.id;
+    const session = row.session || row.id, sideFold = this.features.includes('sessions_side_fold');
     for (const data of interactions) {
       const nested = Wire.object(data, 'interaction');
       const machine = Wire.text(data, 'machine_id', Wire.text(nested, 'machine_id'));
       const sessionId = Wire.text(data, 'session_id', Wire.text(nested, 'session_id'));
       const manager = Wire.text(data, 'manager', Wire.text(data, 'manager_id'));
-      if (machine !== row.machine || sessionId !== session || manager && manager !== this.profile.manager) continue;
+      // A folded child's, worker's or side's request is answered in the chat it folds under (web requestHome), and
+      // keeps its own machine and session as its write target.
+      const home = machine === row.machine && sessionId === session ? undefined : requestHome(data, sideFold);
+      if (home && (home.machine !== row.machine || home.session !== session) || manager && manager !== this.profile.manager) continue;
       let request = this.decodeDecision(data);
       request.machine = machine; request.session = sessionId;
       if (!request.id || seen.has(request.id)) continue;
@@ -6606,6 +6610,16 @@ export class ClientModel {
     }
   }
 
+  /** Asks about an assistant-owned approval without answering it (`POST /api/v1/interactions/{id}/clarify`,
+   *  `can_clarify`). `clientMsgId` stays the same for a retry of the same words. Throws when it was not delivered. */
+  async askAboutApproval(decision: Decision, text: string, clientMsgId: string): Promise<void> {
+    const length = Array.from(text.trim()).length; // core/ApprovalQuestion.ts approvalQuestionReady
+    if (!this.connected || length === 0 || length > 1000) throw new Error('request_updated');
+    const createdAt = Wire.text(interactionRawData(decision), 'created_at');
+    const headers: Record<string, string> | undefined = createdAt ? { 'X-Persona-Interaction-Created-At': createdAt } : undefined;
+    await this.repo().call('/api/v1/interactions/' + encodeURIComponent(decision.id) + '/clarify', 'POST',
+      Wire.payload(['text', 'client_msg_id'], [text, clientMsgId]), clientMsgId, undefined, false, undefined, false, undefined, headers);
+  }
   async answer(option: string, values: Record<string, Object>, expected?: Decision, admit?: () => boolean, fromCard: boolean = false): Promise<void> {
     if (admit && !admit()) return;
     if (!this.canApprove()) return;
