@@ -432,6 +432,7 @@ func TestSubagentListsStepsLastToolAndContentTime(t *testing.T) {
 	if os.WriteFile(jp, []byte(lines), 0o600) != nil || os.WriteFile(filepath.Join(dir, "agent-s1.meta.json"), []byte(`{"agentType":"general-purpose","description":"示例：跑测试","toolUseId":"toolu_p1"}`), 0o600) != nil {
 		t.Fatal("write subagent files")
 	}
+	n := &Node{home: home, paths: map[string]string{parent: tp}}
 	subs := n.subagents(parent)
 	if len(subs) != 1 {
 		t.Fatalf("listed %+v", subs)
@@ -708,6 +709,7 @@ func TestSubagentHandbackIsNoStep(t *testing.T) {
 	if os.WriteFile(filepath.Join(dir, "agent-h1.jsonl"), []byte(lines), 0o600) != nil || os.WriteFile(filepath.Join(dir, "agent-h1.meta.json"), []byte(`{"agentType":"general-purpose","description":"run two commands","toolUseId":"toolu_p2"}`), 0o600) != nil {
 		t.Fatal("write subagent files")
 	}
+	n := &Node{home: home, paths: map[string]string{parent: tp}}
 	subs := n.subagents(parent)
 	if len(subs) != 1 {
 		t.Fatalf("listed %+v", subs)
