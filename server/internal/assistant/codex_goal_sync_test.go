@@ -366,10 +366,10 @@ func TestCodexGoalWakeFenceSuppressesRacingSameEpisodePause(t *testing.T) {
 	if _, err := s.resumeCodexGoalForWake(ctx, task, ref, params); err != nil {
 		t.Fatalf("resume barrier: %v", err)
 	}
-	if !s.goalSync.wakeFenced(ref, gen, time.Now()) {
+	if !s.goalSync.wakeFences.Fenced(ref, gen, time.Now()) {
 		t.Fatal("confirmed resume did not arm a fence for the bare wait generation")
 	}
-	if s.goalSync.wakeFenced(ref, gen+"-new", time.Now()) {
+	if s.goalSync.wakeFences.Fenced(ref, gen+"-new", time.Now()) {
 		t.Fatal("fence matched a different wait generation")
 	}
 	resumeCalls := d.snapshot()
@@ -384,7 +384,7 @@ func TestCodexGoalWakeFenceSuppressesRacingSameEpisodePause(t *testing.T) {
 	}
 
 	// The wake turn ends: the fence is released; the re-evaluation sends the pause.
-	if !s.goalSync.clearWakeFence(ref) {
+	if !s.goalSync.wakeFences.Clear(ref) {
 		t.Fatal("release should report the armed fence")
 	}
 	s.syncCodexGoalsForTask(ctx, task)
@@ -444,37 +444,12 @@ func TestCodexGoalWakeFenceNotArmedForUnchangedResume(t *testing.T) {
 	if _, err := s.resumeCodexGoalForWake(ctx, task, ref, params); err != nil {
 		t.Fatalf("resume barrier: %v", err)
 	}
-	if s.goalSync.wakeFenced(ref, gen, time.Now()) {
+	if s.goalSync.wakeFences.Fenced(ref, gen, time.Now()) {
 		t.Fatal("unchanged resume must not arm the fence")
 	}
 	s.syncCodexGoalsForTask(ctx, task)
 	if calls := d.snapshot(); len(calls) != 2 || !calls[1].Waiting {
 		t.Fatalf("waiting pause after unchanged resume = %+v, want one pause", calls)
-	}
-}
-
-// TestCodexGoalWakeFenceExpiresAndDoesNotFenceNewEpisode covers the safety net for a lost
-// turn-end event and ensures a newer wait episode is never fenced by the old one.
-func TestCodexGoalWakeFenceExpiresAndDoesNotFenceNewEpisode(t *testing.T) {
-	ref := SessionRef{MachineID: "box", SessionID: "thread-1"}
-	b := &goalSyncBook{}
-	now := time.Now()
-	b.armWakeFence(ref, "wake:wait:old", now)
-	if !b.wakeFenced(ref, "wait:old", now) {
-		t.Fatal("fence should match inside TTL")
-	}
-	if b.wakeFenced(ref, "wait:old", now.Add(goalWakeFenceTTL+time.Second)) {
-		t.Fatal("expired fence must not block the pause")
-	}
-	b.armWakeFence(ref, "wake:wait:old", now)
-	if b.wakeFenced(ref, "wait:new", now) {
-		t.Fatal("a different generation must not be fenced by the old episode")
-	}
-	if !b.clearWakeFence(ref) {
-		t.Fatal("clear should report the armed fence")
-	}
-	if b.clearWakeFence(ref) {
-		t.Fatal("second clear must report no fence")
 	}
 }
 
@@ -486,13 +461,13 @@ func TestCodexGoalFencedPauseDoesNotPoisonDedupe(t *testing.T) {
 	ref := SessionRef{MachineID: "box", SessionID: "thread-1"}
 	task := goalSyncTodo(true)
 	_, gen := taskGoalWait(task)
-	s.goalSync.armWakeFence(ref, "wake:"+gen, time.Now())
+	s.goalSync.wakeFences.Arm(ref, "wake:"+gen, time.Now())
 
 	s.syncCodexGoalsForTask(ctx, task) // fenced: no call
 	if len(d.snapshot()) != 0 {
 		t.Fatalf("fenced sync sent calls: %+v", d.snapshot())
 	}
-	s.goalSync.clearWakeFence(ref)
+	s.goalSync.wakeFences.Clear(ref)
 	s.syncCodexGoalsForTask(ctx, task)
 	calls := d.snapshot()
 	if len(calls) != 1 || !calls[0].Waiting {
