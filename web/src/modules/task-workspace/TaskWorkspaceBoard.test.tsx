@@ -215,6 +215,9 @@ describe("TaskWorkspaceBoard", () => {
     expect([...host.querySelectorAll('[data-testid="tw-direction-section"]')].map((el) => el.getAttribute("data-direction-id")))
       .toEqual(["dir_release", "verify", "__uncategorized__"]);
     const loose = button("tw-direction-uncategorized");
+    const history = button("tw-history-section");
+    expect(loose.closest('[data-testid="tw-direction-section"]')?.nextElementSibling).toBe(history);
+    expect(history.querySelector(".tw-history-fold > .tw-history-toggle")).toBe(button("tw-history-directions"));
     const toggle = loose.parentElement!.querySelector("[aria-expanded]")!;
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     await click(loose);
@@ -1325,6 +1328,28 @@ describe("TaskWorkspaceDetailContext", () => {
     expect(host.querySelectorAll('[data-testid="tw-detail-subtask-row"][data-terminal="false"]').length).toBe(1);
     expect(host.querySelector('[data-testid="tw-detail-children-done-toggle"]')?.getAttribute("aria-expanded")).toBe("false");
     expect(host.querySelector('[data-testid="tw-detail-children-done-list"]')).toBeNull();
+    expect(hydratedTaskFetches).toEqual([]);
+
+    // The detail Lab uses the same hierarchy data but moves orchestration out of the overview.
+    const open = vi.fn();
+    const tools = vi.fn();
+    act(() => root.render(
+      <TaskDetailHeaderContext.Provider value={{ setBreadcrumb: vi.fn(), setTools: tools }}>
+        <TaskWorkspaceDetailContext taskId="todo_mixed_small" manager="team-mgr"
+          detail={makeDetail("todo_mixed_small")} canWrite onOpenTask={open} onMutated={vi.fn()} />
+      </TaskDetailHeaderContext.Provider>,
+    ));
+    await flush();
+    expect(host.querySelectorAll(".task-child")).toHaveLength(3);
+    expect(host.querySelectorAll('.task-child-progress [data-done="true"]')).toHaveLength(2);
+    expect(host.querySelector('[role="tablist"]')).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>(".task-child-open")!.click());
+    expect(open).toHaveBeenCalledWith("todo_done_1", "team-mgr");
+    const actions = tools.mock.lastCall![0] as { key: string; onSelect: () => void }[];
+    expect(actions.map(action => action.key)).toEqual(["split", "merge", "parent", "trace"]);
+    act(() => actions[0].onSelect());
+    expect(document.querySelector('[data-testid="tw-split-panel"]')).not.toBeNull();
+    expect(document.querySelector('[role="tablist"]')).toBeNull();
     expect(hydratedTaskFetches).toEqual([]);
   });
 
