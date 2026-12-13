@@ -21,6 +21,8 @@ import PersonaWire
     private(set) var visible = false
     private(set) var recoveryIssue: String?
     @ObservationIgnored private(set) var hasMountedNative = false
+    @ObservationIgnored var conversationPresentation: (() -> ExtensionConversationPresentation?)?
+    @ObservationIgnored private(set) var negotiatedPresentation: ExtensionConversationPresentation?
     @ObservationIgnored var onView: ((ExtensionView) -> Void)?
     @ObservationIgnored var onFailure: ((String) -> Void)?
     @ObservationIgnored var onLegacy: (() -> Void)?
@@ -304,7 +306,8 @@ import PersonaWire
             if resume { send(.resume(.init(protocol: 1, requestId: id, session: tree.session, epoch: tree.epoch, version: tree.version))) }
             else { send(.snapshot(.init(protocol: 1, requestId: id, session: tree.session, epoch: tree.epoch, version: tree.version))) }
         } else {
-            var context = context
+            negotiatedPresentation = conversationPresentation?()
+            var context = context.offeringConversation(negotiatedPresentation)
             context.uiVersion = Self.uiVersion
             context.stream = .init(protocol: 1, components: Self.components.sorted())
             send(.open(.init(protocol: 1, requestId: id, extension: owner, contribution: contribution, context: context, state: state)))

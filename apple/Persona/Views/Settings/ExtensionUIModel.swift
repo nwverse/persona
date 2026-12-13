@@ -26,7 +26,19 @@ nonisolated extension ExtensionUIPlace: Identifiable {
     var isExtensionPage: Bool { placement.isEmpty || placement == "plugin_page" || placement == "extension_page" }
 }
 
+/// Only a mounted native page host can offer a concrete presentation. An
+/// extension's preferred layout never determines what the app advertises.
+nonisolated enum ExtensionConversationPresentation: String {
+    case sheet, page
+}
+
 nonisolated extension ExtensionUIContext {
+    func offeringConversation(_ presentation: ExtensionConversationPresentation?) -> Self {
+        var copy = self
+        copy.conversationPresentations = presentation.map { [$0.rawValue] }
+        return copy
+    }
+
     #if os(iOS)
     /// The UI version a whole page of the app draws (`ExtensionPageView`): 8's columns (#9158), 9's gauge rings
     /// (`ExtensionTiles.swift`), 10's native graph canvas (`ExtensionGraph.swift`, #9727), 11's 3D scene
@@ -204,10 +216,10 @@ extension APIClient {
             let scope = ext == HealthIntakeUI.id ? ["space": Session.healthSpace] : query
             // Only subscriptions receive the assistant's name and their app-owned link capabilities.
             let sent: any Encodable = ext == SubscriptionsUI.id ? SubscriptionsUI.Request(request: body, assistant: assistant) : body
-            return try JSON.decoder.decode(ExtensionActionResult.self, from: try await client.request("POST", path, query: scope, body: sent))
+            return try JSON.decoder.decode(ExtensionPageActionResult.self, from: try await client.request("POST", path, query: scope, body: sent)).result
         }
         let path = extensionPath("/\(ext)/-/ui/\(ui)")
-        return try JSON.decoder.decode(ExtensionActionResult.self, from: try await request("POST", path, query: query, body: body))
+        return try JSON.decoder.decode(ExtensionPageActionResult.self, from: try await request("POST", path, query: query, body: body)).result
     }
 }
 
@@ -278,6 +290,14 @@ extension APIClient {
 
     private(set) var fileLines: [String: ExtensionUIStreamFileLines] = [:]
     @ObservationIgnored private(set) var stream: ExtensionPageStream?
+    @ObservationIgnored private(set) var visible = false
+    @ObservationIgnored private let isExtensionPage: Bool
+    @ObservationIgnored var conversationPresentation: (() -> ExtensionConversationPresentation?)?
+
+    private var offeredPresentation: ExtensionConversationPresentation? {
+        guard visible, isExtensionPage else { return nil }
+        return conversationPresentation?()
+    }
     private(set) var confirmation: ExtensionPageStream.Frozen?
     @ObservationIgnored private var confirmReply: CheckedContinuation<Outcome, Never>?
     var managesConfirmation: Bool { stream?.supported == true }
@@ -285,6 +305,7 @@ extension APIClient {
     func isEnabled(_ action: ExtensionAction) -> Bool { running == nil && (stream == nil || stream?.supported == false || stream?.ready == true) }
 
     func setVisible(_ visible: Bool) {
+        self.visible = visible
         if !visible { cancelConfirmation(); clearSecrets() }
         stream?.setVisible(visible)
     }
@@ -420,17 +441,19 @@ extension APIClient {
         // A whole page (`forPage()`) is told from a card or a section by the version it was given, before every model
         // says what the app's renderer draws (both 8): only a page opens the native stream.
         let isPage = context.uiVersion == ExtensionUIContext.pageVersion && (context.size == nil || context.size == "full")
-        self.context = context.drawnByApp()
+        self.isExtensionPage = isPage && !ReservedExtensionUI.httpOnly(plugin)
+        self.context = context.drawnByApp().offeringConversation(nil)
         self.initialState = state
         self.depth = depth
         self.deps = deps
         ExtensionUIRegistry.shared.add(self)
         #if os(iOS)
         // Reserved pages belong to the manager and are drawn over HTTP only.
-        if isPage, !ReservedExtensionUI.httpOnly(plugin), let connection = deps.connection() {
+        if isExtensionPage, let connection = deps.connection() {
             let stream = ExtensionPageStream(connection: connection, owner: plugin, contribution: ui,
                                              context: context, state: state ?? "", manager: manager)
             self.stream = stream
+            stream.conversationPresentation = { [weak self] in self?.offeredPresentation }
             stream.onView = { [weak self] view in
                 guard let self else { return }
                 let old = self.components
@@ -991,8 +1014,10 @@ extension APIClient {
         guard let api = deps.api() else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
         let generation = stream?.tree?.version
         let manager = selectedManager
+        let context = context.offeringConversation(offeredPresentation)
         let result = try await api.manager(manager ?? api.managerID)
-            .pluginUI(plugin, ui, context: context, state: view?.state ?? initialState, action: action, values: values,
+            .pluginUI(plugin, ui, context: context,
+                      state: view?.state ?? initialState, action: action, values: values,
                       manager: manager, assistant: plugin == SubscriptionsUI.id ? deps.assistant() : nil)
         guard stream?.supported != true, generation == stream?.tree?.version else { throw ExtensionStreamJSON.Failure.version }
         return result
