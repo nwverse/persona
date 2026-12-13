@@ -213,7 +213,7 @@ func checkDueCutover(test *testing.T, previousState assistantwire.WeeklyReviewSt
 				if time.Now().After(deadline) {
 					test.Fatalf("review=%s v%d meeting=%+v rings=%d reads=%d", review.State, review.Version, review.Meeting, host.phone.rings.Load(), host.reads.Load())
 				}
-				time.Sleep(25 * time.Millisecond)
+				<-time.After(25 * time.Millisecond)
 			}
 		}) {
 			return
