@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -30,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/toolfold"
+	"github.com/nwverse/persona/server/internal/toolschema"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/writeboundary"
@@ -519,23 +521,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		if detectedGuest {
 			mcpSID = n.guestMCPSessionID(sid)
 		}
-		params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
-			"assistant": assistant, "guest": guest, "op_id": mcpOpID(req.OpID)}
-		if req.ClientSchemaHash != "" {
-			params["client_schema_hash"] = req.ClientSchemaHash
-			if req.ClientSchemaSOTA {
-				params["client_schema_sota"] = true
-			}
-			if req.ClientSchemaCompact {
-				params["client_schema_compact"] = true
-			}
-		}
-		if req.CompactScheduleOnce && req.Name == "schedule_followup" && assistant && !guest {
-			params["compact_schedule_once"] = true
-		}
-		if req.Via.Valid() {
-			params["via"] = req.Via
-		}
+		params := req.MCPCallParams(mcpSID, assistant, guest, mcpOpID(req.OpID))
 		if req.Name == assistantwire.ExpandEventTool {
 			params["verified_event_caller"] = true
 		}
@@ -558,6 +544,13 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}
 		if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 			res = proto.TextResult("Persona hub error: "+err.Error(), true)
+		}
+		if res.IsError && res.ErrorKind == toolschema.Outdated {
+			c := &n.toolVisibility
+			c.mu.Lock()
+			c.evictSessionSnapshotsLocked(mcpSID)
+			maps.DeleteFunc(c.flights, func(k mcpFlightKey, _ *mcpDiscoverFlight) bool { return k.key.session == mcpSID })
+			c.mu.Unlock()
 		}
 		n.toolViews.stripResult(viewSession, req.Name, &res)
 		resp = res

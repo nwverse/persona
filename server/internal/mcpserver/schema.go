@@ -88,11 +88,16 @@ func appendCurrentSchema(ctx context.Context, name string, res *proto.ToolResult
 	}
 	var raw json.RawMessage
 	if snap.Fold != nil {
-		raw = snap.Fold.byName[name].Schema()
+		for _, entry := range snap.Fold.entries {
+			if compat.MCPToolIdentity(entry.Name()) == name {
+				raw = entry.Schema()
+				break
+			}
+		}
 	}
 	if len(raw) == 0 {
 		for _, tool := range snap.Tools {
-			if tool["name"] == name {
+			if original, _ := tool["name"].(string); compat.MCPToolIdentity(original) == name {
 				raw, _ = json.Marshal(tool["inputSchema"])
 				break
 			}

@@ -315,3 +315,26 @@ func NewAttempt() string {
 	b[8] = b[8]&0x3f | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
+
+// MCPCallParams builds the hub envelope using the node's verified caller.
+// Business arguments never supply discovery metadata.
+func (req Request) MCPCallParams(mcpSID string, assistant, guest bool, opID string) map[string]any {
+	params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
+		"assistant": assistant, "guest": guest, "op_id": opID}
+	if req.ClientSchemaHash != "" {
+		params["client_schema_hash"] = req.ClientSchemaHash
+		if req.ClientSchemaSOTA {
+			params["client_schema_sota"] = true
+		}
+		if req.ClientSchemaCompact {
+			params["client_schema_compact"] = true
+		}
+	}
+	if req.CompactScheduleOnce && req.Name == "schedule_followup" && assistant && !guest {
+		params["compact_schedule_once"] = true
+	}
+	if req.Via.Valid() {
+		params["via"] = req.Via
+	}
+	return params
+}

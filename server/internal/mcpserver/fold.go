@@ -373,7 +373,9 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 			"Tool folding is not active for this session, so "+metaName+" cannot dispatch a folded tool; call the original tool by name.", true))}
 	}
 	if inner == "" {
-		return foldRoute{matched: true, answer: renderFoldSearch(st, env.Query, nil, 0, true)}
+		result := renderFoldSearch(st, env.Query, nil, 0, true)
+		stageSearch(ctx, result, snap.SOTA != nil)
+		return foldRoute{matched: true, answer: result}
 	}
 	// ④ No meta-tool recursion.
 	if foldMetaNames[inner] {

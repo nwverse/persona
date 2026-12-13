@@ -13,12 +13,33 @@ import (
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// Fingerprint preserves JSON numbers and ignores whitespace and object key order.
+// Strip annotations only at schema positions. A property named description
+// or an object inside const or enum is part of the contract.
+func stripAnnotations(v any) {
+	switch n := v.(type) {
+	case map[string]any:
+		delete(n, "description")
+		delete(n, "title")
+		delete(n, "examples")
+		for k, value := range n {
+			for _, child := range childSchemas(k, value) {
+				stripAnnotations(child)
+			}
+		}
+	case []any:
+		for _, child := range n {
+			stripAnnotations(child)
+		}
+	}
+}
+
+// Fingerprint preserves JSON numbers and ignores annotations and object key order.
 func Fingerprint(raw json.RawMessage) string {
 	v, err := decodeSchema(raw)
 	if err != nil || v == nil {
 		return ""
 	}
+	stripAnnotations(v)
 	canonical, err := json.Marshal(v)
 	if err != nil {
 		return ""
@@ -27,12 +48,12 @@ func Fingerprint(raw json.RawMessage) string {
 	return hex.EncodeToString(sum[:])
 }
 
-type SchemaStatus uint8
+type SchemaStatus struct{ v uint8 }
 
-const (
-	Unknown SchemaStatus = iota
-	Current
-	Stale
+var (
+	Unknown = SchemaStatus{}
+	Current = SchemaStatus{1}
+	Stale   = SchemaStatus{2}
 )
 
 type schemaKey struct{}
@@ -84,11 +105,11 @@ func Status(ctx context.Context, name string) SchemaStatus {
 	return o.status()
 }
 
-type CompatPolicy uint8
+type CompatPolicy struct{ v uint8 }
 
-const (
-	RequireCurrent CompatPolicy = iota
-	GracefulDegrade
+var (
+	RequireCurrent  = CompatPolicy{}
+	GracefulDegrade = CompatPolicy{1}
 )
 
 const Outdated = "schema_outdated"
@@ -110,7 +131,7 @@ func (p CompatPolicy) Resolve(ctx context.Context, name string, err error) error
 	}
 	if p == GracefulDegrade {
 		if logf := ctx.Value(schemaKey{}).(observation).logf; logf != nil {
-			logf("mcp.call %s: stale client schema, accepted legacy decision context", name)
+			logf("mcp.call %s: stale client schema, relaxed legacy decision context", name)
 		}
 		return nil
 	}
