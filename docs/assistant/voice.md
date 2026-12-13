@@ -1559,17 +1559,17 @@ calls while the avatar is off.
     did not declare is cut all the same, and the rule chooses.
   - **The rule** (the fallback: no tag, an undeclared tag, a session not told, and every call whose upstream speaks
     itself, which is never told, as a tag would be spoken there): from the reply's opening, its first sentence (at most
-    80 characters) after the interjections it opens with (`嗯，`, `啊，`, `Oh,`, `Um,`, `あ、`, each before a pause; a
+    80 characters) after the interjections it opens with (`嗯，`, `啊，`, `Oh,`, `Um,`, `あ、`, each before a pause; a <!-- i18n-ignore -->
     bare interjection is the opening itself). It knows tones by cues in English, Chinese and Japanese and a few emoji:
     an apology or bad news shows nothing; a surprise shows `surprised` (else `eyes_wide`); joy, thanks or a laugh
-    `smile`; a greeting at the start (`Hi`, `你好`, `您好`, `こんにちは`) `smile` (else `nod`); an answer that begins
-    with yes, takes it on or says it is there (`Sure`, `好的`, `对的`, `知道了`, `我在呢`, `はい`) `nod` (else `smile`),
-    a one-character answer (`好`, `对`, `在`) only before a pause or a particle (`呢`, `的`, `啊`…), so `行程` and
-    `我在想` are not; thinking it over or hedging `thinking` (else `tilt`); an opening that asks the user something
+    `smile`; a greeting at the start (`Hi`, `你好`, `您好`, `こんにちは`) `smile` (else `nod`); an answer that begins <!-- i18n-ignore -->
+    with yes, takes it on or says it is there (`Sure`, `好的`, `对的`, `知道了`, `我在呢`, `はい`) `nod` (else `smile`), <!-- i18n-ignore -->
+    a one-character answer (`好`, `对`, `在`) only before a pause or a particle (`呢`, `的`, `啊`…), so `行程` and <!-- i18n-ignore -->
+    `我在想` are not; thinking it over or hedging `thinking` (else `tilt`); an opening that asks the user something <!-- i18n-ignore -->
     `tilt` (else `thinking`). The first of a tone's names the service declared is sent; a tone none of whose names it
-    declared gives way to the next tone with a cue (`哇，太好了！` smiles where the service has no `surprised`), while
+    declared gives way to the next tone with a cue (`哇，太好了！` smiles where the service has no `surprised`), while <!-- i18n-ignore -->
     an apology still ends the search; a reply with no cue sends none. Japanese cues count only in an opening with kana,
-    as some are Chinese words too (`最高十二度` is a temperature, `十多分钟` a time).
+    as some are Chinese words too (`最高十二度` is a temperature, `十多分钟` a time). <!-- i18n-ignore -->
 - **Expressions, when**: nothing waits for the expression, tag or rule. With streaming TTS (5.10) the tag and the text
   are the TTS turn's, which come before its audio: the expression goes on the sender right before the reply's stream
   opens, so it lands on the reply's first audio and no audio waits for it. On a call without TTS it is the upstream's
