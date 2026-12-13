@@ -1502,12 +1502,13 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		switch method {
 		case assistantwire.MethodAppointmentsAvailability, assistantwire.MethodAppointmentsBook,
-			assistantwire.MethodAppointmentsCancel, assistantwire.MethodAppointmentsFinish:
+			assistantwire.MethodAppointmentsCancel, assistantwire.MethodAppointmentsFinish,
+			assistantwire.MethodAppointmentsRing, assistantwire.MethodAppointmentsStatus:
 			return ps.appointmentCall(ctx, p, method, params)
 		case kbImportCheckpoint, kbSentMarkers:
 			return ps.kbProviderCall(ctx, p, hp, settingsEpoch, method, params)
 		case "kb.list", "kb.get", "kb.day", "kb.search", "kb.update", "kb.owner", "kb.recent", "kb.put_recording", "kb.put_doc",
-			assistantwire.MethodKBPutSpeakerTurns, assistantwire.MethodKBReadRecordingAudio, assistantwire.MethodKBRegenerateRecap:
+			assistantwire.MethodKBPutSpeakerTurns, assistantwire.MethodKBReadRecordingAudio, assistantwire.MethodKBAckRecordingAudio, assistantwire.MethodKBRegenerateRecap:
 			return ps.extensionKBCall(ctx, id, method, params)
 		case assistantwire.MethodActivityRead, "assistant.conversations", "assistant.messages", assistantwire.MethodAssistantSessionPlaces, "assistant.memory", assistantwire.MethodAssistantEntriesList,
 			assistantwire.MethodAssistantRulebooksList, assistantwire.MethodAssistantMemoryDeliveriesList: // assistant.read, assistant.memory.read, assistant.entries.read (extension_assistant_read.go)

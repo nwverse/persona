@@ -74,6 +74,7 @@ const ANCHORED_CATEGORIES = {
     "accept-goal-landing-check", "accept-unlanded-followup", "handoff-requires-structure",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
     "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay",
+    "schedule-launcher-fallback",
     "claude-interactive", "triage", "triage-decide", "triage-auto-continue",
     "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
   ],
