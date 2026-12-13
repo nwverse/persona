@@ -115,8 +115,8 @@ func TestOrcaBotsLive(t *testing.T) {
 		time.Sleep(200 * time.Millisecond) // sleep-ok: a live wait on the user's Orca, bounded by the deadline above
 	}
 	if h := bn.orcaBotHomes(); h != nil {
-		for _, home := range h.homes {
-			t.Logf("folds under Home Chat session %s: sessions in %s", home.session, filepath.Base(home.folder))
+		for session, folder := range h.All {
+			t.Logf("folds under Home Chat session %s: sessions in %s", session, filepath.Base(folder))
 		}
 	}
 	hub.mu.Lock()
