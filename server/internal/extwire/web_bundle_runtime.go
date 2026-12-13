@@ -1,5 +1,7 @@
 package extwire
 
+import "github.com/nwverse/persona/sdk/go/wire"
+
 const webBundleRuntimePath = "/api/v1/extensions/{id}/web-bundles/{page}"
 
 type WebBundlePlace struct {
@@ -29,7 +31,12 @@ type WebBundleInstance struct {
 	BackendArtifactDigest PageDigest            `json:"backend_artifact_digest,omitempty"`
 }
 
-const WebBundleActionBytesMost = 16 << 10
+const (
+	WebBundlePayloadBytesMost       = wire.WebBundlePayloadBytesMost
+	WebBundleActionBytesMost        = wire.WebBundleActionBytesMost
+	WebBundleQueryRequestBytesMost  = wire.WebBundleQueryRequestBytesMost
+	WebBundleQueryResponseBytesMost = wire.WebBundleQueryResponseBytesMost
+)
 
 type WebBundleActionRequest struct {
 	WebBundleInstance
