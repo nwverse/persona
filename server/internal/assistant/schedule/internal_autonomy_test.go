@@ -38,20 +38,13 @@ func (h *autonomyTestHost) IsPageRoutineSession(context.Context, string) bool { 
 func (h *autonomyTestHost) IsGuest(context.Context, string, string) bool      { return false }
 
 // modelsTestHost is the models component's Host here: the platform's base (its store is what the launcher list is
-// read from) and the gateway quota pools. Nothing else of it is reached by the code under test.
+// read from). Nothing else of it is reached by the code under test.
 type modelsTestHost struct {
 	models.Host
 	base *platformtest.FakeBase
 }
 
 func (h *modelsTestHost) Store() platform.Store { return h.base.Store() }
-
-// GatewayPool is the root's gatewayPool (gateway_quota_wait.go) with no admission group or managed channel saved, as
-// in every test here: no launcher draws on a gateway's quota pool. A tier pick with one candidate reads that
-// candidate's headroom, which asks this (#31225).
-func (h *modelsTestHost) GatewayPool(context.Context, string) (models.GatewayQuotaPool, bool) {
-	return models.GatewayQuotaPool{}, false
-}
 
 func newAutonomyHost(t *testing.T, internalFleetAutonomy bool) *autonomyTestHost {
 	t.Helper()
