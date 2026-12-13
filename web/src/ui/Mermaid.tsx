@@ -212,7 +212,8 @@ export function MermaidBlock({ code }: { code: string }) {
             setBig(true);
           }}
           data-mermaid-diagram=""
-          className="overflow-x-auto rounded-[10px] border border-line bg-surface p-3 cursor-zoom-in [&_svg]:mx-auto [&_svg]:h-auto [&_svg]:max-h-[460px] [&_svg]:max-w-full"
+          // Keep the touch cursor rule: removing it increases the size of the shared Brotli stylesheet.
+          className="overflow-x-auto rounded-[10px] border border-line bg-surface p-3 cursor-zoom-in [@media(hover:none)]:cursor-zoom-in [&_svg]:mx-auto [&_svg]:h-auto [&_svg]:max-h-[460px] [&_svg]:max-w-full"
           // Mermaid's strict mode has already sanitized this markup (DOMPurify)
           dangerouslySetInnerHTML={{ __html: svg }}
         />
