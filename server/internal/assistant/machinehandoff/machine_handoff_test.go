@@ -511,19 +511,37 @@ func TestAdvanceMovesEachAgentAndTellsTheApps(t *testing.T) {
 	if got := decodeJob(t, saved.Body); !reflect.DeepEqual(got, want) {
 		t.Fatalf("saved %+v, want %+v", got, want)
 	}
-	if len(h.broadcasts) != 4 {
+	// Each step is saved and told to the apps whole: the first agent moving, then moved, the second moving, then
+	// failed. A handoff runs on the job saved just before it; an attempt's deadline is the one checked above.
+	queued := assistantwire.MachineHandoffItem{SessionID: "a2", TodoID: "t2", State: assistantwire.MachineHandoffItemStateQueued}
+	pending := func(moved int, first, second assistantwire.MachineHandoffItem) assistantwire.MachineHandoffJob {
+		return assistantwire.MachineHandoffJob{
+			SourceMachineID: "box", TargetMachineID: "server", State: assistantwire.MachineHandoffStatePending, Total: 3, Moved: moved, Failed: 1,
+			Items: []assistantwire.MachineHandoffItem{first, second, want.Items[2]},
+		}
+	}
+	steps := []assistantwire.MachineHandoffJob{
+		pending(0, assistantwire.MachineHandoffItem{SessionID: "a1", TodoID: "t1", State: assistantwire.MachineHandoffItemStateMoving,
+			AttemptUntil: h.executes[0].job.Items[0].AttemptUntil}, queued),
+		pending(1, want.Items[0], queued),
+		pending(1, want.Items[0], assistantwire.MachineHandoffItem{SessionID: "a2", TodoID: "t2", State: assistantwire.MachineHandoffItemStateMoving,
+			AttemptUntil: h.executes[1].job.Items[1].AttemptUntil}),
+		want,
+	}
+	if len(h.broadcasts) != len(steps) {
 		t.Fatalf("broadcasts %+v", h.broadcasts)
 	}
-	last := h.broadcasts[3]
-	if !reflect.DeepEqual(last, broadcast{"m1", assistantwire.FeedItem{ID: row.ID, Conversation: "m1", At: at, Kind: assistantwire.MachineHandoffFeedKind, Body: saved.Body}}) {
-		t.Fatalf("last broadcast %+v, saved %s", last, saved.Body)
-	}
-	for i, state := range []assistantwire.MachineHandoffItemState{
-		assistantwire.MachineHandoffItemStateMoving, assistantwire.MachineHandoffItemStateMoved, assistantwire.MachineHandoffItemStateMoving,
-		assistantwire.MachineHandoffItemStateFailed,
-	} {
-		if got := decodeJob(t, h.broadcasts[i].item.Body).Items[i/2].State; got != state {
-			t.Errorf("broadcast %d: item %d is %s, want %s", i, i/2, got, state)
+	for i, job := range steps {
+		body, err := json.Marshal(job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		told := broadcast{"m1", assistantwire.FeedItem{ID: row.ID, Conversation: "m1", At: at, Kind: assistantwire.MachineHandoffFeedKind, Body: body}}
+		if !reflect.DeepEqual(h.broadcasts[i], told) {
+			t.Errorf("broadcast %d: %+v (%s), want %+v (%s)", i, h.broadcasts[i], h.broadcasts[i].item.Body, told, body)
+		}
+		if i%2 == 0 && !reflect.DeepEqual(h.executes[i/2].job, job) {
+			t.Errorf("handoff %d ran on the job %+v, want %+v", i/2, h.executes[i/2].job, job)
 		}
 	}
 	if logs := h.Logs(); len(logs) != 1 || logs[0] != "machine handoff machine_handoff_r1 item 1: no workspace" {
@@ -669,6 +687,10 @@ func TestSaveStepCountsAndKeepsAChangedRow(t *testing.T) {
 	if !c.saveMachineHandoffStep(ctx, st, &row, &job) || job.Moved != 1 || job.State != assistantwire.MachineHandoffStatePending ||
 		!bytes.Equal(row.Body, h.feed[row.ID].Body) || len(h.broadcasts) != 1 {
 		t.Fatalf("saved %v, job %+v, row %s, %d broadcasts", row.Body, job, h.feed[row.ID].Body, len(h.broadcasts))
+	}
+	told := broadcast{"m1", assistantwire.FeedItem{ID: "machine_handoff_r1", Conversation: "m1", At: row.At, Kind: assistantwire.MachineHandoffFeedKind, Body: h.feed[row.ID].Body}}
+	if !reflect.DeepEqual(h.broadcasts[0], told) {
+		t.Fatalf("broadcast %+v, want %+v", h.broadcasts[0], told)
 	}
 	stale := row
 	stale.Body = json.RawMessage(`{}`)

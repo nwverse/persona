@@ -20,9 +20,9 @@ import (
 )
 
 // Host is what the machine handoff takes from the rest of the assistant (docs/server/architecture.md "The assistant
-// root package"): four of platform.Base's methods, named here rather than embedding the whole base, the routes, the
-// fleet's session rows, the main conversation's feed, and what the root keeps of the to-do book and the to-do
-// handoff. The root's machinehandoff_wire.go implements it.
+// root package"): the platform.Base methods it uses (Store, Logf, Device, DeviceList), named here rather than
+// embedding the whole base, the routes, the fleet's session rows, the main conversation's feed, and what the root
+// keeps of the to-do book and the to-do handoff. The root's machinehandoff_wire.go implements it.
 type Host interface {
 	// Store is the assistant's durable state; the handoffs run only on one that implements Store.
 	Store() platform.Store
