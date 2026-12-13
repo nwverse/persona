@@ -629,8 +629,9 @@ struct StarterCallTests {
     // MARK: The iPad's dial and where the page is (review r2: B2)
 
     /// The starter out of sight while its call is on its way: another tab picked (its tab no longer active), or the
-    /// page taken out of the window (the Sidebar layout's root swapped, the window closed). The dial is given up and no
-    /// voice chat starts where nobody looks.
+    /// page taken out of its window's view tree (as the Sidebar layout swaps the page beside the sidebar). Once the
+    /// dialer's grace has passed the dial is given up, and no voice chat starts where nobody looks. A window closing or
+    /// the app leaving goes through the background: `theIPadsDialAndTheWindowsPhase`.
     @Test(arguments: [false, true])
     func theIPadsDialEndsWhenThePageGoesOutOfSight(removed: Bool) async throws {
         let page = try Page(held: true)
@@ -638,6 +639,7 @@ struct StarterCallTests {
         let rig = VoiceRig()
         let calls = VoiceCalls()
         let dialer = dialer(rig, calls: calls, model: page.model)
+        dialer.leaveGrace = .milliseconds(200)
         let starter = page.starter()
         let front = Front()
         let support = FrontHost(front: front, content: VoiceStarterSupport(group: page.group, page: starter.page, active: true, dialer: dialer))
@@ -659,20 +661,176 @@ struct StarterCallTests {
         #expect(page.model.assistantCurrent == nil)
     }
 
-    /// Whether the hosted page's tab is in front (`tabIsActive`), as the shell's tabs set it.
+    /// What happens to the window mid-dial, the page's support view in place throughout.
+    enum Mid: String, CaseIterable, Sendable {
+        /// Nothing: the call connects.
+        case nothing
+        /// The scene inactive for a while, as the first call's microphone prompt makes it: the call goes on and connects.
+        case inactive
+        /// The scene in the background, as when the app leaves or (on the iPad) a window closes: given up at once.
+        case background
+    }
+
+    /// The page's window while it calls (review r3, 1). In the background the dial is given up at once and no voice
+    /// chat starts; inactive (the microphone prompt) or untouched, the call connects in the opened conversation.
+    @Test(arguments: Mid.allCases)
+    func theIPadsDialAndTheWindowsPhase(_ mid: Mid) async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
+        let rig = VoiceRig()
+        let calls = VoiceCalls()
+        let dialer = dialer(rig, calls: calls, model: page.model)
+        let starter = page.starter()
+        let front = Front()
+        let support = FrontHost(front: front, content: VoiceStarterSupport(group: page.group, page: starter.page, active: true, dialer: dialer))
+        let window = try host(support, model: page.model, size: CGSize(width: 390, height: 200))
+        defer { window.isHidden = true }
+        try await page.waitUntil { front.appeared }
+        let dialing = Task { await dialer.call(starter) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        switch mid {
+        case .nothing:
+            break
+        case .inactive:
+            front.phase = .inactive
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(dialer.dialing[starter.page] == .opening, "the prompt does not end the call")
+            front.phase = .active
+        case .background:
+            front.phase = .background
+            try await page.waitUntil { dialer.dialing[starter.page] == nil }
+        }
+        page.gate.open = true
+        await dialing.value
+        if mid == .background {
+            #expect(calls.current == nil && rig.sockets.isEmpty, "no voice chat from a window in the background")
+            #expect(page.model.assistantCurrent == nil)
+        } else {
+            #expect(page.model.assistantCurrent == page.key)
+            await rig.waitUntil { rig.socket != nil }
+            #expect(rig.socket?.start?["target"] as? [String: String] == ["machine_id": "m1", "session_id": "new-call-1"])
+            calls.current?.end(.user)
+        }
+    }
+
+    /// The composer rebuilt mid-dial for a new width (Stage Manager or Split View crossing compact and regular, the
+    /// split becoming the drawer): the page's support view out and back in at once, for the same page, and the call
+    /// goes on and connects (review r3, 2). Out without coming back: given up once the grace has passed, and the
+    /// conversation that opened meanwhile gets no voice chat.
+    @Test(arguments: [true, false])
+    func theIPadsDialAndTheComposerRebuilt(comesBack: Bool) async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
+        let rig = VoiceRig()
+        let calls = VoiceCalls()
+        let dialer = dialer(rig, calls: calls, model: page.model)
+        dialer.leaveGrace = .milliseconds(400)
+        let starter = page.starter()
+        let front = Front()
+        let support = FrontHost(front: front, content: VoiceStarterSupport(group: page.group, page: starter.page, active: true, dialer: dialer))
+        let window = try host(support, model: page.model, size: CGSize(width: 390, height: 200))
+        defer { window.isHidden = true }
+        try await page.waitUntil { front.appeared }
+        let dialing = Task { await dialer.call(starter) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        if comesBack {
+            front.wide.toggle() // the same page's support view drawn in another place
+        } else {
+            front.shown = false
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(dialer.dialing[starter.page] == .opening, "nothing given up before the grace")
+        page.gate.open = true // the conversation opens while the page's way is undecided
+        await dialing.value
+        #expect(dialer.dialing[starter.page] == nil)
+        if comesBack {
+            #expect(page.model.assistantCurrent == page.key)
+            await rig.waitUntil { rig.socket != nil }
+            #expect(rig.socket?.start?["target"] as? [String: String] == ["machine_id": "m1", "session_id": "new-call-1"])
+            calls.current?.end(.user)
+        } else {
+            #expect(calls.current == nil && rig.sockets.isEmpty, "no voice chat where nobody looks")
+            #expect(page.model.assistantCurrent == nil)
+        }
+    }
+
+    /// A failed first message's Resend on both pages while a start holds them: the page passes the hold to the bubble
+    /// (`resendable`), so the action does nothing, and resends once the start settles.
+    @Test(arguments: [false, true])
+    func theHomesResendWaitsWhileThePageIsHeld(pad: Bool) async throws {
+        let page = try Page()
+        defer { page.done() }
+        let message = FailedStart.Message(text: "Earlier", images: [], space: nil, op: UUID(), mayHaveStarted: false, reason: "No network",
+                                          refusal: nil, at: .now, manager: nil,
+                                          choice: .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: true))
+        let pending = PendingStart(text: message.text, imageCount: 0, failed: message)
+        final class Count { var resends = 0 }
+        let count = Count()
+        let held = UUID()
+        #expect(page.model.assistantStarts.begin(held, kind: .call, group: page.group))
+        let window: UIWindow
+        if pad {
+            window = try host(AssistantHome(pending: pending, error: "No network", launcher: .constant(nil), launcherModel: .constant(nil),
+                                            mode: .constant(""), effort: .constant(""), resend: { count.resends += 1 }) { _, _ in },
+                              model: page.model, size: CGSize(width: 390, height: 844))
+        } else {
+            window = try host(ShellHome(pending: pending, error: "No network", launcher: .constant(nil), launcherModel: .constant(nil),
+                                        mode: .constant(""), effort: .constant(""), openInbox: { _ in }, resend: { count.resends += 1 }) { _, _ in },
+                              model: page.model, size: CGSize(width: 390, height: 844))
+        }
+        defer { window.isHidden = true }
+        let resend = String(localized: "Resend")
+        func resendAction() -> UIAccessibilityCustomAction? {
+            elements(window).lazy.compactMap { ($0.object.accessibilityCustomActions ?? []).first { $0.name == resend } }.first
+        }
+        try await settle(window, until: { $0.contains { ($0.object.accessibilityCustomActions ?? []).contains { $0.name == resend } } })
+        let whileHeld = try #require(resendAction())
+        _ = whileHeld.actionHandler?(whileHeld)
+        #expect(count.resends == 0, "held: Resend waits")
+        page.model.assistantStarts.settle(held, group: page.group)
+        try await Task.sleep(for: .milliseconds(200))
+        let settled = try #require(resendAction())
+        _ = settled.actionHandler?(settled)
+        #expect(count.resends == 1)
+    }
+
+    /// Whether the hosted page's tab is in front (`tabIsActive`), as the shell's tabs set it, its scene's phase, and
+    /// where the content is drawn.
     @MainActor @Observable final class Front {
         var active = true
         var appeared = false
+        var phase: ScenePhase = .active
+        /// One of two places: changing it takes the content out and draws it anew, as the composer is rebuilt when the
+        /// window's width crosses compact and regular.
+        var wide = true
+        /// Drawn at all.
+        var shown = true
     }
 
     private struct FrontHost<Content: View>: View {
         let front: Front
         let content: Content
         var body: some View {
-            content
-                .environment(\.tabIsActive, front.active)
-                .onAppear { front.appeared = true }
+            Group {
+                if !front.shown {
+                    Color.clear
+                } else if front.wide {
+                    VStack { content }
+                } else {
+                    HStack { content }
+                }
+            }
+            .environment(\.tabIsActive, front.active)
+            .environment(\.scenePhase, front.phase)
+            .onAppear { front.appeared = true }
         }
+    }
+
+    /// The rule for the window's phase: given up in the background only.
+    @Test func onlyTheBackgroundGivesTheDialUp() {
+        #expect(StarterDialer.givesUp(at: .background))
+        #expect(!StarterDialer.givesUp(at: .inactive), "the first call's microphone prompt")
+        #expect(!StarterDialer.givesUp(at: .active))
     }
 
     // MARK: Drawing

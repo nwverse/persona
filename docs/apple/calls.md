@@ -499,9 +499,14 @@ The iPad's phone icon there is the voice chat in the app (`StarterDialer`): "Cal
 at once (`VoiceDialingBar`, "Still opening the conversation…" after 8 s, Hang Up), then the same checks, one start at a
 time, limit and start, and the voice chat starts in the conversation, whose bar takes over, only if the page did move
 there. Hang Up, or the page no longer showing its new conversation, gives the call up and starts nothing: another
-conversation or a pushed page (`ConversationVoice.leaveStarter`), and the page out of sight (another tab picked, the
-Sidebar layout's root swapped, the window closed: `VoiceStarterSupport`'s `onTabVisibility`). Each window's page has its
-own row and alert (`StarterCall.page`).
+conversation or a pushed page (`ConversationVoice.leaveStarter`); the page out of sight (another tab picked, the
+Sidebar layout's root swapped: `VoiceStarterSupport`'s `onTabVisibility`), after a second's grace in which nothing
+starts; and the window in the background, at once (the app left; a closing iPad window passes through the background).
+Only inactive is not enough: the first call's microphone prompt makes the scene inactive mid-dial (`StarterDialer.givesUp`).
+The grace is for the composer rebuilt when the window's width crosses compact and regular (Stage Manager, Split View:
+the split becomes the drawer, the Sidebar layout's page changes from `AssistantHome` to `ShellHome`): its support view
+leaves and comes back for the same page, and the call goes on (`StarterDialer.pageDisappeared`). Each window's page has
+its own row and alert (`StarterCall.page`).
 
 The urgent call sets the same category as it rings (`PersonaCalls.prepareAudio`), unless a call to Persona has set it
 already (one still being placed has not), or an in-app voice chat is on: its loudspeaker stays while the call rings, and
@@ -723,7 +728,9 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   moving only while it shows the starter; one `main: true` start while a call's start is in flight, the page's own typed
   start and Resend (`AssistantStarts.typed`), a second call and the hang-up included; both pages as drawn while a start
   holds them (the opening line, no phone icon, the suggestions disabled) and after; Resend waiting; a send while the page
-  is held keeping the draft, dictation's ↑ on the bar included; the iPad's dial given up when another tab is picked or the page leaves the window; retries
+  is held keeping the draft, dictation's ↑ on the bar included; both pages' Resend waiting; the iPad's dial given up
+  when another tab is picked, when the page is taken out of the view tree and when the scene goes to the background,
+  not while it is only inactive, and kept when its support view is drawn anew for the same page; retries
   stopping on a hang-up; the time limit; the iPhone's "Opening…" and
   "Still opening…" lines, the call placed to the conversation it opened, nothing opened when the extension or the
   microphone refuses, a failed start's note and card, the limit and a hang-up; the iPad's row, its slow line, the voice

@@ -25,6 +25,16 @@ import SwiftUI
     var notes: [UUID: VoiceUnavailableNote] = [:]
     /// Each page's call on its way: Hang Up, leaving the page, or another call makes an older one's answers stale.
     @ObservationIgnored private var attempts: [UUID: UUID] = [:]
+    /// How many of each page's `VoiceStarterSupport` are in sight. The composer is rebuilt when the window's width
+    /// crosses compact and regular (Stage Manager, Split View: the split becomes the drawer), and its old support view
+    /// leaves as the new one comes, for the same page.
+    @ObservationIgnored private var inSight: [UUID: Int] = [:]
+    /// A page that went out of sight while it called: given up once `leaveGrace` has passed, unless it is back by then.
+    @ObservationIgnored private var leaving: [UUID: Task<Void, Never>] = [:]
+    /// How long a page out of sight keeps its call on its way, for the composer rebuilt in a new layout to come back
+    /// (a split's column can show its new content a frame or two later). No voice chat starts meanwhile: the call waits
+    /// for the answer before it moves the page.
+    @ObservationIgnored var leaveGrace: Duration = .seconds(1)
 
     struct Deps {
         /// The client for a hub (nil: none paired).
@@ -91,6 +101,11 @@ import SwiftUI
             return finish(page, attempt, note: StarterCall.note(error))
         }
         guard current() else { return }
+        // The page out of sight a moment ago: whether it came back (a new layout's composer) or was left.
+        if let leave = leaving[page] {
+            await leave.value
+            guard current() else { return }
+        }
         // Only where the page moved to it: a voice chat started where nobody looks would have no bar and no hang-up.
         guard starter.show(key, api) else { return finish(page, attempt, note: nil) }
         let say = deps.sayInConversation
@@ -103,6 +118,32 @@ import SwiftUI
     func cancel(page: UUID) {
         attempts[page] = nil
         dialing[page] = nil
+    }
+
+    /// One of the page's support views came into sight (`VoiceStarterSupport`).
+    func pageAppeared(_ page: UUID) {
+        inSight[page, default: 0] += 1
+    }
+
+    /// One of the page's support views went out of sight (another tab picked, the Sidebar layout's root swapped, a page
+    /// pushed over it, or its composer rebuilt for a new width). With none left in sight, the call on its way is given
+    /// up after `leaveGrace`, unless the page is back by then: the composer rebuilt for a new width keeps its call.
+    func pageDisappeared(_ page: UUID) {
+        let left = (inSight[page] ?? 1) - 1
+        inSight[page] = left > 0 ? left : nil
+        guard left <= 0, dialing[page] != nil, leaving[page] == nil else { return }
+        leaving[page] = Task { [weak self, grace = leaveGrace] in
+            try? await Task.sleep(for: grace)
+            guard let self else { return }
+            self.leaving[page] = nil
+            if self.inSight[page] == nil { self.cancel(page: page) }
+        }
+    }
+
+    /// Whether a page's call on its way is given up at once when its scene goes to `phase`: in the background (the app
+    /// left, the window closing on the iPad), not when only inactive (the first call's microphone prompt does that).
+    nonisolated static func givesUp(at phase: ScenePhase) -> Bool {
+        phase == .background
     }
 
     private func finish(_ page: UUID, _ attempt: UUID, note: VoiceUnavailableNote?) {
@@ -241,15 +282,23 @@ struct VoiceStarterSupport: View {
     /// The app's dialer (tests pass their own).
     var dialer: StarterDialer = .shared
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         let dialer = dialer
+        let page = page
         Color.clear
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-            // The page out of sight (another tab picked, the Sidebar layout's root swapped, the window closed, a page
-            // pushed over it): a voice chat on its way from it is given up, so none starts where nobody looks.
-            .onTabVisibility(appear: {}, disappear: { dialer.cancel(page: page) })
+            // The page out of sight (another tab picked, the Sidebar layout's root swapped, a page pushed over it): a
+            // voice chat on its way from it is given up, so none starts where nobody looks; the composer rebuilt for a
+            // new width comes back at once and keeps its call (`StarterDialer.pageDisappeared`).
+            .onTabVisibility(appear: { dialer.pageAppeared(page) }, disappear: { dialer.pageDisappeared(page) })
+            // The window in the background (the app left; on the iPad a closing window passes through it): given up at
+            // once. Not while only inactive (`StarterDialer.givesUp`).
+            .onChange(of: phase) { _, phase in
+                if StarterDialer.givesUp(at: phase) { dialer.cancel(page: page) }
+            }
             .tabActiveTask(id: VoiceProbeID(group: group, active: active)) {
                 guard active, VoicePlatform.current == .phone, let api = model.api(group) else { return }
                 await VoiceSupport.shared.refresh(group: group, api: api)
