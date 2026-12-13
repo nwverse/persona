@@ -138,10 +138,13 @@ func (h *fakeHost) got() (calls []nodeCall, logs []string, seen []seenMark) {
 	return slices.Clone(h.calls), slices.Clone(h.logs), slices.Clone(h.seen)
 }
 
+// recordsKey is the setting the records have always been kept in: under another key a manager would lose them.
+const recordsKey = "sessions.archived.native"
+
 // stored is the records as the store holds them (wish is the process's own and is not stored).
 func stored(t *testing.T, h *fakeHost) map[string]agentNativeArchive {
 	t.Helper()
-	raw, ok := h.store.Raw(agentNativeArchivesKey)
+	raw, ok := h.store.Raw(recordsKey)
 	if !ok {
 		return nil
 	}
@@ -363,7 +366,7 @@ func TestOnceAsksOnlyWhenDue(t *testing.T) {
 			if asked := len(calls) > 0; asked != tc.asked {
 				t.Fatalf("asked the tool %v, want %v (%+v)", asked, tc.asked, calls)
 			}
-			if _, ok := h.store.Raw(agentNativeArchivesKey); ok != tc.asked {
+			if _, ok := h.store.Raw(recordsKey); ok != tc.asked {
 				t.Errorf("records written %v, want %v", ok, tc.asked)
 			}
 		})
@@ -408,6 +411,35 @@ func TestAWishMadeDuringTheCallIsMadeNext(t *testing.T) {
 	})
 }
 
+// The same archive asked again while the tool is being asked is asked again once the call ends: a wish made during
+// a call is made after it, even the same way.
+func TestTheSameWishMadeDuringTheCallIsMadeAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, h := newTest()
+		row := proto.Session{MachineID: "mac", SessionID: "s1"}
+		var again sync.Once
+		h.answer = func(nodeCall) (any, error) {
+			again.Do(func() { c.Wanted(row, true) })
+			return map[string]any{"native": "done", "via": "cli"}, nil
+		}
+		c.Wanted(row, true)
+		synctest.Wait()
+		calls, _, _ := h.got()
+		if want := []nodeCall{archiveCall("mac", SessionArchive, "s1"), archiveCall("mac", SessionArchive, "s1")}; !reflect.DeepEqual(calls, want) {
+			t.Errorf("calls %+v", calls)
+		}
+		key := archiveread.RuntimeListID("mac", "s1")
+		want := agentNativeArchive{MachineID: "mac", SessionID: "s1", Archived: true, State: Done, Via: "cli", At: time.Now().UTC()}
+		if got := stored(t, h); !reflect.DeepEqual(got, map[string]agentNativeArchive{key: want}) {
+			t.Errorf("stored %+v", got)
+		}
+		want.wish = 2
+		if got, _ := record(c, key); !reflect.DeepEqual(got, want) {
+			t.Errorf("book %+v", got)
+		}
+	})
+}
+
 // Before the records are read, every session counts as asked (a restore asked of a tool with none is harmless) and a
 // wish made then wins over what is read.
 func TestWishesBeforeTheReadWinOverIt(t *testing.T) {
@@ -421,7 +453,7 @@ func TestWishesBeforeTheReadWinOverIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.store.SetRaw(agentNativeArchivesKey, raw)
+	h.store.SetRaw(recordsKey, raw)
 	if !c.Asked(k2) || !c.Asked("unknown") {
 		t.Fatal("a session counts as asked before the records are read")
 	}
@@ -475,11 +507,8 @@ func TestAwaitedWaitsALittleForTheTool(t *testing.T) {
 		if waited := time.Since(start); waited != nativeArchiveAwait {
 			t.Fatalf("waited %v, want %v", waited, nativeArchiveAwait)
 		}
-		ctx, cancel := context.WithCancel(t.Context())
-		go func() {
-			time.Sleep(time.Second)
-			cancel()
-		}()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
 		start = time.Now()
 		c.Awaited(ctx, "mac", "s1")
 		if waited := time.Since(start); waited != time.Second {
