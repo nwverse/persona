@@ -4,6 +4,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -36,6 +37,9 @@ func a2aTurn(items []proto.Item, id string) a2aTurnView {
 	}
 	for i := start + 1; i < len(items); i++ {
 		item := items[i]
+		if cardreceipt.IsAttribution(item) {
+			continue
+		}
 		user := item.Role == "user" && item.Kind != proto.KindToolResult
 		if user || item.Wake || item.Injected != nil {
 			return a2aReadTurn(items[start:i], false)
@@ -54,6 +58,9 @@ func a2aEpisodeCurrent(items []proto.Item, id string) bool {
 	}
 	for i := start + 1; i < len(items); i++ {
 		item := items[i]
+		if cardreceipt.IsAttribution(item) {
+			continue
+		}
 		if item.Role == "user" && item.Kind != proto.KindToolResult {
 			return false
 		}
@@ -62,6 +69,16 @@ func a2aEpisodeCurrent(items []proto.Item, id string) bool {
 }
 
 func a2aReadTurn(items []proto.Item, current bool) a2aTurnView {
+	// A receipt can reach the transcript just after a native close. Keep that close
+	// visible without accepting an answer to the receipt as the earlier result.
+	for i, item := range items {
+		if cardreceipt.IsAttribution(item) {
+			if key, _ := transcript.LastTurnEnd(items[:i]); key != "" {
+				items, current = items[:i], false
+				break
+			}
+		}
+	}
 	end, _ := transcript.LastTurnEnd(items)
 	out := a2aTurnView{echo: true, current: current, closed: end != "", end: end}
 	for _, item := range items {
@@ -102,6 +119,9 @@ func AuthCardIDs(items []proto.Item, inputID string, cards []proto.Interaction) 
 	end := len(items)
 	for i := start + 1; i < len(items); i++ {
 		item := items[i]
+		if cardreceipt.IsAttribution(item) {
+			continue
+		}
 		user := item.Role == "user" && item.Kind != proto.KindToolResult
 		if user || item.Wake || item.Injected != nil {
 			end = i
@@ -178,6 +198,9 @@ func approvalContinuation(items []proto.Item, inputID string, ids []string) (a2a
 	interveningInput := false
 	for i := found + 1; i < len(items); i++ {
 		item := items[i]
+		if cardreceipt.IsAttribution(item) {
+			continue
+		}
 		user := item.Role == "user" && item.Kind != proto.KindToolResult
 		if user || item.Wake || item.Injected != nil {
 			interveningInput = true

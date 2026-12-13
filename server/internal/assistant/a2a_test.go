@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -1442,5 +1443,61 @@ func TestA2ASendFollowsAnIDTheConversationWentBy(t *testing.T) {
 	h.sessions[to.Machine] = append(h.sessions[to.Machine], second)
 	if got := s.a2aResolve(ctx, cfg, a2aRef{to.Machine, pane}); got.Session != pane {
 		t.Fatalf("an id two rows name resolved to %+v", got)
+	}
+}
+
+func TestA2ADelegatedReceiptResumesAndReturns(t *testing.T) {
+	for _, kind := range []string{proto.IxPermission, proto.IxQuestion, proto.IxPlan} {
+		t.Run(kind, func(t *testing.T) {
+			s, h, st, cfg, parent, child := a2aFixture(t)
+			ctx := t.Context()
+			task, err := s.a2aStart(ctx, st, cfg, parent, child, "delegated-request", "", "Check the build.", true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			step := func(want string) {
+				t.Helper()
+				task = a2aProcessOne(t, s, st, cfg, task.ID)
+				if task.State != want {
+					t.Fatalf("want %s, got %+v", want, task.Events)
+				}
+			}
+			step(a2aWorking)
+			input := proto.Item{Role: "user", Kind: proto.KindText, ClientMsgID: a2aDeliveryID(task.ID, 1)}
+			use := proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call"}
+			h.setItems(input, use)
+			setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusBlocked)
+			step(a2aAuth)
+			receipt := proto.Item{Role: "user", Kind: proto.KindText, Queued: true, Text: cardreceipt.AttributionText("card", cardreceipt.Attribution(s.lang(ctx), kind, cardreceipt.ActorDispatcher))}
+			result := proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "call"}
+			h.setItems(input, use, receipt, result)
+			setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusWorking)
+			step(a2aWorking)
+			final := proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Build passed."}
+			setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusDone)
+			if kind == proto.IxQuestion {
+				h.setItems(input, use, receipt, result, proto.Item{Role: "assistant", Kind: proto.KindText, Text: "A2A " + task.ID + " input_required\nWhich target?"})
+				step(a2aInput)
+				args, _ := json.Marshal(map[string]string{"task_id": task.ID, "message_id": "answer-1", "text": "Integration."})
+				if _, err := s.a2aToolCall(ctx, st, cfg, parent, "a2a_send", args); err != nil {
+					t.Fatal(err)
+				}
+				step(a2aWorking)
+				input.ClientMsgID = a2aDeliveryID(task.ID, task.Events[len(task.Events)-2].Seq)
+				h.setItems(input, final)
+			} else {
+				h.setItems(input, use, result, receipt, final, proto.Item{Kind: "turn_duration", ID: "done"})
+			}
+			step(a2aComplete)
+			setStatus(h.fakeHub, parent.Ref.Machine, parent.Ref.Session, proto.StatusDone)
+			step(a2aComplete)
+			calls := h.sentCalls()
+			if last := calls[len(calls)-1]; last.Device != parent.Ref.Machine || !strings.Contains(string(last.Params), final.Text) || len(task.wire(nil, true).Artifacts) != 1 {
+				t.Fatalf("missing final reply: %+v", task.Events)
+			}
+			if _, err := a2aContinue(task, "reopen", "Again"); err == nil {
+				t.Fatal("reopened terminal task")
+			}
+		})
 	}
 }

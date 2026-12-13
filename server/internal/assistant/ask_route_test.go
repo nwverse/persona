@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1609,5 +1610,62 @@ func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
 	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": "a", "interaction_id": "b", "reason": "x"}); err == nil ||
 		err.Error() != "provide exactly one of todo_id and interaction_id" {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestDelegatedAttributionBeforeHookRelease(t *testing.T) {
+	for _, kind := range []string{proto.IxPermission, proto.IxPlan, proto.IxQuestion} {
+		t.Run(kind, func(t *testing.T) {
+			e := newRouteEnv(t, todoTestDB(t), true)
+			ix := askPermission("ix1", "worker-1")
+			args := map[string]any{"machine": "mac", "session_id": "worker-1", "interaction_id": "ix1", "allow": true, "reason": "Within scope"}
+			if kind == proto.IxQuestion {
+				ix = askQuestion("ix1", "worker-1")
+				delete(args, "allow")
+				args["answers"] = map[string]string{ix.Questions[0].Question: "main"}
+			}
+			if kind == proto.IxPlan {
+				ix.Kind, ix.ToolName, ix.ToolInput, ix.Plan = kind, "ExitPlanMode", nil, "Run checks."
+			}
+			done := e.raise(ix)
+			e.noticeWith("lead1", "interaction_id=ix1")
+			e.s.fleet.mu.Lock()
+			pending := e.s.fleet.interactions[ix.ID]
+			e.s.fleet.mu.Unlock()
+			var receipt string
+			e.f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
+				var p struct {
+					Text    string
+					Steer   bool
+					Session string `json:"session_id"`
+				}
+				if err := json.Unmarshal(raw, &p); err != nil {
+					return nil, err
+				}
+				if p.Session == ix.SessionID && p.Steer {
+					select {
+					case <-pending.resolved:
+						t.Error("hook released before attribution")
+					default:
+					}
+					if receipt != "" {
+						t.Error("duplicate attribution")
+					}
+					receipt = p.Text
+				}
+				return map[string]any{}, nil
+			})
+			out, err := runJSON(t, e.s, "lead1", "interaction_answer", args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := answerOf(t, done)
+			if r.AnsweredBy != proto.AnsweredByAssistant || r.ReceiptMessage == "" || !strings.Contains(receipt, r.ReceiptMessage) || !cardreceipt.IsAttribution(proto.Item{Role: "user", Kind: proto.KindText, Text: receipt}) {
+				t.Fatalf("missing attribution %q %+v", receipt, r)
+			}
+			if kind == proto.IxPlan && !strings.Contains(out, "separate permission") {
+				t.Fatal(out)
+			}
+		})
 	}
 }

@@ -11,9 +11,13 @@
 package cardreceipt
 
 import (
+	"context"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -268,4 +272,80 @@ func StampDenyResolution(lang i18n.Lang, kind string, r *proto.Resolution, err e
 	if msg := DenyResolution(lang, kind, r); msg != "" {
 		r.ReceiptMessage = msg
 	}
+}
+
+// AttributionText persists the receipt identity through transcript reloads. A notice alone
+// is insufficient: unrelated notices can start independent turns.
+func AttributionText(id, msg string) string {
+	return prompts.RelayMessageText(msg, AttributionSource(), "card-receipt-"+id)
+}
+
+// IsAttribution requires both manager provenance and the dedicated delivery identity.
+func IsAttribution(item proto.Item) bool {
+	if item.Role != "user" || item.Kind != proto.KindText {
+		return false
+	}
+	src := prompts.ItemSource(item)
+	return src != nil && *src == *AttributionSource() && strings.HasPrefix(prompts.RelayMessageID(item.Text), "card-receipt-")
+}
+
+func Delivery(sent bool) string {
+	if sent {
+		return "the attribution was sent to the Agent runtime, with no model-read acknowledgement"
+	}
+	return "the attribution could not be sent to the Agent session"
+}
+
+func ApprovalResult(plan, allow, sent bool, todo string) string {
+	verb := "Allowed"
+	switch {
+	case plan && allow:
+		verb = "Approved the plan"
+	case plan:
+		verb = "Rejected the plan"
+	case !allow:
+		verb = "Denied"
+	}
+	actor := "an assistant decision"
+	if todo != "" {
+		actor = fmt.Sprintf("your supervising decision (task %s)", todo)
+	}
+	result := fmt.Sprintf("%s for the agent as %s, not the user's own; %s.", verb, actor, Delivery(sent))
+	if plan && allow {
+		result += " Writes may still require separate permission."
+	}
+	return result
+}
+
+// Approval keeps native answer fields separate from the localized attribution.
+func Approval(lang i18n.Lang, plan bool, actor string, allow bool, reason, sanitized string) proto.Resolution {
+	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: sanitized}
+	kind := KindPermission
+	if plan {
+		kind = KindPlan
+		r.Approve = &allow
+		if allow {
+			r.Mode = "default"
+		} else {
+			r.Feedback = reason
+		}
+	} else {
+		r.Allow = &allow
+		if !allow {
+			r.Message = reason
+		}
+	}
+	if allow {
+		StampAttribution(lang, kind, actor, &r)
+	} else {
+		r.ReceiptMessage = Deny(lang, kind, actor, reason)
+	}
+	return r
+}
+
+// Steer bounds the time a waiting hook can spend on the attribution send.
+func Steer(ctx context.Context, ix proto.Interaction, msg string, send func(context.Context, map[string]any) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return send(ctx, map[string]any{"session_id": ix.SessionID, "text": AttributionText(ix.ID, msg), "steer": true, "message_source": AttributionSource()})
 }

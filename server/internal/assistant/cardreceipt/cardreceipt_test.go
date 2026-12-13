@@ -186,3 +186,12 @@ func TestStampAttributionDoesNotOverwritePreciseReceipt(t *testing.T) {
 		t.Fatalf("existing receipt overwritten: %q", r.ReceiptMessage)
 	}
 }
+
+func TestPlanAttributionExplainsSeparatePermission(t *testing.T) {
+	for lang, want := range map[i18n.Lang]string{i18n.En: "separate permission", i18n.ZhHans: "单独申请权限", i18n.Ja: "別途許可"} {
+		r := Approval(lang, true, ActorChain, true, "reason", "reason")
+		if !strings.Contains(r.ReceiptMessage, want) || r.Mode != "default" || r.UserAllowed() {
+			t.Fatalf("%s: %+v", lang, r)
+		}
+	}
+}

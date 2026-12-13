@@ -1546,6 +1546,7 @@ type interactionExpectation struct {
 	createdAt          *time.Time
 	occurrence         *proto.Interaction
 	supervisorDecision bool
+	beforeRelease      func()
 }
 
 func (e *interactionExpectation) matches(ix proto.Interaction) bool {
@@ -1770,6 +1771,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 			&p.answerInterruptRequested), r, by, authorization != nil, s.persistNativeIntent); handled {
 			s.fleet.mu.Unlock()
 			if deliver {
+				expected.attribute()
 				go s.deliverCodexAnswer(context.WithoutCancel(ctx), p, r, by)
 			}
 			return err
@@ -1891,6 +1893,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	if remember {
 		s.keepAlways(p.ix, r) // kept before the hook hears: its next card may follow at once
 	}
+	expected.attribute()
 	close(p.resolved)
 	select {
 	case p.done <- r:
