@@ -27,6 +27,9 @@ type askUserWire struct {
 	NewContext    string `json:"new_context"`
 	Questions     []struct {
 		Recommend string `json:"recommend"`
+		Options   []struct {
+			Label string `json:"label"`
+		} `json:"options"`
 	} `json:"questions"`
 }
 
@@ -43,7 +46,26 @@ func CheckAskUser(raw []byte, decisionScope, ownerAction string) error {
 	for i := range a.Questions {
 		recommends[i] = a.Questions[i].Recommend
 	}
-	return CheckQuestions(a.PriorDecision, a.NewContext, recommends)
+	if err := CheckQuestions(a.PriorDecision, a.NewContext, recommends); err != nil {
+		return err
+	}
+	for i, q := range a.Questions {
+		rec := strings.TrimSpace(q.Recommend)
+		if rec == "" || len(q.Options) == 0 {
+			continue
+		}
+		matched := false
+		for _, o := range q.Options {
+			if strings.TrimSpace(o.Label) == rec {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("questions[%d].recommend must be the exact label of one of its options, so the card can mark it", i)
+		}
+	}
+	return nil
 }
 
 // WithAskUserContext appends the raw call's prior decision and new context to question text.
@@ -57,17 +79,18 @@ func WithAskUserContext(l i18n.Lang, existing string, raw []byte) string {
 
 // Check validates one decision recommendation. It names every missing item at once.
 func Check(priorDecision, newContext, recommend string) error {
-	return refuse(missing(priorDecision, newContext, []string{recommend}, false))
+	return refuse(missing(priorDecision, newContext, []string{recommend}, false, false))
 }
 
 // Missing returns the same missing-item explanations for a caller that aggregates validation errors.
+// Task-review recommendations are exact option labels.
 func Missing(priorDecision, newContext, recommend string) []string {
-	return missing(priorDecision, newContext, []string{recommend}, false)
+	return missing(priorDecision, newContext, []string{recommend}, false, true)
 }
 
 // CheckQuestions validates an ask_user call's recommendations, one per question.
 func CheckQuestions(priorDecision, newContext string, recommends []string) error {
-	return refuse(missing(priorDecision, newContext, recommends, true))
+	return refuse(missing(priorDecision, newContext, recommends, true, true))
 }
 
 func refuse(missing []string) error {
@@ -77,13 +100,13 @@ func refuse(missing []string) error {
 	return fmt.Errorf("owner decision is missing required context: %s. Supply every listed field and retry", strings.Join(missing, "; "))
 }
 
-func missing(priorDecision, newContext string, recommends []string, questions bool) []string {
+func missing(priorDecision, newContext string, recommends []string, questions, label bool) []string {
 	var out []string
 	if strings.TrimSpace(priorDecision) == "" {
 		out = append(out, `prior_decision (the owner's earlier decision or position and its date; say "none" or "not previously discussed" when there is none)`)
 	}
 	if strings.TrimSpace(newContext) == "" {
-		out = append(out, "new_context (what changed, or why the earlier decision or rule does not cover this case)")
+		out = append(out, `new_context (what changed, or why the earlier decision does not cover this; e.g. "this request now covers production data")`)
 	}
 	for i, recommend := range recommends {
 		if strings.TrimSpace(recommend) != "" {
@@ -93,7 +116,11 @@ func missing(priorDecision, newContext string, recommends []string, questions bo
 		if questions {
 			field = fmt.Sprintf("questions[%d].recommend", i)
 		}
-		out = append(out, field+" (the option you recommend and a short reason)")
+		if label {
+			out = append(out, field+` (exact option label, e.g. "Approve"; put the reason in new_context or the option description)`)
+		} else {
+			out = append(out, field+` (recommended option or short advice, e.g. "Approve with a canary")`)
+		}
 	}
 	return out
 }

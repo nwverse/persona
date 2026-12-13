@@ -145,7 +145,7 @@ func TestLarkTerminalRoutingWithoutLeaders(t *testing.T) {
 	if e.pushesOf(supervised.ID) != 0 || !e.lastShown(supervised.ID).Delegating {
 		t.Fatal("supervised terminal did not wait for its owning conversation")
 	}
-	args := map[string]any{"todo_id": e.todo.ID, "reason": "The reader must choose."}
+	args := map[string]any{"todo_id": e.todo.ID, "reason": "The reader must choose.", "recommend": "Proceed", "prior_decision": "none", "new_context": "new case"}
 	if _, err := runJSON(t, e.s, "unrelated", "ask_escalate", args); err == nil {
 		t.Fatal("unrelated conversation escalated this task")
 	}

@@ -319,7 +319,7 @@ func TestEscalateLevelByWhyOwner(t *testing.T) {
 			cards := e.feishuCards()
 			e.raise(askPermission("ix1", "worker-1"))
 			e.noticeWith("lead1", "interaction_id=ix1")
-			args := map[string]any{"todo_id": e.todo.ID, "reason": "要推到远端分支"}
+			args := map[string]any{"todo_id": e.todo.ID, "reason": "要推到远端分支", "recommend": "Proceed", "prior_decision": "none", "new_context": "new case"}
 			for k, v := range tc.args {
 				args[k] = v
 			}

@@ -1573,7 +1573,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 
 		r := reportFindings(t, s, primary, []investigationFinding{findingA})
 		decisionTodo := createRequestAndPiece(t, s, "conv1", "Decide finding disposition", "", primary.ID, nil)
-		if _, err := reviewErr(s, decisionTodo.ID, map[string]any{
+		if _, err := reviewErr(s, decisionTodo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict": reviewNeedsUser, "why_owner": "irreversible", "reason": findingA.Next, "recommend": "Proceed",
 			"options":         []DecisionOption{{Label: "Proceed", LeadsTo: "Apply change"}, {Label: "Skip", LeadsTo: "Leave unchanged"}},
 			"cost_of_waiting": "Finding stays pending",

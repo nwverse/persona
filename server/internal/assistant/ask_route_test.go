@@ -350,7 +350,7 @@ func TestSupervisorCannotAnswerTheUsersApprovals(t *testing.T) {
 		"interaction_id": "ix1", "allow": true}); err == nil || !strings.Contains(err.Error(), "only the user") || !strings.Contains(err.Error(), "ask_escalate") {
 		t.Fatalf("the leader allowed a comment in the user's name: %v", err)
 	}
-	if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "machine": "mac", "session_id": "worker-1",
+	if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 		"interaction_id": "ix1", "allow": true}); err == nil || !strings.Contains(err.Error(), "only the user") {
 		t.Fatalf("the main conversation allowed a comment in the user's name: %v", err)
 	}
@@ -389,7 +389,7 @@ func TestSupervisorDeniesOwnerOnlyApproval(t *testing.T) {
 			}
 
 			reason := "Do not perform this action."
-			res, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "machine": "mac", "session_id": "worker-1",
+			res, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 				"interaction_id": "ix1", "allow": false, "reason": reason})
 			verb := "Denied"
 			if kind == proto.IxPlan {

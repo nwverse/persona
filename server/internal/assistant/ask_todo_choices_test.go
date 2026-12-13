@@ -184,8 +184,8 @@ func TestExpiredQuestionRejectsStaleInvalidAndReadOnlyAnswers(t *testing.T) {
 func TestExpiredQuestionSeveralAndMultipleSelectionStayWhole(t *testing.T) {
 	database := todoTestDB(t)
 	e := newAskTodoEnv(t, database)
-	args := `{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"recommend":"Yes","question":"Which work?","options":[{"label":"Docs"},{"label":"Tests"}]},` +
-		`{"recommend":"Yes","question":"Which clients?","multiSelect":true,"options":[{"label":"Web"},{"label":"Phone"}]}]}`
+	args := `{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"recommend":"Docs","question":"Which work?","options":[{"label":"Docs"},{"label":"Tests"}]},` +
+		`{"recommend":"Web","question":"Which clients?","multiSelect":true,"options":[{"label":"Web"},{"label":"Phone"}]}]}`
 	ix, _ := expireRecorded(e, database, args)
 	todo := e.onlyAskTodo()
 	view := expiredQuestionPayload(e, todo.ID)

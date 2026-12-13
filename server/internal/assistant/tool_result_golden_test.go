@@ -230,7 +230,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Round = maxReworkRounds; return true }); err != nil {
 			t.Fatal(err)
 		}
-		return reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "note": "把深色截图补上，再跑一遍 CI",
+		return reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "rework", "note": "把深色截图补上，再跑一遍 CI",
 			"why_owner": "priority", "reason": "返工了 2 轮还没做完，接下来怎么办", "recommend": "再返工一轮",
 			"options":         []map[string]string{{"label": "就这样收下", "leads_to": "缺深色截图，直接合并"}, {"label": "再返工一轮", "leads_to": "再等大约半小时"}},
 			"cost_of_waiting": "PR 一直开着"}), nil
@@ -241,7 +241,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Round = maxTotalReworkRounds; return true }); err != nil {
 			t.Fatal(err)
 		}
-		return reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkExternalInput, "note": "yet another PR review cycle",
+		return reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "rework", "rework_kind": reworkExternalInput, "note": "yet another PR review cycle",
 			"why_owner": "priority", "reason": "Reached 10 rework rounds on this PR; continue or close?", "recommend": "Pause and review scope",
 			"cost_of_waiting": "PR stays open",
 			"options": []map[string]string{{"label": "Pause and review scope", "leads_to": "Owner resets direction"},
@@ -265,7 +265,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 	r.run("needs_user that is no decision", func(t *testing.T) (string, error) {
 		s, f, todo := newSupervisedService(t)
 		waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-		return reviewErr(s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "note": "等用户恢复工具权限"})
+		return reviewErr(s, todo.ID, map[string]any{"verdict": "needs_user", "note": "等用户恢复工具权限"})
 	})
 	r.run("needs_user without its reason", func(t *testing.T) (string, error) {
 		s, f, todo := newSupervisedService(t)

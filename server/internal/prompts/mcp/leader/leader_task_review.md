@@ -1,4 +1,4 @@
-Review only your direct task_plan workers. accepted closes after evidence checks: exactly one check per done_when, all met=true with nonblank evidence; missing/duplicate/unknown/unmet criteria are refused before writes. cancelled closes task and Agent; no checks required. rework states gaps in note/checks: repeated_error/low_roi_edge/omitted kind cap at 2 stalled rounds; external_input/substantive_new cap at 10 total. Prefer accepting met criteria over low-value churn. needs_user supplies reason/recommend plus prior_decision (or none) and new_context to your supervisor, never directly to the owner. Confirm findings before closing.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review only your direct task_plan workers. accepted closes after evidence checks: exactly one check per done_when, all met=true with nonblank evidence; missing/duplicate/unknown/unmet criteria are refused before writes. cancelled closes task and Agent; no checks required. rework states gaps in note/checks: repeated_error/low_roi_edge/omitted kind cap at 2 stalled rounds; external_input/substantive_new cap at 10 total. Prefer accepting met criteria over low-value churn. needs_user supplies reason/recommend to your supervisor, never directly to the owner. Confirm findings before closing.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -93,14 +93,6 @@ Review only your direct task_plan workers. accepted closes after evidence checks
     "recommend": {
       "type": "string",
       "description": "needs_user: the option you recommend"
-    },
-    "prior_decision": {
-      "type": "string",
-      "description": "needs_user: earlier owner decision and date, or none"
-    },
-    "new_context": {
-      "type": "string",
-      "description": "needs_user: what changed or why the prior decision does not cover this"
     }
   }
 }

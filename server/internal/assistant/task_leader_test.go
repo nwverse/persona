@@ -826,7 +826,7 @@ func TestTaskLeaderNeedsUserGoesToItsOwnSupervisor(t *testing.T) {
 		return s.mcpCall(ctx, "box", self, "task_review", raw, false)
 	}
 	pushes := len(f.pushed())
-	res := review("s1", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": w.ID, "verdict": "needs_user", "reason": "要不要顺手改注册页", "recommend": "先只改登录页"})
+	res := review("s1", map[string]any{"todo_id": w.ID, "verdict": "needs_user", "reason": "要不要顺手改注册页", "recommend": "先只改登录页"})
 	if res.IsError || !strings.Contains(res.Content[0].Text, "no card went to the user") {
 		t.Fatalf("needs_user: %+v", res)
 	}
@@ -869,7 +869,7 @@ func TestTaskLeaderNeedsUserGoesToItsOwnSupervisor(t *testing.T) {
 
 func leaderNeedsUserReview(t *testing.T, s *Service, todoID, recommend string) {
 	t.Helper()
-	res := s.mcpCall(context.Background(), "box", "s1", "task_review", mustJSON(map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
+	res := s.mcpCall(context.Background(), "box", "s1", "task_review", mustJSON(map[string]any{
 		"todo_id": todoID, "verdict": "needs_user", "reason": "The owner must choose the release action", "recommend": recommend,
 	}), false)
 	if res.IsError {
@@ -1682,7 +1682,7 @@ func TestNeedsUserFromTaskLeaderIsReviewedByMain(t *testing.T) {
 		return runJSON(t, s, self, "task_review", args)
 	}
 
-	if r := s.mcpCall(ctx, "box", "s1", "task_review", mustJSON(map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": w.ID, "verdict": "needs_user", "reason": "要不要顺手改注册页", "recommend": "先只改登录页"}), false); r.IsError {
+	if r := s.mcpCall(ctx, "box", "s1", "task_review", mustJSON(map[string]any{"todo_id": w.ID, "verdict": "needs_user", "reason": "要不要顺手改注册页", "recommend": "先只改登录页"}), false); r.IsError {
 		t.Fatalf("needs_user: %+v", r)
 	}
 	waitFor(t, "the decision to reach main", func() bool { return len(f.notices()) == 1 })

@@ -244,7 +244,7 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 		t.Cleanup(cancel)
 
 		go func() {
-			_, _ = ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"header":"Rollout","recommend":"Yes","question":"Roll out the new billing flag?","options":[{"label":"Roll out"},{"label":"Hold"}]}]}`))
+			_, _ = ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"header":"Rollout","recommend":"Roll out","question":"Roll out the new billing flag?","options":[{"label":"Roll out"},{"label":"Hold"}]}]}`))
 		}()
 		asked := ft.waitPending(1)[0]
 

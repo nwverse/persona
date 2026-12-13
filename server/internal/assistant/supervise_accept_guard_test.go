@@ -115,7 +115,7 @@ func TestAcceptGuardAcceptsStructuredResearch(t *testing.T) {
 
 func TestAcceptGuardStructuredContractKeepsOpenDecision(t *testing.T) {
 	s, todo, checks := testContractReviewTask(t, "work_mode", "research", "The available samples were analyzed.", false)
-	wait := reviewRaw(t, todo.ID, map[string]any{
+	wait := reviewRaw(t, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": reviewNeedsUser, "why_owner": "only_owner_knows",
 		"reason": "Is there another sample?", "recommend": "Use the current samples",
 		"options": []DecisionOption{

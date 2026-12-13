@@ -152,7 +152,7 @@ func TestAgyDeferredStartLinksLeaderAndWorkerBeforeTheirFirstPrompt(t *testing.T
 	if res := s.agentTool(context.Background(), "box", workerSession, "report_to_supervisor", json.RawMessage(`{"kind":"progress","text":"Working."}`)); res.IsError {
 		t.Fatalf("the worker could not report with its real session identity: %+v", res)
 	}
-	review, _ := json.Marshal(map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": worker.ID, "verdict": "needs_user", "reason": "Which branch should this use?", "recommend": "Keep the current branch."})
+	review, _ := json.Marshal(map[string]any{"todo_id": worker.ID, "verdict": "needs_user", "reason": "Which branch should this use?", "recommend": "Keep the current branch."})
 	if res := s.mcpCall(context.Background(), "box", "s1", "task_review", review, false); res.IsError {
 		t.Fatalf("the leader could not review its worker: %+v", res)
 	}

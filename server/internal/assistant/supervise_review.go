@@ -241,7 +241,7 @@ func readTaskReviewArgs(args json.RawMessage, modelLed bool, now time.Time) (tas
 			Recommend:       a.Recommend,
 			PriorDecision:   a.PriorDecision,
 			NewContext:      a.NewContext,
-			RequireBrief:    a.Verdict == reviewNeedsUser,
+			RequireBrief:    true,
 			CostOfWaiting:   a.CostOfWaiting,
 			Options:         options,
 			OptionFollowUps: followUps,

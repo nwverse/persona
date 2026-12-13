@@ -42,6 +42,10 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 		{"no prior decision", func(a map[string]any) { delete(a, "prior_decision") }, "prior_decision"},
 		{"blank prior decision", func(a map[string]any) { a["prior_decision"] = "  \n" }, "prior_decision"},
 		{"no new context", func(a map[string]any) { delete(a, "new_context") }, "new_context"},
+		{"rework carrying a decision also needs the brief", func(a map[string]any) {
+			a["verdict"], a["rework_kind"], a["note"] = reviewRework, "repeated_error", "missing evidence"
+			delete(a, "prior_decision")
+		}, "prior_decision"},
 		{"blank new context", func(a map[string]any) { a["new_context"] = "   " }, "new_context"},
 		{"no options", func(a map[string]any) { delete(a, "options") }, "options (2 to 4"},
 		{"one option", func(a map[string]any) { a["options"] = one }, "options (2 to 4"},
