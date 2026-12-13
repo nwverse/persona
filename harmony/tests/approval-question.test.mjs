@@ -31,6 +31,7 @@ test('the card posts to /clarify and keeps Allow and Deny', () => {
   const model = src('models/ClientModel.ets');
   assert.match(model, /'\/api\/v1\/interactions\/' \+ encodeURIComponent\(decision\.id\) \+ '\/clarify', 'POST'/);
   assert.match(model, /'X-Persona-Interaction-Created-At': createdAt/);
+  assert.match(model, /Wire\.payload\(\['text', 'client_msg_id'\], \[text, clientMsgId\]\)/, 'the same body as approvalQuestionBody');
   const form = src('components/InteractionDecisionForm.ets');
   assert.match(form, /approvalCanClarify\(interactionRawData\(this\.request\)\)/);
   assert.match(form, /this\.agentPermissionActions\(\); this\.approvalQuestion\(\)/);
