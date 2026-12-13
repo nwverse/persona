@@ -233,6 +233,36 @@ describe("a call from the new-conversation page, in the page", () => {
     }
   });
 
+  it("offers Retry on a typed message's card: it sends the same words again, once, and moves to the conversation", async () => {
+    Object.assign(getState(), { loaded: true, assistant: { machine_id: "hub", main: "c1", conversations: [] }, assistantError: null });
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      await render(true);
+      await typeAndSend("Plan my weekend");
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await vi.waitFor(() => expect(starts).toHaveLength(attempt + 1));
+        await act(async () => starts[attempt]!.reject(new ApiError(503, "assistant restarting", { code: "assistant_offline" })));
+        await act(async () => { await vi.advanceTimersByTimeAsync(2_100); });
+      }
+      await vi.waitFor(() => expect(q('[data-testid="readiness-failure"]')).not.toBeNull());
+      expect(box().value).toBe("Plan my weekend");
+      const retry = [...host.querySelectorAll<HTMLButtonElement>('[data-testid="readiness-failure"] button')].find((b) => /重试|Retry/.test(b.textContent ?? ""))!;
+      await act(async () => {
+        retry.click();
+        retry.click();
+      });
+      await vi.waitFor(() => expect(starts).toHaveLength(5));
+      expect(starts[4]!.body).toMatchObject({ prompt: "Plan my weekend" });
+      expect(q('[data-testid="readiness-failure"]')).toBeNull();
+      expect(q("[data-start-pending]")?.textContent).toContain("Plan my weekend");
+      await act(async () => starts[4]!.resolve({ session: { machine_id: "hub", session_id: "c-new", assistant: true, status: "idle" } }));
+      await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ sid: "c-new" })));
+      expect(starts).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("on the main page, holds the box of a page opened again while the call's start runs, hung up or not: one main start", async () => {
     Object.assign(getState(), { loaded: true, assistant: { machine_id: "hub", main: "", conversations: [] }, assistantError: null });
     await render(false);

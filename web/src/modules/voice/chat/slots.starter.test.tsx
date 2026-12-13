@@ -73,6 +73,15 @@ describe("the call on the new-conversation page", () => {
     expect(calling).toHaveBeenLastCalledWith(null);
   });
 
+  it("lets go of the page's box when its part goes while the call is on its way (the module switched off)", () => {
+    const calling = vi.fn();
+    act(() => root.render(<Entry label="Persona" canStart open={() => new Promise(() => {})} calling={calling} offer={offer} />));
+    act(() => offered!.onClick());
+    expect(calling).toHaveBeenLastCalledWith("opening");
+    act(() => root.render(<></>));
+    expect(calling).toHaveBeenLastCalledWith(null);
+  });
+
   it("offers nothing while the page cannot start a conversation", () => {
     act(() => root.render(<Entry label="Persona" canStart={false} open={async () => null} calling={() => {}} offer={offer} />));
     expect(offered).toBeUndefined();

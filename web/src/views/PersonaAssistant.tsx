@@ -8,18 +8,17 @@ import type { MentionSource } from "./chat/ComposerPanel";
 import type { StartRetry } from "../lib/assistant-start";
 import { feedCacheScope, mainConversationMachine, readFeedCache } from "../lib/feed-cache";
 import { openFirstScreenGate, startFirstScreenItemsCap } from "../lib/first-screen-gate";
-import { startOfDay } from "../lib/feed";
 import { codedFailure, helpTopic, refreshReadiness, type CodedFailure } from "../lib/readiness";
 import { spacePage } from "../lib/conversation-page";
 import { healthModuleOff, healthReadOnly } from "../lib/health-archive";
 import { navigate } from "../lib/router";
+import { lazyPage } from "../lib/lazy-page";
 import { stripBase } from "../lib/base";
 import { sendLinkText } from "../lib/drafts";
 import { LINK_TEXT_MAX, LINK_TEXT_PAGE, linkTextParam, readLinkText, withoutLinkText } from "../lib/link-text";
 import { hubHas, refreshAssistant, useStore } from "../lib/store";
 import { effectiveLauncher, NEW_CONVERSATION, pickedLauncher, usePickedLauncher, usePickedStartMachine } from "../lib/assistant-chat";
-import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../lib/assistant-models";
-import { adoptedConversation, outboxMessage } from "../lib/outbox";
+import { adoptedConversation } from "../lib/outbox";
 import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from "../lib/main-clear";
 import { cx, EASE, IconButton, Loading, toast } from "../ui/atoms";
 import { Icon } from "../ui/icons";
@@ -27,13 +26,11 @@ import { warmMarkdown } from "../ui/MarkdownOnDemand";
 import { whenIdle } from "../ui/stream/idle";
 import { ChatView, Header } from "./chat/ChatView";
 import { MainRotationSlot, MainRuntimeSlot } from "./assistant/MainRuntimeSlot";
-import { UserBubble } from "./chat/SegmentView";
 import { Composer, type Outgoing } from "./chat/Composer";
 import { collaborationRolesEnabled } from "./chat/chat-context";
 import { AssistantModelPill } from "./chat/ModelPill";
 import { PersonaAvatar, usePersona } from "./assistant/Persona";
 import { ChatOnlyNote, FailureCard, ReadinessCard, useReadinessGate } from "./assistant/Readiness";
-import { DayLine } from "./assistant/Tasks";
 import { ShellHeaderSlots, ShellSwitch } from "./ShellSwitch";
 import { useComposerAction } from "../core/ChatSlots";
 import { StartSessionButton } from "./StartSessionButton";
@@ -53,12 +50,12 @@ const SUGGESTIONS = [t("personaassistant.suggestion_meetings"), t("personaassist
 
 const starting = new Set<string>();
 
-/** A new conversation's start: its own chunk, asked for as the page shows (it brings the wire request in turn). */
+/** A new conversation's start: its own chunk, asked for as the page shows (it brings the wire request in turn), with
+ *  what the page shows while a first message's start is on its way. */
 const loadStart = () => import("./assistant/start-conversation");
+const StartPending = lazyPage(() => loadStart().then((m) => m.StartPending));
 
-/** How long a start may take before the page says it is still at it (#1697). */
-export const SLOW_START_MS = 8000;
-/** The input box's move between the page's middle and the bottom, and the conversation coming in (#1697). */
+/** The input box's move between the page's middle and the bottom (#1697). */
 const MOVE_MS = 220;
 const NO_SESSIONS: never[] = [];
 const noop = () => {};
@@ -309,20 +306,17 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   // the message whose start produced the card: a transient reconnect/restart failure offers a one-tap retry that
   // re-sends the exact Outgoing (text + images) instead of asking the user to press send again (#19177 web follow-up)
   const [failedOut, setFailedOut] = useState<Outgoing | null>(null);
-  const [retryingFailure, setRetryingFailure] = useState(false);
   const offline = useShownOffline();
   const mainTitle = useAssistantTitle();
   // the first message while its start is on its way (#1697): the page is the conversation's already, the message at its
   // top and "Preparing" under it, the box at the bottom, so nothing moves when the conversation itself takes over
   const startRetry = useRef<StartRetry["current"]>(null);
   const [sending, setSending] = useState<{ out: Outgoing; launcher: string; at: number } | null>(null);
-  const slow = useSlowStart(Boolean(sending));
   // the conversation's layout (its header, the box docked at the bottom): while the first message's start is on its
   // way, and in place of the main conversation just cleared, so nothing moves when it empties or when it starts again
   const docked = Boolean(sending) || Boolean(main && (cleared || assistant?.main_rotated_from));
   // /clear on the main conversation's page while there is none: nothing to clear, and never its first message
   const clearable = useStore((s) => Boolean(main) && hubHas(s.features, CLEAR_MAIN_FEATURE));
-  const startServiceTier = useStore((s) => hubHas(s.features, ASSISTANT_START_SERVICE_TIER_FEATURE));
   const commands = useMemo(() => (clearable && docked ? mainCommands() : []), [clearable, docked]);
   // the box is the same element in both layouts (a refused start gets its words and pictures back in it): it moves
   const box = useRef<HTMLDivElement>(null);
@@ -340,14 +334,10 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
     if (Math.abs(dy) > 1) el.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }], { duration: MOVE_MS, easing: EASE });
   }, [sending]);
 
-  // a call's start on its way holds the box (docs/assistant/voice.md 6.14): see `call` below. The ref also refuses a send
-  // the box let through before it was held (its words stay in the box).
+  // a call's start on its way holds the box (docs/assistant/voice.md 6.14): see `calling` below. The ref also refuses a
+  // send the box let through before it was held (its words stay in the box).
   const [opening, setOpening] = useState(false);
   const hold = useRef(false);
-  const holdBox = useCallback((on: boolean) => {
-    hold.current = on;
-    setOpening(on);
-  }, []);
 
   const start = async (out: Outgoing): Promise<boolean> => {
     if (hold.current) return false;
@@ -359,19 +349,6 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
     // started: the page moves to the conversation, where the message is; refused: back to this page, its words in the box
     if (!sent) moveBox(null);
     return sent;
-  };
-
-  // Explicit Retry on a transient reconnect/restart card: re-run the same Outgoing through start(), which clears the
-  // card and the docked box state and issues a fresh op id. The button is busy while the new start is in flight.
-  const retryFailedStart = async () => {
-    const out = failedOut;
-    if (!out || retryingFailure) return;
-    setRetryingFailure(true);
-    try {
-      await start(out);
-    } finally {
-      setRetryingFailure(false);
-    }
   };
 
   // out null: a call's start (the voice module, `starter.trailingAction`), with no first message; not wanted() by the time
@@ -388,21 +365,20 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       setFailedOut(f?.retryable ? out : null);
       void refreshReadiness({ force: true });
     };
-    return loadStart().then((m) => m.startFromStarter({ out, wanted, main: Boolean(main), assistant, serviceTier: startServiceTier, retry: startRetry, starting, chosen, from, failed }), (e: unknown) => (failed(codedFailure(e)), null));
+    return loadStart().then((m) => m.startFromStarter({ out, wanted, main: Boolean(main), retry: startRetry, starting, chosen, from, failed }), (e: unknown) => (failed(codedFailure(e)), null));
   };
-  useEffect(() => void loadStart().catch(() => {}), []);
+  useEffect(() => void StartPending.preload().catch(() => {}), []);
 
   // a call from this page (docs/assistant/voice.md 6.14): the module offers it beside Send, the page opens the conversation.
   // The box waits while the call is on its way, so a typed first message never makes a second start beside it. Hung up,
   // the call lets go of the box at once, but on the main page only once its start is over: that start may still make the
-  // main conversation, and a second main start would replace it. The module tells how its call stands (`calling`), also
-  // to this page when it mounts during one (the user left and came back), so the box is held then too.
-  const calling = useCallback((state: "opening" | "ending" | null) => holdBox(state === "opening" || (Boolean(main) && state === "ending")), [main, holdBox]);
-  const call = useComposerAction({ label: persona.name, canStart: !offline && !gate.blocked && !sending, open: (wanted) => {
-    setFailure(null);
-    holdBox(true);
-    return startOnce(null, wanted).finally(() => holdBox(false));
-  }, calling }, "starter.trailingAction");
+  // main conversation, and a second main start would replace it. The module tells how its call stands (`calling`) from
+  // its press on, also to this page when it mounts during one (the user left and came back), so the box is held then too.
+  const calling = useCallback((state: "opening" | "ending" | null) => {
+    hold.current = state === "opening" || (Boolean(main) && state === "ending");
+    setOpening(hold.current);
+  }, [main]);
+  const call = useComposerAction({ label: persona.name, canStart: !offline && !gate.blocked && !sending, open: (wanted) => (setFailure(null), startOnce(null, wanted)), calling }, "starter.trailingAction");
 
   const fill = (text: string) => {
     storeValue("draft:persona-new", text);
@@ -458,21 +434,10 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       <div className={docked ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[10vh]"}>
         <div className={docked ? "contents" : "w-full max-w-[640px]"} style={docked ? undefined : { animation: `fade-up 450ms ${EASE} backwards` }}>
           {sending ? (
-            // the conversation page's middle (ChatView): match ChatView's [data-chat-content] padding and gap so the
-            // first bubble stays at the same vertical position when ChatView takes over
-            <div className="relative min-h-0 flex-1 overflow-y-auto" data-start-pending>
-              <div className="mx-auto flex w-full reading flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8" style={main && cleared ? undefined : { animation: `fade-up ${MOVE_MS}ms ${EASE} ${MOVE_MS / 2}ms both` }}>
-                {/* what the conversation page opens with, before and after its transcript comes (ChatView's `opening`) */}
-                <div className="text-center text-[11.5px] text-ink-3">{t("chat-chatview.chat_start")}</div>
-                <DayLine date={startOfDay(sending.at)} />
-                <div className="flex flex-col gap-1.5">
-                  <UserBubble msg={outboxMessage({ id: "starting", text: sending.out.text, images: sending.out.images, at: sending.at, state: "sending" })} mid={mid} sid="" sendState="sending" starting />
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <Loading label={slow ? t("personaassistant.still_starting", { launcher: sending.launcher }) : t("chat-chatview.preparing")} />
-                </div>
-              </div>
-            </div>
+            // the conversation's middle with the message on its way: in the start's chunk, in long before a Send
+            <Suspense fallback={null}>
+              <StartPending sending={sending} mid={mid} still={Boolean(main && cleared)} />
+            </Suspense>
           ) : docked ? (
             // The main conversation's empty layout after a clear or an automatic rotation.
             <div className="min-h-0 flex-1" data-main-cleared={cleared || undefined} />
@@ -497,7 +462,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
           {/* files go to the assistant's machine, as in its conversations (iOS StarterComposer) */}
           {!sending && (gate.step || failure || gate.readiness?.mode === "chat_only") && (
             <div className={cx("mb-2.5 flex flex-col gap-2", docked && "mx-auto w-full composing px-4 sm:px-7")}>
-              {failure ? <FailureCard failure={failure} onClose={() => { setFailure(null); setFailedOut(null); }} onHelp={gate.help} onConfirm={gate.confirm} onRetry={failedOut ? retryFailedStart : undefined} retrying={retryingFailure} /> : <ReadinessCard gate={gate} />}
+              {failure ? <FailureCard failure={failure} onClose={() => { setFailure(null); setFailedOut(null); }} onHelp={gate.help} onConfirm={gate.confirm} onRetry={failedOut ? () => start(failedOut) : undefined} /> : <ReadinessCard gate={gate} />}
               <ChatOnlyNote gate={gate} />
             </div>
           )}
@@ -535,16 +500,4 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       </div>
     </div>
   );
-}
-
-/** True once a start has taken SLOW_START_MS: "Preparing" gives way to "Still starting claude…" so it doesn't look stuck. */
-function useSlowStart(on: boolean): boolean {
-  const [slow, setSlow] = useState(false);
-  useEffect(() => {
-    setSlow(false);
-    if (!on) return;
-    const timer = setTimeout(() => setSlow(true), SLOW_START_MS);
-    return () => clearTimeout(timer);
-  }, [on]);
-  return slow;
 }

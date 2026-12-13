@@ -137,8 +137,7 @@ export interface StarterPageProps {
   /** Who answers there, in words (Persona's name). */
   label: string;
   /** Whether the page can open a conversation now (online, set up, no first message on its way). Turning false while
-   *  `open` is still on its way (the page went offline) means the module stops wanting it. While `open` is on its way
-   *  the page sends no first message of its own. */
+   *  `open` is still on its way (the page went offline) means the module stops wanting it. */
   canStart: boolean;
   /**
    * Opens the conversation with no first message, with the page's picks (model, computer, assistant; the main
@@ -146,10 +145,11 @@ export interface StarterPageProps {
    * its row, or null when it did not start (the page says why) or is no longer wanted (the page stays where it is).
    */
   open: (wanted: () => boolean) => Promise<{ machine_id: string; session_id: string } | null>;
-  /** How the module's call on its way to a conversation the page opens stands now, told again to a page that mounts while
-   *  one is on its way (the user left and came back): "opening" while it waits for its conversation, "ending" once hung
-   *  up before that start is over, null with none. The page holds its box while one opens, and on the main page while one
-   *  ends too, since its start may still make the main conversation. */
+  /** How the module's call on its way to a conversation the page opens stands now, from its press on, told again to a
+   *  page that mounts while one is on its way (the user left and came back): "opening" while it waits for its
+   *  conversation, "ending" once hung up before that start is over, null with none (and as the module's part goes). The
+   *  page holds its box by this alone (`open` holds nothing): while one opens, so it sends no first message of its own
+   *  beside it, and on the main page while one ends too, since its start may still make the main conversation. */
   calling: (state: "opening" | "ending" | null) => void;
 }
 

@@ -1,9 +1,10 @@
 // A new conversation's start from the new-conversation page (views/PersonaAssistant.tsx `Starter`): with its first
-// message, or with none for a call (the voice module's `starter.trailingAction`, docs/assistant/voice.md 6.14). The page
-// asks for this as it shows, and runs it once a start's local feedback is on screen: none of it is on the first screen.
+// message, or with none for a call (the voice module's `starter.trailingAction`, docs/assistant/voice.md 6.14), and what
+// the page shows while a first message's start is on its way (StartPending.tsx). The page asks for this as it shows, and
+// runs it once a start's local feedback is on screen: none of it is on the first screen.
 import { startConversation, type StartRetry } from "../../lib/assistant-start";
 import { NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickedStartMachine, pickEffort, pickLauncher, pickServiceTier, pickStartMachine } from "../../lib/assistant-chat";
-import { canonicalLauncher, findAssistantLauncher } from "../../lib/assistant-models";
+import { ASSISTANT_START_SERVICE_TIER_FEATURE, canonicalLauncher, findAssistantLauncher } from "../../lib/assistant-models";
 import { conversationPage } from "../../lib/conversation-page";
 import { uuid } from "../../lib/format";
 import { noteConversation, ownerHeaders, shownManager } from "../../lib/manager-choice";
@@ -11,11 +12,13 @@ import { noteSent } from "../../lib/outbox";
 import { codedFailure, passesBySelf, type CodedFailure } from "../../lib/readiness";
 import { navigate } from "../../lib/router";
 import { assistantLaunchers } from "../../lib/session-models";
-import { refreshAssistant } from "../../lib/store";
+import { getState, hubHas, refreshAssistant } from "../../lib/store";
 import { reportError } from "../../lib/error-hook";
-import type { AssistantInfo, Session } from "../../lib/types";
+import type { Session } from "../../lib/types";
 import { t } from "../../i18n";
 import type { Outgoing } from "../chat/Composer";
+
+export { StartPending } from "./StartPending";
 
 // The wire request it sends (lib/assistant-start.ts loads it then): asked for now, so the first start waits for neither.
 void import("../../lib/assistant-turn").catch(() => {});
@@ -27,9 +30,6 @@ export interface StarterStart {
   wanted: () => boolean;
   /** The page starts the main conversation. */
   main: boolean;
-  assistant: AssistantInfo | null;
-  /** The hub takes a start's native speed (`assistant_start_service_tier`). */
-  serviceTier: boolean;
   /** The page's in-doubt receipt for a first message (lib/assistant-turn.ts `startConversation`): a call's start keeps
    *  none, so it never takes over or clears a typed message's. */
   retry: StartRetry;
@@ -47,8 +47,12 @@ export interface StarterStart {
  *  it started: what the hub started all the same is listed, and on the main page it is the main conversation now, which
  *  the page reads before this settles). Only a failure to start says so: once the conversation started, a slip in
  *  noting it or moving the page is reported, never shown as a failed start. */
-export async function startFromStarter({ out, wanted, main, assistant, serviceTier, retry, starting, chosen, from, failed }: StarterStart): Promise<Session | null> {
+export async function startFromStarter({ out, wanted, main, retry, starting, chosen, from, failed }: StarterStart): Promise<Session | null> {
   if (!wanted()) return null;
+  // the page's assistant, and whether the hub takes a start's native speed (`assistant_start_service_tier`), as the store
+  // has them now
+  const { assistant, features } = getState();
+  const serviceTier = hubHas(features, ASSISTANT_START_SERVICE_TIER_FEATURE);
   let request: { body: Record<string, unknown>; headers: ReturnType<typeof ownerHeaders>; launcher: string | undefined; route: boolean };
   try {
     // what the model pill picked for this new chat (#5033): launcher, model, effort and native speed stay independent

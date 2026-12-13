@@ -74,6 +74,8 @@ export const chat: ChatSlotComponents = {
     // its way (the user left the page and came back), so a typed message never makes a second start beside it
     const state = dialing && !dialing.sid ? (dialing.ending ? "ending" : "opening") : null;
     useEffect(() => calling(state), [state, calling]);
+    // gone with a call on its way (the module switched off): the page's box is not left held
+    useEffect(() => () => calling(null), [calling]);
     useOffer(dialing ? undefined : entry.offer, offer);
     return (
       <>
