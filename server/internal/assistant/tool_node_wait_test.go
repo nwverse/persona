@@ -107,6 +107,10 @@ func TestNodeSilentErrorSaysTheLastReport(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrNotSent) || !sendUnknown(err) {
 		t.Fatalf("kind: %v", err)
 	}
+	// An error that alone would not count as a possible send: only the error's own type (tools.go) makes it one.
+	if !sendUnknown(s.nodeSilent("mini", DeviceSessionSend, errors.New("no answer"))) {
+		t.Fatal("a send that ran out of its bound counts as one that did not arrive")
+	}
 	if sendUnknown(s.nodeSilent("mini", DeviceSessionSend, rpc.ErrNotSent)) {
 		t.Fatal("a request that never went out counts as one that may have arrived")
 	}
