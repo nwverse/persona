@@ -81,8 +81,8 @@ func TestStandbyAnswers(t *testing.T) {
 	if r := reply(hookReq("PermissionRequest", "Bash", nil)); r["retry"] != true {
 		t.Fatalf("a permission while the manager was just here: %v, want retry", r)
 	}
-	if r := reply(hookReq("PreToolUse", "Bash", nil)); r["retry"] != nil {
-		t.Fatalf("a Bash PreToolUse is not held: %v", r)
+	if r := reply(hookReq("PreToolUse", "Bash", nil)); r["retry"] != nil || r["output"] != nil || r["standby"] != true {
+		t.Fatalf("a Bash PreToolUse is not held, and says nothing checked it: %v", r)
 	}
 	if r := reply(hookReq("PreToolUse", "AskUserQuestion", nil)); r["retry"] != nil {
 		t.Fatalf("a question PreToolUse is not held: %v", r)

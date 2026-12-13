@@ -20,7 +20,8 @@ const standbyAway = "the manager is not connected to this computer"
 var standbyHold = 10 * time.Minute
 
 // holdsForPhone: the hook would wait on the phone if the manager were there (asksPhone), so in standby it is told to
-// retry. A Bash PreToolUse waits only for the assistant's gated commands, which standby cannot tell: it goes on.
+// retry. A Bash PreToolUse waits only for the assistant's gated commands, which standby cannot tell: it goes on
+// (a write-protected main conversation's client refuses it instead, nodeclient.Hook).
 func holdsForPhone(in hookInput, req sockRequest) bool {
 	if req.ReportOnly || req.Attempt == "" || !asksPhone(in) {
 		return false
@@ -137,7 +138,9 @@ func (s *standby) answer(req sockRequest) any {
 		if holdsForPhone(in, req) && s.holding() {
 			return map[string]any{"retry": true} // the hook asks again; the manager is likely back soon
 		}
-		return map[string]any{"output": nil} // the terminal decides, as with no manager at all
+		// The terminal decides, as with no manager at all. "standby" tells a client that enforces the main
+		// conversation's write boundary that nothing checked the call, so it refuses a write as with no node.
+		return map[string]any{"output": nil, "standby": true}
 	case "hook.decided":
 		return map[string]any{"ok": true, "standby": true}
 	case "ping": // which program and build answer, as a Node's does: persona-link node switch waits for it
