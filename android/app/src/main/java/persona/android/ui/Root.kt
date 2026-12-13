@@ -156,8 +156,8 @@ private fun PersonaRootContent(
         else if (hub == null) entering = true
     }
     val link = MainActivity.pendingPairLink.value
-    val sheetToasts = remember { SheetToastHosts() }
-    LaunchedEffect(shell) { shell.feedback.notices.collect { sheetToasts.show(it, toast) } }
+    val sheetToasts = remember(toast) { SheetToastHosts(toast) }
+    LaunchedEffect(shell, sheetToasts) { shell.feedback.notices.collect(sheetToasts::show) }
     // The GitHub star toast owed since first setup finished (#5761): here, so leaving the checklist for the shell keeps it.
     persona.feature.settings.StarPromptWelcome(toast::show)
     CompositionLocalProvider(LocalAppFeedback provides shell.feedback, LocalToastDock provides toastDock, LocalSheetToastHosts provides sheetToasts) {

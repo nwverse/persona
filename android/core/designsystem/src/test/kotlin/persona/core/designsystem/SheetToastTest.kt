@@ -43,11 +43,11 @@ class SheetToastTest {
 
     private fun show() = rule.setContent {
         val gate = remember { FeedbackGate({ ConnectionState.Online }, localize = { it.toString() }) }
-        val hosts = remember { SheetToastHosts() }
         val window = rememberToastState()
+        val hosts = remember(window) { SheetToastHosts(window) }
         var parent by remember { mutableStateOf(false) }
         var child by remember { mutableStateOf(false) }
-        LaunchedEffect(gate) { gate.notices.collect { hosts.show(it, window) } }
+        LaunchedEffect(gate) { gate.notices.collect(hosts::show) }
         PersonaTheme(reduceMotion = true) {
             CompositionLocalProvider(LocalSheetToastHosts provides hosts, LocalAppFeedback provides gate) {
                 Box(Modifier.fillMaxSize()) {
@@ -67,6 +67,10 @@ class SheetToastTest {
                         JTextButton("Notify from model", { feedback?.notice("Model notice") })
                         JTextButton("Open nested sheet", { child = true })
                         JTextButton("Close model sheet", { parent = false })
+                        JTextButton("Save and close", {
+                            feedback?.notice("Settings saved")
+                            parent = false
+                        })
                         if (child) {
                             JSheet(onDismiss = { child = false }, title = "Nested") {
                                 Spacer(Modifier.height(128.dp))
@@ -93,6 +97,14 @@ class SheetToastTest {
         assertTrue(inSheet("Model").getBoundsInRoot().bottom <= inSheet("Model saved").getBoundsInRoot().top)
         inSheet("Undo").performTouchInput { click() }
         assertEquals(1, undoCount)
+    }
+
+    @Test fun aNoticeFromAnActionThatClosesTheSheetAppearsInTheWindow() {
+        show()
+        rule.onNodeWithText("Open model sheet").performClick()
+        rule.onNodeWithText("Save and close").performClick()
+        rule.onNodeWithTag("model-sheet").assertDoesNotExist()
+        rule.onNodeWithText("Settings saved").assertIsDisplayed()
     }
 
     @Test fun closingTheFrontSheetReturnsNoticesToThePreviousHost() {
