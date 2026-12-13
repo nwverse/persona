@@ -131,8 +131,8 @@ func TestNodeRepositoryAdapterRoutingAndAnswerBoundary(t *testing.T) {
 			t.Fatalf("routed to %v, want %v", machines, want)
 		}
 	}
-	parse(t.Context(), "computer-a")
-	parse(withToolCaller(t.Context(), "computer-b", "example-session"), "computer-b")
+	parse(context.WithValue(t.Context(), taskRepoMachineKey{}, "computer-b"), "computer-b")
+	parse(context.WithValue(withToolCaller(t.Context(), "computer-b", "example-session"), taskRepoMachineKey{}, "computer-a"), "computer-b")
 	a.reply = func(repositorywire.AdapterCallRequest) (repositorywire.AdapterCallResponse, error) {
 		return repositorywire.AdapterCallResponse{}, apierr.ErrOffline
 	}
