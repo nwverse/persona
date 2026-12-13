@@ -45,6 +45,7 @@ type RecallEntry struct {
 	id         string
 	rawID      string
 	text       string
+	matchText  string
 	facet      string
 	tags       []string
 	categories []string
@@ -55,7 +56,7 @@ type RecallEntry struct {
 
 // NewRecallEntry constructs a recall candidate. id is the per-turn dedup identity
 // (including any caller prefix), while rawID is the extension entry's own ID used for
-// prefix-based layer classification (portrait:, profile:, ledger:, ov:, person:).
+// prefix-based layer classification (portrait:, profile:, ledger:, ov:, lr-, lg-, lp-, person:).
 func NewRecallEntry(id, rawID, text, facet string, tags, categories []string, extension string, rank, order int) RecallEntry {
 	return RecallEntry{
 		id:         id,
@@ -70,6 +71,14 @@ func NewRecallEntry(id, rawID, text, facet string, tags, categories []string, ex
 	}
 }
 
+// WithMatchText sets the raw pre-rendering text used for query term scoring while
+// keeping Text() for byte budgeting, deduplication normalization, and display output.
+// When matchText is empty, MatchText() falls back to Text().
+func (e RecallEntry) WithMatchText(matchText string) RecallEntry {
+	e.matchText = matchText
+	return e
+}
+
 // ID returns the per-turn dedup identity.
 func (e RecallEntry) ID() string { return e.id }
 
@@ -78,6 +87,14 @@ func (e RecallEntry) RawID() string { return e.rawID }
 
 // Text returns the entry text.
 func (e RecallEntry) Text() string { return e.text }
+
+// MatchText returns the text used for query term scoring (falling back to Text when unset).
+func (e RecallEntry) MatchText() string {
+	if e.matchText != "" {
+		return e.matchText
+	}
+	return e.text
+}
 
 // Facet returns the entry facet.
 func (e RecallEntry) Facet() string { return e.facet }
@@ -131,7 +148,8 @@ func ClassifyLayer(rawID, facet string) string {
 	if strings.HasPrefix(id, "portrait:") || strings.HasPrefix(id, "profile:") {
 		return LayerSummary
 	}
-	if strings.HasPrefix(id, "ledger:") || strings.HasPrefix(id, "ov:") {
+	if strings.HasPrefix(id, "ledger:") || strings.HasPrefix(id, "ov:") ||
+		strings.HasPrefix(id, "lr-") || strings.HasPrefix(id, "lg-") || strings.HasPrefix(id, "lp-") {
 		return LayerRule
 	}
 	if strings.HasPrefix(id, "person:") {
@@ -289,7 +307,7 @@ func SelectRecallLegacy(
 			})
 			continue
 		}
-		matched, subjectHits, exactSubjectHits := ScoreEntry(e.text, e.facet, e.tags, e.categories, terms)
+		matched, subjectHits, exactSubjectHits := ScoreEntry(e.MatchText(), e.facet, e.tags, e.categories, terms)
 		if matched == 0 {
 			continue
 		}
@@ -398,7 +416,7 @@ func SelectRecall(
 			})
 			continue
 		}
-		matched, subjectHits, exactSubjectHits, discriminativeHit := ScoreEntryDetail(e.text, e.facet, e.tags, e.categories, terms)
+		matched, subjectHits, exactSubjectHits, discriminativeHit := ScoreEntryDetail(e.MatchText(), e.facet, e.tags, e.categories, terms)
 		if matched == 0 {
 			continue
 		}
@@ -458,10 +476,11 @@ func selectWithinBudget(
 	maxBytes int,
 ) (selected []scoredCandidate, tier1Added int) {
 	var (
-		summaryStrong []scoredCandidate
-		ruleStrong    []scoredCandidate
-		factStrong    []scoredCandidate
-		tier1All      []scoredCandidate
+		summaryStrong      []scoredCandidate
+		ruleStrong         []scoredCandidate
+		ruleBehaviorStrong []scoredCandidate
+		factStrong         []scoredCandidate
+		tier1All           []scoredCandidate
 	)
 	hasToolsStrong := false
 	hasBehaviorStrong := false
@@ -480,6 +499,7 @@ func selectWithinBudget(
 					hasToolsStrong = true
 				} else {
 					hasBehaviorStrong = true
+					ruleBehaviorStrong = append(ruleBehaviorStrong, c)
 				}
 			} else {
 				factStrong = append(factStrong, c)
@@ -515,19 +535,57 @@ func selectWithinBudget(
 
 	remaining := maxBytes
 	pickedIdx := make(map[int]bool, len(sorted))
+	pickedIDs := make(map[string]bool, len(sorted))
+	pickedNorms := make(map[string]bool, len(sorted))
+	skippedBehavior := make(map[int]bool, len(ruleBehaviorStrong))
 	summaryMaxBytes := maxBytes * SummaryBudgetPercent / 100
 	summaryCount := 0
 	toolsBytes := 0
 	behaviorBytes := 0
-	unselectedBehavior := 0
-	for _, c := range ruleStrong {
-		if !c.isTools {
-			unselectedBehavior++
+
+	isPicked := func(c scoredCandidate) bool {
+		if pickedIdx[c.index] {
+			return true
 		}
+		if id := strings.TrimSpace(c.entry.id); id != "" && pickedIDs[id] {
+			return true
+		}
+		if norm := strings.TrimSpace(c.norm); norm != "" && pickedNorms[norm] {
+			return true
+		}
+		return false
+	}
+
+	hasRemainingBehavior := func() bool {
+		for _, rb := range ruleBehaviorStrong {
+			if !isPicked(rb) && !skippedBehavior[rb.index] && len(rb.entry.text) <= remaining {
+				return true
+			}
+		}
+		return false
+	}
+
+	minFittingBytes := func(pool []scoredCandidate) int {
+		best := 0
+		for _, c := range pool {
+			if isPicked(c) || len(c.entry.text) > remaining {
+				continue
+			}
+			if best == 0 || len(c.entry.text) < best {
+				best = len(c.entry.text)
+			}
+		}
+		return best
 	}
 
 	admit := func(c scoredCandidate) {
 		pickedIdx[c.index] = true
+		if id := strings.TrimSpace(c.entry.id); id != "" {
+			pickedIDs[id] = true
+		}
+		if norm := strings.TrimSpace(c.norm); norm != "" {
+			pickedNorms[norm] = true
+		}
 		selected = append(selected, c)
 		remaining -= len(c.entry.text)
 		switch c.layer {
@@ -538,7 +596,6 @@ func selectWithinBudget(
 				toolsBytes += len(c.entry.text)
 			} else {
 				behaviorBytes += len(c.entry.text)
-				unselectedBehavior--
 			}
 		}
 	}
@@ -553,14 +610,31 @@ func selectWithinBudget(
 		factCount, factBytes := 0, 0
 
 		pickRuleReserve := func() bool {
-			// When tools and non-tools behavior both match, pick a non-tools behavioral
-			// candidate first if tools would exceed behaviorBytes while behavioral hits remain.
-			if toolsCapActive && unselectedBehavior > 0 {
-				for _, c := range ruleStrong {
-					if pickedIdx[c.index] || len(c.entry.text) > remaining {
-						continue
+			// When the opposing layer still has 0 entries, prefer a candidate that leaves
+			// room for at least the opposing layer's smallest eligible strong entry.
+			limits := []int{remaining}
+			if factCount == 0 {
+				if otherMin := minFittingBytes(factStrong); otherMin > 0 && otherMin < remaining {
+					limits = []int{remaining - otherMin, remaining}
+				}
+			}
+			for _, limit := range limits {
+				if toolsCapActive && hasRemainingBehavior() {
+					for _, c := range ruleStrong {
+						if isPicked(c) || len(c.entry.text) > limit {
+							continue
+						}
+						if c.isTools && toolsBytes+len(c.entry.text) > behaviorBytes {
+							continue
+						}
+						admit(c)
+						ruleCount++
+						ruleBytes += len(c.entry.text)
+						return true
 					}
-					if c.isTools && toolsBytes+len(c.entry.text) > behaviorBytes {
+				}
+				for _, c := range ruleStrong {
+					if isPicked(c) || len(c.entry.text) > limit {
 						continue
 					}
 					admit(c)
@@ -569,27 +643,26 @@ func selectWithinBudget(
 					return true
 				}
 			}
-			for _, c := range ruleStrong {
-				if pickedIdx[c.index] || len(c.entry.text) > remaining {
-					continue
-				}
-				admit(c)
-				ruleCount++
-				ruleBytes += len(c.entry.text)
-				return true
-			}
 			return false
 		}
 
 		pickFactReserve := func() bool {
-			for _, c := range factStrong {
-				if pickedIdx[c.index] || len(c.entry.text) > remaining {
-					continue
+			limits := []int{remaining}
+			if ruleCount == 0 {
+				if otherMin := minFittingBytes(ruleStrong); otherMin > 0 && otherMin < remaining {
+					limits = []int{remaining - otherMin, remaining}
 				}
-				admit(c)
-				factCount++
-				factBytes += len(c.entry.text)
-				return true
+			}
+			for _, limit := range limits {
+				for _, c := range factStrong {
+					if isPicked(c) || len(c.entry.text) > limit {
+						continue
+					}
+					admit(c)
+					factCount++
+					factBytes += len(c.entry.text)
+					return true
+				}
 			}
 			return false
 		}
@@ -628,25 +701,29 @@ func selectWithinBudget(
 	// LayerRule tools 50% soft cap (toolsBytes <= behaviorBytes while behavioral hits remain).
 	var deferredTools []scoredCandidate
 	drainDeferredTools := func() {
-		if len(deferredTools) == 0 {
-			return
-		}
-		kept := deferredTools[:0]
-		for _, dt := range deferredTools {
-			if pickedIdx[dt.index] {
-				continue
+		for len(deferredTools) > 0 {
+			progressed := false
+			kept := deferredTools[:0]
+			for _, dt := range deferredTools {
+				if isPicked(dt) {
+					continue
+				}
+				if len(dt.entry.text) <= remaining && (!hasRemainingBehavior() || toolsBytes+len(dt.entry.text) <= behaviorBytes) {
+					admit(dt)
+					progressed = true
+					continue
+				}
+				kept = append(kept, dt)
 			}
-			if len(dt.entry.text) <= remaining && (unselectedBehavior == 0 || toolsBytes+len(dt.entry.text) <= behaviorBytes) {
-				admit(dt)
-				continue
+			deferredTools = kept
+			if !progressed {
+				break
 			}
-			kept = append(kept, dt)
 		}
-		deferredTools = kept
 	}
 
 	for _, c := range sorted {
-		if pickedIdx[c.index] || delivered(c.entry.id, c.norm) || len(c.entry.text) > maxBytes {
+		if isPicked(c) || delivered(c.entry.id, c.norm) || len(c.entry.text) > maxBytes {
 			continue
 		}
 		if c.layer != LayerSummary && c.matchTier < MatchTierMedium {
@@ -657,9 +734,10 @@ func selectWithinBudget(
 				continue
 			}
 			admit(c)
+			drainDeferredTools()
 			continue
 		}
-		if c.layer == LayerRule && c.isTools && toolsCapActive && unselectedBehavior > 0 {
+		if c.layer == LayerRule && c.isTools && toolsCapActive && hasRemainingBehavior() {
 			if toolsBytes+len(c.entry.text) > behaviorBytes {
 				deferredTools = append(deferredTools, c)
 				continue
@@ -667,37 +745,36 @@ func selectWithinBudget(
 		}
 		if len(c.entry.text) > remaining {
 			if c.layer == LayerRule && !c.isTools {
-				unselectedBehavior--
+				skippedBehavior[c.index] = true
+				if !hasRemainingBehavior() {
+					drainDeferredTools()
+				}
 			}
 			continue
 		}
 		admit(c)
-		if c.layer == LayerRule && !c.isTools {
-			drainDeferredTools()
-		}
+		drainDeferredTools()
 	}
 
 	// Phase 3: 100% backfill of deferred tools candidates into unused strong budget.
 	for _, dt := range deferredTools {
-		if pickedIdx[dt.index] || len(dt.entry.text) > remaining {
+		if isPicked(dt) || len(dt.entry.text) > remaining {
 			continue
 		}
 		admit(dt)
 	}
 
 	// Phase 4: Tier 1 marginal-gain cutoff and per-turn 1,500 B stop-loss.
+	// Sparse strong regimes (0..3 short entries under 900 B) share the default SNR gate
+	// and <= 6 / <= 1,200 B cap so Tier 1 allowance narrows monotonically as strong hits grow.
 	strongCount := len(selected)
 	strongBytes := maxBytes - remaining
 	if remaining > 0 && turnTier1Left > 0 && len(tier1All) > 0 {
-		needSNR := false
-		callMaxCount := len(tier1All)
-		callMaxBytes := min(remaining, turnTier1Left)
-		switch {
-		case strongCount == 0:
-			needSNR = true
-			callMaxCount = Tier1ZeroStrongMaxCount
-			callMaxBytes = min(remaining, Tier1ZeroStrongMaxBytes, turnTier1Left)
-		case strongCount >= Tier1StrongEnoughCount || strongBytes >= Tier1StrongEnoughBytes:
+		needSNR := true
+		callMaxCount := Tier1ZeroStrongMaxCount
+		callMaxBytes := min(remaining, Tier1ZeroStrongMaxBytes, turnTier1Left)
+		if strongCount >= Tier1StrongEnoughCount || strongBytes >= Tier1StrongEnoughBytes {
+			needSNR = false
 			callMaxCount = Tier1AfterStrongMaxCount
 			callMaxBytes = min(remaining, Tier1AfterStrongMaxBytes, turnTier1Left)
 		}
@@ -705,6 +782,9 @@ func selectWithinBudget(
 		for _, c := range tier1All {
 			if tier1Count >= callMaxCount || tier1Added >= callMaxBytes {
 				break
+			}
+			if isPicked(c) {
+				continue
 			}
 			if needSNR && c.entry.rank < Tier1MinRank && !c.discriminativeHit {
 				continue

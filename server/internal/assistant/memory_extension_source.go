@@ -329,7 +329,7 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session, tag, pr
 		orig := byID[string(e.ID)]
 		candidates = append(candidates, memrecall.NewRecallEntry(
 			string(e.ID), orig.ID, e.Text, orig.Facet, orig.Tags, orig.Categories, e.MemoryExtension, orig.Rank, idx,
-		))
+		).WithMatchText(orig.Text))
 	}
 	picked := memrecall.SelectRecallWithMode(
 		memrecall.RecallSNREnabled(os.Getenv),

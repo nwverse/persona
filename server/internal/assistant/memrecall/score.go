@@ -3,7 +3,7 @@ package memrecall
 import (
 	"slices"
 	"strings"
-	"unicode/utf8"
+	"unicode"
 )
 
 // MatchTier discrete levels rank recall relevance ahead of static entry Rank.
@@ -35,7 +35,7 @@ func RecallSNREnabled(getenv func(string) string) bool {
 	}
 }
 
-// shortFunctionWords excludes short English function words from being treated as
+// shortFunctionWords excludes high-frequency function words from being treated as
 // standalone entities or technical identifiers in Tier 1 SNR gating.
 var shortFunctionWords = map[string]bool{
 	"am": true, "an": true, "as": true, "at": true, "be": true, "by": true,
@@ -50,6 +50,20 @@ var shortFunctionWords = map[string]bool{
 	"say": true, "see": true, "set": true, "she": true, "the": true, "too": true,
 	"try": true, "two": true, "use": true, "via": true, "was": true, "way": true,
 	"who": true, "why": true, "yes": true, "yet": true, "you": true,
+	// High-frequency 4+ letter English function words
+	"this": true, "that": true, "with": true, "from": true, "have": true, "will": true,
+	"what": true, "when": true, "where": true, "which": true, "while": true, "about": true,
+	"after": true, "before": true, "could": true, "would": true, "should": true, "their": true,
+	"there": true, "these": true, "those": true, "other": true, "some": true, "such": true,
+	"than": true, "then": true, "them": true, "they": true, "into": true, "onto": true,
+	"over": true, "under": true, "only": true, "just": true, "also": true, "very": true,
+	"more": true, "most": true, "much": true, "many": true, "each": true, "both": true,
+	"been": true, "being": true, "were": true, "does": true, "done": true, "make": true,
+	"made": true, "like": true, "here": true, "your": true,
+	// Common 2-char Chinese function words (query-term stopword matching, not display copy)
+	"可以": true, "这个": true, "那个": true, "什么": true, "怎么": true, "如果": true, // i18n-ignore: query-term stopword filter, not display copy
+	"因为": true, "所以": true, "但是": true, "还是": true, "或者": true, "已经": true, // i18n-ignore: query-term stopword filter, not display copy
+	"需要": true, "应该": true, "没有": true, "不是": true, "这样": true, "那样": true, // i18n-ignore: query-term stopword filter, not display copy
 }
 
 // UniqueQueryTerms splits tag on whitespace, lowercases each term, and removes duplicates
@@ -123,7 +137,12 @@ func ScoreEntryDetail(text, facet string, tags, categories, terms []string) (mat
 
 // ComputeMatchTier maps hit counts and project-scope match onto the 3-level discrete
 // relevance ladder (MatchTierStrong > MatchTierMedium > MatchTierBody > MatchTierNone).
+// When termCount > 0 and matched == 0, it always returns MatchTierNone even if
+// matchesProject is true.
 func ComputeMatchTier(matched, subjectHits, exactSubjectHits, termCount int, matchesProject bool) int {
+	if termCount > 0 && matched == 0 {
+		return MatchTierNone
+	}
 	if exactSubjectHits > 0 || matchesProject {
 		return MatchTierStrong
 	}
@@ -137,7 +156,8 @@ func ComputeMatchTier(matched, subjectHits, exactSubjectHits, termCount int, mat
 }
 
 // IsDiscriminativeTerm reports whether a lowercased query term qualifies as a >= 2-char
-// standalone entity or technical identifier (filtering stopwords and short function words).
+// standalone entity or technical identifier (filtering stopwords, function words, and
+// single-letter tokens padded only with punctuation).
 func IsDiscriminativeTerm(term string) bool {
 	term = strings.ToLower(strings.TrimSpace(term))
 	if term == "" || EntityStopwords[term] || shortFunctionWords[term] {
@@ -147,19 +167,33 @@ func IsDiscriminativeTerm(term string) bool {
 		if len(term) < 2 || !HasASCIILetter(term) {
 			return false
 		}
-		if len(term) >= 3 {
-			return true
-		}
-		// 2-byte ASCII terms qualify when they carry a digit or technical symbol (e.g. "v2", "s3").
+		alnum, digits := 0, 0
 		for i := 0; i < len(term); i++ {
 			b := term[i]
-			if (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == ':' || b == '/' {
-				return true
+			if isASCIIAlnum(b) {
+				alnum++
+			}
+			if b >= '0' && b <= '9' {
+				digits++
 			}
 		}
-		return false
+		if len(term) == 2 {
+			// 2-byte ASCII terms qualify only as letter+digit technical identifiers (e.g. "v2", "s3").
+			return alnum == 2 && digits > 0
+		}
+		return alnum >= 2
 	}
-	return utf8.RuneCountInString(term) >= 2 && containsLetter(term)
+	alnumRunes := 0
+	hasLetter := false
+	for _, r := range term {
+		if unicode.IsLetter(r) {
+			hasLetter = true
+			alnumRunes++
+		} else if unicode.IsDigit(r) {
+			alnumRunes++
+		}
+	}
+	return hasLetter && alnumRunes >= 2
 }
 
 func matchedDiscriminativeTerm(term string, inText, inStructured bool, textLower string) bool {

@@ -72,6 +72,11 @@ func TestClassifyLayer(t *testing.T) {
 		{"profile:main", "world", LayerSummary},
 		{"ledger:rule-1", "interaction", LayerRule},
 		{"memory-extension:ov:item-1", "", LayerRule},
+		{"lr-1234abcd", "persona", LayerRule},
+		{"memory-extension:lr-5678ef01", "workflow", LayerRule},
+		{"lg-9999aaaa", "persona", LayerRule},
+		{"memory-extension:lg-8888bbbb", "", LayerRule},
+		{"lp-7777cccc", "persona", LayerRule},
 		{"w-1", "workflow", LayerRule},
 		{"j-1", "judgement", LayerRule},
 		{"i-1", "interaction", LayerRule},
@@ -650,4 +655,303 @@ func TestSelectRecallWithModeSwitchOnOffCompatibility(t *testing.T) {
 	if ids := selectedRawIDs(gotSNR); !slices.Equal(ids, wantSNR) {
 		t.Fatalf("switch ON (SNR) = %v, want %v", ids, wantSNR)
 	}
+}
+
+func TestSelectRecallIntraCallDedup(t *testing.T) {
+	const budget = 3072
+
+	t.Run("suppresses_same_normalized_text_same_layer_and_cross_layer", func(t *testing.T) {
+		led := NewTurnRecallLedger(DefaultMaxSessions)
+		const sess = "sess-intra-dedup"
+		led.BeginTurn(sess, NewTurnDedup())
+
+		entries := []RecallEntry{
+			// Rule + backing fact with different IDs but identical normalized text.
+			makeRecallEntry("lr-rule-1", "Always verify cobalt backup checksums", "workflow", []string{"cobalt"}, 920, 1),
+			makeRecallEntry("w-backing-1", "  always   verify cobalt backup checksums ", "world", []string{"cobalt"}, 700, 2),
+			// Distinct fact entry so dual-layer reserve still selects real unique facts.
+			makeRecallEntry("w-distinct", "cobalt secondary mirror lives in region-west", "world", []string{"cobalt"}, 650, 3),
+			// Two Tier 1 duplicates with identical normalized text should only be admitted & counted once.
+			makeRecallEntry("t1-dup-a", "cobalt staging log retention is 14 days", "world", nil, 600, 4),
+			makeRecallEntry("t1-dup-b", "  COBALT staging log retention is 14 days ", "world", nil, 590, 5),
+		}
+		got := SelectRecall(entries, "cobalt", "", "", led, sess, budget, nil)
+		ids := selectedRawIDs(got)
+		want := []string{"lr-rule-1", "w-distinct", "t1-dup-a"}
+		if !slices.Equal(ids, want) {
+			t.Fatalf("intra-call dedup = %v, want %v", ids, want)
+		}
+		// Tier 1 bytes must count only t1-dup-a once.
+		if gotBytes, wantBytes := led.SessionTier1Bytes(sess), len("cobalt staging log retention is 14 days"); gotBytes != wantBytes {
+			t.Fatalf("tier1Bytes = %d, want %d (duplicate should not double-count)", gotBytes, wantBytes)
+		}
+	})
+
+	t.Run("shadowing_last_behavioral_rule_unlocks_deferred_tools", func(t *testing.T) {
+		entries := []RecallEntry{
+			// Highest-ranked LayerFact shadows the only non-tools behavioral rule via identical normalized text.
+			makeRecallEntry("fact-shadow", "cobalt shared check "+strings.Repeat("s", 180), "world", []string{"cobalt"}, 960, 1),
+			makeRecallEntry("wf-shadowed", "  COBALT shared check "+strings.Repeat("s", 180)+" ", "workflow", []string{"cobalt"}, 800, 2),
+			// High-rank tools entries (400 B each) should immediately unlock once wf-shadowed is shadowed,
+			// ahead of lower-ranked fact-low entries.
+			makeRecallEntry("tool-1", "cobalt tool primary "+strings.Repeat("t", 380), "tools", []string{"cobalt"}, 900, 3),
+			makeRecallEntry("tool-2", "cobalt tool secondary "+strings.Repeat("u", 378), "tools", []string{"cobalt"}, 890, 4),
+			makeRecallEntry("fact-low", "cobalt low fact "+strings.Repeat("f", 384), "world", []string{"cobalt"}, 700, 5),
+		}
+		// Budget 1,000 B: fact-shadow (200 B) + fact-low reserve (400 B) -> remaining 400 B goes to tool-1 (400 B),
+		// never admitting wf-shadowed.
+		got := SelectRecall(entries, "cobalt", "", "", nil, "", 1000, nil)
+		ids := selectedRawIDs(got)
+		if slices.Contains(ids, "wf-shadowed") {
+			t.Fatalf("shadowed duplicate wf-shadowed must not be admitted: %v", ids)
+		}
+		if !slices.Contains(ids, "fact-shadow") || !slices.Contains(ids, "tool-1") {
+			t.Fatalf("expected fact-shadow and unlocked tool-1, got %v", ids)
+		}
+	})
+}
+
+func TestSelectRecallLedgerPrefixesWithPersonaFacet(t *testing.T) {
+	const budget = 3072
+	// Guardrail lg-* with facet="persona" must be LayerRule (non-tools), activating the
+	// tools 50% soft cap and never consuming LayerFact's anti-starvation reserve.
+	var entries []RecallEntry
+	for i := 1; i <= 4; i++ {
+		entries = append(entries, makeRecallEntry(
+			fmt.Sprintf("lg-guard-%02d", i),
+			fmt.Sprintf("cobalt guardrail %02d %s", i, strings.Repeat("g", 380)),
+			"persona",
+			[]string{"cobalt"},
+			935-i,
+			30+i,
+		))
+		entries = append(entries, makeRecallEntry(
+			fmt.Sprintf("tool-%02d", i),
+			fmt.Sprintf("cobalt tool rule %02d %s", i, strings.Repeat("t", 380)),
+			"tools",
+			[]string{"cobalt"},
+			960-i,
+			20+i,
+		))
+	}
+	for i := 1; i <= 3; i++ {
+		entries = append(entries, makeRecallEntry(
+			fmt.Sprintf("w-fact-%02d", i),
+			fmt.Sprintf("cobalt world fact %02d %s", i, strings.Repeat("f", 279)),
+			"world",
+			[]string{"cobalt"},
+			650-i,
+			10+i,
+		))
+	}
+	got := SelectRecall(entries, "cobalt", "", "", nil, "", budget, nil)
+	factCount, guardCount, toolsBytes, guardBytes := 0, 0, 0, 0
+	for _, it := range got {
+		rawID := it.Entry().RawID()
+		switch {
+		case strings.HasPrefix(rawID, "w-fact-"):
+			factCount++
+		case strings.HasPrefix(rawID, "lg-guard-"):
+			if it.Layer() != LayerRule {
+				t.Fatalf("guardrail %q classified as %q, want %q", rawID, it.Layer(), LayerRule)
+			}
+			guardCount++
+			guardBytes += len(it.Text())
+		case strings.HasPrefix(rawID, "tool-"):
+			toolsBytes += len(it.Text())
+		}
+	}
+	if factCount < DualLayerMinCount {
+		t.Fatalf("real world facts starved by lg-* guardrails: factCount=%d (want >= %d)", factCount, DualLayerMinCount)
+	}
+	if guardCount == 0 || toolsBytes > guardBytes {
+		t.Fatalf("tools 50%% cap failed against lg-* persona guardrails: guardCount=%d toolsBytes=%d guardBytes=%d", guardCount, toolsBytes, guardBytes)
+	}
+}
+
+func TestSelectRecallProvenanceTailExcludedFromScoring(t *testing.T) {
+	const budget = 100
+	origText := "cobalt deployment uses canary rollout"
+	renderedText := origText + " (from workspace-zebra notes)"
+	e := NewRecallEntry("memory-extension:w-1", "w-1", renderedText, "world", nil, nil, "qa-memory", 800, 1).
+		WithMatchText(origText)
+
+	// Querying a term that appears ONLY in the provenance tail must NOT match in either legacy or SNR mode.
+	if got := SelectRecallLegacy([]RecallEntry{e}, "workspace-zebra", "", "", nil, "", budget, nil); len(got) != 0 {
+		t.Fatalf("legacy mode matched provenance tail: %v", selectedRawIDs(got))
+	}
+	if got := SelectRecall([]RecallEntry{e}, "workspace-zebra", "", "", nil, "", budget, nil); len(got) != 0 {
+		t.Fatalf("SNR mode matched provenance tail: %v", selectedRawIDs(got))
+	}
+
+	// Querying a term in origText matches, outputs renderedText, and budgets against len(renderedText).
+	if got := SelectRecallLegacy([]RecallEntry{e}, "canary", "", "", nil, "", budget, nil); len(got) != 1 || got[0].Text() != renderedText {
+		t.Fatalf("legacy mode did not preserve renderedText: %+v", got)
+	}
+	// Budget tighter than len(renderedText) (66 B) but larger than len(origText) (37 B) must skip the entry.
+	if got := SelectRecallLegacy([]RecallEntry{e}, "canary", "", "", nil, "", 50, nil); len(got) != 0 {
+		t.Fatalf("legacy mode budgeted against origText instead of renderedText: %+v", got)
+	}
+	if got := SelectRecall([]RecallEntry{e}, "canary", "", "", nil, "", 50, nil); len(got) != 0 {
+		t.Fatalf("SNR mode budgeted against origText instead of renderedText: %+v", got)
+	}
+}
+
+func TestComputeMatchTierAndDiscriminativeTermTightening(t *testing.T) {
+	// Exported ComputeMatchTier must return MatchTierNone when terms were requested but matched == 0.
+	if got := ComputeMatchTier(0, 0, 0, 1, true); got != MatchTierNone {
+		t.Fatalf("ComputeMatchTier(0,0,0,1,true) = %d, want MatchTierNone (%d)", got, MatchTierNone)
+	}
+	// Project-only (termCount == 0) with matchesProject == true stays MatchTierStrong.
+	if got := ComputeMatchTier(0, 0, 0, 0, true); got != MatchTierStrong {
+		t.Fatalf("ComputeMatchTier(0,0,0,0,true) = %d, want MatchTierStrong (%d)", got, MatchTierStrong)
+	}
+
+	cases := []struct {
+		term string
+		want bool
+	}{
+		{"this", false},
+		{"that", false},
+		{"with", false},
+		{"should", false},
+		{"about", false},
+		{"(a)", false},
+		{"a--", false},
+		{"a-", false},
+		{"星，", false},
+		{"的。", false},
+		{"a、", false},
+		{"可以", false},
+		{"需要", false},
+		{"v2", true},
+		{"s3", true},
+		{"pg-18", true},
+		{"cobalt", true},
+		{"星火", true},
+	}
+	for _, tc := range cases {
+		if got := IsDiscriminativeTerm(tc.term); got != tc.want {
+			t.Errorf("IsDiscriminativeTerm(%q) = %v, want %v", tc.term, got, tc.want)
+		}
+	}
+}
+
+func TestSelectRecallMonotonicMiddleRegimeAndEdgeCases(t *testing.T) {
+	const budget = 3072
+
+	t.Run("sparse_strong_1_to_3_enforces_tier1_snr_and_6_entry_1200B_cap", func(t *testing.T) {
+		entries := []RecallEntry{
+			// 1 short strong hit (< 4 entries, < 900 B).
+			makeRecallEntry("strong-1", "task checklist for release", "workflow", []string{"task"}, 800, 1),
+			// Low-rank stopword body hit must be filtered by SNR gate in sparse-strong regime too.
+			makeRecallEntry("weak-low-stopword", "weekly task memo", "world", nil, 300, 2),
+		}
+		for i := 1; i <= 8; i++ {
+			entries = append(entries, makeRecallEntry(
+				fmt.Sprintf("weak-high-%d", i),
+				fmt.Sprintf("task note %d %s", i, strings.Repeat("n", 240)), // ~252 B each -> 4 fit (1,008 B <= 1,200 B)
+				"world",
+				nil,
+				600-i,
+				10+i,
+			))
+		}
+		got := SelectRecall(entries, "task", "", "", nil, "", budget, nil)
+		ids := selectedRawIDs(got)
+		if slices.Contains(ids, "weak-low-stopword") {
+			t.Fatalf("sparse-strong regime admitted low-rank stopword Tier 1: %v", ids)
+		}
+		tier1Count, tier1Bytes := 0, 0
+		for _, it := range got {
+			if it.MatchTier() == MatchTierBody {
+				tier1Count++
+				tier1Bytes += len(it.Text())
+			}
+		}
+		if tier1Count > Tier1ZeroStrongMaxCount || tier1Bytes > Tier1ZeroStrongMaxBytes {
+			t.Fatalf("sparse-strong Tier 1 exceeded default cap: count=%d bytes=%d", tier1Count, tier1Bytes)
+		}
+		if tier1Count != 4 {
+			t.Fatalf("sparse-strong Tier 1 count = %d, want 4 (~1008 B <= 1200 B)", tier1Count)
+		}
+	})
+
+	t.Run("phase2_overbudget_last_behavior_unlocks_deferred_tools_before_lower_fact", func(t *testing.T) {
+		// Budget 1,200 B:
+		// - wf-1 (300 B, Rank 950) admitted -> behaviorBytes=300, rem=900
+		// - tool-1 (300 B, Rank 940) admitted -> toolsBytes=300, rem=600
+		// - tool-2 (300 B, Rank 930) deferred because toolsBytes+300=600 > behaviorBytes=300 while wf-big remains
+		// - wf-big (700 B, Rank 920) skipped (> rem=600) -> last behavioral gone -> IMMEDIATELY unlocks tool-2 (300 B)!
+		// - fact-low (500 B, Rank 700) does NOT fit after tool-2 took 300 B (rem=300 < 500).
+		// (Single-layer rule + lower-ranked fact: use dualLayerActive=false by giving fact-low MatchTier 2? Wait:
+		// with dualLayerActive=true, fact-low would be reserved in Phase 1; so test with 2 facts where fact-1
+		// and fact-2 satisfy Phase 1 reserve, leaving fact-3 in Phase 2 after wf-big!)
+		entries := []RecallEntry{
+			makeRecallEntry("wf-1", "cobalt wf1 "+strings.Repeat("a", 189), "workflow", []string{"cobalt"}, 950, 1),   // 200 B
+			makeRecallEntry("tool-1", "cobalt t1 "+strings.Repeat("b", 190), "tools", []string{"cobalt"}, 940, 2),     // 200 B
+			makeRecallEntry("tool-2", "cobalt t2 "+strings.Repeat("c", 190), "tools", []string{"cobalt"}, 930, 3),     // 200 B
+			makeRecallEntry("wf-big", "cobalt wfb "+strings.Repeat("d", 489), "workflow", []string{"cobalt"}, 920, 4), // 500 B
+			makeRecallEntry("fact-1", "cobalt f1 "+strings.Repeat("e", 90), "world", []string{"cobalt"}, 800, 5),      // 100 B (reserve)
+			makeRecallEntry("fact-2", "cobalt f2 "+strings.Repeat("f", 90), "world", []string{"cobalt"}, 790, 6),      // 100 B (reserve)
+			makeRecallEntry("fact-3", "cobalt f3 "+strings.Repeat("g", 290), "world", []string{"cobalt"}, 700, 7),     // 300 B (lower rank than tool-2)
+		}
+		// Budget 950 B:
+		// Phase 1 reserve: wf-1 (200), fact-1 (100), tool-1 (200), fact-2 (100) -> used 600, rem 350.
+		// Phase 2: tool-2 (200) deferred (200+200 > 200 while wf-big unselected); wf-big (500 > 350) skipped ->
+		// unlocks tool-2 (200 <= 350 -> rem 150) BEFORE fact-3 (300 > 150)!
+		got := SelectRecall(entries, "cobalt", "", "", nil, "", 950, nil)
+		ids := selectedRawIDs(got)
+		if !slices.Contains(ids, "tool-2") || slices.Contains(ids, "fact-3") {
+			t.Fatalf("expected deferred tool-2 to unlock ahead of lower-rank fact-3, got %v", ids)
+		}
+	})
+
+	t.Run("phase1_giant_entry_leaves_room_for_opposing_layer_reserve", func(t *testing.T) {
+		entries := []RecallEntry{
+			makeRecallEntry("rule-giant", "cobalt giant "+strings.Repeat("r", 2187), "workflow", []string{"cobalt"}, 950, 1), // 2200 B
+			makeRecallEntry("rule-small", "cobalt small "+strings.Repeat("s", 387), "workflow", []string{"cobalt"}, 900, 2),  // 400 B
+			makeRecallEntry("fact-med", "cobalt fact "+strings.Repeat("f", 938), "world", []string{"cobalt"}, 800, 3),        // 950 B (>= 30% of 3072)
+		}
+		got := SelectRecall(entries, "cobalt", "", "", nil, "", budget, nil)
+		ids := selectedRawIDs(got)
+		if !slices.Contains(ids, "fact-med") || !slices.Contains(ids, "rule-small") {
+			t.Fatalf("giant rule starved opposing fact reserve: got %v", ids)
+		}
+	})
+
+	t.Run("boundary_inputs_and_summary_gate_with_unqualified_tier1", func(t *testing.T) {
+		entry := makeRecallEntry("w-1", "cobalt note", "world", []string{"cobalt"}, 700, 1)
+		if got := SelectRecall(nil, "cobalt", "", "", nil, "", budget, nil); len(got) != 0 {
+			t.Fatalf("empty entries = %v, want nil", got)
+		}
+		if got := SelectRecall([]RecallEntry{entry}, "cobalt", "", "", nil, "", 0, nil); len(got) != 0 {
+			t.Fatalf("zero budget = %v, want nil", got)
+		}
+		if got := SelectRecall([]RecallEntry{entry}, "cobalt", "", "", nil, "", -10, nil); len(got) != 0 {
+			t.Fatalf("negative budget = %v, want nil", got)
+		}
+		huge := makeRecallEntry("w-huge", "cobalt "+strings.Repeat("x", budget), "world", []string{"cobalt"}, 900, 1)
+		if got := SelectRecall([]RecallEntry{huge}, "cobalt", "", "", nil, "", budget, nil); len(got) != 0 {
+			t.Fatalf("entry > maxBytes = %v, want nil", got)
+		}
+		// Project-only query (empty tag) excludes LayerSummary even if tagged with project.
+		projSummary := makeRecallEntry("portrait:amber", "amber overview", "persona", []string{"scope:project:amber"}, 990, 1)
+		projRule := makeRecallEntry("lr-amber", "amber deploy rule", "workflow", []string{"scope:project:amber"}, 800, 2)
+		if got := SelectRecall([]RecallEntry{projSummary, projRule}, "", "amber", "", nil, "", budget, nil); !slices.Equal(selectedRawIDs(got), []string{"lr-amber"}) {
+			t.Fatalf("project-only query leaked summary: %v", selectedRawIDs(got))
+		}
+		// Summary Gate lone-match: when the only non-summary Tier 1 hit fails SNR gate (low rank stopword),
+		// a >25% explicit-subject summary still qualifies as lone match.
+		summaryBig := makeRecallEntry("portrait:profile", "profile summary "+strings.Repeat("p", 1200), "persona", []string{"profile"}, 990, 1)
+		weakFailSNR := makeRecallEntry("w-weak", "generic profile mention", "world", nil, 200, 2) // "profile" is in EntityStopwords & rank < 450
+		if got := SelectRecall([]RecallEntry{summaryBig, weakFailSNR}, "profile", "", "", nil, "", budget, nil); !slices.Equal(selectedRawIDs(got), []string{"portrait:profile"}) {
+			t.Fatalf("lone summary blocked by unqualified Tier 1: %v", selectedRawIDs(got))
+		}
+		// Once a Tier 1 entry passes SNR (rank >= 450), >25% summary is capped out.
+		weakPassSNR := makeRecallEntry("w-strong-t1", "profile checklist note", "world", nil, 500, 3)
+		if got := SelectRecall([]RecallEntry{summaryBig, weakPassSNR}, "profile", "", "", nil, "", budget, nil); !slices.Equal(selectedRawIDs(got), []string{"w-strong-t1"}) {
+			t.Fatalf(">25%% summary not capped when qualified Tier 1 exists: %v", selectedRawIDs(got))
+		}
+	})
 }
