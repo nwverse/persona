@@ -15,8 +15,10 @@ func TestSwitchAllRequestSchemaRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := jsonsubset.Compile(data)
-	if err != nil {
+	// The request uses only local references. Resolve those as
+	// ValidateAt walks it, without compiling unrelated response definitions.
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
 		t.Fatal(err)
 	}
 	schema := root["$defs"].(map[string]any)["ModelSwitchAllRequest"].(map[string]any)

@@ -387,8 +387,10 @@ func TestSwitchAllBalancedProtectsPurposeBindings(t *testing.T) {
 		const memory = "extension.example-memory"
 		r.h.modelExts = []assistantwire.ModelExtension{{ID: "example-memory", Name: "Example memory"}}
 		r.binding("assistant", assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-opus-5-5"})
+		var main overrideRow
 		if explicit {
 			r.binding(PurposeMain, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-opus-5-5"})
+			main = r.row(PurposeMain)
 		}
 		r.binding(memory, assistantwire.ModelBinding{Provider: "legacy.ai", Model: "claude-memory"})
 		ext := r.row(memory)
@@ -406,8 +408,26 @@ func TestSwitchAllBalancedProtectsPurposeBindings(t *testing.T) {
 			t.Fatalf("memory skip = %+v", out.Skipped)
 		}
 		r.unchanged(memory, ext)
+		if explicit {
+			r.unchanged(PurposeMain, main)
+		}
 		if after := inheritanceTestRow(t, r.catalog(), PurposeMain).Effective; after != before {
 			t.Fatalf("main changed from %+v to %+v", before, after)
 		}
+	}
+}
+
+func TestBalancedMemoryTargetCompatibility(t *testing.T) {
+	for _, target := range []ModelProvider{
+		{ID: "launcher.custom", Agent: "codex"},
+		{Model: "gpt-5.4"},
+		{Model: "default", ModelAliases: map[string]string{"default": "openai/gpt-5.4"}},
+	} {
+		if !codexTarget(target, "") {
+			t.Errorf("missed incompatible target: %+v", target)
+		}
+	}
+	if codexTarget(ModelProvider{Agent: "claude"}, "claude-small") || memoryPurpose("extension.curator") {
+		t.Fatal("ordinary models and extensions should remain eligible")
 	}
 }
