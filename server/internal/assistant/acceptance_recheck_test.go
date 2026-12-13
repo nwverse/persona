@@ -87,6 +87,24 @@ func TestChangedDeliveryPassPersistsReviewRequest(t *testing.T) {
 	}
 }
 
+func TestChangedDeliveryCannotClosesWithoutPass(t *testing.T) {
+	store := repositorystore.New(todoTestDB(t))
+	s, _, todo := changedDeliveryFixture(t, store, store)
+	rejectChangedPass(t, s, todo.ID)
+	if pendingDeliveryRecheck(todoNow(s, todo.ID).Supervision) == nil {
+		t.Fatal("expected a pending delivery recheck")
+	}
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "outcome": "cannot", "reason": "No access", "user_check": false})
+	closed := todoNow(s, todo.ID)
+	review := triageLatestReview(closed.Supervision)
+	if closed.DoneAt == nil || review == nil || !review.Cannot || review.UserCheck || review.VerifiedDelivery != nil || pendingDeliveryRecheck(closed.Supervision) != nil {
+		t.Fatalf("cannot left a pending review or claimed delivery: %+v", review)
+	}
+	if _, ready, err := s.prerequisiteSatisfied(t.Context(), closed, true, true); err != nil || ready {
+		t.Fatalf("require_accepted_after: ready=%v, err=%v", ready, err)
+	}
+}
+
 func TestChangedDeliveryPassRequestsAssignedSupervisorOnce(t *testing.T) {
 	for _, target := range []string{"conv1", "lead"} {
 		t.Run(target, func(t *testing.T) {
