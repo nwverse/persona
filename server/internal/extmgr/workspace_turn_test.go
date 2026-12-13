@@ -120,13 +120,47 @@ func TestWorkspaceFirstTurnConcurrent(t *testing.T) {
 				t.Fatal(err)
 			}
 			replay, _, err := manager.SendWorkspaceFirstTurn(other, target, claim.ID, params.Text)
-			if err != nil || replay == nil || replay.State != "done" || replay.Input != nil {
+			if err != nil || replay == nil || replay.State != "done" || replay.Input != nil || replay.TargetKey != root.MachineID+"/"+root.SessionID {
 				t.Fatalf("settled replay: %v, %v", replay, err)
 			}
 			if extra, err := store.ClaimAssistantTurn(ctx); err != nil || extra != nil {
 				t.Fatalf("extra dispatch: %v, %v", extra, err)
 			}
 		})
+	}
+}
+
+func TestWorkspaceReplaceInvalidatedRevision(t *testing.T) {
+	manager, ctx, target, _ := workspaceTurnFixture(t)
+	if _, _, err := manager.SendWorkspaceFirstTurn(ctx, target, firstWorkspaceOp, "First"); err != nil {
+		t.Fatal(err)
+	}
+	_, first, revision, err := manager.ResolveWorkspaceConversation(ctx, target)
+	if err != nil || first == nil {
+		t.Fatalf("first binding: %v, %v", first, err)
+	}
+	if err := manager.WorkspaceObjectDeleted(ctx, target, revision); err != nil {
+		t.Fatal(err)
+	}
+	status, _, invalidated, err := manager.ResolveWorkspaceConversation(ctx, target)
+	if err != nil || status != boundthread.StatusInvalidated() || invalidated <= revision {
+		t.Fatalf("invalidation: %v, %d, %v", status, invalidated, err)
+	}
+	if _, _, err := manager.ReplaceWorkspaceConversation(ctx, target, revision, otherWorkspaceOp, "New"); !errors.Is(err, db.ErrExtensionBindingConflict) {
+		t.Fatalf("stale revision: %v", err)
+	}
+	if _, _, err := manager.ReplaceWorkspaceConversation(ctx, target, invalidated, otherWorkspaceOp, "New"); err != nil {
+		t.Fatal(err)
+	}
+	_, next, current, err := manager.ResolveWorkspaceConversation(ctx, target)
+	if err != nil || next == nil || *next == *first || current <= invalidated {
+		t.Fatalf("new binding: %v, %d, %v", next, current, err)
+	}
+	if err := manager.UnbindWorkspaceConversation(ctx, target, current); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := manager.ReplaceWorkspaceConversation(ctx, target, invalidated, "07156a76-321a-46a6-87ac-d85d25f67022", "Stale"); !errors.Is(err, db.ErrExtensionBindingConflict) {
+		t.Fatalf("historical invalidation accepted after unbind: %v", err)
 	}
 }
 
