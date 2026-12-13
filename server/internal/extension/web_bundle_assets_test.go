@@ -16,14 +16,14 @@ import (
 
 func TestWebBundleModernBuild(t *testing.T) {
 	files := map[string]string{
-		"index.html":          `<link rel="stylesheet" href="./assets/style-42.css"><img src="assets/icon.svg"><script type="module" src="./assets/index-42.js"></script>`,
+		"index.html":          `<a href="#chart">Chart</a><link rel="stylesheet" href="./assets/style-42.css"><img src="assets/icon.svg"><script type="module" src="./assets/index-42.js"></script>`,
 		"assets/index-42.js":  `import {chart} from "./chart-12.mjs";chart()`,
 		"assets/chart-12.mjs": `import data from "./chart.json";export function chart(){return "` + strings.Repeat("abcdefgh", 96<<10) + `"}`,
-		"assets/style-42.css": `@import "./fonts.css";main{background:url(icon.webp)}`,
+		"assets/style-42.css": `@import "./fonts.css";main{background:url(icon.webp);filter:url(#shadow)}`,
 		"assets/fonts.css":    `@font-face{font-family:Local;src:url(./ui.woff2)}`,
 	}
 	media := map[string]struct{ kind, body string }{
-		"icon.svg":   {"image/svg+xml", `<svg xmlns="http://www.w3.org/2000/svg"><path fill="url(#sky)" d="M0 0"/></svg>`},
+		"icon.svg":   {"image/svg+xml", `<svg xmlns="http://www.w3.org/2000/svg"><path id="shape" fill="url(#sky)" d="M0 0"/><use href="#shape"/></svg>`},
 		"icon.png":   {"image/png", "\x89PNG\r\n\x1a\n"},
 		"icon.jpg":   {"image/jpeg", "\xff\xd8\xff\xe0"},
 		"icon.jpeg":  {"image/jpeg", "\xff\xd8\xff\xe1"},
@@ -62,6 +62,25 @@ func TestWebBundleModernBuild(t *testing.T) {
 	}
 }
 
+func TestWebBundleListedReferences(t *testing.T) {
+	raw, err := os.ReadFile("../../../spec/fixtures/web-bundle-references.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct{ Ref, Path string }
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]int{"escape.js": 0, "chunks/app.js": 1, "chunks/style.css": 2, "chunks/assets/icon.svg": 3}
+	for _, test := range cases {
+		scan := webFileScan{dir: "web/static/page", name: "chunks/index.js", listed: listed, found: map[string]bool{}}
+		scan.reference(test.Ref)
+		if rejected := scan.found[StaticCrossBundle] || scan.found[StaticExternalURL]; rejected != (test.Path == "") {
+			t.Errorf("reference %q: findings %v, want relative path %q", test.Ref, scan.found, test.Path)
+		}
+	}
+}
+
 func TestWebBundleRejectsUnsafeResources(t *testing.T) {
 	for _, test := range []struct{ name, body string }{
 		{"bad.woff2", "\x7fELF\x02\x01"}, {"bad.png", "alert(1)"}, {"bad.jpg", "GIF89a"},
@@ -76,9 +95,13 @@ func TestWebBundleRejectsUnsafeResources(t *testing.T) {
 		{"bad.css", `@import "https://example.com/theme.css";`}, {"bad.js", `fetch("https://example.com/data")`},
 		{"index.html", `<img src="//example.com/icon.png">`}, {"index.html", `<script src="/absolute.js"></script>`},
 		{"index.html", `<script src="missing.js"></script>`}, {"assets/app.js", `import "../main.js"`},
+		{"index.html", `<script src="app.js?v=1"></script>`}, {"index.html", `<link rel="stylesheet" href="style.css#frag">`},
+		{"main.js", `import "./app.js?v=1"`}, {"main.css", `@import "style.css#frag";`},
+		{"main.css", `main{background:url(icon.svg#icon)}`},
+		{"main.css", `@import url(#frag);`}, {"index.html", `<script src="#frag"></script>`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			files := map[string]string{"index.html": "<main>Example</main>", "main.js": ""}
+			files := map[string]string{"index.html": "<main>Example</main>", "main.js": "", "app.js": "", "style.css": "", "icon.svg": "<svg/>"}
 			files[test.name] = test.body
 			registry, _, _ := newTestRegistry(t)
 			if _, err := registry.Preview(t.Context(), webPackageFixture(t, "1.0.0", "static", files), ""); err == nil {
