@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -31,11 +30,7 @@ func codexArgs(bin, key string, windows ...int) []string {
 func (n *Node) codexAssistantArgs(key, home, cwd string, windows ...int) ([]string, bool) {
 	personaMCPOnly := n.hubSupportsPersonaContracts()
 	args := codexArgsForHome(n.bin, key, home, !personaMCPOnly, windows...)
-	if assistantskills.WorkGuideReady(cwd) {
-		// A discovery in the current turn changes which original MCP tools Codex can call.
-		args = append(args, "-c", "features.mcp_tool_list_changed=true")
-	}
-	return args, personaMCPOnly
+	return append(args, "-c", "features.mcp_tool_list_changed=true"), personaMCPOnly
 }
 
 // codexArgsForHome: windows[0] is a compact limit to pass (a managed launcher's declared one, #3066, capped for the

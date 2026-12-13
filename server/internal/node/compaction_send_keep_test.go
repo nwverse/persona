@@ -11,11 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// #21579: when an owner send hits a condition that normally replaces the process (here the CLAUDE.md digest went
-// stale after start), a process that is mid-compaction must be kept: the message is written to it and Claude Code
-// queues it behind the compaction. Killing the compacting process instead leaves session.compaction=running forever
-// (the replacement carries no compaction flags). The process must not be restarted, which the fake CLI records by
-// appending one argv line per spawn.
+// #21579: a restart during compaction would orphan its running status.
 func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 	f := cliTest(t)
 	cwd := t.TempDir()
@@ -35,7 +31,6 @@ func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 	if p == nil {
 		t.Fatal("no process for the conversation")
 	}
-	startedPID := p.cmd.Process.Pid
 
 	// Simulate an in-place main-chat compaction on the live process and its session record.
 	startedAt := time.Now().UTC().Add(-time.Second)
@@ -55,21 +50,8 @@ func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 		t.Fatalf("send during compaction: %v", err)
 	}
 
-	// The same process must still own the conversation and be alive (not stopped and replaced).
-	p2 := f.proc(id)
-	if p2 == nil {
-		t.Fatal("process disappeared after the send")
-	}
-	if p2 != p {
-		t.Fatalf("the compacting process was replaced: old pid=%d new pid=%d", startedPID, p2.cmd.Process.Pid)
-	}
-	if !p2.alive() {
-		t.Fatal("the retained compacting process is not alive")
-	}
-	select {
-	case <-p2.exited:
-		t.Fatal("the retained compacting process exited")
-	default:
+	if f.proc(id) != p || !p.alive() {
+		t.Fatal("compacting process was stopped or replaced")
 	}
 
 	// The owner message was delivered to the retained process's stdin.
@@ -89,5 +71,41 @@ func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 	f.n.sweepCompactions()
 	if c := f.session(t, id).Compaction; c == nil || c.State != proto.CompactionRunning {
 		t.Fatalf("sweep ended the compaction the live process still owns: %+v", c)
+	}
+}
+
+func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
+	f, cwd := cliTestBash(t), t.TempDir()
+	send := func(id string) string {
+		t.Helper()
+		id, err := f.n.assistantSend(t.Context(), id, cwd, "claude", "hello", nil, "", "", cliExec())
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.idle(t, id)
+		return id
+	}
+	f.fh.mu.Lock()
+	f.fh.catalogDigest = "first"
+	f.fh.mu.Unlock()
+	id := send("")
+	p := f.proc(id)
+	writeFakeClaudeTranscript(t, f.n, id)
+	f.fh.mu.Lock()
+	f.fh.catalogDigest = "second"
+	f.fh.mu.Unlock()
+	p.mu.Lock()
+	p.manual = true
+	p.mu.Unlock()
+	send(id)
+	if f.proc(id) != p || !p.alive() || p.catalogDigest != "first" {
+		t.Fatal("active process replaced or marked current")
+	}
+	p.mu.Lock()
+	p.manual = false
+	p.mu.Unlock()
+	send(id)
+	if f.proc(id) == p || f.proc(id).catalogDigest != "second" || !strings.Contains(f.file("cli-argv"), "--resume "+id) {
+		t.Fatal("idle process did not resume with the new catalog")
 	}
 }

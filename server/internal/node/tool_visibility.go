@@ -1,15 +1,14 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -88,7 +87,7 @@ func (c *toolVisibilityCache) getSnapshotLocked(key mcpSnapshotKey, transport, e
 		return assistantwire.MCPToolsReply{}, false
 	}
 	entry.lastUsed = now
-	return cloneMCPToolsReply(entry.reply), true
+	return mcpcatalog.Clone(entry.reply), true
 }
 
 func (c *toolVisibilityCache) putSnapshotLocked(key mcpSnapshotKey, transport, epoch uint64, res assistantwire.MCPToolsReply, now time.Time) {
@@ -116,7 +115,7 @@ func (c *toolVisibilityCache) putSnapshotLocked(key mcpSnapshotKey, transport, e
 	c.snapshots[key] = &mcpSnapshotEntry{
 		transport: transport,
 		epoch:     epoch,
-		reply:     cloneMCPToolsReply(res),
+		reply:     mcpcatalog.Clone(res),
 		lastUsed:  now,
 		expiresAt: now.Add(mcpSnapshotTTL),
 	}
@@ -133,30 +132,9 @@ func (c *toolVisibilityCache) evictSessionSnapshotsLocked(session string) {
 	}
 }
 
-func cloneMCPToolsReply(res assistantwire.MCPToolsReply) assistantwire.MCPToolsReply {
-	out := res
-	out.SOTALoading = slices.Clone(res.SOTALoading)
-	if res.Tools != nil {
-		tools := make([]proto.Tool, len(res.Tools))
-		for i, t := range res.Tools {
-			t.InputSchema = bytes.Clone(t.InputSchema)
-			t.Shell = slices.Clone(t.Shell)
-			tools[i] = t
-		}
-		out.Tools = tools
-	}
-	if res.ToolVisibility != nil {
-		v := *res.ToolVisibility
-		v.Allowlist = slices.Clone(v.Allowlist)
-		v.Denylist = slices.Clone(v.Denylist)
-		out.ToolVisibility = &v
-	}
-	return out
-}
-
 func mcpSnapshotCacheableQuery(params assistantwire.MCPToolsQuery) (mcpSnapshotKey, bool) {
 	session := params.SessionID.String()
-	if session == "" || params.Revision != "" || params.VisibilityOnly || params.LeaderOnly || params.Guest {
+	if session == "" || params.Revision != "" || params.CatalogOnly || params.VisibilityOnly || params.LeaderOnly || params.Guest {
 		return mcpSnapshotKey{}, false
 	}
 	key := mcpSnapshotKey{
@@ -360,7 +338,7 @@ func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQue
 			if flight.err != nil {
 				return assistantwire.MCPToolsReply{}, flight.err
 			}
-			return cloneMCPToolsReply(flight.res), nil
+			return mcpcatalog.Clone(flight.res), nil
 		}
 	}
 	c.mu.Unlock()
