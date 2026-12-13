@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
-	"github.com/nwverse/persona/server/internal/assistant/readonlycmd"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -25,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/readonlycmd"
 )
 
 // An Agent's card is settled in three steps (unified dispatch and supervision, section 3.3.2):
@@ -74,9 +74,9 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		allow := true
 		r = proto.Resolution{Allow: &allow}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, prompts.RenderReadonlyTaskPlanExit())
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, cardreceipt.ReadonlyPolicyText(s.lang(ctx), rule.Reason))
 	case rule.Verdict == "deny":
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, prompts.RenderReadonlyTaskPlanExit())
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, cardreceipt.ReadonlyPolicyText(s.lang(ctx), rule.Reason))
 	default:
 		return proto.Resolution{}, false, nil
 	}
@@ -103,21 +103,10 @@ func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (strin
 }
 
 func (s *Service) directSessionLevel(ctx context.Context, ix proto.Interaction) (string, error) {
-	if todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
-		plans, err := s.conversationPlans(ctx, todo.Origin)
-		if err != nil {
-			return "", err
-		}
-		for _, plan := range plans {
-			if plan.State != planStarted {
-				continue
-			}
-			for _, task := range plan.Tasks {
-				if task.TodoID == todo.ID && task.Readonly {
-					return capabilityadapt.Level(true, "").Level, nil
-				}
-			}
-		}
+	if readonly, err := s.isReadonlyTaskSession(ctx, ix.MachineID, ix.SessionID); err != nil {
+		return "", err
+	} else if readonly {
+		return capabilityadapt.Level(true, "").Level, nil
 	}
 	machine := s.canonical(ix.MachineID)
 	if !s.dispatchedAgent(ctx, machine, ix.SessionID) {
@@ -175,9 +164,6 @@ func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string
 // dispatchForCard reports the recorded dispatch and whether the Node requires an owner answer.
 func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (dispatch string, ownerOnly bool) {
 	machine, session := s.canonical(ix.MachineID), ix.SessionID
-	if s.dispatchedAgent(ctx, machine, session) {
-		return session, false
-	}
 	if session == "" || s.settings(ctx).supervisorConversation(session) {
 		return "", false
 	}
@@ -186,7 +172,10 @@ func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (di
 	unverifiedObserver := parent == "" && ix.Agent == "codex" && (strings.HasPrefix(ix.ID, "codex-") ||
 		ix.Kind == proto.IxPlan && ix.ToolName == "ExitPlanMode" && strings.HasPrefix(ix.ID, "ix_"))
 	if unverifiedObserver && ix.Kind == proto.IxPermission {
-		return "", false // Preserve the observer permission boundary for Nodes that omit the parent.
+		return "", true // Even a direct dispatch cannot deliver a supervisor decision without a native parent.
+	}
+	if s.dispatchedAgent(ctx, machine, session) {
+		return session, false
 	}
 	dispatch = cardpolicy.CodexDispatchAncestor(session, parent, custodyDepth, func(id string) (proto.Session, bool) {
 		return s.nodeSession(machine, id)
@@ -203,8 +192,7 @@ func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (di
 
 type nativeCodexCardKey struct{}
 
-// nativeCodexCard binds the node's native parent to the original request and records whether the pending card
-// was claimed by interaction_answer. This provenance stays outside the app and history Resolution contract.
+// nativeCodexCard binds the parent and supervisor decision to one node request, outside the public Resolution.
 type nativeCodexCard struct {
 	parent     string
 	supervised atomic.Bool

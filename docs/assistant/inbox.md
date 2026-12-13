@@ -27,16 +27,17 @@ The Inbox belongs to the **manager** (assistant process `personad assistant`; `d
 per-source rules and fallback tiers, `triage` status, event grouping, muting, done state, bulk actions), the AI twin (judgment, starting its chat, drafts, message cards), item translation,
 and generic App translation (`docs/apple/ios.md`, "Translation"), plus every endpoint under `/api/v1/inbox…`, `/api/v1/translate`, and `/api/v1/translate/mail`
 (hub forwards unchanged through `assistantwire.InboxRoutes`, with the same fields as before). Code: `server/internal/assistant/inbox*.go`.
-Table `inbox_items` and setting `inbox_mutes` are unchanged; no data migration, and only the manager reads / writes them. All models (triage, judgment, drafting, translation) are called by the manager
-through hub's model configuration (`app.call models.*`, centralized on the manager side in `assistant/inbox_hub.go`). Every call has a deadline (`timeout_ms`);
-when the manager stops waiting, hub stops too, leaving no queued request. Inbox and translation no longer call models inside hub.
+Table `inbox_items` and setting `inbox_mutes` are unchanged; no data migration, and only the manager reads / writes them. All models (triage, judgment, drafting, translation) are the manager's own
+(its model configuration, `docs/assistant/model-config.md` "Who owns models"), reached through `assistant/inbox_hub.go` (`inboxModelJSON`, `inboxModelComplete`); every call has a deadline.
+Inbox and translation no longer call models inside hub.
 
 **Sources also belong to the manager** (2026-11-05, moved with connectors; `server/internal/extmgr/inbox.go`, `docs/extensions/extensions.md`, "Who owns what"). Source-related mentions of "hub" below now live in the manager, in the same process as the Inbox, without bus handoff. Connectors and plugins collect through `inbox.collect` on a schedule
 (every 2 minutes, connector `changed`, Lark events, mail every 3 minutes) and deliver raw collected data to the manager (bus call `inbox.collected`, once per round: each source's items and capabilities,
 each mail account's latest page, reading at most 4 accounts concurrently and delivering in account order. Failed connector reads still appear in the round with empty `things` and a short `read_error` code (see "Triage status" below); the manager retains their existing items. A mail account that fails to read is left out of `mail.accounts` as before and named in `mail.failed: [{id, email, read_error}]` instead (#1849), so the manager keeps its mail and says it is behind. Each round carries the hub run's `epoch` and round `seq`; delayed rounds older than one already used are discarded). Source operations requested by the manager use
 `app.call inbox.*` through hub: read a mail's full body (translation needs text preserving paragraphs and links), send replies (mail, connectors, or the Lark plugin),
 `settle`, event grouping's `group.tool` / `group.fallback` / `group.append`, read hub triage rules, AI twin configuration, and plugin-provided connectors
-(`inbox.config`), and current translation model (`inbox.translate_fingerprint`). On item changes, the manager emits `inbox.changed`; outside the bus read loop, hub
+(`inbox.config`). The translation model fingerprint is resolved locally by the manager from its model configuration
+(`inboxtranslate.Component.Fingerprint` → `Models().ModelFingerprint`), not as a hub source operation. On item changes, the manager emits `inbox.changed`; outside the bus read loop, hub
 sends plugins the `inbox.changed` event and Apps `{"type":"inbox"}` (one slow plugin reader does not block others). Hub asks the manager for items needed by plugin detail slot `inbox_item`,
 items when deleting a source's data, and GitHub Settings' muted repositories (`inbox.item`, `inbox.forget`, `inbox.repo_mutes`). The Inbox Sources
 pages (#5278, `docs/extensions/subscriptions.md` "Pages") list and remove a source's mutes (`inbox.mutes`, `inbox.unmute`) and have the triage model try a
@@ -1141,6 +1142,11 @@ The user's "Mark all read." Inbox read means done, recorded only in Persona, **n
 - **One request**: `POST /api/v1/inbox/done` (`docs/protocol/protocol.md`), with each listed item's `version`. Hub checks versions and marks within one lock. Items with new messages merged after listing remain unhandled,
   with toast "N items have new messages and remain in the Inbox," then App refetch. Already-done items do not change `done_at` (idempotent); one database write and one Inbox push for the batch.
   `version` is a short hash of `Last` (latest message position / uid / notification), unchanged by triage, reading elsewhere, or marking done.
+- **Thousands at once (#31188)**: the hub takes any number of items in one request; only a body over 8 MiB (about 70,000 ids) is refused (413 `bulk_limit`).
+  Hubs before #31188 refuse more than 1,000, so every client sends a manager's items in batches of at most 1,000, one after another (web `BULK_BATCH`,
+  Apple `InboxBulk.batchSize`, Android `INBOX_BULK_BATCH_SIZE`, HarmonyOS `INBOX_BULK_BATCH`). A failed batch keeps its own items and the toast says how many
+  weren't changed, as when one manager fails; Undo goes through the same batches. The installed apps from before #31188 send a section in one request, so they
+  need a hub from #31188 on for more than 1,000.
 - **Undo**: update locally first (badges and sidebar counts immediately), then show a toast ("Cleaned up N items" for Clean up all) with Undo after hub responds. Within 5 seconds, Undo reopens `changed` items through the same endpoint.
   Undo rather than prior confirmation matches existing Mark All Seen / swipe-to-done behavior and is smoother. Failure restores everything and shows an error.
 - FYI · Mark All Seen, Collapsed · Clear All, and Mac multi-select E use this endpoint too (previously per-item requests), with Undo.
@@ -1404,7 +1410,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   every item the group or section shows under the current filters, folder and search, the number on its title. With any of
   them on, each choice says under it what it covers in Clean up all's words ("Lark · @Me", "Search “report”"). The request is
   the section button's own (Apple `POST /api/v1/inbox/done`; the web `/bulk` with `action: done`, falling back to `/done`):
-  ids and versions, one request per manager. Items that took new messages after the list was read stay open, and the toast
+  ids and versions, one request per manager (per 1,000 items for more, "Mark All as Done"). Items that took new messages after the list was read stay open, and the toast
   says how many.
 - **Undo**: the rows leave at once and the toast's Undo reopens what moved; a failure puts them back ("Mark All as Done").
 - **Look**: the section's own words and a small chevron (iOS `Theme.Icon.pullDown`, the web's `chevron`) at the right of the

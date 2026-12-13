@@ -53,7 +53,7 @@ const LEGACY_TABS = new Map<string, SettingsV2Route>(Object.entries({
 const ANCHORED_CATEGORIES = {
   general: ["settings-translation", "translate-auto", "translate-model", "translate-reply-display", "about-persona"],
   appearance: [
-    "appearance", "theme", "text-size", "surface-style", "glass-translucency", "theme-color", "extension-theme",
+    "appearance", "theme", "text-size", "chat-width", "chat-composer-width", "surface-style", "glass-translucency", "theme-color", "extension-theme",
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages",
     "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
     "recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage",
@@ -72,7 +72,8 @@ const ANCHORED_CATEGORIES = {
     "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
     "delivery-gate",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
-    "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim",
+    "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay",
+    "schedule-launcher-fallback",
     "claude-interactive", "triage", "triage-decide", "triage-auto-continue",
     "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
   ],
@@ -125,7 +126,9 @@ export function resolveSettingsV2Route(
   const anchor = /^[A-Za-z0-9_-]+$/.test(fragment) ? fragment : undefined;
 
   if (tab === "hub") {
-    if (query.get("page") === "recovery") return anchor ? { ...RECOVERY, anchor } : RECOVERY;
+    if (pathname === "/settings/hub/recovery" || query.get("page") === "recovery") {
+      return anchor ? { ...RECOVERY, anchor } : RECOVERY;
+    }
     if (anchor === "mirrors" || (!hash && query.has("manager"))) return { category: "integrations", anchor: "mirrors" };
   }
 

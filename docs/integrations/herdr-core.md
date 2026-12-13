@@ -85,7 +85,7 @@ isolating the four issues in "Why not combine by default":
 | Close | Like herdr, send ctrl+c twice, then `terminal.kill` (hangup → terminate → force kill, returning terminal state after at most about 3 seconds). Herdr App also closes panes with only `terminal.kill`; when the terminal ends as `killed`, the app removes the pane (or tab if last), without `terminal.rm`. We likewise only kill, retaining the ended record. Ended or absent (`not_found`) counts as closed; still `live` after kill is an error | ✅ |
 | Rename | Space and tab names live in Herdr App's layout document: `RenameSpace` / `RenameSlot` set `name` there (see "Layout document"). A directory group (`dir:`) has no name to change (`unsupported`). Session titles (`/rename`) work normally | ✅ (#2532) |
 | Create | `Launcher` (#2532): `terminal.run` with no argv (the machine's shell, as the app opens one), `keep`, `no_parent`, the app's terminal identity (`TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=ghostty`) and labels (`herdr.space`, `herdr.tab`, `where`, `herdr.seen: 0`), then a tab added to the layout document; the launcher goes in through the start file, as on herdr (`terminal.send` pastes into the same canonical tty). `Run` refuses unless a shell is in front. `NameAgent` does nothing (a terminal's name is set only as it starts) | ✅ |
-| Takeover | No `Controller` (see "Live terminal" below) | ❌ |
+| Takeover | No `Controller` (see "Live terminal" above) | ❌ |
 
 ### Findings
 
@@ -155,8 +155,12 @@ Claude can discard an Enter batched with the movement.
   (Run Agent Here / a failed start's kept pane) is refused before launch; select a new tab. Generic `Run` retains its
   shell guard. Close stays `terminal.kill`, leaving the finished record for the app.
 
-Client capabilities remain as documented in Findings: no colored reads, live stream or arbitrary text without Enter.
-Enabling those requires attach framing, input ownership, backpressure, reconnection and compatible client rendering.
+Colored current-screen reads and passive live view are available when the core advertises observer support on the
+event connection (checked against 0.1.22, #22329); older cores, and the window after a disconnect before the next connection
+re-negotiates, fall back to plain `terminal.read` screen reads. Phone takeover / a `Controller` and arbitrary text
+without Enter remain unsupported: `CanTypeText` is false, `terminal.send` always submits, and the passive observer
+never sends input, focus or resize. An active attach could take raw text but changes the viewer's grid and ownership,
+which is why it is not used (see "Can it paste without Enter?").
 
 Focused Windows tests: `go test ./internal/node -run '^TestHerdrCoreNative' -count=1 -v`. Real-agent checks are opt-in:
 set `PERSONA_TEST_HERDR_NATIVE=1`, `HC_BIN` to hc and `PERSONA_TEST_BIN` to the candidate personad. The test uses an

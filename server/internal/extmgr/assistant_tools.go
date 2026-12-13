@@ -49,9 +49,13 @@ type offeredTool struct {
 // tool, a connector or the assistant's own tool already takes wins: the extension's tool is dropped and the case
 // logged once while it lasts.
 func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
+	if !h.startedNow() {
+		return nil
+	}
+	defer h.containPanic()
 	var out []offeredTool
 	ps := h.extensions
-	if ps == nil || ps.reg == nil || !h.ready(ctx) {
+	if ps == nil || ps.reg == nil {
 		return out
 	}
 	spec := map[string]struct {
@@ -112,6 +116,38 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 	return out
 }
 
+func (slot Installation) readTool(name string) (offeredTool, *hubExtension) {
+	if slot.provider == nil || slot.provider.Manifest == nil || extension.DeclaresMemorySources(slot.provider) || !slot.provider.Record.UsesPublicRuntime() || slot.provider.Record.Remote != nil {
+		return offeredTool{}, nil
+	}
+	runtime := slot.host.aliasRuntime(slot.provider.Record)
+	if runtime == nil || slot.host.extensions.reg.SettingsMoved(slot.provider.Record.ID, slot.epoch) {
+		return offeredTool{}, nil
+	}
+	for _, item := range slot.provider.Manifest.MCPTools() {
+		if string(item.ID) == name && item.Access == wire.MCPToolAccessRead {
+			return offeredTool{ext: slot.provider, item: item, agents: item.Agents}, runtime
+		}
+	}
+	return offeredTool{}, nil
+}
+
+func (slot Installation) ReadTool(ctx context.Context, name string) (proto.Tool, bool) {
+	tool, runtime := slot.readTool(name)
+	if runtime == nil || ctx.Err() != nil {
+		return proto.Tool{}, false
+	}
+	return slot.host.toolDef(ctx, tool), true
+}
+
+func (slot Installation) CallReadTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) proto.ToolResult {
+	tool, runtime := slot.readTool(name)
+	if runtime != nil && (assistant || tool.agents) && slot.host.extensionCallAllowed(ctx, assistant) {
+		return runtime.invokeMCPTool(ctx, asker{machine, session}, tool, args, assistant)
+	}
+	return proto.TextResult("extension tool unavailable", true)
+}
+
 // toolDef is the proto.Tool the manager lists for an offered extension tool: the manifest name and schema and the
 // description in the caller's language through the package's own l10n chain. The later LocalizeTool pass leaves an
 // unknown tool name's description untouched; the package l10n is the only translation these tools get.
@@ -151,9 +187,11 @@ func (h *Manager) ExtensionAssistantTool(name string) bool {
 // held and woken (Hold + Wait) before the call; the call itself is bounded by mcpToolCallTimeout. Errors are mapped
 // to model-facing text with the tool name, as connector errors are; nothing here retries.
 func (h *Manager) callMCPTool(ctx context.Context, by asker, t offeredTool, args json.RawMessage, assistant bool) proto.ToolResult {
+	return h.extensions.get(t.ext.Record.ID).invokeMCPTool(ctx, by, t, args, assistant)
+}
+
+func (hp *hubExtension) invokeMCPTool(ctx context.Context, by asker, t offeredTool, args json.RawMessage, assistant bool) proto.ToolResult {
 	name := string(t.item.ID)
-	ps := h.extensions
-	hp := ps.get(t.ext.Record.ID)
 	if hp == nil || hp.proc == nil {
 		return proto.TextResult(name+": the extension's program is not running; it may be starting or switched off — check it in Settings › Extensions", true)
 	}
@@ -175,6 +213,10 @@ func (h *Manager) callMCPTool(ctx context.Context, by asker, t offeredTool, args
 			params.ConversationID = wire.ConnectorConversationID(cc.ConversationID)
 			params.OriginDeviceID = wire.ConnectorOriginDeviceID(cc.OriginDeviceID)
 		}
+	}
+	if ticket := hp.issueReviewTicket(cctx, t.ext, by, assistant, params); ticket != "" {
+		params.ReviewTicket = ticket
+		defer hp.reviewTickets.Delete(ticket)
 	}
 	var raw json.RawMessage
 	// The host otherwise caps every Proc.Call at Spec.CallTimeout or host.DefaultCall (30s for an mcp_tools-only
@@ -260,9 +302,8 @@ func (h *Manager) assistantToolsKey(ctx context.Context) string {
 // watches, while an unrelated config save or a repeated registry event leaves them alone.
 //
 // During Run's startup this is reached from startConnectors -> attachExtensions -> syncAgentSkillsEverywhere BEFORE
-// Run closes h.started (serve.go). Computing the key calls offeredTools, whose h.ready waits on that same channel;
-// notifying inline would deadlock Run, because Run itself is the goroutine that closes h.started. The first
-// notification is therefore deferred until h.started is closed; every later registry event (once Run is past startup)
+// Run closes h.started (serve.go). The first notification is deferred until the offered set is available;
+// every later registry event (once Run is past startup)
 // notifies inline. The key dedup makes a deferred and an inline notification race harmless.
 func (h *Manager) notifyAssistantTools(ctx context.Context) {
 	if h.opts.MCPToolsChanged == nil {
@@ -271,7 +312,7 @@ func (h *Manager) notifyAssistantTools(ctx context.Context) {
 	select {
 	case <-h.started:
 	default:
-		go h.notifyAssistantToolsAfterStarted(ctx)
+		go h.runLoop(ctx, h.notifyAssistantToolsAfterStarted)
 		return
 	}
 	h.notifyAssistantToolsNow()
@@ -281,9 +322,7 @@ func (h *Manager) notifyAssistantTools(ctx context.Context) {
 // The startup context ends when the manager stops; a stop before h.started closes drops the notification (the next
 // startup computes the key fresh).
 func (h *Manager) notifyAssistantToolsAfterStarted(ctx context.Context) {
-	select {
-	case <-h.started:
-	case <-ctx.Done():
+	if !h.ready(ctx) {
 		return
 	}
 	h.notifyAssistantToolsNow()
