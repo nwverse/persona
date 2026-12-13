@@ -39,6 +39,10 @@ func (c *Remote) SetAI(on bool) {
 // AI says whether the messages go to Persona.
 func (c *Remote) AI() bool { return c.ai.Load() }
 
+func (c *Remote) handedSince(generation uint64) bool {
+	return c.AI() && c.revocations.Load() == generation
+}
+
 // zone is the user's time zone (the hub sets Zone); never the machine's, which for a hub is UTC.
 func (c *Remote) zone() *time.Location {
 	if c.Zone != nil {
@@ -186,12 +190,13 @@ func (c *Remote) Watch(ctx context.Context, changed func(connectorwire.Scope)) e
 }
 
 func (c *Remote) look(ctx context.Context, changed func(connectorwire.Scope)) {
+	generation := c.revocations.Load()
 	things, newest, err := c.rows(ctx)
 	if err != nil {
 		return
 	}
 	c.inboxMu.Lock()
-	if !c.AI() {
+	if !c.handedSince(generation) {
 		c.inboxMu.Unlock()
 		return
 	}
@@ -229,7 +234,7 @@ func (c *Remote) rows(ctx context.Context) ([]connectorwire.InboxThing, time.Tim
 		}
 		things = append(things, c.thing(ctx, chat))
 	}
-	if generation != c.revocations.Load() {
+	if !c.handedSince(generation) {
 		return nil, time.Time{}, errNotHanded
 	}
 	return things, newest, nil
@@ -273,6 +278,7 @@ func (c *Remote) thing(ctx context.Context, chat Chat) connectorwire.InboxThing 
 
 // context is a conversation's last messages as text, read once for each newest message.
 func (c *Remote) context(ctx context.Context, chat, last string) string {
+	generation := c.revocations.Load()
 	if !c.AI() {
 		return ""
 	}
@@ -289,13 +295,14 @@ func (c *Remote) context(ctx context.Context, chat, last string) string {
 	}
 	text = c.transcript(page.Messages)
 	c.inboxMu.Lock()
-	if c.AI() {
-		if len(c.contexts) > 200 {
-			c.contexts = map[string]string{}
-		}
-		c.contexts[key] = text
+	defer c.inboxMu.Unlock()
+	if !c.handedSince(generation) {
+		return ""
 	}
-	c.inboxMu.Unlock()
+	if len(c.contexts) > 200 {
+		c.contexts = map[string]string{}
+	}
+	c.contexts[key] = text
 	return text
 }
 

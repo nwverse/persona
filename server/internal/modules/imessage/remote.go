@@ -235,7 +235,7 @@ func (c *Remote) readForPersona(ctx context.Context, method string, params map[s
 	}
 	params["id"], params["keep"] = ID, KeepContacts
 	err := c.read(ctx, method, params, out)
-	if !c.AI() || generation != c.revocations.Load() {
+	if !c.handedSince(generation) {
 		return errNotHanded
 	}
 	return err

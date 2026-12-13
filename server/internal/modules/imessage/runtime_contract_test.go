@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/imessagewire"
@@ -110,6 +111,18 @@ func TestReaderRevocationDiscardsInFlightContent(t *testing.T) {
 				t.Errorf("retired subscription returned history: %s %v", answer, err)
 			}
 		})
+	}
+}
+
+func TestReaderRevocationBeforeHistoryCacheWrite(t *testing.T) {
+	remote, _ := personaRemote(t, map[string]string{imessagewire.MethodOlder: olderPage})
+	remote.SetZone(func() *time.Location {
+		remote.SetAI(false)
+		remote.SetAI(true)
+		return time.UTC
+	})
+	if text := remote.context(t.Context(), "imessage-000000000001", "19"); text != "" || len(remote.contexts) != 0 {
+		t.Fatal("a transcript from a retired read survived re-authorization")
 	}
 }
 
