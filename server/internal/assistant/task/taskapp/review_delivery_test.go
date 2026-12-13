@@ -40,6 +40,19 @@ func TestReviewPRRequiresPositiveHostEvidence(t *testing.T) {
 	}
 }
 
+func TestReviewPRUnverifiedDeploymentRequiresMergeAndInheritedLive(t *testing.T) {
+	const mr = "https://gitlab.com/example/project/-/merge_requests/7"
+	for _, mode := range []assistantwire.CompletionMode{"", "inherit", "draft", "ready", "landed", "verified"} {
+		for _, state := range []string{"", repository.ReviewOpen, repository.ReviewClosed, repository.ReviewMerged} {
+			err := CheckReviewPR("task", mr, DeliveryGateLive, mode, repository.ReviewStatus{State: state})
+			want := state == repository.ReviewMerged && mode != assistantwire.CompletionModeVerified
+			if (err == nil) != want {
+				t.Errorf("mode=%q state=%q: allowed=%v, got %v", mode, state, want, err)
+			}
+		}
+	}
+}
+
 func TestDeliveryPRsCombineBoundAndLegacyWithoutResurrectingRemovals(t *testing.T) {
 	key := func(url string) string { return strings.ToLower(strings.TrimRight(url, "/")) }
 	links, issues, excluded := repository.LinkedDeliveryRefs([]repository.TaskRepository{{Links: []repository.TaskLink{

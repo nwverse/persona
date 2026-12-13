@@ -247,8 +247,11 @@ func (s *Service) verifyDeliveryPR(ctx context.Context, id, pr, gate string, mod
 				}
 				return nil
 			}
-			if result.State != deployUnverified || result.Merge != "" {
+			if result.State != deployUnverified {
 				return taskapp.NotLiveError(id, pr, result.State, nil)
+			}
+			if result.Merge != "" {
+				return taskapp.CheckPRWithoutDeploymentTarget(id, pr, gate, mode, true)
 			}
 		}
 		number, _ := strconv.Atoi(match[2])
@@ -256,16 +259,7 @@ func (s *Service) verifyDeliveryPR(ctx context.Context, id, pr, gate string, mod
 		if err != nil {
 			return s.deliveryUnavailable(ctx, id, pr, err)
 		}
-		if !merged {
-			if gate == deliveryGateLive {
-				return taskapp.NotLiveError(id, pr, deployUnmerged, nil)
-			}
-			return taskapp.NotMergedError(id, pr)
-		}
-		if gate == deliveryGateLive {
-			return taskapp.NotLiveError(id, pr, deployUnverified, nil)
-		}
-		return nil
+		return taskapp.CheckPRWithoutDeploymentTarget(id, pr, gate, mode, merged)
 	}
 	ctx = s.withTaskRepoMachine(ctx, id)
 	if !ciPRURL.MatchString(pr) {

@@ -221,19 +221,25 @@ func TestChangedDeliveryRequiresFreshReviewAndOwnerPass(t *testing.T) {
 // delivery was accepted with the owner's check asked, then changed.
 func changedDeliveryFixture(t *testing.T, st Store, store *repositorystore.Store) (*Service, *fakeHub, Todo) {
 	t.Helper()
+	s, hub, todo := ownerDeliveryFixture(t, st, store, &fakeForge{merged: true})
+	if err := changeDelivery(t.Context(), store, todo.ID, changedDeliveryPR2); err != nil {
+		t.Fatal(err)
+	}
+	return s, hub, todo
+}
+
+func ownerDeliveryFixture(t *testing.T, st Store, store *repositorystore.Store, forge *fakeForge) (*Service, *fakeHub, Todo) {
+	t.Helper()
 	ctx := t.Context()
 	s, f, todo, _, _ := conclusionServiceOn(t, st, false)
-	s.deploy.forge = &fakeForge{merged: true}
-	if _, _, err := store.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{{URL: changedDeliveryPR, Role: repository.LinkRoleDelivery}}, "explicit"); err != nil {
+	s.deploy.forge = forge
+	if err := changeDelivery(ctx, store, todo.ID, changedDeliveryPR); err != nil {
 		t.Fatal(err)
 	}
 	s.setTaskStage(ctx, todo.ID, "deploy", changedDeliveryPR)
 	waitsForReview(t, s, f, todo.ID, "Ready for owner verification")
 	f.judge = `{"changed":"Updated layout","link":"","how":"Inspect task"}`
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID))})
-	if err := changeDelivery(ctx, store, todo.ID, changedDeliveryPR2); err != nil {
-		t.Fatal(err)
-	}
 	return s, f, todo
 }
 
@@ -384,6 +390,7 @@ func TestChangedDeliveryRequestWriteFailureRemainsRetryable(t *testing.T) {
 }
 
 func TestOwnerPassAllowsLegacyMissingProofWhenDeliveryQualifies(t *testing.T) {
+	missingProof := func(review *TaskReview) { review.VerifiedDelivery = nil }
 	for _, tc := range []struct {
 		name        string
 		merged      bool
@@ -393,16 +400,10 @@ func TestOwnerPassAllowsLegacyMissingProofWhenDeliveryQualifies(t *testing.T) {
 		wantDone    bool
 		wantRecheck bool
 		wantNoForge bool
+		live        bool
 	}{
-		{
-			name:   "legacy missing VerifiedDelivery with merged PR",
-			merged: true,
-			mutateProof: func(r *TaskReview) {
-				r.VerifiedDelivery = nil
-			},
-			wantCode: http.StatusOK,
-			wantDone: true,
-		},
+		{name: "legacy missing proof with merged PR", merged: true, mutateProof: missingProof, wantCode: http.StatusOK, wantDone: true},
+		{name: "inherited live with commitless hub", live: true, merged: true, mutateProof: missingProof, wantCode: http.StatusOK, wantDone: true},
 		{
 			name:   "legacy missing Gate and snapshot with merged PR",
 			merged: true,
@@ -427,38 +428,18 @@ func TestOwnerPassAllowsLegacyMissingProofWhenDeliveryQualifies(t *testing.T) {
 			wantDone:    true,
 			wantNoForge: true,
 		},
-		{
-			name:   "legacy missing proof with unmerged PR still blocks",
-			merged: false,
-			mutateProof: func(r *TaskReview) {
-				r.VerifiedDelivery = nil
-			},
-			wantCode:    http.StatusUnprocessableEntity,
-			wantRecheck: true,
-		},
-		{
-			name:     "legacy missing proof with unavailable forge returns retryable 503",
-			merged:   false,
-			forgeErr: errors.New("github unavailable"),
-			mutateProof: func(r *TaskReview) {
-				r.VerifiedDelivery = nil
-			},
-			wantCode: http.StatusServiceUnavailable,
-		},
+		{name: "unmerged PR still blocks", mutateProof: missingProof, wantCode: http.StatusUnprocessableEntity, wantRecheck: true},
+		{name: "unavailable forge is retryable", forgeErr: errors.New("github unavailable"), mutateProof: missingProof, wantCode: http.StatusServiceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			store := repositorystore.New(todoTestDB(t))
-			s, f, todo, _, _ := conclusionServiceOn(t, store, false)
 			forge := &fakeForge{merged: true}
-			s.deploy.forge = forge
-			if _, _, err := store.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{{URL: changedDeliveryPR, Role: repository.LinkRoleDelivery}}, "explicit"); err != nil {
-				t.Fatal(err)
+			s, _, todo := ownerDeliveryFixture(t, store, store, forge)
+			if tc.live {
+				setDeliveryGate(t, s, deliveryGateLive)
+				s.deploy.hubBuild = func(context.Context) (string, string, error) { return "dev", "", nil }
 			}
-			s.setTaskStage(ctx, todo.ID, "deploy", changedDeliveryPR)
-			waitsForReview(t, s, f, todo.ID, "Ready for owner verification")
-			f.judge = `{"changed":"Updated","link":"","how":"Inspect"}`
-			reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID))})
 			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 				tc.mutateProof(ownerDeliveryReview(v))
 				return true
@@ -494,15 +475,7 @@ func TestOwnerPassIgnoresMetadataOnlyRepoRevisionBump(t *testing.T) {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			store := repositorystore.New(todoTestDB(t))
-			s, f, todo, _, _ := conclusionServiceOn(t, store, false)
-			s.deploy.forge = &fakeForge{merged: true}
-			if _, _, err := store.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{{URL: changedDeliveryPR, Role: repository.LinkRoleDelivery}}, "explicit"); err != nil {
-				t.Fatal(err)
-			}
-			s.setTaskStage(ctx, todo.ID, "deploy", changedDeliveryPR)
-			waitsForReview(t, s, f, todo.ID, "Ready for owner verification")
-			f.judge = `{"changed":"Updated","link":"","how":"Inspect"}`
-			reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID))})
+			s, _, todo := ownerDeliveryFixture(t, store, store, &fakeForge{merged: true})
 
 			beforeRev := *ownerDeliveryReview(todoNow(s, todo.ID).Supervision).VerifiedDelivery.RepoRevision
 			switch tc {

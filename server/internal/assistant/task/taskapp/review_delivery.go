@@ -57,15 +57,22 @@ func RequiresDeliveryPR(mode assistantwire.CompletionMode) bool {
 	return mode != "" && mode != assistantwire.CompletionModeInherit
 }
 
+func CheckPRWithoutDeploymentTarget(taskID, pr, gate string, mode assistantwire.CompletionMode, merged bool) error {
+	if !merged {
+		if gate == DeliveryGateLive {
+			return NotLiveError(taskID, pr, "unmerged", nil)
+		}
+		return NotMergedError(taskID, pr)
+	}
+	if mode == assistantwire.CompletionModeVerified {
+		return NotLiveError(taskID, pr, "unverified", nil)
+	}
+	return nil
+}
+
 func CheckReviewPR(taskID, pr, gate string, mode assistantwire.CompletionMode, status repository.ReviewStatus) error {
 	if gate != DeliveryGateOff {
-		if !status.Merged() {
-			return NotMergedError(taskID, pr)
-		}
-		if gate == DeliveryGateLive {
-			return NotLiveError(taskID, pr, "unverified", nil)
-		}
-		return nil
+		return CheckPRWithoutDeploymentTarget(taskID, pr, gate, mode, status.Merged())
 	}
 	if status.Merged() || status.State == repository.ReviewOpen && (mode == assistantwire.CompletionModeDraft || mode == assistantwire.CompletionModeReady && status.DraftKnown && !status.Draft) {
 		return nil
