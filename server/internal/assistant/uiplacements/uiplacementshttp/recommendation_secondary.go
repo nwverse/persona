@@ -14,6 +14,7 @@ func globalInboxListBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/inbox.history", pinned, "web", "harmony", "ios", "macos"),
 				hostedPlacement("core/inbox.history-refresh", pinned, "web", "harmony"),
 				hostedPlacement("core/inbox.selection-actions", pinned, "web", "android", "harmony", "ios"),
+				hostedPlacement("core/inbox.collaboration-groups", more, "android"),
 			},
 		},
 	}
@@ -101,9 +102,9 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/messages.pin", pinned),
 				web("core/messages.refresh", pinned),
-				web("core/messages.new-collaboration", pinned),
+				hostedPlacement("core/messages.new-collaboration", pinned, "web", "android"),
 				web("core/messages.settings", pinned),
-				web("core/messages.collaboration-mentions", pinned),
+				hostedPlacement("core/messages.collaboration-mentions", pinned, "web", "android"),
 				web("core/messages.collaboration-quarantine", pinned),
 			},
 		},

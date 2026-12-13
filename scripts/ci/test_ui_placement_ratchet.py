@@ -413,8 +413,15 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(actual, expected)
         triples = {(scope.split(":")[0], *pair) for scope, pairs in actual.items() for pair in pairs}
         self.assertEqual(len({region for _, region, _ in triples}), 35)
-        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 279)
-        self.assertEqual(len(triples), 578)
+        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 280)
+        self.assertEqual(len(triples), 581)
+        collaboration = {
+            ("core/inbox.list-toolbar", "core/inbox.collaboration-groups"),
+            ("core/messages.workspace-toolbar", "core/messages.new-collaboration"),
+            ("core/messages.workspace-toolbar", "core/messages.collaboration-mentions"),
+        }
+        for scope in ("android:compact", "android:regular"):
+            self.assertEqual({pair for pair in actual[scope] if "collaboration" in pair[1]}, collaboration)
 
     def test_split_helpers_resolve_only_public_buckets_and_local_defaults(self):
         monolith = {CATALOG + "recommendation.go": '''

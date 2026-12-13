@@ -927,6 +927,8 @@ data class Session(
     @SerialName("service_tier") val serviceTier: String? = null,
     /** Advertised live speed choices for this running session; empty on an older hub or when speed switching is unsupported. */
     @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
+    /** Current computer after a logical chat moves. Routing and identity still use [machineId]. */
+    @SerialName("execution_machine_id") val executionMachineId: String? = null,
 ) {
     val key: SessionKey get() = SessionKey(machineId, sessionId)
     /** True when the session was introduced by an agent or Persona manager rather than opened directly by the user. */

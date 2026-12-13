@@ -26,8 +26,9 @@ import persona.core.contracts.generated.UIPlacementVisibility.Pinned
 class SecondaryPlacementTest {
     // Android-specific defaults in the Hub's Phase 6-0 recommendation.
     private val defaults = listOf(
-        "inbox.list-toolbar" to "filters search source-scopes selection-actions",
+        "inbox.list-toolbar" to "filters search source-scopes selection-actions | collaboration-groups",
         "inbox.detail-toolbar" to "hand-off detail-status reply-quote",
+        "messages.workspace-toolbar" to "new-collaboration collaboration-mentions",
         "tasks.board-toolbar" to "board-find open-detail",
         "tasks.detail-toolbar" to "done-check | quiet delete",
         "agents.directory-actions" to """

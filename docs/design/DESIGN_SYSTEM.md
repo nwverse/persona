@@ -707,6 +707,12 @@ on-demand model panel, not the everyday Assistant home (#6887).
 
 ### 3.2 Message bubbles
 
+- **Collaboration groups on Android** (#27518). People working with Agents across computers use a secondary Inbox
+  page. Keep the computer visible in the seat picker and the speaker visible beside each reply. Use the shared
+  composer with removable mention chips. When the text addresses more members, show those names before sending.
+  Acknowledge message storage separately from a member's response. System events and late replies keep distinct
+  labels. Keep End discussion accessible during the feedback window, including when nobody holds the turn.
+
 - User bubble: trailing, radius 20, padding 16 x 12, `ChatBox.user` fill in the unified layout, otherwise the theme's bubble gradient (`apple/Persona/DesignSystem/QuoteViews.swift:295-345`, `apple/Persona/Views/Chat/MessageViews.swift:151`).
 - Assistant text: unboxed in Agents chats; boxed in `ChatBox.persona` in Assistant chats. Streaming text re-parses only the tail.
 - Quotes sit above the words and jump to the original on tap.
