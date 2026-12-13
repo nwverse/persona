@@ -25,10 +25,10 @@ const ProjectPlansDirectory = ".persona/plans"
 
 // ShouldDeny reports whether a tool call must be refused before execution on a readonly dispatch.
 // Only provably read-only Bash inspection passes; every mutating built-in and PowerShell fails closed.
-func ShouldDeny(toolName string, toolInput json.RawMessage, cwd string) bool {
+func ShouldDeny(toolName string, toolInput json.RawMessage, cwd string, stateDirs ...string) bool {
 	switch toolName {
 	case "Bash":
-		return !readonlycmd.SafeForDispatch(toolInput, cwd)
+		return !readonlycmd.SafeForDispatch(toolInput, cwd, stateDirs...)
 	case "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit", "ExitPlanMode":
 		return true
 	default:
