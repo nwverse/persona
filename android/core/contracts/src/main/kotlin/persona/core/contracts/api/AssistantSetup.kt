@@ -136,6 +136,16 @@ data class AssistantConfig(
     @SerialName("prompt_runtime_slim") val promptRuntimeSlim: Boolean? = null,
     @SerialName("prompt_context_dedup") val promptContextDedup: Boolean? = null,
     @SerialName("prompt_worker_slim") val promptWorkerSlim: Boolean? = null,
+    /**
+     * A switch of the same form (#30415): each scheduled run's conclusion goes into the main conversation as a quiet
+     * message. Under `autonomous` the hub reports it on whatever is stored; null from an older hub.
+     */
+    @SerialName("schedule_conclusion_relay") val scheduleConclusionRelay: Boolean? = null,
+    /**
+     * A switch of the same form (#30414): a scheduled run that hit its usage limit or failed to start runs once more on
+     * the next launcher of its role. Under `autonomous` the hub reports it on whatever is stored; null from an older hub.
+     */
+    @SerialName("schedule_launcher_fallback") val scheduleLauncherFallback: Boolean? = null,
     /** Supervisor scope for ordinary Agents' cards (`agent_card_supervision` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
     /** Automatic learning of task lessons from accepted tasks (`task_lessons` on `GET` / `PUT /api/v1/assistant`). */
@@ -335,6 +345,8 @@ data class AssistantConfigUpdate(
     @SerialName("prompt_runtime_slim") val promptRuntimeSlim: Boolean? = null,
     @SerialName("prompt_context_dedup") val promptContextDedup: Boolean? = null,
     @SerialName("prompt_worker_slim") val promptWorkerSlim: Boolean? = null,
+    @SerialName("schedule_conclusion_relay") val scheduleConclusionRelay: Boolean? = null,
+    @SerialName("schedule_launcher_fallback") val scheduleLauncherFallback: Boolean? = null,
     /** Explicit owner confirmation flag required by the hub when escalating `orchestration_policy` to `autonomous`. */
     @SerialName("confirm_autonomous") val confirmAutonomous: Boolean? = null,
     /** Clear restores the server default. Omit the field to leave the preference unchanged. */

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
@@ -195,12 +196,15 @@ func (s *Service) ownSettings(ctx context.Context) []ownSetting {
 	// A module's setting is listed only while its module is loaded (modules.go): its value stays stored, hidden.
 	modules := s.moduleKernel(ctx)
 	return slices.DeleteFunc(s.allOwnSettings(), func(o ownSetting) bool {
+		if o.Key == reviews.WeeklySetting {
+			return !s.weeklyReviews().Enabled(ctx)
+		}
 		_, loaded := modules.Setting(o.Key)
 		return moduleSettingKeys[o.Key] && !loaded
 	})
 }
 
-var moduleSettingKeys = map[string]bool{"assistant.briefing_waits": true, weeklyReviewSettingKey: true, modapi.OwnerWordsProgressAwayKey: true, modapi.OwnerWordsTriageEnabledKey: true, modapi.OwnerWordsTriageEveryKey: true}
+var moduleSettingKeys = map[string]bool{"assistant.briefing_waits": true, reviews.WeeklySetting: true, modapi.OwnerWordsProgressAwayKey: true, modapi.OwnerWordsTriageEnabledKey: true, modapi.OwnerWordsTriageEveryKey: true}
 
 func (s *Service) ownModuleSetting(key, cardKey, applied string) ownSetting {
 	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}),
@@ -443,7 +447,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 			get: s.getLeaders,
 			set: s.setLeaders},
 		s.ownModuleSetting("assistant.briefing_waits", "change_briefing_waits", "assistant.briefing_waits updated; the next briefing's deterministic wait lists use it."),
-		s.ownModuleSetting(weeklyReviewSettingKey, "change_weekly_review", weeklyReviewSettingKey+" updated; the next weekly review follows it."),
+		s.weeklyReviewSetting(),
 		s.ownModuleSetting(modapi.OwnerWordsProgressAwayKey, "change_progress_away", modapi.OwnerWordsProgressAwayKey+" updated."),
 		s.ownModuleSetting(modapi.OwnerWordsTriageEnabledKey, "change_owner_words_triage", modapi.OwnerWordsTriageEnabledKey+" updated."),
 		s.ownModuleSetting(modapi.OwnerWordsTriageEveryKey, "change_owner_words_triage_every", modapi.OwnerWordsTriageEveryKey+" updated; the triage's next check uses it."),
@@ -490,6 +494,10 @@ func (s *Service) allOwnSettings() []ownSetting {
 			set: s.setSupervisionTriage},
 		s.promptSlimSetting(settings.PromptContextDedupKey, "assistant-settings_tool.change_prompt_context_dedup", getSet,
 			func(v *Settings) **bool { return &v.PromptContextDedup }),
+		s.promptSlimSetting(settings.ScheduleConclusionRelayKey, "assistant-settings_tool.change_schedule_conclusion_relay", getSet,
+			func(v *Settings) **bool { return &v.ScheduleConclusionRelay }),
+		s.promptSlimSetting(settings.ScheduleLauncherFallbackKey, "assistant-settings_tool.change_schedule_launcher_fallback", getSet,
+			func(v *Settings) **bool { return &v.ScheduleLauncherFallback }),
 		{Setting: settings.ManagerEntry("assistant.auto_supervision_messages", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.autoSupervisionOn(ctx)), nil },
 			set: s.setAutoSupervisionMessages},
@@ -708,9 +716,7 @@ func settingCardTitle(o ownSetting, l i18n.Lang) string {
 func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
 	return settings.NewBatchHooks(
 		func(ctx context.Context) context.Context {
-			s.prefs.mu.Lock()
-			s.prefs.at = time.Time{}
-			s.prefs.mu.Unlock()
+			s.prefs.profile.Expire()
 			return models.WithOwnerProfilePlan(ctx)
 		},
 		func(ctx context.Context, action, key string, value json.RawMessage) error {
@@ -1494,7 +1500,7 @@ func (s *Service) promptWorkerSlimOn(ctx context.Context) bool {
 	return s.settings(ctx).promptWorkerSlimOn()
 }
 
-// promptSlimSetting is one of the three prompt-slimming switches. Its effective value is the saved one, or on under
+// promptSlimSetting is one of the three prompt-slimming switches, or another switch of their form. Its effective value is the saved one, or on under
 // autonomous (autonomy.PromptSlimSetting), and get says which. set works on the saved value alone: under autonomous
 // a change is stored even though the effective value stays on, and it takes effect once the tier is guided
 // again. A tier change never rewrites what is saved.

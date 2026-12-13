@@ -318402,6 +318402,257 @@
           }
         }
       }
+    },
+    "Checking the review request status… [Acceptance Recheck]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the review request status…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再確認の依頼状況を確認中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在获取主管复核状态…"
+          }
+        }
+      }
+    },
+    "Completion requirements changed [Acceptance Recheck]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Completion requirements changed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了条件が変更されました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成要求有变化"
+          }
+        }
+      }
+    },
+    "Delivery associations changed [Acceptance Recheck]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery associations changed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成果物の関連情報が変更されました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交付关联信息有变化"
+          }
+        }
+      }
+    },
+    "Delivery changed [Acceptance Recheck]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery changed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成果物が変更されました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交付内容有变化"
+          }
+        }
+      }
+    },
+    "Delivery links changed [Acceptance Recheck]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery links changed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成果物のリンクが変更されました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交付链接有变化"
+          }
+        }
+      }
+    },
+    "Returned to supervisor [Acceptance Recheck]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Returned to supervisor"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "監督者の再確認待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已退回主管复核"
+          }
+        }
+      }
+    },
+    "Returned to supervisor: %@ [Acceptance Recheck]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Returned to supervisor: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "監督者の再確認待ち：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已退回主管复核：%@"
+          }
+        }
+      }
+    },
+    "The request is waiting to send and will retry automatically. Pass will be available after a fresh review. [Acceptance Recheck]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The request is waiting to send and will retry automatically. Pass will be available after a fresh review."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "依頼の送信待ちです。自動的に再試行し、再確認後に承認できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复核请求正在等待发送，会自动重试。主管复核后可再次通过。"
+          }
+        }
+      }
+    },
+    "The review request is queued for your supervisor. Pass will be available after a fresh review. [Acceptance Recheck]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The review request is queued for your supervisor. Pass will be available after a fresh review."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再確認の依頼は監督者への通知待ちです。再確認後に承認できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复核请求已进入主管通知队列。主管复核后可再次通过。"
+          }
+        }
+      }
+    },
+    "Hide server update notices": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide server update notices"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サーバー更新の通知を隠す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏服务器更新提示"
+          }
+        }
+      }
+    },
+    "Hides routine update and new-image banners across clients. Compatibility alerts, active updates, and rollback notices still appear.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hides routine update and new-image banners across clients. Compatibility alerts, active updates, and rollback notices still appear."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "各クライアントで通常の新バージョン・新しいイメージ・自動更新の通知バナーを非表示にします。互換性の警告、進行中の更新、ロールバック通知は引き続き表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在各端隐藏常规的新版本、新镜像及自动更新提示横幅。兼容性警告、进行中的更新和回滚提示仍会显示。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
