@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"time"
 
@@ -119,6 +120,16 @@ func (c *toolVisibilityCache) putSnapshotLocked(key mcpSnapshotKey, transport, e
 		lastUsed:  now,
 		expiresAt: now.Add(mcpSnapshotTTL),
 	}
+}
+
+// Retire older Assistant discovery flights only after the resident has released the session.
+func (c *toolVisibilityCache) prepareCatalog(id, digest string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	maps.DeleteFunc(c.snapshots, func(k mcpSnapshotKey, e *mcpSnapshotEntry) bool {
+		return k.assistant && k.session == id && e.reply.CatalogDigest != digest
+	})
+	maps.DeleteFunc(c.flights, func(k mcpFlightKey, _ *mcpDiscoverFlight) bool { return k.key.assistant && k.key.session == id })
 }
 
 func (c *toolVisibilityCache) evictSessionSnapshotsLocked(session string) {

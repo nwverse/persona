@@ -36,7 +36,8 @@ func TestLeaderToolWatchCancellationAndRestart(t *testing.T) {
 	if digest == "" || !strings.Contains(cursor, ":catalog_digest="+digest) {
 		t.Fatal("cursor omits catalog")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	discoveryTools(t, s.sessionMCPToolsSince(t.Context(), "box", "unknown", false, false, strings.Replace(cursor, digest, "previous", 1)))
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	got := s.sessionMCPToolsSince(ctx, "box", "unknown", false, false, cursor)
 	if got["unchanged"] != true || got["revision"] != cursor {
@@ -134,10 +135,8 @@ func TestLeaderWatchRegisteredBeforeLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, cursor := discoveryTools(t, s.sessionMCPToolsSince(ctx, "box", "leader", false, false, ""))
-	watchCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	result := make(chan map[string]any, 1)
-	go func() { result <- s.sessionMCPToolsSince(watchCtx, "box", "leader", false, false, cursor) }()
+	go func() { result <- s.sessionMCPToolsSince(t.Context(), "box", "leader", false, false, cursor) }()
 	if err := s.linkPlanAgent(ctx, PlanTask{TodoID: todo.ID, Role: roleLeader}, "box", "leader", false); err != nil {
 		t.Fatal(err)
 	}

@@ -1442,21 +1442,20 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.awaitRoundTurn(ctx, p)
 	}
 	currentExecution := execution
+	// Active turns keep their startup snapshot. Check again on the first idle send.
+	probe := true
+	if p != nil && resume {
+		p.mu.Lock()
+		probe = !p.workingLocked() && !p.releaseCompaction
+		p.mu.Unlock()
+	}
+	var catalog string
+	if probe {
+		catalog = mcpcatalog.Probe(ctx, n.discoverMCP, n.guestMCPSessionID(id), cwd, round.toolSet, guest != nil)
+	}
+	mcpSchemaStale := p != nil && resume && catalog != "" && catalog != p.catalogDigest
 	// Pin only a process this send can actually retain. A restart for tools, permissions, instructions, categories or recovery must
 	// use the manager's current revision, never the old process's binding in a new process.
-	catalog := mcpcatalog.Probe(ctx, n.discoverMCP, id, cwd, round.toolSet, guest != nil)
-	mcpSchemaStale := p != nil && resume && catalog != "" && catalog != p.catalogDigest
-	if mcpSchemaStale {
-		c := &n.toolVisibility
-		c.mu.Lock()
-		c.evictSessionSnapshotsLocked(id)
-		for key := range c.flights {
-			if key.key.session == id {
-				delete(c.flights, key)
-			}
-		}
-		c.mu.Unlock()
-	}
 	categoriesStale := guest == nil && n.categoriesStale(p, cwd)
 	instructionsStale := p != nil && (p.instructionsStale() || p.agent == "claude" && p.mcpRevision != n.preparedMCPMounts(cwd).Revision)
 	if proto.IsExternalLauncher(launcher) && p != nil && p.alive() && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.needsRestartFor(want) && !instructionsStale && !categoriesStale {
@@ -1682,6 +1681,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	fresh := p == nil
 	if p == nil {
+		if catalog != "" && resume {
+			n.toolVisibility.prepareCatalog(id, catalog)
+		}
 		if resume {
 			n.logf("assistant %s: starts its process (%s)", short(id), why)
 		}

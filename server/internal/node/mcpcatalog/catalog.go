@@ -1,6 +1,6 @@
 // Package mcpcatalog handles discovery queries and snapshots for resident processes.
 //
-//persona:layer adapter
+//persona:layer library
 package mcpcatalog
 
 import (

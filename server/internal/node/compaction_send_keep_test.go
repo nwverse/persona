@@ -13,8 +13,7 @@ import (
 
 // #21579: a restart during compaction would orphan its running status.
 func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
-	f := cliTest(t)
-	cwd := t.TempDir()
+	f, cwd := cliTestBash(t), t.TempDir()
 	id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "first hello", nil, "", "", cliExec())
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +90,7 @@ func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 	id := send("")
 	p := f.proc(id)
 	writeFakeClaudeTranscript(t, f.n, id)
+	send(id) // An unchanged digest must keep the original process, too.
 	f.fh.mu.Lock()
 	f.fh.catalogDigest = "second"
 	f.fh.mu.Unlock()
