@@ -352,7 +352,8 @@ func memoryPurpose(id string) bool {
 
 func codexTarget(provider ModelProvider, model string) bool {
 	name := strings.TrimPrefix(provider.ID, "launcher.")
-	model = strings.ToLower(cmp.Or(model, provider.Model))
+	model = cmp.Or(model, provider.Model)
+	model = strings.ToLower(cmp.Or(provider.ModelAliases[model], model))
 	return isCodexReplacement(name, provider.Agent) || strings.HasPrefix(model, "gpt") || strings.Contains(model, "codex") || strings.Contains(model, "/gpt")
 }
 

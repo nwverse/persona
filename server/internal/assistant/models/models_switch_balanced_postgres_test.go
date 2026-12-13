@@ -294,6 +294,7 @@ func TestSwitchAllBalancedValidation(t *testing.T) {
 
 func TestSwitchAllBalancedTierScope(t *testing.T) {
 	r := newOverrideRig(t)
+	withRootHostL2(r.h.serviceHost)
 	addCodexLauncher(r)
 	const memory = "extension.example-memory"
 	r.h.modelExts = []assistantwire.ModelExtension{{ID: "example-memory", Name: "Example memory"}}
@@ -357,7 +358,12 @@ func TestSwitchAllBalancedTierScope(t *testing.T) {
 	checkProtected()
 	for _, entry := range []string{"agent_start", "task_plan"} {
 		for _, preset := range []string{"", "core"} {
-			launch := LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Machine: "server", Preset: preset}, EntryPoint: entry, DraftFn: launchadapt.DraftFromAgentStart, AllowUnlistedMachine: true, SkipPresenceCheck: true, Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"}}
+			launch := LaunchResolveReq{
+				Draft:      assistantwire.LaunchDraftInput{Machine: "server", Preset: preset},
+				EntryPoint: entry, DraftFn: launchadapt.DraftFromAgentStart,
+				AllowUnlistedMachine: true, SkipPresenceCheck: true,
+				Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+			}
 			if entry == "task_plan" {
 				launch.DraftFn, launch.TaskDispatch = launchadapt.DraftFromTaskPlan, true
 			}
@@ -387,7 +393,14 @@ func TestSwitchAllBalancedProtectsPurposeBindings(t *testing.T) {
 		r.binding(memory, assistantwire.ModelBinding{Provider: "legacy.ai", Model: "claude-memory"})
 		ext := r.row(memory)
 		before := inheritanceTestRow(t, r.catalog(), PurposeMain).Effective
-		req := assistantwire.ModelSwitchAllRequest{Provider: "launcher.codex", Sources: []assistantwire.ModelSwitchSourceTarget{{Provider: "launcher.codex", Model: "gpt-5.4"}, {Provider: "launcher.claude", Model: "claude-new"}}, IncludeOverrides: true, ExpectedRevision: r.catalog().OverridesRevision}
+		req := assistantwire.ModelSwitchAllRequest{
+			Provider: "launcher.codex",
+			Sources: []assistantwire.ModelSwitchSourceTarget{
+				{Provider: "launcher.codex", Model: "gpt-5.4"},
+				{Provider: "launcher.claude", Model: "claude-new"},
+			},
+			IncludeOverrides: true, ExpectedRevision: r.catalog().OverridesRevision,
+		}
 		out := r.switchResult(r.switchAll(req))
 		if skip, ok := switchSkip(out, assistantwire.ModelSwitchTargetKindOverride, memory); !ok || skip.Code != assistantwire.ModelSwitchSkipCodeIncompatible {
 			t.Fatalf("memory skip = %+v", out.Skipped)
