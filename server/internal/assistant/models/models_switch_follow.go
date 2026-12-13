@@ -42,7 +42,7 @@ func (c *Component) switchAllConversation(ctx context.Context, machine, sid stri
 		if !role.Valid() {
 			role = assistantwire.ModelConversationRoleOther
 		}
-		return cmp.Or(title, textfmt.Short(sid)), role, cmp.Or(purpose, "assistant")
+		return cmp.Or(strings.TrimSpace(title), textfmt.Short(sid)), role, cmp.Or(purpose, "assistant")
 	}
 	return textfmt.Short(sid), assistantwire.ModelConversationRoleOther, "assistant"
 }
@@ -65,7 +65,7 @@ func (c *Component) conversationPicks(e modelEvaluator, providers []ModelProvide
 		pick := picks[sid]
 		title, role, purpose := c.switchAllConversation(ctx, pick.MachineID, sid)
 		row := assistantwire.ModelConversationPick{
-			SessionID: wireids.SessionID(sid), MachineID: wireids.MachineID(pick.MachineID), Title: title, Role: role, PickedAt: pick.At, Pinned: pinned[sid],
+			SessionID: wireids.SessionID(sid), MachineID: wireids.MachineID(pick.MachineID), Title: title, Role: role, Source: pick.Source, PickedAt: pick.At, Pinned: pinned[sid],
 			Current: assistantwire.ModelSwitchBinding{
 				Provider: LauncherProvider(pick.Launcher), ProviderName: name(LauncherProvider(pick.Launcher)), Model: pick.Model, Effort: pick.Effort,
 			},

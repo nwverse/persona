@@ -200,10 +200,10 @@ Because a missing flag means off, every flag a client gates on has to be announc
   `ReadModuleSwitch`) and hands it to `assistant.New` as `Options.ModulesOff`. The kernel and provider seams start with
   the same choices. For built-ins that declare `"hot_reload": true`, the settings coordinator applies subsequent
   choices in commit order after the database releases the row lock. It refreshes MCP discovery and the manager's
-  advertised capabilities after publication. Second opinion, briefing, web publishing, personal to-dos, weekly review,
+  advertised capabilities after publication. Second opinion, briefing, web publishing, personal to-dos,
   Task Workspace, Cache Monitor, and GitHub accept live changes. Second opinion retains its per-manager quota, briefing finishes
   admitted runs with the same runner, and publishing confirms work through the same port. Core owns the single to-do
-  reminder job. Weekly review and Task Workspace cancel and join their jobs on disable. The extension host reconciles
+  reminder job. Task Workspace cancels and joins its jobs on disable. The extension host reconciles
   Cache Monitor's registry entry and UI with the published switch before the settings write returns. Its extension
   preferences survive withdrawal. Cold choices apply at the next manager start.
   A built-in module switched off withdraws its contributions. Core still serves retained data and settles admitted work.
@@ -787,10 +787,10 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   (meeting.json and the material of an answer), `recording_upload_rest.go` and `echo.go` (PR 5), moved from
   `internal/kb` with their bodies unchanged. They reach the store through the **storage port**, `recordingwire.Core`,
   which the knowledge base implements (`kb.RecordingCore`, `server/internal/kb/recording_core.go`) and hands to the
-  module in its hook (`recordinghost.Layer.Hook`). The port has two groups, 46 methods. `Reader` (22) is the knowledge
-  base's own read path, the functions every other reader calls, with the photo book as stored, the hub's
+  module in its hook (`recordinghost.Layer.Hook`). The port has two groups, `Reader` and `Writer`. `Reader` is the
+  knowledge base's own read path, the functions every other reader calls, with the photo book as stored, the hub's
   transcript, the tombstones, one committed file of a recording, and the three settings the upload reads (the
-  retention days, whether the hub can transcribe, whether an answer may hold earlier meetings). `Writer` (24) is the
+  retention days, whether the hub can transcribe, whether an answer may hold earlier meetings). `Writer` is the
   write primitives (`CommitRecording`, the upload's commit under the undo journal; `PutMeta`, `PutSummary`,
   `WriteFile`, `WriteDurable`,
   `RecoverRecording`, `BumpPhotosRev`, `PutPhotoBook`, `PutPhotoText`, `UpdateMeetingLocked`), the change feed, the
@@ -1005,10 +1005,11 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   chat's records under its lock for the core's cards (`owner_action_reply.go`, `reports.go`; it goes when they move).
   What the chat asks of the core is the host's chat group: where a target is and the run a message starts
   (`feishu_route.go`, which other channels use too), an interaction answered or closed, an acceptance pressed, the
-  main conversation's model, and the to-do, decision and question ledgers of a topic (`TodoOfThread`, `ThreadRoutes`,
-  `TopicDecision`, `OpenTodo`), which stay in the core. The chat's times are module timings (`turn_wait`,
-  `topic_lookup_wait`, `card_answer_wait`, `start_card_window`, `form_window`), its clock the core's per-instance knob;
-  `Layer.Wait` also waits for the chat's messages being handled and the agents and forms a press starts.
+  main conversation's model, and the to-do, decision and question ledgers of a topic (`TodoOfThread`,
+  `ThreadRouteCandidates`, `TopicDecision`, `OpenTodo`), which stay in the core. The chat's times are module
+  timings (`turn_wait`, `topic_lookup_wait`, `card_answer_wait`, `start_card_window`, `form_window`), its clock
+  the core's per-instance knob; `Layer.Wait` also waits for the chat's messages being handled and the agents and
+  forms a press starts.
 - **The agents' cards are the module's** (`server/internal/modules/lark/asks.go`, `ask_cards.go`): the card of a
   question, a permission, a plan or a terminal dialog, where it goes, the card it becomes once over, and the cards
   closed while their node is away. The core tells the chat through the interaction port, `larkhost.Asks`
@@ -1069,17 +1070,13 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
 
 ### Weekly review
 
-The weekly review is a built-in module (`server/internal/modules/weekly-review`, #19125; `docs/assistant/weekly-review.md`).
-It was written as a module from its first line, so it reaches the core only through `modapi`:
+The [weekly review](../assistant/weekly-review.md) runs as one standard built-in extension
+(`server/extensions/weekly-review`, #30447). It owns preparation, scheduling, the meeting clock and settings. It
+uses the public contracts for activity, storage and appointments. The kernel registers no jobs for it.
 
-- **The module owns** its setting's meaning (`assistant.weekly_review`: defaults, validation, card text), the write and
-  settings routes, the live meeting details, both background jobs (`weekly-review` and `weekly-review-meeting`), and
-  every page's numbers and words.
-- **Core keeps** the stored setting, the to-dos and reply-wait events, and the records under `weekly_review.`
-  (`server/internal/assistant/reviews/weekly.go`). It serves the stored list and detail on the existing GET routes.
-  The active module contributes live meeting details on the same detail route.
-- **With the module absent**, the GET routes serve the archive. Preparation, meeting actions, and settings are
-  unavailable. A live disable waits for both jobs to exit, so the next enable can resume the same stored work.
+The manager imports previous records before activation. Its N-1 bridge (#30273) presents the installation's live
+state as `module.weekly-review`. Disabling stops the program but keeps the archive readable; re-enabling resumes
+the same installation. A build without the program serves only the two archive reads.
 
 ### How to add a module
 

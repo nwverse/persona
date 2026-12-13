@@ -140,6 +140,7 @@ import { extractSideRequest } from '../core/SideRequest';
 import type { SideRequestExtraction } from '../core/SideRequest';
 import { OwnSendsBook, filterWithdrawnItems, restorableTextForOwnSend, withdrawnClientMsgIds, withdrawnClientMsgIdSet } from '../core/WithdrawnMessages';
 import type { WithdrawnPendingRef } from '../core/WithdrawnMessages';
+import { RosterMembershipRead } from './ConversationMembership';
 import { Wire, ResourceRow, ChatMessage, Decision, HubProfile, HeldAgentMessage, ImageLimits } from './Wire';
 import { tr, Strings } from '../design/Strings';
 import { withSourceContext, messageDisplay } from './Compatibility';
@@ -444,6 +445,7 @@ interface ComposerSessionSnapshot {
   capabilities: EffectiveSessionCapabilities;
 }
 
+interface SidebarChatTotal { owner: string; value: number; }
 interface DirectoryCopy { row: ResourceRow; key: string; assistant: boolean; }
 interface DevicePreferenceChange { appearance?: number; style?: string; alerts?: boolean; }
 interface HeldActionReceipt { scope: string; pairing: number; target: string; expected: HeldAgentMessage; deleted: boolean; }
@@ -993,6 +995,7 @@ export class ClientModel {
   @Trace conversationTrayRevision: number = 0;
   private optimisticArchivedSessions: Map<string, OptimisticArchiveState> = new Map();
   private optimisticArchiveEpoch: number = 0;
+  rosterMembershipRead?: RosterMembershipRead;
   @Trace conversations: ResourceRow[] = [];
   @Trace namingAgentKeys: string[] = [];
   @Trace machines: ResourceRow[] = [];
@@ -1060,6 +1063,9 @@ export class ClientModel {
   private launchDisplayModels: Map<string, string> = new Map();
   @Trace launchDisplayRevision: number = 0;
   @Trace sidebarConfig: string = '';
+  @Trace private chatTotal: SidebarChatTotal | undefined = undefined;
+  private chatTotalSequence: number = 0;
+  private chatTotalApplied: number = 0;
   @Trace navigationSyncStatus: NavigationSyncStatus = 'unknown';
   @Trace navigationSaving: boolean = false;
   @Trace sidebarVisibilitySaving: boolean = false;
@@ -1195,6 +1201,39 @@ export class ClientModel {
     }
   }
 
+  private chatTotalOwner(): string {
+    return JSON.stringify([this.generation, this.profile.id, this.profile.hubId, this.profile.manager || this.rosterDefaultId]);
+  }
+
+  allChatsTotal(): string {
+    const total = this.chatTotal;
+    return total && total.owner === this.chatTotalOwner() ? String(total.value) : '';
+  }
+
+  // Directory and settings reads overlap. A newer push wins even if it repeats the same number.
+  private beginChatTotalRead(): (snapshot: Record<string, Object>) => void {
+    const sequence = ++this.chatTotalSequence, owner = this.chatTotalOwner();
+    const repo = this.repository, transport = repo?.transport;
+    return (snapshot: Record<string, Object>): void => {
+      if (owner === this.chatTotalOwner() && this.repository === repo && repo?.transport === transport &&
+          sequence > this.chatTotalApplied) this.acceptChatTotal(snapshot, sequence, false);
+    };
+  }
+
+  private acceptChatTotal(data: Record<string, Object>, sequence: number, pushed: boolean): void {
+    const manager = Wire.text(data, 'manager');
+    if (manager && manager !== (this.profile.manager || this.rosterDefaultId)) return;
+    const value = Wire.number(Wire.object(data, 'sidebar'), 'unarchived_chat_count', -1);
+    if (!manager || !Number.isSafeInteger(value) || value < 0) {
+      if (pushed) return;
+      // Older hubs omit sidebar. Never infer a total from a partial or filtered list.
+      this.chatTotal = undefined;
+    } else {
+      this.chatTotal = { owner: this.chatTotalOwner(), value };
+    }
+    this.chatTotalApplied = sequence;
+  }
+
   acceptSidebarConfig(assistant: Record<string,Object>, confirmedEdit: boolean = false): void {
     const payload = Wire.parse(this.sidebarConfig);
     payload['main'] = Wire.text(assistant, 'main');
@@ -1261,10 +1300,14 @@ export class ClientModel {
     this.sidebarVisibilityError = '';
     this.navEditSequence++;
     try {
-      const response = await repo.call('/api/v1/navigation', 'PATCH', { op: omitted ? 'omit_page' : 'restore_page', page });
+      const edit: Record<string, Object> = {};
+      edit['op'] = omitted ? 'omit_page' : 'restore_page';
+      edit['page'] = page;
+      const response = await repo.call('/api/v1/navigation', 'PATCH', edit);
       if (!current()) return false;
       if (!Array.isArray(response['sidebar_omitted'])) throw new Error('sidebar_omitted');
-      const change: Record<string, Object> = { sidebar_omitted: response['sidebar_omitted'] };
+      const change: Record<string, Object> = {};
+      change['sidebar_omitted'] = response['sidebar_omitted'];
       const unchanged = (model: ClientModel): boolean => JSON.stringify(model.sidebarOmitted()) === JSON.stringify(previous);
       if (unchanged(this)) this.applyNavigationConfig(change);
       const parent = this.directoryParent;
@@ -3163,6 +3206,11 @@ export class ClientModel {
           this.helloVersion = Wire.text(data, 'server_version'); this.helloFeatures = Wire.strings(data, 'features');
         }
       }
+      if (type === 'assistant_settings' && Wire.has(data, 'sidebar')) {
+        this.acceptChatTotal(data, ++this.chatTotalSequence, true);
+        // A sidebar broadcast carries inventory only. Settings observers would trigger unrelated reads.
+        if (Object.keys(data).every((key: string) => ['type', 'manager', 'sidebar', 'event_seq'].includes(key))) return;
+      }
       this.workspace?.onEvent(data);
       if (type === 'tool_call') this.deviceEvent?.(payload);
       if ((type === 'urgent_call' || type === 'live_calls' ||
@@ -3415,7 +3463,12 @@ export class ClientModel {
     if (this.demo && this.demoRepository) { this.refreshDemo(); if (this.isChat() && this.chatVisible) await this.loadChat(this.selected); return; }
     if (!this.connected || !this.repository) return;
     const generation = this.generation, scope = this.scope(), repo = this.repository, owner = this.heldOwner(), heldRevision = owner.heldRevision(scope);
-    const transport = repo.transport;
+    const transport = repo.transport, membership = new RosterMembershipRead();
+    this.rosterMembershipRead = membership;
+    let directoryDone = false, assistantDone = false;
+    const retireRead = (): void => {
+      if (directoryDone && assistantDone && this.rosterMembershipRead === membership) this.rosterMembershipRead = undefined;
+    };
     this.busy = true;
     try {
       const startGeneration = this.generation, startScope = this.scope();
@@ -3425,12 +3478,15 @@ export class ClientModel {
       const paged = this.features.includes('sessions_list');
       this.refreshStartedWithSessionsList = paged;
       const sessionsPromise = repo.sessions(paged);
+      const acceptTotal = this.beginChatTotalRead();
       const assistantPromise = repo.call('/api/v1/assistant').then((snapshot: Record<string, Object>): Record<string, Object> => {
-        if (this.owns(startGeneration, startScope) && this.repository === repo && (paged || !this.sessionsReady || this.conversations.length === 0)) {
-          this.landAssistantSnapshot(snapshot, true, this.assistantSettingsReadRev === startAssistantRev);
+        acceptTotal(snapshot);
+        if (this.rosterMembershipRead === membership && this.owns(startGeneration, startScope) && this.connected && this.repository === repo && repo.transport === transport &&
+            (paged || !this.sessionsReady || this.conversations.length === 0)) {
+          this.landAssistantSnapshot(snapshot, true, this.assistantSettingsReadRev === startAssistantRev, membership);
         }
         return snapshot;
-      });
+      }).finally(() => { assistantDone = true; retireRead(); });
       const fetched = await Promise.all([sessionsPromise, assistantPromise]);
       const sessions = fetched[0], assistant = fetched[1];
       const machines = await repo.machines();
@@ -3441,7 +3497,7 @@ export class ClientModel {
         try { managers = await repo.list('/api/v1/managers', 'managers', 'manager', false, (roster: Record<string,Object>) => { rosterDefault = Wire.text(roster,'default'); }); managersReadOk = true; }
         catch (error) { if (!(error instanceof HttpFailure) || ![404,501].includes(error.status)) throw error as Error; }
       }
-      if (!this.owns(generation, scope)) return;
+      if (!this.owns(generation, scope) || this.repository !== repo) return;
       if (heldRevision !== owner.heldRevision(scope)) { this.queueRefresh(); return; }
       const liveSessions = this.applyOptimisticArchiveState(sessions.filter((row: ResourceRow) => !Wire.bool(row.data(), 'deleted')));
       liveSessions.forEach((row: ResourceRow) => row.group = this.profile.id); machines.forEach((row: ResourceRow) => row.group = this.profile.id);
@@ -3488,7 +3544,7 @@ export class ClientModel {
         else { this.selected.raw = JSON.stringify(Wire.payload(['read_only'], [true])); this.selected.state = 'unknown'; this.clearPendingDecisions(); }
         this.reconcileMessageCopies();
       }
-      this.landAssistantSnapshot(assistant, false, this.assistantSettingsReadRev === startAssistantRev);
+      this.landAssistantSnapshot(assistant, false, this.assistantSettingsReadRev === startAssistantRev, membership);
       this.reconcileOptimisticArchiveSnapshot(startArchiveEpoch, liveSessions, this.conversations);
       this.indexDirectoryArchive();
       if (this.selected.kind === 'conversation') {
@@ -3521,7 +3577,10 @@ export class ClientModel {
       this.refreshNavigation(repo, generation, scope).catch(() => {});
       this.refreshTodayTokens(repo, generation, scope).catch(() => {});
     } catch (error) { if (this.owns(generation, scope)) this.failure(error as Error); }
-    finally { if (this.owns(generation, scope)) { this.busy = false; this.publishDirectory(); this.syncSideViews(); } }
+    finally {
+      directoryDone = true; retireRead();
+      if (this.owns(generation, scope)) { this.busy = false; this.publishDirectory(); this.syncSideViews(); }
+    }
   }
   private syncViewsAgentsDisplay(profileId: string, supported: boolean, enabled: boolean, keepSeenSupported: boolean = this.keepSeenUnreadSupported, keepSeen: boolean = this.keepSeenUnread): void {
     for (const view of this.views.values()) {
@@ -3903,7 +3962,7 @@ export class ClientModel {
       if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.hideAgentIntroducedUnreadSaving = false;
     }
   }
-  private landAssistantSnapshot(assistant: Record<string, Object>, immediate: boolean, applySettings: boolean = true): void {
+  private landAssistantSnapshot(assistant: Record<string, Object>, immediate: boolean, applySettings: boolean, membership: RosterMembershipRead): void {
     if (applySettings) {
       this.acceptSidebarConfig(assistant);
       this.acceptAssistantSettings(assistant, false, true);
@@ -3917,10 +3976,11 @@ export class ClientModel {
         const row = ResourceRow.from(data, 'conversation'); row.manager = this.profile.manager;
         if (!row.machine) row.machine = Wire.text(assistant, 'machine_id');
         if (!row.session) row.session = row.id;
-        return row;
+        return membership.apply(this.profile.id, this.profile.manager || this.rosterDefaultId, row);
       });
     if (immediate && conversations.length === 0 && this.conversations.length > 0) return;
     this.conversations = ResourceRow.reconcile(this.conversations, this.applyOptimisticArchiveState(conversations));
+    membership.publishedRows(this.conversations);
   }
   private async hydrateSessionListAfterHello(generation: number, scope: string): Promise<void> {
     if (!this.owns(generation, scope)) return;
@@ -4594,8 +4654,10 @@ export class ClientModel {
     if ((!this.connected && !this.demo) || !this.repository) return {};
     const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager || this.rosterDefaultId || '';
     const rev = ++this.assistantSettingsReadRev;
+    const acceptTotal = this.beginChatTotalRead();
     const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
     const result = await repo.call(path, 'GET', {}, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
+    acceptTotal(result);
     if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantSettingsReadRev) return {};
     this.acceptAssistantSettings(result, false, true);
     this.assistantSettingsRevision++;
@@ -7365,7 +7427,11 @@ export class ClientModel {
         if (!this.owns(generation, scope)) return;
         const state = Wire.text(result, 'state');
         if (['done', 'failed', 'unknown', 'pending'].includes(state)) {
-          if (repo.mutations?.blocked().some((item: MutationRecord) => item.id === record.id)) await repo.mutations?.finish(record, state);
+          const journal = repo.mutations;
+          // A concurrent authoritative refresh may acknowledge this exact row while the write waits its turn.
+          if (journal && journal.record(record.id) === record) {
+            await journal.finish(record, state, () => this.owns(generation, scope) && journal.blocked().includes(record));
+          }
           const entry = (await new ChatDraftStore(this.local).list(scope)).find((item: ChatOutboxEntry) => item.id === record.id);
           if (entry) { if (state === 'done') await this.completeLocalDelivery(entry, scope); else await new ChatDraftStore(this.local).settle(scope, entry.id, state); }
         }

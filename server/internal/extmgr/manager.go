@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -61,6 +62,9 @@ type Devices interface {
 
 // Options are how the manager reaches what it needs.
 type Options struct {
+	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
+	BuiltinModuleAliases []string
+	ModuleAliasesChanged func()
 	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
 	// module on.
 	Modules moduleswitch.Set
@@ -96,6 +100,7 @@ type Options struct {
 	Assistant func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
+	WorkspaceTurns func() WorkspaceTurns
 	// The owner's isolated reviewers and one-shot selection on this manager.
 	WebBundleReviewOptions func(context.Context) []extwire.WebBundleReviewOption
 	WebBundleReviewer      func(context.Context, *extwire.WebBundleReviewerSelection) (wireids.MachineID, func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult, error)
