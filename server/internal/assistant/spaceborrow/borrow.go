@@ -93,9 +93,9 @@ type Borrow struct {
 // New is borrowing on h.
 func New(h Host) Borrow { return Borrow{host: h, now: time.Now} }
 
-// Args is WithArgs with the Host's switch: tools with borrow_space added to conversation_read while borrowing is on.
+// Args is withArgs with the Host's switch: tools with borrow_space added to conversation_read while borrowing is on.
 func (b Borrow) Args(ctx context.Context, tools []proto.Tool) []proto.Tool {
-	return WithArgs(tools, b.host.Enabled(ctx))
+	return withArgs(tools, b.host.Enabled(ctx))
 }
 
 type readArgs struct {
