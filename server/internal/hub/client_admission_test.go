@@ -274,7 +274,18 @@ func TestClientAdmissionRecovery(t *testing.T) {
 			t.Errorf("%s: %d %s", route.path, got.Code, got.Body)
 		}
 	}
-	for _, route := range []string{"POST hub/update", "POST hub/update/cancel", "POST hub/update/check", "PUT hub/update/settings", "POST hub/update/backups/fixture/apply/extra", "GET auth/tokens"} {
+	hub.upd.loaded, hub.upd.settings.Source = true, "web-dev"
+	hub.upd.target = func() (string, error) { return filepath.Join(hub.cfg.dir, "personad"), nil }
+	hub.upd.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+		if operation != "backup_scope" {
+			t.Fatalf("unexpected operation: %s", operation)
+		}
+		return nil
+	}
+	if got := admissionRequest(handler, "GET", "/api/v1/hub/update/backup-scope?path=data", hub.cfg.Token, headers); got.Code != http.StatusOK {
+		t.Errorf("backup scope: %d %s", got.Code, got.Body)
+	}
+	for _, route := range []string{"POST hub/update", "POST hub/update/cancel", "POST hub/update/backup-scope", "POST hub/update/check", "PUT hub/update/settings", "POST hub/update/backups/fixture/apply/extra", "GET auth/tokens"} {
 		method, path, _ := strings.Cut(route, " ")
 		got := admissionRequest(handler, method, "/api/v1/"+path, hub.cfg.Token, headers)
 		if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "too_old") {
