@@ -103,6 +103,9 @@ type assistantProc struct {
 	categories sessionCategoriesState
 	// guest: started as a guest conversation (no Bash, no gateEnv / PERSONA_CATEGORIES).
 	guest bool
+	// direct: started with the direct prompt profile's launch (directRole in a direct directory, assistant_start.go);
+	// fixed for the process. directSession reads it for the command gate.
+	direct bool
 	// guestLaunchDone: the one-shot pre-start launcher.env bootstrap for a local Claude guest has completed.
 	guestLaunchDone atomic.Bool
 	// origin is set before the process can make its first model tool call, including while Codex still has a proc-* id.
@@ -1462,7 +1465,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	writePolicyStale := false
 	if p != nil && (p.agent == "claude" || p.agent == "codex") {
 		launchPolicy, policyKnown := n.assistantWriteLaunchPolicyKnown(ctx, execution)
-		if p.agent == "claude" && !policyKnown && launchPolicy.IsZero() {
+		if !policyKnown && launchPolicy.IsZero() {
 			// No policy to go by (none fetched, or invalidated): the process keeps the boundary it was started with,
 			// never restarted without it (a replacement started for another reason gets it through launchWritePolicy).
 			launchPolicy = p.writeLaunchPolicy
