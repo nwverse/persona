@@ -36,7 +36,8 @@ struct AssistantView: View {
     @Environment(\.padRouter) private var padRouter
     #endif
     @State private var pending: PendingStart?
-    /// This page's id for a call from its new conversation (`StarterCall.page`): one per window.
+    /// This page's id for a call from its new conversation (`StarterCall.page`) where there is no Sidebar layout around
+    /// it (`starterPageID`): the classic layouts switch the split and the drawer inside this view, which keeps it.
     @State private var starterPage = UUID()
     /// Pages pushed by value: the shell's Inbox and Machines (and what they push themselves).
     @State private var path = NavigationPath()
@@ -391,7 +392,7 @@ struct AssistantView: View {
             }
         }
         .onChange(of: showsStarter) { _, shown in
-            if !shown { model.voice?.leaveStarter(page: starterPage) }
+            if !shown { model.voice?.leaveStarter(page: starterPageID) }
         }
     }
 
@@ -1311,7 +1312,7 @@ struct AssistantView: View {
     /// conversation at its root with nothing starting there.
     private var starterCall: StarterCall? {
         guard let api = model.api else { return nil }
-        return .persona(model: model, group: api.group, page: starterPage,
+        return .persona(model: model, group: api.group, page: starterPageID,
                         choice: { api, main in startChoice(space: nil, api: api, includeEffort: true, main: main) },
                         onPage: { pending == nil && atRoot }, began: { starterEffort = nil })
     }
@@ -1319,6 +1320,11 @@ struct AssistantView: View {
     /// The page shows its new conversation, where a call from it is on its way: once it does not (another conversation,
     /// a pushed page), that call is given up (`ConversationVoice.leaveStarter`).
     private var showsStarter: Bool { current == nil && atRoot }
+
+    /// The new conversation's page id, one per window (`StarterCall.page`). In the Sidebar layout the window's
+    /// (`UnifiedSidebar.starterPage`): this view is the split's root there and is drawn anew when the window's width
+    /// crosses compact and regular, so a call on its way keeps its page. Elsewhere this view's own.
+    private var starterPageID: UUID { unified?.starterPage ?? starterPage }
 
     private func startChoice(space: String?, api: APIClient, includeEffort: Bool, main: Bool) -> FailedStart.Choice {
         let pick = AssistantStarterChoice.request(launcher: space == nil ? starterLauncher : healthLauncherPick.wrappedValue,

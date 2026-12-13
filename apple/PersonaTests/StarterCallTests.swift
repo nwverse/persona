@@ -639,7 +639,6 @@ struct StarterCallTests {
         let rig = VoiceRig()
         let calls = VoiceCalls()
         let dialer = dialer(rig, calls: calls, model: page.model)
-        dialer.leaveGrace = .milliseconds(200)
         let starter = page.starter()
         let front = Front()
         let support = FrontHost(front: front, content: VoiceStarterSupport(group: page.group, page: starter.page, active: true, dialer: dialer))
@@ -654,6 +653,8 @@ struct StarterCallTests {
         } else {
             front.active = false // another tab picked
         }
+        // The grace on the dialer's clock: the slow line's and the limit's sleeps, and now the grace's.
+        await rig.advance(1, sleepers: 3)
         try await page.waitUntil { dialer.dialing[starter.page] == nil }
         page.gate.open = true
         await dialing.value
@@ -724,7 +725,6 @@ struct StarterCallTests {
         let rig = VoiceRig()
         let calls = VoiceCalls()
         let dialer = dialer(rig, calls: calls, model: page.model)
-        dialer.leaveGrace = .milliseconds(400)
         let starter = page.starter()
         let front = Front()
         let support = FrontHost(front: front, content: VoiceStarterSupport(group: page.group, page: starter.page, active: true, dialer: dialer))
@@ -738,20 +738,91 @@ struct StarterCallTests {
         } else {
             front.shown = false
         }
-        try await Task.sleep(for: .milliseconds(50))
+        try await page.waitUntil { dialer.timesInSight(starter.page) == (comesBack ? 1 : 0) }
         #expect(dialer.dialing[starter.page] == .opening, "nothing given up before the grace")
         page.gate.open = true // the conversation opens while the page's way is undecided
-        await dialing.value
-        #expect(dialer.dialing[starter.page] == nil)
         if comesBack {
-            #expect(page.model.assistantCurrent == page.key)
+            // Connected with no time passing on the dialer's clock: nothing waits out a grace.
+            try await page.waitUntil { page.model.assistantCurrent == page.key }
             await rig.waitUntil { rig.socket != nil }
             #expect(rig.socket?.start?["target"] as? [String: String] == ["machine_id": "m1", "session_id": "new-call-1"])
             calls.current?.end(.user)
         } else {
+            try await page.waitUntil { page.model.session(page.key) != nil } // opened: the call waits for the page's way
+            await rig.advance(1, sleepers: 2)
+        }
+        await dialing.value
+        #expect(dialer.dialing[starter.page] == nil)
+        if !comesBack {
             #expect(calls.current == nil && rig.sockets.isEmpty, "no voice chat where nobody looks")
             #expect(page.model.assistantCurrent == nil)
         }
+    }
+
+    /// The dialer's grace on its own clock, driven directly (review r4, 3): a page out of sight and back within the
+    /// grace keeps its call and the grace's timer goes, so the call connects with no more time passing; out and not
+    /// back, the call is given up once the grace has passed.
+    @Test(arguments: [true, false])
+    func theDialersGraceOnItsClock(comesBack: Bool) async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
+        let rig = VoiceRig()
+        let calls = VoiceCalls()
+        let dialer = dialer(rig, calls: calls, model: page.model)
+        let starter = page.starter()
+        dialer.pageAppeared(starter.page)
+        let dialing = Task { await dialer.call(starter) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        dialer.pageDisappeared(starter.page)
+        await rig.advance(0.5, sleepers: 3) // half the grace: the slow line's, the limit's and the grace's sleeps
+        #expect(rig.clock.sleeping == 3, "the grace sleeps on the dialer's clock")
+        #expect(dialer.dialing[starter.page] == .opening)
+        if comesBack {
+            dialer.pageAppeared(starter.page)
+            page.gate.open = true
+            try await page.waitUntil { page.model.assistantCurrent == page.key }
+            await rig.waitUntil { rig.socket != nil }
+            #expect(rig.socket?.start?["target"] as? [String: String] == ["machine_id": "m1", "session_id": "new-call-1"])
+            calls.current?.end(.user)
+        } else {
+            await rig.advance(0.5, sleepers: 3) // the grace over
+            for _ in 0..<20 { await Task.yield() }
+            #expect(dialer.dialing[starter.page] == nil, "given up as the dialer's clock passes the grace")
+            page.gate.open = true
+        }
+        await dialing.value
+        #expect(dialer.dialing[starter.page] == nil)
+        if !comesBack {
+            #expect(calls.current == nil && rig.sockets.isEmpty, "given up: no voice chat")
+            #expect(page.model.assistantCurrent == nil)
+        }
+    }
+
+    /// The Sidebar layout across a width change (review r4, 1): `ChatsView` with the window's `UnifiedSidebar`, whose
+    /// page beside the sidebar is `AssistantView` as the split's root (`SplitNavigation`'s `empty`), its new
+    /// conversation in sight. The window's width class turned compact, the split becomes one stack and `AssistantView`
+    /// is drawn anew there, yet the page in sight is still the window's (`UnifiedSidebar.starterPage`), so a call on
+    /// its way finds its page back within the dialer's grace.
+    @Test func theSidebarLayoutsPageKeepsItsIdAcrossAWidthChange() async throws {
+        let page = try Page()
+        defer { page.done() }
+        let unified = UnifiedSidebar()
+        let dialer = StarterDialer.shared // the app's: the page's support view reports to it
+        let controller = UIHostingController(rootView: ChatsView().environment(\.unifiedSidebar, unified).environment(page.model))
+        controller.traitOverrides.horizontalSizeClass = .regular
+        let window = try host(controller, size: CGSize(width: 1180, height: 820))
+        defer { window.isHidden = true }
+        try await page.waitUntil { splits(in: controller) > 0 && dialer.timesInSight(unified.starterPage) > 0 }
+        controller.traitOverrides.horizontalSizeClass = .compact // Stage Manager or Split View narrowing the window
+        try await page.waitUntil { splits(in: controller) == 0 }
+        try await page.waitUntil { dialer.timesInSight(unified.starterPage) > 0 }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(dialer.timesInSight(unified.starterPage) > 0, "the window's page in sight after the width change")
+    }
+
+    /// How many split view controllers `controller` holds (the regular width's split; none once it is one stack).
+    private func splits(in controller: UIViewController) -> Int {
+        (controller is UISplitViewController ? 1 : 0) + controller.children.reduce(0) { $0 + splits(in: $1) }
     }
 
     /// A failed first message's Resend on both pages while a start holds them: the page passes the hold to the bubble
@@ -845,6 +916,17 @@ struct StarterCallTests {
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(origin: CGPoint(x: 0, y: 0), size: size)
         window.rootViewController = UIHostingController(rootView: view.environment(model))
+        window.isHidden = false
+        window.layoutIfNeeded()
+        return window
+    }
+
+    /// `controller` in a window of `size`.
+    private func host(_ controller: UIViewController, size: CGSize) throws -> UIWindow {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: CGPoint(x: 0, y: 0), size: size)
+        window.rootViewController = controller
         window.isHidden = false
         window.layoutIfNeeded()
         return window

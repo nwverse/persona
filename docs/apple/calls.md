@@ -466,7 +466,8 @@ conversation yet (a new one, or the main page before there is a main conversatio
 icon shows there only where the hub's voice extension takes a call, nothing holds the page (a start under way, an
 offline assistant) and there is no setup gate (Send would go to what is missing first). A voice chat in the app that is
 on refuses the tap at once on either device ("On a call with <name> · End it first, then call again.",
-`VoiceUnavailableNote.liveCallFirst`); a call to Persona that is on shows its screen, as in step 1. Then:
+`VoiceUnavailableNote.liveCallFirst`). A call to Persona that is on: the iPhone shows its screen, as in step 1; the iPad
+refuses the tap the same way (`StarterDialer.whatIsOn`). Then:
 
 - **Before anything is opened**: the hub's voice extension (`VoiceSupport.extensionAvailability`, the same notes and
   speech setup steps), the microphone, an urgent call and a recording, so a call that cannot be placed leaves no empty
@@ -503,10 +504,13 @@ conversation or a pushed page (`ConversationVoice.leaveStarter`); the page out o
 Sidebar layout's root swapped: `VoiceStarterSupport`'s `onTabVisibility`), after a second's grace in which nothing
 starts; and the window in the background, at once (the app left; a closing iPad window passes through the background).
 Only inactive is not enough: the first call's microphone prompt makes the scene inactive mid-dial (`StarterDialer.givesUp`).
-The grace is for the composer rebuilt when the window's width crosses compact and regular (Stage Manager, Split View:
-the split becomes the drawer, the Sidebar layout's page changes from `AssistantHome` to `ShellHome`): its support view
-leaves and comes back for the same page, and the call goes on (`StarterDialer.pageDisappeared`). Each window's page has
-its own row and alert (`StarterCall.page`).
+The grace is for the composer rebuilt when the window's width crosses compact and regular (Stage Manager, Split View):
+its support view leaves and comes back for the same page, the grace's timer is cleared, and the call goes on
+(`StarterDialer.pageAppeared` / `pageDisappeared`, the grace on the dialer's clock). The page stays the same page there:
+the classic layout switches its split and its drawer inside `AssistantView`, which keeps its id; in the Sidebar layout
+`AssistantView` is the split's root and is drawn anew (the split becomes one stack, the page changes from
+`AssistantHome` to `ShellHome`), so the id is the window's, kept in its `UnifiedSidebar` (`starterPage`). Each window's
+page has its own row and alert (`StarterCall.page`).
 
 The urgent call sets the same category as it rings (`PersonaCalls.prepareAudio`), unless a call to Persona has set it
 already (one still being placed has not), or an in-app voice chat is on: its loudspeaker stays while the call rings, and
@@ -730,7 +734,10 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   holds them (the opening line, no phone icon, the suggestions disabled) and after; Resend waiting; a send while the page
   is held keeping the draft, dictation's ↑ on the bar included; both pages' Resend waiting; the iPad's dial given up
   when another tab is picked, when the page is taken out of the view tree and when the scene goes to the background,
-  not while it is only inactive, and kept when its support view is drawn anew for the same page; retries
+  not while it is only inactive, and kept when its support view is drawn anew for the same page; the dialer's grace
+  on its own clock, a page back within it keeping its call with no more time passing; the Sidebar layout's page
+  keeping its id across a width change (`ChatsView` with the window's `UnifiedSidebar`, its size class turned compact,
+  the split becoming one stack); retries
   stopping on a hang-up; the time limit; the iPhone's "Opening…" and
   "Still opening…" lines, the call placed to the conversation it opened, nothing opened when the extension or the
   microphone refuses, a failed start's note and card, the limit and a hang-up; the iPad's row, its slow line, the voice

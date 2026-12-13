@@ -29,8 +29,9 @@ import SwiftUI
     /// crosses compact and regular (Stage Manager, Split View: the split becomes the drawer), and its old support view
     /// leaves as the new one comes, for the same page.
     @ObservationIgnored private var inSight: [UUID: Int] = [:]
-    /// A page that went out of sight while it called: given up once `leaveGrace` has passed, unless it is back by then.
-    @ObservationIgnored private var leaving: [UUID: Task<Void, Never>] = [:]
+    /// A page that went out of sight while it called: given up once `leaveGrace` has passed on `deps.clock`, unless it
+    /// is back by then (`pageAppeared` clears it). The token keeps a timer from acting for a later one.
+    @ObservationIgnored private var leaving: [UUID: (token: UUID, timer: Task<Void, Never>)] = [:]
     /// How long a page out of sight keeps its call on its way, for the composer rebuilt in a new layout to come back
     /// (a split's column can show its new content a frame or two later). No voice chat starts meanwhile: the call waits
     /// for the answer before it moves the page.
@@ -103,7 +104,7 @@ import SwiftUI
         guard current() else { return }
         // The page out of sight a moment ago: whether it came back (a new layout's composer) or was left.
         if let leave = leaving[page] {
-            await leave.value
+            await leave.timer.value
             guard current() else { return }
         }
         // Only where the page moved to it: a voice chat started where nobody looks would have no bar and no hang-up.
@@ -120,9 +121,16 @@ import SwiftUI
         dialing[page] = nil
     }
 
-    /// One of the page's support views came into sight (`VoiceStarterSupport`).
+    /// One of the page's support views came into sight (`VoiceStarterSupport`): a page back within its grace keeps its
+    /// call, and the grace's timer goes.
     func pageAppeared(_ page: UUID) {
         inSight[page, default: 0] += 1
+        leaving.removeValue(forKey: page)?.timer.cancel()
+    }
+
+    /// How many of the page's support views are in sight now (what the tests read).
+    func timesInSight(_ page: UUID) -> Int {
+        inSight[page] ?? 0
     }
 
     /// One of the page's support views went out of sight (another tab picked, the Sidebar layout's root swapped, a page
@@ -132,12 +140,13 @@ import SwiftUI
         let left = (inSight[page] ?? 1) - 1
         inSight[page] = left > 0 ? left : nil
         guard left <= 0, dialing[page] != nil, leaving[page] == nil else { return }
-        leaving[page] = Task { [weak self, grace = leaveGrace] in
-            try? await Task.sleep(for: grace)
-            guard let self else { return }
+        let token = UUID()
+        let timer = Task { [weak self, clock = deps.clock, grace = leaveGrace] in
+            guard (try? await clock.sleep(for: grace)) != nil, let self, self.leaving[page]?.token == token else { return }
             self.leaving[page] = nil
             if self.inSight[page] == nil { self.cancel(page: page) }
         }
+        leaving[page] = (token, timer)
     }
 
     /// Whether a page's call on its way is given up at once when its scene goes to `phase`: in the background (the app
