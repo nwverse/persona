@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import PersonaWire
+@testable import PersonaWire
 
 struct ExtensionConversationTests {
     private func http(_ json: String) throws -> ExtensionActionResult {
@@ -31,6 +31,18 @@ struct ExtensionConversationTests {
         #expect(try stream(#"{"open_url":"https://example.invalid"}"#).conversation == nil)
     }
 
+    @Test func httpIgnoresUnknownIntentFieldsOfAnyType() throws {
+        let json = #"""
+        {"conversation":{"scope":"note","object_ref":"obj_abcd","presentation":"sheet",
+          "revision":2,"send":true,"tags":["one",2],"metadata":{"nested":false},
+          "session":"ignored","extra":null}}
+        """#
+        let expected = ExtensionConversationIntent(scope: .init("note"), objectRef: .init("obj_abcd"), presentation: .sheet)
+        #expect(try http(json).conversation == expected)
+        // The private stream still checks the complete envelope against its closed schema.
+        #expect(throws: (any Error).self) { try stream(json) }
+    }
+
     @Test func invalidFieldsAndConflictingNavigationRejectTheEntireEffect() {
         let valid = #""scope":"note","object_ref":"obj_abcd""#
         let tooLong = String(repeating: "a", count: 65)
@@ -44,10 +56,10 @@ struct ExtensionConversationTests {
         for field in [#""scope":false,"object_ref":"obj_abcd""#, #""scope":"a","object_ref":1234"#] {
             payloads.append("{\(field)}")
         }
-        for extra in [#""session":"secret""#, #""send":true"#, #""extra":""#, #""context_ref":null"#,
+        for extra in [#""context_ref":null"#, #""context_ref":[]"#,
                       #""context_ref":"ctx_ABC0""#, #""context_ref":"ctx_\#(tooLong)""#, #""context_ref":"ctx_12""#,
                       #""prompt_id":"Bad""#, #""prompt_id":1"#, #""prompt_id":"\#(tooLong)""#, #""prompt_id":null"#,
-                      #""presentation":"fullscreen""#, #""presentation":null"#] {
+                      #""presentation":"fullscreen""#, #""presentation":null"#, #""presentation":false"#] {
             payloads.append("{\(valid),\(extra)}")
         }
         var results = payloads.map { #"{"conversation":\#($0)}"# }
@@ -58,5 +70,33 @@ struct ExtensionConversationTests {
             #expect(throws: (any Error).self, "\(result)") { try http(result) }
             #expect(throws: (any Error).self, "\(result)") { try stream(result) }
         }
+    }
+
+    @Test func trailingDollarAnchorCountsPrecedingBackslashes() {
+        #expect(ExtensionStreamSchema.hasUnescapedTrailingDollar("$"))
+        #expect(ExtensionStreamSchema.hasUnescapedTrailingDollar("^[a-z]+$"))
+        #expect(!ExtensionStreamSchema.hasUnescapedTrailingDollar(#"\$"#))
+        #expect(!ExtensionStreamSchema.hasUnescapedTrailingDollar(#"^[a-z]+\$"#))
+        #expect(ExtensionStreamSchema.hasUnescapedTrailingDollar(#"^[a-z]+\\$"#))
+        #expect(!ExtensionStreamSchema.hasUnescapedTrailingDollar(#"^[a-z]+\\\$"#))
+        #expect(ExtensionStreamSchema.hasUnescapedTrailingDollar(#"^[a-z]+\\\\$"#))
+        #expect(!ExtensionStreamSchema.hasUnescapedTrailingDollar("^[a-z]+"))
+        #expect(!ExtensionStreamSchema.hasUnescapedTrailingDollar(#"\"#))
+
+        // Unescaped trailing $ rejects trailing newlines per JSON Schema.
+        #expect(ExtensionStreamSchema.matchesPattern("abc", pattern: "^[a-z]+$"))
+        #expect(!ExtensionStreamSchema.matchesPattern("abc\n", pattern: "^[a-z]+$"))
+
+        // Escaped trailing \$ matches a literal dollar sign, not an end-of-string anchor.
+        #expect(ExtensionStreamSchema.matchesPattern("abc$", pattern: #"^[a-z]+\$"#))
+        #expect(ExtensionStreamSchema.matchesPattern("abc$\n", pattern: #"^[a-z]+\$"#))
+        #expect(!ExtensionStreamSchema.matchesPattern("abc", pattern: #"^[a-z]+\$"#))
+
+        // Even backslashes before $ escape the backslash, leaving $ as an end-of-string anchor.
+        #expect(ExtensionStreamSchema.matchesPattern(#"abc\"#, pattern: #"^[a-z]+\\$"#))
+        #expect(!ExtensionStreamSchema.matchesPattern("abc\\\n", pattern: #"^[a-z]+\\$"#))
+
+        // Odd backslashes (\\\$) match literal backslash + literal dollar sign.
+        #expect(ExtensionStreamSchema.matchesPattern(#"abc\$\#( "\n" )"#, pattern: #"^[a-z]+\\\$"#))
     }
 }

@@ -34,6 +34,7 @@ type reviewDelivery struct {
 	DeliveryPRs      []string                     `json:"delivery_prs,omitempty"`
 	DeliveryIssues   []string                     `json:"delivery_issues,omitempty"`
 	PRHeads          map[string]string            `json:"pr_heads,omitempty"`
+	uncheckedPRs     []string                     // observations, stored in TaskReview.DeliveryVerification
 }
 
 func (p *reviewDelivery) guard(g db.TodoReviewGuard) db.TodoReviewGuard {
@@ -62,51 +63,6 @@ func (p *reviewDelivery) checkCompletion(row db.TaskBriefRow, raw json.RawMessag
 		return db.ErrTodoDeliveryChanged
 	}
 	return nil
-}
-
-func canonicalDeliveryPRs(prs []string) []string {
-	if len(prs) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(prs))
-	out := make([]string, 0, len(prs))
-	for _, raw := range prs {
-		key := normalizePRKey(raw)
-		if key == "" {
-			key = strings.TrimSpace(raw)
-		}
-		if key == "" || seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, key)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	slices.Sort(out)
-	return out
-}
-
-func canonicalDeliveryIssues(issues []string) []string {
-	if len(issues) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(issues))
-	out := make([]string, 0, len(issues))
-	for _, raw := range issues {
-		key := strings.ToLower(strings.TrimSpace(raw))
-		if key == "" || seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, key)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	slices.Sort(out)
-	return out
 }
 
 func observedDeliveryPRHeads(t Todo, prs []string) map[string]string {
@@ -139,8 +95,8 @@ func (s *Service) deliveryProof(ctx context.Context, t Todo, mode assistantwire.
 		RepoRevision:     revision,
 		Stage:            &db.TodoReviewStage{PR: t.PRURL, PRs: slices.Clone(t.PRs)},
 		DeliverySnapshot: true,
-		DeliveryPRs:      canonicalDeliveryPRs(prs),
-		DeliveryIssues:   canonicalDeliveryIssues(issues),
+		DeliveryPRs:      taskapp.DeliverySnapshotKeys(prs, normalizePRKey),
+		DeliveryIssues:   taskapp.DeliverySnapshotKeys(issues, strings.ToLower),
 		PRHeads:          observedDeliveryPRHeads(t, prs),
 	}, nil
 }
@@ -185,6 +141,11 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 	}
 	for _, pr := range prs {
 		if err := s.verifyDeliveryPR(ctx, t.ID, pr, gate, mode); err != nil {
+			if err == errReviewUnsupported {
+				proof.uncheckedPRs = append(proof.uncheckedPRs, pr)
+				recordFollowupWatchHint(ctx, pr, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonUnsupportedHost)
+				continue
+			}
 			if legacy && pr == t.PRURL {
 				if current, cleanupErr := s.tryForgetNonPR(ctx, t, err); cleanupErr != nil {
 					return nil, cleanupErr
@@ -215,18 +176,26 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 type deliveryLookupError struct {
 	error
 	cause error
+	owner error
 }
 
 func (err *deliveryLookupError) Unwrap() error { return err.cause }
 
 func (s *Service) deliveryUnavailable(ctx context.Context, id, url string, cause error) error {
+	var reason string
 	if errors.Is(cause, errGitHubUnconfigured) || errors.Is(cause, errGitLabTokenUnreadable) || repository.IsHostNotConnectedError(cause) {
-		recordFollowupWatchHint(ctx, url, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonHostNotConnected)
+		reason = repository.PRFollowupReasonHostNotConnected
 	} else if errors.Is(cause, errReviewUnsupported) {
-		recordFollowupWatchHint(ctx, url, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonUnsupportedHost)
+		reason = repository.PRFollowupReasonUnsupportedHost
 	}
-	return &deliveryLookupError{errors.New(i18n.T(s.lang(ctx), "assistant-reports.delivery_verification_unavailable",
-		i18n.Args{"task": id, "pr": url, "reason": cause.Error()})), cause}
+	lang := s.lang(ctx)
+	args := i18n.Args{"task": id, "pr": url, "reason": cause.Error()}
+	if reason != "" {
+		recordFollowupWatchHint(ctx, url, repository.PRFollowupWatchHostNotConnected, reason)
+		args["guidance"] = i18n.Localize(errAcceptDeliveryHost, lang)
+		return &deliveryLookupError{errors.New(i18n.T(lang, "assistant-reports.delivery_host_unavailable", args)), cause, errAcceptDeliveryHost}
+	}
+	return &deliveryLookupError{errors.New(i18n.T(lang, "assistant-reports.delivery_verification_unavailable", args)), cause, errAcceptDeliveryQuery}
 }
 
 func (s *Service) verifyDeliveryPR(ctx context.Context, id, pr, gate string, mode assistantwire.CompletionMode) error {
@@ -247,8 +216,11 @@ func (s *Service) verifyDeliveryPR(ctx context.Context, id, pr, gate string, mod
 				}
 				return nil
 			}
-			if result.State != deployUnverified || result.Merge != "" {
+			if result.State != deployUnverified {
 				return taskapp.NotLiveError(id, pr, result.State, nil)
+			}
+			if result.Merge != "" {
+				return taskapp.CheckPRWithoutDeploymentTarget(id, pr, gate, mode, true)
 			}
 		}
 		number, _ := strconv.Atoi(match[2])
@@ -256,32 +228,83 @@ func (s *Service) verifyDeliveryPR(ctx context.Context, id, pr, gate string, mod
 		if err != nil {
 			return s.deliveryUnavailable(ctx, id, pr, err)
 		}
-		if !merged {
-			if gate == deliveryGateLive {
-				return taskapp.NotLiveError(id, pr, deployUnmerged, nil)
-			}
-			return taskapp.NotMergedError(id, pr)
-		}
-		if gate == deliveryGateLive {
-			return taskapp.NotLiveError(id, pr, deployUnverified, nil)
-		}
-		return nil
+		return taskapp.CheckPRWithoutDeploymentTarget(id, pr, gate, mode, merged)
 	}
 	ctx = s.withTaskRepoMachine(ctx, id)
 	if !ciPRURL.MatchString(pr) {
 		wait, stop := providerCall(withProviderBudget(ctx))
 		s.awaitProviders(wait)
+		waitErr := wait.Err()
 		stop()
+		if waitErr != nil && !s.providersListed() {
+			return s.deliveryUnavailable(ctx, id, pr, waitErr)
+		}
 	}
 	host, _ := s.codeHostFor(ctx, pr)
 	if host == nil {
-		return s.deliveryUnavailable(ctx, id, pr, errReviewUnsupported)
+		if err := ctx.Err(); err != nil {
+			return s.deliveryUnavailable(ctx, id, pr, err)
+		}
+		return errReviewUnsupported
 	}
 	status, err := host.ReviewStatus(ctx, pr)
+	if errors.Is(err, errReviewUnsupported) && !ciPRURL.MatchString(pr) {
+		return errReviewUnsupported
+	}
 	if err != nil {
 		return s.deliveryUnavailable(ctx, id, pr, err)
 	}
 	return taskapp.CheckReviewPR(id, pr, gate, mode, status)
+}
+
+// withUncheckedPRs records the acceptance-time observation even when the optional
+// closeout report is absent or describes a different result.
+func (p *reviewDelivery) withUncheckedPRs(report *assistantwire.DeliveryVerification, now time.Time) *assistantwire.DeliveryVerification {
+	if p == nil || len(p.uncheckedPRs) == 0 {
+		return report
+	}
+	result := assistantwire.DeliveryVerification{SchemaVersion: assistantwire.DeliveryVerificationSchemaVersion, CheckedAt: now}
+	if report != nil {
+		result = *report
+		result.Checks = slices.Clone(report.Checks)
+	}
+	for _, pr := range p.uncheckedPRs {
+		check := assistantwire.DeliveryCheck{Kind: assistantwire.DeliveryCheckPR, Status: assistantwire.DeliveryUnverified,
+			Reason: repository.PRFollowupReasonHostNotConnected, URL: pr, Subject: pr, ObservedAt: now,
+			Summary: "This code platform was not verified."}
+		index := slices.IndexFunc(result.Checks, func(c assistantwire.DeliveryCheck) bool {
+			return c.Kind == assistantwire.DeliveryCheckPR && normalizePRKey(c.URL) == normalizePRKey(pr)
+		})
+		if index < 0 {
+			result.Checks = append(result.Checks, check)
+		} else {
+			result.Checks[index] = check
+		}
+	}
+	return &result
+}
+
+func uncheckedDeliveryNotice(lang i18n.Lang, report *assistantwire.DeliveryVerification) string {
+	if report == nil {
+		return ""
+	}
+	var notice strings.Builder
+	for _, check := range report.Checks {
+		if check.Kind == assistantwire.DeliveryCheckPR && check.Status == assistantwire.DeliveryUnverified &&
+			check.Reason == repository.PRFollowupReasonHostNotConnected {
+			if host, ok := repository.RemoteHost(check.URL); ok {
+				notice.WriteString(i18n.T(lang, "assistant-reports.delivery_host_not_connected", i18n.Args{"pr": check.URL, "host": host}))
+			}
+		}
+	}
+	return notice.String()
+}
+
+func acceptedDeliveryNotice(lang i18n.Lang, t Todo) string {
+	if review := triageLatestReview(t.Supervision); review != nil && review.Verdict == reviewAccepted {
+		return uncheckedDeliveryNotice(lang, review.DeliveryVerification)
+	}
+	return ""
 }
 
 // tryForgetNonPR checks whether a failing PR lookup on pr was actually a non-PR (e.g. an issue number saved as a PR);
@@ -290,7 +313,7 @@ func (s *Service) tryForgetNonPR(ctx context.Context, t Todo, cause error) (*Tod
 	pr := t.PRURL
 	match := ciPRURL.FindStringSubmatch(pr)
 	var unavailable *deliveryLookupError
-	if match == nil || !errors.As(cause, &unavailable) || errors.Is(cause, errGitHubUnconfigured) {
+	if match == nil || !errors.As(cause, &unavailable) || unavailable.owner == errAcceptDeliveryHost {
 		return nil, nil
 	}
 	number, _ := strconv.Atoi(match[2])
@@ -332,14 +355,14 @@ func (s *Service) deliveryIssueState(ctx context.Context, url string) (string, e
 	}
 	host, ok := repository.RemoteHost(url)
 	if !ok || s.repoExt == nil || slices.Contains(repository.BuiltinHosts, host) {
-		return "", errors.New("no issue reader is configured for this host")
+		return "", errReviewUnsupported
 	}
 	ctx, cancel := providerCall(withProviderBudget(ctx))
 	defer cancel()
 	s.awaitProviders(ctx)
 	info, ok := s.repoExt.RepositoryProviderForHost(host)
 	if !ok || info.State != repository.ProviderAvailable {
-		return "", errors.New("connect the repository provider and retry")
+		return "", &repository.ProviderError{Code: "no_provider", Provider: host}
 	}
 	description, err := s.repoExt.RepositoryDescribe(ctx, info.ID, url)
 	return description.State, err
