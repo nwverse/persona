@@ -27,7 +27,7 @@ import { ResourceRow, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { MachineDirectory } from './MachineDirectory';
-import { MachineSubscriptionCards } from './MachineSubscriptionCards';
+import { MachineSubscriptionCards, QuotaAccountLabel } from './MachineSubscriptionCards';
 import { TokenUsageSheet } from './TokenUsageSheet';
 
 @ComponentV2
@@ -400,6 +400,7 @@ export struct ResourcesPage {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
+          if (quota.accountLabel) QuotaAccountLabel(quota.accountLabel, this.isCompact)
           Text(this.quotaResetText(quota) || ' ')
             .fontSize(Tokens.typeSize('label', this.isCompact))
             .minFontScale(Tokens.typeMinScale('label'))
@@ -445,7 +446,8 @@ export struct ResourcesPage {
     .accessibilityText(
       tr('resources_tile_tightest_quota') + ': ' +
         (quota
-          ? tr('resources_tile_quota_left').replace('{percent}', String(quota.remainingPercent)) + ' · ' + quota.accountName
+          ? tr('resources_tile_quota_left').replace('{percent}', String(quota.remainingPercent)) + ' · ' + quota.accountName +
+            (quota.accountLabel ? ' · ' + quota.accountLabel : '')
           : (this.resources.quotaLoaded
               ? (this.resources.quotaError ? tr('resources_tile_quota_unavailable') : tr('resources_tile_no_quotas'))
               : tr('resources_tile_loading')))

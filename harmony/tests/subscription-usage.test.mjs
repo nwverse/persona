@@ -5,6 +5,7 @@ import {registerHooks,stripTypeScriptTypes} from 'node:module';
 registerHooks({
   resolve(name,context,next){
     if(context.parentURL?.endsWith('.ets') && ['./ClientModel','../platform/HubTransport'].includes(name))return {url:'usage-test:'+name,shortCircuit:true};
+    if (name === '../core/SubscriptionQuota') return {url:new URL(name+'.ts',context.parentURL).href,shortCircuit:true};
     if(context.parentURL?.endsWith('.ets') && name.startsWith('.'))return {url:new URL(name+'.ets',context.parentURL).href,shortCircuit:true};
     return next(name,context);
   },
@@ -35,4 +36,72 @@ test('cache is per connected hub, never crosses ownership, a 404 empties it, and
 });
 test('a late payload from a previous connection cannot repopulate the visible account list',async()=>{
   let finish;const owner=create('old',()=>new Promise(resolve=>{finish=resolve;}));const m=new MachineSubscriptionUsage();const loading=m.refresh(owner,true);await ticks();owner.version();finish({accounts:[{id:'lost',provider:'other',windows:[win('5h',1)]}]});await loading;assert.deepEqual(m.accounts,[]);
+});
+
+test('quota labels distinguish equal plans without changing identity, sort order, source or percentages', () => {
+  const make = (id, label) => account('Codex Pro', 'codex', [win('5h', 2), win('7d', 48)],
+    { id, plan: 'Pro', account_label: label, machines: ['Laptop'], extra: { future: true } });
+  const first = make('one', ' Team North '), second = make('two', 'Studio');
+  assert.deepEqual(subscriptionGroups([first, second], now)[0].accounts.map(a => a.accountLabel), ['Team North', 'Studio']);
+  assert.deepEqual([first.title, second.title], ['Codex Pro', 'Codex Pro']);
+  assert.equal(first.plan, '');
+  assert.notEqual(first.id, second.id);
+  assert.equal(first.id, make('one', 'Renamed').id);
+  assert.deepEqual(first.machines, ['Laptop']);
+  assert.deepEqual(first.liveWindows(now).map(w => w.percent), [50, 50]);
+  assert.equal(first.planReset(300, now), now + 2 * hour);
+});
+
+test('quota labels are optional display text and never come from ids or private details', () => {
+  for (const value of [undefined, null, {}, [], false, 7, ' ', 'x'.repeat(129), '界'.repeat(43), '\ud800']) {
+    const a = account('Legacy seat', 'antigravity', [win('5h', 2)], {
+      plan: 'Google AI Ultra', id: 'opaque', account_label: value, account_key: 'hidden', persona_account: { name: 'Private' }
+    });
+    assert.equal(a.accountLabel, '');
+    assert.equal(a.title, 'Legacy seat');
+    assert.equal(a.plan, 'Google AI Ultra');
+  }
+  const seat = label => account('Claude', 'anthropic', [], { plan: 'Max', account_label: label });
+  assert.equal(seat('  Research\n Desk  ').accountLabel, 'Research Desk');
+  assert.equal(seat('🌿'.repeat(32)).accountLabel, '🌿'.repeat(32));
+  assert.equal(seat('Research').title, 'Claude Max');
+  assert.equal(seat('Research').plan, '');
+  const google = account('Google AI Ultra', 'antigravity', [], { plan: 'google ai ultra', account_label: 'Studio' });
+  assert.equal(google.title, 'Google AI Ultra');
+  assert.equal(google.plan, '');
+});
+
+test('refreshing just the label or dropping it invalidates the provider card, and an older read cannot put it back', async () => {
+  const item = { id: 'one', provider: 'codex', name: 'Codex', windows: [win('5h', 2)] };
+  const reply = label => ({ accounts: [{ ...item, account_label: label }] });
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const queue = [reply('First'), delayed, reply('Second'), reply(undefined)];
+  const owner = create('one', () => queue.shift()), source = new MachineSubscriptionUsage();
+  const group = () => subscriptionGroups(source.accounts, now)[0];
+  await source.refresh(owner, true);
+  const oldKey = group().cardKey(), identity = group().accounts[0].id;
+  const slow = source.refresh(owner, true);
+  await source.refresh(owner, true);
+  const newKey = group().cardKey();
+  assert.notEqual(oldKey, newKey);
+  release(reply('Late'));
+  await slow;
+  assert.equal(group().accounts[0].accountLabel, 'Second');
+  assert.equal(group().accounts[0].id, identity);
+  await source.refresh(owner, true);
+  assert.notEqual(group().cardKey(), newKey);
+  assert.equal(group().accounts[0].accountLabel, '');
+  assert.equal(owner.callCount(), 4);
+  assert.equal(owner.persisted(), '');
+});
+
+test('quota cards, reset timeline and window descriptions identify the same account, including a lone provider', () => {
+  const src = readFileSync(new URL('../entry/src/main/ets/components/MachineSubscriptionCards.ets', import.meta.url), 'utf8');
+  assert.match(src, /return showNameRow \|\| !!a\.accountLabel/);
+  assert.match(src, /accessibilityText\(\[a\.title,\s*a\.accountLabel,\s*w\.label/);
+  assert.match(src, /accessibilityText\(\[a\.title,\s*a\.accountLabel,\s*Number\.isFinite/);
+  assert.ok((src.match(/QuotaAccountLabel\(a\.accountLabel/g) || []).length >= 2);
+  assert.equal((src.match(/=>g\.cardKey\(\)/g) || []).length, 2);
+  assert.doesNotMatch(src, /\.id\([^\n]*accountLabel/);
 });

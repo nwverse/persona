@@ -1,3 +1,4 @@
+import { quotaAccountLabel, quotaAccountTitle } from '../core/SubscriptionQuota';
 import { ClientModel } from './ClientModel';
 import { Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
@@ -34,6 +35,8 @@ export class SubscriptionAccount {
   readonly provider:string;
   readonly snapshot:string;
   readonly name:string;
+  readonly title:string;
+  readonly accountLabel:string;
   readonly plan:string;
   readonly windows:SubscriptionWindow[];
   readonly sampled:number;
@@ -46,7 +49,10 @@ export class SubscriptionAccount {
   constructor(data:Record<string,Object>,hub:string) {
     this.snapshot=JSON.stringify(data);
     this.id=JSON.stringify([hub,Wire.text(data,'id')]); this.provider=Wire.text(data,'provider').toLowerCase(); this.name=Wire.text(data,'name');
-    const plan=Wire.text(data,'plan').trim(); this.plan=plan && !this.name.toLowerCase().includes(plan.toLowerCase()) ? plan : '';
+    const plan = Wire.text(data, 'plan').trim();
+    this.accountLabel = quotaAccountLabel(data['account_label']);
+    this.title = quotaAccountTitle(this.name, plan, this.accountLabel);
+    this.plan = plan && !this.title.toLowerCase().includes(plan.toLowerCase()) ? plan : '';
     this.sampled=Date.parse(Wire.text(data,'sampled_at')); this.staleAt=Date.parse(Wire.text(data,'stale_at')); this.stale=Wire.bool(data,'stale');
     this.problem=Wire.text(data,'problem');this.sources=Wire.strings(data,'sources');this.machines=Wire.strings(data,'machines');this.local=Wire.bool(data,'local');
     this.windows=Wire.rows(data,'windows').map((w:Record<string,Object>)=>new SubscriptionWindow(w));
