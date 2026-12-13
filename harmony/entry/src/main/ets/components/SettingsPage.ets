@@ -1466,7 +1466,10 @@ export struct SettingsPage {
       MenuItem({ content: tr('create') }).onClick(() => { this.management.beginSchedule(); this.scheduleEditOpen = true; })
       ForEach(listScheduleTemplates(), (template: ScheduleTemplate) => {
         MenuItem({ content: tr(template.titleKey) }).onClick(() => {
-          if (this.management.applyScheduleTemplate(template.id, tr(template.titleKey), tr(template.promptKey))) this.scheduleEditOpen = true;
+          if (!this.management.saving) {
+            this.management.beginSchedule();
+            if (this.management.applyScheduleTemplate(template.id, tr(template.titleKey), tr(template.promptKey))) this.scheduleEditOpen = true;
+          }
         })
       }, (template: ScheduleTemplate) => template.id)
     }

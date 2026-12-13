@@ -228,3 +228,20 @@ test('the editor and filter use localized labels and preserve the independent hi
     assert.ok(data.every(x => x.value.trim()));
   }
 });
+
+test('the Create menu starts a valid draft before applying a template on a fresh schedules page', async () => {
+  const settings = readFileSync(new URL('../entry/src/main/ets/components/SettingsPage.ets', import.meta.url), 'utf8');
+  const menu = settings.slice(settings.indexOf('ForEach(listScheduleTemplates()'), settings.indexOf('private scheduleTime('));
+  const handler = menu.match(/\.onClick\(\(\) => \{([\s\S]*?)\n\s*\}\)/);
+  assert.ok(handler);
+  const select = new Function('template', 'tr', stripTypeScriptTypes(handler[1]));
+  const {page, model, state} = await fixture();
+  const ui = {management: page, scheduleEditOpen: false};
+  select.call(ui, {id:'weekly_report', titleKey:'Report', promptKey:'Draft it'}, key => key);
+  assert.equal(ui.scheduleEditOpen, true);
+  assert.equal(page.scheduleDraft.title, 'Report');
+  assert.equal(state.writes.length, 0);
+  page.changeSchedule('tagInput', 'Weekly');
+  assert.ok(await page.saveSchedule(model));
+  assert.deepEqual(state.writes[0].body.tags, ['Weekly']);
+});
