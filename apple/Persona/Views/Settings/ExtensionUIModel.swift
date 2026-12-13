@@ -256,9 +256,13 @@ extension APIClient {
         /// of them gets it, a pushed one (built with its hub's group) too; only those pages are sent it (`pluginUI`).
         var assistant: () -> String? = { AppModel.shared.persona.name }
         var pinnedGroup: String? = nil
+        var conversationOwner: (String?) -> ExtensionConversationOrigin.Owner? = { _ in nil }
+        var openConversation: (SessionKey, String) -> Bool = { _, _ in false }
 
         static func live(group: String, app: AppModel = .shared) -> Deps {
-            .init(api: { app.api(group) }, connection: { app.socket(group) }, pinnedGroup: group)
+            .init(api: { app.api(group) }, connection: { app.socket(group) }, pinnedGroup: group,
+                  conversationOwner: { app.extensionConversationOwner(group: group, manager: $0) },
+                  openConversation: { app.openExtensionConversation($0, manager: $1) })
         }
 
         /// Resolve the active Hub per read. Only the slot catalogs use this dependency.
@@ -291,21 +295,30 @@ extension APIClient {
     private(set) var fileLines: [String: ExtensionUIStreamFileLines] = [:]
     @ObservationIgnored private(set) var stream: ExtensionPageStream?
     @ObservationIgnored private(set) var visible = false
-    @ObservationIgnored private let isExtensionPage: Bool
-    @ObservationIgnored var conversationPresentation: (() -> ExtensionConversationPresentation?)?
-
-    private var offeredPresentation: ExtensionConversationPresentation? {
-        guard visible, isExtensionPage else { return nil }
-        return conversationPresentation?()
-    }
+    @ObservationIgnored let isExtensionPage: Bool
+    @ObservationIgnored weak var conversationHost: (any ExtensionConversationHost)?
+    @ObservationIgnored var mountedAccess: ConversationAccess?
+    @ObservationIgnored var conversation: ExtensionConversation?
     private(set) var confirmation: ExtensionPageStream.Frozen?
     @ObservationIgnored private var confirmReply: CheckedContinuation<Outcome, Never>?
     var managesConfirmation: Bool { stream?.supported == true }
     var fieldsEnabled: Bool { true } // Local drafts remain editable during snapshot recovery.
     func isEnabled(_ action: ExtensionAction) -> Bool { running == nil && (stream == nil || stream?.supported == false || stream?.ready == true) }
 
+    private func revokeConversationAccess() {
+        mountedAccess = nil
+        closeConversation()
+    }
+
+    func leaveConversationPage() {
+        generation += 1
+        closeConversation()
+    }
+
     func setVisible(_ visible: Bool) {
+        if self.visible && !visible { leaveConversationPage() }
         self.visible = visible
+        if visible { stream?.updateConversationAccess() }
         if !visible { cancelConfirmation(); clearSecrets() }
         stream?.setVisible(visible)
     }
@@ -343,9 +356,18 @@ extension APIClient {
                 if depth < Self.maxDepth { pushed = push }
                 return Outcome()
             }
+            let access = stream.negotiatedAccess
+            let requestGeneration = generation
+            let previous = conversation
             let result = try await stream.perform(frozen, confirmed: confirmed)
             guard let result else { return Outcome() }
-            guard stream.canPresent(frozen) else { return Outcome(cancelled: true) }
+            guard stream.canPresent(frozen), !Task.isCancelled else { return Outcome(cancelled: true) }
+            if let intent = result.conversation {
+                guard requestGeneration == generation, conversation === previous, access == conversationAccess else { return Outcome(cancelled: true) }
+                guard presentConversation(intent, access: access) else {
+                    return Outcome(error: String(localized: "Couldn't Load This Page"))
+                }
+            }
             if let lines = result.lines, lines.path == frozen.chosen["path"],
                lines.side == nil || lines.side == frozen.chosen["side"],
                components.contains(where: { $0.key == frozen.interaction.key }) {
@@ -415,7 +437,7 @@ extension APIClient {
     @ObservationIgnored var returning = false
     /// A section's `more` being loaded, by its action id: not asked again until it answers.
     private(set) var loadingMore: String?
-    @ObservationIgnored private let deps: Deps
+    @ObservationIgnored let deps: Deps
     /// The state the page starts with (a pushed page's `push.state`).
     @ObservationIgnored private let initialState: String?
     @ObservationIgnored private let initialManager: String?
@@ -453,7 +475,9 @@ extension APIClient {
             let stream = ExtensionPageStream(connection: connection, owner: plugin, contribution: ui,
                                              context: context, state: state ?? "", manager: manager)
             self.stream = stream
-            stream.conversationPresentation = { [weak self] in self?.offeredPresentation }
+            stream.conversationAccess = { [weak self] in self?.conversationAccess }
+            stream.onSessionEnd = { [weak self] in self?.closeConversation() }
+            stream.onForbidden = { [weak self] in self?.revokeConversationAccess() }
             stream.onView = { [weak self] view in
                 guard let self else { return }
                 let old = self.components
@@ -499,7 +523,7 @@ extension APIClient {
             let r = try await call(nil, values: nil)
             guard generation == requestGeneration, !Task.isCancelled else { return }
             failedStatus = nil
-            show(r.view)
+            show(r.view, keeping: values)
             if r.view == nil { error = String(localized: "The extension returned nothing") }
         } catch let e as APIError where Self.isUnsupported(e) || (context.machine != nil && e.status == 404) {
             // A machine's section the hub says is not there (404: no such machine, or not the extension's business)
@@ -519,8 +543,12 @@ extension APIClient {
     func prepared(_ action: ExtensionAction, with chosen: [String: String] = [:],
                   displayed: ExtensionDisplayedRevision? = nil) -> @MainActor () async -> Outcome {
         guard let stream, stream.supported != false else {
+            let access = conversationAccess
+            let captured = generation
             return { [weak self] in
-                guard let self else { return Outcome(cancelled: true) }
+                guard let self, access == nil || (self.conversationAccess == access && self.generation == captured) else {
+                    return Outcome(cancelled: true)
+                }
                 guard self.stream == nil || self.stream?.supported == false else { return Outcome(error: String(localized: "Couldn't Load This Page")) }
                 return await self.perform(action, with: chosen)
             }
@@ -616,7 +644,7 @@ extension APIClient {
             unsupported = true
             return Outcome()
         } catch {
-            guard generation == requestGeneration else { return Outcome(cancelled: true) }
+            guard generation == requestGeneration, !(error is CancellationError) else { return Outcome(cancelled: true) }
             return Outcome(error: error.localizedDescription)
         }
     }
@@ -629,11 +657,11 @@ extension APIClient {
     private func take(_ r: ExtensionActionResult, searched: Bool = false, generation requestGeneration: Int? = nil, done: () -> Void = {}) async -> Outcome {
         // UI version 5: `items` replace the components with their keys, and nothing else is drawn again.
         let items = r.view == nil ? (r.items ?? []) : []
-        let again = r.view == nil && items.isEmpty && r.toast == nil && r.openUrl == nil && r.push == nil && r.pop != true
+        let again = r.view == nil && items.isEmpty && r.toast == nil && r.conversation == nil && r.openUrl == nil && r.push == nil && r.pop != true
             ? try? await call(nil, values: nil) : nil
         if let requestGeneration, generation != requestGeneration || Task.isCancelled { return Outcome(cancelled: true) }
         done()
-        if let v = r.view { show(v, keeping: [:], searched: searched) } else if let v = again?.view { show(v, keeping: values) }
+        if let v = r.view { show(v, keeping: r.conversation == nil ? [:] : values, searched: searched) } else if let v = again?.view { show(v, keeping: values) }
         if !items.isEmpty { replace(items) }
         if let p = r.push, depth < Self.maxDepth { pushed = p }
         if r.pop == true { popped = true }
@@ -757,7 +785,7 @@ extension APIClient {
             guard generation == requestGeneration, !Task.isCancelled else { return Outcome(cancelled: true) }
             return await take(r, generation: requestGeneration) { loadingMore = nil }
         } catch {
-            guard generation == requestGeneration else { return Outcome(cancelled: true) }
+            guard generation == requestGeneration, !(error is CancellationError) else { return Outcome(cancelled: true) }
             return Outcome(error: error.localizedDescription)
         }
     }
@@ -828,7 +856,7 @@ extension APIClient {
                 show(v, keeping: values)
             } else if let items = r.items, !items.isEmpty {
                 replace(items)
-            } else if r.openUrl == nil, r.push == nil, r.pop != true, let v = try? await call(nil, values: nil).view {
+            } else if r.conversation == nil, r.openUrl == nil, r.push == nil, r.pop != true, let v = try? await call(nil, values: nil).view {
                 show(v, keeping: values)
             }
             if let p = r.push, depth < Self.maxDepth { pushed = p }
@@ -967,7 +995,8 @@ extension APIClient {
             if next.model == nil {
                 v14Runtime = nil
             } else if let v14Runtime {
-                v14Runtime.reconcile(with: next, resetModel: view?.model != next.model)
+                v14Runtime.mergeStreamModel(from: view?.model, to: next.model)
+                v14Runtime.reconcile(with: next, resetModel: false)
             } else {
                 v14Runtime = ExtensionV14Runtime(view: next)
             }
@@ -1012,14 +1041,28 @@ extension APIClient {
     private func call(_ action: String?, values: [String: String]?) async throws -> ExtensionActionResult {
         if let stream, stream.hasMountedNative || (action != nil && stream.supported != false) { throw ExtensionStreamJSON.Failure.version }
         guard let api = deps.api() else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
-        let generation = stream?.tree?.version
+        let version = stream?.tree?.version
         let manager = selectedManager
-        let context = context.offeringConversation(offeredPresentation)
-        let result = try await api.manager(manager ?? api.managerID)
-            .pluginUI(plugin, ui, context: context,
-                      state: view?.state ?? initialState, action: action, values: values,
-                      manager: manager, assistant: plugin == SubscriptionsUI.id ? deps.assistant() : nil)
-        guard stream?.supported != true, generation == stream?.tree?.version else { throw ExtensionStreamJSON.Failure.version }
+        let access = conversationAccess
+        let previous = conversation
+        let requestGeneration = generation
+        let result: ExtensionActionResult
+        do {
+            result = try await api.manager(manager ?? api.managerID)
+                .pluginUI(plugin, ui, context: context.offeringConversation(access?.presentation),
+                          state: view?.state ?? initialState, action: action, values: values,
+                          manager: manager, assistant: plugin == SubscriptionsUI.id ? deps.assistant() : nil)
+        } catch let error as APIError {
+            if [401, 403, 404].contains(error.status), access != nil, access == conversationAccess,
+               requestGeneration == generation { revokeConversationAccess() }
+            throw error
+        }
+        guard stream?.supported != true, version == stream?.tree?.version else { throw ExtensionStreamJSON.Failure.version }
+        if let intent = result.conversation {
+            guard !Task.isCancelled, requestGeneration == generation, conversation === previous,
+                  api.sameSettingsScope(as: deps.api()), access == conversationAccess else { throw CancellationError() }
+            guard action != nil, presentConversation(intent, access: access) else { throw ExtensionStreamJSON.Failure.unsupported }
+        }
         return result
     }
 
