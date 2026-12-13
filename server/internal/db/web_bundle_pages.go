@@ -133,7 +133,7 @@ func (p webBundlePage) status(ctx context.Context, tx pgx.Tx) (extwire.WebBundle
 		ActivationID: p.ActivationID, Entry: s.Entry, Provenance: s.Provenance,
 		Tier: s.Tier, Publisher: extwire.PlainWebBundleText(s.Publisher), Files: s.Files, UpgradeDiff: s.UpgradeDiff,
 		StaticScanSummary: s.StaticScanSummary, ActionContract: s.ActionContract, BackendArtifactDigest: s.BackendArtifactDigest,
-		UpgradeActions: s.UpgradeActions,
+		UpgradeActions: s.UpgradeActions, AllowedQueries: s.AllowedQueries, UpgradeQueries: s.UpgradeQueries,
 	}
 	if out.Publisher == "" {
 		out.Publisher = "unsigned"

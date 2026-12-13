@@ -1499,7 +1499,7 @@ type UIItem struct {
 	WebBundle *WebBundle `json:"web_bundle,omitempty"`
 }
 
-// WebBundleTier: static pages have no action bridge. Privileged pages may declare named extension actions.
+// WebBundleTier: static pages have no data or action bridge. Privileged pages may declare named queries and actions.
 // A value this side does not know keeps its raw string and is not Valid.
 type WebBundleTier string
 
@@ -1530,6 +1530,8 @@ type WebBundle struct {
 	Files []WebBundleFile `json:"files"`
 	// Privileged only. Exact extension action names that the page may request.
 	AllowedActions []string `json:"allowed_actions,omitempty"`
+	// Privileged only. Exact read-only queries the page may run without a user gesture.
+	AllowedQueries []string `json:"allowed_queries,omitempty"`
 	// Privileged only. Optional confirmation requirements keyed by allowed action name.
 	ActionMetadata map[string]WebBundleActionMetadata `json:"action_metadata,omitempty"`
 }

@@ -2177,8 +2177,8 @@ data class ExtensionUIItem(
 )
 
 /**
- * Static pages have no action bridge. Privileged pages may declare named extension actions. A value this app does not
- * know decodes to Unknown with the raw value, and encodes back as it came.
+ * Static pages have no data or action bridge. Privileged pages may declare named queries and actions. A value this
+ * app does not know decodes to Unknown with the raw value, and encodes back as it came.
  */
 @Serializable(with = ExtensionWebBundleTierSerializer::class)
 sealed interface ExtensionWebBundleTier {
@@ -2234,6 +2234,10 @@ data class ExtensionWebBundle(
      * Privileged only. Exact extension action names that the page may request.
      */
     @SerialName("allowed_actions") val allowedActions: List<String>? = null,
+    /**
+     * Privileged only. Exact read-only queries the page may run without a user gesture.
+     */
+    @SerialName("allowed_queries") val allowedQueries: List<String>? = null,
     /**
      * Privileged only. Optional confirmation requirements keyed by allowed action name.
      */

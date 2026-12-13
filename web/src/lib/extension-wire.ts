@@ -1544,7 +1544,7 @@ export interface UIItem {
 }
 
 /**
- * Static pages have no action bridge. Privileged pages may declare named extension actions.
+ * Static pages have no data or action bridge. Privileged pages may declare named queries and actions.
  */
 export type WebBundleTier = "static" | "privileged";
 export const WEB_BUNDLE_TIERS: readonly WebBundleTier[] = ["static", "privileged"];
@@ -1578,6 +1578,8 @@ export interface WebBundle {
   files: WebBundleFile[];
   /** Privileged only. Exact extension action names that the page may request. */
   allowed_actions?: string[];
+  /** Privileged only. Exact read-only queries the page may run without a user gesture. */
+  allowed_queries?: string[];
   /** Privileged only. Optional confirmation requirements keyed by allowed action name. */
   action_metadata?: Record<string, WebBundleActionMetadata>;
 }

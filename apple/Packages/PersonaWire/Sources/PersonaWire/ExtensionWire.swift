@@ -3917,7 +3917,7 @@ public nonisolated struct ExtensionUIItem: Codable, Hashable, Sendable {
     }
 }
 
-/// Static pages have no action bridge. Privileged pages may declare named extension actions.
+/// Static pages have no data or action bridge. Privileged pages may declare named queries and actions.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum ExtensionWebBundleTier: Codable, Hashable, Sendable {
     case `static`
@@ -3964,14 +3964,17 @@ public nonisolated struct ExtensionWebBundle: Codable, Hashable, Sendable {
     public var files: [ExtensionWebBundleFile]
     /// Privileged only. Exact extension action names that the page may request.
     public var allowedActions: [String]?
+    /// Privileged only. Exact read-only queries the page may run without a user gesture.
+    public var allowedQueries: [String]?
     /// Privileged only. Optional confirmation requirements keyed by allowed action name.
     public var actionMetadata: [String: ExtensionWebBundleActionMetadata]?
 
-    public init(tier: ExtensionWebBundleTier = .unknown(""), entry: String = "", files: [ExtensionWebBundleFile] = [], allowedActions: [String]? = nil, actionMetadata: [String: ExtensionWebBundleActionMetadata]? = nil) {
+    public init(tier: ExtensionWebBundleTier = .unknown(""), entry: String = "", files: [ExtensionWebBundleFile] = [], allowedActions: [String]? = nil, allowedQueries: [String]? = nil, actionMetadata: [String: ExtensionWebBundleActionMetadata]? = nil) {
         self.tier = tier
         self.entry = entry
         self.files = files
         self.allowedActions = allowedActions
+        self.allowedQueries = allowedQueries
         self.actionMetadata = actionMetadata
     }
 
@@ -3980,6 +3983,7 @@ public nonisolated struct ExtensionWebBundle: Codable, Hashable, Sendable {
         case entry
         case files
         case allowedActions = "allowed_actions"
+        case allowedQueries = "allowed_queries"
         case actionMetadata = "action_metadata"
     }
 
@@ -3989,6 +3993,7 @@ public nonisolated struct ExtensionWebBundle: Codable, Hashable, Sendable {
         self.entry = (try? c.decodeIfPresent(String.self, forKey: .entry)) ?? ""
         self.files = (try? c.decodeIfPresent([ExtensionWebBundleFile].self, forKey: .files)) ?? []
         self.allowedActions = try? c.decodeIfPresent([String].self, forKey: .allowedActions)
+        self.allowedQueries = try? c.decodeIfPresent([String].self, forKey: .allowedQueries)
         self.actionMetadata = try? c.decodeIfPresent([String: ExtensionWebBundleActionMetadata].self, forKey: .actionMetadata)
     }
 }

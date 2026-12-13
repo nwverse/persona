@@ -63,6 +63,8 @@ type WebBundleStatus struct {
 	UpgradeActions        PageActionDiff        `json:"upgrade_actions,omitzero"`
 	StaticScanSummary     StaticScanSummary     `json:"static_scan_summary"`
 	ActionContract        PageActionContract    `json:"action_contract"`
+	AllowedQueries        []string              `json:"allowed_queries,omitempty"`
+	UpgradeQueries        PageActionDiff        `json:"upgrade_queries,omitzero"`
 	BackendArtifactDigest PageDigest            `json:"backend_artifact_digest,omitempty"`
 	Revoked               bool                  `json:"revoked,omitempty"`
 	Grant                 *WebBundleGrant       `json:"grant,omitempty"`
