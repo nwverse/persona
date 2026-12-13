@@ -286,6 +286,7 @@ type blockingStream struct{ l *blockingLink }
 
 func (l *blockingLink) openStream(int) (avatarStream, error) { return blockingStream{l}, nil }
 func (l *blockingLink) requestKeyframe()                     {}
+func (l *blockingLink) videoSize() avatarVideoSize           { return avatarVideoSize{} }
 func (l *blockingLink) close()                               { close(l.closed) }
 
 func (l *blockingLink) clearBuffer(func(bool)) error {
