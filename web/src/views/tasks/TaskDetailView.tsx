@@ -2437,16 +2437,17 @@ export function TaskDetailView({
             )}
             </>}
             stage={tabbed && stageBar}
-            progress={showProgressTimeline && (
+            progress={<>{showProgressTimeline && (
               <Suspense fallback={null}>
                 <TodoProgressTimeline todoId={task.id} manager={targetManager} updatedAt={task.updated_at} agents={tabbed ? task.agents : undefined}
                   sessionTitle={(machine, session) => agentLookup(machine, session)?.title} onProgress={tabbed ? setProgress : undefined} />
               </Suspense>
             )}
 
-            <TaskCoveredByBanner taskId={task.id} manager={targetManager} onOpen={handleSlotOpenTask} />
-
-            {waitReasonText && (!repeatedWait || task.wait?.until) && !(waitKey === "dependency" && activeGates.length > 0) && (
+            {/* After the timeline and before the wait banner; the wait slot stays falsy for the empty Progress tab. */}
+            <TaskCoveredByBanner taskId={task.id} onOpen={handleSlotOpenTask} />
+            </>}
+            wait={waitReasonText &&(!repeatedWait || task.wait?.until) && !(waitKey === "dependency" && activeGates.length > 0) && (
               <div
                 className={tabbed ? "flex flex-wrap items-center gap-2 text-meta text-ink-2" : "task-detail-wait-banner"}
                 data-tone={tone}
@@ -3738,7 +3739,7 @@ export function TaskDetailView({
 
 // TaskCoveredByBanner renders the #31238 forward covered-by relation on the Core task detail. It reads the live
 // todo list for the target title; the server also projects covered_by_title when available.
-function TaskCoveredByBanner({ taskId, manager, onOpen }: { taskId: string; manager?: string; onOpen: (id: string) => void }) {
+function TaskCoveredByBanner({ taskId, onOpen }: { taskId: string; onOpen: (id: string) => void }) {
   const todos = useStore((s) => s.todos);
   const todo = todos.find((item) => item.id === taskId);
   const targetId = todo?.covered_by;
