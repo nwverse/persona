@@ -109,10 +109,10 @@ func checkedWebShellDirs(m *Manifest, root string) ([]string, error) {
 	return dirs, nil
 }
 
-func scanUndeclaredWebAssets(ctx context.Context, m *Manifest, root string, shells []string, sealed webBundleSnapshots) error {
-	declared := make(map[string]bool, len(sealed))
-	for id, page := range sealed {
-		declared["web/"+string(page.Tier())+"/"+id] = true
+func scanUndeclaredWebAssets(ctx context.Context, m *Manifest, root string, shells []string) error {
+	declared := make(map[string]bool)
+	for _, item := range m.WebBundleItems() {
+		declared[item.WebBundleDir()] = true
 	}
 	var backend string
 	if m.Runtime.IsDeno() {

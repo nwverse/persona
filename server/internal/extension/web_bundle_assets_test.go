@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -96,9 +98,85 @@ func TestWebBundlePageBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := json.Unmarshal(raw, new(WebBundleSpec)); (err == nil) != valid {
+		if _, err := Parse([]byte(webTestManifest("1.0.0", webUIItem("nav_page", string(raw)), false))); (err == nil) != valid {
 			t.Fatalf("combined page budget: %v, want valid=%t", err, valid)
 		}
 		files[1].Bytes++
+	}
+}
+
+func TestInstalledWebBundleLimits(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		entryBytes int
+		scripts    int
+	}{
+		{"large file", wire.WebBundleFileBytesMost + 1, 0},
+		{"many files", 1, wire.WebBundleFilesMost},
+		{"combined size", wire.WebBundlePageBytesMost, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry, store, _ := newTestRegistry(t)
+			row := Record{ID: "example-web", Version: "1.0.0", Source: SourceInstalled, Enabled: true}
+			root := registry.installedDir(row.ID, row.Version)
+			var files []string
+			add := func(name, body string) {
+				writeWebTestFile(t, root, "web/static/page/"+name, body)
+				files = append(files, webFileDeclaration(name, body))
+			}
+			add("index.html", strings.Repeat("a", test.entryBytes))
+			for index := range test.scripts {
+				add(fmt.Sprintf("scripts/%03d.js", index), "0")
+			}
+			writeWebTestFile(t, root, "web/static/other/index.html", "ok")
+			items := fmt.Sprintf(`{"id":"page","placement":"nav_page","title":"Page","fallback_ui":"details","web_bundle":%s},
+				{"id":"details","placement":"extension_page","title":"Details"},
+				{"id":"other","placement":"nav_page","title":"Other","web_bundle":%s}`,
+				webBundleDeclaration("static", "index.html", strings.Join(files, ",")),
+				webBundleDeclaration("static", "index.html", webFileDeclaration("index.html", "ok")))
+			row.Manifest = []byte(webTestManifest(row.Version, items, true))
+			writeWebTestFile(t, root, ManifestFile, string(row.Manifest))
+			if err := os.Chmod(writeWebTestFile(t, root, "example", "#!/bin/sh\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			store.rows[row.ID] = row
+			if err := registry.Load(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			loaded := registry.Snapshot(row.ID)
+			if loaded == nil {
+				t.Fatal("registry dropped the installed extension")
+			}
+			if loaded.Problem != "" || !slices.Equal(loaded.Manifest.Items("ui"), []string{"page", "details", "other"}) {
+				t.Fatalf("legacy page broke unrelated contributions: %s", loaded.Problem)
+			}
+			if loaded.ActiveWebBundle("page") != nil || loaded.ActiveWebBundle("other") == nil || len(loaded.Warnings) == 0 {
+				t.Fatalf("expected only the over-budget page to be unavailable: %v", loaded.Warnings)
+			}
+			pages := loaded.Manifest.UIs()
+			if fallback, ok := loaded.Manifest.DeclarativeUIFor(pages, pages[0], "web"); !ok || fallback.ID != "details" {
+				t.Fatal("lost the declared fallback page")
+			}
+			_, err := sealWebBundle(t.Context(), root, pages[0])
+			requireWebError(t, err, "page_limit", "web/static/page")
+			if _, err := verifyWebPackage(t.Context(), loaded.Full, root, registry.platform); err == nil {
+				t.Fatal("package verification accepted an over-budget page")
+			}
+			if _, err := Parse(row.Manifest); err == nil {
+				t.Fatal("admitted legacy manifest as a new package")
+			}
+			if _, err := registry.Preview(t.Context(), root, row.ID); err == nil || !strings.Contains(err.Error(), "web/static/page") {
+				t.Fatalf("expected a page limit failure at preview, got %v", err)
+			}
+			for _, enabled := range []bool{false, true} {
+				if err := registry.SetEnabled(t.Context(), row.ID, enabled, "test"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reenabled := registry.Snapshot(row.ID)
+			if reenabled.ActiveWebBundle("page") != nil || reenabled.ActiveWebBundle("other") == nil {
+				t.Fatal("re-enabling changed the set of eligible pages")
+			}
+		})
 	}
 }
