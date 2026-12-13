@@ -398,9 +398,7 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 			if info.HistoryFill != "" {
 				st.HistoryFill = info.HistoryFill
 			}
-			if status.RequeueDeferred {
-				st.RequeueDeferred = false
-			}
+			st.acknowledgeRequeue(status)
 		}); err != nil {
 			return failed(ctx, "state_save_failed", err)
 		}
@@ -487,7 +485,8 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 	// chats separately until that step has committed its own cursor and yielded.
 	var pending []historyWork
 	d.pollDeferred = func(ctx context.Context) (bool, error) {
-		if !d.status(name).RequeueDeferred {
+		observed := d.status(name)
+		if !observed.RequeueDeferred {
 			return false, nil
 		}
 		if err := d.gate(ctx); err != nil {
@@ -510,7 +509,7 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 		if err := d.gate(ctx); err != nil {
 			return false, err
 		}
-		if err := updateStatus(d.data, name, func(st *SourceStatus) { st.RequeueDeferred = false }); err != nil {
+		if err := updateStatus(d.data, name, func(st *SourceStatus) { st.acknowledgeRequeue(observed) }); err != nil {
 			return false, failed(ctx, "state_save_failed", err)
 		}
 		return len(pending) > 0, nil

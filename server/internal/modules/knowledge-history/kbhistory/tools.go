@@ -558,19 +558,19 @@ func (s *Tools) historyResume(ctx context.Context, l i18n.Lang, e *kb.Engine, sr
 		switch {
 		case errors.Is(lerr, errHistoryLocked), errors.Is(lerr, errHistoryLeased):
 			requeuePending = true
-			if err := updateStatus(data, src.Name, func(st *SourceStatus) { st.RequeueDeferred = true }); err != nil {
+			if err := updateStatus(data, src.Name, (*SourceStatus).requestRequeue); err != nil {
 				return "", err
 			}
 		case lerr != nil:
 			return "", lerr
 		default:
-			pending := ReadStatus(data)[src.Name].RequeueDeferred
+			observed := ReadStatus(data)[src.Name]
 			_ = lock.beat(now, src.Name)
 			func() {
 				defer lock.release()
 				requeued, err = requeueDeferredChats(e, src.Name, *p, sel, ret, now)
-				if err == nil && pending {
-					err = updateStatus(data, src.Name, func(st *SourceStatus) { st.RequeueDeferred = false })
+				if err == nil && observed.RequeueDeferred {
+					err = updateStatus(data, src.Name, func(st *SourceStatus) { st.acknowledgeRequeue(observed) })
 				}
 			}()
 			if err != nil {
@@ -640,6 +640,9 @@ func releaseDeferredChats(ctx context.Context, e *kb.Engine, source string, p Pl
 		}
 		if !ok || st.State != kb.HistoryDeferred || !Covers(st.Plan, r.need) {
 			continue
+		}
+		if !d.matchesCheckpoint(st, r.chat) {
+			return released, errCheckpointOwner
 		}
 		releaseDeferred(&st)
 		st.UpdatedAt = now

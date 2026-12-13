@@ -2,6 +2,7 @@ package kbhistory
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -417,5 +418,56 @@ func TestHistoryLiveRequeue(t *testing.T) {
 				t.Fatalf("incomplete live release %+v calls %v", st, src.calls)
 			}
 		})
+	}
+}
+
+func TestHistoryRequeueAcknowledgesOnlyObservedRequest(t *testing.T) {
+	var st SourceStatus
+	st.requestRequeue()
+	observed := st
+	st.requestRequeue()
+	st.acknowledgeRequeue(observed)
+	if !st.RequeueDeferred {
+		t.Fatal("acknowledged a request received during the scan")
+	}
+	st.acknowledgeRequeue(st)
+	if st.RequeueDeferred {
+		t.Fatal("current request was not consumed")
+	}
+}
+
+func TestHistoryLiveRequeueRetainsRequestOnCheckpointFailure(t *testing.T) {
+	ht, src := deferredHistory(t)
+	src.chats = append(src.chats, connectorwire.HistoryChat{ID: "b", Kind: "dm"})
+	src.convs["b"] = historyConv("b", 5, recentStart(5, time.Minute), time.Minute)
+	ht.plan(true, nil)
+	path := StatePathFor(ht.data, kb.ChatID(testSource, "a"))
+	src.hook = func(_ int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		requestLiveRequeue(t, ht)
+		if err := os.Rename(path, path+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return connectorwire.HistoryPage{}, nil, false
+	}
+	ht.run()
+	if st := ht.d.status(testSource); !st.RequeueDeferred || st.State != "stopped" {
+		t.Fatalf("lost failed release: %+v", st)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveStop(ht.data); err != nil {
+		t.Fatal(err)
+	}
+	src.hook = nil
+	ht.run()
+	if st := ht.d.status(testSource); st.RequeueDeferred || st.State != "done" || st.Written != 65 {
+		t.Fatalf("failed to recover: %+v", st)
 	}
 }
