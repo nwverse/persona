@@ -70,9 +70,7 @@ func (rec *briefingRecorder) NotStarted(_ context.Context, _ Task, _ ScheduleRun
 	rec.retries = append(rec.retries, retry)
 }
 
-func (*briefingRecorder) BooksQuiet(time.Time) bool                           { return false }
-func (*briefingRecorder) SourcesQuiet(context.Context, time.Time) bool        { return false }
-func (*briefingRecorder) AgentsQuiet(context.Context, string, time.Time) bool { return false }
+func (*briefingRecorder) InputsQuiet(context.Context, Task, time.Time) bool { return false }
 
 func TestBriefingScheduledTrigger(t *testing.T) {
 	for _, test := range []struct {

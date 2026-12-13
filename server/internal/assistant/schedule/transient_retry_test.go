@@ -230,7 +230,7 @@ func (h *transientTestHost) OwnerHold(time.Time) func(Task, time.Time) time.Dura
 }
 func (h *transientTestHost) Models() *models.Component                    { return h.models }
 func (h *transientTestHost) DefaultPermissionMode(context.Context) string { return "default" }
-func (h *transientTestHost) KbReady(context.Context) bool                 { return false }
+func (h *transientTestHost) TaskKnowledge(context.Context) (string, bool) { return "", false }
 func (h *transientTestHost) IsStopping() bool                             { return h.stopping.Load() }
 func (h *transientTestHost) StoreInstalled() bool                         { return true }
 func (h *transientTestHost) SnapshotOld()                                 {}

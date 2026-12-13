@@ -9,7 +9,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -144,8 +144,6 @@ func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine stri
 
 func (h scheduleHost) IsStopping() bool { return h.s.isStopping() }
 
-func (h scheduleHost) KbReady(ctx context.Context) bool { return h.s.kbReady(ctx) }
-
 func (h scheduleHost) KeepNoticeLater(to string, src string, title string, text string) (int, bool) {
 	return h.s.keepNoticeLater(to, src, title, text)
 }
@@ -157,8 +155,6 @@ func (h scheduleHost) KeepTrainingChat(ctx context.Context, day string, ref Sess
 func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
 	return h.s.workouts().KeepReceipt(ctx, t)
 }
-
-func (h scheduleHost) Knowledge() *knowledge.Component { return h.s.knowledge }
 
 func (h scheduleHost) KnownMain(ctx context.Context) (string, bool) { return h.s.knownMain(ctx) }
 
@@ -287,7 +283,6 @@ func (h scheduleHost) SendModel(ctx context.Context, machine string, sid string,
 func (h scheduleHost) SettingsMachineID(ctx context.Context) string {
 	return h.s.settingsMachineID(ctx)
 }
-func (h scheduleHost) SettingsMain(ctx context.Context) string { return h.s.settings(ctx).Main }
 
 func (h scheduleHost) SignalScheduledTodoSaveFailed(task schedule.Task, run schedule.ScheduleRun, detail string) {
 	h.s.signalScheduledTodoSaveFailed(task, run, detail)
@@ -314,6 +309,13 @@ func (h scheduleHost) StartTaskConversation(ctx context.Context, t schedule.Task
 }
 
 func (h scheduleHost) StoreInstalled() bool { return h.s.storeInstalled() }
+
+func (h scheduleHost) TaskKnowledge(ctx context.Context) (string, bool) {
+	if !h.s.kbReady(ctx) {
+		return "", false
+	}
+	return h.s.knowledge.Dir(), true
+}
 
 func (h scheduleHost) TaskOwnOrigin(ctx context.Context, t schedule.Task) bool {
 	return h.s.taskOwnOrigin(ctx, t)
@@ -691,20 +693,42 @@ func (hook scheduleBriefing) Prepare(ctx context.Context, task *schedule.Task, a
 	return hook.s.prepareRoutineFacts(ctx, task, at, skip)
 }
 
-func (hook scheduleBriefing) BooksQuiet(since time.Time) bool {
+func (hook scheduleBriefing) InputsQuiet(ctx context.Context, task schedule.Task, at time.Time) bool {
 	service := hook.s
 	service.accept.mu.Lock()
 	loaded := service.accept.loaded
 	service.accept.mu.Unlock()
-	return loaded && service.todosLoaded() && service.inboxBookLoaded() && !service.inboxHasBriefingUpdates(since)
+	if !loaded || !service.todosLoaded() || !service.inboxBookLoaded() || service.inboxHasBriefingUpdates(at.Add(-24*time.Hour)) {
+		return false
+	}
+	if !briefingadapt.ExternalInputsAbsent(ctx, service.appCall) {
+		return false
+	}
+	alerts, err := service.readSourceSyncFacts(ctx, at, service.botLang(ctx), true)
+	if err != nil || len(alerts) != 0 {
+		return false
+	}
+	if task.ID == "evening" && service.kbReady(ctx) {
+		if _, err := service.knowledge.Get(ctx); err != nil {
+			return false
+		}
+	}
+	if task.RunSessionID != "" && service.schedule().SessionBusy(ctx, task.RunMachineID, task.RunSessionID) {
+		return false
+	}
+	devices := service.devices(ctx)
+	if len(devices) == 0 {
+		return false
+	}
+	for _, device := range devices {
+		if !hook.agentsQuiet(ctx, device.ID, at) {
+			return false
+		}
+	}
+	return ctx.Err() == nil
 }
 
-func (hook scheduleBriefing) SourcesQuiet(ctx context.Context, at time.Time) bool {
-	alerts, err := hook.s.readSourceSyncFacts(ctx, at, hook.s.botLang(ctx), true)
-	return err == nil && len(alerts) == 0
-}
-
-func (hook scheduleBriefing) AgentsQuiet(ctx context.Context, machine string, at time.Time) bool {
+func (hook scheduleBriefing) agentsQuiet(ctx context.Context, machine string, at time.Time) bool {
 	list, muted, err := hook.s.sessionsMuted(ctx, machine)
 	if err != nil {
 		return false

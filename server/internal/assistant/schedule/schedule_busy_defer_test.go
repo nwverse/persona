@@ -123,14 +123,14 @@ func (h *busyScheduleHost) Models() *models.Component { return h.models }
 func (h *busyScheduleHost) DefaultPermissionMode(context.Context) string {
 	return "default"
 }
-func (h *busyScheduleHost) KbReady(context.Context) bool         { return false }
-func (h *busyScheduleHost) IsStopping() bool                     { return false }
-func (h *busyScheduleHost) StoreInstalled() bool                 { return true }
-func (h *busyScheduleHost) SnapshotOld()                         {}
-func (h *busyScheduleHost) PublishSessions(string)               {}
-func (h *busyScheduleHost) NoteReportTurn(string)                {}
-func (h *busyScheduleHost) NoteAsked(string)                     {}
-func (h *busyScheduleHost) ClearConversationOriginDevice(string) {}
+func (h *busyScheduleHost) TaskKnowledge(context.Context) (string, bool) { return "", false }
+func (h *busyScheduleHost) IsStopping() bool                             { return false }
+func (h *busyScheduleHost) StoreInstalled() bool                         { return true }
+func (h *busyScheduleHost) SnapshotOld()                                 {}
+func (h *busyScheduleHost) PublishSessions(string)                       {}
+func (h *busyScheduleHost) NoteReportTurn(string)                        {}
+func (h *busyScheduleHost) NoteAsked(string)                             {}
+func (h *busyScheduleHost) ClearConversationOriginDevice(string)         {}
 func (h *busyScheduleHost) DirectionClearInProgress(context.Context, string, string) bool {
 	return false
 }

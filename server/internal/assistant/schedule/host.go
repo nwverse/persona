@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
@@ -81,17 +80,12 @@ type Host interface {
 	IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool
 	// IsStopping is Service.isStopping (7 uses).
 	IsStopping() bool
-	// KbReady is Service.kbReady (2 uses).
-	KbReady(ctx context.Context) bool
 	// KeepNoticeLater is Service.keepNoticeLater (2 uses).
 	KeepNoticeLater(to string, src string, title string, text string) (int, bool)
 	// KeepTrainingChat is Tell Health's KeepTrainingChat (assistant/healthtell).
 	KeepTrainingChat(ctx context.Context, day string, ref assistantwire.SessionRef, replace bool)
 	// KeepWorkoutReceipt is the workout uploads' KeepReceipt (assistant/workouts) (2 uses).
 	KeepWorkoutReceipt(ctx context.Context, t Task) error
-	// Knowledge is the knowledge component itself, Service.knowledge (2 uses): a task's knowledge-base hint names its
-	// Dir, and the evening briefing's preflight checks that Get answers.
-	Knowledge() *knowledge.Component
 	// KnownMain is Service.knownMain (4 uses).
 	KnownMain(ctx context.Context) (string, bool)
 	// LastTurnItems is Service.lastTurnItems (4 uses).
@@ -155,8 +149,6 @@ type Host interface {
 	SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
 	// SettingsMachineID is Service.settingsMachineID (6 uses).
 	SettingsMachineID(ctx context.Context) string
-	// SettingsMain is Service.settings(ctx).Main with settingsLastGood fallback (1 use).
-	SettingsMain(ctx context.Context) string
 	// SignalScheduledTodoSaveFailed is Service.signalScheduledTodoSaveFailed (1 uses).
 	SignalScheduledTodoSaveFailed(task Task, run ScheduleRun, detail string)
 	// SkillCatalogFor is Service.skillCatalogFor (1 uses).
@@ -173,6 +165,7 @@ type Host interface {
 	StartTaskConversation(ctx context.Context, t Task, text string, ex TaskExecution, newSessionID string) (proto.Session, error)
 	// StoreInstalled is Service.storeInstalled (1 uses).
 	StoreInstalled() bool
+	TaskKnowledge(ctx context.Context) (dir string, enabled bool)
 	// TaskOwnOrigin is Service.taskOwnOrigin (1 uses).
 	TaskOwnOrigin(ctx context.Context, t Task) bool
 	// TitleFixed is Service.titleFixed (1 uses).
