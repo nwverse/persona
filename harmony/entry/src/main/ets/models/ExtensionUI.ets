@@ -8,6 +8,8 @@ import { segment } from './HubRepository';
 import { Wire } from './Wire';
 import { tr } from '../design/Strings';
 import type { ExtensionPresentation } from '../core/ExtensionPresentation';
+import type { ExtensionConversationHost, ExtensionConversationOrigin } from '../core/ExtensionConversation';
+import { validConversationOrigin } from '../core/ExtensionConversation';
 import { HARMONY_VIEW_UI_VERSION } from '../core/SurfaceStream';
 import { ViewDataModelStore } from '../core/ViewExpr';
 import {
@@ -186,6 +188,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
   private legacyActionOwner: ExtensionUIConfirmation | undefined;
   private callbackLink: (address: string) => void = (_address: string): void => {};
   private callbackNavigate: ((effect: ExtensionUINavigationEffect) => void) | undefined = undefined;
+  private conversationHost: ExtensionConversationHost | undefined;
   private stack: ExtensionUIPageState[] = [];
   private active: boolean = false;
   private disposed: boolean = false;
@@ -214,10 +217,12 @@ export class ExtensionUIModel implements ExtensionPresentation {
   private lineResultPath: string = '';
 
   bind(client: ClientModel, extensionId: string, uiId: string, context: ExtensionViewRecord = {}, initialView?: ExtensionViewRecord,
-    compact: boolean = false, onLink: (address: string) => void = (_address: string): void => {}, visible: boolean = true, initialState: string = '', inboxSources: boolean = false, healthIntake: boolean = false): void {
+    compact: boolean = false, onLink: (address: string) => void = (_address: string): void => {}, visible: boolean = true, initialState: string = '', inboxSources: boolean = false, healthIntake: boolean = false,
+    conversationHost?: ExtensionConversationHost): void {
     const reserved = inboxSources && extensionId === subscriptionsPageId && uiId === subscriptionsPageUI;
     const health = healthIntake && extensionId === healthIntakePageId && uiId === 'pages';
-    if (this.subscriptionsPage === reserved && this.healthIntakePage === health && this.client === client && this.extensionId === extensionId && this.rootUI === uiId && this.profileId === client.profile.id && this.managerId === client.profile.manager) {
+    if (this.subscriptionsPage === reserved && this.healthIntakePage === health && this.client === client && this.extensionId === extensionId && this.rootUI === uiId &&
+      this.profileId === client.profile.id && this.managerId === client.profile.manager && this.scope === client.scope() && this.compact === compact && this.conversationHost === conversationHost) {
       this.callbackLink = onLink;
       const nextContext = cloneRecord(context);
       if (JSON.stringify(nextContext) !== JSON.stringify(this.baseContext) || this.initialRouteState !== initialState) {
@@ -239,6 +244,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
       return;
     }
     this.dispose();
+    this.conversationHost = conversationHost;
     this.client = client; this.subscriptionsPage = reserved; this.healthIntakePage = health; this.extensionId = extensionId; this.rootUI = uiId; this.compact = compact;
     this.baseContext = cloneRecord(context); this.initialRouteState = initialState; this.callbackLink = onLink; this.profileId = client.profile.id; this.managerId = client.profile.manager;
     this.generation = client.connectionGeneration(); this.scope = client.scope(); this.active = visible; this.disposed = false;
@@ -272,8 +278,23 @@ export class ExtensionUIModel implements ExtensionPresentation {
   static readonly ASSISTANT_CARD_UI_VERSION: number = HARMONY_VIEW_UI_VERSION;
   static readonly STREAM_UI_VERSION: number = HARMONY_VIEW_UI_VERSION;
   static readonly STREAM_PROTOCOL_V2: number = 2;
+  private conversationOrigin(): ExtensionConversationOrigin | undefined {
+    const host = this.conversationHost;
+    if (!host || this.compact || this.subscriptionsPage || this.healthIntakePage || !this.active || !this.ownerCurrent() || !this.client?.connected) return undefined;
+    const origin: ExtensionConversationOrigin = { profileId: this.profileId, managerId: this.managerId, extensionId: this.extensionId, uiId: this.currentUI() };
+    return validConversationOrigin(origin) && host.available(origin) ? origin : undefined;
+  }
+  private requestContext(): ExtensionViewRecord {
+    const context: ExtensionViewRecord = {};
+    for (const key of Object.keys(this.baseContext)) {
+      if (key !== 'stream' && key !== 'conversation_presentations') context[key] = this.baseContext[key];
+    }
+    context['ui_version'] = HARMONY_VIEW_UI_VERSION;
+    if (this.conversationHost && this.conversationOrigin()) context['conversation_presentations'] = [this.conversationHost.presentation];
+    return context;
+  }
   private contextForStream(): ExtensionViewRecord {
-    const context = cloneRecord(this.baseContext); context['ui_version'] = ExtensionUIModel.STREAM_UI_VERSION;
+    const context = this.requestContext();
     const stream: ExtensionViewRecord = { protocol: 1, components: ExtensionUIModel.streamComponents() };
     context['stream'] = stream;
     return context;
@@ -296,9 +317,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
     };
   }
   private contextForLegacy(): ExtensionViewRecord {
-    const context: ExtensionViewRecord = {};
-    for (const key of Object.keys(this.baseContext)) if (key !== 'stream') context[key] = this.baseContext[key];
-    context['ui_version'] = HARMONY_VIEW_UI_VERSION;
+    const context = this.requestContext();
     context['unsupported'] = Array.from(new Set<string>(Wire.strings(context, 'unsupported').concat(['scene', 'map'])));
     return context;
   }
