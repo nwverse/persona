@@ -49,7 +49,7 @@ export interface StarterStart {
  *  noting it or moving the page is reported, never shown as a failed start. */
 export async function startFromStarter({ out, wanted, main, assistant, serviceTier, retry, starting, chosen, from, failed }: StarterStart): Promise<Session | null> {
   if (!wanted()) return null;
-  let request: { body: Record<string, unknown>; headers: HeadersInit; launcher: string | undefined; route: boolean };
+  let request: { body: Record<string, unknown>; headers: ReturnType<typeof ownerHeaders>; launcher: string | undefined; route: boolean };
   try {
     // what the model pill picked for this new chat (#5033): launcher, model, effort and native speed stay independent
     const selected = pickedLauncher(NEW_CONVERSATION);
