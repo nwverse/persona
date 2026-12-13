@@ -924,6 +924,7 @@ export function LegacyExtensionUI({
   // last value back and says why. A redraw meanwhile (invalidate, refresh) keeps the user's value until its own answer.
   const sendControl = async (c: UIRowControl, value: string) => {
     const selected = ++selection.current;
+    const returnTarget = captureReturnTarget();
     const entry: { timer: ReturnType<typeof setTimeout>; queued?: { c: UIRowControl; value: string } } = {
       timer: setTimeout(() => {
         if (mountedRef.current && flight.current.get(c.name) === entry) setSlow((x) => ({ ...x, [c.name]: true }));
@@ -956,7 +957,7 @@ export function LegacyExtensionUI({
     if (r.items) patchItems(r.items);
     if (applied && !entry.queued) setControls((x) => without(x, c.name));
     if (r.toast) toast(r.toast, "ok");
-    if (r.conversation) openConversation?.(r.conversation);
+    if (r.conversation) openConversation?.(r.conversation, returnTarget);
     if (r.url) openLink(r.url, undefined, linkManager);
     if (r.push) push(r.push);
     if (r.pop) pop();
