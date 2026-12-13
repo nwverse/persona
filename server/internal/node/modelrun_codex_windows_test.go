@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	toml "github.com/pelletier/go-toml/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/pelletier/go-toml/v2"
 )
 
 func TestModelRunCodexWindowsScript(t *testing.T) {
@@ -21,7 +21,8 @@ func TestModelRunCodexWindowsScript(t *testing.T) {
 	t.Setenv("PERSONA_PWSH_TEST_MODE", "codex")
 	t.Setenv("PERSONA_PWSH_TEST_RECORD", record)
 	wrapper := filepath.Join(filepath.Dir(program), "modelrun_fixture.ps1")
-	if err := os.WriteFile(wrapper, []byte("& "+powerShellQuote(program)+" @args\nexit $LASTEXITCODE\n"), 0o600); err != nil {
+	script := "Copy-Item -LiteralPath (Join-Path $env:CODEX_HOME 'config.toml') -Destination " + powerShellQuote(record+".toml") + "\n& " + powerShellQuote(program) + " @args\nexit $LASTEXITCODE\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", filepath.Dir(program))
@@ -49,15 +50,16 @@ func TestModelRunCodexWindowsScript(t *testing.T) {
 	if got.Cwd != dir || got.Input != "prompt bytes 中文" || !strings.Contains(got.Source, `"role":"background"`) {
 		t.Fatal(string(raw))
 	}
-	for i, arg := range got.Args {
-		if arg == "-c" && i+1 < len(got.Args) && strings.HasPrefix(got.Args[i+1], "model_instructions_file=") {
-			var cfg struct {
-				Path string `toml:"model_instructions_file"`
-			}
-			if err := toml.Unmarshal([]byte(got.Args[i+1]), &cfg); err != nil || cfg.Path != filepath.Join(dir, "system.md") {
-				t.Fatalf("%v %v", cfg, err)
-			}
-		}
+	checkCodexExecArgs(t, got.Args)
+	var cfg struct {
+		Path string `toml:"model_instructions_file"`
+	}
+	config, err := os.ReadFile(record + ".toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := toml.Unmarshal(config, &cfg); err != nil || cfg.Path != filepath.Join(dir, "system.md") {
+		t.Fatalf("%v %v", cfg, err)
 	}
 }
 
