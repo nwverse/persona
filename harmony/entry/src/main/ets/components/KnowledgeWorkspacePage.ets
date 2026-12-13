@@ -1,3 +1,5 @@
+import { MeetingAttendanceRow } from './MeetingAttendanceRow';
+import { ProjectMemoryCard } from './MemoryDreamingCard';
 import { phoneWhenText } from '../core/PhoneDate';
 import { isMeaningfulTime } from '../core/TimeRule';
 import { MinutesWaitResult, resolveMinutesWait } from '../core/MinutesWait';
@@ -1586,6 +1588,9 @@ export struct KnowledgeWorkspacePage {
   private openFacts():void { this.facts.begin(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned')); }
 
   @Builder entryEvidence() {
+    if (this.visible && this.row?.path === 'projects' && this.workspace.selected.id === this.row.id && !this.model.demo) {
+      ProjectMemoryCard({ model: this.model, project: this.row })
+    }
     if (this.workspace.agents.length) {
       Column({ space: Tokens.gap }) {
         PersonaSectionLabel({ text: tr('knowledge_project_agents') })
@@ -3078,6 +3083,13 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder recordingMetaSection() {
+    // A fast detail reply can arrive in the same render pass as the previous recording's teardown.
+    ForEach([this.workspace.selected.key()], (_key: string) => {
+      this.recordingMetaRows()
+    }, (key: string) => key)
+  }
+
+  @Builder recordingMetaRows() {
     if (this.activeRecordingMeta()) {
       Column({ space: Tokens.spaceS }) {
         PersonaSectionLabel({ text: tr('recording_meta_section') })
@@ -3141,6 +3153,10 @@ export struct KnowledgeWorkspacePage {
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
+          }
+          if (this.activeRecordingMeta()!.deviceLabelKey === 'supervision_device_lark') {
+            MeetingAttendanceRow({ model: this.model, recording: this.workspace.selected, detail: this.workspace.detail,
+              visible: this.visible })
           }
         }
         .width('100%')

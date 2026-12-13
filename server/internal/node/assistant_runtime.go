@@ -94,6 +94,28 @@ func (b *runtimeRegistry) discoveredAgyAssistant() *runtimeConn {
 	return h
 }
 
+// canResumeAgy asks the owning companion to load the session without sending input.
+// An unsupported check or a generic success without the session receipt requires a handoff.
+func (n *Node) canResumeAgy(ctx context.Context, h *runtimeConn, launcher, id string) bool {
+	if h == nil || h.remoteAgent() || h.isDaemon() || !n.runtimes.owns(h, id) {
+		return false
+	}
+	channel, err := n.agyChannelForRuntime(ctx, h, launcher)
+	if err != nil {
+		return false
+	}
+	params := map[string]any{"session_id": id}
+	if channel != nil {
+		params["channel"] = channel
+	}
+	var result struct {
+		Loaded string `json:"loaded_session"`
+	}
+	check, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return h.peer.Call(check, "session.check_resume", params, &result) == nil && result.Loaded == id
+}
+
 // runtimeAssistant: id is an assistant conversation a runtime runs.
 func (n *Node) runtimeAssistant(id string) bool { return n.runtimeAssistantIn(id, nil) }
 
@@ -357,6 +379,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		style = st.StyleInstructions // a new card never refuses a send: it goes with the first message once idle
 	}
 	system := joinInstructionRemainderAndPolicy(policy, style)
+	// A runtime that rotates (caps.supervision_policy_rotates) starts a new native session for this input when the
+	// text it is sent differs from the text the conversation runs on: the runtime compares the same two strings.
+	rotates := runtimePolicyRotates(h.supervisionPolicyRotates(), supportsPolicy && !isGuest && id != "" && known, system,
+		joinInstructionRemainderAndPolicy(st.SupervisionInstructions, st.StyleInstructions))
 	startedNew := id == ""
 	originChanged := !isGuest && !startedNew && ((known && assistantOriginToolPolicy(st.Origin) != assistantOriginToolPolicy(origin)) || (!known && origin == originInbox))
 	if originChanged {
@@ -443,6 +469,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	if agyChannel != nil {
 		turn["channel"] = agyChannel
+	} else if isAgy && !startedNew && st.Launcher != launcher {
+		// Omitting the channel keeps a warm worker on its previous account.
+		turn["native_channel"] = true
 	}
 	if pickedModel != "" {
 		turn["model"] = pickedModel
@@ -747,6 +776,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	command := runtimeCommandOnly(text, len(images)) && !st.AwaitingFirstMessage && !workflow
+	if rotates {
+		// The new native session has none of the conversation: this input carries the full context and the
+		// compaction recovery, as the first input after a compaction does.
+		n.logf("assistant %s: the runtime starts a new session for its changed supervision policy: the message carries the full context", short(id))
+		n.contextCompacted(id)
+	}
 	live, commit := "", func() {}
 	if !command {
 		if !public {
@@ -926,6 +961,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	finishAgy(err, false)
+	if err == nil && !rotates && runtimeAnswerFlag(said, "context_reset") {
+		// The runtime started a new session although the node expected none (its record of the policy differed): the
+		// next input carries everything again, so nothing the model needs stays lost.
+		n.logf("assistant %s: the runtime reported a new session the node did not expect: the next message carries the full context", short(id))
+		n.contextCompacted(id)
+	}
 	if sent, _ := params["mode"].(string); err == nil && !isGuest && sent != "" {
 		n.setRuntimeModeAck(id, h, runtimeSettledMode(said, sent)) // the mode the runtime took this turn in (#25843)
 	}
@@ -1481,4 +1522,12 @@ func fileExists(p string) bool {
 func transcriptFileExistsIn(p string, pass *codexListPass) bool {
 	isDir, err := pass.pathPresence(p)
 	return err == nil && !isDir
+}
+
+// runtimePolicyRotates is the node's half of the rotation rule (spec/fixtures/runtime-policy-rotation): a rotating
+// runtime that carries this input's policy starts a new native session when the text it is sent (sending: policy and
+// style card joined) differs from the text the conversation runs on (running). The OpenCode companion's
+// rotationNeeded compares the same two strings.
+func runtimePolicyRotates(rotating, carriesPolicy bool, sending, running string) bool {
+	return rotating && carriesPolicy && sending != running
 }

@@ -10,7 +10,7 @@ import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_
 import { BASE } from "./base";
 import { todoReadsChanged } from "./todo-read-changes";
 import { mainConversationMachine, clearMemoryPages, discardFeedCache, feedCacheScope, readFeedCache } from "./feed-cache";
-import { clearAssistantSnapshot, readAssistantSnapshot, writeAssistantSnapshot } from "./assistant-snapshot";
+import { clearAssistantSnapshot, filterOrdinaryPins, normalizeConversationPins, readAssistantSnapshot, writeAssistantSnapshot } from "./assistant-snapshot";
 import { trackDefaultAssistantRead } from "./dictation-config";
 import { useRef, useSyncExternalStore } from "react";
 import { AGENTS_PAGE_COUNTS_FEATURE, agentsChanged, refreshAgentPrefs, refreshAgentSessionsOnHello, resetAgents, setAgentListMode, setPersonalPageCounts } from "./agents";
@@ -24,7 +24,7 @@ import { applySessionDelta, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSna
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_VERSION, errorText, getToken, isTemporaryViewSession, notifyUnauthorized, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath } from "./api";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
 import { currentLanguage, t } from "../i18n";
@@ -80,6 +80,12 @@ export interface State {
   /** What is behind `conn` once it dropped: since when, the next try, a restart, the network (lib/connection.ts). */
   link: ConnLink;
   version: string;
+  /** Hub protocol contract decoded from hello (0 when omitted by an older Hub). */
+  hubProtocol: number;
+  minClientProtocol: number;
+  minAppBuild: number;
+  /** Set when Hub admission rejects this tab with app_too_old or hub_too_old. */
+  compatIssue: ClientCompatRefusal | null;
   /** What the hub can do (hello `features`): terminal_stream, terminal_control… */
   features: string[];
   /** Whether the hub's push grading switch is enabled (`hello.push_grading` / `push_grading` event). */
@@ -197,6 +203,10 @@ let state: State = {
   conn: "connecting",
   link: { ...NO_LINK, networkUp: networkUp() },
   version: "",
+  hubProtocol: 0,
+  minClientProtocol: 0,
+  minAppBuild: 0,
+  compatIssue: null,
   features: [],
   pushGrading: false,
   readOnlySession: isTemporaryViewSession(),
@@ -724,8 +734,10 @@ export function useStore<T>(select: (s: State) => T): T {
 }
 
 /** A restored display snapshot cannot authorize an assistant-scoped feature read. */
-export function liveAssistantProfile(): AssistantInfo | null {
-  return restoredAssistant ? null : state.assistant;
+export function liveAssistantProfile(owner?: string): AssistantInfo | null {
+  if (restoredAssistant) return null;
+  if (owner !== undefined && owner !== shownProfileOwner) return null;
+  return state.assistant;
 }
 
 // The page's Offline (lib/shell.ts unreachable) as one flag, followed from every change of the state whatever is drawn:
@@ -924,7 +936,44 @@ function cancelLinkProbe() {
   prev?.abort();
 }
 
+function nonNegativeInt(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function helloProtocols(msg: Record<string, unknown>) {
+  return {
+    hubProtocol: nonNegativeInt(msg.protocol),
+    minClientProtocol: nonNegativeInt(msg.min_client_protocol),
+    minAppBuild: nonNegativeInt(msg.min_app_build),
+  };
+}
+
+/** Evaluates compatibility from a hello payload (missing optional fields default to 0 for N-1 Hubs). */
+export function evaluateHubCompat(
+  hello: Record<string, unknown>,
+  clientProtocol = CLIENT_PROTOCOL,
+  minHubProtocol = MIN_HUB_PROTOCOL,
+): ClientCompatCode | null {
+  const { hubProtocol, minClientProtocol } = helloProtocols(hello);
+  if (minClientProtocol > 0 && clientProtocol < minClientProtocol) return "app_too_old";
+  if (hubProtocol > 0 && hubProtocol < minHubProtocol) return "hub_too_old";
+  return null;
+}
+
+onClientCompatRefusal((refusal) => {
+  stopped = true;
+  clearTimeout(retryTimer);
+  cancelLinkProbe();
+  if (ws && authenticatedSocket === ws && ws.readyState === WebSocket.OPEN) ws.close();
+  set({
+    compatIssue: refusal,
+    conn: "offline",
+    link: { ...state.link, nextTry: 0, restarting: false, lastError: refusal.message || state.link.lastError },
+  });
+});
+
 export function send(msg: Record<string, unknown>) {
+  if (isWriteBlockedByCompat()) return;
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
@@ -936,7 +985,7 @@ function sendHello(sock: WebSocket) {
   // the interface language: this connection's text, and the user's language for pushes and the assistant (docs/protocol/i18n.md)
   // and what it can render: MCP forms and links come only to a socket that says so
   // device_id: this browser's (lib/device-id.ts), so the hub pushes nothing to it while a page is open (#7459)
-  sock.send(JSON.stringify({ type: "client_hello", platform: CLIENT_PLATFORM, version: CLIENT_VERSION, instance: clientInstance, features: [...CLIENT_FEATURES, ...helloExtras()], locale: currentLanguage(), device_id: helloDeviceId(), heartbeat: { pong_timeout: CLIENT_PONG_TIMEOUT } }));
+  sock.send(JSON.stringify({ type: "client_hello", platform: CLIENT_PLATFORM, version: CLIENT_VERSION, client_protocol: CLIENT_PROTOCOL, min_hub_protocol: MIN_HUB_PROTOCOL, instance: clientInstance, features: [...CLIENT_FEATURES, ...helloExtras()], locale: currentLanguage(), device_id: helloDeviceId(), heartbeat: { pong_timeout: CLIENT_PONG_TIMEOUT } }));
 }
 
 /** Sets what client_hello declares beyond CLIENT_FEATURES, from the next hello on. */
@@ -950,6 +999,7 @@ export function sayHello() {
 }
 
 export function connect() {
+  if (state.compatIssue) return;
   setCompatibilityFeatures([]);
   const cold = stopped && !state.loaded;
   stopped = false;
@@ -963,7 +1013,7 @@ export function connect() {
   let refreshOnHello = refresh;
   directionTreeAwaitsHello(true); // its hello reads the direction tree: the screens wait for that read
   const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, ...CLIENT_FEATURES.slice(4, 7)]);
-  const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws${query ? `?${query}` : ""}`, wsAuthProtocols(socketToken));
+  const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws?${query}`, wsAuthProtocols(socketToken));
   ws = sock;
   restartNotice = false;
   // an attempt does not move offline back to connecting: the pill stays on one phase while the hub is down instead of
@@ -996,8 +1046,20 @@ export function connect() {
       if (appSocketReady() && sockOwner === credentialOwner()) uiPlacementListeners.forEach((listener) => listener(msg));
       return;
     }
+    if (msg.type === "error" && isCompatCode(msg.code)) {
+      noteClientCompatRefusal(msg.code, typeof msg.error === "string" ? msg.error : "");
+      return;
+    }
     const refreshAfterHello = refreshOnHello;
     if (msg.type === "hello") {
+      const compat = evaluateHubCompat(msg);
+      const diagnostic = !("hub_id" in msg) && !("features" in msg) && "server_version" in msg && "build" in msg
+        && "protocol" in msg && "min_client_protocol" in msg && "min_app_build" in msg;
+      if (compat || diagnostic) {
+        set({ version: String(msg.server_version ?? state.version), ...helloProtocols(msg) });
+        if (compat) noteClientCompatRefusal(compat);
+        return;
+      }
       refreshOnHello = refresh;
       authenticatedSocket = sock;
       refusals = 0;
@@ -1022,7 +1084,11 @@ export function connect() {
     ws = null;
     setCompatibilityFeatures([]);
     socketChanged(false);
-    if (stopped) return;
+    if (ev.code === 1008 && isCompatCode(ev.reason)) {
+      noteClientCompatRefusal(ev.reason);
+      return;
+    }
+    if (stopped || state.compatIssue) return;
     // 4001 is wsCloseReadOnlyExpired: a temporary read-only view link or read-only session ended.
     // Exit immediately instead of spinning reconnect loops against an expired credential.
     if (ev.code === 4001) {
@@ -1222,18 +1288,42 @@ if (typeof window !== "undefined") {
 /** The tree read again: its leaders become the assistant's (a new one not listed yet: the assistant is read again). */
 /** When the socket last opened. */
 let socketOpenedAt = 0;
+/** Monotonic counter bumped whenever a fresh assistant profile or role mutation lands, preventing stale tree reads from overwriting newer roles. */
+let assistantRoleRev = 0;
 
 async function followDirections(changed = false) {
   if (pageOf() !== "") return; // the tree is the default assistant's (docs/protocol/protocol.md)
+  const roleRevBefore = assistantRoleRev;
   const ids = await readDirectionTree(changed, changed ? undefined : socketOpenedAt);
   const a = state.assistant;
   if (!ids || !a) return;
+  const currentLeaders = (a.leaders ?? []).filter((id) => id !== a.main);
+  const differs = JSON.stringify(ids) !== JSON.stringify(currentLeaders);
+  // A newer assistant profile or optimistic role mutation landed while this direction tree read was in flight:
+  // never roll back leaders/pinned_conversations to an older tree snapshot. Reconcile if this came from a push.
+  if (assistantRoleRev !== roleRevBefore) {
+    if (changed && differs) void refreshAssistant({ coalesce: true }).catch(() => {});
+    return;
+  }
   const known = new Set(a.conversations.map((c) => c.session_id));
   for (const s of state.sessions[a.machine_id] ?? []) {
     if (s.assistant && !s.space && !s.archived && sameManager(s.manager, a.manager) && availableConversation(s)) known.add(s.session_id);
   }
-  if (JSON.stringify(ids) !== JSON.stringify((a.leaders ?? []).filter((id) => id !== a.main))) {
-    set({ assistant: { ...a, leaders: ids } });
+  if (differs) {
+    const pinned_conversations = filterOrdinaryPins(a.pinned_conversations, { ...a, leaders: ids });
+    const pinConflict = a.pinned_conversations !== undefined
+      && (pinned_conversations?.length ?? 0) !== a.pinned_conversations.length;
+    set({
+      assistant: {
+        ...a,
+        leaders: ids,
+        ...(pinned_conversations !== undefined ? { pinned_conversations } : {}),
+      },
+    });
+    // On new-protocol managers, reconcile the full role snapshot so leaders and pinned_conversations stay atomic.
+    if (a.conversation_pins_supported && (changed || pinConflict)) {
+      void refreshAssistant({ coalesce: true }).catch(() => {});
+    }
   }
   if (ids.some((id) => !known.has(id) && !isExternalDirection(id))) void refreshAssistant().catch(() => {});
 }
@@ -1299,6 +1389,9 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
         conn: "online",
         link: { ...state.link, nextTry: 0, restarting: false, networkUp: true, lastError: undefined },
         version: String(msg.server_version ?? ""),
+        hubProtocol: nonNegativeInt(msg.protocol),
+        minClientProtocol: nonNegativeInt(msg.min_client_protocol),
+        minAppBuild: nonNegativeInt(msg.min_app_build),
         features: Array.isArray(msg.features) ? (msg.features as string[]) : [],
         pushGrading: msg.push_grading === true,
         readOnlySession: msg.read_only === true || isTemporaryViewSession(),
@@ -1376,8 +1469,11 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       }
       if (typeof msg.manager !== "string" || !msg.manager) break;
       if (!defaultKnown() || fromShownManager(msg)) {
+        keptAssistants.delete(managerHeaderFor("/assistant") ?? "");
         assistantAsked.forget();
         void refreshAssistant({ coalesce: true }).catch(() => {});
+      } else {
+        keptAssistants.delete(msg.manager);
       }
       void refreshTodos({ invalidate: true });
       break;
@@ -1704,10 +1800,20 @@ export function markConversationDeleted(mid: string, sid: string) {
   delete outbox[key(mid, sid)];
   const taskRows = { ...state.taskRows };
   delete taskRows[id];
-  for (const [manager, info] of assistantByManager) assistantByManager.set(manager, { ...info, conversations: info.conversations.filter(availableConversation) });
+  for (const [manager, info] of assistantByManager) {
+    assistantByManager.set(manager, {
+      ...info,
+      conversations: info.conversations.filter(availableConversation),
+      ...(info.pinned_conversations ? { pinned_conversations: info.pinned_conversations.filter((pin) => pin.conversation_id !== sid) } : {}),
+    });
+  }
   send({ type: "unsubscribe", machine_id: mid, session_id: sid });
   sessionListeners.delete(key(mid, sid));
-  set({ outbox, taskRows, sessions: state.sessions, sessionSummaries: state.sessionSummaries, assistant: state.assistant });
+  const nextAssistant = state.assistant?.pinned_conversations?.some((pin) => pin.conversation_id === sid)
+    ? { ...state.assistant, pinned_conversations: state.assistant.pinned_conversations.filter((pin) => pin.conversation_id !== sid) }
+    : state.assistant;
+  if (nextAssistant !== state.assistant) assistantRoleRev++;
+  set({ outbox, taskRows, sessions: state.sessions, sessionSummaries: state.sessionSummaries, assistant: nextAssistant });
 }
 
 // A deleted conversation leaves the list right away; the hub's next sessions push agrees (docs/protocol/protocol.md DELETE /sessions).
@@ -1774,9 +1880,24 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
  */
 export function setConversationArchived(machineId: string, sessionId: string, archived: boolean) {
   const list = state.sessions[machineId];
-  if (!list?.some((x) => x.session_id === sessionId)) return;
+  if (!list?.some((x) => x.session_id === sessionId)) {
+    if (archived && state.assistant?.pinned_conversations?.some((pin) => pin.conversation_id === sessionId)) {
+      assistantRoleRev++;
+      patchAssistant({ pinned_conversations: state.assistant.pinned_conversations.filter((pin) => pin.conversation_id !== sessionId) });
+    }
+    return;
+  }
   const next = list.map((x) => (x.session_id === sessionId ? { ...x, archived } : x));
-  set({ sessions: { ...state.sessions, [machineId]: next }, ...syncAssistant(machineId, next) });
+  const synced = syncAssistant(machineId, next);
+  const currentAssistant = synced.assistant ?? state.assistant;
+  if (archived && currentAssistant?.pinned_conversations?.some((pin) => pin.conversation_id === sessionId)) {
+    assistantRoleRev++;
+    synced.assistant = {
+      ...currentAssistant,
+      pinned_conversations: currentAssistant.pinned_conversations.filter((pin) => pin.conversation_id !== sessionId),
+    };
+  }
+  set({ sessions: { ...state.sessions, [machineId]: next }, ...synced });
 }
 
 /** What became of each conversation the assistant was read again for (unlistedConversations), by the page it was read
@@ -2471,8 +2592,16 @@ export function patchAssistant(patch: Partial<Omit<AssistantInfo, "conversations
   const a = state.assistant;
   if (!a) return;
   if (patch.settings_revision && patch.settings_revision !== a.settings_revision) assistantAsked.forget();
+  if ("leaders" in patch || "pinned_conversations" in patch || "main" in patch || "background_supervisor" in patch) {
+    assistantRoleRev++;
+  }
   // A Labs receipt can be newer than the last profile response.
-  const assistant = { ...a, ...(state.labsSeen && { labs_seen: state.labsSeen }), ...patch };
+  const merged = { ...a, ...(state.labsSeen && { labs_seen: state.labsSeen }), ...patch };
+  const pinned_conversations = filterOrdinaryPins(normalizeConversationPins(merged.pinned_conversations), merged);
+  const assistant = {
+    ...merged,
+    ...(pinned_conversations !== undefined ? { pinned_conversations } : {}),
+  };
   cacheAssistant(assistant.manager || cacheKey(), assistant);
   set({ assistant });
 }
@@ -2501,7 +2630,11 @@ export function acceptLabsSeen(manager: string, ids: string[]) {
   set({ labsSeen: seen });
 }
 
-function showAssistant(assistant: AssistantInfo | null, fetched = false, read?: KeptAssistant) {
+let shownProfileOwner: string | undefined;
+function showAssistant(assistant: AssistantInfo | null, fetched = false, read?: KeptAssistant, owner?: string) {
+  // Cached views are display-only until this page receives a profile for the current credential.
+  shownProfileOwner = owner;
+  assistantRoleRev++;
   if (shownAssistantRead && shownAssistantRead !== read) shownAssistantRead.view = state.assistant ?? undefined;
   if (read) read.view = undefined;
   shownAssistantRead = read;
@@ -2525,28 +2658,33 @@ function replaceDefaultAssistant() {
   void refreshAssistant().catch(() => {});
 }
 
-/** Reads the page's assistant again; true when its answer is the one in place now (not one a later answer, or another
- *  manager's page, made old meanwhile). */
-export async function refreshAssistant(opts?: { coalesce?: boolean }): Promise<boolean> {
+type AssistantReconciliation = { manager: string; current: () => boolean; accept: (profile: AssistantInfo) => void };
+
+/** Reads the page's assistant again; true when its answer is the one in place now. After a mutation, reconcile asks
+ * its named manager for a fresh body, never an early answer or a 304 preserving a locally patched view. */
+export async function refreshAssistant(opts?: { coalesce?: boolean; reconcile?: AssistantReconciliation }): Promise<boolean> {
   const from = pageOf();
+  const reconcile = opts?.reconcile;
+  if (reconcile && (!reconcile.current() || shownManager() !== reconcile.manager)) return false;
   if (!state.assistant) {
     const kept = currentAssistantSnapshot(from);
     restoredAssistant = kept ? { page: from, manager: kept.manager } : null;
     if (kept) showAssistant(kept.assistant);
   }
-  const coalesce = opts?.coalesce === true;
+  const coalesce = !reconcile && opts?.coalesce === true;
   return !from && !managerHeaderFor("/assistant")
-    ? trackDefaultAssistantRead(accept => readAssistant(from, coalesce, accept))
-    : readAssistant(from, coalesce);
+    ? trackDefaultAssistantRead(accept => readAssistant(from, coalesce, reconcile, accept))
+    : readAssistant(from, coalesce, reconcile);
 }
 
-async function readAssistant(from: string, coalesce: boolean, acceptDictation?: (info: AssistantInfo) => void): Promise<boolean> {
+async function readAssistant(from: string, coalesce: boolean, reconcile?: AssistantReconciliation, acceptDictation?: (info: AssistantInfo) => void): Promise<boolean> {
   const owner = credentialOwner();
   const sidebarBefore = sidebarRevision;
   const route = managerHeaderFor("/assistant") ?? "";
-  const routedManager = () => route || (defaultKnown() ? defaultManager() : "");
+  const named = reconcile?.manager || route;
+  const routedManager = () => named || (defaultKnown() ? defaultManager() : "");
   const requested = routedManager();
-  const cachedRead = keptAssistants.get(route);
+  const cachedRead = reconcile ? undefined : keptAssistants.get(route);
   const kept = cachedRead?.owner === owner && (!requested || cachedRead.manager === requested) ? cachedRead : undefined;
   const token = getToken();
   let status = 200;
@@ -2558,7 +2696,8 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
     token,
     tokenOwner: owner,
     skipManagerSelection: true,
-    headers: { ...(route && { [MANAGER_HEADER]: route }), ...(validator && { "If-None-Match": validator }) },
+    isAuthContextCurrent: reconcile?.current,
+    headers: { ...(named && { [MANAGER_HEADER]: named }), ...(validator && { "If-None-Match": validator }) },
     onResponse: (headers, code) => {
       status = code;
       etag = headers?.get("ETag");
@@ -2567,7 +2706,7 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
   // Only the first cold-start read can take the early answer, before the socket opens and while the page can
   // show only an older localStorage snapshot. It gets its read number now, so this relies on the post-hello
   // read in afterStartupRead to pick up changes since the early request.
-  const early = takeEarlyAssistant({ owner, token, page: from, route });
+  const early = !reconcile && takeEarlyAssistant({ owner, token, page: from, route });
   const asked = assistantAsked.ask(() => {
     if (!early) return read(coalesce, kept?.etag);
     return early.then((answer) => {
@@ -2575,7 +2714,8 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
       return answer.body;
     }, () => read(coalesce, kept?.etag));
   });
-  const fresh = (apply = true) => from === pageOf() && route === (managerHeaderFor("/assistant") ?? "") && asked.fresh(apply);
+  const fresh = (apply = true) => (!reconcile || (reconcile.current() && shownManager() === reconcile.manager))
+    && from === pageOf() && route === (managerHeaderFor("/assistant") ?? "") && asked.fresh(apply);
   try {
     let a = await asked.answer;
     if (status === 304 && !kept) {
@@ -2587,10 +2727,11 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
       if (!kept) throw new ApiError(304, "HTTP 304", {}, false);
       a = kept.body;
     }
+    if (reconcile && (status !== 200 || !Array.isArray(a?.conversations))) return false;
     const routed = routedManager();
     const manager = a.manager || (status === 304 && kept?.manager) || routed;
     if (routed && manager !== routed) {
-      if (!route) replaceDefaultAssistant();
+      if (!named) replaceDefaultAssistant();
       return false;
     }
     const accepted = status === 304 ? kept : etag && manager && status === 200 ? { owner, manager, etag, body: a } : undefined;
@@ -2598,7 +2739,12 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
     else keptAssistants.delete(route);
     // Keep live rows and local settings laid over this exact 200, including when returning to its page.
     const view = (accepted && (accepted === shownAssistantRead ? state.assistant : accepted.view)) ?? a;
-    const assistant = { ...view, conversations: (view.conversations ?? []).filter(availableConversation) };
+    const normalizedPins = filterOrdinaryPins(normalizeConversationPins(view.pinned_conversations), view);
+    const assistant = {
+      ...view,
+      ...(normalizedPins !== undefined ? { pinned_conversations: normalizedPins } : {}),
+      conversations: (view.conversations ?? []).filter(availableConversation),
+    };
     // A sidebar push received during this request is newer than its snapshot.
     const pushedSidebar = sidebarUpdates.get(manager || messageManager({}));
     if (pushedSidebar && pushedSidebar.revision > sidebarBefore) assistant.sidebar = pushedSidebar.sidebar;
@@ -2616,7 +2762,8 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
     for (const c of assistant.conversations) noteConversation(c.session_id, route || undefined);
     if (assistant.main) noteConversation(assistant.main, route || undefined);
     acceptDictation?.(assistant);
-    showAssistant(assistant, true, accepted);
+    showAssistant(assistant, true, accepted, owner);
+    reconcile?.accept(assistant);
     return true;
   } catch (err) {
     if (fresh()) {
@@ -2853,6 +3000,7 @@ function resendSeen() {
 export function reset() {
   invalidateInFlightGets();
   resetAgentsDisplay();
+  resetClientCompatRefusal();
   resetSeenVisit();
   disconnect();
   clearConversationDeletions();
@@ -2873,7 +3021,9 @@ export function reset() {
   pushedHidden = false;
   resetPushedTodos();
   assistantAsked.forget();
+  assistantRoleRev++;
   clearAssistantReads();
+  shownProfileOwner = undefined;
   assistantByManager.clear();
   labsSeenByManager.clear();
   restoredAssistant = null;
@@ -2921,6 +3071,10 @@ export function reset() {
     pins: NO_PINS,
     ...emptyTodoRead(),
     loaded: false,
+    hubProtocol: 0,
+    minClientProtocol: 0,
+    minAppBuild: 0,
+    compatIssue: null,
     features: [],
     pushGrading: false,
     readOnlySession: isTemporaryViewSession(),

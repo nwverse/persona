@@ -1,5 +1,11 @@
 # Lessons: web UI and interactions
 
+## WebSocket admission precedes the first message (#30851)
+
+The browser cannot set the app's HTTP headers on a WebSocket. Put the Web platform and both protocols on the
+upgrade URL; `client_hello` is too late. A rejection also starts with `hello`, but carries only the version, build
+and protocol contract. Do not announce a live connection or start reads while waiting for its error or close.
+
 ## A link box belongs in a link bar (#29513)
 
 `.share-link-box` (ui/share-tokens.css) sizes itself as a flex item of a row (`flex: 1 1 16rem`). Put straight into a
@@ -108,7 +114,7 @@ promote dequeued entries to `handoff` bubbles with `Processing` feedback until `
 `Delete`, `Pull back`, and `Interrupt` separate (`removing`) so cancelled entries never resurrect on queue clear, only
 mark `removing` once an authoritative queue edit actually starts (never blocking deferred in-flight POST deletion), keep
 `flight.accepted()` so late HTTP failures after `Session.queued` admission never invent failed bubbles, and check
-`backgroundEndedRef` before putting background-round sends into silent queue mode.
+`backgroundEnded` before putting background-round sends into silent queue mode.
 
 ## A terminal already opened owns its connection state (#19589)
 
@@ -1772,7 +1778,7 @@ than importing the action builder back into the opener; this also keeps default 
 
 ## Preserve workspace controls when adopting shared fold motion
 
-A workspace row has separate disclosure, selection and action controls. When merging shared sidebar fold timing, keep that structure and apply `sidebarFoldMotion` to its disclosure chevron and `sidebarFold` to the matching `Collapse`. Choosing either side wholesale drops either workspace controls or the shared timing; child-workspace folds need the same motion contract.
+A workspace row has separate disclosure, selection and action controls. When merging shared sidebar fold timing, keep that structure and apply `foldMotion` to its disclosure chevron and `sidebarFold` to the matching `Collapse`. Choosing either side wholesale drops either workspace controls or the shared timing; child-workspace folds need the same motion contract.
 
 The first screen also counts startup translations. Keep generic request-owner and uncertain-creation errors in the existing worktree catalog; load the advanced composer catalog with the composer. A pair of eager error labels should not make every advanced-field description part of the first screen.
 
