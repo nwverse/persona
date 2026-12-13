@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/identity"
 )
 
 func TestDispatchReadScope(t *testing.T) {
@@ -247,4 +249,51 @@ func TestDispatchProtectedPaths(t *testing.T) {
 			deny(root, cmd+"'"+dir+"'")
 		}
 	}
+}
+
+func TestDispatchCustomSpaces(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(base, "plain")
+	a, b := filepath.Join(base, "first", "a"), filepath.Join(base, "second", "b")
+	for _, dir := range []string{plain, a, b} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "notes"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	identity.SetTrackDirs(base, map[string]string{a: "qa-first", b: "qa-second"})
+	t.Cleanup(func() { identity.SetTrackDirs(base, nil) })
+	check := func(cwd, cmd string, want bool) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if got := SafeForDispatch(raw, cwd); got != want {
+			t.Errorf("dispatch %q in %q = %v, want %v", cmd, cwd, got, want)
+		}
+	}
+	for _, cmd := range []string{"cat notes", "ls .", "git status", "rg text .", "find .. -print"} {
+		check(a, cmd, true)
+	}
+	check(base, "rg text .", false)
+	check(plain, "cat ../first/a/notes", false)
+	check(plain, "find ../first -print", false)
+	for _, cwd := range []string{plain, a} {
+		for _, cmd := range []string{"cat 'DIR/b/notes'", "rg text 'DIR/b'", "grep -r text 'DIR'", "find 'DIR' -print"} {
+			check(cwd, strings.ReplaceAll(cmd, "DIR", filepath.Dir(b)), false)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(a, ".env"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b, filepath.Join(a, "other")); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"cat .env", "cat other/notes", "rg text other", "find other -print"} {
+		check(a, cmd, false)
+	}
+	check(a, "cat notes", true)
 }

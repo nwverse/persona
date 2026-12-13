@@ -72,8 +72,8 @@ func (policy scope) safeFind(args []string, cwd string) bool {
 // The zero scope is a permission card. Only the executing node can
 // interpret symlinks, home and state directories on its own filesystem.
 type scope struct {
-	root, home string
-	state      []string
+	root, home, space string
+	state             []string
 }
 
 func (policy scope) local() bool { return policy.root != "" }
@@ -85,7 +85,7 @@ func SafeForDispatch(raw json.RawMessage, cwd string, stateDirs ...string) bool 
 		return false
 	}
 	root, ok := physicalPath(cwd)
-	if !ok || protected(root) || identity.SpaceAt(root) != "" {
+	if !ok || protected(root) {
 		return false
 	}
 	home, err := os.UserHomeDir()
@@ -96,7 +96,7 @@ func SafeForDispatch(raw json.RawMessage, cwd string, stateDirs ...string) bool 
 	if !ok {
 		return false
 	}
-	policy := scope{root: root, home: h}
+	policy := scope{root: root, home: h, space: identity.SpaceAt(root)}
 	if len(stateDirs) == 0 {
 		stateDirs = []string{identity.DataDir(home)}
 	}
@@ -180,7 +180,10 @@ func (policy scope) resolve(arg, cwd string) (string, bool) {
 		return "", false
 	}
 	physical, ok := physicalPath(target)
-	if !ok || protected(physical) || identity.SpaceAt(physical) != "" {
+	if !ok || protected(physical) {
+		return "", false
+	}
+	if sp := identity.SpaceAt(physical); sp != "" && sp != policy.space {
 		return "", false
 	}
 	for _, dir := range policy.state {
@@ -228,6 +231,12 @@ func (policy scope) readPath(arg, cwd string, recursive bool) bool {
 		}
 	}
 	if within(target, policy.root) {
+		// A custom space may be nested under an otherwise ordinary workspace.
+		for dir, sp := range identity.TrackDirs() {
+			if sp != "" && sp != policy.space && within(dir, target) {
+				return false
+			}
+		}
 		return true
 	}
 	info, err := os.Stat(target)
@@ -238,12 +247,12 @@ func (policy scope) readPath(arg, cwd string, recursive bool) bool {
 		return true
 	}
 	remaining := 5000
-	return inspectTree(target, &remaining, 0)
+	return inspectTree(target, policy.space, &remaining, 0)
 }
 
 // Limit both directory fan-out and depth. Never treat a partial scan,
 // a special file or a symlink inside an external tree as proof of safety.
-func inspectTree(dir string, remaining *int, depth int) bool {
+func inspectTree(dir, ownSpace string, remaining *int, depth int) bool {
 	if depth > 64 {
 		return false
 	}
@@ -266,11 +275,14 @@ func inspectTree(dir string, remaining *int, depth int) bool {
 		}
 		for _, entry := range entries {
 			name := filepath.Join(dir, entry.Name())
-			if protected(name) || identity.SpaceOf(name) != "" {
+			if protected(name) {
+				return false
+			}
+			if sp := identity.SpaceOf(name); sp != "" && sp != ownSpace {
 				return false
 			}
 			if entry.IsDir() {
-				if !inspectTree(name, remaining, depth+1) {
+				if !inspectTree(name, ownSpace, remaining, depth+1) {
 					return false
 				}
 			} else if !entry.Type().IsRegular() {
