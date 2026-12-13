@@ -3,6 +3,11 @@
 package persona.core.contracts.api
 
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.KeepGeneratedSerializer
+import kotlinx.serialization.Transient
+import kotlinx.serialization.json.JsonTransformingSerializer
+import persona.core.contracts.generated.ExtensionConversationIntent
+import persona.core.contracts.stream.NativeStreamSchema
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.Serializable
@@ -44,7 +49,7 @@ import persona.core.contracts.generated.ExtensionUIGroup
 interface ExtensionUi {
     companion object {
         /** Highest declarative UI version supported by the Android renderer. */
-        const val SupportedVersion = 15
+        const val SupportedVersion = 16
     }
 
     /** Selected authenticated connection scope. A page pins it for its entire navigation lifetime. */
@@ -135,6 +140,7 @@ data class ExtensionUiContext(
     val assistant: String? = null,
     /** Components this client cannot draw even when it supports the rest of the UI version. */
     val unsupported: List<String>? = null,
+    @Transient val conversation: ExtensionConversationAccess? = null,
 )
 
 /**
@@ -330,7 +336,7 @@ data class ExtensionViewItem(
     val icon: String? = null,
     /** row (UI version 3): a picture (https) or one or two letters standing in for one. */
     val avatar: ExtensionViewAvatar? = null,
-    /** row (UI version 3): a small picture (https) on the leading side. */
+    /** row (UI version 3) or header (UI version 16): a small picture on the leading side. */
     val thumbnail: ExtensionViewThumbnail? = null,
     /** table (UI version 3): 1 to 8 columns. */
     val columns: List<ExtensionTableColumn>? = null,
@@ -670,7 +676,8 @@ data class ExtensionViewChoice(val value: String = "", val title: String? = null
 }
 
 /** What a pressed button brings back; all empty means: draw the view again. */
-@Serializable
+@KeepGeneratedSerializer
+@Serializable(with = ExtensionUiResultSerializer::class)
 data class ExtensionUiResult(
     val view: ExtensionView? = null,
     val toast: String? = null,
@@ -683,7 +690,15 @@ data class ExtensionUiResult(
     val lines: ExtensionFileLines? = null,
     /** UI version 5: components in place of those with the same key (the rest is not drawn again). */
     @Serializable(with = LenientItemsSerializer::class) val items: List<ExtensionViewItem> = emptyList(),
+    val conversation: ExtensionConversationIntent? = null,
 )
+
+object ExtensionUiResultSerializer : JsonTransformingSerializer<ExtensionUiResult>(ExtensionUiResult.generatedSerializer()) {
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        if (element is JsonObject) NativeStreamSchema.validateConversation(element)
+        return element
+    }
+}
 
 /** Lines of one side of a file from [start] (1 the first); [total] is how many the file has. */
 @Serializable

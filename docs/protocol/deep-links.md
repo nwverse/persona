@@ -63,11 +63,13 @@ The `fs` subview opens Files on the addressed computer. Switching computers star
 - `at` names one message to land on (`?at=<item id>`; Claude's ids hold `#`, written `%23`).
 - `text` puts words in that conversation's message box, never sends them ("Prefilled text" below). The web and the desktop
   app apply it; the iPhone and Android drop it for now and open the page.
-- Settings tabs are the web's (`web/src/views/settings/nav.ts`): `general`, `persona`, `prompts`, `notifications`,
-  `models`, `agents`, `channels`, `connectors`, `sources`, `extensions`, `shortcuts`, `advanced`, `devices`, `hub`, `managers`,
-  `knowledge`, `avatar`, `labs`. Four have an item key: `models` → `purpose`, `channels` → `channel`, `extensions` →
-  `extension`, `connectors` → `connector`. An extension's settings are `/settings?tab=extensions&extension=<id>`. An
-  unknown tab opens Settings. The iPhone opens the page it has for a tab, else Settings.
+- Settings tabs are the web's (`web/src/views/settings/nav.ts`; `DEEP_SETTINGS_TABS` in `web/src/lib/deep-links.ts`
+  keeps the deep-link table in step with it): `general`, `appearance`, `messaging`, `persona`, `prompts`, `notifications`,
+  `models`, `agents`, `integrations`, `channels`, `connectors`, `sources`, `extensions`, `shortcuts`, `advanced`, `devices`,
+  `hub`, `managers`, `knowledge`, `avatar`, `labs`. Six have an item key: `models` → `purpose`, `channels` → `channel`,
+  `connectors` → `connector`, `sources` → `state`, `extensions` → `extension`, `integrations` → `integration`. An
+  extension's settings are `/settings?tab=extensions&extension=<id>`. An unknown tab opens Settings. The iPhone opens
+  the page it has for a tab, else Settings.
 - The assistant's pages (Dashboards, `docs/assistant/dashboards.md`) are an extension's pages under the reserved id
   `-pages`: the Dashboards index is `/extension/-pages/index`, one page `/extension/-pages/pg_0123456789abcdef`
   (`persona://open/extension/-pages/pg_0123456789abcdef`). The apps draw them over HTTP only, never the native page
@@ -155,7 +157,7 @@ checks; none of them is ever written by the hub's link builder.
 | `persona://browser-login?hub=&request=` | a browser asks to sign in (the web sign-in page's code) | read only by the app's own scanner in device settings (Settings › Advanced › Devices & Pairing › Devices on Apple; Settings › Devices on Android); opened as a link it signs nothing in ([protocol.md](protocol.md) "Browser QR sign-in") |
 | `persona://shortcut-callback/…` | a Shortcut Persona ran came back | its token |
 | `persona://ask?text=`, `persona://sources-graph` | the subscriptions pages' actions | only from those pages |
-| `persona://compose?prompt=&text=` | prefills an editable draft without sending it. Web opens a new conversation (`/persona/new`). iOS, Android and HarmonyOS still use the main conversation, or a new chat if there is none | only that extension's declared quick prompt; id and text must match it exactly |
+| `persona://compose?prompt=&text=` | all clients open the owning assistant's New chat (`/persona/new` on Web) with an editable draft, or replace its text in place if already open. Nothing is sent and the main conversation's draft stays untouched | only that extension's declared quick prompt; id and text must match it exactly |
 | `persona://widget/<kind>`, `persona://record…`, `persona://allday?action=` | Home Screen widgets, Live Activities, watch complications | Persona's own surfaces |
 | `persona://inbox/<id>/source` | an extension's link back to the Inbox item it is drawn for | only that item (`checkOpenURL`) |
 | `persona://tracks/<machine>/<space>/<session>` | the `space-conversations` extension opens an existing assistant conversation | only that extension; bounded ASCII path segments, no query, fragment or credentials; Health and arbitrary internal routes refused |

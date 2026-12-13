@@ -2,39 +2,28 @@ package assistant
 
 import (
 	"context"
-	"slices"
-	"strconv"
-
-	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
+	"github.com/nwverse/persona/server/internal/assistant/gitlabhost"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/repositorywire"
+	"strconv"
 )
 
 // Code hosts (#11584) are where a task's review requests live. The link's host picks one (codeHostFor): built-in
 // GitHub for github.com pull requests, otherwise the Node adapter or extension that claims the host, then
-// built-in GitLab (code_host_gitlab.go). A code host has three
-// layers, kept apart:
+// built-in GitLab (internal/assistant/gitlabhost). A code host has three layers, kept apart:
 //
 //   - read: ReviewStatus, what the delivery gate asks (supervise_review_delivery.go). GitHub's deploy check
 //     (deploy_check.go, prForge.Contains) stays GitHub's own.
 //   - events: none are pushed; the minute status sweep (pr_status.go) polls.
 //   - writes (comments, reviews, creating and merging requests) are connector tools behind the write gate and the
 //     node's git.pr, never a code host's.
-//
-// A host no code host can read never holds a task: the supervisor's evidence stands, and its reply says so.
 
-// codeHost reads review requests on one host.
-type codeHost interface {
-	// Name is the host's name for the supervisor (GitHub, a provider's name).
-	Name() string
-	// ReviewStatus is url's review request as the host says. errReviewUnsupported means the host cannot tell.
-	// errNotReviewRequest means url is not a review request there.
-	ReviewStatus(ctx context.Context, url string) (repository.ReviewStatus, error)
-}
+type codeHost = deliveryverify.PRHost
 
 var (
-	errReviewUnsupported = repository.ErrReviewUnsupported
-	errNotReviewRequest  = repository.ErrNotReviewRequest
+	errReviewUnsupported     = repository.ErrReviewUnsupported
+	errNotReviewRequest      = repository.ErrNotReviewRequest
+	errGitLabTokenUnreadable = gitlabhost.ErrTokenUnreadable
 )
 
 func (h managedWorkspaceHost) ObserveWorkspaceMerge(ctx context.Context, todo, url string) {
@@ -61,7 +50,7 @@ func (s *Service) codeHostFor(ctx context.Context, url string) (codeHost, string
 	if info, ok, _ := registry.Provider(call, url, ""); ok {
 		return providerHost{registry: registry, info: info}, host
 	}
-	if h, ok := s.gitlabHostFor(host); ok {
+	if h, ok := gitlabhost.For(host, s.repositoryConfig, func() gitlabhost.ReviewFunc { return s.gitlabReview }); ok {
 		return h, host
 	}
 	return nil, host
@@ -86,9 +75,27 @@ func (g githubHost) ReviewStatus(ctx context.Context, url string) (repository.Re
 	if err != nil {
 		return repository.ReviewStatus{}, errNotReviewRequest
 	}
+	if gh, ok := g.forge.(githubForge); ok {
+		return deliveryverify.ReadGitHubReviewStatus(ctx, gh.get, m[1], number)
+	}
+	if statusForge, ok := g.forge.(prStatusForge); ok {
+		st, err := statusForge.PRStatus(ctx, m[1], number)
+		if err != nil {
+			return repository.ReviewStatus{}, err
+		}
+		out := repository.ReviewStatus{State: st.State, Title: st.Title, Draft: st.Draft, HeadSHA: st.HeadOID,
+			TerminalAt: st.terminalAt, MergeProof: st.mergeProof}
+		if st.mergeProof != nil {
+			out.MergeCommit = string(st.mergeProof.ResultOID)
+		}
+		return out, nil
+	}
 	merged, sha, err := g.forge.PRMerge(ctx, m[1], number)
-	if err != nil || !merged {
+	if err != nil {
 		return repository.ReviewStatus{}, err
+	}
+	if !merged {
+		return repository.ReviewStatus{}, errReviewUnsupported
 	}
 	return repository.ReviewStatus{State: repository.ReviewMerged, MergeCommit: sha}, nil
 }
@@ -104,29 +111,5 @@ func (p providerHost) Name() string { return p.info.Name }
 func (p providerHost) ReviewStatus(ctx context.Context, url string) (repository.ReviewStatus, error) {
 	call, cancel := providerCall(withProviderBudget(ctx))
 	defer cancel()
-	parsed, err := p.registry.ParseProvider(call, p.info, url, false)
-	if err != nil {
-		return repository.ReviewStatus{}, err
-	}
-	if repositorywire.IsNodeAdapterProvider(p.info.ID) {
-		return p.registry.NodeReviewStatus(call, parsed.Identity, url)
-	}
-	link, err := p.registry.Link(call, parsed.Identity, repository.LinkInput{URL: url})
-	if err != nil {
-		return repository.ReviewStatus{}, err
-	}
-	if link.Kind != "pull_request" {
-		return repository.ReviewStatus{}, errNotReviewRequest
-	}
-	if r, ok := p.registry.Extensions.(repository.ReviewReader); ok && slices.Contains(p.info.Capabilities, wire.RepositoryCapabilityPrStatus) {
-		return r.RepositoryPRStatus(call, p.info.ID, link.CanonicalURL)
-	}
-	d, err := p.registry.Describe(call, parsed.Identity, link.CanonicalURL)
-	if err != nil {
-		return repository.ReviewStatus{}, err
-	}
-	if d.State == "" {
-		return repository.ReviewStatus{}, errReviewUnsupported
-	}
-	return repository.ReviewStatus{State: d.State}, nil
+	return p.registry.ProviderReviewStatus(call, p.info, url)
 }

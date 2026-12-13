@@ -23,11 +23,13 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/writeboundary"
@@ -66,6 +68,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			cancel()
 		}()
 		_ = json.NewEncoder(c).Encode(n.readonlyReportRPC(ctx, req))
+		return
+	}
+	if req.Kind == agyProfileDrainKind {
+		drained := terminalOutputSocketPrivate(c, binding) && n.drainDisabledAgyProfile(req.Name)
+		_ = json.NewEncoder(c).Encode(map[string]bool{"drained": drained})
 		return
 	}
 	if req.Kind == "hook" && req.AgentPID > 0 {
@@ -337,6 +344,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}
 		params := mcpToolsParams(req.Input, mcpSID, assistant, guest)
 		params.WithSOTASurface = req.WithSOTASurface
+		params.WithSOTASurfaceScene = req.WithSOTASurfaceScene
 		params.SOTAClient = req.SOTAClient
 		params.CallerCwd = callerCwd
 		// A supervision round's process asks for its narrower set (assistant_round.go); a manager that does not know
@@ -368,6 +376,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool),
 			}
 		}
+	case nodeclient.ReportSubmit:
+		resp = n.submitWorkerReport(ctx, c, req)
 	case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
 		resp = n.cliCall(ctx, c, req)
 	case "mcp.call":
@@ -697,6 +707,9 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if !req.ReportOnly && !req.Resume {
 		n.liveTurnHook(in) // a prompt or a Stop ends the live text of the turn before (livereply.go)
 	}
+	if decision, blocked := n.dispatchReadonlyDecision(ctx, in); blocked {
+		return decision, nil
+	}
 	if n.peer == nil {
 		return nil, nil
 	}
@@ -729,7 +742,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if in.HookEventName == "PreToolUse" {
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(in.SessionID)
-			if !n.localToolVisible(ctx, session, name) {
+			if !n.localToolVisibleThrough(ctx, session, name, toolfold.SOTAAuthority(name)) {
 				return preToolDecision("deny", i18n.Err("assistant-tool_visibility.refused").Error()), nil
 			}
 		}
@@ -1144,6 +1157,18 @@ func paneKindOK(n *Node, pane string) bool {
 		return n.hostEnabled(proto.EngineRex)
 	}
 	return true
+}
+
+func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any, bool) {
+	if in.HookEventName != "PreToolUse" || in.SessionID == "" {
+		return nil, false
+	}
+	st, ok := n.state.get(in.SessionID)
+	if !ok || !st.DispatchReadonly || !readonlyguard.ShouldDeny(in.ToolName, in.ToolInput, cmp.Or(in.Cwd, st.Cwd), n.dir, identity.DataDir(n.home)) {
+		return nil, false
+	}
+	n.logf("refused %s for readonly dispatch %s before execution", in.ToolName, short(in.SessionID))
+	return preToolDecision("deny", i18n.T(i18n.From(ctx), "node-dispatch-readonly.write_denied", nil)), true
 }
 
 // hookEventParams is hook.event's params for what a hook saw.

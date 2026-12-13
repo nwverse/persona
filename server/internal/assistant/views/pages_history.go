@@ -125,7 +125,7 @@ func (r *pageRequest) versionPreview(ctx context.Context, p *db.AssistantPageRow
 	// Each stored page has a plain-text fallback, except watch-only dashboards whose readings are live.
 	// Construct a fresh View so links, actions, fields, and nested pages from old content stay inert.
 	if !emptyPageView(version.View) {
-		saved, err := wire.ParseAgentPage(version.View)
+		saved, err := wire.ParseStoredAgentPage(version.View)
 		if err != nil {
 			return extension.ActionResult{}, err
 		}
@@ -214,7 +214,12 @@ func versionContents(saved *wire.View) []wire.Component {
 }
 
 func (r *pageRequest) restoreVersion(ctx context.Context, p *db.AssistantPageRow) (extension.ActionResult, error) {
-	restored, err := r.st.RestoreAssistantPageVersion(ctx, p.ID, r.state.V, r.state.Rev, r.device, r.now)
+	var restored *db.AssistantPageRow
+	err := r.s.pages.events.refresh.changeSlots(ctx, p.ID, pageRoutineBinding{}, true, func(locked context.Context) error {
+		var err error
+		restored, err = r.st.RestoreAssistantPageVersion(locked, p.ID, r.state.V, r.state.Rev, r.device, r.now)
+		return err
+	})
 	switch {
 	case errors.Is(err, db.ErrAssistantPageVersion):
 		return r.versionHistory(ctx, p, pageWord(r.l, "version_changed"))
@@ -227,7 +232,6 @@ func (r *pageRequest) restoreVersion(ctx context.Context, p *db.AssistantPageRow
 	case err != nil:
 		return extension.ActionResult{}, err
 	}
-	r.s.cancelPageRefresh(p.ID)
 	r.s.pagesTold(ctx, p.ID, true)
 	r.s.pageOverviewChanged(restored)
 	toast := pageWord(r.l, "version_restored")

@@ -141,6 +141,10 @@ nonisolated struct APIError: LocalizedError, Sendable {
         if knowledge, status == 503, code == "internal", fields["detail"] == "the knowledge base is off" { return "kb_disabled" }
         return code
     }
+    /// Non-nil when the Hub refused this HTTP request at admission with HTTP 409 `app_too_old` or `hub_too_old`.
+    var hubCompat: HubCompat? {
+        status == 409 ? HubCompat(errorCode: code) : nil
+    }
 
     /// Business codes precede status and free-form server wording. Raw fields remain available for diagnostics.
     var businessMessage: String? {
@@ -266,6 +270,9 @@ nonisolated struct APIClient: Sendable {
     var sessionsCrossMachineHierarchy = false
     /// Execution surface is diagnostic only; authorization still uses the paired hub credential.
     var clientMetadata: RequestClientMetadata = .current
+    /// Called when any HTTP request receives 409 `app_too_old` or `hub_too_old` from Hub admission so the link
+    /// retains the update prompt and stops automatic reconnects.
+    var onIncompatibility: (@Sendable (_ compat: HubCompat, _ message: String?) -> Void)?
     /// Answers the demo config's requests (DemoHub registers it at launch); every endpoint goes through `request`.
     nonisolated(unsafe) static var local: (@Sendable (LocalRequest) async throws -> Data)?
     /// The app's answer to a hub that retired this device's push registration (#9612): registers with the group again
@@ -463,6 +470,7 @@ nonisolated struct APIClient: Sendable {
                                                      body: try body.map { try JSON.encoder.encode(AnyEncodable($0)) }, headers: headers, timeout: timeout))
             } catch var error as APIError {
                 error.requestPath = path
+                notifyIfIncompatible(error)
                 throw error
             }
             if opID != nil { try Self.checkReceipt(data, status: nil) }
@@ -503,14 +511,22 @@ nonisolated struct APIClient: Sendable {
         }
     }
 
+    private func notifyIfIncompatible(_ error: APIError) {
+        guard let compat = error.hubCompat else { return }
+        let trimmed = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        onIncompatibility?(compat, trimmed.isEmpty ? nil : trimmed)
+    }
+
     private func checked(_ data: Data, _ resp: URLResponse, requestID: String, path: String? = nil) throws -> Data {
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status),
-                           fields: APIError.fields(in: data),
-                           requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id") ?? requestID,
-                           details: try? JSON.decoder.decode(JSONValue.self, from: data), rawBody: data, requestPath: path)
+            let error = APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status),
+                                 fields: APIError.fields(in: data),
+                                 requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id") ?? requestID,
+                                 details: try? JSON.decoder.decode(JSONValue.self, from: data), rawBody: data, requestPath: path)
+            notifyIfIncompatible(error)
+            throw error
         }
         return data
     }
@@ -541,6 +557,7 @@ nonisolated struct APIClient: Sendable {
                 let inferredStatus = fields?.delivered == .later ? 202 : 200
                 return (inferredStatus, data)
             } catch let error as APIError {
+                notifyIfIncompatible(error)
                 if error.status == 202, error.code == OpReceipt.pendingCode || error.code == OpReceipt.unknownCode {
                     throw error
                 }
@@ -561,6 +578,10 @@ nonisolated struct APIClient: Sendable {
         let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: redirects)
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 409 {
+            let error = APIError(status: status, message: APIError.message(in: data) ?? "", fields: APIError.fields(in: data), rawBody: data, requestPath: path)
+            notifyIfIncompatible(error)
+        }
         if (200..<300).contains(status), opID != nil {
             try Self.checkReceipt(data, status: status)
         }
@@ -590,15 +611,23 @@ nonisolated struct APIClient: Sendable {
     /// fake transport, which has no headers.
     func conditionalGet(_ path: String, query: [String: String], etag: String?,
                         header: String?) async throws -> (data: Data?, etag: String?, header: String?) {
+        let wanted = header.map { [$0] } ?? []
+        let answer = try await conditionalGet(path, query: query, etag: etag, headers: wanted)
+        return (answer.data, answer.etag, header.flatMap { answer.headers[$0] })
+    }
+
+    /// `conditionalGet` returning several response headers, including a 304's. The fake transport has no headers.
+    func conditionalGet(_ path: String, query: [String: String], etag: String?,
+                        headers: [String]) async throws -> (data: Data?, etag: String?, headers: [String: String]) {
         if requestRoute != nil {
             let routed = try await preparedForRequest()
-            return try await routed.conditionalGet(path, query: query, etag: etag, header: header)
+            return try await routed.conditionalGet(path, query: query, etag: etag, headers: headers)
         }
         try Self.refuseReplayed(path, query)
         if transport != nil || config.isDemo {
             var q = query
             if let etag { q["If-None-Match"] = etag }
-            do { return (try await request("GET", path, query: q), nil, nil) } catch let e as APIError where e.status == 304 { return (nil, etag, nil) }
+            do { return (try await request("GET", path, query: q), nil, [:]) } catch let e as APIError where e.status == 304 { return (nil, etag, [:]) }
         }
         var req = URLRequest(url: url(path, query: query), timeoutInterval: 30)
         config.authorize(&req)
@@ -610,7 +639,10 @@ nonisolated struct APIClient: Sendable {
         for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
         let (data, resp) = try await config.session(for: req, otherwise: Self.uncachedSession).data(for: req, delegate: redirects) // our own cache: URLSession's would hide the 304
         let http = resp as? HTTPURLResponse
-        let extra = header.flatMap { http?.value(forHTTPHeaderField: $0) }
+        var extra: [String: String] = [:]
+        for name in headers {
+            if let value = http?.value(forHTTPHeaderField: name) { extra[name] = value }
+        }
         if http?.statusCode == 304 { return (nil, etag, extra) }
         return (try checked(data, resp, requestID: requestID, path: path), http?.value(forHTTPHeaderField: "ETag"), extra)
     }
@@ -670,6 +702,7 @@ nonisolated struct APIClient: Sendable {
                                                         wifiOnly: wifiOnly))
             } catch var error as APIError {
                 error.requestPath = path
+                notifyIfIncompatible(error)
                 throw error
             }
         }
@@ -2156,8 +2189,6 @@ nonisolated struct APIClient: Sendable {
         var worktreeBuildCache: Bool?
         /// Collaboration roles are off by default. An older hub omits the field.
         var collaborationRoles: Bool?
-        /// Settings layout compatibility field. GA managers send true and older managers may omit it or send false.
-        var settingsV2: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately; nil from an older hub.
         var interjectBackground: Bool?
         /// Visual card presentation density (`"auto"`, `"compact"`, or `"text_only"`).
@@ -2198,7 +2229,6 @@ nonisolated struct APIClient: Sendable {
             case agentsHighlights = "agents_highlights"
             case worktreeBuildCache = "worktree_build_cache"
             case collaborationRoles = "collaboration_roles"
-            case settingsV2 = "settings_v2"
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
             case intelligentUIV1 = "intelligent_ui_v1"

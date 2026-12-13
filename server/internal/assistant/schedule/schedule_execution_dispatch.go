@@ -135,6 +135,12 @@ func taskRunCompatibilityEvidence(ctx context.Context, run *ScheduleRun) {
 func (c *Component) failTaskRun(ctx context.Context, t Task, run ScheduleRun, err error, unknown bool) (proto.Session, error) {
 	taskRunCompatibilityEvidence(ctx, &run)
 	run.Status, run.Error, run.DeliveryUnknown = RunFailed, err.Error(), unknown
+	if unknown {
+		run.Phase = assistantwire.ScheduleUnconfirmed
+		if run.OriginSessionID == "" && run.NoticeOriginSet && run.NoticeOrigin.MachineID != "" && run.NoticeOrigin.SessionID != "" {
+			run.OriginMachineID, run.OriginSessionID = run.NoticeOrigin.MachineID, run.NoticeOrigin.SessionID
+		}
+	}
 	id, streak := c.recordRunResult(run)
 	run.ID = id
 	if t.PageID != "" {
@@ -154,6 +160,9 @@ func (c *Component) failTaskRun(ctx context.Context, t Task, run ScheduleRun, er
 			c.SettleFailureNoticeFailure(ctx, t, run, run.Error, streak)
 		}
 		c.oneOffNotStarted(ctx, t, run, err)
+		if reran, escalated := c.fallBackOrEscalate(ctx, t, run, run.MachineID, run.Error, true); !reran && !escalated {
+			c.relayConclusion(ctx, t, run, run.MachineID, proto.Session{}, run.Error)
+		}
 	}
 	return proto.Session{}, err
 }

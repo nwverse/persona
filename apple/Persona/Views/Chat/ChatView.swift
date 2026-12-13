@@ -466,7 +466,15 @@ struct ChatView: View {
     }
 
     @inline(never) private func buildSwipeablePanes() -> AnyView {
-        AnyView(swipeablePanes)
+        // An iPad's voice chat with a talking-head avatar: its column beside the conversation (#30533). It reads the call
+        // itself and takes no room without one; the iPhone's page is as it was.
+        if VoicePlatform.isPad, let voice = model.voice {
+            return AnyView(HStack(spacing: Theme.Space.flush) {
+                voice.avatarColumn(key: key, top: headerRoom)
+                swipeablePanes
+            })
+        }
+        return AnyView(swipeablePanes)
     }
 
     @inline(never) private func applyChatPageShell(_ base: AnyView) -> AnyView {
@@ -1963,8 +1971,14 @@ struct ChatView: View {
             .equatable()
             .modifier(WorkHeadReport(id: id, moved: workHeadMoved))
         case .workStep(let group, let item, let first):
-            WorkStepView(item: item, first: first, plan: line.plan).equatable()
-                .unfolding(stepUnfolding(group))
+            Group {
+                if let collaboration = line.collaborationTrace {
+                    CollaborationTraceRow(collaboration: collaboration, parent: shownKey, first: first)
+                } else {
+                    WorkStepView(item: item, first: first, plan: line.plan).equatable()
+                }
+            }
+            .unfolding(stepUnfolding(group))
         case .agentOut(_, let call):
             // A card of its own (no rail on the timeline: the line above is shut).
             Group {
@@ -5020,16 +5034,6 @@ struct ChatView: View {
             // so the capsule stays in the middle and no narrower; the open ⋯'s square to hit. Drawn bare like ‹: the
             // bar is 40 pt, no room for the open header's 44 pt glass. The goal, the loop and background work and the
             // mode are in the open header, a tap away.
-            if canShareAgentSession {
-                Button { Haptics.tap(); sharingAgentSession = true } label: {
-                    ThemedIcon(Theme.Icon.share).font(Theme.Font.secondaryStrong).dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                        .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Share")
-                .accessibilityIdentifier("chat.compactShare")
-            }
             #if os(iOS)
             pinnedAgentShortcut(compact: true)
             #endif
@@ -5557,15 +5561,6 @@ struct ChatView: View {
     // stack for every row at once (over 250 KB), the session page's deepest path (`MainPagesStackTests`). What shows,
     // and in which order, is unchanged.
 
-    private var canShareAgentSession: Bool {
-        guard style == .dev, !model.isDemo, session?.assistant == false else { return false }
-        #if os(iOS)
-        return (headerVisibility(.share) ?? .pinned) == .pinned
-        #else
-        return true
-        #endif
-    }
-
     private var showsTitleOverview: Bool {
         #if os(iOS)
         return style != .dev || (headerVisibility(.overview) ?? .pinned) == .pinned
@@ -5606,7 +5601,7 @@ struct ChatView: View {
         conversationPlacements?.visibility(of: action.id)
     }
 
-    /// The title and Share keep their own native positions. One additional pin fits beside them.
+    /// The title keeps its native position and Share lives in the More menu. One additional pin fits beside them.
     private var pinnedAgentAction: ConversationHeaderPlacement? {
         guard style == .dev, let session, let placements = conversationPlacements else { return nil }
         return placements.entries.lazy.filter { $0.visibility == .pinned }
@@ -5658,7 +5653,7 @@ struct ChatView: View {
     #endif
 
     @inline(never) private func headerRowOne() -> AnyView {
-        // One container for the row's glass (back, share, ⋯): drawn together instead of as separate glasses.
+        // One container for the row's glass (back, ⋯): drawn together instead of as separate glasses.
         GlassGroup(spacing: Theme.Space.s) {
             HStack(spacing: Theme.Space.s) {
                 headerBack
@@ -5669,16 +5664,6 @@ struct ChatView: View {
                 // Hosted, the goal and a /loop or background work are small marks here, as in the folded bar:
                 // the header stays one row (#3255).
                 if host != nil { hostedMarks }
-                if canShareAgentSession {
-                    Button { Haptics.tap(); sharingAgentSession = true } label: {
-                        ThemedIcon(Theme.Icon.share).font(Theme.Font.heading).dynamicTypeSize(...DynamicTypeSize.xxLarge).scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                            .contentShape(.circle)
-                    }
-                    .buttonStyle(.plain)
-                    .surface(interactive: true, in: .circle)
-                    .accessibilityLabel("Share")
-                    .accessibilityIdentifier("chat.share")
-                }
                 #if os(iOS)
                 pinnedAgentShortcut(compact: false)
                 #endif
@@ -5915,10 +5900,6 @@ struct ChatView: View {
             #if os(iOS)
             if pinnedAgentAction == .rename { pinnedAgentShortcut(compact: true) }
             #endif
-            if canShareAgentSession {
-                Button { Haptics.tap(); sharingAgentSession = true } label: { Label("Share", systemImage: Theme.Icon.share) }
-                    .accessibilityIdentifier("chat.share")
-            }
             Menu { moreMenuItems } label: { Label("More", systemImage: Theme.Icon.more) }
         }
     }
@@ -8164,6 +8145,7 @@ struct Composer: View, Equatable {
         let inCall = voice?.isLive(on: key) ?? false
         let session = model.session(key)
         let showsUltracodeLost = session.map { Ultracode.lostShown($0, features: model.features(key.group)) } == true
+        let showsAgyQuota = !status.isActive && session.map(AgyQuotaNotice.applies) == true
         let showsModelFallback = session.flatMap { ModelFallbackText.card($0, headless: $0.assistant == true) } != nil
         let showsVoiceEnded = voice != nil && !inCall && voice?.showsEnded(on: key) == true
         let activeSuggestion = inCall ? nil : suggestion
@@ -8187,7 +8169,7 @@ struct Composer: View, Equatable {
                 backgroundTasksBlocked: session?.undelivered?.contains(where: \.isBackgroundBlocked) == true
             ),
             advisories: .init(
-                modelFallback: showsModelFallback,
+                modelFallback: showsModelFallback && !showsAgyQuota,
                 ultracodeLost: showsUltracodeLost,
                 compaction: model.compactionNote(key) != nil,
                 pushHealth: isMain && PushHealthStore.shared.notice(group: key.group) != nil,
@@ -8268,7 +8250,10 @@ struct Composer: View, Equatable {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             // After an upstream refusal the session runs on a fallback model (#4489): which, and the way back.
-            if allowAdvisory(.modelFallback), let s = session, s.modelFallback != nil {
+            if showsAgyQuota, let s = session {
+                AgyQuotaNotice(key: key, session: s, pickAccount: s.canSend ? openAssistantModel : nil)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if allowAdvisory(.modelFallback), let s = session, s.modelFallback != nil {
                 ModelFallbackCard(key: key, session: s, working: status.isActive)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -9397,6 +9382,8 @@ struct ChatLine: Identifiable {
     /// An upstream refusal's reason on a model-change divider whose switch the refusal's fallback names (#24333).
     var refusalReason: String?
     var plan: ChatPlan?
+    /// A dispatch attempt inside an open work line, drawn as a quiet role row instead of an ordinary tool row.
+    var collaborationTrace: CollaborationCall?
     /// The first visible line of a photo-only or wake exchange (`ChatLines.flatLines`).
     var startsExchange = false
     /// Set on the exchange's process rows before arranging them for display.
@@ -9670,9 +9657,7 @@ struct WorkStepView: View, Equatable {
                     .padding(.vertical, WorkCardSlice.timeline ? Theme.Space.s : Theme.Space.m)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background { WorkCardSlice(top: first, bottom: false) }
-        .overlay(alignment: .top) { if !first { WorkCardSlice.separator } }
+        .workStepSlice(WorkStepSlice(first: first))
     }
 }
 
@@ -9763,6 +9748,25 @@ struct WorkStepView: View, Equatable {
         }
         handlers.openLink(url)
         return .handled
+    }
+}
+
+/// The card slice around one step of an open work line: only the first step rounds the top, and each later step draws
+/// the hairline in the gap above it. Ordinary steps and a role's dispatch trace row share it so the expanded card has no
+/// surface gap between them.
+nonisolated struct WorkStepSlice: Equatable, Sendable {
+    var first: Bool
+    var top: Bool { first }
+    var bottom: Bool { false }
+    var separator: Bool { !first }
+}
+
+extension View {
+    /// Draws `slice`'s card edges with the same timeline/AppStyle decision as `WorkCardSlice`.
+    func workStepSlice(_ slice: WorkStepSlice) -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .background { WorkCardSlice(top: slice.top, bottom: slice.bottom) }
+            .overlay(alignment: .top) { if slice.separator { WorkCardSlice.separator } }
     }
 }
 

@@ -25,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -417,7 +416,8 @@ func (n *Node) isManagedRuntimeLauncher(name string) bool {
 	if m, ok := n.managedLauncher(name); ok && m.AgentType() == "agy" {
 		return true
 	}
-	if n.autoCompanions && !shellLauncherNames()[name] && (name == agyRuntimeID || name == opencodeRuntimeID) {
+	if n.autoCompanions && !shellLauncherNames()[name] &&
+		(name == agyRuntimeID || name == opencodeRuntimeID || name == kiroRuntimeID) {
 		return true
 	}
 	if n.autoCompanionsOn() && hasDiscoveredAgyWrapperEnv(name) {
@@ -426,13 +426,13 @@ func (n *Node) isManagedRuntimeLauncher(name string) bool {
 	return false
 }
 
-// pendingAutoCompanionRuntime is the built-in companion (agy, opencode) whose own id prefixes id ("agy-…") when this
-// node supervises the built-in companions; it does not say whether that companion is connected now.
+// pendingAutoCompanionRuntime is the built-in companion (agy, opencode, kiro) whose own id prefixes id ("agy-…") when
+// this node supervises the built-in companions; it does not say whether that companion is connected now.
 func (n *Node) pendingAutoCompanionRuntime(id string) (string, bool) {
 	if !n.autoCompanionsOn() || !runtimeSessionID(id) {
 		return "", false
 	}
-	for _, rtID := range []string{agyRuntimeID, opencodeRuntimeID} {
+	for _, rtID := range []string{agyRuntimeID, opencodeRuntimeID, kiroRuntimeID} {
 		if strings.HasPrefix(id, rtID+"-") {
 			return rtID, true
 		}
@@ -614,7 +614,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	clientID, _ := ctx.Value(sendTraceKey{}).(string)
 	timing := assistantSendTiming{node: n, id: proto.SendTraceID(clientID), start: time.Now()}
 	timing.mark("assistant_received", true)
-	if launcher != "" && !shellcmd.NameRe.MatchString(launcher) {
+	if launcher != "" && !validNodeLauncherName(launcher) {
 		return "", fmt.Errorf("invalid launcher %q", launcher)
 	}
 	if id != "" || newIDFrom(ctx) != "" {
@@ -974,7 +974,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", err
 		}
 	}
-	if onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime); onRuntime != nil || runs {
+	onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime)
+	if strings.HasPrefix(rl, agyProfilePrefix) && onRuntime == nil && !runs {
+		return "", errors.New("agy-profile: a local Antigravity companion is required")
+	}
+	if onRuntime != nil || runs {
 		infoGuest := false
 		if id != "" {
 			infoGuest, _, _, _, _ = n.guestSessionInfo(id, cwd)
@@ -1180,6 +1184,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", err
 	}
 	timing.mark("agent_resolved", true)
+	if agent == "codex" {
+		// Neither the Claude terminal mode nor the cache refresh proxy is used by
+		// the Codex app-server. Keep them out of both startup and reuse decisions.
+		execution.Interactive, execution.CacheKeepalive = false, nil
+	}
 	if agent == traexAgent {
 		if !traexAssistantOrigin(origin, originKnown) || (!resume && origin != originInbox && !requested.OriginKnown) {
 			return "", errTraexAssistantOrigin

@@ -20,11 +20,14 @@ import type { PersonalTodoRequest } from '../core/PersonalTodos';
 import type { UIPlacementPatch } from './UIPlacementsWire';
 
 const REPO_FEED_FULL_FEATURE: string = 'feed_full';
-const PUBLIC_UI_PLACEMENTS_PATH: string = '/api/v1/navigation/placements';
 const HUB_SWITCH_SEND_WAIT_MS: number = 510000;
 const SECOND_OPINION_TIMEOUT_MS: number = 120000;
 
 export function segment(value: string): string { return encodeURIComponent(value); }
+
+function publicPlacementPath(view: string): string {
+  return '/api/v1/navigation/placements' + (view ? '?view=' + segment(view) : '');
+}
 
 function completeSessionRow(row: Record<string, Object>): boolean {
   if (!Wire.text(row, 'id') && !Wire.text(row, 'session_id')) return false;
@@ -59,11 +62,11 @@ export class HubRepository {
     this.activeTransport = transport;
     previous.close();
   }
-  publicUIPlacements(): Promise<Record<string, Object>> {
-    return this.call(PUBLIC_UI_PLACEMENTS_PATH);
+  publicUIPlacements(view: string): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPath(view));
   }
-  async patchPublicUIPlacements(patch: UIPlacementPatch): Promise<Record<string, Object>> {
-    return this.patchUIPlacements(PUBLIC_UI_PLACEMENTS_PATH, patch);
+  async patchPublicUIPlacements(patch: UIPlacementPatch, view: string): Promise<Record<string, Object>> {
+    return this.patchUIPlacements(publicPlacementPath(view), patch);
   }
   privateUIPlacements(manager: string): Promise<Record<string, Object>> {
     return this.call('/api/v1/managers/' + segment(manager) + '/navigation/placements');
@@ -163,7 +166,7 @@ export class HubRepository {
       if (acknowledged && !acknowledged(result)) throw new HttpFailure(0, 'result_unknown', true);
       return result;
     }
-    const record = await this.mutations.begin(path, method, payload, op); this.changed();
+    const record = await this.mutations.begin(path, method, payload, op, extraHeaders?.['X-Persona-Manager'] || ''); this.changed();
     let pendingReceipt = false;
     try {
       if (admit && !admit()) { await this.mutations.finish(record, 'failed'); throw new HttpFailure(0, 'request_updated', false); }
@@ -704,6 +707,30 @@ export class HubRepository {
       [deleted, deleted, restartRequired, Wire.payload(['required'], [restartRequired]), offline, hub]
     );
   }
+  private readonly deliveringRelays = new Set<string>();
+
+  // The Hub atomically moves the currently kept rows and publishes its queue. Never replay
+  // this action from a journal: another message could have arrived since the owner's tap.
+  async deliverKeptRelays(session: string): Promise<number> {
+    if (!session.trim() || session === '.' || session === '..' || this.deliveringRelays.has(session)) {
+      throw new Error('request_updated');
+    }
+    this.deliveringRelays.add(session);
+    try {
+      const path = '/api/v1/assistant/conversations/' + segment(session) + '/relays/deliver';
+      const reply = await this.transport.requestWithResponse(path, 'POST');
+      const result = Wire.parse(reply.body);
+      const count = result['queued_count'];
+      if (reply.status !== 200 || typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 ||
+        ['pending', 'unknown'].includes(Wire.text(result, 'state')) || Wire.text(result, 'delivered') === 'unknown') {
+        throw new HttpFailure(reply.status, 'result_unknown', true);
+      }
+      return count;
+    } finally {
+      this.deliveringRelays.delete(session);
+    }
+  }
+
   async deleteAssistantConversation(conversationId: string, machineId: string = '', manager: string = ''): Promise<Record<string, Object>> {
     const cleanId = conversationId.trim();
     const cleanMachine = machineId.trim();

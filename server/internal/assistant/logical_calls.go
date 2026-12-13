@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -157,7 +158,7 @@ type logicalTransportKey struct{}
 // fenced public identity; it never re-applies a physical session's model or role.
 // It takes no plain context: pc names the basis of the call (an execution lease, a
 // switch-protocol step or a read), and is refused without one (physical_ctx.go).
-func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params any) (json.RawMessage, error) {
+func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params any) (result json.RawMessage, err error) {
 	ctx, err := pc.admit(method)
 	if err != nil {
 		return nil, err
@@ -180,6 +181,9 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 	ctx = context.WithValue(ctx, logicalSourceKey{}, true)
 	if err := s.checkRoutedWake(ctx, method); err != nil {
 		return nil, err
+	}
+	if logicalSendMethod(method) || method == "assistant.segment.prepare" {
+		defer func() { err = callerror.WithStartupDelivery(err) }()
 	}
 	if d := s.physicalDevices(); d != nil {
 		if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
@@ -334,6 +338,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if withDiagnostic {
 		p["text"] = diagnostic.plain
 	}
+	ownerMsg, _ := p["client_msg_id"].(string) // before a relay's once_id acquires a synthetic queue id
 	dispatched := false
 	deliver := func(lease *heldLease, current *db.LogicalConversation) error {
 		ctx := lease.ctx
@@ -512,6 +517,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			if !ok {
 				return logicalRefusal(ctx, "unavailable")
 			}
+			s.putSegmentProcessPolicies(ctx, current, physical, false)
 			// A node send without a message ID bypasses the queue. Its first dispatch still uses the prepared policy.
 			client, _ := physical["client_msg_id"].(string)
 			if switches, ok := st.(logicalSwitchStore); ok && client == "" && logicalSendMethod(method) && s.isLeader(ctx, id) {
@@ -582,6 +588,13 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		return nil, true, logicalRefusal(ctx, "busy")
 	}
 	if err != nil {
+		// The send lease is released. A refused owner input starts no turn,
+		// so relays waiting for it need an explicit idle check.
+		if ownerMsg != "" && dispatched && logicalSendMethod(method) && logicalNotTaken(err) {
+			if queue, ok := st.(logicalSwitchStore); ok {
+				s.logicalInputFailed(ctx, queue, machine, id, ownerMsg)
+			}
+		}
 		if a2aMachine != "" && !dispatched {
 			return nil, true, logicalRefusal(ctx, "busy")
 		}
@@ -605,7 +618,7 @@ func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logic
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return false, err
 	}
-	return s.applyPreparedLeadPolicy(ctx, c.SessionID, params, h), nil
+	return h.applyPreparedLeadPolicy(params, s.isLeader(ctx, c.SessionID)), nil
 }
 
 // Automatic role context is resolved again at delivery and must not change a
@@ -680,7 +693,7 @@ func logicalNotTaken(err error) bool {
 	if err == nil || relayInDoubt(err) {
 		return false
 	}
-	switch nodeDelivered(err) {
+	switch nodeDelivered(callerror.WithStartupDelivery(err)) {
 	case "none":
 		return true
 	case "unknown", "yes":
@@ -698,6 +711,10 @@ func logicalNotTaken(err error) bool {
 // A switched conversation has an explicit execution choice. Global new-chat
 // defaults cannot silently select its retired engine on the next internal send.
 func (s *Service) logicalSendModel(ctx context.Context, machine, session string, p map[string]any) (bool, error) {
+	return s.resolveLogicalSendModel(ctx, machine, session, p, i18n.From(ctx), false, false)
+}
+
+func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session string, p map[string]any, lang i18n.Lang, supervisor, followsSetting bool) (bool, error) {
 	st, ok := s.store().(logicalConversationStore)
 	if !ok {
 		return false, nil
@@ -721,6 +738,19 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 	askedLauncher, _ := p["launcher"].(string)
 	askedModel, _ := p["model"].(string)
 	askedModel = strings.TrimSpace(askedModel)
+	if askedLauncher == "" && askedModel == "" && !inherited {
+		hasLeadPin := false
+		if supervisor {
+			if _, hasLeadPin = s.models().DirectionModelPin(ctx, session); hasLeadPin {
+				if pin, ok := s.logicalLeadPinPick(ctx, machine, session, a.MachineID, a.Launcher, a.Engine, a.Model); ok {
+					return true, s.sendOnLogicalPin(ctx, machine, session, p, a, pin, lang)
+				}
+			}
+		}
+		if followsSetting && !hasLeadPin && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
+			_ = s.followHandoff(ctx, machine, session, p)
+		}
+	}
 	launcher := askedLauncher
 	if launcher != "" {
 		target, err := s.logicalTarget(ctx, a.MachineID, launcher)
@@ -778,6 +808,18 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 		return true, err
 	}
 	return true, nil
+}
+
+func (s *Service) sendOnLogicalPin(ctx context.Context, machine, sid string, p map[string]any, a conversationlog.Segment, pin models.ModelPick, lang i18n.Lang) error {
+	if err := s.models().ModelPickRefusal(ctx, pin.MachineID, pin.Launcher, lang, true); err != nil {
+		return err
+	}
+	if mode, _ := p["permission_mode"].(string); mode == "" {
+		p["permission_mode"] = a.PermissionMode
+	}
+	return preservePermissionMode(p, func() error {
+		return s.models().ApplyAndCheckPickFor(ctx, pin.MachineID, s.conversationModelPurpose(ctx, machine, sid), p, pin)
+	})
 }
 
 // finishLogicalSendModel checks and fingerprints the active segment's choice like a pick on a conversation that never

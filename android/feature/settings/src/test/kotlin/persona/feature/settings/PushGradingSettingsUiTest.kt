@@ -262,7 +262,6 @@ class PushGradingSettingsUiTest {
         val updates = mutableListOf<AssistantConfigUpdate>()
         var cfg = AssistantConfig(
             manager = "assistant",
-            todosV2 = true,
             todosV2AutoSeen = TodosV2AutoSeen.ALL_AUTONOMOUS,
             todosV2PendingReviewSlaHours = 24,
             todosV2CanWaitSlaHours = 48,
@@ -331,7 +330,6 @@ class PushGradingSettingsUiTest {
         override suspend fun applyAssistantConfig(owner: String, config: AssistantConfig) {
             if (mutable.value.managerId == owner) {
                 mutable.value = mutable.value.copy(
-                    todosV2 = config.todosV2,
                     timelineHighlights = config.timelineHighlights,
                     agentsHighlights = config.agentsHighlights,
                 )
@@ -384,11 +382,9 @@ class PushGradingSettingsUiTest {
     }
 
     @Test fun notificationsTaskPrefsSheetFetchesFullConfigAndDisplaysSavedValuesInsteadOfDefaults() {
-        // AssistantSnapshot only carries Labs booleans (todosV2 = true) and omits the 6 todos_v2_* fields.
-        val repo = FakeAssistantRepoForPrefs(AssistantSnapshot(managerId = "assistant", todosV2 = true))
+        val repo = FakeAssistantRepoForPrefs(AssistantSnapshot(managerId = "assistant"))
         val savedConfig = AssistantConfig(
             manager = "assistant",
-            todosV2 = true,
             todosV2AutoSeen = TodosV2AutoSeen.OFF,
             todosV2PendingReviewSlaHours = 12,
             todosV2CanWaitSlaHours = 72,
@@ -440,10 +436,9 @@ class PushGradingSettingsUiTest {
     }
 
     @Test fun notificationsTaskPrefsSheetShowsErrorInsteadOfDefaultsWhenConfigLoadFailsAndRecoversOnRetry() {
-        val repo = FakeAssistantRepoForPrefs(AssistantSnapshot(managerId = "assistant", todosV2 = true))
+        val repo = FakeAssistantRepoForPrefs(AssistantSnapshot(managerId = "assistant"))
         val savedConfig = AssistantConfig(
             manager = "assistant",
-            todosV2 = true,
             todosV2AutoSeen = TodosV2AutoSeen.OFF,
             todosV2PendingReviewSlaHours = 12,
             todosV2CanWaitSlaHours = 72,
@@ -497,11 +492,10 @@ class PushGradingSettingsUiTest {
     @Test
     @Config(qualifiers = "en-w400dp-h2600dp-xhdpi")
     fun labsPageWaitsForAuthoritativeConfigBeforeShowingTodosV2AttentionPrefs() {
-        val repo = FakeAssistantRepoForPrefs(AssistantSnapshot(managerId = "assistant", todosV2 = true))
+        val repo = FakeAssistantRepoForPrefs(AssistantSnapshot(managerId = "assistant", timelineHighlights = true))
         val gate = CompletableDeferred<AssistantConfig>()
         val savedConfig = AssistantConfig(
             manager = "assistant",
-            todosV2 = true,
             todosV2AutoSeen = TodosV2AutoSeen.OFF,
             todosV2PendingReviewSlaHours = 12,
             todosV2CanWaitSlaHours = 72,
@@ -545,9 +539,8 @@ class PushGradingSettingsUiTest {
         }
         rule.waitForIdle()
 
-        // While only the labs-only snapshot is available, the Labs toggle renders immediately
-        // without prematurely showing default attention preferences.
-        rule.onNodeWithTag("labs-toggle-todos_v2").assertIsOn()
+        rule.onNodeWithTag("labs-toggle-timeline_highlights").assertIsOn()
+        rule.onNodeWithTag("labs-toggle-todos_v2").assertDoesNotExist()
         rule.onNodeWithTag("todos-v2-attention-prefs").assertDoesNotExist()
 
         // Once authoritative GET /api/v1/assistant completes, the saved preferences appear without duplicate GETs.
@@ -559,6 +552,7 @@ class PushGradingSettingsUiTest {
         rule.onNodeWithTag("todos-v2-pending-review-12").performScrollTo().assertIsSelected()
         rule.onNodeWithTag("todos-v2-can-wait-72").performScrollTo().assertIsSelected()
         rule.onNodeWithTag("todos-v2-quiet-hours-start").performScrollTo().assertTextContains("23:00")
+        rule.onNodeWithTag("todos-v2-digest-30").performScrollTo().assertIsSelected()
         rule.onNodeWithTag("todos-v2-fold-children").performScrollTo().assertIsOff()
     }
 }

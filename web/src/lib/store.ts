@@ -24,7 +24,7 @@ import { applySessionDelta, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSna
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_VERSION, errorText, getToken, isTemporaryViewSession, notifyUnauthorized, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath } from "./api";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
 import { currentLanguage, t } from "../i18n";
@@ -41,6 +41,7 @@ import { answersIn, type DelegatedAnswer, type Reanswer } from "./delegate";
 import { nextLaunchExpiry, registerLaunchRowObserver, settledLaunches } from "./launch-handoff";
 import type { AgentLaunch } from "./new-agent";
 import { isClosedForHistory, isSpacesSupported, makeSessionLookup, TODO_LIST_CLOSED_LIMIT, type SessionLookup, type Todo } from "./todos";
+import { HANDOFF_TODO_LEGACY_GRACE_MS } from "./handoff-todo-sync";
 import { releaseAttachments } from "./attachments";
 import { dropElicitationDraft } from "./elicitation-drafts";
 import type { OutboxEntry } from "./outbox";
@@ -79,6 +80,12 @@ export interface State {
   /** What is behind `conn` once it dropped: since when, the next try, a restart, the network (lib/connection.ts). */
   link: ConnLink;
   version: string;
+  /** Hub protocol contract decoded from hello (0 when omitted by an older Hub). */
+  hubProtocol: number;
+  minClientProtocol: number;
+  minAppBuild: number;
+  /** Set when Hub admission rejects this tab with app_too_old or hub_too_old. */
+  compatIssue: ClientCompatRefusal | null;
   /** What the hub can do (hello `features`): terminal_stream, terminal_control… */
   features: string[];
   /** Whether the hub's push grading switch is enabled (`hello.push_grading` / `push_grading` event). */
@@ -142,6 +149,14 @@ export interface State {
   todoRead?: TodoReadMetadata & Pick<TodoBoardRead, "settings_revisions_by_manager" | "count_revision" | "count_revisions_by_manager">;
   todosSupported: boolean;
   todosLoaded: boolean;
+  /** Highest to-do write sequence of the list held; 0 from an older hub. */
+  todoWriteSeq: number;
+  /** A complete list read is under way, so a missing row is not proof of deletion yet. */
+  todoRefreshing: boolean;
+  /** When an unknown todo id was first seen by the immediate-refetch path (legacy grace window). */
+  todoFirstSeen: Record<string, number>;
+  /** When the explicit refetch for an unknown todo id last completed successfully. */
+  todoRefetchDone: Record<string, number>;
   todosError: string | null;
   spacesSupported: boolean;
 }
@@ -175,6 +190,10 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoRead: undefined,
     todosSupported: supported,
     todosLoaded: loaded,
+    todoWriteSeq: 0,
+    todoRefreshing: false,
+    todoFirstSeen: {},
+    todoRefetchDone: {},
     todosError: null,
     spacesSupported: supported,
   };
@@ -184,6 +203,10 @@ let state: State = {
   conn: "connecting",
   link: { ...NO_LINK, networkUp: networkUp() },
   version: "",
+  hubProtocol: 0,
+  minClientProtocol: 0,
+  minAppBuild: 0,
+  compatIssue: null,
   features: [],
   pushGrading: false,
   readOnlySession: isTemporaryViewSession(),
@@ -711,8 +734,10 @@ export function useStore<T>(select: (s: State) => T): T {
 }
 
 /** A restored display snapshot cannot authorize an assistant-scoped feature read. */
-export function liveAssistantProfile(): AssistantInfo | null {
-  return restoredAssistant ? null : state.assistant;
+export function liveAssistantProfile(owner?: string): AssistantInfo | null {
+  if (restoredAssistant) return null;
+  if (owner !== undefined && owner !== shownProfileOwner) return null;
+  return state.assistant;
 }
 
 // The page's Offline (lib/shell.ts unreachable) as one flag, followed from every change of the state whatever is drawn:
@@ -911,7 +936,44 @@ function cancelLinkProbe() {
   prev?.abort();
 }
 
+function nonNegativeInt(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function helloProtocols(msg: Record<string, unknown>) {
+  return {
+    hubProtocol: nonNegativeInt(msg.protocol),
+    minClientProtocol: nonNegativeInt(msg.min_client_protocol),
+    minAppBuild: nonNegativeInt(msg.min_app_build),
+  };
+}
+
+/** Evaluates compatibility from a hello payload (missing optional fields default to 0 for N-1 Hubs). */
+export function evaluateHubCompat(
+  hello: Record<string, unknown>,
+  clientProtocol = CLIENT_PROTOCOL,
+  minHubProtocol = MIN_HUB_PROTOCOL,
+): ClientCompatCode | null {
+  const { hubProtocol, minClientProtocol } = helloProtocols(hello);
+  if (minClientProtocol > 0 && clientProtocol < minClientProtocol) return "app_too_old";
+  if (hubProtocol > 0 && hubProtocol < minHubProtocol) return "hub_too_old";
+  return null;
+}
+
+onClientCompatRefusal((refusal) => {
+  stopped = true;
+  clearTimeout(retryTimer);
+  cancelLinkProbe();
+  if (ws && authenticatedSocket === ws && ws.readyState === WebSocket.OPEN) ws.close();
+  set({
+    compatIssue: refusal,
+    conn: "offline",
+    link: { ...state.link, nextTry: 0, restarting: false, lastError: refusal.message || state.link.lastError },
+  });
+});
+
 export function send(msg: Record<string, unknown>) {
+  if (isWriteBlockedByCompat()) return;
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
@@ -923,7 +985,7 @@ function sendHello(sock: WebSocket) {
   // the interface language: this connection's text, and the user's language for pushes and the assistant (docs/protocol/i18n.md)
   // and what it can render: MCP forms and links come only to a socket that says so
   // device_id: this browser's (lib/device-id.ts), so the hub pushes nothing to it while a page is open (#7459)
-  sock.send(JSON.stringify({ type: "client_hello", platform: CLIENT_PLATFORM, version: CLIENT_VERSION, instance: clientInstance, features: [...CLIENT_FEATURES, ...helloExtras()], locale: currentLanguage(), device_id: helloDeviceId(), heartbeat: { pong_timeout: CLIENT_PONG_TIMEOUT } }));
+  sock.send(JSON.stringify({ type: "client_hello", platform: CLIENT_PLATFORM, version: CLIENT_VERSION, client_protocol: CLIENT_PROTOCOL, min_hub_protocol: MIN_HUB_PROTOCOL, instance: clientInstance, features: [...CLIENT_FEATURES, ...helloExtras()], locale: currentLanguage(), device_id: helloDeviceId(), heartbeat: { pong_timeout: CLIENT_PONG_TIMEOUT } }));
 }
 
 /** Sets what client_hello declares beyond CLIENT_FEATURES, from the next hello on. */
@@ -937,6 +999,7 @@ export function sayHello() {
 }
 
 export function connect() {
+  if (state.compatIssue) return;
   setCompatibilityFeatures([]);
   const cold = stopped && !state.loaded;
   stopped = false;
@@ -950,7 +1013,7 @@ export function connect() {
   let refreshOnHello = refresh;
   directionTreeAwaitsHello(true); // its hello reads the direction tree: the screens wait for that read
   const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, ...CLIENT_FEATURES.slice(4, 7)]);
-  const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws${query ? `?${query}` : ""}`, wsAuthProtocols(socketToken));
+  const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws?${query}`, wsAuthProtocols(socketToken));
   ws = sock;
   restartNotice = false;
   // an attempt does not move offline back to connecting: the pill stays on one phase while the hub is down instead of
@@ -983,8 +1046,20 @@ export function connect() {
       if (appSocketReady() && sockOwner === credentialOwner()) uiPlacementListeners.forEach((listener) => listener(msg));
       return;
     }
+    if (msg.type === "error" && isCompatCode(msg.code)) {
+      noteClientCompatRefusal(msg.code, typeof msg.error === "string" ? msg.error : "");
+      return;
+    }
     const refreshAfterHello = refreshOnHello;
     if (msg.type === "hello") {
+      const compat = evaluateHubCompat(msg);
+      const diagnostic = !("hub_id" in msg) && !("features" in msg) && "server_version" in msg && "build" in msg
+        && "protocol" in msg && "min_client_protocol" in msg && "min_app_build" in msg;
+      if (compat || diagnostic) {
+        set({ version: String(msg.server_version ?? state.version), ...helloProtocols(msg) });
+        if (compat) noteClientCompatRefusal(compat);
+        return;
+      }
       refreshOnHello = refresh;
       authenticatedSocket = sock;
       refusals = 0;
@@ -1009,7 +1084,11 @@ export function connect() {
     ws = null;
     setCompatibilityFeatures([]);
     socketChanged(false);
-    if (stopped) return;
+    if (ev.code === 1008 && isCompatCode(ev.reason)) {
+      noteClientCompatRefusal(ev.reason);
+      return;
+    }
+    if (stopped || state.compatIssue) return;
     // 4001 is wsCloseReadOnlyExpired: a temporary read-only view link or read-only session ended.
     // Exit immediately instead of spinning reconnect loops against an expired credential.
     if (ev.code === 4001) {
@@ -1286,6 +1365,9 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
         conn: "online",
         link: { ...state.link, nextTry: 0, restarting: false, networkUp: true, lastError: undefined },
         version: String(msg.server_version ?? ""),
+        hubProtocol: nonNegativeInt(msg.protocol),
+        minClientProtocol: nonNegativeInt(msg.min_client_protocol),
+        minAppBuild: nonNegativeInt(msg.min_app_build),
         features: Array.isArray(msg.features) ? (msg.features as string[]) : [],
         pushGrading: msg.push_grading === true,
         readOnlySession: msg.read_only === true || isTemporaryViewSession(),
@@ -2050,7 +2132,7 @@ function numbered(path: string) {
 // to-do, a bounded closed window and the server's board projection, so it replaces this list whole; older closed
 // history uses the advertised cursor.
 // Memory only, one login's: reset() drops it, and a tag kept under another login is not sent.
-type TodosListAnswer = TodoBoardRead & TodoReadMetadata & { todos: Todo[] };
+type TodosListAnswer = TodoBoardRead & TodoReadMetadata & { todos: Todo[]; todo_write_seq?: number };
 
 let todoBoardReads: typeof import("../features/tasks/board-reads") | undefined;
 let keptTodos: { owner: string; etag: string; revision: string } | null = null;
@@ -2058,7 +2140,7 @@ let keptTodos: { owner: string; etag: string; revision: string } | null = null;
 async function readTodos(dedupe = false) {
   const owner = credentialOwner();
   const kept = keptTodos?.owner === owner ? keptTodos : null;
-  let etag = "", revision = "", notModified = false;
+  let etag = "", revision = "", writeSeq = 0, notModified = false;
   const answer = await api<TodosListAnswer>("/todos", {
     query: { closed_limit: TODO_LIST_CLOSED_LIMIT, fields: "list" },
     dedupe,
@@ -2067,12 +2149,14 @@ async function readTodos(dedupe = false) {
       notModified = status === 304;
       etag = (notModified ? kept?.etag : headers?.get("ETag")) ?? "";
       revision = headers?.get("X-Persona-Todos-Revision") ?? "";
+      writeSeq = Number(headers?.get("X-Persona-Todo-Write-Seq") ?? 0) || 0;
     },
   });
+  writeSeq ||= answer?.todo_write_seq ?? 0;
   // A failed chunk load leaves the rows usable and lets another read try the board again.
   const boardReady = !(answer?.board || answer?.boards_by_manager)
     || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
-  return { answer, owner, etag, revision, notModified, boardReady };
+  return { answer, owner, etag, revision, writeSeq, notModified, boardReady };
 }
 
 export function applyScopedTodoBoard(scopedTodoBoard: NonNullable<State["scopedTodoBoard"]>, source: TodoBoardProjection) {
@@ -2174,10 +2258,10 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
   await Promise.all([todosDone, assistantDone]);
 }
 
-function applyTodos({ answer, owner, etag, revision, notModified, boardReady }: TodosRead) {
+function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady }: TodosRead) {
   if (notModified) {
     if (revision && keptTodos?.etag === etag) keptTodos.revision = revision;
-    set({ todosLoaded: true, todosSupported: true, todosError: null });
+    set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
   // Only the answer that may update the rows can replace their validators.
@@ -2190,6 +2274,12 @@ function applyTodos({ answer, owner, etag, revision, notModified, boardReady }: 
   for (const t of list) {
     listed.add(t.id);
     if (t.manager) noteItemManager(`/todos/${encodeURIComponent(t.id)}`, t.manager);
+  }
+  const firstSeen = { ...state.todoFirstSeen };
+  const refetchDone = { ...state.todoRefetchDone };
+  for (const id of listed) {
+    delete firstSeen[id];
+    delete refetchDone[id];
   }
   // A fresh row replaces its history copy. Rows outside the bounded window stay until an explicit write.
   const older = olderClosedTodos.filter(({ id }) => !listed.has(id));
@@ -2206,6 +2296,9 @@ function applyTodos({ answer, owner, etag, revision, notModified, boardReady }: 
     closedLoading: false,
     todosSupported: true,
     todosLoaded: true,
+    todoWriteSeq: writeSeq || answer.todo_write_seq || 0,
+    todoFirstSeen: firstSeen,
+    todoRefetchDone: refetchDone,
     todosError: null,
     spacesSupported: !list.length || isSpacesSupported(list),
   });
@@ -2346,20 +2439,29 @@ export function todosPushed() {
   });
 }
 
-export async function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean }) {
+export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean }): Promise<void> {
+  return refreshTodosApplied(opts).then(() => undefined);
+}
+
+/** The read result is for ensureTodo; the public refresh keeps its historical void result. */
+async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean }): Promise<boolean> {
   if (opts?.invalidate) {
     todosAsked.forget();
     keptTodos = null;
   }
+  todoRefreshCalls++;
+  if (todoRefreshCalls === 1) set({ todoRefreshing: true });
+  let applied = false;
   const asked = todosAsked.ask(() => readTodos(opts?.coalesce === true));
   try {
     const read = await asked.answer;
     if (asked.fresh()) {
       applyTodos(read);
       todoReadsChanged();
+      applied = true;
     }
   } catch (reason) {
-    if (!asked.fresh()) return;
+    if (!asked.fresh()) return false;
     if (reason instanceof ApiError && reason.status === 404) {
       keptTodos = null;
       publishTodoCache(emptyTodoRead(false, true));
@@ -2367,7 +2469,70 @@ export async function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boo
       set({ todosLoaded: true, todosError: errorText(reason) });
     }
     todoReadsChanged();
+  } finally {
+    todoRefreshCalls--;
+    if (todoRefreshCalls === 0) set({ todoRefreshing: false });
   }
+  return applied;
+}
+
+let todoRefreshCalls = 0;
+const todoEnsureTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const legacySecondRead = new Set<string>();
+
+/**
+ * A plan/feed named a to-do the held list does not have. Unlike a push-triggered read this skips the settle and the
+ * revision shortcut, and forces a full list read. Legacy hubs have no write sequence: a second explicit read after
+ * the grace window is what finally lets the card call the task gone.
+ */
+const pendingEnsure = new Map<string, number | undefined>();
+let ensureLoop: Promise<void> | undefined;
+
+export function ensureTodo(id: string, writeSeq?: number): Promise<void> {
+  if (!id) return Promise.resolve();
+  if (!state.todoFirstSeen[id]) {
+    set({ todoFirstSeen: { ...state.todoFirstSeen, [id]: Date.now() } });
+  }
+  pendingEnsure.set(id, writeSeq ?? pendingEnsure.get(id));
+  if (!ensureLoop) {
+    ensureLoop = Promise.resolve().then(async () => {
+      for (;;) {
+        const ids = [...pendingEnsure.entries()];
+        pendingEnsure.clear();
+        if (ids.length === 0) break;
+        const read = await refreshTodosApplied({ invalidate: true });
+        for (const [missing, seq] of ids) {
+          if (!read || state.todos.some((todo) => todo.id === missing)) continue;
+          set({ todoRefetchDone: { ...state.todoRefetchDone, [missing]: Date.now() } });
+          if ((!seq || state.todoWriteSeq === 0) && !todoEnsureTimers.has(missing) && !legacySecondRead.has(missing)) {
+            legacySecondRead.add(missing);
+            scheduleLegacyEnsure(missing, seq);
+          }
+        }
+      }
+      ensureLoop = undefined;
+    });
+  }
+  return ensureLoop ?? Promise.resolve();
+}
+
+function scheduleLegacyEnsure(id: string, writeSeq?: number) {
+  const firstSeen = state.todoFirstSeen[id] ?? Date.now();
+  const wait = Math.max(0, HANDOFF_TODO_LEGACY_GRACE_MS - (Date.now() - firstSeen));
+  const timer = setTimeout(() => {
+    todoEnsureTimers.delete(id);
+    if (!state.todos.some((todo) => todo.id === id)) void ensureTodo(id, writeSeq);
+  }, wait);
+  // A pending grace timer must not keep a Node test process alive.
+  (timer as unknown as { unref?: () => void }).unref?.();
+  todoEnsureTimers.set(id, timer);
+}
+
+function clearTodoEnsureTimers() {
+  for (const timer of todoEnsureTimers.values()) clearTimeout(timer);
+  todoEnsureTimers.clear();
+  legacySecondRead.clear();
+  pendingEnsure.clear();
 }
 
 /** A setting of the assistant's changed from this page (#8324): the copy in `assistant` shows it before the hub answers. */
@@ -2405,7 +2570,10 @@ export function acceptLabsSeen(manager: string, ids: string[]) {
   set({ labsSeen: seen });
 }
 
-function showAssistant(assistant: AssistantInfo | null, fetched = false, read?: KeptAssistant) {
+let shownProfileOwner: string | undefined;
+function showAssistant(assistant: AssistantInfo | null, fetched = false, read?: KeptAssistant, owner?: string) {
+  // Cached views are display-only until this page receives a profile for the current credential.
+  shownProfileOwner = owner;
   if (shownAssistantRead && shownAssistantRead !== read) shownAssistantRead.view = state.assistant ?? undefined;
   if (read) read.view = undefined;
   shownAssistantRead = read;
@@ -2429,28 +2597,33 @@ function replaceDefaultAssistant() {
   void refreshAssistant().catch(() => {});
 }
 
-/** Reads the page's assistant again; true when its answer is the one in place now (not one a later answer, or another
- *  manager's page, made old meanwhile). */
-export async function refreshAssistant(opts?: { coalesce?: boolean }): Promise<boolean> {
+type AssistantReconciliation = { manager: string; current: () => boolean; accept: (profile: AssistantInfo) => void };
+
+/** Reads the page's assistant again; true when its answer is the one in place now. After a mutation, reconcile asks
+ * its named manager for a fresh body, never an early answer or a 304 preserving a locally patched view. */
+export async function refreshAssistant(opts?: { coalesce?: boolean; reconcile?: AssistantReconciliation }): Promise<boolean> {
   const from = pageOf();
+  const reconcile = opts?.reconcile;
+  if (reconcile && (!reconcile.current() || shownManager() !== reconcile.manager)) return false;
   if (!state.assistant) {
     const kept = currentAssistantSnapshot(from);
     restoredAssistant = kept ? { page: from, manager: kept.manager } : null;
     if (kept) showAssistant(kept.assistant);
   }
-  const coalesce = opts?.coalesce === true;
+  const coalesce = !reconcile && opts?.coalesce === true;
   return !from && !managerHeaderFor("/assistant")
-    ? trackDefaultAssistantRead(accept => readAssistant(from, coalesce, accept))
-    : readAssistant(from, coalesce);
+    ? trackDefaultAssistantRead(accept => readAssistant(from, coalesce, reconcile, accept))
+    : readAssistant(from, coalesce, reconcile);
 }
 
-async function readAssistant(from: string, coalesce: boolean, acceptDictation?: (info: AssistantInfo) => void): Promise<boolean> {
+async function readAssistant(from: string, coalesce: boolean, reconcile?: AssistantReconciliation, acceptDictation?: (info: AssistantInfo) => void): Promise<boolean> {
   const owner = credentialOwner();
   const sidebarBefore = sidebarRevision;
   const route = managerHeaderFor("/assistant") ?? "";
-  const routedManager = () => route || (defaultKnown() ? defaultManager() : "");
+  const named = reconcile?.manager || route;
+  const routedManager = () => named || (defaultKnown() ? defaultManager() : "");
   const requested = routedManager();
-  const cachedRead = keptAssistants.get(route);
+  const cachedRead = reconcile ? undefined : keptAssistants.get(route);
   const kept = cachedRead?.owner === owner && (!requested || cachedRead.manager === requested) ? cachedRead : undefined;
   const token = getToken();
   let status = 200;
@@ -2462,7 +2635,8 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
     token,
     tokenOwner: owner,
     skipManagerSelection: true,
-    headers: { ...(route && { [MANAGER_HEADER]: route }), ...(validator && { "If-None-Match": validator }) },
+    isAuthContextCurrent: reconcile?.current,
+    headers: { ...(named && { [MANAGER_HEADER]: named }), ...(validator && { "If-None-Match": validator }) },
     onResponse: (headers, code) => {
       status = code;
       etag = headers?.get("ETag");
@@ -2471,7 +2645,7 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
   // Only the first cold-start read can take the early answer, before the socket opens and while the page can
   // show only an older localStorage snapshot. It gets its read number now, so this relies on the post-hello
   // read in afterStartupRead to pick up changes since the early request.
-  const early = takeEarlyAssistant({ owner, token, page: from, route });
+  const early = !reconcile && takeEarlyAssistant({ owner, token, page: from, route });
   const asked = assistantAsked.ask(() => {
     if (!early) return read(coalesce, kept?.etag);
     return early.then((answer) => {
@@ -2479,7 +2653,8 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
       return answer.body;
     }, () => read(coalesce, kept?.etag));
   });
-  const fresh = (apply = true) => from === pageOf() && route === (managerHeaderFor("/assistant") ?? "") && asked.fresh(apply);
+  const fresh = (apply = true) => (!reconcile || (reconcile.current() && shownManager() === reconcile.manager))
+    && from === pageOf() && route === (managerHeaderFor("/assistant") ?? "") && asked.fresh(apply);
   try {
     let a = await asked.answer;
     if (status === 304 && !kept) {
@@ -2491,10 +2666,11 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
       if (!kept) throw new ApiError(304, "HTTP 304", {}, false);
       a = kept.body;
     }
+    if (reconcile && (status !== 200 || !Array.isArray(a?.conversations))) return false;
     const routed = routedManager();
     const manager = a.manager || (status === 304 && kept?.manager) || routed;
     if (routed && manager !== routed) {
-      if (!route) replaceDefaultAssistant();
+      if (!named) replaceDefaultAssistant();
       return false;
     }
     const accepted = status === 304 ? kept : etag && manager && status === 200 ? { owner, manager, etag, body: a } : undefined;
@@ -2520,7 +2696,8 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
     for (const c of assistant.conversations) noteConversation(c.session_id, route || undefined);
     if (assistant.main) noteConversation(assistant.main, route || undefined);
     acceptDictation?.(assistant);
-    showAssistant(assistant, true, accepted);
+    showAssistant(assistant, true, accepted, owner);
+    reconcile?.accept(assistant);
     return true;
   } catch (err) {
     if (fresh()) {
@@ -2757,6 +2934,7 @@ function resendSeen() {
 export function reset() {
   invalidateInFlightGets();
   resetAgentsDisplay();
+  resetClientCompatRefusal();
   resetSeenVisit();
   disconnect();
   clearConversationDeletions();
@@ -2769,6 +2947,7 @@ export function reset() {
   // a /todos or /assistant answer still on its way belongs to the old login
   todosAsked.forget();
   keptTodos = null; // and its list's validators
+  clearTodoEnsureTimers();
   todoReadsChanged("reset");
   pendingTodoSeen.clear();
   beforeTodoSeen = undefined;
@@ -2777,6 +2956,7 @@ export function reset() {
   resetPushedTodos();
   assistantAsked.forget();
   clearAssistantReads();
+  shownProfileOwner = undefined;
   assistantByManager.clear();
   labsSeenByManager.clear();
   restoredAssistant = null;
@@ -2824,6 +3004,10 @@ export function reset() {
     pins: NO_PINS,
     ...emptyTodoRead(),
     loaded: false,
+    hubProtocol: 0,
+    minClientProtocol: 0,
+    minAppBuild: 0,
+    compatIssue: null,
     features: [],
     pushGrading: false,
     readOnlySession: isTemporaryViewSession(),

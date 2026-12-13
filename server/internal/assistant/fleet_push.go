@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -283,7 +284,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// An inbox agent's result is the draft in the inbox; a turn asked for through the bot is answered there; a quiet
 	// task's is told in the main conversation (taskTurnEnded, #1731).
 	// The turn is over all the same: its start and its report mark are not the next turn's (#4133).
-	// A side chat's answer is read in the panel it was asked in, beside its conversation: never pushed (aside.go).
+	// A side chat's answer is read in the panel it was asked in, beside its conversation: never pushed (assistant/aside).
 	if !ok || s.isInboxAgent(id) || s.channelAnsweredPush(id) || s.quietSession(machine, id) || s.isAside(context.Background(), id) {
 		// Background work still running: the turn its reports start is this one's end (as settle holds it).
 		if !ok || sess.Status != proto.StatusWorking && !backgroundRunning(sess) {
@@ -442,7 +443,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 			entry.runID = run.ID
 			entry.taskID = run.RefID
 			entry.taskTitle = run.Title
-			if st := assistantwire.NotificationRunStatus(run.Status); st.Valid() {
+			if st := assistantwire.NotificationRunStatus(run.Status); st.Valid() && !run.Phase.Unresolved() {
 				entry.runStatus = st
 			}
 		}
@@ -560,12 +561,12 @@ func doneAlert(l i18n.Lang, sess proto.Session) (head, text string) {
 
 // doneAlertState classifies a finished turn as failed or blocked in lockstep with doneAlertIn.
 func doneAlertState(sess proto.Session) (failed, blocked bool) {
-	return donealert.State(sess, replyAsk(sess), isCleanWorkerProcessExit(sess))
+	return donealert.State(sess, replyAsk(sess), turnrecovery.CleanWorkerProcessExit(sess))
 }
 
 // doneAlertIn is doneAlert with whether sess's space redacts (redact) decided by the caller.
 func doneAlertIn(l i18n.Lang, sess proto.Session, redact bool) (head, text string) {
-	return donealert.In(l, sess, redact, replyAsk(sess), interruptedSummary, isCleanWorkerProcessExit(sess))
+	return donealert.In(l, sess, redact, replyAsk(sess), interruptedSummary, turnrecovery.CleanWorkerProcessExit(sess))
 }
 
 // kbAgentDone tells the knowledge base an agent finished a turn (its projects' timelines get what it came to).

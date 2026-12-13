@@ -154,7 +154,7 @@ func TestExpiredQuestionRejectsStaleInvalidAndReadOnlyAnswers(t *testing.T) {
 	}{
 		{"stale", ix.CreatedAt.Add(time.Second), map[string]any{"option": "Wait"}, http.StatusConflict},
 		{"unknown option", ix.CreatedAt, map[string]any{"option": "Invented choice"}, http.StatusBadRequest},
-		{"missing answer", ix.CreatedAt, map[string]any{}, http.StatusBadRequest},
+		{"missing answer", ix.CreatedAt, map[string]any{"answers": map[string]string{}}, http.StatusBadRequest},
 		{"wrong question", ix.CreatedAt, map[string]any{"answers": map[string]string{"Other question": "Wait"}}, http.StatusBadRequest},
 		{"mixed forms", ix.CreatedAt, map[string]any{"option": "Wait", "answers": map[string]string{ix.Questions[0].Question: "Wait"}}, http.StatusBadRequest},
 	} {
@@ -184,8 +184,8 @@ func TestExpiredQuestionRejectsStaleInvalidAndReadOnlyAnswers(t *testing.T) {
 func TestExpiredQuestionSeveralAndMultipleSelectionStayWhole(t *testing.T) {
 	database := todoTestDB(t)
 	e := newAskTodoEnv(t, database)
-	args := `{"why_owner":"priority","questions":[{"question":"Which work?","options":[{"label":"Docs"},{"label":"Tests"}]},` +
-		`{"question":"Which clients?","multiSelect":true,"options":[{"label":"Web"},{"label":"Phone"}]}]}`
+	args := `{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"recommend":"Docs","question":"Which work?","options":[{"label":"Docs"},{"label":"Tests"}]},` +
+		`{"recommend":"Web","question":"Which clients?","multiSelect":true,"options":[{"label":"Web"},{"label":"Phone"}]}]}`
 	ix, _ := expireRecorded(e, database, args)
 	todo := e.onlyAskTodo()
 	view := expiredQuestionPayload(e, todo.ID)
@@ -480,13 +480,13 @@ func TestExpiredQuestionAskCarriesItsDeadline(t *testing.T) {
 				e.s.sweepDecisionDeadlines(time.Now().Add(48 * time.Hour)) // reminded, still waiting
 			case "reversible whose default failed":
 				// handled (DueAt) and reserved for its default, as askTodoDue leaves it; then the default could not be sent
-				e.s.askTodos.mu.Lock()
-				for i := range e.s.askTodos.list {
-					if e.s.askTodos.list[i].TodoID == todo.ID {
-						e.s.askTodos.list[i].DueAt, e.s.askTodos.list[i].ByDefault = time.Now().UTC(), true
+				e.s.askTodos.Lock()
+				for i := range e.s.askTodos.List() {
+					if e.s.askTodos.List()[i].TodoID == todo.ID {
+						e.s.askTodos.List()[i].DueAt, e.s.askTodos.List()[i].ByDefault = time.Now().UTC(), true
 					}
 				}
-				e.s.askTodos.mu.Unlock()
+				e.s.askTodos.Unlock()
 				before := e.s.trevision.writes.Load()
 				e.s.askDefaultFailed(context.Background(), todo.ID)
 				if e.s.trevision.writes.Load() == before {

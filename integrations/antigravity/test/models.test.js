@@ -103,10 +103,12 @@ test('catalog discovery and refresh use native CLI data and current settings', a
   const { n, catalog, settings } = await fixture(t)
   let result = await n.peer.call('launchers.models', {})
   assert.equal(result.models.find((model) => model.default)?.id, entries[1].modelId)
-  catalog({ models: [...entries, { modelId: 'new-native-model', name: 'New Native Model' }] })
+  catalog({ models: [...entries, { modelId: 'new-native-model', name: 'New Native Model', contextColumn: 'context_window=256k' }] })
   settings({ model: 'new-native-model' })
   result = await n.peer.call('launchers.models', { refresh: true })
   assert.equal(result.models.at(-1).default, true)
+  assert.equal(result.models.at(-1).context_window, 256_000)
+  assert.equal(result.models[0].context_window, undefined)
   await until('native configuration', () => n.last('runtime.launchers')?.launchers[0].model === 'new-native-model')
   catalog({ error: 'Please sign in' })
   await assert.rejects(n.peer.call('launchers.models', { refresh: true }), /Please sign in/)
@@ -438,10 +440,14 @@ test('accepted native auto remains auto and is not broadened to bypass', async (
 })
 
 test('a newer explicit asking mode wins over an in-flight auto fallback', async (t) => {
-  const f = await modePermissionFixture(t, { refuseAuto: false }, { permission_mode: 'auto' })
+  // Start already refused so the initial auto fallback settles deterministically. A repeated identical
+  // session.modes(auto) is otherwise deduplicated by the applied-mode cache, and the cache is only cleared by
+  // the fake's trailing config echo whose ordering races the set_mode completion.
+  const f = await modePermissionFixture(t, { refuseAuto: true }, { permission_mode: 'auto' })
+  const fallbackCallsBefore = f.calls().filter((call) => call.method === 'session/set_mode' && call.params?.modeId === 'accept-edits').length
   f.catalog({ models: entries, refuseAuto: true, holdFallback: true })
   const autoChange = f.n.peer.call('session.modes', { session_id: f.sessionId, permission_mode: 'auto' })
-  await until('the refused-auto fallback starts', () => f.calls().some((call) => call.method === 'session/set_mode' && call.params?.modeId === 'accept-edits'))
+  await until('the refused-auto fallback starts', () => f.calls().filter((call) => call.method === 'session/set_mode' && call.params?.modeId === 'accept-edits').length > fallbackCallsBefore)
   const planChange = f.n.peer.call('session.modes', { session_id: f.sessionId, permission_mode: 'plan' })
   const deadline = Date.now() + 250
   await until('the explicit plan is sent or the fallback can finish', () => f.calls().some((call) => call.method === 'session/set_mode' && call.params?.modeId === 'plan') || Date.now() > deadline, 500)
@@ -1402,6 +1408,7 @@ test('same-value current_mode_update during set_mode confirms the request instea
   f.catalog({ models: entries, modeUpdateBeforeResponse: { mode: 'same', times: 1 } })
   await f.n.peer.call('session.modes', { session_id: f.sessionId, permission_mode: 'bypassPermissions' })
   await until('bypassPermissions row after the same-value echo', () => f.row()?.permission_mode === 'bypassPermissions')
+  await until('observed bypassPermissions mode after the same-value echo', () => f.row()?.observed_mode === 'bypassPermissions')
 
   const info = JSON.parse(readFileSync(sessionFile, 'utf8')).mode_info
   assert.equal(info.mode, 'bypassPermissions')
@@ -1428,6 +1435,8 @@ test('different-value current_mode_update during set_mode keeps the native state
   assert.equal(info.mode, 'default', 'set_mode completion must not erase the native drift')
   assert.equal(info.requestedMode, 'bypassPermissions', 'the new explicit request must survive the drift')
   assert.equal(readFileSync(modeFile, 'utf8').trim(), 'bypassPermissions')
+  await until('the observed native drift is visible on the runtime row', () => f.row()?.observed_mode === 'default')
+  assert.equal(f.row()?.permission_mode, 'bypassPermissions', 'the requested mode stays separate from the observed mode')
 
   await f.n.peer.call('session.send', { session_id: f.sessionId, text: 'ask-mixed-permissions' })
   await until('the next options pass reapplies accept-edits before the prompt', () => {

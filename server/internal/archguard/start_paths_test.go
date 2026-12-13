@@ -84,6 +84,7 @@ var startOptOuts = map[string]string{
 	"startChatAgent":            "the Lark bot's start card: the user started the Agent by hand in the chat",
 	"handoffMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
+	"draftReplyWithAgent":       "an inbox event's on-demand drafting agent: its result is the draft in the inbox, which the user reviews",
 	"runTaskOnce":               "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them (schedule/schedule.go)",
 	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",
 	"startSessionReview":        "an explicit independent reviewer: its source session's owner asked for it and answers its result card",
@@ -93,7 +94,7 @@ var startOptOuts = map[string]string{
 	"StartHandoffGuest":         "a proxy reply's one-tool guest: the lark module's handoff book follows it and ends it on post, decline or expiry (modules/lark/handoff.go)",
 	"StartGroupGuest":           "a group teammate's isolated guest: the lark module's guest book follows it, ends an unanswered turn and starts the next question in a fresh session (modules/lark/guest.go)",
 	"startBackground":           "the background supervisor's own conversation: it is the supervisor of the tasks no leader supervises (supervise_background.go)",
-	"startReviewConversation":   "the weekly review meeting's call conversation: the owner talks to it on the call they booked, and the call and the review's meeting record follow it (modules_weekly_review_call.go)",
+	"startReviewConversation":   "the weekly review meeting's call conversation: the owner talks to it on the call they booked, and the call and the review's meeting record follow it (extensions.go)",
 	"deliverExternalWatchWake":  "an external watch rule's own wake conversation: hits are claimed by the watch store (OriginTask / watch ID) and its turns report through notify_user (inbox_external_watch.go)",
 }
 
@@ -139,15 +140,16 @@ func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 
 // startPaths are the functions of the root and of the components that start on their own: the models (internal/
 // assistant/models, which starts the launcher repair Agent on a node itself, #23574), the schedule (internal/
-// assistant/schedule, whose task runs open their conversations through its Host, #23799) and the session review
+// assistant/schedule, whose task runs open their conversations through its Host, #23799), the session review
 // (internal/assistant/sessionreview, whose reviewer starts through its Host and whose Send resumes a stopped source
-// session on its node, #7891), and the start entries among them. A start entry of a component must have a name the
-// root has not, so each list names one function.
+// session on its node, #7891) and the side chats (internal/assistant/aside, whose openAside starts a conversation
+// through its Host when the node makes no copy, #7891), and the start entries among them. A start entry of a component
+// must have a name the root has not, so each list names one function.
 func startPaths(t *testing.T) (map[string]pkgFunc, []string) {
 	t.Helper()
 	funcs := parsePackageFuncs(t, filepath.Join("..", "assistant"))
 	entries := startEntries(funcs)
-	for _, dir := range []string{"models", "schedule", "sessionreview"} {
+	for _, dir := range []string{"models", "schedule", "sessionreview", "aside"} {
 		component := parsePackageFuncs(t, filepath.Join("..", "assistant", dir))
 		for _, name := range startEntries(component) {
 			if f, ok := funcs[name]; ok {

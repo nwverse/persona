@@ -152,12 +152,13 @@ type TaskReview struct {
 	Note                string           `json:"note,omitempty"`
 	// UserCheck: an accepted review that still wants the owner to look themselves (task_review user_check): its
 	// "Please verify" waits for them instead of being passed by the supervisor (acceptance_supervisor.go, #3240).
-	UserCheck bool         `json:"user_check,omitempty"`
-	Links     []visualLink `json:"links,omitempty"`
-	Link      string       `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
-	// VerifiedDelivery keeps the checked delivery when acceptance is deferred to the owner's Pass.
-	VerifiedDelivery *reviewDelivery  `json:"verified_delivery,omitempty"`
-	DeliveryRecheck  *deliveryRecheck `json:"delivery_recheck,omitempty"`
+	UserCheck            bool                                `json:"user_check,omitempty"`
+	Links                []visualLink                        `json:"links,omitempty"`
+	Link                 string                              `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
+	Cannot               bool                                `json:"cannot,omitempty"`
+	VerifiedDelivery     *reviewDelivery                     `json:"verified_delivery,omitempty"`
+	DeliveryRecheck      *deliveryRecheck                    `json:"delivery_recheck,omitempty"`
+	DeliveryVerification *assistantwire.DeliveryVerification `json:"delivery_verification,omitempty"`
 	// UnconfirmedOwnerInstructions records the number of linked sessions with an owner instruction outside the last assignment.
 	UnconfirmedOwnerInstructions int `json:"unconfirmed_owner_instructions,omitempty"`
 	// DeferredScope and FollowUpTodoID record what an accepted review handed back or assigned separately.
@@ -524,12 +525,6 @@ func (v *Supervision) stalledReworkRounds() int {
 		r := v.Reviews[i]
 		return r.Verdict, r.UserCheck, r.ReworkKind, r.Round, r.StalledReworkRounds
 	})
-}
-
-// reworkBlocked checks whether a rework of kind is blocked by either the overall safety valve
-// (maxTotalReworkRounds) or the strict stalled/low-ROI circuit breaker (maxReworkRounds).
-func (v *Supervision) reworkBlocked(kind string) (blocked, safetyCap bool, count int) {
-	return v.reworkBlockedForPolicy(kind, false)
 }
 
 func (v *Supervision) reworkBlockedForPolicy(kind string, modelLed bool) (blocked, safetyCap bool, count int) {

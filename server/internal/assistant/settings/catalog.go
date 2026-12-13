@@ -19,6 +19,8 @@ const (
 	PromptRuntimeSlimKey       = "assistant.prompt_runtime_slim"
 	PromptContextDedupKey      = "assistant.prompt_context_dedup"
 	ParkWatchAutoApproveKey    = "assistant.park_watch_auto_approve"
+	DeliveryGateKey            = "assistant.delivery_gate"
+	DoneNeedsDeliveryKey       = "assistant.done_needs_delivery"
 	CapabilityPinningKey       = "assistant.capability_pinning"
 	CapabilityUsageKey         = "assistant.capability_usage"
 	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
@@ -27,6 +29,11 @@ const (
 	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
 	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
 	CrossSpaceBorrowKey = "assistant.cross_space_borrow_enabled"
+	// ScheduleConclusionRelayKey puts a scheduled run's conclusion into the main conversation as a quiet message (#30415).
+	ScheduleConclusionRelayKey = "assistant.schedule_conclusion_relay"
+	// ScheduleLauncherFallbackKey reruns a scheduled run once on the role's next launcher when it hits a usage limit
+	// or fails to start, and escalates repeated failures (#30414).
+	ScheduleLauncherFallbackKey = "assistant.schedule_launcher_fallback"
 )
 
 // promptSlimTierNote ends the catalog entry of each prompt-slimming switch (autonomy.PromptSlimSetting).
@@ -284,13 +291,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		CapabilityUsageKey: {
 			Title: "Tool and skill usage",
-			About: "seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
+			About: "the main chat's last seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
 			Value: "read-only (get)",
 		},
 		ToolSurfaceKey: {
 			Title: i18n.T(i18n.Default, "assistant-capabilities.tool_surface_title"),
-			About: "use the compact tool catalog in the main conversation; owner approval is required and an explicit manager.json value takes precedence",
-			Value: `"legacy" (default) or "compact"; get reports the configured and effective modes`,
+			About: "load common Assistant tools first in the main chat and direction chats. Owner approval is required. An explicit manager.json value takes precedence",
+			Value: `"legacy" (default) or "compact". Get reports the configured and effective modes`,
 		},
 		"assistant.max_rework_rounds": {
 			Title: "Maximum rework rounds",
@@ -434,20 +441,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: prompts.RenderMeetingTranscriptionSetting(),
 			Value: "device or hub",
 		},
-		"assistant.delivery_gate": {
+		DeliveryGateKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_delivery_gate"),
-			About: "merged (the default): supervised tasks with linked PR(s) or GitHub issue(s) stay open until the PR is merged " +
-				"and linked issue(s) are closed (unless explicitly PR-only/draft-only or outcome cannot). off: close strictly on " +
-				"done_when with no delivery gate. live: also require the change to be deployed and live on the running hub " +
-				"(equivalent to assistant.done_needs_delivery=true). Applies from the next judgment / review",
+			About: "Minimum delivery requirement for supervised code tasks. Opening a PR is not completion. " +
+				"merged (default): wait for delivery PRs to merge and related issues to close. live: also verify deployment. " +
+				"off: no global requirement. Stricter task commitments still apply. Tasks without code delivery are unaffected. Changes require owner confirmation.",
 			Value: "off, merged or live",
 		},
-		"assistant.done_needs_delivery": {
+		DoneNeedsDeliveryKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_done_needs_delivery"),
-			About: "legacy boolean alias for assistant.delivery_gate: true sets delivery_gate to live (close only once live and " +
-				"checked, and hand the delivery standard to the agent); false sets delivery_gate to off (no delivery gate). " +
-				"Prefer assistant.delivery_gate (off / merged / live). Either way the judge never closes a supervised task: delivery " +
-				"waits for its supervisor's task_review. Applies from the next judgment / task",
+			About: "Legacy alias for assistant.delivery_gate: true sets live, false sets off. Prefer assistant.delivery_gate for merged. Changes require owner confirmation.",
 			Value: "true or false",
 		},
 		"assistant.review_sample_percent": {
@@ -655,6 +658,22 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_context_dedup"),
 			About: "off by default. On groups follow-up signals for the same task and skips repeating About Me notes when recovering after compaction." +
 				promptSlimTierNote,
+			Value: "true or false",
+		},
+		ScheduleConclusionRelayKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_schedule_conclusion_relay"),
+			About: "off by default. On puts each scheduled run's conclusion (the task title, the answer up to a length cap " +
+				"and a link to its conversation) into the main conversation as a quiet message that does not wake it, unless " +
+				"the run ended with schedule_run_quiet or ran in the main conversation itself; a failed run is relayed too. " +
+				"Applies from the next run" + promptSlimTierNote,
+			Value: "true or false",
+		},
+		ScheduleLauncherFallbackKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_schedule_launcher_fallback"),
+			About: "off by default. On reruns a scheduled run that hit its usage limit or failed to start once, at once, on " +
+				"the next launcher of its role (the task's tier, else the default collaboration role) in a new conversation " +
+				"for that round only. When that rerun fails too, or a task fails twice in a row, the main conversation gets a " +
+				"quiet message that does not wake it and the Inbox a row. Applies from the next run" + promptSlimTierNote,
 			Value: "true or false",
 		},
 		"assistant.auto_supervision_messages": {
@@ -877,33 +896,33 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: "true or false",
 		},
 		"assistant.todos_v2_auto_seen": {
-			Title: "Auto-clear unseen badge on completed tasks (todos_v2)",
-			About: "controls whether autonomously completed to-dos auto-clear unseen badges under todos_v2=true: all_autonomous (default), subtasks (part_of children only), or off; no effect when todos_v2 is off",
+			Title: "Auto-clear unseen badge on completed tasks",
+			About: "controls whether autonomously completed to-dos auto-clear unseen badges: all_autonomous (default), subtasks (part_of children only), or off",
 			Value: "off, subtasks or all_autonomous",
 		},
 		"assistant.todos_v2_pending_review_sla_hours": {
-			Title: "Pending review quiet SLA hours (todos_v2)",
-			About: "how many hours pending_review tasks stay quiet in Working under todos_v2=true before escalating to Needs you: 0 (off, immediate Needs you), 12, 24 (default), or 48; no effect when todos_v2 is off",
+			Title: "Pending review quiet SLA hours",
+			About: "how many hours pending_review tasks stay quiet in Working before escalating to Needs you: 0 (off, immediate Needs you), 12, 24 (default), or 48",
 			Value: "0, 12, 24 or 48",
 		},
 		"assistant.todos_v2_can_wait_sla_hours": {
-			Title: "Can-wait decision aging SLA hours (todos_v2)",
-			About: "how many hours non-critical can_wait decisions wait under todos_v2=true before aging into Needs you: 0 (off, never auto-escalate), 24, 48 (default), or 72; no effect when todos_v2 is off",
+			Title: "Can-wait decision aging SLA hours",
+			About: "how many hours non-critical can_wait decisions wait before aging into Needs you: 0 (off, never auto-escalate), 24, 48 (default), or 72",
 			Value: "0, 24, 48 or 72",
 		},
 		"assistant.todos_v2_fold_children": {
-			Title: "Fold child tasks under parent goals (todos_v2)",
-			About: "on (default): non-urgent child tasks fold under their top-level parent goal in todos_v2 board projection; off: show child tasks flat; no effect when todos_v2 is off",
+			Title: "Fold child tasks under parent goals",
+			About: "on (default): non-urgent child tasks fold under their top-level parent goal on the board; off: show child tasks flat",
 			Value: "true or false",
 		},
 		"assistant.todos_v2_quiet_hours": {
-			Title: "Quiet hours for routine notifications (todos_v2)",
-			About: "optional 24-hour local-time quiet window (HH:MM-HH:MM, e.g. 22:00-08:00 or 13:00-15:00) under todos_v2=true during which routine non-card, non-P0, non-notify_user pushes downgrade to LevelP2; empty string disables quiet hours (default); P0, cards, approvals, and notify_user are never muted; no effect when todos_v2 is off",
+			Title: "Quiet hours for routine notifications",
+			About: "optional 24-hour local-time quiet window (HH:MM-HH:MM, e.g. 22:00-08:00 or 13:00-15:00) during which routine non-card, non-P0, non-notify_user pushes downgrade to LevelP2; empty string disables quiet hours (default); P0, cards, approvals, and notify_user are never muted",
 			Value: `"" (off) or "HH:MM-HH:MM"`,
 		},
 		"assistant.todos_v2_digest_window_minutes": {
-			Title: "Routine notification digest window in minutes (todos_v2)",
-			About: "optional burst-coalescing window in minutes under todos_v2=true: 0 (off, default), 30, 60, or 120; follow-up routine non-card, non-P0, non-notify_user pushes for the same session/direction within the window downgrade to LevelP2; P0, cards, approvals, and notify_user are never muted; no effect when todos_v2 is off",
+			Title: "Routine notification digest window in minutes",
+			About: "optional burst-coalescing window in minutes: 0 (off, default), 30, 60, or 120; follow-up routine non-card, non-P0, non-notify_user pushes for the same session/direction within the window downgrade to LevelP2; P0, cards, approvals, and notify_user are never muted",
 			Value: "0, 30, 60 or 120",
 		},
 		"assistant.memory_extension_standing_bytes": {
@@ -1037,8 +1056,8 @@ var CardTitleKeys = map[string]string{
 	"assistant.recording_days":                      "title_recording_days",
 	"assistant.recording_audio_days":                "title_recording_audio_days",
 	"assistant.recording_text_days":                 "title_recording_text_days",
-	"assistant.delivery_gate":                       "title_delivery_gate",
-	"assistant.done_needs_delivery":                 "title_done_needs_delivery",
+	DeliveryGateKey:                                 "title_delivery_gate",
+	DoneNeedsDeliveryKey:                            "title_done_needs_delivery",
 	"assistant.review_sample_percent":               "title_review_sample_percent",
 	"assistant.leaders":                             "title_leaders",
 	"assistant.briefing_waits":                      "title_briefing_waits",
@@ -1081,6 +1100,8 @@ var CardTitleKeys = map[string]string{
 	DiscoveredOptInKey:                              "title_execution_discovered_opt_in",
 	"assistant.supervision_triage":                  "title_supervision_triage",
 	PromptContextDedupKey:                           "title_prompt_context_dedup",
+	ScheduleConclusionRelayKey:                      "title_schedule_conclusion_relay",
+	ScheduleLauncherFallbackKey:                     "title_schedule_launcher_fallback",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
 	"assistant.cross_space_borrow_enabled":          "title_cross_space_borrow",
 	PromptWorkerSlimKey:                             "title_prompt_worker_slim",

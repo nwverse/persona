@@ -45,7 +45,8 @@ type Hello struct {
 	// ModelOverrideWrites means this hub relays the two manager-scoped model override commands.
 	ModelOverrideWrites bool `json:"model_override_writes,omitempty"`
 	// ModelSwitchAll means this hub relays Switch all models to the selected manager.
-	ModelSwitchAll bool `json:"model_switch_all,omitempty"`
+	ModelSwitchAll    bool `json:"model_switch_all,omitempty"`
+	NotifyOccurrences bool `json:"notify_occurrences,omitempty"`
 	// Locale is the user's language (zh-Hans / en / ja, docs/protocol/i18n.md): the assistant answers in it. "" (an older hub)
 	// is zh-Hans.
 	Locale string `json:"locale,omitempty"`
@@ -275,6 +276,9 @@ type Device struct {
 	TodoCreationID bool `json:"todo_creation_id,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).
 	ScratchWorkspace bool `json:"scratch_workspace,omitempty"`
+	// SpaceWorkspace: this node supports managed sibling-isolated Space task directories
+	// (workspace.space.prepare). An older node still supports same-host scratch fallback.
+	SpaceWorkspace bool `json:"space_workspace,omitempty"`
 	// ClaudeVersion is Claude Code's version there ("" when it has none or never said): 设置 › 模型供应商's built-in
 	// claude lists the machines that have it.
 	ClaudeVersion string `json:"claude_version,omitempty"`

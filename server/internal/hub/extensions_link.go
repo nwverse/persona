@@ -262,8 +262,11 @@ func (h *Hub) features() []string {
 	out = append(out, h.conversationTopicsFeatures()...)
 	out = append(out, h.assistantPagesFeatures()...)
 	out = append(out, h.taskContractsFeatures()...)
-	if h.managerCan(h.uiPlacementsOwner(), assistantwire.CapabilityUIPlacementsV1) {
+	if owner, presentation := h.placementManager(h.uiPlacementsOwner()); owner != nil {
 		out = append(out, assistantwire.CapabilityUIPlacementsV1)
+		if presentation {
+			out = append(out, assistantwire.CapabilityUIPlacementsEntryPresentationV1)
+		}
 	}
 	out = h.appendDefaultManagerFeatures(out)
 	if h.defaultManagerNames(assistantwire.CapabilityHealthTell) {
@@ -321,7 +324,7 @@ func (h *Hub) features() []string {
 		switch f {
 		case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
 			continue // only the Hub's opt-in enables the local terminal protocol
-		case assistantwire.CapabilityUIPlacementsV1:
+		case assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1:
 			continue // only the public owner's current Manager capability enables the Hub contract
 		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles:
 			continue // reserved for negotiation with the live managers
@@ -369,7 +372,7 @@ func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 			switch f {
 			case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
 				continue // keep the Hub's opt-in authoritative
-			case assistantwire.CapabilityUIPlacementsV1:
+			case assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1:
 				continue // the default Manager does not determine the public layout capability
 			case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles:
 				continue // publish these from negotiated manager capabilities
@@ -1023,6 +1026,7 @@ func (h *Hub) authorizeExtension(ctx context.Context, tok string, r *http.Reques
 			Manager: id, extHash: query.Hash, extAt: asked}
 		if a.OK {
 			p.extAuthConn, p.extOwner = c, a.Owner
+			p.notifyInstallation = a.NotifyInstallation
 		}
 		return p, true, a.OK, a.Scope, true
 	}
@@ -1083,6 +1087,7 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 		Extension     string                    `json:"extension"`
 		Request       json.RawMessage           `json:"request"`
 		Hash          string                    `json:"hash"`
+		Level         string                    `json:"level"`
 	}
 	if len(p.Params) > 0 {
 		if err := json.Unmarshal(p.Params, &a); err != nil {
@@ -1099,8 +1104,14 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 				return nil, true, err
 			}
 		}
-		// the manager's extension's: not to the devices that turned that manager's pushes off
-		h.push.sendFrom(from, func(l i18n.Lang) map[string]any { return localizedPayload(a.Payloads, l) }, managerCollapseID(from, a.CollapseID), nil, quietNone, nil)
+		// the manager's extension's: not to the devices that turned that manager's pushes off. Graded P1 unless the manager
+		// says P0 or P2 (an extension that stopped and waits for the owner, extmgr extensionPaused).
+		level := assistantwire.LevelP1
+		if a.Level == assistantwire.LevelP0 || a.Level == assistantwire.LevelP2 {
+			level = a.Level
+		}
+		h.push.sendFromPolicy(from, pushPolicy{kind: kindAlert, level: level, manager: from},
+			func(l i18n.Lang) map[string]any { return localizedPayload(a.Payloads, l) }, managerCollapseID(from, a.CollapseID), nil, quietNone, nil, nil)
 		out = map[string]any{}
 	case extwire.HubPushBackground:
 		if err := h.pushPayloadAllowed(from, a.Payload); err != nil {

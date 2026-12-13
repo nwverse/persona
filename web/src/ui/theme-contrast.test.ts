@@ -71,6 +71,12 @@ describe("Reply highlights contrast", () => {
   });
 });
 
+it("marks quotes with a square accent rule on the page background", () => {
+  const quote = /\.prose-j blockquote\s*\{([^}]+)\}/.exec(css)![1];
+  expect(quote).toContain("border-left: 3px solid var(--accent)");
+  expect(quote).not.toMatch(/border-radius|background/);
+});
+
 describe("default palette contrast", () => {
   for (const scheme of ["light", "dark"] as const) {
     const t = tokens(scheme);
@@ -296,8 +302,7 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
       return { ...t, accent: roles["--accent"], "accent-ink": roles["--accent-ink"] };
     })];
     for (const colors of accents) {
-      const quote = mix(t.page, colors.accent, 0.08);
-      expect(contrast(colors[fill], quote), "selection against the quote").toBeGreaterThanOrEqual(MIN_ROLE_CONTRAST);
+      expect(contrast(colors[fill], t.page), "selection against the quote").toBeGreaterThanOrEqual(MIN_ROLE_CONTRAST);
       expect(contrast(colors[ink], colors[fill]), "selected text against the selection").toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
     }
   });
@@ -353,7 +358,7 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
     };
     for (const colors of accents) {
       for (const context of contexts) for (const role of context.words) {
-        const words = { fill: context.name === "quote" ? mix(t.page, colors.accent, 0.08) : t.page, ink: colors[role] };
+        const words = { fill: t.page, ink: colors[role] };
         const selection = rule(context.own("::selection"));
         const painted = [{ state: "selected", ...paint(colors, words, selection) }];
         for (const state of states) {

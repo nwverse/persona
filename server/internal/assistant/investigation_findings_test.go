@@ -206,7 +206,8 @@ func TestInvestigationGuardSupervisorHTTP(t *testing.T) {
 
 func TestInvestigationFindingsParkAndAcceptRequireEveryDisposition(t *testing.T) {
 	ctx := context.Background()
-	s, todo := findingTask(t, todoTestDB(t))
+	s, f, todo := findingTaskWithHub(t, todoTestDB(t))
+	f.setSessions("box", reviewWorker(proto.StatusIdle))
 	park := waitingPark()
 	accept := map[string]any{"verdict": reviewAccepted, "note": "The report is delivered."}
 	mustBlock := func(args map[string]any, reason string) {
@@ -402,7 +403,8 @@ func TestInvestigationFindingsFreshReportAndOwnerDrop(t *testing.T) {
 }
 
 func TestInvestigationFindingsExplicitEmptyAndLegacy(t *testing.T) {
-	s, todo := findingTask(t, nil)
+	s, f, todo := findingTaskWithHub(t, nil)
+	f.setSessions("box", reviewWorker(proto.StatusIdle))
 	r := reportFindings(t, s, todo, []investigationFinding{})
 	if _, err := confirmTestFindings(s, todo.ID, r.Version); err != nil {
 		t.Fatal(err)
@@ -585,7 +587,7 @@ func TestInvestigationAcceptanceRequiresFindingDecisionDestination(t *testing.T)
 	if err := accept(); err == nil {
 		t.Fatal("a to-do without an owner decision card satisfied the disposition")
 	}
-	if _, err := reviewErr(s, decision.ID, map[string]any{
+	if _, err := reviewErr(s, decision.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "why_owner": "irreversible", "reason": finding.Next, "recommend": "Proceed",
 		"options":         []DecisionOption{{Label: "Proceed", LeadsTo: "Start the follow-up"}, {Label: "Drop", LeadsTo: "Leave it as is"}},
 		"cost_of_waiting": "The follow-up remains open",
@@ -1571,7 +1573,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 
 		r := reportFindings(t, s, primary, []investigationFinding{findingA})
 		decisionTodo := createRequestAndPiece(t, s, "conv1", "Decide finding disposition", "", primary.ID, nil)
-		if _, err := reviewErr(s, decisionTodo.ID, map[string]any{
+		if _, err := reviewErr(s, decisionTodo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict": reviewNeedsUser, "why_owner": "irreversible", "reason": findingA.Next, "recommend": "Proceed",
 			"options":         []DecisionOption{{Label: "Proceed", LeadsTo: "Apply change"}, {Label: "Skip", LeadsTo: "Leave unchanged"}},
 			"cost_of_waiting": "Finding stays pending",

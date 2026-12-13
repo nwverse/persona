@@ -4,19 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"os"
-	"slices"
-	"strings"
-	"sync"
-	"testing"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/proto"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
 )
 
 // needsYouFixtures defines the Agents list's Needs you (spec/fixtures/needs-you/README.md), which agents_needs_you is.
@@ -347,7 +346,8 @@ func TestCountsViewFollowsTheToDoList(t *testing.T) {
 	e := &todoEnv{t: t, s: s, f: f}
 	ft := &fleetTest{t: t, s: s, d: d, f: f}
 	clock := &todosClock{until: map[string][]func(){}}
-	s.tpush.after, s.fleet.live.counts.todos.after, s.tview.after = clock.on("push"), clock.on("recount"), clock.on("view")
+	s.tpush.SetAfter(clock.on("push"))
+	s.fleet.live.counts.todos.after, s.tview.after = clock.on("recount"), clock.on("view")
 	ctx := context.Background()
 	listed := func() int {
 		var list struct{ Counts assistantwire.TodoCounts }
@@ -375,7 +375,6 @@ func TestCountsViewFollowsTheToDoList(t *testing.T) {
 		}
 		return c.N
 	}
-
 	// Nothing read yet: the to-dos' count is unknown, so absent with its total, never 0.
 	if v := last(1); v.Counts.TodosNeedsYou != nil || v.Totals.TodosNeedsYou != nil {
 		t.Fatalf("before the to-dos are counted: %+v, totals %+v", v.Counts.TodosNeedsYou, v.Totals)
@@ -403,7 +402,6 @@ func TestCountsViewFollowsTheToDoList(t *testing.T) {
 	if !strings.Contains(f.eventTypes(), "assistant_tray") || feed.Tray == nil || feed.Tray.Rev != 1 || feed.Tray.Entries.Running == nil {
 		t.Fatalf("trays: events %s, the feed's tray %+v", f.eventTypes(), feed.Tray)
 	}
-
 	// The run's first view asked for a recount, but the read since counted the list: it reads nothing, so another
 	// failed start, whose {"type":"todos"} has not gone out yet, is not counted.
 	other := e.create("Renew the passport")
@@ -414,7 +412,6 @@ func TestCountsViewFollowsTheToDoList(t *testing.T) {
 		t.Fatalf("%d recounts were waiting, want the first view's", n)
 	}
 	last(2)
-
 	// The {"type":"todos"} goes out and no app reads the list: the manager does, once todosCountSettle passed.
 	if clock.run("push") == 0 {
 		t.Fatal("no {\"type\":\"todos\"} was waiting")
@@ -433,39 +430,32 @@ func TestCountsViewFollowsTheToDoList(t *testing.T) {
 	last(3) // the read since changed nothing
 }
 
-// todosSlowStore holds the first read of the decision reviews' dismissals, which every whole-list read loads, until
-// release is closed: a store slow enough that a recount's read is still running when the next rounds come.
-type todosSlowStore struct {
-	*fleetMem
-	once    sync.Once
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (s *todosSlowStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == taskReviewDismissalsKey {
-		s.once.Do(func() { close(s.entered) })
-		select {
-		case <-s.release:
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
-	}
-	return s.fleetMem.Setting(ctx, key, out)
-}
-
 // The manager reads its to-do list one read at a time. While a recount's read waits on a slow store, the rounds that
 // still have no count and a {"type":"todos"} that goes out start no second read; once it ends, the push has the
 // manager read the list once more, and that read, with nothing pushed since, arms nothing.
 func TestCountsViewRecountsOneReadAtATime(t *testing.T) {
 	ft := newFleetTest(t)
 	s := ft.s
-	slow := &todosSlowStore{fleetMem: ft.st, entered: make(chan struct{}), release: make(chan struct{})}
+	// The slow store holds the reads of the decision reviews' dismissals, which every whole-list read loads, until
+	// release is closed (entered closes at the first): a recount's read is still running when the next rounds come.
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	slow := &fleetOver{fleetMem: ft.st, setting: func(ctx context.Context, key string, out any) (bool, error) {
+		if key == taskReviewDismissalsKey {
+			once.Do(func() { close(entered) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+		return ft.st.Setting(ctx, key, out)
+	}}
 	s.setStore(func() Store { return slow })
 	clock := &todosClock{until: map[string][]func(){}}
-	s.tpush.after, s.fleet.live.counts.todos.after, s.tview.after = clock.on("push"), clock.on("recount"), clock.on("view")
+	s.tpush.SetAfter(clock.on("push"))
+	s.fleet.live.counts.todos.after, s.tview.after = clock.on("recount"), clock.on("view")
 	var r fleetlive.FleetRound
-
 	countsRound(s, &r) // nothing counted yet: the round asks for a count
 	if n := clock.waiting("recount"); n != 1 {
 		t.Fatalf("%d recounts after the first round, want 1", n)
@@ -476,11 +466,10 @@ func TestCountsViewRecountsOneReadAtATime(t *testing.T) {
 		clock.run("recount")
 	}()
 	select {
-	case <-slow.entered:
+	case <-entered:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the recount did not read the list")
 	}
-
 	for range 3 {
 		countsRound(s, &r) // still no count: each round asks
 	}
@@ -491,8 +480,7 @@ func TestCountsViewRecountsOneReadAtATime(t *testing.T) {
 	if n := clock.waiting("recount"); n != 0 {
 		t.Fatalf("%d recounts were armed while the first read was still running, want none", n)
 	}
-
-	close(slow.release)
+	close(release)
 	select {
 	case <-read:
 	case <-time.After(10 * time.Second):

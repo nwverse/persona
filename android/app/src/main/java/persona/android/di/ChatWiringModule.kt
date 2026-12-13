@@ -97,6 +97,7 @@ object ChatWiringModule {
 internal suspend fun createChatWiring(
     data: ScopedHubData, repositories: ChatDataRepositories,
     connection: OkHttpHubConnection, group: persona.core.contracts.api.HubConnection, isCurrent: () -> Boolean,
+    usage: suspend () -> List<persona.core.contracts.api.UsageAccount>,
     /** The phone's own delete for Undo on a calendar quick result (iOS `CalendarTool.remove`); null: no Undo. */
     quickResults: PhoneQuickResults? = null,
 ): ChatAppBindings {
@@ -127,7 +128,7 @@ internal suspend fun createChatWiring(
             HttpAgentCreationService(data.scope.path, route.endpoint.url, connection.token, connection.http.client,
                 isCurrent = { current() && connection.route.value == route })
         },
-        usage = { persona.core.hub.HttpMachineManagement(connection).usageWindows() },
+        usage = usage,
         // Recent targets of Forward live in the pairing's own preferences, erased with it (#3901).
         forwardMemory = PreferencesForwardMemory(data.listPreferences),
         tasks = persona.core.domain.tasks.TasksStore(persona.core.hub.HttpTasksApi(connection), group, data.coroutineScope,
@@ -169,6 +170,7 @@ private class RoutedAssistantManagement(
     override suspend fun mainAssistantLauncherList(machineId: String, refresh: Boolean) = api().mainAssistantLauncherList(machineId, refresh)
     override suspend fun launcherModels(machineId: String, launcher: String) = api().launcherModels(machineId, launcher)
     override suspend fun setModelPick(session: SessionKey, pick: persona.core.contracts.ModelPick) = api().setModelPick(session, pick)
+    override suspend fun setModelPickPinned(session: SessionKey, pinned: Boolean) = api().setModelPickPinned(session, pinned)
     override suspend fun clearModelPick(session: SessionKey) = api().clearModelPick(session)
     override suspend fun lastGoodModel(session: SessionKey) = api().lastGoodModel(session)
     override suspend fun restoreLastGoodModel(session: SessionKey) = api().restoreLastGoodModel(session)

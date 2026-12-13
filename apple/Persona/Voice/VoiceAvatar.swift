@@ -1,17 +1,48 @@
+import CoreVideo
 import Foundation
 import Observation
 import os
 
-/// The owner's Show Avatar switch on the call screen (#29298): on by default, kept on the device for every call.
-nonisolated enum VoiceAvatarPreference {
-    static let key = "callAvatarVideo"
+/// How a call shows its talking-head avatar (#30533, the web's three modes in the same words): the video filling the
+/// call's page behind its words and controls, beside them (a banner over them on a phone, a column on a wide iPad), or
+/// none at all (the assistant's own round picture, and no video asked for).
+nonisolated enum VoiceAvatarMode: String, CaseIterable, Equatable, Sendable {
+    case full
+    case side
+    case voice
 
-    static func isOn(_ defaults: UserDefaults = .standard) -> Bool {
-        defaults.object(forKey: key) as? Bool ?? true
+    /// The video is asked for at all (`avatar_view` can say `on`).
+    var showsVideo: Bool { self != .voice }
+
+    /// The mode's name on its switch, the web's words.
+    var label: String {
+        switch self {
+        case .full: String(localized: "Full Screen [Avatar Mode]")
+        case .side: String(localized: "Side by Side [Avatar Mode]")
+        case .voice: String(localized: "Voice Only [Avatar Mode]")
+        }
+    }
+}
+
+/// The owner's choice of `VoiceAvatarMode` (#30533), kept on the device for every call. None chosen: Full Screen on a
+/// phone, Side by Side on an iPad. The Show Avatar switch it replaced (#29298) turned off reads as Voice Only until a
+/// mode is chosen.
+nonisolated enum VoiceAvatarPreference {
+    static let key = "callAvatarMode"
+    /// The Show Avatar switch's key (#29298): read, never written.
+    static let legacyKey = "callAvatarVideo"
+
+    /// The device's default without a choice.
+    static func defaultMode(pad: Bool) -> VoiceAvatarMode { pad ? .side : .full }
+
+    static func mode(_ defaults: UserDefaults = .standard, pad: Bool) -> VoiceAvatarMode {
+        if let raw = defaults.string(forKey: key), let mode = VoiceAvatarMode(rawValue: raw) { return mode }
+        if defaults.object(forKey: legacyKey) as? Bool == false { return .voice }
+        return defaultMode(pad: pad)
     }
 
-    static func set(_ on: Bool, _ defaults: UserDefaults = .standard) {
-        defaults.set(on, forKey: key)
+    static func set(_ mode: VoiceAvatarMode, _ defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: key)
     }
 }
 
@@ -31,6 +62,14 @@ nonisolated enum VoiceAvatarPreference {
     /// The call's clock, for the avatar socket's retries.
     var clock: any VoiceClock
     var defaults: UserDefaults = .standard
+    /// An iPad: its default display mode is Side by Side, a phone's Full Screen (#30533).
+    var pad = false
+    /// The poster of `version` through the hub (`GET …/avatar/poster?v=`): its bytes, or nil (none, or it failed).
+    var fetchPoster: @MainActor (_ version: String) async -> Data? = { _ in nil }
+    /// Turns a poster's bytes into a picture for the screen, off the main actor.
+    var decodePoster: @Sendable (_ data: Data, _ version: String) async -> VoiceAvatarPosterImage? = VoiceAvatarPosterImage.decode
+    /// Which extension's poster this is (its id and manager): the last one each kept for the next call.
+    var posterKey = ""
 }
 
 /// A system call's talking-head avatar (#29298, docs/assistant/voice.md 5.13, docs/apple/calls.md "The avatar's
@@ -42,7 +81,9 @@ nonisolated enum VoiceAvatarPreference {
 /// - **Video only while it is seen**: the call screen shows it (the avatar on screen, the page in front, the app active,
 ///   the details closed), the owner's switch is on, and neither Low Power Mode nor Reduce Motion is: then
 ///   `avatar_view{on:true}` goes on the call's socket and the avatar's own socket opens (the hub starts it at a
-///   keyframe); otherwise `avatar_view{on:false}` and the socket closes. A socket that drops while seen is opened again.
+///   keyframe); otherwise `avatar_view{on:false}` and the socket closes. Each `ready` hears which at once, `off` too
+///   (one only the screen explains after up to `screenWait`), then each change once. A socket that drops while seen is
+///   opened again.
 /// - **Shown by the voice**: pictures decode in order and wait in `VoiceAvatarSchedule`, which picks the one whose time
 ///   the voice has reached; between replies the idle pictures show as they come.
 /// - **A clear** shows the avatar's last idle picture at once (`restPicture`): the cut reply's own pictures still come
@@ -60,14 +101,32 @@ nonisolated enum VoiceAvatarPreference {
     static let pcmQuiet: TimeInterval = 3
     /// The avatar socket's retries while it is seen: after 1, 2, then every 4 seconds.
     static let retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]
+    /// How long a connection's first `avatar_view` waits for the call screen when only the screen keeps it `off`
+    /// (`seen`): the screen says so from its own callback, which can come after `ready`, and its first word is `false`
+    /// until the page has appeared. A shown call so says `on` first, never `off` then `on`.
+    static let screenWait: Duration = .seconds(1)
 
     /// The call's extension has an avatar for this connection (`ready` lists `avatar`).
     private(set) var negotiated = false
     private(set) var state: VoiceAvatarState = .starting
-    /// A picture of the avatar is on the screen; otherwise the assistant's own picture shows in its place.
+    /// A picture of the avatar is on the screen; otherwise the poster, or the assistant's own picture, shows in its place.
     private(set) var showing = false
-    /// The owner's Show Avatar switch.
-    private(set) var enabled: Bool
+    /// How the owner shows the avatar (#30533): kept on the device for every call.
+    private(set) var mode: VoiceAvatarMode
+    /// The poster the box shows in the video's place (#30533, 5.13 "Poster").
+    private(set) var poster: VoiceAvatarPosterState = .none
+    /// The video's size the extension said to expect (`ready.avatar.video`, `avatar.video`): a frame without it keeps
+    /// the last one said, as the web's; a new connection's `ready` says it again.
+    private(set) var announcedSize: VoiceAvatarVideoSize?
+    /// The size of the pictures shown (the decoder's): the box follows it once a picture showed.
+    private(set) var decodedSize: VoiceAvatarVideoSize?
+
+    /// The video is wanted by the owner at all: any mode but Voice Only.
+    var enabled: Bool { mode.showsVideo }
+
+    /// The shape the box is laid out by (width over height, `VoiceAvatarLayout.aspect`): the pictures' own size once one
+    /// showed, else the size said ahead, else a square (a service from before the size, 5.13 "Video size").
+    var aspect: Double { VoiceAvatarLayout.aspect(decoded: decodedSize, announced: announcedSize) }
 
     /// The call's connection is ready.
     private(set) var connected = false
@@ -77,12 +136,23 @@ nonisolated enum VoiceAvatarPreference {
     private(set) var open = false
 
     @ObservationIgnored private let deps: VoiceAvatarDeps
+    /// The poster's version the call names now (nil: none), and its fetch.
+    @ObservationIgnored private var posterWanted: String?
+    /// The call named its poster (or none) at least once: a first `none` forgets the kept one too.
+    @ObservationIgnored private var posterHeard = false
+    @ObservationIgnored private var posterFetch: Task<Void, Never>?
+    /// The last poster each extension's calls showed (`VoiceAvatarDeps.posterKey`): the next call shows it at once when it
+    /// names the same version; forgotten when a call names none or a version does not load (5.13).
+    private static var keptPosters: [String: VoiceAvatarPosterImage] = [:]
     /// The token of this connection's video socket (`ready.avatar.token`); nil without one.
     @ObservationIgnored private var token: String?
     /// The hub said the token is unknown or ended (404 `avatar_not_found`): no more tries until the next `ready`.
     @ObservationIgnored private var tokenGone = false
     /// What the last `avatar_view` said (nil: none on this connection yet).
     @ObservationIgnored private var viewSent: Bool?
+    /// The first `avatar_view` waits for the screen (`screenWait`); `screenWaited`: that wait is over on this connection.
+    @ObservationIgnored private var screenWaiting: Task<Void, Never>?
+    @ObservationIgnored private var screenWaited = false
     @ObservationIgnored private var socket: (any VoiceSocket)?
     @ObservationIgnored private var socketEpoch = 0
     @ObservationIgnored private var attempt = 0
@@ -113,7 +183,7 @@ nonisolated enum VoiceAvatarPreference {
 
     init(deps: VoiceAvatarDeps) {
         self.deps = deps
-        enabled = VoiceAvatarPreference.isOn(deps.defaults)
+        mode = VoiceAvatarPreference.mode(deps.defaults, pad: deps.pad)
     }
 
     /// The video is wanted now: negotiated on a connection that is ready, seen, switched on, and the avatar not off. The
@@ -132,6 +202,7 @@ nonisolated enum VoiceAvatarPreference {
     func connected(_ ready: VoiceReady) {
         if !connected { connected = true }
         viewSent = nil
+        stopScreenWait()
         newConversation()
         let has = ready.features.contains(VoiceAvatarWire.feature)
         if negotiated != has { negotiated = has }
@@ -142,6 +213,9 @@ nonisolated enum VoiceAvatarPreference {
             Self.log.notice("avatar: negotiated (\(said, privacy: .public))")
             let next = ready.avatar?.state ?? .starting
             if state != next { state = next }
+            if announcedSize != ready.avatar?.video { announcedSize = ready.avatar?.video }
+            if decodedSize != nil { decodedSize = nil }
+            wantPoster(ready.avatar?.poster)
         }
         update()
     }
@@ -165,15 +239,18 @@ nonisolated enum VoiceAvatarPreference {
     func disconnected() {
         if connected { connected = false }
         viewSent = nil
+        stopScreenWait()
         voiceAsPCM = false
         closeSocket(reason: "the call's connection went")
         if showing { showing = false }
     }
 
-    /// The call is over.
+    /// The call is over. The poster it showed stays kept for the next call.
     func ended() {
         disconnected()
         if negotiated { negotiated = false }
+        posterFetch?.cancel()
+        posterFetch = nil
     }
 
     /// The `avatar` frame.
@@ -186,6 +263,8 @@ nonisolated enum VoiceAvatarPreference {
             restPicture = nil
         }
         if state != status.state { state = status.state }
+        if let video = status.video, announcedSize != video { announcedSize = video }
+        wantPoster(status.poster)
         update()
     }
 
@@ -243,13 +322,53 @@ nonisolated enum VoiceAvatarPreference {
         update()
     }
 
-    /// The Show Avatar switch, kept on the device.
-    func setEnabled(_ on: Bool) {
-        guard enabled != on else { return }
-        enabled = on
-        VoiceAvatarPreference.set(on, deps.defaults)
-        Self.log.notice("avatar: the owner turned it \(on ? "on" : "off", privacy: .public)")
+    /// The owner's display mode, kept on the device. Voice Only asks for no video (`avatar_view{on:false}`).
+    func setMode(_ next: VoiceAvatarMode) {
+        guard mode != next else { return }
+        mode = next
+        VoiceAvatarPreference.set(next, deps.defaults)
+        Self.log.notice("avatar: the owner chose \(next.rawValue, privacy: .public)")
         update()
+    }
+
+    // MARK: The poster
+
+    /// The call names poster `version` (`ready.avatar.poster`, an `avatar` frame's), or none: the box shows it in the
+    /// video's place. Fetched once per version; the kept one shows at once when it is the same; a newer version loads
+    /// behind the one shown. None, or a version that does not load: the app's own avatar, and nothing kept for the next
+    /// call (5.13).
+    private func wantPoster(_ version: String?) {
+        guard !posterHeard || version != posterWanted else { return }
+        posterHeard = true
+        posterWanted = version
+        posterFetch?.cancel()
+        posterFetch = nil
+        guard let version else {
+            Self.keptPosters[deps.posterKey] = nil
+            if poster != .none { poster = .none }
+            return
+        }
+        if let kept = Self.keptPosters[deps.posterKey], kept.version == version {
+            poster = .ready(kept)
+            return
+        }
+        if poster.image == nil { poster = .loading }
+        let deps = deps
+        posterFetch = Task { [weak self] in
+            let data = await deps.fetchPoster(version)
+            let image: VoiceAvatarPosterImage? = if let data { await deps.decodePoster(data, version) } else { nil }
+            guard !Task.isCancelled, let self, self.posterWanted == version else { return }
+            self.posterFetch = nil
+            if let image {
+                Self.keptPosters[deps.posterKey] = image
+                self.poster = .ready(image)
+                Self.log.notice("avatar: poster \(version, privacy: .public) (\(image.size.width, privacy: .public)x\(image.size.height, privacy: .public))")
+            } else {
+                Self.keptPosters[deps.posterKey] = nil
+                self.poster = .failed
+                Self.log.notice("avatar: poster \(version, privacy: .public) did not load; the assistant's own picture shows")
+            }
+        }
     }
 
     /// One step of the display's clock: the picture to show now, if a new one is due. Only while the avatar is live: the
@@ -263,6 +382,7 @@ nonisolated enum VoiceAvatarPreference {
         let voice = deps.playhead()
         let decision = schedule.next(voice: voice, at: now)
         lateDrops += decision.dropped
+        if let show = decision.show { noteSize(show.picture) }
         // A reply as PCM: the pictures go on (idle ones) behind the assistant's own picture, so the layer is current
         // when it gives way again: once the avatar's voice after it is heard, or (a reply with no end) once nothing plays
         // and no more came for a while.
@@ -311,13 +431,30 @@ nonisolated enum VoiceAvatarPreference {
         return decision.show?.picture
     }
 
+    /// The box follows the pictures' own size (it can change at a keyframe, 5.13 "Video size"): told only when it does.
+    private func noteSize(_ picture: VoiceAvatarPicture) {
+        let width = CVPixelBufferGetWidth(picture.buffer), height = CVPixelBufferGetHeight(picture.buffer)
+        guard width > 0, height > 0, decodedSize?.width != width || decodedSize?.height != height else { return }
+        decodedSize = VoiceAvatarVideoSize(width: width, height: height)
+        Self.log.notice("avatar: pictures \(width, privacy: .public)x\(height, privacy: .public)")
+    }
+
     // MARK: The avatar's socket
 
     private func update() {
         let want = wanted
-        if connected, negotiated, viewSent != want, want || viewSent == true {
-            deps.send(VoiceMessage.avatarView(want))
-            viewSent = want
+        // Said as soon as the connection is ready, `off` too (#30338, as the web does): the extension routes the replies
+        // by it (5.13 "Shown or not"), and an `off` locks nothing out, since it tells a hidden avatar `starting`. A first
+        // `off` that only the screen explains waits for it a moment; the switch and the avatar's state are known now.
+        if connected, negotiated, viewSent != want {
+            if viewSent == nil, !want, !seen, enabled, state != .off, !screenWaited {
+                waitForScreen()
+            } else {
+                screenWaiting?.cancel()
+                screenWaiting = nil
+                deps.send(VoiceMessage.avatarView(want))
+                viewSent = want
+            }
         }
         if want {
             if socket == nil, retry == nil, !tokenGone { openSocket() }
@@ -383,6 +520,25 @@ nonisolated enum VoiceAvatarPreference {
         pictureAt = deps.now()
         attempt = 0
         schedule.add(stamp, picture)
+    }
+
+    private func waitForScreen() {
+        guard screenWaiting == nil else { return }
+        let clock = deps.clock
+        screenWaiting = Task { [weak self] in
+            try? await clock.sleep(for: Self.screenWait)
+            guard !Task.isCancelled, let self else { return }
+            self.screenWaiting = nil
+            self.screenWaited = true
+            self.update()
+        }
+    }
+
+    /// A connection came or went: its wait for the screen goes with it.
+    private func stopScreenWait() {
+        screenWaiting?.cancel()
+        screenWaiting = nil
+        screenWaited = false
     }
 
     private func scheduleRetry() {

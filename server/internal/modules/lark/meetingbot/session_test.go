@@ -30,6 +30,7 @@ type fakeFeishuServer struct {
 
 	mu                 sync.Mutex
 	botOpenID          string
+	botName            string
 	joinMeetingID      string
 	joinCalls          []map[string]any
 	joinErrCode        int
@@ -107,8 +108,12 @@ func (f *fakeFeishuServer) handle(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/open-apis/bot/v3/info":
 		f.mu.Lock()
 		oid := f.botOpenID
+		name := f.botName
 		f.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "bot": map[string]any{"open_id": oid, "app_name": "Persona"}})
+		if name == "" {
+			name = "Persona"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "bot": map[string]any{"open_id": oid, "app_name": name}})
 	case r.Method == http.MethodPost && r.URL.Path == "/open-apis/vc/v1/bots/join":
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)

@@ -374,14 +374,14 @@ struct VoiceAvatarTests {
         #expect(video.closed)
         #expect(!avatar.runs)
         // The switch off: seen again, nothing comes; on: it does, and the choice is kept for the next call.
-        avatar.setEnabled(false)
+        avatar.setMode(.voice)
         avatar.setSeen(true)
         #expect(rig.sockets.count == 2)
-        #expect(socket.texts.filter { $0.contains("avatar_view") }.count == 2)
-        #expect(!VoiceAvatarPreference.isOn(rig.avatarDefaults))
-        avatar.setEnabled(true)
+        #expect(views(socket) == [true, false], "on once seen after ready (no off before it), off: nothing for the switch")
+        #expect(VoiceAvatarPreference.mode(rig.avatarDefaults, pad: false) == .voice)
+        avatar.setMode(.full)
         #expect(rig.sockets.count == 3)
-        #expect(VoiceAvatarPreference.isOn(rig.avatarDefaults))
+        #expect(VoiceAvatarPreference.mode(rig.avatarDefaults, pad: false) == .full)
         // The extension's avatar went off: the video goes; back, it comes again.
         socket.deliver(#"{"type":"avatar","state":"off","reason":"no frames"}"#)
         #expect(rig.socket?.closed == true)
@@ -426,6 +426,138 @@ struct VoiceAvatarTests {
         #expect(avatar.open)
         call.end(.user)
         #expect(rig.socket?.closed == true)
+    }
+
+    // MARK: What the call says once it is ready
+
+    /// A call with the avatar whose screen and switch are as given before its connection is ready, then that `ready`.
+    private func avatarCall(_ rig: VoiceRig, seen: Bool, enabled: Bool) async throws -> (VoiceConversation, VoiceAvatar, FakeVoiceSocket) {
+        VoiceAvatarPreference.set(enabled ? .full : .voice, rig.avatarDefaults)
+        let call = rig.call(surface: .call)
+        let avatar = try #require(call.avatar)
+        avatar.setSeen(seen)
+        await call.begin()
+        let socket = try #require(rig.socket)
+        #expect(views(socket).isEmpty, "nothing before ready")
+        socket.deliver(Self.avatarReady)
+        return (call, avatar, socket)
+    }
+
+    /// The `avatar_view`s the call's socket carried, oldest first.
+    private func views(_ socket: FakeVoiceSocket) -> [Bool] {
+        socket.frames.filter { $0["type"] as? String == "avatar_view" }.compactMap { $0["on"] as? Bool }
+    }
+
+    /// Show Avatar off, the screen seen or not: the hub hears `off` as soon as the call is ready, as from the web, so its
+    /// replies need not go through the avatar (docs/assistant/voice.md 5.13 "Shown or not"). The switch is known at
+    /// `ready`: nothing waits for the screen. No video socket opens.
+    @Test(arguments: [true, false])
+    func showAvatarOffSaysOffAtReady(seen: Bool) async throws {
+        let rig = VoiceRig()
+        let (call, avatar, socket) = try await avatarCall(rig, seen: seen, enabled: false)
+        #expect(avatar.negotiated && !avatar.wanted)
+        #expect(views(socket) == [false])
+        #expect(rig.sockets.count == 1, "no video socket")
+        call.end(.user)
+    }
+
+    /// Not seen (the call page hidden or minimised, the app in the background; the screen folds Reduce Motion and Low
+    /// Power Mode into it): `off`, once the screen had `screenWait` to say it is seen.
+    @Test func aCallNotSeenSaysOffOnceTheScreenHadItsChance() async throws {
+        #expect(VoiceAvatar.screenWait == .seconds(1))
+        let rig = VoiceRig()
+        let (call, avatar, socket) = try await avatarCall(rig, seen: false, enabled: true)
+        #expect(avatar.negotiated && !avatar.wanted)
+        #expect(views(socket).isEmpty, "the screen may not have said yet")
+        await rig.advance(1, sleepers: 2)  // the call's idle check and the wait for the screen
+        #expect(views(socket) == [false])
+        #expect(rig.sockets.count == 1, "no video socket")
+        call.end(.user)
+    }
+
+    /// Shown from the start, the screen having said so before `ready`: `on` at once, and the video comes.
+    @Test func aCallShownFromTheStartSaysOnOnceReady() async throws {
+        let rig = VoiceRig()
+        let (call, avatar, socket) = try await avatarCall(rig, seen: true, enabled: true)
+        #expect(views(socket) == [true])
+        #expect(rig.sockets.count == 2)
+        #expect(avatar.runs)
+        call.end(.user)
+    }
+
+    /// A shown call whose screen says so only after `ready` (the screen's own callback; its first word is `false`
+    /// until the page appeared): `on`, never `off` then `on`.
+    @Test func aShownCallWhoseScreenSpeaksAfterReadySaysOnOnly() async throws {
+        let rig = VoiceRig()
+        let (call, avatar, socket) = try await avatarCall(rig, seen: false, enabled: true)
+        #expect(views(socket).isEmpty)
+        avatar.setSeen(false)  // the screen's first word, before its page appeared
+        avatar.setSeen(true)
+        #expect(views(socket) == [true])
+        #expect(rig.sockets.count == 2, "the video socket opens")
+        #expect(avatar.runs)
+        await rig.advance(2, sleepers: 1)  // well past the wait for the screen: only the call's idle check sleeps
+        #expect(views(socket) == [true], "never off then on")
+        call.end(.user)
+    }
+
+    /// Said once per change: what changes nothing of the view (the avatar's own states, a screen or switch already as it
+    /// is, the switch while the screen is not seen) sends nothing again.
+    @Test func theSameViewIsNotSaidTwice() async throws {
+        let rig = VoiceRig()
+        let (call, avatar, socket) = try await avatarCall(rig, seen: true, enabled: false)
+        #expect(views(socket) == [false])
+        socket.deliver(#"{"type":"avatar","state":"live"}"#)
+        socket.deliver(#"{"type":"avatar","state":"starting"}"#)
+        avatar.setMode(.voice)
+        avatar.setSeen(false)
+        avatar.setMode(.full)
+        #expect(views(socket) == [false])
+        avatar.setSeen(true)
+        #expect(views(socket) == [false, true])
+        socket.deliver(#"{"type":"avatar","state":"live"}"#)
+        avatar.setSeen(true)
+        avatar.setMode(.full)
+        #expect(views(socket) == [false, true])
+        call.end(.user)
+    }
+
+    /// The first `off` locks nothing out: the hub says `starting` for an avatar the app hides, never `off`, and once the
+    /// owner shows it mid-call the app says `on` and asks for the video.
+    @Test func hiddenThenShownMidCallStillAsksForTheVideo() async throws {
+        let rig = VoiceRig()
+        let (call, avatar, socket) = try await avatarCall(rig, seen: true, enabled: false)
+        #expect(views(socket) == [false])
+        socket.deliver(#"{"type":"avatar","state":"starting"}"#)
+        #expect(avatar.state == .starting)
+        #expect(rig.sockets.count == 1)
+        avatar.setMode(.full)
+        #expect(views(socket) == [false, true])
+        #expect(rig.sockets.count == 2, "the video socket opens")
+        let video = try #require(rig.socket)
+        #expect(video.request.url?.query == "call=\(Self.token)")
+        #expect(avatar.runs)
+        socket.deliver(#"{"type":"avatar","state":"live"}"#)
+        #expect(avatar.state == .live && avatar.runs)
+        call.end(.user)
+    }
+
+    /// A new connection is a new conversation at the extension: hidden still, it hears `off` again after its own `ready`.
+    @Test func aNewConnectionHearsTheViewAgain() async throws {
+        let rig = VoiceRig()
+        let (call, avatar, socket) = try await avatarCall(rig, seen: true, enabled: true)
+        avatar.setSeen(false)
+        #expect(views(socket) == [true, false])
+        socket.drop()
+        await rig.advance(1, sleepers: 2)  // the call's idle check and the reconnect's wait
+        await rig.waitUntil { rig.sockets.count == 3 }
+        let next = try #require(rig.socket)
+        #expect(views(next).isEmpty, "nothing before ready")
+        next.deliver(Self.avatarReady)
+        await rig.advance(1, sleepers: 2)  // the call's idle check and the wait for the screen
+        #expect(views(next) == [false])
+        #expect(rig.sockets.count == 3, "no video socket")
+        call.end(.user)
     }
 
     @Test func theAvatarsVoicePlaysWithItsTimes() async throws {
@@ -524,24 +656,6 @@ struct VoiceAvatarTests {
         #expect(avatar.picture() != nil)
         #expect(avatar.showing)
         call.end(.user)
-    }
-
-    /// The large video's side on the call screen: the middle's width or the room the words leave, the smaller, at most
-    /// `callVideoMax` (never stretched); none where it would be no larger than the round head, or before it is measured.
-    @Test func theLargeVideosSide() {
-        #expect(CallScreen.videoSide(width: 361, free: 420, round: 160) == 361, "a phone's width less its margins")
-        #expect(CallScreen.videoSide(width: 361, free: 300.6, round: 160) == 300, "what the words leave")
-        #expect(CallScreen.videoSide(width: 980, free: 700, round: 160) == Theme.Size.callVideoMax, "never stretched")
-        #expect(CallScreen.videoSide(width: 361, free: 150, round: 160) == nil, "no larger than the round head")
-        #expect(CallScreen.videoSide(width: 0, free: 300, round: 160) == nil)
-        #expect(CallScreen.videoSide(width: 361, free: .infinity, round: 160) == nil)
-    }
-
-    /// While the video shows, the shared bounce, lift and ripples rest; the ring still follows the voice.
-    @Test func theVideoRestsTheSharedMotion() {
-        let pose = CallAvatarPose(heard: 0.7, scale: 1.03, lift: 0.02, ripples: [CallSpeech.Ripple(id: 1, progress: 0.5)], mouth: 0.5)
-        #expect(pose.filmed(false) == pose)
-        #expect(pose.filmed(true) == CallAvatarPose(heard: 0.7, mouth: 0.5))
     }
 
     /// A reply the avatar did not answer in time (or one after it left) comes as the extension's PCM: the assistant's own
@@ -944,6 +1058,8 @@ struct VoiceAvatarTests {
     }
 
     private static let token = "0123456789abcdef0123456789abcdef"
+    /// A `ready` whose extension has the avatar, starting.
+    private static let avatarReady = #"{"type":"ready","protocol":2,"features":["target","avatar"],"input_rate":16000,"output_rate":24000,"target":{"machine_id":"m1","session_id":"s1"},"avatar":{"state":"starting","token":"\#(token)"}}"#
 }
 
 /// The pictures a decoder handed over, on the main actor.
