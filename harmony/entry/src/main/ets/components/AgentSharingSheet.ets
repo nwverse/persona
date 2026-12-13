@@ -1263,6 +1263,7 @@ export struct AgentSharingSheet {
           .borderRadius(Tokens.radiusControl)
           .constraintSize({ minHeight: Tokens.touch })
           .enabled(m.selectable !== false)
+          .hitTestBehavior(HitTestMode.Block)
           .accessibilityText(this.roleLabel(m.role, this.catalog?.agent_label) + ': ' + compactShareSnippet(m.text))
           .onClick(() => {
             if (this.selectionMode === 'from') {
@@ -1293,14 +1294,15 @@ export struct AgentSharingSheet {
   @Builder selectionScopeCard() {
     Column({ space: Tokens.spaceS }) {
       PersonaSectionLabel({ text: tr('share_selection_heading') })
-      Row({ space: Tokens.spaceXs }) {
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
         ForEach(['all', 'from', 'individual'] as ShareSelectionMode[], (mode: ShareSelectionMode) => {
           Button(tr('share_mode_' + mode), { type: ButtonType.Capsule })
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .constraintSize({ minHeight: Tokens.controlBar })
-            .layoutWeight(1)
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+            .flexGrow(1)
             .backgroundColor(this.selectionMode === mode ? Colors.action : Colors.control)
             .fontColor(this.selectionMode === mode ? Colors.onAction : Colors.ink)
             .onClick(() => {
@@ -1571,16 +1573,10 @@ export struct AgentSharingSheet {
 
             // Compact one-screen summary card (#25560)
             Column({ space: Tokens.spaceS }) {
-              Row({ space: Tokens.spaceS }) {
-                PersonaSectionLabel({ text: tr('share_summary_heading') })
-                Text(tr('share_item_messages').replace('{count}', String(this.catalog.total_messages)))
-                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontWeight(FontWeight.Medium)
-                  .fontFeature(Tokens.tabularNumerals)
-                  .fontColor(Colors.ink)
-              }.width('100%').justifyContent(FlexAlign.SpaceBetween)
+              PersonaSectionLabel({
+                text: tr('share_summary_heading'),
+                trailing: tr('share_item_messages').replace('{count}', String(this.catalog.total_messages))
+              })
               if (this.summaryTimeRangeText()) {
                 Text(this.summaryTimeRangeText())
                   .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -1654,14 +1650,15 @@ export struct AgentSharingSheet {
             // Policy, open_at (#25568), and inline HTTP warning (#25543)
             Column({ space: Tokens.spaceS }) {
               PersonaSectionLabel({ text: tr('share_lifetime_heading') })
-              Row({ space: Tokens.spaceXs }) {
+              Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                 ForEach([1, 3, 7, 30] as ShareLifetimeDays[], (days: ShareLifetimeDays) => {
                   Button(tr('share_days_' + String(days)), { type: ButtonType.Capsule })
                     .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.typeMaxScale('caption'))
                     .constraintSize({ minHeight: Tokens.controlBar })
-                    .layoutWeight(1)
+                    .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+                    .flexGrow(1)
                     .backgroundColor(this.lifetimeDays === days ? Colors.action : Colors.control)
                     .fontColor(this.lifetimeDays === days ? Colors.onAction : Colors.ink)
                     .onClick(() => { this.lifetimeDays = days; this.invalidateSanitizedPreview(); })
@@ -1860,6 +1857,7 @@ export struct AgentSharingSheet {
                     .borderRadius(Tokens.radiusControl)
                     .constraintSize({ minHeight: Tokens.touch })
                     .accessibilitySelected(this.editingRemovedIds.includes(m.message_id))
+                    .hitTestBehavior(HitTestMode.Block)
                     .accessibilityText(this.roleLabel(m.role, this.editingAgentLabel) + ': ' + compactShareSnippet(m.text))
                     .onClick(() => { this.toggleEditRemoveMessage(m.message_id); })
                     .id('agent_share.edit.msg.' + m.message_id)

@@ -178,3 +178,15 @@ test('editing a selection while preview is pending discards the superseded reply
   assert.equal(sheet.preview, undefined);
   assert.equal(sheet.previewBusy, false);
 });
+
+test('each selectable speaker and its read-only Markdown are a single accessible button', () => {
+  for (const id of ['agent_share.pick.', 'agent_share.edit.msg.']) {
+    const end = ui.indexOf(".id('" + id + "'");
+    const row = ui.slice(ui.lastIndexOf('Button({ type: ButtonType.Normal })', end), end);
+    assert.match(row, /MarkdownText\(\{[^}]*linksEnabled: false/);
+    assert.match(row, /\.hitTestBehavior\(HitTestMode\.Block\)/);
+    assert.match(row, /\.accessibilityText\(this\.roleLabel/);
+    assert.match(row, /\.onClick\(/);
+  }
+  assert.match(ui, /PersonaSectionLabel\(\{\s*text: tr\('share_summary_heading'\),\s*trailing: tr\('share_item_messages'\)/);
+});
