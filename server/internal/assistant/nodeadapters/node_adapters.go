@@ -1,4 +1,11 @@
-package assistant
+// Package nodeadapters lists the repository adapters the user's computers declare and routes an adapter call to one
+// of them (repositorywire's repo-adapter methods). Each computer's inventory is cached for one node connection and
+// nodeRepoInventoryTTL; an adapter id a node lists twice, or an invalid registration, is dropped. A computer that went
+// offline keeps its registration only to say why its provider is off: only online registrations route a call or add
+// a host. The assistant root package holds the Cache in its Service and hands New the physical devices.
+//
+//persona:layer application
+package nodeadapters
 
 import (
 	"cmp"
@@ -9,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"golang.org/x/sync/singleflight"
@@ -19,9 +27,9 @@ const (
 	nodeRepoInventoryTimeout = 2 * time.Second
 )
 
-// nodeAdapterCache is the computers' repository adapter inventories, each kept for nodeRepoInventoryTTL and only for
-// the node connection that reported it.
-type nodeAdapterCache struct {
+// Cache is the computers' repository adapter inventories, each kept for nodeRepoInventoryTTL and only for the node
+// connection that reported it. Its zero value is an empty cache; it must not be copied after first use.
+type Cache struct {
 	mu        sync.Mutex
 	byMachine map[string]nodeRepoInventory
 	refresh   singleflight.Group
@@ -40,20 +48,24 @@ type nodeRepoRegistration struct {
 	info      repositorywire.AdapterInfo
 }
 
-// nodeAdapters reads the computers' adapters through devs (the physical devices) and keeps their inventories in
+// Adapters reads the computers' adapters through devs (the physical devices) and keeps their inventories in
 // cache. cachedOnly lists only what cache already holds, without asking a computer for its inventory.
-type nodeAdapters struct {
-	devs       Devices
-	cache      *nodeAdapterCache
+type Adapters struct {
+	devs       ports.Devices
+	cache      *Cache
 	cachedOnly bool
 }
 
-func newNodeAdapters(devs Devices, cache *nodeAdapterCache, cachedOnly bool) nodeAdapters {
-	return nodeAdapters{devs: devs, cache: cache, cachedOnly: cachedOnly}
+// New reads the computers through devs, which a caller hands as the physical devices, and keeps their inventories in
+// cache. With cachedOnly, a listing reads only what cache holds and asks no computer.
+func New(devs ports.Devices, cache *Cache, cachedOnly bool) Adapters {
+	return Adapters{devs: devs, cache: cache, cachedOnly: cachedOnly}
 }
 
-// connections uses live transports as well as the advertised capabilities. A warm device can still be shown as online.
-func (n nodeAdapters) connections() map[string]time.Time {
+// Connections is the computers that declare repository adapters and are online, each with when its node connection
+// began; nil without devices. It uses live transports as well as the advertised capabilities. A warm device can still
+// be shown as online.
+func (n Adapters) Connections() map[string]time.Time {
 	if n.devs == nil {
 		return nil
 	}
@@ -70,7 +82,9 @@ func (n nodeAdapters) connections() map[string]time.Time {
 	return online
 }
 
-func (n nodeAdapters) missingInventory(online map[string]time.Time) map[string]time.Time {
+// MissingInventory is the computers of online (Connections' answer) whose cached inventory is from another connection
+// or has expired; nil when there is none.
+func (n Adapters) MissingInventory(online map[string]time.Time) map[string]time.Time {
 	n.cache.mu.Lock()
 	defer n.cache.mu.Unlock()
 	now := time.Now()
@@ -87,7 +101,7 @@ func (n nodeAdapters) missingInventory(online map[string]time.Time) map[string]t
 	return missing
 }
 
-func (n nodeAdapters) refreshInventory(ctx context.Context, machine string, connected time.Time) {
+func (n Adapters) refreshInventory(ctx context.Context, machine string, connected time.Time) {
 	_, _, _ = n.cache.refresh.Do(machine+"\x00"+connected.String(), func() (any, error) {
 		n.cache.mu.Lock()
 		entry := n.cache.byMachine[machine]
@@ -126,16 +140,16 @@ func (n nodeAdapters) refreshInventory(ctx context.Context, machine string, conn
 	})
 }
 
-func (n nodeAdapters) registrations(ctx context.Context) []nodeRepoRegistration {
-	online := n.connections()
+func (n Adapters) registrations(ctx context.Context) []nodeRepoRegistration {
+	online := n.Connections()
 	if !n.cachedOnly {
-		if missing := n.missingInventory(online); len(missing) != 0 {
+		if missing := n.MissingInventory(online); len(missing) != 0 {
 			var pending sync.WaitGroup
 			for machine, connected := range missing {
 				pending.Go(func() { n.refreshInventory(ctx, machine, connected) })
 			}
 			pending.Wait()
-			online = n.connections()
+			online = n.Connections()
 		}
 	}
 	n.cache.mu.Lock()
@@ -153,7 +167,10 @@ func (n nodeAdapters) registrations(ctx context.Context) []nodeRepoRegistration 
 	return out
 }
 
-func (n nodeAdapters) NodeProviders(ctx context.Context) []repository.ProviderInfo {
+// NodeProviders is one provider per adapter id, sorted by id: available, with its computers, when an online computer
+// declares it, otherwise off. Its hosts are those of its online registrations, or all of its registrations' when it
+// is off.
+func (n Adapters) NodeProviders(ctx context.Context) []repository.ProviderInfo {
 	byID := make(map[string]repository.ProviderInfo)
 	for _, reg := range n.registrations(ctx) {
 		id := repositorywire.NodeAdapterProvider(string(reg.info.ID))
@@ -183,10 +200,10 @@ func (n nodeAdapters) NodeProviders(ctx context.Context) []repository.ProviderIn
 	return out
 }
 
-// callAdapter calls the adapter req names on the first online computer whose registration of it allows req's operation
+// CallAdapter calls the adapter req names on the first online computer whose registration of it allows req's operation
 // and declares every host in hosts. The computers are tried by machine id, except that the tool caller's computer
 // (caller) comes first and the task's (taskMachine) next; "" names none.
-func (n nodeAdapters) callAdapter(ctx context.Context, caller, taskMachine string, hosts []string, req repositorywire.AdapterCallRequest) (repositorywire.AdapterInfo, repositorywire.AdapterCallResponse, error) {
+func (n Adapters) CallAdapter(ctx context.Context, caller, taskMachine string, hosts []string, req repositorywire.AdapterCallRequest) (repositorywire.AdapterInfo, repositorywire.AdapterCallResponse, error) {
 	// The registry already discovered the provider. Read live presence again before using its inventory.
 	n.cachedOnly = true
 	registrations := n.registrations(ctx)
@@ -236,14 +253,4 @@ func (n nodeAdapters) callAdapter(ctx context.Context, caller, taskMachine strin
 	return info, repositorywire.AdapterCallResponse{}, &repository.ProviderError{
 		Code: "provider_off", Provider: info.Name, SourceKind: repositorywire.ProviderSourceNodeAdapter,
 	}
-}
-
-// expireInventory is for the root's tests: it makes machine's inventory expired, as if its TTL had run out, so the
-// next listing asks the computer again.
-func (c *nodeAdapterCache) expireInventory(machine string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry := c.byMachine[machine]
-	entry.expires = time.Now().Add(-time.Second)
-	c.byMachine[machine] = entry
 }
