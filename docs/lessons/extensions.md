@@ -1,5 +1,13 @@
 # Lessons: extension settings lifecycle
 
+- A provider's meeting switch is a view of Recording settings, not an extension preference (#30994). Keep it out of
+  configuration, credential checks and program initialization. Test a stale settings save and a different provider
+  selected elsewhere. Check consent again after reading sealed data: a key read can finish after a grant is revoked.
+
+- A live program is not proof of a live tool call (#30994). Concurrent calls share a process. Bind the caller and
+  selected source to a one-use ticket on that exact run, cancel it with the originating call, and check the grant
+  again before releasing the result. Test the real transport: an ordinary byte slice encodes as base64, not a JSON object.
+
 - A migration marker only stops readers that know about it (#30447). Test a writer handoff to the previous
   Manager after editing and after purge. Its archive and scheduler must not see old settings, even when the
   current installation is enabled. Test private reads again with the program disabled or absent: those requests
