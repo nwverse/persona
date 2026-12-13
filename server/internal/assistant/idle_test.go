@@ -56,10 +56,6 @@ func TestManagerIdle(t *testing.T) {
 	b.answering.Add(1)
 	busy("request(s) of the hub's")
 	b.answering.Add(-1)
-	ext.busy.Store(2)
-	busy("2 session(s) the extensions say they serve")
-	ext.busy.Store(0)
-	busy("")
 	s.nodeAnswering.Add(1)
 	busy("request(s) of the computers'")
 	s.nodeAnswering.Add(-1)
@@ -122,7 +118,6 @@ func TestManagerIdleListsEveryBlocker(t *testing.T) {
 	b.pending.Add(2)
 	s.nodeAnswering.Add(3)
 	ext.n.Store(4)
-	ext.busy.Store(5)
 	s.taskStarting.Add(1)
 	s.chans.mu.Lock()
 	s.chans.answering = map[string]bool{"r1": true}
@@ -137,7 +132,6 @@ func TestManagerIdleListsEveryBlocker(t *testing.T) {
 		{idleness.NodeRequest, 3},
 		{idleness.HubEventBacklog, 2},
 		{idleness.ExtensionRequest, 4},
-		{idleness.ExtensionBusy, 5},
 		{idleness.TaskStarting, 1},
 		{idleness.ChannelAnswer, 1},
 		{idleness.ConversationTurn, 2},
@@ -175,10 +169,10 @@ func TestManagerIdleReportsUnreachableMachineAndKeepsChecking(t *testing.T) {
 	}
 }
 
-type fakeServing struct{ n, busy atomic.Int64 }
+type fakeServing struct{ n atomic.Int64 }
 
 func (f *fakeServing) Serving() int64      { return f.n.Load() }
-func (f *fakeServing) BusySessions() int64 { return f.busy.Load() }
+func (f *fakeServing) BusySessions() int64 { return 0 } // idleness.Extensions' tests cover host.busy
 
 // An explicit compaction is reported under both codes when the conversation is also on a turn: a node sends
 // StatusWorking and CompactionRunning together, so the two checks must not exclude each other.
