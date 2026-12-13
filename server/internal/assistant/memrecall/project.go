@@ -58,6 +58,21 @@ func NewProjectContext(bound []KnownProject, query, tag string, catalog []KnownP
 // stripping any leading "scope:project:" or "project:" prefixes, collapsing internal
 // whitespace, and lowercasing. Empty values and the sentinel "global" return "".
 func NormalizeProject(raw string) string {
+	s := stripProjectPrefixes(raw)
+	if s == "" || s == "global" {
+		return ""
+	}
+	return s
+}
+
+// IsExplicitGlobalProject reports whether raw explicitly names the "global" sentinel
+// (with or without leading "scope:project:" / "project:" prefixes), used to let
+// non-leader callers explicitly opt out of single-project auto-resolution.
+func IsExplicitGlobalProject(raw string) bool {
+	return stripProjectPrefixes(raw) == "global"
+}
+
+func stripProjectPrefixes(raw string) string {
 	s := strings.TrimSpace(raw)
 	for {
 		low := strings.ToLower(s)
@@ -67,11 +82,7 @@ func NormalizeProject(raw string) string {
 		case strings.HasPrefix(low, bareProjectPrefix):
 			s = strings.TrimSpace(s[len(bareProjectPrefix):])
 		default:
-			s = normalizeBareName(s)
-			if s == "" || s == "global" {
-				return ""
-			}
-			return s
+			return normalizeBareName(s)
 		}
 	}
 }
@@ -165,7 +176,7 @@ func ResolveProject(explicitProject string, isLeader bool, boundSlug, boundName 
 //   - It returns the project ONLY when exactly one distinct project is matched. Zero
 //     matches or two or more distinct projects strictly fail open to ("", "").
 func ResolveProjectWithContext(explicitProject string, isLeader bool, boundSlug, boundName string, ctx ProjectContext) (slug, name string) {
-	if NormalizeProject(explicitProject) != "" || isLeader {
+	if isLeader || NormalizeProject(explicitProject) != "" || IsExplicitGlobalProject(explicitProject) {
 		return ResolveProject(explicitProject, isLeader, boundSlug, boundName)
 	}
 
@@ -276,7 +287,9 @@ func matchProjectTerm(textNorm, term string) bool {
 	if term == "" || len(term) > len(textNorm) {
 		return false
 	}
-	if !isASCIIString(term) {
+	checkLeft := isProjectIdentByte(term[0])
+	checkRight := isProjectIdentByte(term[len(term)-1])
+	if !checkLeft && !checkRight {
 		return strings.Contains(textNorm, term)
 	}
 	start := 0
@@ -287,8 +300,8 @@ func matchProjectTerm(textNorm, term string) bool {
 		}
 		pos := start + idx
 		end := pos + len(term)
-		leftOK := pos == 0 || !isProjectIdentByte(textNorm[pos-1])
-		rightOK := end == len(textNorm) || !isProjectIdentByte(textNorm[end])
+		leftOK := !checkLeft || pos == 0 || !isProjectIdentByte(textNorm[pos-1])
+		rightOK := !checkRight || end == len(textNorm) || !isProjectIdentByte(textNorm[end])
 		if leftOK && rightOK {
 			return true
 		}

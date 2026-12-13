@@ -283,7 +283,7 @@ type recalledMemory struct {
 // resolveRecallProject determines the effective project filter for a recall call: explicitProject always wins; leaders fall back to their bound project; non-leader sessions auto-fill only when bindings or the turn message uniquely hit one known project.
 func (s *Service) resolveRecallProject(ctx context.Context, machine, session, explicitProject, tag string) (string, string) {
 	isLeader := s.isLeader(ctx, session)
-	if memrecall.NormalizeProject(explicitProject) != "" || isLeader {
+	if isLeader || memrecall.NormalizeProject(explicitProject) != "" || memrecall.IsExplicitGlobalProject(explicitProject) {
 		var boundSlug, boundName string
 		if isLeader {
 			boundSlug, boundName = s.leaderBoundProject(ctx, session)
@@ -302,7 +302,8 @@ func (s *Service) nonLeaderProjectContext(ctx context.Context, machine, session,
 			}
 		}
 	}
-	if parent, side, _, _ := s.asideParent(ctx, machine, session); side && s.isLeader(ctx, parent) {
+	canon := s.canonical(machine)
+	if parent, side, _, _ := s.asideParent(ctx, canon, session); side && s.isLeader(ctx, parent) {
 		if slug, name := s.leaderBoundProject(ctx, parent); slug != "" || name != "" {
 			bound = append(bound, memrecall.NewKnownProject(slug, name))
 		}
@@ -312,27 +313,25 @@ func (s *Service) nonLeaderProjectContext(ctx context.Context, machine, session,
 	if blocks, end := compat.FindLeadingContextBlocks(query); len(blocks) > 0 {
 		for _, blk := range blocks {
 			if a := contextAttrs(blk.Attrs()); a["kind"] == "workspace" && e != nil && strings.TrimSpace(a["cwd"]) != "" {
-				wsMid := strings.TrimSpace(a["machine"])
-				if d, ok := s.device(ctx, wsMid); ok {
-					wsMid = d.ID
-				}
-				addKB(&bound, e.ProjectsForWork(wsMid, strings.TrimSpace(a["cwd"])))
+				addKB(&bound, e.ProjectsForWork(s.canonical(strings.TrimSpace(a["machine"])), strings.TrimSpace(a["cwd"])))
 			}
 		}
 		query = strings.TrimSpace(query[end:])
+	} else if strings.HasPrefix(strings.TrimSpace(query), "<") && contextTagRe.MatchString(query) {
+		query = ""
 	}
 	if e != nil {
 		if cwd == "" {
-			if ss, ok := s.nodeSession(machine, session); ok {
+			if ss, ok := s.nodeSession(canon, session); ok {
 				cwd = sessionDir(ss)
 			}
 		}
 		if cwd != "" {
-			addKB(&bound, e.ProjectsForWork(machine, cwd))
+			addKB(&bound, e.ProjectsForWork(canon, cwd))
 		}
 		if !s.isMain(ctx, session) {
-			if t, ok := s.taskOf(ctx, s.canonical(machine), session); ok {
-				addKB(&bound, s.projectsForTask(ctx, e, t, machine, ""))
+			if t, ok := s.taskOf(ctx, canon, session); ok {
+				addKB(&bound, s.projectsForTask(ctx, e, t, canon, ""))
 			}
 		}
 		addKB(&catalog, e.Store.Projects())

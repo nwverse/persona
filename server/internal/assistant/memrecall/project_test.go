@@ -125,6 +125,7 @@ func TestResolveProjectWithContext(t *testing.T) {
 		NewKnownProject("proj-shared-b", "Shared B", "ambig-alias"),
 		NewKnownProject("runtime", "Runtime"),
 		NewKnownProject("ab", "AB"),
+		NewKnownProject("proj-mixed", "Mixed Tool", "go工具", "工具go"),
 	}
 	cases := []struct {
 		name      string
@@ -242,6 +243,38 @@ func TestResolveProjectWithContext(t *testing.T) {
 		{
 			name:     "non-leader empty context fails open",
 			ctx:      NewProjectContext(nil, "", "", catalog),
+			wantSlug: "",
+			wantName: "",
+		},
+		{
+			name:     "non-leader explicit global sentinel opts out of auto-binding",
+			explicit: "global",
+			ctx:      NewProjectContext([]KnownProject{NewKnownProject("proj-alpha", "Alpha Platform")}, "check proj-alpha", "", catalog),
+			wantSlug: "",
+			wantName: "",
+		},
+		{
+			name:     "non-leader explicit scope:project:global sentinel opts out of auto-binding",
+			explicit: "scope:project:GLOBAL",
+			ctx:      NewProjectContext(nil, "check proj-alpha", "", catalog),
+			wantSlug: "",
+			wantName: "",
+		},
+		{
+			name:     "non-leader mixed ASCII-CJK alias matches on boundary",
+			ctx:      NewProjectContext(nil, "请检查go工具的配置", "", catalog),
+			wantSlug: "proj-mixed",
+			wantName: "Mixed Tool",
+		},
+		{
+			name:     "non-leader mixed ASCII-CJK alias rejects ASCII prefix bleed",
+			ctx:      NewProjectContext(nil, "请检查django工具的配置", "", catalog),
+			wantSlug: "",
+			wantName: "",
+		},
+		{
+			name:     "non-leader mixed CJK-ASCII alias rejects ASCII suffix bleed",
+			ctx:      NewProjectContext(nil, "请检查工具golang的配置", "", catalog),
 			wantSlug: "",
 			wantName: "",
 		},

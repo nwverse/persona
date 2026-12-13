@@ -83,6 +83,7 @@ type memorySourceKey struct {
 
 type memorySourceState struct {
 	runtime  *hubExtension
+	procGen  uint64
 	lastGen  uint64
 	dirty    bool
 	dirtySeq uint64
@@ -97,6 +98,17 @@ type memorySourcesTracker struct {
 	targetedPending bool
 	now             func() time.Time
 	caller          func(extension string) memoryCaller
+	procGen         func(*hubExtension) uint64
+}
+
+func (t *memorySourcesTracker) procGeneration(hp *hubExtension) uint64 {
+	if t.procGen != nil {
+		return t.procGen(hp)
+	}
+	if hp == nil || hp.proc == nil {
+		return 0
+	}
+	return hp.proc.Generation()
 }
 
 func (t *memorySourcesTracker) clock() time.Time {
@@ -118,6 +130,7 @@ func (t *memorySourcesTracker) dropExtension(ids ...string) {
 }
 
 func (t *memorySourcesTracker) markChanged(hp *hubExtension, keys []memorySourceKey, dataGen uint64) bool {
+	procGen := t.procGeneration(hp)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.entries == nil {
@@ -127,11 +140,13 @@ func (t *memorySourcesTracker) markChanged(hp *hubExtension, keys []memorySource
 	for _, key := range keys {
 		st := t.entries[key]
 		if st == nil {
-			st = &memorySourceState{runtime: hp}
+			st = &memorySourceState{runtime: hp, procGen: procGen}
 			t.entries[key] = st
-		} else if st.runtime != hp {
-			// A new process instance starts its own generation sequence; never reject gen=1 after restart.
+		} else if st.runtime != hp || st.procGen != procGen {
+			// A replacement runtime or an in-place host.Proc restart/reconnect starts a fresh
+			// data_generation sequence; never reject gen=1 or reuse pre-restart cached entries.
 			st.runtime = hp
+			st.procGen = procGen
 			st.lastGen = 0
 			st.cachedOK = false
 		}
@@ -160,32 +175,35 @@ func (t *memorySourcesTracker) takeTargeted() bool {
 	return targeted
 }
 
-func (t *memorySourcesTracker) beginRead(key memorySourceKey, hp *hubExtension, targeted bool, now time.Time) (cached MemorySourceRead, reuse bool, seq uint64) {
+func (t *memorySourcesTracker) beginRead(key memorySourceKey, hp *hubExtension, targeted bool, now time.Time) (cached MemorySourceRead, reuse bool, seq uint64, procGen uint64) {
+	procGen = t.procGeneration(hp)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := t.entries[key]
 	if st == nil {
-		st = &memorySourceState{runtime: hp}
+		st = &memorySourceState{runtime: hp, procGen: procGen}
 		if t.entries == nil {
 			t.entries = map[memorySourceKey]*memorySourceState{}
 		}
 		t.entries[key] = st
-	} else if st.runtime != hp {
+	} else if st.runtime != hp || st.procGen != procGen {
 		st.runtime = hp
+		st.procGen = procGen
 		st.lastGen = 0
 		st.cachedOK = false
 	}
 	if targeted && !st.dirty && st.cachedOK && now.Sub(st.cachedAt) < memorySourceCacheFresh {
-		return cloneMemorySourceRead(st.cached), true, st.dirtySeq
+		return cloneMemorySourceRead(st.cached), true, st.dirtySeq, procGen
 	}
-	return MemorySourceRead{}, false, st.dirtySeq
+	return MemorySourceRead{}, false, st.dirtySeq, procGen
 }
 
-func (t *memorySourcesTracker) finishRead(key memorySourceKey, hp *hubExtension, seq uint64, read MemorySourceRead, now time.Time) {
+func (t *memorySourcesTracker) finishRead(key memorySourceKey, hp *hubExtension, seq, procGen uint64, read MemorySourceRead, now time.Time) {
+	curProcGen := t.procGeneration(hp)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := t.entries[key]
-	if st == nil || st.runtime != hp || st.dirtySeq != seq {
+	if st == nil || st.runtime != hp || st.procGen != procGen || curProcGen != procGen || st.dirtySeq != seq {
 		return
 	}
 	if read.Err != nil {
@@ -326,7 +344,7 @@ func (h *Manager) MemorySourceReads(ctx context.Context, b MemoryReadBounds) []M
 		} else if hp != nil && hp.proc != nil {
 			caller = hp.proc
 		}
-		if cached, reuse, seq := ps.memory.beginRead(key, hp, targeted, now); reuse && caller != nil {
+		if cached, reuse, seq, procGen := ps.memory.beginRead(key, hp, targeted, now); reuse && caller != nil {
 			out = append(out, cached)
 			continue
 		} else {
@@ -336,7 +354,7 @@ func (h *Manager) MemorySourceReads(ctx context.Context, b MemoryReadBounds) []M
 			} else {
 				r.Pages, r.Err = readMemoryPagesCollect(ctx, caller, src.Contribution, b, &r.Drops)
 			}
-			ps.memory.finishRead(key, hp, seq, r, ps.memory.clock())
+			ps.memory.finishRead(key, hp, seq, procGen, r, ps.memory.clock())
 			if r.Err != nil {
 				r.Pages = nil
 				ps.logf("plugin %s: memory.entries: none of its entries used this time: %v", src.Extension, r.Err)
