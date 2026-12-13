@@ -850,7 +850,7 @@ func (m *fleetMem) SeenTimes(context.Context) (map[[2]string]time.Time, error) {
 
 var _ fleetStore = (*fleetMem)(nil)
 
-// fleetOver is fleetMem with some methods replaced, the one type of the tests' slow, failing or watched fleet stores
+// fleetOver is fleetMem with some methods replaced, the shared type of the tests' slow, failing or watched fleet stores
 // (each type that embeds fleetMem costs the test binary a compiled wrapper per method): a func field set runs instead
 // of the method of its name, and passes through by calling the fleetMem itself; a nil one runs fleetMem's own.
 type fleetOver struct {

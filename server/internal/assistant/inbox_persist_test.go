@@ -24,10 +24,17 @@ type inboxOrder struct {
 	deleteOnce    sync.Once
 	saved         []byte
 	done          *time.Time
+	built         sync.Once
+	over          *inboxOver
 }
 
-// store is s.mem whose row writes and deletes go through s; the stores of all calls share s.
+// store is s.mem whose row writes and deletes go through s. It is built once: every call returns the same store.
 func (s *inboxOrder) store() *inboxOver {
+	s.built.Do(func() { s.over = s.newStore() })
+	return s.over
+}
+
+func (s *inboxOrder) newStore() *inboxOver {
 	return &inboxOver{inboxMemStore: s.mem, putInboxItem: func(ctx context.Context, id string, data []byte, updatedAt time.Time, done *time.Time) error {
 		n := s.calls.Add(1)
 		if n == 1 && s.firstEntered != nil {
