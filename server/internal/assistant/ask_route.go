@@ -1428,27 +1428,11 @@ func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r
 // A hook can take the first attempt before release. Local actions and confirmed
 // queued answers have no waiting hook and start delivery after settlement.
 func (s *Service) deliverAttribution(ctx context.Context, ix proto.Interaction, msg string, resolve func(func()) error) (bool, error) {
-	var sendErr error
-	attempted := false
-	send := func() {
-		attempted = true
-		sendErr = cardreceipt.Steer(ctx, ix, msg, func(ctx context.Context, params map[string]any) error {
-			return s.call(ctx, ix.MachineID, DeviceSessionSend, params, nil)
-		})
+	sent, err := cardreceipt.Deliver(ctx, ix, msg, resolve, s.call, writeDelivered)
+	if !sent && err == nil {
+		s.logf("card %s: attribution delivery unconfirmed", ix.ID)
 	}
-	if resolve != nil {
-		if err := resolve(send); err != nil {
-			return false, err
-		}
-	}
-	if !attempted {
-		send()
-	}
-	if cardreceipt.Confirm(sendErr, func() error { send(); return sendErr }) {
-		return true, nil
-	}
-	s.logf("card %s: attribution delivery unconfirmed: %v", ix.ID, sendErr)
-	return false, nil
+	return sent, err
 }
 
 // answeredApproval records a supervisor decision; its result reports whether the attribution reached the runtime.

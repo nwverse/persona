@@ -337,3 +337,50 @@ func TestDialWithFallbackPrefersPrimaryAndRespectsAway(t *testing.T) {
 		t.Fatalf("primary dial = (%q, %v), want primary response", string(got), err)
 	}
 }
+
+func TestRunHookNegotiatesResultContext(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "hook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	t.Setenv("PERSONA_HOME", dir)
+	listener, err := net.Listen("unix", filepath.Join(dir, "node.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	const reply = `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"Delegated permission"}}`
+	for _, enabled := range []bool{false, true} {
+		got := make(chan Request, 1)
+		go func() {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			var req Request
+			if json.NewDecoder(c).Decode(&req) != nil {
+				return
+			}
+			got <- req
+			_, _ = c.Write([]byte(`{"output":` + reply + "}\n"))
+		}()
+		var args []string
+		if enabled {
+			args = []string{ResultContextFlag}
+		}
+		var out bytes.Buffer
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		RunHook(ctx, args, strings.NewReader(`{"hook_event_name":"PostToolUse","session_id":"session","tool_name":"Bash"}`), &out)
+		select {
+		case req := <-got:
+			if req.ResultContext != enabled || strings.TrimSpace(out.String()) != reply {
+				t.Errorf("negotiation=%t output=%q", req.ResultContext, out.String())
+			}
+		case <-ctx.Done():
+			t.Error("hook request missing")
+		}
+		cancel()
+	}
+}

@@ -43,18 +43,39 @@ func TestDelegatedResultContext(t *testing.T) {
 		if !ix.CanAttachReceipt {
 			t.Error("missing result capability")
 		}
-		return proto.Resolution{AttachReceipt: true, AnsweredBy: proto.AnsweredByAssistant, ReceiptMessage: ix.ToolName, Approve: new(true), Allow: new(true), Answers: map[string]string{"Which?": "A"}}
+		r := proto.Resolution{AttachReceipt: true, AnsweredBy: proto.AnsweredByAssistant, ReceiptMessage: ix.ToolName + " " + ix.ID}
+		switch ix.Kind {
+		case proto.IxPlan:
+			r.Approve = new(true)
+		case proto.IxPermission:
+			r.Allow = new(true)
+		case proto.IxQuestion:
+			r.Answers = map[string]string{"Which?": "A"}
+		}
+		return r
 	}
-	for tool, input := range map[string]string{"ExitPlanMode": `{"plan":"Check"}`, "Bash": `{"command":"echo ok"}`, "AskUserQuestion": `{"questions":[{"question":"Which?"}]}`} {
+	for _, tc := range []struct{ tool, input string }{
+		{"ExitPlanMode", `{"plan":"Check"}`},
+		{"Bash", `{"command":"echo first"}`},
+		{"Bash", `{"command":"echo second"}`},
+		{"AskUserQuestion", `{"questions":[{"question":"Which?"}]}`},
+	} {
+		in := hookInput{SessionID: decidedSession, HookEventName: "PermissionRequest", ToolName: tc.tool, ToolInput: json.RawMessage(tc.input)}
+		want := tc.tool + " " + interactionID(in, tc.input)
 		for _, event := range []string{"PermissionRequest", "PostToolUse"} {
-			raw, _ := json.Marshal(hookInput{SessionID: decidedSession, HookEventName: event, ToolName: tool, ToolInput: json.RawMessage(input)})
-			out, err := n.handleHook(t.Context(), sockRequest{Input: raw, ResultContext: true, Attempt: tool})
+			in.HookEventName = event
+			raw, _ := json.Marshal(in)
+			out, err := n.handleHook(t.Context(), sockRequest{Input: raw, ResultContext: event == "PermissionRequest", Attempt: tc.input})
 			if err != nil || out == nil {
-				t.Fatalf("%s %s: %v %v", tool, event, out, err)
+				t.Fatalf("%s %s: %v %v", tc.tool, event, out, err)
 			}
 			result := out.(map[string]any)["hookSpecificOutput"].(map[string]any)
-			if event == "PostToolUse" && result["additionalContext"] != tool {
-				t.Fatalf("wrong receipt: %v", out)
+			if event == "PostToolUse" {
+				if result["additionalContext"] != want {
+					t.Fatalf("wrong receipt: %v, want %s", out, want)
+				}
+			} else if d := result["decision"].(map[string]any); d["behavior"] != "allow" || d["updatedInput"] == nil || tc.tool == "ExitPlanMode" && d["updatedPermissions"] == nil {
+				t.Fatalf("native decision changed: %v", out)
 			}
 		}
 	}

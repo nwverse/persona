@@ -715,9 +715,11 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 			if in.ToolName == askTool && in.HookEventName == "PostToolUse" {
 				n.questions.complete(in, time.Now())
 			}
-			if out := n.receipts.Result(in.HookEventName, permissionScope(in), in.ToolUseID, permissionKey(in)); out != nil || !reportedEvent(in) {
-				return out, nil
+			if n.peer != nil && !req.Resume && reportedEvent(in) {
+				n.rememberTranscript(in)
+				n.notifyHookEvent(ctx, req, in, stopSig)
 			}
+			return n.receipts.Result(in.HookEventName, permissionScope(in), in.ToolUseID, permissionKey(in)), nil
 		}
 	}
 	if n.peer == nil {
