@@ -2226,7 +2226,8 @@ data class ExtensionWebBundle(
      */
     val entry: String = "",
     /**
-     * Every file in the page directory, in ascending path order with each path listed once.
+     * Every sealed HTML, script, stylesheet, image, font or JSON file, in ascending path order with each path listed
+     * once.
      */
     val files: List<ExtensionWebBundleFile> = emptyList(),
     /**
@@ -2590,7 +2591,11 @@ object ExtensionHubCapability {
     const val MEMORY_APPLICABILITY_REINCLUDED = "memory_applicability_reincluded"
     const val ASSISTANT_SESSION_PLACES = "assistant_session_places"
     const val STYLE_CARDS = "style_cards"
-    val ALL = listOf("inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards")
+    const val APPOINTMENTS = "appointments"
+    const val MODEL_CANDIDATE_EFFORT = "model_candidate_effort"
+    const val APPOINTMENT_CALLS = "appointment_calls"
+    const val MODEL_CACHE_SYSTEM = "model_cache_system"
+    val ALL = listOf("inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system")
 }
 
 /**
@@ -2984,6 +2989,35 @@ data class ExtensionShortcutRunParams(
 data class ExtensionShortcutResult(
     val text: String? = null,
     val view: ExtensionView? = null,
+)
+
+/**
+ * One durable acceptance per installation and key. Independent of notification replacement IDs. It encodes as the
+ * bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionNotifyOccurrenceKey(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A review identified by its ISO week, never an application URL or path. N-1 projection retires with #30273.
+ */
+@Serializable
+data class ExtensionNotifyDestination(
+    val review: String = "",
+)
+
+/**
+ * Delivery selection for one notification. A duplicate was already accepted; its physical delivery is not known.
+ */
+@Serializable
+data class ExtensionNotifyResult(
+    val sent: Boolean = false,
+    val held: Boolean? = null,
+    val reason: String? = null,
+    val duplicate: Boolean? = null,
 )
 
 /**
@@ -3802,6 +3836,10 @@ data class ExtensionView(
      * The extension's own, sent back with the next render or action; at most 16 KB.
      */
     val state: String? = null,
+    /**
+     * Sensitive content: clients must not persist this view or its page state in a local cache.
+     */
+    @SerialName("no_cache") val noCache: Boolean? = null,
     /**
      * Draw again after this many seconds while on screen (30 at least; 0 never).
      */
@@ -10860,3 +10898,13 @@ data class ExtensionCodeIntelError(
     val code: ExtensionCodeIntelRouteErrorCode = ExtensionCodeIntelRouteErrorCode.Unknown(""),
     val revision: String? = null,
 )
+
+object WebBundleLimits {
+    const val FILE_BYTES_MOST = 2097152
+    const val FILES_MOST = 256
+    const val PAGE_BYTES_MOST = 2097152
+    const val PAYLOAD_BYTES_MOST = 13631488
+    const val ACTION_BYTES_MOST = 16384
+    const val QUERY_REQUEST_BYTES_MOST = 65536
+    const val QUERY_RESPONSE_BYTES_MOST = 524288
+}

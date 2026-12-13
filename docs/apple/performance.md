@@ -283,10 +283,10 @@ value written back into state that changes the layout loops for ever and hangs t
 - Fixed before: the chat's programmatic jumps animated SwiftUI's `ScrollPosition` (`withAnimation { position.scrollTo(…) }`),
   a SwiftUI update every frame that put the content at a new fractional pixel offset and drew every text layer on screen
   again. With CoreGraphics' 1 MB glyph cache, a long Chinese answer had its glyphs rendered anew each frame (#5076,
-  docs/lessons/ios.md「Animated jumps redraw every text they pass」). Jumps to the newest end now move the
+  docs/lessons/ios.md "Animated jumps redraw every text they pass"). Jumps to the newest end now move the
   `UIScrollView` (`ChatJumpRun`); jumps to a line keep SwiftUI's (a far one measured a longer frame on the list).
 
-- Fixed before: the composer kept where its 「+」 is in the window in `@State`
+- Fixed before: the composer kept where its "+" is in the window in `@State`
   (`.onGeometryChange { $0.frame(in: .global) } action: { plusFrame = $0 }`), for the panel a tap opens. While the
   shell's strip slides, every window frame on both pages changes on every frame: the bar's body ran about 30 times a
   switch, each run building its menus and updating its text field again (`PlatformTextFieldCoordinator.update` →
@@ -358,10 +358,13 @@ a running `TimelineView(.animation)` relayouts the window every frame (`docs/les
 - `apple/PersonaWatch/PersonaWatchApp.swift:285-288`: an endless poll whose `try?` sleep swallows cancellation.
 - Fixed before: hidden chats kept their transcript subscription and read owner after a tab switch (`docs/lessons/ios.md`,
   "Retained chat visibility").
-- The other side of the same rule: `.tabActiveTask` restarts every time its page comes back, so what it does is paid on
-  every switch. `apple/Persona/Views/Chat/ChatView.swift` refetches the user-input index (`loadUserInputIndex`, #4912) each
-  time the chat is in front again, and writes it to `@State`, which redraws the chat. Work that only needs to happen when
-  its input changed is keyed by that input (`.tabActiveTask(id: revision)`) and skipped when the result is already held.
+- Fixed before: `.tabActiveTask` restarts every time its page comes back, so work in it is paid on every switch.
+  `apple/Persona/Views/Chat/ChatView.swift` used to refetch the user-input index each time the chat came back to the
+  front (#4912) and write it to `@State`, redrawing the chat; `ChatUserInputIndexLoader` (run by
+  `runUserInputIndexLoader`) now skips the request on a tab return while its settled index still covers the current
+  state (#21117, `ChatUserNavigationTests.loaderSkipsRedundantFetchOnTabReturnWhenAlreadySettled`). Work that only
+  needs to happen when its input changed is keyed by that input (`.tabActiveTask(id: revision)`) and skipped when the
+  result is already held; the loader is that example.
 
 **Do.** `.tabActiveTask { … }` for polling; `TimelineView(.animation(paused: !visible || reduceMotion))`; persistent
 animations on the Mac in Core Animation (`MacBreathingRing`).

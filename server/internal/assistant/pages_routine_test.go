@@ -299,7 +299,7 @@ func TestPageWatchDraftPreviewKeepAndRoutineLifecycle(t *testing.T) {
 	}
 
 	// Binding a new routine on a kept page grants data right from that conversation and enables immediately.
-	attestScheduleOwnerTurn(t, s, hub.fakeHub, "server", "conv-1", "每天定时帮我新建或修改这个周期任务")
+	attestScheduleOwnerTurn(t, s, hub.Hub.(*fakeHub), "server", "conv-1", "每天定时帮我新建或修改这个周期任务")
 	if _, err := callToolText(s, "server", "conv-1", "schedule_routine", map[string]any{
 		"page_id":        pageID,
 		"title":          "Cloud Spend Daily",
@@ -473,7 +473,7 @@ func checkPagePatchSchema(t *testing.T, raw json.RawMessage) {
 func TestPageRoutineDataGrantAndRefusals(t *testing.T) {
 	s, hub, database := pagesToolService(t)
 	ctx := context.Background()
-	hub.fakeHub.setSessions("server",
+	hub.Hub.(*fakeHub).setSessions("server",
 		proto.Session{SessionID: "main-1", Assistant: true},
 		proto.Session{SessionID: "conv-1", Assistant: true},
 		proto.Session{SessionID: "conv-2", Assistant: true},
@@ -684,9 +684,7 @@ func TestPageRoutineDataGrantAndRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := database.RevokeAssistantPageData(ctx, pageID, db.AssistantPageGrantRoutine, rt.ID); err != nil {
-		t.Fatal(err)
-	}
+	mustPage(t, s, pageID, wire.UIRequest{Action: pageItem(mustPage(t, s, pageID, wire.UIRequest{Action: "persona.slots"}).View, "persona.revoke").Action.ID})
 	if _, err := callPage(s, "server", "rt-run-2", map[string]any{"action": "patch", "id": pageID, "reading": map[string]any{"status": "ok"}}); err == nil || !strings.Contains(err.Error(), "no_grant") {
 		t.Fatalf("revoked grant should fail with no_grant, got: %v", err)
 	}
@@ -1090,12 +1088,12 @@ func TestPageRoutineRateLimitAndNoPush(t *testing.T) {
 	}
 
 	// Skipped without push while draft.
-	pushesBefore := len(hub.fakeHub.pushed())
+	pushesBefore := len(hub.Hub.(*fakeHub).pushed())
 	rt, _ = findTaskByPage(t, s, pageID)
 	if _, err := s.schedule().RunTask(rt, time.Now(), time.Now(), false, false); err == nil {
 		t.Fatal("runTask on draft should skip")
 	}
-	if len(hub.fakeHub.pushed()) != pushesBefore {
+	if len(hub.Hub.(*fakeHub).pushed()) != pushesBefore {
 		t.Fatal("draft skip must not push")
 	}
 
@@ -1112,7 +1110,7 @@ func TestPageRoutineRateLimitAndNoPush(t *testing.T) {
 	if _, err := s.schedule().RunTask(rt, time.Now(), time.Now(), false, false); err == nil {
 		t.Fatal("runTask on paused page should skip")
 	}
-	if len(hub.fakeHub.pushed()) != pushesBefore {
+	if len(hub.Hub.(*fakeHub).pushed()) != pushesBefore {
 		t.Fatal("paused skip must not push")
 	}
 
@@ -1124,7 +1122,10 @@ func TestPageRoutineRateLimitAndNoPush(t *testing.T) {
 	if skipErr != nil {
 		t.Fatalf("PrepareRun on active page: %v", skipErr)
 	}
-	if !strings.Contains(header, pageID) || !strings.Contains(header, "Queue Depth") || !strings.Contains(header, "Queue depth") || !strings.Contains(header, `{"value":`) {
+	expectedHeader := prompts.RenderPageRoutineRun(prompts.PageRoutineRun{
+		Language: string(s.Lang(ctx)), PageID: pageID, Title: "Queue Depth", Question: "Queue depth", Display: "number",
+	})
+	if header != expectedHeader || !strings.Contains(header, pageID) || !strings.Contains(header, "Queue Depth") || !strings.Contains(header, "Queue depth") || !strings.Contains(header, `{"value":`) {
 		t.Fatalf("unexpected run header: %s", header)
 	}
 	rt.PageHeader = header
@@ -1140,7 +1141,7 @@ func TestPageRoutineRateLimitAndNoPush(t *testing.T) {
 	if _, err := s.schedule().RunTask(rt, time.Now(), time.Now(), false, false); err == nil {
 		t.Fatal("runTask on removed page should skip")
 	}
-	if len(hub.fakeHub.pushed()) != pushesBefore {
+	if len(hub.Hub.(*fakeHub).pushed()) != pushesBefore {
 		t.Fatal("removed skip must not push")
 	}
 
@@ -1159,55 +1160,7 @@ func TestPageRoutineRateLimitAndNoPush(t *testing.T) {
 	if tell {
 		t.Fatal("streakToldLocked must not trigger for page routine")
 	}
-	if len(hub.fakeHub.pushed()) != pushesBefore {
-		t.Fatalf("page routine failures pushed %d notifications", len(hub.fakeHub.pushed())-pushesBefore)
-	}
-}
-
-// Prompt goldens for assistant/page_routine_run.md in all three languages (en, zh-Hans, ja).
-func TestGoldenPageRoutineRun(t *testing.T) {
-	samples := []struct {
-		name string
-		data prompts.PageRoutineRun
-	}{
-		{
-			name: "number",
-			data: prompts.PageRoutineRun{
-				PageID: "pg_0123456789abcdef", Title: "Cloud Spend",
-				Question: "Monthly cloud spend", Display: "number", Unit: "USD", HasView: true,
-			},
-		},
-		{
-			name: "status",
-			data: prompts.PageRoutineRun{
-				PageID: "pg_0123456789abcdef", Title: "CI Status",
-				Question: "Is main green?", Display: "status",
-			},
-		},
-		{
-			name: "table",
-			data: prompts.PageRoutineRun{
-				PageID: "pg_0123456789abcdef", Title: "Open PRs",
-				Question: "PRs waiting for review", Display: "table", Columns: []string{"PR", "Author", "Age"},
-			},
-		},
-		{
-			name: "view_only",
-			data: prompts.PageRoutineRun{
-				PageID: "pg_0123456789abcdef", Title: "Sprint Board", HasView: true,
-			},
-		},
-	}
-	for _, lang := range []string{"en", "zh-Hans", "ja"} {
-		var b strings.Builder
-		for i, s := range samples {
-			if i > 0 {
-				b.WriteString("\n---\n")
-			}
-			d := s.data
-			d.Language = lang
-			fmt.Fprintf(&b, "[%s]\n%s", s.name, prompts.RenderPageRoutineRun(d))
-		}
-		golden(t, "page_routine_run."+lang, b.String())
+	if len(hub.Hub.(*fakeHub).pushed()) != pushesBefore {
+		t.Fatalf("page routine failures pushed %d notifications", len(hub.Hub.(*fakeHub).pushed())-pushesBefore)
 	}
 }

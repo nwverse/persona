@@ -119,7 +119,7 @@ if args == ['tool', 'dist', 'list']:
         work = self.root / "build"
         work.mkdir()
         events = []
-        with patch.object(webdev, "HISTORY_LIMIT", 1):
+        with patch.object(webdev, "HISTORY_LIMIT", 1), patch.object(sys, "platform", "linux"):
             built = webdev.build({"platforms":["linux-amd64", "linux-riscv64", "darwin-arm64"],
                                   "manager_platforms":["windows-amd64"], "work":str(work), "candidate":selected,
                                   "version":"web-dev-fixture", "build":202611130001, "platform":"linux-amd64"},
@@ -181,7 +181,9 @@ if args == ['tool', 'dist', 'list']:
         first = self.build_head("build-first")
         cache = self.root / "repo-cache.git"
         self.assertEqual(self.git("rev-parse", "--is-bare-repository", cwd=cache), "true")
+        self.assertEqual(self.git("rev-parse", "--is-inside-work-tree", cwd=first), "true")
         self.assertEqual(self.git("config", "core.sparseCheckout", cwd=first), "true")
+        self.assertEqual(self.git("config", "core.sparseCheckoutCone", cwd=first), "true")
         for path, content in self.inputs.items():
             self.assertEqual((first / path).read_text(), content)
         objects = self.git("cat-file", "--batch-all-objects", "--batch-check=%(objectname)", cwd=cache).splitlines()
@@ -213,6 +215,25 @@ if args == ['tool', 'dist', 'list']:
             self.build_head("build-private")
         self.assertEqual(failed.exception.cmd, ["npm", "run", "build:development"])
 
+    @patch.object(webdev, "HISTORY_LIMIT", 1)
+    def test_fetch_failure_preserves_warm_cache(self):
+        self.build_fixture()
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        commit = self.git("rev-parse", "HEAD")
+        work = self.root / "first"
+        work.mkdir()
+        webdev.prepare_source(work, commit)
+        shutil.rmtree(work)
+        self.repo.rename(self.root / "offline")
+        work = self.root / "second"
+        work.mkdir()
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            webdev.prepare_source(work, commit)
+        self.assertIn("fetch", failed.exception.cmd)
+        cache = self.root / "repo-cache.git"
+        self.assertEqual(self.git("rev-parse", "--verify", "refs/heads/candidate", cwd=cache), commit)
+
     def test_build_replaces_invalid_and_broken_cache(self):
         self.build_fixture()
         cache = self.root / "repo-cache.git"
@@ -223,6 +244,8 @@ if args == ['tool', 'dist', 'list']:
         (cache / "shallow").write_text("corrupt\n")
         self.build_head("build-recovered")
         self.assertEqual(self.git("rev-parse", "--is-bare-repository", cwd=cache), "true")
+        self.assertEqual(self.git("rev-parse", "--verify", "refs/heads/candidate", cwd=cache),
+                         self.git("rev-parse", "HEAD"))
 
     def test_build_priority_is_best_effort(self):
         self.build_fixture()

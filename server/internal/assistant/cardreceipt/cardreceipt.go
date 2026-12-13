@@ -11,10 +11,21 @@
 package cardreceipt
 
 import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"strings"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Actors that settle a card outcome. They are plain strings so the package adds no named primitive type; callers
@@ -66,6 +77,15 @@ func Deny(lang i18n.Lang, kind, actor, feedback string) string {
 // was not the user. Owner, policy and default outcomes return "" because their native wording already says what
 // happened or the existing denial prefix covers them.
 func Attribution(lang i18n.Lang, kind, actor string) string {
+	msg := decisionText(lang, kind, actor)
+	if kind == KindPlan && msg != "" {
+		return msg + "\n" + i18n.T(lang, "agent-receipts.plan_permission_scope")
+	}
+	return msg
+}
+
+// decisionText also identifies the original single-sentence plan receipts written before the scope reminder.
+func decisionText(lang i18n.Lang, kind, actor string) string {
 	switch actor {
 	case ActorDispatcher, ActorChain, ActorAssistant:
 	default:
@@ -235,6 +255,16 @@ func DenyResolution(lang i18n.Lang, kind string, r *proto.Resolution) string {
 	return Deny(lang, kind, actor, note)
 }
 
+// ReadonlyPolicyText is the child-facing instruction for a capability denial. The plan-exit and write cases differ:
+// a plan denial must not tell the Agent to keep planning when it was refused for a write. Both are localized with the
+// receipt prefix and label, so no English-only prompt is appended after a localized "Feedback:" label.
+func ReadonlyPolicyText(lang i18n.Lang, reason string) string {
+	if reason == "readonly_plan_exit" {
+		return i18n.T(lang, "agent-receipts.readonly_plan_exit_feedback")
+	}
+	return i18n.T(lang, "agent-receipts.readonly_write_feedback")
+}
+
 // PolicyDenyResolution builds the pre-card capability-policy denial for kind (KindPlan or KindPermission): the card
 // is refused before it is created, carries the policy instruction as the feedback/message, and stamps the
 // policy-attributed receipt the node hook renders verbatim. Keeping the proto.Resolution construction here keeps
@@ -258,4 +288,169 @@ func StampDenyResolution(lang i18n.Lang, kind string, r *proto.Resolution, err e
 	if msg := DenyResolution(lang, kind, r); msg != "" {
 		r.ReceiptMessage = msg
 	}
+}
+
+const receiptPrefix = "card-receipt-"
+
+// AttributionText persists the receipt identity through transcript reloads. A notice alone
+// is insufficient: unrelated notices can start independent turns.
+func AttributionText(id, msg string) string {
+	return prompts.RelayMessageText(msg, AttributionSource(), receiptPrefix+id)
+}
+
+// IsAttribution requires both manager provenance and the dedicated delivery identity.
+func IsAttribution(item proto.Item) bool {
+	if item.Role != "user" || item.Kind != proto.KindText {
+		return false
+	}
+	src := prompts.ItemSource(item)
+	if src == nil || *src != *AttributionSource() {
+		return false
+	}
+	if id := prompts.RelayMessageID(item.Text); id != "" {
+		return strings.HasPrefix(id, receiptPrefix) && len(id) > len(receiptPrefix)
+	}
+	// Older managers wrote the notice envelope without a delivery ID. Recover
+	// only exact, attributed receipts, never a bare sentence or a generic notice.
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, actor := range []string{ActorDispatcher, ActorChain, ActorAssistant} {
+			for _, kind := range []string{KindPermission, KindQuestion, KindPlan} {
+				if item.Text == prompts.MessageSourceText(decisionText(lang, kind, actor), src) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func Delivery(sent bool) string {
+	if sent {
+		return "the attribution was sent to the Agent runtime, with no model-read acknowledgement"
+	}
+	return "delivery of the attribution to the Agent session was not confirmed"
+}
+
+func ApprovalResult(plan, allow, sent bool, todo string) string {
+	verb := "Allowed"
+	switch {
+	case plan && allow:
+		verb = "Approved the plan"
+	case plan:
+		verb = "Rejected the plan"
+	case !allow:
+		verb = "Denied"
+	}
+	actor := "an assistant decision"
+	if todo != "" {
+		actor = fmt.Sprintf("your supervising decision (task %s)", todo)
+	}
+	result := fmt.Sprintf("%s for the agent as %s, not the user's own; %s.", verb, actor, Delivery(sent))
+	if plan && allow {
+		result += " Writes may still require separate permission."
+	}
+	return result
+}
+
+// Approval keeps native answer fields separate from the localized attribution.
+func Approval(lang i18n.Lang, plan bool, actor string, allow bool, reason, sanitized string) proto.Resolution {
+	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: sanitized}
+	kind := KindPermission
+	if plan {
+		kind = KindPlan
+		r.Approve = &allow
+		if allow {
+			r.Mode = "default"
+		} else {
+			r.Feedback = reason
+		}
+	} else {
+		r.Allow = &allow
+		if !allow {
+			r.Message = reason
+		}
+	}
+	if allow {
+		StampAttribution(lang, kind, actor, &r)
+	} else {
+		r.ReceiptMessage = Deny(lang, kind, actor, reason)
+	}
+	return r
+}
+
+// ForCard labels the decision without copying tool arguments, answers or plan contents.
+func ForCard(ix proto.Interaction, msg string) string {
+	label := strings.Join(append([]string{ix.Kind}, strings.Fields(ix.ToolName)...), " ")
+	return fmt.Sprintf("[%s #%s] %s", label, ix.ID, msg)
+}
+
+// Confirm accepts explicit delivery even when a later stage failed. Only retry a
+// known refusal after release. Unknown delivery must never duplicate a notice.
+func Confirm(err error, retry func() error) bool {
+	for _, delay := range []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second} {
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != screen.DialogOpen || callerror.Delivered(re) != "none" {
+			break
+		}
+		time.Sleep(delay)
+		err = retry()
+	}
+	return err == nil || callerror.Delivered(err) == "yes"
+}
+
+// Deliver uses the node's existing send deduplication and transcript echo. A
+// waiting hook takes at most one bounded attempt. Probes and safe retries run
+// after release so they cannot wait on the very dialog the answer must close.
+func Deliver(ctx context.Context, ix proto.Interaction, msg string, resolve func(func()) error,
+	call func(context.Context, string, string, any, any) error, outcome func(error) string) (bool, error) {
+	ctx = context.WithoutCancel(ctx)
+	id := fmt.Sprintf("%s%x", receiptPrefix, sha256.Sum256([]byte(ix.SessionID+"\x00"+ix.ID+"\x00"+ix.CreatedAt.UTC().Format(time.RFC3339Nano))))
+	var sendErr error
+	attempted, queued := false, false
+	send := func() {
+		attempted = true
+		sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var reply struct {
+			Queued    bool   `json:"queued"`
+			Held      bool   `json:"waits_on_computer"`
+			Delivered string `json:"delivered"`
+		}
+		params := map[string]any{"session_id": ix.SessionID, "client_msg_id": id, "text": AttributionText(ix.ID, msg), "steer": true, "message_source": AttributionSource()}
+		sendErr = call(sendCtx, ix.MachineID, assistantwire.DeviceSessionSend, params, &reply)
+		queued = reply.Queued || reply.Held || reply.Delivered == "later"
+	}
+	if resolve != nil {
+		if err := resolve(send); err != nil {
+			return false, err
+		}
+	}
+	if !attempted {
+		send()
+	}
+	confirmed := Confirm(sendErr, func() error { send(); return sendErr })
+	if !queued && (confirmed || outcome(sendErr) == "yes") {
+		return true, nil
+	}
+	if !queued && outcome(sendErr) != "unknown" {
+		return false, nil
+	}
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	params := proto.SessionEchoParams{SessionID: wireids.SessionID(ix.SessionID), ClientMsgID: wireids.ClientMsgID(id)}
+	for _, delay := range []time.Duration{0, 200 * time.Millisecond, 600 * time.Millisecond, time.Second} {
+		select {
+		case <-probe.Done():
+			return false, nil
+		case <-time.After(delay):
+		}
+		var receipt proto.SessionEchoStatus
+		if err := call(probe, ix.MachineID, proto.MethodSessionEchoStatus, params, &receipt); err != nil {
+			continue
+		}
+		if receipt.State == proto.EchoSeen {
+			return true, nil
+		}
+	}
+	return false, nil
 }

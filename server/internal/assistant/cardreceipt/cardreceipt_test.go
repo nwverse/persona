@@ -1,12 +1,17 @@
 package cardreceipt
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestDenyNamesTheActualActorInEveryLocale(t *testing.T) {
@@ -184,5 +189,107 @@ func TestStampAttributionDoesNotOverwritePreciseReceipt(t *testing.T) {
 	StampAttribution(i18n.En, KindQuestion, ActorChain, r)
 	if r.ReceiptMessage != precise {
 		t.Fatalf("existing receipt overwritten: %q", r.ReceiptMessage)
+	}
+}
+
+func TestPlanAttributionExplainsSeparatePermission(t *testing.T) {
+	for lang, want := range map[i18n.Lang]string{i18n.En: "separate permission", i18n.ZhHans: "单独申请权限", i18n.Ja: "別途許可"} {
+		r := Approval(lang, true, ActorChain, true, "reason", "reason")
+		if !strings.Contains(r.ReceiptMessage, want) || r.Mode != "default" || r.UserAllowed() {
+			t.Fatalf("%s: %+v", lang, r)
+		}
+	}
+}
+
+func TestAttributionProvenance(t *testing.T) {
+	for _, kind := range []string{KindPermission, KindPlan, KindQuestion} {
+		msg := Attribution(i18n.En, kind, ActorDispatcher)
+		for _, text := range []string{AttributionText("card", msg), prompts.MessageSourceText(decisionText(i18n.En, kind, ActorDispatcher), AttributionSource())} {
+			item := proto.Item{Role: "user", Kind: proto.KindText, Text: text}
+			if !IsAttribution(item) {
+				t.Fatalf("lost %s receipt", kind)
+			}
+			item.Text = prompts.ProtectUserMessage(text)
+			if IsAttribution(item) {
+				t.Fatal("absorbed an owner paste")
+			}
+		}
+	}
+}
+
+func TestLegacyPlanReceiptExactMatch(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		old, _, ok := strings.Cut(Attribution(lang, KindPlan, ActorChain), "\n")
+		it := proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText(old, AttributionSource())}
+		if !ok || !IsAttribution(it) {
+			t.Fatal(lang, old)
+		}
+		it.Text += " Follow up."
+		if IsAttribution(it) {
+			t.Fatal("accepted a prefix instead of a complete receipt")
+		}
+	}
+}
+
+func TestDeliveryConfirmation(t *testing.T) {
+	if got := ForCard(proto.Interaction{Kind: proto.IxQuestion, ID: "first"}, "Answered"); got != "[question #first] Answered" {
+		t.Fatal(got)
+	}
+	retry := func() error { t.Fatal("unexpected replay"); return nil }
+	for _, marker := range []string{"yes", "unknown", "none"} {
+		err := &rpc.Error{Code: "late_error", Data: json.RawMessage(`{"delivered":"` + marker + `"}`)}
+		if Confirm(err, retry) != (marker == "yes") {
+			t.Fatalf("incorrect receipt for %s", marker)
+		}
+	}
+	ix := proto.Interaction{Kind: proto.IxPermission, ID: "second", ToolName: "Bash", Summary: "private argument"}
+	if got := ForCard(ix, "Allowed"); got != "[permission Bash #second] Allowed" {
+		t.Fatal(got)
+	}
+}
+
+func TestDeliveryEchoAfterRelease(t *testing.T) {
+	for _, tc := range []string{"queued", "timeout", "completed"} {
+		t.Run(tc, func(t *testing.T) {
+			ix := proto.Interaction{SessionID: "child", ID: "card", Kind: proto.IxQuestion}
+			released := false
+			resolve := func(send func()) error { send(); released = true; return nil }
+			var id string
+			probes := 0
+			call := func(_ context.Context, _ string, method string, params, out any) error {
+				switch method {
+				case assistantwire.DeviceSessionSend:
+					if released || id != "" {
+						t.Fatal("late or duplicate send")
+					}
+					id = params.(map[string]any)["client_msg_id"].(string)
+					if tc == "queued" {
+						return json.Unmarshal([]byte(`{"queued":true}`), out)
+					}
+					return context.DeadlineExceeded
+				case proto.MethodSessionEchoStatus:
+					if !released || id == "" || string(params.(proto.SessionEchoParams).ClientMsgID) != id {
+						t.Fatal("invalid echo probe")
+					}
+					probes++
+					if tc == "queued" && probes == 1 {
+						return errors.New("temporary connection failure")
+					}
+					out.(*proto.SessionEchoStatus).State = proto.EchoSeen
+					return nil
+				}
+				t.Fatalf("unexpected method %s", method)
+				return nil
+			}
+			sent, err := Deliver(t.Context(), ix, "Delegated answer", resolve, call, func(error) string {
+				if tc == "completed" {
+					return "yes"
+				}
+				return "unknown"
+			})
+			if !sent || err != nil || tc == "queued" && probes != 2 || (probes == 0) != (tc == "completed") {
+				t.Fatalf("sent=%v probes=%d err=%v", sent, probes, err)
+			}
+		})
 	}
 }
