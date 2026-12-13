@@ -4164,9 +4164,9 @@ out actions that require confirmation or can change or delete data. Opening or e
 require a configured model, an Agent or a connected computer.
 
 The trusted Web host gets the entry HTML and local resources from
-`GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. It passes the HTML, linked classic scripts, and
-linked styles from the seal to QuickJS as data. Relative PNG, JPEG and WebP assets are available to the display
-sanitizer. The worker and its display frame have no network access. The sandbox shows the extension's identity,
+`GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. It passes the HTML, linked classic scripts,
+modules, JSON imports and styles from the seal to QuickJS as data. The display sanitizer resolves local images
+and fonts from the same snapshot. The worker and its display frame have no network access. The sandbox shows the extension's identity,
 publisher, standard view when available, and revoke control in Persona's own chrome. The WebSocket revocation event
 closes the affected sandbox and pending confirmation immediately.
 
@@ -4245,6 +4245,16 @@ Extension authors can declare a `web_bundle` on a `nav_page`, `extension_page` o
 - **Seal:** at most 256 files and 2 MiB of original bytes per page, including the entry. One file can use up to 2 MiB. **Load:** the encoded JSON response allows 13 MiB for base64 or worst-case six-byte JSON escapes plus framing. **Bridge:** the existing action request and response each allow 16 KiB. The reserved read-only query limits are 64 KiB per request and 512 KiB per response; they do not enable a query endpoint.
 - The scanner rejects external references and reports scripts, dynamic code, forms and credential fields. It checks minified JavaScript the same way as other scripts. A privileged bridge marker such as `persona.callAction` or `personaBridge` blocks a static page. The owner can inspect the findings before enabling the page.
 - The manager seals verified bytes in a snapshot with exact-path lookup. Its SHA-256 page digest binds the tier, entry, ordered file records and sorted action names. Extension metadata and files outside the page do not enter the digest. A privileged page can additionally bind a verified backend artifact digest. Upgrade previews use the verified snapshots to report added, modified and removed files and added and removed action names.
+
+For a Vite, esbuild or Rollup build, emit the final files directly into a clean page directory with relative URLs and no source maps. Run the TypeScript SDK adapter in your build script, not in the page:
+
+```ts
+import { buildWebBundle } from "@persona/extension/web-bundle";
+
+const web_bundle = buildWebBundle("web/static/weather", { tier: "static", entry: "index.html" });
+```
+
+Use the result as the page's `web_bundle` in the manifest before `personad extension pack`. The adapter produces sorted byte counts and SHA-256 records without modifying the build. The manager independently verifies the files, content types and offline references at installation.
 
 ### Context
 
