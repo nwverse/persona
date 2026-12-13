@@ -105,8 +105,8 @@ func (s *Service) enqueueMachineHandoff(ctx context.Context, a assistantwire.Mac
 	if source.ID == "" || target.ID == "" || s.sameMachine(source.ID, target.ID) || !target.Reachable {
 		return FeedItem{}, http.StatusConflict, i18n.Err("assistant-machine_handoff.computers")
 	}
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return FeedItem{}, http.StatusServiceUnavailable, errTodosUnavailable
+	if err := s.handoffTodosLoaded(ctx); err != nil {
+		return FeedItem{}, http.StatusServiceUnavailable, err
 	}
 	job := assistantwire.MachineHandoffJob{
 		SourceMachineID: a.SourceMachineID, TargetMachineID: a.TargetMachineID,
@@ -118,8 +118,8 @@ func (s *Service) enqueueMachineHandoff(ctx context.Context, a assistantwire.Mac
 		if row, ok := s.decoratedSession(source.ID, string(sid)); ok {
 			item.Title = row.Title
 		}
-		if todo, ok := s.openTodoOfAgent(source.ID, string(sid)); ok && machineHandoffOwnsAgent(todo, source.ID, string(sid)) {
-			item.TodoID, item.Title = wireids.TodoID(todo.ID), cmp.Or(item.Title, todo.Title)
+		if id, title, ok := s.handoffTodo(source.ID, string(sid)); ok {
+			item.TodoID, item.Title = wireids.TodoID(id), cmp.Or(item.Title, title)
 			if !source.Reachable {
 				item.State = assistantwire.MachineHandoffItemStateWaitingForSource
 			}
@@ -147,7 +147,7 @@ func (s *Service) enqueueMachineHandoff(ctx context.Context, a assistantwire.Mac
 		item = *old
 	}
 	select {
-	case s.machineHandoffWake <- struct{}{}:
+	case s.machineHandoffWakeup() <- struct{}{}:
 	default:
 	}
 	return item, 0, nil
@@ -166,44 +166,6 @@ func (s *Service) replayMachineHandoff(ctx context.Context, id string, a assista
 		return nil, http.StatusConflict, i18n.Err("assistant-machine_handoff.request_changed")
 	}
 	return item, 0, nil
-}
-
-func (s *Service) handoffMain(ctx context.Context) (string, error) {
-	if main := s.settings(ctx).Main; main != "" {
-		return main, nil
-	}
-	s.main.mu.Lock()
-	defer s.main.mu.Unlock()
-	if main := s.settings(ctx).Main; main != "" {
-		return main, nil
-	}
-	// Reserve the main chat on a fresh installation without sending a turn to its model.
-	if _, err := s.startMainLocked(ctx, StartParams{}); err != nil {
-		return "", err
-	}
-	if main := s.settings(ctx).Main; main != "" {
-		return main, nil
-	}
-	return "", errors.New("main conversation was not saved")
-}
-
-// The single-Agent handoff stops every active predecessor of a to-do. A batch selection authorizes moving only
-// the Agent named by that row, so a missing, closed or newly shared binding requires a fresh choice.
-func machineHandoffOwnsAgent(todo Todo, machine, session string) bool {
-	if todo.DoneAt != nil {
-		return false
-	}
-	found := false
-	for _, agent := range todo.Agents {
-		if !agent.active() {
-			continue
-		}
-		if found || agent.MachineID != machine || agent.SessionID != session {
-			return false
-		}
-		found = true
-	}
-	return found
 }
 
 func countMachineHandoff(job *assistantwire.MachineHandoffJob) {
@@ -242,7 +204,7 @@ func (s *Service) machineHandoffsLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-s.machineHandoffWake:
+		case <-s.machineHandoffWakeup():
 		case <-ticker.C:
 		}
 	}
@@ -288,10 +250,8 @@ func (s *Service) advanceMachineHandoff(ctx context.Context, st machineHandoffSt
 					cancel()
 					return
 				}
-				h, _, code, err := s.executeOwnerTodoHandoff(ownerStart(attempt), string(item.TodoID), todoHandoffPostRequest{
-					OperationID: opID, Machine: string(job.TargetMachineID),
-					expectedSource: SessionRef{MachineID: sourceID, SessionID: string(item.SessionID)},
-				})
+				h, code, err := s.executeHandoff(attempt, string(item.TodoID), opID, string(job.TargetMachineID),
+					SessionRef{MachineID: sourceID, SessionID: string(item.SessionID)})
 				cancel()
 				if err != nil {
 					s.logf("machine handoff %s item %d: %v", row.ID, i, err)
