@@ -25,7 +25,7 @@
 # the field nodeRepoInventory with the type nodeRepoInventoryCache, now an alias of the package's Cache, so the Service
 # gains no field. todo_repository_providers.go (#19908's) sets nodeRepositoryAdapters' cachedOnly and calls its
 # connections and missingInventory, and it and repository_providers.go hand the struct by value to
-# repository.Registry.NodeAdapters, so the struct and its one-line methods keep their names and value receivers.
+# repository.Registry.NodeAdapters, so the struct and its short methods keep their names and value receivers.
 # CallAdapter reads the tool caller's computer (dispatch_policy.go's context key) and the task's (taskRepoMachineKey,
 # which withTaskRepoMachine sets from the task's last agent) off the context and hands both to the package: the
 # context keys stay the root's. The root's node_repo_adapters_test.go stays: it drives the providers listing, the
