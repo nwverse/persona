@@ -73,7 +73,11 @@ fun MrCommandStageScreen(
 
     // Leaving the stage must not leave the microphone listening.
     DisposableEffect(coordinator) {
-        onDispose { coordinator.stopVoice() }
+        coordinator.stageActive = true
+        onDispose {
+            coordinator.stageActive = false
+            coordinator.stopVoice()
+        }
     }
 
     // The stage minimized the overview; the system restores a window only while a stage is still open.
@@ -89,6 +93,8 @@ fun MrCommandStageScreen(
 
     AgentOrbConstellationView(
         isFullStage = true,
+        focusedId = gazeMatch?.agentId,
+        onOrbTap = coordinator::onSpatialOrbTapped,
         coordinator = coordinator,
         modifier = Modifier.fillMaxSize(),
         showAttachments = !closing,
@@ -110,7 +116,9 @@ fun MrCommandStageScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = gazeMatch?.let { stringResource(R.string.ui_stage_gaze_locked, it.agentName) }
+                    text = gazeMatch?.let {
+                        stringResource(if (it.isWaitingConfirmation) R.string.ui_stage_gaze_locked else R.string.ui_volume_gaze, it.agentName)
+                    }
                         ?: banner.resolve(),
                     fontSize = 17.sp,
                     color = SpatialPalette.NeedsYou
@@ -150,7 +158,8 @@ fun MrCommandStageScreen(
                                 containerColor = SpatialPalette.EmeraldCompleted,
                                 contentColor = SpatialPalette.InkOnBright
                             ),
-                            onClick = { coordinator.simulateGazePinchDecision(approve = true) }
+                            enabled = gazeMatch?.isWaitingConfirmation == true,
+                            onClick = { coordinator.decideForGaze(gazeMatch, approve = true) }
                         ) {
                             Text(stringResource(R.string.ui_right_pinch_approve), fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         }
@@ -158,7 +167,8 @@ fun MrCommandStageScreen(
                         Button(
                             modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
                             colors = tonalButtonColors(SpatialPalette.CoralFailed),
-                            onClick = { coordinator.simulateGazePinchDecision(approve = false) }
+                            enabled = gazeMatch?.isWaitingConfirmation == true,
+                            onClick = { coordinator.decideForGaze(gazeMatch, approve = false) }
                         ) {
                             Text(stringResource(R.string.ui_left_pinch_reject), fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         }

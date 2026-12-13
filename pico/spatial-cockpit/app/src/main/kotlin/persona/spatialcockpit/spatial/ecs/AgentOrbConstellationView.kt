@@ -13,6 +13,14 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.layout.widthIn
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -24,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import persona.spatialcockpit.R
+import persona.spatialcockpit.domain.interaction.actionableId
 import persona.spatialcockpit.domain.model.AgentSession
 import persona.spatialcockpit.domain.model.AgentStatus
 import persona.spatialcockpit.domain.model.ConfirmationDecision
@@ -57,68 +66,9 @@ import com.pico.spatial.ui.foundation.geometry.RotationAxis3D
 import com.pico.spatial.ui.foundation.gesture.detectSpatialRotateGesture
 import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
 
-/** One set of passive meshes per scene. Only the orbs above this rail accept input. */
-private class InstrumentRail(private val radius: Float) {
-    private val graphite = PhysicallyBasedMaterial.create(BlendingMode.OPAQUE).apply {
-        setBaseColor(Color4(0.23f, 0.23f, 0.26f, 1f))
-        setRoughness(0.42f)
-        setMetallic(0.38f)
-    }
-    private val pitch = EulerAngles(14f, 0f, 0f)
-    private val foot = MeshResource.createSphere(radius * 1.42f)
-    private val rim = MeshResource.createTorus(radius * 1.33f, radius * 1.24f)
-    private val link = MeshResource.createBox(Vector3(1f), 0f)
-    private val parts = mutableListOf<ModelEntity>()
-
-    fun add(root: Entity, position: Vector3, signal: UnlitMaterial) {
-        val base = Vector3(position.x, -radius, position.z)
-        fun mount(model: ModelEntity, transform: TransformComponent.() -> Unit) {
-            model.components[TransformComponent::class.java]?.apply(transform)
-            root.addChild(model)
-            parts.add(model)
-        }
-        mount(ModelEntity(foot, graphite)) {
-            eulerAngles = pitch
-            this.position = base
-            scaleVector = Vector3(1f, 0.12f, 1f)
-        }
-        mount(ModelEntity(rim, signal)) {
-            eulerAngles = pitch
-            this.position = Vector3(base.x, base.y + radius * 0.10f, base.z + radius * 0.025f)
-        }
-        val height = position.y - base.y - radius * 0.8f
-        if (height > 0f) mount(ModelEntity(link, graphite)) {
-            this.position = Vector3(base.x, base.y + height / 2, base.z)
-            scaleVector = Vector3(radius * 0.052f, height, radius * 0.052f)
-        }
-    }
-
-    fun connect(root: Entity, points: List<Vector3>) {
-        points.sortedBy { it.x }.zipWithNext { a, b ->
-            val dx = b.x - a.x
-            val dz = b.z - a.z
-            val model = ModelEntity(link, graphite)
-            model.components[TransformComponent::class.java]?.apply {
-                position = Vector3((a.x + b.x) / 2, -radius, (a.z + b.z) / 2)
-                scaleVector = Vector3(kotlin.math.hypot(dx, dz), radius * 0.055f, radius * 0.10f)
-                eulerAngles = EulerAngles(0f, Math.toDegrees(kotlin.math.atan2(-dz, dx).toDouble()).toFloat(), 0f)
-            }
-            root.addChild(model)
-            parts.add(model)
-        }
-    }
-
-    fun destroy() {
-        parts.forEach { if (it.valid) it.destroy() }
-        foot.close()
-        rim.close()
-        link.close()
-        graphite.close()
-    }
-}
-
 private class OrbNodeBundle(
-    val agentId: String,
+    val marker: ModelEntity,
+    val limbEntity: ModelEntity,
     val orbEntity: ModelEntity,
     val haloEntity: ModelEntity,
     val tagEntity: Entity?,
@@ -129,7 +79,12 @@ private class OrbNodeBundle(
     val collisionShape: ShapeResource,
     val physicsMaterial: PhysicsMaterialResource
 ) {
+    var accessibilityLabel: String? = null
+    var requestId: String? = null
+
     fun destroy() {
+        runCatching { if (marker.valid) marker.destroy() }
+        runCatching { if (limbEntity.valid) limbEntity.destroy() }
         runCatching { orbEntity.removeFromParent() }
         runCatching { haloEntity.removeFromParent() }
         runCatching { tagEntity?.removeFromParent() }
@@ -162,20 +117,45 @@ private object OrbPulseSystemRegistry {
 @Composable
 fun AgentOrbConstellationView(
     isFullStage: Boolean,
-    coordinator: CockpitCoordinator = CockpitCoordinator.instance,
+    coordinator: CockpitCoordinator,
+    focusedId: String?,
+    onOrbTap: (String) -> Unit,
     modifier: Modifier = Modifier,
     /** False just before the container closes, so its attachment windows are detached first. */
     showAttachments: Boolean = true,
     /** Controls shown in the scene below the orbs; the MR stage has no window, so they travel with the constellation. */
     stagePanel: (@Composable () -> Unit)? = null
 ) {
-    val context = LocalContext.current
     val agents by coordinator.agentsFlow.collectAsState()
-    val gazeMatch by coordinator.gazeMatch.collectAsState()
+    // The SDK's initial block owns suspending audio setup and attachment registration.
+    // Replace that whole scope only for structural changes, never on progress or gaze frames.
+    key(isFullStage, agents.associate { it.id to it.spatialSlot }) {
+        OrbScene(agents, isFullStage, coordinator, focusedId, onOrbTap, modifier, showAttachments, stagePanel)
+    }
+}
 
+@Composable
+private fun OrbScene(
+    agents: List<AgentSession>,
+    isFullStage: Boolean,
+    coordinator: CockpitCoordinator,
+    focusedId: String?,
+    onOrbTap: (String) -> Unit,
+    modifier: Modifier,
+    showAttachments: Boolean,
+    stagePanel: (@Composable () -> Unit)?
+) {
+    val context = LocalContext.current
+    var expandedId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(focusedId) {
+        expandedId = null
+        if (focusedId != null) {
+            if (isFullStage) delay(300)
+            expandedId = focusedId
+        }
+    }
     val rootEntity = remember { Entity() }
-    val orbRadius = if (isFullStage) 0.072f else 0.039f
-    val rail = remember { lazy { InstrumentRail(orbRadius) } }
+    val orbRadius = if (isFullStage) 0.072f else 0.043f
     val ambientEntity = remember { Entity() }
     val nodeMap = remember { mutableMapOf<String, OrbNodeBundle>() }
     val entityToAgentId = remember { mutableMapOf<Entity, String>() }
@@ -189,7 +169,7 @@ fun AgentOrbConstellationView(
             agent.status.label.resolve()
         )
     }
-    val approveActionLabel = stringResource(R.string.ui_orb_action_approve)
+    val approveActionLabel = stringResource(if (isFullStage) R.string.ui_orb_action_approve else R.string.ui_orb_select)
     val rejectActionLabel = stringResource(R.string.ui_orb_action_reject)
 
     // The volume and the MR stage can be open together; each releases only the sounds it bound.
@@ -199,7 +179,6 @@ fun AgentOrbConstellationView(
         OrbPulseSystemRegistry.acquire { registerSystem<OrbPulseSystem>() }
         onDispose {
             coordinator.audioEngine.unbindOwner(audioOwner)
-            if (rail.isInitialized()) rail.value.destroy()
             nodeMap.values.forEach { it.destroy() }
             nodeMap.clear()
             entityToAgentId.clear()
@@ -218,7 +197,7 @@ fun AgentOrbConstellationView(
                     onTap = { tapValue ->
                         val hitAgentId = entityToAgentId[tapValue.targetEntity]
                         if (hitAgentId != null) {
-                            coordinator.onSpatialOrbTapped(hitAgentId)
+                            onOrbTap(hitAgentId)
                         }
                     }
                 )
@@ -259,10 +238,9 @@ fun AgentOrbConstellationView(
             coordinator.audioEngine.bindAmbientEntity(audioOwner, ambientEntity)
 
             val distanceScale = if (isFullStage) 1.0f else 0.35f
-            val positions = mutableListOf<Vector3>()
             // PICO expects outer and inner radii, not a centreline radius and tube thickness.
-            val outerRadius = orbRadius * 1.38f
-            val bandWidth = orbRadius * 0.065f
+            val outerRadius = orbRadius * 1.42f
+            val bandWidth = orbRadius * 0.072f
 
             agents.forEachIndexed { idx, agent ->
                 val posX = agent.spatialSlot.xMeters * distanceScale
@@ -274,8 +252,8 @@ fun AgentOrbConstellationView(
                 val coreMat = PhysicallyBasedMaterial.create(BlendingMode.OPAQUE).apply {
                     setBaseColor(statusColor)
                     setEmissiveColor(statusColor.times(0.10f))
-                    setRoughness(0.24f)
-                    setMetallic(0.12f)
+                    setRoughness(0.18f)
+                    setMetallic(0.36f)
                 }
                 val orbEntity = ModelEntity(sphereMesh, coreMat)
                 orbEntity.components[TransformComponent::class.java]?.apply {
@@ -286,7 +264,7 @@ fun AgentOrbConstellationView(
                         agentId = agent.id,
                         statusOrdinal = agent.status.ordinal,
                         isHaloRing = false,
-                        isGazeFocused = gazeMatch?.agentId == agent.id,
+                        isGazeFocused = focusedId == agent.id,
                         phaseOffset = idx * 0.9f
                     )
                 )
@@ -312,8 +290,15 @@ fun AgentOrbConstellationView(
                 val haloMat = UnlitMaterial.create(BlendingMode.OPAQUE).apply {
                     setBaseColor(statusColor)
                 }
-                positions.add(Vector3(posX, posY, posZ))
-                rail.value.add(rootEntity, positions.last(), haloMat)
+                // A bright, almost face-on limb around the jewel. Share the orbit's
+                // geometry and material instead of using translucent shells and overdraw.
+                val limb = ModelEntity(torusMesh, haloMat)
+                limb.components[TransformComponent::class.java]?.apply {
+                    position = Vector3(posX, posY, posZ)
+                    eulerAngles = EulerAngles(74f, if (isFullStage) -agent.spatialSlot.azimuthDeg else 0f, 0f)
+                    scaleVector = Vector3(0.81f)
+                }
+                rootEntity.addChild(limb)
                 val haloEntity = ModelEntity(torusMesh, haloMat)
                 haloEntity.components[TransformComponent::class.java]?.apply {
                     position = Vector3(posX, posY, posZ)
@@ -323,11 +308,16 @@ fun AgentOrbConstellationView(
                         agentId = agent.id,
                         statusOrdinal = agent.status.ordinal,
                         isHaloRing = true,
-                        isGazeFocused = gazeMatch?.agentId == agent.id,
+                        isGazeFocused = focusedId == agent.id,
                         phaseOffset = idx * 0.9f
                     )
                 )
 
+                // A bead on the orbit shows progress. It follows the tilted orbit
+                // without a second animation system or a new mesh.
+                val marker = ModelEntity(sphereMesh, haloMat)
+                marker.components[TransformComponent::class.java]?.scaleVector = Vector3(0.14f)
+                haloEntity.addChild(marker)
                 rootEntity.addChild(orbEntity)
                 rootEntity.addChild(haloEntity)
                 entityToAgentId[orbEntity] = agent.id
@@ -335,34 +325,7 @@ fun AgentOrbConstellationView(
 
                 coordinator.audioEngine.bindAgentOrbEntity(audioOwner, agent.id, orbEntity)
 
-                content.setAccessibilityActions(
-                    orbEntity,
-                    orbA11yLabels[agent.id] ?: agent.name
-                ) {
-                    onClick(approveActionLabel) {
-                        coordinator.onSpatialOrbTapped(agent.id)
-                        true
-                    }
-                    customActions = listOf(
-                        CustomAccessibilityAction(rejectActionLabel) {
-                            val pending = coordinator.agentsFlow.value
-                                .find { it.id == agent.id }
-                                ?.pendingConfirmation
-                            if (pending != null) {
-                                coordinator.resolveFromPanel(
-                                    agentId = agent.id,
-                                    confirmationId = pending.id,
-                                    decision = ConfirmationDecision.REJECT
-                                )
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                    )
-                }
-
-                val tagOffset = if (isFullStage) 0.17f else 0.092f
+                val tagOffset = if (isFullStage) 0.20f else 0.115f
                 val tagEntity = attachments.entity("orb_tag_${agent.id}")?.apply {
                     components[TransformComponent::class.java]?.position =
                         Vector3(posX, posY + tagOffset, posZ)
@@ -370,7 +333,8 @@ fun AgentOrbConstellationView(
                 }
 
                 nodeMap[agent.id] = OrbNodeBundle(
-                    agentId = agent.id,
+                    marker = marker,
+                    limbEntity = limb,
                     orbEntity = orbEntity,
                     haloEntity = haloEntity,
                     tagEntity = tagEntity,
@@ -382,18 +346,38 @@ fun AgentOrbConstellationView(
                     physicsMaterial = physMat
                 )
             }
-            rail.value.connect(rootEntity, positions)
         },
-        update = { _, _ ->
-            val currentGazedId = gazeMatch?.agentId
+        update = { content, _ ->
             agents.forEach { agent ->
                 val bundle = nodeMap[agent.id] ?: return@forEach
+                val label = orbA11yLabels.getValue(agent.id)
+                val requestId = agent.actionableId()
+                if (bundle.accessibilityLabel != label || bundle.requestId != requestId) {
+                    bundle.accessibilityLabel = label
+                    bundle.requestId = requestId
+                    content.setAccessibilityActions(bundle.orbEntity, label) {
+                        onClick(approveActionLabel) {
+                            onOrbTap(agent.id)
+                            true
+                        }
+                        customActions = if (requestId == null) emptyList() else listOf(
+                            CustomAccessibilityAction(rejectActionLabel) {
+                                coordinator.resolveFromPanel(agent.id, requestId, ConfirmationDecision.REJECT)
+                                true
+                            }
+                        )
+                    }
+                }
                 val col = SpatialPalette.statusColor4(agent.status)
-                val isGazed = currentGazedId == agent.id
+                val isGazed = focusedId == agent.id
 
+                val angle = agent.progress.coerceIn(0f, 1f) * (2f * kotlin.math.PI.toFloat())
+                val track = orbRadius * 1.384f
+                bundle.marker.components[TransformComponent::class.java]?.position =
+                    Vector3(track * kotlin.math.cos(angle), 0f, track * kotlin.math.sin(angle))
                 bundle.coreMaterial.setBaseColor(col)
                 bundle.coreMaterial.setEmissiveColor(
-                    col.times(if (agent.status == AgentStatus.WAITING_CONFIRMATION) 0.24f else 0.14f)
+                    col.times(if (agent.status == AgentStatus.WAITING_CONFIRMATION) 0.48f else 0.16f)
                 )
                 bundle.haloMaterial.setBaseColor(
                     if (isGazed) Color4(0.78f, 0.88f, 1f, 1f) else col
@@ -419,7 +403,9 @@ fun AgentOrbConstellationView(
                     AttachmentPanel(id = "orb_tag_${agent.id}") {
                         OrbFloatingTag(
                             agent = agent,
-                            isGazed = gazeMatch?.agentId == agent.id
+                            isGazed = focusedId == agent.id,
+                            expanded = expandedId == agent.id,
+                            isFullStage = isFullStage
                         )
                     }
                 }
@@ -429,11 +415,12 @@ fun AgentOrbConstellationView(
 }
 
 @Composable
-private fun OrbFloatingTag(agent: AgentSession, isGazed: Boolean) {
+private fun OrbFloatingTag(agent: AgentSession, isGazed: Boolean, expanded: Boolean, isFullStage: Boolean) {
     val accent = SpatialPalette.statusColor(agent.status)
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
+            .widthIn(max = if (isFullStage) 360.dp else 176.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(SpatialPalette.DeepSpaceBg)
             .border(
@@ -448,20 +435,40 @@ private fun OrbFloatingTag(agent: AgentSession, isGazed: Boolean) {
             Spacer(Modifier.width(6.dp))
             Text(
                 text = agent.name,
-                fontSize = 21.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                fontSize = if (isFullStage) 26.sp else 22.sp,
                 fontWeight = FontWeight.Bold,
                 color = SpatialPalette.TextPrimary
             )
         }
         Text(
-            text = stringResource(
-                R.string.ui_joined_pair,
-                agent.spatialSlot.direction.resolve(),
-                agent.status.label.resolve()
-            ),
-            fontSize = 17.sp,
+            text = if (isFullStage) stringResource(
+                R.string.ui_joined_pair, agent.spatialSlot.direction.resolve(), agent.status.label.resolve()
+            ) else agent.status.label.resolve(),
+            maxLines = 1,
+            fontSize = if (isFullStage) 21.sp else 18.sp,
             color = accent
         )
+        if (expanded) {
+            val pending = agent.pendingConfirmation
+            Text(
+                text = (pending?.title ?: agent.currentStepTitle).resolve(),
+                textAlign = TextAlign.Center,
+                color = SpatialPalette.TextPrimary,
+                fontSize = if (isFullStage) 21.sp else 18.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (pending != null) {
+                Text(
+                    text = pending.riskLevel.label.resolve(),
+                    color = SpatialPalette.riskColor(pending.riskLevel),
+                    fontSize = if (isFullStage) 21.sp else 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
     }
 }
 

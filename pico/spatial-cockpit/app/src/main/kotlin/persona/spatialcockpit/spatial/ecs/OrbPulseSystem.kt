@@ -8,7 +8,6 @@ import com.pico.spatial.core.ecs.System
 import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
-import kotlin.math.sin
 
 class AgentOrbBehaviorComponent(
     var agentId: String = "",
@@ -43,21 +42,14 @@ class OrbPulseSystem : System() {
             val orb = entity.components[AgentOrbBehaviorComponent::class.java] ?: return@forEach
             val transform = entity.components[TransformComponent::class.java] ?: return@forEach
             if (animate) orb.elapsedSec += dt
-            val status = AgentStatus.entries.getOrNull(orb.statusOrdinal)
-            val t = orb.elapsedSec + orb.phaseOffset
-            // One second per inhale/exhale, like Theme.Motion.needsYouBreathDuration.
-            // Keep the collider centred and the label stationary throughout the pulse.
-            val breath = when (status) {
-                AgentStatus.WAITING_CONFIRMATION -> 0.5f - 0.5f * kotlin.math.cos(t * Math.PI.toFloat())
-                AgentStatus.RUNNING -> 0.22f * sin(t * 1.6f)
-                else -> 0f
-            }
-            val focus = if (orb.isGazeFocused) 1.06f else 1f
+            val status = AgentStatus.entries[orb.statusOrdinal]
+            val pose = orbitPose(status, orb.elapsedSec + orb.phaseOffset, animate)
+            val focus = if (orb.isGazeFocused) 1.05f else 1f
             if (orb.isHaloRing) {
-                transform.eulerAngles = EulerAngles(26f, 0f, -12f)
-                transform.scaleVector = Vector3(focus * (1f + 0.12f * breath))
+                transform.eulerAngles = EulerAngles(pose.pitch, 0f, pose.roll)
+                transform.scaleVector = Vector3(focus * pose.orbitScale)
             } else {
-                transform.scaleVector = Vector3(focus * (1f + 0.045f * breath))
+                transform.scaleVector = Vector3(focus * pose.coreScale)
             }
         }
     }

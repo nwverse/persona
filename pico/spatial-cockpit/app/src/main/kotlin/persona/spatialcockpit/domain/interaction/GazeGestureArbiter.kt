@@ -64,8 +64,14 @@ data class GazeTargetMatch(
     val agentId: String,
     val agentName: String,
     val angularOffsetDeg: Float,
-    val isWaitingConfirmation: Boolean
-)
+    val confirmationId: String?
+) {
+    val isWaitingConfirmation get() = confirmationId != null
+}
+
+/** A decision belongs to the request visible on the button, never a replacement request. */
+fun AgentSession.actionableId(): String? =
+    pendingConfirmation?.id?.takeIf { status == AgentStatus.WAITING_CONFIRMATION }
 
 data class ResolvedSpatialGesture(
     val agentId: String,
@@ -106,7 +112,7 @@ class GazeGestureArbiter(
                         agentId = agent.id,
                         agentName = agent.name,
                         angularOffsetDeg = angleDeg,
-                        isWaitingConfirmation = agent.status == AgentStatus.WAITING_CONFIRMATION
+                        confirmationId = agent.actionableId()
                     )
                 }
             }
@@ -127,8 +133,14 @@ class GazeGestureArbiter(
             leftPinchLatched = false
         }
 
-        val pending = gazedAgent?.pendingConfirmation ?: return null
-        if (gazedAgent.status != AgentStatus.WAITING_CONFIRMATION) return null
+        // A pinch that started on a non-actionable target (including a movable
+        // volume) cannot approve the next target when the person turns or closes it.
+        if (gazedAgent?.actionableId() == null) {
+            if (rightPinchStrength >= pinchThreshold) rightPinchLatched = true
+            if (leftPinchStrength >= pinchThreshold) leftPinchLatched = true
+            return null
+        }
+        val pending = gazedAgent.pendingConfirmation ?: return null
         if (nowMs - lastDecisionAtMs < cooldownMs) return null
 
         if (!rightPinchLatched && rightPinchStrength >= pinchThreshold) {

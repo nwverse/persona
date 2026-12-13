@@ -13,6 +13,7 @@ import persona.spatialcockpit.data.hub.HubEndpointConfig
 import persona.spatialcockpit.data.mock.MockAgentGateway
 import persona.spatialcockpit.domain.interaction.GazeGestureArbiter
 import persona.spatialcockpit.domain.interaction.GazeRay
+import persona.spatialcockpit.spatial.ecs.orbitPose
 import persona.spatialcockpit.domain.interaction.orbTapMayApprove
 import persona.spatialcockpit.domain.model.AgentStatus
 import persona.spatialcockpit.domain.model.CommandInputMode
@@ -186,6 +187,43 @@ class SpatialCockpitClosedLoopTest {
         // Agents that are not waiting never produce a decision.
         val atlas = agents.first { it.id == "agent_atlas_api" }
         assertNull(arbiter.evaluateHandFrame(atlas, 1f, 0f, nowMs = 20_000L))
+    }
+
+    @Test
+    fun pinchStartedOutsideTheStageMustBeReleasedBeforeApproving() {
+        val arbiter = GazeGestureArbiter()
+        val cipher = gateway().agentsFlow.value.first { it.pendingConfirmation != null }
+        assertNull(arbiter.evaluateHandFrame(null, 1f, 0f, 1_000L))
+        assertNull(arbiter.evaluateHandFrame(cipher, 1f, 0f, 2_000L))
+        assertNull(arbiter.evaluateHandFrame(cipher, 0f, 0f, 2_100L))
+        assertEquals(ConfirmationDecision.APPROVE, arbiter.evaluateHandFrame(cipher, 1f, 0f, 2_200L)?.decision)
+    }
+
+    @Test
+    fun focusedDecisionRequiresTheDisplayedRequest() {
+        val cipher = gateway().agentsFlow.value.first { it.pendingConfirmation != null }
+        val arbiter = GazeGestureArbiter()
+        val ray = GazeRay.fromYawPitchDeg(cipher.spatialSlot.azimuthDeg)
+        val original = arbiter.findGazedAgent(ray, listOf(cipher))!!
+        assertEquals(cipher.pendingConfirmation!!.id, original.confirmationId)
+        val done = cipher.copy(status = AgentStatus.COMPLETED)
+        assertFalse(arbiter.findGazedAgent(ray, listOf(done))!!.isWaitingConfirmation)
+        assertFalse(arbiter.findGazedAgent(ray, listOf(cipher.copy(pendingConfirmation = null)))!!.isWaitingConfirmation)
+        val next = cipher.copy(pendingConfirmation = cipher.pendingConfirmation.copy(id = "new-request"))
+        assertFalse(original == arbiter.findGazedAgent(ray, listOf(next)))
+    }
+
+    @Test
+    fun staticOrbitsRemainDistinctAndDoNotFreezeAtAnArbitraryAnimationFrame() {
+        val poses = AgentStatus.entries.map { status ->
+            val pose = orbitPose(status, 0f, animate = false)
+            assertEquals(pose, orbitPose(status, 11.5f, animate = false))
+            pose
+        }
+        assertEquals(AgentStatus.entries.size, poses.distinct().size)
+        val waiting = AgentStatus.WAITING_CONFIRMATION
+        assertTrue(orbitPose(waiting, 1f, true).orbitScale > orbitPose(waiting, 0f, true).orbitScale)
+        assertEquals(orbitPose(AgentStatus.COMPLETED, 0f, true), orbitPose(AgentStatus.COMPLETED, 1f, true))
     }
 
     @Test

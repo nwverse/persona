@@ -71,10 +71,11 @@
     <string name="ui_stage_title">MR 混合现实环绕指挥场 · 待确认 %1$d 项</string>
     <string name="ui_stage_gaze_locked">视线已锁定：%1$s（右手捏合=允许 / 左手捏合或双手旋拧=拒绝）</string>
     <string name="ui_back_to_windows">返回多窗口舱</string>
-    <string name="ui_volume_gaze">3D 注视：%1$s</string>
-    <string name="ui_volume_hint">点选光球=允许 · 旋拧=拒绝</string>
+    <string name="ui_volume_gaze">已聚焦：%1$s</string>
+    <string name="ui_volume_hint">点选一个光球</string>
     <string name="ui_ambient_on">环境音开</string>
     <string name="ui_ambient_off">环境音关</string>
+    <string name="ui_orb_select">选中智能体</string>
     <string name="ui_orb_a11y">%1$s（%2$s·%3$s）</string>
     <string name="ui_orb_action_approve">注视锁定或允许放行</string>
     <string name="ui_orb_action_reject">拒绝当前待确认操作</string>

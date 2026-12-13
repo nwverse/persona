@@ -155,7 +155,7 @@ fun OverviewCockpitScreen(
             .backgroundMaterial(true, Material.Regular)
             .background(SpatialPalette.DeepSpaceBg)
     ) {
-        TabBar(followViewpoints = setOf(ViewPoint.Front, ViewPoint.Left)) {
+        if (!isOrbVolumeOpen) TabBar(followViewpoints = setOf(ViewPoint.Front, ViewPoint.Left)) {
             CockpitTab.entries.forEachIndexed { idx, tab ->
                 item(
                     selected = selectedTabIndex == idx,
@@ -197,54 +197,61 @@ fun OverviewCockpitScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            GazeAndGestureSimulatorStrip(
-                trackingModeLabel = tracking.statusText.resolve(),
-                gazedName = gazedName,
-                simulatedYaw = simulatedYaw,
-                onYawChanged = { coordinator.updateSimulatedHeadYaw(it) },
-                onRightPinchApprove = { coordinator.simulateGazePinchDecision(approve = true) },
-                onLeftPinchReject = { coordinator.simulateGazePinchDecision(approve = false) }
-            )
+            // The system lays the new volume over this same rectangle. Keep the
+            // header and the way back, but no duplicate actions or text behind the orbs.
+            if (isOrbVolumeOpen) {
+                Spacer(Modifier.weight(1f))
+            } else {
+                GazeAndGestureSimulatorStrip(
+                    trackingModeLabel = tracking.statusText.resolve(),
+                    gazedName = gazedName,
+                    canDecide = gazeMatch?.isWaitingConfirmation == true,
+                    simulatedYaw = simulatedYaw,
+                    onYawChanged = { coordinator.updateSimulatedHeadYaw(it) },
+                    onRightPinchApprove = { coordinator.decideForGaze(gazeMatch, approve = true) },
+                    onLeftPinchReject = { coordinator.decideForGaze(gazeMatch, approve = false) }
+                )
 
-            Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(12.dp))
 
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (selectedTab) {
-                    CockpitTab.OVERVIEW -> if (projects.isEmpty()) {
-                        NotConnectedEmptyState(onBackToDemo = { coordinator.setGatewayMode(false) })
-                    } else ProjectGroupedOverviewList(
-                        projects = projects,
-                        gazedAgentId = gazeMatch?.agentId,
-                        openWindowIds = openAgentWindows,
-                        onOpenAgentWindow = openAgentWindow,
-                        onFocusAgent = { coordinator.focusGazeOnAgent(it) },
-                        onDecision = { agentId, cfmId, dec ->
-                            coordinator.resolveFromPanel(agentId, cfmId, dec)
-                        }
-                    )
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    when (selectedTab) {
+                        CockpitTab.OVERVIEW -> if (projects.isEmpty()) {
+                            NotConnectedEmptyState(onBackToDemo = { coordinator.setGatewayMode(false) })
+                        } else ProjectGroupedOverviewList(
+                            projects = projects,
+                            gazedAgentId = gazeMatch?.agentId,
+                            openWindowIds = openAgentWindows,
+                            onOpenAgentWindow = openAgentWindow,
+                            onFocusAgent = { coordinator.focusGazeOnAgent(it) },
+                            onDecision = { agentId, cfmId, dec ->
+                                coordinator.resolveFromPanel(agentId, cfmId, dec)
+                            }
+                        )
 
-                    CockpitTab.APPROVALS -> PendingApprovalsList(
-                        confirmations = pendingConfirmations,
-                        gazedAgentId = gazeMatch?.agentId,
-                        onDecision = { agentId, cfmId, dec ->
-                            coordinator.resolveFromPanel(agentId, cfmId, dec)
-                        },
-                        onFocusAgentId = { id ->
-                            projects.flatMap { it.agents }.find { it.id == id }
-                                ?.let { coordinator.focusGazeOnAgent(it) }
-                        }
-                    )
+                        CockpitTab.APPROVALS -> PendingApprovalsList(
+                            confirmations = pendingConfirmations,
+                            gazedAgentId = gazeMatch?.agentId,
+                            onDecision = { agentId, cfmId, dec ->
+                                coordinator.resolveFromPanel(agentId, cfmId, dec)
+                            },
+                            onFocusAgentId = { id ->
+                                projects.flatMap { it.agents }.find { it.id == id }
+                                    ?.let { coordinator.focusGazeOnAgent(it) }
+                            }
+                        )
 
-                    CockpitTab.ARCHITECTURE -> GatewayAndDemoSettingsPanel(
-                        usingHttpAdapter = usingHttp,
-                        isSpatialAudioEnabled = isSpatialAudioOn,
-                        simulationSpeed = simSpeed,
-                        voiceHint = voiceState.statusHint.resolve(),
-                        onSwitchGateway = { coordinator.setGatewayMode(it) },
-                        onToggleAudio = { coordinator.toggleSpatialAudio(it) },
-                        onChangeSpeed = { coordinator.setSimulationSpeed(it) },
-                        onResetDemo = { coordinator.resetScenario() }
-                    )
+                        CockpitTab.ARCHITECTURE -> GatewayAndDemoSettingsPanel(
+                            usingHttpAdapter = usingHttp,
+                            isSpatialAudioEnabled = isSpatialAudioOn,
+                            simulationSpeed = simSpeed,
+                            voiceHint = voiceState.statusHint.resolve(),
+                            onSwitchGateway = { coordinator.setGatewayMode(it) },
+                            onToggleAudio = { coordinator.toggleSpatialAudio(it) },
+                            onChangeSpeed = { coordinator.setSimulationSpeed(it) },
+                            onResetDemo = { coordinator.resetScenario() }
+                        )
+                    }
                 }
             }
 
@@ -505,6 +512,7 @@ private fun MetricChip(label: String, value: String, accent: Color) {
 private fun GazeAndGestureSimulatorStrip(
     trackingModeLabel: String,
     gazedName: String,
+    canDecide: Boolean,
     simulatedYaw: Float,
     onYawChanged: (Float) -> Unit,
     onRightPinchApprove: () -> Unit,
@@ -560,6 +568,7 @@ private fun GazeAndGestureSimulatorStrip(
                     containerColor = SpatialPalette.EmeraldCompleted,
                     contentColor = SpatialPalette.InkOnBright
                 ),
+                enabled = canDecide,
                 onClick = onRightPinchApprove
             ) {
                 Text(stringResource(R.string.ui_pinch_approve), fontSize = ButtonLabelSize, fontWeight = FontWeight.Bold)
@@ -568,6 +577,7 @@ private fun GazeAndGestureSimulatorStrip(
             Button(
                 modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
                 colors = tonalButtonColors(SpatialPalette.CoralFailed),
+                enabled = canDecide,
                 onClick = onLeftPinchReject
             ) {
                 Text(stringResource(R.string.ui_pinch_reject), fontSize = ButtonLabelSize, fontWeight = FontWeight.Bold)

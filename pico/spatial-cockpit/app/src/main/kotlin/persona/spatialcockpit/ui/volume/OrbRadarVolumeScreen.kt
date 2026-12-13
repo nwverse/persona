@@ -12,6 +12,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import persona.spatialcockpit.domain.interaction.actionableId
+import persona.spatialcockpit.domain.model.ConfirmationDecision
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,7 +45,13 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
     coordinator: CockpitCoordinator = CockpitCoordinator.instance
 ) {
     val spatialNavigator = LocalSpatialNavigator.current
-    val gazeMatch by coordinator.gazeMatch.collectAsState()
+    val agents by coordinator.agentsFlow.collectAsState()
+    var selection by remember { mutableStateOf<String?>(null) }
+    val target = agents.find { it.id == selection }
+    val request = target?.actionableId()
+    LaunchedEffect(selection, target?.id) {
+        if (target == null) selection = null
+    }
     val isAmbientOn by coordinator.isAmbientAudioEnabled.collectAsState()
     val isSpatialAudioOn by coordinator.isSpatialAudioEnabled.collectAsState()
     val closing by coordinator.orbVolumeClosing.collectAsState()
@@ -62,17 +73,19 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
             isFullStage = false,
             coordinator = coordinator,
             modifier = Modifier.fillMaxSize(),
-            showAttachments = !closing
+            showAttachments = !closing,
+            focusedId = target?.id,
+            onOrbTap = { selection = it }
         )
 
         Toolbar(cornerSize = 28.dp) {
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                horizontalArrangement = Arrangement.spacedBy(SpatialPalette.DestructiveGap)
             ) {
                 Text(
-                    text = gazeMatch?.let { stringResource(R.string.ui_volume_gaze, it.agentName) }
+                    text = target?.let { stringResource(R.string.ui_volume_gaze, it.name) }
                         ?: stringResource(R.string.ui_volume_hint),
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -102,9 +115,26 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
                         containerColor = SpatialPalette.EmeraldCompleted,
                         contentColor = SpatialPalette.InkOnBright
                     ),
-                    onClick = { coordinator.simulateGazePinchDecision(approve = true) }
+                    enabled = request != null,
+                    onClick = {
+                        if (target != null && request != null) {
+                            coordinator.resolveFromPanel(target.id, request, ConfirmationDecision.APPROVE)
+                        }
+                    }
                 ) {
-                    Text(stringResource(R.string.ui_pinch_approve), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.ui_approve), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+                    colors = toolbarButtonColors(SpatialPalette.CoralFailed),
+                    enabled = request != null,
+                    onClick = {
+                        if (target != null && request != null) {
+                            coordinator.resolveFromPanel(target.id, request, ConfirmationDecision.REJECT)
+                        }
+                    }
+                ) {
+                    Text(stringResource(R.string.ui_reject), fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 }
                 Button(
                     modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),

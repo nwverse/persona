@@ -71,10 +71,11 @@
     <string name="ui_stage_title">MR command stage · %1$d waiting</string>
     <string name="ui_stage_gaze_locked">Gaze locked: %1$s (right pinch approves; left pinch or a two-hand twist rejects)</string>
     <string name="ui_back_to_windows">Back to the cockpit windows</string>
-    <string name="ui_volume_gaze">3D gaze: %1$s</string>
-    <string name="ui_volume_hint">Tap an orb to approve · twist to reject</string>
+    <string name="ui_volume_gaze">Focus: %1$s</string>
+    <string name="ui_volume_hint">Tap an orb to select</string>
     <string name="ui_ambient_on">Ambient sound on</string>
     <string name="ui_ambient_off">Ambient sound off</string>
+    <string name="ui_orb_select">Select agent</string>
     <string name="ui_orb_a11y">%1$s (%2$s, %3$s)</string>
     <string name="ui_orb_action_approve">Lock gaze or approve</string>
     <string name="ui_orb_action_reject">Reject the pending action</string>

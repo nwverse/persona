@@ -13,6 +13,7 @@ import persona.spatialcockpit.domain.gateway.AgentGateway
 import persona.spatialcockpit.domain.interaction.GazeGestureArbiter
 import persona.spatialcockpit.domain.interaction.GazeRay
 import persona.spatialcockpit.domain.interaction.GazeTargetMatch
+import persona.spatialcockpit.domain.interaction.actionableId
 import persona.spatialcockpit.domain.interaction.orbTapMayApprove
 import persona.spatialcockpit.domain.model.AgentProjectGroup
 import persona.spatialcockpit.domain.model.AgentSession
@@ -101,6 +102,8 @@ class CockpitCoordinator private constructor() {
     @Volatile
     var overviewMinimizedForStage: Boolean = false
 
+    var stageActive = false
+
     private val _isSpatialAudioEnabled = MutableStateFlow(true)
     val isSpatialAudioEnabled: StateFlow<Boolean> = _isSpatialAudioEnabled.asStateFlow()
 
@@ -144,7 +147,9 @@ class CockpitCoordinator private constructor() {
         _gazeMatch.value = match
         val gazedAgent = match?.let { m -> agents.find { it.id == m.agentId } }
         val decision = gestureArbiter.evaluateHandFrame(
-            gazedAgent = gazedAgent,
+            // A movable volume does not share the stage's coordinate space. Only its
+            // entity hit tests may pick a target; never route a global pinch behind it.
+            gazedAgent = gazedAgent.takeUnless { _isOrbVolumeOpen.value && !stageActive },
             rightPinchStrength = rightPinch,
             leftPinchStrength = leftPinch,
             nowMs = System.currentTimeMillis()
@@ -161,8 +166,12 @@ class CockpitCoordinator private constructor() {
         updateSimulatedHeadYaw(agent.spatialSlot.azimuthDeg)
     }
 
-    fun simulateGazePinchDecision(approve: Boolean) {
-        trackingMonitor.injectSimulatedPinch(isRightHandApprove = approve)
+    fun decideForGaze(shown: GazeTargetMatch?, approve: Boolean) {
+        val request = shown?.confirmationId ?: return
+        if (_gazeMatch.value?.agentId != shown.agentId) return
+        val agent = agentsFlow.value.find { it.id == shown.agentId } ?: return
+        if (agent.actionableId() != request) return
+        resolveFromPanel(agent.id, request, if (approve) ConfirmationDecision.APPROVE else ConfirmationDecision.REJECT)
     }
 
     fun onSpatialOrbTapped(agentId: String) {

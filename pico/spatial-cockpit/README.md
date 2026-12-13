@@ -17,7 +17,7 @@ for it, and it does not change any other build in this repository.
 | --- | --- | --- | --- |
 | `Default` | `DefaultWindowContainer`, planar, glass | 1280 × 860 dp, ahead | Overview grouped by project, the Needs You queue (`Subwindow`), toolbar |
 | `agent_window` | `WindowContainer`, planar, one per Agent (`tag = agentId`) | 620 × 720 dp | One Agent: conversation, steps, its confirmation card, voice and quick commands |
-| `orb_radar_volume` | `WindowContainer`, volumetric | 920 × 540 × 920 dp | 3D status orbs driven by ECS (`OrbPulseSystem`) |
+| `orb_radar_volume` | `WindowContainer`, volumetric | 1180 × 540 × 920 dp | 3D status orbs driven by ECS (`OrbPulseSystem`) |
 | `mr_command_stage` | `Stage`, mixed reality | 1.4 m arc, −52° to +52° | Orbs around your real desk with a compact HUD |
 
 - **Status colours**: orange running, blue pulsing = needs you, green done, coral failed.
@@ -26,7 +26,9 @@ for it, and it does not change any other build in this repository.
 - **Gaze and gestures**: `EyeTrackingProvider` (falls back to `HMDTrackingProvider`) picks the orb within 17.5° of your
   gaze. A right pinch (≥ 0.80) allows, a left pinch or a twist of ≥ 18° declines; a pinch must be released before it
   fires again, and decisions are at least 700 ms apart.
-- **Safety**: tapping an orb approves only low and medium risk requests. A **high-risk** request only gets focus from a
+- **Movable volume**: tap the actual orb to select it, then use Approve or Reject. The volume moves independently of
+  the stage, so a head turn alone cannot select or approve a request there.
+- **Safety**: on the MR stage, tapping an orb approves only low and medium risk requests. A **high-risk** request only gets focus from a
   tap and needs a deliberate action (the Allow button, a voice command, or look + right pinch). Negated commands such as
   "don't allow", 「不允许」 or 「許可しない」 always decline (`VoiceIntent`).
 - **Emulator friendly**: a head-turn slider (−60° to +60°), pinch buttons and sample voice commands make every flow work

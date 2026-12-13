@@ -133,17 +133,6 @@ class SpatialGazeHandTracker(
         onTrackingFrame(ray, cur.rightPinchStrength, cur.leftPinchStrength)
     }
 
-    fun injectSimulatedPinch(isRightHandApprove: Boolean) {
-        val ray = _snapshot.value.gazeRay
-        if (isRightHandApprove) {
-            onTrackingFrame(ray, 0.95f, 0f)
-            onTrackingFrame(ray, 0.0f, 0f)
-        } else {
-            onTrackingFrame(ray, 0f, 0.95f)
-            onTrackingFrame(ray, 0f, 0.0f)
-        }
-    }
-
     fun stop() {
         jobs.forEach { it.cancel() }
         jobs.clear()

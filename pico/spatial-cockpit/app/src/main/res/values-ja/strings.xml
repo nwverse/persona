@@ -71,10 +71,11 @@
     <string name="ui_stage_title">MR 指揮ステージ · 確認待ち %1$d 件</string>
     <string name="ui_stage_gaze_locked">視線ロック：%1$s（右手ピンチで承認 / 左手ピンチか両手ひねりで拒否）</string>
     <string name="ui_back_to_windows">コックピットのウィンドウに戻る</string>
-    <string name="ui_volume_gaze">3D 注視：%1$s</string>
-    <string name="ui_volume_hint">光球をタップで承認 · ひねって拒否</string>
+    <string name="ui_volume_gaze">フォーカス：%1$s</string>
+    <string name="ui_volume_hint">光球をタップして選択</string>
     <string name="ui_ambient_on">環境音オン</string>
     <string name="ui_ambient_off">環境音オフ</string>
+    <string name="ui_orb_select">エージェントを選択</string>
     <string name="ui_orb_a11y">%1$s（%2$s・%3$s）</string>
     <string name="ui_orb_action_approve">視線をロック、または承認</string>
     <string name="ui_orb_action_reject">確認待ちの操作を拒否</string>
