@@ -54,7 +54,7 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 			agyBridgeProbeEvery = 10 * time.Millisecond
 			findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
 			agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-				script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", marks, marks)
+				script := markedUntilTerm(marks, "start")
 				return exec.Command("/bin/sh", "-c", script), nil
 			}
 
@@ -223,7 +223,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		agyBridgeProbeEvery = 10 * time.Millisecond
 		findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
 		agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-			script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", marks, marks)
+			script := markedUntilTerm(marks, "start")
 			return exec.Command("/bin/sh", "-c", script), nil
 		}
 
@@ -350,7 +350,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		agyBridgeProbeEvery = 10 * time.Millisecond
 		findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
 		agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-			script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", marks, marks)
+			script := markedUntilTerm(marks, "start")
 			return exec.Command("/bin/sh", "-c", script), nil
 		}
 
