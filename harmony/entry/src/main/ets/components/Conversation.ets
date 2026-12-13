@@ -4034,7 +4034,6 @@ export struct Conversation {
       }
     })
   }
-  // With `thumbnail`, one small tile for a tool row or its group line; else the step's pictures in its detail sheet.
   @Builder workImages(message: ChatMessage, step: ToolInspectionStep, thumbnail?: TranscriptItem) {
     ForEach(thumbnail ? [thumbnail] : step.images.slice(), (item: TranscriptItem) => {
       TranscriptImage({ model: this.model, itemId: item.id, active: this.active && message.ownerTarget === this.model.target(),
@@ -4043,8 +4042,7 @@ export struct Conversation {
         maximumThumbnailWidth: thumbnail ? Tokens.toolThumbnailWidth : Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
         maximumThumbnailHeight: thumbnail ? Tokens.toolThumbnailHeight : Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
         fillTile: !!thumbnail, tileRadius: thumbnail ? Tokens.radiusBadge : -1, hideCornerBadge: !!thumbnail, label: thumbnail ? tr('image') : '',
-        sourceMachine: transcriptItemSourceMachine(item),
-        imageVersion: transcriptItemImageVersion(item),
+        sourceMachine: transcriptItemSourceMachine(item), imageVersion: transcriptItemImageVersion(item),
         onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
         onAskPersonaText:(text: string) => this.insertTextIntoDraft(text), onQuoteText:(text: string) => this.quoteTextFromImage(text),
         onCreateTodoText:(text: string): Promise<void> => this.createTodoFromSelection(text) })
