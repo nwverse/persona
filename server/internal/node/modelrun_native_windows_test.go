@@ -61,6 +61,7 @@ func init() {
 }
 
 func TestModelRunCodexWindowsNative(t *testing.T) {
+	isolateModelRunCodexEnv(t)
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
 	if err := os.MkdirAll(bin, 0700); err != nil {
@@ -80,6 +81,7 @@ func TestModelRunCodexWindowsNative(t *testing.T) {
 	// No shell is discoverable here; a bad rc file must never be read by the stock native route.
 	t.Setenv("PATH", bin)
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("LOCALAPPDATA", root)
 	t.Setenv("ProgramFiles", root)
 	t.Setenv("ProgramW6432", root)

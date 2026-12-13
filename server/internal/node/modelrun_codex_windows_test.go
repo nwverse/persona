@@ -14,6 +14,7 @@ import (
 )
 
 func TestModelRunCodexWindowsScript(t *testing.T) {
+	isolateModelRunCodexEnv(t)
 	ps := powerShell7ForTest(t)
 	program := powerShell7FakeProgram(t, "codex.exe")
 	record := filepath.Join(t.TempDir(), "record.json")
@@ -26,6 +27,7 @@ func TestModelRunCodexWindowsScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", filepath.Dir(program))
+	t.Setenv("USERPROFILE", filepath.Dir(program))
 	t.Setenv("PERSONA_PWSH", ps)
 	n := &Node{}
 	dir := filepath.Join(t.TempDir(), "work space ' 中文")

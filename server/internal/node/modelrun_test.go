@@ -38,6 +38,13 @@ func checkCodexExecArgs(t *testing.T, args []string) {
 	}
 }
 
+func isolateModelRunCodexEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"} {
+		t.Setenv(key, "")
+	}
+}
+
 func runModel(t *testing.T, p proto.ModelRunParams) (any, error) {
 	t.Helper()
 	home := os.Getenv("HOME")
@@ -74,6 +81,7 @@ func fakeModelRunCLIHome(t *testing.T, bin, agent, script string) string {
 	}
 	exe := filepath.Join(binDir, bin)
 	if bin == "codex" {
+		isolateModelRunCodexEnv(t)
 		script = modelRunCodexCatalogFixture + script
 	}
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
@@ -180,7 +188,6 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("CODEX_HOME", "")
 	t.Setenv("OPENAI_API_KEY", "fixture-openai")
 	t.Setenv("CODEX_API_KEY", "fixture-codex")
 	const original = "[mcp_servers.unwanted]\ncommand = 'never'\n"
@@ -444,6 +451,7 @@ if [ "$*" = "debug models --bundled" ]; then echo '{"models":[]}'; else touch `+
 }
 
 func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
+	isolateModelRunCodexEnv(t)
 	sh, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("no bash")

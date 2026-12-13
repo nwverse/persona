@@ -7,6 +7,7 @@ import (
 )
 
 func TestModelRunCodexHomeIsNotRemembered(t *testing.T) {
+	isolateModelRunCodexEnv(t)
 	node := remoteTestNode(t)
 	home, err := node.codexRunHome(t.TempDir())
 	if err != nil {

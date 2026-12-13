@@ -269,6 +269,7 @@ func TestWebBundleReviewStartsOnlyIsolatedLocalCommands(t *testing.T) {
 			var stream, instrument string
 			var flags []string
 			if agent == "codex" {
+				isolateModelRunCodexEnv(t)
 				n.dir = dir
 				t.Setenv("CODEX_HOME", filepath.Join(dir, "original codex"))
 				t.Setenv("OPENAI_API_KEY", "fixture-key")
