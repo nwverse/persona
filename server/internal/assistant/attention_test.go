@@ -87,6 +87,13 @@ func TestAttentionRoutes(t *testing.T) {
 	if !s.attentionDefersQuestion(context.Background(), task, "mac", "s2") {
 		t.Error("a question outside the focus was not deferred")
 	}
+	// A focus on the task's supervising conversation takes its questions from any session; a task with none waits.
+	if code, _ := attentionCall(t, s, http.MethodPut, roleFull, `{"mode":"immersive","minutes":30,"focus":{"session_id":"lead"}}`); code != http.StatusOK {
+		t.Fatalf("PUT the supervisor in focus: %d", code)
+	}
+	if s.attentionDefersQuestion(context.Background(), task, "mac", "s2") || !s.attentionDefersQuestion(context.Background(), Todo{ID: "t2"}, "mac", "s2") {
+		t.Error("the focused supervisor's task's question was deferred, or one of a task without a supervisor was not")
+	}
 
 	// Its time runs out: normal again, by the system, and the profile says nothing of it.
 	mu.Lock()
