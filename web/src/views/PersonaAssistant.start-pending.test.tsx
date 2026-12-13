@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // What the new-conversation page shows while a first message's start is on its way (#1697) is part of the start's chunk
-// (views/assistant/StartPending.tsx in start-conversation.ts, #31254), which the page asks for as it shows. Once that is
-// in, a Send draws the message and "Preparing" in the same render as the press. A Send before it is in docks the box
-// at once, and the message shows the moment the chunk comes, as the start goes.
+// (views/assistant/StartPending.tsx in start-conversation.ts, #31254), which the page asks for as it shows: by a Send it
+// is in, and the message and "Preparing" are drawn in the same render as the press. (A Send before it is in draws them
+// as it comes, lib/lazy-page.ts: lazy-page.test.tsx.)
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,15 +19,6 @@ vi.hoisted(() => {
   g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
 });
 
-// the start's chunk comes when the test lets it (the first test), as over a slow network; in after that
-const chunk = vi.hoisted(() => {
-  let arrive!: () => void;
-  return { in: new Promise<void>((r) => (arrive = r)), arrive: () => arrive() };
-});
-vi.mock("./assistant/start-conversation", async (orig) => {
-  await chunk.in;
-  return orig();
-});
 type Started = { session: Session };
 const starts = vi.hoisted(() => [] as { body: Record<string, unknown> }[]);
 vi.mock("../lib/assistant-start", () => ({
@@ -46,13 +37,6 @@ let root: Root;
 
 const box = () => host.querySelector("textarea")!;
 const pending = () => host.querySelector("[data-start-pending]");
-const type = () =>
-  act(() => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box(), WORDS);
-    box().dispatchEvent(new Event("input", { bubbles: true }));
-  });
-const sendButton = () => host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
-const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 
 beforeEach(() => {
   reset();
@@ -70,28 +54,19 @@ afterEach(() => {
 });
 
 describe("the message on its way, from the start's chunk", () => {
-  it("sent before the chunk is in: the box docks at once, and the message shows as the chunk comes and the start goes", async () => {
+  it("is drawn with Preparing in the same render as the press, the chunk being in by then", async () => {
     await act(async () => root.render(<PersonaAssistant fresh onToggleSidebar={() => {}} />));
-    type();
-    await act(async () => sendButton().click());
-    await settle();
-    expect(box().disabled).toBe(true);
-    expect(pending()).toBeNull();
-    expect(starts).toHaveLength(0);
-    chunk.arrive();
-    await vi.waitFor(() => expect(starts).toHaveLength(1));
-    await vi.waitFor(() => expect(pending()?.querySelector("[data-user-bubble]")?.textContent).toContain(WORDS));
-    expect(pending()!.textContent).toContain("正在准备");
-    expect(starts[0]!.body).toMatchObject({ prompt: WORDS });
-  });
-
-  it("once the chunk is in, draws the message and Preparing in the same render as the press", async () => {
-    await act(async () => root.render(<PersonaAssistant fresh onToggleSidebar={() => {}} />));
-    await settle();
-    type();
-    act(() => sendButton().click());
+    // the page asked for the chunk as it showed: in by the time someone has typed
+    await vi.dynamicImportSettled();
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box(), WORDS);
+      box().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click());
     expect(pending()?.querySelector("[data-user-bubble]")?.textContent).toContain(WORDS);
     expect(pending()!.textContent).toContain("正在准备");
+    expect(box().disabled).toBe(true);
     await vi.waitFor(() => expect(starts).toHaveLength(1));
+    expect(starts[0]!.body).toMatchObject({ prompt: WORDS });
   });
 });
