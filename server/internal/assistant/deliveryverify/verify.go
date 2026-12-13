@@ -322,7 +322,12 @@ func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time)
 		st, err := host.ReviewStatus(callCtx, prURL)
 		cancel()
 		if err != nil {
-			check.Status, check.Reason = assistantwire.DeliveryUnverified, "pr_read_failed"
+			check.Status = assistantwire.DeliveryUnverified
+			if errors.Is(err, repository.ErrCredentialsMissing) {
+				check.Reason = "pr_credentials_missing"
+			} else {
+				check.Reason = "pr_read_failed"
+			}
 			check.Summary = "PR status was not checked: " + clipError(err.Error())
 			check.Source = hostName
 			out = append(out, check)

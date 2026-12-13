@@ -2,10 +2,12 @@ package assistant
 
 import (
 	"context"
+	"strconv"
+
+	"github.com/nwverse/persona/server/internal/assistant/codebasehost"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/gitlabhost"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"strconv"
 )
 
 // Code hosts (#11584) are where a task's review requests live. The link's host picks one (codeHostFor): built-in
@@ -24,6 +26,7 @@ var (
 	errReviewUnsupported     = repository.ErrReviewUnsupported
 	errNotReviewRequest      = repository.ErrNotReviewRequest
 	errGitLabTokenUnreadable = gitlabhost.ErrTokenUnreadable
+	errCodebaseCredentials   = repository.ErrCredentialsMissing
 )
 
 func (h managedWorkspaceHost) ObserveWorkspaceMerge(ctx context.Context, todo, url string) {
@@ -51,6 +54,9 @@ func (s *Service) codeHostFor(ctx context.Context, url string) (codeHost, string
 		return providerHost{registry: registry, info: info}, host
 	}
 	if h, ok := gitlabhost.For(host, s.repositoryConfig, func() gitlabhost.ReviewFunc { return s.gitlabReview }); ok {
+		return h, host
+	}
+	if h, ok := codebasehost.For(host, s.repositoryConfig, func() codebasehost.ReviewFunc { return s.codebaseReview }); ok {
 		return h, host
 	}
 	return nil, host

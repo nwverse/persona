@@ -368,7 +368,7 @@ func (s *Service) observeFollowupPR(ctx context.Context, url string, f prStatusF
 		if errors.Is(err, errReviewUnsupported) || errors.Is(err, errNotReviewRequest) {
 			return followupObserveResult{outcome: followupUnwatched, reason: repository.PRFollowupReasonUnsupportedHost}
 		}
-		if errors.Is(err, errGitLabTokenUnreadable) {
+		if errors.Is(err, errGitLabTokenUnreadable) || errors.Is(err, errCodebaseCredentials) {
 			return followupObserveResult{outcome: followupUnwatched, reason: repository.PRFollowupReasonHostNotConnected}
 		}
 		var ce *repository.CheckError

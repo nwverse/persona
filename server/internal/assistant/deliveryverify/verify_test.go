@@ -282,6 +282,19 @@ func TestPRReadFailureIsUnverifiedAndNeverMerged(t *testing.T) {
 	}
 }
 
+// A missing code-host credential is its own stable reason so the supervisor can ask the owner to configure the token,
+// not treat the PR as unverifiable for another reason.
+func TestPRCredentialsMissingHasItsOwnReason(t *testing.T) {
+	report := runCheck(t, closeoutWith("yes", headSHA), repository.ReviewStatus{}, repository.ErrCredentialsMissing, nil)
+	pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
+	if pr.Status != assistantwire.DeliveryUnverified || pr.Reason != "pr_credentials_missing" || pr.PRState != "" {
+		t.Fatalf("PR = %+v", pr)
+	}
+	if !strings.Contains(pr.Summary, "credential") {
+		t.Fatalf("summary should name the credential problem: %q", pr.Summary)
+	}
+}
+
 func TestNoCommitClaimLeavesCommitUnverifiedAndGateUsesPRHead(t *testing.T) {
 	text := `<closeout status="done" merged="yes">
 artifact: pr ` + prURL + `

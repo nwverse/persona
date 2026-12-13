@@ -112,6 +112,18 @@ entry above.
 {"gitlab":{"instances":[{"instance_url":"https://gitlab.example.com","token_file":"~/.persona/gitlab.token"}]}}
 ```
 
+Built-in Codebase-style forges (`server/internal/assistant/codebasehost`) expose the same GitLab v4 merge-request
+route and JSON shape but authenticate it with the `X-Code-User-JWT` header and keep the classic
+`/merge_requests/:iid` path without GitLab's `/-/` separator. Every such instance is operator-configured; there is no
+public default host. `token_file` (read at each call, never logged or shown to a model) holds either a raw token or a
+Codebase CLI `config.json` whose `userJwt` field is the token; `CODEBASE_CLI_USER_JWT` is the fallback. Without a
+credential the check reports `pr_credentials_missing` instead of sending an unauthenticated request. A private
+instance also needs its `repository_trusted_targets` entry above.
+
+```json
+{"codebase":{"instances":[{"instance_url":"https://codebase.example.com","token_file":"~/.persona/codebase.token"}]}}
+```
+
 The remote image route (`docs/protocol/protocol.md` "Remote images (#9473)") asks a DNS-over-HTTPS service for a picture
 host's real addresses when this machine's resolver answers only a fake-IP proxy's (#9550). `remote_images.doh` in this
 manager's `manager.json` names that service's JSON API; without it `https://dns.alidns.com/resolve` is asked, and `""`

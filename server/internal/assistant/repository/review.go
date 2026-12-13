@@ -37,6 +37,9 @@ type ReviewStatus struct {
 var (
 	ErrReviewUnsupported = errors.New("it cannot read review requests")
 	ErrNotReviewRequest  = errors.New("not a review request")
+	// ErrCredentialsMissing means a configured review host has no usable credential (no token, an empty token file, or
+	// a token file that cannot be read). Callers classify it as a host connection problem, never as a bad PR.
+	ErrCredentialsMissing = errors.New("the code host credential is missing or unreadable")
 )
 
 // Review states.
@@ -163,7 +166,8 @@ func (r Registry) ProviderReviewStatus(ctx context.Context, info ProviderInfo, u
 func IsHostNotConnectedError(err error) bool {
 	var pe *ProviderError
 	var ce *CheckError
-	return (errors.As(err, &ce) && ce.Code == "authentication") ||
+	return errors.Is(err, ErrCredentialsMissing) ||
+		(errors.As(err, &ce) && ce.Code == "authentication") ||
 		(errors.As(err, &pe) && (pe.Code == "no_provider" || pe.Code == "provider_off" || pe.Code == "not_signed_in"))
 }
 
