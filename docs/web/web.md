@@ -2944,7 +2944,7 @@ code. Its fields use the names of the module contract in #13430 section 4, in ca
 | `i18n_namespaces` | `i18nNamespaces` and `locales` (its catalog loaders) | yes |
 | `settings` | `settingsTabs` (a module's settings panel) and `settingsRows` (rows in a section of a core Settings page, one of `SETTINGS_ROW_PLACES`: `connectors.lark`, drawn by `web/src/core/SettingsRows.tsx`) | yes (#13846, #13404) |
 | `chat_card_kinds` | `cardRenderers` (pending-card kinds the core has no card for) | yes (#13846) |
-| `composer_actions`, `chat_accessories` | `chatSlots`: `composer.trailingAction`, `chat.tail`, `chat.bar`, `interaction.asked` | yes (#13846) |
+| `composer_actions`, `chat_accessories` | `chatSlots`: `composer.trailingAction`, `chat.tail`, `chat.bar`, `interaction.asked`, `starter.trailingAction` | yes (#13846; `starter.trailingAction` #31254) |
 | `shell_places` (what stays live) | `shellSlots`: `shell.live` (what a module keeps going away from the page that started it) | yes (#20622) |
 | (a call's kind) | `callKinds`: the kinds of answered calls it takes on (a hub call's `kind`, e.g. `review`), its code's `calls` | yes (#19127) |
 
@@ -3016,6 +3016,13 @@ session, who answers, whether it can send, the transcript and the cards on read,
   while one says `take(true)` (in a layout effect, so before the frame is painted) the composer hides with its draft
   kept and the Assistant's action rows give way, as they do for a live voice call.
 - `interaction.asked`: in a pending card's kicker row, after its kind.
+- `starter.trailingAction` (#31254): the new-conversation page's composer (`/persona/new`, and the main page before there
+  is a main conversation), where there is no conversation yet. It gets `StarterPageProps` instead: who answers, whether
+  the page can start a conversation now, and `open(wanted)`, which starts the conversation with no first message and the
+  page's picks (the main conversation on the main page), moves the page to it unless `wanted()` has turned false, and
+  settles with its row;
+  it offers its `ComposerAction` as `composer.trailingAction` does, and may draw what it shows while the page opens one
+  (above the box). The voice module's call button fills it.
 
 **Shell slots** (#20622, `web/src/core/ShellSlots.tsx`): what a module keeps going away from the page that started it.
 `shell.live` is drawn with its `place`: `sidebar` at the sidebar's foot (the wide column and the narrow drawer), `rail`
@@ -4098,7 +4105,7 @@ With every Persona page closed, a browser still hears of what a phone is pushed 
 
 Talking to the conversation you are in, as on iOS ([voice.md](../assistant/voice.md) section 6 is the reference; this is where the web differs, and 6.11 there says the same from the voice side):
 the hub's voice extension (`kind: voice`, protocol 2) runs the fast realtime model, the conversation (an agent's chat or a Persona conversation, the main one included) does the work. Code: the voice module, `src/modules/voice/` (#13431; its pure parts unit-tested, its page parts in `chat/`), which
-reaches the chat only through the chat slots ("Modules"): the composer's button (`composer.trailingAction`), the captions
+reaches the chat only through the chat slots ("Modules"): the composer's button (`composer.trailingAction`, and on the new-conversation page `starter.trailingAction`), the captions
 (`chat.tail`), the bar and the ended row (`chat.bar`) and the card's mark (`interaction.asked`), in `chat/slots.tsx`. Its
 hub flag is `module.voice`. Hiding the interface in the voice detail or turning voice off for this assistant removes
 the voice chat button, bar, and mark. Browser dictation runs independently of the voice chat module.
@@ -4118,6 +4125,7 @@ recognition when available. The microphone is hidden where dictation is unavaila
   The web's **+** picks files at once (it has no menu as on iOS), so where something can be done about it the button stays and explains instead of starting: the extension needs setting up (**Open settings** goes to its page), it is too old, the page is not a secure context, or the browser lacks the APIs.
   When the hub recommends a speech service for calls (#23457, `calls.offer` of `GET /api/v1/extensions/-/speech-setup`, read with the extensions), the button explains even with the voice extension switched off, and its dialog is the offer itself (`components/SpeechSetupOffer.tsx`): the steps with their console links and one button, which asks for the key and posts it to `…/speech-setup/calls`; the hub turns Volcengine Speech and the voice extension on (#1229), and the page asks about voice again at once. A hub without the offer keeps the dialog as it was.
   With no voice extension, a credential that may only answer (`/info` 403), or a read-only chat, there is no button. What the hub said is kept a minute and asked again after a new `hello` or when the tab comes back (`modules/voice/support.ts`).
+  The new-conversation page (`/persona/new`, and the main page before there is a main conversation) offers the same button on the same terms, with no conversation to check (`evaluate`'s `opens`; its tooltip **Call Persona**), and only while the page could start a conversation (online, set up, no first message on its way). Its press opens the conversation and calls it ([voice.md](../assistant/voice.md) "6.14 Calling from a new conversation", `modules/voice/dialing.ts`): the press makes the call's audio, **Calling Persona…** with a hang-up button shows over the box at once ("Opening the conversation…", "Still opening the conversation…" after 8 s), the page starts the conversation with no first message (`POST /api/v1/assistant/conversations` with an empty `prompt` and its picks; `main` on the main page) and moves to it, and only then asks for the call there (`lib/voice-request.ts`, for 30 s from that moment rather than from the press). Calling… stays in the conversation's composer place ("Connecting…") until that page starts the call with the press's audio and the bar takes over. A refused start shows the page's failure card; Cancel, or a page that cannot call there within the 30 s, ends it with nothing left behind but the conversation, if it was opened.
   A meeting's room conversation (origin `meeting`, #3862, [meeting-minutes.md](../assistant/meeting-minutes.md) "Phase 4: realtime voice in the meeting") has no button either, whatever the hub and the browser can do: the room may be heard by others, it takes only the iPhone's meeting calls, and the voice extension refuses an ordinary call bound to it (`meeting_room`), which would bring the voice's own tools (knowledge search, the agents) in front of the room. The meeting's follow-up (origin `meeting_followup`) is an ordinary conversation and keeps it.
 - **HTTPS**: browsers give the microphone only to secure contexts (HTTPS, or `localhost` / `127.0.0.1` on the same computer). On a plain-HTTP address the button explains that, and offers the hub's HTTPS address when its `hello` advertises one
   (its `public_url` when that is https, else an advertised https endpoint by name, else any; the page's route is kept, and the user may have to sign in again there, since sign-in is per origin). Without one it says how to get there (a reverse proxy, or the hub's own TLS). It never fails silently.

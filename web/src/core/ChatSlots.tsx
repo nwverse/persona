@@ -2,10 +2,10 @@
 // and the pending cards draw what enabled modules' code fills. A module that names a slot has its code loaded when a
 // page first reaches the slot; until it is in, and for a module that is off, the slot draws nothing, so with no module
 // filling a slot every screen is as it was. A module's part that throws is left out, never the page.
-import { Component, createContext, createElement, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Component, createContext, createElement, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import type { Interaction } from "../lib/types";
 import { lazyPage, type LazyPageComponent } from "../lib/lazy-page";
-import { cardRendererOf, chatSlotFillers, loadModule, useModuleStates, type ChatBarPlace, type ChatPageProps, type ChatSlot, type ChatSlotComponents, type ComposerAction, type ModuleCardProps } from "./module-host";
+import { cardRendererOf, chatSlotFillers, loadModule, useModuleStates, type ChatBarPlace, type ChatPageProps, type ChatSlot, type ChatSlotComponents, type ComposerAction, type ModuleCardProps, type StarterPageProps } from "./module-host";
 
 /** Leaves out a module's part that throws, rather than the page around it. */
 class SlotBoundary extends Component<{ id: string; children: ReactNode }, { failed: boolean }> {
@@ -62,13 +62,15 @@ function useReports<T>(): { values: Record<string, T | undefined>; reportFor: (i
   return { values, reportFor };
 }
 
-/** `composer.trailingAction`: the modules' parts for this page (`slot`, drawn anywhere in it), and the action the
- *  composer draws, the first module's that offers one. */
-export function useComposerAction(page: ChatPageProps): { action: ComposerAction | undefined; slot: ReactNode } {
-  const fillers = useChatSlot("composer.trailingAction");
+/** `composer.trailingAction` (or the new-conversation page's `starter.trailingAction`, with its own props): the modules'
+ *  parts for this page (`slot`, drawn anywhere in it), and the action the composer draws, the first module's that offers one. */
+export function useComposerAction(page: ChatPageProps): { action: ComposerAction | undefined; slot: ReactNode };
+export function useComposerAction(page: StarterPageProps, from: "starter.trailingAction"): { action: ComposerAction | undefined; slot: ReactNode };
+export function useComposerAction(page: ChatPageProps | StarterPageProps, from: "composer.trailingAction" | "starter.trailingAction" = "composer.trailingAction") {
+  const fillers = useChatSlot(from);
   const { values, reportFor } = useReports<ComposerAction>();
   const action = fillers.map((f) => values[f.id]).find(Boolean);
-  const slot = renderFillers(fillers, (Part, id) => <Part {...page} offer={reportFor(id)} />);
+  const slot = renderFillers(fillers, (Part, id) => createElement(Part as unknown as ComponentType<Record<string, unknown>>, { ...page, offer: reportFor(id) }));
   return { action, slot };
 }
 

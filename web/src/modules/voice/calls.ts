@@ -96,8 +96,9 @@ function setCurrent(next: Current | null) {
 }
 
 /** `ui`: the page's own code for a call (its bar, chat/VoiceCall.tsx), loaded with the call's: the first call
- *  is on only once both are in, so the bar draws at once in the composer's place. */
-type Start = VoiceOwner & { extensionID: string; manager?: string; recent: VoiceLine[]; label: string; deps?: VoiceDeps; ui?: () => Promise<unknown> };
+ *  is on only once both are in, so the bar draws at once in the composer's place. `contexts`: the audio an earlier click
+ *  made for this call (a call pressed on the new-conversation page, dialing.ts), the call's own from then on. */
+type Start = VoiceOwner & { extensionID: string; manager?: string; recent: VoiceLine[]; label: string; deps?: VoiceDeps; ui?: () => Promise<unknown>; contexts?: VoiceContexts };
 
 function loadStack(ui?: () => Promise<unknown>): Promise<CallStack> {
   return (loading ??= Promise.all([import("./call-stack"), ui?.()]).then(
@@ -134,7 +135,7 @@ function startNow(s: CallStack, o: Start, contexts?: VoiceContexts): VoiceConver
     c.end({ kind: "replaced" });
     setCurrent(null);
   }
-  const call = new s.VoiceConversation({ mid: o.mid, sid: o.sid, extensionID: o.extensionID, manager: o.manager, recent: o.recent, deps: o.deps ?? s.browserDeps(o.mid, o.sid, o.extensionID, contexts, o.manager) });
+  const call = new s.VoiceConversation({ mid: o.mid, sid: o.sid, extensionID: o.extensionID, manager: o.manager, recent: o.recent, deps: o.deps ?? s.browserDeps(o.mid, o.sid, o.extensionID, contexts ?? o.contexts, o.manager) });
   setCurrent({ call, owner: o.owner, label: o.label, since: Date.now(), over: false });
   void call.begin();
   return call;
@@ -150,7 +151,7 @@ export const voiceCalls = {
     if (stack) return Promise.resolve(startNow(stack, o));
     if (pending && samePage(pending.start, o) && pending.start.extensionID === o.extensionID && sameManager(pending.start.manager, o.manager)) return pending.done;
     dropPending();
-    const mine: Pending = { start: o, contexts: o.deps ? undefined : openContexts(DEFAULT_OUTPUT_RATE), done: Promise.resolve(null) };
+    const mine: Pending = { start: o, contexts: o.deps ? undefined : o.contexts ?? openContexts(DEFAULT_OUTPUT_RATE), done: Promise.resolve(null) };
     pending = mine;
     mine.done = loadStack(o.ui).then(
       (s) => {
@@ -167,6 +168,12 @@ export const voiceCalls = {
       },
     );
     return mine.done;
+  },
+
+  /** Fetches the call's code and `ui` ahead of a start that waits for something else first (a conversation being
+   *  opened for it), so that start is on at once. A failed load is the start's to report. */
+  preload(ui?: () => Promise<unknown>) {
+    loadStack(ui).catch(() => {});
   },
 
   /** End tapped: ends the call, whichever page shows it. */
