@@ -180,7 +180,7 @@ fun JSheet(
                 content()
             }
             if (toast != null) {
-                val titleClearance = if (title != null) with(LocalDensity.current) { titleHeight.toDp() } + titleGap else 0.dp
+                val titleClearance = if (title != null) with(LocalDensity.current) { titleHeight.toDp() } + titleGap else Tokens.Space.flush
                 Box(Modifier.matchParentSize().padding(top = titleClearance)) {
                     JToastHost(toast, Modifier.align(Alignment.TopCenter).then(toastModifier))
                 }
