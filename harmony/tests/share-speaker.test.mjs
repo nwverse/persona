@@ -19,7 +19,9 @@ const preview = (id, name) => ({...raw('preview', name), preview_id: id, can_cre
 function mount(kind = 'conversation', locale = 'en_US') {
   const strings = new Map(['string', 'wave41_summary_sharing'].flatMap(file =>
     JSON.parse(read('resources/' + locale + '/element/' + file + '.json')).string.map(e => [e.name, e.value])));
-  const scope = {...share, tr: k => strings.get(k), Scroller: class {}, setTimeout() {}};
+  const scope = {...share, tr: k => strings.get(k), Scroller: class {}, setTimeout() {},
+    Wire: {object: (data, key) => data[key]}, util: {generateRandomUUID: () => 'sample'},
+    Haptics: {success() {}}, toastCenter: {success() {}}};
   const Sheet = new Function(...Object.keys(scope), 'return ' + stripTypeScriptTypes('class Sheet {' + methods + '}', {mode: 'transform'}))(...Object.values(scope));
   const sheet = new Sheet();
   const calls = [];
@@ -189,4 +191,42 @@ test('each selectable speaker and its read-only Markdown are a single accessible
     assert.match(row, /\.onClick\(/);
   }
   assert.match(ui, /PersonaSectionLabel\(\{\s*text: tr\('share_summary_heading'\),\s*trailing: tr\('share_item_messages'\)/);
+});
+
+test('removing a saved row after preview can be undone or saved without replaying an acknowledgement', async () => {
+  const {sheet, repo, calls} = mount();
+  repo.reply = path => path.includes('/messages') ? page('Saved') :
+    path.includes('share-preview') ? preview('saved-preview', 'Saved') : {share: target()};
+  await sheet.openEditShare(target());
+  await tick();
+  await sheet.openPreviewSheet();
+  sheet.previewSheetOpen = false;
+  sheet.toggleEditRemoveMessage('first');
+  assert.equal(sheet.canRequestPreview(), false);
+  assert.equal(sheet.canSaveEditedNow(), true);
+  sheet.toggleEditRemoveMessage('first');
+  assert.equal(sheet.canSaveEditedNow(), false);
+  assert.equal(sheet.canRequestPreview(), true);
+  sheet.toggleEditRemoveMessage('first');
+  await sheet.saveEditedShare();
+  const patches = calls.filter(c => c.method === 'PATCH');
+  assert.equal(patches.length, 1);
+  assert.deepEqual(patches[0].body.remove_message_ids, ['first']);
+  assert.equal(patches[0].body.expected_revision, 3);
+  assert.ok(!('acknowledgement' in patches[0].body) && !('selection' in patches[0].body));
+});
+
+test('removing a row cannot bypass a refusal or allow simultaneous widening', () => {
+  const {sheet} = mount();
+  sheet.phase = 'edit';
+  sheet.editingShare = target();
+  sheet.freshPreviewRequired = true;
+  sheet.toggleEditRemoveMessage('first');
+  assert.equal(sheet.canSaveEditedNow(), false);
+  sheet.freshPreviewRequired = false;
+  sheet.includeFuture = true;
+  assert.equal(sheet.canSaveEditedNow(), false);
+  sheet.includeFuture = false;
+  sheet.editingReplacingSelection = true;
+  assert.equal(sheet.canSaveEditedNow(), false);
 });

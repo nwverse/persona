@@ -1012,7 +1012,9 @@ export struct AgentSharingSheet {
   }
 
   private toggleEditRemoveMessage(messageId: string): void {
-    this.invalidateSanitizedPreview();
+    // Removals use sealed message IDs and are excluded from preview policy. Ignore late reads,
+    // but keep any existing preview requirement intact until a policy change or a new preview.
+    this.previewSeq++;
     if (this.editingRemovedIds.includes(messageId)) {
       this.editingRemovedIds = this.editingRemovedIds.filter((id: string) => id !== messageId);
     } else {
@@ -1816,7 +1818,7 @@ export struct AgentSharingSheet {
               } else if (this.editingMessages.length > 0) {
                 Column({ space: Tokens.spaceS }) {
                   Row({ space: Tokens.spaceS }) {
-                    PersonaSectionLabel({ text: tr('share_sealed_messages_heading').replace('{count}', String(this.editingMessages.length)) })
+                    PersonaSectionLabel({ text: tr('share_sealed_messages_heading').replace('{count}', String(this.editingMessages.length)) }).layoutWeight(1)
                     if (this.editingRemovedIds.length > 0) {
                       Text(tr('share_remove_selected_action').replace('{count}', String(this.editingRemovedIds.length)))
                         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
