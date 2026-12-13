@@ -22,7 +22,9 @@ jobs:
         with:
           ref: ${{ github.event_name == 'pull_request' && github.sha || format('refs/pull/{0}/merge', inputs.pr_number) }}
           fetch-depth: 2
-          sparse-checkout: scripts/ci
+          filter: blob:none
+          sparse-checkout: /scripts/ci/
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Check the merge tree with its base parent's guards
         env:
@@ -38,7 +40,8 @@ jobs:
             exit 2
           fi
           echo "Checking $base + $head with guards from $base"
-          git -C "$GITHUB_WORKSPACE" archive "$base" scripts/ci scripts/test/core_paths.py scripts/test/module_classification.py | tar -x -C "$RUNNER_TEMP"
+          git -C "$GITHUB_WORKSPACE" archive --prefix=scripts/ci/ "$base:scripts/ci" | tar -x -C "$RUNNER_TEMP"
+          git -C "$GITHUB_WORKSPACE" archive --prefix=scripts/test/ "$base:scripts/test" core_paths.py module_classification.py | tar -x -C "$RUNNER_TEMP"
           python3 -I -B - "$RUNNER_TEMP/scripts/ci" "$base" "$GITHUB_WORKSPACE" <<'PY'
           import sys
           sys.path.insert(0, sys.argv[1])
