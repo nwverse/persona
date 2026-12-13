@@ -9,14 +9,16 @@ import { setTone, TONES, toneToken, useTone, type Scheme, type Tone } from "../.
 import { useActiveExtensionTheme } from "../../ui/ExtensionThemePicker";
 import { Icon } from "../../ui/icons";
 import {
-  ACCENT_PRESETS, accentTokens, PRESET_COLORS, setAccentChoice, setGlassTranslucency, setSurfaceStyle, setTextSize,
+  ACCENT_PRESETS, accentTokens, PRESET_COLORS, setTextSize,
   SURFACE_STYLES, TEXT_SIZES, useAccentChoice, useGlassTranslucency, usePersonaAccent, useSurfaceStyle, useTextSize,
   type AccentChoice, type Pair, type SurfaceStyle, type TextSize,
-  TRAY_HEIGHTS, setTrayHeight, useTrayHeight, type TrayHeight,
-  CHAT_WIDTHS, setChatWidth, useChatWidth, type ChatWidth,
+  TRAY_HEIGHTS, useTrayHeight, type TrayHeight,
+  setAccentChoice, setGlassTranslucency, setSurfaceStyle, setTrayHeight,
+  CHAT_WIDTHS, CHAT_COMPOSER_WIDTHS, type ChatWidth, type ChatComposerWidth,
 } from "../../ui/look";
 import { saveDisplayEdits, useDisplayLayout, useRecentChatsSetting, useTopicsBarSetting, visibilityEdit } from "../display-placement-edits";
 import { NAV_SIDEBAR_USAGE, projectSidebarFooter, SIDEBAR_FOOTER_REGION } from "../sidebar-placements";
+import { setChatComposerWidth, setChatWidth, useChatComposerWidth, useChatWidth } from "../../ui/look-chat";
 import { useSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../../lib/sidebar-conversation-tree";
 import { USAGE_ALERT_MAX, USAGE_ALERT_MIN, useSidebarUsageMode, useUsageAlertAt, type SidebarUsageMode } from "../../lib/sidebar-usage";
 import { setSidebarUsageMode, setUsageAlertAt, SIDEBAR_USAGE_MODES, USAGE_ALERT_STEP } from "../../lib/sidebar-usage-settings";
@@ -129,16 +131,22 @@ export function TextSizeRow() {
   );
 }
 
-/** "Chat width": how wide a conversation and its message box read on a computer (ui/look.ts, styles.css). */
-export function ChatWidthRow() {
+/** "Chat width" and "Message box width": how wide the conversation reads, and whether the message box matches it or
+ *  overhangs it by 64 px (ui/look.ts, styles.css). One live sketch below both controls. */
+export function ChatWidthRows() {
   const width = useChatWidth();
-  const label = t("ui-look.chat_width");
+  const composer = useChatComposerWidth();
+  const widthLabel = t("ui-look.chat_width");
+  const composerLabel = t("ui-look.chat_composer_width");
   return (
     <CompactRowHints.Provider value={false}>
-      <Row label={label} hint={t("ui-look.chat_width_hint")} wrapHint wrapLabel stackOnNarrow anchor="chat-width">
-        <Segmented<ChatWidth> label={label} value={width} options={CHAT_WIDTHS.map((v) => ({ v, label: t(`ui-look.chat_width_${v}`) }))} onChange={setChatWidth} />
+      <Row label={widthLabel} hint={t("ui-look.chat_width_hint")} wrapHint wrapLabel stackOnNarrow anchor="chat-width">
+        <Segmented<ChatWidth> label={widthLabel} value={width} options={CHAT_WIDTHS.map((v) => ({ v, label: t(`ui-look.chat_width_${v}`) }))} onChange={setChatWidth} />
       </Row>
-      <ChatWidthPreview value={width} />
+      <Row label={composerLabel} hint={t("ui-look.chat_composer_hint")} wrapHint wrapLabel stackOnNarrow anchor="chat-composer-width">
+        <Segmented<ChatComposerWidth> label={composerLabel} value={composer} options={CHAT_COMPOSER_WIDTHS.map((v) => ({ v, label: t(`ui-look.chat_composer_${v}`) }))} onChange={setChatComposerWidth} />
+      </Row>
+      <ChatWidthPreview width={width} composer={composer} />
     </CompactRowHints.Provider>
   );
 }

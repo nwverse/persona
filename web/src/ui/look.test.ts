@@ -8,8 +8,10 @@ import {
   PRESET_COLORS, savedPersonaAccent, setAccentChoice, setExtensionThemeActive, setGlassTranslucency, setPersonaAccent,
   setSurfaceStyle, setTextSize, setUiPreset, surfaceStyle, textSize, UI_PRESET_KEY, uiPreset,
   setTrayHeight, trayHeight, TRAY_HEIGHT_KEY,
-  CHAT_WIDTH_KEY, chatWidth, cycleChatWidth, setChatWidth,
+  CHAT_WIDTH_KEY, CHAT_COMPOSER_WIDTH_KEY,
 } from "./look";
+import { chatComposerWidth, chatWidth, cycleChatWidth, setChatComposerWidth, setChatWidth } from "./look-chat";
+
 
 const BACKGROUNDS = ["page", "canvas", "surface", "inset", "hover", "hover-2", "field"];
 
@@ -157,14 +159,35 @@ describe("对话列宽", () => {
     expect(document.documentElement.dataset.chatWidth).toBeUndefined();
   });
 
-  it("keeps styles.css and the Settings preview's numbers in step, and the call cover's 680px dock", () => {
+  it("keeps the orthogonal stream/composer rules and the call cover's 680px dock", () => {
     const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
-    const pixels = { focus: { stream: 760, composer: 824 }, comfort: { stream: 880, composer: 944 }, wide: { stream: 1160, composer: 1080 } };
-    for (const [tier, px] of Object.entries(pixels)) {
-      const selector = tier === "comfort" ? ":root" : `:root[data-chat-width="${tier}"]`;
-      expect(css).toContain(`${selector} { --chat-stream-max: ${px.stream}px; --chat-composer-max: ${px.composer}px; }`);
-    }
+    expect(css).toContain(":root { --chat-stream-max: 880px; --chat-composer-max: var(--chat-stream-max); }");
+    expect(css).toContain(':root[data-chat-width="focus"] { --chat-stream-max: 760px; }');
+    expect(css).toContain(':root[data-chat-width="wide"] { --chat-stream-max: 1160px; }');
+    expect(css).toContain(':root[data-chat-composer="wide"] { --chat-composer-max: calc(var(--chat-stream-max) + 64px); }');
     expect(css).toContain("[data-chat-call]:has(> [data-chat-stage-cover]:not(:empty)) [data-chat-dock] { position: relative; z-index: 21; max-width: 680px; }");
+  });
+});
+
+describe("输入框宽度", () => {
+  it("defaults to matching the conversation with nothing on the page", () => {
+    expect(chatComposerWidth()).toBe("match");
+    expect(document.documentElement.dataset.chatComposer).toBeUndefined();
+    setChatComposerWidth("wide");
+    expect(localStorage.getItem(CHAT_COMPOSER_WIDTH_KEY)).toBe("wide");
+    expect(document.documentElement.dataset.chatComposer).toBe("wide");
+    setChatComposerWidth("match");
+    expect(localStorage.getItem(CHAT_COMPOSER_WIDTH_KEY)).toBeNull();
+    expect(document.documentElement.dataset.chatComposer).toBeUndefined();
+  });
+
+  it("follows another tab's change at once", () => {
+    localStorage.setItem(CHAT_COMPOSER_WIDTH_KEY, "wide");
+    window.dispatchEvent(new StorageEvent("storage", { key: CHAT_COMPOSER_WIDTH_KEY }));
+    expect(document.documentElement.dataset.chatComposer).toBe("wide");
+    localStorage.removeItem(CHAT_COMPOSER_WIDTH_KEY);
+    window.dispatchEvent(new StorageEvent("storage", { key: CHAT_COMPOSER_WIDTH_KEY }));
+    expect(document.documentElement.dataset.chatComposer).toBeUndefined();
   });
 });
 

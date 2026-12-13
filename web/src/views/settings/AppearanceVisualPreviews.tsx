@@ -9,7 +9,7 @@ import { BUILTIN_PAGE_COLORS, SIDEBAR_ICON_MODES, type SidebarIconMode } from ".
 import { Collapse, cx } from "../../ui/atoms";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { Icon, type IconName } from "../../ui/icons";
-import { TRAY_HEIGHTS, type ChatWidth, type SurfaceStyle, type TrayHeight } from "../../ui/look";
+import { TRAY_HEIGHTS, type ChatComposerWidth, type ChatWidth, type SurfaceStyle, type TrayHeight } from "../../ui/look";
 import { onSegmentKey } from "../../ui/Segmented";
 import { PersonaProgressOrbit, StatusMark } from "../../ui/StatusMark";
 import { PersonaAvatar } from "../assistant/Persona";
@@ -167,19 +167,19 @@ export function WindowMaterialPreview({ value, translucency, options, onChange, 
   );
 }
 
-/** The widths each preset sets in styles.css (--chat-stream-max / --chat-composer-max); look.test.ts keeps the two in
- *  step. The sketch scales both against Wide's transcript, so a change reads at once. */
-const CHAT_WIDTH_PIXELS: Record<ChatWidth, { stream: number; composer: number }> = {
-  focus: { stream: 760, composer: 824 },
-  comfort: { stream: 880, composer: 944 },
-  wide: { stream: 1160, composer: 1080 },
+/** The widths each preset sets in styles.css (--chat-stream-max, and --chat-composer-max when wider); look.test.ts
+ *  keeps them in step. Both bars scale against Wide's wider message box (1224 px), so the overhang always reads. */
+const CHAT_WIDTH_PIXELS: Record<ChatWidth, { stream: number; wider: number }> = {
+  focus: { stream: 760, wider: 824 },
+  comfort: { stream: 880, wider: 944 },
+  wide: { stream: 1160, wider: 1224 },
 };
 
-/** The chosen reading width as a live sketch: the transcript column above, the message box below (a little wider in
- *  Focus and Comfort, capped in Wide). */
-export function ChatWidthPreview({ value }: { value: ChatWidth }) {
-  const percent = (pixels: number) => `${((pixels / CHAT_WIDTH_PIXELS.wide.stream) * 100).toFixed(2)}%`;
-  const { stream, composer } = CHAT_WIDTH_PIXELS[value];
+/** Both choices as one live sketch: the transcript column above, the message box below, equal in "match" and overhanging
+ *  by 64 px in "wide". */
+export function ChatWidthPreview({ width, composer }: { width: ChatWidth; composer: ChatComposerWidth }) {
+  const percent = (pixels: number) => `${((pixels / CHAT_WIDTH_PIXELS.wide.wider) * 100).toFixed(2)}%`;
+  const { stream, wider } = CHAT_WIDTH_PIXELS[width];
   return (
     <div className="mx-4 mb-3.5 rounded-card bg-inset px-3.5 py-3" data-appearance-preview="chat-width" aria-hidden="true">
       <div className="mx-auto flex h-24 w-full max-w-sm flex-col items-center justify-center gap-2">
@@ -194,7 +194,7 @@ export function ChatWidthPreview({ value }: { value: ChatWidth }) {
         <span
           data-preview-chat-composer
           className="flex h-8 items-center gap-1.5 rounded-full bg-surface px-2"
-          style={{ width: percent(composer) }}
+          style={{ width: percent(composer === "wide" ? wider : stream) }}
         >
           <span className="h-1 flex-1 rounded-full bg-field" />
           <span className="size-3 rounded-full bg-ink-3/40" />
