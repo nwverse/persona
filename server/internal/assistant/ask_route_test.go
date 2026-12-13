@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -68,7 +67,7 @@ func TestLeaderAnswersAnAsk(t *testing.T) {
 
 	got = e.raise(askQuestion("ix2", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix2")
-	watchAttribution(t, e, "ix2")
+	e.watchAttribution("ix2", nil, 1)
 	res, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 		"interaction_id": "ix2", "answers": map[string]any{"用哪个分支？": "feat/x"}, "reason": "任务就在 feat/x 上"})
 	if err != nil || !strings.Contains(res, "feat/x") || !strings.Contains(res, "attribution was sent to the Agent runtime") {
@@ -307,7 +306,7 @@ func TestSupervisorDecidesAnApprovalWithoutADeadline(t *testing.T) {
 				"interaction_id": "ix1"}); err == nil || !strings.Contains(err.Error(), "allow is required") {
 				t.Fatalf("an answer without allow: %v", err)
 			}
-			watchAttribution(t, e, "ix1")
+			e.watchAttribution("ix1", nil, 1)
 			res, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 				"interaction_id": "ix1", "allow": true, "reason": "推任务分支在任务范围内"})
 			if err != nil || !strings.Contains(res, "not the user's") || !strings.Contains(res, "attribution was sent to the Agent runtime") {
@@ -1572,32 +1571,4 @@ func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
 		err.Error() != "provide exactly one of todo_id and interaction_id" {
 		t.Fatalf("got %v", err)
 	}
-}
-
-func watchAttribution(t *testing.T, e *routeEnv, id string) {
-	e.s.fleet.mu.Lock()
-	p := e.s.fleet.interactions[id]
-	e.s.fleet.mu.Unlock()
-	seen := 0
-	e.f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
-		var m map[string]any
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return nil, err
-		}
-		text, _ := m["text"].(string)
-		if m["steer"] == true && cardreceipt.IsAttribution(proto.Item{Role: "user", Kind: proto.KindText, Text: text}) {
-			select {
-			case <-p.resolved:
-				t.Error("hook released before attribution")
-			default:
-			}
-			seen++
-		}
-		return map[string]any{}, nil
-	})
-	t.Cleanup(func() {
-		if seen != 1 {
-			t.Errorf("got %d attribution messages", seen)
-		}
-	})
 }

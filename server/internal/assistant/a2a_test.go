@@ -1348,6 +1348,21 @@ func TestA2AReceiptOutOfRangeDoesNotPanic(t *testing.T) {
 	if err != nil || updated == nil || updated.Events[0].Delivery != a2aDelivered {
 		t.Fatalf("expected Delivery=%q, got %+v (err=%v)", a2aDelivered, updated, err)
 	}
+	for _, state := range []string{a2aInput, a2aComplete} {
+		updated.Events = []a2aEvent{{Seq: 1, Kind: "status", State: a2aAuth, Delivery: a2aSending, DeliveryReason: "old"}}
+		updated.append(a2aEvent{Kind: "status", State: state})
+		if err := s.a2aSave(ctx, st, updated); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.a2aReceipt(ctx, st, created.ID, 1, a2aQueued, "retry"); err != nil {
+			t.Fatal(err)
+		}
+		updated, err = decodeA2A(st.A2AGet(ctx, created.ID))
+		if err != nil || updated.Events[0].Delivery != a2aDiscarded || updated.Events[0].DeliveryReason != "" {
+			t.Fatalf("rollback after %s: %+v %v", state, updated, err)
+		}
+	}
+
 }
 
 func TestA2ALaunchedEmptyEventsDoesNotPanic(t *testing.T) {

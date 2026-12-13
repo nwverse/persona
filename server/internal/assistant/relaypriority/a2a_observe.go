@@ -36,6 +36,7 @@ func a2aInputStart(items []proto.Item, id string) int {
 func a2aBoundary(items []proto.Item, i int, episode bool) bool {
 	item := items[i]
 	if cardreceipt.IsAttribution(item) {
+		// Late receipts are distinguishable only when the engine emits a native turn end or interruption.
 		key, _ := transcript.LastTurnEnd(items[:i])
 		return key != ""
 	}

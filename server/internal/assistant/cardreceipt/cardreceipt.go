@@ -70,6 +70,15 @@ func Deny(lang i18n.Lang, kind, actor, feedback string) string {
 // was not the user. Owner, policy and default outcomes return "" because their native wording already says what
 // happened or the existing denial prefix covers them.
 func Attribution(lang i18n.Lang, kind, actor string) string {
+	msg := decisionText(lang, kind, actor)
+	if kind == KindPlan && msg != "" {
+		return msg + "\n" + i18n.T(lang, "agent-receipts.plan_permission_scope")
+	}
+	return msg
+}
+
+// decisionText also identifies the original single-sentence plan receipts written before the scope reminder.
+func decisionText(lang i18n.Lang, kind, actor string) string {
 	switch actor {
 	case ActorDispatcher, ActorChain, ActorAssistant:
 	default:
@@ -299,7 +308,7 @@ func IsAttribution(item proto.Item) bool {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		for _, actor := range []string{ActorDispatcher, ActorChain, ActorAssistant} {
 			for _, kind := range []string{KindPermission, KindQuestion, KindPlan} {
-				if item.Text == prompts.MessageSourceText(Attribution(lang, kind, actor), src) {
+				if item.Text == prompts.MessageSourceText(decisionText(lang, kind, actor), src) {
 					return true
 				}
 			}

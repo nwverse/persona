@@ -1411,22 +1411,36 @@ func (e *interactionExpectation) attribute() {
 }
 
 func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r proto.Resolution, remember, steer bool) (bool, error) {
-	expected := &interactionExpectation{occurrence: &ix, supervisorDecision: r.Allow != nil || r.Approve != nil}
-	sent := !steer && r.ReceiptMessage != ""
+	resolve := func(beforeRelease func()) error {
+		expected := &interactionExpectation{occurrence: &ix, supervisorDecision: r.Allow != nil || r.Approve != nil, beforeRelease: beforeRelease}
+		return s.resolveAnswerAt(context.Background(), ix.ID, r, remember, nil, nil, expected)
+	}
+	if !steer || r.ReceiptMessage == "" {
+		err := resolve(nil)
+		return err == nil && r.ReceiptMessage != "", err
+	}
+	return s.deliverAttribution(ctx, ix, r.ReceiptMessage, resolve)
+}
+
+// A hook can take the first attempt before release. Local actions and confirmed
+// queued answers have no waiting hook and start delivery after settlement.
+func (s *Service) deliverAttribution(ctx context.Context, ix proto.Interaction, msg string, resolve func(func()) error) (bool, error) {
 	var sendErr error
-	if steer && r.ReceiptMessage != "" {
-		expected.beforeRelease = func() {
-			sendErr = cardreceipt.Steer(ctx, ix, r.ReceiptMessage, func(ctx context.Context, params map[string]any) error {
-				return s.call(ctx, ix.MachineID, DeviceSessionSend, params, nil)
-			})
-			sent = sendErr == nil
+	attempted := false
+	send := func() {
+		attempted = true
+		sendErr = cardreceipt.Steer(ctx, ix, msg, func(ctx context.Context, params map[string]any) error {
+			return s.call(ctx, ix.MachineID, DeviceSessionSend, params, nil)
+		})
+	}
+	if resolve != nil {
+		if err := resolve(send); err != nil {
+			return false, err
 		}
 	}
-	send := expected.beforeRelease
-	if err := s.resolveAnswerAt(context.Background(), ix.ID, r, remember, nil, nil, expected); err != nil {
-		return false, err
+	if !attempted {
+		send()
 	}
-	expected.attribute() // Local and prepared actions have no waiting hook.
 	// A terminal dialog can refuse input until its hook returns. Retry only
 	// explicit non-delivery, never a timeout or an ambiguous send.
 	for _, delay := range []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, time.Second} {
@@ -1440,7 +1454,7 @@ func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r
 	if sendErr != nil {
 		s.logf("card %s: attribution session send failed: %v", ix.ID, sendErr)
 	}
-	return sent, nil
+	return sendErr == nil, nil
 }
 
 // answeredApproval records a supervisor decision; its result reports whether the attribution reached the runtime.
