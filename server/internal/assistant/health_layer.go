@@ -175,7 +175,9 @@ func (s *Service) healthStrengthAtlasView(v Settings) *bool {
 }
 
 func (s *Service) healthStrengthAtlasChanged(ctx context.Context) {
-	s.event(ctx, map[string]any{"type": assistantwire.CapabilityHealthStrength})
+	if s.healthMod != nil {
+		s.healthMod.StrengthAtlasChanged(ctx)
+	}
 }
 
 func (h healthHost) StrengthAtlasEnabled(ctx context.Context) bool {

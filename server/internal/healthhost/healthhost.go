@@ -39,6 +39,8 @@ type Layer interface {
 	CardAction(context.Context, CardAction) (CardResult, error)
 	WorkoutReceived(context.Context, assistantwire.StrengthWorkout) error
 	WorkoutReport(context.Context, string, string) (assistantwire.StrengthReportPrompt, bool, error)
+	// StrengthAtlasChanged refreshes connected strength training pages.
+	StrengthAtlasChanged(context.Context)
 	// Routes registers the module's HTTP routes through handle, in their order.
 	Routes(handle func(pattern string, fn http.HandlerFunc))
 	// Tool runs the health_intake tool; the core has checked that the caller is a Health conversation.

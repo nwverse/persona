@@ -300,6 +300,12 @@ func checkDraftSets(sets []draftSet, exercises []assistantwire.StrengthExercise)
 	}
 	return nil
 }
+
+// StrengthAtlasChanged refreshes the strength pages after the owner changes the trial.
+func (s *Service) StrengthAtlasChanged(ctx context.Context) {
+	s.strengthChanged(ctx)
+}
+
 func (s *Service) strengthChanged(ctx context.Context) {
 	s.event(ctx, map[string]any{"type": "health_strength"})
 }
