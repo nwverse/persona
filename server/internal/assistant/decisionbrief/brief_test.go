@@ -157,3 +157,11 @@ func TestContextRenderingKeepsHistoricalText(t *testing.T) {
 		t.Fatalf("Chinese context = %q", got)
 	}
 }
+
+func TestCheckAskUserRejectsARecommendationThatIsNotAnOptionLabel(t *testing.T) {
+	raw := []byte(`{"prior_decision":"none","new_context":"new facts","questions":[{"recommend":"Yes, with a canary","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	err := CheckAskUser(raw, "owner", "")
+	if err == nil || !strings.Contains(err.Error(), "exact label") {
+		t.Fatalf("error = %v, want an exact-label refusal", err)
+	}
+}

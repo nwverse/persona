@@ -85,9 +85,7 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 	}
 }
 
-// With no Lark bot, a needs_user review leaves its decision on GET /api/v1/todos with everything that answers it: the
-// question, the options with what each leads to, why the owner, the cost of waiting, the background the hub filled in,
-// the default and its time, and the fixed answers.
+// With no Lark bot, a needs_user review leaves its decision on GET /api/v1/todos with everything that answers it: the question, the options with what each leads to, why the owner, the cost of waiting, the background the hub filled in, the default and its time, and the fixed answers.
 func TestDecisionIsOnTheTodoWithoutTheBot(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	ctx := context.Background()
@@ -144,8 +142,7 @@ func TestDecisionIsOnTheTodoWithoutTheBot(t *testing.T) {
 	}
 }
 
-// A to-do that records no message of the owner's is told as started by the assistant on its date, not guessed; with
-// no closeout the work line says where it stands, and with neither nothing does.
+// A to-do that records no message of the owner's is told as started by the assistant on its date, not guessed; with no closeout the work line says where it stands, and with neither nothing does.
 func TestDecisionBackgroundDoesNotGuess(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	ctx := context.Background()
@@ -158,8 +155,7 @@ func TestDecisionBackgroundDoesNotGuess(t *testing.T) {
 	if _, stands := s.decisionBackground(ctx, todoNow(s, todo.ID)); stands != "等灰度方案" {
 		t.Fatalf("stands %q", stands)
 	}
-	// What Persona wrote to the agent, an answer the hub worded for the owner, and anything routed after the task's
-	// first review are not the owner's message that started it.
+	// What Persona wrote to the agent, an answer the hub worded for the owner, and anything routed after the task's first review are not the owner's message that started it.
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
 		t.Fatal(err)
 	}
@@ -194,8 +190,7 @@ func TestDecisionBackgroundDoesNotGuess(t *testing.T) {
 	}
 }
 
-// A task with a brief (#3822) comes from what its brief froze at dispatch: the owner's message and its time, or who
-// started the work when it was not them; what was routed to the task later does not change that.
+// A task with a brief (#3822) comes from what its brief froze at dispatch: the owner's message and its time, or who started the work when it was not them; what was routed to the task later does not change that.
 func TestDecisionBackgroundReadsTheBrief(t *testing.T) {
 	asked := time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
