@@ -180,6 +180,46 @@ func TestCoveredByDoneWakeLanguages(t *testing.T) {
 	}
 }
 
+// TestCoveredByPostgresEndToEnd runs the whole registration → persistence → terminal look-back flow against a real
+// migrated Postgres manager database (the same path the deployed hub uses).
+func TestCoveredByPostgresEndToEnd(t *testing.T) {
+	s, _, source := newSupervisedServiceOn(t, taskRecoveryDatabase(t))
+	s.stopSuperviseTimers()
+	s.stopQuietTimers()
+	enableCoveredByTask(t, s)
+	target := seedCoveringTask(t, s, "Postgres covering task")
+
+	out, err := reviewErr(s, source.ID, map[string]any{
+		"verdict": "parked", "reason": "Remaining landing runs in the other task",
+		"covered_by_todo_id": target.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "covered by task") {
+		t.Fatalf("unexpected cover park answer: %q", out)
+	}
+	if ask := askOf(s, source.ID); ask != nil {
+		t.Fatalf("cover park raised a consent card: %+v", ask)
+	}
+	row, err := s.todoDB().GetTodo(context.Background(), source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.CoveredBy != target.ID {
+		t.Fatalf("postgres covered_by = %q, want %s", row.CoveredBy, target.ID)
+	}
+
+	mustComplete(t, s, target.ID)
+	g, ok := pendingCoveredBy(s, source.ID)
+	if !ok || g.Kind != sigCoveredByDone {
+		t.Fatalf("expected durable covered_by_done wake, ok=%v g=%+v", ok, g)
+	}
+	if n := countPendingCoveredBy(s, source.ID); n != 1 {
+		t.Fatalf("expected one wake, got %d", n)
+	}
+}
+
 func pendingCoveredBy(s *Service, sourceID string) (superviseSignal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
