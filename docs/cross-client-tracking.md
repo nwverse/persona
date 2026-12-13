@@ -72,6 +72,7 @@
 | [cursor-agent-acp-runtime](#cursor-agent-acp-runtime) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 | [collaboration-role-contract](#collaboration-role-contract) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [assistant-direction-mentions](#assistant-direction-mentions) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `experiment` |
+| [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `gap` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -1169,3 +1170,23 @@
 6. **Evidence**:
    - Issues: [#29051](https://github.com/nwverse/persona/issues/29051), [#29064](https://github.com/nwverse/persona/issues/29064), [#29161](https://github.com/nwverse/persona/issues/29161)
    - Paths: `web/src/views/chat/AssistantComposerPanel.tsx`, `web/src/views/chat/MentionDirections.test.tsx`, `apple/Persona/Views/Chat/MentionMenu.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ComposerMentions.kt`, `harmony/entry/src/main/ets/core/MentionMenu.ts`, `harmony/entry/src/main/ets/models/MentionMenuModel.ets`, `harmony/entry/src/main/ets/components/MentionReferences.ets`, `harmony/tests/direction-mentions.test.mjs`
+
+### new-conversation-call
+
+**Title:** Call Persona from the new-conversation screen · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Offer the composer's call button where there is no conversation yet, on the same terms as in a conversation.
+   - On press show Calling at once, open the conversation with an empty prompt and the page's picks, and bind the call to it.
+2. **Impact**: People can start a voice call before typing anything, and the call lands in a listed conversation.
+3. **Rollout**: Uses the existing empty-prompt start. A slow start must not end the call; count any hand-off wait from when the conversation is open.
+4. **Client status**:
+   - **Server** (`shipped`): An empty prompt opens an idle conversation; tests pin it as the call-first start (#31271).
+   - **Web** (`experiment`): The Starter's starter.trailingAction slot and the voice module's dialing hand-off (#31271).
+   - **iOS** (`gap`): StarterComposer passes no voice entry and VoiceAvailability answers noConversation without a session.
+   - **Android** (`gap`): NewChatPage has no call button and voice speaks protocol 1 (#31272, #31058).
+   - **Harmony** (`gap`): The Persona tab offers no call before a main conversation exists (#31273).
+5. **Exit bar**: Every client calls from the new-conversation screen and the call connects in a listed conversation, also when its start takes over 20 seconds.
+6. **Evidence**:
+   - Issues: [#31254](https://github.com/nwverse/persona/issues/31254), [#31271](https://github.com/nwverse/persona/issues/31271), [#31272](https://github.com/nwverse/persona/issues/31272), [#31273](https://github.com/nwverse/persona/issues/31273)
+   - Paths: `server/internal/assistant/start_voice_test.go`, `server/internal/modules/voice/empty_target_test.go`, `web/src/modules/voice/dialing.ts`, `web/src/views/PersonaAssistant.tsx`, `docs/assistant/voice.md`
