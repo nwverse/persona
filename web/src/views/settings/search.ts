@@ -232,6 +232,8 @@ const SHARED_INDEX: SearchGroup[] = [
     ["prompt_runtime_slim", "prompt-runtime-slim"],
     ["prompt_context_dedup", "prompt-context-dedup"],
     ["prompt_worker_slim", "prompt-worker-slim"],
+    ["schedule_conclusion_relay", "schedule-conclusion-relay"],
+    ["schedule_launcher_fallback", "schedule-launcher-fallback"],
   ] as const).map(([key, anchor]): SearchGroup => ({
     tab: "persona",
     group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)),

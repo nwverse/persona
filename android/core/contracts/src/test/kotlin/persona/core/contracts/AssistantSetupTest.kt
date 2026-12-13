@@ -336,13 +336,19 @@ class AssistantSetupTest {
         assertNull(older.promptRuntimeSlim)
         assertNull(older.promptContextDedup)
         assertNull(older.promptWorkerSlim)
+        assertNull(older.scheduleConclusionRelay)
+        assertNull(older.scheduleLauncherFallback)
 
         val modern = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
             put("orchestration_policy", "guided")
             put("prompt_runtime_slim", true)
             put("prompt_context_dedup", false)
             put("prompt_worker_slim", true)
+            put("schedule_conclusion_relay", true)
+            put("schedule_launcher_fallback", true)
         })
+        assertEquals(true, modern.scheduleConclusionRelay)
+        assertEquals(true, modern.scheduleLauncherFallback)
         assertEquals(true, modern.promptRuntimeSlim)
         assertEquals(false, modern.promptContextDedup)
         assertEquals(true, modern.promptWorkerSlim)
@@ -351,6 +357,8 @@ class AssistantSetupTest {
             AssistantConfigUpdate(promptRuntimeSlim = true) to "prompt_runtime_slim",
             AssistantConfigUpdate(promptContextDedup = false) to "prompt_context_dedup",
             AssistantConfigUpdate(promptWorkerSlim = true) to "prompt_worker_slim",
+            AssistantConfigUpdate(scheduleConclusionRelay = true) to "schedule_conclusion_relay",
+            AssistantConfigUpdate(scheduleLauncherFallback = true) to "schedule_launcher_fallback",
         )) {
             val body = JsonCodec.encodeToJsonElement(update).jsonObject
             assertEquals(setOf(key), body.keys)
@@ -364,6 +372,8 @@ class AssistantSetupTest {
         assertEquals(setOf("orchestration_policy", "confirm_autonomous"), policy.keys)
         val empty = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
         assertFalse("prompt_runtime_slim" in empty || "prompt_context_dedup" in empty || "prompt_worker_slim" in empty)
+        assertFalse("schedule_conclusion_relay" in empty)
+        assertFalse("schedule_launcher_fallback" in empty)
     }
 
     @Test fun assistantConfigIgnoresRetiredIntegrationsAndTodosV2FlagsWhileKeepingAttentionPrefs() {
