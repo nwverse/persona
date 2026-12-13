@@ -38,7 +38,7 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 		{"a why_owner that is none of them", func(a map[string]any) { a["why_owner"] = "blocked" }, "why_owner"},
 		{"no reason", func(a map[string]any) { delete(a, "reason") }, "reason (one sentence"},
 		{"the matter only in note", func(a map[string]any) { delete(a, "reason"); a["note"] = "要你选方案" }, "reason (one sentence"},
-		{"no recommend", func(a map[string]any) { delete(a, "recommend") }, "recommend (the option"},
+		{"no recommend", func(a map[string]any) { delete(a, "recommend") }, "recommend (exact option label"},
 		{"no prior decision", func(a map[string]any) { delete(a, "prior_decision") }, "prior_decision"},
 		{"blank prior decision", func(a map[string]any) { a["prior_decision"] = "  \n" }, "prior_decision"},
 		{"no new context", func(a map[string]any) { delete(a, "new_context") }, "new_context"},

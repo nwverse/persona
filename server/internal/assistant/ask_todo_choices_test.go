@@ -154,7 +154,7 @@ func TestExpiredQuestionRejectsStaleInvalidAndReadOnlyAnswers(t *testing.T) {
 	}{
 		{"stale", ix.CreatedAt.Add(time.Second), map[string]any{"option": "Wait"}, http.StatusConflict},
 		{"unknown option", ix.CreatedAt, map[string]any{"option": "Invented choice"}, http.StatusBadRequest},
-		{"missing answer", ix.CreatedAt, map[string]any{}, http.StatusBadRequest},
+		{"missing answer", ix.CreatedAt, map[string]any{"answers": map[string]string{}}, http.StatusBadRequest},
 		{"wrong question", ix.CreatedAt, map[string]any{"answers": map[string]string{"Other question": "Wait"}}, http.StatusBadRequest},
 		{"mixed forms", ix.CreatedAt, map[string]any{"option": "Wait", "answers": map[string]string{ix.Questions[0].Question: "Wait"}}, http.StatusBadRequest},
 	} {
