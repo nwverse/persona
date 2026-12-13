@@ -188,7 +188,7 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 		models: models.New(mh),
 		runCtx: runCtx,
 	}
-	c := New(h)
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine)
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	return c, h, base
@@ -237,7 +237,6 @@ func (h *transientTestHost) SnapshotOld()                                 {}
 func (h *transientTestHost) PublishSessions(string)                       {}
 func (h *transientTestHost) NoteReportTurn(string)                        {}
 func (h *transientTestHost) NoteAsked(string)                             {}
-func (h *transientTestHost) PageStatusChanged(string)                     {}
 func (h *transientTestHost) ClearConversationOriginDevice(string)         {}
 func (h *transientTestHost) DirectionClearInProgress(context.Context, string, string) bool {
 	return false

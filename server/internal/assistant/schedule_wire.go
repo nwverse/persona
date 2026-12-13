@@ -8,14 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -36,7 +34,7 @@ func (s *Service) schedule() *schedule.Component {
 	if c := s.backgroundComponents.schedule.Load(); c != nil {
 		return c
 	}
-	c := schedule.NewWithBriefing(scheduleHost{s, s, s, s, s}, scheduleBriefing{s})
+	c := schedule.NewWithFeatures(scheduleHost{s, s, s, s, s}, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine)
 	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
 	c.SetFleetAutonomy(
 		func(ctx context.Context, callerMachine, callerSession, targetMachine string) bool {
@@ -73,10 +71,6 @@ func (h scheduleHost) ArmFanoutWake(w schedule.DelayedWait, persisted bool) {
 	h.s.armFanoutWake(w, persisted)
 }
 
-func (h scheduleHost) ArmPageRoutine(ctx context.Context, id string, routineID string, now time.Time) {
-	h.s.pageRoutine().Arm(ctx, id, routineID, now)
-}
-
 func (h scheduleHost) ArmReceiptRecheck(w schedule.DelayedWait, persisted bool) {
 	h.s.armReceiptRecheck(w, persisted)
 }
@@ -86,10 +80,6 @@ func (h scheduleHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Reso
 		return r, nil
 	}
 	return h.s.ask(ctx, ix)
-}
-
-func (h scheduleHost) CleanOrphanPageRoutines(ctx context.Context) {
-	h.s.pageRoutine().CleanOrphans(ctx)
 }
 
 func (h scheduleHost) ClearConversationOriginDevice(sid string) {
@@ -150,10 +140,6 @@ func (h scheduleHost) IsInboxModelCall(ctx context.Context, machine string, sess
 
 func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool {
 	return h.s.notifyGate().IsInternalScheduleCaller(ctx, machine, session)
-}
-
-func (h scheduleHost) IsPageRoutineSession(ctx context.Context, session string) bool {
-	return h.s.pageRoutine().IsSession(ctx, session)
 }
 
 func (h scheduleHost) IsStopping() bool { return h.s.isStopping() }
@@ -229,31 +215,11 @@ func (h scheduleHost) OwnerHold(now time.Time) func(schedule.Task, time.Time) ti
 	return func(task schedule.Task, due time.Time) time.Duration { return runHold(present, task, due, now) }
 }
 
-func (h scheduleHost) PageContentChanged(id string) { h.s.pageContentChanged(id) }
-
-func (h scheduleHost) PageRoutineTask(ctx context.Context, id string) (schedule.Task, bool) {
-	return h.s.pageRoutine().Task(ctx, id)
-}
-
-func (h scheduleHost) PageRoutineUnbound(ctx context.Context, routineID string) {
-	h.s.pageRoutine().Unbound(ctx, routineID)
-}
-
-func (h scheduleHost) PageStatusChanged(id string) { h.s.pageStatusChanged(id) }
-
-func (h scheduleHost) PreparePageRoutineRun(ctx context.Context, t schedule.Task) (string, error) {
-	return h.s.pageRoutine().PrepareRun(ctx, t)
-}
-
 func (h scheduleHost) PrepareSpace(ctx context.Context, machine string, space string) (string, error) {
 	return h.s.prepareSpace(ctx, machine, space)
 }
 
 func (h scheduleHost) PublishSessions(machine string) { h.s.publishSessions(machine) }
-
-func (h scheduleHost) PushRoutine(ctx context.Context, src string, n Notification, taskID string, taskTitle string, runID string, runStatus assistantwire.NotificationRunStatus, space string, spaceKnown bool) error {
-	return h.s.pushRoutine(ctx, src, n, taskID, taskTitle, runID, runStatus, space, spaceKnown)
-}
 
 func (h scheduleHost) QuietRow(c proto.Session) func(proto.Session) bool { return h.s.quietRow(c) }
 
@@ -269,19 +235,9 @@ func (h scheduleHost) RedactedNotice(ctx context.Context, l i18n.Lang, space str
 	return h.s.redactedNotice(ctx, l, space)
 }
 
-func (h scheduleHost) RedrawPageOffer(ctx context.Context, p *db.AssistantPageRow, v *wire.View) {
-	h.s.viewsComp().RedrawPageOffer(ctx, p, v)
-}
-
 func (h scheduleHost) RetargetFormerMainTask(ctx context.Context, t *schedule.Task, run *schedule.ScheduleRun) {
 	h.s.retargetFormerMainTask(ctx, t, run)
 }
-
-func (h scheduleHost) RoutinePage(ctx context.Context, machine string, self string, id string) (schedule.RoutinePages, *db.AssistantPageRow, string, error) {
-	return h.s.routinePage(ctx, machine, self, id)
-}
-
-func (h scheduleHost) RoutinePages() (schedule.RoutinePages, bool) { return h.s.routinePages() }
 
 func (h scheduleHost) RunRetry() time.Duration { return h.s.runRetry }
 
@@ -413,7 +369,6 @@ func (scheduleHost) NewGuestSessionID() string                     { return newG
 func (scheduleHost) NextFanoutSlot(actual map[string]time.Time, waits []schedule.DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
 	return nextFanoutSlot(actual, waits, sender, excludeID, beforeAt, now)
 }
-func (scheduleHost) PageWriteError(err error) error { return views.PageWriteError(err) }
 func (scheduleHost) ProviderRecoveryAt(raw, decorated proto.Session, text string, anchor, now time.Time) (time.Time, bool) {
 	return providerRecoveryAt(raw, decorated, text, anchor, now)
 }
@@ -674,28 +629,6 @@ func (s *Service) spaceTracked(ctx context.Context, space string) bool {
 func (s *Service) exitRedact(ctx context.Context, text, sid, space string) bool {
 	return s.exitPolicy(ctx, text, sid, space).Redact
 }
-
-// routinePages is the page store, as the scheduling tool uses it.
-func (s *Service) routinePages() (schedule.RoutinePages, bool) {
-	st, ok := s.viewsComp().PageStore()
-	return st, ok
-}
-
-// routinePage is page id, which conversation self on machine may give a routine (WritablePage), the store that holds
-// it, and who the page's data grant names for that conversation (views.PageConversationGranter).
-func (s *Service) routinePage(ctx context.Context, machine, self, id string) (schedule.RoutinePages, *db.AssistantPageRow, string, error) {
-	c, err := s.viewsComp().PageCallerOf(ctx, machine, self, false)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	st, _ := s.viewsComp().PageStore()
-	p, err := s.viewsComp().WritablePage(ctx, st, c, id)
-	return st, p, views.PageConversationGranter(c), err
-}
-
-// pageStatusChanged and pageContentChanged tell the apps that page id's routine status or content changed.
-func (s *Service) pageStatusChanged(id string)  { s.viewsComp().PageChanged(id, views.PageStatus) }
-func (s *Service) pageContentChanged(id string) { s.viewsComp().PageChanged(id, views.PageContent) }
 
 // humanSentHas and humanSentFirst: a person sent this line of session (humanSends.has, humanSends.hasFirst).
 func (s *Service) humanSentHas(session, id, text string, picture bool, line string) bool {

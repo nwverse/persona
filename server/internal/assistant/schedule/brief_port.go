@@ -24,10 +24,6 @@ type Briefing interface {
 	Fallback(ctx context.Context, run ScheduleRun, task Task, device assistantwire.Device)
 }
 
-func NewWithBriefing(host Host, briefing Briefing) *Component {
-	return &Component{host: host, briefing: briefing}
-}
-
 func (c *Component) prepareRoutineFacts(ctx context.Context, task *Task, at time.Time, skip func() bool) bool {
 	return c.briefing != nil && task.isBriefing() && c.briefing.Prepare(ctx, task, at, skip)
 }

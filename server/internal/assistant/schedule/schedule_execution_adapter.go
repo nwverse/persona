@@ -76,7 +76,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		t.Report = false
 		t.Facts = false
 		t.TodoID = ""
-		header, skipErr := c.host.PreparePageRoutineRun(ctx, t)
+		header, skipErr := c.pages.PrepareRun(ctx, t)
 		if skipErr != nil {
 			run.ConditionSkipped = true
 			return taskAttemptResult{err: c.SkipRun(run, skipErr), handled: true}
