@@ -26,7 +26,7 @@ import (
 )
 
 type devicesCacheHub struct {
-	*fakeHub
+	Hub
 	reads atomic.Int32
 	list  func(read int32) (json.RawMessage, error)
 }
@@ -38,12 +38,12 @@ func (h *devicesCacheHub) DeviceCall(ctx context.Context, p DeviceCall) (json.Ra
 			return h.list(read)
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 func newDevicesCacheService(t *testing.T) (*Service, *devicesCacheHub) {
 	t.Helper()
-	h := &devicesCacheHub{fakeHub: newFakeHub()}
+	h := &devicesCacheHub{Hub: newFakeHub()}
 	s := New(Options{Hub: h, Logf: testLogf(t)})
 	freezeDeviceListCache(s)
 	return s, h
@@ -102,7 +102,7 @@ func TestDevicesListCacheFleetChanges(t *testing.T) {
 
 func TestDevicesListCacheRedeploy(t *testing.T) {
 	s, h := newDevicesCacheService(t)
-	h.devices = []Device{{ID: "server", Name: "computer", Online: true, Reachable: true}}
+	h.Hub.(*fakeHub).devices = []Device{{ID: "server", Name: "computer", Online: true, Reachable: true}}
 	d := &machineRedeployDevices{fleetDevs: newFleetDevs(), results: make(map[string]error)}
 	s.devs = d
 	ctx := t.Context()
@@ -118,9 +118,9 @@ func TestDevicesListCacheRedeploy(t *testing.T) {
 	if _, err := s.toolMachineRedeploy(ctx, "other", json.RawMessage(`{"machine":"server"}`)); err == nil {
 		t.Fatal("redeploy should fail")
 	}
-	h.mu.Lock()
-	h.devices[0].Version = "new"
-	h.mu.Unlock()
+	h.Hub.(*fakeHub).mu.Lock()
+	h.Hub.(*fakeHub).devices[0].Version = "new"
+	h.Hub.(*fakeHub).mu.Unlock()
 	version("")
 	delete(d.results, "server")
 	if _, err := s.toolMachineRedeploy(ctx, "other", json.RawMessage(`{"machine":"server"}`)); err != nil {
@@ -295,10 +295,10 @@ func TestDevicesListCacheTaskViewMemo(t *testing.T) {
 
 func TestDevicesListCacheAssistantView(t *testing.T) {
 	s, h := newDevicesCacheService(t)
-	h.withMachine()
-	h.devices = []Device{{ID: "server", Name: "local", Online: true}, {ID: "other", Name: "remote", Online: true}}
-	h.sessions["server"] = []proto.Session{{SessionID: "local-chat", MachineID: "server", Assistant: true}}
-	h.sessions["other"] = []proto.Session{{SessionID: "remote-chat", MachineID: "other", Assistant: true}}
+	h.Hub.(*fakeHub).withMachine()
+	h.Hub.(*fakeHub).devices = []Device{{ID: "server", Name: "local", Online: true}, {ID: "other", Name: "remote", Online: true}}
+	h.Hub.(*fakeHub).sessions["server"] = []proto.Session{{SessionID: "local-chat", MachineID: "server", Assistant: true}}
+	h.Hub.(*fakeHub).sessions["other"] = []proto.Session{{SessionID: "remote-chat", MachineID: "other", Assistant: true}}
 
 	w := serve(s, http.MethodGet, "/api/v1/assistant", "")
 	var view assistantView
@@ -330,10 +330,10 @@ func TestDevicesListCacheReadRoutes(t *testing.T) {
 		t.Run(route.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, h := newDevicesCacheService(t)
-				h.withMachine()
-				h.devices = []Device{{ID: "server", Name: "host-a", Online: true, Reachable: true, Version: "old"}}
-				h.launcherList = []proto.Launcher{{Name: "claude"}}
-				h.agentModels = map[string][]proto.AgentModel{"claude": {{ID: "example-model", Name: "Example Model"}}}
+				h.Hub.(*fakeHub).withMachine()
+				h.Hub.(*fakeHub).devices = []Device{{ID: "server", Name: "host-a", Online: true, Reachable: true, Version: "old"}}
+				h.Hub.(*fakeHub).launcherList = []proto.Launcher{{Name: "claude"}}
+				h.Hub.(*fakeHub).agentModels = map[string][]proto.AgentModel{"claude": {{ID: "example-model", Name: "Example Model"}}}
 				check := func(w *httptest.ResponseRecorder) {
 					t.Helper()
 					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), route.want) {
@@ -341,15 +341,15 @@ func TestDevicesListCacheReadRoutes(t *testing.T) {
 					}
 				}
 				if route.name == "launchers" {
-					h.devices[0].ExternalInventory = true
-					h.devices = append(h.devices, Device{ID: "other", Online: true, ExternalInventory: true})
-					h.sessions["other"] = nil
+					h.Hub.(*fakeHub).devices[0].ExternalInventory = true
+					h.Hub.(*fakeHub).devices = append(h.Hub.(*fakeHub).devices, Device{ID: "other", Online: true, ExternalInventory: true})
+					h.Hub.(*fakeHub).sessions["other"] = nil
 					check(serve(s, http.MethodGet, route.path, ""))
 					synctest.Wait()
 					gate := make(chan struct{})
 					h.list = func(int32) (json.RawMessage, error) {
 						<-gate
-						return json.Marshal(devicesListReply{Devices: h.devices})
+						return json.Marshal(devicesListReply{Devices: h.Hub.(*fakeHub).devices})
 					}
 					done := make(chan *httptest.ResponseRecorder, 1)
 					go func() { done <- serve(s, http.MethodGet, route.path, "") }()
@@ -364,7 +364,7 @@ func TestDevicesListCacheReadRoutes(t *testing.T) {
 					return
 				}
 				requireCachedDevice(t, s, withCachedDevices(t.Context()), "host-a", true)
-				h.devices[0].Name = "host-b"
+				h.Hub.(*fakeHub).devices[0].Name = "host-b"
 				check(serve(s, http.MethodGet, route.path, ""))
 				if reads := h.reads.Load(); (reads > 1) != route.live {
 					t.Fatalf("devices.list calls = %d including warm-up; want live read = %v", reads, route.live)
@@ -385,8 +385,8 @@ func TestDevicesListCacheItemsRelay(t *testing.T) {
 	} {
 		t.Run(variant.name, func(t *testing.T) {
 			s, h := newDevicesCacheService(t)
-			h.withMachine()
-			h.sessions["server"] = []proto.Session{{SessionID: "main-chat", Assistant: true, Rev: 1}}
+			h.Hub.(*fakeHub).withMachine()
+			h.Hub.(*fakeHub).sessions["server"] = []proto.Session{{SessionID: "main-chat", Assistant: true, Rev: 1}}
 			st := newMemHistoryStore()
 			s.setStore(func() Store { return st })
 			if variant.history != "h1" {
@@ -429,9 +429,9 @@ func TestDevicesListCacheItemsRelay(t *testing.T) {
 
 func TestDevicesListCacheProfileWriteReadsLive(t *testing.T) {
 	s, h := newDevicesCacheService(t)
-	h.devices = []Device{{ID: "server", Name: "host-a", Online: true, Reachable: true}}
+	h.Hub.(*fakeHub).devices = []Device{{ID: "server", Name: "host-a", Online: true, Reachable: true}}
 	requireCachedDevice(t, s, withCachedDevices(t.Context()), "host-a", true)
-	h.devices = []Device{}
+	h.Hub.(*fakeHub).devices = []Device{}
 	w := serve(s, http.MethodPut, "/api/v1/assistant", `{"machine_id":"server"}`)
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "unknown machine") {
 		t.Fatalf("settings write = %d %s; want unknown machine", w.Code, w.Body)
@@ -443,11 +443,11 @@ func TestDevicesListCacheProfileWriteReadsLive(t *testing.T) {
 
 func TestDevicesListCacheProviderModelsSelectsLiveMachine(t *testing.T) {
 	s, h := newDevicesCacheService(t)
-	h.withMachine()
-	h.sessions["other"] = nil
-	h.launcherList = []proto.Launcher{{Name: "claude"}}
+	h.Hub.(*fakeHub).withMachine()
+	h.Hub.(*fakeHub).sessions["other"] = nil
+	h.Hub.(*fakeHub).launcherList = []proto.Launcher{{Name: "claude"}}
 	for i, machine := range []string{"server", "other"} {
-		h.devices = []Device{{ID: machine, Online: true}}
+		h.Hub.(*fakeHub).devices = []Device{{ID: machine, Online: true}}
 		w := serve(s, http.MethodGet, "/api/v1/model-config/providers/launcher.claude/models?machine=server", "")
 		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"machine":"`+machine+`"`) {
 			t.Fatalf("provider models = %d %s; want machine %q", w.Code, w.Body, machine)
