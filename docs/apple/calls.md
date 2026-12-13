@@ -462,19 +462,41 @@ no Live Activity for calls: the Dynamic Island is the system's call.
    conversation with its recent lines; its `start` frame carries `"surface":"call"`.
 
 **From the new-conversation page** (#31254, `PersonaCalls.callOpening`, docs/assistant/voice.md 6.14): there is no
-conversation yet (a new one, or the main page before there is a main conversation), so the call opens one. Step 1 as
-above (a call already on is shown instead); then, before anything is opened, the hub's voice extension
-(`VoiceSupport.extensionAvailability`, the same notes and speech setup steps) and the microphone, so a call that
-cannot be placed leaves no empty conversation; then the page opens the conversation (`StarterCall.open`: the start a
-typed first message makes, with the page's launcher, model, mode and effort, `main` on the main page before there is a
-main conversation and the durable start, but an empty first message, `APIClient.openConversation`), lists it at once
-and moves to it (`show`, unless the page was left meanwhile), and the call goes on from step 3 with that conversation
-as its own. A start that fails refuses the call with "Couldn’t open the conversation" and the hub's words
-(`VoiceUnavailableNote.notOpened`); a coded refusal also leaves the page's failure card. Hung up while it opens, the
-conversation the hub opened anyway stays (empty, untitled and listed, as the web's) and nothing calls it. The iPad's
-phone icon there is the voice chat in the app (`StarterDialer`): "Calling <name>…" takes the composer's place at once
-(`VoiceDialingBar`, "Still opening the conversation…" after 8 s, Hang Up), then the same checks and start, and the
-voice chat starts in the conversation, whose bar takes over; a call or voice chat already on is said to end first.
+conversation yet (a new one, or the main page before there is a main conversation), so the call opens one. The phone
+icon shows there only where the hub's voice extension takes a call, nothing holds the page (a start under way, an
+offline assistant) and there is no setup gate (Send would go to what is missing first). A voice chat in the app that is
+on refuses the tap at once on either device ("On a call with <name> · End it first, then call again.",
+`VoiceUnavailableNote.liveCallFirst`); a call to Persona that is on shows its screen, as in step 1. Then:
+
+- **Before anything is opened**: the hub's voice extension (`VoiceSupport.extensionAvailability`, the same notes and
+  speech setup steps), the microphone, an urgent call and a recording, so a call that cannot be placed leaves no empty
+  conversation.
+- **One start at a time** (`AssistantStarts`, per hub): the call's start and a typed first message both open a
+  conversation, and on the main page before there is one both would open the main one, which the hub hands everything
+  the old main conversation held. Whichever starts first holds the page's start until its request settles, also after
+  a hang-up, since the hub may still open it: the composer, the suggestions, Resend and the phone icon wait, and a second
+  start is refused ("A conversation is already starting here").
+- **The start**: the page opens the conversation (`StarterCall.persona`: the start a typed first message makes, with
+  the page's launcher, model, mode and effort, `main` on the main page before there is a main conversation and the
+  durable start, but an empty first message, `APIClient.openConversation`) on the route the call resolved, and lists it
+  at once. Meanwhile the call screen says "Opening the conversation…" under the name, then "Still opening the
+  conversation…" after 8 s (`StarterCall.slowAfter`). The durable start tries again through a gap only while the call
+  is on; past `StarterCall.limit` (2 minutes) the request is given up and the call ends with "The computer that runs the
+  assistant didn't respond in time". A start that fails refuses the call with "Couldn’t open the conversation" and the
+  hub's words (`VoiceUnavailableNote.notOpened`); a coded refusal also leaves the page's failure card.
+- **Then** the page moves to the conversation (`show`: only while it still shows its new conversation at its root),
+  and the call goes on from step 4 with that conversation as its own, on the voice extension checked before it opened.
+  The call screen shows the assistant's look and name alone: a conversation just opened has no title of its own yet.
+- **Hung up, or past the limit**, while it opens: no further try; a conversation the hub opened anyway stays (empty,
+  untitled and listed, as the web's) and nothing calls it; a main start that already reached the hub may still become
+  the main conversation, which the page then shows as any main conversation.
+
+The iPad's phone icon there is the voice chat in the app (`StarterDialer`): "Calling <name>…" takes the composer's place
+at once (`VoiceDialingBar`, "Still opening the conversation…" after 8 s, Hang Up), then the same checks, one start at a
+time, limit and start, and the voice chat starts in the conversation, whose bar takes over, only if the page did move
+there. Hang Up, or the page no longer showing its new conversation (another conversation, a pushed page:
+`ConversationVoice.leaveStarter`), gives the call up and starts nothing. Each window's page has its own row and alert
+(`StarterCall.page`).
 
 The urgent call sets the same category as it rings (`PersonaCalls.prepareAudio`), unless a call to Persona has set it
 already (one still being placed has not), or an in-app voice chat is on: its loudspeaker stays while the call rings, and
@@ -690,10 +712,15 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   elsewhere, the call's kind carrying its key and its voice bound to it, the fixed handle and the redial to the main
   conversation, a refused Start falling back with its line, the conversation on the pages and whose it is with another
   assistant's conversation open, the voice chat's bar, End and Call while the old call dials or is held without its
-  audio), `StarterCallTests` (#31254: the new-conversation page's phone icon only where the hub's voice extension is
-  usable; the call-first start's request; "Calling…" before the conversation opens, the call placed to the conversation
-  it opened and the page moved there; nothing opened when the extension or the microphone refuses; a failed start's note;
-  a hang-up while it opens; the iPad's "Calling…" row, its slow line, Hang Up and its refusals), `VoiceCallsTests` (the voice chat surviving the background and leaving its page, the bar staying until its
+  audio), `StarterCallTests` (#31254, on the page's real start, an `AppModel` on a `FakeHub`, the real voice probe and,
+  for the iPad, a real `VoiceCalls` start on a fake socket: the icon's rule and the composer as drawn (none for Health or
+  a space, during a start or behind the setup gate); the call-first start's request, listing and failure card; the page
+  moving only while it shows the starter; one `main: true` start while a call's start is in flight, a typed start, a
+  second call and the hang-up included; retries stopping on a hang-up; the time limit; the iPhone's "Opening…" and
+  "Still opening…" lines, the call placed to the conversation it opened, nothing opened when the extension or the
+  microphone refuses, a failed start's note and card, the limit and a hang-up; the iPad's row, its slow line, the voice
+  chat bound to the opened conversation, nothing started when the page was left or the call hung up, and nothing opened
+  when the hub, the microphone or a call that is on refuses), `VoiceCallsTests` (the voice chat surviving the background and leaving its page, the bar staying until its
   page shows, the interruption's pause and resume, new rates during the pause, the idle rule in the background going by
   the voice connection), `CallScreenTests` (no voice or call rows in +; the long texts: whole for VoiceOver, the
   reason's line never cut, the name and the line between Minimize and the controls on a large and a short phone at the

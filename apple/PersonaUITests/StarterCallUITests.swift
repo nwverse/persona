@@ -79,6 +79,9 @@ final class StarterCallUITests: XCTestCase {
             let line = element(app, "call-state")
             XCTAssertTrue(line.waitForExistence(timeout: 3), "no call line\n\(app.debugDescription)")
             XCTAssertEqual(line.label, "正在呼叫…", "the call screen says Calling… while the conversation opens") // i18n-ignore: the zh-Hans line
+            let opening = element(app, "call-detail")
+            XCTAssertTrue(opening.waitForExistence(timeout: 3), "no line under the name while the conversation opens\n\(app.debugDescription)")
+            XCTAssertTrue(opening.label.contains("打开对话"), "the line says the conversation is opening: \(opening.label)") // i18n-ignore: the zh-Hans line
         } else {
             XCTAssertTrue(element(app, "voice-dialing").waitForExistence(timeout: 3), "no Calling… row at once\n\(app.debugDescription)")
             XCTAssertTrue(element(app, "voice-dialing-hang-up").exists)

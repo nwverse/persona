@@ -1,56 +1,116 @@
 import Foundation
 import PersonaWire
+import SwiftUI
 import Testing
 import UIKit
 @testable import Persona
 
-/// The new-conversation page's call (#31254, docs/assistant/voice.md 6.14): where there is no conversation yet, the
-/// composer's phone icon shows wherever the hub's voice extension takes a call; its tap says "Calling…" at once, asks the
-/// hub's side and the microphone before anything is opened, opens the conversation with an empty first message (the
-/// call-first start, with the page's picks and the main flag), moves the page to it and calls it there. The iPhone's is
-/// a system call (`PersonaCalls.callOpening`), the iPad's the voice chat in the app (`StarterDialer`).
+/// The new-conversation page's call (#31254, docs/assistant/voice.md 6.14). The phone icon shows on Persona's new
+/// conversation wherever the hub's voice extension takes a call and nothing holds the page; its tap says "Calling…" at
+/// once, asks the hub's side, the microphone and what is on before anything is opened, opens the conversation through
+/// the page's own start with an empty first message (one start at a time, typed or a call's: `AssistantStarts`), moves
+/// the page to it and calls it there. The iPhone's is a system call (`PersonaCalls.callOpening`), the iPad's the voice
+/// chat in the app (`StarterDialer`). These drive the page's real start (`StarterCall.persona`, an `AppModel` on a
+/// `FakeHub`), the real voice probe, and for the iPad a real `VoiceCalls` start on a fake socket.
 @MainActor @Suite(.serialized, .timeLimit(.minutes(1)))
 struct StarterCallTests {
-    nonisolated private static let voiceRunning = #"{"extensions":[{"id":"voice","name":"Voice","kind":"voice","status":"running"}]}"#
-    nonisolated private static let voiceWaiting = #"{"extensions":[{"id":"voice","name":"Voice","kind":"voice","status":"needs_setup","needs_setup":["The realtime service's address and key"]}]}"#
-    nonisolated private static let noVoice = #"{"extensions":[]}"#
-    nonisolated private static let protocol2 = #"{"protocol":2,"features":["target","runs"]}"#
-    nonisolated private static let opened = #"{"session":{"machine_id":"m1","session_id":"new-call-1","status":"idle","state":"idle","assistant":true}}"#
+    nonisolated static let voiceRunning = #"{"extensions":[{"id":"voice","name":"Voice","kind":"voice","status":"running"}]}"#
+    nonisolated static let voiceWaiting = #"{"extensions":[{"id":"voice","name":"Voice","kind":"voice","status":"needs_setup","needs_setup":["The realtime service's address and key"]}]}"#
+    nonisolated static let noVoice = #"{"extensions":[]}"#
+    nonisolated static let protocol2 = #"{"protocol":2,"features":["target","runs"]}"#
+    nonisolated static let opened = #"{"session":{"machine_id":"m1","session_id":"new-call-1","status":"idle","state":"idle","assistant":true}}"#
+    static let conversations = "/api/v1/assistant/conversations"
 
-    /// A hub with `extensions`, its voice extension's /info (nil: none), and the call-first start answered by `start`.
-    private func hub(extensions: String = Self.voiceRunning, info: String? = Self.protocol2,
-                     start: FakeHub.Route? = nil) -> FakeHub {
-        let fake = FakeHub()
-        fake.on("GET", "/api/v1/extensions", json: extensions)
-        if let info { fake.on("GET", "/api/v1/extensions/voice/info", json: info) }
-        fake.on("POST", "/api/v1/assistant/conversations", start ?? { _ in Data(Self.opened.utf8) })
-        return fake
+    /// Lets a held request go, or keeps it until its task is cancelled.
+    @MainActor final class Gate {
+        var open = false
+        var arrived = 0
+        /// The call is still on (a hang-up sets it false).
+        var live = true
     }
 
-    private func client(_ fake: FakeHub, group: String) -> APIClient {
-        var api = fake.client
-        api.extensionsAPI = true
-        api.group = group
-        return api
-    }
+    /// Persona's page on a fake hub: an `AppModel` showing it (with or without a main conversation), the voice
+    /// extension's answers, and the call-first start answered at once, held by `gate`, or refused.
+    @MainActor final class Page {
+        let hub = FakeHub()
+        let model: AppModel
+        let api: APIClient
+        let gate = Gate()
+        var onPage = true
+        var group: String { api.group }
 
-    private func body(_ request: LocalRequest?) -> [String: Any] {
-        guard let data = request?.body, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
-        return json
-    }
+        init(main: Bool = false, extensions: String = StarterCallTests.voiceRunning, info: String? = StarterCallTests.protocol2,
+             held: Bool = false, start: FakeHub.Route? = nil) throws {
+            model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "starter-call-" + UUID().uuidString))
+            model.forgetRestoredForTests()
+            model.linkHooksForTests = (transport: try #require(hub.client.transport), socket: { SyncSocket() })
+            model.connectOnly(.demo)
+            var client = hub.client
+            client.extensionsAPI = true
+            api = client
+            model.apiForTests = client
+            let state = main ? #"{"machine_id":"m1","launcher":"claude","cwd":"/tmp","conversations":[],"main":"main-1"}"#
+                             : #"{"machine_id":"m1","launcher":"claude","cwd":"/tmp","conversations":[]}"#
+            model.assistantSettingsSaved(try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(state.utf8)))
+            hub.on("GET", "/api/v1/assistant", json: state)
+            hub.on("GET", "/api/v1/extensions", json: extensions)
+            if let info { hub.on("GET", "/api/v1/extensions/voice/info", json: info) }
+            if let start {
+                hub.on("POST", StarterCallTests.conversations, start)
+            } else if held {
+                let gate = gate
+                hub.onAsync("POST", StarterCallTests.conversations) { _ in
+                    gate.arrived += 1
+                    while !gate.open { try await Task.sleep(for: .milliseconds(5)) }
+                    return Data(StarterCallTests.opened.utf8)
+                }
+            } else {
+                hub.on("POST", StarterCallTests.conversations, json: StarterCallTests.opened)
+            }
+            VoiceSupport.shared.forget(group: client.group)
+        }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while !condition(), ContinuousClock.now < deadline { await Task.yield() }
-        try #require(condition())
+        /// The page's call, as `AssistantView` makes it: the page's picks (a launcher here), its page check.
+        func starter(limit: Duration = StarterCall.defaultLimit) -> StarterCall {
+            var call = StarterCall.persona(model: model, group: group, page: UUID(),
+                                           choice: { _, main in .init(launcher: "claude", model: nil, effort: nil, permissionMode: nil, main: main) },
+                                           onPage: { [unowned self] in self.onPage })
+            call.limit = limit
+            return call
+        }
+
+        var posts: [[String: Any]] {
+            hub.sent("POST", StarterCallTests.conversations).map {
+                (try? JSONSerialization.jsonObject(with: $0.body ?? Data()) as? [String: Any]) ?? [:]
+            }
+        }
+
+        var key: SessionKey { SessionKey(group: group, machineID: "m1", sessionID: "new-call-1") }
+
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while !condition(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+            try #require(condition())
+        }
+
+        func done() { VoiceSupport.shared.forget(group: group) }
     }
 
     // MARK: The phone icon
 
-    /// The icon shows on the new-conversation page only where the hub's voice extension takes a call: one that runs,
-    /// speaks protocol 2 and is set up. No voice extension, one not set up, an older one, a device that may only answer,
-    /// and a hub not asked yet: none. A conversation's page without a conversation still offers none.
-    @Test func theIconShowsWhereTheHubTakesACall() async {
+    /// The composer's rule: a call only from a page that passes one (Persona's new conversation), with nothing holding
+    /// the page, no setup gate (Send would go to what is missing first), and a hub that takes a call.
+    @Test func theIconsRule() {
+        #expect(StarterComposer.offersCall(call: true, disabled: false, gated: false, hubTakesCall: true))
+        #expect(!StarterComposer.offersCall(call: false, disabled: false, gated: false, hubTakesCall: true), "Health's, a space's")
+        #expect(!StarterComposer.offersCall(call: true, disabled: true, gated: false, hubTakesCall: true), "a start under way, an offline assistant")
+        #expect(!StarterComposer.offersCall(call: true, disabled: false, gated: true, hubTakesCall: true), "the setup gate")
+        #expect(!StarterComposer.offersCall(call: true, disabled: false, gated: false, hubTakesCall: false), "no usable voice extension")
+    }
+
+    /// The hub's side: the icon only where the voice extension runs, speaks protocol 2 and is set up, and the device may
+    /// call. A page with no conversation that opens none still offers no call.
+    @Test func theIconShowsWhereTheHubTakesACall() async throws {
         let cases: [(String, String?, Bool, String)] = [
             (Self.voiceRunning, Self.protocol2, true, "usable"),
             (Self.noVoice, nil, false, "no voice extension"),
@@ -58,262 +118,403 @@ struct StarterCallTests {
             (Self.voiceRunning, #"{"protocol":1}"#, false, "protocol 1"),
         ]
         for (extensions, info, offered, why) in cases {
-            let group = "g-starter-icon-" + UUID().uuidString
-            await VoiceSupport.shared.refresh(group: group, api: client(hub(extensions: extensions, info: info), group: group), platform: .phone)
-            #expect(ConversationVoiceState.shared.offersStarterCall(group: group) == offered, "\(why)")
-            #expect(VoiceSupport.shared.availability(for: nil, group: group) == .noConversation,
-                    "without `opens` a page with no conversation offers none (\(why))")
-            VoiceSupport.shared.forget(group: group)
+            let page = try Page(extensions: extensions, info: info)
+            await VoiceSupport.shared.refresh(group: page.group, api: page.api, platform: .phone)
+            #expect(ConversationVoiceState.shared.offersStarterCall(group: page.group) == offered, "\(why)")
+            #expect(VoiceSupport.shared.availability(for: nil, group: page.group) == .noConversation, "without `opens` (\(why))")
+            page.done()
         }
-        let limited = FakeHub()
-        limited.on("GET", "/api/v1/extensions", json: Self.voiceRunning)
-        limited.on("GET", "/api/v1/extensions/voice/info") { _ in throw APIError(status: 403, message: "forbidden") }
-        let group = "g-starter-limited-" + UUID().uuidString
-        await VoiceSupport.shared.refresh(group: group, api: client(limited, group: group), platform: .phone)
-        #expect(!ConversationVoiceState.shared.offersStarterCall(group: group), "a device that may only answer")
-        VoiceSupport.shared.forget(group: group)
-        #expect(!ConversationVoiceState.shared.offersStarterCall(group: "g-never-asked-" + UUID().uuidString), "not known yet")
+        let limited = try Page(start: nil)
+        limited.hub.on("GET", "/api/v1/extensions/voice/info") { _ in throw APIError(status: 403, message: "forbidden") }
+        await VoiceSupport.shared.refresh(group: limited.group, api: limited.api, platform: .phone)
+        #expect(!ConversationVoiceState.shared.offersStarterCall(group: limited.group), "a device that may only answer")
+        limited.done()
     }
 
-    /// What the icon says to VoiceOver: a call to the assistant on the iPhone, the voice chat in the app elsewhere.
-    @Test func theIconsLabel() {
-        let label = ConversationVoiceState.shared.starterIconLabel(group: "g")
-        if PersonaCalls.shared.ownerCall?.phase.isLive == true { return }
-        #expect(label == (VoiceEntry.placesSystemCall ? String(localized: "Call \(AppModel.shared.assistantShownName)")
-                                                    : String(localized: "Start Voice Chat")))
-    }
-
-    /// Persona's own new conversation has the icon (`ShellHome` on the iPhone, `AssistantHome` on the iPad, both its
-    /// main page before there is a main conversation); Health's and a space's starters pass no call and have none.
-    @Test func onlyPersonasNewConversationHasTheIcon() throws {
-        let apple = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        let page = try String(contentsOf: apple.appending(path: "Persona/Views/Assistant/AssistantView.swift"), encoding: .utf8)
-        #expect(page.components(separatedBy: "call: starterCall)").count - 1 == 2, "ShellHome and AssistantHome")
-        #expect(page.contains("voice: voiceEntry, voiceLabel: call.flatMap { model.voice?.starterIconLabel(group: $0.group) }"))
-        #expect(page.contains("guard !disabled, let call, let voice = model.voice, voice.offersStarterCall(group: call.group) else { return nil }"))
-        let shell = try String(contentsOf: apple.appending(path: "Persona/Views/Shell/ShellHome.swift"), encoding: .utf8)
-        #expect(shell.contains("offersClear: cleared && pending == nil, call: call, send: send)"))
-        for path in ["Modules/Health/HealthView.swift", "Persona/Views/Spaces/SpaceHomeView.swift"] {
-            let other = try String(contentsOf: apple.appending(path: path), encoding: .utf8)
-            #expect(other.contains("StarterComposer(") && !other.contains("StarterCall("), "\(path)")
+    /// The new conversation's composer as drawn: the phone icon with a call from the page and a hub that takes one;
+    /// none without a call (Health's, a space's), with a start under way, or behind the setup gate.
+    @Test func theComposerDrawsTheIconOnlyWhereItShould() async throws {
+        let page = try Page()
+        defer { page.done() }
+        await VoiceSupport.shared.refresh(group: page.group, api: page.api, platform: .phone)
+        try #require(page.model.voice != nil, "the voice module is on in the test host")
+        let gate = SendGate(title: "Finish setting up", action: {})
+        let cases: [(StarterCall?, Bool, SendGate?, Bool, String)] = [
+            (page.starter(), false, nil, true, "Persona's new conversation"),
+            (nil, false, nil, false, "no call: Health's or a space's starter"),
+            (page.starter(), true, nil, false, "a start under way"),
+            (page.starter(), false, gate, false, "the setup gate"),
+        ]
+        for (call, disabled, sendGate, shows, why) in cases {
+            let composer = StarterComposer(disabled: disabled,
+                                           shell: .init(launcher: .constant(nil), launcherModel: .constant(nil), mode: .constant(""), effort: .constant("")),
+                                           gate: sendGate, call: call, send: { _, _ in })
+            let found = try await drawn(composer, model: page.model, id: "shell-composer-voice")
+            #expect(found == shows, "\(why)")
         }
     }
 
-    // MARK: The call-first start
+    // MARK: The page's start
 
-    /// The page's start with nothing sent: an empty first message and no images, with the page's picks, `main` only on
-    /// the main page before there is a main conversation, and the start's op id on a hub that keeps receipts.
-    @Test func theCallFirstStartSendsAnEmptyFirstMessage() async throws {
-        let fake = hub()
-        let api = client(fake, group: "g-start")
-        let choice = FailedStart.Choice(launcher: "codex", model: "gpt-5", effort: "high", permissionMode: "plan", main: true)
-        let s = try await StarterCall.start(api: api, choice: choice, receipts: false)
-        #expect(s.key == SessionKey(group: "g-start", machineID: "m1", sessionID: "new-call-1"))
-        let sent = body(fake.sent("POST", "/api/v1/assistant/conversations").last)
-        #expect(sent["prompt"] as? String == "")
-        #expect(sent["images"] == nil)
-        #expect(sent["main"] as? Bool == true)
-        #expect(sent["launcher"] as? String == "codex" && sent["model"] as? String == "gpt-5")
-        #expect(sent["effort"] as? String == "high" && sent["permission_mode"] as? String == "plan")
+    /// The call-first start Persona's page makes: an empty first message and no images, the page's picks, `main` on the
+    /// main page before there is a main conversation; the conversation listed at once and the assistant read again.
+    @Test func theCallsStartOpensAndListsTheConversation() async throws {
+        let page = try Page()
+        defer { page.done() }
+        let key = try await StarterCall.openPersona(api: page.api, model: page.model,
+                                                    choice: { .init(launcher: "claude", model: nil, effort: nil, permissionMode: nil, main: $0) })
+        #expect(key == page.key)
+        let sent = try #require(page.posts.last)
+        #expect(sent["prompt"] as? String == "" && sent["images"] == nil)
+        #expect(sent["main"] as? Bool == true, "no main conversation yet")
+        #expect(sent["launcher"] as? String == "claude")
+        #expect(page.model.session(key) != nil, "listed at once")
+        try await page.waitUntil { !page.hub.sent("GET", "/api/v1/assistant").isEmpty }
+        #expect(!page.model.assistantStarts.busy(page.group))
 
-        _ = try await StarterCall.start(api: api, choice: .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: false),
-                                        receipts: true)
-        let plain = fake.sent("POST", "/api/v1/assistant/conversations").last
-        #expect(body(plain)["main"] == nil, "a new conversation beside the main one")
-        #expect(body(plain)["prompt"] as? String == "")
-        #expect(plain?.headers.keys.contains { $0.lowercased() == "x-persona-op-id" } == true, "the durable start's id")
+        let beside = try Page(main: true)
+        defer { beside.done() }
+        _ = try await StarterCall.openPersona(api: beside.api, model: beside.model,
+                                              choice: { .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: $0) })
+        #expect(beside.posts.last?["main"] == nil, "a new conversation beside the main one")
+    }
+
+    /// A coded refusal leaves the page's failure card, as a typed start's does; the error goes on to the call.
+    @Test func aRefusedStartShowsThePagesCard() async throws {
+        let refusal = APIError(status: 409, message: "No computer to run it on", fields: ["code": "no_machine"])
+        let page = try Page(start: { _ in throw refusal })
+        defer { page.done() }
+        await #expect(throws: APIError.self) {
+            _ = try await StarterCall.openPersona(api: page.api, model: page.model,
+                                                  choice: { .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: $0) })
+        }
+        #expect(page.model.readiness.failure?.code == "no_machine")
+        #expect(!page.model.assistantStarts.busy(page.group))
+    }
+
+    /// The page moves to the conversation only while it still shows its new conversation on that assistant's page.
+    @Test func thePageMovesOnlyIfItStillShowsTheStarter() throws {
+        let page = try Page()
+        defer { page.done() }
+        #expect(StarterCall.showPersona(page.key, api: page.api, model: page.model, onPage: { true }))
+        #expect(page.model.assistantCurrent == page.key)
+        page.model.assistantCurrent = nil
+        #expect(!StarterCall.showPersona(page.key, api: page.api, model: page.model, onPage: { false }), "pushed page, a typed start")
+        #expect(page.model.assistantCurrent == nil)
+        let other = SessionKey(group: page.group, machineID: "m1", sessionID: "another")
+        page.model.assistantCurrent = other
+        #expect(!StarterCall.showPersona(page.key, api: page.api, model: page.model, onPage: { true }), "another conversation open")
+        #expect(page.model.assistantCurrent == other)
+    }
+
+    // MARK: One start at a time (review B1)
+
+    /// While a call's start is under way, a typed first message (the composer, a suggestion, Resend: all through the
+    /// page's start) and a second call are refused, also after the call was hung up: exactly one `main: true` start
+    /// reaches the hub, and the page's start is free once that request settles.
+    @Test func aCallsStartHoldsThePageUntilItSettles() async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
+        let gate = page.gate
+        let first = Task { try await StarterCall.openPersona(api: page.api, model: page.model, choice: {
+            .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: $0)
+        }, keepTrying: { gate.live }) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        #expect(page.model.assistantStarts.busy(page.group))
+        #expect(page.model.assistantStarts.inFlight[page.group]?.kind == .call)
+
+        var typedRan = false
+        await #expect(throws: StarterCall.Refusal.startInFlight) {
+            try await page.model.assistantStarts.run(UUID(), kind: .typed, group: page.group) { typedRan = true }
+        }
+        #expect(!typedRan, "the typed start never sent")
+        await #expect(throws: StarterCall.Refusal.startInFlight) {
+            _ = try await StarterCall.openPersona(api: page.api, model: page.model,
+                                                  choice: { .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: $0) })
+        }
+        gate.live = false // hung up: the request already on its way still holds the page
+        #expect(page.model.assistantStarts.busy(page.group))
+        page.gate.open = true
+        _ = try await first.value
+        #expect(!page.model.assistantStarts.busy(page.group))
+        #expect(page.posts.count == 1 && page.posts.first?["main"] as? Bool == true, "one main start")
+    }
+
+    /// The reverse: a typed start under way refuses a call's start.
+    @Test func aTypedStartRefusesACall() async throws {
+        let page = try Page()
+        defer { page.done() }
+        #expect(page.model.assistantStarts.begin(UUID(), kind: .typed, group: page.group))
+        await #expect(throws: StarterCall.Refusal.startInFlight) {
+            _ = try await StarterCall.openPersona(api: page.api, model: page.model,
+                                                  choice: { .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: $0) })
+        }
+        #expect(page.posts.isEmpty)
+        #expect(StarterCall.note(StarterCall.Refusal.startInFlight) == .startInFlight)
+    }
+
+    // MARK: Hang-up and the time limit (review S2, S4)
+
+    /// A hung-up call's start tries no more through a gap (the durable start would otherwise go on for a minute).
+    @Test func aHangUpStopsTheRetries() async throws {
+        let page = try Page(start: { _ in throw URLError(.notConnectedToInternet) })
+        defer { page.done() }
+        let gate = page.gate
+        let began = ContinuousClock.now
+        await #expect(throws: URLError.self) {
+            _ = try await StarterCall.start(api: page.api, choice: .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: true),
+                                            receipts: true, keepTrying: {
+                defer { gate.live = false } // the call ends after the first try
+                return gate.live
+            })
+        }
+        #expect(page.posts.count == 1, "no try after the hang-up")
+        #expect(ContinuousClock.now - began < .seconds(5))
+    }
+
+    /// Past the call's limit the opening is given up (its request cancelled) with "didn't respond in time".
+    @Test func theOpeningHasATimeLimit() async throws {
+        let clock = FakeVoiceClock()
+        let gate = Gate()
+        let opening = Task {
+            try await StarterCall.bounded(.seconds(120), clock: clock) {
+                while !gate.open { try await Task.sleep(for: .milliseconds(5)) }
+                return SessionKey(group: "g", machineID: "m", sessionID: "s")
+            }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while clock.sleeping < 1, ContinuousClock.now < deadline { await Task.yield() }
+        clock.advance(120)
+        await #expect(throws: StarterCall.Refusal.timedOut) { _ = try await opening.value }
+        #expect(StarterCall.note(StarterCall.Refusal.timedOut).message == String(localized: "The computer that runs the assistant didn't respond in time"))
     }
 
     // MARK: The iPhone: a system call that opens its conversation
 
-    /// Places a call from the new-conversation page on `fake` (`PersonaCalls.callOpening`'s path), the microphone allowed
-    /// unless `microphone` says no, recording what the page saw.
-    private final class PageSide {
-        var opened = 0
-        var shown: [SessionKey] = []
-        var callingWhenOpened = false
+    /// Places a call from `page`'s new conversation, the microphone allowed unless `microphone` says no.
+    private func place(_ page: Page, rig: CallRig, starter: StarterCall? = nil, microphone: Bool = true) async {
+        await rig.calls.call(nil, group: page.group, origin: .app, opening: starter ?? page.starter(), model: page.model,
+                             routeTimeout: .seconds(5), micPermission: { microphone })
     }
 
-    private func callFromStarter(_ fake: FakeHub, rig: CallRig, page: PageSide, microphone: Bool = true,
-                                 whileOpening: (@MainActor () async -> Void)? = nil) async -> String {
-        let group = "g-starter-call-" + UUID().uuidString
-        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "starter-call-" + UUID().uuidString))
-        model.forgetRestoredForTests()
-        let api = client(fake, group: group)
-        model.apiForTests = api
-        let starter = StarterCall(group: group, open: {
-            page.opened += 1
-            page.callingWhenOpened = rig.calls.presented && rig.calls.ownerCall?.phase.isLive == true
-            await whileOpening?()
-            let s = try await StarterCall.start(api: api, choice: .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: true),
-                                                receipts: false)
-            model.adopt(s)
-            return s.key
-        }, show: { page.shown.append($0) })
-        await rig.calls.call(nil, group: group, origin: .app, opening: starter, model: model, routeTimeout: .seconds(5),
-                             micPermission: { microphone })
-        return group
-    }
-
-    /// "Calling…" is up before the conversation opens; the conversation is opened (an empty first message, `main` on the
-    /// main page), the page moves to it, and the call is placed to it: its engine bound to that conversation.
-    @Test func theCallOpensItsConversationAndCallsIt() async throws {
-        let fake = hub()
+    /// "Calling…" with "Opening the conversation…" under the name before the conversation opens, "Still opening the
+    /// conversation…" after a while; then the conversation is opened through the page's start (`main` on the main
+    /// page), the page moves to it, the call is placed to it, and the call shows the assistant's name alone.
+    @Test func theIPhonesCallOpensItsConversationAndCallsIt() async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
         let rig = CallRig()
-        let page = PageSide()
-        let group = await callFromStarter(fake, rig: rig, page: page)
-        defer { VoiceSupport.shared.forget(group: group) }
-
-        let key = SessionKey(group: group, machineID: "m1", sessionID: "new-call-1")
-        #expect(page.opened == 1 && page.callingWhenOpened, "Calling… before the conversation opened")
-        #expect(page.shown == [key], "the page moved to the conversation")
-        let sent = body(fake.sent("POST", "/api/v1/assistant/conversations").last)
-        #expect(sent["prompt"] as? String == "" && sent["main"] as? Bool == true)
+        let placing = Task { await place(page, rig: rig) }
+        try await page.waitUntil { page.gate.arrived == 1 }
         let call = try #require(rig.calls.ownerCall)
-        #expect(call.phase.isLive && rig.calls.refusal == nil)
-        #expect((call.engine as? OwnerCallEngine)?.key == key, "the call is the opened conversation's")
-        #expect(rig.calls.isOwnerCallConversation(key))
-        #expect(rig.system.starts.count == 1, "the system was asked to start it")
+        #expect(rig.calls.presented && call.phase.isLive, "Calling… before the conversation opened")
+        #expect(call.conversation?.detail == String(localized: "Opening the conversation…"))
+        await rig.voice.advance(8, sleepers: 2)
+        #expect(call.conversation?.detail == String(localized: "Still opening the conversation…"))
+        page.gate.open = true
+        await placing.value
+
+        #expect(page.posts.count == 1 && page.posts.first?["main"] as? Bool == true && page.posts.first?["prompt"] as? String == "")
+        #expect(page.model.assistantCurrent == page.key, "the page moved to it")
+        #expect((call.engine as? OwnerCallEngine)?.key == page.key, "the call is the opened conversation's")
+        #expect(call.conversation == nil, "the assistant's look and name, not the name twice")
+        #expect(rig.system.starts.count == 1 && rig.calls.refusal == nil)
     }
 
-    /// The hub's side is asked before anything is opened: no voice extension, or one not set up, refuses the call with
-    /// the composer's note, and no conversation is opened. So does a microphone that is not allowed.
-    @Test(arguments: [Self.noVoice, Self.voiceWaiting])
-    func nothingIsOpenedWhenTheHubTakesNoCall(extensions: String) async throws {
-        let fake = hub(extensions: extensions, info: nil)
+    /// Nothing is opened for a call that cannot be placed: no voice extension, one not set up, the microphone refused.
+    @Test(arguments: [StarterCallTests.noVoice, StarterCallTests.voiceWaiting])
+    func theIPhoneOpensNothingWhenTheHubTakesNoCall(extensions: String) async throws {
+        let page = try Page(extensions: extensions, info: nil)
+        defer { page.done() }
         let rig = CallRig()
-        let page = PageSide()
-        let group = await callFromStarter(fake, rig: rig, page: page)
-        defer { VoiceSupport.shared.forget(group: group) }
+        await place(page, rig: rig)
+        #expect(page.posts.isEmpty && rig.system.starts.isEmpty)
+        #expect(rig.calls.refusal == VoiceSupport.shared.unavailableNote(VoiceSupport.shared.extensionAvailability(group: page.group), group: page.group))
+    }
 
-        #expect(page.opened == 0 && page.shown.isEmpty)
-        #expect(fake.sent("POST", "/api/v1/assistant/conversations").isEmpty)
+    @Test func theIPhoneOpensNothingWithoutTheMicrophone() async throws {
+        let page = try Page()
+        defer { page.done() }
+        let rig = CallRig()
+        await place(page, rig: rig, microphone: false)
+        #expect(page.posts.isEmpty && rig.calls.refusal == PersonaCalls.microphoneNote)
+    }
+
+    /// A refused start ends the call with "Couldn't open the conversation" and the hub's words, and leaves the card.
+    @Test func theIPhonesFailedStartEndsWithItsWords() async throws {
+        let refusal = APIError(status: 409, message: "No computer to run it on", fields: ["code": "no_machine"])
+        let page = try Page(start: { _ in throw refusal })
+        defer { page.done() }
+        let rig = CallRig()
+        await place(page, rig: rig)
         #expect(rig.calls.ownerCall?.phase == .ended(.failed) && rig.system.starts.isEmpty)
-        let availability = VoiceSupport.shared.extensionAvailability(group: group)
-        #expect(rig.calls.refusal == VoiceSupport.shared.unavailableNote(availability, group: group))
+        #expect(rig.calls.refusal == .notOpened(refusal.shown))
+        #expect(page.model.readiness.failure?.code == "no_machine")
+        #expect(page.model.assistantCurrent == nil)
     }
 
-    @Test func nothingIsOpenedWithoutTheMicrophone() async throws {
-        let fake = hub()
+    /// Past the limit the call ends with why; the page's start is free once the given-up request settled.
+    @Test func theIPhonesCallEndsAtTheTimeLimit() async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
         let rig = CallRig()
-        let page = PageSide()
-        let group = await callFromStarter(fake, rig: rig, page: page, microphone: false)
-        defer { VoiceSupport.shared.forget(group: group) }
-
-        #expect(page.opened == 0 && fake.sent("POST", "/api/v1/assistant/conversations").isEmpty)
-        #expect(rig.calls.refusal == PersonaCalls.microphoneNote && rig.system.starts.isEmpty)
+        let placing = Task { await place(page, rig: rig) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        await rig.voice.advance(120, sleepers: 2)
+        await placing.value
+        #expect(rig.calls.refusal == StarterCall.note(StarterCall.Refusal.timedOut) && rig.system.starts.isEmpty)
+        try await page.waitUntil { !page.model.assistantStarts.busy(page.group) }
+        #expect(page.model.assistantCurrent == nil)
     }
 
-    /// A start that fails ends "Calling…" with "Couldn't open the conversation" and the hub's words; nothing is placed
-    /// and the page stays.
-    @Test func aFailedStartEndsTheCallWithItsWords() async throws {
-        let refused = APIError(status: 502, message: "The assistant didn't answer")
-        let fake = hub(start: { _ in throw refused })
+    /// Hung up while the conversation opens: no further try, the page stays, nothing is called, and nothing else
+    /// starts on the page until the request on its way settles.
+    @Test func theIPhonesHangUpWhileItOpensCallsNothing() async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
         let rig = CallRig()
-        let page = PageSide()
-        let group = await callFromStarter(fake, rig: rig, page: page)
-        defer { VoiceSupport.shared.forget(group: group) }
-
-        #expect(page.opened == 1 && page.shown.isEmpty)
-        #expect(rig.calls.ownerCall?.phase == .ended(.failed) && rig.system.starts.isEmpty)
-        let note = try #require(rig.calls.refusal)
-        #expect(note == VoiceUnavailableNote.notOpened(refused.shown))
-        #expect(note.title == String(localized: "Couldn’t open the conversation"))
-    }
-
-    /// Hung up while the conversation opens: the page stays where it was and nothing is called (the conversation the
-    /// hub opened anyway is listed, empty).
-    @Test func aHangUpWhileItOpensCallsNothing() async throws {
-        let fake = hub()
-        let rig = CallRig()
-        let page = PageSide()
-        let group = await callFromStarter(fake, rig: rig, page: page, whileOpening: { rig.calls.hangUp() })
-        defer { VoiceSupport.shared.forget(group: group) }
-
-        #expect(page.opened == 1 && page.shown.isEmpty, "the page stays")
-        #expect(rig.system.starts.isEmpty && !(rig.calls.ownerCall?.phase.isLive ?? false))
-        #expect(rig.calls.refusal == nil, "a hang-up is no refusal")
+        let placing = Task { await place(page, rig: rig) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        rig.calls.hangUp()
+        #expect(page.model.assistantStarts.busy(page.group), "the typed start, a second call: refused meanwhile")
+        page.gate.open = true
+        await placing.value
+        #expect(page.posts.count == 1 && rig.system.starts.isEmpty && rig.calls.refusal == nil)
+        #expect(page.model.assistantCurrent == nil, "the page stays")
+        #expect(!page.model.assistantStarts.busy(page.group))
     }
 
     // MARK: The iPad: "Calling…" in the composer's place, then the voice chat in the app
 
-    /// What the iPad's flow did, by the deps it was given.
-    private final class DialerRecord {
-        var phases: [StarterDialer.Phase?] = []
-        var opened = 0
-        var availability: VoiceAvailability = .available(extensionID: "voice")
-        var started: [SessionKey] = []
-        var said: [(SessionKey, VoiceUnavailableNote)] = []
-        var startNote: VoiceUnavailableNote?
-        var shown: [SessionKey] = []
+    /// The iPad's flow on its real checks and start: the shared probe, the page's start, a `VoiceCalls` voice chat on a
+    /// fake socket; the microphone and what is on given by the test.
+    private func dialer(_ rig: VoiceRig, calls: VoiceCalls, model: AppModel, microphone: Bool = true,
+                        admission: VoiceUnavailableNote? = nil) -> StarterDialer {
+        StarterDialer(deps: .live(calls: calls, model: model, microphone: { microphone }, admission: { admission },
+                                  clock: rig.clock) { _ in rig.deps })
     }
 
-    private func dialer(_ record: DialerRecord, sleep: @escaping @Sendable (Duration) async -> Void = { _ in }) -> StarterDialer {
-        StarterDialer(deps: .init(check: { _ in record.availability },
-                                  note: { availability, _ in VoiceUnavailableNote.make(availability, extensionID: "voice") },
-                                  start: { key, _ in
-                                      record.started.append(key)
-                                      return record.startNote
-                                  },
-                                  sayInConversation: { record.said.append(($0, $1)) },
-                                  sleep: sleep))
+    /// "Calling…" at once, "Still opening the conversation…" after a while, then the page moves to the conversation and
+    /// the voice chat starts there, bound to it; the row goes.
+    @Test func theIPadsCallStartsTheVoiceChatInTheOpenedConversation() async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
+        let rig = VoiceRig()
+        let calls = VoiceCalls()
+        let dialer = dialer(rig, calls: calls, model: page.model)
+        let starter = page.starter()
+        let dialing = Task { await dialer.call(starter) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        #expect(dialer.dialing[starter.page] == .opening)
+        await rig.advance(8, sleepers: 2)
+        #expect(dialer.dialing[starter.page] == .slow)
+        page.gate.open = true
+        await dialing.value
+        #expect(dialer.dialing[starter.page] == nil && dialer.notes[starter.page] == nil)
+        #expect(page.model.assistantCurrent == page.key)
+        await rig.waitUntil { rig.socket != nil }
+        #expect(rig.socket?.start?["target"] as? [String: String] == ["machine_id": "m1", "session_id": "new-call-1"])
+        calls.current?.end(.user)
     }
 
-    private static let key = SessionKey(group: "g-pad", machineID: "m1", sessionID: "new-call-1")
+    /// The page left while the conversation opened (another conversation picked): no voice chat starts where nobody
+    /// looks; the conversation the hub opened stays listed.
+    @Test func theIPadStartsNothingIfThePageWasLeft() async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
+        let rig = VoiceRig()
+        let calls = VoiceCalls()
+        let dialer = dialer(rig, calls: calls, model: page.model)
+        let starter = page.starter()
+        let dialing = Task { await dialer.call(starter) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        let other = SessionKey(group: page.group, machineID: "m1", sessionID: "another")
+        page.model.assistantCurrent = other
+        page.gate.open = true
+        await dialing.value
+        #expect(page.model.assistantCurrent == other && calls.current == nil && rig.sockets.isEmpty)
+        #expect(dialer.dialing[starter.page] == nil)
+        #expect(page.model.session(page.key) != nil, "the opened conversation is listed")
+    }
 
-    /// "Calling…" at once, "Still opening the conversation…" after its wait, then the page moves to the conversation and
-    /// the voice chat starts there; the row goes.
-    @Test func theIPadsRowCallsThenTheVoiceChatTakesOver() async throws {
-        let record = DialerRecord()
-        // The wait for the slow line: a few turns of the main actor, so it comes while the conversation opens.
-        let dialer = dialer(record, sleep: { _ in for _ in 0..<20 { await Task.yield() } })
-        let starter = StarterCall(group: "g-pad", open: {
-            record.phases.append(dialer.dialing["g-pad"])
-            try await self.waitUntil { dialer.dialing["g-pad"] == .slow }
-            record.phases.append(dialer.dialing["g-pad"])
-            return Self.key
-        }, show: { record.shown.append($0) })
+    /// Hang Up, or the page no longer showing its new conversation (`leaveStarter`): the row goes at once and nothing
+    /// is called; the page's start stays held until the request on its way settles.
+    @Test func theIPadsHangUpOrLeavingCallsNothing() async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
+        let rig = VoiceRig()
+        let calls = VoiceCalls()
+        let dialer = dialer(rig, calls: calls, model: page.model)
+        let starter = page.starter()
+        let dialing = Task { await dialer.call(starter) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        dialer.cancel(page: starter.page)
+        #expect(dialer.dialing[starter.page] == nil)
+        #expect(page.model.assistantStarts.busy(page.group))
+        page.gate.open = true
+        await dialing.value
+        #expect(page.model.assistantCurrent == nil && calls.current == nil && rig.sockets.isEmpty)
+        #expect(!page.model.assistantStarts.busy(page.group))
+    }
+
+    /// Asked before anything is opened (review S1): the hub's side, the microphone, and what is on.
+    @Test func theIPadOpensNothingItCannotCallIn() async throws {
+        let noVoice = try Page(extensions: Self.noVoice, info: nil)
+        let rig = VoiceRig()
+        let calls = VoiceCalls()
+        var starter = noVoice.starter()
+        await dialer(rig, calls: calls, model: noVoice.model).call(starter)
+        #expect(noVoice.posts.isEmpty)
+        noVoice.done()
+
+        let micOff = try Page()
+        let refusedMic = dialer(rig, calls: calls, model: micOff.model, microphone: false)
+        starter = micOff.starter()
+        await refusedMic.call(starter)
+        #expect(micOff.posts.isEmpty && refusedMic.notes[starter.page] == .microphoneNeeded)
+        micOff.done()
+
+        let busy = try Page()
+        let onCall = dialer(rig, calls: calls, model: busy.model, admission: .liveCallFirst("Persona"))
+        starter = busy.starter()
+        await onCall.call(starter)
+        #expect(busy.posts.isEmpty && onCall.notes[starter.page] == .liveCallFirst("Persona"))
+        busy.done()
+        #expect(calls.current == nil && rig.sockets.isEmpty)
+    }
+
+    /// A failed or timed-out start ends the row with why; the page stays.
+    @Test func theIPadsFailedStartSaysWhy() async throws {
+        let refusal = APIError(status: 502, message: "The assistant didn't answer")
+        let page = try Page(start: { _ in throw refusal })
+        defer { page.done() }
+        let rig = VoiceRig()
+        let dialer = dialer(rig, calls: VoiceCalls(), model: page.model)
+        let starter = page.starter()
         await dialer.call(starter)
-        #expect(record.phases == [.opening, .slow])
-        #expect(record.shown == [Self.key] && record.started == [Self.key])
-        #expect(dialer.dialing["g-pad"] == nil && dialer.notes["g-pad"] == nil)
-        #expect(StarterDialer.slowAfter == .seconds(8))
+        #expect(dialer.notes[starter.page] == .notOpened(refusal.shown) && dialer.dialing[starter.page] == nil)
+        #expect(page.model.assistantCurrent == nil)
     }
 
-    /// The hub takes no call: the row goes with the voice alert's note, nothing opened. A failed start: "Couldn't open the
-    /// conversation". A refusal the voice chat says once the page moved is said on the conversation's page.
-    @Test func theIPadsRowEndsWithWhy() async throws {
-        let record = DialerRecord()
-        record.availability = .noExtension
-        let dialer = dialer(record, sleep: { _ in try? await Task.sleep(for: .seconds(60)) })
-        await dialer.call(StarterCall(group: "g-pad", open: {
-            record.opened += 1
-            return Self.key
-        }, show: { record.shown.append($0) }))
-        #expect(record.opened == 0 && dialer.dialing["g-pad"] == nil)
-        #expect(dialer.notes["g-pad"] == VoiceUnavailableNote.make(.noExtension, extensionID: "voice"))
+    // MARK: Drawing
 
-        record.availability = .available(extensionID: "voice")
-        let refused = APIError(status: 409, message: "No computer to run on")
-        await dialer.call(StarterCall(group: "g-pad", open: { throw refused }, show: { record.shown.append($0) }))
-        #expect(dialer.notes["g-pad"] == .notOpened(refused.shown) && dialer.dialing["g-pad"] == nil)
-        #expect(record.shown.isEmpty && record.started.isEmpty)
-
-        record.startNote = .urgentCall
-        await dialer.call(StarterCall(group: "g-pad", open: { Self.key }, show: { record.shown.append($0) }))
-        #expect(dialer.notes["g-pad"] == nil, "a new call clears the last note")
-        #expect(record.said.map(\.0) == [Self.key] && record.said.first?.1 == .urgentCall, "said on the conversation's page")
-    }
-
-    /// Hang Up while it opens: the row goes, the page stays where it is and nothing is called.
-    @Test func theIPadsHangUpLeavesThePage() async throws {
-        let record = DialerRecord()
-        let dialer = dialer(record, sleep: { _ in try? await Task.sleep(for: .seconds(60)) })
-        await dialer.call(StarterCall(group: "g-pad", open: {
-            dialer.cancel(group: "g-pad")
-            return Self.key
-        }, show: { record.shown.append($0) }))
-        #expect(dialer.dialing["g-pad"] == nil && dialer.notes["g-pad"] == nil)
-        #expect(record.shown.isEmpty && record.started.isEmpty)
+    /// Whether `view`, drawn in a window with `model`, has an element `id` that XCUITest would find.
+    private func drawn(_ view: some View, model: AppModel, id: String) async throws -> Bool {
+        let handle = try #require(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        let set = try #require(dlsym(handle, "_AXSSetAutomationEnabled"))
+        typealias Enable = @convention(c) (Int32) -> Void
+        unsafeBitCast(set, to: Enable.self)(1)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 100, width: 390, height: 300)
+        window.rootViewController = UIHostingController(rootView: view.environment(model))
+        window.isHidden = false
+        window.layoutIfNeeded()
+        defer { window.isHidden = true }
+        func found() -> Bool {
+            RuntimeCLI.elements(matching: [:]).contains { $0.id == id && RuntimeCLI.view(of: $0.object)?.window === window }
+        }
+        for _ in 0..<20 where !found() { try? await Task.sleep(for: .milliseconds(100)) }
+        return found()
     }
 }

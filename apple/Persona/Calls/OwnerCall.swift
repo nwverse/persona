@@ -29,10 +29,11 @@ extension PersonaCalls {
 
     /// Calls a conversation the call opens itself (docs/assistant/voice.md 6.14, #31254): the new-conversation page's phone
     /// icon on the iPhone, where there is no conversation yet (a new one, or the main page before there is a main
-    /// conversation). "Calling…" at once; the hub's voice extension and the microphone are asked before anything is
-    /// opened, so a call that cannot be placed leaves no empty conversation behind; then the page opens the conversation
-    /// (`StarterCall.open`: its picks, an empty first message, the main flag) and moves to it (`show`), and it is called
-    /// as any conversation is. A call already on is shown instead, as for a call to Persona.
+    /// conversation). "Calling…" at once; the hub's voice extension, the microphone, an urgent call and a recording are
+    /// asked before anything is opened, so a call that cannot be placed leaves no empty conversation behind; then the
+    /// page opens the conversation (`StarterCall.open`: its picks, an empty first message, the main flag, one start at a
+    /// time) and moves to it (`show`), and it is called as any conversation is. A call already on is shown instead, as
+    /// for a call to Persona; a voice chat in the app that is on is refused at the tap (`liveCallFirst`).
     func callOpening(_ starter: StarterCall) async {
         await call(nil, group: starter.group, origin: .app, opening: starter)
     }
@@ -95,12 +96,14 @@ extension PersonaCalls {
         // the extension or the microphone renames nothing (`place` takes the name again only for this one).
         let who = (look: assistant(), name: assistantName(), owner: assistantOwner())
         let key: SessionKey
+        // A conversation the call opened was checked before it was opened (`openForCall`): its voice extension stands.
+        var checked: VoiceAvailability?
         if let target {
             key = target
         } else if let opening {
             guard let opened = await openForCall(opening, for: call, group: group, api: api, micPermission: micPermission) else { return }
-            key = opened
-            call.conversation = CallConversation.make(key, model: model)
+            key = opened.key
+            checked = opened.availability
         } else if let main = model.assistantMain, main.group == group {
             key = main
         } else {
@@ -119,7 +122,7 @@ extension PersonaCalls {
         // asked first (a cold launch from Recents).
         await VoiceSupport.shared.refresh(group: group, api: api)
         guard call.phase.isLive else { return }
-        let availability = model.session(key).map { VoiceSupport.shared.availability(for: $0, group: group) }
+        let availability = checked ?? model.session(key).map { VoiceSupport.shared.availability(for: $0, group: group) }
             ?? VoiceSupport.shared.extensionAvailability(group: group)
         guard case .available(let extensionID, let manager) = availability else {
             return refuseUnavailable(call, availability, group: group)
@@ -144,12 +147,14 @@ extension PersonaCalls {
         }
     }
 
-    /// The conversation a call opens (`callOpening`): the hub's voice extension and the microphone first, so nothing is
-    /// opened for a call that cannot be placed; then the page opens it and moves to it. Nil once refused, or hung up
-    /// meanwhile: a conversation opened as the owner hung up stays (empty, untitled, listed), the page where it was, and
-    /// nothing calls it.
+    /// The conversation a call opens (`callOpening`): the hub's voice extension, the microphone, an urgent call and a
+    /// recording first, so nothing is opened for a call that cannot be placed; then the page opens it on the route the
+    /// call resolved (`api`), within the call's time limit (`StarterCall.limit`) and trying again through a gap only while
+    /// the call is live, and moves to it. Meanwhile the call screen says "Opening the conversation…" under the name, then
+    /// "Still opening the conversation…" (`StarterCall.slowAfter`). Nil once refused, or hung up meanwhile: a conversation
+    /// the hub opened as the owner hung up stays (empty, untitled, listed), the page where it was, and nothing calls it.
     private func openForCall(_ opening: StarterCall, for call: PersonaCall, group: String, api: APIClient,
-                             micPermission: (@MainActor () async -> Bool)?) async -> SessionKey? {
+                             micPermission: (@MainActor () async -> Bool)?) async -> (key: SessionKey, availability: VoiceAvailability)? {
         await VoiceSupport.shared.refresh(group: group, api: api)
         guard call.phase.isLive else { return nil }
         let availability = VoiceSupport.shared.extensionAvailability(group: group)
@@ -162,20 +167,49 @@ extension PersonaCalls {
             return nil
         }
         guard call.phase.isLive else { return nil }
-        let key: SessionKey
-        do {
-            key = try await opening.open()
-        } catch {
-            Self.log.notice("call \(call.id.uuidString, privacy: .public): its conversation did not open: \(error.localizedDescription, privacy: .public)")
-            refuse(call, note: .notOpened(error.shown))
+        // Asked again after the microphone prompt, before anything is opened: an urgent call or a recording since.
+        if let note = admission() {
+            refuse(call, note: note)
             return nil
         }
+        call.conversation = Self.opening(call, slow: false)
+        let slow = Task { [clock, weak call] in
+            guard (try? await clock.sleep(for: StarterCall.slowAfter)) != nil, let call, call.phase.isLive, call.conversation != nil else { return }
+            call.conversation = Self.opening(call, slow: true)
+        }
+        defer { slow.cancel() }
+        let key: SessionKey
+        do {
+            key = try await StarterCall.bounded(opening.limit, clock: clock) { [weak call] in
+                try await opening.open(api, { call?.phase.isLive == true })
+            }
+        } catch {
+            call.conversation = nil
+            guard call.phase.isLive else {
+                Self.log.notice("call \(call.id.uuidString, privacy: .public): hung up while its conversation opened")
+                return nil
+            }
+            Self.log.notice("call \(call.id.uuidString, privacy: .public): its conversation did not open: \(error.localizedDescription, privacy: .public)")
+            refuse(call, note: StarterCall.note(error))
+            return nil
+        }
+        // The assistant's look and name from here: a conversation just opened has no title of its own (its first turn
+        // names it), and a new main conversation is not known as the main one until the assistant is read again.
+        call.conversation = nil
         guard call.phase.isLive else {
             Self.log.notice("call \(call.id.uuidString, privacy: .public): hung up while its conversation opened")
             return nil
         }
-        opening.show(key)
-        return key
+        // The call screen covers the app, and its bar leads back to the call wherever the page is: placed even when the
+        // page was left meanwhile and did not move.
+        _ = opening.show(key, api)
+        return (key, availability)
+    }
+
+    /// The call's line under the assistant's name while its conversation opens (`openForCall`).
+    private static func opening(_ call: PersonaCall, slow: Bool) -> CallConversation {
+        CallConversation(title: call.name, detail: slow ? String(localized: "Still opening the conversation…") : String(localized: "Opening the conversation…"),
+                         agent: nil)
     }
 
     /// Refused for what the hub's voice probe says (`availability` not available): the same note as the composer's
@@ -192,11 +226,7 @@ extension PersonaCalls {
     /// app the first time (a locked phone mid-call cannot show the prompt).
     private func microphoneAllowed(_ micPermission: (@MainActor () async -> Bool)?) async -> Bool {
         if let micPermission { return await micPermission() }
-        switch AVAudioApplication.shared.recordPermission {
-        case .granted: return true
-        case .undetermined: return await AVAudioApplication.requestRecordPermission()
-        default: return false
-        }
+        return await VoiceEntry.microphoneAllowed()
     }
 
     /// Asks the system to start the call. Too early (the app still coming to the front): once more half a second later.

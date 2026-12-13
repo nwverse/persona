@@ -36,6 +36,8 @@ struct AssistantView: View {
     @Environment(\.padRouter) private var padRouter
     #endif
     @State private var pending: PendingStart?
+    /// This page's id for a call from its new conversation (`StarterCall.page`): one per window.
+    @State private var starterPage = UUID()
     /// Pages pushed by value: the shell's Inbox and Machines (and what they push themselves).
     @State private var path = NavigationPath()
     #if os(iOS)
@@ -368,7 +370,7 @@ struct AssistantView: View {
                           launcherModel: starterModelBinding, mode: $starterMode,
                           effort: effortBinding(in: nil), openInbox: openFromOutside,
                           onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
-                          resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, call: starterCall) { text, images in
+                          resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, starting: starting, call: starterCall) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear {
@@ -382,11 +384,14 @@ struct AssistantView: View {
                               launcherModel: starterModelBinding, mode: $starterMode,
                               effort: effortBinding(in: nil),
                               onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
-                              resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, call: starterCall) { text, images in
+                              resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, starting: starting, call: starterCall) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear { NewChatCheck.shared.homeAppeared() }
             }
+        }
+        .onChange(of: showsStarter) { _, shown in
+            if !shown { model.voice?.leaveStarter(page: starterPage) }
         }
     }
 
@@ -1281,7 +1286,7 @@ struct AssistantView: View {
     private func resend(_ m: FailedStart.Message?) {
         // A start under way holds every page's first message, Resend's too: a space's page still shows its own failed one,
         // with its Resend, while another page's start spins up (#19500), and two starts would race for `pending`.
-        guard let m, pending == nil, let api = model.api else { return }
+        guard let m, pending == nil, let api = model.api, m.space != nil || !model.assistantStarts.busy(api.group) else { return }
         if m.space == nil, let offline = model.assistantManagerOffline {
             model.toast = Toast(ManagerOfflineNote.text(offline), style: .error)
             return
@@ -1301,47 +1306,23 @@ struct AssistantView: View {
     private func effortBinding(in space: String?) -> Binding<String> { picks.effortBinding(in: space) }
 
     /// The new-conversation page's call (docs/assistant/voice.md 6.14): the phone icon opens the conversation as a typed
-    /// first message opens it, with nothing sent, and the call starts there. Persona's own page only (not Health's or a
-    /// space's).
+    /// first message opens it, with nothing sent, and the call starts there (`StarterCall.persona`). Persona's own page
+    /// only (not Health's or a space's). It moves the page to the conversation only while the page still shows its new
+    /// conversation at its root with nothing starting there.
     private var starterCall: StarterCall? {
         guard let api = model.api else { return nil }
-        return StarterCall(group: api.group, open: { try await openForCall(api) }, show: { key in showCalled(key, api: api) })
+        return .persona(model: model, group: api.group, page: starterPage,
+                        choice: { api, main in startChoice(space: nil, api: api, includeEffort: true, main: main) },
+                        onPage: { pending == nil && atRoot }, began: { starterEffort = nil })
     }
 
-    /// Opens the conversation for a call: the start a typed first message makes (the page's launcher, model, mode and
-    /// effort, `main` on the main page before there is a main conversation, the durable start), with an empty first
-    /// message, listed at once. A coded refusal shows the page's failure card, as a typed start's does; the call says
-    /// the failure itself (`VoiceUnavailableNote.notOpened`).
-    private func openForCall(_ api: APIClient) async throws -> SessionKey {
-        let makesMain = model.assistantConfig != nil && model.assistantMain == nil
-        let choice = startChoice(space: nil, api: api, includeEffort: true, main: makesMain)
-        starterEffort = nil
-        model.readiness.failure = nil
-        let newChat = model.assistantNewChat
-        let startID = UUID()
-        do {
-            let s = try await StarterCall.start(api: api, choice: choice, receipts: model.hubFeatures.contains(AssistantStart.feature),
-                                                op: startID)
-            if choice.main { Task { await model.refreshAssistant() } }
-            model.adopt(s)
-            return s.key
-        } catch {
-            let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat, pendingOp: nil,
-                                                  op: startID, succeeded: false, space: nil, showsPage: model.showsPage(of: api))
-            if decision.failure == .show, let coded = CodedFailure(error) {
-                model.readiness.failure = coded
-                model.readinessChanged()
-            }
-            throw error
-        }
-    }
+    /// The page shows its new conversation, where a call from it is on its way: once it does not (another conversation,
+    /// a pushed page), that call is given up (`ConversationVoice.leaveStarter`).
+    private var showsStarter: Bool { current == nil && atRoot }
 
-    /// The call went ahead in the conversation it opened: the page moves there, as the web's does, unless it was left
-    /// for another conversation or another assistant's page meanwhile.
-    private func showCalled(_ key: SessionKey, api: APIClient) {
-        guard current == nil, pending == nil, model.showsPage(of: api) else { return }
-        withAnimation(Theme.Motion.standard) { model.assistantCurrent = key }
-    }
+    /// The Persona page's start under way (typed, or a call's, `AssistantStarts`): the page's composer, suggestions,
+    /// Resend and phone icon wait for it.
+    private var starting: Bool { model.assistantStarts.busy(model.api?.group ?? "") }
 
     private func startChoice(space: String?, api: APIClient, includeEffort: Bool, main: Bool) -> FailedStart.Choice {
         let pick = AssistantStarterChoice.request(launcher: space == nil ? starterLauncher : healthLauncherPick.wrappedValue,
@@ -1364,6 +1345,9 @@ struct AssistantView: View {
     private func start(_ text: String, _ images: [ImagePayload], space: String? = nil, op: UUID = UUID(),
                        resending: FailedStart.Message? = nil) async {
         guard let api = model.api else { return }
+        // One start at a time on Persona's page (#31254 review B1): a call's start under way holds it, and the two would
+        // both open the main conversation on the main page before there is one. Health's and a space's never do.
+        if space == nil, model.assistantStarts.busy(api.group) { return }
         let makesMain = space == nil && model.assistantConfig != nil && model.assistantMain == nil
         var choice = resending?.choice ?? startChoice(space: space, api: api, includeEffort: resending == nil, main: makesMain)
         if resending == nil { starterEffort = nil }
@@ -1383,10 +1367,19 @@ struct AssistantView: View {
         withAnimation(Theme.Motion.standard) { pending = PendingStart(text: text, imageCount: images.count, op: op) }
         let newChat = model.assistantNewChat
         do {
-            let s = try await AssistantStart.run(receipts: model.hubFeatures.contains(AssistantStart.feature), op: op) { [choice] op in
-                try await api.startConversation(prompt: text, images: images, launcher: choice.launcher, model: choice.model,
-                                                permissionMode: choice.permissionMode, effort: choice.effort,
-                                                main: choice.main, space: space, opID: op)
+            let receipts = model.hubFeatures.contains(AssistantStart.feature)
+            let send = { [choice] () async throws -> Session in
+                try await AssistantStart.run(receipts: receipts, op: op) { op in
+                    try await api.startConversation(prompt: text, images: images, launcher: choice.launcher, model: choice.model,
+                                                    permissionMode: choice.permissionMode, effort: choice.effort,
+                                                    main: choice.main, space: space, opID: op)
+                }
+            }
+            let s: Session
+            if space == nil {
+                s = try await model.assistantStarts.run(op, kind: .typed, group: api.group) { try await send() }
+            } else {
+                s = try await send()
             }
             if choice.main { Task { await model.refreshAssistant() } }
             let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat,
@@ -1496,6 +1489,8 @@ struct AssistantHome: View {
     var onTokenUsage: (() -> Void)? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
+    /// A start under way on Persona's page (a call's too, `AssistantStarts`): nothing else starts until it settles.
+    var starting = false
     /// The composer's phone icon opens the conversation for a call (docs/assistant/voice.md 6.14).
     var call: StarterCall? = nil
     var send: (String, [ImagePayload]) -> Void
@@ -1517,8 +1512,9 @@ struct AssistantHome: View {
     /// How far the page fades out above the chips and the field.
     private static let fade = Theme.Space.xl
 
-    /// Nothing can be sent: a first message is spinning up, or the manager the page shows is offline.
-    private var blocked: Bool { pending != nil || model.assistantManagerOffline != nil }
+    /// Nothing can be sent: a first message is spinning up, a call's start is under way (`starting`), or the manager the
+    /// page shows is offline.
+    private var blocked: Bool { pending != nil || starting || model.assistantManagerOffline != nil }
 
     var body: some View {
         ScrollView {
@@ -1534,6 +1530,7 @@ struct AssistantHome: View {
             } else {
                 VStack(alignment: .leading, spacing: Theme.Space.xl) {
                     AssistantWelcome(send: sendChecked, openHelp: { route = .help($0, machine: nil) }, onTokenUsage: onTokenUsage)
+                        .disabled(starting) // its suggestions start a conversation too
                 }
                 .padding(.horizontal, Theme.Space.xl)
                 .padding(.bottom, Theme.Space.xl)
@@ -2172,13 +2169,24 @@ struct StarterComposer: View {
     }
 
     /// The phone icon (docs/assistant/voice.md 6.14): where the page opens the conversation for a call and the hub
-    /// takes one (the voice module's `offersStarterCall`). Its tap shows "Calling…" at once; the keyboard goes down.
+    /// takes one (the voice module's `offersStarterCall`), and nothing holds the page (`offersCall`). Its tap shows
+    /// "Calling…" at once; the keyboard goes down.
     private var voiceEntry: (() -> Void)? {
-        guard !disabled, let call, let voice = model.voice, voice.offersStarterCall(group: call.group) else { return nil }
+        guard let call, let voice = model.voice,
+              Self.offersCall(call: true, disabled: disabled, gated: gate != nil, hubTakesCall: voice.offersStarterCall(group: call.group))
+        else { return nil }
         return {
             focused = false
             voice.startFromStarter(call)
         }
+    }
+
+    /// Whether the new conversation's composer shows the phone icon: the page passes a call (Persona's own new
+    /// conversation, not Health's or a space's), nothing holds the page (a start under way, an offline assistant:
+    /// `disabled`), the main conversation can answer (no setup gate: its Send goes to what is missing first, and so
+    /// would a call), and the hub takes a call.
+    nonisolated static func offersCall(call: Bool, disabled: Bool, gated: Bool, hubTakesCall: Bool) -> Bool {
+        call && !disabled && !gated && hubTakesCall
     }
 
     /// A PhotosPicker inside a Menu never presents (the menu dismisses first): the buttons present it from here.
@@ -2209,7 +2217,7 @@ struct StarterComposer: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            if shell != nil, let call, let dialing = model.voice?.starterDialing(group: call.group) {
+            if shell != nil, let call, let dialing = model.voice?.starterDialing(page: call.page) {
                 // The iPad's call from here: "Calling…" in the composer's place while the conversation opens.
                 dialing
                     .transition(.opacity)
@@ -2311,7 +2319,7 @@ struct StarterComposer: View {
         .preference(key: MentionMenuOpen.self, value: mentionShown != nil)
         // The phone icon's side: the hub asked about voice while the page is in front, and why a call from here did not
         // start (docs/assistant/voice.md 6.14).
-        .background { if let call { model.voice?.starterSupport(group: call.group, active: phase == .active) } }
+        .background { if let call { model.voice?.starterSupport(call, active: phase == .active) } }
         #if DEBUG
         .task { // `-openMentionMenu YES`: "@" with the keyboard up and its list open (#2319, screenshots)
             guard shell != nil, let draft = UserDefaults.standard.string(forKey: "openMentionMenu") else { return }

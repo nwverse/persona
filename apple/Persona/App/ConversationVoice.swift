@@ -39,14 +39,18 @@ import SwiftUI
     /// What that phone icon says to VoiceOver: what its tap does on this device.
     func starterIconLabel(group: String) -> String
     /// The icon's tap: "Calling…" at once, then the page opens the conversation (`call.open`), moves to it
-    /// (`call.show`) and the call starts there. Why it could not shows over the page (`starterSupport`).
+    /// (`call.show`) and the call starts there. Why it could not shows over that page (`starterSupport`).
     func startFromStarter(_ call: StarterCall)
-    /// "Calling…" in the composer's place while the conversation opens for a voice chat in the app (the iPad; the
-    /// iPhone's call screen says it), with a hang-up; nil when nothing is being called from the page.
-    func starterDialing(group: String) -> AnyView?
+    /// "Calling…" in the composer's place on the page `page` (`StarterCall.page`) while the conversation opens for a
+    /// voice chat in the app (the iPad; the iPhone's call screen says it), with a hang-up; nil when nothing is being
+    /// called from that page.
+    func starterDialing(page: UUID) -> AnyView?
+    /// The page `page` stopped showing its new conversation (another conversation, a pushed page): a voice chat on its
+    /// way from it is given up, so none starts where nobody looks.
+    func leaveStarter(page: UUID)
     /// The new-conversation page's side: asks the hub about voice while the app is `active`, and says why a call from
-    /// the page could not start. Draws nothing.
-    func starterSupport(group: String, active: Bool) -> AnyView
+    /// this page (`call.page`) could not start. Draws nothing.
+    func starterSupport(_ call: StarterCall, active: Bool) -> AnyView
 
     /// The call's bar in the composer's place while a call bound to `key` is on. `label` names who answers (nil: the
     /// conversation's agent, or the assistant in its own conversations).

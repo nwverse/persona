@@ -23,6 +23,8 @@ struct ShellHome: View {
     var onTokenUsage: (() -> Void)? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
+    /// A start under way on Persona's page (a call's too, `AssistantStarts`): nothing else starts until it settles.
+    var starting = false
     /// The composer's phone icon opens the conversation for a call (docs/assistant/voice.md 6.14).
     var call: StarterCall? = nil
     var send: (String, [ImagePayload]) -> Void
@@ -60,6 +62,7 @@ struct ShellHome: View {
                 VStack(alignment: .leading, spacing: Theme.Space.xl) {
                     // Its errors stay over the composer, where the send was.
                     AssistantWelcome(send: send, openHelp: { route = .help($0, machine: nil) }, onTokenUsage: onTokenUsage, cardRows: 2)
+                        .disabled(starting) // its suggestions start a conversation too
                 }
                 .padding(.horizontal, Theme.Space.l)
                 .frame(maxWidth: ChatView.readableWidth)
@@ -93,7 +96,7 @@ struct ShellHome: View {
                     ShellNeedsYou(maxHeight: room.needs(withError: shownError != nil, top: AssistantTopBar.room(railEdge)), openInbox: openInbox).shellScaled()
                 }
                 if let m = model.assistantManagerOffline { ManagerOfflineNote(manager: m) }
-                StarterComposer(disabled: pending != nil || model.assistantManagerOffline != nil, shell: StarterComposer.ShellModes(launcher: $launcher, launcherModel: $launcherModel, mode: $mode, effort: $effort),
+                StarterComposer(disabled: pending != nil || starting || model.assistantManagerOffline != nil, shell: StarterComposer.ShellModes(launcher: $launcher, launcherModel: $launcherModel, mode: $mode, effort: $effort),
                                 gate: model.readinessGate(route: $route), offersClear: cleared && pending == nil, call: call, send: send)
                     .environment(\.mentionRoom, listRoom)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room.composerAtRest($0, typeSize: typeSize) }

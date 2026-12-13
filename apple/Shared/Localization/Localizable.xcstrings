@@ -18794,6 +18794,28 @@
       },
       "extractionState": "manual"
     },
+    "A conversation is already starting here. Try again in a moment.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A conversation is already starting here. Try again in a moment."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここではすでに会話を開いています。少ししてからもう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里已经有一段对话正在打开，稍后再试。"
+          }
+        }
+      }
+    },
     "A Cron expression needs 5 fields (found %lld): minute, hour, day, month, weekday.": {
       "extractionState": "manual",
       "localizations": {
@@ -91107,6 +91129,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "End it first, then call again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "End it first, then call again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終了してから、もう一度発信してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先结束它，再重新呼叫。"
+          }
+        }
+      }
     },
     "End Meeting [Meeting Reminder Push]": {
       "localizations": {
