@@ -2,6 +2,7 @@ package publicshare
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -60,6 +61,32 @@ func TestAdmissionBeforeLookup(t *testing.T) {
 		if response.Header().Get("Retry-After") != "15" {
 			t.Fatal("missing ingress retry delay")
 		}
+	}
+}
+
+func TestStoredExternalLinkCompatibility(t *testing.T) {
+	store := openStore(t)
+	for _, length := range []int{22, 43, 128} {
+		token := rand.Text()[:20] + strings.Repeat("a", length-22) + "_-"
+		digest := sha256.Sum256([]byte(token))
+		stored := hex.EncodeToString(digest[:])
+		snapshot := db.ReviewSnapshot{
+			ID: stored[:32], Title: "Original", Markdown: "Original snapshot",
+			TokenHash: stored, TokenPreview: token[:4] + "…" + token[length-4:],
+		}
+		if _, err := store.CreateReviewSnapshot(t.Context(), snapshot, nil); err != nil {
+			t.Fatal(err)
+		}
+		target := "/api/public/reviews/" + token
+		response := request(store, http.MethodGet, target)
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"markdown":"Original snapshot"`) {
+			t.Fatalf("length %d: %d %s", length, response.Code, response.Body)
+		}
+		if _, err := store.RevokeReviewSnapshot(t.Context(), snapshot.ID); err != nil {
+			t.Fatal(err)
+		}
+		requireDenial(t, request(store, http.MethodGet, target), http.StatusGone, "revoked")
+		requireDenial(t, request(store, http.MethodPost, target+"/comments"), http.StatusGone, "revoked")
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,26 @@ type Fixture struct {
 	Token   string
 	Store   *Memory
 	Flush   func(time.Duration) (int, error)
+}
+
+func SiteDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	reviewDir := filepath.Join(dir, "web", "public-review")
+	if err := os.MkdirAll(filepath.Join(reviewDir, "review-assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reviewDir, "index.html"), []byte("<!doctype html><html><body>review-app</body></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reviewDir, "review-assets", "app.js"), []byte("console.log('review');"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Put a distinct main web app index.html to assert /r/ never falls back to it.
+	if err := os.WriteFile(filepath.Join(dir, "web", "index.html"), []byte("<!doctype html><html><body>main-app</body></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func AssertHeaders(t *testing.T, w *httptest.ResponseRecorder) {

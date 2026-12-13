@@ -429,6 +429,37 @@ func CheckQuoteAnchors(t *testing.T, fixture Fixture) {
 	if len(detail.Comments) != 1 || detail.Comments[0].QuoteText != "carefully worded" {
 		t.Fatalf("owner comments missing quote anchor: %+v", detail.Comments)
 	}
+
+	// Validation errors
+	tooLongQuote := strings.Repeat("a", 1001)
+	tooLongAffix := strings.Repeat("b", 257)
+	neg := -1
+	badCases := []struct {
+		name string
+		body map[string]any
+	}{
+		{"quote_text too long", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": tooLongQuote}},
+		{"quote_prefix too long", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_prefix": tooLongAffix}},
+		{"quote_suffix too long", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_suffix": tooLongAffix}},
+		{"quote_start without quote_end", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_start": 1}},
+		{"quote_end without quote_start", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_end": 5}},
+		{"negative quote_start", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_start": neg, "quote_end": 5}},
+		{"quote_end equal quote_start", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_start": 5, "quote_end": 5}},
+		{"quote_end less than quote_start", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_start": 8, "quote_end": 5}},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := json.Marshal(tc.body)
+			r := httptest.NewRequest(http.MethodPost, "https://hub.example.test/api/public/reviews/"+rawToken+"/comments", bytes.NewReader(b))
+			r.RemoteAddr = "198.51.100.21:1234"
+			r.Header.Set("Content-Type", "application/json")
+			rw := httptest.NewRecorder()
+			handler.ServeHTTP(rw, r)
+			if rw.Code != http.StatusBadRequest || !strings.Contains(rw.Body.String(), "invalid_quote") {
+				t.Fatalf("%s: got %d %s, want 400 invalid_quote", tc.name, rw.Code, rw.Body.String())
+			}
+		})
+	}
 }
 
 func CheckInvites(t *testing.T, fixture Fixture, readOnly http.Handler, restartKey func() []byte) {

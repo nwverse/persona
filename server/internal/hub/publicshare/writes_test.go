@@ -145,35 +145,31 @@ func TestAssetFilename(t *testing.T) {
 	}
 }
 
-func TestInvalidQuoteAnchors(t *testing.T) {
-	// Validation errors
-	tooLongQuote := strings.Repeat("a", 1001)
-	tooLongAffix := strings.Repeat("b", 257)
-	neg := -1
-	badCases := []struct {
-		name string
-		body map[string]any
-	}{
-		{"quote_text too long", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": tooLongQuote}},
-		{"quote_prefix too long", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_prefix": tooLongAffix}},
-		{"quote_suffix too long", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_suffix": tooLongAffix}},
-		{"quote_start without quote_end", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_start": 1}},
-		{"quote_end without quote_start", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_end": 5}},
-		{"negative quote_start", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_start": neg, "quote_end": 5}},
-		{"quote_end equal quote_start", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_start": 5, "quote_end": 5}},
-		{"quote_end less than quote_start", map[string]any{"section_key": "intro", "display_name": "Alice", "body": "x", "quote_text": "ok", "quote_start": 8, "quote_end": 5}},
-	}
-	for _, tc := range badCases {
-		t.Run(tc.name, func(t *testing.T) {
-			b, _ := json.Marshal(tc.body)
-			r := httptest.NewRequest(http.MethodPost, "/comments", bytes.NewReader(b))
-			r.RemoteAddr = "198.51.100.21:1234"
-			r.Header.Set("Content-Type", "application/json")
-			rw := httptest.NewRecorder()
-			new(Access).comment(rw, r, nil, nil, nil, nil, nil, "peer", time.Now())
-			if rw.Code != http.StatusBadRequest || !strings.Contains(rw.Body.String(), "invalid_quote") {
-				t.Fatalf("%s: got %d %s, want 400 invalid_quote", tc.name, rw.Code, rw.Body.String())
-			}
+func TestQuoteAdmissionCountsRunesBeforeWriting(t *testing.T) {
+	store := openStore(t)
+	_, path := publish(t, store, db.ReviewSnapshot{Title: "Review", Markdown: "Details"})
+	cookie := reviewerCookie(t, request(store, http.MethodGet, path))
+	var access Access
+	gateway := new(writeGateway)
+	post := func(quote, prefix string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]string{
+			"section_key": "intro", "body": "note", "display_name": "Reviewer",
+			"quote_text": quote, "quote_prefix": prefix,
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, path+"/comments", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(cookie)
+		response := httptest.NewRecorder()
+		access.Serve(response, req, store, gateway)
+		return response
+	}
+	quote, prefix := strings.Repeat("é", 1000), strings.Repeat("é", 256)
+	requireDenial(t, post(quote+"é", prefix), http.StatusBadRequest, "invalid_quote")
+	requireDenial(t, post(quote, prefix+"é"), http.StatusBadRequest, "invalid_quote")
+	if response := post(quote, prefix); response.Code != http.StatusCreated || gateway.wakes != 1 {
+		t.Fatalf("comment: %d %s, wakes %d", response.Code, response.Body, gateway.wakes)
 	}
 }

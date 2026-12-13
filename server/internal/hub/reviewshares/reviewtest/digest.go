@@ -106,7 +106,34 @@ func CheckBatching(t *testing.T, fixture Fixture, messages <-chan []byte) {
 	}
 }
 
-func CheckEcho(t *testing.T, fixture Fixture, markdown string, messages <-chan []byte, received func() (assistantwire.InboxRound, assistantwire.HTTPRequest)) {
+func CheckEcho(t *testing.T, fixture Fixture, labelsFor func(string) map[string]string, messages <-chan []byte, received func() (assistantwire.InboxRound, assistantwire.HTTPRequest)) {
+	markdown := strings.Join([]string{
+		"# Title Header",
+		"",
+		"Only approved **Core ETF** & `Public Fund` assets allowed here.",
+		"",
+		"- Outer bullet",
+		"  - Inner bullet",
+		"",
+		"| Range | Rule |",
+		"| --- | --- |",
+		"| a | b |",
+	}, "\n")
+
+	labels := labelsFor(markdown)
+	if labels["sec-1"] != "Title Header" {
+		t.Fatalf("sec-1 = %q, want Title Header", labels["sec-1"])
+	}
+	if strings.Contains(labels["sec-2"], "**") || strings.Contains(labels["sec-2"], "`") || !strings.Contains(labels["sec-2"], "Core ETF") {
+		t.Fatalf("sec-2 label leaked markdown or missed text: %q", labels["sec-2"])
+	}
+	if labels["sec-3"] != "Outer bullet" {
+		t.Fatalf("sec-3 = %q, want Outer bullet", labels["sec-3"])
+	}
+	if labels["sec-4"] != "Range | Rule" {
+		t.Fatalf("sec-4 = %q, want Range | Rule", labels["sec-4"])
+	}
+
 	mem, handler := fixture.Store, fixture.Handler
 	snapID, rawToken := fixture.Create(t, map[string]any{
 		"title":          "Blueprint v3.1",
