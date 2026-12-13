@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
@@ -23,9 +24,11 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -87,7 +90,8 @@ class SheetToastTest {
         rule.onNodeWithText("Save model").performClick()
         inSheet("Model saved").assertIsDisplayed()
         assertEquals(before, frame.getBoundsInRoot())
-        inSheet("Undo").performClick()
+        assertTrue(inSheet("Model").getBoundsInRoot().bottom <= inSheet("Model saved").getBoundsInRoot().top)
+        inSheet("Undo").performTouchInput { click() }
         assertEquals(1, undoCount)
     }
 

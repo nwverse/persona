@@ -12,11 +12,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -150,6 +154,8 @@ fun JSheet(
             LocalSplitDetail provides null,
             LocalHardwareShortcutHelpOwner provides shortcutHelpOwner,
         ) {
+        var titleHeight by remember { mutableIntStateOf(0) }
+        val titleGap = 12.dp.dense
         Box(Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().hardwareShortcutDismiss({
                 if (canDismiss) onDismiss() else blocked?.invoke()
@@ -165,13 +171,17 @@ fun JSheet(
                 }
                 .then(if (scrollable) Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier).padding(horizontal = contentPadding ?: pagePadding).padding(bottom = bottomPadding ?: 16.dp.dense)) {
                 title?.let {
-                    Text(it, style = PersonaTheme.type.title, color = palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(12.dp.dense))
+                    Text(
+                        it, modifier = Modifier.onSizeChanged { size -> titleHeight = size.height },
+                        style = PersonaTheme.type.title, color = palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(titleGap))
                 }
                 content()
             }
             if (toast != null) {
-                Box(Modifier.matchParentSize()) {
+                val titleClearance = if (title != null) with(LocalDensity.current) { titleHeight.toDp() } + titleGap else 0.dp
+                Box(Modifier.matchParentSize().padding(top = titleClearance)) {
                     JToastHost(toast, Modifier.align(Alignment.TopCenter).then(toastModifier))
                 }
             }
