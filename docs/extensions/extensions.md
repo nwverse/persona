@@ -2908,6 +2908,7 @@ A GitHub marketplace can commit installable archives alongside its catalog: no R
 | `POST /api/v1/extensions/-/markets/{id}/keys` `{key}` | Trust one more `ed25519:<base64>` key; re-verifies the saved catalog at once and re-reads it in the background; returns the marketplace. 400 `invalid_key` for a malformed key, the official key, more than 8 keys or the official marketplace |
 | `DELETE /api/v1/extensions/-/markets/{id}/keys/{key id}` | Stop trusting a key (by key id or the whole key); the saved catalog is re-verified at once, so a catalog signed only by it is quarantined immediately. 404 when the marketplace has no such key |
 | `GET /api/v1/extensions/-/catalog?q=&market=&refresh=1` | `{markets, extensions: [CatalogItem], platform}`. `q` searches id, name, description, publisher, tags and every translation's name, description and tags (case-insensitive); indexes older than 6 hours are re-read in the background, `refresh=1` waits for all of them to be re-read |
+| `GET /api/v1/extensions/-/discover` | `{offers: [TaskOffer]}` for search and Assistant. Full credentials only. Reads the current catalog and installed capabilities without requesting a marketplace refresh or sending the search text to a publisher. |
 | `GET /api/v1/extensions/-/catalog/{mid}/{id}/icon?sha256=<package digest>` | Authenticated bundled PNG for a currently trusted registered catalog entry; lazily downloads/verifies the selected package through the existing package cache. Never installs or executes it. Missing, stale, invalid or unavailable artwork returns 404. |
 | `GET /api/v1/extensions/{id}/-/icon?v=<installed version>` | Authenticated PNG read from that installed/local extension root's regular `assets/icon.png`; no symlinks or escaping paths. Missing, stale or invalid artwork returns 404. |
 | `POST /api/v1/extensions/-/catalog/preview` `{market, extension}` (the old field name `plugin` is also accepted) | Download, verify, return a preview (the same as the "Install" preview, plus `market`); if already installed it is an upgrade preview |
@@ -2915,6 +2916,27 @@ A GitHub marketplace can commit installable archives alongside its catalog: no R
 `CatalogItem`: `market`, `market_name`, `id`, `name`, `description` and `tags` (in the request's language, from the entry's `l10n`, falling back to canonical manifest/entry text), `version`, `publisher`, `homepage`, `contributes` (extension point → id),
 `permissions` (a few human-readable lines, same as before install), `problem` (why it cannot be installed: no package for this hub's platform, needs a newer hub, bad marketplace signature, a source extension this hub can't run, see "Source runtime"), `installed` (installed version),
 `installed_source`, `from_this_market`, `upgradable`, and optional `icon_url`, `downloads`, `downloads_updated_at` (#4780).
+
+**Task discovery.** People looking for a way to do something see what they can use before what they could install.
+Each request joins the registered marketplaces with the extension registry, not a separate search index. An installed
+extension appears once, even after its marketplace is removed. It keeps its own effective contributions and verified
+source; a matching ID in another marketplace cannot lend it a signature. Uninstalled candidates are identified by
+`market_id` and `id`. Quarantined catalogs contribute no candidates. `provenance` is `official_signed`,
+`third_party_signed` or `unsigned`; it is absent if an installed signature can no longer be verified.
+
+- Combine `q`, `category`, `kind` (alias `contribution`), `client` (alias `platform`), `state`, `zero_config` and
+  `limit` (positive, default and maximum 100). `kind` accepts contribution points, `tool` for `mcp_tools`, `skill`
+  for `skills`, `web_bundle` for custom pages and `extension_pack` for pack members. `clients` is the manifest
+  declaration; `client_tier` is `web_bundle`, `declarative` or `headless` after page selection and fallback.
+- `install_state` is `available`, `installed_enabled`, `installed_disabled`, `upgradable` or `incompatible`.
+  `state=installed` includes every installed state. `installed_version` stays separate from an offered upgrade's
+  `version`. `zero_config` describes a fresh install, not saved credentials: no sign-in or required secret and
+  the default settings must satisfy the schema. Incompatible entries never promise zero setup.
+- `q` matches case-insensitive substrings. `match_score` is 3 for an exact ID or name, 2 for part of either,
+  1 for descriptions, tags, publisher, categories or contributions, and absent without a query. Ties favor
+  `next_action` of `use` or `open`, then `load`, `configure`, `install`, then entries without an action.
+  Official signatures, higher download counts, ID and marketplace ID break remaining ties, in that order.
+  These hints do not grant permission, load tools, enable extensions or bypass installation preview.
 
 When a higher version needs a newer hub, the catalog also returns `latest_incompatible_version` and `latest_incompatible_reason` in the request's language. The active release and its `problem` describe what the hub can install today.
 
@@ -4164,9 +4186,9 @@ out actions that require confirmation or can change or delete data. Opening or e
 require a configured model, an Agent or a connected computer.
 
 The trusted Web host gets the entry HTML and local resources from
-`GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. It passes the HTML, linked classic scripts, and
-linked styles from the seal to QuickJS as data. Relative PNG, JPEG and WebP assets are available to the display
-sanitizer. The worker and its display frame have no network access. The sandbox shows the extension's identity,
+`GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. It passes the HTML, linked classic scripts,
+modules, JSON imports and styles from the seal to QuickJS as data. The display sanitizer resolves local images
+and fonts from the same snapshot. The worker and its display frame have no network access. The sandbox shows the extension's identity,
 publisher, standard view when available, and revoke control in Persona's own chrome. The WebSocket revocation event
 closes the affected sandbox and pending confirmation immediately.
 
@@ -4240,8 +4262,21 @@ Extension authors can declare a `web_bundle` on a `nav_page`, `extension_page` o
 - Put every asset under `web/static/<page_id>/` for `tier: "static"`, or `web/privileged/<page_id>/` for `tier: "privileged"`. A manifest whose UI consists solely of static pages can omit the backend RPC runtime. Privileged pages can include `allowed_actions`, an array of distinct action names. Its order has no effect.
 - Set `entry` to a listed `.html` or `.htm` path relative to the page directory. List every regular file in `files` by ascending `path`, with its lowercase `sha256` and integer `bytes`. Use URL-unreserved characters and slash separators. Segments ending in a dot, case aliases, links and unlisted files are rejected. The scanner rejects recognizable cross-page references in HTML, CSS and JavaScript. `personad extension pack` includes the listed files.
 - Persona scans the extracted package on install and when switching an installed package on. Executable HTML, JavaScript, WebAssembly and scripted SVG outside a declared scope cause verification to fail. This includes scripted SVG supplied as artwork. A package that runs a process program, the default `process` runtime on the hub or a `node` program on computers, may carry JavaScript (`.js`, `.mjs`, `.cjs`, or a file whose content is JavaScript) outside `web/` as that program's code: the program already runs arbitrary code under the install consent, and a browser can reach a script only through an HTML or SVG document. HTML, WebAssembly and scripted SVG stay refused there, as does every script under `web/`. Packages with only static pages or a Deno backend keep the whole-package scan, so their only script outside declared pages is the verified Deno bundle. The separately verified Deno backend artifact and the files within a declared Web Shell retain their existing host contracts. A Web Shell cannot overlap a custom page directory.
-- The scanner reports scripts, dynamic code, external URLs, forms and credential fields in verified page files. It checks minified JavaScript the same way as other scripts. A privileged bridge marker such as `persona.callAction` or `personaBridge` blocks a static page. The owner can inspect the findings before enabling the page.
+- Build for a relative base. Link `.js` / `.mjs` chunks with `<script type="module">` and `.css` sheets with `<link rel="stylesheet">`. Imports and CSS `url()` resolve from the referring file, not from the package root. Use paths such as `./assets/index-42.js` and `./ui.woff2`, never absolute paths, `..` or external URLs. Web resolves only sealed files, without a network fallback.
+- Images (`.png`, `.jpg` / `.jpeg`, `.webp`, `.gif`, `.avif`, `.svg`), fonts (`.woff2`, `.woff`) and UTF-8 `.json` data must match their file types. SVG is an image only: use static shapes and local fragment references, without scripts, event handlers, external links or embedded documents. Import JSON as a default export, for example `import chart from "./chart.json"`. WebAssembly and other unrecognized files are refused.
+- **Seal:** at most 256 files and 2 MiB of original bytes per page, including the entry. One file can use up to 2 MiB. **Load:** the encoded JSON response allows 13 MiB for base64 or worst-case six-byte JSON escapes plus framing. **Bridge:** the existing action request and response each allow 16 KiB. The reserved read-only query limits are 64 KiB per request and 512 KiB per response; they do not enable a query endpoint.
+- The scanner rejects external references and reports scripts, dynamic code, forms and credential fields. It checks minified JavaScript the same way as other scripts. A privileged bridge marker such as `persona.callAction` or `personaBridge` blocks a static page. The owner can inspect the findings before enabling the page.
 - The manager seals verified bytes in a snapshot with exact-path lookup. Its SHA-256 page digest binds the tier, entry, ordered file records and sorted action names. Extension metadata and files outside the page do not enter the digest. A privileged page can additionally bind a verified backend artifact digest. Upgrade previews use the verified snapshots to report added, modified and removed files and added and removed action names.
+
+For a Vite, esbuild or Rollup build, emit the final files directly into a clean page directory with relative URLs and no source maps. Run the TypeScript SDK adapter in your build script, not in the page:
+
+```ts
+import { buildWebBundle } from "@persona/extension/web-bundle";
+
+const web_bundle = buildWebBundle("web/static/weather", { tier: "static", entry: "index.html" });
+```
+
+Use the result as the page's `web_bundle` in the manifest before `personad extension pack`. The adapter produces sorted byte counts and SHA-256 records without modifying the build. The manager independently verifies the files, content types and offline references at installation.
 
 ### Context
 

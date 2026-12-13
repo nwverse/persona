@@ -7,45 +7,45 @@ All JSON fields are snake_case. Times are RFC3339 (UTC). HTTP `listen` defaults 
 
 ### 客户端密码登录
 
-管理员在「管理端 › 设备 › 客户端密码登录」设置连接密码并开启。连接密码与管理员密码分开，使用 RFC 9807 OPAQUE；
-密码只在输入它的浏览器中参与计算，注册和登录接口均拒绝 `password` 字段。服务端保存 OPAQUE 注册记录和服务器密钥材料，
-不保存密码原文或可直接用来登录的固定密码哈希。客户端密码长度规则由设置页面检查，服务端无法从盲化消息检查密码强度。
+An administrator sets the connection password and turns on password sign-in in the admin console's Devices page, under Client password sign-in. The connection password is separate from the administrator password and uses RFC 9807 OPAQUE;
+the password participates in the computation only in the browser where it is entered, and both the registration and sign-in endpoints reject a `password` field. The server stores the OPAQUE registration record and the server key material,
+not the plaintext password or a fixed password hash that could be used directly to sign in. The connection password's length rules are checked by the settings page; the server cannot assess password strength from the blinded message.
 
-服务端与浏览器 WebAssembly 共用 `github.com/bytemare/opaque` 的固定配置，协议标识
-`opaque-ristretto255-sha512-argon2id-v1`，上下文 `persona/client-password-login/v1`，客户端身份 `persona-client`，
-服务端身份 `persona-hub:<hub_id>`。浏览器在一次性 Worker 内计算，结束后销毁 Worker；密码不进入 URL、存储或网络请求。
+The server and the browser WebAssembly share the same fixed configuration of `github.com/bytemare/opaque`: protocol identifier
+`opaque-ristretto255-sha512-argon2id-v1`, context `persona/client-password-login/v1`, client identity `persona-client`,
+and server identity `persona-hub:<hub_id>`. The browser computes inside a one-shot Worker and destroys the Worker when the computation ends; the password never enters the URL, storage or a network request.
 After signing in, the browser uses its own device token. Member hubs enforce the TLS/proxy and same-origin checks at ingress and forward `/api/v1/auth/password/*` over the mesh link to the primary hub so entry-hub sign-in resolves the primary hub's name and credentials.
 
-公开接口前缀 `/api/v1/auth/password`，需要 TLS，回环连接允许本地开发或本机 TLS 终止代理；不信任调用方传入的 `X-Forwarded-*`。
-写接口只接受同源 JSON，响应禁止缓存。每个来源及全局都限制登录发起次数，避免错误密码只在客户端被发现时绕过限流。
+The public endpoints are prefixed `/api/v1/auth/password` and require TLS; loopback connections are allowed for local development or a local TLS-terminating proxy, and caller-supplied `X-Forwarded-*` headers are not trusted.
+Write endpoints accept same-origin JSON only, and responses are sent with `Cache-Control: no-store`. Login starts are rate-limited per source and globally, so the limit cannot be bypassed when a wrong password is detected only on the client.
 
-| 接口 | 请求与响应 |
+| Endpoint | Request and response |
 | --- | --- |
 | `GET /state` | `{enabled,suite,hub_id,hub_name}` |
-| `POST /start` | `{message,name,kind,challenge?}`，`message` 为 base64 KE1；返回 `{session,message,identity,suite}`，响应消息为 KE2 |
-| `POST /finish` | `{session,message}`，消息为 base64 KE3；成功返回 `{token,id,hub_id,name}`，或移动端的 `{code}` |
-| `POST /exchange` | `{code,verifier}`，验证 RFC 7636 S256 PKCE 后返回设备凭据 |
+| `POST /start` | `{message,name,kind,challenge?}`; `message` is base64 KE1; returns `{session,message,identity,suite}`, and the response message is KE2 |
+| `POST /finish` | `{session,message}`; the message is base64 KE3; on success returns `{token,id,hub_id,name}`, or `{code}` for mobile |
+| `POST /exchange` | `{code,verifier}`; after verifying RFC 7636 S256 PKCE, returns device credentials |
 
-移动端先输入 HTTPS hub 地址，再在系统浏览器登录。`/login/device` 的 URL fragment 携带随机 `state`、PKCE `challenge`、
-设备 `name` 和 `kind`；`verifier` 只留在 App 内存。浏览器登录成功后通过 `persona://password-login?code=…&state=…` 返回，
-App 核对 state 并向原 HTTPS 地址兑换 code，禁止重定向。跳转链接不包含设备 token；Android 从经过系统证书验证的兑换连接取得公钥指纹，
-之后沿用现有钉扎连接。自签名证书部署仍使用扫码配对。
+On mobile, the user first enters the HTTPS hub address and then signs in through the system browser. The URL fragment of `/login/device` carries a random `state`, the PKCE `challenge`, the
+device `name` and `kind`; the `verifier` stays only in the App's memory. After the browser sign-in succeeds, the browser returns to the App via `persona://password-login?code=…&state=…`,
+and the App checks the `state` and exchanges the code at the original HTTPS address; redirects are forbidden. The return link contains no device token; Android obtains the public-key fingerprint from the exchange connection, whose certificate is verified by the system,
+and from then on uses the existing pinned connection. Deployments with self-signed certificates still use QR-code pairing.
 
-验证状态与授权码只在内存保留，协议有效期为 5 分钟，重启即失效；不论验证成功还是失败都消耗一次。
-状态总量上限为 128 条。这些是协议和资源限制，实际性能未实测。
-改密码、开关登录均更换配置版本，旧验证流程与授权码不能继续签发设备凭据。关闭登录保留已有设备；管理员可同时撤销所有设备，
-事务提交后清鉴权缓存并断开已有连接。签发设备凭据与修改配置通过数据库行锁协调，避免旧密码在撤销后并发签发新凭据。
+Verification state and authorization codes are kept in memory only, with a protocol lifetime of 5 minutes; they are invalidated on restart. A verification attempt consumes the state or code, whether it succeeds or fails.
+The total number of states is capped at 128. These are protocol and resource limits; actual performance was not measured.
+Changing the password or toggling sign-in changes the configuration revision, so old verification flows and authorization codes can no longer issue device credentials. Turning sign-in off keeps the existing devices; in the same change, an administrator can revoke all devices,
+and after that transaction commits the authentication cache is cleared and existing connections are disconnected. Device-credential issuance and configuration changes are coordinated through database row locks, so an old password cannot concurrently issue new credentials after revocation.
 
-管理接口沿用管理员会话与 CSRF 检查，前缀 `/api/v1/admin/password-login`：
+The admin endpoints reuse the administrator session and CSRF checks, under the prefix `/api/v1/admin/password-login`:
 
-| 接口 | 请求与响应 |
+| Endpoint | Request and response |
 | --- | --- |
-| `GET /api/v1/admin/password-login` | `{enabled,configured,revision}`，不返回注册记录或密钥 |
-| `POST /register/start` | `{message,revision}`，注册盲化请求；返回 `{session,message,identity,suite}` |
-| `POST /register/finish` | `{session,message,revoke_devices}`，保存注册记录并开启登录；仅发起注册的管理员会话可完成 |
-| `PUT /api/v1/admin/password-login` | `{enabled,revision,revoke_devices}`，切换登录或同时撤销设备 |
+| `GET /api/v1/admin/password-login` | `{enabled,configured,revision}`; returns neither the registration record nor the keys |
+| `POST /register/start` | `{message,revision}`; `message` is the blinded registration request; returns `{session,message,identity,suite}` |
+| `POST /register/finish` | `{session,message,revoke_devices}`; saves the registration record and enables sign-in; only the administrator session that started the registration can finish it |
+| `PUT /api/v1/admin/password-login` | `{enabled,revision,revoke_devices}`; turns sign-in on or off, optionally revoking all devices in the same change |
 
-设置版本不匹配返回 `409 stale_settings`；错误密码、过期或重复验证返回 `401 bad_password`；未开启返回 `403 password_login_disabled`。
+A settings-revision mismatch returns `409 stale_settings`; a wrong password or an expired or repeated verification returns `401 bad_password`; sign-in being disabled returns `403 password_login_disabled`.
 
 
 ### Runner nodes and Hub self-update
@@ -9536,7 +9536,62 @@ If the manager cannot be reached before admission, the explicit
 `PERSONA_GATE_SSH_TARGET`, `PERSONA_GATE_SSH_PORT` and
 `PERSONA_GATE_SSH_IDENTITY` fallback settings allow the original SSH queue with a
 `DEGRADED` notice. Once admitted, uncertainty never triggers a second submission.
-Deployment, browser and rate leases are not implemented by this interface.
+Deployment and full-test lanes have a separate tool contract.
+
+### Shared lanes for coding Agents (#30065)
+
+The owner uses the main conversation to register a named lane and set its capacity
+(1–64). There are no lanes by default. For example, the main conversation can call
+`resource_lane_control` with `{"action":"set","lane":"staging:example","capacity":1}`.
+Set capacity again to resize. Occupied slots include reservations, so shrinking below
+occupancy fails. Use `remove` on an empty lane to undo registration. Removing it keeps
+its history.
+
+From a coding Agent's terminal, run
+`personad tool resource_lane '{"action":"take","lane":"staging:example","task":"deploy"}'`.
+The node attests the caller to the manager with `verified_lane_caller` on `mcp.call`.
+Older nodes cannot use the new tools. The machine and session come from the connection
+and process identity. Tool arguments cannot supply a holder or priority. Agent calls
+require an allowed A2A endpoint. Guests and side chats cannot manage lanes.
+
+- One active request per lane, machine and session. A repeated take finds that request.
+  A grant returns a `lease_id`, fencing `token` and UTC `expires_at`. Use `renew` or
+  `release` with the lane, lease id and token. A lease lasts 15 minutes, renewable up
+  to an hour from grant. After that, take again. A stale change returns `fenced`.
+- A queued reply gives the lease id, one-based position and `estimated_wait_seconds`.
+  The estimate uses the earliest occupied deadline, assumes full use of reservations
+  and 15-minute grants ahead, and excludes renewals, returns and later reordering.
+  Wait for Persona without renewing or polling. The maximum queue wait is 90 minutes.
+  Use `cancel` to withdraw or `get` to recover a lost reply, with lane and lease id.
+- A free slot goes to the first waiter for 90 seconds. Persona sends an idle-only
+  system notice through A2A without opening a reply task. Use `claim` with the lane
+  and lease id. Only a granted response authorizes work. A missed reservation times
+  out and the next waiter gets a turn even if no Agent is making requests.
+- To bind a child process, pass its `pid` on take or claim. Repeat a bound PID at
+  claim. The node verifies session ancestry and records the process start mark.
+  A confirmed session end, process exit or reused PID releases the slot. A computer
+  becoming unreachable leaves the lease in force until its deadline.
+- The main conversation's `board` shows all lanes or a single lane, including holders,
+  reservations, waiters, elapsed milliseconds and up to 50 overdue events from the last
+  hour. Order is FIFO unless the owner moves a waiting lease to the front with `front`.
+  To preempt, use the exact lane, lease id and token from the board. Persona revokes
+  the grant and notifies its former holder. This cannot stop an external command.
+  Check ownership before irreversible work and keep the deployment target's own
+  lock or fencing checks where overlapping operations would be unsafe.
+- `events` takes a lane and returns its 50 newest events. Pass the oldest returned
+  `seq` as `before` for the next page. Each event records the time, lease, machine,
+  session, task and wait in milliseconds. A queue event's `behind` identifies
+  occupying leases and the preceding waiter at admission.
+
+Lanes share the runner's `resource_leases` storage, advisory lock and fencing sequence
+under a disjoint `lane:` namespace. The transaction also records the events that need
+notifications. A separate sweep runs every five seconds. It rotates through slow
+computers and contacts nodes outside the lock. When a send result is uncertain,
+it checks for a matching echo and only retries a confirmed miss. A late wake cannot grant a slot and a replayed tool call
+checks the original lease before returning a grant. Delivery is best effort until
+the reservation expires or, for a loss notice, for 15 minutes. Before rolling back
+the manager, drain active lanes. An older manager cannot send notices or reclaim
+lane leases, and the next upgraded manager checks deadlines on startup.
 
 ### Shared runner rollout checks
 
