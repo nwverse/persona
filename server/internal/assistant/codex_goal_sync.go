@@ -2,9 +2,6 @@ package assistant
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -29,7 +26,7 @@ import (
 // of somebody else's pause.
 type goalSyncBook struct {
 	mu       sync.Mutex
-	sessions map[SessionRef]goalSyncSent
+	sessions codexgoal.DedupeBook
 	armed    map[string]bool
 	wake     dispatchguard.WakeBook
 	terminal codexgoal.Book // the durable suppression of terminal failures
@@ -88,40 +85,19 @@ func (s *Service) syncCodexGoalsSoon(ctx context.Context) {
 	})
 }
 
-type goalSyncSent struct {
-	generation string
-	waiting    bool
-	failed     bool
-}
-
 var goalResumeRetryDelay = time.Minute
 
 var errGoalResumeFailed = errors.New("the paused Codex goal could not be resumed")
 
-// taskGoalWait is the single definition used by both the legacy query and the push sync. A supervisor
-// park and a structured runtime wait mean the same thing here.
+// taskGoalWait adapts the root Todo to codexgoal's wait-generation identity (legacy query and push sync).
 func taskGoalWait(t Todo) (bool, string) {
-	if t.DoneAt != nil {
-		return false, ""
-	}
+	var parkAt time.Time
+	parked := false
 	if p := t.Supervision.parking(); p != nil {
-		return true, "park:" + p.At.UTC().Format(time.RFC3339Nano)
+		parked, parkAt = true, p.At
 	}
-	if t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil {
-		// The generation names the wait itself, not the last runtime write: RuntimeAt is refreshed by
-		// every report/projection, so tying the generation to it made one unchanged wait look like a
-		// new generation and defeated the per-generation dedupe. The stable identity is the wait kind,
-		// target and deadline; a genuinely new wait changes one of those fields and gets a new digest.
-		identity := struct {
-			On     assistantwire.WaitKind       `json:"on"`
-			Target assistantwire.TaskWaitTarget `json:"target"`
-			Until  time.Time                    `json:"until"`
-		}{t.WaitState.WaitingOn, t.WaitState.Target, t.WaitState.Until}
-		raw, _ := json.Marshal(identity)
-		digest := sha256.Sum256(raw)
-		return true, "wait:" + hex.EncodeToString(digest[:8])
-	}
-	return false, ""
+	return codexgoal.WaitGeneration(t.DoneAt != nil, parked, parkAt,
+		t.Phase == assistantwire.TaskPhaseWaiting, t.WaitState)
 }
 
 // syncCodexGoalsForTask is called after task and supervision writes. It sends only changed generations;
@@ -209,30 +185,12 @@ func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect .
 }
 
 func (s *Service) goalSyncShouldSend(ref SessionRef, waiting bool, generation string, reconnect bool) bool {
-	s.goalSync.mu.Lock()
-	defer s.goalSync.mu.Unlock()
-	last, ok := s.goalSync.sessions[ref]
-	if last.failed && last.waiting == waiting && last.generation == generation {
-		return false // a reconnect is not permission to retry the same unresolved task state
-	}
-	if reconnect || !ok {
-		return true
-	}
-	if last.generation == generation && last.waiting == waiting {
-		return false
-	}
-	s.goalSync.sessions[ref] = goalSyncSent{generation: generation, waiting: waiting}
-	return true
+	return s.goalSync.sessions.ShouldSend(ref, waiting, generation, reconnect)
 }
 
 func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, generation string, waiting bool, reply assistantwire.GoalSyncReply, callErr error, row proto.Session) {
 	failed := callErr != nil || reply.Action == assistantwire.GoalSyncFailed
-	s.goalSync.mu.Lock()
-	if s.goalSync.sessions == nil {
-		s.goalSync.sessions = map[SessionRef]goalSyncSent{}
-	}
-	s.goalSync.sessions[ref] = goalSyncSent{generation: generation, waiting: waiting, failed: failed}
-	s.goalSync.mu.Unlock()
+	s.goalSync.sessions.Record(ref, generation, waiting, failed)
 	if !failed {
 		return
 	}
@@ -333,12 +291,7 @@ func (s *Service) resumeCodexGoalForWake(ctx context.Context, t Todo, ref Sessio
 // goalSyncSucceeded records the in-memory pause/wake comparison after a confirmed resume. The
 // caller arms the wake fence only when the node actually changed paused -> active.
 func (s *Service) goalSyncSucceeded(ref SessionRef, generation string) {
-	s.goalSync.mu.Lock()
-	defer s.goalSync.mu.Unlock()
-	if s.goalSync.sessions == nil {
-		s.goalSync.sessions = map[SessionRef]goalSyncSent{}
-	}
-	s.goalSync.sessions[ref] = goalSyncSent{generation: generation, waiting: false}
+	s.goalSync.sessions.MarkSucceeded(ref, generation)
 }
 
 // goalWakeBeforeSend applies the recovery barrier to ordinary live sends.

@@ -8,14 +8,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// WakeFenceTTL bounds a wake fence when the wait-cleared sync that removes it is lost (a manager
+// wakeFenceTTL bounds a wake fence when the wait-cleared sync that removes it is lost (a manager
 // restart drops the in-memory fence anyway). It covers the bounded wake recovery attempts.
-const WakeFenceTTL = 10 * time.Minute
+const wakeFenceTTL = 10 * time.Minute
 
-// WakeGenerationBase reduces a resume generation to the bare wait generation the pause sync
+// wakeGenerationBase reduces a resume generation to the bare wait generation the pause sync
 // carries. It strips the "wake:" resume namespace and any ":retryN" recovery suffix, so a retried
 // wake fences the same underlying wait episode.
-func WakeGenerationBase(generation string) string {
+func wakeGenerationBase(generation string) string {
 	generation = strings.TrimPrefix(generation, "wake:")
 	if i := strings.LastIndex(generation, ":retry"); i >= 0 {
 		suffix := generation[i+len(":retry"):]
@@ -51,7 +51,7 @@ type WakeFenceBook struct {
 
 // Arm records a confirmed resume for one wake generation.
 func (b *WakeFenceBook) Arm(ref assistantwire.SessionRef, generation string, now time.Time) {
-	base := WakeGenerationBase(generation)
+	base := wakeGenerationBase(generation)
 	if base == "" {
 		return
 	}
@@ -60,7 +60,7 @@ func (b *WakeFenceBook) Arm(ref assistantwire.SessionRef, generation string, now
 	if b.fences == nil {
 		b.fences = map[assistantwire.SessionRef]wakeFence{}
 	}
-	b.fences[ref] = wakeFence{base: base, expires: now.Add(WakeFenceTTL)}
+	b.fences[ref] = wakeFence{base: base, expires: now.Add(wakeFenceTTL)}
 }
 
 // Fenced reports whether a pause generation belongs to a just-resumed wake episode. An expired

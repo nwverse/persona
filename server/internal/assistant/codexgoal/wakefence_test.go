@@ -18,8 +18,8 @@ func TestWakeGenerationBaseNormalizesNamespacesAndRetrySuffix(t *testing.T) {
 		"wake:wait:abc12345:retry":                 "wait:abc12345:retry", // no digits: not a retry suffix
 	}
 	for in, want := range cases {
-		if got := WakeGenerationBase(in); got != want {
-			t.Errorf("WakeGenerationBase(%q) = %q, want %q", in, got, want)
+		if got := wakeGenerationBase(in); got != want {
+			t.Errorf("wakeGenerationBase(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
@@ -32,7 +32,7 @@ func TestWakeFenceBookTTLGenerationIsolationAndClear(t *testing.T) {
 	if !b.Fenced(ref, "wait:old", now) {
 		t.Fatal("fence should match inside TTL")
 	}
-	if b.Fenced(ref, "wait:old", now.Add(WakeFenceTTL+time.Second)) {
+	if b.Fenced(ref, "wait:old", now.Add(wakeFenceTTL+time.Second)) {
 		t.Fatal("expired fence must not block the pause")
 	}
 	b.Arm(ref, "wake:wait:old", now)

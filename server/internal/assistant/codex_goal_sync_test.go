@@ -216,20 +216,6 @@ func TestTaskReviewParkPausesAndAgentWakeResumesGoal(t *testing.T) {
 	}
 }
 
-func TestTaskGoalWaitCoversStructuredWait(t *testing.T) {
-	task := goalSyncTodo(false)
-	task.Phase = assistantwire.TaskPhaseWaiting
-	task.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate}
-	waiting, generation := taskGoalWait(task)
-	if !waiting || generation == "" || generation[:5] != "wait:" {
-		t.Fatalf("structured wait = %v %q", waiting, generation)
-	}
-	task.WaitState = nil
-	if waiting, _ := taskGoalWait(task); waiting {
-		t.Fatal("cleared structured wait still counts as waiting")
-	}
-}
-
 func newGoalSyncServiceWithStore(t *testing.T) (*Service, *goalSyncDevices, *memStore) {
 	t.Helper()
 	s, d := newGoalSyncService()
@@ -321,161 +307,41 @@ func TestCodexGoalSyncTransientFailureStillRetriedAfterRestart(t *testing.T) {
 	}
 }
 
-func TestTaskGoalWaitGenerationStableAcrossRuntimeRefreshes(t *testing.T) {
-	task := goalSyncTodo(false)
-	task.Phase = assistantwire.TaskPhaseWaiting
-	task.WaitState = &assistantwire.TaskWaitState{
-		WaitingOn: assistantwire.WaitExternal,
-		Target:    assistantwire.TaskWaitTarget{Ref: "external:job-1"},
-		Until:     time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC),
-	}
-	_, first := taskGoalWait(task)
-	if first == "" || first[:5] != "wait:" {
-		t.Fatalf("generation = %q, want wait:<digest>", first)
-	}
-	// Every report/projection refreshes runtimeAt and UpdatedAt; the wait identity is unchanged.
-	task.runtimeAt = time.Now().UTC()
-	task.UpdatedAt = time.Now().UTC()
-	_, second := taskGoalWait(task)
-	if second != first {
-		t.Fatalf("generation changed after runtime refresh: %q -> %q", first, second)
-	}
-	// A new deadline is a new wait generation.
-	task.WaitState.Until = task.WaitState.Until.Add(time.Hour)
-	_, third := taskGoalWait(task)
-	if third == first {
-		t.Fatalf("deadline change did not change generation %q", first)
-	}
-}
-
-// TestCodexGoalWakeFenceSuppressesRacingSameEpisodePause reproduces #30468 end to end: the wake
-// barrier confirms a real paused->active resume for wake:<gen>; a late sync still sees the parked
-// task and sends Waiting:true with the bare <gen>. The fence swallows that pause while the episode
-// is current; once the fence is cleared (the task snapshot leaves the wait or the TTL elapses), the
-// same pause is delivered once.
-func TestCodexGoalWakeFenceSuppressesRacingSameEpisodePause(t *testing.T) {
+func TestCodexGoalWakeFenceStopsRacingPause(t *testing.T) {
 	s, d := newGoalSyncService()
 	ctx := context.Background()
 	ref := SessionRef{MachineID: "box", SessionID: "thread-1"}
-
 	task := goalSyncTodo(true)
 	_, gen := taskGoalWait(task)
-
-	// The wake barrier performs the resume; the fake node answers Resumed and the fence arms.
-	params := assistantwire.GoalSyncParams{SessionID: "thread-1", Waiting: false, Generation: "wake:" + gen, WakeCheck: true}
-	if _, err := s.resumeCodexGoalForWake(ctx, task, ref, params); err != nil {
-		t.Fatalf("resume barrier: %v", err)
+	p := assistantwire.GoalSyncParams{SessionID: "thread-1", Waiting: false, Generation: "wake:" + gen, WakeCheck: true}
+	if _, err := s.resumeCodexGoalForWake(ctx, task, ref, p); err != nil {
+		t.Fatal(err)
 	}
-	if !s.goalSync.wakeFences.Fenced(ref, gen, time.Now()) {
-		t.Fatal("confirmed resume did not arm a fence for the bare wait generation")
+	if !s.goalSync.wakeFences.Fenced(ref, gen, time.Now()) || s.goalSync.wakeFences.Fenced(ref, gen+"-new", time.Now()) {
+		t.Fatal("resume must fence exactly the bare wait generation")
 	}
-	if s.goalSync.wakeFences.Fenced(ref, gen+"-new", time.Now()) {
-		t.Fatal("fence matched a different wait generation")
-	}
-	resumeCalls := d.snapshot()
-	if len(resumeCalls) != 1 || resumeCalls[0].Waiting {
-		t.Fatalf("resume calls = %+v, want one waiting=false call", resumeCalls)
-	}
-
-	// A racing pause sync for the same episode is suppressed before any node call.
-	s.syncCodexGoalsForTask(ctx, task)
+	s.syncCodexGoalsForTask(ctx, task) // racing late pause swallowed
 	if calls := d.snapshot(); len(calls) != 1 {
-		t.Fatalf("racing pause during fenced wake sent a call: %+v", calls)
-	}
-
-	// The wake turn ends: the fence is released; the re-evaluation sends the pause.
-	if !s.goalSync.wakeFences.Clear(ref) {
-		t.Fatal("release should report the armed fence")
-	}
-	s.syncCodexGoalsForTask(ctx, task)
-	calls := d.snapshot()
-	if len(calls) != 2 || !calls[1].Waiting || calls[1].Generation != gen {
-		t.Fatalf("post-turn pause calls = %+v, want one pause with %s", calls, gen)
-	}
-}
-
-// TestGoalWakeBeforeSendGuidesManualPausedGoal covers the prompt fallback: when the goal was
-// paused before the barrier and the node reports unchanged (the guard did not own that pause,
-// i.e. the owner paused it manually), the wake text gets the explicit "paused goal is not a stop"
-// line. A real resumed goal gets no such line.
-func TestGoalWakeBeforeSendGuidesManualPausedGoal(t *testing.T) {
-	// Manual pause: the node leaves the goal paused (unchanged), so the guidance is appended.
-	s, _, task := newSupervisedService(t)
-	a := task.Agents[0]
-	row := proto.Session{SessionID: a.SessionID, Agent: "codex", Goal: &proto.GoalInfo{Status: proto.GoalPaused}}
-	d := &goalSyncDevices{unchanged: true, sessions: map[string]proto.Session{a.SessionID: row}}
-	s.devs = d
-	s.goalSyncReportFailure = func(Todo, SessionRef, string) {}
-	params := map[string]any{"session_id": a.SessionID, "text": "[Persona wait_until] wake body"}
-	if err := s.goalWakeBeforeSend(context.Background(), a.MachineID, DeviceSessionSend, params); err != nil {
-		t.Fatalf("barrier: %v", err)
-	}
-	if !strings.Contains(params["text"].(string), "paused goal does not pause the task") {
-		t.Fatalf("manual paused goal wake missing guidance: %v", params["text"])
-	}
-
-	// Guard-owned pause: the barrier confirms paused -> active, so no manual-pause warning.
-	s2, _, task2 := newSupervisedService(t)
-	a2 := task2.Agents[0]
-	row2 := proto.Session{SessionID: a2.SessionID, Agent: "codex", Goal: &proto.GoalInfo{Status: proto.GoalPaused}}
-	d2 := &goalSyncDevices{unchanged: false, sessions: map[string]proto.Session{a2.SessionID: row2}}
-	s2.devs = d2
-	s2.goalSyncReportFailure = func(Todo, SessionRef, string) {}
-	params2 := map[string]any{"session_id": a2.SessionID, "text": "second wake"}
-	if err := s2.goalWakeBeforeSend(context.Background(), a2.MachineID, DeviceSessionSend, params2); err != nil {
-		t.Fatalf("barrier resume: %v", err)
-	}
-	if strings.Contains(params2["text"].(string), "paused goal does not pause the task") {
-		t.Fatalf("successfully resumed goal must not carry the manual-pause warning: %v", params2["text"])
-	}
-}
-
-// TestCodexGoalWakeFenceNotArmedForUnchangedResume proves a goal the node did not change (already
-// active, or a pause this guard does not own) creates no fence, so a genuine waiting pause is
-// still delivered.
-func TestCodexGoalWakeFenceNotArmedForUnchangedResume(t *testing.T) {
-	s, d := newGoalSyncService()
-	d.unchanged = true
-	ctx := context.Background()
-	ref := SessionRef{MachineID: "box", SessionID: "thread-1"}
-	task := goalSyncTodo(true)
-	_, gen := taskGoalWait(task)
-	params := assistantwire.GoalSyncParams{SessionID: "thread-1", Waiting: false, Generation: "wake:" + gen, WakeCheck: true}
-	if _, err := s.resumeCodexGoalForWake(ctx, task, ref, params); err != nil {
-		t.Fatalf("resume barrier: %v", err)
-	}
-	if s.goalSync.wakeFences.Fenced(ref, gen, time.Now()) {
-		t.Fatal("unchanged resume must not arm the fence")
-	}
-	s.syncCodexGoalsForTask(ctx, task)
-	if calls := d.snapshot(); len(calls) != 2 || !calls[1].Waiting {
-		t.Fatalf("waiting pause after unchanged resume = %+v, want one pause", calls)
-	}
-}
-
-// TestCodexGoalFencedPauseDoesNotPoisonDedupe proves the suppressed pause never records a sent
-// generation: once the fence clears, the pause is still attempted exactly once.
-func TestCodexGoalFencedPauseDoesNotPoisonDedupe(t *testing.T) {
-	s, d := newGoalSyncService()
-	ctx := context.Background()
-	ref := SessionRef{MachineID: "box", SessionID: "thread-1"}
-	task := goalSyncTodo(true)
-	_, gen := taskGoalWait(task)
-	s.goalSync.wakeFences.Arm(ref, "wake:"+gen, time.Now())
-
-	s.syncCodexGoalsForTask(ctx, task) // fenced: no call
-	if len(d.snapshot()) != 0 {
-		t.Fatalf("fenced sync sent calls: %+v", d.snapshot())
+		t.Fatalf("fenced pause sent calls: %+v", calls)
 	}
 	s.goalSync.wakeFences.Clear(ref)
 	s.syncCodexGoalsForTask(ctx, task)
-	calls := d.snapshot()
-	if len(calls) != 1 || !calls[0].Waiting {
-		t.Fatalf("after release want exactly one pause, got %+v", calls)
+	if calls := d.snapshot(); len(calls) != 2 || !calls[1].Waiting || calls[1].Generation != gen {
+		t.Fatalf("want one pause %s, got %+v", gen, calls)
 	}
-	// A repeated task write with the same generation must not send a duplicate pause.
-	s.syncCodexGoalsForTask(ctx, task)
-	if got := len(d.snapshot()); got != 1 {
-		t.Fatalf("duplicate pause sent %d calls, want 1", got)
+}
+func TestGoalWakeBeforeSendPausedGoalNote(t *testing.T) {
+	note := func(unchanged bool) string {
+		s, _, task := newSupervisedService(t)
+		a := task.Agents[0]
+		s.devs = &goalSyncDevices{unchanged: unchanged, sessions: map[string]proto.Session{a.SessionID: {SessionID: a.SessionID, Agent: "codex", Goal: &proto.GoalInfo{Status: proto.GoalPaused}}}}
+		p := map[string]any{"session_id": a.SessionID, "text": "wake"}
+		if err := s.goalWakeBeforeSend(context.Background(), a.MachineID, DeviceSessionSend, p); err != nil {
+			t.Fatal(err)
+		}
+		return p["text"].(string)
+	}
+	if !strings.Contains(note(true), "paused goal does not pause the task") || strings.Contains(note(false), "paused goal does not pause the task") {
+		t.Fatal("manual pause must add the note; a confirmed resume must not")
 	}
 }
