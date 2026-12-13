@@ -15,7 +15,7 @@ import { t } from "../../i18n";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { HEALTH_INTAKE_PAGE, HEALTH_INTAKE_UI, healthIntakeState, type HealthIntakeKind } from "../../lib/health-intake-ui";
 import { lazyPage } from "../../lib/lazy-page";
-import { navigate } from "../../lib/router";
+import { navigate, routeAt } from "../../lib/router";
 import { IconButton, Loading } from "../../ui/atoms";
 
 const ExtensionUI = lazyPage(() => import("../../views/settings/ExtensionView").then((m) => m.ExtensionUI), { routes: ["extension"] });
@@ -42,8 +42,10 @@ export function isStrength(state: string | undefined): boolean {
 
 /** Taken off by the page itself (a draft saved or cancelled): back to where it was opened from, else the Health home. */
 function close() {
-  if (history.length > 1) history.back();
-  else navigate("/health/new");
+  const previous = history.state?.extensionBack;
+  const route = typeof previous === "string" && previous.startsWith("/") && !previous.startsWith("//") ? routeAt(previous) : null;
+  if (route?.name === "module" && route.module === "health" && history.length > 1) history.back();
+  else navigate("/health", true);
 }
 
 export function HealthIntakePage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
@@ -61,7 +63,7 @@ export function HealthIntakePage({ onToggleSidebar }: { onToggleSidebar: () => v
     <div className="flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("health.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-        <IconButton icon="arrowLeft" label={t("health.title")} onClick={() => navigate("/health/new")} />
+        <IconButton icon="arrowLeft" label={t("health.title")} onClick={close} />
         <h1 className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</h1>
         <IconButton icon="retry" label={t("health.refresh")} onClick={() => setN((x) => x + 1)} />
       </header>

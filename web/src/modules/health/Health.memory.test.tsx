@@ -56,6 +56,9 @@ describe("the health memory card", () => {
   it("reads again on the next hello after a read failed while the hub was away", async () => {
     act(() => root.render(<Health fresh onToggleSidebar={() => {}} />));
     await flush();
+    const disclosure = [...host.querySelectorAll<HTMLButtonElement>("button[aria-controls]")].find((b) => b.textContent === t("health.memory"))!;
+    await act(async () => disclosure.click());
+    await flush();
     expect(hub.memoryReads).toBe(1);
     expect(host.textContent).toContain("加载失败");
 

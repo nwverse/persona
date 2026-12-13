@@ -75,6 +75,7 @@ vi.mock("../../views/chat/ChatView", () => ({ ChatView: () => null }));
 import { Toasts } from "../../ui/atoms";
 import { Health } from "./Health";
 import { HealthToday } from "./HealthToday";
+import { useHealthIntake } from "./useHealthIntake";
 import { t } from "../../i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -83,12 +84,14 @@ vi.hoisted(() => {
   g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
 
+function Today() { return <HealthToday intake={useHealthIntake()} />; }
+
 let host: HTMLDivElement;
 let root: Root;
 const flush = async () => {
   for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
 };
-const render = async (node: React.ReactNode = <HealthToday />) => {
+const render = async (node: React.ReactNode = <Today />) => {
   act(() => root.render(<>{node}<Toasts /></>));
   await flush();
 };
@@ -177,7 +180,7 @@ describe("Today: what it shows", () => {
     expect(host.querySelector('[data-testid="health-today"]')).toBeNull();
     expect(hub.calls).toEqual([]);
     hub.features = ["terminal_stream", "managers"]; // a hub with other features, an older one
-    await render(<HealthToday key="again" />);
+    await render(<Today key="again" />);
     expect(host.querySelector('[data-testid="health-today"]')).toBeNull();
     expect(hub.calls).toEqual([]);
   });
@@ -192,12 +195,15 @@ describe("Today: what it shows", () => {
     expect(ring("water")).not.toBeNull();
   });
 
-  it("is the first thing on the Health home, above the box and the checkup reports", async () => {
+  it("shows Today before private resources in the dashboard beside the composer", async () => {
     await render(<Health fresh onToggleSidebar={() => {}} />);
     const today = host.querySelector('[data-testid="health-today"]')!;
-    const hero = host.querySelector("h2")!;
+    const reports = [...host.querySelectorAll<HTMLButtonElement>("button[aria-controls]")].find((b) => b.textContent === t("health.reports"))!;
+    const composer = host.querySelector("textarea")!;
+    expect(composer.closest(".health-chat")).not.toBeNull();
+    expect(today.closest("#health-dashboard")).not.toBeNull();
     expect(today).not.toBeNull();
-    expect(today.compareDocumentPosition(hero) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(today.compareDocumentPosition(reports) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // without the feature the home is as it was
     hub.features = [];
     await render(<Health fresh key="plain" onToggleSidebar={() => {}} />);
