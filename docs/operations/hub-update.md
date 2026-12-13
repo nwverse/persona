@@ -208,8 +208,10 @@ The Hub keeps Git objects in `update/development/repo-cache.git`, separate from 
 Each build fetches the pinned commit with up to 1,024 levels of history and checks out the Web and
 server inputs in a new detached worktree. The build holds the cache lock while it uses that worktree
 so a concurrent repair cannot remove its Git objects. The installer discards the build directory after
-staging. The next build prunes its Git registration and rebuilds an unusable cache once. Checking for
-updates still fetches only commit metadata and never waits for the build lock.
+staging. The next build prunes its Git registration. If a fetch or checkout fails, the helper
+checks the local Git object graph and rebuilds the cache once only if that check fails. A network
+failure leaves a healthy cache in place for the next attempt. Checking for updates still fetches
+only commit metadata and never waits for the build lock.
 
 The private Web build runs its usual prebuild privacy check against an index of the checked-out
 inputs, captured before dependency installation. Repository hooks, CI and release scans still check
