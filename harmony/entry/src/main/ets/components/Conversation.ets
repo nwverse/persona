@@ -157,6 +157,8 @@ import { Tokens } from '../design/Tokens';
 import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
 import { Colors } from '../design/Colors';
+import { matchingSlashCommands as slashMatches, SlashCommandChoice, SlashContext, typedLocalCommand } from '../core/SlashCommands';
+import { sessionModeAvailable } from '../models/SessionModes';
 import { Symbols } from '../design/Symbols';
 import { ButtonStyles } from '../design/Controls';
 import { nativeSheetInset } from '../platform/NativeInsets';
@@ -398,13 +400,6 @@ const workBatchSize: number = 6;
 // A failed history page is read again on the next pull at the top, but not more often than this.
 const historyRetryMs: number = 3000;
 const inlineWorkLimit: number = 18;
-interface SlashCommandChoice {
-  name: string;
-  detailKey: string;
-  switchMode: boolean;
-  isBtw?: boolean;
-}
-
 class ConversationLine {
   workBatch?: WorkInspectionStep[];
   continuation: boolean = false;
@@ -2028,51 +2023,41 @@ export struct Conversation {
     if (this.model.selected.kind === 'session' && !this.model.features.includes('sessions_side_fold')) return new SideSessionsState();
     return collectSidesForTarget(this.model.selected, this.model.sessions, this.model.conversations);
   }
+  private shownSideSession(): string { const s = this.activeSideRow; return s && (this.sideSheetOpen || this.usesSideSplitPane) ? (s.session || s.id) : ''; }
   @Computed get usesSideSplitPane(): boolean {
     return (!!this.activeSideRow || !!this.activeSideTabId) && shouldUseSideSplitPane(this.environment.foldPosture, this.availableWidth || this.environment.windowWidthVp);
   }
-  private matchingSlashCommands(): SlashCommandChoice[] {
-    const raw = this.model.draft;
-    if (!raw || !raw.startsWith('/') || raw.includes('\n') || raw.includes(' ')) return [];
-    const needle = raw.slice(1).toLowerCase();
-    const out: SlashCommandChoice[] = [];
-    const isAssistant = this.isAssistantConversationRow();
-    if (isAssistant ? pickerAvailable(true, this.model.features) : this.model.selected.kind === 'session') {
-      if ('model'.startsWith(needle)) {
-        out.push({ name: '/model', detailKey: 'slash_model_detail', switchMode: false });
-      }
-    }
-    const switchOk = isAssistant
-      ? pickerAvailable(true, this.model.features)
-      : (this.model.features.includes('engine_switch') || this.model.features.includes('launcher_switch'));
-    if (switchOk && 'switch'.startsWith(needle)) {
-      out.push({ name: '/switch', detailKey: 'slash_switch_detail', switchMode: true });
-    }
-    if (this.model.canAskOnTheSide(this.model.selected) && 'btw'.startsWith(needle)) {
-      out.push({ name: '/btw', detailKey: 'btw_desc', switchMode: false, isBtw: true });
-    }
-    return out;
+  private slashContext(): SlashContext {
+    const sel = this.model.selected, data: Record<string, Object> = sel.kind === 'session' ? sel.data() : {};
+    const machine = this.model.machines.find((m: ResourceRow) => m.id === sel.machine), md: Record<string, Object> = machine ? machine.data() : {};
+    return { assistant: this.isAssistantConversationRow(), assistantPicker: pickerAvailable(true, this.model.features),
+      session: sel.kind === 'session', features: this.model.features, canAskSide: this.model.canAskOnTheSide(sel),
+      permissions: sessionModeAvailable(sel, 'permission_mode'), data, state: sel.state || Wire.text(data, 'status'),
+      machineOnline: Wire.bool(md, 'online'), machineClear: Wire.text(md, 'session_clear') };
   }
+  private matchingSlashCommands(): SlashCommandChoice[] { return slashMatches(this.slashContext(), this.model.draft); }
   private executeSlashCommand(cmd: SlashCommandChoice): void {
-    if (cmd.isBtw) {
-      this.model.updateDraft('');
-      this.openSideQuestionTab();
-      return;
-    }
-    const isAssistant = this.isAssistantConversationRow();
-    if (isAssistant && pickerAvailable(true, this.model.features)) {
-      this.model.updateDraft('');
-      this.assistantModelSwitchMode = cmd.switchMode;
+    this.model.updateDraft(cmd.action === 'insert' ? cmd.text : '');
+    if (cmd.action === 'insert') return;
+    if (cmd.action === 'btw') { this.openSideQuestionTab(); return; }
+    if (cmd.action === 'clear') { this.confirmClearSession(); return; }
+    if (cmd.action !== 'permissions' && this.isAssistantConversationRow() && pickerAvailable(true, this.model.features)) {
+      this.assistantModelSwitchMode = cmd.action === 'switch';
       this.assistantModelSheetOpen = true;
       return;
     }
-    if (this.model.selected.kind === 'session') {
-      const canSwitch = this.model.features.includes('engine_switch') || this.model.features.includes('launcher_switch');
-      if (cmd.switchMode && !canSwitch) return;
-      this.model.updateDraft('');
-      this.modeMenuRequest++;
-      this.requestFocusSafely('chat.composer.mode');
-    }
+    if (this.model.selected.kind !== 'session') return;
+    this.modeMenuRequest++;
+    this.requestFocusSafely('chat.composer.mode');
+  }
+  /** `/clear` forgets the Agent's earlier context, so it asks first (web cmd_clear_confirm). */
+  private confirmClearSession(): void {
+    const owner = this.model, row = owner.selected, key = row.key();
+    this.getUIContext().showAlertDialog({ title: tr('slash_clear_confirm_title'), message: tr('slash_clear_confirm'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: { value: tr('slash_clear_action'), fontColor: Colors.danger, action: () => {
+        if (this.model === owner && owner.selected.key() === key) void owner.clearSession(row);
+      } } });
   }
   private tryHandleSlashSubmit(draftText: string): boolean {
     const btw = btwQuestion(draftText);
@@ -2092,6 +2077,8 @@ export struct Conversation {
       }
       return true;
     }
+    const local = typedLocalCommand(this.slashContext(), draftText);
+    if (local) { this.executeSlashCommand(local); return true; }
     const trimmed = draftText.trim().toLowerCase();
     if (trimmed !== '/model' && trimmed !== '/switch') return false;
     const isAssistant = this.isAssistantConversationRow();
@@ -4038,15 +4025,15 @@ export struct Conversation {
       }
     })
   }
-  @Builder workImages(message: ChatMessage, step: ToolInspectionStep) {
-    ForEach(step.images.slice(), (item: TranscriptItem) => {
+  @Builder workImages(message: ChatMessage, step: ToolInspectionStep, thumbnail?: TranscriptItem) {
+    ForEach(thumbnail ? [thumbnail] : step.images.slice(), (item: TranscriptItem) => {
       TranscriptImage({ model: this.model, itemId: item.id, active: this.active && message.ownerTarget === this.model.target(),
         sourceKey: this.imageKey(message, 'tool', item.id), galleryEntries: this.imageGallery,
         galleryIndex: this.imageIndex(message, 'tool', item.id),
-        maximumThumbnailWidth: Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
-        maximumThumbnailHeight: Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
-        sourceMachine: transcriptItemSourceMachine(item),
-        imageVersion: transcriptItemImageVersion(item),
+        maximumThumbnailWidth: thumbnail ? Tokens.toolThumbnailWidth : Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
+        maximumThumbnailHeight: thumbnail ? Tokens.toolThumbnailHeight : Math.max(1, Math.round(Math.min(Tokens.readingMax, this.bubbleMaximum))),
+        fillTile: !!thumbnail, tileRadius: thumbnail ? Tokens.radiusBadge : -1, hideCornerBadge: !!thumbnail, label: thumbnail ? tr('image') : '',
+        sourceMachine: transcriptItemSourceMachine(item), imageVersion: transcriptItemImageVersion(item),
         onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
         onAskPersonaText:(text: string) => this.insertTextIntoDraft(text), onQuoteText:(text: string) => this.quoteTextFromImage(text),
         onCreateTodoText:(text: string): Promise<void> => this.createTodoFromSelection(text) })
@@ -4103,7 +4090,7 @@ export struct Conversation {
           beautifulStyle: this.model.style === 'beautiful',
           batch:entry.item.workBatch, batched:entry.item.message!.work!.inspectionSteps.length > inlineWorkLimit, continuation:entry.item.continuation, joinsNext:entry.item.joinsNext, liveSummary:entry.item.message!.liveSummary, providerRetry:entry.item.message!.providerRetry, expanded: entry.item.continuation || (entry.item.soleProcessGroup ? !this.closedSoloGroups.includes(entry.item.message!.id) : this.expanded.includes(entry.item.message!.id)),
           hold: (change: () => void): void => this.holdWorkReading(change),
-          images: (step: ToolInspectionStep): void => this.workImages(entry.item.message!, step),
+          images: (step: ToolInspectionStep, thumbnail?: TranscriptItem): void => this.workImages(entry.item.message!, step, thumbnail),
           ready: this.workReady, active: this.active, onToggle: () => {
             const message = entry.item.message!;
             if (!entry.item.soleProcessGroup) { this.toggleWork(message); return; }
@@ -6710,7 +6697,7 @@ export struct Conversation {
   @Builder blockingContent() {
     Column({ space: Tokens.gap }) {
       if (this.model.selected.kind === 'session') {
-        AgentPendingCards({ model: this.model, room: this.agentCardsRoom(), keyboard: this.environment.keyboardHeightPx > 0,
+        AgentPendingCards({ model: this.model, room: this.agentCardsRoom(), keyboard: this.environment.keyboardHeightPx > 0, shownSide: this.shownSideSession(),
           onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager), onViewTerminal: () => this.onOpenTerminal() })
           .padding({ left: 12, right: 12 })
         if (this.viewingHistory) Column() { this.branchReadOnlyComposer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))

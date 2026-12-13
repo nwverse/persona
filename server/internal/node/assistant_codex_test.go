@@ -410,21 +410,23 @@ func TestCodexTerminalCleanupSkipsCanceledRequest(t *testing.T) {
 
 // fakeHub answers the node's calls the way the hub would: the Feishu gate config, the snapshot, and the phone's answers.
 type fakeHub struct {
-	modeSets  []proto.ModeSetEvent
-	mu        sync.Mutex
-	asked     []proto.Interaction
-	answer    func(proto.Interaction) proto.Resolution
-	deltas    []string
-	model     map[string]any        // assistant.model's answer; nil: an older hub without it
-	state     any                   // state.load's sessions value, in the hub's persisted representation
-	queried   map[string]string     // the session id the node asked about, by method
-	context   map[string]any        // assistant.context's answer; nil: just a snapshot
-	acks      []json.RawMessage     // assistant.context calls that acked view errors
-	mcp       []map[string]any      // the mcp.tools / mcp.call params relayed ("method" says which)
-	mcpTools  []proto.Tool          // optional tools list returned by mcp.tools; nil returns []proto.Tool{}
-	onModel   func()                // called as assistant.model is asked, before it answers (model_restore_test.go)
-	onContext func(context.Context) // optional isolated snapshot delay (assistant_send_latency_test.go)
-	pushed    map[string][]pushRow  // each row the node pushed (sessions.changed), by session id
+	modeSets      []proto.ModeSetEvent
+	mu            sync.Mutex
+	asked         []proto.Interaction
+	answer        func(proto.Interaction) proto.Resolution
+	deltas        []string
+	model         map[string]any    // assistant.model's answer; nil: an older hub without it
+	state         any               // state.load's sessions value, in the hub's persisted representation
+	queried       map[string]string // the session id the node asked about, by method
+	context       map[string]any    // assistant.context's answer; nil: just a snapshot
+	acks          []json.RawMessage // assistant.context calls that acked view errors
+	mcp           []map[string]any  // the mcp.tools / mcp.call params relayed ("method" says which)
+	catalogDigest string
+	onCatalog     func()
+	mcpTools      []proto.Tool          // optional tools list returned by mcp.tools; nil returns []proto.Tool{}
+	onModel       func()                // called as assistant.model is asked, before it answers (model_restore_test.go)
+	onContext     func(context.Context) // optional isolated snapshot delay (assistant_send_latency_test.go)
+	pushed        map[string][]pushRow  // each row the node pushed (sessions.changed), by session id
 	// pushedSessions is the latest full row the node pushed for each session id (including Compaction), so tests
 	// can assert the exact state clients receive.
 	pushedSessions map[string]proto.Session
@@ -436,6 +438,12 @@ type fakeHub struct {
 type pushRow struct {
 	status string
 	at     time.Time
+}
+
+func (h *fakeHub) setCatalog(digest string, probe func()) {
+	h.mu.Lock()
+	h.catalogDigest, h.onCatalog = digest, probe
+	h.mu.Unlock()
 }
 
 // rows are conversation id's rows in the node's pushes so far, in order.
@@ -517,6 +525,15 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 			_ = json.Unmarshal(params, &p)
 			p["method"] = method
 			fh.mu.Lock()
+			if p["catalog_only"] == true {
+				digest, probe := fh.catalogDigest, fh.onCatalog
+				fh.onCatalog = nil
+				fh.mu.Unlock()
+				if probe != nil {
+					probe()
+				}
+				return map[string]any{"catalog_digest": digest}, nil
+			}
 			fh.mcp = append(fh.mcp, p)
 			tools := slices.Clone(fh.mcpTools)
 			fh.mu.Unlock()
@@ -657,7 +674,7 @@ func TestCodexStartAndTurns(t *testing.T) {
 	b, _ := json.Marshal(f.sent("thread/start")[0])
 	_ = json.Unmarshal(b, &start)
 	// No mode selected: keep the launcher's policy until the app makes an explicit choice below.
-	if start.Params.ApprovalPolicy != "" || start.Params.Sandbox != "" || !strings.HasPrefix(start.Params.DeveloperInstructions, "# 记忆") ||
+	if start.Params.ApprovalPolicy != "" || start.Params.Sandbox != "" || !strings.HasPrefix(start.Params.DeveloperInstructions, "# Memory") ||
 		strings.Contains(start.Params.DeveloperInstructions, "snapshot") { // the snapshot goes with each message, not here
 		t.Fatalf("thread/start params %+v", start.Params)
 	}
@@ -935,7 +952,7 @@ func TestCodexSharesTheAssistantMemory(t *testing.T) {
 	if got := codexMemoryPrompt(mem); !strings.Contains(got, "- [邮箱](mail.md) — 收信在 hub 上") || !strings.Contains(got, mem) {
 		t.Fatalf("memory prompt lacks the index or the directory:\n%s", got)
 	}
-	if got := codexMemoryPrompt(t.TempDir()); !strings.Contains(got, "还没有记忆") {
+	if got := codexMemoryPrompt(t.TempDir()); !strings.Contains(got, "no memories yet") {
 		t.Fatalf("empty memory: %s", got)
 	}
 	if p := codexSandboxPolicy("default", mem); p["writableRoots"].([]string)[0] != mem {

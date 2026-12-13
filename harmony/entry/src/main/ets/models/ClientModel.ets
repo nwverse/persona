@@ -1,3 +1,4 @@
+import { requestHome } from '../core/RequestSource';
 import { turnChangesFromWork } from '../core/WorkPresentation';
 import type { HarmonyManagerCapabilitiesEntry } from '../core/IntegrationsV2';
 import { extractHarmonyManagerCapabilitiesEntry, supportsHarmonyCapabilitiesCatalog } from '../core/IntegrationsV2';
@@ -2162,6 +2163,14 @@ export class ClientModel {
     }
     return count;
   }
+  /** The Agents badge's number over every assistant this directory lists: the dock, the widget and the tab draw it. */
+  agentsNeedsYouTotal(muted: (row: ResourceRow, space: string) => boolean): number {
+    return this.directoryOwners().reduce((total: number, owner: ClientModel) => total + owner.phoneAgentBadge(muted), 0);
+  }
+  /** The Persona dot's number (`persona_cards`) over every assistant this directory lists. */
+  personaCardsTotal(): number {
+    return this.directoryOwners().reduce((total: number, owner: ClientModel) => total + owner.phonePersonaCardsBadge(), 0);
+  }
   phoneNeedsYouBadge(muted: (row: ResourceRow, space: string) => boolean): number {
     return this.phoneAgentBadge(muted) + this.phonePersonaCardsBadge();
   }
@@ -2169,13 +2178,16 @@ export class ClientModel {
     generation: number, scope: string, sequence: number): void {
     if (!this.owns(generation, scope) || this.target() !== target || sequence !== this.decisionRefreshSequence) return;
     const next: Decision[] = [], seen = new Set<string>(), previous = this.pendingDecisions;
-    const session = row.session || row.id;
+    const session = row.session || row.id, sideFold = this.features.includes('sessions_side_fold');
     for (const data of interactions) {
       const nested = Wire.object(data, 'interaction');
       const machine = Wire.text(data, 'machine_id', Wire.text(nested, 'machine_id'));
       const sessionId = Wire.text(data, 'session_id', Wire.text(nested, 'session_id'));
       const manager = Wire.text(data, 'manager', Wire.text(data, 'manager_id'));
-      if (machine !== row.machine || sessionId !== session || manager && manager !== this.profile.manager) continue;
+      // A folded child's, worker's or side's request is answered in the chat it folds under (web requestHome), and
+      // keeps its own machine and session as its write target.
+      const home = machine === row.machine && sessionId === session ? undefined : requestHome(data, sideFold);
+      if (home && (home.machine !== row.machine || home.session !== session) || manager && manager !== this.profile.manager) continue;
       let request = this.decodeDecision(data);
       request.machine = machine; request.session = sessionId;
       if (!request.id || seen.has(request.id)) continue;
@@ -6551,6 +6563,29 @@ export class ClientModel {
     if (this.demo && this.demoRepository === repo) this.refreshDemo(); else this.queueRefresh();
     return true;
   }
+  /** Clears a terminal Agent's context in place (POST …/clear, `session_clear`; web lib/session-clear.ts). The Agent
+   *  may come back under a new session id, which is then opened in its place. False when it failed (`detail` says why). */
+  async clearSession(row: ResourceRow): Promise<boolean> {
+    const mid = row.machine, sid = row.session || row.id;
+    if (!this.connected || !mid || !sid) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repo();
+    let next = sid;
+    try {
+      const resp = await repo.call('/api/v1/sessions/' + encodeURIComponent(mid) + '/' + encodeURIComponent(sid) + '/clear',
+        'POST', {}, util.generateRandomUUID(), () => this.owns(generation, scope) && this.repository === repo);
+      next = Wire.text(resp, 'session_id').trim() || sid;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.repository === repo) this.failure(error as Error);
+      return false;
+    }
+    if (!this.owns(generation, scope) || this.repository !== repo) return false;
+    await this.refresh().catch(() => {});
+    if (next !== sid && this.owns(generation, scope) && (this.selected.session || this.selected.id) === sid) {
+      const created = this.sessions.find((item: ResourceRow) => item.machine === mid && (item.session || item.id) === next);
+      if (created) await this.select(created);
+    }
+    return true;
+  }
   async sendOwnerApprovalPhrase(decision: Decision, admit?: () => boolean, ackHardBlocks: boolean = false): Promise<boolean> {
     if (admit && !admit()) return false;
     if (!this.connected || !interactionCanSubmit(decision)) return false;
@@ -6606,6 +6641,16 @@ export class ClientModel {
     }
   }
 
+  /** Asks about an assistant-owned approval without answering it (`POST /api/v1/interactions/{id}/clarify`,
+   *  `can_clarify`). `clientMsgId` stays the same for a retry of the same words. Throws when it was not delivered. */
+  async askAboutApproval(decision: Decision, text: string, clientMsgId: string): Promise<void> {
+    const length = Array.from(text.trim()).length; // core/ApprovalQuestion.ts approvalQuestionReady
+    if (!this.connected || length === 0 || length > 1000) throw new Error('request_updated');
+    const createdAt = Wire.text(interactionRawData(decision), 'created_at');
+    const headers: Record<string, string> | undefined = createdAt ? { 'X-Persona-Interaction-Created-At': createdAt } : undefined;
+    await this.repo().call('/api/v1/interactions/' + encodeURIComponent(decision.id) + '/clarify', 'POST',
+      Wire.payload(['text', 'client_msg_id'], [text, clientMsgId]), clientMsgId, undefined, false, undefined, false, undefined, headers);
+  }
   async answer(option: string, values: Record<string, Object>, expected?: Decision, admit?: () => boolean, fromCard: boolean = false): Promise<void> {
     if (admit && !admit()) return;
     if (!this.canApprove()) return;
