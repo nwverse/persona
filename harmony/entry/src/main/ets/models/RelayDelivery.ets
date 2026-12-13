@@ -28,7 +28,7 @@ export function composerQueueRow(model: ClientModel): ResourceRow {
 
 function restricted(row: ResourceRow): boolean {
   const data = row.readData();
-  return Wire.bool(data, 'archived') || Wire.bool(data, 'deleted') || Wire.bool(data, 'guest') ||
+  return data['assistant'] === false || Wire.bool(data, 'archived') || Wire.bool(data, 'deleted') || Wire.bool(data, 'guest') ||
     !!Wire.text(data, 'guest_kind') || !!Wire.text(data, 'pane_id') || Wire.bool(data, 'is_subagent') ||
     Wire.bool(data, 'read_only') || Wire.bool(data, 'readonly') || Wire.text(data, 'origin') === 'aside' ||
     Wire.object(data, 'capabilities')['send'] === false ||
@@ -60,6 +60,14 @@ export function relayDeliveryKey(model: ClientModel): string {
 export class RelayDelivery {
   @Trace private pending: string[] = [];
   private epoch: number = 0;
+  private destination: string = '';
+
+  // Roster updates replace row objects even when the visible chat has not changed.
+  rebind(model: ClientModel, active: boolean): void {
+    if (!active || !model.connected || model.viewerRole !== 'full' || this.destination !== relayOwner(model)) {
+      this.invalidate();
+    }
+  }
 
   invalidate(): void { this.epoch++; }
   busy(key: string): boolean { return this.pending.includes(key); }
@@ -68,6 +76,7 @@ export class RelayDelivery {
     notify: (notice: RelayNotice, count: number) => void): Promise<void> {
     if (!key || this.busy(key) || !visible() || key !== relayDeliveryKey(model)) return;
     const epoch = this.epoch;
+    this.destination = key;
     const session = model.selected.session || model.selected.id;
     const current = (): boolean => epoch === this.epoch && visible() && model.connected && !model.demo &&
       model.viewerRole === 'full' && matchesOwner(model, model.selected) && key === relayOwner(model);

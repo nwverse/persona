@@ -5863,8 +5863,8 @@ export struct Conversation {
   }
 
   @Computed get relayKey(): string { return this.composerAvailable() ? relayDeliveryKey(this.model) : ''; }
-  @Monitor('active', 'model', 'model.connected', 'model.selected.id', 'model.selected.session', 'model.profile.id', 'model.profile.manager')
-  relayDestinationChanged(): void { this.relayDelivery.invalidate(); }
+  @Monitor('active', 'model', 'model.connected', 'model.selected', 'model.profile', 'model.viewerRole')
+  relayDestinationChanged(): void { this.relayDelivery.rebind(this.model, this.active); }
 
   @Computed get composerSuggestions(): ComposerSuggestionChip[] {
     if (!this.active || !this.composerAvailable() || this.model.draftLoading || !!this.model.draft.trim() ||

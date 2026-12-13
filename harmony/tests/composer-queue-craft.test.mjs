@@ -458,6 +458,9 @@ test('mixed queues preserve the draft and keep delivery separate from Send now, 
   assert.match(strip, /this\.onDeliverRelays\(this\.relayKey\)/);
   assert.match(strip, /item\.text, item\.relayed, item\.sender, item\.noWake, item\.deferred/);
   assert.match(strip, /enabled\(!this\.busy && !this\.delivering\)/);
+  const timing = strip.slice(strip.indexOf("Text(tr(item.deferred"), strip.indexOf('if (canMutateQueueIndex'));
+  assert.match(timing, /relay_arrives_later/);
+  assert.doesNotMatch(timing, /maxLines|TextOverflow/, 'keep both delivery conditions visible at large text sizes');
   assert.match(strip, /accessibilityText\(tr\(this\.delivering/);
   assert.match(conversation, /owner === this\.model && this\.sendCurrent\(\) && !this\.viewingHistory/);
   assert.doesNotMatch(relay, /updateDraft|\/queue|sendQueuedNow|setInterval/);
@@ -501,4 +504,22 @@ test('changing chats retires captured relay taps, including the same name on a d
   assert.equal(f.key(), '');
   await assert.rejects(f.model.repo().deliverKeptRelays('..'));
   assert.deepEqual(f.calls, []);
+});
+
+test('returning to the same chat retires the earlier receipt but a roster refresh keeps it', async () => {
+  for (const switched of [false, true]) {
+    const f = await relayFixture();
+    let finish;
+    f.reply = () => new Promise(resolve => { finish = resolve; });
+    const task = f.tap();
+    if (switched) {
+      f.model.selected = new f.selected.constructor('second', 'Other', 'conversation');
+      f.delivery.rebind(f.model, true);
+    }
+    f.model.selected = f.selected.copy();
+    f.delivery.rebind(f.model, true);
+    finish({status:200, body:'{"queued_count":1}'});
+    await task;
+    assert.deepEqual(f.notes, switched ? [] : [['queued', 1]]);
+  }
 });

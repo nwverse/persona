@@ -330,8 +330,7 @@ export struct ComposerTopStrip {
                       .minFontScale(Tokens.typeMinScale('label'))
                       .maxFontScale(Tokens.typeMaxScale('label'))
                       .fontColor(Colors.secondary)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
                   }
                 }
                 .layoutWeight(1)
