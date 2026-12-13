@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,22 +83,35 @@ func TestSecondOpinionHandoff(test *testing.T) {
 	test.Cleanup(func() { os.RemoveAll(dir) })
 	config := &extmgr.Config{Listen: ":18660", Token: rand.Text(), PublicURL: "http://hub.example:18660"}
 	config.ExtensionMarket.CAFile = reviewMarket(test, store, reviewPackage(test))
-	var manager *extmgr.Manager
-	mux := http.NewServeMux()
-	client := secondopinionadapt.Bind(storedHost{fake, store}, func() any { return manager }, func(context.Context) i18n.Lang { return i18n.En }, func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) })
-	manager = extmgr.New(extmgr.Options{
-		Dir: dir, Config: config, Store: store, ScopedReview: client, Lang: func() i18n.Lang { return i18n.En },
-		BuiltinBootstraps: map[string]extension.BuiltinBootstrap{reviewID: db.BootstrapDefaultOnBuiltin}, BuiltinModuleAliases: []string{reviewID},
-	})
-	run, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- manager.Run(run) }()
-	test.Cleanup(func() { cancel(); checkReview(test, <-done) })
-	select {
-	case <-manager.Started():
-	case <-time.After(15 * time.Second):
-		test.Fatal("extension manager did not start")
+	var market marketClient
+	var mux *http.ServeMux
+	var client *secondopinionadapt.Client
+	var stop func()
+	start := func() {
+		test.Helper()
+		if stop != nil {
+			stop()
+		}
+		var manager *extmgr.Manager
+		mux = http.NewServeMux()
+		client = secondopinionadapt.Bind(storedHost{fake, store}, func() any { return manager }, func(context.Context) i18n.Lang { return i18n.En }, func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) })
+		manager = extmgr.New(extmgr.Options{
+			Dir: dir, Config: config, Store: store, ScopedReview: client, Lang: func() i18n.Lang { return i18n.En },
+			BuiltinBootstraps: map[string]extension.BuiltinBootstrap{reviewID: db.BootstrapDefaultOnBuiltin}, BuiltinModuleAliases: []string{reviewID},
+		})
+		market.host = manager
+		run, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- manager.Run(run) }()
+		stop = sync.OnceFunc(func() { cancel(); checkReview(test, <-done) })
+		test.Cleanup(stop)
+		select {
+		case <-manager.Started():
+		case <-time.After(15 * time.Second):
+			test.Fatal("extension manager did not start")
+		}
 	}
+	start()
 	ready := func() {
 		test.Helper()
 		deadline := time.Now().Add(15 * time.Second)
@@ -151,7 +166,24 @@ func TestSecondOpinionHandoff(test *testing.T) {
 	if report := call(agent, "agent", decision, false); len(report.ContextFiles) != 1 || report.Quota.Used != 3 {
 		test.Fatalf("agent file review: %+v", report)
 	}
-	market := marketClient{manager}
+	switchTo := func(state assistantwire.ModuleSwitchState) {
+		test.Helper()
+		checkReview(test, market.host.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: reviewID, State: state}, "test"))
+	}
+	stopped := func() {
+		test.Helper()
+		var view assistantwire.ModuleSwitchView
+		checkReview(test, market.host.ProjectModuleAliases(ctx, &view))
+		if !slices.Contains(view.Disabled, reviewID) || slices.Contains(view.Loaded, reviewID) || !slices.Contains(view.HotReload, reviewID) {
+			test.Fatalf("inactive review alias: %+v", view)
+		}
+		web(plan, 404)
+		if client.Available(ctx) || !client.Call(owner, "local", "conversation", json.RawMessage(plan), true).IsError {
+			test.Fatal("disabled alias remained active")
+		}
+	}
+	start()
+	ready()
 	market.handoff(test)
 	ready()
 	if cached := web(plan, 200); !cached.Cached || cached.OpinionID != first.OpinionID {
@@ -163,12 +195,11 @@ func TestSecondOpinionHandoff(test *testing.T) {
 	web(`{"kind":"plan","plan_id":"plan","force_refresh":true}`, 429)
 	market.admin(test, "POST", reviewAdmin+"rollback", "{}", 200)
 	ready()
-	checkReview(test, manager.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: reviewID, State: "disabled"}, "test"))
-	web(plan, 404)
-	if client.Available(ctx) || !client.Call(owner, "local", "conversation", json.RawMessage(plan), true).IsError {
-		test.Fatal("disabled alias remained active")
-	}
-	checkReview(test, manager.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: reviewID, State: "enabled"}, "test"))
+	switchTo("disabled")
+	stopped()
+	start()
+	stopped()
+	switchTo("enabled")
 	ready()
 	if report := web(plan, 200); !report.Cached || report.Quota.Used != 4 || calls.Load() != 3 {
 		test.Fatalf("rollback reset quota or cache: %+v", report)
@@ -200,14 +231,23 @@ func TestSecondOpinionHandoff(test *testing.T) {
 	case <-time.After(10 * time.Second):
 		test.Fatal("review did not start")
 	}
-	checkReview(test, manager.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: reviewID, State: "disabled"}, "test"))
+	switchTo("disabled")
 	web(plan, 404)
-	checkReview(test, manager.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: reviewID, State: "enabled"}, "test"))
+	switchTo("enabled")
 	ready()
 	web(`{"kind":"plan","plan_id":"plan","force_refresh":true}`, 429)
 	close(resume)
 	checkReview(test, <-completed)
-	market.handoff(test)
-	market.admin(test, "DELETE", reviewAdmin+"?keep_data=false", "", 200)
-	web(plan, 404)
+	for _, keep := range []bool{true, false} {
+		market.handoff(test)
+		ready()
+		market.admin(test, "DELETE", fmt.Sprintf("%s?keep_data=%t", reviewAdmin, keep), "", 200)
+		stopped()
+		start()
+		stopped()
+		if keep {
+			switchTo("enabled")
+			ready()
+		}
+	}
 }
