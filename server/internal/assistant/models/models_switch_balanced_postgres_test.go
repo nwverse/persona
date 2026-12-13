@@ -446,21 +446,31 @@ func TestBalancedSwitchProtectsInheritedMemory(t *testing.T) {
 	r := newOverrideRig(t)
 	addCodexLauncher(r)
 	const memory = "extension.memory-store"
-	r.h.modelExts = []assistantwire.ModelExtension{{ID: "memory-store", Name: "Memory store"}}
 	r.binding("kb", assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-library"})
 	parent := r.row("kb")
-	before := inheritanceTestRow(t, r.catalog(), memory).Effective
+	// The second source matches the current default so a compatible fallback
+	// cannot introduce an unrelated change after the first source is refused.
+	req := assistantwire.ModelSwitchAllRequest{
+		Provider: "launcher.codex", Sources: []assistantwire.ModelSwitchSourceTarget{
+			{Provider: "launcher.codex", Model: "gpt-6.3-fixture"},
+			{Provider: "launcher.claude", Model: "claude-library"},
+		}, IncludeOverrides: true, DryRun: true, ExpectedRevision: r.catalog().OverridesRevision,
+	}
+	preview := r.switchResult(r.switchAll(req))
+	if change, ok := switchChange(preview, assistantwire.ModelSwitchTargetKindDefault, "kb"); !ok || change.After.Provider != "launcher.codex" {
+		t.Fatalf("expected Codex without a memory extension, got %+v", preview)
+	}
+	r.h.modelExts = []assistantwire.ModelExtension{{ID: "memory-store", Name: "Memory store"}}
+	catalog := r.catalog()
+	before := inheritanceTestRow(t, catalog, memory).Effective
 	if before.Model != "claude-library" {
 		t.Fatalf("expected memory to inherit kb, got %+v", before)
 	}
-	out := r.switchResult(r.switchAll(assistantwire.ModelSwitchAllRequest{
-		Provider: "launcher.codex", Sources: []assistantwire.ModelSwitchSourceTarget{
-			{Provider: "launcher.codex", Model: "gpt-6.3-fixture"},
-			{Provider: "launcher.claude", Model: "claude-new"},
-		}, IncludeOverrides: true, ExpectedRevision: r.catalog().OverridesRevision,
-	}))
-	if skip, ok := switchSkip(out, assistantwire.ModelSwitchTargetKindDefault, "kb"); !ok || skip.Code != assistantwire.ModelSwitchSkipCodeIncompatible {
-		t.Fatalf("expected incompatible kb skip, got %+v", out.Skipped)
+	req.DryRun = false
+	req.ExpectedRevision = catalog.OverridesRevision
+	out := r.switchResult(r.switchAll(req))
+	if skip, ok := switchSkip(out, assistantwire.ModelSwitchTargetKindDefault, "kb"); !ok || skip.Code != assistantwire.ModelSwitchSkipCodeAlreadyMatches {
+		t.Fatalf("expected kb to retain the second source, got %+v", out)
 	}
 	r.unchanged("kb", parent)
 	if after := inheritanceTestRow(t, r.catalog(), memory).Effective; after != before {
