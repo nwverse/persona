@@ -303,9 +303,9 @@ func TestPersonalHistoryWithAndWithoutSearch(t *testing.T) {
 			q := ht.src.queries[0]
 			if mode == "positional" {
 				// Anchorless g starts after anchor page 1 discovers its hit; it reads Around="5"
-				// incrementally once (right after [archives, anchors <year>]), then finishes as
+				// incrementally once (after both archive lookups and the first anchor page), then finishes as
 				// done after all 3 anchor pages complete.
-				if ht.src.count("anchors") != 3 || q.Around != "5" || slices.Index(ht.src.calls, "page g") != 2 {
+				if ht.src.count("anchors") != 3 || q.Around != "5" || ht.src.count("archives") != 2 || slices.Index(ht.src.calls, "page g") != 3 {
 					t.Fatalf("unexpected positional read: %v, %+v", ht.src.calls, q)
 				}
 			} else if ht.src.count("anchors") != 0 || q.Around != "" || ht.state("g").Filter == nil {
@@ -546,5 +546,45 @@ func TestInactivePersonalReadsDoNotExtendCompletedSearch(t *testing.T) {
 				t.Fatalf("inactive chat changed status or work: %+v, %v", ht.d.status(testSource), src.calls)
 			}
 		})
+	}
+}
+
+func TestHistoryLiveRequeueDuringRemoteAnchorRest(t *testing.T) {
+	ht := interleavedHistory(t)
+	ht.src.info.HistoryFill = "local"
+	end := ht.clock.Now().Add(10 * time.Minute)
+	ht.d.setStatus(testSource, func(st *SourceStatus) {
+		st.Pace = &historyPaceState{Waiting: "resting", NotBefore: end}
+	})
+	requested, resumed := false, false
+	ht.d.sleep = func(ctx context.Context, d time.Duration) error {
+		if !requested && ht.d.status(testSource).State == "resting" && ht.state("a").State == kb.HistoryDeferred {
+			requestLiveRequeue(t, ht)
+			requested = true
+		}
+		return ht.clock.Sleep(ctx, d)
+	}
+	ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		if n == 2 {
+			return connectorwire.HistoryPage{Deferred: true, DeferredReason: "local_gap"}, nil, true
+		}
+		if n == 3 {
+			resumed = true
+			if !requested || q.Chat != "a" || q.Before != "30" || !ht.clock.Now().Before(end) || ht.d.status(testSource).RequeueDeferred {
+				t.Fatalf("local work did not resume during remote rest: %+v", q)
+			}
+		}
+		return connectorwire.HistoryPage{}, nil, false
+	}
+	answer := ht.src.anchorHook
+	ht.src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
+		if ht.clock.Now().Before(end) {
+			t.Fatal("remote rest was cut short")
+		}
+		return answer(q)
+	}
+	ht.run()
+	if !resumed || ht.src.count("anchors") != 3 || ht.src.most.Load() != 1 || ht.d.status(testSource).State != "done" || !slices.Equal(ht.kept("a"), span(0, 44)) {
+		t.Fatalf("unexpected import %v", ht.src.calls)
 	}
 }

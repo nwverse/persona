@@ -14,7 +14,7 @@ import { PageBridge, isComponentPage, componentSnapshot, type ComponentPage } fr
 export { componentPage } from "./page-bridge.ts";
 
 export type * from "./wire.ts";
-export { COMPONENT_TYPES, ERROR_CODES, TONES } from "./wire.ts";
+export { COMPONENT_TYPES, ERROR_CODES, TONES, usageMachineID } from "./wire.ts";
 
 /** The version of the process protocol this SDK speaks. */
 export const PROTOCOL = 1;
@@ -321,6 +321,14 @@ export class Hub {
     });
   }
 
+  machineUsageSnapshot(params: wire.MachineUsageParams): Promise<wire.MachineUsageSnapshot> {
+    return this.call<wire.MachineUsageSnapshot>("machines.usage_snapshot", params);
+  }
+
+  runReview(params: wire.ReviewRunParams): Promise<wire.ReviewRunResult> {
+    return this.call<wire.ReviewRunResult>("review.run", params);
+  }
+
   /** Sends the hub an event (connector.changed, …). */
   notify(event: string, params: unknown = {}) {
     if (!this.closed) this.write(JSON.stringify({ event, params }));
@@ -334,6 +342,15 @@ export class Hub {
   /** Tells the apps a ui contribution's data changed ("" is all of this extension's): the pages on screen draw again. */
   invalidate(contribution = "") {
     this.notify("ui.invalidate", contribution ? { contribution } : {});
+  }
+
+  /**
+   * How many long-lived sessions the program serves that the hub cannot see (a media session in another service, for
+   * example; 0 when none). While the last count is above zero, the hub's automatic upgrades and idle stops wait; a count
+   * holds for 30 minutes, so report again well within that while sessions go on. The count ends with the process.
+   */
+  busy(sessions: number) {
+    this.notify("host.busy", { sessions: Math.max(0, Math.floor(sessions) || 0) });
   }
 
   /** @internal */
@@ -582,7 +599,10 @@ export function connect(prog: Program, write: Write) {
     }
     const res = await page.action?.(req);
     // UI version 5: lines, or components in place (an empty items: done, nothing to draw again), as the Go SDK.
-    if (res && (res.view || res.toast || res.open_url || res.push || res.pop || res.lines || res.items)) {
+    if (res && (res.view || res.toast || res.open_url || res.push || res.pop || res.conversation || res.lines || res.items)) {
+      if (res.conversation && (res.open_url !== undefined || res.push !== undefined || res.pop !== undefined)) {
+        throw new ExtError("A conversation cannot accompany other navigation", "invalid");
+      }
       if (!older(req)) return res;
       if (res.push) return { view: await draw(req, res.push.ui || req.contribution, res.push.state ?? ""), ...(res.toast ? { toast: res.toast } : {}) };
       if (res.pop) return { view: await draw(req, req.contribution, ""), ...(res.toast ? { toast: res.toast } : {}) };
