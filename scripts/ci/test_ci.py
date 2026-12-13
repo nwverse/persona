@@ -832,7 +832,11 @@ class ServerTestGoFlagsTests(unittest.TestCase):
         for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other", "build"):
             with self.subTest(lane=lane):
                 self.assertFalse([label for label, _, command in self.trace(lane) if "--vetted" in command])
-                # scripts/ci/full.sh sets PERSONA_CI_SERVER_VETTED=1 when its server-build lane runs in the same run.
+                # scripts/ci/full.sh sets PERSONA_CI_SERVER_VETTED=0 when its server-build lane is not in the run, and
+                # 1 when it is.
+                for value in ("0", ""):
+                    self.assertFalse([label for label, _, command in self.trace(lane, PERSONA_CI_SERVER_VETTED=value)
+                                      if "--vetted" in command], value)
                 vetted = [label for label, _, command in self.trace(lane, PERSONA_CI_SERVER_VETTED="1")
                           if "--vetted" in command.split()]
                 self.assertEqual(vetted, [f"Server {lane} tests with Postgres"] if lane in ("node", "managers", "other")
