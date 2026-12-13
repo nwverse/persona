@@ -82,18 +82,23 @@ struct SubscriptionMeter {
   }
 }
 
-@Builder
-export function QuotaAccountLabel(label: string, compact: boolean) {
-  Text(label)
-    .fontSize(Tokens.typeSize('label', compact))
-    .minFontScale(Tokens.typeMinScale('label'))
-    .maxFontScale(Tokens.typeMaxScale('label'))
-    .fontColor(Colors.secondary)
-    .maxLines(1)
-    .textOverflow({ overflow: TextOverflow.Ellipsis })
-    .ellipsisMode(EllipsisMode.CENTER)
-    .accessibilityText(label)
-    .width('100%')
+@ComponentV2
+export struct QuotaAccountLabel {
+  @Require @Param label: string;
+  @Require @Param compact: boolean;
+
+  build() {
+    Text(this.label)
+      .fontSize(Tokens.typeSize('label', this.compact))
+      .minFontScale(Tokens.typeMinScale('label'))
+      .maxFontScale(Tokens.typeMaxScale('label'))
+      .fontColor(Colors.secondary)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .ellipsisMode(EllipsisMode.CENTER)
+      .accessibilityText(this.label)
+      .width('100%')
+  }
 }
 
 @ComponentV2
@@ -104,6 +109,9 @@ struct SubscriptionTimeline {
   @Local private plotWidth:number=0;
   @Computed get hasLabels(): boolean {
     return this.accounts.some((account: SubscriptionAccount) => !!account.accountLabel);
+  }
+  private laneHeight(): number {
+    return PhoneStyle.formSize(16, 22, nativeEnvironment.fontScale);
   }
   private weekColor(): ResourceColor { return Colors.chartBlue; }
   private x(reset:number):number { return this.plotWidth*usageTimelinePosition((reset-this.now)/3600000); }
@@ -120,7 +128,7 @@ struct SubscriptionTimeline {
           .textAlign(this.x(reset)>this.plotWidth*0.8 ? TextAlign.End : TextAlign.Start)
           .position({x:this.x(reset)>this.plotWidth*0.8 ? 0 : Math.max(11,this.x(reset))+4,y:0})
       }
-    }.constraintSize({minHeight:Math.max(15,PhoneStyle.formSize(15,20,nativeEnvironment.fontScale))}).width('100%')
+    }.height(this.laneHeight()).width('100%')
   }
   @Builder legend(title:string,color:ResourceColor) {
     Row({space:4}) { Row().width(16).height(6).borderRadius(Tokens.radiusCapsule).backgroundColor(color); Text(title).fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(1) }
@@ -146,7 +154,7 @@ struct SubscriptionTimeline {
               .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
               .fontColor(Colors.ink).fontWeight(FontWeight.Medium).maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            if (a.accountLabel) QuotaAccountLabel(a.accountLabel, nativeEnvironment.isCompactSlab)
+            if (a.accountLabel) QuotaAccountLabel({ label: a.accountLabel, compact: nativeEnvironment.isCompactSlab })
           }
           Row({space:8}) {
             if (!this.hasLabels) {
@@ -156,10 +164,10 @@ struct SubscriptionTimeline {
               }.constraintSize({minWidth:64,maxWidth:88}).alignItems(HorizontalAlign.Start)
             }
             Stack({alignContent:Alignment.Start}) {
-              ForEach(usageTicks,(h:number)=>{Row().width(h===0 ? 1.5 : 0.5).height('100%').backgroundColor(h===0 ? Colors.ink : Colors.divider)
+              ForEach(usageTicks,(h:number)=>{Row().width(h===0 ? 1.5 : 0.5).height(2 * this.laneHeight()).backgroundColor(h===0 ? Colors.ink : Colors.divider)
                 .position({x:Math.min(Math.max(0,this.plotWidth-1),this.plotWidth*usageTimelinePosition(h)),y:0})},(h:number)=>String(h))
               Column() {this.lane(a.planReset(300,this.now),Colors.teal,6);this.lane(a.planReset(10080,this.now),this.weekColor(),9)}.width('100%')
-            }.layoutWeight(1).constraintSize({minHeight:Math.max(30,PhoneStyle.formSize(30,42,nativeEnvironment.fontScale))})
+            }.layoutWeight(1).height(2 * this.laneHeight())
           }.width('100%')
         }.alignItems(HorizontalAlign.Start).width('100%').constraintSize({minHeight:Math.max(30,PhoneStyle.formSize(30,42,nativeEnvironment.fontScale))}).backgroundColor(index%2===0 ? Colors.subtle : Color.Transparent).borderRadius(Tokens.radiusBadge)
           .accessibilityGroup(true).accessibilityText([a.title,a.accountLabel,Number.isFinite(a.planReset(300,this.now)) ? '5h '+resetLabel(a.planReset(300,this.now),this.now,this.locale) : '',
@@ -237,7 +245,7 @@ export struct MachineSubscriptionCards {
     Column({space:8}) {
       if (this.hasAccountMeta(a,showNameRow)) Column({space:2}) {
         if (showNameRow) Row({space:8}) {Text(a.title).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.ink).fontWeight(600).maxLines(1).layoutWeight(1);this.small(this.age(a),Colors.secondary)}.width('100%')
-        if (a.accountLabel) QuotaAccountLabel(a.accountLabel, this.isCompact)
+        if (a.accountLabel) QuotaAccountLabel({ label: a.accountLabel, compact: this.isCompact })
         if (this.note(a)) Text(this.note(a)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(1)
           .accessibilityText(!this.sources(a) ? this.note(a) : a.plan ? words('source_plan',a.plan,this.sources(a,'、')) : words('source_named',this.sources(a,'、')))
         if (['error','failed','unreachable','rejected'].includes(a.problem)) Text(words(a.problem)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.working)

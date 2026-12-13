@@ -101,7 +101,7 @@ test('quota cards, reset timeline and window descriptions identify the same acco
   assert.match(src, /return showNameRow \|\| !!a\.accountLabel/);
   assert.match(src, /accessibilityText\(\[a\.title,\s*a\.accountLabel,\s*w\.label/);
   assert.match(src, /accessibilityText\(\[a\.title,\s*a\.accountLabel,\s*Number\.isFinite/);
-  assert.ok((src.match(/QuotaAccountLabel\(a\.accountLabel/g) || []).length >= 2);
+  assert.ok((src.match(/QuotaAccountLabel\(\{ label: a\.accountLabel/g) || []).length >= 2);
   assert.equal((src.match(/=>g\.cardKey\(\)/g) || []).length, 2);
   assert.doesNotMatch(src, /\.id\([^\n]*accountLabel/);
 });
@@ -169,7 +169,7 @@ test('a quota response cannot restore labels after another refresh or a scope re
 test('the foldable inspector shows labels below titles and clears them before loading a different profile', () => {
   const src = readFileSync(new URL('../entry/src/main/ets/components/FoldInspectorPanel.ets', import.meta.url), 'utf8');
   assert.match(src, /Text\(account\.title \|\| usageProviderTitle/);
-  assert.match(src, /QuotaAccountLabel\(account\.accountLabel/);
+  assert.match(src, /QuotaAccountLabel\(\{ label: account\.accountLabel/);
   const change = src.slice(src.indexOf('connectionStateChanged()'), src.indexOf('private activeOwner()'));
   assert.ok(change.indexOf('this.usageAccounts = []') < change.indexOf('this.refreshMachinesTelemetry()'));
   assert.doesNotMatch(change, /if \(!this\.model\.profile\.id\)\s*\{[^}]*this\.usageAccounts = \[\]/);
@@ -193,4 +193,13 @@ test('identical account ids on two Hubs keep the selected label, and a failed re
   assert.equal(model.subscriptions.accounts.length, 2);
   assert.equal(first.requests(), 3);
   assert.equal(second.requests(), 2);
+});
+
+test('the quota grid spans two scaled reset lanes instead of stretching to the scroll viewport', () => {
+  const src = readFileSync(new URL('../entry/src/main/ets/components/MachineSubscriptionCards.ets', import.meta.url), 'utf8');
+  const timeline = src.slice(src.indexOf('struct SubscriptionTimeline'), src.indexOf('export struct MachineSubscriptionCards'));
+  assert.match(timeline, /private laneHeight\(\): number[^}]+nativeEnvironment\.fontScale/);
+  assert.match(timeline, /\.height\(this\.laneHeight\(\)\)/);
+  assert.match(timeline, /\.height\(2 \* this\.laneHeight\(\)\)/);
+  assert.doesNotMatch(timeline, /\.width\(h===0 \? 1\.5 : 0\.5\)\.height\('100%'\)/);
 });

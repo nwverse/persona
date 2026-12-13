@@ -1546,7 +1546,7 @@ export struct FoldInspectorPanel {
                     PersonaStatusPill({ tone: 'neutral', label: account.plan })
                   }
                 }.width('100%')
-                if (account.accountLabel) QuotaAccountLabel(account.accountLabel, this.isCompactPane)
+                if (account.accountLabel) QuotaAccountLabel({ label: account.accountLabel, compact: this.isCompactPane })
                 ForEach(account.liveWindows(Date.now()).slice(0, 2), (w: SubscriptionWindow) => {
                   this.usageWindowRow(w)
                 }, (w: SubscriptionWindow) => w.label + ':' + String(w.minutes) + ':' + String(w.percent))

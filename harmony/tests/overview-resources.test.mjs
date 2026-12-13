@@ -645,6 +645,14 @@ test('the tightest quota carries its own optional label without changing quota s
   const same = parse('Home');
   assert.equal(resourcesCore.selectTightestQuotaSummary(same, 0).accountCount, 2);
   const view = readFileSync(new URL('../entry/src/main/ets/components/ResourcesPage.ets', import.meta.url), 'utf8');
-  assert.match(view, /QuotaAccountLabel\(quota\.accountLabel/);
-  assert.match(view, /accessibilityText\([\s\S]{0,300}quota\.accountName[\s\S]{0,60}quota\.accountLabel/);
+  assert.match(view, /QuotaAccountLabel\(\{ label: this\.resources\.tightestQuota\?\.accountLabel/);
+  assert.match(view, /quotaAccessibility\(\): string[\s\S]{0,480}quota\.accountName, quota\.accountLabel/);
+});
+
+test('the live quota tile reads observed state on each label change and removal', () => {
+  const view = readFileSync(new URL('../entry/src/main/ets/components/ResourcesPage.ets', import.meta.url), 'utf8');
+  const tile = view.slice(view.indexOf('@Builder summaryTileQuota()'), view.indexOf(".id('resources.tile.quotas')"));
+  assert.doesNotMatch(tile, /summaryTileQuotaCard\(this\.resources\.tightestQuota\)/);
+  assert.match(tile, /if \(this\.resources\.tightestQuota\?\.accountLabel\)/);
+  assert.match(tile, /\.accessibilityText\(this\.quotaAccessibility\(\)\)/);
 });
