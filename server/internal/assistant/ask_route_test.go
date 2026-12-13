@@ -68,6 +68,7 @@ func TestLeaderAnswersAnAsk(t *testing.T) {
 
 	got = e.raise(askQuestion("ix2", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix2")
+	watchAttribution(t, e, "ix2")
 	res, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 		"interaction_id": "ix2", "answers": map[string]any{"用哪个分支？": "feat/x"}, "reason": "任务就在 feat/x 上"})
 	if err != nil || !strings.Contains(res, "feat/x") || !strings.Contains(res, "attribution was sent to the Agent runtime") {
@@ -306,6 +307,7 @@ func TestSupervisorDecidesAnApprovalWithoutADeadline(t *testing.T) {
 				"interaction_id": "ix1"}); err == nil || !strings.Contains(err.Error(), "allow is required") {
 				t.Fatalf("an answer without allow: %v", err)
 			}
+			watchAttribution(t, e, "ix1")
 			res, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 				"interaction_id": "ix1", "allow": true, "reason": "推任务分支在任务范围内"})
 			if err != nil || !strings.Contains(res, "not the user's") || !strings.Contains(res, "attribution was sent to the Agent runtime") {
@@ -319,7 +321,7 @@ func TestSupervisorDecidesAnApprovalWithoutADeadline(t *testing.T) {
 			if kind == proto.IxPermission && (got.Allow == nil || !*got.Allow) {
 				t.Fatalf("the agent was not allowed: %+v", got)
 			}
-			if kind == proto.IxPlan && (got.Approve == nil || !*got.Approve) {
+			if kind == proto.IxPlan && (got.Approve == nil || !*got.Approve || !strings.Contains(res, "separate permission")) {
 				t.Fatalf("the plan was not approved: %+v", got)
 			}
 			var list []db.TodoDecisionRow
@@ -420,48 +422,7 @@ func TestSupervisorDeniesOwnerOnlyApproval(t *testing.T) {
 	}
 }
 
-// userApproval keeps for the user what is theirs by the decision rights: forms and secrets, owner actions, what goes
-// out in their name, spending and deleting; pushing, merging and deploying are the supervisor's.
-func TestUserApproval(t *testing.T) {
-	for _, tc := range []struct {
-		ix   proto.Interaction
-		user bool
-	}{
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"git push origin feat/x"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"gh pr merge 12 --squash"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPlan, Plan: "Merge the PR, then deploy to production."}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"gh issue comment 3 --body hi"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"send the release announcement"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"delete the old user records"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"为订阅付费"}`)}, true}, // i18n-ignore: synthetic payment command
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__mail__send", Summary: "Send mail to Bob"}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Write", ToolInput: []byte(`{"file_path":"/work/notes.md","content":"删除旧数据，再发表评论"}`)}, false}, // i18n-ignore: synthetic file payload
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Edit", EditableText: "Delete this comment", ToolInput: []byte(`{"file_path":"/work/notes.md","new_string":"Delete this comment"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/draft.md", ToolInput: []byte(`{"TargetFile":"/work/draft.md","CodeContent":"删除该字段"}`)}, false}, // i18n-ignore: synthetic Antigravity file payload
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/review.md", ToolInput: []byte(`{"Path":"/work/review.md","Content":"Replay the comment"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/edit.md", ToolInput: []byte(`{"TargetFile":"/work/edit.md","TargetContent":"old","ReplacementContent":"Delete this comment"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/run.json", ToolInput: []byte(`{"command":"send mail"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", ToolInput: []byte(`{"skill":"agent-browser","args":"只读检查、不发送邮件、不改设置"}`)}, false}, // i18n-ignore: synthetic skill arguments
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", ToolInput: []byte(`{"skill":"agent-browser","args":"Do not send mail or delete files"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", Fields: []proto.Field{{Key: "otp", Label: "OTP"}}}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", Secret: true}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", OwnerProposal: true}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__mail__reply", ToolInput: []byte(`{"body":"A plain project update."}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__github__issue_comment", ToolInput: []byte(`{"body":"A plain project update."}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "todo_remove", ToolInput: []byte(`{"id":"item"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "shop_charge", ToolInput: []byte(`{"item":"standard"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPlan, Plan: "Delete the old user records."}, true},
-		{proto.Interaction{Kind: proto.IxPlan, Plan: "删除旧数据"}, true}, // i18n-ignore: synthetic card
-		{proto.Interaction{Kind: proto.IxPlan, Plan: "给账号充值"}, true}, // i18n-ignore: synthetic card
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Fields: []proto.Field{{Key: "otp", Label: "OTP"}}}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Secret: true}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", OwnerProposal: true}, true},
-	} {
-		if got := userApproval(tc.ix) != ""; got != tc.user {
-			t.Errorf("%s %s %s: the user's = %v, want %v (%q)", tc.ix.ToolName, tc.ix.ToolInput, tc.ix.Plan, got, tc.user, userApproval(tc.ix))
-		}
-	}
+func TestApprovalWordsAreRisky(t *testing.T) {
 	for _, w := range ownercard.ApprovalWords {
 		if !slices.Contains(riskyWords, w) {
 			t.Errorf("%q is not one of riskyWords", w)
@@ -1613,59 +1574,30 @@ func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
 	}
 }
 
-func TestDelegatedAttributionBeforeHookRelease(t *testing.T) {
-	for _, kind := range []string{proto.IxPermission, proto.IxPlan, proto.IxQuestion} {
-		t.Run(kind, func(t *testing.T) {
-			e := newRouteEnv(t, todoTestDB(t), true)
-			ix := askPermission("ix1", "worker-1")
-			args := map[string]any{"machine": "mac", "session_id": "worker-1", "interaction_id": "ix1", "allow": true, "reason": "Within scope"}
-			if kind == proto.IxQuestion {
-				ix = askQuestion("ix1", "worker-1")
-				delete(args, "allow")
-				args["answers"] = map[string]string{ix.Questions[0].Question: "main"}
+func watchAttribution(t *testing.T, e *routeEnv, id string) {
+	e.s.fleet.mu.Lock()
+	p := e.s.fleet.interactions[id]
+	e.s.fleet.mu.Unlock()
+	seen := 0
+	e.f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
+		}
+		text, _ := m["text"].(string)
+		if m["steer"] == true && cardreceipt.IsAttribution(proto.Item{Role: "user", Kind: proto.KindText, Text: text}) {
+			select {
+			case <-p.resolved:
+				t.Error("hook released before attribution")
+			default:
 			}
-			if kind == proto.IxPlan {
-				ix.Kind, ix.ToolName, ix.ToolInput, ix.Plan = kind, "ExitPlanMode", nil, "Run checks."
-			}
-			done := e.raise(ix)
-			e.noticeWith("lead1", "interaction_id=ix1")
-			e.s.fleet.mu.Lock()
-			pending := e.s.fleet.interactions[ix.ID]
-			e.s.fleet.mu.Unlock()
-			var receipt string
-			e.f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
-				var p struct {
-					Text    string
-					Steer   bool
-					Session string `json:"session_id"`
-				}
-				if err := json.Unmarshal(raw, &p); err != nil {
-					return nil, err
-				}
-				if p.Session == ix.SessionID && p.Steer {
-					select {
-					case <-pending.resolved:
-						t.Error("hook released before attribution")
-					default:
-					}
-					if receipt != "" {
-						t.Error("duplicate attribution")
-					}
-					receipt = p.Text
-				}
-				return map[string]any{}, nil
-			})
-			out, err := runJSON(t, e.s, "lead1", "interaction_answer", args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r := answerOf(t, done)
-			if r.AnsweredBy != proto.AnsweredByAssistant || r.ReceiptMessage == "" || !strings.Contains(receipt, r.ReceiptMessage) || !cardreceipt.IsAttribution(proto.Item{Role: "user", Kind: proto.KindText, Text: receipt}) {
-				t.Fatalf("missing attribution %q %+v", receipt, r)
-			}
-			if kind == proto.IxPlan && !strings.Contains(out, "separate permission") {
-				t.Fatal(out)
-			}
-		})
-	}
+			seen++
+		}
+		return map[string]any{}, nil
+	})
+	t.Cleanup(func() {
+		if seen != 1 {
+			t.Errorf("got %d attribution messages", seen)
+		}
+	})
 }

@@ -937,6 +937,9 @@ func (s *Service) a2aReceipt(ctx context.Context, st a2aStore, id string, seq in
 		if !a2aActiveDelivery(*e) || e.Delivery == receipt {
 			return nil
 		}
+		if receipt == a2aQueued && a2aReportSuperseded(t, idx) {
+			receipt = a2aDiscarded
+		}
 		e.Delivery = receipt
 		if len(reasons) != 0 {
 			e.DeliveryReason = reasons[0]

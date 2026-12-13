@@ -274,10 +274,12 @@ func StampDenyResolution(lang i18n.Lang, kind string, r *proto.Resolution, err e
 	}
 }
 
+const receiptPrefix = "card-receipt-"
+
 // AttributionText persists the receipt identity through transcript reloads. A notice alone
 // is insufficient: unrelated notices can start independent turns.
 func AttributionText(id, msg string) string {
-	return prompts.RelayMessageText(msg, AttributionSource(), "card-receipt-"+id)
+	return prompts.RelayMessageText(msg, AttributionSource(), receiptPrefix+id)
 }
 
 // IsAttribution requires both manager provenance and the dedicated delivery identity.
@@ -286,7 +288,24 @@ func IsAttribution(item proto.Item) bool {
 		return false
 	}
 	src := prompts.ItemSource(item)
-	return src != nil && *src == *AttributionSource() && strings.HasPrefix(prompts.RelayMessageID(item.Text), "card-receipt-")
+	if src == nil || *src != *AttributionSource() {
+		return false
+	}
+	if id := prompts.RelayMessageID(item.Text); id != "" {
+		return strings.HasPrefix(id, receiptPrefix) && len(id) > len(receiptPrefix)
+	}
+	// Older managers wrote the notice envelope without a delivery ID. Recover
+	// only exact, attributed receipts, never a bare sentence or a generic notice.
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, actor := range []string{ActorDispatcher, ActorChain, ActorAssistant} {
+			for _, kind := range []string{KindPermission, KindQuestion, KindPlan} {
+				if item.Text == prompts.MessageSourceText(Attribution(lang, kind, actor), src) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func Delivery(sent bool) string {

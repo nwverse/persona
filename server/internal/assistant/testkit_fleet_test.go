@@ -4899,6 +4899,11 @@ func spaceA2ACall(t *testing.T, s *Service, from a2aRef, tool string, args map[s
 
 func processMemA2A(t *testing.T, s *Service, st *memA2AStore, cfg assistantwire.A2AConfig, id string) *a2aTask {
 	t.Helper()
+	return a2aProcessOne(t, s, st, cfg, id)
+}
+
+func a2aProcessOne(t *testing.T, s *Service, st a2aStore, cfg assistantwire.A2AConfig, id string) *a2aTask {
+	t.Helper()
 	ctx := t.Context()
 	task, err := decodeA2A(st.A2AGet(ctx, id))
 	if err != nil || task == nil {

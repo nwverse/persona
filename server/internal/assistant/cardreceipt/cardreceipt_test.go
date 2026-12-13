@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -192,6 +193,22 @@ func TestPlanAttributionExplainsSeparatePermission(t *testing.T) {
 		r := Approval(lang, true, ActorChain, true, "reason", "reason")
 		if !strings.Contains(r.ReceiptMessage, want) || r.Mode != "default" || r.UserAllowed() {
 			t.Fatalf("%s: %+v", lang, r)
+		}
+	}
+}
+
+func TestAttributionProvenance(t *testing.T) {
+	for _, kind := range []string{KindPermission, KindPlan, KindQuestion} {
+		msg := Attribution(i18n.En, kind, ActorDispatcher)
+		for _, text := range []string{AttributionText("card", msg), prompts.MessageSourceText(msg, AttributionSource())} {
+			item := proto.Item{Role: "user", Kind: proto.KindText, Text: text}
+			if !IsAttribution(item) {
+				t.Fatalf("lost %s receipt", kind)
+			}
+			item.Text = prompts.ProtectUserMessage(text)
+			if IsAttribution(item) {
+				t.Fatal("absorbed an owner paste")
+			}
 		}
 	}
 }
