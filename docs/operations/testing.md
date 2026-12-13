@@ -542,9 +542,10 @@ compiles them.
 //go:build !assistant_shard || assistant_todo
 ```
 
-A build without tags (CI, the pre-merge run, gopls, `go vet`, a plain `go test`) compiles every file, as before. A
-change that only touches one cluster's tests can compile the package's sources, the untagged tests and that
-cluster's tests only; the tag to use is on the first line of the test file being changed:
+A build without tags (the pre-merge run, gopls, the default `go vet ./...` build and a plain `go test`) compiles every
+file, as before. The hosted managers, affected and core-only test shards instead compile the root package in tag
+groups, described below. A change that only touches one cluster's tests can compile the package's sources, the
+untagged tests and that cluster's tests only; the tag to use is on the first line of the test file being changed:
 
 ```sh
 cd server
@@ -559,9 +560,25 @@ Fuzz and Example functions, and accepts only the clusters above in that form (af
 prefix: `workspace_`, `decision_` and `plan_` files are todo tests, and some prefixes (`agent_`, `owner_`) are
 split between clusters. For a new test file, copy the tag of the existing test files that share the longest name
 prefix with it, or leave it untagged: every shard then compiles it, slower but complete. A shard build that fails because a test uses a helper from another
-cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. CI compiles no shard,
-so `TestAssistantShardRefs` (`server/internal/archguard/assistant_shard_refs_test.go`) finds such a use from the
-source with go/parser, in well under a second: an untagged test file, or one of cluster X, that names a function,
+cluster's file fails loudly at compile time; move the helper into that cluster's testkit file.
+
+Hosted CI compiles six groups in sequence. Group 0 uses `-tags assistant_shard` and runs the untagged tests.
+Compile measurements confirmed the split of the fourteen clusters into five tagged groups. Groups 1–5 each add a set of
+`assistant_<cluster>` tags and run only the test names in that listing that were not in group 0, so untagged tests
+run once and the exact `-run` sets are disjoint. `scripts/test/go_partitions.py` parses `assistantShardClusters` and
+requires the configured groups to contain every cluster exactly once; a missing, extra or repeated cluster stops the
+shard with an error instead of silently falling back to a full-package compile. The total partition budget is
+divided among the non-empty groups in proportion to their effective test counts, after reserving the partitions
+needed to keep each exact `-run` list below the per-argument size limit. In a non-race run this total never exceeds
+the previous assistant partition count at the same CPU count. In `-race` mode an implicit budget below the number
+of non-empty groups is raised to that group and argument-size minimum because each tag group is a separate test
+binary; `--max-procs` still bounds concurrent test processes. An explicit partition budget and non-race runs remain
+fail-closed. Existing `-tags` values, including `persona_core_only` supplied
+through `GOFLAGS`, are merged with the group tags rather than replaced. Tagged test files must not declare
+`func init()` or `func TestMain()`; a Python static guard in `scripts/ci/test_shards.py` checks that as well.
+`TestAssistantShardRefs` (`server/internal/archguard/assistant_shard_refs_test.go`) still checks every file from
+source with go/parser in check-fast, independently of the tags a test lane compiles: an untagged test file, or one
+of cluster X, that names a function,
 type, variable, constant, or unexported field or method only test files of other clusters declare. One mistake
 does not fail to compile: an exported method that a tagged file declares on a type every shard compiles (the fake store
 `memStore`, a source type, another cluster's type). The code type-asserts the store to optional interfaces at run
@@ -1275,6 +1292,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
 - Temporary-code pairing (#2766): `MOCK_PAIR_TOKEN=jp_…` behaves like `personad hub pair`: usable everywhere before `POST /api/v1/auth/tokens` exchange, then for `MOCK_PAIR_GRACE` seconds (default 10 instead of hub's 2 minutes); a second exchange returns 401. Exchanged device tokens (`jd_mock_<n>`) remain valid; every 401 logs a line. Paired sockets close after grace like hub; `ws open host=… token=…` identifies handshake tokens. `MOCK_PAIR_TRADE_DELAY=<seconds>` delays exchange, `MOCK_PAIR_DROP=<seconds>` drops the first temporary-token socket once. Add `MOCK_HUB_NAME` and `MOCK_MESH_PEERS` with `center: true`, address `http://localhost:<port>`, to reconnect through the group's center (another address). `-openWelcome YES -openPairLink 'persona://pair?url=http://127.0.0.1:<port>&token=jp_…'` pairs like scanning (`-pairURL` doesn't exchange device tokens; `simctl openurl` prompts system confirmation); `-openPairLinkTimes 2` processes it again after a few seconds. Correct only if no 401 after grace and title isn't "Connecting…".
 - Cloudflare Access (#3502): `MOCK_CF_ACCESS=<client id>:<client secret>` puts the mock behind Access: `/api/` requests without those two `CF-Access-Client-*` headers get a `302` to an Access login, wrong ones Access's HTML `403` (each logged). iOS: `-seedCloudflareAccess id:secret` gives the first `-pairURL` hub that token (`-` clears it), `-openCloudflareAccess YES` opens Settings › hub › Cloudflare Access; on the pairing sheet (`-openWelcome YES -openPairSheet other`) `-showPairAccess YES` opens the Cloudflare Access fields (filled from `-seedCloudflareAccess`), and `-showPairAccess '<pairing link>'` also pairs at once, showing the Access error when the token is missing or wrong.
 - Browser (docs/plans/plan-ego-browser.md): `MOCK_BROWSER=missing|setup|ready` enables `ego` and MacBook (not installed / installed without first setup / ready, analytics on; `MOCK_BROWSER_ANALYTICS=off` disables analytics); Mac Studio disabled/uninstalled. "Install ego lite" / "Open ego lite" advance every `MOCK_COMPUTER_STEP` seconds. With `MOCK_EXTENSIONS=1`, list includes "Browser (ego lite)" (`-tab settings -openExtension ego`).
+- Auto-allow rules (#30587, `docs/protocol/protocol.md` "Auto-allow rules"): `MOCK_AUTO_ALLOW=1` adds an extension write's card to the main conversation offering the hub's "always allow" choices (`auto_allow_options`); with `MOCK_SENT=1` the mock also serves `GET` / `DELETE /api/v1/connectors/sent/auto-allow-rules` with two made-up rules (`GET /mock/sent?mode=1` puts them back), for Settings › Records sent as you.
 - Phone control (docs/extensions/iphone.md): `MOCK_IPHONE=one|several|none|pair|off` turns on the extension `iphone` with MacBook switched on. Each Mac lists the iPhones it reaches. `one`: one of them is this simulator, matched on `MOCK_IPHONE_MODEL` (`xcrun simctl getenv <udid> SIMULATOR_MODEL_IDENTIFIER`, default `iPhone18,1`) and `MOCK_IPHONE_IOS` (the runtime's version, default `26.1`); `several`: two look alike and the user picks; `none`: none is this iPhone; `pair`: this iPhone is plugged into MacBook but not paired yet, and Pair runs through Trust to paired in `2 × MOCK_COMPUTER_STEP` seconds; `off`: the extension is off, so no section appears anywhere. `MOCK_IPHONE_CONSENT=1` starts with this iPhone consented; `MOCK_IPHONE_ASK=1` adds an `iphone_do` approval card to Persona's main conversation (`-openSession server/b2e4d6f8-0000-4000-8000-000000000001`). The computer page's section: `-tab settings -openMachines YES -openMachineDetail macbook`; This iPhone's: `-tab settings -openConnectorDevice YES`. Unit tests: `IPhoneControlTests`. The guided setup (#8199): `MOCK_IPHONE=setup MOCK_EXTENSIONS=1` starts from nothing:
   - the extension off, listed as a built-in;
   - MacBook without the bridge (Install takes 2 steps);
