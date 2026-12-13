@@ -25,9 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Test helpers of the supervise tests that tests in other files also use. A testkit_*_test.go file
-// holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard
-// build tag, so every shard build of this package compiles it.
+// Test helpers of the supervise tests that tests in other files also use. A testkit_*_test.go file holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard build tag, so every shard build of this package compiles it.
 
 // closeAndReopen is a to-do the hub's judge closed and the owner (or a change asked for) reopened.
 func closeAndReopen(t *testing.T, s *Service, id string) {
@@ -82,18 +80,15 @@ func askOf(s *Service, id string) *acceptAsk {
 	return &cp
 }
 
-const fixturePriorDecision = "none in fixture"
-const fixtureNewContext = "new fixture context"
+const fixturePriorDecision, fixtureNewContext = "none in fixture", "new fixture context"
 
-// stripFixtureBrief removes the standard decision brief from records that older assertions compare exactly;
-// the brief itself is covered in decisionbrief and in the entry-point validation tests.
+// stripFixtureBrief removes the standard fixture brief from records older assertions compare exactly.
 func stripFixtureBrief(s string) string {
 	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.En, i18n.Ja} {
 		s = strings.ReplaceAll(s, "\n\n"+decisionbrief.ContextText(l, fixturePriorDecision, fixtureNewContext), "")
 	}
 	return s
 }
-
 func acceptCardOf(posts []string) string {
 	for _, p := range posts {
 		if strings.Contains(p, "请验收") {
@@ -102,7 +97,6 @@ func acceptCardOf(posts []string) string {
 	}
 	return ""
 }
-
 func countAcceptCards(posts []string) (n int) {
 	for _, p := range posts {
 		if strings.Contains(p, "请验收") {
@@ -117,12 +111,10 @@ func waitAcceptCard(t *testing.T, s *Service, id string, posts func() []string) 
 	t.Helper()
 	waitFor(t, "the 请验收 card", func() bool { a := askOf(s, id); return a != nil && a.MessageID != "" && acceptCardOf(posts()) != "" })
 }
-
 func acceptedForUserCheck(t *testing.T) (*Service, *fakeHub, Todo) {
 	t.Helper()
 	return acceptedForUserCheckOn(t, nil)
 }
-
 func acceptedForUserCheckOn(t *testing.T, store Store) (*Service, *fakeHub, Todo) {
 	t.Helper()
 	s, f, todo, _, _ := conclusionServiceOn(t, store, false)
@@ -137,16 +129,13 @@ func acceptedForUserCheckOn(t *testing.T, store Store) (*Service, *fakeHub, Todo
 	}
 	return s, f, todoNow(s, todo.ID)
 }
-
 func runJSON(t *testing.T, s *Service, self, name string, args map[string]any) (string, error) {
 	t.Helper()
 	raw, _ := json.Marshal(args)
 	return s.runTool(context.Background(), "server", self, name, raw)
 }
 
-// conclusionService is newSupervisedService with the Lark bot on (task reports on with the execution steps, the card as
-// before #3218, and only_conclusions as given): the cards it
-// posts and the notes it writes are kept.
+// conclusionService is newSupervisedService with the Lark bot on (task reports on with the execution steps, the card as before #3218, and only_conclusions as given): the cards it posts and the notes it writes are kept.
 func conclusionService(t *testing.T, onlyConclusions bool) (s *Service, f *fakeHub, todo Todo, posts, notes func() []string) {
 	t.Helper()
 	return conclusionServiceOn(t, nil, onlyConclusions)
@@ -847,9 +836,7 @@ func reviewWorkerTurn(s *Service, f *fakeHub, status, text string) {
 	}
 }
 
-// newBackgroundService is newSupervisedService with the background supervisor on, as it is by default: the main
-// conversation conv1 handed out one task (agent s1 on box). The conversations the fake starts get ids from s101 on, so
-// the background supervisor's is not the agent's.
+// newBackgroundService is newSupervisedService with the background supervisor on, as it is by default: the main conversation conv1 handed out one task (agent s1 on box). The conversations the fake starts get ids from s101 on, so the background supervisor's is not the agent's.
 func newBackgroundService(t *testing.T) (*Service, *fakeHub, Todo) {
 	t.Helper()
 	return newBackgroundServiceOn(t, nil)
@@ -895,11 +882,7 @@ func conversationStarts(f *fakeHub) []map[string]any {
 // cardlessRuns holds, for each manager runCardlessManager started, what cancels its run context.
 var cardlessRuns sync.Map
 
-// runCardlessManager gives s a run context that stopCardlessManager cancels, as a manager's Run has. A digest timer
-// reads the run context when it fires (sendDigest(s.runCtx())). Without one of its own, a timer that fired just
-// before the stop read context.Background, waited for digestMu, and digested after the stop. The store's failure
-// was cleared by then, so it spent the claim the next manager had to recover (#13631). Call it before the watch
-// whose failure the restart recovers.
+// runCardlessManager gives s a run context that stopCardlessManager cancels, as a manager's Run has. A digest timer reads the run context when it fires (sendDigest(s.runCtx())). Without one of its own, a timer that fired just before the stop read context.Background, waited for digestMu, and digested after the stop. The store's failure was cleared by then, so it spent the claim the next manager had to recover (#13631). Call it before the watch whose failure the restart recovers.
 func runCardlessManager(t *testing.T, s *Service) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
