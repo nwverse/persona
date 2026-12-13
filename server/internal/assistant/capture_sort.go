@@ -13,7 +13,7 @@ import (
 
 // Quick capture's side of the root package (#13502, #7891, internal/assistant/captures): the Service's wake of the
 // loop that sorts the captures, the component on each use, the routes and the loop service.go and service_run.go
-// start, a registered track as the components read it, and the Host with the push and its card source.
+// start, a registered track as the component reads it, and the Host with the push and its card source.
 
 // captureWork is the Service's captures field: what wakes the loop that sorts the captures.
 type captureWork = captures.Work
@@ -32,7 +32,7 @@ func (s *Service) captureRoutes() { s.quickCaptures().Routes() }
 // captureLoop sorts the captures until ctx ends (service_run.go starts it).
 func (s *Service) captureLoop(ctx context.Context) { s.quickCaptures().Loop(ctx) }
 
-// trackRow is a registered track as the components read it: track_registry.go's trackEntry, as it is.
+// trackRow is a registered track as the component reads it: track_registry.go's trackEntry, as it is.
 type trackRow struct{ e trackEntry }
 
 func (r *trackRow) Slug() string                { return r.e.Slug }

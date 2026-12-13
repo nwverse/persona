@@ -10,13 +10,14 @@
 # The rewrite moves the three files (git mv), turns s.store, s.lang, s.location, s.call, s.device and s.logf into Host
 # methods and the other Service members into Host methods, maps clip and oneLine to textfmt, exports what the rest of
 # the package calls, and rewrites the callers. Then the hand edits, which the move's commit lists:
-# - The root keeps capture_sort.go, as its side (service_run.go, fake_test.go and
-#   docs/assistant/prompts.md cite its path): captureWork, the type of the Service's captures field, is an alias of
-#   the component's Work (the rewrite's captureWork, renamed), so service.go's field stays as it is; quickCaptures()
-#   makes the component on each use from a Host adapter and that field (the Service already has a field named
-#   captures, so the accessor is not); captureRoutes (service.go) and captureLoop (service_run.go, held by an open PR)
-#   are one-line forwarders; trackRow is a registered track as the components read it (track_registry.go's trackEntry
-#   as it is, track_space.go's trackRel as its Dir); and the adapter capturesHost, with the Service in a field.
+# - The root keeps capture_sort.go as its side, the file service.go, service_run.go and card_layers.go name for what
+#   stays (the wake's type, the loop's forwarder, the push's card source): captureWork, the type of the Service's
+#   captures field, is an alias of the component's Work (the rewrite's captureWork, renamed), so service.go's field
+#   stays as it is; quickCaptures() makes the component on each use from a Host adapter and that field (the Service
+#   already has a field named captures, so the accessor is not); captureRoutes (service.go) and captureLoop
+#   (service_run.go) are one-line forwarders; trackRow is a registered track as the component reads it
+#   (track_registry.go's trackEntry as it is, track_space.go's trackRel as its Dir); and the adapter capturesHost, with
+#   the Service in a field.
 # - service.go and service_run.go come back from the commit before the move (git checkout); service.go's comment on
 #   s.captureRoutes() names captures/captures.go. modules_ports.go calls s.quickCaptures().BriefLines itself.
 #   The generated zzcaptures_wire.go goes.
@@ -43,13 +44,13 @@
 #   categories and tracks that have only a slug. The other tests stay: they run quick capture through a whole Service
 #   (the fake hub's capture.sort answers and inbox writes, the track registry, the pushes) and reach it through
 #   s.quickCaptures() and the hooks. TestStorageChecksMatchTheCode reads the kinds and statuses through the hooks.
-# - Text that named the moved files: healthtell/host.go and healthtell/shared.go, modules/briefing/card.go,
-#   modules/recording/fakehub_test.go and docs/assistant/health.md name the package.
+# - Text that named the moved files: healthtell/host.go and healthtell/shared.go, briefingadapt/card.go,
+#   modules/recording/fakehub_test.go, models/models.go, fake_test.go, docs/assistant/health.md and
+#   docs/assistant/prompts.md name the package.
 #
-# What stays in the root, and why: capture_sort.go's side (above); the tests (above). Comments in files this move
-# leaves alone still name capture_sort.go, which stays: service_run.go and fake_test.go (held by open PRs),
-# card_layers.go (the push's card source, which stays in capture_sort.go), models/models.go, docs/assistant/prompts.md
-# and a migration's comment. The debt: the captureLoop forwarder until service_run.go calls the component itself.
+# What stays in the root, and why: capture_sort.go's side (above); the tests (above). service.go, service_run.go and
+# card_layers.go name the root's capture_sort.go for what stays there; a migration's comment names it too, and a
+# migration does not change. The debt: the captureLoop forwarder until service_run.go calls the component itself.
 
 # The Service members the component reaches through its Host, under the names it gives them.
 host handle Handle

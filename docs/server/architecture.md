@@ -2525,7 +2525,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `capture_sort.go` for its side: the `Service`'s `captures` field, the loop's wake, whose type is now an alias of the
   package's `Work`, so the `Service` gains no field; `s.quickCaptures()`, which makes the component on each use from
   that wake and the `Host` adapter; the forwarders `service.go` and `service_run.go` call; and `trackRow`, a registered
-  track as the components read it. Its `Host` names the six methods of `platform.Base` it uses rather than embedding
+  track as the component reads it. Its `Host` names the six methods of `platform.Base` it uses rather than embedding
   the base, embeds `platform.Routes`, and asks in its own words: the models, the settings' machine, the tracks (as its
   `Track` interface, not the root's `trackEntry`), the categories, the full-access check, whether a node writes into a
   track's `inbox/` (the root keeps the capability check) and the push (the root keeps its card source). The root's
