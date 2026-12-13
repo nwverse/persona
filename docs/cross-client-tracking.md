@@ -169,11 +169,11 @@
    - **Web** (`experiment`): Cards, table, and timeline display the same secondary account label; old responses remain supported.
    - **iOS** (`gap`): Existing decoder ignores the new field; secondary-label rendering is not implemented in this change. Tracked by issue 28999.
    - **Android** (`gap`): Existing decoder ignores the new field; secondary-label rendering is not implemented in this change. Tracked by issue 28999.
-   - **Harmony** (`experiment`): Quota cards, reset timelines and the tightest quota summary show the optional label. Older responses keep the previous layout.
+   - **Harmony** (`experiment`): Cards, reset timelines, the foldable inspector and the tightest quota summary show the optional label. Older responses keep the previous layout.
 5. **Exit bar**: Verify and ship the server and Web change; add native secondary-label rendering or record a product decision.
 6. **Evidence**:
    - Issues: [#28999](https://github.com/nwverse/persona/issues/28999), [#30829](https://github.com/nwverse/persona/issues/30829)
-   - Paths: `server/internal/proto/usagewindows.go`, `server/internal/node/usagewindows_codex.go`, `integrations/antigravity/src/usage.ts`, `web/src/views/UsagePopover.tsx`, `harmony/entry/src/main/ets/core/SubscriptionQuota.ts`, `harmony/entry/src/main/ets/models/MachineSubscriptionUsage.ets`, `harmony/entry/src/main/ets/components/MachineSubscriptionCards.ets`, `harmony/entry/src/main/ets/core/ResourcesCore.ts`, `harmony/entry/src/main/ets/components/ResourcesPage.ets`, `harmony/tests/subscription-usage.test.mjs`, `harmony/tests/overview-resources.test.mjs`, `docs/server/usage-windows.md`
+   - Paths: `server/internal/proto/usagewindows.go`, `server/internal/node/usagewindows_codex.go`, `integrations/antigravity/src/usage.ts`, `web/src/views/UsagePopover.tsx`, `harmony/entry/src/main/ets/core/SubscriptionQuota.ts`, `harmony/entry/src/main/ets/components/FoldInspectorPanel.ets`, `harmony/entry/src/main/ets/models/ResourcesModel.ets`, `harmony/entry/src/main/ets/models/MachineSubscriptionUsage.ets`, `harmony/entry/src/main/ets/components/MachineSubscriptionCards.ets`, `harmony/entry/src/main/ets/core/ResourcesCore.ts`, `harmony/entry/src/main/ets/components/ResourcesPage.ets`, `harmony/tests/subscription-usage.test.mjs`, `harmony/tests/overview-resources.test.mjs`, `docs/server/usage-windows.md`
 
 ### quiet-relay-deliver-now
 

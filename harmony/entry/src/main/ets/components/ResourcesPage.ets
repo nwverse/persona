@@ -20,7 +20,6 @@ import type {
 import { ClientModel } from '../models/ClientModel';
 import { ResourcesModel } from '../models/ResourcesModel';
 import {
-  MachineSubscriptionUsage,
   SubscriptionAccount
 } from '../models/MachineSubscriptionUsage';
 import { ResourceRow, Wire } from '../models/Wire';
@@ -59,7 +58,6 @@ export struct ResourcesPage {
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private resources: ResourcesModel = new ResourcesModel();
-  @Local private subscriptions: MachineSubscriptionUsage = new MachineSubscriptionUsage();
   @Local private paneWidth: number = 0;
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
@@ -102,7 +100,7 @@ export struct ResourcesPage {
       const codexWindows: Object[] = [wCodex5h];
       const claudeMachines: Object[] = ['Mac Studio'];
       const codexMachines: Object[] = ['Dev Linux'];
-      this.subscriptions.accounts = [
+      this.resources.subscriptions.accounts = [
         new SubscriptionAccount(Wire.payload(
           ['id', 'provider', 'name', 'plan', 'sampled_at', 'stale_at', 'local', 'machines', 'windows'],
           ['demo-claude', 'anthropic', 'Claude Max', 'max', iso(now - 45_000), iso(now + 120_000), true, claudeMachines, claudeWindows]
@@ -112,8 +110,6 @@ export struct ResourcesPage {
           ['demo-codex', 'openai', 'Codex Pro', 'pro', iso(now - 30_000), iso(now + 120_000), true, codexMachines, codexWindows]
         ), 'demo')
       ];
-    } else if (this.model.connected) {
-      this.subscriptions.refresh(this.model, false).catch(() => undefined);
     }
   }
 
@@ -195,7 +191,7 @@ export struct ResourcesPage {
     Haptics.selection();
     this.resources.setSection(sec);
     if (sec === 'quotas' && !this.model.demo && this.model.connected) {
-      this.subscriptions.refresh(this.model, true).catch(() => undefined);
+      this.resources.refreshQuotas(this.model).catch(() => undefined);
     }
   }
 
@@ -555,9 +551,9 @@ export struct ResourcesPage {
         Scroll() {
           Column({ space: Tokens.spaceM }) {
             PersonaSectionLabel({ text: tr('sub_usage_heading') })
-            if (this.subscriptions.accounts.length > 0) {
+            if (this.resources.subscriptions.accounts.length > 0) {
               MachineSubscriptionCards({
-                source: this.subscriptions,
+                source: this.resources.subscriptions,
                 model: this.model,
                 active: this.active && this.resources.section === 'quotas'
               })

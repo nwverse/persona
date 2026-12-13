@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {registerHooks,stripTypeScriptTypes} from 'node:module';
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 registerHooks({
   resolve(name,context,next){
     if(context.parentURL?.endsWith('.ets') && ['./ClientModel','../platform/HubTransport'].includes(name))return {url:'usage-test:'+name,shortCircuit:true};
-    if (name === '../core/SubscriptionQuota') return {url:new URL(name+'.ts',context.parentURL).href,shortCircuit:true};
-    if(context.parentURL?.endsWith('.ets') && name.startsWith('.'))return {url:new URL(name+'.ets',context.parentURL).href,shortCircuit:true};
+    if (name.startsWith('.') && context.parentURL) return resolveArkTSImport(name, context.parentURL);
     return next(name,context);
   },
   load(url,context,next){
@@ -104,4 +104,93 @@ test('quota cards, reset timeline and window descriptions identify the same acco
   assert.ok((src.match(/QuotaAccountLabel\(a\.accountLabel/g) || []).length >= 2);
   assert.equal((src.match(/=>g\.cardKey\(\)/g) || []).length, 2);
   assert.doesNotMatch(src, /\.id\([^\n]*accountLabel/);
+});
+
+const { ResourcesModel } = await import('../entry/src/main/ets/models/ResourcesModel.ets');
+function quotaClient(records) {
+  const owner = create('work', () => ({}));
+  let calls = 0;
+  owner.machines = [];
+  owner.repo = () => ({ call: async path => {
+    if (path === '/api/v1/metrics') return { machines: [] };
+    if (path === '/api/v1/usage/hours?days=1') return { hours: [] };
+    assert.equal(path, '/api/v1/usage/windows');
+    calls++;
+    const next = records.shift();
+    if (next instanceof Error) throw next;
+    return next;
+  } });
+  owner.requests = () => calls;
+  return owner;
+}
+const quotaReply = label => ({ accounts: [
+  { id: 'a', name: 'Codex Pro', provider: 'codex', account_label: label, windows: [{ label: '5h', used_percent: 91 }] },
+  { id: 'b', name: 'Codex Pro', provider: 'codex', account_label: 'Home', windows: [{ label: '5h', used_percent: 21 }] }
+] });
+
+test('Resources reads the heading and rows together, even on explicit refresh and removal', async () => {
+  const client = quotaClient([quotaReply('Work'), quotaReply('Studio'), quotaReply(undefined), new HttpFailure(503), new HttpFailure(404)]);
+  const model = new ResourcesModel();
+  await model.refresh(client);
+  assert.equal(client.requests(), 1);
+  assert.equal(model.tightestQuota.accountLabel, 'Work');
+  assert.equal(model.subscriptions.accounts[0].accountLabel, 'Work');
+  for (const label of ['Studio', '', '']) {
+    await model.refreshQuotas(client);
+    assert.equal(model.tightestQuota.accountLabel, label);
+    assert.equal(model.subscriptions.accounts[0].accountLabel, label);
+    assert.equal(model.tightestQuota.remainingPercent, 9);
+  }
+  await model.refreshQuotas(client);
+  assert.equal(model.tightestQuota, null);
+  assert.equal(model.subscriptions.accounts.length, 0);
+  assert.equal(client.requests(), 5);
+  assert.equal(model.quotaError, false);
+});
+
+test('a quota response cannot restore labels after another refresh or a scope reset', async () => {
+  let finish, late;
+  const client = quotaClient([new Promise(r => { finish = r; }), quotaReply('Current'), new Promise(r => { late = r; })]);
+  const model = new ResourcesModel();
+  const slow = model.refresh(client);
+  await model.refreshQuotas(client);
+  finish(quotaReply('Stale'));
+  await slow;
+  assert.equal(model.tightestQuota.accountLabel, 'Current');
+  assert.equal(model.subscriptions.accounts[0].accountLabel, 'Current');
+  const old = model.refreshQuotas(client);
+  model.reset();
+  late(quotaReply('Gone'));
+  await old;
+  assert.equal(model.tightestQuota, null);
+  assert.deepEqual(model.subscriptions.accounts, []);
+});
+
+test('the foldable inspector shows labels below titles and clears them before loading a different profile', () => {
+  const src = readFileSync(new URL('../entry/src/main/ets/components/FoldInspectorPanel.ets', import.meta.url), 'utf8');
+  assert.match(src, /Text\(account\.title \|\| usageProviderTitle/);
+  assert.match(src, /QuotaAccountLabel\(account\.accountLabel/);
+  const change = src.slice(src.indexOf('connectionStateChanged()'), src.indexOf('private activeOwner()'));
+  assert.ok(change.indexOf('this.usageAccounts = []') < change.indexOf('this.refreshMachinesTelemetry()'));
+  assert.doesNotMatch(change, /if \(!this\.model\.profile\.id\)\s*\{[^}]*this\.usageAccounts = \[\]/);
+});
+
+test('identical account ids on two Hubs keep the selected label, and a failed read never borrows another account', async () => {
+  const first = quotaClient([new HttpFailure(503), quotaReply('First'), new HttpFailure(405)]);
+  const second = quotaClient([quotaReply('Second'), quotaReply('Second')]);
+  second.profile.id = 'other';
+  const model = new ResourcesModel();
+  await model.refresh(first);
+  assert.equal(model.quotaError, true);
+  assert.equal(model.tightestQuota, null);
+  first.directoryOwners = () => [first, second];
+  await model.refreshQuotas(first);
+  assert.equal(model.quotaError, false);
+  assert.equal(model.tightestQuota.accountLabel, 'First');
+  assert.notEqual(model.subscriptions.accounts[0].id, model.subscriptions.accounts[2].id);
+  await model.refreshQuotas(first);
+  assert.equal(model.tightestQuota.accountLabel, 'Second');
+  assert.equal(model.subscriptions.accounts.length, 2);
+  assert.equal(first.requests(), 3);
+  assert.equal(second.requests(), 2);
 });
