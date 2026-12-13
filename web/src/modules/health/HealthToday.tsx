@@ -18,7 +18,7 @@ import { inputClass, SectionTitle } from "../../views/assistant/parts";
 import { INTAKE_KINDS, INTAKE_MIN, INTAKE_MAX, newDraft, parseAmount, type IntakeDraft, type IntakeEntry, type IntakeKind } from "./intake";
 import type { WebItem } from "./items";
 import { StrengthHomeCard } from "./HealthStrength";
-import { StaleIntakeScopeError, type HealthIntake, type Ring } from "./useHealthIntake";
+import { StaleIntakeScopeError, useHealthIntake, type HealthIntake, type Ring } from "./useHealthIntake";
 import type { HealthItems } from "./useHealthItems";
 
 const num = (n: number) => new Intl.NumberFormat(currentLanguage(), { maximumFractionDigits: 1 }).format(n);
@@ -33,7 +33,11 @@ export interface TodayItems {
   reload: () => void;
 }
 
-export function HealthToday({ items, intake }: { items?: TodayItems; intake: HealthIntake }) {
+export function HealthToday({ items }: { items?: TodayItems }) {
+  return <HealthTodayCards items={items} intake={useHealthIntake()} />;
+}
+
+export function HealthTodayCards({ items, intake, workspace }: { items?: TodayItems; intake: HealthIntake; workspace?: boolean }) {
   const [ask, setAsk] = useState<IntakeKind | null>(null);
   const [text, setText] = useState("");
   const [invalid, setInvalid] = useState(false);
@@ -96,7 +100,7 @@ export function HealthToday({ items, intake }: { items?: TodayItems; intake: Hea
           {runsOf(kinds).map((run, i) => run === "strength" ? (
             <StrengthHomeCard key="strength" />
           ) : intake.rings ? (
-            <div key={`rings-${i}`} className="health-ring-grid">
+            <div key={`rings-${i}`} className={workspace ? "health-ring-grid" : "grid grid-cols-2 gap-2"}>
               {run.map((kind) => kind === "water" ? (
                 <RingCard key={kind} kind="water" ring={intake.rings!.water}>
                   <Button tone="primary" onClick={() => void record(newDraft("water"))}>{t("health.today_drank")}</Button>

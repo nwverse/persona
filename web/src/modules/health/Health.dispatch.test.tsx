@@ -107,7 +107,8 @@ import { resetModelListsForTests } from "../../lib/session-models";
 import { noteTrack, resetTracksForTest, type Track } from "../../lib/tracks";
 import type { Session } from "../../lib/types";
 import { PickStrip } from "../../views/chat/AssistantModelPanel";
-import { Health, healthRoute } from "./Health";
+import { healthRoute } from "./Health";
+import { HealthWorkspace as Health } from "./HealthWorkspace";
 import { buildHealthDispatchPayload, HealthDispatchDialog } from "./HealthDispatchDialog";
 import { health } from "./module";
 

@@ -27,7 +27,7 @@ vi.mock("../../lib/store", async (orig) => ({
 }));
 vi.mock("../../views/chat/ChatView", () => ({ ChatView: () => null }));
 
-import { Health } from "./Health";
+import { HealthWorkspace as Health } from "./HealthWorkspace";
 import { t } from "../../i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

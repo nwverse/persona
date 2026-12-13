@@ -30,9 +30,11 @@ vi.mock("../../views/chat/ChatView", () => ({
 
 import { registerModule } from "../../core/module-host";
 import { health } from "./module";
-import { Health, HealthPage } from "./Health";
+import { HealthPage } from "./Health";
+import { HealthWorkspace as Health } from "./HealthWorkspace";
 import { t } from "../../i18n";
 import { parse } from "../../lib/router";
+import { HEALTH_WORKSPACE_KEY, writeHealthWorkspaceLab } from "../../lib/labs-health-workspace";
 
 registerModule(health);
 
@@ -80,6 +82,8 @@ afterEach(() => {
 });
 
 describe("the health page's box", () => {
+  beforeEach(() => writeHealthWorkspaceLab(true));
+
   it("takes no second message while a conversation is starting", async () => {
     hub.answers.push(listed);
     localStorage.setItem("draft:health-new", "first question");
@@ -158,7 +162,9 @@ describe("a health conversation", () => {
   });
 });
 
-describe("entering Health", () => {
+describe("entering the Health workspace", () => {
+  beforeEach(() => writeHealthWorkspaceLab(true));
+
   it("replaces /health with the latest active chat and keeps it when another chat becomes more recent", async () => {
     const before = history.length;
     const old = conv("old");
@@ -211,7 +217,7 @@ describe("entering Health", () => {
     hub.answers.push(empty);
     await renderPage();
     expect(location.pathname).toBe("/health");
-    expect(host.textContent).toContain(t("health.empty_title"));
+    expect(host.textContent).toContain(t("health.workspace_empty_title"));
     hub.answers.push(listed);
     act(() => hub.listeners.get("hello")?.forEach((l) => l()));
     await flush();
@@ -226,7 +232,7 @@ describe("entering Health", () => {
     await renderPage();
     expect(location.pathname).toBe("/health/new");
     expect(host.querySelector("textarea")).not.toBeNull();
-    expect(host.textContent).not.toContain(t("health.empty_title"));
+    expect(host.textContent).not.toContain(t("health.workspace_empty_title"));
     expect(hub.started).toBe(0);
   });
 
@@ -281,5 +287,77 @@ describe("entering Health", () => {
     await renderPage();
     expect(privateReads()).toHaveLength(2);
     expect(disclosure("health.reports")?.getAttribute("aria-expanded")).toBe("true");
+  });
+});
+
+describe("the browser's Health workspace trial", () => {
+  it("keeps the original overview and its history on /health by default", async () => {
+    hub.answers.push(listed);
+    const before = history.length;
+    await renderPage();
+    expect(localStorage.getItem(HEALTH_WORKSPACE_KEY)).toBeNull();
+    expect(location.pathname).toBe("/health");
+    expect(history.length).toBe(before);
+    expect(host.querySelector("#health-dashboard")).toBeNull();
+    expect(host.textContent).toContain(t("health.hero_title"));
+    expect(host.textContent).toContain(t("health.suggestion_sleep"));
+    expect(host.querySelector('a[href="/health/h1"]')).not.toBeNull();
+    expect(host.querySelector("textarea")).not.toBeNull();
+    expect(hub.started).toBe(0);
+  });
+
+  it("keeps the original overview on /health/new and the original New action in a chat", async () => {
+    history.replaceState(null, "", "/health/new");
+    hub.answers.push(listed, listed);
+    await renderPage();
+    expect(host.textContent).toContain(t("health.hero_title"));
+    history.pushState(null, "", "/health/h1");
+    await renderPage();
+    expect(host.querySelector("[data-chat]")?.textContent).toBe("mac/h1");
+    expect(host.querySelector("#health-dashboard")).toBeNull();
+    await click(byLabel("health.new_chat"));
+    expect(location.pathname).toBe("/health");
+    expect(hub.started).toBe(0);
+  });
+
+  it("changes the open layout in either direction and keeps the starter draft", async () => {
+    history.replaceState(null, "", "/health/new");
+    localStorage.setItem("draft:health-new", "Keep my health draft");
+    hub.answers.push(empty, empty, empty);
+    await renderPage();
+    expect(host.querySelector("textarea")?.value).toBe("Keep my health draft");
+    expect(host.querySelector("#health-dashboard")).toBeNull();
+
+    await act(async () => { expect(writeHealthWorkspaceLab(true)).toBe(true); });
+    await vi.waitFor(() => expect(host.querySelector("#health-dashboard")).not.toBeNull());
+    expect(host.querySelector("textarea")?.value).toBe("Keep my health draft");
+    expect(host.textContent).not.toContain(t("health.hero_title"));
+
+    // Settings in another tab sends a storage event. The open Health page reacts without a reload.
+    localStorage.removeItem(HEALTH_WORKSPACE_KEY);
+    await act(async () => window.dispatchEvent(new StorageEvent("storage", { key: HEALTH_WORKSPACE_KEY })));
+    expect(host.querySelector("#health-dashboard")).toBeNull();
+    expect(host.querySelector("textarea")?.value).toBe("Keep my health draft");
+    expect(host.textContent).toContain(t("health.hero_title"));
+    expect(location.pathname).toBe("/health/new");
+    expect(hub.started).toBe(0);
+  });
+
+  it("settles a first send accepted while the trial is being turned off", async () => {
+    history.replaceState(null, "", "/health/new");
+    localStorage.setItem("draft:health-new", "one accepted send");
+    hub.answers.push(empty, empty);
+    let resolveStart!: (value: unknown) => void;
+    hub.start = () => new Promise((resolve) => { resolveStart = resolve; });
+    writeHealthWorkspaceLab(true);
+    await renderPage();
+    await click(byLabel("chat-composer.send"));
+    expect(hub.started).toBe(1);
+    await act(async () => { expect(writeHealthWorkspaceLab(false)).toBe(true); });
+    await act(async () => resolveStart({ session: conv("created") }));
+    await flush();
+    expect(location.pathname).toBe("/health/created");
+    expect(localStorage.getItem("draft:health-new") ?? "").toBe("");
+    expect(hub.started).toBe(1);
   });
 });

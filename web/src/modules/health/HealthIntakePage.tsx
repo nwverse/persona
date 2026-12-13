@@ -14,6 +14,7 @@ import { Suspense, useCallback, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { HEALTH_INTAKE_PAGE, HEALTH_INTAKE_UI, healthIntakeState, type HealthIntakeKind } from "../../lib/health-intake-ui";
+import { healthWorkspaceLab } from "../../lib/labs-health-workspace";
 import { lazyPage } from "../../lib/lazy-page";
 import { navigate, routeAt } from "../../lib/router";
 import { IconButton, Loading } from "../../ui/atoms";
@@ -42,6 +43,11 @@ export function isStrength(state: string | undefined): boolean {
 
 /** Taken off by the page itself (a draft saved or cancelled): back to where it was opened from, else the Health home. */
 function close() {
+  if (!healthWorkspaceLab()) {
+    if (history.length > 1) history.back();
+    else navigate("/health/new");
+    return;
+  }
   const previous = history.state?.extensionBack;
   const route = typeof previous === "string" && previous.startsWith("/") && !previous.startsWith("//") ? routeAt(previous) : null;
   if (route?.name === "module" && route.module === "health" && history.length > 1) history.back();
@@ -63,7 +69,7 @@ export function HealthIntakePage({ onToggleSidebar }: { onToggleSidebar: () => v
     <div className="flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("health.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-        <IconButton icon="arrowLeft" label={t("health.title")} onClick={close} />
+        <IconButton icon="arrowLeft" label={t("health.title")} onClick={() => healthWorkspaceLab() ? close() : navigate("/health/new")} />
         <h1 className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</h1>
         <IconButton icon="retry" label={t("health.refresh")} onClick={() => setN((x) => x + 1)} />
       </header>

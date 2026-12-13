@@ -72,7 +72,7 @@ vi.mock("../../views/chat/ChatView", () => ({ ChatView: () => null }));
 
 import { Toasts } from "../../ui/atoms";
 import { setRosterDefault } from "../../lib/manager-choice";
-import { Health } from "./Health";
+import { HealthWorkspace as Health } from "./HealthWorkspace";
 import { mergeItems } from "./items";
 import { t } from "../../i18n";
 

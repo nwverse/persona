@@ -43,6 +43,7 @@ vi.mock("../../lib/store", async (orig) => {
 import { healthIntakePath, healthIntakeState, strengthPath, strengthState } from "../../lib/health-intake-ui";
 import { HealthIntakePage, isStrength, kindOf } from "./HealthIntakePage";
 import { t } from "../../i18n";
+import { writeHealthWorkspaceLab } from "../../lib/labs-health-workspace";
 import { registerModule } from "../../core/module-host";
 import { health } from "./module";
 
@@ -74,6 +75,7 @@ beforeAll(async () => {
 }, 120_000);
 
 beforeEach(() => {
+  writeHealthWorkspaceLab(true);
   hub.calls.length = 0;
   hub.listeners.clear();
   host = document.createElement("div");
@@ -83,6 +85,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  writeHealthWorkspaceLab(false);
   host.remove();
   vi.useRealTimers();
 });
@@ -202,5 +205,30 @@ describe("the strength training pages", () => {
     await settle();
     expect(location.pathname).toBe("/health");
     length.mockRestore();
+  });
+});
+
+describe("the original Health detail return", () => {
+  it("keeps the header's original destination even with a Health chat behind the page", async () => {
+    writeHealthWorkspaceLab(false);
+    await open(healthIntakePath("water"), { extensionBack: "/health/chat-1" });
+    act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("health.title")}"]`)!.click());
+    expect(location.pathname).toBe("/health/new");
+  });
+
+  it("uses the original standalone close when the browser switches layouts while a detail is open", async () => {
+    const draft = JSON.stringify({ page: "strength.edit", draft: "00000000-0000-4000-8000-000000000001", rev: 1 });
+    const path = `/extension/-health-intake/pages?state=${encodeURIComponent(draft)}`;
+    const length = vi.spyOn(history, "length", "get").mockReturnValue(1);
+    try {
+      await open(path);
+      writeHealthWorkspaceLab(false);
+      await act(async () => host.querySelector<HTMLButtonElement>("button:not([aria-label])")!.click());
+      await settle();
+      expect(drawn().at(-1)?.body).toMatchObject({ action: "save" });
+      expect(location.pathname).toBe("/health/new");
+    } finally {
+      length.mockRestore();
+    }
   });
 });

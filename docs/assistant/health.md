@@ -324,16 +324,16 @@ Known limit: a gate proxy address does not know who calls it. A process in a hea
 ## Entering Health (#4329)
 
 The original rule from #4329 (implemented in #4385) resumed the latest health chat when one existed, falling back to the home when there was no history.
-#13273 changes the entry to open the **Health home** directly. Apple and Android open the overview with past chats one tap away. Web shows the dashboard alongside the conversation and resumes the latest active chat as described below.
+#13273 changes the entry to open the **Health home** directly. Apple, Android, and the default Web layout open the overview with past chats one tap away. Web users can try the conversation and dashboard layout in Settings › Labs.
 
-- **Health on Apple and Android**: opens the home whether or not there are previous chats. Its **Health Chats** list keeps open (not archived) chats newest first by last activity (`updated_at`), and tapping a row opens that chat.
+- **Health overview**: opens the home whether or not there are previous chats. Its **Health Chats** list keeps open (not archived) chats newest first by last activity (`updated_at`), and tapping a row opens that chat.
   The list is `GET /api/v1/assistant?space=health`; pushed sessions carry `space: "health"`.
 - **First message**: the home's input box starts a new health chat when sent, as **New Chat** does in the main space; merely opening the home creates no chat.
-- **New**: on Web it opens an independent starter. On Apple the health chat header returns to the home.
+- **New**: in the default Web and Apple layouts the health chat header returns to the home. With the Web trial on, New opens an independent starter.
 
 | Client | Where |
 | --- | --- |
-| Web | `/health` resumes the latest active chat once and replaces the history entry. `/health/new` opens an independent starter. `HealthPage` / `Health` and the header buttons `HealthChatActions` are in `modules/health/Health.tsx`. With the module off, the same `/health…` and `/tracks/health…` addresses open the default-panel read-only archive for existing conversations, reports and memory. Tests: `entry.test.ts`, `Health.conversation.test.tsx`, `HealthReadOnly.test.tsx` |
+| Web | By default, `/health` and `/health/new` open the same Health overview. With the trial on, `/health` resumes the latest active chat once and replaces the history entry, and `/health/new` opens an independent starter. `HealthPage` selects the layout in `modules/health/Health.tsx`. With the module off, the same `/health…` and `/tracks/health…` addresses open the default-panel read-only archive for existing conversations, reports and memory. Tests: `entry.test.ts`, `Health.conversation.test.tsx`, `HealthReadOnly.test.tsx` |
 | iOS (iPhone and iPad) | the sidebar's **Health** opens the home, with all open health conversations listed newest first. `AssistantView.enterHealth()` synchronously returns to the root and presents the home; the embedded Sidebar layout selects Health as its page root. Entry does not wait for the conversation list. **New Chat** in a health conversation still returns to the home (`HealthModel.newOpensHealth`); the first message in its composer starts a new health conversation. `-openAssistantPage health` / `-openShellPage health` still open the home. Tests: `HealthModelTests`, `HealthEntryUITests`, the Health upload case in `TreeSwapFoldTests` |
 | Android | the assistant sidebar's **Health** opens the home immediately (`AssistantScreen.openHealth`); `HealthEntry.history` keeps its chat list ordered. See "Android entry point" below |
 
@@ -614,6 +614,12 @@ where the app uses it (App Review 2.5.1, #13118).
 Details, anchors and platform differences: `docs/apple/phone-tools.md`, "Every health type, sample by sample".
 
 ## Web entry point
+
+By default, the sidebar's **Health** opens the original overview at `/health`, with Today, suggested questions, past chats, checkup reports, and Health memory. `/health/new` opens the same overview. A chat uses `/health/<id>`, and **New health chat** in that view returns to the overview. The intake and strength pages use the original return actions.
+
+**Health chat and dashboard** in Settings › Labs is off by default and applies immediately in the current browser (#30935). The trial uses the same chats, health records, and drafts. Turning it off restores the original overview and detail return actions. See [Labs](../web/web.md#labs) for the rollout.
+
+With the trial on:
 
 - The sidebar's **Health** opens `/health`. The dashboard and conversation list load together. The page resumes the latest active chat once and keeps showing it when other chats update. With no chat, the first send creates one. **New health chat** opens `/health/new` and creates a chat on the first send.
 - The clock opens **Health chats**. Opening a chat uses `/health/<id>` and the ordinary assistant conversation view. A message link can carry `?at=…`. Archived and deleted chats are excluded from the active list.

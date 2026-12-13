@@ -54,9 +54,9 @@ vi.mock("../../views/chat/ChatView", () => ({ ChatView: () => null }));
 import { resetManagerChoice, setRosterDefault, settleRosterDefault } from "../../lib/manager-choice";
 import { t } from "../../i18n";
 import { Toasts } from "../../ui/atoms";
-import { Health } from "./Health";
+import { HealthWorkspace as Health } from "./HealthWorkspace";
 import { HealthReports } from "./HealthReports";
-import { HealthToday } from "./HealthToday";
+import { HealthToday as Today } from "./HealthToday";
 import { StaleIntakeScopeError, useHealthIntake, type HealthIntake } from "./useHealthIntake";
 import { useHealthItems, type HealthItems } from "./useHealthItems";
 
@@ -65,8 +65,6 @@ vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
   g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
-
-function Today() { return <HealthToday intake={useHealthIntake()} />; }
 
 let host: HTMLDivElement;
 let root: Root;

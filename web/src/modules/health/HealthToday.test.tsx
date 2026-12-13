@@ -73,9 +73,8 @@ vi.mock("../../lib/store", async (orig) => {
 vi.mock("../../views/chat/ChatView", () => ({ ChatView: () => null }));
 
 import { Toasts } from "../../ui/atoms";
-import { Health } from "./Health";
-import { HealthToday } from "./HealthToday";
-import { useHealthIntake } from "./useHealthIntake";
+import { HealthWorkspace as Health } from "./HealthWorkspace";
+import { HealthToday as Today } from "./HealthToday";
 import { t } from "../../i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -83,8 +82,6 @@ vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
   g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
-
-function Today() { return <HealthToday intake={useHealthIntake()} />; }
 
 let host: HTMLDivElement;
 let root: Root;

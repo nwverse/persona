@@ -7,7 +7,7 @@ import { lazyOverlay } from "../../views/LazyOverlay";
 import { HealthItemsAsk, HealthItemsEditor } from "./HealthItems";
 import { HealthMemory } from "./HealthMemory";
 import { HealthReports } from "./HealthReports";
-import { HealthToday } from "./HealthToday";
+import { HealthTodayCards } from "./HealthToday";
 import type { HealthIntake } from "./useHealthIntake";
 import type { HealthItems } from "./useHealthItems";
 
@@ -59,7 +59,7 @@ export function HealthDashboard({ panel, overlay, onClose, items, intake, mid, e
       </header>
       <div className="health-dashboard-body">
         {items.enabled && items.ask && <HealthItemsAsk items={items} />}
-        <HealthToday intake={intake} items={items.enabled ? { kinds: items.shown, error: items.error, reload: items.reload } : undefined} />
+        <HealthTodayCards workspace intake={intake} items={items.enabled ? { kinds: items.shown, error: items.error, reload: items.reload } : undefined} />
         <section className="health-resources">
           <Disclosure title={t("health.reports")}>
             {uploadButton}
