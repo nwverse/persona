@@ -125,7 +125,7 @@ internal/botcard app-exported-record 26
 internal/botcard app-exported-record BotMenu #11639 #12964
 internal/botcard app-named-primitive 1
 internal/botport app-exported-record 1
-internal/builtinext app-exported-record 3
+internal/builtinext app-exported-record 2
 internal/bus app-exported-record 3
 internal/channel app-exported-record 25
 internal/channel app-named-primitive 10
