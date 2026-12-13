@@ -129,6 +129,9 @@ function startNow(s: CallStack, o: Start, contexts?: VoiceContexts): VoiceConver
   if (current) {
     const c = current.call;
     if (c.mid === o.mid && c.sid === o.sid && c.extensionID === o.extensionID && sameManager(c.manager, o.manager) && current.owner === o.owner) {
+      // audio made for this start goes unused: the call has its own
+      const unused = contexts ?? o.contexts;
+      if (unused) closeContexts(unused);
       if (c.over) void c.restart();
       return c;
     }
@@ -149,7 +152,11 @@ export const voiceCalls = {
    *  left, another start took its place, or the code would not load: reported, and the next tap tries again). */
   start(o: Start): Promise<VoiceConversation | null> {
     if (stack) return Promise.resolve(startNow(stack, o));
-    if (pending && samePage(pending.start, o) && pending.start.extensionID === o.extensionID && sameManager(pending.start.manager, o.manager)) return pending.done;
+    if (pending && samePage(pending.start, o) && pending.start.extensionID === o.extensionID && sameManager(pending.start.manager, o.manager)) {
+      // the same start, already on its way with audio of its own: what this one was handed is not needed
+      if (o.contexts) closeContexts(o.contexts);
+      return pending.done;
+    }
     dropPending();
     const mine: Pending = { start: o, contexts: o.deps ? undefined : o.contexts ?? openContexts(DEFAULT_OUTPUT_RATE), done: Promise.resolve(null) };
     pending = mine;

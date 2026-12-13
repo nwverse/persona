@@ -234,10 +234,12 @@ describe("the composer's voice entry", () => {
       act(() => root.render(<><Starter open={open} /><Calling /></>));
       act(() => (offered as VoiceOffer).onClick());
       act(() => hangUp(dialingNow));
-      expect(dialingNow).toBeNull();
+      // hanging up until the start is over: the hub may open the conversation all the same
+      expect(dialingNow).toMatchObject({ ending: true });
       expect(wanted()).toBe(false);
       const c = chat();
-      await act(async () => settle(null));
+      await act(async () => settle({ machine_id: c.machine_id, session_id: c.session_id }));
+      expect(dialingNow).toBeNull();
       act(() => root.render(<Entry session={c} />));
       expect(start).not.toHaveBeenCalled();
       start.mockRestore();

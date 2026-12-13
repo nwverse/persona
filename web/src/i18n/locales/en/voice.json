@@ -21,6 +21,8 @@
   "dialing_opening": "Opening the conversation…",
   "dialing_slow": "Still opening the conversation…",
   "dialing_cancel": "Cancel call",
+  "dialing_ending": "Hanging up…",
+  "dialing_failed": "The call didn’t start. You can call again from the conversation.",
   "status_reconnecting": "Reconnecting…",
   "status_ended": "Voice ended",
   "status_paused": "Voice paused",

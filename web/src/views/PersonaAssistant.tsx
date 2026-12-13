@@ -9,7 +9,7 @@ import type { StartRetry } from "../lib/assistant-start";
 import { feedCacheScope, mainConversationMachine, readFeedCache } from "../lib/feed-cache";
 import { openFirstScreenGate, startFirstScreenItemsCap } from "../lib/first-screen-gate";
 import { startOfDay } from "../lib/feed";
-import { helpTopic, type CodedFailure } from "../lib/readiness";
+import { codedFailure, helpTopic, refreshReadiness, type CodedFailure } from "../lib/readiness";
 import { spacePage } from "../lib/conversation-page";
 import { healthModuleOff, healthReadOnly } from "../lib/health-archive";
 import { navigate } from "../lib/router";
@@ -40,7 +40,7 @@ import { StartSessionButton } from "./StartSessionButton";
 import { conversationTitle } from "./assistant/conversations";
 import { t } from "../i18n";
 import { useAssistantTitle, useShownOffline } from "./ManagerParts";
-import { chosenManager, defaultManager, noteRoutedConversation, ownerHeaders, sameManager, useShownManager } from "../lib/manager-choice";
+import { chosenManager, defaultManager, noteRoutedConversation, ownerHeaders, sameManager, shownManager, useShownManager } from "../lib/manager-choice";
 import { rosterMain, useRoster } from "../lib/managers";
 import type { AssistantInfo, Session } from "../lib/types";
 
@@ -365,16 +365,32 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   };
 
   // out null: a call's start (the voice module, `starter.trailingAction`), with no first message; not wanted() by the time
-  // it started (the call was hung up), the page stays here. The start's code loads with it (assistant/start-conversation.ts).
-  const startOnce = (out: Outgoing | null, wanted = () => true) => loadStart().then((m) => m.startFromStarter({ out, wanted, main: Boolean(main), assistant, serviceTier: startServiceTier, retry: startRetry, starting, failed: (f) => {
-    setFailure(f);
-    setFailedOut(f?.retryable ? out : null);
-  } }));
-  useEffect(() => void loadStart(), []);
+  // it started (the call was hung up), the page stays here and says nothing of it. The start's code loads with it
+  // (assistant/start-conversation.ts); the manager is the one shown at Send, whatever the switcher does meanwhile. A
+  // start whose code does not load (offline, the hub redeployed), or that breaks, gets the card, and its words go back
+  // to the box.
+  const startOnce = (out: Outgoing | null, wanted = () => true) => {
+    const chosen = chosenManager() ?? undefined;
+    const from = shownManager();
+    const failed = (f: CodedFailure | null) => {
+      if (!wanted()) return;
+      setFailure(f);
+      setFailedOut(f?.retryable ? out : null);
+      void refreshReadiness({ force: true });
+    };
+    return loadStart().then((m) => m.startFromStarter({ out, wanted, main: Boolean(main), assistant, serviceTier: startServiceTier, retry: startRetry, starting, chosen, from, failed })).catch((e: unknown) => (failed(codedFailure(e)), null));
+  };
+  useEffect(() => void loadStart().catch(() => {}), []);
 
-  // a call from this page (docs/assistant/voice.md 6.14): the module offers it beside Send, the page opens the conversation
-  // (a first message sent meanwhile goes instead: canStart turns false, and the module hangs the call up)
-  const call = useComposerAction({ label: persona.name, canStart: !offline && !gate.blocked && !sending, open: (wanted) => (setFailure(null), startOnce(null, wanted)) }, "starter.trailingAction");
+  // a call from this page (docs/assistant/voice.md 6.14): the module offers it beside Send, the page opens the conversation.
+  // The box waits until that start is over, so a typed first message never makes a second start beside it (on the main
+  // page both would become the main conversation).
+  const [opening, setOpening] = useState(false);
+  const call = useComposerAction({ label: persona.name, canStart: !offline && !gate.blocked && !sending, open: (wanted) => {
+    setFailure(null);
+    setOpening(true);
+    return startOnce(null, wanted).finally(() => setOpening(false));
+  } }, "starter.trailingAction");
 
   const fill = (text: string) => {
     storeValue("draft:persona-new", text);
@@ -477,7 +493,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
           {/* the box: in the page's middle, or docked at the bottom as the conversation's (ChatView's dock) while the start is on its way */}
           <div ref={box} className={docked ? "mx-auto flex w-full composing flex-col justify-end gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2" : undefined}>
             {call.slot}
-            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending)} action={call.action} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={mid || undefined} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} /> : undefined} />
+            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending) || opening} action={call.action} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={mid || undefined} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} /> : undefined} />
           </div>
           {!docked && (
           <div className="mt-4 grid grid-cols-1 gap-1.5 sm:grid-cols-2">

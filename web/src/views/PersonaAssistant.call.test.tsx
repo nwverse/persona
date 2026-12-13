@@ -109,15 +109,36 @@ describe("a call from the new-conversation page", () => {
     expect(seen.navigated).toHaveLength(1);
   });
 
-  it("stays on the page when the call was hung up while the conversation opened", async () => {
+  it("stays on the page when the call was hung up while the conversation opened, and starts none once hung up", async () => {
     await act(async () => root.render(<PersonaAssistant fresh onToggleSidebar={() => {}} />));
     let opened: unknown = "unset";
+    let wanted = true;
+    let answer!: (r: Response) => void;
+    answer = () => {};
+    const posted = new Promise<void>((done) => {
+      vi.mocked(fetch).mockImplementationOnce(async (url, init) => {
+        posts.push(JSON.parse(String((init as RequestInit).body)));
+        done();
+        return new Promise<Response>((r) => (answer = r));
+      });
+    });
+    let settled!: Promise<unknown>;
+    act(() => void (settled = seen.page!.open(() => wanted)));
+    await act(async () => posted);
+    wanted = false; // hung up while the hub opens it
+    await act(async () => {
+      answer(new Response(JSON.stringify({ session: { machine_id: "server", session_id: "c-late", assistant: true, status: "idle" } }), { status: 200 }));
+      opened = await settled;
+    });
+    expect(opened).toBeNull();
+    expect(posts).toHaveLength(1);
+    expect(seen.navigated).toEqual([]);
+    // hung up before anything went: nothing is asked of the hub
     await act(async () => {
       opened = await seen.page!.open(() => false);
     });
     expect(opened).toBeNull();
     expect(posts).toHaveLength(1);
-    expect(seen.navigated).toEqual([]);
   });
 
   it("says why when the start is refused, and settles with nothing to call", async () => {

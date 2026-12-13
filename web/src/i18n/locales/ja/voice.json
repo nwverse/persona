@@ -21,6 +21,8 @@
   "dialing_opening": "会話を開いています…",
   "dialing_slow": "会話を開くのに時間がかかっています…",
   "dialing_cancel": "発信をキャンセル",
+  "dialing_ending": "発信を取り消しています…",
+  "dialing_failed": "通話を開始できませんでした。会話からもう一度かけられます。",
   "status_reconnecting": "再接続しています…",
   "status_ended": "音声が終了しました",
   "status_paused": "音声を一時停止中",

@@ -101,3 +101,32 @@ func TestVoiceStartThroughTheDurableStart(t *testing.T) {
 		t.Fatalf("a voice start sent the model %q", text)
 	}
 }
+
+// The main page's call through the durable start the web uses: an empty main start is admitted, runs, installs the
+// conversation it opened as the main one and settles with it, idle, nothing sent to the model. (The first message the
+// call relays then carries what an earlier main conversation left: hub TestNewMainStartedEmptyCarriesOverInTheFirstMessage.)
+func TestVoiceStartTheMainConversationThroughTheDurableStart(t *testing.T) {
+	h, _, _ := handoffHub(t)
+	st := useInteractiveLatencyStore(h)
+	status, receipt := inboxCall(t, h.Service, "POST", "/api/v1/assistant/conversations?defer_start="+handoffClient, `{"prompt":"","main":true}`)
+	if status != 202 || receipt["state"] != "queued" {
+		t.Fatalf("admission status=%d %v", status, receipt)
+	}
+	row, err := st.ClaimAssistantTurn(t.Context())
+	if err != nil || row == nil {
+		t.Fatalf("claim %+v %v", row, err)
+	}
+	h.Service.runInteractiveTurn(t.Context(), st, *row)
+	status, receipt = inboxCall(t, h.Service, "GET", "/api/v1/assistant/turns/"+handoffClient, "")
+	sess, _ := receipt["session"].(map[string]any)
+	sid, _ := sess["session_id"].(string)
+	if status != 200 || receipt["state"] != "done" || sid == "" || sess["status"] != proto.StatusIdle {
+		t.Fatalf("settled status=%d %v", status, receipt)
+	}
+	if main := h.Service.settings(t.Context()).Main; main != sid {
+		t.Fatalf("main conversation %q, the call opened %q", main, sid)
+	}
+	if text, _ := h.f.lastSend(t)["text"].(string); text != "" {
+		t.Fatalf("a voice start sent the model %q", text)
+	}
+}

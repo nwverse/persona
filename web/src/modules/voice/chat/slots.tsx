@@ -65,8 +65,8 @@ export const chat: ChatSlotComponents = {
   "starter.trailingAction": function StarterVoiceEntry({ label, canStart, open, offer }) {
     const entry = useVoiceEntry({ mid: "", sid: "", owner: "starter", session: undefined, items: noItems, label, off: !canStart, opens: open });
     const dialing = useDialing();
-    // the page can no longer start one (a first message typed and sent meanwhile goes instead, or it went offline): the
-    // call still waiting for its conversation is hung up, so the page does not move to it
+    // the page can no longer start one (it went offline, or something needs setting up first): the call still waiting
+    // for its conversation is hung up, so the page does not move to it
     useEffect(() => {
       if (!canStart && dialing && !dialing.sid) hangUp(dialing);
     }, [canStart, dialing]);

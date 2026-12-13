@@ -45,11 +45,12 @@ afterEach(() => {
 });
 
 describe("the call on the new-conversation page", () => {
-  it("offers the call beside Send, shows Calling… at the press, and hangs up when a first message goes instead", () => {
+  it("offers the call beside Send, shows Calling… at the press, and hangs up when the page can no longer start one", async () => {
     let wanted: (() => boolean) | undefined;
+    let finish: ((c: null) => void) | undefined;
     const open: StarterPageProps["open"] = (w) => {
       wanted = w;
-      return new Promise(() => {}); // still opening
+      return new Promise((r) => (finish = r)); // still opening
     };
     act(() => root.render(<Entry label="Persona" canStart open={open} offer={offer} />));
     expect(offered).toMatchObject({ icon: "call", primary: true, attributes: { "data-testid": "composer-voice", "data-voice-mode": "start" } });
@@ -57,9 +58,13 @@ describe("the call on the new-conversation page", () => {
     expect(wanted?.()).toBe(true);
     expect(host.querySelector('[data-testid="voice-dialing"]')).not.toBeNull();
     expect(offered).toBeUndefined(); // the button gives way while it calls
-    // the page sends a typed first message meanwhile: it can no longer start one for the call
+    // the page goes offline meanwhile: it can no longer start one for the call, which hangs up until the start is over
     act(() => root.render(<Entry label="Persona" canStart={false} open={open} offer={offer} />));
     expect(wanted?.()).toBe(false);
+    expect(host.querySelector('[data-testid="voice-dialing"]')?.getAttribute("data-voice-dialing")).toBe("ending");
+    expect(host.querySelector('[data-testid="voice-dialing-cancel"]')).toBeNull();
+    // the start is over: nothing is left calling
+    await act(async () => finish?.(null));
     expect(host.querySelector('[data-testid="voice-dialing"]')).toBeNull();
   });
 
