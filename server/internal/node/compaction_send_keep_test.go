@@ -84,28 +84,70 @@ func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 		f.idle(t, id)
 		return id
 	}
-	f.fh.mu.Lock()
-	f.fh.catalogDigest = "first"
-	f.fh.mu.Unlock()
+	f.fh.setCatalog("first", nil)
 	id := send("")
 	p := f.proc(id)
 	writeFakeClaudeTranscript(t, f.n, id)
-	send(id) // An unchanged digest must keep the original process, too.
-	f.fh.mu.Lock()
-	f.fh.catalogDigest = "second"
-	f.fh.mu.Unlock()
-	p.mu.Lock()
-	p.manual = true
-	p.mu.Unlock()
 	send(id)
-	if f.proc(id) != p || !p.alive() || p.catalogDigest != "first" {
-		t.Fatal("active process replaced or marked current")
+	checkKept := func() {
+		t.Helper()
+		if f.proc(id) != p || !p.alive() || p.startupCatalog() != "first" {
+			t.Fatal("active process replaced or marked current")
+		}
 	}
-	p.mu.Lock()
-	p.manual = false
-	p.mu.Unlock()
+	checkKept()
+	manual := func(on bool) { p.mu.Lock(); p.manual = on; p.mu.Unlock() }
+	f.fh.setCatalog("second", nil)
+	manual(true)
 	send(id)
-	if f.proc(id) == p || f.proc(id).catalogDigest != "second" || !strings.Contains(f.file("cli-argv"), "--resume "+id) {
-		t.Fatal("idle process did not resume with the new catalog")
+	checkKept()
+	manual(false)
+	// Work begins during the RPC, after the initial idle check.
+	f.fh.setCatalog("second", func() { manual(true) })
+	send(id)
+	checkKept()
+	manual(false)
+	// A live hook is only visible to stopSettled's final check.
+	leave := make(chan func(), 1)
+	f.fh.setCatalog("second", func() { leave <- f.n.hookFlights.enter(id) })
+	send(id)
+	checkKept()
+	select {
+	case release := <-leave:
+		release()
+	default:
+		t.Fatal("no probe during hook race")
+	}
+	send(id)
+	resumed := f.proc(id)
+	if resumed == p || resumed.startupCatalog() != "second" {
+		t.Fatal("idle process did not refresh")
+	}
+	send(id)
+	if f.proc(id) != resumed || strings.Count(f.file("cli-argv"), "--resume "+id) != 1 {
+		t.Fatal("expected exactly one resume")
+	}
+}
+
+func TestWarmSpareRejectsStaleCatalog(t *testing.T) {
+	f, cwd := cliTestBash(t), t.TempDir()
+	f.fh.setCatalog("before", nil)
+	if err := f.n.assistantWarm(cwd, "claude", cliExec()); err != nil {
+		t.Fatal(err)
+	}
+	f.n.mu.Lock()
+	spare := f.n.spare
+	f.n.mu.Unlock()
+	if spare == nil || spare.startupCatalog() != "before" {
+		t.Fatal("missing warm snapshot")
+	}
+	f.fh.setCatalog("after", nil)
+	id, err := f.n.assistantSend(t.Context(), "", cwd, "claude", "hello", nil, "", "", cliExec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.idle(t, id)
+	if id == spare.id || f.proc(id).startupCatalog() != "after" || spare.startupCatalog() != "before" {
+		t.Fatal("stale spare was adopted or relabeled")
 	}
 }

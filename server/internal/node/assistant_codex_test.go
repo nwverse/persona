@@ -422,6 +422,7 @@ type fakeHub struct {
 	acks          []json.RawMessage // assistant.context calls that acked view errors
 	mcp           []map[string]any  // the mcp.tools / mcp.call params relayed ("method" says which)
 	catalogDigest string
+	onCatalog     func()
 	mcpTools      []proto.Tool          // optional tools list returned by mcp.tools; nil returns []proto.Tool{}
 	onModel       func()                // called as assistant.model is asked, before it answers (model_restore_test.go)
 	onContext     func(context.Context) // optional isolated snapshot delay (assistant_send_latency_test.go)
@@ -437,6 +438,12 @@ type fakeHub struct {
 type pushRow struct {
 	status string
 	at     time.Time
+}
+
+func (h *fakeHub) setCatalog(digest string, probe func()) {
+	h.mu.Lock()
+	h.catalogDigest, h.onCatalog = digest, probe
+	h.mu.Unlock()
 }
 
 // rows are conversation id's rows in the node's pushes so far, in order.
@@ -519,8 +526,13 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 			p["method"] = method
 			fh.mu.Lock()
 			if p["catalog_only"] == true {
-				defer fh.mu.Unlock()
-				return map[string]any{"catalog_digest": fh.catalogDigest}, nil
+				digest, probe := fh.catalogDigest, fh.onCatalog
+				fh.onCatalog = nil
+				fh.mu.Unlock()
+				if probe != nil {
+					probe()
+				}
+				return map[string]any{"catalog_digest": digest}, nil
 			}
 			fh.mcp = append(fh.mcp, p)
 			tools := slices.Clone(fh.mcpTools)

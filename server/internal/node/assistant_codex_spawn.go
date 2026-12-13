@@ -202,6 +202,10 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if err := n.prepareAssistantCwd(cwd, execution.Strict); err != nil {
 		return nil, err
 	}
+	var catalog string
+	if id != "" {
+		catalog = n.launchCatalog(context.Background(), id, cwd, "", false)
+	}
 	procOrigin := execution.Origin
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
 		procOrigin = n.assistantOrigin(id)
@@ -284,7 +288,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	p := &assistantProc{runner: runner, id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}),
 		stderrDone: make(chan struct{}),
 		born:       time.Now(), lastActive: time.Now(), model: execution, fingerprint: n.executionFingerprint(launcher, execution), procKey: n.processKey(launcher, execution),
-		instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: procOrigin,
+		catalogDigest: catalog, instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: procOrigin,
 		pidStart: assistantPIDStart(cmd), writeLaunchPolicy: writePolicy}
 	proc.Store(p)
 	c := &codexConn{n: n, p: p, key: key, memDir: memDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{}, files: map[string][]string{},
@@ -305,6 +309,13 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if err := c.start(ctx, id, root, resume, mode); err != nil {
 		p.stop()
 		return nil, fmt.Errorf("%s（%s app-server）没有启动起来: %w", launcher, agent, err)
+	}
+	// A new thread receives its session ID in c.start.
+	if id == "" {
+		digest := n.launchCatalog(ctx, p.id, cwd, "", false)
+		p.mu.Lock()
+		p.catalogDigest = digest
+		p.mu.Unlock()
 	}
 	if !spare {
 		n.mu.Lock()

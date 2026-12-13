@@ -65,7 +65,7 @@ func (s *Service) sessionMCPToolsSince(ctx context.Context, machine, session str
 			out["tool_visibility"] = decision
 		}
 		if since != cursor {
-			out["tools"], out["tool_language"] = tools, language
+			out["tools"], out["tool_language"] = exttools.WireTools(tools), language
 			return out
 		}
 		out["unchanged"] = true

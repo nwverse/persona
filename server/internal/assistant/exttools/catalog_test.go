@@ -33,3 +33,27 @@ func TestCatalogDigest(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogDigestIsolatesInvalidSchema(t *testing.T) {
+	tools := []proto.Tool{{Name: "ok", InputSchema: json.RawMessage(`{"type":"object"}`)}, {Name: "blank"}, {Name: "invalid", InputSchema: json.RawMessage(`{}trailing`)}}
+	digest := func() string {
+		d, err := CatalogDigest(tools)
+		if err != nil || d == "" {
+			t.Fatalf("digest %q: %v", d, err)
+		}
+		return d
+	}
+	first := digest()
+	tools[1].InputSchema = json.RawMessage(" \t\n")
+	if digest() != first {
+		t.Fatal("blank differs from absent")
+	}
+	tools[2].InputSchema = json.RawMessage(`{bad`)
+	if digest() == first {
+		t.Fatal("malformed bytes were ignored")
+	}
+	wire := WireTools(tools)
+	if _, err := json.Marshal(wire); err != nil || len(wire) != 2 || wire[0].Name != "ok" || wire[1].InputSchema != nil || tools[1].InputSchema == nil {
+		t.Fatalf("wire tools: %+v (%v)", wire, err)
+	}
+}

@@ -22,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -139,7 +138,7 @@ type assistantProc struct {
 	// reads them only at start, so once the hub rewrites them (new prompts, assistant.prepare) the next idle message
 	// resumes the conversation in a fresh process (instructionsStale).
 	instructions  string
-	catalogDigest string // startup snapshot, protected by assistantLife
+	catalogDigest string // startup snapshot, protected by mu
 	mcpRevision   string // the prepared MCP configuration read at process startup
 	// noAskSkills and noAsk: the assistant's skills its no-ask rules came from (--allowedTools, assistantTools) and what
 	// those rules were (assistantskills.NoAskKey) when it started: they too are read only at start, so once a granted
@@ -1443,17 +1442,15 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	currentExecution := execution
 	// Active turns keep their startup snapshot. Check again on the first idle send.
-	probe := true
+	mcpSchemaStale := false
 	if p != nil && resume {
 		p.mu.Lock()
-		probe = !p.workingLocked() && !p.releaseCompaction
+		idle := !p.workingLocked() && !p.releaseCompaction
 		p.mu.Unlock()
+		if idle {
+			mcpSchemaStale = n.staleCatalog(ctx, p)
+		}
 	}
-	var catalog string
-	if probe {
-		catalog = mcpcatalog.Probe(ctx, n.discoverMCP, n.guestMCPSessionID(id), cwd, round.toolSet, guest != nil)
-	}
-	mcpSchemaStale := p != nil && resume && catalog != "" && catalog != p.catalogDigest
 	// Pin only a process this send can actually retain. A restart for tools, permissions, instructions, categories or recovery must
 	// use the manager's current revision, never the old process's binding in a new process.
 	categoriesStale := guest == nil && n.categoriesStale(p, cwd)
@@ -1681,9 +1678,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	fresh := p == nil
 	if p == nil {
-		if catalog != "" && resume {
-			n.toolVisibility.prepareCatalog(id, catalog)
-		}
 		if resume {
 			n.logf("assistant %s: starts its process (%s)", short(id), why)
 		}
@@ -1701,9 +1695,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 			return "", assistantStartupRefusal(err)
 		}
-	}
-	if fresh || !resume {
-		p.catalogDigest = catalog
 	}
 	if title, preparing := ctx.Value(segmentTitleKey{}).(string); preparing && p.cx != nil {
 		// Codex writes the empty rollout when named. The receipt must remain resumable after idle release.
