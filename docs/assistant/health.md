@@ -354,7 +354,7 @@ The manager stores four tables in Postgres:
 
 | Table | Meaning |
 | --- | --- |
-| `health_strength_exercises` | Name, aliases, primary/secondary muscles, equipment, weight rule and seat/settings note. Another machine is another exercise. Deleted exercises retain a tombstone. |
+| `health_strength_exercises` | Name, aliases, primary/secondary muscles, equipment, weight rule, seat/settings note and optional standard exercise link. Another machine is another exercise. Deleted exercises retain a tombstone. |
 | `health_strength_sets` | Confirmed exercise, kg, reps, warm-up flag, time and optional workout/draft. Idempotent IDs, undo tombstones and commit-ordered sequence numbers follow intake's rules. |
 | `health_strength_drafts` | Unconfirmed sets or a day's plan, revision, status and the current conversation/card/version. Drafts never count as sets. |
 | `health_strength_workouts` | Uploaded strength workout UUID, start/end and aggregate measurements. Other activities never enter this table. |
@@ -382,16 +382,27 @@ Deleting an exercise confirms its name and active set count, then tombstones it 
 The server draws the following pages with existing declarative components, under Health's shared reserved
 `-health-intake` page id (`docs/protocol/protocol.md`, "Strength training"):
 
-- Overview puts pending drafts first, followed by exercises with last/best, this week's sets per primary muscle
-  (excluding warm-ups), the latest session and the latest open plan. Management exposes name, settings and weight rule.
-- An exercise shows its seat note, weight rule, daily best weight or estimated one-rep max, and each set with its own
-  weight and reps, including warm-up and drop sets. History ranges are 30/90/365 days; Undo only accepts a listed set.
+- Overview puts pending drafts first, followed by exercises with last/best, this week's primary muscle map and counts,
+  the latest session and the latest open plan. Each working set contributes once to each of its primary muscle groups,
+  so adding their counts can count the same set twice. Management exposes name, settings, weight rule and the exercise link.
+- An exercise shows its seat note and weight rule before the reference. The reference shows primary and secondary muscles,
+  with a primary highlight taking precedence when the same muscle has both roles. The page also shows daily best weight or
+  estimated one-rep max and each set with its own weight and reps, including warm-up and drop sets. History ranges are
+  30/90/365 days; Undo only accepts a listed set.
 - Adjust has kg steppers (2.5 per tap), reps steppers, an exercise choice, warm-up switch and add/remove controls for
   up to 40 sets. Below UI version 6 it displays a read-only list and an update hint.
-- Home shows today's or the latest session, a bar chart of working sets over the last seven owner-local days
-  including today (excluding warm-ups and undone sets, with zero bars on empty days), and up to three records in the last 30 days.
+- Home shows the latest session's recorded sets (including warm-ups) and a compact, read-only front and back muscle map.
+  The seven-day chart counts working sets, excludes warm-ups and undone sets, and includes today in the owner's time zone.
+  Empty days have zero bars. Home also shows up to three records in the last 30 days.
   A record requires an earlier non-warm-up set and exceeds its best weight or estimated one-rep max
   (`weight × (1 + reps / 30)`).
+
+A standard exercise link belongs to a personal exercise. Health first finds personal exercises by their own names and
+aliases. The reference picker then suggests standard exercises using English and Chinese names and equipment. The owner
+saves, changes or removes the link on the exercise page or in Manage exercises. Several machines may share one link,
+while keeping their own IDs, weight rules, settings and history. Linked exercises use the standard muscle groups in the
+reference and statistics. Other exercises use their personal muscle labels. The catalog and MuscleMap geometry are local.
+View version 14 and later can draw the map, while earlier clients retain the muscle text and history.
 
 `health_strength` broadcasts contain no health data and make open pages refresh. Removing the item retains its data
 and pages and permits existing cards to settle; new tool writes ask to add the item again. Workout reports fall back

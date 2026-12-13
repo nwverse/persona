@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestHealthStrengthPageCoreFitsAndModuleAbsent(t *testing.T) {
@@ -45,5 +48,52 @@ func TestHealthStrengthHomeChartFitsVersions(t *testing.T) {
 		if version == 1 && charts != 0 || version >= 2 && charts != 1 {
 			t.Fatalf("v%d: got %d charts after fitting", version, charts)
 		}
+	}
+}
+
+func TestHealthStrengthCatalogFitsOldClientsAndFollowsModule(t *testing.T) {
+	s, f, d, _, _ := strengthCardHarness(t)
+	ctx := t.Context()
+	id := "00000000-0000-4000-8000-" + randomHex(6)
+	e := assistantwire.StrengthExercise{ID: id, Name: "Incline press " + randomHex(4), Setting: "Seat 4"}
+	if _, _, err := d.HealthStrengthExerciseSave(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Hour)
+	if _, err := d.HealthStrengthSetAdd(ctx, []assistantwire.StrengthSet{{
+		ID: "00000000-0000-4000-8000-" + randomHex(6), ExerciseID: id, Weight: 40, Reps: 8, At: now,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	state := `{"page":"strength.exercise","exercise":"` + id + `"}`
+	editor := intakePageResult(t, intakePageHTTP(s, "", "catalog_edit:"+id, nil, state, 14, "full"))
+	values := map[string]string{"catalog_key": "machine_incline_chest_press"}
+	linked := intakePageResult(t, intakePageHTTP(s, "", "catalog_save", values, editor.View.State, 14, "full"))
+	if linked.View == nil || linked.Toast == "" {
+		t.Fatalf("link action result: %+v", linked)
+	}
+	for _, version := range []int{1, 5, 13, 14, 15} {
+		for _, page := range []string{state, `{"page":"strength.home"}`} {
+			res := intakePageResult(t, intakePageHTTP(s, "", "", nil, page, version, "full"))
+			raw, err := json.Marshal(res.View)
+			text := string(raw)
+			if err != nil || strings.Contains(text, `"type":"diagram"`) != (version >= 14) ||
+				!strings.Contains(text, "Front and back muscle map") || !strings.Contains(text, "Primary muscles") {
+				t.Fatalf("v%d: missing map or fallback text for %s, err %v", version, page, err)
+			}
+			if page == state && (!strings.Contains(text, "Seat 4") || !strings.Contains(text, "40 kg × 8")) {
+				t.Fatalf("v%d: lost the personal settings or set history", version)
+			}
+		}
+	}
+	off := New(Options{Hub: f, Store: func() Store { return d }, ModulesOff: []string{"health"}})
+	for _, action := range []string{"", "catalog_edit:" + id, "catalog_save", "catalog_unlink"} {
+		w := intakePageHTTP(off, "", action, values, editor.View.State, 14, "full")
+		if w.Code != 404 {
+			t.Fatalf("disabled Health served %q: %d", action, w.Code)
+		}
+	}
+	if w := intakePageHTTP(s, "", "", nil, state, 14, "full"); w.Code != 200 || !strings.Contains(w.Body.String(), "Machine incline chest press") {
+		t.Fatal("disabling Health changed the stored exercise link")
 	}
 }

@@ -83,7 +83,7 @@ func TestStrengthHomeChartLocalDaysAndWorkingSets(t *testing.T) {
 							t.Fatal("recent days section title ignored the language", section.Title)
 						}
 					}
-					if chart.Title != i18n.T(lang, "assistant-health_strength.sets") || chart.Unit != i18n.T(lang, "assistant-health_strength.sets_unit") || chart.Series[0].Name != i18n.T(lang, "assistant-health_strength.sets") {
+					if chart.Title != i18n.T(lang, "assistant-health_strength.working_sets") || chart.Unit != i18n.T(lang, "assistant-health_strength.sets_unit") || chart.Series[0].Name != i18n.T(lang, "assistant-health_strength.working_sets") {
 						t.Fatal("chart copy ignored the language", chart)
 					}
 					for i, point := range chart.Series[0].Points {
