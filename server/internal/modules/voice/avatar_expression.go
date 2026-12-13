@@ -30,25 +30,17 @@ import (
 // before it: an opening that is not one by then is none.
 const avatarTagMost = 48
 
-// What a reply's opening says of a tag so far.
-type avatarTagRead int
-
-const (
-	tagMore  avatarTagRead = iota // it may still become one: held
-	tagNone                       // it opens with none
-	tagFound                      // it opens with one
-)
-
 // readAvatarTag reads a reply's text so far for the tag it opens with, after any spaces: "[name]" or "[name:weight]",
 // the name an expression name in any case, the weight a number from 0 to 1 (controls v1 carries none: it is read and
-// dropped). found: the name, in lower case, and n, the bytes the tag takes with the spaces around it.
-func readAvatarTag(text string) (read avatarTagRead, name string, n int) {
+// dropped). decided is false while the text may still become one (held); decided with a name, it opens with one: the
+// name, in lower case, and n, the bytes the tag takes with the spaces around it; decided without, it opens with none.
+func readAvatarTag(text string) (name string, n int, decided bool) {
 	i := len(text) - len(strings.TrimLeftFunc(text, unicode.IsSpace))
 	switch {
 	case i == len(text):
-		return tagMore, "", 0
+		return "", 0, false
 	case text[i] != '[':
-		return tagNone, "", 0
+		return "", 0, true
 	}
 	j := i + 1
 	for j < len(text) && j-i-1 < avatarCtlNameMost && (isASCIILetter(text[j]) || j > i+1 && (isASCIIDigit(text[j]) || text[j] == '_')) {
@@ -56,9 +48,9 @@ func readAvatarTag(text string) (read avatarTagRead, name string, n int) {
 	}
 	switch {
 	case j == len(text):
-		return tagMore, "", 0
+		return "", 0, false
 	case j == i+1:
-		return tagNone, "", 0 // "[1]", "[ ": no name
+		return "", 0, true // "[1]", "[ ": no name
 	}
 	name = strings.ToLower(text[i+1 : j])
 	if text[j] == ':' {
@@ -67,18 +59,18 @@ func readAvatarTag(text string) (read avatarTagRead, name string, n int) {
 			k++
 		}
 		if k == len(text) {
-			return tagMore, "", 0
+			return "", 0, false
 		}
 		if w, err := strconv.ParseFloat(text[j+1:k], 64); err != nil || w < 0 || w > 1 {
-			return tagNone, "", 0
+			return "", 0, true
 		}
 		j = k
 	}
 	if text[j] != ']' || j-i >= avatarTagMost {
-		return tagNone, "", 0
+		return "", 0, true
 	}
 	j++
-	return tagFound, name, j + len(text[j:]) - len(strings.TrimLeftFunc(text[j:], unicode.IsSpace))
+	return name, j + len(text[j:]) - len(strings.TrimLeftFunc(text[j:], unicode.IsSpace)), true
 }
 
 // avatarCtlNameMost is the longest expression name (avatarExpressionName).
@@ -90,10 +82,10 @@ func isASCIIDigit(b byte) bool  { return '0' <= b && b <= '9' }
 // avatarTagCut cuts the tag a reply's line opens with from its text as the text comes, one per source of the text (a
 // service may send the same words as a transcript and as text). The zero value is a line not begun.
 type avatarTagCut struct {
-	held string        // what came of the line while it may still open with a tag (deltas)
-	read avatarTagRead // tagMore until the opening decides
-	tag  string        // the name its tag gave ("" none)
-	trim bool          // its tag was cut and no word came after it yet: the spaces before the first go too
+	held    string // what came of the line while it may still open with a tag (deltas)
+	decided bool   // its opening said whether it is a tag
+	tag     string // the name its tag gave ("" none)
+	trim    bool   // its tag was cut and no word came after it yet: the spaces before the first go too
 }
 
 // take is what of text (a delta, or the line so far when replace) goes on, the line's tag ("" none) and whether
@@ -102,28 +94,28 @@ type avatarTagCut struct {
 func (t *avatarTagCut) take(text string, replace, final bool) (out, tag string, pass bool) {
 	switch {
 	case replace:
-		read, name, n := readAvatarTag(text)
+		name, n, decided := readAvatarTag(text)
 		switch {
-		case read == tagFound:
+		case !decided && !final:
+			return "", "", false
+		case name != "":
 			out, t.tag, t.trim = text[n:], name, n == len(text)
-		case read == tagMore && !final:
-			return "", "", false
 		default:
-			out, read = text, tagNone
+			out = text
 		}
-		t.read, t.held = read, ""
-	case t.read == tagMore:
+		t.decided, t.held = true, ""
+	case !t.decided:
 		t.held += text
-		read, name, n := readAvatarTag(t.held)
+		name, n, decided := readAvatarTag(t.held)
 		switch {
-		case read == tagFound:
-			out, t.tag, t.trim = t.held[n:], name, true
-		case read == tagMore && !final:
+		case !decided && !final:
 			return "", "", false
+		case name != "":
+			out, t.tag, t.trim = t.held[n:], name, true
 		default:
-			out, read = t.held, tagNone
+			out = t.held
 		}
-		t.read, t.held = read, ""
+		t.decided, t.held = true, ""
 	default:
 		out = text
 	}

@@ -16,41 +16,41 @@ import (
 // A tag is read from a reply's opening as it comes: whole, half (held), or none at all.
 func TestAvatarTagRead(t *testing.T) {
 	for _, c := range []struct {
-		text string
-		read avatarTagRead
-		name string
-		rest string // what follows the tag and its spaces
+		text    string
+		decided bool
+		name    string
+		rest    string // what follows the tag and its spaces
 	}{
-		{"[smile] Sure!", tagFound, "smile", "Sure!"},
-		{"[nod:0.7]Sure.", tagFound, "nod", "Sure."},
-		{"[nod:1] ok", tagFound, "nod", "ok"},
-		{"[nod:.5] ok", tagFound, "nod", "ok"},
-		{"  [Smile]  好的。", tagFound, "smile", "好的。"}, // i18n-ignore: the model's words
-		{"[eyes_wide]", tagFound, "eyes_wide", ""},
-		{"[" + strings.Repeat("a", 32) + "] ok", tagFound, strings.Repeat("a", 32), "ok"},
-		{"", tagMore, "", ""},
-		{"  ", tagMore, "", ""},
-		{"[", tagMore, "", ""},
-		{"[smi", tagMore, "", ""},
-		{"[nod:0.", tagMore, "", ""},
-		{"Sure, [smile]", tagNone, "", ""},
-		{"[1] the first", tagNone, "", ""},
-		{"[ smile]", tagNone, "", ""},
-		{"[smile x]", tagNone, "", ""},
-		{"[nod:2] ok", tagNone, "", ""},
-		{"[nod:abc] ok", tagNone, "", ""},
-		{"[nod:] ok", tagNone, "", ""},
-		{"[nod:0.12345] ok", tagNone, "", ""},
-		{"[" + strings.Repeat("a", 33) + "] ok", tagNone, "", ""},
-		{"【smile】好的", tagNone, "", ""}, // i18n-ignore: the model's words
+		{"[smile] Sure!", true, "smile", "Sure!"},
+		{"[nod:0.7]Sure.", true, "nod", "Sure."},
+		{"[nod:1] ok", true, "nod", "ok"},
+		{"[nod:.5] ok", true, "nod", "ok"},
+		{"  [Smile]  好的。", true, "smile", "好的。"}, // i18n-ignore: the model's words
+		{"[eyes_wide]", true, "eyes_wide", ""},
+		{"[" + strings.Repeat("a", 32) + "] ok", true, strings.Repeat("a", 32), "ok"},
+		{"", false, "", ""},
+		{"  ", false, "", ""},
+		{"[", false, "", ""},
+		{"[smi", false, "", ""},
+		{"[nod:0.", false, "", ""},
+		{"Sure, [smile]", true, "", ""},
+		{"[1] the first", true, "", ""},
+		{"[ smile]", true, "", ""},
+		{"[smile x]", true, "", ""},
+		{"[nod:2] ok", true, "", ""},
+		{"[nod:abc] ok", true, "", ""},
+		{"[nod:] ok", true, "", ""},
+		{"[nod:0.12345] ok", true, "", ""},
+		{"[" + strings.Repeat("a", 33) + "] ok", true, "", ""},
+		{"【smile】好的", true, "", ""}, // i18n-ignore: the model's words
 	} {
-		read, name, n := readAvatarTag(c.text)
+		name, n, decided := readAvatarTag(c.text)
 		rest := ""
-		if read == tagFound {
+		if name != "" {
 			rest = c.text[n:]
 		}
-		if read != c.read || name != c.name || rest != c.rest {
-			t.Errorf("%q: %v %q %q, want %v %q %q", c.text, read, name, rest, c.read, c.name, c.rest)
+		if decided != c.decided || name != c.name || rest != c.rest {
+			t.Errorf("%q: %v %q %q, want %v %q %q", c.text, decided, name, rest, c.decided, c.name, c.rest)
 		}
 	}
 }
