@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -577,10 +576,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if r, closed := inboxClosedSessionInteraction(s, ix); closed {
 		return r, nil
 	}
-	// Step 1 of a card's route (card_route.go): the level of the session that raised it decides first. Within it a
-	// report, a read, a web read and a strictly read-only inspection command run without a card; past a read-only
-	// level a write or leaving plan mode is refused with the reason. Neither registers a card or grants permissions;
-	// an ambiguous, credential-touching or inbox-origin command still asks.
+	// Session capabilities decide first, including read-only restrictions. Ambiguous commands still ask.
 	if r, decided, err := s.capabilityDecide(ctx, ix); decided || err != nil {
 		return r, err
 	}
@@ -641,6 +637,9 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 		} else if ok {
 			return r, nil
 		}
+	}
+	if screencard.NativePermission(ix) && s.nativeCodexParent(ctx, ix) == "" {
+		return s.waitInteraction(ctx, ix) // The observer cannot apply an autonomous or remembered answer.
 	}
 	if r, ok := s.tryAutonomousAgentCard(ctx, ix, confirms); ok {
 		return r, nil
@@ -1546,6 +1545,7 @@ type interactionExpectation struct {
 	createdAt          *time.Time
 	occurrence         *proto.Interaction
 	supervisorDecision bool
+	beforeRelease      func()
 }
 
 func (e *interactionExpectation) matches(ix proto.Interaction) bool {
@@ -1671,7 +1671,8 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		return errCodexTerminalOnly
 	}
 
-	if p != nil && p.handedToOwner && r.AnsweredBy == proto.AnsweredByAssistant {
+	// A custody-chain denial can bypass routing. Reject it before claiming an owner-only observer request.
+	if p != nil && r.AnsweredBy == proto.AnsweredByAssistant && (p.handedToOwner || p.nativeCodex == nil && screencard.NativePermission(p.ix)) {
 		s.fleet.mu.Unlock()
 		return errCardHandedToOwner
 	}
@@ -1891,6 +1892,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	if remember {
 		s.keepAlways(p.ix, r) // kept before the hook hears: its next card may follow at once
 	}
+	expected.attribute()
 	close(p.resolved)
 	select {
 	case p.done <- r:
@@ -1909,51 +1911,10 @@ func (s *Service) channelsEnded(ix proto.Interaction, r *proto.Resolution) {
 	s.InteractionEnded(context.Background(), InteractionEnded{Interaction: ix, Resolution: r})
 }
 
-// redactedValue stands for what was typed into a secret field (or a terminal) wherever the answer is kept or told.
-const redactedValue = "<redacted>"
+const redactedValue = cardanswer.RedactedValue
 
-// redacted is the resolution as the history keeps it: secret fields say they were filled in, not what with. A secret
-// card's typed text is masked here too; a terminal's other text reaches the channels as typed and only the history masks
-// it (resolveRemembered's kept).
 func redacted(ix proto.Interaction, r proto.Resolution) proto.Resolution {
-	if ix.Secret && r.Text != "" {
-		r.Text = redactedValue
-	}
-	if len(r.Values) > 0 {
-		secret := map[string]bool{}
-		for _, f := range ix.Fields {
-			secret[f.Key] = f.Secret
-		}
-		vals := make(map[string]string, len(r.Values))
-		for k, v := range r.Values {
-			if secret[k] || cardanswer.SecretName(k) {
-				v = redactedValue
-			}
-			vals[k] = v
-		}
-		r.Values = vals
-	}
-	if len(r.Content) > 0 {
-		var schema struct {
-			Properties map[string]struct {
-				Format    string `json:"format"`
-				WriteOnly bool   `json:"writeOnly"`
-			} `json:"properties"`
-		}
-		if ix.Elicitation != nil {
-			_ = json.Unmarshal(ix.Elicitation.RequestedSchema, &schema)
-		}
-		content := make(map[string]any, len(r.Content))
-		for k, v := range r.Content {
-			p := schema.Properties[k]
-			if p.Format == "password" || p.WriteOnly || cardanswer.SecretName(k) {
-				v = redactedValue
-			}
-			content[k] = v
-		}
-		r.Content = content
-	}
-	return r
+	return cardanswer.Redacted(ix, r)
 }
 
 // declaredValues are the values of the fields ix declares; any other key is dropped as the answer comes in: nothing
@@ -2511,19 +2472,8 @@ func (s *Service) ixInAssistant(ctx context.Context, ix proto.Interaction) bool 
 	return m.isAssistant(sess)
 }
 
-// honest is r without an Always the card does not keep (AlwaysHonored false): an older app, or one that does not
-// read the field, may still send it, and the answer's history must not say "always allowed" for a grant no one keeps.
-// An approved plan likewise uses the mode its start recorded, not an older client's hard-coded mode.
 func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
-	if ix.Kind == proto.IxPlan && r.Approve != nil && *r.Approve {
-		if mode := proto.PlanAfterMode(ix.PlanThen); mode != "" {
-			r.Mode = mode
-		}
-	}
-	if ix.AlwaysHonored != nil && !*ix.AlwaysHonored {
-		r.Always = false
-	}
-	return r
+	return cardanswer.Honest(ix, r)
 }
 
 // ownCard is a card the manager asks itself (its tools', the extensions', the hub's persona_settings, ask_user): a

@@ -1216,9 +1216,8 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 		return "", err
 	}
 	todoID, interactionID, reason, recommend := p.TodoID, p.InteractionID, p.Reason, p.Recommend
-	a := p
 	d := proto.Delegate{Reason: reason, Recommend: recommend, Links: p.Links, WhyNow: decisionbrief.ContextText(s.lang(ctx), p.PriorDecision, p.NewContext)}
-	esc := escalation{level: escalateLevel(a.WhyOwner, a.P0), whyOwner: a.WhyOwner}
+	esc := escalation{level: escalateLevel(p.WhyOwner, p.P0), whyOwner: p.WhyOwner}
 	esc.held = esc.level != assistantwire.LevelP0 && s.quietModeOn(ctx)
 	if _, card := s.pendingIx(todoID); card || interactionID != "" { // a card's id passed as todo_id escalates that card
 		return s.escalateStandaloneAsk(ctx, self, interactionID+todoID, d, esc, p.PriorDecision, p.NewContext) // parseAskEscalateArgs keeps one of the two
@@ -1228,7 +1227,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	}
 	t, ok := s.todoNow(todoID)
 	if !ok || t.DoneAt != nil || t.Supervision == nil {
-		return "", fmt.Errorf("no open supervised task %s", a.RawTodoID)
+		return "", fmt.Errorf("no open supervised task %s", p.RawTodoID)
 	}
 	terminalOnly := false
 	main := s.isMain(ctx, self)
@@ -1243,7 +1242,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	if len(ids) == 0 {
 		return "", fmt.Errorf("task %s has no card waiting that the user has not been told of", t.ID)
 	}
-	if !main && !terminalOnly && a.WhyOwner == "" && s.conversationSpaces(ctx, []string{self})[self].space != "" {
+	if !main && !terminalOnly && p.WhyOwner == "" && s.conversationSpaces(ctx, []string{self})[self].space != "" {
 		return s.climbTaskAsks(ctx, t.ID, self, ids, d) // M4: a space's conversation hands them up its chain, not to the owner
 	}
 	targets := make([]proto.Interaction, 0, len(ids))
@@ -1252,7 +1251,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 			targets = append(targets, ix)
 		}
 	}
-	if err := decisionbrief.CheckEscalation(targets, p.PriorDecision, p.NewContext, recommend); err != nil {
+	if err := decisionbrief.ForEscalation(ctx).CheckEscalation(targets, p.PriorDecision, p.NewContext, recommend); err != nil {
 		return "", err
 	}
 	rung := s.ringAsks(t.ID, ids, &d, esc)
@@ -1260,7 +1259,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 		return "", fmt.Errorf("task %s has no card waiting any more", t.ID)
 	}
 	if esc.held {
-		s.logf("ask_escalate of task %s by %s: low-distraction mode, why_owner %q: %d card(s) to the Needs you list, not pushed", t.ID, self, a.WhyOwner, len(rung))
+		s.logf("ask_escalate of task %s by %s: low-distraction mode, why_owner %q: %d card(s) to the Needs you list, not pushed", t.ID, self, p.WhyOwner, len(rung))
 	}
 	cards := make([]prompts.SuperviseAsk, 0, len(rung))
 	for _, ix := range rung {
@@ -1287,13 +1286,14 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 			"went to their Needs you list and briefing without a push, with your reason and recommendation. Their answers go to the "+
 			"agents and are kept as the task's decisions; don't ask them the same again. These cards cannot be escalated again: "+
 			"next time, when the user must act on it themselves now, escalate with p0 or the right why_owner from the start.",
-			a.WhyOwner, len(rung), t.ID), nil
+			p.WhyOwner, len(rung), t.ID), nil
 	}
 	return fmt.Sprintf("The user is asked now: %d card(s) of task %s went to them as one, with your reason and "+
 		"recommendation. Their answers go to the agents and are kept as the task's decisions; don't ask them the same again.", len(rung), t.ID), nil
 }
 
 func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d proto.Delegate, esc escalation, priorDecision, newContext string) (string, error) {
+	policy := decisionbrief.ForEscalation(ctx) // Resolve discovery before taking the fleet lock.
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[id]
 	if self == "" || p == nil || p.claimed || p.told || !p.answerDelivery.IsOpen() || p.route == nil || !time.Now().Before(p.ix.ExpiresAt) ||
@@ -1308,7 +1308,7 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 	if text, handled, err := s.escalateChainAskLocked(ctx, p, self, esc); handled {
 		return text, err // a chain card climbs its custody chain; it stops at the main conversation (card_route.go)
 	}
-	if err := decisionbrief.CheckEscalation([]proto.Interaction{p.ix}, priorDecision, newContext, d.Recommend); err != nil {
+	if err := policy.CheckEscalation([]proto.Interaction{p.ix}, priorDecision, newContext, d.Recommend); err != nil {
 		s.fleet.mu.Unlock()
 		return "", err
 	}
@@ -1401,52 +1401,47 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 	}
 }
 
-// sendCardAttribution steers an allow/approve/answer attribution into the session; true means sent, not model-read.
-func (s *Service) sendCardAttribution(ctx context.Context, ix proto.Interaction, msg string) bool {
-	if strings.TrimSpace(msg) == "" {
-		return false
+// Run after the claim and persistence succeed, outside fleet.mu, before waking the hook.
+func (e *interactionExpectation) attribute() {
+	if e != nil && e.beforeRelease != nil {
+		e.beforeRelease()
+		e.beforeRelease = nil
 	}
-	params := sendParams(ix.SessionID, msg, false)
-	params["steer"] = true
-	params["message_source"] = cardreceipt.AttributionSource()
-	if err := s.call(context.WithoutCancel(ctx), ix.MachineID, DeviceSessionSend, params, nil); err != nil {
-		s.logf("card %s: attribution session send failed: %v", ix.ID, err)
-		return false
+}
+
+func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r proto.Resolution, remember, steer bool) (bool, error) {
+	resolve := func(beforeRelease func()) error {
+		expected := &interactionExpectation{occurrence: &ix, supervisorDecision: r.Allow != nil || r.Approve != nil, beforeRelease: beforeRelease}
+		return s.resolveAnswerAt(context.Background(), ix.ID, r, remember, nil, nil, expected)
 	}
-	return true
+	if steer && r.ReceiptMessage != "" {
+		r.ReceiptMessage = cardreceipt.ForCard(ix, r.ReceiptMessage)
+		r.AttachReceipt = ix.CanAttachReceipt
+	}
+	if !steer || r.ReceiptMessage == "" || r.AttachReceipt {
+		err := resolve(nil)
+		return err == nil && r.ReceiptMessage != "", err
+	}
+	return s.deliverAttribution(ctx, ix, r.ReceiptMessage, resolve)
+}
+
+// A hook can take the first attempt before release. Local actions and confirmed
+// queued answers have no waiting hook and start delivery after settlement.
+func (s *Service) deliverAttribution(ctx context.Context, ix proto.Interaction, msg string, resolve func(func()) error) (bool, error) {
+	sent, err := cardreceipt.Deliver(ctx, ix, msg, resolve, s.call, writeDelivered)
+	if !sent && err == nil {
+		s.logf("card %s: attribution delivery unconfirmed", ix.ID)
+	}
+	return sent, err
 }
 
 // answeredApproval records a supervisor decision; its result reports whether the attribution reached the runtime.
 func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) (bool, error) {
 	actor := s.cardAnswerActor(ctx, ix, self)
-	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: autonomy.SanitizeSupervisorApprovalReason(reason)}
-	kind := cardreceipt.KindPermission
-	if ix.Kind == proto.IxPlan {
-		kind = cardreceipt.KindPlan
-		r.Approve = &allow
-		if allow {
-			r.Mode = "default"
-		} else {
-			r.Feedback = reason
-		}
-	} else {
-		r.Allow = &allow
-		if !allow {
-			r.Message = reason
-		}
-	}
-	if allow {
-		cardreceipt.StampAttribution(s.lang(ctx), kind, actor, &r)
-	} else {
-		r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), kind, actor, reason)
-	}
-	expected := &interactionExpectation{occurrence: &ix, supervisorDecision: true}
-	if err := s.resolveAnswerAt(context.Background(), ix.ID, r, false, nil, nil, expected); err != nil {
+	r := cardreceipt.Approval(s.lang(ctx), ix.Kind == proto.IxPlan, actor, allow, reason, autonomy.SanitizeSupervisorApprovalReason(reason))
+	sent, err := s.resolveAttributed(ctx, ix, r, false, allow)
+	if err != nil {
 		return false, err
-	}
-	sent := !allow && r.ReceiptMessage != "" // denials already carry it as the native tool-error message
-	if allow {
-		sent = s.sendCardAttribution(ctx, ix, r.ReceiptMessage)
 	}
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_supervisor_answered", map[string]any{"by": self, "todo": todo, "card": ix.ID, "kind": ix.Kind, "allow": allow})
 	st := s.todoDB()
