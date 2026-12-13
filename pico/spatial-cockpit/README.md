@@ -16,7 +16,7 @@ for it, and it does not change any other build in this repository.
 | Container | Form | Size | Role |
 | --- | --- | --- | --- |
 | `Default` | `DefaultWindowContainer`, planar, glass | 1280 × 860 dp, ahead | Overview grouped by project, the Needs You queue (`Subwindow`), toolbar |
-| `agent_window` | `WindowContainer`, planar, one per Agent (`tag = agentId`) | 620 × 720 dp | One Agent: conversation, steps, its confirmation card, voice and quick commands |
+| `agent_window` | `WindowContainer`, planar, one per Agent (`tag = agentId`) | 680 × 900 dp | One Agent: conversation, steps, its confirmation card, voice and quick commands |
 | `orb_radar_volume` | `WindowContainer`, volumetric | 1180 × 540 × 920 dp | 3D status orbs driven by ECS (`OrbPulseSystem`) |
 | `mr_command_stage` | `Stage`, mixed reality | 1.4 m arc, −52° to +52° | Orbs around your real desk with a compact HUD |
 
@@ -118,11 +118,16 @@ The prototype runs on the built-in demo (`MockAgentGateway`). `HttpAgentGateway`
 
 ## Tests
 
+On the PICO 6.3 emulator, use the right controller for precise volume picking if simulated eye/hand taps
+land on the previous control. Select a blue orb: its task and risk should appear without changing the queue.
+Reject the request, check that its buttons disable, then close the volume. On the MR stage, focus a different
+waiting Agent for 300 ms. Confirm that its name, task and risk match before approving. Repeat in a night scene.
+
 `./gradlew testDebugUnitTest` runs plain JVM tests:
 
 - `SpatialCockpitClosedLoopTest`: demo scenario, approve / decline from every input, stale and unknown confirmations,
   negated voice commands, blocked state kept for plain instructions, clock-based waiting time, speed clamping, reset,
-  gaze cone, pinch latch and cooldown, the orb-tap risk rule, the hub gateway refusing to send.
+  gaze cone, request identity, static orbit poses, pinch latch and cooldown, the orb-tap risk rule, the hub gateway refusing to send.
 - `HubEndpointConfigTest`: accepted and refused hub addresses, token redaction.
 - `VoiceIntentTest`: approve / decline / other in English, Chinese and Japanese.
 - `UiTextTest`: nested text rendering, directions, orb positions.

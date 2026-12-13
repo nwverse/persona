@@ -14,7 +14,7 @@
 | 容器 | 形态 | 尺寸 | 作用 |
 | --- | --- | --- | --- |
 | `Default` | `DefaultWindowContainer`，平面，玻璃材质 | 1280 × 860 dp，正前方 | 按项目分组的总览、Needs You 待确认队列（`Subwindow`）、工具栏 |
-| `agent_window` | `WindowContainer`，平面，每个 Agent 一扇（`tag = agentId`） | 620 × 720 dp | 单个 Agent：对话、步骤、确认卡、语音与快捷指令 |
+| `agent_window` | `WindowContainer`，平面，每个 Agent 一扇（`tag = agentId`） | 680 × 900 dp | 单个 Agent：对话、步骤、确认卡、语音与快捷指令 |
 | `orb_radar_volume` | `WindowContainer`，体积窗口 | 1180 × 540 × 920 dp | ECS 驱动的 3D 状态光球（`OrbPulseSystem`） |
 | `mr_command_stage` | `Stage`，混合现实 | 半径 1.4 m，−52° 至 +52° 环绕弧 | 光球环绕在真实书桌前方，叠加紧凑 HUD |
 
@@ -78,10 +78,14 @@ PICO OS 6.3 通过 `LaunchActivity`（`SpatialLaunchActivity`）启动空间应�
 
 ## 测试
 
+在 PICO 6.3 模拟器中，如果模拟眼手点击落在上一个控件上，可改用右手控制器点选体积窗口中的光球。
+选中蓝色光球后应显示任务与风险，待确认数量不变。拒绝请求后，确认按钮变为不可用，再关闭小窗。
+在 MR 舞台上注视另一个等待中的智能体 300 毫秒，核对名称、任务和风险后再批准。切到夜间场景复测。
+
 `./gradlew testDebugUnitTest` 运行纯 JVM 单元测试：
 
 - `SpatialCockpitClosedLoopTest`：演示剧本，各输入方式的允许 / 拒绝，过期与未知的确认，否定语音，普通指令不解除阻塞，
-  基于时钟的等待时长，倍速限制，重置，注视锥角，捏合锁存与冷却，光球单击的风险规则，hub 网关拒绝外发。
+  基于时钟的等待时长，倍速限制，重置，注视锥角，请求标识，静态轨道姿态，捏合锁存与冷却，光球单击的风险规则，hub 网关拒绝外发。
 - `HubEndpointConfigTest`：hub 地址的接受与拒绝，令牌脱敏。
 - `VoiceIntentTest`：英文、中文、日文的允许 / 拒绝 / 其他。
 - `UiTextTest`：嵌套文案渲染、方位、光球位置。
