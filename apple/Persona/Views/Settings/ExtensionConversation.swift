@@ -108,9 +108,7 @@ extension ExtensionViewModel {
     }
 
     func access(for host: (any ExtensionConversationHost)?) -> ConversationAccess? {
-        guard let host, isExtensionPage, let api = deps.api(),
-              plugin.wholeMatch(of: /[a-z0-9][a-z0-9_-]{0,31}/) != nil,
-              ui.wholeMatch(of: /[a-z0-9][a-z0-9_-]{0,31}/) != nil,
+        guard let host, isExtensionPage, hasValidConversationOriginIDs, let api = deps.api(),
               let owner = deps.conversationOwner(selectedManager ?? api.managerID), owner.group == api.group else { return nil }
         let origin = ExtensionConversationOrigin(owner: owner, plugin: plugin, ui: ui)
         guard let presentation = host.presentation(for: origin) else { return nil }

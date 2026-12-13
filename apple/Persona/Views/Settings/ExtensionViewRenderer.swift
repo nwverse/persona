@@ -901,7 +901,7 @@ private struct MountedExtensionPage: View {
         .onTabVisibility(appear: { pageVisible = true; updateVisibility() },
                          disappear: { pageVisible = false; updateVisibility() })
         .onChange(of: phase) { _, _ in updateVisibility() }
-        .onChange(of: page.access(for: conversationHost)) { _, _ in
+        .onChange(of: resolvedConversationAccess) { _, _ in
             page.mountConversationHost(conversationHost)
         }
         .onChange(of: page.popped) { _, popped in
@@ -917,6 +917,11 @@ private struct MountedExtensionPage: View {
         }
         .pluginRefresh(page)
         .refreshable { await page.load() }
+    }
+
+    private var resolvedConversationAccess: ExtensionViewModel.ConversationAccess? {
+        guard page.isExtensionPage, page.hasValidConversationOriginIDs else { return nil }
+        return page.access(for: conversationHost)
     }
 
     private func updateVisibility() {
