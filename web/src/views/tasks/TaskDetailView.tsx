@@ -2444,10 +2444,10 @@ export function TaskDetailView({
               </Suspense>
             )}
 
-            {/* After the timeline and before the wait banner; the wait slot stays falsy for the empty Progress tab. */}
+            {/* After the timeline: before the wait banner in the default layout, after it on the tabbed Progress tab. The wait slot stays falsy when there is no wait. */}
             <TaskCoveredByBanner taskId={task.id} onOpen={handleSlotOpenTask} />
             </>}
-            wait={waitReasonText &&(!repeatedWait || task.wait?.until) && !(waitKey === "dependency" && activeGates.length > 0) && (
+            wait={waitReasonText && (!repeatedWait || task.wait?.until) && !(waitKey === "dependency" && activeGates.length > 0) && (
               <div
                 className={tabbed ? "flex flex-wrap items-center gap-2 text-meta text-ink-2" : "task-detail-wait-banner"}
                 data-tone={tone}
@@ -3752,7 +3752,7 @@ function TaskCoveredByBanner({ taskId, onOpen }: { taskId: string; onOpen: (id: 
       <span className="min-w-0 flex-1 font-medium text-ink [overflow-wrap:anywhere]">
         {title ? t("todos.covered_by_task_line", { title }) : t("todos.covered_by_other")}
       </span>
-      {/* ui-placement-ok: inline covered-by banner control opens the covering task inside core/tasks.detail */}
+      {/* ui-placement-ok: the covered-by banner's own link, opening the task that covers this one; it belongs to the banner's message, not to a task action set, so it does not go through a registered placement slot */}
       <button
         type="button"
         className="shrink-0 text-accent-ink underline-offset-2 hover:underline"
