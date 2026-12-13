@@ -1,4 +1,4 @@
-package assistant
+package memoryread
 
 import (
 	"context"
@@ -24,33 +24,35 @@ type memoryFileWire struct {
 	CreatedAt *time.Time `json:"created_at,omitempty"` // absent from older nodes and where the file system has none
 }
 
-func (s *Service) extensionMemory(ctx context.Context, p assistantwire.AssistantMemoryParams) (assistantwire.AssistantMemoryResult, error) {
+// ExtensionMemory answers assistant.memory: the entries of every space the reading extension may be shown, the main
+// track's first. A track whose memory cannot be listed is logged and left out; the main track's failure is the answer.
+func (c *Component) ExtensionMemory(ctx context.Context, p assistantwire.AssistantMemoryParams) (assistantwire.AssistantMemoryResult, error) {
 	out := assistantwire.AssistantMemoryResult{Entries: []assistantwire.AssistantMemoryEntry{}}
 	budget := assistantwire.AssistantMemoryTotalMax
 	// Every track keeps its memory apart: the reading extension gets a track's only when it may read what comes from
 	// it (extensionHides, scene 6: the user's own extension every track's, a third party's the main track's and those
 	// of tracks it was granted every default category of).
-	for _, space := range s.memorySpaces(ctx) {
-		if s.extensionHides(ctx, space) {
+	for _, space := range c.host.MemorySpaces(ctx) {
+		if c.host.ExtensionHides(ctx, space) {
 			continue
 		}
 		var res struct {
 			Files []memoryFileWire `json:"files"`
 		}
-		if err := s.memory(ctx, map[string]any{"op": "list", "space": space}, &res); err != nil {
+		if err := c.host.Memory(ctx, map[string]any{"op": "list", "space": space}, &res); err != nil {
 			if space != "" {
-				s.logf("extension memory: track %s: %v", space, err)
+				c.host.Logf("extension memory: track %s: %v", space, err)
 				continue
 			}
-			return out, memoryCallError(err)
+			return out, c.host.CallError(err)
 		}
-		budget = s.extensionMemoryFiles(&out, res.Files, space, p.IncludeContent, budget)
+		budget = c.extensionMemoryFiles(&out, res.Files, space, p.IncludeContent, budget)
 	}
 	return out, nil
 }
 
 // extensionMemoryFiles adds files, track space's memory, to out within budget bytes of content, and is what is left.
-func (s *Service) extensionMemoryFiles(out *assistantwire.AssistantMemoryResult, files []memoryFileWire, space string, content bool,
+func (c *Component) extensionMemoryFiles(out *assistantwire.AssistantMemoryResult, files []memoryFileWire, space string, content bool,
 	budget int) int {
 	for _, f := range files {
 		if f.Name == memoryIndexFile {
