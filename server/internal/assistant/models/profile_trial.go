@@ -216,16 +216,27 @@ func (s *Component) ModelProfileCandidates(ctx context.Context, id string, machi
 		for i, c := range list {
 			target, _ := launcherInSnapshot(seen, machine, c.Launcher)
 			agent := cmp.Or(target.Agent, s.LauncherProvider(ctx, machine, c.Launcher))
-			_, bad := s.LauncherUnusable(ctx, machine, c.Launcher)
+			health, known := s.LauncherHealth(ctx, machine, c.Launcher)
+			bad := known && health.Unusable() && !health.AgyQuota()
 			_, limited := s.ModelQuotaUnavailable(ctx, machine, c.Launcher, c.Model)
 			_, cooling := s.ModelCapacityCooldown(ctx, machine, c.Launcher, target.QuotaScope, c.Model, avail.now)
-			checks[i] = TierCandidateCheck{Available: !bad && !limited && !cooling && s.LauncherScopeErr(ctx, machine, c.Launcher) == nil, agent: agent,
-				headroom: avail.headroom(ctx, c, launcherAvailabilityResult{agent: agent, target: target}, t.Policy())}
+			checks[i] = TierCandidateCheck{
+				Available: !bad && !limited && !cooling && s.LauncherScopeErr(ctx, machine, c.Launcher) == nil,
+				agent:     agent,
+				headroom:  avail.headroom(ctx, c, launcherAvailabilityResult{agent: agent, target: target}, t.Policy()),
+			}
 		}
-		choice := s.scoreTier(ctx, TierRankInput{Tier: tierName, Description: t.Description, Policy: t.Policy(), Balanced: t.Balanced && t.Policy() == CandidatePolicyPace, List: list, Checks: checks})
+		choice := s.scoreTier(ctx, TierRankInput{
+			Tier: tierName, Description: t.Description, Policy: t.Policy(),
+			Balanced: t.Balanced && t.Policy() == CandidatePolicyPace, List: list, Checks: checks,
+		})
 		items := make([]modelCandidateStatus, len(list))
 		for i, line := range choice.Scores {
-			items[i] = modelCandidateStatus{Index: i, Launcher: line.Launcher, Model: line.Model, Headroom: headroomView(line.Headroom), Stats: candidateStatsView(line.Stats), Score: line.Score, Skip: line.Skip, WouldPick: i == choice.Index}
+			items[i] = modelCandidateStatus{
+				Index: i, Launcher: line.Launcher, Model: line.Model,
+				Headroom: headroomView(line.Headroom), Stats: candidateStatsView(line.Stats),
+				Score: line.Score, Skip: line.Skip, WouldPick: i == choice.Index,
+			}
 		}
 		view.Tiers[tierName] = items
 	}
