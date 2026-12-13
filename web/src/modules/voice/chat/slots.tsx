@@ -11,7 +11,7 @@ import { t } from "../../../i18n";
 import type { ChatSlotComponents, ComposerAction, ShellSlotComponents } from "../../../core/module-host";
 import { Icon } from "../../../ui/icons";
 import { useVoiceAsking, useVoiceCall, useVoiceState, voiceCalls } from "../calls";
-import { useDialing } from "../dialing";
+import { hangUp, useDialing } from "../dialing";
 import { useVoiceEntry, VoiceBar, VoiceEnded, VoiceTail, type VoiceOffer } from "./VoiceParts";
 import { VoiceDialing } from "./VoiceDialing";
 import { LiveCall } from "./LiveCall";
@@ -65,6 +65,11 @@ export const chat: ChatSlotComponents = {
   "starter.trailingAction": function StarterVoiceEntry({ label, canStart, open, offer }) {
     const entry = useVoiceEntry({ mid: "", sid: "", owner: "starter", session: undefined, items: noItems, label, off: !canStart, opens: open });
     const dialing = useDialing();
+    // the page can no longer start one (a first message typed and sent meanwhile goes instead, or it went offline): the
+    // call still waiting for its conversation is hung up, so the page does not move to it
+    useEffect(() => {
+      if (!canStart && dialing && !dialing.sid) hangUp(dialing);
+    }, [canStart, dialing]);
     useOffer(dialing ? undefined : entry.offer, offer);
     return (
       <>

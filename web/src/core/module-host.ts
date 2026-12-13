@@ -136,7 +136,8 @@ export interface ComposerAction {
 export interface StarterPageProps {
   /** Who answers there, in words (Persona's name). */
   label: string;
-  /** Whether the page can open a conversation now (online, set up, nothing else on its way). */
+  /** Whether the page can open a conversation now (online, set up, no first message on its way). Turning false while
+   *  `open` is still on its way means the page has moved on (a first message was sent): the module stops wanting it. */
   canStart: boolean;
   /**
    * Opens the conversation with no first message, with the page's picks (model, computer, assistant; the main

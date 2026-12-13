@@ -5,23 +5,21 @@ import { api, errorText } from "../lib/api";
 // message on `/` starts it.
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MentionSource } from "./chat/ComposerPanel";
-import { startConversation, type StartRetry } from "../lib/assistant-start";
+import type { StartRetry } from "../lib/assistant-start";
 import { feedCacheScope, mainConversationMachine, readFeedCache } from "../lib/feed-cache";
 import { openFirstScreenGate, startFirstScreenItemsCap } from "../lib/first-screen-gate";
 import { startOfDay } from "../lib/feed";
-import { uuid } from "../lib/format";
-import { codedFailure, helpTopic, passesBySelf, refreshReadiness, type CodedFailure } from "../lib/readiness";
-import { conversationPage, spacePage } from "../lib/conversation-page";
+import { helpTopic, type CodedFailure } from "../lib/readiness";
+import { spacePage } from "../lib/conversation-page";
 import { healthModuleOff, healthReadOnly } from "../lib/health-archive";
 import { navigate } from "../lib/router";
 import { stripBase } from "../lib/base";
 import { sendLinkText } from "../lib/drafts";
 import { LINK_TEXT_MAX, LINK_TEXT_PAGE, linkTextParam, readLinkText, withoutLinkText } from "../lib/link-text";
 import { hubHas, refreshAssistant, useStore } from "../lib/store";
-import { effectiveLauncher, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickedStartMachine, pickEffort, pickLauncher, pickServiceTier, pickStartMachine, usePickedLauncher, usePickedStartMachine } from "../lib/assistant-chat";
-import { ASSISTANT_START_SERVICE_TIER_FEATURE, canonicalLauncher, findAssistantLauncher } from "../lib/assistant-models";
-import { assistantLaunchers } from "../lib/session-models";
-import { adoptedConversation, noteSent, outboxMessage } from "../lib/outbox";
+import { effectiveLauncher, NEW_CONVERSATION, pickedLauncher, usePickedLauncher, usePickedStartMachine } from "../lib/assistant-chat";
+import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../lib/assistant-models";
+import { adoptedConversation, outboxMessage } from "../lib/outbox";
 import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from "../lib/main-clear";
 import { cx, EASE, IconButton, Loading, toast } from "../ui/atoms";
 import { Icon } from "../ui/icons";
@@ -42,7 +40,7 @@ import { StartSessionButton } from "./StartSessionButton";
 import { conversationTitle } from "./assistant/conversations";
 import { t } from "../i18n";
 import { useAssistantTitle, useShownOffline } from "./ManagerParts";
-import { chosenManager, defaultManager, noteConversation, noteRoutedConversation, ownerHeaders, sameManager, shownManager, useShownManager } from "../lib/manager-choice";
+import { chosenManager, defaultManager, noteRoutedConversation, ownerHeaders, sameManager, useShownManager } from "../lib/manager-choice";
 import { rosterMain, useRoster } from "../lib/managers";
 import type { AssistantInfo, Session } from "../lib/types";
 
@@ -54,6 +52,9 @@ const LoadFailed = lazy(() => import("./assistant/AssistantLoadFailed"));
 const SUGGESTIONS = [t("personaassistant.suggestion_meetings"), t("personaassistant.suggestion_agents"), t("personaassistant.suggestion_lark"), t("personaassistant.suggestion_projects")];
 
 const starting = new Set<string>();
+
+/** A new conversation's start: its own chunk, asked for as the page shows (it brings the wire request in turn). */
+const loadStart = () => import("./assistant/start-conversation");
 
 /** How long a start may take before the page says it is still at it (#1697). */
 export const SLOW_START_MS = 8000;
@@ -364,74 +365,16 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   };
 
   // out null: a call's start (the voice module, `starter.trailingAction`), with no first message; not wanted() by the time
-  // it started (the call was hung up), the page stays here
-  const startOnce = async (out: Outgoing | null, wanted = () => true): Promise<Session | null> => {
-    // what the model pill picked for this new chat (#5033): launcher, model, effort and native speed stay independent
-    const selected = pickedLauncher(NEW_CONVERSATION);
-    const route = pickedExecutionRoute(NEW_CONVERSATION);
-    const targetMachine = !main ? pickedStartMachine() : undefined;
-    const { info } = assistantLaunchers(targetMachine || assistant?.machine_id || "");
-    const offered = findAssistantLauncher(info, selected);
-    if (selected && info && !offered && canonicalLauncher(selected) !== "claude") {
-      setFailure({ code: "", error: t("chat-modelpill.draft_launcher_unavailable", { launcher: selected }) });
-      return null;
-    }
-    const launcher = offered?.name ?? (selected && canonicalLauncher(selected));
-    const machine_id = targetMachine && targetMachine !== assistant?.machine_id ? targetMachine : undefined;
-    // written for the manager shown now: its retries go there even if the switcher moves meanwhile
-    const chosen = chosenManager() ?? undefined;
-    const body = { ...route, prompt: out?.text ?? "", images: out?.images.length ? out.images : undefined, launcher, model: launcher || route ? pickedModel(NEW_CONVERSATION) : undefined, effort: pickedEffort(NEW_CONVERSATION), service_tier: startServiceTier && !chosen ? pickedServiceTier() : undefined, ...(machine_id ? { machine_id } : {}), main: main || undefined };
-    const headers = ownerHeaders(chosen);
-    const from = shownManager();
-    // one op id for this message, its quiet retries included (#1382); sent again after a refusal, it gets a new one
-    const opId = uuid();
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const r = await startConversation(body, headers, opId, startRetry);
-        // its own requests (feed, stop…) go to the manager it started with, whatever the page shows later
-        noteConversation(r.session.session_id, chosen);
-        if (!wanted()) return null;
-        if (out) {
-          starting.add(r.session.session_id);
-          // the prompt shows in the conversation at once (it started with it), until its transcript has it
-          noteSent(r.session.machine_id, r.session.session_id, out);
-        }
-        if (launcher || route) pickLauncher(NEW_CONVERSATION, undefined);
-        pickEffort(NEW_CONVERSATION, undefined);
-        pickServiceTier(undefined);
-        pickStartMachine(undefined);
-        void refreshAssistant().catch(() => {});
-        navigate(conversationPage(r.session.session_id, r.session.machine_id, from, undefined, Boolean(r.session.machine_id && r.session.machine_id !== assistant?.machine_id)));
-        return r.session;
-      } catch (e) {
-        // the assistant restarting: a few seconds, tried again without a word (docs/assistant/onboarding.md 4.6)
-        if (passesBySelf(e) && attempt < 3) {
-          await new Promise((done) => setTimeout(done, 2000));
-          // the page moved to another manager meanwhile: this one's words stay in the box, nothing goes elsewhere
-          if (shownManager() !== from) return null;
-          continue;
-        }
-        // a card, not a toast (4.4); the readiness changed with it, most likely
-        const coded = codedFailure(e);
-        setFailure(coded);
-        setFailedOut(coded?.retryable ? out : null);
-        void refreshReadiness({ force: true });
-        return null;
-      }
-    }
-  };
+  // it started (the call was hung up), the page stays here. The start's code loads with it (assistant/start-conversation.ts).
+  const startOnce = (out: Outgoing | null, wanted = () => true) => loadStart().then((m) => m.startFromStarter({ out, wanted, main: Boolean(main), assistant, serviceTier: startServiceTier, retry: startRetry, starting, failed: (f) => {
+    setFailure(f);
+    setFailedOut(f?.retryable ? out : null);
+  } }));
+  useEffect(() => void loadStart(), []);
 
   // a call from this page (docs/assistant/voice.md 6.14): the module offers it beside Send, the page opens the conversation
-  const [opening, setOpening] = useState(false);
-  const call = useComposerAction({ label: persona.name, canStart: !offline && !gate.blocked && !sending, open: async (wanted) => {
-    setFailure(null);
-    setOpening(true);
-    try {
-      return await startOnce(null, wanted);
-    } finally {
-      setOpening(false);
-    }
-  } }, "starter.trailingAction");
+  // (a first message sent meanwhile goes instead: canStart turns false, and the module hangs the call up)
+  const call = useComposerAction({ label: persona.name, canStart: !offline && !gate.blocked && !sending, open: (wanted) => (setFailure(null), startOnce(null, wanted)) }, "starter.trailingAction");
 
   const fill = (text: string) => {
     storeValue("draft:persona-new", text);
@@ -534,7 +477,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
           {/* the box: in the page's middle, or docked at the bottom as the conversation's (ChatView's dock) while the start is on its way */}
           <div ref={box} className={docked ? "mx-auto flex w-full composing flex-col justify-end gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2" : undefined}>
             {call.slot}
-            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending) || opening} action={call.action} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={mid || undefined} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} /> : undefined} />
+            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending)} action={call.action} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={mid || undefined} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} /> : undefined} />
           </div>
           {!docked && (
           <div className="mt-4 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
