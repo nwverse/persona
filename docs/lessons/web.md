@@ -38,6 +38,8 @@ Keep the path encoded until path resolution and leave automatic image loading an
 For linked video (#30495), the click can precede both the preview and its signed URL. Keep playback intent
 outside the remembered panel. Consume it once when the matching video mounts, and discard it on navigation.
 An autoplay attribute would also apply to restored panels and to sources refreshed after the user paused.
+Match the click against the requested path (#30510). The node can expand a home directory shortcut in the
+returned path, which is the right path to stream but may differ from the selection.
 
 ## Prove a command read-only on the server, not with a page tokenizer (#27351)
 
@@ -106,7 +108,7 @@ promote dequeued entries to `handoff` bubbles with `Processing` feedback until `
 `Delete`, `Pull back`, and `Interrupt` separate (`removing`) so cancelled entries never resurrect on queue clear, only
 mark `removing` once an authoritative queue edit actually starts (never blocking deferred in-flight POST deletion), keep
 `flight.accepted()` so late HTTP failures after `Session.queued` admission never invent failed bubbles, and check
-`backgroundEndedRef` before putting background-round sends into silent queue mode.
+`backgroundEnded` before putting background-round sends into silent queue mode.
 
 ## A terminal already opened owns its connection state (#19589)
 
@@ -1770,7 +1772,7 @@ than importing the action builder back into the opener; this also keeps default 
 
 ## Preserve workspace controls when adopting shared fold motion
 
-A workspace row has separate disclosure, selection and action controls. When merging shared sidebar fold timing, keep that structure and apply `sidebarFoldMotion` to its disclosure chevron and `sidebarFold` to the matching `Collapse`. Choosing either side wholesale drops either workspace controls or the shared timing; child-workspace folds need the same motion contract.
+A workspace row has separate disclosure, selection and action controls. When merging shared sidebar fold timing, keep that structure and apply `foldMotion` to its disclosure chevron and `sidebarFold` to the matching `Collapse`. Choosing either side wholesale drops either workspace controls or the shared timing; child-workspace folds need the same motion contract.
 
 The first screen also counts startup translations. Keep generic request-owner and uncertain-creation errors in the existing worktree catalog; load the advanced composer catalog with the composer. A pair of eager error labels should not make every advanced-field description part of the first screen.
 
