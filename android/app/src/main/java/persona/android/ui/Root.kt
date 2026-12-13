@@ -156,11 +156,11 @@ private fun PersonaRootContent(
         else if (hub == null) entering = true
     }
     val link = MainActivity.pendingPairLink.value
-    // One toast slot for the window, as iOS: the newest notice replaces the one showing; the host plays its haptic.
-    LaunchedEffect(shell) { shell.feedback.notices.collect { toast.show(it) } }
+    val sheetToasts = remember(toast) { SheetToastHosts(toast) }
+    LaunchedEffect(shell, sheetToasts) { shell.feedback.notices.collect(sheetToasts::show) }
     // The GitHub star toast owed since first setup finished (#5761): here, so leaving the checklist for the shell keeps it.
     persona.feature.settings.StarPromptWelcome(toast::show)
-    CompositionLocalProvider(LocalAppFeedback provides shell.feedback, LocalToastDock provides toastDock) {
+    CompositionLocalProvider(LocalAppFeedback provides shell.feedback, LocalToastDock provides toastDock, LocalSheetToastHosts provides sheetToasts) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize()) {
                 val active = session
