@@ -2,7 +2,7 @@
   "string": [
     {
       "name": "relay_waiting",
-      "value": "Waiting from other chats · {count}"
+      "value": "{count} waiting from other chats"
     },
     {
       "name": "relay_deliver",

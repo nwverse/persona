@@ -523,3 +523,15 @@ test('returning to the same chat retires the earlier receipt but a roster refres
     assert.deepEqual(f.notes, switched ? [] : [['queued', 1]]);
   }
 });
+
+test('the delivery button stays on one line and the waiting count stays with its label at large sizes', () => {
+  const strip = read('components/ComposerTopStrip.ets');
+  const action = strip.slice(strip.indexOf('@Builder relayAction'), strip.indexOf('  build()'));
+  assert.match(action, /\.maxLines\(1\)/);
+  assert.doesNotMatch(action, /\.(?:width|height)\(\d/);
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const file = new URL('../entry/src/main/resources/' + locale + '/element/relay_delivery.json', import.meta.url);
+    const copy = JSON.parse(readFileSync(file, 'utf8')).string.find(row => row.name === 'relay_waiting');
+    assert.ok(!copy.value.endsWith('{count}'));
+  }
+});

@@ -11,7 +11,6 @@ import { Tokens } from '../design/Tokens';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
-
 import type { RelayNotice } from '../models/RelayDelivery';
 
 export function showRelayNotice(notice: RelayNotice, count: number): void {
@@ -150,12 +149,13 @@ export struct ComposerTopStrip {
       Button({ type: ButtonType.Capsule }) {
         Row({ space: Tokens.spaceXs }) {
           if (this.delivering) {
-            LoadingProgress().width(14).height(14).color(Colors.secondary)
+            LoadingProgress().width(Tokens.meta).height(Tokens.meta).color(Colors.secondary)
           }
           Text(tr(this.delivering ? 'relay_delivering' : 'relay_deliver'))
             .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
+            .maxLines(1)
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
         }
