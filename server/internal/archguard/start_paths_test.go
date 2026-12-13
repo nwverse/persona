@@ -96,6 +96,7 @@ var startOptOuts = map[string]string{
 	"startBackground":           "the background supervisor's own conversation: it is the supervisor of the tasks no leader supervises (supervise_background.go)",
 	"startReviewConversation":   "the weekly review meeting's call conversation: the owner talks to it on the call they booked, and the call and the review's meeting record follow it (extensions.go)",
 	"deliverExternalWatchWake":  "an external watch rule's own wake conversation: hits are claimed by the watch store (OriginTask / watch ID) and its turns report through notify_user (inbox_external_watch.go)",
+	"organizeWeeklyStart":       "the knowledge base's weekly tidy (Labs, the user's switch): the organize lane follows its session itself, reading its row every run, stopping it past its minutes, and writes only what it checks of the list the session leaves (knowledge/kb_organize_weekly.go)",
 }
 
 // supervisionCalls make or keep a ledger.
@@ -142,14 +143,15 @@ func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 // assistant/models, which starts the launcher repair Agent on a node itself, #23574), the schedule (internal/
 // assistant/schedule, whose task runs open their conversations through its Host, #23799), the session review
 // (internal/assistant/sessionreview, whose reviewer starts through its Host and whose Send resumes a stopped source
-// session on its node, #7891) and the side chats (internal/assistant/aside, whose openAside starts a conversation
-// through its Host when the node makes no copy, #7891), and the start entries among them. A start entry of a component
-// must have a name the root has not, so each list names one function.
+// session on its node, #7891), the side chats (internal/assistant/aside, whose openAside starts a conversation
+// through its Host when the node makes no copy, #7891) and the knowledge base (internal/assistant/knowledge, whose
+// weekly tidy starts its session on the user's computer with host.Call), and the start entries among them. A start
+// entry of a component must have a name the root has not, so each list names one function.
 func startPaths(t *testing.T) (map[string]pkgFunc, []string) {
 	t.Helper()
 	funcs := parsePackageFuncs(t, filepath.Join("..", "assistant"))
 	entries := startEntries(funcs)
-	for _, dir := range []string{"models", "schedule", "sessionreview", "aside"} {
+	for _, dir := range []string{"models", "schedule", "sessionreview", "aside", "knowledge"} {
 		component := parsePackageFuncs(t, filepath.Join("..", "assistant", dir))
 		for _, name := range startEntries(component) {
 			if f, ok := funcs[name]; ok {
