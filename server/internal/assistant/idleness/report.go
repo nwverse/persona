@@ -25,6 +25,7 @@ var (
 	NodeRequest            = Code{value: "node_request"}
 	HubEventBacklog        = Code{value: "hub_event_backlog"}
 	ExtensionRequest       = Code{value: "extension_request"}
+	ExtensionBusy          = Code{value: "extension_busy"}
 	TaskStarting           = Code{value: "task_starting"}
 	ScheduleSending        = Code{value: "schedule_sending"}
 	ChannelAnswer          = Code{value: "channel_answer"}

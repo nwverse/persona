@@ -12,12 +12,17 @@ import (
 // nothing back: what it keeps for the hub waits in its database and goes once it runs again.
 type Idle func(ctx context.Context) idleness.Report
 
-// extServing is what idle needs of the extensions (extmgr.Manager): the requests relayed to them being served.
-type extServing interface{ Serving() int64 }
+// extServing is what idle needs of the extensions (extmgr.Manager): the requests relayed to them being served, and
+// the sessions they say they serve (host.busy).
+type extServing interface {
+	Serving() int64
+	BusySessions() int64
+}
 
 // managerIdle is a running manager's Idle: no request being answered (the hub's: an app's call, an extension's; the
 // computers': an agent's tool call, a write the gate forwarded), no hub event waiting to be handled, no request or
-// stream of the extensions' going (a voice call), and its service idle. A computer's card or question waits on a
+// stream of the extensions' going (a voice call), no session an extension says it serves (host.busy: a restart ends
+// its process too), and its service idle. A computer's card or question waits on a
 // person, and is taken up again after a restart: it holds nothing back. Every blocker is reported, not only the first.
 func managerIdle(ctx context.Context, b *BusHub, s *Service, ext extServing) idleness.Report {
 	// Each counter is read once: the count and the sentence built from it must agree.
@@ -35,6 +40,9 @@ func managerIdle(ctx context.Context, b *BusHub, s *Service, ext extServing) idl
 		n := ext.Serving()
 		r.Add(idleness.ExtensionRequest, int(n),
 			fmt.Sprintf("%d request(s) or stream(s) of the extensions' open (a voice call, a live view)", n))
+		busy := ext.BusySessions()
+		r.Add(idleness.ExtensionBusy, int(busy),
+			fmt.Sprintf("%d session(s) the extensions say they serve (host.busy)", busy))
 	}
 	return r.Merge(s.idle(ctx))
 }
