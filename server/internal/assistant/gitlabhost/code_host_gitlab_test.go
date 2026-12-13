@@ -30,9 +30,8 @@ func managerJSON(t *testing.T, body string) string {
 // instanceJSON is a manager.json naming one GitLab instance and its token_file.
 func instanceJSON(t *testing.T, instance, tokenFile string) string {
 	t.Helper()
-	var cfg gitlabhost.Config
-	cfg.GitLab.Instances = []gitlabhost.Instance{{InstanceURL: instance, TokenFile: tokenFile}}
-	raw, err := json.Marshal(cfg)
+	raw, err := json.Marshal(map[string]any{"gitlab": map[string]any{"instances": []map[string]string{
+		{"instance_url": instance, "token_file": tokenFile}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,33 +46,29 @@ func (r *reader) read(_ context.Context, id repository.Identity, link repository
 	return repository.ReviewStatus{State: repository.ReviewMerged}, nil
 }
 
-// ReadConfig reads manager.json's repository sections; no path, or no file there, is no configuration, and a file
-// that is empty or not JSON of that shape is ErrRepositoryConfig.
-func TestReadConfig(t *testing.T) {
+// RepositoryChecker carries manager.json's trusted targets and GitHub proxy; no path, or no file there, is a checker
+// with neither, and a file that is empty or not JSON of that shape cannot be read.
+func TestRepositoryChecker(t *testing.T) {
 	for _, path := range []string{"", filepath.Join(t.TempDir(), "manager.json")} {
-		if cfg, err := gitlabhost.ReadConfig(path); err != nil || !reflect.DeepEqual(cfg, gitlabhost.Config{}) {
-			t.Fatalf("ReadConfig(%q) = %+v, %v; want none", path, cfg, err)
+		if c, err := gitlabhost.RepositoryChecker(path); err != nil || !reflect.DeepEqual(c, repository.Checker{}) {
+			t.Fatalf("RepositoryChecker(%q) = %+v, %v; want one with neither", path, c, err)
 		}
 	}
-	cfg, err := gitlabhost.ReadConfig(managerJSON(t, `{"repository_trusted_targets":[{"instance_url":"https://code.example.test","networks":["<private CIDR>"]}],`+
+	c, err := gitlabhost.RepositoryChecker(managerJSON(t, `{"repository_trusted_targets":[{"instance_url":"https://code.example.test","networks":["fd00::/8"]}],`+
 		`"github":{"proxy":"http://proxy.example.test:3128"},`+
 		`"gitlab":{"instances":[{"instance_url":"https://gitlab.example.test","token_file":"~/.persona/gitlab.token"}]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var want gitlabhost.Config
-	want.Targets = []repository.TrustedTarget{{InstanceURL: "https://code.example.test", Networks: []string{"<private CIDR>"}}}
-	want.GitHub.Proxy = "http://proxy.example.test:3128"
-	want.GitLab.Instances = []gitlabhost.Instance{{InstanceURL: "https://gitlab.example.test", TokenFile: "~/.persona/gitlab.token"}}
-	if !reflect.DeepEqual(cfg, want) {
-		t.Fatalf("read %+v, want %+v", cfg, want)
-	}
-	if c := cfg.Checker(); !reflect.DeepEqual(c.TrustedTargets, want.Targets) || c.GitHubProxy != want.GitHub.Proxy {
-		t.Fatalf("checker %+v %q", c.TrustedTargets, c.GitHubProxy)
+	want := repository.Checker{GitHubProxy: "http://proxy.example.test:3128",
+		TrustedTargets: []repository.TrustedTarget{{InstanceURL: "https://code.example.test", Networks: []string{"fd00::/8"}}}}
+	if !reflect.DeepEqual(c, want) {
+		t.Fatalf("read %+v, want %+v", c, want)
 	}
 	for _, body := range []string{"", " \n", "{", `{"gitlab":[]}`} {
-		if _, err := gitlabhost.ReadConfig(managerJSON(t, body)); !errors.Is(err, gitlabhost.ErrRepositoryConfig) {
-			t.Fatalf("ReadConfig of %q: %v", body, err)
+		if c, err := gitlabhost.RepositoryChecker(managerJSON(t, body)); err == nil || err.Error() != "manager.json cannot be read" ||
+			!reflect.DeepEqual(c, repository.Checker{}) {
+			t.Fatalf("RepositoryChecker of %q: %+v, %v", body, c, err)
 		}
 	}
 }

@@ -26,46 +26,54 @@ import (
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
-// Config is what manager.json says about repositories.
-type Config struct {
+// repositoryManagerConfig is what manager.json says about repositories.
+type repositoryManagerConfig struct {
 	Targets []repository.TrustedTarget `json:"repository_trusted_targets"`
 	GitHub  struct {
 		Proxy string `json:"proxy"`
 	} `json:"github"`
 	GitLab struct {
-		Instances []Instance `json:"instances"`
+		Instances []gitlabInstance `json:"instances"`
 	} `json:"gitlab"`
 }
 
-// Instance is a self-hosted GitLab manager.json names, and the file its token is in.
-type Instance struct {
+// gitlabInstance is a self-hosted GitLab manager.json names, and the file its token is in.
+type gitlabInstance struct {
 	InstanceURL string `json:"instance_url"`
 	TokenFile   string `json:"token_file"`
 }
 
 var (
-	// ErrRepositoryConfig is ReadConfig's error for a manager.json that cannot be read or parsed.
-	ErrRepositoryConfig = errors.New("manager.json cannot be read")
+	errRepositoryConfig = errors.New("manager.json cannot be read")
 	// ErrTokenUnreadable is a review read's error when its instance's token_file cannot be read.
 	ErrTokenUnreadable = errors.New("its token_file cannot be read")
 )
 
-// ReadConfig reads the repository sections of the manager.json at path; none without one (path "").
-func ReadConfig(path string) (Config, error) {
-	var cfg Config
+// readRepositoryConfig reads the repository sections of the manager.json at path; none without one (path "").
+func readRepositoryConfig(path string) (repositoryManagerConfig, error) {
+	var cfg repositoryManagerConfig
 	if path == "" {
 		return cfg, nil
 	}
 	raw, err := managerconf.ReadFile(path)
 	if err != nil || raw != nil && (len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &cfg) != nil) {
-		return cfg, ErrRepositoryConfig
+		return cfg, errRepositoryConfig
 	}
 	return cfg, nil
 }
 
-// Checker is the repository checker of manager.json's trusted targets and GitHub proxy.
-func (c Config) Checker() repository.Checker {
+func (c repositoryManagerConfig) checker() repository.Checker {
 	return repository.Checker{TrustedTargets: c.Targets, GitHubProxy: c.GitHub.Proxy}
+}
+
+// RepositoryChecker is the repository checker of the manager.json at path, with its trusted targets and GitHub proxy:
+// one with neither without a manager.json (path "", or no file there), an error when it cannot be read or parsed.
+func RepositoryChecker(path string) (repository.Checker, error) {
+	cfg, err := readRepositoryConfig(path)
+	if err != nil {
+		return repository.Checker{}, err
+	}
+	return cfg.checker(), nil
 }
 
 // ReviewFunc reads a GitLab merge request with token in place of the GitLab API (tests only).
@@ -75,9 +83,9 @@ type ReviewFunc func(ctx context.Context, id repository.Identity, link repositor
 // For is built-in GitLab for host when it is gitlab.com or an instance the manager.json at configPath names. Each
 // read asks review for a ReviewFunc to read with; a nil review, or a nil answer, reads the GitLab API.
 func For(host, configPath string, review func() ReviewFunc) (deliveryverify.PRHost, bool) {
-	cfg, err := ReadConfig(configPath)
+	cfg, err := readRepositoryConfig(configPath)
 	if err != nil {
-		cfg = Config{}
+		cfg = repositoryManagerConfig{}
 	}
 	h := gitlabHost{cfg: cfg, review: review}
 	for _, inst := range cfg.GitLab.Instances {
@@ -91,7 +99,7 @@ func For(host, configPath string, review func() ReviewFunc) (deliveryverify.PRHo
 
 // gitlabHost reads merge requests with the GitLab API (repository.Checker.GitLabReview).
 type gitlabHost struct {
-	cfg       Config
+	cfg       repositoryManagerConfig
 	review    func() ReviewFunc
 	instance  string // the named instance whose token this is; "" for gitlab.com without an entry
 	tokenFile string
@@ -120,5 +128,5 @@ func (g gitlabHost) ReviewStatus(ctx context.Context, link string) (repository.R
 			return read(ctx, id, l, token)
 		}
 	}
-	return g.cfg.Checker().GitLabReview(ctx, id, l, token)
+	return g.cfg.checker().GitLabReview(ctx, id, l, token)
 }

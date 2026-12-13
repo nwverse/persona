@@ -231,11 +231,11 @@ func (s *Service) checkRepository(ctx context.Context, id repository.Identity) e
 	if s.repositoryCheck != nil {
 		return s.repositoryCheck(ctx, id)
 	}
-	cfg, err := gitlabhost.ReadConfig(s.repositoryConfig)
+	checker, err := gitlabhost.RepositoryChecker(s.repositoryConfig)
 	if err != nil {
 		return repositoryProblem("store")
 	}
-	return cfg.Checker().Check(ctx, id)
+	return checker.Check(ctx, id)
 }
 
 func (s *Service) sameCatalogRepository(a, b repository.Identity) bool {
