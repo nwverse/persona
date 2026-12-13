@@ -2491,10 +2491,11 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the `Service` out of it, and the hand edits). The root keeps `node_repo_adapters.go` for the `Service`'s side: the
   field type `nodeRepoInventoryCache`, an alias of the package's `Cache`, so `service.go` and the `Service`'s fields
   are unchanged; the struct `nodeRepositoryAdapters` that `repository_providers.go` and the task links hand
-  `repository.Registry` by value, with its one-line forwarders, because `todo_repository_providers.go` sets its
+  `repository.Registry` by value, with its short forwarders, because `todo_repository_providers.go` sets its
   `cachedOnly` and calls its `connections` and `missingInventory`; and `withTaskRepoMachine`, whose context key
   `CallAdapter` reads, with the tool caller's computer, to hand the package. The package reads only the
-  `ports.Devices` methods (the root hands it the physical devices) and asserts no capability on them. The root's
+  `ports.Devices` methods (the root hands it the physical devices) and asserts no capability on them;
+  `TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices` reads the package too. The root's
   `node_repo_adapters_test.go` drives the providers listing, the preview, the save and a task's links through a whole
   `Service`, and makes an inventory expire through `hooks.go`; the duplicate ids, a connection that ended while its
   node answered, the TTL, one inventory call per connection at a time, the offline registrations and the order a call
