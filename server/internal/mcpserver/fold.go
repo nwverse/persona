@@ -277,7 +277,9 @@ func foldSearchRoute(ctx context.Context, rawArgs json.RawMessage, alias bool) f
 		compact = *in.Compact
 	}
 	render := func(promoted []string) map[string]any {
-		return renderFoldSearchWithPromotion(st, in.Query, in.Names, in.Limit, compact, promoted)
+		result := renderFoldSearchWithPromotion(st, in.Query, in.Names, in.Limit, compact, promoted)
+		stageSearch(ctx, result)
+		return result
 	}
 	if stageFoldPromotion(ctx, snap, in.Query, in.Names, in.Limit, render) {
 		return foldRoute{matched: true, deferredAnswer: true}

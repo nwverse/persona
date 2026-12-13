@@ -521,6 +521,12 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}
 		params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 			"assistant": assistant, "guest": guest, "op_id": mcpOpID(req.OpID)}
+		if req.ClientSchemaHash != "" {
+			params["client_schema_hash"] = req.ClientSchemaHash
+			if req.ClientSchemaCompact {
+				params["client_schema_compact"] = true
+			}
+		}
 		if req.CompactScheduleOnce && req.Name == "schedule_followup" && assistant && !guest {
 			params["compact_schedule_once"] = true
 		}

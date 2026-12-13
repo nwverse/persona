@@ -73,6 +73,8 @@ const MCPScopeDesktop = "desktop"
 const ReadonlyReportTokenEnv = "PERSONA_READONLY_REPORT_TOKEN"
 
 type Request struct {
+	ClientSchemaHash     string                          `json:"client_schema_hash,omitempty"`
+	ClientSchemaCompact  bool                            `json:"client_schema_compact,omitempty"`
 	CompactScheduleOnce  bool                            `json:"compact_schedule_once,omitempty"`
 	WithSOTASurface      bool                            `json:"with_sota_surface,omitempty"`
 	WithSOTASurfaceScene bool                            `json:"with_sota_surface_scene,omitempty"`

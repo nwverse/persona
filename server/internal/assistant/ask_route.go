@@ -1253,7 +1253,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 			targets = append(targets, ix)
 		}
 	}
-	if err := decisionbrief.CheckEscalation(targets, p.PriorDecision, p.NewContext, recommend); err != nil {
+	if err := decisionbrief.ForEscalation(ctx).CheckEscalation(targets, p.PriorDecision, p.NewContext, recommend); err != nil {
 		return "", err
 	}
 	rung := s.ringAsks(t.ID, ids, &d, esc)
@@ -1309,7 +1309,7 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 	if text, handled, err := s.escalateChainAskLocked(ctx, p, self, esc); handled {
 		return text, err // a chain card climbs its custody chain; it stops at the main conversation (card_route.go)
 	}
-	if err := decisionbrief.CheckEscalation([]proto.Interaction{p.ix}, priorDecision, newContext, d.Recommend); err != nil {
+	if err := decisionbrief.ForEscalation(ctx).CheckEscalation([]proto.Interaction{p.ix}, priorDecision, newContext, d.Recommend); err != nil {
 		s.fleet.mu.Unlock()
 		return "", err
 	}

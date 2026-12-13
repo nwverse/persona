@@ -26,6 +26,8 @@ type Request struct {
 	visibilitySessionID    wireids.SessionID
 	visibilityUnattributed bool
 	verifiedEventCaller    bool
+	clientSchemaHash       string
+	clientSchemaCompact    bool
 	compactScheduleOnce    bool
 }
 
@@ -47,6 +49,8 @@ func DecodeRequest(params json.RawMessage) (Request, error) {
 		VisibilitySessionID    wireids.SessionID        `json:"visibility_session_id"`
 		VisibilityUnattributed bool                     `json:"visibility_unattributed"`
 		VerifiedEventCaller    bool                     `json:"verified_event_caller"`
+		ClientSchemaHash       string                   `json:"client_schema_hash"`
+		ClientSchemaCompact    bool                     `json:"client_schema_compact"`
 		CompactScheduleOnce    bool                     `json:"compact_schedule_once"`
 	}
 	if err := json.Unmarshal(params, &wire); err != nil {
@@ -68,6 +72,8 @@ func DecodeRequest(params json.RawMessage) (Request, error) {
 		visibilitySessionID:    wire.VisibilitySessionID,
 		visibilityUnattributed: wire.VisibilityUnattributed,
 		verifiedEventCaller:    wire.VerifiedEventCaller,
+		clientSchemaHash:       wire.ClientSchemaHash,
+		clientSchemaCompact:    wire.ClientSchemaCompact,
 		compactScheduleOnce:    wire.CompactScheduleOnce,
 	}, nil
 }
@@ -96,6 +102,8 @@ func (r Request) SourcePermission() proto.SourcePermission { return r.sourcePerm
 func (r Request) VisibilitySessionID() wireids.SessionID   { return r.visibilitySessionID }
 func (r Request) VisibilityUnattributed() bool             { return r.visibilityUnattributed }
 func (r Request) VerifiedEventCaller() bool                { return r.verifiedEventCaller }
+func (r Request) ClientSchemaHash() string                 { return r.clientSchemaHash }
+func (r Request) ClientSchemaCompact() bool                { return r.clientSchemaCompact }
 func (r Request) CompactScheduleOnce() bool                { return r.compactScheduleOnce }
 
 // CallIDString returns the decoded string call_id, or "" if absent or non-string.
