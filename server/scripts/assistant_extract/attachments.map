@@ -29,6 +29,7 @@
 #   (the only fields the rules read), so no root type is in the Host. attachmentRules reads them as home and dataDir.
 # - isWindowsAbs (file_transfer.go) has no other caller and goes from the root; the moved code calls
 #   filetransfer.IsWindowsAbs, which it forwarded to.
+# - SanitizeName gains a doc comment.
 # - attachments/host.go (the package doc, the layer, the Host's docs, Component and New), attachments/hooks.go (the
 #   most one attachment may weigh, which the root's TestAttachmentsAreCopiedToAnotherComputer goes one past).
 # - The root's tests: TestCleanAttachments, TestWindowsAttachmentRulesPreserveDirectoryAndTextBoundaries,

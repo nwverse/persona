@@ -478,6 +478,8 @@ func replaceAttachmentPaths(text string, moved map[string]string) string {
 	return out.String()
 }
 
+// SanitizeName is raw's last path element (after a / or a \) as a file name: invalid UTF-8 and control characters
+// dropped and spaces trimmed, or "" when what is left is empty, "/" or only dots.
 func SanitizeName(raw string) string {
 	base := path.Base(strings.ReplaceAll(raw, "\\", "/"))
 	base = strings.ToValidUTF8(base, "")
