@@ -6552,15 +6552,6 @@ export class ClientModel {
     if (this.demo && this.demoRepository === repo) this.refreshDemo(); else this.queueRefresh();
     return true;
   }
-  /** Asks about an assistant-owned approval without answering it (`POST /api/v1/interactions/{id}/clarify`,
-   *  `can_clarify`). `clientMsgId` stays the same for a retry of the same words. Throws when it was not delivered. */
-  async askAboutApproval(decision: Decision, text: string, clientMsgId: string): Promise<void> {
-    if (!this.connected || !approvalQuestionReady(text)) throw new Error('request_updated');
-    const createdAt = Wire.text(interactionRawData(decision), 'created_at');
-    const headers: Record<string, string> | undefined = createdAt ? { 'X-Persona-Interaction-Created-At': createdAt } : undefined;
-    await this.repo().call('/api/v1/interactions/' + encodeURIComponent(decision.id) + '/clarify', 'POST',
-      approvalQuestionBody(text, clientMsgId), clientMsgId, undefined, false, undefined, false, undefined, headers);
-  }
   async sendOwnerApprovalPhrase(decision: Decision, admit?: () => boolean, ackHardBlocks: boolean = false): Promise<boolean> {
     if (admit && !admit()) return false;
     if (!this.connected || !interactionCanSubmit(decision)) return false;
@@ -6616,6 +6607,15 @@ export class ClientModel {
     }
   }
 
+  /** Asks about an assistant-owned approval without answering it (`POST /api/v1/interactions/{id}/clarify`,
+   *  `can_clarify`). `clientMsgId` stays the same for a retry of the same words. Throws when it was not delivered. */
+  async askAboutApproval(decision: Decision, text: string, clientMsgId: string): Promise<void> {
+    if (!this.connected || !approvalQuestionReady(text)) throw new Error('request_updated');
+    const createdAt = Wire.text(interactionRawData(decision), 'created_at');
+    const headers: Record<string, string> | undefined = createdAt ? { 'X-Persona-Interaction-Created-At': createdAt } : undefined;
+    await this.repo().call('/api/v1/interactions/' + encodeURIComponent(decision.id) + '/clarify', 'POST',
+      approvalQuestionBody(text, clientMsgId), clientMsgId, undefined, false, undefined, false, undefined, headers);
+  }
   async answer(option: string, values: Record<string, Object>, expected?: Decision, admit?: () => boolean, fromCard: boolean = false): Promise<void> {
     if (admit && !admit()) return;
     if (!this.canApprove()) return;
