@@ -491,6 +491,21 @@ func TestWithArgsAddsBorrowSpaceOnlyToConversationRead(t *testing.T) {
 	}
 }
 
+func TestArgsFollowTheSwitch(t *testing.T) {
+	t.Parallel()
+	h, b := newHost(t, "main-args")
+	tools := []proto.Tool{{Name: tool, InputSchema: json.RawMessage(`{"type":"object"}`)}}
+	h.enabled = false
+	if got := b.Args(context.Background(), tools); string(got[0].InputSchema) != `{"type":"object"}` {
+		t.Fatalf("off: schema changed to %s", got[0].InputSchema)
+	}
+	h.enabled = true
+	got, want := b.Args(context.Background(), tools), WithArgs(tools, true)
+	if string(got[0].InputSchema) != string(want[0].InputSchema) || !strings.Contains(string(got[0].InputSchema), `"`+Arg+`"`) {
+		t.Fatalf("on: schema = %s, want %s", got[0].InputSchema, want[0].InputSchema)
+	}
+}
+
 func TestOwnerInput(t *testing.T) {
 	t.Parallel()
 	if !OwnerInput(proto.Item{Role: "user", Kind: proto.KindText, Text: "hello"}) {
