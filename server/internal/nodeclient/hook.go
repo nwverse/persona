@@ -109,7 +109,7 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 		Display(ctx, input)
 		return
 	}
-	out := Hook(ctx, input, HookPane(os.Getenv))
+	out := runHookRequest(ctx, input, HookPane(os.Getenv), len(args) > 0 && args[0] == ResultContextFlag)
 	if len(out) == 0 {
 		return
 	}
@@ -218,8 +218,16 @@ func runsCua(input json.RawMessage) bool {
 // Hook hands a Claude Code hook's input to the node and returns what the hook should print (nil: let the TUI decide).
 // When the node goes away while the phone is deciding (a hub or node restart) it reconnects to the next node with the
 // same request for up to ResumeWait: the interaction keeps its id, and the hub keeps it pending through the gap.
-// Without a node, opted-in write checks deny and ordinary hooks leave the decision to the TUI.
+// Without a node, opted-in write checks deny and ordinary hooks leave the decision to the TUI. So do they when a resident
+// node answers from standby (its manager is away), since nothing checked the write.
 func Hook(ctx context.Context, input json.RawMessage, pane string) json.RawMessage {
+	return runHookRequest(ctx, input, pane, false)
+}
+
+// ResultContextFlag is present only in settings that also install both result hooks.
+const ResultContextFlag = "--result-context"
+
+func runHookRequest(ctx context.Context, input json.RawMessage, pane string, resultContext bool) json.RawMessage {
 	var cached struct {
 		HookEventName string `json:"hook_event_name"`
 		ToolName      string `json:"tool_name"`
@@ -229,33 +237,56 @@ func Hook(ctx context.Context, input json.RawMessage, pane string) json.RawMessa
 	if parsed && cached.HookEventName == "PreToolUse" && cached.ToolName == "PowerShell" && !writeBoundary {
 		return json.RawMessage(`{"continue":true}`)
 	}
-	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt()}
+	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt(), WriteBoundary: writeBoundary, ResultContext: resultContext}
 	req.AgentPID, req.AgentStart = AgentOf(input)
-	// A live node answers by the interaction's expiry; a socket that is there but never answers must not hold Claude.
-	ctx, cancel := context.WithTimeout(ctx, HookTimeout+ResumeWait)
-	defer cancel()
-	line, err := DialResumable(ctx, Dial, req)
+	line, err := dialHook(ctx, cached.HookEventName, req, Dial)
 	if err != nil {
 		if writeBoundary {
-			switch cached.ToolName {
-			case "Bash", "PowerShell", "Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file":
-				out, _ := json.Marshal(map[string]any{"hookSpecificOutput": map[string]string{
-					"hookEventName": "PreToolUse", "permissionDecision": "deny",
-					"permissionDecisionReason": i18n.T(i18n.From(ctx), "node-write-boundary.unavailable"),
-				}})
-				return out
-			}
+			return writeBoundaryUnavailable(ctx, cached.ToolName)
 		}
 		return nil
 	}
 	var resp struct {
-		Output json.RawMessage `json:"output"`
+		Output  json.RawMessage `json:"output"`
+		Standby bool            `json:"standby"`
 	}
 	_ = json.Unmarshal(line, &resp)
+	if resp.Standby && writeBoundary {
+		if out := writeBoundaryUnavailable(ctx, cached.ToolName); out != nil {
+			return out
+		}
+	}
 	if len(resp.Output) == 0 || string(resp.Output) == "null" {
 		return nil
 	}
 	return resp.Output
+}
+
+// Result hooks have no waiter to resume after a restart. Bound the one
+// attempt while allowing the node's one-second event notification to finish.
+func dialHook(ctx context.Context, event string, req Request, dial Dialer) ([]byte, error) {
+	if event == "PostToolUse" || event == "PostToolUseFailure" {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return dial(ctx, req)
+	}
+	ctx, cancel := context.WithTimeout(ctx, HookTimeout+ResumeWait)
+	defer cancel()
+	return DialResumable(ctx, dial, req)
+}
+
+// writeBoundaryUnavailable is the write boundary's refusal of a write tool that no node could check; nil for any
+// other tool, which the TUI decides.
+func writeBoundaryUnavailable(ctx context.Context, tool string) json.RawMessage {
+	switch tool {
+	case "Bash", "PowerShell", "Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file":
+		out, _ := json.Marshal(map[string]any{"hookSpecificOutput": map[string]string{
+			"hookEventName": "PreToolUse", "permissionDecision": "deny",
+			"permissionDecisionReason": i18n.T(i18n.From(ctx), "node-write-boundary.unavailable"),
+		}})
+		return out
+	}
+	return nil
 }
 
 // reportTimeout is how long a report-only hook waits for the node; it asks for nothing, so a node that does not
