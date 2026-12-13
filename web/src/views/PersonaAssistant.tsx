@@ -17,7 +17,7 @@ import { stripBase } from "../lib/base";
 import { sendLinkText } from "../lib/drafts";
 import { LINK_TEXT_MAX, LINK_TEXT_PAGE, linkTextParam, readLinkText, withoutLinkText } from "../lib/link-text";
 import { hubHas, refreshAssistant, useStore } from "../lib/store";
-import { effectiveLauncher, NEW_CONVERSATION, pickedLauncher, usePickedLauncher, usePickedStartMachine } from "../lib/assistant-chat";
+import { NEW_CONVERSATION, usePickedLauncher, usePickedStartMachine } from "../lib/assistant-chat";
 import { adoptedConversation } from "../lib/outbox";
 import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from "../lib/main-clear";
 import { cx, EASE, IconButton, Loading, toast } from "../ui/atoms";
@@ -311,7 +311,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   // the first message while its start is on its way (#1697): the page is the conversation's already, the message at its
   // top and "Preparing" under it, the box at the bottom, so nothing moves when the conversation itself takes over
   const startRetry = useRef<StartRetry["current"]>(null);
-  const [sending, setSending] = useState<{ out: Outgoing; launcher: string; at: number } | null>(null);
+  const [sending, setSending] = useState<{ out: Outgoing } | null>(null);
   // the conversation's layout (its header, the box docked at the bottom): while the first message's start is on its
   // way, and in place of the main conversation just cleared, so nothing moves when it empties or when it starts again
   const docked = Boolean(sending) || Boolean(main && (cleared || assistant?.main_rotated_from));
@@ -344,7 +344,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
     if (clearable && isClearCommand(out.text, out.images.length)) return true;
     setFailure(null);
     setFailedOut(null);
-    moveBox({ out, launcher: effectiveLauncher({ isNew: true, picked: pickedLauncher(NEW_CONVERSATION), config: assistant?.launcher }), at: Date.now() });
+    moveBox({ out });
     const sent = Boolean(await startOnce(out));
     // started: the page moves to the conversation, where the message is; refused: back to this page, its words in the box
     if (!sent) moveBox(null);
