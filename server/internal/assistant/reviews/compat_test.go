@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/appointments"
 	"github.com/nwverse/persona/server/internal/assistant/integrationcatalog"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 func TestWeeklyCompatUnavailableSettings(test *testing.T) {
@@ -92,6 +94,10 @@ func TestWeeklyOwnerBookingAndCall(test *testing.T) {
 func (client *weeklyClient) exerciseOwnerMeeting(test *testing.T, host *meetingHost) *assistantwire.WeeklyReviewMeeting {
 	test.Helper()
 	ctx, database := test.Context(), host.phone.database
+	_, err := settings.NewModuleChanges(nil).Patch(ctx, database, assistantwire.ModuleSwitchUpdate{
+		Module: modapi.PersonalTodosModule, State: assistantwire.ModuleSwitchStateEnabled,
+	}, true)
+	checkWeekly(test, err)
 	read := func(body string) *assistantwire.WeeklyReviewMeeting {
 		test.Helper()
 		method, path := "POST", meeting
