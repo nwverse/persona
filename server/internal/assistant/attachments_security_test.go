@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/attachments"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,42 +60,6 @@ func TestCheckAttachmentsBoundariesCJKHomeAndSavedValidation(t *testing.T) {
 		if ok, err := s.checkAttachments(ctx, "server", "conv1", []string{p}); err != nil || len(ok) != 1 {
 			t.Errorf("checkAttachments rejected exact user path %q: ok=%v err=%v", p, ok, err)
 		}
-	}
-
-	// Bidirectional ~/ <-> r.home matching and empty-home safety.
-	rHome := attachments.Rules{
-		Home:    "/home/me",
-		Uploads: "/home/me/.persona/uploads/",
-		Self:    "conv1",
-		Said:    func() string { return "请看 ~/docs/a.pdf 和 /home/me/docs/b.pdf" },
-	}
-	if !rHome.Given("/home/me/docs/a.pdf") {
-		t.Error("expected /home/me/docs/a.pdf to match user's ~/docs/a.pdf")
-	}
-	if !rHome.Given("~/docs/b.pdf") {
-		t.Error("expected ~/docs/b.pdf to match user's /home/me/docs/b.pdf")
-	}
-	if rHome.Given("/home/me/docs/a") || rHome.Given("~/docs/b") {
-		t.Error("prefix path should not match via ~/ <-> r.home")
-	}
-
-	rNoHome := attachments.Rules{
-		Self: "conv1",
-		Said: func() string { return "好的 ~" },
-	}
-	if rNoHome.Given("~/.") || rNoHome.Given("~") {
-		t.Error("empty home with ~/./~ must not match '好的 ~'")
-	}
-
-	// saved() must reject invalid r.self and directory-only paths.
-	for _, badSelf := range []string{"", ".", "..", "a/b", `a\b`} {
-		rBad := attachments.Rules{Self: badSelf, Said: func() string { return "" }}
-		if rBad.Saved("/tmp/" + badSelf + "/images/1.png") {
-			t.Errorf("saved() accepted invalid self=%q", badSelf)
-		}
-	}
-	if rHome.Saved("/home/me/.persona/uploads/") || rHome.Saved("/tmp/conv1/images/") {
-		t.Error("saved() accepted bare directory path")
 	}
 }
 

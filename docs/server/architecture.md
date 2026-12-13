@@ -2468,9 +2468,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`cleanAttachments`, `checkAttachments`, `mentionedAttachments`, `handAttachments` with the root's
   `handedAttachments`, `withAttachments`, `readAttachment`, `sanitizeAttachmentName`) keep `tools.go`, the task
   cluster's files and `visual_evidence.go` unchanged. The root's `attachments_*test.go` hand attachments through a whole
-  `Service`; one of them builds the component's `Rules` (exported for it), and one reads the most an attachment may
-  weigh through `hooks.go`. The path rules, the computer and messages the rules read, and the hand-off are the
-  component's own tests, on a `platformtest.FakeBase`.
+  `Service`, and one of them reads the most an attachment may weigh through `hooks.go`. The path rules, the computer
+  and messages the rules read, and the hand-off are the component's own tests, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

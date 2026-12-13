@@ -29,17 +29,17 @@
 #   (the only fields the rules read), so no root type is in the Host. attachmentRules reads them as home and dataDir.
 # - isWindowsAbs (file_transfer.go) has no other caller and goes from the root; the moved code calls
 #   filetransfer.IsWindowsAbs, which it forwarded to.
-# - attachmentRules is exported as Rules, its fields home, uploads, self and said as Home, Uploads, Self and Said, and
-#   its given and saved as Given and Saved: the root's TestCheckAttachmentsBoundariesCJKHomeAndSavedValidation builds
-#   a Rules and asks it (the tool exports only what production code names).
 # - attachments/host.go (the package doc, the layer, the Host's docs, Component and New), attachments/hooks.go (the
 #   most one attachment may weigh, which the root's TestAttachmentsAreCopiedToAnotherComputer goes one past).
 # - The root's tests: TestCleanAttachments, TestWindowsAttachmentRulesPreserveDirectoryAndTextBoundaries,
 #   TestCleanAttachmentsRejectsRootDotTraversalAndNul, TestWithAttachmentsDeterministicSinglePassAndCJKDelimiters and
 #   TestAttachmentPathDelimitersMatchOriginalPunctuation need no root code and move into attachments/attachments_test.go
-#   unchanged but for the names. TestCleanAttachmentsAcceptsOnlyAbsoluteRemotePaths needs none either but stays: the
-#   persona_without_briefing step of scripts/ci/server.sh selects it in the root ("Accept"). The others stay and read
-#   attachments.Rules and attachments.MostBytes.
+#   unchanged but for the names. So does the second half of TestCheckAttachmentsBoundariesCJKHomeAndSavedValidation
+#   (from "Bidirectional", the rules built by hand), byte for byte, as TestAttachmentRulesHomeAndSavedValidation; its
+#   first half (checkAttachments on a whole Service) stays under its name.
+#   TestCleanAttachmentsAcceptsOnlyAbsoluteRemotePaths needs no root code either but stays: the
+#   persona_without_briefing step of scripts/ci/server.sh selects it in the root ("Accept"). The others stay; one
+#   reads attachments.MostBytes.
 # - Text that named attachments.go: docs/assistant/unified-entry.md and docs/protocol/protocol.md name the package.
 #
 # What stays in the root, and why: file_transfer.go's accessor, adapter and forwarders (above); the three test files

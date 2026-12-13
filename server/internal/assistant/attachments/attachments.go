@@ -101,26 +101,26 @@ func Clean(in []string) ([]string, error) {
 	return out, nil
 }
 
-// Rules says which paths on the assistant's computer are the user's attachments in conversation Self: under
+// attachmentRules says which paths on the assistant's computer are the user's attachments in conversation self: under
 // the node's uploads directory (pictures it saved), in the directory where Claude Code saved this conversation's
 // pictures (…/<self>/images/), or a path one of the user's messages carries (a file sent with the app's Files lands in
 // the temp directory and its path goes in the message).
-type Rules struct {
-	Home, Uploads, Self string        // the computer's home, its uploads directory (ending in /), the conversation
-	Said                func() string // the text of the user's messages in the conversation, read when first asked
+type attachmentRules struct {
+	home, uploads, self string
+	said                func() string
 }
 
-func (c *Component) attachmentRules(ctx context.Context, from, self string) Rules {
-	r := Rules{Self: self}
+func (c *Component) attachmentRules(ctx context.Context, from, self string) attachmentRules {
+	r := attachmentRules{self: self}
 	if home, dataDir, ok := c.host.Machine(from); ok && home != "" {
-		r.Home = home
+		r.home = home
 		if dataDir == "" {
 			dataDir = proto.NodeJoin(home, ".persona")
 		}
-		r.Uploads = attachmentPathSlashes(proto.NodeJoin(dataDir, "uploads")) + "/"
+		r.uploads = attachmentPathSlashes(proto.NodeJoin(dataDir, "uploads")) + "/"
 	}
 	var text *string
-	r.Said = func() string {
+	r.said = func() string {
 		if text == nil {
 			t := c.userSaid(ctx, from, self)
 			text = &t
@@ -131,10 +131,10 @@ func (c *Component) attachmentRules(ctx context.Context, from, self string) Rule
 }
 
 // resolve expands the computer's home and cleans the path in the node's syntax.
-func (r Rules) resolve(p string) string {
+func (r attachmentRules) resolve(p string) string {
 	if isHomeAttachmentPath(p) {
-		if r.Home != "" {
-			return proto.NodeJoin(r.Home, p[2:])
+		if r.home != "" {
+			return proto.NodeJoin(r.home, p[2:])
 		}
 		p = "~/" + p[2:]
 	}
@@ -204,17 +204,17 @@ func saidContainsPath(said, candidate string) bool {
 	return false
 }
 
-// Saved: p is a file where Persona or Claude Code keeps the user's pictures.
-func (r Rules) Saved(clean string) bool {
+// saved: p is a file where Persona or Claude Code keeps the user's pictures.
+func (r attachmentRules) saved(clean string) bool {
 	if hasUnsafeAttachmentPath(clean) {
 		return false
 	}
 	clean = attachmentPathSlashes(clean)
-	if r.Uploads != "" && strings.HasPrefix(clean, r.Uploads) && len(clean) > len(r.Uploads) {
+	if r.uploads != "" && strings.HasPrefix(clean, r.uploads) && len(clean) > len(r.uploads) {
 		return true
 	}
-	if r.Self != "" && !strings.ContainsAny(r.Self, "/\\") && r.Self != "." && r.Self != ".." {
-		marker := "/" + r.Self + "/images/"
+	if r.self != "" && !strings.ContainsAny(r.self, "/\\") && r.self != "." && r.self != ".." {
+		marker := "/" + r.self + "/images/"
 		if idx := strings.Index(clean, marker); idx >= 0 && len(clean) > idx+len(marker) {
 			return true
 		}
@@ -222,8 +222,8 @@ func (r Rules) Saved(clean string) bool {
 	return false
 }
 
-func (r Rules) saidPath(p, clean string) bool {
-	said := r.Said()
+func (r attachmentRules) saidPath(p, clean string) bool {
+	said := r.said()
 	if saidContainsPath(said, p) {
 		return true
 	}
@@ -233,8 +233,8 @@ func (r Rules) saidPath(p, clean string) bool {
 	if slash := attachmentPathSlashes(clean); slash != clean && saidContainsPath(said, slash) {
 		return true
 	}
-	if r.Home != "" {
-		home := attachmentPathSlashes(proto.NodeClean(r.Home))
+	if r.home != "" {
+		home := attachmentPathSlashes(proto.NodeClean(r.home))
 		if rest, ok := strings.CutPrefix(attachmentPathSlashes(clean), strings.TrimSuffix(home, "/")+"/"); home != "/" && ok {
 			return saidContainsPath(said, "~/"+rest) || saidContainsPath(said, `~\`+rest) ||
 				proto.WindowsPath(clean) && saidContainsPath(said, `~\`+strings.ReplaceAll(rest, "/", `\`))
@@ -243,24 +243,24 @@ func (r Rules) saidPath(p, clean string) bool {
 	return false
 }
 
-// Given: p may be named as an attachment, a picture saved for the user or a path the user wrote.
-func (r Rules) Given(p string) bool {
+// given: p may be named as an attachment, a picture saved for the user or a path the user wrote.
+func (r attachmentRules) given(p string) bool {
 	if hasUnsafeAttachmentPath(p) {
 		return false
 	}
 	clean := r.resolve(p)
-	return !hasUnsafeAttachmentPath(clean) && (r.Saved(clean) || r.saidPath(p, clean))
+	return !hasUnsafeAttachmentPath(clean) && (r.saved(clean) || r.saidPath(p, clean))
 }
 
 // mentioned: p written in a text is taken as an attachment by itself only where the user's own files land, never any
 // path the user named (a file of a repository there would be copied instead of edited where it is).
-func (r Rules) mentioned(p string) bool {
+func (r attachmentRules) mentioned(p string) bool {
 	if hasUnsafeAttachmentPath(p) {
 		return false
 	}
 	clean := r.resolve(p)
 	return !hasUnsafeAttachmentPath(clean) &&
-		(r.Saved(clean) || appUploadName.MatchString(path.Base(attachmentPathSlashes(clean))) && r.saidPath(p, clean))
+		(r.saved(clean) || appUploadName.MatchString(path.Base(attachmentPathSlashes(clean))) && r.saidPath(p, clean))
 }
 
 // Check resolves the named attachments and refuses one the user did not give, so the tool cannot move any
@@ -272,7 +272,7 @@ func (c *Component) Check(ctx context.Context, from, self string, paths []string
 	r := c.attachmentRules(ctx, from, self)
 	out := make([]string, 0, len(paths))
 	for _, p := range paths {
-		if !r.Given(p) {
+		if !r.given(p) {
 			return nil, fmt.Errorf("attachment %s is not one the user gave you in this conversation: only a picture or file they sent, or a path they wrote, can be handed to an agent", p)
 		}
 		out = append(out, r.resolve(p))
@@ -283,7 +283,7 @@ func (c *Component) Check(ctx context.Context, from, self string, paths []string
 // Mentioned are the user's attachments a text names by path that are not among named already.
 func (c *Component) Mentioned(ctx context.Context, from, self, text string, named []string) []string {
 	var out []string
-	var r *Rules
+	var r *attachmentRules
 	seen := map[string]bool{}
 	for _, p := range named {
 		seen[p] = true
