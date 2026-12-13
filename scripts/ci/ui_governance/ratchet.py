@@ -13,7 +13,7 @@ import sys
 import ratchet_base
 import ui_placement_parity as parity
 from ui_placement_parity import PlacementError
-from .exemptions import CLASSIFICATION, FROZEN, MARKER, TARGET, core_web, raw_actions, web_findings
+from .exemptions import CLASSIFICATION, FROZEN, MARKER, TARGET, core_web, raw_actions, web_findings, web_source
 from .lexical import ARRAY, ID, closing_tokens, object_fields, source_without_comments, tokens
 
 ROOT = ratchet_base.source_root()
@@ -115,6 +115,10 @@ def legacy_source(path):
     )
 
 
+def has_legacy_placement(text):
+    return "overview_card" in text or "nav_page" in text
+
+
 def legacy_defaults(path, text):
     findings = defaultdict(list)
     if path in LEGACY_LISTS or path in LEGACY_CONSTANTS:
@@ -138,7 +142,7 @@ def legacy_defaults(path, text):
             if not key and words[at - 10:at] == ["split", "&", "&", "m.key", "=", "=", "=", "PERSONAL_TODOS_PAGE", "&", "&"]:
                 key = "PERSONAL_TODOS_PAGE"
             findings[f"top/{key or '(missing key)'}/true"].append(text.count("\n", 0, lexed[at].start()) + 1)
-    if path.endswith(".go") and ("overview_card" in text or "nav_page" in text):
+    if path.endswith(".go") and has_legacy_placement(text):
         lexed = tokens(text)
         words = [match[0] for match in lexed]
         for at, fields in object_fields(words, closing_tokens(words), {"ID", "Placement", "Group"}):

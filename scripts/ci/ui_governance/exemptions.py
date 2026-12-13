@@ -20,6 +20,10 @@ RAW_TAGS = {"button", "Button", "IconButton", "Menu", "MenuItem", "DropdownMenuI
 ITEM_ROLES = {"menuitem", "menuitemcheckbox", "menuitemradio"}
 
 
+def web_source(path):
+    return path.startswith("web/src/") and re.search(r"\.[cm]?[jt]sx?$", path) and not is_test_only(path)
+
+
 def core_web(text):
     """Use the nearest classified directory, including Core-owned extension hosts."""
     try:
@@ -35,7 +39,7 @@ def core_web(text):
         return owner == classification.CORE if owner else is_core(directory.rsplit("/", 1)[0])
 
     def covers(path):
-        if not path.startswith("web/src/") or not re.search(r"\.[cm]?[jt]sx?$", path) or is_test_only(path):
+        if not web_source(path):
             return False
         parts = path.split("/")[2:-1]
         if path.endswith(".d.ts") or set(parts) & {"plugins", "modules", "test", "tests", "fixtures", "__fixtures__", "node_modules"}:

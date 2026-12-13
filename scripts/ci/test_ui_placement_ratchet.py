@@ -279,8 +279,8 @@ class GuardTests(unittest.TestCase):
         self.git("switch", "-qc", "other", original)
         self.write(HOST, "const view = <Other />;\n")
         base = self.commit("Change the same line")
-        failures, _, _ = changed_ratchets.check(self.root, base, head)
-        self.assertIn("UI placement guard could not read the merge", "\n".join(failures))
+        with self.assertRaisesRegex(changed_ratchets.CheckError, "conflicts with the base"):
+            changed_ratchets.check(self.root, base, head)
 
     def test_menu_row_identity_uses_its_key_not_its_implementation(self):
         row = '''const rows = [// ui-placement-ok: host menu

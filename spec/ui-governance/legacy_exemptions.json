@@ -2065,6 +2065,7 @@
     "legacy-target/renderLinkedAgentRow/<Button> onClick=tabbed title=tabbed": 1,
     "legacy-target/renderLinkedAgentRow/<Button> testId='task-agent-show-here' onClick=showAgentHere(ag) icon='chat'": 1,
     "legacy-target/renderLinkedAgentRow/<button> data-testid=paneOn onClick=paneOn title=t(paneOn)": 1,
+    "ui-placement-ok:TaskCoveredByBanner/<button> onClick=onOpen(targetId) t('todos.open_covering_todo')": 1,
     "ui-placement-ok:TaskDetailView/<Button> href=safeRunUrl icon='external' t('tasks-core.link_open')": 1,
     "ui-placement-ok:TaskDetailView/<Button> key=opt.label onClick=answerAskOption(opt.label) {opt.label}": 1,
     "ui-placement-ok:TaskDetailView/<Button> onClick=acceptCurrentAsk": 1,
