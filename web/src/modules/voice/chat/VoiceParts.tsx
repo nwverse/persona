@@ -97,7 +97,12 @@ export function useVoiceEntry(o: VoiceOwner & { session: Session | undefined; it
             dial(label, (wanted) => opens.current?.(wanted) ?? Promise.resolve(null));
             voiceCalls.preload(preloadCall);
           }
-        : () => void voiceCalls.start({ mid, sid, owner, extensionID, ...(manager ? { manager } : {}), label, recent: recentLines(items.current()), ui: preloadCall });
+        : () => {
+            // a call still on its way to a conversation being opened (dialing.ts) ends: this one replaces it, as a new
+            // press does, so that start neither moves the page away nor takes this call's place when it opens
+            hangUp();
+            void voiceCalls.start({ mid, sid, owner, extensionID, ...(manager ? { manager } : {}), label, recent: recentLines(items.current()), ui: preloadCall });
+          };
       return {
         mode,
         label: starter ? t("voice.call_new_hint", { name: label }) : t("voice.call_hint"),

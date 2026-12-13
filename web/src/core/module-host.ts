@@ -146,6 +146,9 @@ export interface StarterPageProps {
    * its row, or null when it did not start (the page says why) or is no longer wanted (the page stays where it is).
    */
   open: (wanted: () => boolean) => Promise<{ machine_id: string; session_id: string } | null>;
+  /** The module's call for `open` was hung up while its start is still on its way: the page takes a first message again
+   *  (on the main page once that start is over, since it may still make the main conversation). */
+  hungUp: () => void;
 }
 
 /** Where a module's `chat.bar` is drawn: over the composer (last in the dock above it), or in the composer's place. */

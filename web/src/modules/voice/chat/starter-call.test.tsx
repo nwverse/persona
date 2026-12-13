@@ -38,6 +38,10 @@ vi.mock("../../../lib/assistant-start", () => ({
 }));
 const navigate = vi.hoisted(() => vi.fn());
 vi.mock("../../../lib/router", async (orig) => ({ ...(await orig<typeof import("../../../lib/router")>()), navigate }));
+// the main conversation's page once there is one: not what these tests look at
+vi.mock("../../../views/chat/ChatView", async (orig) => ({ ...(await orig<typeof import("../../../views/chat/ChatView")>()), ChatView: ({ sid }: { sid: string }) => <div data-chat-view={sid} /> }));
+// the assistant as the hub tells it when the page reads it again (null: no answer, as with no hub)
+const hubAssistant = vi.hoisted(() => ({ answer: null as unknown, held: null as Promise<void> | null }));
 vi.mock("../../../lib/readiness", async (orig) => ({
   ...(await orig<typeof import("../../../lib/readiness")>()),
   useReadiness: () => ({ readiness: null, probing: false }),
@@ -78,6 +82,13 @@ beforeEach(async () => {
   vi.stubGlobal("isSecureContext", true);
   vi.stubGlobal("AudioWorkletNode", function AudioWorkletNode() {});
   vi.stubGlobal("AudioContext", class { resume = async () => {}; close = async () => {}; });
+  hubAssistant.answer = null;
+  hubAssistant.held = null;
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (!String(url).endsWith("/api/v1/assistant") || !hubAssistant.answer) return new Promise<Response>(() => {});
+    await hubAssistant.held; // the read takes as long as the test says
+    return new Response(JSON.stringify(hubAssistant.answer), { status: 200 });
+  }));
   Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia: async () => ({}) } });
   host = document.createElement("div");
   document.body.append(host);
@@ -156,5 +167,70 @@ describe("a call from the new-conversation page, in the page", () => {
     await settle();
     expect(q('[data-testid="readiness-failure"]')).toBeNull();
     expect(box().disabled).toBe(false);
+  });
+
+  it("on the main page, holds the box after Cancel until the start is over and the page knows its main conversation", async () => {
+    Object.assign(getState(), { loaded: true, assistant: { machine_id: "hub", main: "", conversations: [] }, assistantError: null });
+    await render(false);
+    await act(async () => callButton()!.click());
+    await vi.waitFor(() => expect(starts).toHaveLength(1));
+    await act(async () => q('[data-testid="voice-dialing-cancel"]')!.click());
+    // hung up, but that start may still make the main conversation: a typed message waits
+    expect(box().disabled).toBe(true);
+    await typeAndSend("明天有什么会");
+    await settle();
+    expect(starts).toHaveLength(1);
+    // the hub made it all the same, and reading the assistant again takes a while: the box still waits meanwhile
+    hubAssistant.answer = { machine_id: "hub", main: "m2", conversations: [{ machine_id: "hub", session_id: "m2", title: "" }] };
+    let answer!: () => void;
+    hubAssistant.held = new Promise((r) => (answer = r));
+    await act(async () => starts[0]!.resolve({ session: { machine_id: "hub", session_id: "m2", assistant: true, status: "idle" } }));
+    await settle();
+    expect(box().disabled).toBe(true);
+    await typeAndSend("明天有什么会");
+    await settle();
+    expect(starts).toHaveLength(1);
+    // once the page knows m2 is the main conversation it shows it, and a message goes there, never as a second start
+    await act(async () => answer());
+    await vi.waitFor(() => expect(q('[data-chat-view="m2"]')).not.toBeNull());
+    expect(starts).toHaveLength(1);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(takeVoiceCall("hub", "m2")).toBe(false);
+  });
+
+  it("on /persona/new, lets go of the box as soon as the call is hung up: a typed message starts its own conversation", async () => {
+    Object.assign(getState(), { loaded: true, assistant: { machine_id: "hub", main: "c1", conversations: [] }, assistantError: null });
+    await render(true);
+    await act(async () => callButton()!.click());
+    await vi.waitFor(() => expect(starts).toHaveLength(1));
+    expect(box().disabled).toBe(true);
+    await act(async () => q('[data-testid="voice-dialing-cancel"]')!.click());
+    expect(q('[data-testid="voice-dialing"]')?.getAttribute("data-voice-dialing")).toBe("ending");
+    expect(box().disabled).toBe(false); // at once, while the call's start is still on its way
+    await typeAndSend("帮我规划周末");
+    await vi.waitFor(() => expect(starts).toHaveLength(2));
+    expect(starts[1]!.body).toMatchObject({ prompt: "帮我规划周末" });
+    expect(starts[1]!.body.main).toBeUndefined();
+  });
+
+  it("offers no Retry on the card of a call whose start failed: there is no message to send again", async () => {
+    Object.assign(getState(), { loaded: true, assistant: { machine_id: "hub", main: "c1", conversations: [] }, assistantError: null });
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      await render(true);
+      await act(async () => callButton()!.click());
+      // the assistant restarting, past the quiet retries: a card whose code would offer Retry for a typed message
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await vi.waitFor(() => expect(starts).toHaveLength(attempt + 1));
+        await act(async () => starts[attempt]!.reject(new ApiError(503, "assistant restarting", { code: "assistant_offline" })));
+        await act(async () => { await vi.advanceTimersByTimeAsync(2_100); });
+      }
+      await vi.waitFor(() => expect(q('[data-testid="readiness-failure"]')).not.toBeNull());
+      expect(q('[data-testid="readiness-failure"]')!.getAttribute("data-code")).toBe("assistant_offline");
+      expect(q('[data-testid="readiness-failure"] button[aria-busy], [data-testid="readiness-failure"] .touch-hit[data-icon="retry"]')).toBeNull();
+      expect([...host.querySelectorAll('[data-testid="readiness-failure"] button')].some((b) => /重试|Retry/.test(b.textContent ?? ""))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -22,7 +22,7 @@ vi.hoisted(() => {
     IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } },
   });
 });
-const seen = vi.hoisted(() => ({ page: null as StarterPageProps | null, from: "", navigated: [] as unknown[] }));
+const seen = vi.hoisted(() => ({ page: null as StarterPageProps | null, from: "", navigated: [] as unknown[], navigateThrows: false }));
 vi.mock("../core/ChatSlots", async (load) => ({
   ...await load<typeof import("../core/ChatSlots")>(),
   useComposerAction: (page: StarterPageProps, from: string) => {
@@ -32,7 +32,10 @@ vi.mock("../core/ChatSlots", async (load) => ({
     return { action, slot: <div data-testid="starter-slot" /> };
   },
 }));
-vi.mock("../lib/router", async (load) => ({ ...await load<typeof import("../lib/router")>(), navigate: (r: unknown) => void seen.navigated.push(r) }));
+vi.mock("../lib/router", async (load) => ({ ...await load<typeof import("../lib/router")>(), navigate: (r: unknown) => {
+  if (seen.navigateThrows) throw new Error("the router broke");
+  seen.navigated.push(r);
+} }));
 vi.mock("./chat/ChatView", () => ({ ChatView: () => <div data-chat-view /> }));
 vi.mock("./assistant/Persona", async (load) => ({
   ...await load<typeof import("./assistant/Persona")>(), usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null,
@@ -57,6 +60,7 @@ beforeEach(async () => {
   seen.page = null;
   seen.from = "";
   seen.navigated = [];
+  seen.navigateThrows = false;
   posts = [];
   answer = () => new Response(JSON.stringify({ session: { machine_id: "server", session_id: "c-new", assistant: true, status: "idle" } }), { status: 200 });
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
@@ -116,7 +120,7 @@ describe("a call from the new-conversation page", () => {
     let answer!: (r: Response) => void;
     answer = () => {};
     const posted = new Promise<void>((done) => {
-      vi.mocked(fetch).mockImplementationOnce(async (url, init) => {
+      vi.mocked(fetch).mockImplementationOnce(async (_url, init) => {
         posts.push(JSON.parse(String((init as RequestInit).body)));
         done();
         return new Promise<Response>((r) => (answer = r));
@@ -139,6 +143,18 @@ describe("a call from the new-conversation page", () => {
     });
     expect(opened).toBeNull();
     expect(posts).toHaveLength(1);
+  });
+
+  // only a start that did not happen says so: a slip after it started (moving the page) never shows a failed start
+  it("settles with the conversation it started even when moving to it slips", async () => {
+    seen.navigateThrows = true;
+    await act(async () => root.render(<PersonaAssistant fresh onToggleSidebar={() => {}} />));
+    let opened: unknown;
+    await act(async () => {
+      opened = await seen.page!.open(() => true);
+    });
+    expect(opened).toMatchObject({ session_id: "c-new" });
+    expect(host.querySelector('[data-testid="failure-card"]')).toBeNull();
   });
 
   it("says why when the start is refused, and settles with nothing to call", async () => {

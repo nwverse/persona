@@ -244,5 +244,27 @@ describe("the composer's voice entry", () => {
       expect(start).not.toHaveBeenCalled();
       start.mockRestore();
     });
+
+    // a call pressed on the new-conversation page, then the user goes to another conversation and calls it: that call
+    // replaces the one on its way, which then neither moves the page away nor takes this call's place
+    it("ends a call still on its way when a conversation's own call button is pressed", async () => {
+      const start = vi.spyOn(voiceCalls, "start").mockResolvedValue(null);
+      let settle!: (c: { machine_id: string; session_id: string } | null) => void;
+      let wanted!: () => boolean;
+      const open = (w: () => boolean) => {
+        wanted = w;
+        return new Promise<{ machine_id: string; session_id: string } | null>((r) => (settle = r));
+      };
+      act(() => root.render(<><Starter open={open} /><Calling /></>));
+      act(() => (offered as VoiceOffer).onClick());
+      expect(wanted()).toBe(true);
+      act(() => root.render(<><Entry session={chat()} /><Calling /></>));
+      act(() => (offered as VoiceOffer).onClick());
+      expect(wanted()).toBe(false);
+      expect(start).toHaveBeenCalledTimes(1);
+      await act(async () => settle({ machine_id: "server", session_id: "opened-late" }));
+      expect(dialingNow).toBeNull();
+      start.mockRestore();
+    });
   });
 });

@@ -12,6 +12,7 @@ import { codedFailure, passesBySelf, type CodedFailure } from "../../lib/readine
 import { navigate } from "../../lib/router";
 import { assistantLaunchers } from "../../lib/session-models";
 import { refreshAssistant } from "../../lib/store";
+import { reportError } from "../../lib/error-hook";
 import type { AssistantInfo, Session } from "../../lib/types";
 import { t } from "../../i18n";
 import type { Outgoing } from "../chat/Composer";
@@ -43,44 +44,39 @@ export interface StarterStart {
 
 /** Starts the conversation and moves the page to it. Settles with it, or null when it did not start (`failed` was told
  *  why), the page moved to another manager meanwhile, or it is no longer wanted (checked before each attempt and once
- *  it started: what the hub started all the same is listed, and on the main page it is the main conversation now). */
+ *  it started: what the hub started all the same is listed, and on the main page it is the main conversation now, which
+ *  the page reads before this settles). Only a failure to start says so: once the conversation started, a slip in
+ *  noting it or moving the page is reported, never shown as a failed start. */
 export async function startFromStarter({ out, wanted, main, assistant, serviceTier, retry, starting, chosen, from, failed }: StarterStart): Promise<Session | null> {
   if (!wanted()) return null;
-  // what the model pill picked for this new chat (#5033): launcher, model, effort and native speed stay independent
-  const selected = pickedLauncher(NEW_CONVERSATION);
-  const route = pickedExecutionRoute(NEW_CONVERSATION);
-  const targetMachine = !main ? pickedStartMachine() : undefined;
-  const { info } = assistantLaunchers(targetMachine || assistant?.machine_id || "");
-  const offered = findAssistantLauncher(info, selected);
-  if (selected && info && !offered && canonicalLauncher(selected) !== "claude") {
-    failed({ code: "", error: t("chat-modelpill.draft_launcher_unavailable", { launcher: selected }) });
+  let request: { body: Record<string, unknown>; headers: HeadersInit; launcher: string | undefined; route: boolean };
+  try {
+    // what the model pill picked for this new chat (#5033): launcher, model, effort and native speed stay independent
+    const selected = pickedLauncher(NEW_CONVERSATION);
+    const route = pickedExecutionRoute(NEW_CONVERSATION);
+    const targetMachine = !main ? pickedStartMachine() : undefined;
+    const { info } = assistantLaunchers(targetMachine || assistant?.machine_id || "");
+    const offered = findAssistantLauncher(info, selected);
+    if (selected && info && !offered && canonicalLauncher(selected) !== "claude") {
+      failed({ code: "", error: t("chat-modelpill.draft_launcher_unavailable", { launcher: selected }) });
+      return null;
+    }
+    const launcher = offered?.name ?? (selected && canonicalLauncher(selected));
+    const machine_id = targetMachine && targetMachine !== assistant?.machine_id ? targetMachine : undefined;
+    // written for the manager shown at Send (`chosen`): its retries go there even if the switcher moves meanwhile
+    const body = { ...route, prompt: out?.text ?? "", images: out?.images.length ? out.images : undefined, launcher, model: launcher || route ? pickedModel(NEW_CONVERSATION) : undefined, effort: pickedEffort(NEW_CONVERSATION), service_tier: serviceTier && !chosen ? pickedServiceTier() : undefined, ...(machine_id ? { machine_id } : {}), main: main || undefined };
+    request = { body, headers: ownerHeaders(chosen), launcher: launcher || undefined, route: Boolean(route) };
+  } catch (e) {
+    failed(codedFailure(e));
     return null;
   }
-  const launcher = offered?.name ?? (selected && canonicalLauncher(selected));
-  const machine_id = targetMachine && targetMachine !== assistant?.machine_id ? targetMachine : undefined;
-  // written for the manager shown at Send (`chosen`): its retries go there even if the switcher moves meanwhile
-  const body = { ...route, prompt: out?.text ?? "", images: out?.images.length ? out.images : undefined, launcher, model: launcher || route ? pickedModel(NEW_CONVERSATION) : undefined, effort: pickedEffort(NEW_CONVERSATION), service_tier: serviceTier && !chosen ? pickedServiceTier() : undefined, ...(machine_id ? { machine_id } : {}), main: main || undefined };
-  const headers = ownerHeaders(chosen);
   // one op id for this message, its quiet retries included (#1382); sent again after a refusal, it gets a new one
   const opId = uuid();
+  let started: Awaited<ReturnType<typeof startConversation>>;
   for (let attempt = 0; ; attempt++) {
     try {
-      const r = await startConversation(body, headers, opId, out ? retry : undefined);
-      // its own requests (feed, stop…) go to the manager it started with, whatever the page shows later
-      noteConversation(r.session.session_id, chosen);
-      void refreshAssistant().catch(() => {});
-      if (!wanted()) return null;
-      if (out) {
-        starting.add(r.session.session_id);
-        // the prompt shows in the conversation at once (it started with it), until its transcript has it
-        noteSent(r.session.machine_id, r.session.session_id, out);
-      }
-      if (launcher || route) pickLauncher(NEW_CONVERSATION, undefined);
-      pickEffort(NEW_CONVERSATION, undefined);
-      pickServiceTier(undefined);
-      pickStartMachine(undefined);
-      navigate(conversationPage(r.session.session_id, r.session.machine_id, from, undefined, Boolean(r.session.machine_id && r.session.machine_id !== assistant?.machine_id)));
-      return r.session;
+      started = await startConversation(request.body, request.headers, opId, out ? retry : undefined);
+      break;
     } catch (e) {
       // the assistant restarting: a few seconds, tried again without a word (docs/assistant/onboarding.md 4.6)
       if (passesBySelf(e) && attempt < 3) {
@@ -95,4 +91,29 @@ export async function startFromStarter({ out, wanted, main, assistant, serviceTi
       return null;
     }
   }
+  const session = started.session;
+  try {
+    // its own requests (feed, stop…) go to the manager it started with, whatever the page shows later
+    noteConversation(session.session_id, chosen);
+    const read = refreshAssistant().catch(() => {});
+    if (!wanted()) {
+      // hung up meanwhile: the page stays. On the main page what the hub opened is the main conversation now: the page
+      // knows that before it takes a first message again, which would otherwise start a second one to replace it
+      if (main) await read;
+      return null;
+    }
+    if (out) {
+      starting.add(session.session_id);
+      // the prompt shows in the conversation at once (it started with it), until its transcript has it
+      noteSent(session.machine_id, session.session_id, out);
+    }
+    if (request.launcher || request.route) pickLauncher(NEW_CONVERSATION, undefined);
+    pickEffort(NEW_CONVERSATION, undefined);
+    pickServiceTier(undefined);
+    pickStartMachine(undefined);
+    navigate(conversationPage(session.session_id, session.machine_id, from, undefined, Boolean(session.machine_id && session.machine_id !== assistant?.machine_id)));
+  } catch (e) {
+    reportError(e, "starter_start");
+  }
+  return session;
 }

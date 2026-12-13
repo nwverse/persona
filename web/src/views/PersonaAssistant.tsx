@@ -340,7 +340,17 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
     if (Math.abs(dy) > 1) el.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }], { duration: MOVE_MS, easing: EASE });
   }, [sending]);
 
+  // a call's start on its way holds the box (docs/assistant/voice.md 6.14): see `call` below. The ref also refuses a send
+  // the box let through before it was held (its words stay in the box).
+  const [opening, setOpening] = useState(false);
+  const hold = useRef(false);
+  const holdBox = (on: boolean) => {
+    hold.current = on;
+    setOpening(on);
+  };
+
   const start = async (out: Outgoing): Promise<boolean> => {
+    if (hold.current) return false;
     if (clearable && isClearCommand(out.text, out.images.length)) return true;
     setFailure(null);
     setFailedOut(null);
@@ -378,19 +388,19 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       setFailedOut(f?.retryable ? out : null);
       void refreshReadiness({ force: true });
     };
-    return loadStart().then((m) => m.startFromStarter({ out, wanted, main: Boolean(main), assistant, serviceTier: startServiceTier, retry: startRetry, starting, chosen, from, failed })).catch((e: unknown) => (failed(codedFailure(e)), null));
+    return loadStart().then((m) => m.startFromStarter({ out, wanted, main: Boolean(main), assistant, serviceTier: startServiceTier, retry: startRetry, starting, chosen, from, failed }), (e: unknown) => (failed(codedFailure(e)), null));
   };
   useEffect(() => void loadStart().catch(() => {}), []);
 
   // a call from this page (docs/assistant/voice.md 6.14): the module offers it beside Send, the page opens the conversation.
-  // The box waits until that start is over, so a typed first message never makes a second start beside it (on the main
-  // page both would become the main conversation).
-  const [opening, setOpening] = useState(false);
+  // The box waits while the call is on its way, so a typed first message never makes a second start beside it. Hung up,
+  // the call lets go of the box at once, but on the main page only once its start is over: that start may still make the
+  // main conversation, and a second main start would replace it.
   const call = useComposerAction({ label: persona.name, canStart: !offline && !gate.blocked && !sending, open: (wanted) => {
     setFailure(null);
-    setOpening(true);
-    return startOnce(null, wanted).finally(() => setOpening(false));
-  } }, "starter.trailingAction");
+    holdBox(true);
+    return startOnce(null, wanted).finally(() => holdBox(false));
+  }, hungUp: () => main || holdBox(false) }, "starter.trailingAction");
 
   const fill = (text: string) => {
     storeValue("draft:persona-new", text);
@@ -485,7 +495,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
           {/* files go to the assistant's machine, as in its conversations (iOS StarterComposer) */}
           {!sending && (gate.step || failure || gate.readiness?.mode === "chat_only") && (
             <div className={cx("mb-2.5 flex flex-col gap-2", docked && "mx-auto w-full composing px-4 sm:px-7")}>
-              {failure ? <FailureCard failure={failure} onClose={() => { setFailure(null); setFailedOut(null); }} onHelp={gate.help} onConfirm={gate.confirm} onRetry={retryFailedStart} retrying={retryingFailure} /> : <ReadinessCard gate={gate} />}
+              {failure ? <FailureCard failure={failure} onClose={() => { setFailure(null); setFailedOut(null); }} onHelp={gate.help} onConfirm={gate.confirm} onRetry={failedOut ? retryFailedStart : undefined} retrying={retryingFailure} /> : <ReadinessCard gate={gate} />}
               <ChatOnlyNote gate={gate} />
             </div>
           )}
