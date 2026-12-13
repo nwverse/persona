@@ -21,9 +21,14 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
+func briefingCompiled() bool {
+	_, compiled := builtinext.LookupProgram(briefingadapt.ID)
+	return compiled
+}
+
 func needsBriefingModule(t testing.TB) {
 	t.Helper()
-	if _, ok := builtinext.LookupProgram(briefingadapt.ID); !ok {
+	if !briefingCompiled() {
 		t.Skip("briefing is outside this build")
 	}
 }
@@ -38,7 +43,7 @@ func testBriefing(context.Context) briefingadapt.Call {
 }
 
 func TestBuildWithoutBriefingLoadsNone(t *testing.T) {
-	if _, ok := builtinext.LookupProgram(briefingadapt.ID); ok {
+	if briefingCompiled() {
 		t.Skip("briefing is compiled in")
 	}
 	assertBriefingAbsent(t, newTestService(t, newFakeHub().withMachine()))
