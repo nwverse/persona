@@ -33,6 +33,7 @@ function mount(kind = 'conversation', locale = 'en_US') {
     scope: () => 'owner', connectionGeneration: () => 9, owns: (gen, key) => gen === 9 && key === 'owner'};
   sheet.sessionRow = {kind, machine: 'test', session: 'chat', manager: 'owner'};
   sheet.mounted = true;
+  sheet.sameDestination = sheet.captureDestination();
   sheet.catalog = catalog('Today');
   sheet.phase = 'form';
   return {sheet, strings, repo, calls};
@@ -146,6 +147,7 @@ test('a late catalog page or edit detail from a previous manager cannot change t
   late.resolve({...raw('other', 'Other'), snapshot_id: 'snap', snapshot_version: 'v'});
   await more;
   assert.deepEqual(sheet.catalog.messages.map(m => m.message_id), ['catalog']);
+  sheet.sessionRow.manager = 'owner';
   const oldDetail = Promise.withResolvers();
   repo.reply = () => oldDetail.promise;
   await sheet.openEditShare(target());

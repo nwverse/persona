@@ -11,7 +11,7 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 @ComponentV2
 export struct SharingAddress {
   @Require @Param model: ClientModel;
-  @Param initial?: SharingSite;
+  @Param initial: SharingSite | undefined = undefined;
   @Param active: boolean = true;
   @Param disabled: boolean = false;
   @Event onSaved: () => void = () => {};
@@ -93,8 +93,8 @@ export struct SharingAddress {
     Column({ space: Tokens.spaceS }) {
       if (!this.initial) {
         Text(tr('sharing_address_intro'))
-          .minFontScale(Tokens.typeMinScale('body')).maxFontScale(Tokens.typeMaxScale('body'))
-          .fontSize(Tokens.typeSize('body',this.env.isCompactSlab)).fontColor(Colors.ink)
+          .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontSize(Tokens.typeSize('bodyUi',this.env.isCompactSlab)).fontColor(Colors.ink)
       }
       if (this.site?.canEdit) {
         TextInput({ text: this.address, placeholder: tr('sharing_address_example') })

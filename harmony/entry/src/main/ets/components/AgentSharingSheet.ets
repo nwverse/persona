@@ -142,6 +142,7 @@ export struct AgentSharingSheet {
   private openAtPrefs: preferences.Preferences | undefined = undefined;
   private readonly previewScroller: Scroller = new Scroller();
   private mounted: boolean = false;
+  private sameDestination: () => boolean = (): boolean => false;
   private reqSeq: number = 0;
   private previewSeq: number = 0;
 
@@ -180,12 +181,14 @@ export struct AgentSharingSheet {
   }
 
   aboutToAppear(): void {
+    this.sameDestination = this.captureDestination();
     this.mounted = true;
     void this.initAndLoad();
   }
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.sameDestination = (): boolean => false;
     this.reqSeq++;
     this.previewSheetOpen = false;
     this.shares = [];
@@ -232,23 +235,28 @@ export struct AgentSharingSheet {
     }
   }
 
-  private shareReadGuard(): () => boolean {
+  // A newly selected owner can have a conversation with the very same key.
+  // Bind displayed links and subsequent actions to the original destination.
+  private captureDestination(): () => boolean {
     const owner = this.model;
-    const seq = this.reqSeq;
     const gen = owner.connectionGeneration();
     const scope = owner.scope();
     const kind = this.targetKind();
     const machine = this.machineId();
     const session = this.sessionId();
     const manager = this.resolvedManager();
-    return (): boolean => this.mounted && this.reqSeq === seq && this.model === owner && this.inScope() &&
-      owner.owns(gen, scope) && this.targetKind() === kind && this.machineId() === machine &&
-      this.sessionId() === session && this.resolvedManager() === manager;
+    return (): boolean => this.model === owner && owner.owns(gen, scope) && this.targetKind() === kind &&
+      this.machineId() === machine && this.sessionId() === session && this.resolvedManager() === manager;
+  }
+
+  private shareReadGuard(): () => boolean {
+    const seq = this.reqSeq;
+    return (): boolean => this.reqSeq === seq && this.inScope();
   }
 
   private inScope(): boolean {
     const row = this.sessionRow, owner = this.model;
-    return owner.connected && !owner.demo && owner.viewerRole === 'full' && !!this.resolvedManager() &&
+    return this.mounted && this.sameDestination() && owner.connected && !owner.demo && owner.viewerRole === 'full' && !!this.resolvedManager() &&
       (!row.group || row.group === owner.profile.id) && (!owner.selected || owner.selected.key() === row.key());
   }
 
@@ -1227,7 +1235,8 @@ export struct AgentSharingSheet {
     .alignItems(HorizontalAlign.Start)
   }
 
-  @Monitor('model', 'model.profile', 'model.connected', 'model.viewerRole', 'model.selected', 'sessionRow')
+  @Monitor('model', 'model.profile', 'model.connected', 'model.viewerRole', 'model.selected',
+    'model.rosterDefaultId', 'model.machines', 'model.managers', 'sessionRow')
   shareContextChanged(): void {
     if (!this.mounted) return;
     if (!this.inScope()) {
@@ -1626,8 +1635,8 @@ export struct AgentSharingSheet {
                 }.width('100%')
                 if (m.text && m.role === 'user') {
                   Text(m.text).width('100%').fontColor(Colors.ink)
-                    .minFontScale(Tokens.typeMinScale('body')).maxFontScale(Tokens.typeMaxScale('body'))
-                    .fontSize(Tokens.typeSize('body', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                    .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
                     .copyOption(CopyOptions.LocalDevice)
                 } else if (m.text) {
                   MarkdownText({
