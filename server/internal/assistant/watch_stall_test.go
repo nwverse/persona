@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,7 +17,7 @@ import (
 func seedWatchPark(t *testing.T, s *Service, obsAt time.Time, hash string, w parkWatch) (string, time.Time) {
 	t.Helper()
 	ctx := context.Background()
-	todo, err := s.createTodo(ctx, "Dorado replay watch", "wait for replay", "conv1", "")
+	todo, err := s.createTodo(ctx, "CI replay watch", "wait for replay", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,14 +38,14 @@ func seedWatchPark(t *testing.T, s *Service, obsAt time.Time, hash string, w par
 		w.Machine = "box"
 	}
 	if w.Command == "" {
-		w.Command = "dorado status"
+		w.Command = "ci-job status"
 	}
 	_, _, err = s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 		v.State = reviewParked
 		v.Reviews = append(v.Reviews, TaskReview{
-			At: parkAt, Verdict: reviewParked, Reason: "Wait for Dorado replays",
+			At: parkAt, Verdict: reviewParked, Reason: "Wait for CI replays",
 			Until: obsAt.Add(12 * time.Hour), WaitingOn: parkExternalEvent,
-			Evidence:         &ParkEvidence{Kind: "watch", Target: "dorado", Wake: "done", NextActor: nextActorExternal, Watch: &w},
+			Evidence:         &ParkEvidence{Kind: "watch", Target: "ci-replay", Wake: "done", NextActor: nextActorExternal, Watch: &w},
 			WatchObservation: &obs,
 		})
 		return true
@@ -224,5 +225,67 @@ func TestWatchStallChangedReadingStartsNewStretch(t *testing.T) {
 	}
 	if got := s.stuckWatch(ctx, now.Add(time.Minute), nil); len(watchStallSignals(got)) != 0 {
 		t.Fatalf("fresh reading stalled immediately: %+v", got)
+	}
+}
+
+// When a watch omits per-watch bounds, the configured settings defaults drive detection: a custom
+// 30-minute max wait fires at 31 minutes, while the built-in 4h default would not.
+func TestWatchStallSettingDefaultsDriveDetection(t *testing.T) {
+	s, _ := newQuietService(t)
+	stopSupervisionTimers(s)
+	setSettings(t, s, func(v *Settings) {
+		v.Main = "conv1"
+		v.WatchMaxWaitMinutes = intPtr(30)
+		v.WatchStallAfterMinutes = intPtr(0) // isolate the max-wait rule
+	})
+	now := time.Now().UTC()
+	id, parkAt := seedWatchPark(t, s, now.Add(-2*time.Hour), "33333333333333333333333333333333", parkWatch{})
+	ctx := t.Context()
+	// Before the configured 30m bound: no case.
+	if got := s.stuckWatch(ctx, parkAt.Add(29*time.Minute), nil); len(watchStallSignals(got)) != 0 {
+		t.Fatalf("setting default fired early: %+v", got)
+	}
+	// Past it: the setting value is the effective bound.
+	got := s.stuckWatch(ctx, parkAt.Add(31*time.Minute), nil)
+	var wake *superviseSignal
+	for i := range got {
+		if got[i].Todo == id && got[i].Kind == sigStuck {
+			wake = &got[i]
+		}
+	}
+	if wake == nil {
+		t.Fatalf("setting-driven max-wait wake missing: %+v", got)
+	}
+	if wake.Key[:len(supervisequeue.StuckWatchMaxWait)] != supervisequeue.StuckWatchMaxWait {
+		t.Fatalf("key = %q, want %s", wake.Key, supervisequeue.StuckWatchMaxWait)
+	}
+}
+
+// A per-watch value wins over the configured default: settings say 30 minutes but the watch asks for
+// 2 hours, so at 31 minutes nothing fires; at 2h01m the watch's own bound fires.
+func TestWatchStallPerWatchOverridesSettingDefault(t *testing.T) {
+	s, _ := newQuietService(t)
+	stopSupervisionTimers(s)
+	setSettings(t, s, func(v *Settings) {
+		v.Main = "conv1"
+		v.WatchMaxWaitMinutes = intPtr(30)
+		v.WatchStallAfterMinutes = intPtr(0)
+	})
+	now := time.Now().UTC()
+	id, parkAt := seedWatchPark(t, s, now.Add(-3*time.Hour), "44444444444444444444444444444444",
+		parkWatch{MaxWaitS: 2 * 3600})
+	ctx := t.Context()
+	if got := s.stuckWatch(ctx, parkAt.Add(31*time.Minute), nil); len(watchStallSignals(got)) != 0 {
+		t.Fatalf("per-watch bound did not override the 30m setting: %+v", got)
+	}
+	got := s.stuckWatch(ctx, parkAt.Add(2*time.Hour+time.Minute), nil)
+	var wake *superviseSignal
+	for i := range got {
+		if got[i].Todo == id && got[i].Kind == sigStuck {
+			wake = &got[i]
+		}
+	}
+	if wake == nil {
+		t.Fatalf("per-watch max-wait wake missing: %+v", got)
 	}
 }
