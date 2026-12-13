@@ -40,6 +40,8 @@ func (s core) FeishuAction(ctx context.Context, p FeishuAction) (*botcard.CardRe
 func (s core) botCardAction(ctx context.Context, a *botcard.CardAction, action string) *botcard.CardResponse {
 	l := s.botLang(ctx)
 	switch a.Str("a") {
+	case "card_reply":
+		return s.renderedReplyAction(ctx, a)
 	case "nop": // backwards-compatibility for legacy already-sent cards whose "_open" overflow callback maps to nop
 		return nil
 	case "ix":
