@@ -13,6 +13,7 @@ import {
   SURFACE_STYLES, TEXT_SIZES, useAccentChoice, useGlassTranslucency, usePersonaAccent, useSurfaceStyle, useTextSize,
   type AccentChoice, type Pair, type SurfaceStyle, type TextSize,
   TRAY_HEIGHTS, setTrayHeight, useTrayHeight, type TrayHeight,
+  CHAT_WIDTHS, setChatWidth, useChatWidth, type ChatWidth,
 } from "../../ui/look";
 import { saveDisplayEdits, useDisplayLayout, useRecentChatsSetting, useTopicsBarSetting, visibilityEdit } from "../display-placement-edits";
 import { NAV_SIDEBAR_USAGE, projectSidebarFooter, SIDEBAR_FOOTER_REGION } from "../sidebar-placements";
@@ -46,7 +47,7 @@ import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { Slider } from "../../ui/Slider";
-import { AgentIconPreview, PhoneNavPreviews, SidebarConversationTreePreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
+import { AgentIconPreview, ChatWidthPreview, PhoneNavPreviews, SidebarConversationTreePreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
 import { CompactRowHints, Row, settingsFieldClass, Switch } from "./SettingsParts";
 import { FONT_FALLBACKS, FONT_PRESETS, FONT_SERIF, fontFamily, quoteFont, setBrowserFonts, useFontSettings, validFontFamily, type FontChoice, type FontKind, type FontPreference } from "../../ui/font-preference";
 import { useFontAvailability } from "../../ui/font-availability";
@@ -125,6 +126,20 @@ export function TextSizeRow() {
     <Row label={t("ui-look.text_size")} hint={t("ui-look.text_size_hint")} wrapHint anchor="text-size">
       <Segmented<TextSize> label={t("ui-look.text_size")} value={size} options={TEXT_SIZES.map((v) => ({ v, label: t(`ui-look.${v}`) }))} onChange={setTextSize} />
     </Row>
+  );
+}
+
+/** "Chat width": how wide a conversation and its message box read on a computer (ui/look.ts, styles.css). */
+export function ChatWidthRow() {
+  const width = useChatWidth();
+  const label = t("ui-look.chat_width");
+  return (
+    <CompactRowHints.Provider value={false}>
+      <Row label={label} hint={t("ui-look.chat_width_hint")} wrapHint wrapLabel stackOnNarrow anchor="chat-width">
+        <Segmented<ChatWidth> label={label} value={width} options={CHAT_WIDTHS.map((v) => ({ v, label: t(`ui-look.chat_width_${v}`) }))} onChange={setChatWidth} />
+      </Row>
+      <ChatWidthPreview value={width} />
+    </CompactRowHints.Provider>
   );
 }
 

@@ -90,6 +90,29 @@ export function accentCSS(choice: AccentChoice, persona: Pair | null, extension 
   return rules.join("\n");
 }
 
+// ── Chat width ────────────────────────────────────────────
+
+/** How wide a conversation reads on a computer: "focus" narrows it, "comfort" is the default, "wide" broadens it. */
+export const CHAT_WIDTHS = ["focus", "comfort", "wide"] as const;
+export type ChatWidth = (typeof CHAT_WIDTHS)[number];
+export const CHAT_WIDTH_KEY = "persona.chat-width";
+
+export function chatWidth(): ChatWidth {
+  const value = read(CHAT_WIDTH_KEY);
+  return value === "focus" || value === "wide" ? value : "comfort";
+}
+
+export function setChatWidth(width: ChatWidth) {
+  write(CHAT_WIDTH_KEY, width === "comfort" ? null : width);
+  applyLook();
+  notify();
+}
+
+/** The next preset in the row, for the chat header's one-press toggle: focus → comfort → wide → focus. */
+export function cycleChatWidth() {
+  setChatWidth(CHAT_WIDTHS[(CHAT_WIDTHS.indexOf(chatWidth()) + 1) % CHAT_WIDTHS.length]);
+}
+
 // ── Text size ─────────────────────────────────────────────
 
 /** "Small" / "Standard" / "Large": every font size in the page times --text-scale (styles.css, vite.config.ts's textScale). */
@@ -242,6 +265,9 @@ export function applyLook(doc: Document = document) {
   const size = textSize();
   if (size === "standard") delete root.dataset.textSize;
   else root.dataset.textSize = size;
+  const width = chatWidth();
+  if (width === "comfort") delete root.dataset.chatWidth;
+  else root.dataset.chatWidth = width;
   root.style.setProperty("--assistant-dock-ratio", String(Number(trayHeight()) / 100));
   const style = surfaceStyle();
   if (style === "default") {
@@ -272,7 +298,7 @@ export function applyLook(doc: Document = document) {
 // (views/theme.ts), and its Settings show the choice it shows.
 if (typeof window !== "undefined")
   addEventListener("storage", (e) => {
-    if (e.key !== null && e.key !== ACCENT_KEY && e.key !== PERSONA_ACCENT_KEY && e.key !== TEXT_SIZE_KEY && e.key !== SURFACE_STYLE_KEY && e.key !== GLASS_TRANSLUCENCY_KEY && e.key !== UI_PRESET_KEY && e.key !== TRAY_HEIGHT_KEY) return;
+    if (e.key !== null && e.key !== ACCENT_KEY && e.key !== PERSONA_ACCENT_KEY && e.key !== TEXT_SIZE_KEY && e.key !== SURFACE_STYLE_KEY && e.key !== GLASS_TRANSLUCENCY_KEY && e.key !== UI_PRESET_KEY && e.key !== TRAY_HEIGHT_KEY && e.key !== CHAT_WIDTH_KEY) return;
     applyLook();
     notify();
   });
@@ -320,6 +346,7 @@ export function setUiPreset(id: UiPreset) {
 
 export const useAccentChoice = () => useSyncExternalStore(subscribe, accentChoice);
 export const useTextSize = () => useSyncExternalStore(subscribe, textSize);
+export const useChatWidth = () => useSyncExternalStore(subscribe, chatWidth);
 export const useTrayHeight = () => useSyncExternalStore(subscribe, trayHeight);
 
 export function setTrayHeight(height: TrayHeight) {
