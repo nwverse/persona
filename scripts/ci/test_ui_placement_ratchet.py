@@ -597,9 +597,10 @@ class InventoryTests(unittest.TestCase):
         actual = dict(parity.server_scopes(catalog_sources(ROOT)))
         self.assertEqual(actual, expected)
         triples = {(scope.split(":")[0], *pair) for scope, pairs in actual.items() for pair in pairs}
+        self.assertIn(("web", "core/conversation.header", "core/conversation.chat-width"), triples)
         self.assertEqual(len({region for _, region, _ in triples}), 35)
-        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 279)
-        self.assertEqual(len(triples), 578)
+        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 280)
+        self.assertEqual(len(triples), 579)
 
     def test_split_helpers_resolve_only_public_buckets_and_local_defaults(self):
         monolith = {CATALOG + "recommendation.go": '''
