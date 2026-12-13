@@ -452,8 +452,17 @@ test('the same read-only option well follows each answer row and owns only its d
   assert.match(well, /accessibleLabel: .*this\.label/);
   assert.doesNotMatch(well, /MarkdownText|\.onClick\(|onPick|submit\(|onLink|\.onTouch\(/);
   const form = component('InteractionDecisionForm');
-  assert.match(form, /this\.questionChoice\(field, choice\)\s*this\.optionPreview\(field, choice, index\)/);
-  assert.match(form, /\.id\('interaction.question.'\+field.key\+'.'\+choice.label\)\s*this\.optionPreview\(field, choice, i\)/);
+  assert.match(form, /this\.questionChoice\(field, choice\)\s*this\.optionPreview\(questionIndex, choice, index\)/);
+  assert.match(form, /\.id\('interaction.question.'\+field.key\+'.'\+choice.label\)\s*this\.optionPreview\(this.questionPage, choice, i\)/);
   assert.match(component('BeautifulUI'), /onPick: .*\n\s*}\)\s*if \(choice.preview\) \{\s*QuestionOptionPreview/);
   assert.match(component('DelegateViews'), /\.id\('delegate.reanswer.opt.'.*\n\s*if \(opt.preview\) \{\s*QuestionOptionPreview/);
+});
+
+test('a new snapshot or question remounts value-bound builders, even when all labels match', () => {
+  const read = name => readFileSync(new URL('../entry/src/main/ets/components/' + name + '.ets', import.meta.url), 'utf8');
+  const form = read('InteractionDecisionForm');
+  const stepper = read('BeautifulUI');
+  assert.doesNotMatch(form, /this\.request\.fields\.indexOf\(field\)/);
+  assert.match(form, /ForEach\(this\.request\.fields\.slice\(this\.questionPage, this\.questionPage \+ 1\)[^]*?String\(this\.questionVersion\) \+ '\.' \+ String\(this\.questionPage\)/);
+  assert.match(stepper, /ForEach\(\[this\.activeQuestion!\][^]*?this\.questionBody\(question\)[^]*?this\.identity \+ '\.' \+ String\(this\.stepIndex\)/);
 });

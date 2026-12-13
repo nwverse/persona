@@ -547,10 +547,10 @@ export struct InteractionDecisionForm {
     this.formValues = interactionElicitationDefaults(this.request);
     const choices: Record<string, InteractionChoice[]> = {};
     if (this.request.kind === 'question') {
-      this.questionVersion++;
       this.request.fields.forEach((field: DecisionField) => choices[field.key] = interactionQuestionOptions(this.request, field.key));
     }
     this.questionOptions = choices;
+    this.questionVersion++;
     void this.refreshApprovalExplanation();
   }
 
@@ -1314,16 +1314,16 @@ export struct InteractionDecisionForm {
     }
   }
 
-  @Builder optionPreview(field: DecisionField, choice: InteractionChoice, index: number) {
+  @Builder optionPreview(questionIndex: number, choice: InteractionChoice, index: number) {
     if (choice.preview) {
       QuestionOptionPreview({
         preview: choice.preview, label: choice.label,
-        identity: 'interaction.question.preview.' + String(this.request.fields.indexOf(field)) + '.' + String(index)
+        identity: 'interaction.question.preview.' + String(questionIndex) + '.' + String(index)
       })
     }
   }
 
-  @Builder questionField(field: DecisionField) {
+  @Builder questionField(field: DecisionField, questionIndex: number) {
     Column({ space: Tokens.gap }) {
       if (this.questionPresentation.format === 'markdown') {
         this.questionMarkdownTitle(field)
@@ -1333,8 +1333,8 @@ export struct InteractionDecisionForm {
       this.questionBodyPreview(field)
       ForEach(this.questionChoices(field), (choice: InteractionChoice, index: number) => {
         this.questionChoice(field, choice)
-        this.optionPreview(field, choice, index)
-      }, (_choice: InteractionChoice, index: number) => String(this.questionVersion) + '.' + String(index))
+        this.optionPreview(questionIndex, choice, index)
+      }, (_choice: InteractionChoice, index: number) => String(index))
       if (this.cardActions().writeOther) {
         TextInput({ text: this.textValues[field.key + ':other'] || '', placeholder: tr('other') })
           .width('100%').constraintSize({ minHeight: Tokens.touch }).fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
@@ -1709,7 +1709,9 @@ export struct InteractionDecisionForm {
       }
 
       if (!this.hasTwoOptionSessionReview() && this.request.fields.length > 0) {
-        ForEach(this.request.fields, (field: DecisionField) => this.questionField(field), (field: DecisionField) => String(this.questionVersion) + ':' + field.key)
+        ForEach(this.request.fields, (field: DecisionField, index: number) => {
+          this.questionField(field, index)
+        }, (field: DecisionField) => String(this.questionVersion) + ':' + field.key)
       }
     }.width('100%').alignItems(HorizontalAlign.Start).id('interaction.session_review.card')
   }
@@ -1768,7 +1770,7 @@ export struct InteractionDecisionForm {
 
   private beautifulStepperQuestions(): ApprovalStepperQuestion[] {
     const canWriteOther = !!this.cardActions().writeOther;
-    const cacheKey = this.request.id + '|' + this.request.raw + '|' + String(canWriteOther);
+    const cacheKey = this.request.id + '|' + this.request.raw + '|' + String(canWriteOther) + '|' + String(this.questionVersion);
     if (this.cachedStepperKey === cacheKey && this.cachedStepperQuestions.length > 0) {
       return this.cachedStepperQuestions;
     }
@@ -1923,7 +1925,9 @@ export struct InteractionDecisionForm {
         this.beautifulQuestionStepper(!this.agentCard && !this.docked && this.heightLimit === 0)
       } else {
         DelegateNotes({ request: this.request, onLink: (address: string) => this.openDeliverableLink(address) })
-        ForEach(this.request.fields, (field: DecisionField) => this.questionField(field), (field: DecisionField) => String(this.questionVersion) + ':' + field.key)
+        ForEach(this.request.fields, (field: DecisionField, index: number) => {
+          this.questionField(field, index)
+        }, (field: DecisionField) => String(this.questionVersion) + ':' + field.key)
       }
     } else if (this.request.kind === 'plan') {
       DelegateNotes({ request: this.request, onLink: (address: string) => this.openDeliverableLink(address) })
@@ -3158,9 +3162,9 @@ export struct InteractionDecisionForm {
                 this.chooseAgentAnswer(field,choice);
               });
             }).id('interaction.question.'+field.key+'.'+choice.label)
-          this.optionPreview(field, choice, i)
+          this.optionPreview(this.questionPage, choice, i)
           Divider().color(Colors.divider).strokeWidth(0.5).margin({left:52})
-        }, (_choice: InteractionChoice, i: number) => String(this.questionVersion) + '.' + String(this.questionPage) + '.' + String(i))
+        }, (_choice: InteractionChoice, i: number) => String(i))
         if (this.cardActions().writeOther) {
           if (!this.questionChoices(field).length || this.otherQuestion===field.key || this.textValues[field.key+':other']) {
             TextInput({text:this.textValues[field.key+':other'] || '',placeholder:tr('decision_other_choice')})
@@ -3303,7 +3307,9 @@ export struct InteractionDecisionForm {
                 .fontColor(Colors.secondary).width('100%')
             },(field:DecisionField) => field.key)
           }.width('100%').alignItems(HorizontalAlign.Start)
-          else this.agentQuestion(this.request.fields[this.questionPage])
+          else ForEach(this.request.fields.slice(this.questionPage, this.questionPage + 1), (field: DecisionField) => {
+            this.agentQuestion(field)
+          }, (_field: DecisionField) => String(this.questionVersion) + '.' + String(this.questionPage))
         }.width('100%').alignItems(HorizontalAlign.Start)
       }
     } else this.formBody()

@@ -1022,7 +1022,7 @@ export struct BeautifulApprovalCard {
               })
             }
           },
-          (choice: ApprovalStepperChoice, index: number) => this.identity + ':' + question.key + ':' + String(index) + ':' + choice.key
+          (choice: ApprovalStepperChoice, index: number) => String(index) + ':' + choice.key
         )
 
         if (question.allowsCustom) {
@@ -1205,7 +1205,10 @@ export struct BeautifulApprovalCard {
   build() {
     if (this.activeQuestion) {
       Column({ space: Tokens.spaceM }) {
-        this.questionBody(this.activeQuestion!)
+        // ArkUI passes the builder's question by value. Replace that binding on a new card or page.
+        ForEach([this.activeQuestion!], (question: ApprovalStepperQuestion) => {
+          this.questionBody(question)
+        }, (_question: ApprovalStepperQuestion) => this.identity + '.' + String(this.stepIndex))
         Divider().color(Colors.beautifulCardRing).strokeWidth(0.5)
         this.footerBar()
       }
