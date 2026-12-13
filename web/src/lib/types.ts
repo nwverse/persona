@@ -1595,6 +1595,10 @@ export interface AssistantInfo extends TodoReadMetadata {
   timeline_highlights?: boolean;
   /** Experimental collaboration roles and compact handoffs (#26447); off by default and absent from older managers. */
   collaboration_roles?: boolean;
+  /** Covered-by task relation (#31238); off by default and absent from older hubs. */
+  covered_by_task?: boolean;
+  /** Covered-by task relation (#31238); off by default and absent from older hubs. */
+  covered_by_task?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
   /** null until saved, absent on managers without this UI lab. */
@@ -1613,6 +1617,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   readable_work_rows?: boolean;
   /** Absent on older hubs, null until a shared choice is saved. */
   task_detail_tabs?: boolean | null;
+  rpg_role_icons?: boolean | null;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];
