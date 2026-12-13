@@ -709,8 +709,8 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	}
 	if !req.ReportOnly {
 		switch in.HookEventName {
-		case "UserPromptSubmit", "Stop", "SessionStart":
-			n.receipts.End(in.SessionID)
+		case "Stop", "SessionStart":
+			n.receipts.Boundary(in.HookEventName, in.SessionID, in.AgentID, req.Resume)
 		case "PostToolUse", "PostToolUseFailure":
 			if in.ToolName == askTool && in.HookEventName == "PostToolUse" {
 				n.questions.complete(in, time.Now())

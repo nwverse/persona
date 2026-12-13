@@ -232,6 +232,9 @@ func TestLegacyPlanReceiptExactMatch(t *testing.T) {
 }
 
 func TestDeliveryConfirmation(t *testing.T) {
+	if got := ForCard(proto.Interaction{Kind: proto.IxQuestion, ID: "first"}, "Answered"); got != "[question #first] Answered" {
+		t.Fatal(got)
+	}
 	retry := func() error { t.Fatal("unexpected replay"); return nil }
 	for _, marker := range []string{"yes", "unknown", "none"} {
 		err := &rpc.Error{Code: "late_error", Data: json.RawMessage(`{"delivered":"` + marker + `"}`)}
@@ -269,6 +272,9 @@ func TestDeliveryEchoAfterRelease(t *testing.T) {
 						t.Fatal("invalid echo probe")
 					}
 					probes++
+					if tc == "queued" && probes == 1 {
+						return errors.New("temporary connection failure")
+					}
 					out.(*proto.SessionEchoStatus).State = proto.EchoSeen
 					return nil
 				}
@@ -281,7 +287,7 @@ func TestDeliveryEchoAfterRelease(t *testing.T) {
 				}
 				return "unknown"
 			})
-			if !sent || err != nil || (probes == 0) != (tc == "completed") {
+			if !sent || err != nil || tc == "queued" && probes != 2 || (probes == 0) != (tc == "completed") {
 				t.Fatalf("sent=%v probes=%d err=%v", sent, probes, err)
 			}
 		})

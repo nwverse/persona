@@ -380,7 +380,8 @@ func Approval(lang i18n.Lang, plan bool, actor string, allow bool, reason, sanit
 
 // ForCard labels the decision without copying tool arguments, answers or plan contents.
 func ForCard(ix proto.Interaction, msg string) string {
-	return fmt.Sprintf("[%s %s #%s] %s", ix.Kind, strings.Join(strings.Fields(ix.ToolName), " "), ix.ID, msg)
+	label := strings.Join(append([]string{ix.Kind}, strings.Fields(ix.ToolName)...), " ")
+	return fmt.Sprintf("[%s #%s] %s", label, ix.ID, msg)
 }
 
 // Confirm accepts explicit delivery even when a later stage failed. Only retry a
@@ -445,7 +446,7 @@ func Deliver(ctx context.Context, ix proto.Interaction, msg string, resolve func
 		}
 		var receipt proto.SessionEchoStatus
 		if err := call(probe, ix.MachineID, proto.MethodSessionEchoStatus, params, &receipt); err != nil {
-			return false, nil
+			continue
 		}
 		if receipt.State == proto.EchoSeen {
 			return true, nil

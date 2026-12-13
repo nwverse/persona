@@ -8,11 +8,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func decisionMessage(t *testing.T, out any) string {
-	t.Helper()
-	return out.(map[string]any)["hookSpecificOutput"].(map[string]any)["decision"].(map[string]any)["message"].(string)
-}
-
 // Current managers supply a complete receipt. Only legacy replies use the phone prefix.
 func TestPlanDenialUsesHubActorReceipt(t *testing.T) {
 	for _, tc := range []struct{ actor, receipt, feedback string }{
@@ -29,7 +24,7 @@ func TestPlanDenialUsesHubActorReceipt(t *testing.T) {
 			return proto.Resolution{Approve: new(false), AnsweredBy: tc.actor, Feedback: tc.feedback, ReceiptMessage: tc.receipt}
 		}
 		out, _ := runPermissionHook(t, n, hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession, PermissionMode: "plan", ToolName: "ExitPlanMode", ToolInput: json.RawMessage(`{"plan":"Check"}`)})
-		msg := decisionMessage(t, out)
+		msg := out.(map[string]any)["hookSpecificOutput"].(map[string]any)["decision"].(map[string]any)["message"].(string)
 		if tc.receipt != "" && msg != tc.receipt || tc.receipt == "" && (!strings.Contains(msg, "用户在手机上打回了这个计划") || !strings.Contains(msg, "修改意见：add tests first")) {
 			t.Fatalf("unexpected denial for %+v: %q", tc, msg)
 		}
@@ -55,6 +50,7 @@ func TestDelegatedResultContext(t *testing.T) {
 		return r
 	}
 	for _, tc := range []struct{ tool, input string }{
+		{"ExitPlanMode", `{}`},
 		{"ExitPlanMode", `{"plan":"Check"}`},
 		{"Bash", `{"command":"echo first"}`},
 		{"Bash", `{"command":"echo second"}`},
@@ -63,7 +59,23 @@ func TestDelegatedResultContext(t *testing.T) {
 		in := hookInput{SessionID: decidedSession, HookEventName: "PermissionRequest", ToolName: tc.tool, ToolInput: json.RawMessage(tc.input)}
 		want := tc.tool + " " + interactionID(in, tc.input)
 		for _, event := range []string{"PermissionRequest", "PostToolUse"} {
+			if event == "PostToolUse" && tc.tool == "Bash" {
+				for _, boundary := range []struct {
+					event, agent string
+					resume       bool
+				}{
+					{"Stop", "", true}, {"SessionStart", "", true}, {"Stop", "child", false}, {"UserPromptSubmit", "", false},
+				} {
+					raw, _ := json.Marshal(hookInput{SessionID: decidedSession, AgentID: boundary.agent, HookEventName: boundary.event})
+					if _, err := n.handleHook(t.Context(), sockRequest{Input: raw, Resume: boundary.resume}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			in.HookEventName = event
+			if event == "PostToolUse" && tc.tool == "ExitPlanMode" {
+				in.ToolInput = json.RawMessage(`{"plan":"Check","planFilePath":"plan.md"}`)
+			}
 			raw, _ := json.Marshal(in)
 			out, err := n.handleHook(t.Context(), sockRequest{Input: raw, ResultContext: event == "PermissionRequest", Attempt: tc.input})
 			if err != nil || out == nil {

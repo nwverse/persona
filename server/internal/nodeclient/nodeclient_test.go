@@ -339,13 +339,17 @@ func TestDialWithFallbackPrefersPrimaryAndRespectsAway(t *testing.T) {
 }
 
 func TestRunHookNegotiatesResultContext(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "hook")
+	dir, err := os.MkdirTemp("", "hook")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
 	t.Setenv("PERSONA_HOME", dir)
-	listener, err := net.Listen("unix", filepath.Join(dir, "node.sock"))
+	socket := SocketPath()
+	if err := os.MkdirAll(filepath.Dir(socket), 0700); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,5 +386,25 @@ func TestRunHookNegotiatesResultContext(t *testing.T) {
 			t.Error("hook request missing")
 		}
 		cancel()
+	}
+}
+
+func TestResultHooksDialOnce(t *testing.T) {
+	for _, event := range []string{"PostToolUse", "PostToolUseFailure"} {
+		attempts := 0
+		_, err := dialHook(t.Context(), event, Request{}, func(ctx context.Context, _ any) ([]byte, error) {
+			attempts++
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > 2*time.Second {
+				t.Fatal("unbounded result hook")
+			}
+			if attempts > 1 {
+				t.Fatal("retried result hook during restart")
+			}
+			return []byte(`{"retry":true}`), nil
+		})
+		if err != nil || attempts != 1 {
+			t.Fatalf("%s: attempts=%d err=%v", event, attempts, err)
+		}
 	}
 }

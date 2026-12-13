@@ -23,22 +23,6 @@ func TestHookSettingsWindowsNativeArgs(t *testing.T) {
 			if dir != "" {
 				expectedArgs = append(expectedArgs, nodeclient.HomeFlag, dir)
 			}
-			argsFor := func(event string) []string {
-				if event == "PermissionRequest" {
-					return append(expectedArgs, nodeclient.ResultContextFlag)
-				}
-				return expectedArgs
-			}
-			for event, raw := range events {
-				for _, block := range raw.([]any) {
-					for _, rawHook := range block.(map[string]any)["hooks"].([]any) {
-						h := rawHook.(map[string]any)
-						if h["command"] != bin || !slices.Equal(h["args"].([]string), argsFor(event)) {
-							t.Fatalf("%s: not native argv: %v", event, h)
-						}
-					}
-				}
-			}
 			before, _ := json.Marshal(legacy)
 			darwin, _ := json.Marshal(withoutCuaGate(hookSettingsForOS("darwin", bin, dir, assistant)))
 			if string(darwin) != string(before) {
@@ -46,10 +30,14 @@ func TestHookSettingsWindowsNativeArgs(t *testing.T) {
 			}
 			// Only command and args may differ: retain every event, matcher and timeout.
 			for event, raw := range legacy["hooks"].(map[string]any) {
+				args := expectedArgs
+				if event == "PermissionRequest" {
+					args = slices.Concat(expectedArgs, []string{nodeclient.ResultContextFlag})
+				}
 				for _, block := range raw.([]any) {
 					for _, rawHook := range block.(map[string]any)["hooks"].([]any) {
 						h := rawHook.(map[string]any)
-						h["command"], h["args"] = bin, argsFor(event)
+						h["command"], h["args"] = bin, args
 					}
 				}
 			}

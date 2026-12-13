@@ -239,10 +239,7 @@ func runHookRequest(ctx context.Context, input json.RawMessage, pane string, res
 	}
 	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt(), WriteBoundary: writeBoundary, ResultContext: resultContext}
 	req.AgentPID, req.AgentStart = AgentOf(input)
-	// A live node answers by the interaction's expiry; a socket that is there but never answers must not hold Claude.
-	ctx, cancel := context.WithTimeout(ctx, HookTimeout+ResumeWait)
-	defer cancel()
-	line, err := DialResumable(ctx, Dial, req)
+	line, err := dialHook(ctx, cached.HookEventName, req, Dial)
 	if err != nil {
 		if writeBoundary {
 			return writeBoundaryUnavailable(ctx, cached.ToolName)
@@ -263,6 +260,19 @@ func runHookRequest(ctx context.Context, input json.RawMessage, pane string, res
 		return nil
 	}
 	return resp.Output
+}
+
+// Result hooks have no waiter to resume after a restart. Bound the one
+// attempt while allowing the node's one-second event notification to finish.
+func dialHook(ctx context.Context, event string, req Request, dial Dialer) ([]byte, error) {
+	if event == "PostToolUse" || event == "PostToolUseFailure" {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return dial(ctx, req)
+	}
+	ctx, cancel := context.WithTimeout(ctx, HookTimeout+ResumeWait)
+	defer cancel()
+	return DialResumable(ctx, dial, req)
 }
 
 // writeBoundaryUnavailable is the write boundary's refusal of a write tool that no node could check; nil for any

@@ -7,11 +7,14 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+const maxPending = 512
 
 // Queue is local to a node. Its zero value is ready for use. PermissionRequest
 // normally omits tool_use_id, so retain a digest of the original invocation,
@@ -22,9 +25,10 @@ type Queue struct {
 }
 
 type entry struct {
-	session, scope, call, card, text string
-	digest                           [32]byte
-	until                            time.Time
+	session, agent, scope, call, card, text string
+	plan                                    bool
+	digest                                  [32]byte
+	until                                   time.Time
 }
 
 // Save runs only after the card wins and immediately before returning allow.
@@ -35,31 +39,37 @@ func (q *Queue) Save(ix proto.Interaction, r proto.Resolution, scope, key string
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	now := time.Now()
-	q.trim(now, "")
+	q.expire(now)
 	for _, e := range q.pending {
-		if e.session == ix.SessionID && e.card == ix.ID {
+		if e.session == ix.SessionID && e.agent == ix.AgentID && e.card == ix.ID {
 			return
 		}
 	}
-	q.pending = append(q.pending, entry{session: ix.SessionID, scope: scope, call: ix.ToolUseID, card: ix.ID, text: r.ReceiptMessage, digest: sha256.Sum256([]byte(key)), until: now.Add(time.Hour)})
-}
-
-func (q *Queue) trim(now time.Time, session string) {
-	kept := q.pending[:0]
-	for _, e := range q.pending {
-		if e.until.After(now) && e.session != session {
-			kept = append(kept, e)
-		}
+	if len(q.pending) >= maxPending {
+		q.pending = slices.Delete(q.pending, 0, 1)
 	}
-	clear(q.pending[len(kept):])
-	q.pending = kept
+	q.pending = append(q.pending, entry{
+		session: ix.SessionID, agent: ix.AgentID, scope: scope, call: ix.ToolUseID, card: ix.ID, text: r.ReceiptMessage,
+		plan: ix.ToolName == "ExitPlanMode", digest: sha256.Sum256([]byte(key)), until: now.Add(time.Hour),
+	})
 }
 
-// End discards unconsumed decisions at a turn boundary.
-func (q *Queue) End(session string) {
+func (q *Queue) expire(now time.Time) {
+	q.pending = slices.DeleteFunc(q.pending, func(e entry) bool { return !e.until.After(now) })
+}
+
+// Boundary ignores replayed events and queued prompts. Only a fresh main
+// session invalidates all agents. A stop belongs to the agent that emitted it.
+func (q *Queue) Boundary(event, session, agent string, resume bool) {
+	reset := event == "SessionStart" && agent == ""
+	if resume || (!reset && event != "Stop") {
+		return
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.trim(time.Now(), session)
+	q.pending = slices.DeleteFunc(q.pending, func(e entry) bool {
+		return e.session == session && (reset || e.agent == agent)
+	})
 }
 
 // Result returns context next to the result, before the next model request.
@@ -67,13 +77,15 @@ func (q *Queue) End(session string) {
 func (q *Queue) Result(event, scope, call, key string) any {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.trim(time.Now(), "")
+	q.expire(time.Now())
 	digest := sha256.Sum256([]byte(key))
 	for i, e := range q.pending {
-		if e.scope != scope || (e.call != "" && e.call != call) || (e.call == "" && e.digest != digest) {
+		// Claude can add plan text and a file path after approval. Only one
+		// plan can await approval in a session and agent scope at a time.
+		if e.scope != scope || (e.call != "" && e.call != call) || (e.call == "" && !e.plan && e.digest != digest) {
 			continue
 		}
-		q.pending = append(q.pending[:i], q.pending[i+1:]...)
+		q.pending = slices.Delete(q.pending, i, i+1)
 		return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": event, "additionalContext": e.text}}
 	}
 	return nil
@@ -81,9 +93,15 @@ func (q *Queue) Result(event, scope, call, key string) any {
 
 // Input canonicalizes the original arguments for both hook decisions and result matching.
 func Input(raw json.RawMessage, question bool) string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "{}\n"
+	}
 	input := string(raw)
 	var v any
 	if json.Unmarshal(raw, &v) == nil {
+		if v == nil {
+			return "{}\n"
+		}
 		if fields, ok := v.(map[string]any); ok && question {
 			questions, hasQuestions := fields["questions"]
 			clear(fields)
