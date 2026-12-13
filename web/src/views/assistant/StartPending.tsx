@@ -36,7 +36,7 @@ export function StartPending({ sending, mid, still }: { sending: { out: Outgoing
     <div className="relative min-h-0 flex-1 overflow-y-auto" data-start-pending>
       <div className="mx-auto flex w-full reading flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8" style={still ? undefined : { animation: `fade-up ${MOVE_MS}ms ${EASE} ${MOVE_MS / 2}ms both` }}>
         {/* what the conversation page opens with, before and after its transcript comes (ChatView's `opening`) */}
-        <div className="text-center text-[11.5px] text-ink-3">{t("chat-chatview.chat_start")}</div>
+        <div className="text-center text-submeta text-ink-3">{t("chat-chatview.chat_start")}</div>
         <DayLine date={startOfDay(at)} />
         <div className="flex flex-col gap-1.5">
           <UserBubble msg={outboxMessage({ id: "starting", text: sending.out.text, images: sending.out.images, at, state: "sending" })} mid={mid} sid="" sendState="sending" starting />
