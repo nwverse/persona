@@ -161,7 +161,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `cloud_hosts` (version 1) | `cloud.` | `id`, `name` (1–40 characters: what the apps call the provider), `vendor` (a short lowercase id the apps draw as text), `custom_actions?` (at most 8, each id once: `id`, `title` (1–40 characters), `safety` (`read`, `confirm` or `destructive`), `confirm` (the confirmation's sentence, required unless `safety` is `read`)) | Process speaks the protocol; a sandboxed program reaches the vendor's API only through `permissions.network` | A provider for rented computers: the manager lists the instances of the user's accounts (`cloud.instances`, `cloud.instance`), binds a computer to its instance at the user's word, and, after the hub's safety gate passed, asks for an action (`cloud.action`: start, stop, reboot, hard reset, force stop, read the addresses back, snapshot, console, or a declared custom action; the optional `cloud.snapshots`; `schema/extension/cloud.schema.json`). Asked by the manager only, each answer held to the schema and re-checked; see "Cloud hosts" below |
 | `code_intelligence` (version 1) | `code_intel.` | `id` (`^[a-z0-9][a-z0-9_-]{0,63}$`), `name?` (1–80 characters), `capabilities` (at least one, each once: `definition`, `implementation`, `references`, `hover`, `symbols`; `workspace_symbols` and `call_hierarchy` are reserved and not asked yet), `languages?` (Language Server Protocol ids, each once, at most 64) | Process speaks the protocol | Code intelligence for the built-in file viewer: where a name is defined or implemented, where it is used, what it is, and a file's outline (`code_intel.status`, `code_intel.definition`, `code_intel.implementation`, `code_intel.references`, `code_intel.hover`, `code_intel.symbols`; `schema/extension/code_intelligence.schema.json`); see "Code intelligence for the file viewer" below |
 | `track_kinds` (version 1, #14574) | `track_kinds.` | `id`, `title`, `config` (`schema: 1`, the declarative `assistantwire.TrackKindConfig`: template, context, categories, rhythms, attention, supervision, usage, assembly, capture target, channels and sidebar) | Declarative only; the manager validates every field and option | The headless assistant track registry and execution policy. The optional `space-conversations` extension contributes the `space` kind. An extension-provided kind is read-only through the custom-kind API; disabling its provider hides its surface but preserves existing records and conversations. |
-| `web_shells` (version 1, #15396) | — | `id` (`a-z0-9_-`, not `builtin` / `default`), `name` (1–40 characters), `description?` (≤ 200 characters), `dir` (a directory in the package containing `index.html`) | Declarative is enough; every file stays inside `dir` (no symlinks or hidden files, ≤ 512 files, ≤ 8 MiB per file, ≤ 16 MiB total) | Opt-in custom Web/Desktop frontend shells served on the hub origin (**Settings › Advanced › Appearance**, `GET /api/v1/extensions/-/web-shells`), with a guaranteed `?shell=builtin` escape hatch and `/pake/*` fallback to the built-in OPAQUE assets; see "Web shells" below |
+| `web_shells` (version 1, #15396) | — | `id` (`a-z0-9_-`, not `builtin` / `default`), `name` (1–40 characters), `description?` (≤ 200 characters), `dir` (a directory in the package containing `index.html`) | Declarative is enough; every file stays inside `dir` (no symlinks or hidden files, ≤ 512 files, ≤ 8 MiB per file, ≤ 16 MiB total) | Opt-in custom Web/Desktop frontend shells served on the hub origin (**Settings › Appearance**, `GET /api/v1/extensions/-/web-shells`), with a guaranteed `?shell=builtin` escape hatch and `/pake/*` fallback to the built-in OPAQUE assets; see "Web shells" below |
 | `web_surfaces` (version 1, #23336) | — | `id`, `name`, `description?`, `dir` | Declarative is enough. The bundle directory and its contents are link-free | [Read-only Web surfaces](#read-only-web-surfaces) for Settings v2 |
 
 Extension points the hub doesn't know: the extension still installs (it may be written for a newer hub), that item has no effect, and the preview and list show a warning. When adding extension points later (knowledge base sources, link recognition…), add a row to this table.
@@ -6595,6 +6595,58 @@ in place of the voice extension's realtime voice or the phone's own. The built-i
 - **Which one**: an app reads the extensions list's `contributes.speech` and uses a running extension's contribution while its `/info` allows,
   before anything else; any failure falls back to what the app did before.
 
+### Standard speech providers
+
+For authors adding read-aloud or transcription with the owner's service key, use the existing `speech` and/or `transcription`
+points. This is not a voice conversation or a way to request recordings. A consumer calling `transcription.start` still needs
+`transcription`; that permission does not authorize a provider, and `speech.provide` does not authorize a consumer.
+
+Example manifest fragment for a local RPC program with an HTTP socket:
+
+```json
+{
+  "runtime": {"command": "bin/reader", "http": true},
+  "activation_events": ["on_startup"],
+  "permissions": {"hub": ["speech.provide"], "network": ["speech.example.com"]},
+  "contributes": {"speech": [{"id": "read"}], "transcription": [{"id": "listen"}]},
+  "secrets": [{"name": "key", "title": "Service key", "hint": "last4"}],
+  "settings_check": true,
+  "configuration": {
+    "type": "object",
+    "properties": {"read_answers": {"type": "boolean", "default": true}},
+    "x-speech-provider": {"credential": "key", "meeting_transcription": "listen"}
+  }
+}
+```
+
+- `credential` names the one fixed, optional secret, never its value or another installation. This lets the program answer
+  setup and check a proposed key before the first save. Read it from `initialize.secrets` or `settings.check` only. The
+  manager resolves stored references for this installation. It does not put the key in settings, environment variables or
+  the detail response. Do not return credentials in status, UI or audio responses. The host discards provider log lines
+  and replaces a rejected check's message. Without a key, expose setup in `/info`; the host refuses jobs and read-aloud.
+- Request just `speech.provide` and exact network hosts. No `hub_api`, wildcard, address setting, extra permission, node
+  or attached runtime. No hub token is issued. The native program must run sandboxed, even for a trusted package. Turning
+  isolation off blocks startup. Extra owner hosts cannot widen this allowlist. The manager checks live consent, installation,
+  settings revision, active contribution and current process before forwarding; an old process cannot initialize again.
+- Omit `meeting_transcription` unless the owner can select this transcription contribution for meetings. It names a local
+  contribution ID, not an arbitrary extension. The host adds a confirmed `meetings` switch to the device form. Its value
+  comes from Recording settings and is applied only after a successful settings save. Switching it off does not clear a
+  different provider. Neither `meetings` nor the credential name is an ordinary property. Voice, model and reading
+  preferences remain extension settings. The Assistant settings tool cannot change this switch.
+- The Go and TypeScript SDKs generate `SpeechProvider`, `SpeechInfo` and `SpeechSpeakParams`. Use the HTTP paths above
+  for full devices and the manager-only transcription socket described under “Transcription”. The declaration adds no
+  RPC for retrieving secrets or arbitrary recordings, and no new socket permission for Deno source extensions.
+
+**W1-08 handoff (#30994).** Move the existing `volc` manifest, translations and program into a default-off standard registration
+with the same extension ID, contribution IDs, `key`, settings and storage identity. Keep the existing host allowlist. Replace
+only the synthetic `meetings` property with the binding above. Preserve the recording installation pin and test upgrade,
+rollback and official handoff with saved keys. A new named permission requires explicit consent; do not substitute old
+full access or silently grant it. Once the standard registration owns the program, remove `extmgr/volc_extension.go` and
+the special cases in registration, detail, save and Assistant settings. Update setup, integration reads and the separate
+Voice upstream together: keep the existing trusted built-in or verified predecessor check, never trust an ID alone or
+share credentials with arbitrary providers. Remove `builtinext.Volc`, `ProvideVolc` and `VolcSpeech` (seven exports to four).
+The separate Voice recording experience does not move with this contract.
+
 ## Built-in voice extension (`personad voice`)
 
 personad includes a kind = `voice` extension, using a real-time service speaking the **GPT-Live protocol** (code `server/internal/modules/voice`, prompts
@@ -6770,7 +6822,7 @@ App-configured upstreams need no hub restart: changing settings/keys restarts th
 
 - **Packaging & limits**: every file under `dir` must be a regular file inside the package (no symlinks, no hidden path segments, `index.html` required, at most 512 files, 8 MiB per file, and 16 MiB total per web shell). `personad extension pack` bundles every declared `web_shells[].dir`, and `personad extension` previews and installs check these bounds before accepting a package.
 - **Discovery & multi-manager consistency**: enabled contributions are merged across managers in default-first order by `GET /api/v1/extensions/-/web-shells` (also in `extwire.KeptRoutes`), deduplicated by `<extension>/<shell-id>` so every listed entry matches the manager that serves it. `extensions.report` carries only lightweight descriptors and content digests (`WebShellRef`); the hub fetches one shell's static files on demand via `HubWebShellBundle` (`web_shell.bundle`) and caches them in memory by digest, keeping reports well below `bus.MaxMessage`.
-- **Opt-in same-origin activation**: installing a `web_shells` extension never activates it automatically, and cross-site GET `?shell=...` links cannot activate a custom shell. The user opts in explicitly per browser from **Settings › Advanced › Appearance**, clearing built-in Service Worker caches before reload. Over HTTPS the browser stores `__Host-persona_web_shell` (`Secure`, `Path=/`, `SameSite=Lax`, no `Domain`) and the hub ignores unprefixed `persona_web_shell`, preventing a sibling subdomain under the same registrable domain from switching the App to another installed shell via a parent-domain cookie ([architecture.md](../server/architecture.md) ("Browser cookie isolation")). Over plain HTTP (LAN / localhost) it uses `persona_web_shell`. Whenever a request carries more than one cookie with the active shell cookie name, the hub fails closed to the built-in Web UI. Native mobile clients ignore `web_shells`.
+- **Opt-in same-origin activation**: installing a `web_shells` extension never activates it automatically, and cross-site GET `?shell=...` links cannot activate a custom shell. The user opts in explicitly per browser from **Settings › Appearance**, clearing built-in Service Worker caches before reload. Over HTTPS the browser stores `__Host-persona_web_shell` (`Secure`, `Path=/`, `SameSite=Lax`, no `Domain`) and the hub ignores unprefixed `persona_web_shell`, preventing a sibling subdomain under the same registrable domain from switching the App to another installed shell via a parent-domain cookie ([architecture.md](../server/architecture.md) ("Browser cookie isolation")). Over plain HTTP (LAN / localhost) it uses `persona_web_shell`. Whenever a request carries more than one cookie with the active shell cookie name, the hub fails closed to the built-in Web UI. Native mobile clients ignore `web_shells`.
 - **Same-origin API & Service Worker isolation**: when selected, the hub serves the extension's bundle on the hub origin with `X-Persona-Web-Shell`, `Vary: Cookie`, private cache headers, and `<base>` rewriting for reverse-proxy subpaths; `/pake/*` falls back to built-in OPAQUE assets when unbundled. Custom Web Shells cannot register a Hub-origin Service Worker (`Service-Worker: script` returns `404`), and the built-in Service Worker drops its caches and unregisters itself on `X-Persona-Web-Shell` responses.
 - **Guaranteed fallback**: navigating to `?shell=builtin` on any Web UI path (for example `/?shell=builtin`) bypasses the Service Worker, clears both `__Host-persona_web_shell` (`Path=/`) and legacy `persona_web_shell` cookies server-side, sends `Clear-Site-Data: "cache"` (preserving `localStorage` login tokens), and redirects to a strictly same-origin path back to the built-in Web UI. Disabling or uninstalling the active shell extension automatically falls back to the built-in Web UI.
 - **Safe UI recovery.** Open `/?safe_ui=1` to reach the built-in interface when a shell, theme or extension slot prevents normal use. It uses the same shell and cache reset while keeping `safe_ui=1` on the URL. The page skips extension themes and slots, and keeps the saved theme choice for the next normal visit. Theme validation and painting code loads for a saved theme or when the theme picker opens.
