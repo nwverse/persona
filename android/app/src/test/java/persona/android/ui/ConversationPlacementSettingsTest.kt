@@ -42,6 +42,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -92,7 +93,8 @@ import persona.feature.chat.savedPromptDraftOwner
 @Config(application = android.app.Application::class, sdk = [35], qualifiers = "en-w400dp-h1000dp-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ConversationPlacementSettingsTest {
-    @get:Rule val rule = createComposeRule()
+    private val rule = createComposeRule()
+    @get:Rule val host = RuleChain.outerRule(ComponentActivityHostRule()).around(rule)
     private val editor = Editor()
     private val regular = mutableStateOf(false)
     private val appStyle = mutableStateOf(AppStyle.Glass)
