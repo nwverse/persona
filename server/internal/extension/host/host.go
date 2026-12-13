@@ -139,7 +139,8 @@ type Spec struct {
 	// supervising goroutine: return quickly.
 	OnPaused func(RestartHealth)
 
-	Logf func(string, ...any)
+	Logf          func(string, ...any)
+	PrivateOutput bool
 	// Observe, when set, is told what the host sees of the plugin (docs/extensions/extensions.md "Runtime status"): every call, every
 	// run, every line of its log and of the host's own about it.
 	Observe Observer
@@ -476,11 +477,16 @@ func (p *Proc) busyLocked() int64 {
 	return p.busy
 }
 
+// busyParams is host.busy's params (extension.EventBusy): how many sessions the program serves now (0: none).
+type busyParams struct {
+	Sessions *int64 `json:"sessions"`
+}
+
 // reportBusy takes a host.busy from the run of runCtx: the latest count replaces the one before. A report from a run
 // that already ended is dropped (the end cleared the count), and one without a count of zero or more is logged and
 // dropped, keeping the count before it.
 func (p *Proc) reportBusy(runCtx context.Context, params json.RawMessage) {
-	var b extension.BusyParams
+	var b busyParams
 	if err := json.Unmarshal(params, &b); err != nil || b.Sessions == nil || *b.Sessions < 0 {
 		p.note("%s ignored: sessions must be a whole number of zero or more", extension.EventBusy)
 		return
@@ -1367,6 +1373,9 @@ func (p *Proc) initialize(ctx context.Context, s *session) error {
 	defer cancel()
 	var res extension.InitializeResult
 	if err := s.peer.Call(ictx, extension.MInitialize, params, &res); err != nil {
+		if p.spec.PrivateOutput {
+			return ErrNotRunning
+		}
 		var re *rpc.Error
 		if errors.As(err, &re) && re.Code == extension.CodeWrongProtocol {
 			return refused{i18n.Err("extension-status.wrong_protocol", i18n.Args{"err": re.Message})}
@@ -1701,6 +1710,9 @@ func (p *Proc) logLines(r io.ReadCloser) {
 
 // logLine passes on one line of the program's log; dropped means some of it was not kept.
 func (p *Proc) logLine(raw []byte, dropped bool) {
+	if p.spec.PrivateOutput {
+		return
+	}
 	line := strings.TrimSpace(string(raw))
 	if line == "" {
 		return

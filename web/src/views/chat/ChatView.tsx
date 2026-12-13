@@ -1,5 +1,6 @@
 // One conversation: an agent in herdr on one of your computers, or a Persona assistant conversation.
 import { useAssistantIdentity } from "../../lib/assistant-identity";
+import { useRpgRoleIcons, type RpgRole } from "../../ui/RpgRoleIcon";
 import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
 import { defaultManager, LinkManager, useShownManager } from "../../lib/manager-choice";
 import { ReviewSourceContext } from "../../ui/review-source-context";
@@ -72,6 +73,7 @@ import {
 import { Button, copyText, cx, Dialog, IconButton, Loading, Menu, toast, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
 import { Icon } from "../../ui/icons";
+import { subscribe as subscribeLook } from "../../ui/look";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../ui/code-terminal";
 import { useSidebarDerivedNav } from "../../lib/labs";
@@ -111,6 +113,7 @@ import {
   CONVERSATION_ARCHIVE,
   CONVERSATION_ASK_ON_SIDE,
   CONVERSATION_BACKGROUND_ACTIVITY,
+  CONVERSATION_CHAT_WIDTH,
   CONVERSATION_CLEAR,
   CONVERSATION_COMPACT,
   CONVERSATION_COPY_SESSION_ID,
@@ -132,6 +135,7 @@ import {
   CONVERSATION_SHARE,
   CONVERSATION_TASKS,
   CONVERSATION_TERMINAL,
+  chatWidthControl,
   projectConversationHeaderPlacements,
   resolveConversationHeaderPlacements,
   type ChatHeaderOfferedAction,
@@ -4534,7 +4538,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       <div className="relative min-h-0 flex-1">
         <ChatActionsContext.Provider value={actions}>
         <div ref={scrollRef} onScroll={onScroll} data-chat-scroll data-chat-draft-key={draftKey} data-chat-context-window={detached || undefined} className="relative h-full overflow-y-auto [overflow-anchor:none]">
-          <div data-chat-content className="mx-auto flex w-full max-w-[880px] flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
+          <div data-chat-content className="mx-auto flex w-full max-w-(--chat-stream-max) flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
             {sectionScope && skillManager && <Suspense fallback={null}>
               <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} scope={sectionScope} history={live.history} onSection={setAutoFreshSection} />
             </Suspense>}
@@ -4774,7 +4778,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       <div
         data-chat-dock
         // The dock stays in normal flow: the upper box shrinks and scrolls before the composer; neither draws over the chat.
-        className="mx-auto flex min-h-0 max-h-(--dock-max) w-full max-w-[880px] flex-col gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2"
+        className="mx-auto flex min-h-0 max-h-(--dock-max) w-full max-w-(--chat-composer-max) flex-col gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2"
         style={{ "--dock-max": dockMax } as React.CSSProperties}
         onInput={pendingRecap ? dismissRecap : undefined}
         onFocus={onDockFocus}
@@ -5279,6 +5283,16 @@ export const Header = memo(function Header({
   takeoverBusy?: boolean;
 }) {
   const preferTab = useHerdrTabName();
+  const rpgIcons = useRpgRoleIcons();
+  const headerRpgRole: RpgRole | undefined = !rpgIcons
+    ? undefined
+    : assistant && main
+      ? "wizard"
+      : direction
+        ? "wraith"
+        : session && !assistant
+          ? rpgIcons.sessionRpgRole(session)
+          : undefined;
   const primaryTab = session && !assistant && !direction ? sessionDisplayTab(session, preferTab) : "";
   const title = primaryTab || baseTitle;
   const titleDetail = primaryTab && session ? sessionTitleDetail(session, preferTab) : "";
@@ -5717,6 +5731,13 @@ export const Header = memo(function Header({
       onSelect: () => { void BackgroundActivity.preload().then(onActivity, onActivity); },
     });
   }
+  const widthControl = chatWidthControl.useModule(!compactHeaderWidth && Boolean(projectedPlacements?.regular.entries.some(
+    (entry) => entry.id === CONVERSATION_CHAT_WIDTH && entry.visibility !== "hidden",
+  )));
+  const chatWidth = useSyncExternalStore(subscribeLook, () => widthControl?.chatWidth(), () => undefined);
+  if (widthControl && chatWidth) {
+    offeredHeaderActions.push({ id: CONVERSATION_CHAT_WIDTH, ...widthControl.chatWidthAction(chatWidth) });
+  }
   const { toolbar, overflow, overflowIds } = resolveConversationHeaderPlacements(
     logicalWidth,
     offeredHeaderActions,
@@ -5889,7 +5910,13 @@ export const Header = memo(function Header({
         {pinned && !assistant && <span role="img" aria-label={t("chat-chatview.pinned")} title={t("chat-chatview.pinned")} className="mr-1 flex shrink-0 text-ink-3"><Icon name="pin" size={13} /></span>}
         {session?.loop && !assistant && <LoopMark session={session} now={now} onOpen={() => openBackgroundPanel(session.machine_id, session.session_id)} />}
         {session && !assistant && <AgentDeviceMark session={session} machineName={machineName} />}
-        {assistant && !headBesidePage && <span data-chat-face className="mr-1.5 flex shrink-0"><AssistantFace session={session} last={last} /></span>}
+        {rpgIcons && headerRpgRole ? (
+          <span data-chat-role-icon={headerRpgRole} className="mr-1.5 flex shrink-0">
+            <rpgIcons.RpgRoleIcon role={headerRpgRole} size={26} />
+          </span>
+        ) : (
+          assistant && !headBesidePage && <span data-chat-face className="mr-1.5 flex shrink-0"><AssistantFace session={session} last={last} /></span>
+        )}
         {editing && session ? (
           <TitleEditor session={session} title={primaryTab ? session.title || baseTitle : title} onDone={() => setEditing(false)} />
         ) : assistant && main && items.length > 0 ? (

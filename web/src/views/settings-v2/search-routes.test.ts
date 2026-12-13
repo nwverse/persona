@@ -22,7 +22,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["general", { category: "hub" }, ["hubs"]],
   ["general", { category: "safety" }, ["outward-confirmation"]],
   ["appearance", { category: "appearance" }, [
-    "appearance", "theme", "surface-style", "theme-color", "extension-theme", "typography", "text-size", "tray-height", "font",
+    "appearance", "theme", "surface-style", "theme-color", "extension-theme", "typography", "text-size", "chat-width", "chat-composer-width", "tray-height", "font",
     "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "phone-nav", "turn-loading",
     "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
   ]],
@@ -68,6 +68,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ]],
   ["labs", { category: "labs" }, [
     "labs", "health-workspace-lab", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
+    "task-detail-tabs-lab",
     "configuration-assistant-timeline-highlights-timeline_highlights",
     "configuration-assistant-collaboration-roles-collaboration_roles",
     "configuration-assistant-agents-highlights-agents_highlights",

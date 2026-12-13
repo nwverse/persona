@@ -196,7 +196,8 @@ type Registry struct {
 	// SettingsCheck asks an extension that declares settings_check whether its settings and secrets as they would be
 	// after a change work (#5906): an error saves nothing. Called outside the registry's operation, with the values in
 	// plain text, never kept.
-	SettingsCheck func(ctx context.Context, p *Extension, config json.RawMessage, secrets map[string]string) error
+	SettingsCheck        func(ctx context.Context, p *Extension, config json.RawMessage, secrets map[string]string) error
+	MeetingTranscription func(context.Context, *Extension, *bool) (bool, error)
 	// TriageRulesExempt says a package manifest does not need the conventional top-level triage_rules setting even
 	// though it contributes an inbox connector: its inbox role is admitted as a compiled-in connector's official
 	// hand-off successor and the host runs the same inbox admission as for the built-in (#16271, the imessage
@@ -325,6 +326,9 @@ func (r *Registry) addBuiltin(m *Manifest, dir string, enabled bool, translation
 	if err != nil {
 		return err
 	}
+	if err := m.checkSpeechProvider(schema); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.extensions[m.ID] != nil {
@@ -408,6 +412,11 @@ func (r *Registry) Load(ctx context.Context) error {
 			// A pre-existing, unrelated install keeps its own slot. It has no
 			// authority to restore or expose a built-in under its identity.
 			next := r.loadInstalledRow(ctx, row)
+			if _, module := r.moduleHolds[row.ID]; module && cur.Record.standardBuiltin && !row.BuiltinPredecessor {
+				delete(r.handoffs, row.ID)
+				r.extensions[row.ID] = next
+				continue
+			}
 			r.yielded[row.ID] = cur
 			if !row.VerifiedBuiltinPredecessor() || r.keptOff[row.ID] != nil {
 				next.Problem = ErrIdentity.Error()
@@ -500,7 +509,7 @@ func (r *Registry) loadBuiltinRow(p *Extension, row Record) {
 func (r *Registry) loadInstalledRow(ctx context.Context, row Record) *Extension {
 	p := r.fromRow(row)
 	if p.Problem == "" && len(p.Full.WebBundleItems()) > 0 {
-		sealed, err := verifyWebPackage(ctx, p.Full, p.Dir, r.platform)
+		sealed, err := verifyWebPackageFor(ctx, p.Full, p.Dir, r.platform, restorePackage)
 		if err != nil {
 			p.Warnings = append(p.Warnings, err.Error())
 		} else {
@@ -517,7 +526,7 @@ func (r *Registry) fromRow(row Record) *Extension {
 	row.ExpectedRetention = time.Time{}
 	row.ExpectedConfig, row.DeleteSecrets = nil, nil
 	p := &Extension{Record: row}
-	m, err := Parse(row.Manifest)
+	m, err := parseManifest(row.Manifest, restorePackage)
 	if err != nil {
 		var loose Manifest
 		_ = json.Unmarshal(row.Manifest, &loose)
