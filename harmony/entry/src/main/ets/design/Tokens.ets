@@ -266,9 +266,9 @@ export class Tokens {
   static readonly readerFull: Dimension = '100%';
   static readonly touch: number = 48;
   static readonly headerPeerIcons: number = Tokens.touch * 2 + Tokens.gap;
-  // A picture a tool call brought back, at the end of its row and the group line: a full touch width, a row's height.
-  static readonly toolThumbnailWidth: number = Tokens.touch;
-  static readonly toolThumbnailHeight: number = 32;
+  // A picture a tool call brought back, at the end of its row and the group line: within a one-line row's height.
+  static readonly toolThumbnailWidth: number = 40;
+  static readonly toolThumbnailHeight: number = 26;
   static readonly qr: number = 240;
   static readonly attachmentPreview: number = 80;
   static readonly attachmentItem: number = 112;

@@ -71,7 +71,7 @@ struct WorkToolRow {
         .maxLines(this.labelLines)
         .ellipsisMode(this.labelLines === 1 && (this.kind === 'read' || this.kind === 'edit') ? EllipsisMode.CENTER : EllipsisMode.END)
         .wordBreak(this.labelLines === 1 ? WordBreak.BREAK_ALL : WordBreak.BREAK_WORD).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-      if (this.hasDetails) ToolGlyph({ name: 'chevron', glyphSize: 12, ink: Colors.activity })
+      if (this.hasDetails && !this.step.images.length) ToolGlyph({ name: 'chevron', glyphSize: 12, ink: Colors.activity })
     }.width('100%').constraintSize({ minHeight: this.minimumRowHeight }).id('chat.work.line.' + this.step.id)
   }
   build() {
@@ -84,7 +84,14 @@ struct WorkToolRow {
             .accessibilityDescription(tr('details')).onClick(() => this.inspect(this.step))
             .id('chat.work.tool.' + this.step.id).layoutWeight(1)
         } else { Row() { this.header() }.layoutWeight(1) }
-        if (this.step.images.length) this.images(this.step, this.step.images[0])
+        if (this.step.images.length) {
+          // The picture sits before the chevron, so every row's chevron keeps its place at the end.
+          Row({ space: Tokens.gap }) {
+            this.images(this.step, this.step.images[0])
+            if (this.hasDetails) ToolGlyph({ name: 'chevron', glyphSize: 12, ink: Colors.activity })
+              .onClick(() => this.inspect(this.step)).accessibilityLevel('no')
+          }.padding({ top: Tokens.fine / 2, bottom: Tokens.fine / 2 })
+        }
       }.width('100%')
       if (this.shortOutput || (this.showLogPreview && workStatusFailed(this.status) && this.metric)) {
         Text([workStatusFailed(this.status) ? this.metric : '', this.shortOutput].filter(Boolean).join(' · '))

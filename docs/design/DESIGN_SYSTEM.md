@@ -3065,7 +3065,7 @@ transcript reads: "Ran page script on localhost", "Captured page", "Zoomed in on
 390 x 844"; a group of them lists those actions once each with a count ("Ran page script 4 times, captured page, zoomed
 in, resized browser"), four at most and then "N more". The raw `mcp__server__tool` name stays in the step's detail sheet.
 A step whose result brought pictures back shows the first as a small tile at its row's end
-(`Tokens.toolThumbnailWidth` × `Tokens.toolThumbnailHeight`), and a closed group line the first two; each opens the
+(`Tokens.toolThumbnailWidth` × `Tokens.toolThumbnailHeight`, 40 × 26 vp, before the row's chevron), and a closed group line the first two; each opens the
 conversation's photo viewer.
 
 A tool row says what its call came to when the node sends `outcome` (#4303, `docs/protocol/protocol.md` "Tool
