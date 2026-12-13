@@ -219,20 +219,19 @@ func TestResolveHandoffTaskIDAndEdgeDetectors(t *testing.T) {
 	})
 }
 
-func TestSelectRuntimePREmptyPrimaryURL(t *testing.T) {
+func TestRuntimeFactsWithoutPrimaryURL(t *testing.T) {
 	for _, state := range []string{"open", "merged", "closed"} {
-		url, isPrimary, ok := taskapp.SelectRuntimePR("", state, true, false, nil, nil, nil)
-		if !ok || !isPrimary || url != "" {
-			t.Fatalf("empty primaryURL state=%q: got (%q, %t, %t), want (\"\", true, true)", state, url, isPrimary, ok)
+		facts := taskapp.NewRuntimeFacts(taskapp.DeliveryGateMerged, false)
+		if phase, _ := facts.ResolveProviderRuntimeTransition(""); phase != "" {
+			t.Fatalf("absent primary changed phase to %q", phase)
 		}
-	}
-	if _, _, ok := taskapp.SelectRuntimePR("", "", false, false, nil, nil, nil); ok {
-		t.Fatalf("absent primary with no earlier PRs must return ok=false")
-	}
-	// Primary merged with empty URL must beat earlier merged PR.
-	url, isPrimary, ok := taskapp.SelectRuntimePR("", "merged", true, false, []string{"https://github.com/o/r/pull/1"}, nil, func(string) string { return "merged" })
-	if !ok || !isPrimary || url != "" {
-		t.Fatalf("primary empty-URL merged lost to earlier merged: got (%q, %t, %t)", url, isPrimary, ok)
+		facts.Observe("", state, "", false, "", "", "", false)
+		facts.Observe("https://github.com/o/r/pull/1", "merged", "", false, "", "", "", false)
+		phase, _ := facts.ResolveProviderRuntimeTransition("")
+		delivery, _, _ := facts.ResolveRuntimeDelivery()
+		if phase == "" || (phase == w.TaskPhaseWorking) != (state == "closed") || (delivery == "merged") != (state == "merged") {
+			t.Fatalf("empty primary URL with %q: phase=%q, delivery=%q", state, phase, delivery)
+		}
 	}
 }
 
@@ -788,7 +787,7 @@ func TestHandoffToBlockedToDoneAndProgressSubscriptionsRealPG(t *testing.T) {
 	// 4) needs_user on t_needs: anti-double-reminder matrix!
 	needsArgs, _ := json.Marshal(map[string]any{
 		"todo_id": "t_needs", "verdict": "needs_user",
-		"why_owner": "priority", "reason": "Choose pricing tier for customer",
+		"why_owner": "priority", "reason": "Choose pricing tier for customer", "prior_decision": "none", "new_context": "a new customer",
 		"recommend": "Standard tier", "cost_of_waiting": "Quote delayed",
 		"options": []map[string]string{
 			{"label": "Standard tier", "leads_to": "Send standard quote"},
@@ -1186,7 +1185,7 @@ func TestObservedPRCIWaitAndDeferredProgressCoalescingRealPG(t *testing.T) {
 	})
 	needsArgs, _ := json.Marshal(map[string]any{
 		"todo_id": "t_drop_chain", "verdict": "needs_user",
-		"why_owner": "priority", "reason": "Pick option", "recommend": "A", "cost_of_waiting": "Delayed",
+		"why_owner": "priority", "reason": "Pick option", "recommend": "A", "cost_of_waiting": "Delayed", "prior_decision": "none", "new_context": "a new case",
 		"options": []map[string]string{{"label": "A", "leads_to": "Do A"}, {"label": "B", "leads_to": "Do B"}},
 	})
 	if res := svc.Tool(ctx, assistant.ToolCall{MachineID: "dev-box", SessionID: "chat-drop", Name: "task_review", Arguments: needsArgs}); res.IsError {

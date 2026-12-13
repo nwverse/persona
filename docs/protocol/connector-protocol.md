@@ -131,7 +131,7 @@ A connector that declares `outbound_send` implements `connector.OutboundSender` 
 - Fallback connectors put `extra.rule_tier` on every item; model sorts first, fallback admits unclassifiable items even without tier. Ordinary connector extra reads only this field. Extension connectors without fallback need working sorting model to enable (`docs/extensions/extensions.md` “General rules for the Inbox (#1730)”).
 - Tier is fallback for unavailable / quota-exhausted / failed / timed-out model. External-extension connectors without tier have no fallback: new items sort before admission (`docs/assistant/inbox.md` “AI triage”); unclassifiable items **do not enter Inbox this round**, are not stored, and are returned again by next memory-only `inbox.collect` without special work. When model recovers they enter. `GET /api/v1/inbox` triage reports waiting count (same section).
 
-**Connectors migrated out of hub** (`connector.MigratableConnectors`, currently lark, `docs/extensions/extensions.md` “App endpoints”): thing may include extra source, account, `account_name`, `legacy_id`, avatar, count, `started_at`, `rule_tier`, and old lark / doc / moment block. Hub reads these only for migrated connectors, retaining legacy presentation only with one such block; `rule_tier` alone, e.g. GitHub takeover, remains generic (#2830). Legacy items have original block, no generic connector block; app opens Lark chat / document row / post. Thread derived from block: `chat:<feed>`, non-main chat:<account>:<feed>, `doc:<notice>`, `moment:<post>`, continuing original items without duplicates. New item ID uses legacy_id. Changed block with unchanged last (read position / reread document row) still updates item. `inbox.reply` forwards replies / status changes with original hub `client_id` (`assistant/inbox_migrate.go`).
+**Connectors migrated out of hub** (`connector.MigratableConnectors`, currently `lark` and `github`, `docs/extensions/extensions.md` “App endpoints”): thing may include extra source, account, `account_name`, `legacy_id`, avatar, count, `started_at`, `rule_tier`, and old lark / doc / moment block. Hub reads these only for migrated connectors, retaining legacy presentation only with one such block; `rule_tier` alone, e.g. GitHub takeover, remains generic (#2830). Legacy items have original block, no generic connector block; app opens Lark chat / document row / post. Thread derived from block: `chat:<feed>`, non-main chat:<account>:<feed>, `doc:<notice>`, `moment:<post>`, continuing original items without duplicates. New item ID uses legacy_id. Changed block with unchanged last (read position / reread document row) still updates item. `inbox.reply` forwards replies / status changes with original hub `client_id` (`assistant/inbox_migrate.go`).
 
 Since 2026-11-04, assistant-manager process groups / sorts Inbox (`docs/assistant/inbox.md` “Ownership: the manager owns the Inbox (2026-11-04)”). Connectors still talk only to hub; hub forwards `inbox.collect` unchanged and proxies `inbox.reply`, `inbox.settle`, `group.*` for manager. **Protocol unchanged**.
 
@@ -182,6 +182,25 @@ An extension whose writes require confirmation (including `confirm_always` actio
 - **Fallback to card**: if `auto_confirm` is absent, malformed, expired, exceeds the policy's TTL limit, or was returned without negotiation, the hub ignores it and shows the normal phone confirmation card using the same `action` and `summary`.
 - **Execution (`actions.do`)**: when the hub accepts `auto_confirm`, it re-checks expiry immediately before calling `actions.do` with the **byte-identical `args`**, a fresh `request_id`, `approval_mode: "auto_confirm"`, and `approval_token: "<token>"`. Both approval fields are omitted for phone-card approvals, `connector_gate` `allow` rules, and user-initiated `Registry.Run` writes. If the program rejects the token (expired, replayed, or args mismatch), the hub returns the error directly and never retries without approval fields.
 - **Audit and secrecy**: `approval_token` is never logged or persisted. Successful guarded auto-confirm writes are recorded in `sent_as_user` with `let_through.kind: "auto_confirm"` plus non-secret policy and verified-extension metadata (`docs/extensions/connectors.md` "Sent as the user"), never as a forged `card` approval.
+
+### Always allow
+
+An extension that keeps an "always allow" lease of its own (it re-checks each later call against its own limits and
+red lines) declares an `always_allow` property in the action's input schema. On that action's approval card the hub then
+offers delegated choices (`docs/protocol/protocol.md` "Auto-allow rules") and never makes a hub rule for it. When the
+owner allows the card with one picked, the hub adds `always_allow` to the **same** arguments, calls `actions.describe`
+again (so the extension checks and words the grant) and then `actions.do` with those arguments, as a card's approval
+(no approval token). The value is:
+
+| Owner's pick | `always_allow` |
+|---|---|
+| This conversation | `{"scope": "session"}` |
+| This account, 24 h / 7 d | `{"scope": "ttl", "ttl": "24h" \| "7d", "account_wide": true}` |
+| This account, until revoked | `{"scope": "until_revoked", "account_wide": true}` |
+
+Arguments that already carry `always_allow` get no choices. The extension's later calls covered by its lease come back
+through guarded auto-confirm above, so the hub's `connector_auto_confirm` must list the action; the hub keeps the final
+say, and listing and revoking the lease are the extension's own tools.
 
 ### Pictures in a tool's answer (#8484)
 

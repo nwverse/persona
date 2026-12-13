@@ -102,6 +102,8 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("extensions/run/", "excluded", False, False, "extension_run", "Extension sockets and work directories are recreated on launch."),
     RuntimePathSpec("plugins/cache/", "excluded", False, False, "legacy_extension_cache", "Download cache at the former extension location."),
     RuntimePathSpec("plugins/run/", "excluded", False, False, "legacy_extension_run", "Transient process directories at the former extension location."),
+    RuntimePathSpec("health-assets/catalog/", "excluded", False, False, "health_catalog", "Downloaded public exercise demonstrations survive in place."),
+    RuntimePathSpec("managers/*/health-assets/catalog/", "excluded", False, False, "manager_health_catalog", "Downloaded public exercise demonstrations for a local Manager survive in place."),
     RuntimePathSpec("managers/*/cache/", "excluded", False, False, "manager_cache", "Derived images and other rebuildable Manager caches."),
     RuntimePathSpec("managers/*/manager.log*", "excluded", False, False, "manager_logs", "Local Manager service logs are operational diagnostics."),
     RuntimePathSpec("managers/*/manager.json.tmp-*", "excluded", False, False, "manager_config_staging", "An unfinished atomic write of the Manager configuration."),
@@ -156,6 +158,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("node-switch.*", "excluded", False, False, "node_switch", "Local Node service switch lock and retained service preimage."),
     RuntimePathSpec("machine-uid", "excluded", False, False, "node_machine_uid", "Stable machine identity that belongs to the Node."),
     RuntimePathSpec("node-signing.json", "excluded", False, False, "node_signing", "Local Node signing preferences belong to that computer."),
+    RuntimePathSpec("cwd-todos.json", "excluded", False, False, "todo_bindings", "Local CLI directory bindings are independent of Hub and Manager upgrades."),
     RuntimePathSpec("report-outbox/", "excluded", False, False, "worker_report_outbox", "Node-local worker report transport; replayed after reconnect and never restored over newer reports."),
     RuntimePathSpec("node-spool.jsonl*", "excluded", False, False, "node_spool", "Resident Node delivery queue is replayed by that Node."),
     RuntimePathSpec("owner-lines.json*", "excluded", False, False, "node_owner_lines", "Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node."),
@@ -488,9 +491,21 @@ def checkout_candidate(cache, source, commit):
          "origin", f"+{commit}:refs/heads/candidate"])
     run([*git, "worktree", "prune", "--expire=now"])
     run([*git, "worktree", "add", "--detach", "--no-checkout", str(source), commit])
-    run(["git", "sparse-checkout", "set", "--cone", *BUILD_PATHS], source)
+    # Older Git needs init for cone mode and leaves the cache's core.bare in the shared
+    # config when it enables per-worktree settings. Override it only for this checkout.
+    run(["git", "--work-tree=.", "sparse-checkout", "init", "--cone"], source)
+    run(["git", "config", "--worktree", "core.bare", "false"], source)
+    run(["git", "sparse-checkout", "set", *BUILD_PATHS], source)
     run(["git", "checkout", "--detach", commit], source)
     return run(["git", "rev-list", f"--max-count={HISTORY_LIMIT}", commit], source, output=True).splitlines()
+
+
+def cache_is_intact(cache):
+    try:
+        run(["git", "--git-dir", str(cache), "fsck", "--connectivity-only", "--no-dangling"])
+    except subprocess.CalledProcessError:
+        return False
+    return True
 
 
 def prepare_source(root, commit):
@@ -502,6 +517,8 @@ def prepare_source(root, commit):
             if run(["git", "--git-dir", str(cache), "rev-parse", "--is-bare-repository"], output=True).strip() == "true":
                 return checkout_candidate(cache, source, commit)
         except subprocess.CalledProcessError:
+            if cache_is_intact(cache):
+                raise
             if source.exists():
                 shutil.rmtree(source)
         shutil.rmtree(cache)
