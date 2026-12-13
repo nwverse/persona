@@ -36,6 +36,8 @@ class HttpAssistantManagement private constructor(
     private val compactHttp = http.newBuilder().readTimeout(70, TimeUnit.SECONDS).build()
     /** Switching or clearing a conversation's model allows up to 30 s on the hub (`model_pick.go`). */
     private val modelPickHttp = http.newBuilder().readTimeout(MODEL_PICK_TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
+    /** Asking a node to start a CLI and list its models allows up to 70 s on the hub (`models_launchers_routes.go`). */
+    private val modelsHttp = http.newBuilder().readTimeout(MODELS_TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
 
     override fun forManager(manager: String?): AssistantManagement =
         HttpAssistantManagement(base.toString(), token, http, isCurrent, manager.orEmpty())
@@ -209,11 +211,17 @@ class HttpAssistantManagement private constructor(
         return request("GET", listOf("api", "v1", "machines", machineId, "launchers"),
             query = mapOf("purpose" to "assistant")).list("launchers")
     }
-    override suspend fun launcherModels(machineId: String, launcher: String): LauncherModels? = try {
+    override suspend fun launcherModels(machineId: String, launcher: String): LauncherModels? =
+        launcherModels(machineId, launcher, refresh = false)
+    override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean): LauncherModels? = try {
         require(machineId.isNotBlank() && launcher.isNotBlank())
         JsonCodec.decodeFromJsonElement(request("GET",
             listOf("api", "v1", "machines", machineId, "launchers", launcher, "models"),
-            query = mapOf("purpose" to "assistant")))
+            client = modelsHttp,
+            query = buildMap {
+                put("purpose", "assistant")
+                if (refresh) put("refresh", "1")
+            }))
     } catch (failure: HubFailure) {
         if (failure.status == 404) null else throw failure
     }
@@ -246,6 +254,14 @@ class HttpAssistantManagement private constructor(
             if (failure.status == 404) return shared else throw failure
         }
         return shared.copy(default = own.default ?: shared.default)
+    }
+    override suspend fun taskLauncherList(machineId: String, refresh: Boolean): AssistantLaunchers {
+        require(machineId.isNotBlank())
+        return JsonCodec.decodeFromJsonElement(request("GET", listOf("api", "v1", "machines", machineId, "launchers"),
+            query = buildMap {
+                put("purpose", "task")
+                if (refresh) put("refresh", "1")
+            }))
     }
     override suspend fun setModelPick(session: SessionKey, pick: persona.core.contracts.ModelPick): persona.core.contracts.ModelPick {
         require(session.sessionId.isNotBlank() && pick.launcher.isNotBlank())
@@ -456,6 +472,33 @@ class HttpAssistantManagement private constructor(
     override suspend fun revokeTaskStartGrant(id: String, kind: String?): ScheduledTask {
         val body = kind?.trim()?.takeIf(String::isNotEmpty)?.let { buildJsonObject { put("kind", it) } }
         return assistant("DELETE", "tasks", taskId(id), "start-grant", body = body).task()
+    }
+    override suspend fun skipNextTask(id: String, at: String): ScheduledTask {
+        require(at.isNotBlank())
+        return skipNextRequest {
+            assistant("POST", "tasks", taskId(id), "skip-next", body = buildJsonObject { put("at", at) }).task()
+        }
+    }
+    override suspend fun clearSkipNextTask(id: String, at: String, token: String): ScheduledTask {
+        require(at.isNotBlank() && token.isNotBlank())
+        return skipNextRequest {
+            request(
+                method = "DELETE",
+                segments = listOf("api", "v1", "assistant", "tasks", taskId(id), "skip-next"),
+                query = mapOf("at" to at, "token" to token),
+            ).task()
+        }
+    }
+    private inline fun <T> skipNextRequest(block: () -> T): T = try {
+        block()
+    } catch (failure: HubFailure) {
+        when {
+            failure.status == 404 || failure.status == 405 || failure.status == 501 ->
+                throw ScheduleSkipUnsupportedException(failure.message)
+            failure.status == 409 || failure.code == "schedule_skip_changed" ->
+                throw ScheduleSkipConflictException(failure.message)
+            else -> throw failure
+        }
     }
     override suspend fun runs(): List<Run> = assistant("GET", "runs").list("runs")
     override suspend fun notes(): AssistantNotes = JsonCodec.decodeFromJsonElement(assistant())
@@ -719,5 +762,6 @@ class HttpAssistantManagement private constructor(
 
     companion object {
         internal const val MODEL_PICK_TIMEOUT_SECONDS = 40L
+        internal const val MODELS_TIMEOUT_SECONDS = 75L
     }
 }
