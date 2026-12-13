@@ -179,3 +179,21 @@ it.each([["pinned", 4], ["more", 4], ["pinned", 0]] as const)("edits both local 
   expect(document.documentElement.dataset.chatWidth).toBeUndefined();
   expect(document.documentElement.dataset.chatComposer).toBeUndefined();
 });
+
+it("hides a previously pinned shortcut without resetting either local preference", async () => {
+  const saved = placements("hidden");
+  const [bucket] = saved.layout.baseline;
+  const [entry] = bucket.entries!;
+  captured.placements = { ...saved, effective: [{ ...bucket, entries: [{ ...entry, visibility: "pinned" }] }] };
+  localStorage.setItem(CHAT_WIDTH_KEY, "focus");
+  localStorage.setItem(CHAT_COMPOSER_WIDTH_KEY, "wide");
+  await renderHeader();
+  await act(async () => { await chatWidthControl.load(); });
+  expect(toggle()).not.toBeNull();
+  captured.placements = { ...saved, effective: [bucket] };
+  await renderHeader();
+  expect(toggle()).toBeNull();
+  expect(await widthMenuItem()).toBeUndefined();
+  expect(localStorage.getItem(CHAT_WIDTH_KEY)).toBe("focus");
+  expect(localStorage.getItem(CHAT_COMPOSER_WIDTH_KEY)).toBe("wide");
+});
