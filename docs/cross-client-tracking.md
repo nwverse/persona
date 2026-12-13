@@ -30,7 +30,7 @@
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
-| [assistant-view-v17-charts](#assistant-view-v17-charts) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [assistant-view-v17-charts](#assistant-view-v17-charts) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [labeled-task-deliverables](#labeled-task-deliverables) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [settings-v2](#settings-v2) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [tasks-kernel](#tasks-kernel) | `P1` | `api-migration` | `shipped` | `shipped` | `experiment` | `shipped` | `experiment` |
@@ -74,7 +74,7 @@
 | [collaboration-role-contract](#collaboration-role-contract) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [assistant-direction-mentions](#assistant-direction-mentions) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `experiment` |
 | [assistant-conversation-pins](#assistant-conversation-pins) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
-| [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `gap` | `gap` | `gap` |
+| [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -314,7 +314,7 @@
    - **Server** (`shipped`): Validates the v17 chart fields, fills the value of a missing point, and fits extension views for older clients.
    - **Web** (`shipped`): Advertises UI v17 and renders reference lines and bands, mixed series kinds, independent left and right axes and units, and missing-point gaps with dash readouts. Legacy single-axis charts keep their existing renderer and right-side tick layout.
    - **iOS** (`gap`): Receives fitted charts until the renderer advertises UI v17.
-   - **Android** (`gap`): Receives fitted charts until the renderer advertises UI v17.
+   - **Android** (`shipped`): Advertises UI v17 and renders reference lines and bands, mixed bar/line/area series, independent left and right axes and units, and missing-point gaps with dash readouts and touch inspection. Legacy single-axis charts keep JChart unchanged.
    - **Harmony** (`gap`): Receives fitted charts until the renderer advertises UI v17.
 5. **Exit bar**: Each renderer draws the optional chart fields and verifies the fallback with older hubs before advertising UI v17.
 6. **Evidence**:
@@ -1226,10 +1226,10 @@
 4. **Client status**:
    - **Server** (`shipped`): An empty prompt opens an idle conversation; tests pin it as the call-first start (#31271).
    - **Web** (`experiment`): The Starter's starter.trailingAction slot and the voice module's dialing hand-off (#31271).
-   - **iOS** (`gap`): StarterComposer passes no voice entry and VoiceAvailability answers noConversation without a session.
+   - **iOS** (`shipped`): The composer's phone icon opens the conversation with an empty prompt and calls it: a system call on the iPhone, the voice chat in the app on the iPad. Refused at the tap while another voice chat in the app is on; Opening and Still opening, and a 2-minute limit; the iPad's dial given up when the starter leaves the screen; Siri's Ask Persona does not take the page's one-start hold yet (#31254).
    - **Android** (`gap`): NewChatPage has no call button and voice speaks protocol 1 (#31272, #31058).
    - **Harmony** (`gap`): The Persona tab offers no call before a main conversation exists (#31273).
 5. **Exit bar**: Every client calls from the new-conversation screen and the call connects in a listed conversation, also when its start takes over 20 seconds.
 6. **Evidence**:
    - Issues: [#31254](https://github.com/nwverse/persona/issues/31254), [#31271](https://github.com/nwverse/persona/issues/31271), [#31272](https://github.com/nwverse/persona/issues/31272), [#31273](https://github.com/nwverse/persona/issues/31273)
-   - Paths: `server/internal/assistant/start_voice_test.go`, `server/internal/modules/voice/empty_target_test.go`, `web/src/modules/voice/dialing.ts`, `web/src/views/PersonaAssistant.tsx`, `docs/assistant/voice.md`
+   - Paths: `server/internal/assistant/start_voice_test.go`, `server/internal/modules/voice/empty_target_test.go`, `apple/PersonaTests/StarterCallTests.swift`, `apple/PersonaUITests/StarterCallUITests.swift`, `web/src/modules/voice/dialing.ts`, `web/src/views/PersonaAssistant.tsx`, `docs/assistant/voice.md`
