@@ -474,8 +474,12 @@ on refuses the tap at once on either device ("On a call with <name> · End it fi
 - **One start at a time** (`AssistantStarts`, per hub): the call's start and a typed first message both open a
   conversation, and on the main page before there is one both would open the main one, which the hub hands everything
   the old main conversation held. Whichever starts first holds the page's start until its request settles, also after
-  a hang-up, since the hub may still open it: the composer, the suggestions, Resend and the phone icon wait, and a second
-  start is refused ("A conversation is already starting here").
+  a hang-up, since the hub may still open it: the composer, the suggestions, Resend (shown disabled) and the phone icon
+  wait, a send from dictation's ↑ or the + panel keeps the draft instead of sending (`StarterComposer.submitting`,
+  `DictationSend`), and a second start is refused ("A conversation is already starting here"). While a call's start
+  holds the page and nothing else says so (the call hung up or minimised, the iPad's row gone), "Opening the
+  conversation…" shows over the composer (`StarterOpeningLine`). The Inbox's hand-off to a main conversation not opened
+  yet takes the same start; Siri and Shortcuts' Ask Persona (`AskPersonaFlow`) does not yet, having no page model.
 - **The start**: the page opens the conversation (`StarterCall.persona`: the start a typed first message makes, with
   the page's launcher, model, mode and effort, `main` on the main page before there is a main conversation and the
   durable start, but an empty first message, `APIClient.openConversation`) on the route the call resolved, and lists it
@@ -494,9 +498,10 @@ on refuses the tap at once on either device ("On a call with <name> · End it fi
 The iPad's phone icon there is the voice chat in the app (`StarterDialer`): "Calling <name>…" takes the composer's place
 at once (`VoiceDialingBar`, "Still opening the conversation…" after 8 s, Hang Up), then the same checks, one start at a
 time, limit and start, and the voice chat starts in the conversation, whose bar takes over, only if the page did move
-there. Hang Up, or the page no longer showing its new conversation (another conversation, a pushed page:
-`ConversationVoice.leaveStarter`), gives the call up and starts nothing. Each window's page has its own row and alert
-(`StarterCall.page`).
+there. Hang Up, or the page no longer showing its new conversation, gives the call up and starts nothing: another
+conversation or a pushed page (`ConversationVoice.leaveStarter`), and the page out of sight (another tab picked, the
+Sidebar layout's root swapped, the window closed: `VoiceStarterSupport`'s `onTabVisibility`). Each window's page has its
+own row and alert (`StarterCall.page`).
 
 The urgent call sets the same category as it rings (`PersonaCalls.prepareAudio`), unless a call to Persona has set it
 already (one still being placed has not), or an in-app voice chat is on: its loudspeaker stays while the call rings, and
@@ -715,8 +720,11 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   audio), `StarterCallTests` (#31254, on the page's real start, an `AppModel` on a `FakeHub`, the real voice probe and,
   for the iPad, a real `VoiceCalls` start on a fake socket: the icon's rule and the composer as drawn (none for Health or
   a space, during a start or behind the setup gate); the call-first start's request, listing and failure card; the page
-  moving only while it shows the starter; one `main: true` start while a call's start is in flight, a typed start, a
-  second call and the hang-up included; retries stopping on a hang-up; the time limit; the iPhone's "Opening…" and
+  moving only while it shows the starter; one `main: true` start while a call's start is in flight, the page's own typed
+  start and Resend (`AssistantStarts.typed`), a second call and the hang-up included; both pages as drawn while a start
+  holds them (the opening line, no phone icon, the suggestions disabled) and after; Resend waiting; a send while the page
+  is held keeping the draft, dictation's ↑ on the bar included; the iPad's dial given up when another tab is picked or the page leaves the window; retries
+  stopping on a hang-up; the time limit; the iPhone's "Opening…" and
   "Still opening…" lines, the call placed to the conversation it opened, nothing opened when the extension or the
   microphone refuses, a failed start's note and card, the limit and a hang-up; the iPad's row, its slow line, the voice
   chat bound to the opened conversation, nothing started when the page was left or the call hung up, and nothing opened
@@ -768,8 +776,8 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   MOCK_MANAGERS=1`, one assistant, so the top bar says the look's name) and
   `CallPersonaShortcutTests` (Call Persona and Talk to Persona from Spotlight, over Settings and an Agent's
   conversation, the microphone refused), `StarterCallUITests` (#31254: the new-conversation page's phone icon, and its
-  tap's "Calling…": the call screen on the iPhone, the composer's row on the iPad; `MOCK_ASSISTANT_START_SECONDS`
-  holds the start so it shows).
+  tap's "Calling…": the call screen on the iPhone, the composer's row on the iPad; hung up while it opens, the page's
+  "Opening the conversation…" until the start settles; `MOCK_ASSISTANT_START_SECONDS` holds the start so it shows).
 - The avatar's video (#29298): unit `VoiceAvatarTests` (the frames, Annex-B and Opus made in the test, the playout clock,
   the schedule, when the video comes and goes, a call with and without an avatar, VideoToolbox starting at a keyframe);
   UI `CallAvatarVideoTests` against the mock with `/mock/voice2?avatar=on` (the idle and speaking faces read off the

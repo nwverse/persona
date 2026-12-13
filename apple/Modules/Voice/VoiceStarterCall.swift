@@ -238,13 +238,18 @@ struct VoiceStarterSupport: View {
     let group: String
     let page: UUID
     let active: Bool
+    /// The app's dialer (tests pass their own).
+    var dialer: StarterDialer = .shared
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let dialer = StarterDialer.shared
+        let dialer = dialer
         Color.clear
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+            // The page out of sight (another tab picked, the Sidebar layout's root swapped, the window closed, a page
+            // pushed over it): a voice chat on its way from it is given up, so none starts where nobody looks.
+            .onTabVisibility(appear: {}, disappear: { dialer.cancel(page: page) })
             .tabActiveTask(id: VoiceProbeID(group: group, active: active)) {
                 guard active, VoicePlatform.current == .phone, let api = model.api(group) else { return }
                 await VoiceSupport.shared.refresh(group: group, api: api)

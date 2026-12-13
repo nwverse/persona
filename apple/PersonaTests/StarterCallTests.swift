@@ -223,11 +223,19 @@ struct StarterCallTests {
         #expect(page.model.assistantStarts.busy(page.group))
         #expect(page.model.assistantStarts.inFlight[page.group]?.kind == .call)
 
-        var typedRan = false
+        // The page's typed start (the composer, a suggestion) and Resend, through the start the page sends with.
+        #expect(!page.model.assistantStarts.mayStart(space: nil, group: page.group), "the page's start() returns at once")
+        let choice = FailedStart.Choice(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: true)
         await #expect(throws: StarterCall.Refusal.startInFlight) {
-            try await page.model.assistantStarts.run(UUID(), kind: .typed, group: page.group) { typedRan = true }
+            _ = try await page.model.assistantStarts.typed(api: page.api, receipts: true, text: "Hello", images: [], choice: choice,
+                                                          space: nil, op: UUID())
         }
-        #expect(!typedRan, "the typed start never sent")
+        let failed = UUID() // Resend sends the failed message's own op id and picks again
+        await #expect(throws: StarterCall.Refusal.startInFlight) {
+            _ = try await page.model.assistantStarts.typed(api: page.api, receipts: true, text: "Earlier", images: [], choice: choice,
+                                                          space: nil, op: failed)
+        }
+        #expect(page.model.assistantStarts.mayStart(space: "health", group: page.group), "Health's start never waits")
         await #expect(throws: StarterCall.Refusal.startInFlight) {
             _ = try await StarterCall.openPersona(api: page.api, model: page.model,
                                                   choice: { .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: $0) })
@@ -238,6 +246,20 @@ struct StarterCallTests {
         _ = try await first.value
         #expect(!page.model.assistantStarts.busy(page.group))
         #expect(page.posts.count == 1 && page.posts.first?["main"] as? Bool == true, "one main start")
+        #expect(page.model.assistantStarts.mayStart(space: nil, group: page.group))
+    }
+
+    /// The Inbox's hand-off to the main conversation before there is one takes the page's start too.
+    @Test func aTypedStartHoldsAndSendsItsMessage() async throws {
+        let page = try Page()
+        defer { page.done() }
+        let s = try await page.model.assistantStarts.typed(api: page.api, receipts: false, text: "Plan my trip", images: [],
+                                                           choice: .init(launcher: "claude", model: nil, effort: nil, permissionMode: nil, main: true),
+                                                           space: nil, op: UUID())
+        #expect(s.key == page.key)
+        #expect(page.posts.last?["prompt"] as? String == "Plan my trip" && page.posts.last?["main"] as? Bool == true)
+        #expect(!page.model.assistantStarts.busy(page.group))
+        #expect(StarterCall.Refusal.startInFlight.errorDescription == String(localized: "A conversation is already starting here. Try again in a moment."))
     }
 
     /// The reverse: a typed start under way refuses a call's start.
@@ -496,7 +518,189 @@ struct StarterCallTests {
         #expect(page.model.assistantCurrent == nil)
     }
 
+    // MARK: The page while a start holds it (review r2: S1, S2, S3)
+
+    /// What a send from the new conversation's composer does: nothing while the page is held, so dictation's ↑ and the
+    /// + panel's Send keep the draft instead of clearing it for a start that never goes.
+    @Test func aSendWhileThePageIsHeldKeepsTheDraft() {
+        #expect(StarterComposer.submitting(disabled: true, clearCommand: false, gated: false, busy: false, empty: false) == .wait)
+        #expect(StarterComposer.submitting(disabled: true, clearCommand: true, gated: true, busy: false, empty: false) == .wait)
+        #expect(StarterComposer.submitting(disabled: false, clearCommand: true, gated: false, busy: false, empty: false) == .clearCommand)
+        #expect(StarterComposer.submitting(disabled: false, clearCommand: false, gated: true, busy: false, empty: false) == .gate)
+        #expect(StarterComposer.submitting(disabled: false, clearCommand: false, gated: false, busy: true, empty: false) == .nothing)
+        #expect(StarterComposer.submitting(disabled: false, clearCommand: false, gated: false, busy: false, empty: true) == .nothing)
+        #expect(StarterComposer.submitting(disabled: false, clearCommand: false, gated: false, busy: false, empty: false) == .send)
+        #expect(!DictationSend.sends(paused: true, gated: false, text: "Hi", attachments: false),
+                "dictation's ↑ keeps the words while the page is held")
+        #expect(DictationSend.sends(paused: false, gated: false, text: "Hi", attachments: false))
+        #expect(!DictationSend.sends(paused: false, gated: true, text: "Hi", attachments: false))
+    }
+
+    /// The bar's own ↑ after dictation, as the new conversation's composer builds it: held, it sends nothing and the words
+    /// stay in the draft; let go, it sends them.
+    @Test func dictationsSendOnTheBarWaitsWhileThePageIsHeld() {
+        var sent = 0
+        func bar(paused: Bool) -> ShellComposerBar<EmptyView, NoModes, EmptyView> {
+            ShellComposerBar(placeholder: "", text: .constant("Hi"), selection: .constant(nil),
+                             focused: FocusState<Bool>().projectedValue, canSend: true, sendPaused: paused,
+                             send: { sent += 1 }, attach: { EmptyView() }, modes: { NoModes() }, top: { EmptyView() })
+        }
+        #expect(!bar(paused: true).sendDictated() && sent == 0, "held: nothing goes, the words stay")
+        #expect(bar(paused: false).sendDictated() && sent == 1)
+    }
+
+    private struct NoModes: View, Equatable {
+        var body: some View { EmptyView() }
+    }
+
+    /// The iPhone's new conversation as drawn while a call's start holds the page: "Opening the conversation…" over the
+    /// composer, no phone icon, the suggestions disabled; and as drawn once it settles.
+    @Test func theIPhonesPageWaitsAndSaysWhy() async throws {
+        let page = try Page()
+        defer { page.done() }
+        await VoiceSupport.shared.refresh(group: page.group, api: page.api, platform: .phone)
+        let home = ShellHome(pending: nil, error: nil, launcher: .constant(nil), launcherModel: .constant(nil), mode: .constant(""),
+                             effort: .constant(""), openInbox: { _ in }, call: page.starter()) { _, _ in }
+        try await checkHeldPage(home, page: page)
+    }
+
+    /// When the page says "Opening the conversation…": only while a start holds it with no first message standing in.
+    /// Not under the iPad's "Calling…" row, which says it already: `StarterCallUITests` checks that on the real dial.
+    @Test func theOpeningLinesRule() {
+        #expect(StarterOpeningLine.shows(starting: true, pending: false, call: nil, voice: nil))
+        #expect(!StarterOpeningLine.shows(starting: false, pending: false, call: nil, voice: nil))
+        #expect(!StarterOpeningLine.shows(starting: true, pending: true, call: nil, voice: nil), "the first message shows instead")
+    }
+
+    /// The iPad's new conversation, the same.
+    @Test func theIPadsPageWaitsAndSaysWhy() async throws {
+        let page = try Page()
+        defer { page.done() }
+        await VoiceSupport.shared.refresh(group: page.group, api: page.api, platform: .phone)
+        let home = AssistantHome(pending: nil, error: nil, launcher: .constant(nil), launcherModel: .constant(nil), mode: .constant(""),
+                                 effort: .constant(""), call: page.starter()) { _, _ in }
+        try await checkHeldPage(home, page: page)
+    }
+
+    private func checkHeldPage(_ home: some View, page: Page) async throws {
+        let op = UUID()
+        #expect(page.model.assistantStarts.begin(op, kind: .call, group: page.group))
+        let window = try host(home, model: page.model, size: CGSize(width: 390, height: 844))
+        defer { window.isHidden = true }
+        try await settle(window, until: { $0.contains { $0.id == "starter-opening" } })
+        var shown = elements(window)
+        #expect(shown.contains { $0.id == "starter-opening" }, "the line says why the page waits")
+        #expect(!shown.contains { $0.id == "shell-composer-voice" }, "no phone icon while a start holds the page")
+        let cards = shown.filter { $0.label.contains(String(localized: "Today's Schedule")) }
+        #expect(!cards.isEmpty && cards.allSatisfy { $0.traits.contains(.notEnabled) }, "the suggestions wait")
+
+        page.model.assistantStarts.settle(op, group: page.group)
+        try await settle(window, until: { $0.contains { $0.id == "shell-composer-voice" } })
+        shown = elements(window)
+        #expect(!shown.contains { $0.id == "starter-opening" })
+        #expect(shown.contains { $0.id == "shell-composer-voice" })
+        let free = shown.filter { $0.label.contains(String(localized: "Today's Schedule")) }
+        #expect(!free.isEmpty && free.allSatisfy { !$0.traits.contains(.notEnabled) })
+    }
+
+    /// A failed first message's Resend does nothing while a start holds the page, and goes once it settles.
+    @Test func resendWaitsWhileThePageIsHeld() async throws {
+        let page = try Page()
+        defer { page.done() }
+        let message = FailedStart.Message(text: "Earlier", images: [], space: nil, op: UUID(), mayHaveStarted: false, reason: "No network",
+                                          refusal: nil, at: .now, manager: nil,
+                                          choice: .init(launcher: nil, model: nil, effort: nil, permissionMode: nil, main: true))
+        let pending = PendingStart(text: message.text, imageCount: 0, failed: message)
+        final class Count { var resends = 0 }
+        let count = Count()
+        for (resendable, expected) in [(false, 0), (true, 1)] {
+            let view = FirstMessagePending(pending: pending, name: "Persona", shell: true, resendable: resendable, resend: { count.resends += 1 })
+            let window = try host(view, model: page.model, size: CGSize(width: 390, height: 400))
+            defer { window.isHidden = true }
+            let resend = String(localized: "Resend")
+            try await settle(window, until: { $0.contains { ($0.object.accessibilityCustomActions ?? []).contains { $0.name == resend } } })
+            let action = try #require(elements(window).lazy.compactMap { ($0.object.accessibilityCustomActions ?? []).first { $0.name == resend } }.first)
+            _ = action.actionHandler?(action)
+            #expect(count.resends == expected, "resendable \(resendable)")
+            count.resends = 0
+        }
+    }
+
+    // MARK: The iPad's dial and where the page is (review r2: B2)
+
+    /// The starter out of sight while its call is on its way: another tab picked (its tab no longer active), or the
+    /// page taken out of the window (the Sidebar layout's root swapped, the window closed). The dial is given up and no
+    /// voice chat starts where nobody looks.
+    @Test(arguments: [false, true])
+    func theIPadsDialEndsWhenThePageGoesOutOfSight(removed: Bool) async throws {
+        let page = try Page(held: true)
+        defer { page.done() }
+        let rig = VoiceRig()
+        let calls = VoiceCalls()
+        let dialer = dialer(rig, calls: calls, model: page.model)
+        let starter = page.starter()
+        let front = Front()
+        let support = FrontHost(front: front, content: VoiceStarterSupport(group: page.group, page: starter.page, active: true, dialer: dialer))
+        let window = try host(support, model: page.model, size: CGSize(width: 390, height: 200))
+        defer { window.isHidden = true }
+        try await page.waitUntil { front.appeared }
+        let dialing = Task { await dialer.call(starter) }
+        try await page.waitUntil { page.gate.arrived == 1 }
+        #expect(dialer.dialing[starter.page] == .opening)
+        if removed {
+            window.rootViewController = UIViewController() // out of the window
+        } else {
+            front.active = false // another tab picked
+        }
+        try await page.waitUntil { dialer.dialing[starter.page] == nil }
+        page.gate.open = true
+        await dialing.value
+        #expect(calls.current == nil && rig.sockets.isEmpty, "no voice chat where nobody looks")
+        #expect(page.model.assistantCurrent == nil)
+    }
+
+    /// Whether the hosted page's tab is in front (`tabIsActive`), as the shell's tabs set it.
+    @MainActor @Observable final class Front {
+        var active = true
+        var appeared = false
+    }
+
+    private struct FrontHost<Content: View>: View {
+        let front: Front
+        let content: Content
+        var body: some View {
+            content
+                .environment(\.tabIsActive, front.active)
+                .onAppear { front.appeared = true }
+        }
+    }
+
     // MARK: Drawing
+
+    /// `view` in a window of `size` with `model`, its elements readable as XCUITest reads them.
+    private func host(_ view: some View, model: AppModel, size: CGSize) throws -> UIWindow {
+        let handle = try #require(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        let set = try #require(dlsym(handle, "_AXSSetAutomationEnabled"))
+        typealias Enable = @convention(c) (Int32) -> Void
+        unsafeBitCast(set, to: Enable.self)(1)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: CGPoint(x: 0, y: 0), size: size)
+        window.rootViewController = UIHostingController(rootView: view.environment(model))
+        window.isHidden = false
+        window.layoutIfNeeded()
+        return window
+    }
+
+    private func elements(_ window: UIWindow) -> [RuntimeCLI.Element] {
+        RuntimeCLI.elements(matching: [:]).filter { RuntimeCLI.view(of: $0.object)?.window === window }
+    }
+
+    /// Waits (at most 3 s) until the window's elements meet `condition`, then a moment for the page to settle.
+    private func settle(_ window: UIWindow, until condition: ([RuntimeCLI.Element]) -> Bool) async throws {
+        for _ in 0..<30 where !condition(elements(window)) { try? await Task.sleep(for: .milliseconds(100)) }
+        try? await Task.sleep(for: .milliseconds(200))
+    }
 
     /// Whether `view`, drawn in a window with `model`, has an element `id` that XCUITest would find.
     private func drawn(_ view: some View, model: AppModel, id: String) async throws -> Bool {

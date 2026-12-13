@@ -4,7 +4,7 @@ import XCTest
 /// MOCK_VOICE=1, its start held so "Calling…" can be seen while the conversation opens:
 ///   MOCK_VOICE=1 MOCK_ASSISTANT_START_SECONDS=8 PORT=<port> python3 scripts/mock/mock_hub.py
 ///   TEST_RUNNER_PERSONA_VOICE_HUB=http://127.0.0.1:<port>
-///   TEST_RUNNER_PERSONA_SHOTS=<dir>     screenshots (starter-call-button.png, starter-calling.png) for the PR
+///   TEST_RUNNER_PERSONA_SHOTS=<dir>     screenshots (starter-call-button.png, starter-calling.png, …) for the PR
 /// The appearance and orientation are the simulator's; grant the microphone first (`xcrun simctl privacy <udid> grant
 /// microphone <bundle id>`), so its prompt does not cover "Calling…". On the iPhone the tap is a system call (the
 /// Simulator's stand-in, `SimulatedCallSystem`), whose screen says "Calling…" at once; on the iPad it is the voice chat in
@@ -86,6 +86,7 @@ final class StarterCallUITests: XCTestCase {
             XCTAssertTrue(element(app, "voice-dialing").waitForExistence(timeout: 3), "no Calling… row at once\n\(app.debugDescription)")
             XCTAssertTrue(element(app, "voice-dialing-hang-up").exists)
             XCTAssertFalse(icon.exists, "the row takes the composer's place")
+            XCTAssertFalse(element(app, "starter-opening").exists, "the row says the conversation is opening; the page says it once")
         }
         sleep(1)
         shot("starter-calling", app)
@@ -106,5 +107,28 @@ final class StarterCallUITests: XCTestCase {
         sleep(1)
         shot("starter-in-conversation", app)
         element(app, "voice-end").tap()
+    }
+
+    /// Hung up while the conversation opens: the hub may still open it, so the page waits for the start to settle and
+    /// says why ("Opening the conversation…", no phone icon), then has its icon again.
+    @MainActor func testAHangUpWhileItOpensSaysWhyThePageWaits() throws {
+        let app = try launch()
+        if UIDevice.current.userInterfaceIdiom == .pad { XCUIDevice.shared.orientation = .landscapeLeft }
+        let icon = element(app, "shell-composer-voice")
+        XCTAssertTrue(icon.waitForExistence(timeout: 90), "no phone icon on the new conversation\n\(app.debugDescription)")
+        icon.tap()
+        let hangUp = element(app, UIDevice.current.userInterfaceIdiom == .phone ? "call-end" : "voice-dialing-hang-up")
+        XCTAssertTrue(hangUp.waitForExistence(timeout: 3), "no hang-up while it calls\n\(app.debugDescription)")
+        hangUp.tap()
+
+        let opening = element(app, "starter-opening")
+        XCTAssertTrue(opening.waitForExistence(timeout: 5), "the page does not say why it waits\n\(app.debugDescription)")
+        XCTAssertTrue(opening.label.contains("正在打开对话"), "the line says the conversation is opening: \(opening.label)") // i18n-ignore: the zh-Hans line
+        XCTAssertFalse(icon.exists, "no phone icon while the start holds the page")
+        sleep(1)
+        shot("starter-opening-after-hang-up", app)
+
+        XCTAssertTrue(icon.waitForExistence(timeout: 60), "the page never has its icon again\n\(app.debugDescription)")
+        XCTAssertFalse(opening.exists)
     }
 }

@@ -31,11 +31,19 @@ struct StarterCall {
     nonisolated static let slowAfter: Duration = .seconds(8)
 
     /// Why a call from the page did not open its conversation, besides the start's own failure.
-    nonisolated enum Refusal: Error, Equatable {
+    nonisolated enum Refusal: LocalizedError, Equatable {
         /// Another start (a typed first message, or another call) holds the page's start (`AssistantStarts`).
         case startInFlight
         /// The opening took longer than `limit`; its request was given up (the hub may still open the conversation).
         case timedOut
+
+        /// What a start refused this way says where it shows its error (the Inbox's hand-off).
+        var errorDescription: String? {
+            switch self {
+            case .startInFlight: String(localized: "A conversation is already starting here. Try again in a moment.")
+            case .timedOut: String(localized: "The computer that runs the assistant didn't respond in time")
+            }
+        }
     }
 
     /// The note a call ends with when its conversation did not open.
@@ -103,7 +111,9 @@ extension StarterCall {
     /// conversation; the page then shows it as any main conversation (`refreshAssistant`).
     static func openPersona(api: APIClient, model: AppModel, choice: (Bool) -> FailedStart.Choice, began: () -> Void = {},
                             keepTrying: @escaping () -> Bool = { true }, op: UUID = UUID()) async throws -> SessionKey {
-        let picked = choice(model.assistantConfig != nil && model.assistantMain == nil)
+        let configured: Bool = model.assistantConfig != nil
+        let noMain: Bool = model.assistantMain == nil
+        let picked = choice(configured && noMain)
         let newChat = model.assistantNewChat
         do {
             let s = try await model.assistantStarts.run(op, kind: .call, group: api.group) {
@@ -175,6 +185,28 @@ extension StarterCall {
         guard begin(op, kind: kind, group: group) else { throw StarterCall.Refusal.startInFlight }
         defer { settle(op, group: group) }
         return try await request()
+    }
+
+    /// Whether Persona's page may start a conversation now (a typed first message, a suggestion, Resend): not while
+    /// another start holds its hub's. A space's start (Health's) never becomes the main conversation and never waits.
+    func mayStart(space: String?, group: String) -> Bool {
+        space != nil || !busy(group)
+    }
+
+    /// The Persona page's typed first message (`AssistantView.start`, its suggestions and Resend): the start request
+    /// with the message, through the durable start (`AssistantStart`, `op`), holding the page's start until it settles
+    /// unless it opens in a space. `StarterCall.Refusal.startInFlight`, and nothing sent, while another start holds it.
+    func typed(api: APIClient, receipts: Bool, text: String, images: [ImagePayload], choice: FailedStart.Choice, space: String?,
+               op: UUID) async throws -> Session {
+        let send = {
+            try await AssistantStart.run(receipts: receipts, op: op) { op in
+                try await api.startConversation(prompt: text, images: images, launcher: choice.launcher, model: choice.model,
+                                                permissionMode: choice.permissionMode, effort: choice.effort,
+                                                main: choice.main, space: space, opID: op)
+            }
+        }
+        guard space == nil else { return try await send() }
+        return try await run(op, kind: .typed, group: api.group, send)
     }
 }
 

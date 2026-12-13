@@ -370,7 +370,7 @@ struct AssistantView: View {
                           launcherModel: starterModelBinding, mode: $starterMode,
                           effort: effortBinding(in: nil), openInbox: openFromOutside,
                           onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
-                          resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, starting: starting, call: starterCall) { text, images in
+                          resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, call: starterCall) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear {
@@ -384,7 +384,7 @@ struct AssistantView: View {
                               launcherModel: starterModelBinding, mode: $starterMode,
                               effort: effortBinding(in: nil),
                               onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
-                              resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, starting: starting, call: starterCall) { text, images in
+                              resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, call: starterCall) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear { NewChatCheck.shared.homeAppeared() }
@@ -1286,7 +1286,7 @@ struct AssistantView: View {
     private func resend(_ m: FailedStart.Message?) {
         // A start under way holds every page's first message, Resend's too: a space's page still shows its own failed one,
         // with its Resend, while another page's start spins up (#19500), and two starts would race for `pending`.
-        guard let m, pending == nil, let api = model.api, m.space != nil || !model.assistantStarts.busy(api.group) else { return }
+        guard let m, pending == nil, let api = model.api, model.assistantStarts.mayStart(space: m.space, group: api.group) else { return }
         if m.space == nil, let offline = model.assistantManagerOffline {
             model.toast = Toast(ManagerOfflineNote.text(offline), style: .error)
             return
@@ -1320,10 +1320,6 @@ struct AssistantView: View {
     /// a pushed page), that call is given up (`ConversationVoice.leaveStarter`).
     private var showsStarter: Bool { current == nil && atRoot }
 
-    /// The Persona page's start under way (typed, or a call's, `AssistantStarts`): the page's composer, suggestions,
-    /// Resend and phone icon wait for it.
-    private var starting: Bool { model.assistantStarts.busy(model.api?.group ?? "") }
-
     private func startChoice(space: String?, api: APIClient, includeEffort: Bool, main: Bool) -> FailedStart.Choice {
         let pick = AssistantStarterChoice.request(launcher: space == nil ? starterLauncher : healthLauncherPick.wrappedValue,
                                                   model: space == nil ? starterModel : healthModelPick.wrappedValue)
@@ -1347,7 +1343,7 @@ struct AssistantView: View {
         guard let api = model.api else { return }
         // One start at a time on Persona's page (#31254 review B1): a call's start under way holds it, and the two would
         // both open the main conversation on the main page before there is one. Health's and a space's never do.
-        if space == nil, model.assistantStarts.busy(api.group) { return }
+        guard model.assistantStarts.mayStart(space: space, group: api.group) else { return }
         let makesMain = space == nil && model.assistantConfig != nil && model.assistantMain == nil
         var choice = resending?.choice ?? startChoice(space: space, api: api, includeEffort: resending == nil, main: makesMain)
         if resending == nil { starterEffort = nil }
@@ -1367,20 +1363,8 @@ struct AssistantView: View {
         withAnimation(Theme.Motion.standard) { pending = PendingStart(text: text, imageCount: images.count, op: op) }
         let newChat = model.assistantNewChat
         do {
-            let receipts = model.hubFeatures.contains(AssistantStart.feature)
-            let send = { [choice] () async throws -> Session in
-                try await AssistantStart.run(receipts: receipts, op: op) { op in
-                    try await api.startConversation(prompt: text, images: images, launcher: choice.launcher, model: choice.model,
-                                                    permissionMode: choice.permissionMode, effort: choice.effort,
-                                                    main: choice.main, space: space, opID: op)
-                }
-            }
-            let s: Session
-            if space == nil {
-                s = try await model.assistantStarts.run(op, kind: .typed, group: api.group) { try await send() }
-            } else {
-                s = try await send()
-            }
+            let s = try await model.assistantStarts.typed(api: api, receipts: model.hubFeatures.contains(AssistantStart.feature),
+                                                          text: text, images: images, choice: choice, space: space, op: op)
             if choice.main { Task { await model.refreshAssistant() } }
             let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat,
                                                   pendingOp: pending?.op, op: op, succeeded: true,
@@ -1438,6 +1422,8 @@ struct FirstMessagePending: View {
     var pending: PendingStart
     var name: String
     var shell: Bool
+    /// Its Resend can go now: not while another start holds the page (`AssistantStarts`).
+    var resendable = true
     /// A failed one's Resend and Delete (#1368).
     var resend: () -> Void = {}
     var delete: () -> Void = {}
@@ -1448,7 +1434,7 @@ struct FirstMessagePending: View {
                 // As the chat keeps a message that did not go: the red mark's menu sends it again or deletes it.
                 DayLine(date: failed.at)
                 PendingBubble(msg: PendingMessage(id: failed.op, text: failed.text, images: failed.images, state: .failed, createdAt: failed.at),
-                              retry: resend, discard: delete)
+                              retry: resend, discard: delete, canRetry: resendable)
                     .chatMark("chat.outbox.failed.\(failed.op.uuidString)")
             } else {
                 DayLine(date: .now)
@@ -1489,13 +1475,14 @@ struct AssistantHome: View {
     var onTokenUsage: (() -> Void)? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
-    /// A start under way on Persona's page (a call's too, `AssistantStarts`): nothing else starts until it settles.
-    var starting = false
     /// The composer's phone icon opens the conversation for a call (docs/assistant/voice.md 6.14).
     var call: StarterCall? = nil
     var send: (String, [ImagePayload]) -> Void
     @State private var route: ReadinessRoute?
     @State private var starterModels = AssistantStarterModels()
+
+    /// A start under way on Persona's page (a call's too, `AssistantStarts`): nothing else starts until it settles.
+    private var starting: Bool { model.assistantStarts.busy(model.api?.group ?? "") }
 
     private var starterMachine: MachineRef { model.hubRef(model.assistantConfig?.machineID ?? model.hubMachineID) }
     private var starterManager: String? { model.api(starterMachine.group)?.currentAssistantSettings().managerID }
@@ -1519,7 +1506,7 @@ struct AssistantHome: View {
     var body: some View {
         ScrollView {
             if let pending {
-                FirstMessagePending(pending: pending, name: model.assistantShownName, shell: false, resend: resend, delete: delete)
+                FirstMessagePending(pending: pending, name: model.assistantShownName, shell: false, resendable: !starting, resend: resend, delete: delete)
                     // The page's height inside its margins, the message at its bottom (a long one runs up out of it, as the
                     // chat shows its newest end).
                     .containerRelativeFrame(.vertical, alignment: .bottom)
@@ -1562,6 +1549,10 @@ struct AssistantHome: View {
                         PushHealthNotice(group: model.hub?.group ?? "")
                         ReadinessHomeCard(route: $route)
                     }
+                }
+                // A call's start holds the page (the call was hung up, or its row went): say why it waits (#31254).
+                if StarterOpeningLine.shows(starting: starting, pending: pending != nil, call: call, voice: model.voice) {
+                    StarterOpeningLine()
                 }
                 if let m = model.assistantManagerOffline { ManagerOfflineNote(manager: m) }
                 if ChatComposerKind.padCard {
@@ -1996,17 +1987,48 @@ struct StarterComposer: View {
         images.count + draft.held.ready.count + videos.items.count + quotes.count
     }
 
+    /// What a send from the composer does (its ↑, ⏎, dictation's ↑, the + panel's Send).
+    nonisolated enum Submit: Equatable, Sendable {
+        /// The page is held (a start under way, an offline assistant): nothing goes and the draft stays.
+        case wait
+        /// `/clear` on the cleared main conversation: the draft goes, nothing is sent.
+        case clearCommand
+        /// The main conversation cannot answer yet: Send goes to what is missing, the draft stays.
+        case gate
+        /// Nothing to send yet (an upload under way, an empty draft).
+        case nothing
+        case send
+    }
+
+    /// `disabled` first: dictation's ↑ and the + panel's Send reach here without the composer's own button, and a draft
+    /// sent while the page is held was cleared and then dropped by the page's start (#31254 review).
+    nonisolated static func submitting(disabled: Bool, clearCommand: Bool, gated: Bool, busy: Bool, empty: Bool) -> Submit {
+        if disabled { return .wait }
+        if clearCommand { return .clearCommand }
+        if gated { return .gate }
+        if busy || empty { return .nothing }
+        return .send
+    }
+
     private func submit() {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if offersClear, MainClearCommand.isCommand(t, attachments: attachedCount) {
+        let ready = draft.held.ready
+        // Nothing to send: a second ⏎ on the Mac before the field redraws (#785) would start an empty conversation.
+        switch Self.submitting(disabled: disabled, clearCommand: offersClear && MainClearCommand.isCommand(t, attachments: attachedCount),
+                               gated: gate != nil, busy: draft.held.busy,
+                               empty: t.isEmpty && images.isEmpty && ready.isEmpty && quotes.isEmpty) {
+        case .wait, .nothing:
+            return
+        case .clearCommand:
             selection = nil
             text = ""
             return
+        case .gate:
+            gate?.action() // nothing goes and nothing is queued: the draft stays
+            return
+        case .send:
+            break
         }
-        if let gate { gate.action(); return } // nothing goes and nothing is queued: the draft stays
-        let ready = draft.held.ready
-        // Nothing to send: a second ⏎ on the Mac before the field redraws (#785) would start an empty conversation.
-        guard !draft.held.busy, !t.isEmpty || !images.isEmpty || !ready.isEmpty || !quotes.isEmpty else { return }
         // The keyboard goes down with the send: the conversation that takes over has a field of its own, and the keyboard
         // coming back up and going down again on the way moved the first message up and down with it (#1911).
         focused = false
@@ -2224,7 +2246,7 @@ struct StarterComposer: View {
             } else if let shell {
                 ShellComposerBar(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)"), text: textBinding, selection: $selection, focused: $focused,
                                  canSend: canSend, hasAttachments: !images.isEmpty || !videos.items.isEmpty || !files.items.isEmpty || !quotes.isEmpty,
-                                 voice: voiceEntry, voiceLabel: call.flatMap { model.voice?.starterIconLabel(group: $0.group) },
+                                 voice: voiceEntry, voiceLabel: call.flatMap { model.voice?.starterIconLabel(group: $0.group) }, sendPaused: disabled,
                                  modesTitle: StarterModesMenu.title(modes: shell, launchers: starterModels.launchers, mainDefault: starterModels.mainDefault, model: model),
                                  quotes: quotesBinding, gate: gate, openAttach: attachOpener,
                                  dictationRequest: uploadDest == nil && space == nil ? model.dictationRequest : nil,
