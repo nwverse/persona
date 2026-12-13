@@ -469,7 +469,7 @@ struct ChatView: View {
         // An iPad's voice chat with a talking-head avatar: its column beside the conversation (#30533). It reads the call
         // itself and takes no room without one; the iPhone's page is as it was.
         if VoicePlatform.isPad, let voice = model.voice {
-            return AnyView(HStack(spacing: 0) {
+            return AnyView(HStack(spacing: Theme.Space.flush) {
                 voice.avatarColumn(key: key, top: headerRoom)
                 swipeablePanes
             })
