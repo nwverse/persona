@@ -53,19 +53,19 @@ func scopedCaller(test *testing.T, database *db.DB, owner assistantwire.Appointm
 	return assistantwire.WithAppointmentCaller(ctx, owner, func() bool { return true })
 }
 
-func waitBlocked(ctx context.Context, database *db.DB, blocker uint32, query string) error {
+func waitBlocked(ctx context.Context, database *db.DB, blocker uint32, query string) (uint32, error) {
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		var blocked bool
-		err := database.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-			AND cardinality(pg_blocking_pids(pid))>0 AND ($1::int=0 OR $1=ANY(pg_blocking_pids(pid))) AND query LIKE $2)`, blocker, query).Scan(&blocked)
-		if err != nil || blocked {
-			return err
+		var waiter uint32
+		err := database.QueryRow(ctx, `SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+			AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE $2`, blocker, query).Scan(&waiter)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return waiter, err
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return 0, ctx.Err()
 		case <-tick.C:
 		}
 	}
@@ -91,14 +91,14 @@ func approveMove(test *testing.T, ctx context.Context, database *db.DB, row db.T
 }
 
 func TestAppointmentUninstallInterleaving(test *testing.T) {
-	for _, method := range []string{"appointments.ring", "appointments.book"} {
+	for _, method := range []string{"appointments.ring", "appointments.book", "appointments.finish", "appointments.cancel"} {
 		test.Run(method, func(test *testing.T) {
 			database := callDatabase(test)
 			now := time.Now().UTC().Truncate(time.Microsecond)
 			owner := assistantwire.AppointmentInstallation{Extension: "sample", StorageID: "slot", InstalledAt: now.Add(-time.Hour)}
-			grant := extension.ScopeAppointmentsCall
-			if method == "appointments.book" {
-				grant = extension.ScopeAppointmentsManage
+			grant := extension.ScopeAppointmentsManage
+			if method == "appointments.ring" {
+				grant = extension.ScopeAppointmentsCall
 			}
 			ctx, cancel := context.WithTimeout(scopedCaller(test, database, owner, grant), 15*time.Second)
 			defer cancel()
@@ -116,8 +116,11 @@ func TestAppointmentUninstallInterleaving(test *testing.T) {
 			host := &callHost{phone: &testPhone{database: database, onRing: func(context.Context, assistantwire.CallRing) assistantwire.CallRingResult {
 				return assistantwire.CallRingResult{Devices: 1}
 			}}}
-			var params any = wire.AppointmentRingParams{Mode: wire.AppointmentRingModeAutomatic, Occurrence: target}
-			if method == "appointments.book" {
+			var params any = target
+			switch method {
+			case "appointments.ring":
+				params = wire.AppointmentRingParams{Mode: wire.AppointmentRingModeAutomatic, Occurrence: target}
+			case "appointments.book":
 				params = approveMove(test, ctx, database, row, now.Add(time.Hour), now.Add(time.Minute))
 			}
 			result, retired := make(chan error, 1), make(chan error, 1)
@@ -126,7 +129,8 @@ func TestAppointmentUninstallInterleaving(test *testing.T) {
 					return err
 				}
 				go func() { _, err := callRequest(ctx, host, method, params); result <- err }()
-				if err := waitBlocked(ctx, database, tx.Conn().PgConn().PID(), "%"); err != nil {
+				writer, err := waitBlocked(ctx, database, tx.Conn().PgConn().PID(), "%todos%")
+				if err != nil {
 					return err
 				}
 				go func() {
@@ -135,7 +139,8 @@ func TestAppointmentUninstallInterleaving(test *testing.T) {
 					retired <- database.DeleteExtensionRecordRetainingData(ctx, extension.Record{ID: string(owner.Extension), StorageID: string(owner.StorageID),
 						InstalledAt: owner.InstalledAt, Version: "1.0.0", Source: extension.SourceInstalled}, false)
 				}()
-				return waitBlocked(ctx, database, 0, "SELECT 1 FROM plugins%FOR UPDATE")
+				_, err = waitBlocked(ctx, database, writer, "SELECT 1 FROM plugins%FOR UPDATE")
+				return err
 			})
 			if err != nil {
 				test.Fatal(err)
@@ -147,6 +152,44 @@ func TestAppointmentUninstallInterleaving(test *testing.T) {
 				test.Fatalf("binding survived uninstall: %+v %v", current, err)
 			}
 		})
+	}
+}
+
+func TestAppointmentCreateFence(test *testing.T) {
+	database := callDatabase(test)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	owner := assistantwire.AppointmentInstallation{Extension: "sample", StorageID: "slot", InstalledAt: now.Add(-time.Hour)}
+	ctx, cancel := context.WithTimeout(scopedCaller(test, database, owner, extension.ScopeAppointmentsManage), 10*time.Second)
+	defer cancel()
+	meeting := PersonalTodo("Planning", "", now.Add(time.Hour))
+	meeting.Appointment = &db.TodoAppointment{Owner: owner, Ref: "visit", Binding: "binding", Approval: "approved"}
+	result := make(chan error, 1)
+	err := database.Transaction(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE plugins SET enabled=false WHERE id=$1`, owner.StorageID); err != nil {
+			return err
+		}
+		plain := PersonalTodo("Errand", "", now.Add(time.Hour))
+		if err := database.CreateTodo(ctx, plain); err != nil {
+			return err
+		}
+		if _, err := database.EditTodo(ctx, plain.ID, db.TodoEdit{SetDue: true}, now); err != nil {
+			return err
+		}
+		if err := database.DeleteTodo(ctx, plain.ID); err != nil {
+			return err
+		}
+		go func() { result <- database.CreateTodo(ctx, meeting) }()
+		_, err := waitBlocked(ctx, database, tx.Conn().PgConn().PID(), "%plugins%")
+		return err
+	})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, db.ErrAppointmentDenied) {
+		test.Fatalf("disabled booking: %v", err)
+	}
+	if rows, err := database.ListTodos(ctx); err != nil || len(rows) != 0 {
+		test.Fatalf("unexpected to-dos: %+v %v", rows, err)
 	}
 }
 
@@ -176,7 +219,7 @@ func TestBookingExpiresWhileWaiting(test *testing.T) {
 					return err
 				}
 				go func() { _, err := callRequest(ctx, host, "appointments.book", move); result <- err }()
-				if err := waitBlocked(ctx, database, tx.Conn().PgConn().PID(), "%"); err != nil {
+				if _, err := waitBlocked(ctx, database, tx.Conn().PgConn().PID(), "%"); err != nil {
 					return err
 				}
 				<-time.After(time.Until(deadline))
@@ -238,7 +281,7 @@ func checkRetirement(test *testing.T, method string) {
 					return err
 				}
 				go func() { _, err := callRequest(ctx, host, method, request); result <- err }()
-				if err := waitBlocked(ctx, database, tx.Conn().PgConn().PID(), "%plugins%"); err != nil {
+				if _, err := waitBlocked(ctx, database, tx.Conn().PgConn().PID(), "%plugins%"); err != nil {
 					return err
 				}
 				_, err := tx.Exec(ctx, change.query)

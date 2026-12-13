@@ -150,7 +150,7 @@ func TestAppointmentCallsPostgres(t *testing.T) {
 		id = event.ID.String()
 		disabled.Store(true)
 		cancel()
-		if delivery.Err() != nil || event.Kind == assistantwire.UrgentCallKindReview || event.Title != "Planning meeting" || event.ConversationID != "" {
+		if delivery.Err() != nil || event.Kind != "" || event.Title != "Planning meeting" || event.ConversationID != "" {
 			t.Fatalf("wrong extension ring: %+v, %v", event, delivery.Err())
 		}
 		return assistantwire.CallRingResult{Devices: 1}
@@ -190,7 +190,7 @@ func TestAppointmentCallsPostgres(t *testing.T) {
 		t.Fatal(got)
 	}
 	call, ok, err := database.UrgentCall(ctx, id)
-	if err != nil || !ok || call.Why != "appointment" || call.Matter != "appointment:sample:"+string(request.Occurrence.Binding) {
+	if err != nil || !ok || call.Why != urgentcall.WhyAppointment || call.Matter != "appointment:sample:"+string(request.Occurrence.Binding) || urgentcall.CountedMatters([]db.UrgentCall{call}) != 0 {
 		t.Fatal(call, err)
 	}
 	for _, state := range []struct {
@@ -262,6 +262,9 @@ func TestAppointmentCallWindowsAndOwnerEdits(t *testing.T) {
 		Occurrence: approvedOccurrence(t, database, ctx, "2026-W52", now.Add(-time.Minute))}
 	var callID string
 	phone := &testPhone{database: database, onRing: func(_ context.Context, event assistantwire.CallRing) assistantwire.CallRingResult {
+		if event.Kind != assistantwire.UrgentCallKindReview || event.ConversationID != "conversation-2026-W52" {
+			t.Fatalf("incompatible weekly ring: %+v", event)
+		}
 		callID = event.ID.String()
 		return assistantwire.CallRingResult{Devices: 1}
 	}}

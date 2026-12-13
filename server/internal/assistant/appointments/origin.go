@@ -29,10 +29,8 @@ func callOrigin(ctx context.Context, row db.TodoAppointment, navigation wire.App
 }
 
 func (origin appointmentOrigin) newCall(row db.TodoAppointment, now time.Time) db.UrgentCall {
-	call := urgentcall.NewAppointmentCall(origin.review, row.Title, now)
-	if origin.review == "" {
-		call.Why = "appointment"
-		call.Matter = "appointment:" + string(row.Owner.Extension) + ":" + string(row.Binding)
+	if origin.review != "" {
+		return urgentcall.NewAppointmentCall(origin.review, row.Title, now)
 	}
-	return call
+	return urgentcall.NewExtensionAppointmentCall(row, now)
 }

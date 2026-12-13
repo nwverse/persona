@@ -256,22 +256,18 @@ func (service handler) book(ctx context.Context, request wire.AppointmentBookPar
 	if request.DueAt.Before(deadline) {
 		deadline = request.DueAt
 	}
+	if !time.Now().Before(deadline) {
+		return empty, denied
+	}
 	ctx = db.WithAppointmentDeadline(ctx, deadline)
-	err = service.write(ctx, func() error {
-		if !time.Now().Before(deadline) {
-			return denied
-		}
-		if request.Binding != "" {
-			return service.Change(ctx, row, &db.TodoEdit{SetDue: true, DueAt: &request.DueAt})
-		}
-		if row.Binding != "" {
-			return nil
-		}
+	if request.Binding != "" {
+		err = service.Change(ctx, row, &db.TodoEdit{SetDue: true, DueAt: &request.DueAt})
+	} else if row.Binding == "" {
 		row.Binding, row.Approval = wire.AppointmentBinding(rand.Text()), approval
 		todo := PersonalTodo(title, "", request.DueAt)
 		todo.Appointment = &row
-		return service.Insert(ctx, todo)
-	})
+		err = service.Insert(ctx, todo)
+	}
 	if errors.Is(err, db.ErrAppointmentDenied) {
 		return empty, denied
 	}
@@ -283,18 +279,6 @@ func (service handler) book(ctx context.Context, request wire.AppointmentBookPar
 		return empty, changed
 	}
 	return booking(current), err
-}
-
-func (service handler) write(ctx context.Context, change func() error) error {
-	if db.AppointmentRevisionOf(ctx).Owner.StorageID == "" {
-		return change()
-	}
-	return service.Transaction(db.Background(ctx), func(tx pgx.Tx) error {
-		if err := db.LockAppointmentOwnerTx(ctx, tx, service.owner); err != nil {
-			return err
-		}
-		return change()
-	})
 }
 
 func PersonalTodo(title, notes string, due time.Time) db.TodoRow {
@@ -327,7 +311,7 @@ func (service handler) close(ctx context.Context, occurrence wire.AppointmentOcc
 	if finish {
 		edit = &db.TodoEdit{Done: &finish}
 	}
-	err = service.write(ctx, func() error { return service.Change(ctx, row, edit) })
+	err = service.Change(ctx, row, edit)
 	if errors.Is(err, db.ErrAppointmentDenied) {
 		return empty, denied
 	}

@@ -40,11 +40,19 @@ func AppointmentRevisionOf(ctx context.Context) AppointmentRevision {
 	return scope.revision
 }
 
-func LockAppointmentOwnerTx(ctx context.Context, tx pgx.Tx, owner assistantwire.AppointmentInstallation) error {
+func fenceAppointmentTx(ctx context.Context, tx pgx.Tx, appointment *TodoAppointment) error {
 	scope, scoped := ctx.Value(appointmentScopeKey{}).(appointmentScope)
 	if !scoped {
 		return nil
 	}
+	if appointment == nil {
+		expected, guarded := ctx.Value(appointmentGuardKey{}).(TodoAppointment)
+		if !guarded {
+			return nil
+		}
+		appointment = &expected
+	}
+	owner := appointment.Owner
 	if scope.revision.Owner != owner || scope.run == "" || scope.revision.UpdatedAt.IsZero() {
 		return ErrAppointmentDenied
 	}
@@ -136,7 +144,7 @@ func checkAppointment(ctx context.Context, row *TodoRow) error {
 }
 
 func LockAppointmentTx(ctx context.Context, tx pgx.Tx, expected TodoAppointment) error {
-	if err := LockAppointmentOwnerTx(ctx, tx, expected.Owner); err != nil {
+	if err := fenceAppointmentTx(ctx, tx, &expected); err != nil {
 		return err
 	}
 	row, err := LockTodoTx(ctx, tx, expected.TodoID)
