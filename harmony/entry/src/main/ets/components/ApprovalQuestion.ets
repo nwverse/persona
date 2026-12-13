@@ -50,13 +50,21 @@ export struct ApprovalQuestion {
       this.attemptText = '';
       this.attemptId = '';
       this.open = false;
-      this.getUIContext().getPromptAction().showToast({ message: tr('approval_question_sent') });
+      this.toast(tr('approval_question_sent'));
     } catch (e) {
       if (this.request.id !== id) return;
       const reason = e instanceof Error ? trError(e.message) : tr('failed');
-      this.getUIContext().getPromptAction().showToast({ message: tr('approval_question_failed').replace('{error}', reason) });
+      this.toast(tr('approval_question_failed').replace('{error}', reason));
     } finally {
       this.sending = false;
+    }
+  }
+
+  private toast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message });
+    } catch (_) {
+      // The card may be gone; the words stay in the box after a failure either way.
     }
   }
 
