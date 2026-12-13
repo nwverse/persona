@@ -34,8 +34,20 @@ export struct InteractionHistoryPage {
   @Monitor('model.profile') profileChanged(): void { this.syncHistory(); }
   @Monitor('model.selected') selectedChanged(): void { this.syncHistory(); }
   @Monitor('model.connected') connectionChanged(): void { this.syncHistory(true); }
-  @Monitor('inspectorOpen') inspectorChanged(): void {
-    if (!this.inspectorOpen) this.history.selectedId = '';
+
+  // Presenting both sheets in one frame leaves the empty inspector behind the editor.
+  private inspectorDismissed(): void {
+    if (this.inspectorOpen || this.reanswerOpen) return;
+    const selected = this.history.selectedId;
+    this.history.selectedId = '';
+    const session = this.reanswerTarget;
+    if (!session) return;
+    if (this.active && selected === session.answer.interactionId && session.matches(this.model) &&
+      this.contextIdentity === this.history.identity(this.model)) {
+      this.reanswerOpen = true;
+    } else {
+      this.reanswerTarget = undefined;
+    }
   }
 
   private syncHistory(force: boolean = false): void {
@@ -214,7 +226,6 @@ export struct InteractionHistoryPage {
                   if (!delegated) return;
                   this.reanswerTarget = new ReanswerSession(this.model, delegated);
                   this.inspectorOpen = false;
-                  this.reanswerOpen = true;
                 })
                 .id('interaction.history.reanswer.' + entry.request.id)
             }
@@ -251,7 +262,10 @@ export struct InteractionHistoryPage {
           }.id('interaction.history.empty')
         }.width('100%').height('100%').padding({ bottom: Tokens.listTail })
       }.width('100%').layoutWeight(1)
-        .bindSheet($$this.inspectorOpen, this.inspector(), { title: { title: tr('interaction_history') }, height: SheetSize.LARGE, showClose: true })
+        .bindSheet($$this.inspectorOpen, this.inspector(), {
+          title: { title: tr('interaction_history') }, height: SheetSize.LARGE, showClose: true,
+          onDisappear: () => this.inspectorDismissed()
+        })
 
       Column().width(0).height(0)
         .bindSheet($$this.reanswerOpen, this.reanswerSheetContent(), {

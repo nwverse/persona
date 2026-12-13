@@ -240,3 +240,33 @@ test('live and historical reanswer builders read a bound answer during the closi
     assert.match(src, /this\.reanswerTarget === session/);
   }
 });
+
+test('history waits for the inspector to leave before opening an editor for the same answer', async () => {
+  const src = readFileSync(new URL('../entry/src/main/ets/components/InteractionHistoryPage.ets', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /this\.inspectorOpen = false;\s*this\.reanswerOpen = true;/);
+  assert.match(src, /bindSheet\(\$\$this\.inspectorOpen,[^]*?onDisappear: \(\) => this\.inspectorDismissed\(\)/);
+  const method = src.match(/^  private inspectorDismissed\([^]*?^  }/m)[0];
+  const Page = new Function('return ' + stripTypeScriptTypes('class Page {' + method + '}'))();
+  const { client, history, state } = fixture(() => ({}));
+  const { ReanswerSession } = await import('../entry/src/main/ets/models/InteractionHistory.ets');
+  function inspector() {
+    const target = new ReanswerSession(client, { interactionId: 'first', machineId: 'm1', sessionId: 's1', manager: 'work' });
+    history.selectedId = 'first';
+    return Object.assign(new Page(), { model: client, history, active: true, contextIdentity: history.identity(client),
+      reanswerTarget: target, inspectorOpen: false, reanswerOpen: false });
+  }
+  const page = inspector();
+  page.inspectorDismissed();
+  assert.equal(page.reanswerOpen, true);
+  assert.equal(history.selectedId, '');
+  for (const change of ['cancel', 'inactive', 'another entry', 'new connection']) {
+    const other = inspector();
+    if (change === 'cancel') other.reanswerTarget = undefined;
+    if (change === 'inactive') other.active = false;
+    if (change === 'another entry') history.selectedId = 'second';
+    if (change === 'new connection') state.generation++;
+    other.inspectorDismissed();
+    assert.equal(other.reanswerOpen, false, change);
+    assert.equal(other.reanswerTarget, undefined, change);
+  }
+});
