@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -394,9 +393,6 @@ func TestOwnerIntentScopeAndReplay(test *testing.T) {
 
 func TestCardReplayCannotRestoreDeletedWeek(test *testing.T) {
 	database := callDatabase(test)
-	if err := database.PutSetting(test.Context(), db.ModulesSettingKey, db.ModuleSwitch{Enabled: []string{modapi.PersonalTodosModule}}); err != nil {
-		test.Fatal(err)
-	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	owner := assistantwire.AppointmentInstallation{Extension: "weekly-review", StorageID: "weekly-review", InstalledAt: now.Add(-time.Hour)}
 	ctx := scopedCaller(test, database, owner, extension.ScopeAppointmentsManage)

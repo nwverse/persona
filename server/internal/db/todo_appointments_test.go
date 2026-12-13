@@ -75,6 +75,47 @@ func TestConcurrentAppointmentCreationAndStaleWriters(t *testing.T) {
 	}
 }
 
+func TestStandaloneAppointmentTransactions(test *testing.T) {
+	database := open(test)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	owner := assistantwire.AppointmentInstallation{StorageID: "slot", Extension: "sample", InstalledAt: now}
+	ctx := assistantwire.WithAppointmentCaller(test.Context(), owner, func() bool { return true })
+	due, moved := now.Add(time.Hour), now.Add(2*time.Hour)
+	row := TodoAppointment{Owner: owner, Ref: "visit", Binding: "standalone", Approval: "approved", Title: "Visit", DueAt: &due, UpdatedAt: now}
+	if err := database.Transaction(ctx, func(tx pgx.Tx) error { return CreateAppointmentTx(ctx, tx, row) }); err != nil {
+		test.Fatal(err)
+	}
+	rollback := errors.New("abort reschedule")
+	err := database.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := ChangeStandaloneAppointmentTx(ctx, tx, row, &moved, false); err != nil {
+			return err
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		test.Fatal(err)
+	}
+	change := func(target *time.Time) error {
+		return database.Transaction(ctx, func(tx pgx.Tx) error {
+			return ChangeStandaloneAppointmentTx(ctx, tx, row, target, false)
+		})
+	}
+	if err := change(&moved); err != nil {
+		test.Fatalf("retry after rollback: %v", err)
+	}
+	if err := change(nil); !errors.Is(err, ErrAppointmentChanged) {
+		test.Fatalf("stale cancellation: %v", err)
+	}
+	current, err := database.Appointment(ctx, owner, row.Ref)
+	if err != nil || current.TodoID != "" || current.Binding != row.Binding || !sameMoment(current.DueAt, &moved) {
+		test.Fatalf("standalone booking: %+v %v", current, err)
+	}
+	conflicts, err := database.AppointmentConflicts(ctx, "", now, moved.Add(time.Minute))
+	if err != nil || len(conflicts) != 1 || !conflicts[0].Equal(moved) {
+		test.Fatalf("standalone conflicts: %v %v", conflicts, err)
+	}
+}
+
 func TestLinkedAppointmentOwnerWrites(t *testing.T) {
 	database := open(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)

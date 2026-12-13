@@ -18,15 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func Run(t *testing.T, database *db.DB, routes http.Handler, request rpc.Handler) {
 	t.Helper()
-	if err := database.PutSetting(t.Context(), db.ModulesSettingKey, db.ModuleSwitch{Enabled: []string{modapi.PersonalTodosModule}}); err != nil {
-		t.Fatal(err)
-	}
 	installed := time.Now().UTC().Truncate(time.Microsecond)
 	owner := assistantwire.AppointmentInstallation{Extension: "sample", StorageID: "slot", InstalledAt: installed}
 	live := func() bool { return true }

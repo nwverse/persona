@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -21,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -32,7 +30,6 @@ type Store interface {
 	Transaction(context.Context, func(pgx.Tx) error) error
 	Appointment(context.Context, assistantwire.AppointmentInstallation, wire.AppointmentRef) (db.TodoAppointment, error)
 	AppointmentConflicts(context.Context, wire.AppointmentBinding, time.Time, time.Time) ([]time.Time, error)
-	Setting(context.Context, string, any) (bool, error)
 	InteractionRecord(context.Context, string) (*db.InteractionRecord, error)
 }
 
@@ -287,16 +284,12 @@ func (service handler) book(ctx context.Context, request wire.AppointmentBookPar
 }
 
 func (service handler) create(ctx context.Context, row db.TodoAppointment) error {
+	// N-1 expand-contract Phase A (#30273, #30994): v0.17.0 reads bookings and conflicts only through todos.
+	// Once this release is the rollback floor, Phase B can skip the projection when Personal To-dos is off.
 	if reminders, ok := service.Host.(personalReminders); ok {
-		var modules settings.ModuleSwitch
-		if _, err := service.Setting(ctx, db.ModulesSettingKey, &modules); err != nil {
-			return err
-		}
-		if !slices.Contains(modules.Off(nil), modapi.PersonalTodosModule) {
-			todo := PersonalTodo(row.Title, "", *row.DueAt)
-			todo.Appointment = &row
-			return reminders.Insert(ctx, todo)
-		}
+		todo := PersonalTodo(row.Title, "", *row.DueAt)
+		todo.Appointment = &row
+		return reminders.Insert(ctx, todo)
 	}
 	return service.Transaction(ctx, func(tx pgx.Tx) error {
 		return db.CreateAppointmentTx(ctx, tx, row)
