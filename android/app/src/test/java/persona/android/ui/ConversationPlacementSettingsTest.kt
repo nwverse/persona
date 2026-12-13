@@ -1,4 +1,6 @@
-package persona.feature.settings
+package persona.android.ui
+
+import persona.feature.settings.*
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
@@ -87,7 +89,7 @@ import persona.feature.chat.SavedPromptPlacementSource
 import persona.feature.chat.savedPromptDraftOwner
 
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [35], qualifiers = "en-w400dp-h1000dp-xhdpi")
+@Config(application = android.app.Application::class, sdk = [35], qualifiers = "en-w400dp-h1000dp-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ConversationPlacementSettingsTest {
     @get:Rule val rule = createComposeRule()
@@ -615,7 +617,8 @@ class ConversationPlacementSettingsTest {
     private fun show(body: @Composable () -> Unit) {
         rule.setContent {
             PersonaTheme(darkTheme = dark.value, reduceMotion = true, style = appStyle.value) {
-                CompositionLocalProvider(LocalWindowLayout provides WindowLayout(regular = regular.value)) {
+                CompositionLocalProvider(LocalConversationPlacements provides AppConversationPlacements,
+                    LocalWindowLayout provides WindowLayout(regular = regular.value)) {
                     Box(Modifier.width(360.dp).background(PersonaTheme.palette.background).testTag("editor")) { body() }
                 }
             }

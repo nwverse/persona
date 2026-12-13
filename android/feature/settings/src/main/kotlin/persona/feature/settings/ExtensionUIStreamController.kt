@@ -31,7 +31,12 @@ class ExtensionUIStreamController(
     // This bounded ownership collector is independent of viewModelScope and the cancelled renderer.
     private val job = SupervisorJob()
     private val scope = CoroutineScope(job + dispatcher)
-    private data class Sent(val request: ExtensionUIStreamRequest, val tree: NativeStreamTree?, val hello: Hello?)
+    private data class Sent(
+        val request: ExtensionUIStreamRequest,
+        val tree: NativeStreamTree?,
+        val hello: Hello?,
+        val conversation: ExtensionConversationPage.Request?,
+    )
     private val sent = LinkedHashMap<String, Sent>()
     private val waiting = LinkedHashMap<String, ExtensionUIStreamReceipt>()
     private val settled = linkedSetOf<String>()
@@ -42,7 +47,16 @@ class ExtensionUIStreamController(
     private var permissionRequest: String? = null
     private data class Cleanup(val snapshot: ExtensionUIStreamSnapshot, var hello: Hello?, var requestId: String? = null, var resuming: Boolean = false)
     private val cleanup = linkedMapOf<String, Cleanup>()
-    internal var conversationAccess: ExtensionConversationAccess? = null
+    internal var conversations: ExtensionConversationPage? = null
+        set(value) {
+            val page = value?.takeIf {
+                it.origin.account == binding.owner && it.origin.manager == binding.manager &&
+                    it.origin.extension == identity.extension && it.origin.ui == identity.contribution
+            }
+            if (field !== page) field?.leave()
+            field = page
+        }
+    private var negotiated: List<String>? = null
     private val effects = Channel<NativeStreamPresentation>(64)
     internal val presentations = effects.receiveAsFlow()
     private val identity = NativeStreamIdentity(binding.owner, binding.group, extension, contribution, UUID.randomUUID().toString())
@@ -59,7 +73,8 @@ class ExtensionUIStreamController(
             scope.launch { close() }
             throw NativeStreamNotSent()
         }
-        sent[requestId] = Sent(request, adapter.session.state.value.tree, binding.connection.lastHello)
+        val ticket = if (request is ExtensionUIStreamEventRequest) negotiated?.let { conversations?.request(it) } else null
+        sent[requestId] = Sent(request, adapter.session.state.value.tree, binding.connection.lastHello, ticket)
         if (!binding.connection.send(raw)) { sent.remove(requestId); throw NativeStreamNotSent() }
         if (request is ExtensionUIStreamOpenRequest || request is ExtensionUIStreamEventRequest ||
             request is ExtensionUIStreamResumeRequest || request is ExtensionUIStreamSnapshotRequest) scope.launch {
@@ -122,7 +137,11 @@ class ExtensionUIStreamController(
             } else adapter.session.connection(it == ConnectionState.Online && "extension_ui_stream_v1" in binding.connection.lastHello?.features.orEmpty())
         } }
         scope.launch { adapter.session.state.collect {
-            if (it.phase != NativeStreamPhase.Ready) { adapter.permission = null; permissionRequest = null }
+            if (it.phase != NativeStreamPhase.Ready) {
+                adapter.permission = null
+                permissionRequest = null
+                if (it.phase != NativeStreamPhase.Recovering) conversations?.leave()
+            }
             else {
                 permissionRequest?.let { id -> if (sent[id]?.let { record -> adapter.permission?.let { permission -> permissionMatches(permission, record) } } != true) adapter.permission = null }
                 drain()
@@ -161,10 +180,15 @@ class ExtensionUIStreamController(
         adapter.permission = permission
     }
 
-    private fun negotiatedOpen(request: ExtensionUIStreamOpenRequest): ExtensionUIStreamOpenRequest {
-        val names = conversationAccess?.takeIf { it.origin.account == binding.owner && it.origin.manager == binding.manager }
-            ?.presentations(request.extension, request.contribution)
-        return request.copy(context = request.context.copy(conversationPresentations = names))
+    private fun conversationModes() = conversations?.access
+        ?.presentations(identity.extension, identity.contribution)
+
+    private fun negotiatedOpen(request: ExtensionUIStreamOpenRequest) =
+        request.copy(context = request.context.copy(conversationPresentations = conversationModes()))
+
+    /** Only open carries capabilities. A late presenter cannot change a session by resuming it. */
+    internal suspend fun updateConversationAccess() {
+        if (adapter.shown && negotiated != conversationModes()) adapter.session.reopen(retireCurrent = true)
     }
 
     private fun envelope(request: ExtensionUIStreamRequest): JsonObject {
@@ -195,7 +219,14 @@ class ExtensionUIStreamController(
                 val snapshot = raw.getValue("snapshot").toString()
                 when (remembered?.request) {
                     is ExtensionUIStreamOpenRequest, is ExtensionUIStreamResumeRequest, is ExtensionUIStreamSnapshotRequest -> {
+                        val previous = adapter.session.state.value.tree?.snapshot
                         if (adapter.session.snapshot(identity, requestId, snapshot)) {
+                            if (previous != null && (previous.session != envelope.snapshot.session || previous.epoch != envelope.snapshot.epoch)) {
+                                conversations?.leave()
+                            }
+                            if (remembered.request is ExtensionUIStreamOpenRequest) {
+                                negotiated = remembered.request.context.conversationPresentations
+                            }
                             allocatedHello = binding.connection.lastHello
                             readFailures = 0
                             sent.remove(requestId)
@@ -222,10 +253,11 @@ class ExtensionUIStreamController(
                 val result = raw["receipt"]?.jsonObject?.get("result")
                 if (result != null && result.toString().toByteArray(Charsets.UTF_8).size > 65536) { adapter.session.requestSnapshot(); return }
                 if (receipt.result?.push?.state?.toByteArray(Charsets.UTF_8)?.size?.let { it > 16384 } == true) return
-                waiting[requestId] = receipt
+                waiting.putIfAbsent(requestId, receipt)
             }
             is ExtensionUIStreamErrorEnvelope -> {
                 if (remembered == null) return
+                if (envelope.error.code == "forbidden") conversations?.revoke()
                 when (remembered.request) {
                     is ExtensionUIStreamEventRequest -> { adapter.rejected(identity, requestId); adapter.session.requestSnapshot(); sent.remove(requestId) }
                     is ExtensionUIStreamOpenRequest -> { sent.remove(requestId); close() }
@@ -237,15 +269,21 @@ class ExtensionUIStreamController(
                 }
             }
             is ExtensionUIStreamClosedEnvelope -> {
+                if (remembered?.request is ExtensionUIStreamCloseRequest && remembered.request.session == envelope.session) {
+                    sent.remove(requestId)
+                    return
+                }
                 val current = adapter.session.state.value.tree?.snapshot ?: return
                 if (envelope.session != current.session) return
-                if (remembered?.request !is ExtensionUIStreamCloseRequest) adapter.session.reopen()
+                conversations?.leave()
+                adapter.session.reopen()
                 sent.remove(requestId)
             }
             is ExtensionUIStreamSuspendedEnvelope -> {
                 val current = adapter.session.state.value.tree?.snapshot ?: return
                 if (envelope.session != current.session) return
                 sent.remove(requestId)
+                conversations?.leave()
                 if (adapter.shown && adapter.session.state.value.phase == NativeStreamPhase.Ready) {
                     adapter.session.connection(false); adapter.session.connection(true)
                 }
@@ -272,7 +310,10 @@ class ExtensionUIStreamController(
             val eventIdentity = Triple(receipt.session, receipt.epoch, receipt.eventId)
             if (presented.add(eventIdentity)) {
                 val result = receipt.result ?: ExtensionUIStreamActionResult()
-                if (receipt.status != "rejected" && effects.trySend(NativeStreamPresentation(request.interaction, remembered.tree, result)).isFailure) { close(); return }
+                if (receipt.status != "rejected") {
+                    if (effects.trySend(NativeStreamPresentation(request.interaction, remembered.tree, result)).isFailure) { close(); return }
+                    result.conversation?.let { conversations?.present(remembered.conversation, it) }
+                }
             }
             if (receipt.status == "rejected") adapter.rejected(this.identity, requestId)
             else if (receipt.status == "accepted") adapter.session.received(this.identity, requestId, receipt.version)
@@ -288,6 +329,7 @@ class ExtensionUIStreamController(
     suspend fun close() = withContext(NonCancellable) {
         if (closing) return@withContext
         closing = true
+        conversations = null
         adapter.shown = false
         adapter.session.state.value.tree?.snapshot?.let { cleanup[it.session] = Cleanup(it, allocatedHello) }
         adapter.close()
