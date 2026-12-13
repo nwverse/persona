@@ -48,6 +48,46 @@ func admissionRequest(handler http.Handler, method, path, token string, headers 
 	return response
 }
 
+func TestClientAdmissionBuildFloor(t *testing.T) {
+	hub := newTestHub(t)
+	const socket = "/api/v1/ws?platform=web&client_protocol=1&min_hub_protocol=1"
+	for _, test := range []struct {
+		name, path, header, build string
+		minClientProtocol         int
+		want                      string
+	}{
+		{"web HTTP", "/api/v1/read-settings", "Web/1", "", 0, ""},
+		{"web socket", socket, "", "", 0, ""},
+		{"old native app", "/api/v1/read-settings", "ios/1", "9", 0, "app_too_old"},
+		{"native header wins", socket, "android/1", "9", 0, "app_too_old"},
+		{"no HTTP query exemption", "/api/v1/read-settings?platform=web", "", "", 0, "app_too_old"},
+		{"old tab", socket, "", "", 2, "app_too_old"},
+		{"old hub", "/api/v1/ws?platform=web&client_protocol=1&min_hub_protocol=" + strconv.Itoa(proto.Protocol+1), "", "", 0, "hub_too_old"},
+		{"missing protocol", "/api/v1/ws?platform=web&client_protocol=1", "", "", 0, "app_too_old"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, test.path, nil)
+			if req.URL.Path != "/api/v1/ws" {
+				req.Header.Set("X-Persona-Client-Protocol", "1")
+				req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
+			}
+			if test.header != "" {
+				req.Header.Set("X-Persona-Client", test.header)
+			}
+			if test.build != "" {
+				req.Header.Set("X-Persona-App-Build", test.build)
+			}
+			logRequests(hub, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				client := declaredClient(r)
+				code, err := client.incompatibility(10, test.minClientProtocol)
+				if code != test.want || (err == nil) != (test.want == "") {
+					t.Fatalf("%+v: got %q, %v; want %q", client, code, err, test.want)
+				}
+			})).ServeHTTP(httptest.NewRecorder(), req)
+		})
+	}
+}
+
 func TestClientAdmissionHTTP(t *testing.T) {
 	hub := newTestHub(t)
 	handler := hub.routes()

@@ -23,7 +23,7 @@ func (h *Hub) admitClient(w http.ResponseWriter, r *http.Request, who principal,
 		writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_quiesced"))
 		return false
 	}
-	code, err := client.incompatibility()
+	code, err := client.incompatibility(proto.MinAppBuild, proto.MinClientProtocol)
 	if err == nil || h.recoveryRequest(r) {
 		return true
 	}
