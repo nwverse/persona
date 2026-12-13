@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
@@ -35,7 +36,7 @@ func TestVolcLegacyConsentAndLifecyclePostgres(t *testing.T) {
 		t.Run(fmt.Sprintf("keep=%t", keep), func(t *testing.T) {
 			ctx := t.Context()
 			store := isolatedExtensionStore(t)
-			manager := newTestManager(t)
+			manager := newTestManagerWithModules(t, moduleswitch.Off(modapi.OptInModules()...))
 			manager.store, manager.opts.Store = store, store
 			const id = volcSpeechID
 			const key = "saved-speech-fixture"
@@ -79,6 +80,20 @@ func TestVolcLegacyConsentAndLifecyclePostgres(t *testing.T) {
 				})
 				if _, ok := builtinext.VoiceExtension(moduleswitch.Set{}); ok && !strings.Contains(string(manager.extensions.voiceVolcSpec(ctx, true)), key) {
 					t.Fatal("Voice cannot reuse the approved provider")
+				}
+				for _, other := range registry.List() {
+					if other.Record.ID == id || !other.Record.Enabled {
+						continue
+					}
+					secrets, err := registry.Secrets(ctx, other.Record.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, value := range secrets {
+						if value == key {
+							t.Fatal("an unrelated extension received the speech credential")
+						}
+					}
 				}
 			}
 			checkActive()
