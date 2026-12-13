@@ -165,8 +165,9 @@ func (c *conversation) avatarTagsReset() { clear(c.tagCuts) }
 // (voice/avatar_tags): the ones the avatar service's last session declared (Plugin.avatarExpressions), on a call that
 // negotiated the avatar whose TTS speaks the session's output, text only. None elsewhere: an upstream that speaks itself
 // (no TTS, or a service that refused text-only output) would say the tag aloud, and there the rule alone chooses, from
-// its caption. Like avatar_expression, they are learnt from an avatar session's start answer: a call's first upstream
-// session after the extension starts, or after the service's character changed, is told them from its next session.
+// its caption. Like avatar_expression, they are learnt from an avatar session's start answer, and kept across the
+// extension's restarts (avatar_controls_kept.go), so even the first call's first session after a restart is told them;
+// only a service never seen before, or one whose character changed, is told them from the session after its first.
 func (c *conversation) expressionTags(in prompts.VoiceInstructions, textOnly bool) []string {
 	if !in.TTS || !textOnly || !c.typed.Load() || c.meeting != nil {
 		return nil

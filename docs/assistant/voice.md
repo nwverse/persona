@@ -247,6 +247,7 @@ the hub forwards App HTTP / WS unchanged through `/api/v1/bus/relay` to the mana
 | Selected model / voice | Model-config purpose `plugin.<id>` / local App (by hub group + extension id) | Yes |
 | Captions, runs, currently asked card | Extension memory + App memory; App returns via `resume` on reconnect | **No** (caption persistence in phase two) |
 | A call's lines for its archive (#13249) | Extension memory during the call; then one Markdown file on the `archive_machine` computer | Only on that computer, only with `archive_machine` set (4.19) |
+| The expressions and looks the avatar service last declared (#31140) | Extension memory, and `avatar_controls.json` in the extension's data directory (`PERSONA_EXTENSION_DATA`), by service | Yes, until the service declares others or none (5.13 "Controls", "Kept across restarts") |
 
 ## 3. Protocol changes
 
@@ -1543,8 +1544,8 @@ calls while the avatar is off.
 - **Expressions, which** (#31140): at most one per reply the avatar speaks, chosen by the voice model itself where it
   can, and by a fixed rule otherwise (an expression the user asks for is the tool's, "Expressions on request" below).
   - **The model's tag**: an upstream session whose text output the call's streaming TTS speaks (5.10: text only, not a
-    service that refused it) on a call that negotiated the avatar is told, once an avatar session declared expressions,
-    those names (`VoiceInstructions.Tags`, `voice/avatar_tags`, "What the model is told" below): to show one as a reply
+    service that refused it) on a call that negotiated the avatar is told, once an avatar session declared expressions
+    (in this run or, kept, an earlier one: "Kept across restarts" below), those names (`VoiceInstructions.Tags`, `voice/avatar_tags`, "What the model is told" below): to show one as a reply
     begins, it opens the reply with the name in square brackets, `[smile] Sure!`; a neutral reply has no tag. The tag
     may carry a weight, `[nod:0.7]` (0 to 1), which is read and dropped: controls v1 sends a name only. On every call
     that negotiated the avatar, a tag the model's line opens with (after any spaces; `[` + a name of letters, digits
@@ -1595,10 +1596,11 @@ calls while the avatar is off.
   session declared: the model may call again with one of them); not now (`unavailable`: no session up, its controls
   stopped, or it declared none); not sent (`failed`: the limit was reached); or `bad_args`. A name is never sent unless
   the current session declared it; the avatar's answer is only logged. Like `change_look` it is learnt from an avatar
-  session's start answer and offered only to the upstream sessions that start after it: on the first avatar call after
-  the extension starts, and on the first after the service is switched to a character with other expressions, it is
-  declared from that call's next session (a reconnect, a wake), and a name of the earlier character that the current
-  session did not declare is answered `unknown_expression`. Which upstream dialects carry it:
+  session's start answer and offered only to the upstream sessions that start after it, and the names are kept across
+  the extension's restarts ("Kept across restarts" below): only on the first avatar call with a service never seen
+  before, and on the first after the service is switched to a character with other expressions, is it declared from
+  that call's next session (a reconnect, a wake); a name of the earlier character that the current session did not
+  declare is answered `unknown_expression`. Which upstream dialects carry it:
   - `live`: declared in `session.start`; the model calls it inside a client delegation (`response.event`
     `function_call`), answered by that delegation's `session.commentary.append`.
   - `realtime`: declared in `session.update`; called with `response.function_call_arguments.done`, answered by a
@@ -1623,15 +1625,32 @@ calls while the avatar is off.
   current variant, which its later sessions begin with and its poster shows. Looks are learnt from an avatar
   session's start answer and offered only to the upstream sessions that start after it, and a call's first upstream
   session starts beside its avatar session, nearly always before that answer: it declares the looks of the avatar's
-  session before (an earlier call's). So on the first avatar call after the extension starts, and on the first call
-  after the service is switched to a character with more than one look, the model cannot change looks: `change_look`
-  is declared only from that call's next session (a reconnect, a wake). From the second call it is declared from the
-  start. A switch from one character with several looks to another offers the earlier character's looks on that
-  first call; a look the current session did not declare is answered `unknown_look`, with the looks it did.
+  session before (an earlier call's, kept across the extension's restarts: "Kept across restarts" below). So only on
+  the first avatar call with a service never seen before, and on the first call after the service is switched to a
+  character with more than one look, the model cannot change looks: `change_look` is declared only from that call's
+  next session (a reconnect, a wake). From the second call it is declared from the start. A switch from one character
+  with several looks to another offers the earlier character's looks on that first call; a look the current session
+  did not declare is answered `unknown_look`, with the looks it did.
 - **Poster**: a look's answer naming a `poster` ETag other than the poster's the extension keeps asks for the poster
   again, as at a call's start ("Poster" above), and the `avatar` frame then carries its new version.
+- **Kept across restarts** (#31140, `avatar_controls_kept.go`): what the last avatar session declared (its expressions,
+  and its looks when more than one) is also written to `avatar_controls.json` in the extension's own data directory
+  (`PERSONA_EXTENSION_DATA`, which the host makes for every extension under its `extensions/` directory, backed up
+  with it), by avatar service: a digest of `avatar_dialect`, `avatar_url` and `avatar_id`, so the file holds no address
+  and another service or character is never offered these names. As the extension starts (a deploy, a settings change)
+  it reads them for its configured service, so the first call's first upstream session is told the tags and declares
+  `avatar_expression` and `change_look` with them at once; nothing waits for the avatar service. A session whose
+  declaration differs replaces them, one that declares none removes them, the write going in the background (a
+  temporary file renamed over the last, mode 0600), and at most 8 services are kept, the oldest going first. What a
+  call sends is still checked against its own avatar session's declaration, so a kept name the current session did
+  not declare is never sent (a tag of it falls back to the rule; the tool answers `unknown_expression` or
+  `unknown_look`). Without a data directory nothing is kept, as before; a file that cannot be read is logged and not
+  taken, and the next write replaces it.
 - **Log** (names and numbers only, never the reply's words): `avatar: session N takes controls: E expressions, L
-  looks`, one line per message `avatar ctl: <method> <name> -> ok|<error> in Nms`, `avatar: session N does not take
+  looks`, `avatar: controls kept from before: E expressions, L looks` (as it starts),
+  `avatar: controls kept for the next start: E expressions, L looks` or `avatar: no controls kept for the next start:
+  the service declared none` (when what is kept changes), `avatar: the controls kept from before could not be read
+  (<error>): …` and `avatar: could not keep the controls for the next start (<error>)` (never the path), one line per message `avatar ctl: <method> <name> -> ok|<error> in Nms`, `avatar: session N does not take
   controls (RPC error 1400): none are sent to it from now on`, `call C: change_look <id>: ok|<code>`,
   `call C: avatar_expression <name>: sent|<code>`, and one line per reply the avatar speaks while its session declared
   expressions and takes controls, saying where its expression came from: `avatar: reply N expression: tag <name>`,
