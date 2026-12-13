@@ -100,9 +100,7 @@ func TestNodeRepositoryAdapterInventory(t *testing.T) {
 	if calls := d.takeCalls(); len(calls) != 1 || calls[0].machine != "computer-a" || calls[0].method != repositorywire.MethodRepoAdapterInventory {
 		t.Fatalf("reconnect calls: %+v", calls)
 	}
-	entry := s.nodeRepoInventory.byMachine["computer-a"]
-	entry.expires = time.Now().Add(-time.Second)
-	s.nodeRepoInventory.byMachine["computer-a"] = entry
+	s.nodeRepoInventory.expireInventory("computer-a")
 	if _, ok := listNodeAdapter(t, s); !ok || len(d.takeCalls()) != 1 {
 		t.Fatal("expired inventory was not refreshed")
 	}
