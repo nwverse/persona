@@ -960,6 +960,10 @@ real name stays a tap away for the people who need it (#26534, `docs/assistant/m
   the label (over it with no room): **Model**, then **Answered by** with the name and, in `font-mono text-submeta`, the
   id exactly as reported with a copy button; **You picked** with name and id where known; and an explanation when the
   reply shows a warning. A press elsewhere, Escape (focus back on the label) or a scroll closes it.
+- **HarmonyOS** ([#26576](https://github.com/nwverse/persona/issues/26576)) keeps the label above the native action bar.
+  The cost pill shows the amount. Tap the label to open a sheet with both names and copy the exact IDs. The composer
+  keeps the choice for the next message even when the last reply used a different model. Session Info stacks long IDs
+  under their labels on a phone and in the foldable inspector.
 - **In the cost card**: the card's model row names the model that wrote the reply (the `sparkles` mark, 12 px
   `--ink-2`) and, under it and in line with the name, the id as in the detail (`font-mono text-submeta` `--ink-2`) with
   its copy button (web `views/chat/ModelId.tsx`, shared with the detail).
@@ -1154,8 +1158,9 @@ on upgrade; existing shared structured-question components and explicit decision
 
 - **Android Agents seen rows** (#12584): reading a visible Unread or Just finished row keeps it in place as Seen for the
   current visit. Fresh work takes its usual position and only unread work contributes to the Unread count. By state offers
-  **Clear Seen (N)** for its retained rows. Pull to refresh or change the list scope to start a new visit. Appearance →
-  Agents list → Seen Agents switches between keeping rows in place and moving them when a chat closes.
+  **Clear Seen (N)** for its retained rows. Pull to refresh or change the list scope to start a new visit. The
+  standalone **Seen Agents** section on Settings › Appearance switches between keeping rows in place and moving them
+  when a chat closes.
 
 - Web History (#10240) is an Agents destination for non-running sessions, grouped by local activity day. It shares folded sidebar state and visibility before filtering; day counts equal the displayed filtered rows, including only loaded content-search matches. The primary switch stays Assistant / Agents. Agents + offers New agent, New shell and Browse tabs; History never starts on a remembered terminal inventory (details in `docs/web/web.md`).
 
@@ -1501,7 +1506,7 @@ place on the list: it is held while open only, as every opened row was before.
   (#18021). A panel, a view change, or resolving a link to the same Agent's pane keeps the visit. Hover still freezes activity ordering.
   Going to the background keeps the visit. Mark All as Seen clears the rows it acts on, including the read rows.
   A row that resumes work, needs the user or finishes unseen goes where its state puts it.
-- **The native choice**: Settings › Appearance & Display › Agents List Layout › Seen Agents offers **Stay Until
+- **The native choice**: Settings › Appearance & Navigation › Agents List Layout › Seen Agents offers **Stay Until
   Refresh** or **Leave When the Chat Closes**. The one-time floating notice explains the setting and opens it.
   Web keeps rows for the current page automatically and still offers **Clear Seen (N)** for clearing them immediately;
   Settings › Agents › **Keep read Agents in Unread** (`keep_seen_unread` on `/api/v1/agents/display-settings`, off by
@@ -1517,7 +1522,7 @@ HarmonyOS with the shared core (#12583) keeps the behavior before #12514 until t
 
 #### The work-item row
 
-The Agents list, the Inbox's Agent section, the Assistant home and history show a session with the same content, in every Agents row style (Avatar, Two Lines, State Cards, Compact List; iOS's ⋯ › Display and Settings › Appearance › Agents List Layout, Android's ⋯ › Display and Settings › Interface style on Glass, where the parts each style draws come from `rowParts` in core/domain, #4338 A9):
+The Agents list, the Inbox's Agent section, the Assistant home and history show a session with the same content, in every Agents row style (Avatar, Two Lines, State Cards, Compact List; iOS's ⋯ › Display and Settings › Appearance & Navigation › Agents List Layout, Android's ⋯ › Display and Settings › Appearance › Agents list layout, where the parts each style draws come from `rowParts` in core/domain, #4338 A9):
 
 - Leading: one source mark, the Agent's bare colored brand mark (or a contact's avatar). For coding Agents, the row's live state sits at the top-right corner (`StatusMark` / `StatusDot`) and any hosting-engine cutout badge (`HostingEngineBadge`, section 3.8) sits at the bottom-right corner; iOS (`AgentAvatar`) and Android's Glass row (`AgentAvatar`) cut out the corner against the row's background so neither badge overlaps.
 - Line 1: the session's title, with the time on the right, localized ("6 min ago"). The compact Web sidebar uses that space for the title and preview. It keeps attention and unread badges, terminal tab identity and pinned direction counts visible at rest.
@@ -3761,6 +3766,15 @@ task's conversation side by side, so reading and answering the Agent needs no tr
 - **Row hover card.** Task rows take the sidebar's session hover card treatment (fine pointer, half a second, the
   `nav-preview` radius and shadow, no `title` attribute): the primary Agent's state chip, three lines of its latest
   words and computer · Agent · time. A row of a task no Agent worked on shows none.
+
+**Tabs in task details** (Web Labs, #31161) helps people follow a task without scrolling past its activity log.
+The trial starts off. Pending decisions and a framed, editable description remain above Overview and Progress.
+On Overview, a task with children leads with the subtask list and its completion segments. A leaf leads with
+its goal and numbered criteria. Agents and sources stay in separate panels, stacked on narrow panes. The
+breadcrumb leads back to the parent. More opens individual orchestration tools. Only active blockers and
+communication grants get hints. Progress lists recent activity first, with the author above longer text and
+selected passages below comments. A matching wait reason appears once. Its badge counts activity entries,
+falling back to lifecycle events when activity is absent. Switching off restores the original layout and keeps edits.
 
 ### Smart Categories on Web To-dos
 
