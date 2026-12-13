@@ -66,6 +66,26 @@ const click = async (el: HTMLElement) => {
 };
 
 describe("Settings › Labs", () => {
+  it("previews the default-off task tabs and reflects the saved selection", async () => {
+    setRosterDefault("assistant");
+    let task_detail_tabs: boolean | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") task_detail_tabs = JSON.parse(String(init.body)).task_detail_tabs;
+      return Response.json({ manager: "assistant", task_detail_tabs });
+    });
+    await render();
+    const lab = host.querySelector('[data-settings-group="task-detail-tabs-lab"]')!;
+    const toggle = lab.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    const preview = () => lab.querySelector("[data-preview-value]")?.getAttribute("data-preview-value");
+    expect(preview()).toBe("off");
+    await click(toggle);
+    expect(task_detail_tabs).toBe(true);
+    expect(preview()).toBe("on");
+    await click(toggle);
+    expect(task_detail_tabs).toBe(false);
+    expect(preview()).toBe("off");
+  });
+
   it("previews and saves the Health layout as a browser-only opt-in", async () => {
     registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
     await render();
@@ -367,6 +387,26 @@ describe("Settings › Labs", () => {
       { health_strength_atlas: true, expected_health_strength_atlas: false },
       { health_strength_atlas: false, expected_health_strength_atlas: true },
     ]);
+  });
+
+  it("previews focused directions and keeps the switch local on an older manager", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
+      return Response.json({ manager: "example" });
+    });
+    chooseManager("example");
+    await render();
+    const row = host.querySelector<HTMLElement>('[data-configuration-field="focused_directions"]')!;
+    const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    const current = () => row.querySelector('[data-settings-preview] [aria-current="true"]')?.textContent;
+    expect(row.textContent).toContain(t("settings-labs.scope_browser"));
+    expect(current()).toContain(t("settings-labs.graph_preview_before"));
+    await click(toggle);
+    expect(current()).toContain(t("settings-labs.graph_preview_after"));
+    expect(localStorage.getItem("persona.labs.focused_directions")).toBe("1");
+    await click(toggle);
+    expect(localStorage.getItem("persona.labs.focused_directions")).toBeNull();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
   });
 
   it("shows the Agents Highlights tab off by default and toggles it with expected_agents_highlights", async () => {

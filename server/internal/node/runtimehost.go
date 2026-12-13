@@ -1198,7 +1198,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		}
 		// As the assistant only for one of the assistant's conversations that this runtime runs.
 		owned := rh.reg.owns(h, p.SessionID)
-		if p.Name == assistantwire.ExpandEventTool && (!owned || p.SessionID == "") {
+		if (p.Name == assistantwire.ExpandEventTool || assistantwire.IsResourceLaneTool(p.Name)) && (!owned || p.SessionID == "") {
 			return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
 		}
 		var isGuest bool
@@ -1256,6 +1256,9 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		}
 		params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest,
 			"op_id": p.OpID}
+		if assistantwire.IsResourceLaneTool(p.Name) {
+			params["verified_lane_caller"] = true
+		}
 		if p.Name == assistantwire.ExpandEventTool {
 			params["verified_event_caller"] = true
 		}
@@ -1337,13 +1340,17 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		}
 		return
 	}
-	if event == "session.compaction.settled" {
+	if event == "session.compaction.settled" || event == "session.compaction.checkpoint" {
 		var p struct {
 			SessionID string `json:"session_id"`
 			Error     string `json:"error"`
 		}
 		if json.Unmarshal(params, &p) == nil && p.SessionID != "" {
-			rh.reg.settleCompaction(h, p.SessionID, p.Error)
+			if event == "session.compaction.checkpoint" {
+				rh.reg.compactionCheckpoint(h, p.SessionID)
+			} else {
+				rh.reg.settleCompaction(h, p.SessionID, p.Error)
+			}
 		}
 		return
 	}
