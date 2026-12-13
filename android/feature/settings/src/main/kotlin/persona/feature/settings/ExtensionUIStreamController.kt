@@ -42,11 +42,16 @@ class ExtensionUIStreamController(
     private var permissionRequest: String? = null
     private data class Cleanup(val snapshot: ExtensionUIStreamSnapshot, var hello: Hello?, var requestId: String? = null, var resuming: Boolean = false)
     private val cleanup = linkedMapOf<String, Cleanup>()
+    internal var conversationAccess: ExtensionConversationAccess? = null
     private val effects = Channel<NativeStreamPresentation>(64)
     internal val presentations = effects.receiveAsFlow()
     private val identity = NativeStreamIdentity(binding.owner, binding.group, extension, contribution, UUID.randomUUID().toString())
-    val adapter: NativeExtensionStreamAdapter = NativeExtensionStreamAdapter(NativeStreamSession(identity, context, NativeStreamTransport { request ->
+    val adapter: NativeExtensionStreamAdapter = NativeExtensionStreamAdapter(NativeStreamSession(identity, context, NativeStreamTransport { outgoing ->
         if (closing) return@NativeStreamTransport // Final removal uses the separate cleanup ownership barrier.
+        // Freeze the negotiated context in Sent so cleanup retries use the original open body.
+        val request = if (outgoing is ExtensionUIStreamOpenRequest) {
+            sent[outgoing.requestId]?.request ?: negotiatedOpen(outgoing)
+        } else outgoing
         val raw = envelope(request)
         val requestId = raw.getValue("request").jsonObject.getValue("request_id").jsonPrimitive.content
         evictCompleted()
@@ -154,6 +159,12 @@ class ExtensionUIStreamController(
         if (binding.approvals == null) { close(); return } // Never offer an approval that this owner cannot resolve.
         permissionRequest = pending.key
         adapter.permission = permission
+    }
+
+    private fun negotiatedOpen(request: ExtensionUIStreamOpenRequest): ExtensionUIStreamOpenRequest {
+        val names = conversationAccess?.takeIf { it.origin.account == binding.owner && it.origin.manager == binding.manager }
+            ?.presentations(request.extension, request.contribution)
+        return request.copy(context = request.context.copy(conversationPresentations = names))
     }
 
     private fun envelope(request: ExtensionUIStreamRequest): JsonObject {
