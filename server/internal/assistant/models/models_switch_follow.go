@@ -42,7 +42,7 @@ func (c *Component) switchAllConversation(ctx context.Context, machine, sid stri
 		if !role.Valid() {
 			role = assistantwire.ModelConversationRoleOther
 		}
-		return cmp.Or(title, textfmt.Short(sid)), role, cmp.Or(purpose, "assistant")
+		return cmp.Or(strings.TrimSpace(title), textfmt.Short(sid)), role, cmp.Or(purpose, "assistant")
 	}
 	return textfmt.Short(sid), assistantwire.ModelConversationRoleOther, "assistant"
 }
@@ -54,11 +54,18 @@ func (c *Component) conversationPicks(e modelEvaluator, providers []ModelProvide
 	picks, _ := c.ModelPicksSet()
 	out := []assistantwire.ModelConversationPick{}
 	name := func(id string) string { return overrideProvider(id, providers).Name }
+	var leads []string
+	for sid := range picks {
+		if c.isDirectionLead(ctx, sid) {
+			leads = append(leads, sid)
+		}
+	}
+	pinned := c.PinnedPicks(ctx, "", leads, picks)
 	for _, sid := range slices.Sorted(maps.Keys(picks)) {
 		pick := picks[sid]
 		title, role, purpose := c.switchAllConversation(ctx, pick.MachineID, sid)
 		row := assistantwire.ModelConversationPick{
-			SessionID: wireids.SessionID(sid), MachineID: wireids.MachineID(pick.MachineID), Title: title, Role: role, PickedAt: pick.At,
+			SessionID: wireids.SessionID(sid), MachineID: wireids.MachineID(pick.MachineID), Title: title, Role: role, Source: pick.Source, PickedAt: pick.At, Pinned: pinned[sid],
 			Current: assistantwire.ModelSwitchBinding{
 				Provider: LauncherProvider(pick.Launcher), ProviderName: name(LauncherProvider(pick.Launcher)), Model: pick.Model, Effort: pick.Effort,
 			},
@@ -80,12 +87,20 @@ func (c *Component) conversationPicks(e modelEvaluator, providers []ModelProvide
 }
 
 // planFollow lists the conversations follow_defaults makes follow the new defaults; one whose defaults run another
-// kind of agent keeps its own and is listed as skipped, and a pinned direction lead is left alone (planPins).
+// kind of agent keeps its own and is listed as skipped, a pinned direction lead is left alone (planPins), and a
+// pinned conversation is listed as skipped (pinned_conversation).
 func (s *switchAllPlan) planFollow(pinned map[string]bool) []assistantwire.ModelConversationPick {
 	var follow []assistantwire.ModelConversationPick
-	for _, pick := range s.plan.next.c.conversationPicks(s.plan.next, s.plan.inputs.providers) {
+	c := s.plan.next.c
+	marked, _ := c.PinnedConversations(s.plan.live.ctx) // an unreadable book pins nothing, as before pins
+	for _, pick := range c.conversationPicks(s.plan.next, s.plan.inputs.providers) {
 		if pinned[string(pick.SessionID)] {
 			continue // listed by planPins
+		}
+		if machine, ok := marked[string(pick.SessionID)]; ok && machine == string(pick.MachineID) {
+			// Its own model is pinned (model_pick_pins.go): it keeps it, and the preview says so.
+			s.skip(assistantwire.ModelSwitchTargetKindConversation, string(pick.SessionID), pick.Title, assistantwire.ModelSwitchSkipCodePinnedConversation, "")
+			continue
 		}
 		if pick.OtherEngine && !s.plan.next.c.followAcrossAgents(s.plan.live.ctx) {
 			s.skip(assistantwire.ModelSwitchTargetKindConversation, string(pick.SessionID), pick.Title, assistantwire.ModelSwitchSkipCodeKeepsItsAgent, "")

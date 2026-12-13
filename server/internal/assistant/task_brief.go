@@ -1172,7 +1172,7 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 // goal, its notes as the prompt at hand-over (not the owner's words), when it was made, its conversation and its
 // ledger's criteria. Nothing else is invented, and it is marked reconstructed.
 func (s *Service) ensureTaskBrief(ctx context.Context, t Todo) (TaskBrief, error) {
-	if v, ok := s.briefOfTodo(t.ID); ok {
+	if v, ok := s.committedBriefOfTodo(t.ID); ok {
 		return v, nil
 	}
 	rec := briefRecord{CreatedAt: t.CreatedAt, StartedBy: briefByUnknown, Conversation: t.Origin, Goal: t.Title,
@@ -1183,7 +1183,7 @@ func (s *Service) ensureTaskBrief(ctx context.Context, t Todo) (TaskBrief, error
 	if _, err := s.putTaskBrief(ctx, rec, t.ID); err != nil {
 		return TaskBrief{}, err
 	}
-	v, _ := s.briefOfTodo(t.ID) // the one it is on now: another call may have linked it first
+	v, _ := s.committedBriefOfTodo(t.ID) // the one it is on now: another call may have linked it first
 	return v, nil
 }
 
