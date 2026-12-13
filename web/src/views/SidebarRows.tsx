@@ -74,7 +74,6 @@ import { spaceLabel } from "../lib/space-name";
 import { directionHint, type LeaderCounts } from "../lib/direction-names";
 import {
   DEFAULT_SIDEBAR_CONVERSATIONS,
-  effectiveSidebarRowDisplay,
   NAV_CONVERSATION_ROW_MACHINE,
   NAV_CONVERSATION_ROW_ORIGIN,
   NAV_CONVERSATION_ROW_SECONDARY_HINTS,
@@ -115,9 +114,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   const execMachine = useStore((store) =>
     main && isSwitchedMachine(main, store.assistant?.machine_id) ? machineWithHub(executionMachineId(main), store.machines) : "",
   );
-  const convPlacement = useSidebarConversationsPlacement();
-  const localRowDisplay = useSidebarRowDisplay();
-  const rowDisplay = effectiveSidebarRowDisplay(localRowDisplay, convPlacement);
+  const rowDisplay = useSidebarRowDisplay(useSidebarConversationsPlacement().rowDisplay);
   const result = directPending > 0 && main?.unseen_result && heldSeen(main, seenMark, Date.now()).unseen_result;
   const description = [t("sidebar.persona_main"), treeEnabled && busy && stateName("working"), result && t("sidebar.unseen_result")].filter(Boolean).join(" · ");
   const onMenu = main && menuOf ? (anchor: HTMLElement, at?: MenuAt) => menuOf(main, anchor, at) : undefined;
@@ -228,7 +225,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
 const SUB_HEADING_TYPE = "text-[11px] font-semibold text-ink-3";
 export function SubHeading({ label, folded, onToggle, help, tally }: { label: string; folded?: boolean; onToggle?: () => void; help?: string; tally?: ReactNode }) {
   return (
-    <div className="flex items-center gap-1 px-2 py-0.5">
+    <div data-conv-heading="" className="flex items-center gap-1 px-2 py-0.5">
       <div role="heading" aria-level={3} className={cx("min-w-0 flex-1", !onToggle && "truncate", SUB_HEADING_TYPE)}>
         {onToggle ? (
           <button type="button" aria-expanded={!folded} onClick={onToggle} className="touch-hit relative flex w-full min-w-0 items-center gap-1 whitespace-nowrap rounded-[5px] text-left hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
@@ -709,9 +706,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   // a Persona chat's row (the sidebar's chat mark, the same on every row): no mark before its title, its working arc or
   // unread dot at the end as an Agent row's state
   const chatRow = !showState && icon === "chat";
-  const convPlacement = useSidebarConversationsPlacement();
-  const localRowDisplay = useSidebarRowDisplay();
-  const rowDisplay = effectiveSidebarRowDisplay(localRowDisplay, convPlacement);
+  const rowDisplay = useSidebarRowDisplay(useSidebarConversationsPlacement().rowDisplay);
   const isConvRow = !showState;
   const execMachine = useStore((st) =>
     chatRow && isSwitchedMachine(s, st.assistant?.machine_id) ? machineWithHub(executionMachineId(s), st.machines) : "",
@@ -977,7 +972,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
         </span>
       )}
       {host && <span className={cx("shrink-0 rounded bg-hover px-1 text-[10px] leading-4 text-ink-3", aside, asideItemsGiveWay)}>{host}</span>}
-      {convPlacement.showRowTodoTag && (!isConvRow || rowDisplay.secondaryHints) && showTodoTag && !thin && s.todo && (
+      {rowDisplay.todoTag && showTodoTag && !thin && s.todo && (
         <span
           data-ui-placement={NAV_CONVERSATION_ROW_TODO_TAG}
           className={cx("flex shrink-0 items-center justify-center rounded bg-hover px-1 py-0.5 text-ink-3", aside, asideItemsGiveWay)}
@@ -1049,6 +1044,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       <div
         ref={regRow}
         data-row-key={k}
+        data-conv-leading={leading ? "" : undefined}
         data-sidebar-trailing={keepTrailing ? (onMenu ? "menu" : "plain") : undefined}
         onMouseEnter={() => hover(k)}
         onFocus={() => hover(k)}
