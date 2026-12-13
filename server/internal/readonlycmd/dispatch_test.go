@@ -90,6 +90,7 @@ func TestDispatchReadScope(t *testing.T) {
 		"ls 2>out",
 		"cat <out",
 		"ls >/dev/null.old",
+		"ls >/dev/null\u00a0",
 	} {
 		check(root, cmd, false, false)
 	}
@@ -200,6 +201,7 @@ func TestDispatchProtectedPaths(t *testing.T) {
 	} {
 		deny(root, cmd)
 	}
+	deny(root, "ls ../keys -R")
 	for _, dir := range []string{"/", "../home", "../keys", "../runtime", "../.."} {
 		for _, cmd := range []string{
 			"grep -rn '' ",
@@ -210,6 +212,8 @@ func TestDispatchProtectedPaths(t *testing.T) {
 			"find ",
 			"ls -laR ",
 			"ls --recursive ",
+			"ls --ignore -- -R ",
+			"ls -I -- -R ",
 		} {
 			deny(root, cmd+dir)
 		}

@@ -31,7 +31,7 @@ func (policy scope) safe(raw json.RawMessage, cwd string) bool {
 	if json.Unmarshal(raw, &in) != nil {
 		return false
 	}
-	cmd := strings.TrimSpace(in.Command)
+	cmd := strings.Trim(in.Command, " \t\n")
 	if cmd == "" {
 		return false
 	}
@@ -1163,20 +1163,10 @@ func (policy scope) safeReadonlyFileTool(args []string, cwd string, noFollow, re
 	if readonlyGuardedDir(cwd) {
 		return false
 	}
-	recursive, hasOperand := false, false
-	if noDeref {
-		for _, arg := range args {
-			if arg == "--" {
-				break
-			}
-			if strings.HasPrefix(arg, "--") {
-				flag, _, _ := strings.Cut(arg, "=")
-				recursive = recursive || matchesLongFlagPrefix(flag, "--recursive", 3)
-			} else if strings.HasPrefix(arg, "-") && strings.Contains(arg, "R") {
-				recursive = true
-			}
-		}
-	}
+	// GNU ls accepts recursive flags after paths. Collect all operands
+	// before applying one traversal policy to the entire invocation.
+	var operands []string
+	recursive := false
 	endOfFlags := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -1187,6 +1177,9 @@ func (policy scope) safeReadonlyFileTool(args []string, cwd string, noFollow, re
 			}
 			if strings.HasPrefix(a, "--") {
 				flag, _, hasVal := strings.Cut(a, "=")
+				if noDeref && matchesLongFlagPrefix(flag, "--recursive", 3) {
+					recursive = true
+				}
 				if noFollow && (matchesLongFlagPrefix(flag, "--follow", len("--f")) || matchesLongFlagPrefix(flag, "--pid", len("--p"))) {
 					return false
 				}
@@ -1208,6 +1201,14 @@ func (policy scope) safeReadonlyFileTool(args []string, cwd string, noFollow, re
 				if noFollow && strings.ContainsAny(a[1:], "fF") {
 					return false
 				}
+				if noDeref && strings.Contains(a[1:], "R") {
+					recursive = true
+				}
+				// -I and -w take a value on GNU ls but not on every BSD.
+				// Do not let an ambiguous value hide the next option.
+				if noDeref && strings.ContainsAny(a[1:], "Iw") && i+1 < len(args) && args[i+1] == "--" {
+					return false
+				}
 				if noDeref && strings.ContainsAny(a[1:], "LH") {
 					return false
 				}
@@ -1220,12 +1221,14 @@ func (policy scope) safeReadonlyFileTool(args []string, cwd string, noFollow, re
 				continue
 			}
 		}
-		hasOperand = true
+		operands = append(operands, a)
+	}
+	for _, a := range operands {
 		if !policy.readPath(a, cwd, recursive) {
 			return false
 		}
 	}
-	return !recursive || hasOperand || policy.readPath(".", cwd, true)
+	return !recursive || len(operands) > 0 || policy.readPath(".", cwd, true)
 }
 
 func (policy scope) safeReadonlyStrictFileTool(args []string, cwd, shortBool, shortVal string, longFlags, longInlineOK map[string]bool, maxFiles int) bool {
