@@ -12,13 +12,17 @@ package cardreceipt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // Actors that settle a card outcome. They are plain strings so the package adds no named primitive type; callers
@@ -321,7 +325,7 @@ func Delivery(sent bool) string {
 	if sent {
 		return "the attribution was sent to the Agent runtime, with no model-read acknowledgement"
 	}
-	return "the attribution could not be sent to the Agent session"
+	return "delivery of the attribution to the Agent session was not confirmed"
 }
 
 func ApprovalResult(plan, allow, sent bool, todo string) string {
@@ -369,6 +373,25 @@ func Approval(lang i18n.Lang, plan bool, actor string, allow bool, reason, sanit
 		r.ReceiptMessage = Deny(lang, kind, actor, reason)
 	}
 	return r
+}
+
+// ForCard labels the decision without copying tool arguments, answers or plan contents.
+func ForCard(ix proto.Interaction, msg string) string {
+	return fmt.Sprintf("[%s %s #%s] %s", ix.Kind, strings.Join(strings.Fields(ix.ToolName), " "), ix.ID, msg)
+}
+
+// Confirm accepts explicit delivery even when a later stage failed. Only retry a
+// known refusal after release. Unknown delivery must never duplicate a notice.
+func Confirm(err error, retry func() error) bool {
+	for _, delay := range []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second} {
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != screen.DialogOpen || callerror.Delivered(re) != "none" {
+			break
+		}
+		time.Sleep(delay)
+		err = retry()
+	}
+	return err == nil || callerror.Delivered(err) == "yes"
 }
 
 // Steer bounds the time a waiting hook can spend on the attribution send.

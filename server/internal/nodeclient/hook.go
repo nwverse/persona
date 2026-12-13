@@ -109,7 +109,7 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 		Display(ctx, input)
 		return
 	}
-	out := Hook(ctx, input, HookPane(os.Getenv))
+	out := runHookRequest(ctx, input, HookPane(os.Getenv), len(args) > 0 && args[0] == ResultContextFlag)
 	if len(out) == 0 {
 		return
 	}
@@ -221,6 +221,13 @@ func runsCua(input json.RawMessage) bool {
 // Without a node, opted-in write checks deny and ordinary hooks leave the decision to the TUI. So do they when a resident
 // node answers from standby (its manager is away), since nothing checked the write.
 func Hook(ctx context.Context, input json.RawMessage, pane string) json.RawMessage {
+	return runHookRequest(ctx, input, pane, false)
+}
+
+// ResultContextFlag is present only in settings that also install both result hooks.
+const ResultContextFlag = "--result-context"
+
+func runHookRequest(ctx context.Context, input json.RawMessage, pane string, resultContext bool) json.RawMessage {
 	var cached struct {
 		HookEventName string `json:"hook_event_name"`
 		ToolName      string `json:"tool_name"`
@@ -230,7 +237,7 @@ func Hook(ctx context.Context, input json.RawMessage, pane string) json.RawMessa
 	if parsed && cached.HookEventName == "PreToolUse" && cached.ToolName == "PowerShell" && !writeBoundary {
 		return json.RawMessage(`{"continue":true}`)
 	}
-	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt()}
+	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt(), ResultContext: resultContext}
 	req.AgentPID, req.AgentStart = AgentOf(input)
 	// A live node answers by the interaction's expiry; a socket that is there but never answers must not hold Claude.
 	ctx, cancel := context.WithTimeout(ctx, HookTimeout+ResumeWait)

@@ -1,6 +1,7 @@
 package cardreceipt
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestDenyNamesTheActualActorInEveryLocale(t *testing.T) {
@@ -224,5 +226,19 @@ func TestLegacyPlanReceiptExactMatch(t *testing.T) {
 		if IsAttribution(it) {
 			t.Fatal("accepted a prefix instead of a complete receipt")
 		}
+	}
+}
+
+func TestDeliveryConfirmation(t *testing.T) {
+	retry := func() error { t.Fatal("unexpected replay"); return nil }
+	for _, marker := range []string{"yes", "unknown", "none"} {
+		err := &rpc.Error{Code: "late_error", Data: json.RawMessage(`{"delivered":"` + marker + `"}`)}
+		if Confirm(err, retry) != (marker == "yes") {
+			t.Fatalf("incorrect receipt for %s", marker)
+		}
+	}
+	ix := proto.Interaction{Kind: proto.IxPermission, ID: "second", ToolName: "Bash", Summary: "private argument"}
+	if got := ForCard(ix, "Allowed"); got != "[permission Bash #second] Allowed" {
+		t.Fatal(got)
 	}
 }

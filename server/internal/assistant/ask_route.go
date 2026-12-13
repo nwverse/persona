@@ -23,7 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/shellread"
 )
@@ -1415,7 +1414,11 @@ func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r
 		expected := &interactionExpectation{occurrence: &ix, supervisorDecision: r.Allow != nil || r.Approve != nil, beforeRelease: beforeRelease}
 		return s.resolveAnswerAt(context.Background(), ix.ID, r, remember, nil, nil, expected)
 	}
-	if !steer || r.ReceiptMessage == "" {
+	if steer && r.ReceiptMessage != "" {
+		r.ReceiptMessage = cardreceipt.ForCard(ix, r.ReceiptMessage)
+		r.AttachReceipt = ix.CanAttachReceipt
+	}
+	if !steer || r.ReceiptMessage == "" || r.AttachReceipt {
 		err := resolve(nil)
 		return err == nil && r.ReceiptMessage != "", err
 	}
@@ -1441,20 +1444,11 @@ func (s *Service) deliverAttribution(ctx context.Context, ix proto.Interaction, 
 	if !attempted {
 		send()
 	}
-	// A terminal dialog can refuse input until its hook returns. Retry only
-	// explicit non-delivery, never a timeout or an ambiguous send.
-	for _, delay := range []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, time.Second} {
-		var re *rpc.Error
-		if !errors.As(sendErr, &re) || re.Code != screen.DialogOpen || nodeDelivered(re) != "none" {
-			break
-		}
-		time.Sleep(delay)
-		send()
+	if cardreceipt.Confirm(sendErr, func() error { send(); return sendErr }) {
+		return true, nil
 	}
-	if sendErr != nil {
-		s.logf("card %s: attribution session send failed: %v", ix.ID, sendErr)
-	}
-	return sendErr == nil, nil
+	s.logf("card %s: attribution delivery unconfirmed: %v", ix.ID, sendErr)
+	return false, nil
 }
 
 // answeredApproval records a supervisor decision; its result reports whether the attribution reached the runtime.

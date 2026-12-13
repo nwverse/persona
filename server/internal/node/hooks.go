@@ -707,6 +707,19 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if decision, blocked := n.dispatchReadonlyDecision(ctx, in); blocked {
 		return decision, nil
 	}
+	if !req.ReportOnly {
+		switch in.HookEventName {
+		case "UserPromptSubmit", "Stop", "SessionStart":
+			n.receipts.End(in.SessionID)
+		case "PostToolUse", "PostToolUseFailure":
+			if in.ToolName == askTool && in.HookEventName == "PostToolUse" {
+				n.questions.complete(in, time.Now())
+			}
+			if out := n.receipts.Result(in.HookEventName, permissionScope(in), in.ToolUseID, permissionKey(in)); out != nil || !reportedEvent(in) {
+				return out, nil
+			}
+		}
+	}
 	if n.peer == nil {
 		return nil, nil
 	}
@@ -760,8 +773,8 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	ix := proto.Interaction{
 		ID: interactionID(in, req.Attempt), SessionID: in.SessionID, Cwd: in.Cwd, CreatedAt: createdAt,
 		ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC(), ToolName: in.ToolName, ToolUseID: in.ToolUseID, ToolInput: in.ToolInput,
-		Resumable: req.Attempt != "",
-		AgentID:   in.AgentID, AgentType: in.AgentType, MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource,
+		Resumable: req.Attempt != "", CanAttachReceipt: req.ResultContext && in.HookEventName == "PermissionRequest",
+		AgentID: in.AgentID, AgentType: in.AgentType, MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource,
 		ContextText: approvalContextText(in.LastAssistantMessage),
 	}
 	if in.MCPServer != nil {
@@ -859,10 +872,6 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		}
 		return n.larkGateWithEdit(ctx, in, ix)
 
-	case in.HookEventName == "PostToolUse" && in.ToolName == "AskUserQuestion":
-		n.questions.complete(in, time.Now())
-		return nil, nil
-
 	case in.HookEventName == "PreToolUse" && in.ToolName == "AskUserQuestion":
 		if !questionInteraction(in, &ix) {
 			return nil, nil
@@ -912,6 +921,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 			}
 			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
 		}
+		n.receipts.Save(ix, res, permissionScope(in), permissionKey(in))
 		mode := cmp.Or(proto.PlanAfterMode(ix.PlanThen), res.Mode, proto.ModeBypass)
 		if n.peer != nil && res.ModeActor != nil {
 			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: in.SessionID, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
@@ -962,6 +972,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		}
 		var input map[string]any
 		_ = json.Unmarshal(in.ToolInput, &input)
+		n.receipts.Save(ix, res, permissionScope(in), permissionKey(in))
 		input["answers"] = res.Answers
 		return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
 
@@ -1048,13 +1059,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 			return nil, err
 		}
 		if !*res.Allow {
-			msg := res.ReceiptMessage
-			if msg == "" {
-				msg = res.Message
-				if msg == "" {
-					msg = "用户在手机上拒绝了这次调用。"
-				}
-			}
+			msg := cmp.Or(res.ReceiptMessage, res.Message, "用户在手机上拒绝了这次调用。")
 			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
 		}
 		var input map[string]any
@@ -1081,6 +1086,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		if !assistant { // Claude may not take it: its safety checks keep their dialog (allowwatch.go, #3752)
 			n.watchAllow(in.SessionID, n.allowPane(req, in.SessionID))
 		}
+		n.receipts.Save(ix, res, permissionScope(in), permissionKey(in))
 		return permissionDecision(d), nil
 	}
 	return nil, nil
