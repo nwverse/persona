@@ -131,8 +131,8 @@ export struct SharingAddress {
     }
   }
 
-  @Builder addressText(value: string, identity: string) {
-    Text(value)
+  @Builder addressText(value: () => string, identity: string) {
+    Text(value())
       .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab)).fontColor(Colors.ink)
       .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
       .copyOption(CopyOptions.LocalDevice).wordBreak(WordBreak.BREAK_ALL).id(identity)
@@ -186,8 +186,16 @@ export struct SharingAddress {
           .fontSize(Tokens.typeSize('bodyUi',this.env.isCompactSlab)).fontColor(Colors.ink)
       }
       if (this.site?.origin) {
-        this.hint(sharingAddressLabel(this.site), 'sharing.address.source')
-        this.addressText(this.site.origin, 'sharing.address.active')
+        // Keep these reads in the rendered expressions. A value passed to a builder
+        // stays unchanged while the branch survives a save or a restore.
+        Text(tr(sharingAddressLabel(this.site)))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab)).fontColor(Colors.secondary)
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .id('sharing.address.source')
+        Text(this.site.origin)
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab)).fontColor(Colors.ink)
+          .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .copyOption(CopyOptions.LocalDevice).wordBreak(WordBreak.BREAK_ALL).id('sharing.address.active')
         if (!this.site.ready) {
           this.hint('sharing_need_viewer', 'sharing.address.viewer')
         }
@@ -197,11 +205,11 @@ export struct SharingAddress {
       if (this.site?.canEdit) {
         if (this.canRestore()) {
           this.hint('sharing_address_restore_hint', 'sharing.address.restore_hint')
-          this.addressText(this.site.defaultOrigin, 'sharing.address.default')
+          this.addressText((): string => this.site?.defaultOrigin || '', 'sharing.address.default')
           this.action('sharing_address_use_hub', 'sharing.address.restore', () => { void this.restore(); })
         }
         if (this.suggestion()) {
-          this.addressText(this.suggestion(), 'sharing.address.suggestion')
+          this.addressText((): string => this.suggestion(), 'sharing.address.suggestion')
           this.action('sharing_address_use_current', 'sharing.address.use_current', () => { void this.useCurrent(); })
           if (!this.showManual) {
             this.action('sharing_address_other', 'sharing.address.other', () => { this.showManual = true; this.error = ''; })

@@ -440,3 +440,17 @@ test('all four resource sets explain default, private, alternate and disabled st
     }
   }
 });
+
+test('active address and source observe the returned site across both changes without leaving Settings',async()=>{
+  const {address,repo}=host();address.initial=share.parseSharingSite(hubSite);
+  await address.open();
+  const displayed=()=>[share.sharingAddressLabel(address.site),address.site.origin];
+  assert.deepEqual(displayed(),['sharing_address_default',hubSite.origin]);
+  address.address='share.example.test';repo.write=async()=>personalSite;await address.save();
+  assert.deepEqual(displayed(),['sharing_address_custom',personalSite.origin]);
+  repo.write=async()=>hubSite;await address.restore();
+  assert.deepEqual(displayed(),['sharing_address_default',hubSite.origin]);
+  // A value passed into a local ArkUI builder can outlive the site it was read from.
+  assert.match(siteText,/Text\(tr\(sharingAddressLabel\(this\.site\)\)\)[\s\S]*?\.id\('sharing\.address\.source'\)/);
+  assert.match(siteText,/Text\(this\.site\.origin\)[\s\S]*?\.id\('sharing\.address\.active'\)/);
+});
