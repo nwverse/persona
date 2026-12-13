@@ -2,6 +2,9 @@ package extmgr
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"testing"
@@ -151,5 +154,53 @@ func TestTaskOfferFiltersAndClientTiers(t *testing.T) {
 	}
 	if got := manager.discover(t.Context(), offerQuery{state: "incompatible"}); len(got) != 1 || got[0].Problem == "" || got[0].NextAction != "" {
 		t.Fatalf("blocked: %+v", got)
+	}
+}
+
+func TestTaskOfferDiscoveryRoute(t *testing.T) {
+	manager, full, reader := marketDevices(t)
+	if err := manager.marketsLoad(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]extension.MarketEntry, maxTaskOffers+1)
+	for index := range entries {
+		entries[index] = marketEntryOf(marketManifest(fmt.Sprintf("sample%03d", index), fmt.Sprintf("chat%03d", index)))
+	}
+	putMarket(manager, "test", 1, extension.SigUnsigned, entries...)
+	mux := manager.routes()
+	const path = "/api/v1/extensions/-/discover"
+	for _, token := range []string{reader, manager.extTokens.issueAll("caller", "Caller")} {
+		if code, _ := call(t, mux, http.MethodGet, path, token, ""); code != http.StatusForbidden {
+			t.Fatalf("restricted reader got %d", code)
+		}
+	}
+	if code, _ := call(t, mux, http.MethodPost, path, full, ""); code != http.StatusNotFound && code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST got %d", code)
+	}
+	for _, invalid := range []string{"limit=-1", "limit=NaN", "zero_config=maybe", "platform=unknown", "state=missing"} {
+		if code, _ := call(t, mux, http.MethodGet, path+"?"+invalid, full, ""); code != http.StatusBadRequest {
+			t.Errorf("%s: status %d", invalid, code)
+		}
+	}
+	get := func(params string) []extwire.TaskOffer {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path+"?"+params, nil)
+		req.Header.Set("Authorization", "Bearer "+full)
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, req)
+		var result extwire.TaskOffers
+		if recorder.Code != http.StatusOK || json.Unmarshal(recorder.Body.Bytes(), &result) != nil || result.Offers == nil || recorder.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("discovery: %d %s", recorder.Code, recorder.Body)
+		}
+		return result.Offers
+	}
+	if got := get("q=sample&limit=10000"); len(got) != maxTaskOffers {
+		t.Fatalf("large limit returned %d offers", len(got))
+	}
+	if got := get("q=%20CHAT100%20&contribution=channel&category=channels&state=available&zero_config=true&platform=desktop&limit=1"); len(got) != 1 || got[0].ID != "sample100" || !got[0].ZeroConfig {
+		t.Fatalf("combined query: %+v", got)
+	}
+	if got := get("kind=channel&client=ios&zero_config=false&q=sample"); len(got) != 0 {
+		t.Fatalf("expected no matches, got %d", len(got))
 	}
 }
