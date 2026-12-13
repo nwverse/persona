@@ -136,11 +136,12 @@ func (service handler) availability(ctx context.Context, query wire.AppointmentQ
 }
 
 type proposal struct {
-	Owner     assistantwire.AppointmentInstallation `json:"owner"`
-	Request   wire.AppointmentBookParams            `json:"request"`
-	UpdatedAt time.Time                             `json:"updated_at,omitzero"`
-	CallNow   bool                                  `json:"call_now,omitempty"`
-	BriefHash string                                `json:"brief_hash,omitempty"`
+	Owner      assistantwire.AppointmentInstallation `json:"owner"`
+	Request    wire.AppointmentBookParams            `json:"request"`
+	UpdatedAt  time.Time                             `json:"updated_at,omitzero"`
+	CallNow    bool                                  `json:"call_now,omitempty"`
+	BriefHash  string                                `json:"brief_hash,omitempty"`
+	Navigation wire.AppointmentRef                   `json:"navigation,omitempty"`
 }
 
 type decision struct {
@@ -168,6 +169,9 @@ func (service handler) consent(ctx context.Context, ask proposal, title string, 
 		}
 		id, err := service.Ask(ctx, summary, raw)
 		return decision{pending: wire.AppointmentApprovalID(id)}, err
+	}
+	if strings.HasPrefix(string(approval), intentPrefix) {
+		return redeemOwner(ctx, approval, ask)
 	}
 	if !strings.HasPrefix(string(approval), CardPrefix) {
 		return decision{}, denied
@@ -248,14 +252,26 @@ func (service handler) book(ctx context.Context, request wire.AppointmentBookPar
 	if _, live := assistantwire.AppointmentCaller(ctx); !live {
 		return empty, denied
 	}
-	if request.Binding != "" {
-		err = service.Change(ctx, row, &db.TodoEdit{SetDue: true, DueAt: &request.DueAt})
-	} else if row.Binding == "" {
+	deadline := answer.expires
+	if request.DueAt.Before(deadline) {
+		deadline = request.DueAt
+	}
+	ctx = db.WithAppointmentDeadline(ctx, deadline)
+	err = service.write(ctx, func() error {
+		if !time.Now().Before(deadline) {
+			return denied
+		}
+		if request.Binding != "" {
+			return service.Change(ctx, row, &db.TodoEdit{SetDue: true, DueAt: &request.DueAt})
+		}
+		if row.Binding != "" {
+			return nil
+		}
 		row.Binding, row.Approval = wire.AppointmentBinding(rand.Text()), approval
 		todo := PersonalTodo(title, "", request.DueAt)
 		todo.Appointment = &row
-		err = service.Insert(ctx, todo)
-	}
+		return service.Insert(ctx, todo)
+	})
 	if errors.Is(err, db.ErrAppointmentDenied) {
 		return empty, denied
 	}
@@ -267,6 +283,18 @@ func (service handler) book(ctx context.Context, request wire.AppointmentBookPar
 		return empty, changed
 	}
 	return booking(current), err
+}
+
+func (service handler) write(ctx context.Context, change func() error) error {
+	if db.AppointmentRevisionOf(ctx).Owner.StorageID == "" {
+		return change()
+	}
+	return service.Transaction(db.Background(ctx), func(tx pgx.Tx) error {
+		if err := db.LockAppointmentOwnerTx(ctx, tx, service.owner); err != nil {
+			return err
+		}
+		return change()
+	})
 }
 
 func PersonalTodo(title, notes string, due time.Time) db.TodoRow {
@@ -299,7 +327,7 @@ func (service handler) close(ctx context.Context, occurrence wire.AppointmentOcc
 	if finish {
 		edit = &db.TodoEdit{Done: &finish}
 	}
-	err = service.Change(ctx, row, edit)
+	err = service.write(ctx, func() error { return service.Change(ctx, row, edit) })
 	if errors.Is(err, db.ErrAppointmentDenied) {
 		return empty, denied
 	}
