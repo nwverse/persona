@@ -7,7 +7,7 @@ registerHooks({
   resolve(specifier,context,next) {
     if (specifier === './Wire' && context.parentURL?.endsWith('AssistantRecentChats.ets'))
       return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
-    if ((specifier === '../core/PhoneDate' || specifier === '../core/ConversationOrder') && context.parentURL?.endsWith('AssistantRecentChats.ets'))
+    if ((specifier === '../core/PhoneDate' || specifier === '../core/ConversationOrder' || specifier === '../core/ConversationPins') && context.parentURL?.endsWith('AssistantRecentChats.ets'))
       return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
     return next(specifier,context);
   },
@@ -34,6 +34,38 @@ test('Recent separates the main chat and directions from scheduled chats and kee
   assert.deepEqual(ids(on.recent),['background','channel','inbox','mine','run']);
   const both=[chat('scheduled',{origin:'task'}),chat('mine')];
   assert.deepEqual(ids(assistantSidebarChats(both,'','',{recent_task_chats:true},history,'group','assistant').recent),['mine','scheduled']);
+});
+
+test('Sidebar separates ordinary pinned conversations from directions and Recent, keeping pinned scheduled chats visible', () => {
+  const rows = [
+    chat('home'),
+    chat('lead-a'),
+    chat('pin-1'),
+    chat('pin-task', { origin: 'task' }),
+    chat('mine'),
+    chat('background'),
+    chat('archived-pin', { archived: true })
+  ];
+  const history = new ScheduledChatOrigins([], []);
+  const prefs = {
+    main: 'home',
+    leaders: ['lead-a'],
+    background_supervisor: 'background',
+    recent_task_chats: false,
+    conversation_pins_supported: true,
+    pinned_conversations: [
+      { conversation_id: 'pin-task', machine_id: 'computer' },
+      { conversation_id: 'pin-1', machine_id: 'computer' },
+      { conversation_id: 'lead-a', machine_id: 'computer' },
+      { conversation_id: 'home', machine_id: 'computer' },
+      { conversation_id: 'background', machine_id: 'computer' },
+      { conversation_id: 'archived-pin', machine_id: 'computer' }
+    ]
+  };
+  const out = assistantSidebarChats(rows, 'home', 'computer', prefs, history, 'group', 'assistant');
+  assert.deepEqual(ids(out.directions), ['lead-a']);
+  assert.deepEqual(ids(out.pinned), ['pin-task', 'pin-1']);
+  assert.deepEqual(ids(out.recent), ['mine']);
 });
 
 test('older scheduled runs require a matching task title and preserve conversations a task came from',()=>{
@@ -134,4 +166,29 @@ test('All Chats filters the full owned list by source, preserves scheduled runs,
   }
   const legacy=allAssistantChatGroups([chat('own'),chat('legacy-task')],'main','computer','group','assistant',false,history);
   assert.deepEqual(legacy.map(g=>[g.id,g.rows.map(r=>r.id)]),[['all',['legacy-task','own']],['mine',['own']]]);
+});
+
+test('All Chats entry points and headings share the server total while source chips use their own rows', () => {
+  const read = name => readFileSync(new URL('../entry/src/main/' + name, import.meta.url), 'utf8');
+  const drawer = read('ets/pages/Index.ets');
+  const history = read('ets/components/PhoneAllChats.ets');
+  const sheet = read('ets/components/AutoConversationsSheet.ets');
+  assert.match(drawer, /content: tr\('flow_all_chats'\), labelInfo: this\.model\.allChatsTotal\(\)/);
+  for (const [src, id] of [[drawer, 'spaces.all_chats.total'], [history, 'all_chats.total']]) {
+    const end = src.indexOf(".id('" + id + "')");
+    assert.ok(end > 0);
+    const body = src.slice(src.lastIndexOf("Text(tr('flow_all_chats'))", end), end);
+    assert.match(body, /if \(this\.model\.allChatsTotal\(\)\) \{\s+Text\(this\.model\.allChatsTotal\(\)\)/);
+    assert.match(body, /fontColor\(Colors\.secondary\).*\s+\.accessibilityText\(tr\('phone_all_chats_total'\)/);
+  }
+  assert.match(sheet, /subtitle: this\.model\.allChatsTotal\(\) \? tr\('phone_all_chats_total'\).*: ''/);
+  assert.doesNotMatch(sheet, /subtitle: this\.visibleItems/);
+  assert.match(sheet, /this\.filterChip\(tr\('all'\), this\.partition\.all\.length/);
+  assert.match(history, /this\.filterName\(g\.id\).*String\(g\.rows\.length\)/);
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const labels = JSON.parse(read('resources/' + locale + '/element/string.json')).string;
+    const total = labels.filter(item => item.name === 'phone_all_chats_total');
+    assert.equal(total.length, 1);
+    assert.equal(total[0].value.match(/\{count\}/g)?.length, 1);
+  }
 });

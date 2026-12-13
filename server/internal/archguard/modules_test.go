@@ -2,6 +2,7 @@ package archguard
 
 import (
 	"encoding/json"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -19,7 +20,8 @@ import (
 // only Windows, compiles is checked as well as any other.
 
 const (
-	repoPath   = "github.com/nwverse/persona/"
+	repoRoot   = "github.com/nwverse/persona"
+	repoPath   = repoRoot + "/"
 	modulesDir = "internal/modules"
 	modulesAll = "internal/modules/all"
 	// modulesNode is the node's composition root: the modules that also run on the user's computers.
@@ -49,7 +51,7 @@ func serverGoFiles(t *testing.T) []goFile {
 var serverGoFilesOnce = sync.OnceValues(func() ([]goFile, error) { return readGoFiles(filepath.Join("..", "..")) })
 
 // scanGoFiles reads the imports of every .go file under root (the server module's root), testdata, vendor and hidden
-// directories left out.
+// directories left out except under extensions, where even explicitly imported packages must be portable.
 func scanGoFiles(t *testing.T, root string) []goFile {
 	t.Helper()
 	files, err := readGoFiles(root)
@@ -62,13 +64,15 @@ func scanGoFiles(t *testing.T, root string) []goFile {
 func readGoFiles(root string) ([]goFile, error) {
 	var out []goFile
 	fset := token.NewFileSet()
+	extensions := filepath.Join(root, "extensions") + string(filepath.Separator)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if path != root && (name == "testdata" || name == "vendor" || name == "node_modules" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+			if path != root && !strings.HasPrefix(path, extensions) && (name == "testdata" || name == "vendor" ||
+				name == "node_modules" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -90,6 +94,40 @@ func readGoFiles(root string) ([]goFile, error) {
 		return nil
 	})
 	return out, err
+}
+
+func standardExtensionImportProblems(files []goFile) []string {
+	var problems []string
+	for _, file := range files {
+		if !under(file.pkg, "extensions") {
+			continue
+		}
+		_, relative, _ := strings.Cut(file.pkg, "/")
+		id, _, _ := strings.Cut(relative, "/")
+		for _, dep := range file.imports {
+			if under(dep, repoPath+"sdk/go") || id != "" && under(dep, modulePath+"extensions/"+id) {
+				continue
+			}
+			if !under(dep, repoRoot) {
+				domain, _, _ := strings.Cut(dep, "/")
+				if strings.Contains(domain, ".") && !build.IsLocalImport(dep) {
+					continue
+				}
+				if pkg, err := build.Import(dep, "", build.FindOnly|build.IgnoreVendor); err == nil && pkg.Goroot {
+					continue
+				}
+			}
+			problems = append(problems, "server/"+file.pkg+"/"+file.name+" imports "+dep+
+				": standard extensions may import only their own packages, sdk/go, the standard library and third-party packages")
+		}
+	}
+	return problems
+}
+
+func TestStandardExtensionImports(t *testing.T) {
+	for _, problem := range standardExtensionImportProblems(serverGoFiles(t)) {
+		t.Error(problem)
+	}
 }
 
 // coreModuleImports are the core's imports of a module, as "<package> <module package>" (a test file's as
@@ -261,6 +299,44 @@ func TestModuleGuardsSeeEveryBuild(t *testing.T) {
 		}
 	}
 	imp := func(p string) string { return strconv.Quote(modulePath + p) }
+	t.Run("standard extensions use only portable imports", func(t *testing.T) {
+		write("extensions/sample/nested/main_windows.go", `package nested
+import (
+_ "net/http"
+_ "github.com/yuin/goldmark/ast"
+_ "github.com/nwverse/persona-extensions/example"
+_ "github.com/nwverse/persona/sdk/go"
+_ "github.com/nwverse/persona/sdk/go/wire"
+_ "github.com/nwverse/persona/server/extensions/sample"
+_ "github.com/nwverse/persona/server/extensions/sample/other"
+)`)
+		write("extensions_other/main.go", "package other\nimport _ "+imp("internal/hub"))
+		if problems := standardExtensionImportProblems(scanGoFiles(t, root)); len(problems) != 0 {
+			t.Fatalf("portable imports rejected: %q", problems)
+		}
+		badImports := []struct{ file, dep string }{
+			{"main_test.go", modulePath + "internal/hub"},
+			{"sibling.go", modulePath + "extensions/other"},
+			{"nested/hidden_windows.go", modulePath + "extensions/sibling/sub"},
+			{"other.go", modulePath + "extensions/sample-extra"},
+			{"testdata/sample.go", repoPath + "sdk/goextra"},
+			{".hidden/private.go", repoPath + "other"},
+			{"root.go", repoRoot},
+			{"vendor/local.go", "local/private"},
+		}
+		for _, bad := range badImports {
+			write("extensions/sample/"+bad.file, "package sample\nimport _ "+strconv.Quote(bad.dep))
+		}
+		problems := standardExtensionImportProblems(scanGoFiles(t, root))
+		for _, bad := range badImports {
+			path := "extensions/sample/" + bad.file
+			if !slices.ContainsFunc(problems, func(problem string) bool {
+				return strings.HasPrefix(problem, "server/"+path+" imports "+bad.dep+":")
+			}) {
+				t.Errorf("missed %s importing %s: %q", path, bad.dep, problems)
+			}
+		}
+	})
 	write("internal/assistant/core_only.go", "//go:build persona_core_only\n\npackage assistant\n\nimport _ "+imp("internal/modules/briefing")+"\n")
 	write("internal/assistant/task/events/import_windows.go", "package events\n\nimport _ "+imp("internal/modules/all")+"\n")
 	write("internal/assistant/x_test.go", "package assistant\n\nimport _ "+imp("internal/modules/all")+"\n")

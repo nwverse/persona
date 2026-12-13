@@ -23,8 +23,8 @@ import (
 var Routes = []string{
 	"/api/v1/extensions",
 	"/api/v1/extensions/",
+	"GET /api/v1/extensions/-/discover",
 	"GET " + webBundlePath,
-	"POST " + webBundlePath + "/review",
 	"POST " + webBundlePath + "/authorize",
 	"POST " + webBundlePath + "/revoke",
 	"GET " + webBundleRuntimePath + "/payload",
@@ -183,11 +183,12 @@ type Authorize struct {
 // Authorized is MethodAuthorize's answer. OK false with Extension set: a live token without the scope (Scope says
 // which); Extension "": no such token.
 type Authorized struct {
-	OK        bool     `json:"ok"`
-	Extension string   `json:"extension,omitempty"`
-	Name      string   `json:"name,omitempty"`
-	Scopes    []string `json:"scopes,omitempty"`
-	Scope     string   `json:"scope,omitempty"`
+	NotifyInstallation string   `json:"notify_installation,omitempty"`
+	OK                 bool     `json:"ok"`
+	Extension          string   `json:"extension,omitempty"`
+	Name               string   `json:"name,omitempty"`
+	Scopes             []string `json:"scopes,omitempty"`
+	Scope              string   `json:"scope,omitempty"`
 	// Owner is the token's Assistant's current trust verdict, if reported.
 	Owner OwnerVerdict `json:"owner,omitzero"`
 }
