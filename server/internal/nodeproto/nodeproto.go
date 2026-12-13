@@ -75,7 +75,7 @@ const DeliveryEvidence = "delivery_evidence_v1"
 // whose params or results changed meaning); additions go in as capabilities instead.
 //
 // Protocol 0 is the implicit version of nodes from before the handshake: they leave protocol and capabilities out.
-const Version = 1
+const Version = 2
 
 // MinVersion is the oldest announcing node protocol a manager built from this code still drives. Nodes from before
 // the handshake (protocol 0) are not judged by it: the manager keeps working with them as before.
