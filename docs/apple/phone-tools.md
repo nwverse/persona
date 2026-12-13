@@ -1,6 +1,6 @@
 # Phone data tools
 
-`apple/Persona/PhoneTools/`: wraps iPhone capabilities as MCP tools so Claude on a computer can operate phone data. Toggles and authorization are under Settings › Connectors › This iPhone (called "Phone data" before 2026-11-01).
+`apple/Persona/PhoneTools/`: wraps iPhone capabilities as MCP tools so Claude on a computer can operate phone data. Toggles and authorization are under Settings › Devices & Persona Server › This iPhone (called "Phone data" before 2026-11-01).
 
 Route: Claude calls a `phone_*` tool → `personad mcp` → node.sock → hub → an online device (iPhone, Android, or Mac, WebSocket `tool_call`; which one: "Which device takes a call" below) →
 the app queries/writes locally → `tool_result` returns along the same route.
@@ -20,7 +20,7 @@ Each call goes to one of them (`callPhoneWithWait` in `server/internal/hub/hub.g
   before a simulator, then the one that sent a message last. With none connected, the hub wakes the iOS device that
   registered the tool most recently (silent push, at most one per device every 30 seconds) and waits up to 20 seconds
   for a phone that offers it.
-- **A primary device** (#12019): the owner picks one in Settings › Advanced › Devices & Pairing › Devices on iPhone or iPad (`PUT /api/v1/phone/primary`,
+- **A primary device** (#12019): the owner picks one in Settings › Devices & Persona Server › Devices & Pairing › Devices on iPhone or iPad (`PUT /api/v1/phone/primary`,
   `docs/protocol/protocol.md` "Authentication"). The hub keeps it in its own settings (`phone.primary`), one value for
   every client. While the primary device offers the tool (connected: what its app offers now; away: its latest
   registration):
@@ -43,7 +43,7 @@ Each call goes to one of them (`callPhoneWithWait` in `server/internal/hub/hub.g
   answer came from, a location above all. A result that is one JSON object gets the note as its `device_note` field,
   because the map and quick-result cards read that object from the result's text blocks joined into one; any other
   result gets the note as a text block of its own.
-- Revoking the primary device's credential ends the choice: Settings › Advanced › Devices & Pairing › Devices shows Automatic again, and calls follow
+- Revoking the primary device's credential ends the choice: Settings › Devices & Persona Server › Devices & Pairing › Devices shows Automatic again, and calls follow
   the automatic order.
 - **Connected without the tool** (#18121): when a phone is connected but its app does not offer the tool called (the
   data source is off or not allowed there, for instance Apple Health never turned on since a reinstall), the hub
@@ -165,7 +165,7 @@ Coordinates are WGS-84 everywhere, mainland China included: Core Location, MapKi
 
 ### Reminders imported as to-dos (#4009)
 
-Under Settings › Phone data, once Reminders is on, **Import into To-dos** (off by default) sends the incomplete
+Under Settings › Devices & Persona Server › This iPhone, once Reminders is on, **Import into To-dos** (off by default) sends the incomplete
 reminders of the lists the user leaves on (all of them at first) to the hub, which makes to-dos of them, one way
 (`RemindersImport`, `RemindersImporter`; `docs/assistant/todos.md`, "Imported from Reminders"). It runs on launch, on
 return to the foreground and when the Reminders database changes while the app is in front, and sends nothing when the
@@ -526,7 +526,7 @@ push-woken read usually fails. With Always it works (#13200, `apple/Persona/Phon
   nothing records where the user goes, then Allow and Not Now. Only Allow calls `requestAlwaysAuthorization()`, and iOS
   shows its own Keep Only While Using / Change to Always Allow, once ever. Nothing asks at launch, and a first use still
   asks for When In Use (no provisional Always, whose second dialog iOS times).
-- **Settings › Connectors › This iPhone**, under Location while it is on: "Only while Persona is open" with **Allow
+- **Settings › Devices & Persona Server › This iPhone**, under Location while it is on: "Only while Persona is open" with **Allow
   Always** while iOS can still ask, **Open Settings** after; "Also when Persona isn't open" with **Open Settings**. Not
   asked yet and refused show no line: the switch says those, as for every source. No new switch.
 - **The Always session**: from iOS 18 Always is effective only while the app holds `CLServiceSession(authorization:
