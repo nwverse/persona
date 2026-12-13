@@ -14,12 +14,32 @@ import (
 )
 
 func TestStandaloneAppointmentLifecycle(test *testing.T) {
+	test.Run("fresh", func(test *testing.T) { checkAppointmentLifecycle(test, nil, false) })
+	test.Run("empty switch", func(test *testing.T) { checkAppointmentLifecycle(test, &db.ModuleSwitch{}, false) })
+	test.Run("disabled", func(test *testing.T) {
+		checkAppointmentLifecycle(test, &db.ModuleSwitch{Disabled: []string{modapi.PersonalTodosModule}}, false)
+	})
+	test.Run("disabled wins", func(test *testing.T) {
+		checkAppointmentLifecycle(test, &db.ModuleSwitch{
+			Enabled: []string{modapi.PersonalTodosModule}, Disabled: []string{modapi.PersonalTodosModule},
+		}, false)
+	})
+}
+
+func TestLinkedAppointmentLifecycle(test *testing.T) {
+	checkAppointmentLifecycle(test, &db.ModuleSwitch{Enabled: []string{modapi.PersonalTodosModule}}, true)
+}
+
+func checkAppointmentLifecycle(test *testing.T, modules *db.ModuleSwitch, linked bool) {
+	test.Helper()
 	database := callDatabase(test)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	owner := assistantwire.AppointmentInstallation{Extension: "sample", StorageID: "slot", InstalledAt: now.Add(-time.Hour)}
 	ctx := assistantwire.WithAppointmentCaller(test.Context(), owner, func() bool { return true })
-	if err := database.PutSetting(ctx, db.ModulesSettingKey, db.ModuleSwitch{Disabled: []string{modapi.PersonalTodosModule}}); err != nil {
-		test.Fatal(err)
+	if modules != nil {
+		if err := database.PutSetting(ctx, db.ModulesSettingKey, modules); err != nil {
+			test.Fatal(err)
+		}
 	}
 	host := &callHost{phone: &testPhone{database: database, onRing: func(context.Context, assistantwire.CallRing) assistantwire.CallRingResult {
 		return assistantwire.CallRingResult{Devices: 1}
@@ -45,8 +65,16 @@ func TestStandaloneAppointmentLifecycle(test *testing.T) {
 		approve(input.ApprovalID)
 		booking := call("appointments.book", input).(wire.AppointmentBooking)
 		row, err := database.Appointment(ctx, owner, input.ExternalRef)
-		if err != nil || row.TodoID != "" || row.Binding == "" || row.Binding != booking.Binding || row.DueAt == nil || !row.DueAt.Equal(input.DueAt) || row.Title != "Visit" {
-			test.Fatalf("standalone booking: %+v %v", row, err)
+		if err != nil || (row.TodoID != "") != linked || row.Binding == "" || row.Binding != booking.Binding || row.DueAt == nil || !row.DueAt.Equal(input.DueAt) || row.Title != "Visit" {
+			test.Fatalf("booking (linked=%v): %+v %v", linked, row, err)
+		}
+		if linked {
+			todo, err := database.GetTodo(ctx, row.TodoID)
+			if err != nil || todo == nil || todo.ItemType != db.ItemTypePersonal || todo.Title != row.Title || todo.DueAt == nil || !todo.DueAt.Equal(*row.DueAt) {
+				test.Fatalf("personal projection: %+v %v", todo, err)
+			}
+		} else if rows, err := database.ListTodos(ctx); err != nil || len(rows) != 0 {
+			test.Fatalf("unexpected personal projections: %d %v", len(rows), err)
 		}
 		return wire.AppointmentOccurrence{ExternalRef: row.Ref, Binding: row.Binding, ExpectedDueAt: input.DueAt}
 	}
@@ -79,7 +107,8 @@ func TestStandaloneAppointmentLifecycle(test *testing.T) {
 	if view := call("appointments.availability", wire.AppointmentQuery{ExternalRef: "other"}).(wire.AppointmentAvailability); len(view.Conflicts) != 0 {
 		test.Fatalf("terminal conflicts: %+v", view)
 	}
-	if rows, err := database.ListTodos(ctx); err != nil || len(rows) != 0 {
-		test.Fatalf("unexpected personal projections: %d %v", len(rows), err)
+	rows, err := database.ListTodos(ctx)
+	if err != nil || (!linked && len(rows) != 0) || (linked && (len(rows) != 1 || rows[0].DoneAt == nil)) {
+		test.Fatalf("terminal projections (linked=%v): %+v %v", linked, rows, err)
 	}
 }

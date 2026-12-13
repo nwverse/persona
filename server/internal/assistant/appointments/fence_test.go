@@ -11,9 +11,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -327,6 +329,10 @@ func checkRetirement(test *testing.T, method string) {
 func TestOwnerIntentScopeAndReplay(test *testing.T) {
 	database := callDatabase(test)
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := database.CreateTodo(test.Context(), PersonalTodo("Existing reminder", "", now.Add(24*time.Hour))); err != nil {
+		test.Fatal(err)
+	}
+	settings.SeedModuleSwitch(test.Context(), database, db.ModuleSwitch{}, true, false, test.Logf)
 	owner := assistantwire.AppointmentInstallation{Extension: "weekly-review", StorageID: "weekly-review", InstalledAt: now.Add(-time.Hour)}
 	ctx := scopedCaller(test, database, owner, extension.ScopeAppointmentsManage)
 	revision := db.AppointmentRevisionOf(ctx)
@@ -377,8 +383,8 @@ func TestOwnerIntentScopeAndReplay(test *testing.T) {
 	}
 	refuse(ctx, approved)
 	current, err := database.Appointment(ctx, owner, row.Ref)
-	if err != nil {
-		test.Fatal(err)
+	if err != nil || current.TodoID == "" {
+		test.Fatalf("missing reminder after module seed: %+v %v", current, err)
 	}
 	if err := database.DeleteTodo(ctx, current.TodoID); err != nil {
 		test.Fatal(err)
@@ -388,6 +394,9 @@ func TestOwnerIntentScopeAndReplay(test *testing.T) {
 
 func TestCardReplayCannotRestoreDeletedWeek(test *testing.T) {
 	database := callDatabase(test)
+	if err := database.PutSetting(test.Context(), db.ModulesSettingKey, db.ModuleSwitch{Enabled: []string{modapi.PersonalTodosModule}}); err != nil {
+		test.Fatal(err)
+	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	owner := assistantwire.AppointmentInstallation{Extension: "weekly-review", StorageID: "weekly-review", InstalledAt: now.Add(-time.Hour)}
 	ctx := scopedCaller(test, database, owner, extension.ScopeAppointmentsManage)

@@ -288,11 +288,11 @@ func (service handler) book(ctx context.Context, request wire.AppointmentBookPar
 
 func (service handler) create(ctx context.Context, row db.TodoAppointment) error {
 	if reminders, ok := service.Host.(personalReminders); ok {
-		var modules db.ModuleSwitch
+		var modules settings.ModuleSwitch
 		if _, err := service.Setting(ctx, db.ModulesSettingKey, &modules); err != nil {
 			return err
 		}
-		if !slices.Contains(modules.Disabled, modapi.PersonalTodosModule) {
+		if !slices.Contains(modules.Off(nil), modapi.PersonalTodosModule) {
 			todo := PersonalTodo(row.Title, "", *row.DueAt)
 			todo.Appointment = &row
 			return reminders.Insert(ctx, todo)
