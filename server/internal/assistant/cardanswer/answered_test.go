@@ -182,3 +182,38 @@ func TestAnsweredInLanguage(t *testing.T) {
 		t.Fatalf("default dismissed = %q", got)
 	}
 }
+
+// The whole record: the summary line and the items; when the assistant answered for the user, the summary says so (and
+// why, on one line), and By and Reason keep it, the reason as given.
+func TestFeedBody(t *testing.T) {
+	ix := proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "怎么改？"}}}
+	owner := proto.Resolution{Answers: map[string]string{"怎么改？": "B"}}
+	byAssistant := proto.Resolution{Answers: owner.Answers, AnsweredBy: proto.AnsweredByAssistant, Reason: "按惯例\n选 B"}
+	for _, c := range []struct {
+		name string
+		l    i18n.Lang
+		r    proto.Resolution
+		want string
+	}{
+		{"owner", "", owner, `{"question":"怎么改？","answer":"B","items":[{"question":"怎么改？","answer":"B"}]}`},
+		{"assistant with a reason", "", byAssistant,
+			`{"question":"怎么改？","answer":"助手代答：B，因为按惯例 选 B","items":[{"question":"怎么改？","answer":"B"}],"by":"assistant","reason":"按惯例\n选 B"}`},
+		{"assistant without a reason", "", proto.Resolution{Answers: owner.Answers, AnsweredBy: proto.AnsweredByAssistant},
+			`{"question":"怎么改？","answer":"助手代答：B","items":[{"question":"怎么改？","answer":"B"}],"by":"assistant"}`},
+		{"assistant in English", i18n.En, byAssistant,
+			`{"question":"怎么改？","answer":"Answered by the assistant: B, because 按惯例 选 B","items":[{"question":"怎么改？","answer":"B"}],"by":"assistant","reason":"按惯例\n选 B"}`},
+	} {
+		if b, _ := json.Marshal(FeedBody(c.l, ix, c.r)); string(b) != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.name, b, c.want)
+		}
+	}
+	longAnswer := map[string]string{"怎么改？": strings.Repeat("答案", LineMax)}
+	for name, r := range map[string]proto.Resolution{
+		"a long reason": {Answers: owner.Answers, AnsweredBy: proto.AnsweredByAssistant, Reason: strings.Repeat("理由", LineMax)},
+		"a long answer": {Answers: longAnswer, AnsweredBy: proto.AnsweredByAssistant},
+	} {
+		if a := FeedBody("", ix, r).Answer; utf8.RuneCountInString(a) != LineMax+1 || !strings.HasSuffix(a, "…") {
+			t.Errorf("%s: the summary is %d runes: %q", name, utf8.RuneCountInString(a), a)
+		}
+	}
+}
