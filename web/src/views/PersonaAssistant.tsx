@@ -3,7 +3,7 @@ import { api, errorText } from "../lib/api";
 // The Persona tab: the headless assistant on the hub's machine (docs/assistant/assistant.md). `/` (and the old `/persona`) is the main
 // conversation, `/persona/<id>` one of them, `/persona/new` a new one-off conversation. With no main conversation yet, the first
 // message on `/` starts it.
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MentionSource } from "./chat/ComposerPanel";
 import type { StartRetry } from "../lib/assistant-start";
 import { feedCacheScope, mainConversationMachine, readFeedCache } from "../lib/feed-cache";
@@ -344,10 +344,10 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   // the box let through before it was held (its words stay in the box).
   const [opening, setOpening] = useState(false);
   const hold = useRef(false);
-  const holdBox = (on: boolean) => {
+  const holdBox = useCallback((on: boolean) => {
     hold.current = on;
     setOpening(on);
-  };
+  }, []);
 
   const start = async (out: Outgoing): Promise<boolean> => {
     if (hold.current) return false;
@@ -395,12 +395,14 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   // a call from this page (docs/assistant/voice.md 6.14): the module offers it beside Send, the page opens the conversation.
   // The box waits while the call is on its way, so a typed first message never makes a second start beside it. Hung up,
   // the call lets go of the box at once, but on the main page only once its start is over: that start may still make the
-  // main conversation, and a second main start would replace it.
+  // main conversation, and a second main start would replace it. The module tells how its call stands (`calling`), also
+  // to this page when it mounts during one (the user left and came back), so the box is held then too.
+  const calling = useCallback((state: "opening" | "ending" | null) => holdBox(state === "opening" || (Boolean(main) && state === "ending")), [main, holdBox]);
   const call = useComposerAction({ label: persona.name, canStart: !offline && !gate.blocked && !sending, open: (wanted) => {
     setFailure(null);
     holdBox(true);
     return startOnce(null, wanted).finally(() => holdBox(false));
-  }, hungUp: () => main || holdBox(false) }, "starter.trailingAction");
+  }, calling }, "starter.trailingAction");
 
   const fill = (text: string) => {
     storeValue("draft:persona-new", text);

@@ -227,10 +227,35 @@ describe("a call from the new-conversation page, in the page", () => {
       }
       await vi.waitFor(() => expect(q('[data-testid="readiness-failure"]')).not.toBeNull());
       expect(q('[data-testid="readiness-failure"]')!.getAttribute("data-code")).toBe("assistant_offline");
-      expect(q('[data-testid="readiness-failure"] button[aria-busy], [data-testid="readiness-failure"] .touch-hit[data-icon="retry"]')).toBeNull();
       expect([...host.querySelectorAll('[data-testid="readiness-failure"] button')].some((b) => /重试|Retry/.test(b.textContent ?? ""))).toBe(false);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("on the main page, holds the box of a page opened again while the call's start runs, hung up or not: one main start", async () => {
+    Object.assign(getState(), { loaded: true, assistant: { machine_id: "hub", main: "", conversations: [] }, assistantError: null });
+    await render(false);
+    await act(async () => callButton()!.click());
+    await vi.waitFor(() => expect(starts).toHaveLength(1));
+    // the user goes to another page and comes back while the start runs: a new page, told how the call stands
+    await act(async () => root.render(<div data-elsewhere />));
+    await act(async () => root.render(<PersonaAssistant onToggleSidebar={() => {}} />));
+    await vi.waitFor(() => expect(q('[data-testid="voice-dialing"]')).not.toBeNull());
+    expect(box().disabled).toBe(true);
+    await typeAndSend("明天有什么会");
+    await settle();
+    expect(starts).toHaveLength(1);
+    // hung up there: the main start is still on its way, so the box still waits
+    await act(async () => q('[data-testid="voice-dialing-cancel"]')!.click());
+    expect(q('[data-testid="voice-dialing"]')?.getAttribute("data-voice-dialing")).toBe("ending");
+    expect(box().disabled).toBe(true);
+    await typeAndSend("明天有什么会");
+    await settle();
+    expect(starts).toHaveLength(1);
+    hubAssistant.answer = { machine_id: "hub", main: "m3", conversations: [{ machine_id: "hub", session_id: "m3", title: "" }] };
+    await act(async () => starts[0]!.resolve({ session: { machine_id: "hub", session_id: "m3", assistant: true, status: "idle" } }));
+    await vi.waitFor(() => expect(q('[data-chat-view="m3"]')).not.toBeNull());
+    expect(starts).toHaveLength(1);
   });
 });

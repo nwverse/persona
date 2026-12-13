@@ -137,8 +137,14 @@ export function useVoiceEntry(o: VoiceOwner & { session: Session | undefined; it
     if (mode === "explain") setWhy({ availability, https: httpsAddress(helloAddresses(), location, BASE) });
     else toast(t("voice.end_target"), "error");
   }, [cannot, waiting, mode, availability]);
-  // a call pressed on the new-conversation page brings the audio that press made (dialing.ts)
-  startHere.current = mode === "start" && !starter ? () => void voiceCalls.start({ mid, sid, owner, extensionID, ...(manager ? { manager } : {}), label, recent: recentLines(items.current()), ui: preloadCall, contexts: takeDialing(mid, sid) }) : null;
+  // a call pressed on the new-conversation page brings the audio that press made (dialing.ts); one asked for from
+  // elsewhere (an urgent call answered, a missed one called back) ends a call still on its way, as a new press does, so
+  // that start neither moves the page away nor takes this call's place when it opens
+  startHere.current = mode === "start" && !starter ? () => {
+    const contexts = takeDialing(mid, sid);
+    if (!contexts) hangUp();
+    void voiceCalls.start({ mid, sid, owner, extensionID, ...(manager ? { manager } : {}), label, recent: recentLines(items.current()), ui: preloadCall, contexts });
+  } : null;
   useEffect(() => {
     const take = () => {
       if (startHere.current && takeVoiceCall(mid, sid)) startHere.current();

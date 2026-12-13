@@ -3021,7 +3021,8 @@ session, who answers, whether it can send, the transcript and the cards on read,
   is a main conversation), where there is no conversation yet. It gets `StarterPageProps` instead: who answers, whether
   the page can start a conversation now, and `open(wanted)`, which starts the conversation with no first message and the
   page's picks (the main conversation on the main page), moves the page to it unless `wanted()` has turned false, and
-  settles with its row;
+  settles with its row; and `calling(state)`, through which the module tells how its call on its way stands ("opening",
+  "ending", or none), also to a page that mounts during one, so the page holds its box then;
   it offers its `ComposerAction` as `composer.trailingAction` does, and may draw what it shows while the page opens one
   (above the box). The voice module's call button fills it.
 

@@ -145,6 +145,29 @@ describe("a call from the new-conversation page", () => {
     expect(posts).toHaveLength(1);
   });
 
+  // the box lets a send through, then a call's start holds it before the send gets to the page (Composer awaits its
+  // encodings first, with the box's state of the click): the page refuses it, and its words stay in the box
+  it("refuses a send that slipped past the box just before a call's start held it", async () => {
+    await act(async () => root.render(<PersonaAssistant fresh onToggleSidebar={() => {}} />));
+    const box = host.querySelector("textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, "Plan my weekend");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const send = host.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
+    await act(async () => {
+      seen.page!.calling("opening");
+      send.click();
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(posts).toHaveLength(0);
+    expect(host.querySelector("textarea")!.value).toBe("Plan my weekend");
+    expect(host.querySelector("textarea")!.disabled).toBe(true);
+    // the call ends: the box takes the words again
+    act(() => seen.page!.calling(null));
+    expect(host.querySelector("textarea")!.disabled).toBe(false);
+  });
+
   // only a start that did not happen says so: a slip after it started (moving the page) never shows a failed start
   it("settles with the conversation it started even when moving to it slips", async () => {
     seen.navigateThrows = true;

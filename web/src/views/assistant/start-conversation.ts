@@ -98,7 +98,9 @@ export async function startFromStarter({ out, wanted, main, assistant, serviceTi
     const read = refreshAssistant().catch(() => {});
     if (!wanted()) {
       // hung up meanwhile: the page stays. On the main page what the hub opened is the main conversation now: the page
-      // knows that before it takes a first message again, which would otherwise start a second one to replace it
+      // knows that before it takes a first message again, which would otherwise start a second one to replace it. A read
+      // that fails or times out leaves a narrow window: the box lets go before the page knows, and a message sent before
+      // the hub's next push of the assistant would start a second main conversation.
       if (main) await read;
       return null;
     }

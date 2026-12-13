@@ -62,7 +62,7 @@ export const chat: ChatSlotComponents = {
   },
   // the new-conversation page's entry: the same button, which dials; "Calling…" over the box while the page opens the
   // conversation for it
-  "starter.trailingAction": function StarterVoiceEntry({ label, canStart, open, hungUp, offer }) {
+  "starter.trailingAction": function StarterVoiceEntry({ label, canStart, open, calling, offer }) {
     const entry = useVoiceEntry({ mid: "", sid: "", owner: "starter", session: undefined, items: noItems, label, off: !canStart, opens: open });
     const dialing = useDialing();
     // the page can no longer start one (it went offline, or something needs setting up first): the call still waiting
@@ -70,12 +70,10 @@ export const chat: ChatSlotComponents = {
     useEffect(() => {
       if (!canStart && dialing && !dialing.sid) hangUp(dialing);
     }, [canStart, dialing]);
-    // hung up while its conversation is still being opened (Cancel here, in the live strip, a new press): the page may
-    // take a first message again (on the main page once that start is over)
-    const ending = Boolean(dialing?.ending);
-    useEffect(() => {
-      if (ending) hungUp();
-    }, [ending, hungUp]);
+    // how the call on its way stands, for the page's box: told as it changes, and to a page that mounts while one is on
+    // its way (the user left the page and came back), so a typed message never makes a second start beside it
+    const state = dialing && !dialing.sid ? (dialing.ending ? "ending" : "opening") : null;
+    useEffect(() => calling(state), [state, calling]);
     useOffer(dialing ? undefined : entry.offer, offer);
     return (
       <>

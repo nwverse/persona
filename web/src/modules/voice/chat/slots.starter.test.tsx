@@ -52,27 +52,29 @@ describe("the call on the new-conversation page", () => {
       wanted = w;
       return new Promise((r) => (finish = r)); // still opening
     };
-    const hungUp = vi.fn();
-    act(() => root.render(<Entry label="Persona" canStart open={open} hungUp={hungUp} offer={offer} />));
+    const calling = vi.fn();
+    act(() => root.render(<Entry label="Persona" canStart open={open} calling={calling} offer={offer} />));
+    expect(calling).toHaveBeenLastCalledWith(null);
     expect(offered).toMatchObject({ icon: "call", primary: true, attributes: { "data-testid": "composer-voice", "data-voice-mode": "start" } });
     act(() => offered!.onClick());
     expect(wanted?.()).toBe(true);
     expect(host.querySelector('[data-testid="voice-dialing"]')).not.toBeNull();
     expect(offered).toBeUndefined(); // the button gives way while it calls
     // the page goes offline meanwhile: it can no longer start one for the call, which hangs up until the start is over
-    expect(hungUp).not.toHaveBeenCalled();
-    act(() => root.render(<Entry label="Persona" canStart={false} open={open} hungUp={hungUp} offer={offer} />));
+    expect(calling).toHaveBeenLastCalledWith("opening"); // the page holds its box
+    act(() => root.render(<Entry label="Persona" canStart={false} open={open} calling={calling} offer={offer} />));
     expect(wanted?.()).toBe(false);
-    expect(hungUp).toHaveBeenCalledTimes(1); // the page may take a first message again
+    expect(calling).toHaveBeenLastCalledWith("ending"); // the page may take a first message again (not on the main page)
     expect(host.querySelector('[data-testid="voice-dialing"]')?.getAttribute("data-voice-dialing")).toBe("ending");
     expect(host.querySelector('[data-testid="voice-dialing-cancel"]')).toBeNull();
     // the start is over: nothing is left calling
     await act(async () => finish?.(null));
     expect(host.querySelector('[data-testid="voice-dialing"]')).toBeNull();
+    expect(calling).toHaveBeenLastCalledWith(null);
   });
 
   it("offers nothing while the page cannot start a conversation", () => {
-    act(() => root.render(<Entry label="Persona" canStart={false} open={async () => null} hungUp={() => {}} offer={offer} />));
+    act(() => root.render(<Entry label="Persona" canStart={false} open={async () => null} calling={() => {}} offer={offer} />));
     expect(offered).toBeUndefined();
   });
 });

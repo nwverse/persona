@@ -266,5 +266,30 @@ describe("the composer's voice entry", () => {
       expect(dialingNow).toBeNull();
       start.mockRestore();
     });
+
+    // an urgent call answered, or a missed one called back, while a call pressed on the new-conversation page is still on
+    // its way: the call asked for from elsewhere replaces it, so that start neither moves the page away nor takes its place
+    it("ends a call still on its way when a call asked for from elsewhere starts", async () => {
+      const start = vi.spyOn(voiceCalls, "start").mockResolvedValue(null);
+      let settle!: (c: { machine_id: string; session_id: string } | null) => void;
+      let wanted!: () => boolean;
+      const open = (w: () => boolean) => {
+        wanted = w;
+        return new Promise<{ machine_id: string; session_id: string } | null>((r) => (settle = r));
+      };
+      act(() => root.render(<><Starter open={open} /><Calling /></>));
+      act(() => (offered as VoiceOffer).onClick());
+      expect(wanted()).toBe(true);
+      const c = chat();
+      act(() => root.render(<><Entry session={c} /><Calling /></>));
+      act(() => requestVoiceCall(c.machine_id, c.session_id));
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(start.mock.calls[0]![0]).toMatchObject({ mid: c.machine_id, sid: c.session_id });
+      expect(start.mock.calls[0]![0].contexts).toBeUndefined();
+      expect(wanted()).toBe(false);
+      await act(async () => settle({ machine_id: "server", session_id: "opened-late" }));
+      expect(dialingNow).toBeNull();
+      start.mockRestore();
+    });
   });
 });
