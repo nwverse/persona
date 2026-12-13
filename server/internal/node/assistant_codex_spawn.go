@@ -235,7 +235,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	var cmd *exec.Cmd
 	if agent == traexAgent {
-		args, personaMCPOnly = n.traexAssistantArgs(key, execution.Effort)
+		args, personaMCPOnly = n.traexAssistantArgs(key)
 		cmd = n.traexAssistantCommand(shell, launcher, args)
 	} else {
 		cmd = n.codexAssistantCommand(shell, launcher, args)

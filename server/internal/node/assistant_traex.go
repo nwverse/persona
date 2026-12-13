@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"slices"
@@ -31,7 +30,7 @@ func traexPermissionMode(origin, mode string) string {
 	return inboxPermissionMode(mode, "", false)
 }
 
-func (n *Node) traexAssistantArgs(key, effort string) ([]string, bool) {
+func (n *Node) traexAssistantArgs(key string) ([]string, bool) {
 	personaMCPOnly := n.hubSupportsPersonaContracts()
 	args := codexArgsForHome(n.bin, key, n.dir, !personaMCPOnly)
 	args = append(args,
@@ -42,16 +41,10 @@ func (n *Node) traexAssistantArgs(key, effort string) ([]string, bool) {
 		"--disable", "hooks",
 		"--disable", "plugins",
 	)
-	if effort != "" {
-		value, _ := json.Marshal(effort)
-		args = append(args, "-c", "model_reasoning_effort="+string(value))
-	}
 	return args, personaMCPOnly
 }
 
 func (n *Node) traexAssistantCommand(shell, launcher string, args []string) *exec.Cmd {
-	// app-server accepts -c and --stdio. Model and effort are also set in the RPC;
-	// the terminal-only -m flag cannot follow this subcommand.
 	env := identity.Environment(withoutEnv(os.Environ(), []string{categoriesEnv}), "PERSONA_ASSISTANT=1")
 	cmd := shellCLICommand(context.Background(), shell, n.launcherForScript(launcher)+" app-server --stdio", args)
 	cmd.Env = withOpGuardEnv(env, n.dir)
