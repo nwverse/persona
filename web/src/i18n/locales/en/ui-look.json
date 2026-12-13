@@ -30,6 +30,7 @@
   "chat_width_focus": "Focus",
   "chat_width_comfort": "Comfort",
   "chat_width_wide": "Wide",
+  "chat_width_toggle": "Chat width: {width}. Click to change.",
   "chat_composer_width": "Message box width",
   "chat_composer_hint": "Match chat keeps the message box the same width as the conversation. Wider makes it 64 px wider. Saved in this browser only.",
   "chat_composer_match": "Match chat",

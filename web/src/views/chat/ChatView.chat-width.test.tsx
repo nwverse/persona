@@ -132,7 +132,7 @@ async function widthMenuItem() {
   act(() => host.querySelector<HTMLButtonElement>(`[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
   await flush();
   const menu = openAgentMore();
-  return [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((row) => row.textContent === "Chat width");
+  return [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((row) => row.textContent?.startsWith("Chat width"));
 }
 
 it.each(["old hub", "unadopted", "hidden", "compact"] as const)("keeps the action out of both header and More: %s", async (scenario) => {
@@ -150,34 +150,25 @@ it.each(["old hub", "unadopted", "hidden", "compact"] as const)("keeps the actio
   }
 });
 
-it.each([["pinned", 4], ["more", 4], ["pinned", 0]] as const)("edits both local widths via %s with capacity %i", async (visibility, limit) => {
+it.each([["pinned", 4], ["more", 4], ["pinned", 0]] as const)("cycles only chat width via %s with capacity %i", async (visibility, limit) => {
   captured.placements = placements(visibility, limit);
+  localStorage.setItem(CHAT_COMPOSER_WIDTH_KEY, "wide");
   await renderHeader();
   await act(async () => { await chatWidthControl.load(); });
   const pinned = visibility === "pinned" && limit > 0;
-  if (pinned) expect(toggle()?.getAttribute("aria-label")).toBe("Chat width");
-  else expect(toggle()).toBeNull();
-  const action = pinned ? toggle() : await widthMenuItem();
-  act(() => action!.click());
-  await flush();
-  const dialog = document.querySelector('[role="dialog"]')!;
-  const [focus, comfort, wide, match, wider] = dialog.querySelectorAll<HTMLButtonElement>('[role="radio"]');
-  expect(comfort.getAttribute("aria-checked")).toBe("true");
-  expect(match.getAttribute("aria-checked")).toBe("true");
-  act(() => wide.click());
-  act(() => wider.click());
-  expect(localStorage.getItem(CHAT_WIDTH_KEY)).toBe("wide");
-  expect(localStorage.getItem(CHAT_COMPOSER_WIDTH_KEY)).toBe("wide");
-  expect(document.documentElement.dataset.chatWidth).toBe("wide");
-  expect(document.documentElement.dataset.chatComposer).toBe("wide");
-  act(() => focus.click());
-  expect(localStorage.getItem(CHAT_WIDTH_KEY)).toBe("focus");
-  act(() => comfort.click());
-  act(() => match.click());
-  expect(localStorage.getItem(CHAT_WIDTH_KEY)).toBeNull();
-  expect(localStorage.getItem(CHAT_COMPOSER_WIDTH_KEY)).toBeNull();
-  expect(document.documentElement.dataset.chatWidth).toBeUndefined();
-  expect(document.documentElement.dataset.chatComposer).toBeUndefined();
+  for (const [current, next] of [["Comfort", "wide"], ["Wide", "focus"], ["Focus", null]] as const) {
+    if (!pinned) expect(toggle()).toBeNull();
+    const action = pinned ? toggle() : await widthMenuItem();
+    if (pinned) expect(action?.getAttribute("aria-label")).toBe(`Chat width: ${current}. Click to change.`);
+    else expect(action?.textContent).toContain(current);
+    act(() => action!.click());
+    await flush();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(localStorage.getItem(CHAT_WIDTH_KEY)).toBe(next);
+    expect(document.documentElement.dataset.chatWidth).toBe(next ?? undefined);
+    expect(localStorage.getItem(CHAT_COMPOSER_WIDTH_KEY)).toBe("wide");
+    expect(document.documentElement.dataset.chatComposer).toBe("wide");
+  }
 });
 
 it("hides a previously pinned shortcut without resetting either local preference", async () => {

@@ -275,31 +275,13 @@ export function projectConversationTasks(
   return { compact: visibilityOf("compact"), regular: visibilityOf("regular") };
 }
 
-function toHeaderAction(offered: ChatHeaderOfferedAction): ChatHeaderAction {
-  const meta = placements[offered.id];
+function toHeaderAction({ id, variant: _variant, ...action }: ChatHeaderOfferedAction): ChatHeaderAction {
+  const meta = placements[id];
   return {
-    key: offered.id,
-    menuKey: offered.menuKey,
-    label: offered.label ?? meta.label(),
-    menuLabel: offered.menuLabel,
-    title: offered.title,
-    icon: offered.icon ?? meta.icon,
-    menuIcon: offered.menuIcon,
-    pressed: offered.pressed,
-    active: offered.active,
-    checked: offered.checked,
-    disabled: offered.disabled,
-    danger: offered.danger,
-    detail: offered.detail,
-    testId: offered.testId,
-    tooltip: offered.tooltip,
-    attentionDot: offered.attentionDot,
-    className: offered.className,
-    overviewTrigger: offered.overviewTrigger,
-    ariaDescription: offered.ariaDescription,
-    ariaControls: offered.ariaControls,
-    badgeCount: offered.badgeCount,
-    onSelect: offered.onSelect,
+    ...action,
+    key: id,
+    label: action.label ?? meta.label(),
+    icon: action.icon ?? meta.icon,
   };
 }
 
