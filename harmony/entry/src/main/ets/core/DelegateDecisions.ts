@@ -26,6 +26,7 @@ export interface DelegateLine {
 }
 
 export interface DelegatedQuestionOption {
+  readonly preview?: string;
   readonly label: string;
   readonly description: string;
 }
@@ -155,7 +156,8 @@ export function parseDelegatedQuestions(raw: Record<string, Object>): DelegatedQ
       const label = typeof opt['label'] === 'string' ? (opt['label'] as string) : '';
       if (!label) continue;
       const desc = typeof opt['description'] === 'string' ? (opt['description'] as string) : '';
-      options.push({ label, description: desc });
+      const preview = typeof opt['preview'] === 'string' ? (opt['preview'] as string) : '';
+      options.push(preview.trim() ? { label, description: desc, preview } : { label, description: desc });
     }
     questions.push({
       question,

@@ -154,6 +154,7 @@ export function reanswerErrorKey(status: number, code: string, userMessage: stri
 
 /** A key is the value sent to a screen dialog; label is only what the person sees. */
 export class InteractionChoice {
+  preview: string = '';
   key: string = '';
   label: string = '';
   detail: string = '';
@@ -420,7 +421,8 @@ export function interactionRequiresCardInput(request: Decision): boolean {
   if (tool === SECRET_HANDOFF_TOOL || tool === SECRET_RUN_TOOL || Wire.bool(data, 'requires_input')) return true;
   if (request.kind === 'question') {
     return !!request.contextView || Wire.rows(data, 'questions').some((question: Record<string, Object>) =>
-      !!Wire.text(question, 'body').trim());
+      !!Wire.text(question, 'body').trim() ||
+      Wire.rows(question, 'options').some((option: Record<string, Object>) => !!Wire.text(option, 'preview').trim()));
   }
   if (request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request) || interactionHasVoiceLintHardBlocks(request))) return true;
   return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
@@ -625,6 +627,21 @@ export function interactionQuestionPresentation(request: Decision): InteractionQ
     }
   }
   return { format: Wire.text(data, 'format') === 'markdown' ? 'markdown' : 'plain', bodies };
+}
+
+/** Match Web's option well. Only remove a fence enclosing the entire example. */
+export function questionOptionText(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  let first = 0, last = lines.length - 1;
+  while (first <= last && !lines[first].trim()) first++;
+  while (last >= first && !lines[last].trim()) last--;
+  if (first > last) return '';
+  const fence = /^\s*(`{3,}|~{3,})/.exec(lines[first]);
+  if (fence && last > first && !lines[first].slice(fence[0].length).includes('`') && lines[last].trim() === fence[1]) {
+    const inner = lines.slice(first + 1, last).join('\n');
+    if (!inner.includes(fence[1])) return inner.trim() ? inner : '';
+  }
+  return lines.slice(first, last + 1).join('\n');
 }
 
 export interface QuestionBodyDisclosure {
@@ -1270,6 +1287,8 @@ function questionOptions(data: Record<string, Object>, key: string): Interaction
   if (!question) return [];
   return Wire.rows(question, 'options').map((item: Record<string, Object>) => {
     const choice = optionFrom(item);
+    const preview = Wire.text(item, 'preview');
+    if (preview.trim()) choice.preview = preview;
     choice.key = choice.label;
     choice.kind = Wire.text(item, 'action');
     return choice;
