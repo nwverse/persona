@@ -110,6 +110,11 @@ export function parseResolutionInfo(raw: Record<string, Object>): InteractionRes
   };
 }
 
+function optionPreview(option: Record<string, Object>): string {
+  const preview = Wire.text(option, 'preview');
+  return preview.trim() ? preview : '';
+}
+
 export function parseDelegatedQuestions(raw: Record<string, Object>): DelegatedQuestion[] {
   const nested = Wire.object(raw, 'interaction');
   const ix = Object.keys(nested).length > 0 ? nested : raw;
@@ -119,10 +124,11 @@ export function parseDelegatedQuestions(raw: Record<string, Object>): DelegatedQ
     if (!question) continue;
     const options: DelegatedQuestionOption[] = [];
     for (const opt of Wire.rows(row, 'options')) {
-      const label = typeof opt['label'] === 'string' ? (opt['label'] as string) : '';
+      const label = Wire.text(opt, 'label');
       if (!label) continue;
-      const desc = typeof opt['description'] === 'string' ? (opt['description'] as string) : '';
-      options.push({ label, description: desc });
+      const description = Wire.text(opt, 'description');
+      const preview = optionPreview(opt);
+      options.push(preview ? { label, description, preview } : { label, description });
     }
     questions.push({
       question,
@@ -422,7 +428,7 @@ export function interactionRequiresCardInput(request: Decision): boolean {
   if (request.kind === 'question') {
     return !!request.contextView || Wire.rows(data, 'questions').some((question: Record<string, Object>) =>
       !!Wire.text(question, 'body').trim() ||
-      Wire.rows(question, 'options').some((option: Record<string, Object>) => !!Wire.text(option, 'preview').trim()));
+      Wire.rows(question, 'options').some((option: Record<string, Object>) => !!optionPreview(option)));
   }
   if (request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request) || interactionHasVoiceLintHardBlocks(request))) return true;
   return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
@@ -1287,8 +1293,7 @@ function questionOptions(data: Record<string, Object>, key: string): Interaction
   if (!question) return [];
   return Wire.rows(question, 'options').map((item: Record<string, Object>) => {
     const choice = optionFrom(item);
-    const preview = Wire.text(item, 'preview');
-    if (preview.trim()) choice.preview = preview;
+    choice.preview = optionPreview(item);
     choice.key = choice.label;
     choice.kind = Wire.text(item, 'action');
     return choice;

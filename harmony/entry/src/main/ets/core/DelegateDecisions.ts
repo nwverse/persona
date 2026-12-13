@@ -149,8 +149,9 @@ export function parseDelegatedQuestions(raw: Record<string, Object>): DelegatedQ
   const ix = unwrapInteraction(raw);
   const questions: DelegatedQuestion[] = [];
   for (const row of rawRows(ix, 'questions')) {
-    const question = trimmedText(row, 'question');
-    if (!question) continue;
+    // The question is the exact answer key, including any surrounding spaces.
+    const question = typeof row['question'] === 'string' ? (row['question'] as string) : '';
+    if (!question.trim()) continue;
     const options: DelegatedQuestionOption[] = [];
     for (const opt of rawRows(row, 'options')) {
       const label = typeof opt['label'] === 'string' ? (opt['label'] as string) : '';
