@@ -721,11 +721,19 @@ Nothing is checked less:
 Measured on one machine (32 CPUs) with CI's test flags (`scripts/test/go_trimpath.sh --test`), interleaved, each
 build recompiling only the test builds it names, with their dependencies cached:
 
-- `go test -c` of `./internal/assistant`, four builds each way: wall time 40.0-40.6 s became 36.6-37.0 s (mean 40.4
-  to 36.8 s, 9% less) and user CPU 200-210 s became 182-190 s (mean 204 to 186 s, 9% less). Peak memory stayed at
-  9.8-10.6 GiB. A shard compiles this package once per tag group, six times.
-- One `go test -c` of the 352 other packages under `internal/assistant/` that have tests: wall time 29.5-32.2 s
-  became 27.4-30.0 s (mean 30.4 to 28.5 s) and user CPU 683-692 s became 636-660 s (mean 688 to 646 s, 6% less).
+- `go test -c` of `./internal/assistant` with no tag, the build `go test ./internal/assistant` makes, four builds each
+  way: wall time 40.0-40.6 s became 36.6-37.0 s (mean 40.4 to 36.8 s, 9% less) and user CPU 200-210 s became
+  182-190 s (mean 204 to 186 s, 9% less). Peak memory stayed at 9.8-10.6 GiB. No go test that passes `-vet=off` here
+  makes this build.
+- The same package with each of its six tag groups' tags, two builds each way per group: the builds those make.
+  A shard that tests this package, and `affected.sh` when it does, builds the six groups one after another while it
+  lists their tests. Each group's mean wall time fell by 0.65-1.3 s (4-6%) and its user CPU by 9-11%. Summed over
+  the six groups, the mean wall time went from 127.70 s to 121.55 s (6.15 s, 5% less) and the mean user CPU from
+  629 s to 568 s (10% less). Peak memory stayed at 4.2-5.8 GiB.
+- One `go test -c` of the 352 other packages under `internal/assistant/` that have tests, three builds with vet and
+  four without: user CPU 683-692 s became 636-660 s (mean 688 to 646 s, 6% less). Wall time 29.5-32.2 s became
+  27.4-30.0 s; the two ranges overlap. A fourth build with vet, the first of the series (37.7 s, 813 s user), is left
+  out.
 
 To keep go test's vet, set `PERSONA_GO_TEST_VET=1` (any value but empty or `0`):
 
