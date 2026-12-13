@@ -728,10 +728,6 @@
     "ui-placement-ok:ChatHeaderActionItem/<button> data-testid=action.testId data-ui-placement=wrapped onClick=action.onSelect aria-label=action.label title=action.title": 1,
     "ui-placement-ok:ChatHeaderActionItem/<button> data-ui-placement=action.key onClick=action.onSelect aria-label=action.label title=action.title": 1
   },
-  "web/src/views/chat/ChatWidthToggle.tsx": {
-    "legacy-target/ChatWidthToggle/<IconButton> testId='chat-width-toggle' onClick=cycleChatWidth label=t('ui-look.chat_width_toggle') icon='columns'": 1,
-    "ui-placement-ok:ChatWidthToggle/<IconButton> testId='chat-width-toggle' onClick=cycleChatWidth label=t('ui-look.chat_width_toggle') icon='columns'": 1
-  },
   "web/src/views/chat/CommentBar.tsx": {
     "legacy-target/CommentBar/<Button> onClick=startTranslation t('chat-chatview.retry')": 1,
     "legacy-target/CommentBar/<IconButton> onClick=closeTranslation label=t('common.close') icon='x'": 1,
