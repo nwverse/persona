@@ -51,11 +51,8 @@ func (h *Manager) CapabilityExtensions(ctx context.Context) ([]assistantwire.Int
 		item.Blocker = h.extensions.capabilityBlocker(p, view.NodeStatus)
 		item.Categories = p.Full.CatalogCategories()
 		item.Provider = h.integrationModuleProvider(ctx, p)
-		if item.Provider.HotAlias && p.Record.Enabled && !item.Provider.Loaded {
-			item.Provider.HotAlias = false
-			if item.Availability.State == assistantwire.IntegrationStateAvailable {
-				item.Availability = integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
-			}
+		if item.Provider.HotAlias && p.Record.Enabled && !item.Provider.Loaded && item.Availability.State == assistantwire.IntegrationStateAvailable {
+			item.Availability = integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
 		}
 		out = append(out, item)
 	}

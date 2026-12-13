@@ -137,7 +137,7 @@ func TestInstallationAliasTracksReadiness(test *testing.T) {
 			test.Fatalf("module switch: %+v, %v", view, err)
 		}
 		rows, err := slot.host.CapabilityExtensions(ctx)
-		if err != nil || len(rows) != 1 || !rows[0].Provider.Official || rows[0].Provider.Loaded != loaded ||
+		if err != nil || len(rows) != 1 || !rows[0].Provider.Official || !rows[0].Provider.HotAlias || rows[0].Provider.Loaded != loaded ||
 			(rows[0].Availability.State == assistantwire.IntegrationStateDisabled) == enabled ||
 			(rows[0].Availability.State == assistantwire.IntegrationStateAvailable) != loaded {
 			test.Fatalf("enabled=%t loaded=%t: %+v, %v", enabled, loaded, rows, err)
@@ -146,7 +146,7 @@ func TestInstallationAliasTracksReadiness(test *testing.T) {
 			integrationcatalog.Source[assistantwire.IntegrationConnectorRead]{}, integrationcatalog.Source[assistantwire.IntegrationSubscriptionRead]{}, nil)
 		item := integrationcatalog.NewCapabilities("assistant", input, nil, nil, i18n.En).Catalog().Items[0]
 		state := item.ModuleLifecycle
-		if state == nil || state.Enabled != enabled || state.Loaded != loaded || item.Effective.Usable != loaded ||
+		if state == nil || !state.HotReload || state.Enabled != enabled || state.Loaded != loaded || item.Effective.Usable != loaded ||
 			(item.Effective.State == assistantwire.CapabilityEffectiveStatusDisabled) == enabled {
 			test.Fatalf("catalog: %+v, %+v", state, item.Effective)
 		}
