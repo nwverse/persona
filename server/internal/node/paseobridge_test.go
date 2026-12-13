@@ -254,11 +254,9 @@ func fakeBridge(t *testing.T, quit bool) string {
 	old := paseoBridgeCommand
 	t.Cleanup(func() { paseoBridgeCommand = old })
 	paseoBridgeCommand = func(ctx context.Context, rh *RuntimeHost) (*exec.Cmd, error) {
-		marks := filepath.Join(dir, "starts")
-		script := fmt.Sprintf("echo started >> %q; echo hello from the bridge", marks)
-		if !quit {
-			// The trap before the start mark, as in markedUntilTerm.
-			script = fmt.Sprintf("trap 'echo stopped >> %q; exit 0' TERM; %s; while :; do sleep 0.05; done", marks, script)
+		script := fmt.Sprintf("echo started >> %q; echo hello from the bridge", filepath.Join(dir, "starts"))
+		if !quit { // the trap first, as in markedUntilTerm
+			script = fmt.Sprintf("trap 'echo stopped >> %q; exit 0' TERM; %s; while :; do sleep 0.05; done", filepath.Join(dir, "starts"), script)
 		}
 		return exec.Command("/bin/sh", "-c", script), nil
 	}
@@ -273,12 +271,13 @@ func starts(path string) []string {
 	return strings.Fields(string(b))
 }
 
-// markedUntilTerm is a fake companion: a shell script that appends mark to the file marks (read with starts), then
-// runs until a TERM, which appends "stopped" and ends it. The trap is set before the mark is written, so a test that
-// sees the mark and stops the companion at once always finds "stopped" after it. The other way round, a TERM that
-// landed between the two lines ended the shell by default, with no "stopped", and the test failed under load.
-func markedUntilTerm(marks, mark string) string {
-	return fmt.Sprintf("trap 'echo stopped >> %q; exit 0' TERM; echo %s >> %q; while :; do sleep 0.02; done", marks, mark, marks)
+// markedUntilTerm is a fake companion: a shell that appends mark to the file marks (read with starts), then runs
+// until a TERM, which appends "stopped" and ends it. The trap is set before the mark is written, so a test that sees
+// the mark and stops the companion at once always finds "stopped" after it. The other way round, a TERM landing
+// between the two lines ended the shell by default, with no "stopped", and the test failed under load (#30743).
+func markedUntilTerm(marks, mark string) *exec.Cmd {
+	script := fmt.Sprintf("trap 'echo stopped >> %q; exit 0' TERM; echo %s >> %q; while :; do sleep 0.02; done", marks, mark, marks)
+	return exec.Command("/bin/sh", "-c", script)
 }
 
 // The bridge runs while the engine is Paseo: engine.use starts it, another engine stops it; one that exits is run

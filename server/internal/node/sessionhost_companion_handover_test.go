@@ -43,8 +43,7 @@ func startHostedAgyCompanion(t *testing.T) *hostedAgyCompanion {
 	agyBridgeProbeEvery = 10 * time.Millisecond
 	findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
 	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-		script := markedUntilTerm(co.marks, "start")
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(co.marks, "start"), nil
 	}
 	co.host = NewRuntimeHost("test", co.data, co.socket)
 	co.host.setAgyBridge(true)

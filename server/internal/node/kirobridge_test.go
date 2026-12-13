@@ -141,8 +141,7 @@ func TestKiroBridgeSupervisesAndYieldsToExternal(t *testing.T) {
 	instances := make(chan string, 4)
 	stubKiroBridge(t, "/opt/agent/bin/kiro-cli", func(ctx context.Context, rh *RuntimeHost, kiroBin, instance string) (*exec.Cmd, error) {
 		instances <- instance
-		script := markedUntilTerm(marks, kiroBin)
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, kiroBin), nil
 	})
 	var probes atomic.Int32
 	findKiroExecutable = func() string {

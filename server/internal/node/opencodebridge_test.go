@@ -210,8 +210,7 @@ func TestOpencodeBridgeSupervisesAndYieldsToExternalAndPlugin(t *testing.T) {
 	instances := make(chan string, 4)
 	opencodeBridgeCommand = func(ctx context.Context, rh *RuntimeHost, opencodeBin, instance string) (*exec.Cmd, error) {
 		instances <- instance
-		script := markedUntilTerm(marks, opencodeBin)
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, opencodeBin), nil
 	}
 
 	n, hub := runtimeNode(t)

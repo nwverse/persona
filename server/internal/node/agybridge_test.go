@@ -268,8 +268,7 @@ func TestAgyBridgeSupervisesAndYieldsToExternalRuntime(t *testing.T) {
 		return "/opt/agent/bin/agy"
 	}
 	agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instance string) (*exec.Cmd, error) {
-		script := markedUntilTerm(marks, agyBin)
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, agyBin), nil
 	}
 
 	n, hub := runtimeNode(t)
@@ -327,8 +326,7 @@ func testAgyBridgeHandoff(t *testing.T, expires bool) {
 	instances := make(chan string, 4)
 	agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instance string) (*exec.Cmd, error) {
 		instances <- instance
-		script := markedUntilTerm(marks, agyBin)
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, agyBin), nil
 	}
 
 	n, hub := runtimeNode(t)
@@ -651,8 +649,7 @@ func TestAgyCatalogChangesNeverRestartRunningCompanion(t *testing.T) {
 				t.Errorf("companion started with channel secret in control-plane env: %s", kv)
 			}
 		}
-		script := markedUntilTerm(marks, "start")
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, "start"), nil
 	}
 
 	n, hub := runtimeNode(t)
@@ -833,8 +830,7 @@ func TestAgyBridgeRestartWaitsForAWorkingSession(t *testing.T) {
 	agyBridgeProbeEvery = 10 * time.Millisecond
 	findAgyExecutable = func() string { return bin }
 	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-		script := markedUntilTerm(marks, "start")
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, "start"), nil
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1029,8 +1025,7 @@ func TestAgyBridgeRestartWaitsForFiniteBackgroundWork(t *testing.T) {
 		return bin
 	}
 	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-		script := markedUntilTerm(marks, "start")
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, "start"), nil
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1599,8 +1594,7 @@ func TestAgyBridgeLiveBinaryCutoverWhileBusy(t *testing.T) {
 	agyBridgeProbeEvery = 10 * time.Millisecond
 	findAgyExecutable = func() string { return bin }
 	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-		script := markedUntilTerm(marks, "start")
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, "start"), nil
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1688,8 +1682,7 @@ func TestAgyBridgeLiveBinaryCutoverUpdatesPathAndHandoverState(t *testing.T) {
 	currentBin.Store(binV1)
 	findAgyExecutable = func() string { return currentBin.Load().(string) }
 	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-		script := markedUntilTerm(marks, "start")
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, "start"), nil
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1799,8 +1792,7 @@ func TestAgyBridgeDrainLimitRestartsLegacyCompanion(t *testing.T) {
 	agyBridgeDrainMax = 150 * time.Millisecond
 	findAgyExecutable = func() string { return bin }
 	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-		script := markedUntilTerm(marks, "start")
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, "start"), nil
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
