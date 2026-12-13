@@ -74,6 +74,7 @@ const ReadonlyReportTokenEnv = "PERSONA_READONLY_REPORT_TOKEN"
 
 type Request struct {
 	ClientSchemaHash     string                          `json:"client_schema_hash,omitempty"`
+	ClientSchemaSOTA     bool                            `json:"client_schema_sota,omitempty"`
 	ClientSchemaCompact  bool                            `json:"client_schema_compact,omitempty"`
 	CompactScheduleOnce  bool                            `json:"compact_schedule_once,omitempty"`
 	WithSOTASurface      bool                            `json:"with_sota_surface,omitempty"`

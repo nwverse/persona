@@ -14,15 +14,25 @@ type Policy struct {
 	contextFields toolschema.CompatPolicy
 }
 
-func ForAsk(ctx context.Context) Policy { return Policy{ctx, "ask_user", toolschema.GracefulDegrade} }
+// Bind the policy before entering a critical section. Resolving the
+// declaration can read session state and must not run under a fleet lock.
+func bind(ctx context.Context, tool string, fields toolschema.CompatPolicy) Policy {
+	if toolschema.Status(ctx, tool) != toolschema.Stale {
+		return Policy{}
+	}
+	return Policy{ctx, tool, fields}
+}
+
+func ForAsk(ctx context.Context) Policy { return bind(ctx, "ask_user", toolschema.GracefulDegrade) }
+
 func ForEscalation(ctx context.Context) Policy {
-	return Policy{ctx, "ask_escalate", toolschema.GracefulDegrade}
+	return bind(ctx, "ask_escalate", toolschema.GracefulDegrade)
 }
 func ForReview(ctx context.Context, needsUser bool) Policy {
 	if !needsUser {
 		return Policy{}
 	}
-	return Policy{ctx, "task_review", toolschema.GracefulDegrade}
+	return bind(ctx, "task_review", toolschema.GracefulDegrade)
 }
 
 func (p Policy) Required(err error) error {

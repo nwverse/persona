@@ -523,6 +523,9 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			"assistant": assistant, "guest": guest, "op_id": mcpOpID(req.OpID)}
 		if req.ClientSchemaHash != "" {
 			params["client_schema_hash"] = req.ClientSchemaHash
+			if req.ClientSchemaSOTA {
+				params["client_schema_sota"] = true
+			}
 			if req.ClientSchemaCompact {
 				params["client_schema_compact"] = true
 			}

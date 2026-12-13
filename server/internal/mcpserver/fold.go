@@ -278,7 +278,7 @@ func foldSearchRoute(ctx context.Context, rawArgs json.RawMessage, alias bool) f
 	}
 	render := func(promoted []string) map[string]any {
 		result := renderFoldSearchWithPromotion(st, in.Query, in.Names, in.Limit, compact, promoted)
-		stageSearch(ctx, result)
+		stageSearch(ctx, result, snap.SOTA != nil)
 		return result
 	}
 	if stageFoldPromotion(ctx, snap, in.Query, in.Names, in.Limit, render) {

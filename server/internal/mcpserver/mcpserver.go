@@ -215,7 +215,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 				latest := directory.current()
 				listed = &latest
 				opIDDedup.Store(latest.OpIDDedup)
-				staged.list(latest.Tools)
+				staged.list(latest)
 				if reply(latest.listResult()) {
 					advertised = latest
 					updates.sent(latest)

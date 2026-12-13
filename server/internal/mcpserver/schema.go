@@ -14,6 +14,7 @@ import (
 type schemaView struct {
 	hash    string
 	compact bool
+	sota    bool
 }
 
 // Each request reads an immutable snapshot taken at receipt. Only a successful
@@ -31,16 +32,16 @@ func (v schemaViews) publish(next schemaViews) schemaViews {
 	return out
 }
 
-func (v schemaViews) list(tools []map[string]any) {
-	for _, tool := range tools {
+func (v schemaViews) list(snapshot toolSnapshot) {
+	for _, tool := range snapshot.Tools {
 		name, _ := tool["name"].(string)
 		raw, _ := json.Marshal(tool["inputSchema"])
-		v[compat.MCPToolIdentity(name)] = schemaView{hash: toolschema.Fingerprint(raw)}
+		v[compat.MCPToolIdentity(name)] = schemaView{hash: toolschema.Fingerprint(raw), sota: snapshot.SOTA != nil}
 	}
 }
 
 // Use the final bounded response, since the encoder can drop trailing hits.
-func stageSearch(ctx context.Context, result map[string]any) {
+func stageSearch(ctx context.Context, result map[string]any, sota bool) {
 	staged, _ := ctx.Value(stagedSchemasKey{}).(schemaViews)
 	content, _ := result["content"].([]map[string]any)
 	if staged == nil || len(content) == 0 {
@@ -58,13 +59,16 @@ func stageSearch(ctx context.Context, result map[string]any) {
 		return
 	}
 	for _, tool := range reply.Tools {
-		staged[compat.MCPToolIdentity(tool.Name)] = schemaView{toolschema.Fingerprint(tool.InputSchema), reply.Compact}
+		staged[compat.MCPToolIdentity(tool.Name)] = schemaView{toolschema.Fingerprint(tool.InputSchema), reply.Compact, sota}
 	}
 }
 
 func (v schemaViews) attach(call map[string]any, name string) {
 	if seen := v[name]; seen.hash != "" {
 		call["client_schema_hash"] = seen.hash
+		if seen.sota {
+			call["client_schema_sota"] = true
+		}
 		if seen.compact {
 			call["client_schema_compact"] = true
 		}
@@ -99,6 +103,6 @@ func appendCurrentSchema(ctx context.Context, name string, res *proto.ToolResult
 	}
 	res.Content = append(res.Content, proto.Content{Type: "text", Text: "Current inputSchema for " + name + ": " + string(raw)})
 	if staged, _ := ctx.Value(stagedSchemasKey{}).(schemaViews); staged != nil {
-		staged[name] = schemaView{hash: toolschema.Fingerprint(raw)}
+		staged[name] = schemaView{hash: toolschema.Fingerprint(raw), sota: snap.SOTA != nil}
 	}
 }
