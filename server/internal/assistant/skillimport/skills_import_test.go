@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -330,11 +331,11 @@ func TestRouteRefusals(t *testing.T) {
 }
 
 func TestToolInstallAsksWithTheReceipt(t *testing.T) {
+	expires := time.Now().Add(time.Minute)
 	c, h, calls := importRig(t, func(op string) (any, error) {
 		switch op {
 		case "status":
-			return assistantskills.ImportResult{Status: "previewed", Name: "example-skill", Files: 2, Bytes: 10,
-				ExpiresAt: time.Now().Add(time.Minute)}, nil
+			return assistantskills.ImportResult{Status: "previewed", Name: "example-skill", Files: 2, Bytes: 10, ExpiresAt: expires}, nil
 		case "install":
 			return assistantskills.ImportResult{Status: "installed", Name: "example-skill", Reference: "undo-1"}, nil
 		}
@@ -356,13 +357,18 @@ func TestToolInstallAsksWithTheReceipt(t *testing.T) {
 		t.Fatalf("cards: %+v, lock held while asking: %v", h.asked, h.lockedAtAsk)
 	}
 	card := h.asked[0]
-	var shown map[string]any
-	_ = json.Unmarshal(card.ToolInput, &shown)
-	if card.ToolName != "skill_import" || card.MachineID != "server" || card.SessionID != "c1" || card.Kind != proto.IxPermission ||
-		card.DecisionClass != proto.DecisionIrreversible || !strings.HasPrefix(card.ID, "ix_") ||
-		!strings.Contains(card.Summary, "example-skill") || !strings.Contains(card.Summary, "Example computer") ||
-		len(shown) != 4 || shown["name"] != "example-skill" || shown["machine"] != "Example computer" || shown["files"] != 2.0 || shown["bytes"] != 10.0 {
-		t.Fatalf("card: %+v, shown %v", card, shown)
+	if !strings.HasPrefix(card.ID, "ix_") || len(card.ID) != len("ix_")+12 || card.CreatedAt.IsZero() || !card.ExpiresAt.Equal(expires) ||
+		!strings.Contains(card.Summary, "example-skill") || !strings.Contains(card.Summary, "Example computer") {
+		t.Fatalf("card: %+v (receipt expires %v)", card, expires)
+	}
+	// The rest of the card is compared whole, so a field it gains or loses fails here.
+	rest := card
+	rest.ID, rest.CreatedAt, rest.ExpiresAt, rest.Summary = "", time.Time{}, time.Time{}, ""
+	want := proto.Interaction{MachineID: "server", SessionID: "c1", SessionTitle: "Persona", Kind: proto.IxPermission,
+		ToolName: "skill_import", DecisionClass: proto.DecisionIrreversible,
+		ToolInput: json.RawMessage(`{"bytes":10,"files":2,"machine":"Example computer","name":"example-skill"}`)}
+	if !reflect.DeepEqual(rest, want) {
+		t.Fatalf("card:\n%+v\nwant:\n%+v", rest, want)
 	}
 	got := calls()
 	if len(got) != 2 || got[0].params["op"] != "status" || got[0].params["reference"] != "r1" || got[1].params["op"] != "install" ||
