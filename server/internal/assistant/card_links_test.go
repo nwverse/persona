@@ -79,7 +79,7 @@ func TestCardLinksEscalatePropagation(t *testing.T) {
 			e, ix := unattendedPermissionEnv(t, OriginTask)
 			e.raise(ix)
 			t.Cleanup(func() { _ = e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}) })
-			args := map[string]any{"interaction_id": ix.ID, "reason": "Owner must decide", "recommend": "Allow"}
+			args := map[string]any{"interaction_id": ix.ID, "reason": "Owner must decide", "recommend": "Allow", "prior_decision": "none", "new_context": "new case"}
 			want := []visualLink{{Label: "Search", URL: "https://example.com/search"}, {Label: "API", URL: "https://example.com/api"}}
 			if legacy {
 				args["link"] = want[0].URL

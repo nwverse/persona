@@ -229,7 +229,7 @@ func TestAskUserNoWaitSurvivesAManagerRestart(t *testing.T) {
 			t.Fatalf("the restarted manager reports %+v, want card %s back", qs, ix.ID)
 		}
 		q := qs[0].Questions[0]
-		if q.Question != "Merge the release PR now?" || q.Body != askLaterBody || q.BodyFormat != "markdown" {
+		if q.Question != "Merge the release PR now?" || !strings.HasPrefix(q.Body, askLaterBody) || q.BodyFormat != "markdown" {
 			t.Fatalf("restored question = %+v", q)
 		}
 		view, _, err := wire.ParseContextView(qs[0].ContextView)

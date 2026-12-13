@@ -35,7 +35,7 @@ func TestAskEscalateUnattendedCard(t *testing.T) {
 			if wakeID == "" || !e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 0 {
 				t.Fatal("unattended approval did not stay with its reviewer")
 			}
-			args := map[string]any{tc.selector: ix.ID, "reason": "The owner needs to choose.", "recommend": "Allow", "why_owner": tc.why}
+			args := map[string]any{tc.selector: ix.ID, "reason": "The owner needs to choose.", "recommend": "Allow", "why_owner": tc.why, "prior_decision": "none", "new_context": "new case"}
 			if _, err := runJSON(t, e.s, "conv1", "ask_escalate", args); err != nil {
 				t.Fatalf("designated reviewer could not return a pending no-task card: %v", err)
 			}
@@ -89,7 +89,7 @@ func TestAskEscalateResumableCardStaysWithOwner(t *testing.T) {
 	done := make(chan proto.Resolution, 1)
 	go func() { r, _ := e.s.waitInteraction(ctx, ix); done <- r }()
 	e.noticeWith("conv1", "interaction_id="+ix.ID)
-	args := map[string]any{"interaction_id": ix.ID, "reason": "Owner choice", "recommend": "Allow"}
+	args := map[string]any{"interaction_id": ix.ID, "reason": "Owner choice", "recommend": "Allow", "prior_decision": "none", "new_context": "new case"}
 	if _, err := runJSON(t, e.s, "conv1", "ask_escalate", args); err != nil {
 		t.Fatal(err)
 	}

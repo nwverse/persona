@@ -28,7 +28,7 @@ func TestExpiredQuestionCompleteAnswerCommitsOrRemainsRetryableWithoutSending(t 
 			database := todoTestDB(t)
 			e := newAskTodoEnv(t, database)
 			args := `{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"recommend":"Yes","question":"Which work?","options":[{"label":"Docs"},{"label":"Tests"}]},` +
-				`{"question":"Which clients?","multiSelect":true,"options":[{"label":"Web"},{"label":"Phone"}]}]}`
+				`{"recommend":"Yes","question":"Which clients?","multiSelect":true,"options":[{"label":"Web"},{"label":"Phone"}]}]}`
 			ix, _ := expireRecorded(e, database, args)
 			todo := e.onlyAskTodo()
 			// A working recipient forces durable queue acceptance, not a lucky direct send.
