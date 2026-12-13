@@ -185,6 +185,7 @@ func TestAttributedAnswerDelivery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ft, node := bubbleCardFleet(t)
+				ft.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s1", Agent: "codex", Status: proto.StatusWorking})
 				queued := tc.name == "queued" || tc.name == "failed"
 				ix := proto.Interaction{ID: "cxq_receipt", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex", CanQueueAnswer: queued, Questions: []proto.Question{{Question: "Color?"}}, ExpiresAt: time.Now().Add(time.Minute)}
 				native := tc.name == "native" || tc.name == "terminal"
