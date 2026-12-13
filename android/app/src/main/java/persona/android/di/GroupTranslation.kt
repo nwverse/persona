@@ -590,6 +590,13 @@ internal fun AgentOperations.inGroup(names: GroupNames): AgentOperations {
                 is AgentStartResult.Created -> AgentStartResult.Created(names.session(r.session))
                 else -> r
             }
+        override suspend fun fullDeviceAccess(machineId: String) = source.fullDeviceAccess(names.rawMachine(machineId))
+        override suspend fun previewSpaceClose(machineId: String, request: SpaceClosePreviewRequest) =
+            source.previewSpaceClose(names.rawMachine(machineId), request)
+        override suspend fun confirmSpaceClose(machineId: String, token: String) =
+            source.confirmSpaceClose(names.rawMachine(machineId), token)
+        override suspend fun undoSpaceClose(machineId: String, undoToken: String) =
+            source.undoSpaceClose(names.rawMachine(machineId), undoToken)
     }
 }
 
@@ -721,9 +728,31 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
             source.move(names.rawMachine(machineId), cwd, path, directory, conflict)
         override suspend fun trash(machineId: String, cwd: String, paths: List<String>) = source.trash(names.rawMachine(machineId), cwd, paths)
         override suspend fun restore(machineId: String, trashIds: List<String>) = source.restore(names.rawMachine(machineId), trashIds)
+        override fun createsFolders(machineId: String) = source.createsFolders(names.rawMachine(machineId))
+        override suspend fun makeFolder(machineId: String, cwd: String, directory: String, name: String) =
+            source.makeFolder(names.rawMachine(machineId), cwd, directory, name)
+        override fun writesTextFiles(machineId: String) = source.writesTextFiles(names.rawMachine(machineId))
+        override suspend fun writeTextFile(
+            machineId: String,
+            cwd: String,
+            path: String,
+            text: String,
+            options: SessionFileWriteOptions,
+        ) = source.writeTextFile(names.rawMachine(machineId), cwd, path, text, options)
         override fun reviewsChanges(machineId: String) = source.reviewsChanges(names.rawMachine(machineId))
         override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec) =
             source.review(names.rawMachine(machineId), cwd, target)
+        override fun previewsArchives(machineId: String) = source.previewsArchives(names.rawMachine(machineId))
+        override suspend fun archiveList(machineId: String, cwd: String, path: String) =
+            source.archiveList(names.rawMachine(machineId), cwd, path)
+        override suspend fun downloadArchiveEntry(
+            machineId: String, cwd: String, path: String, entry: String, revision: String,
+            into: java.io.File, inline: Boolean, onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.downloadArchiveEntry(names.rawMachine(machineId), cwd, path, entry, revision, into, inline, onProgress)
+        override suspend fun downloadArchiveEntry(
+            machineId: String, cwd: String, path: String, entry: String, revision: String,
+            into: java.io.OutputStream, inline: Boolean, onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.downloadArchiveEntry(names.rawMachine(machineId), cwd, path, entry, revision, into, inline, onProgress)
     }
 }
 

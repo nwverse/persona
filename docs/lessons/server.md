@@ -1324,6 +1324,14 @@ Pitfalls, odd behavior, and the trade-offs made at the time (formerly "Lessons" 
 - Start the first full usage scan only after a successful state load, not merely after the load attempt finishes. On a failed load, preserve the hub's previous window rather than publishing unknown attribution: the meter waits until a later try on the same connection (`reloadState`) loads the state, or the connection ends. Cancellation must release the waiting meter.
 - Regressions use synthetic transcripts and a captured RPC writer, with historical and current replies in the first report; no real transcript directories or hub database are needed.
 
+## Partition usage before discarding session identity (#24058)
+
+A project bucket can hold several leaders or workers. Partition it at the same point as the deduplicated request,
+including later increments of that request. Keep the original bucket authoritative and check all five counters
+before accepting a partition. Directory re-splits cannot recover ownership and must leave attributed rows intact.
+Deleting the whole file window before replay also loses credited counts. Compare keys in the write transaction
+and discard only missing rows. Test that a filing change leaves each owner's counts intact, even when the sum agrees.
+
 ## One silent address must not take the whole dial (2026-11-08, #1181)
 
 A name with several addresses, dialed one at a time with one long timeout, fails as soon as the first address drops SYNs: the attempt sits until the
@@ -3673,6 +3681,8 @@ is not evidence of isolation.
 - The hub’s MCP golden harness reconstructs the Agent tool list separately from the manager’s live discovery path. Add new manager-owned Agent tools to that helper as well as the per-tool goldens; otherwise production discovery can match its language snapshots while the hub’s legacy golden test still offers the old list. Full runner logs identify this as an index/leftover-file mismatch.
 
 - Register non-session runner RPCs through `nodeRPC` in the resource domain file. Adding a case to `Node.handleMethod` bypasses the domain registration rule and fails the central-list freeze even when the node package tests pass. Include the architecture-guard shard when adding a node RPC.
+
+- A lane wake is an invitation. Keep the reservation under the same resource lock as admission, and mint the fencing token only on claim. An MCP retry can replay an old successful receipt after expiry or preemption. Read the original lease again before returning a cached grant. A delayed process probe must still match the token, renewal deadline and process start mark it observed (#30065).
 
 ## A switch outcome does not mean its sweep released every row lock (#15138)
 
