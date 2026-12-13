@@ -2,7 +2,7 @@
 // and the pending cards draw what enabled modules' code fills. A module that names a slot has its code loaded when a
 // page first reaches the slot; until it is in, and for a module that is off, the slot draws nothing, so with no module
 // filling a slot every screen is as it was. A module's part that throws is left out, never the page.
-import { Component, createContext, createElement, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { Component, createContext, createElement, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Interaction } from "../lib/types";
 import { lazyPage, type LazyPageComponent } from "../lib/lazy-page";
 import { cardRendererOf, chatSlotFillers, loadModule, useModuleStates, type ChatBarPlace, type ChatPageProps, type ChatSlot, type ChatSlotComponents, type ComposerAction, type ModuleCardProps, type StarterPageProps } from "./module-host";
@@ -67,10 +67,11 @@ function useReports<T>(): { values: Record<string, T | undefined>; reportFor: (i
 export function useComposerAction(page: ChatPageProps): { action: ComposerAction | undefined; slot: ReactNode };
 export function useComposerAction(page: StarterPageProps, from: "starter.trailingAction"): { action: ComposerAction | undefined; slot: ReactNode };
 export function useComposerAction(page: ChatPageProps | StarterPageProps, from: "composer.trailingAction" | "starter.trailingAction" = "composer.trailingAction") {
-  const fillers = useChatSlot(from);
+  // each slot's parts take that slot's page: drawn the same way, typed as one
+  const fillers = useChatSlot(from) as ReturnType<typeof useChatSlot<"composer.trailingAction">>;
   const { values, reportFor } = useReports<ComposerAction>();
   const action = fillers.map((f) => values[f.id]).find(Boolean);
-  const slot = renderFillers(fillers, (Part, id) => createElement(Part as unknown as ComponentType<Record<string, unknown>>, { ...page, offer: reportFor(id) }));
+  const slot = renderFillers(fillers, (Part, id) => <Part {...(page as ChatPageProps)} offer={reportFor(id)} />);
   return { action, slot };
 }
 
