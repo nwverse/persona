@@ -368,7 +368,7 @@ struct AssistantView: View {
                           launcherModel: starterModelBinding, mode: $starterMode,
                           effort: effortBinding(in: nil), openInbox: openFromOutside,
                           onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
-                          resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
+                          resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, call: starterCall) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear {
@@ -382,7 +382,7 @@ struct AssistantView: View {
                               launcherModel: starterModelBinding, mode: $starterMode,
                               effort: effortBinding(in: nil),
                               onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
-                              resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
+                              resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, call: starterCall) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear { NewChatCheck.shared.homeAppeared() }
@@ -1300,6 +1300,49 @@ struct AssistantView: View {
 
     private func effortBinding(in space: String?) -> Binding<String> { picks.effortBinding(in: space) }
 
+    /// The new-conversation page's call (docs/assistant/voice.md 6.14): the phone icon opens the conversation as a typed
+    /// first message opens it, with nothing sent, and the call starts there. Persona's own page only (not Health's or a
+    /// space's).
+    private var starterCall: StarterCall? {
+        guard let api = model.api else { return nil }
+        return StarterCall(group: api.group, open: { try await openForCall(api) }, show: { key in showCalled(key, api: api) })
+    }
+
+    /// Opens the conversation for a call: the start a typed first message makes (the page's launcher, model, mode and
+    /// effort, `main` on the main page before there is a main conversation, the durable start), with an empty first
+    /// message, listed at once. A coded refusal shows the page's failure card, as a typed start's does; the call says
+    /// the failure itself (`VoiceUnavailableNote.notOpened`).
+    private func openForCall(_ api: APIClient) async throws -> SessionKey {
+        let makesMain = model.assistantConfig != nil && model.assistantMain == nil
+        let choice = startChoice(space: nil, api: api, includeEffort: true, main: makesMain)
+        starterEffort = nil
+        model.readiness.failure = nil
+        let newChat = model.assistantNewChat
+        let startID = UUID()
+        do {
+            let s = try await StarterCall.start(api: api, choice: choice, receipts: model.hubFeatures.contains(AssistantStart.feature),
+                                                op: startID)
+            if choice.main { Task { await model.refreshAssistant() } }
+            model.adopt(s)
+            return s.key
+        } catch {
+            let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat, pendingOp: nil,
+                                                  op: startID, succeeded: false, space: nil, showsPage: model.showsPage(of: api))
+            if decision.failure == .show, let coded = CodedFailure(error) {
+                model.readiness.failure = coded
+                model.readinessChanged()
+            }
+            throw error
+        }
+    }
+
+    /// The call went ahead in the conversation it opened: the page moves there, as the web's does, unless it was left
+    /// for another conversation or another assistant's page meanwhile.
+    private func showCalled(_ key: SessionKey, api: APIClient) {
+        guard current == nil, pending == nil, model.showsPage(of: api) else { return }
+        withAnimation(Theme.Motion.standard) { model.assistantCurrent = key }
+    }
+
     private func startChoice(space: String?, api: APIClient, includeEffort: Bool, main: Bool) -> FailedStart.Choice {
         let pick = AssistantStarterChoice.request(launcher: space == nil ? starterLauncher : healthLauncherPick.wrappedValue,
                                                   model: space == nil ? starterModel : healthModelPick.wrappedValue)
@@ -1453,6 +1496,8 @@ struct AssistantHome: View {
     var onTokenUsage: (() -> Void)? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
+    /// The composer's phone icon opens the conversation for a call (docs/assistant/voice.md 6.14).
+    var call: StarterCall? = nil
     var send: (String, [ImagePayload]) -> Void
     @State private var route: ReadinessRoute?
     @State private var starterModels = AssistantStarterModels()
@@ -1525,7 +1570,7 @@ struct AssistantHome: View {
                 if ChatComposerKind.padCard {
                     // The iPad: the iPhone's composer, the launcher, mode and effort in its model menu (#2779).
                     StarterComposer(disabled: blocked, shell: StarterComposer.ShellModes(launcher: $launcher, launcherModel: $launcherModel, mode: $mode, effort: $effort),
-                                    gate: model.readinessGate(route: $route), offersClear: cleared && pending == nil, send: send)
+                                    gate: model.readinessGate(route: $route), offersClear: cleared && pending == nil, call: call, send: send)
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: Theme.Space.s) {
@@ -1847,8 +1892,9 @@ struct TypingIndicator: View {
 /// it is a conversation's composer (#3805): `ShellComposerBar`, the iPhone's attach panel on a tap of + and its menu on
 /// touch and hold (#3225), the iPad's + menu, and the same attachment rows (`AttachMenuSection.common`). What differs is what a
 /// conversation that is not there yet cannot have: it keeps its text, quotes and attachments in `StarterDraft`, picks the
-/// launcher, mode and effort to start with (`StarterModesMenu`), and offers no voice call. Elsewhere (Health, the Mac,
-/// visionOS) the chat's input line (`ComposerRow`).
+/// launcher, mode and effort to start with (`StarterModesMenu`), and its phone icon opens the conversation for the call
+/// (`call`, docs/assistant/voice.md 6.14): Persona's own new conversation only, where the hub takes a call. Elsewhere
+/// (Health, the Mac, visionOS) the chat's input line (`ComposerRow`).
 struct StarterComposer: View {
     @Environment(AppModel.self) private var model
     var disabled: Bool
@@ -1865,6 +1911,9 @@ struct StarterComposer: View {
     var gate: SendGate? = nil
     /// The cleared main conversation (#5100): `/clear` is listed and does nothing. It never starts the new chat.
     var offersClear = false
+    /// The phone icon's call (docs/assistant/voice.md 6.14): Persona's new conversation, and its main page before there
+    /// is a main conversation, open the conversation for it. nil (Health, a space): no phone icon.
+    var call: StarterCall? = nil
     var send: (String, [ImagePayload]) -> Void
 
     struct ShellModes {
@@ -2122,6 +2171,16 @@ struct StarterComposer: View {
                                       manager: starterManager, revision: model.assistantLauncherRequestRevision)
     }
 
+    /// The phone icon (docs/assistant/voice.md 6.14): where the page opens the conversation for a call and the hub
+    /// takes one (the voice module's `offersStarterCall`). Its tap shows "Calling…" at once; the keyboard goes down.
+    private var voiceEntry: (() -> Void)? {
+        guard !disabled, let call, let voice = model.voice, voice.offersStarterCall(group: call.group) else { return nil }
+        return {
+            focused = false
+            voice.startFromStarter(call)
+        }
+    }
+
     /// A PhotosPicker inside a Menu never presents (the menu dismisses first): the buttons present it from here.
     @ViewBuilder private var attachments: some View {
         Button { showPhotos = true } label: { Label("Photos", systemImage: Theme.Icon.photos) }
@@ -2150,9 +2209,14 @@ struct StarterComposer: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            if let shell {
+            if shell != nil, let call, let dialing = model.voice?.starterDialing(group: call.group) {
+                // The iPad's call from here: "Calling…" in the composer's place while the conversation opens.
+                dialing
+                    .transition(.opacity)
+            } else if let shell {
                 ShellComposerBar(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)"), text: textBinding, selection: $selection, focused: $focused,
                                  canSend: canSend, hasAttachments: !images.isEmpty || !videos.items.isEmpty || !files.items.isEmpty || !quotes.isEmpty,
+                                 voice: voiceEntry, voiceLabel: call.flatMap { model.voice?.starterIconLabel(group: $0.group) },
                                  modesTitle: StarterModesMenu.title(modes: shell, launchers: starterModels.launchers, mainDefault: starterModels.mainDefault, model: model),
                                  quotes: quotesBinding, gate: gate, openAttach: attachOpener,
                                  dictationRequest: uploadDest == nil && space == nil ? model.dictationRequest : nil,
@@ -2245,6 +2309,9 @@ struct StarterComposer: View {
             if !TypedText.composingFocused { mentionKeys.follow(start) } // marked text keeps a list put away, away
         }
         .preference(key: MentionMenuOpen.self, value: mentionShown != nil)
+        // The phone icon's side: the hub asked about voice while the page is in front, and why a call from here did not
+        // start (docs/assistant/voice.md 6.14).
+        .background { if let call { model.voice?.starterSupport(group: call.group, active: phase == .active) } }
         #if DEBUG
         .task { // `-openMentionMenu YES`: "@" with the keyboard up and its list open (#2319, screenshots)
             guard shell != nil, let draft = UserDefaults.standard.string(forKey: "openMentionMenu") else { return }

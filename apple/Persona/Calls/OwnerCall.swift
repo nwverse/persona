@@ -27,6 +27,16 @@ extension PersonaCalls {
         await call(key, group: key.group, origin: .app, endingCall: endingCall)
     }
 
+    /// Calls a conversation the call opens itself (docs/assistant/voice.md 6.14, #31254): the new-conversation page's phone
+    /// icon on the iPhone, where there is no conversation yet (a new one, or the main page before there is a main
+    /// conversation). "Calling…" at once; the hub's voice extension and the microphone are asked before anything is
+    /// opened, so a call that cannot be placed leaves no empty conversation behind; then the page opens the conversation
+    /// (`StarterCall.open`: its picks, an empty first message, the main flag) and moves to it (`show`), and it is called
+    /// as any conversation is. A call already on is shown instead, as for a call to Persona.
+    func callOpening(_ starter: StarterCall) async {
+        await call(nil, group: starter.group, origin: .app, opening: starter)
+    }
+
     /// What resolving the hub route before placing an owner call came to.
     enum OwnerCallRoute {
         case ready(group: String, api: APIClient)
@@ -34,10 +44,11 @@ extension PersonaCalls {
         case unreachable(String)
     }
 
-    /// Places a call to `target` (nil: the main conversation of `group`'s hub, found here). Refused with the page's note
-    /// (and the page goes); when the system will not place the call, a voice chat in the app on the same conversation
-    /// instead, with a line that says why.
-    func call(_ target: SessionKey?, group: String?, origin: CallOrigin, endingCall: Bool = false,
+    /// Places a call to `target` (nil: the main conversation of `group`'s hub, found here; or with `opening`, the
+    /// conversation the new-conversation page opens for it, `callOpening`). Refused with the page's note (and the page
+    /// goes); when the system will not place the call, a voice chat in the app on the same conversation instead, with a
+    /// line that says why.
+    func call(_ target: SessionKey?, group: String?, origin: CallOrigin, endingCall: Bool = false, opening: StarterCall? = nil,
               model: AppModel = .shared, routeTimeout: Duration = VoiceConversation.routeTimeout,
               micPermission: (@MainActor () async -> Bool)? = nil) async {
         // Whatever page or sheet the app was left on stays: the call screen comes over it in its own window
@@ -58,7 +69,7 @@ extension PersonaCalls {
         let call = add(kind: .owner(group: target?.group ?? group ?? model.hub?.group ?? "", key: target), direction: .outgoing)
         if let target { call.conversation = CallConversation.make(target, model: model) }
         presented = true
-        Self.log.notice("call \(call.id.uuidString, privacy: .public): calling \(target == nil ? "Persona" : call.conversation == nil ? "the main conversation" : "another conversation", privacy: .public) (\(origin.rawValue, privacy: .public))")
+        Self.log.notice("call \(call.id.uuidString, privacy: .public): calling \(target == nil ? opening == nil ? "Persona" : "a conversation it opens" : call.conversation == nil ? "the main conversation" : "another conversation", privacy: .public) (\(origin.rawValue, privacy: .public))")
         // Load the hub registry if needed and await route selection (bounded by `routeTimeout`) before issuing any hub
         // HTTP calls or opening the voice WebSocket, so a cold launch from Recents/Siri or an in-flight member failover
         // dials the selected member hub rather than an unreachable primary hub.
@@ -86,6 +97,10 @@ extension PersonaCalls {
         let key: SessionKey
         if let target {
             key = target
+        } else if let opening {
+            guard let opened = await openForCall(opening, for: call, group: group, api: api, micPermission: micPermission) else { return }
+            key = opened
+            call.conversation = CallConversation.make(key, model: model)
         } else if let main = model.assistantMain, main.group == group {
             key = main
         } else {
@@ -107,24 +122,10 @@ extension PersonaCalls {
         let availability = model.session(key).map { VoiceSupport.shared.availability(for: $0, group: group) }
             ?? VoiceSupport.shared.extensionAvailability(group: group)
         guard case .available(let extensionID, let manager) = availability else {
-            let note = VoiceSupport.shared.unavailableNote(availability, group: group) ?? Self.unreachableNote
-            // No voice service, and the hub offers one (#23926): its steps, as the composer's phone icon opens them, then
-            // the owner calls again. Without an offer (an older hub), the alert as before.
-            let setup = VoiceSupport.shared.callsSetupOffer(availability, group: group).map { CallSpeechSetup(group: group, offer: $0) }
-            return refuse(call, note: note, setup: setup)
+            return refuseUnavailable(call, availability, group: group)
         }
         // The microphone asked for here, in the app: a locked phone mid-call cannot show the prompt.
-        if let micPermission {
-            guard await micPermission() else { return refuse(call, note: Self.microphoneNote) }
-        } else {
-            switch AVAudioApplication.shared.recordPermission {
-            case .granted: break
-            case .undetermined:
-                guard await AVAudioApplication.requestRecordPermission() else { return refuse(call, note: Self.microphoneNote) }
-            default:
-                return refuse(call, note: Self.microphoneNote)
-            }
-        }
+        guard await microphoneAllowed(micPermission) else { return refuse(call, note: Self.microphoneNote) }
         guard call.phase.isLive else { return }
         // An urgent call or a recording may have come while the hub, the extension or the microphone prompt were asked.
         if let note = admission() { return refuse(call, note: note) }
@@ -140,6 +141,61 @@ extension PersonaCalls {
         attach(engine, to: call)
         await place(call, origin: origin) { [weak self] why in
             self?.chatInstead(key, extensionID: extensionID, manager: manager, recent: recent, why: why)
+        }
+    }
+
+    /// The conversation a call opens (`callOpening`): the hub's voice extension and the microphone first, so nothing is
+    /// opened for a call that cannot be placed; then the page opens it and moves to it. Nil once refused, or hung up
+    /// meanwhile: a conversation opened as the owner hung up stays (empty, untitled, listed), the page where it was, and
+    /// nothing calls it.
+    private func openForCall(_ opening: StarterCall, for call: PersonaCall, group: String, api: APIClient,
+                             micPermission: (@MainActor () async -> Bool)?) async -> SessionKey? {
+        await VoiceSupport.shared.refresh(group: group, api: api)
+        guard call.phase.isLive else { return nil }
+        let availability = VoiceSupport.shared.extensionAvailability(group: group)
+        guard availability.isAvailable else {
+            refuseUnavailable(call, availability, group: group)
+            return nil
+        }
+        guard await microphoneAllowed(micPermission) else {
+            refuse(call, note: Self.microphoneNote)
+            return nil
+        }
+        guard call.phase.isLive else { return nil }
+        let key: SessionKey
+        do {
+            key = try await opening.open()
+        } catch {
+            Self.log.notice("call \(call.id.uuidString, privacy: .public): its conversation did not open: \(error.localizedDescription, privacy: .public)")
+            refuse(call, note: .notOpened(error.shown))
+            return nil
+        }
+        guard call.phase.isLive else {
+            Self.log.notice("call \(call.id.uuidString, privacy: .public): hung up while its conversation opened")
+            return nil
+        }
+        opening.show(key)
+        return key
+    }
+
+    /// Refused for what the hub's voice probe says (`availability` not available): the same note as the composer's
+    /// phone icon, or the hub's speech setup steps when it offers a voice service (#23926).
+    private func refuseUnavailable(_ call: PersonaCall, _ availability: VoiceAvailability, group: String) {
+        let note = VoiceSupport.shared.unavailableNote(availability, group: group) ?? Self.unreachableNote
+        // No voice service, and the hub offers one (#23926): its steps, as the composer's phone icon opens them, then
+        // the owner calls again. Without an offer (an older hub), the alert as before.
+        let setup = VoiceSupport.shared.callsSetupOffer(availability, group: group).map { CallSpeechSetup(group: group, offer: $0) }
+        refuse(call, note: note, setup: setup)
+    }
+
+    /// Whether the call may use the microphone: `micPermission` in tests, else the system's answer, asked here in the
+    /// app the first time (a locked phone mid-call cannot show the prompt).
+    private func microphoneAllowed(_ micPermission: (@MainActor () async -> Bool)?) async -> Bool {
+        if let micPermission { return await micPermission() }
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted: return true
+        case .undetermined: return await AVAudioApplication.requestRecordPermission()
+        default: return false
         }
     }
 

@@ -461,6 +461,21 @@ no Live Activity for calls: the Dynamic Island is the system's call.
 7. On the system's Start: the voice, `VoiceCalls.begin` of a `VoiceConversation(surface: .call)` bound to the
    conversation with its recent lines; its `start` frame carries `"surface":"call"`.
 
+**From the new-conversation page** (#31254, `PersonaCalls.callOpening`, docs/assistant/voice.md 6.14): there is no
+conversation yet (a new one, or the main page before there is a main conversation), so the call opens one. Step 1 as
+above (a call already on is shown instead); then, before anything is opened, the hub's voice extension
+(`VoiceSupport.extensionAvailability`, the same notes and speech setup steps) and the microphone, so a call that
+cannot be placed leaves no empty conversation; then the page opens the conversation (`StarterCall.open`: the start a
+typed first message makes, with the page's launcher, model, mode and effort, `main` on the main page before there is a
+main conversation and the durable start, but an empty first message, `APIClient.openConversation`), lists it at once
+and moves to it (`show`, unless the page was left meanwhile), and the call goes on from step 3 with that conversation
+as its own. A start that fails refuses the call with "Couldn’t open the conversation" and the hub's words
+(`VoiceUnavailableNote.notOpened`); a coded refusal also leaves the page's failure card. Hung up while it opens, the
+conversation the hub opened anyway stays (empty, untitled and listed, as the web's) and nothing calls it. The iPad's
+phone icon there is the voice chat in the app (`StarterDialer`): "Calling <name>…" takes the composer's place at once
+(`VoiceDialingBar`, "Still opening the conversation…" after 8 s, Hang Up), then the same checks and start, and the
+voice chat starts in the conversation, whose bar takes over; a call or voice chat already on is said to end first.
+
 The urgent call sets the same category as it rings (`PersonaCalls.prepareAudio`), unless a call to Persona has set it
 already (one still being placed has not), or an in-app voice chat is on: its loudspeaker stays while the call rings, and
 answering ends the chat and sets the category before Join is fulfilled. So both kinds start on the earpiece; the pages'
@@ -675,7 +690,10 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   elsewhere, the call's kind carrying its key and its voice bound to it, the fixed handle and the redial to the main
   conversation, a refused Start falling back with its line, the conversation on the pages and whose it is with another
   assistant's conversation open, the voice chat's bar, End and Call while the old call dials or is held without its
-  audio), `VoiceCallsTests` (the voice chat surviving the background and leaving its page, the bar staying until its
+  audio), `StarterCallTests` (#31254: the new-conversation page's phone icon only where the hub's voice extension is
+  usable; the call-first start's request; "Calling…" before the conversation opens, the call placed to the conversation
+  it opened and the page moved there; nothing opened when the extension or the microphone refuses; a failed start's note;
+  a hang-up while it opens; the iPad's "Calling…" row, its slow line, Hang Up and its refusals), `VoiceCallsTests` (the voice chat surviving the background and leaving its page, the bar staying until its
   page shows, the interruption's pause and resume, new rates during the pause, the idle rule in the background going by
   the voice connection), `CallScreenTests` (no voice or call rows in +; the long texts: whole for VoiceOver, the
   reason's line never cut, the name and the line between Minimize and the controls on a large and a short phone at the
@@ -722,7 +740,9 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   pause showing the running time); `testTheCallFollowsTheAssistant` with `MOCK_PERSONAS=builtin MOCK_LOOK=nwverse
   MOCK_MANAGERS=1`, one assistant, so the top bar says the look's name) and
   `CallPersonaShortcutTests` (Call Persona and Talk to Persona from Spotlight, over Settings and an Agent's
-  conversation, the microphone refused).
+  conversation, the microphone refused), `StarterCallUITests` (#31254: the new-conversation page's phone icon, and its
+  tap's "Calling…": the call screen on the iPhone, the composer's row on the iPad; `MOCK_ASSISTANT_START_SECONDS`
+  holds the start so it shows).
 - The avatar's video (#29298): unit `VoiceAvatarTests` (the frames, Annex-B and Opus made in the test, the playout clock,
   the schedule, when the video comes and goes, a call with and without an avatar, VideoToolbox starting at a keyframe);
   UI `CallAvatarVideoTests` against the mock with `/mock/voice2?avatar=on` (the idle and speaking faces read off the

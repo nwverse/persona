@@ -23,6 +23,8 @@ struct ShellHome: View {
     var onTokenUsage: (() -> Void)? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
+    /// The composer's phone icon opens the conversation for a call (docs/assistant/voice.md 6.14).
+    var call: StarterCall? = nil
     var send: (String, [ImagePayload]) -> Void
     @State private var room = NeedsRoom()
     @State private var route: ReadinessRoute?
@@ -92,7 +94,7 @@ struct ShellHome: View {
                 }
                 if let m = model.assistantManagerOffline { ManagerOfflineNote(manager: m) }
                 StarterComposer(disabled: pending != nil || model.assistantManagerOffline != nil, shell: StarterComposer.ShellModes(launcher: $launcher, launcherModel: $launcherModel, mode: $mode, effort: $effort),
-                                gate: model.readinessGate(route: $route), offersClear: cleared && pending == nil, send: send)
+                                gate: model.readinessGate(route: $route), offersClear: cleared && pending == nil, call: call, send: send)
                     .environment(\.mentionRoom, listRoom)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room.composerAtRest($0, typeSize: typeSize) }
                     .onPreferenceChange(MentionMenuOpen.self) { open in withAnimation(Theme.Motion.standard) { mentionOpen = open } }

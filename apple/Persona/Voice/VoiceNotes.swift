@@ -80,6 +80,14 @@ nonisolated struct VoiceUnavailableNote: Equatable, Sendable {
         }
     }
 
+    /// The conversation a call from the new-conversation page opens did not start (docs/assistant/voice.md 6.14):
+    /// `shown`, the start's failure in words (`Error.shown`), else "try again once connected". A refusal with a code
+    /// also leaves the page's failure card with what to do (`CodedFailureCard`).
+    static func notOpened(_ shown: String?) -> VoiceUnavailableNote {
+        VoiceUnavailableNote(title: String(localized: "Couldn’t open the conversation"),
+                             message: shown ?? String(localized: "Try again once connected to the hub."), settings: nil)
+    }
+
     /// Persona's urgent call rings or is on (#9290): no voice chat, Continue or call to Persona until it is over.
     static var urgentCall: VoiceUnavailableNote {
         VoiceUnavailableNote(title: String(localized: "Finish the urgent call first"),

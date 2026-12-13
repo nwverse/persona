@@ -1794,11 +1794,11 @@ calls while the avatar is off.
    places a system call to its conversation (6.12); on the iPad and Apple Vision Pro it is the voice chat in the app
    (`VoiceEntry.placesSystemCall`, `VoiceEntry.choose`). The "+" menu's "Voice Chat" (and "Call Persona") rows are gone on
    iOS; Apple Vision Pro's composer, which has no phone icon, keeps "Voice Chat" in its "+" menu.
-3. Main-chat and Agent pages share `ChatView`, so one change gives both entries. Without a main chat, assistant shows `ShellHome`, no phase-one entry there.
+3. Main-chat and Agent pages share `ChatView`, so one change gives both entries. Where there is no conversation yet (the new-conversation page, and the main page before there is a main chat: `ShellHome` on the iPhone, `AssistantHome` on the iPad) `StarterComposer` offers the same phone icon (#31254, `StarterCall`): it opens the conversation with the page's picks and an empty first message, the call-first start, and calls it there. The iPhone's call screen says "Calling…" at once (`PersonaCalls.callOpening`), the iPad's composer place says it (`VoiceDialingBar`), and the hub's voice extension and the microphone are asked before anything is opened; `docs/apple/calls.md` "Placing a call" has the steps.
 4. **Visibility** (`VoiceAvailability`, pure function):
    - iOS platform;
    - group has running voice extension and `/info.protocol >= 2`;
-   - session sendable, same `Session.canSend` as composer: no-source sessions (herdr) ignore `capabilities`, nil allowed; external sources explicitly require sending, avoiding voice entry on "View only" pages;
+   - session sendable, same `Session.canSend` as composer: no-source sessions (herdr) ignore `capabilities`, nil allowed; external sources explicitly require sending, avoiding voice entry on "View only" pages; with no session, only a page that opens the conversation for the call asks the hub's side alone (`evaluate`'s `opens`, the new-conversation page), and any other is `noConversation`;
    - full device.
 
    Otherwise hide button. Apple Vision Pro's "+" menu item remains, showing 1.3 explanation when tapped (`VoiceUnavailableNote`, a system alert: why, plus "Open Settings"); on iOS a system call that the hub refuses after the icon says the same (`PersonaCalls.callConversation`). "Open Settings" goes to Settings › Extensions (straight to the voice extension's page when there is one); answer-only devices and read-only chats get none.

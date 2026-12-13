@@ -44591,6 +44591,28 @@
       },
       "extractionState": "manual"
     },
+    "Calling %@…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Calling %1$@…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@に発信中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在呼叫 %1$@…"
+          }
+        }
+      }
+    },
     "Changed Files": {
       "localizations": {
         "en": {
@@ -45502,6 +45524,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法以主人身份登录这个网页，请重试。"
+          }
+        }
+      }
+    },
+    "Couldn’t open the conversation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t open the conversation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話を開けませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没能打开对话"
           }
         }
       }
@@ -136667,6 +136711,28 @@
         }
       }
     },
+    "Opening the conversation…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opening the conversation…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話を開いています…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在打开对话…"
+          }
+        }
+      }
+    },
     "Overdue %@ [To-dos Calendar]": {
       "comment": "The end of an overdue to-do's line on the calendar's day: when it was due, in red.",
       "extractionState": "manual",
@@ -137728,6 +137794,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "保持不设到期时间。"
+          }
+        }
+      }
+    },
+    "Still opening the conversation…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Still opening the conversation…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話を開くのに時間がかかっています…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话还在打开，请稍候…"
           }
         }
       }
