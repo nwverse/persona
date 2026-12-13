@@ -244,7 +244,7 @@ func (d *historyDriver) page(ctx context.Context, w historyWork, q connectorwire
 			if d.info.HistoryFill != "" && p.Fill != d.info.HistoryFill {
 				// A page-reported mode changed while other chats were still reading. Persist the new mode together
 				// with the pending-release marker (never one without the other) so a restart cannot strand deferred
-				// chats. The next scheduler round releases them; subsequent calls immediately route to the new track.
+				// chats. The writer releases them at its next checkpoint; subsequent calls immediately route to the new track.
 				d.setStatus(d.source, func(st *SourceStatus) {
 					st.RequeueDeferred = true
 					st.HistoryFill = p.Fill
