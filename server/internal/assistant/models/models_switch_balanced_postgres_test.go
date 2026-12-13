@@ -446,7 +446,7 @@ func TestBalancedSwitchProtectsInheritedMemory(t *testing.T) {
 	r := newOverrideRig(t)
 	addCodexLauncher(r)
 	const memory = "extension.memory-store"
-	r.binding("kb", assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-library"})
+	r.binding("kb", assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-library", Effort: "medium"})
 	parent := r.row("kb")
 	// The second source matches the current default so a compatible fallback
 	// cannot introduce an unrelated change after the first source is refused.
