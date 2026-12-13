@@ -17,7 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The Lark card of a routine with facts (modules/briefing/card.go). All ids are placeholders.
+// The Lark card of a routine with facts (briefingadapt/card.go). All ids are placeholders.
 
 // With facts on, the routine's answer goes to Lark as one card made by Persona: the model's summary on top, under it the
 // waiting cards, the last twelve hours and the task to verify with its Accept button.

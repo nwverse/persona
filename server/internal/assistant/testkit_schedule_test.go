@@ -334,13 +334,13 @@ func (s *Service) briefBodyOf(f *briefFacts, title string) briefBody {
 }
 
 func (s *Service) briefSetSessionRun(session string, run *briefRun) {
-	if r, ok := s.briefingRunner(context.Background()); ok {
+	if r := s.retainedBriefingRunner(); r != nil {
 		r.SetSessionRun(session, run)
 	}
 }
 
 func (s *Service) briefSetTaskRun(taskID string, run *briefRun) {
-	if r, ok := s.briefingRunner(context.Background()); ok {
+	if r := s.retainedBriefingRunner(); r != nil {
 		r.SetTaskRun(taskID, run)
 	}
 }
