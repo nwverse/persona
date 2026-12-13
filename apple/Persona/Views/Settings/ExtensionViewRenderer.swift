@@ -827,9 +827,11 @@ struct ExtensionPageView: View {
     }
 
     var body: some View {
-        MountedExtensionPage(source: source, title: title, initial: initial)
-            .id(source)
-            .id(app.link(source.group).map(ObjectIdentifier.init))
+        ExtensionConversationHostContainer(defaultTitle: title) {
+            MountedExtensionPage(source: source, title: title, initial: initial)
+                .id(source)
+                .id(app.link(source.group).map(ObjectIdentifier.init))
+        }
     }
 
     static func headerTitle(plugin: String, ui: String, view: String?, opened: String) -> String {

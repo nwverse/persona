@@ -318653,6 +318653,226 @@
           }
         }
       }
+    },
+    "Discussion [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discussion"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ディスカッション"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "协作讨论"
+          }
+        }
+      }
+    },
+    "Open full conversation [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open full conversation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全画面で開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全屏查看讨论"
+          }
+        }
+      }
+    },
+    "Message draft [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message draft"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージの下書き"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "讨论草稿"
+          }
+        }
+      }
+    },
+    "Write your question or notes… [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Write your question or notes…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聞きたいことやメモを入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "写下你的想法或问题…"
+          }
+        }
+      }
+    },
+    "Draft stays saved while you remain on this page. [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Draft stays saved while you remain on this page."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このページにいる間、下書きは保持されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停留在当前页面期间草稿会自动保留。"
+          }
+        }
+      }
+    },
+    "Draft saved locally; sending isn't connected yet. [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Draft saved locally; sending isn't connected yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下書きはローカルに一時保存されています（送信機能は準備中です）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "草稿已暂存本地，暂未接入发送。"
+          }
+        }
+      }
+    },
+    "Draft kept safely here. Sending from this panel isn't connected yet. [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Draft kept safely here. Sending from this panel isn't connected yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下書きは一時保存されています。この画面からの送信はまだ接続されていません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "草稿已暂存，当前视图暂未接入发送，消息尚未发出。"
+          }
+        }
+      }
+    },
+    "This action isn't connected in this view yet. Your draft remains saved. [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This action isn't connected in this view yet. Your draft remains saved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この画面ではまだこの操作を利用できません。下書きは保持されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前视图暂未接入此操作，你的草稿仍会保留。"
+          }
+        }
+      }
+    },
+    "Couldn't complete that right now. Your draft is still saved—please try again. [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't complete that right now. Your draft is still saved—please try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在は操作を完了できませんでした。下書きは保持されています。もう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法完成操作，你的草稿已保留，请稍后重试。"
+          }
+        }
+      }
+    },
+    "Couldn't load this discussion [Extension Collaboration]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't load this discussion"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会話を読み込めませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法加载此讨论"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -28,8 +28,8 @@ nonisolated extension ExtensionUIPlace: Identifiable {
 
 /// Only a mounted native page host can offer a concrete presentation. An
 /// extension's preferred layout never determines what the app advertises.
-nonisolated enum ExtensionConversationPresentation: String {
-    case sheet, page
+nonisolated enum ExtensionConversationPresentation: String, Equatable, Sendable {
+    case panel, sheet, page
 }
 
 nonisolated extension ExtensionUIContext {
