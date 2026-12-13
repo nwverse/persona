@@ -538,7 +538,13 @@ func TestDistBudget(t *testing.T) {
 	// (470,655 B on 5d0251151a to 470,981 B on 13c3468337, measured with Go 1.27.1).
 	// Separating silent Antigravity checkpoint notifications from prompt settlement (#31119) in
 	// antigravity and runtime-sdk adds 86 B packed (470,981 B to 471,067 B with Go 1.27.1).
-	const budget = 471_067
+	// Supporting OpenCode 2.x `opencode api model.list` fallback with allowlisted metadata extraction and
+	// ACP `effort`/`thought_level` option parsing in `integrations/opencode/lib/{models,companion}.js` (#31226)
+	// adds 613 B packed (471,067 B to 471,680 B, measured on upstream/main 8db61337cd).
+	// Keeping acknowledged Antigravity follow-ups across companion restarts (#17774), including the
+	// shared runtime-sdk queue journal, adds 4,315 B packed (471,680 B on 7aba74b4e7 to 475,995 B
+	// on 3bdc9fdd2a, measured with Go 1.27.1).
+	const budget = 475_995
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

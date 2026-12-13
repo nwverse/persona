@@ -1525,7 +1525,8 @@ type WebBundle struct {
 	Tier WebBundleTier `json:"tier"`
 	// A listed .html or .htm entry relative to the page directory.
 	Entry string `json:"entry"`
-	// Every file in the page directory, in ascending path order with each path listed once.
+	// Every sealed HTML, script, stylesheet, image, font or JSON file, in ascending path order with each path listed
+	// once.
 	Files []WebBundleFile `json:"files"`
 	// Privileged only. Exact extension action names that the page may request.
 	AllowedActions []string `json:"allowed_actions,omitempty"`
@@ -2039,10 +2040,11 @@ const (
 	HubCapabilityAppointments                  = "appointments"
 	HubCapabilityModelCandidateEffort          = "model_candidate_effort"
 	HubCapabilityAppointmentCalls              = "appointment_calls"
+	HubCapabilityModelCacheSystem              = "model_cache_system"
 )
 
 // HubCapabilities are the values of HubCapability, in order.
-var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls"}
+var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system"}
 
 // InitializeParams: what the hub sends first. The extension is under extension; hubs before the rename (#1844) send
 // it as plugin, newer hubs send both.
@@ -3008,6 +3010,8 @@ type View struct {
 	Sections []Section `json:"sections"`
 	// The extension's own, sent back with the next render or action; at most 16 KB.
 	State string `json:"state,omitempty"`
+	// Sensitive content: clients must not persist this view or its page state in a local cache.
+	NoCache bool `json:"no_cache,omitempty"`
 	// Draw again after this many seconds while on screen (30 at least; 0 never).
 	RefreshAfter int     `json:"refresh_after,omitempty"`
 	Search       *Search `json:"search,omitempty"`
@@ -8985,6 +8989,9 @@ type ModelCandidate struct {
 // ModelCompleteParams: model.complete (models): one answer to a conversation that starts and ends with the user's
 // turn, the turns alternating.
 type ModelCompleteParams struct {
+	// With hub capability model_cache_system, request an ephemeral cache breakpoint on the full nonempty system prompt
+	// including any rendered JSON schema. Only applies to Messages providers. Defaults to false.
+	CacheSystem bool `json:"cache_system,omitempty"`
 	// The system prompt.
 	System   string         `json:"system,omitempty"`
 	Messages []ModelMessage `json:"messages"`
@@ -11151,6 +11158,27 @@ type SurfaceStreamEnvelope struct {
 	// True while streaming or aborted; becomes false only on a Hub-verified surface_commit with registered: true.
 	Readonly bool                `json:"readonly"`
 	Frame    *SurfaceStreamFrame `json:"frame,omitempty"`
+}
+
+// SpeechProvider: configuration.x-speech-provider: the installation's own fixed secret name, never its value.
+// Optionally bind the host's meeting switch to one declared transcription id.
+type SpeechProvider struct {
+	Credential           string `json:"credential"`
+	MeetingTranscription string `json:"meeting_transcription,omitempty"`
+}
+
+// SpeechInfo: GET /speech/{id}/info. A nonempty setup reason means the provider cannot speak yet.
+type SpeechInfo struct {
+	Protocol int    `json:"protocol"`
+	Rate     int    `json:"rate"`
+	Setup    string `json:"setup,omitempty"`
+}
+
+// SpeechSpeakParams: POST /speech/{id}/speak. The response streams mono PCM16 little-endian audio.
+type SpeechSpeakParams struct {
+	Text  string `json:"text"`
+	Voice string `json:"voice,omitempty"`
+	Lang  string `json:"lang,omitempty"`
 }
 
 // TranscriptionErrorCode: error.code of the transcription calls besides permission_denied (data {scope:
@@ -14867,6 +14895,9 @@ var newDef = map[string]func() any{
 	"UIPageSnapshot":                  func() any { return new(UIPageSnapshot) },
 	"SurfaceStreamFrame":              func() any { return new(SurfaceStreamFrame) },
 	"SurfaceStreamEnvelope":           func() any { return new(SurfaceStreamEnvelope) },
+	"SpeechProvider":                  func() any { return new(SpeechProvider) },
+	"SpeechInfo":                      func() any { return new(SpeechInfo) },
+	"SpeechSpeakParams":               func() any { return new(SpeechSpeakParams) },
 	"TranscriptionStartParams":        func() any { return new(TranscriptionStartParams) },
 	"TranscriptionStartResult":        func() any { return new(TranscriptionStartResult) },
 	"TranscriptionAudioParams":        func() any { return new(TranscriptionAudioParams) },
@@ -15166,3 +15197,13 @@ var Calls = map[string]Call{
 	"appointments.ring":                {Name: "appointments.ring", From: "program", Params: "AppointmentRingParams", Result: "AppointmentRingResult"},
 	"appointments.status":              {Name: "appointments.status", From: "program", Params: "AppointmentStatusParams", Result: "AppointmentCallStatus"},
 }
+
+const (
+	WebBundleFileBytesMost          = 2097152
+	WebBundleFilesMost              = 256
+	WebBundlePageBytesMost          = 2097152
+	WebBundlePayloadBytesMost       = 13631488
+	WebBundleActionBytesMost        = 16384
+	WebBundleQueryRequestBytesMost  = 65536
+	WebBundleQueryResponseBytesMost = 524288
+)

@@ -73919,19 +73919,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Couldn't sign out of %1$@. Revoke this device in Devices settings on another device (under Advanced › Devices & Pairing on Apple, or Advanced on Web)."
+            "value": "Couldn't sign out of %1$@. Revoke this device in Devices settings on another device (under Devices & Persona Server › Devices & Pairing on Apple, or directly in Settings on the web)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$@ のサインアウトに失敗しました。別のデバイスのデバイス設定で本機を取り消してください（Apple デバイスでは「設定 › 詳細設定 › デバイスとペアリング › デバイス」、Web では「設定 › 詳細 › デバイス」、Android では「設定 › デバイス」）。"
+            "value": "%1$@ のサインアウトに失敗しました。別のデバイスのデバイス設定で本機を取り消してください（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「詳細 › デバイス」）。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没能退出 %1$@。请在另一台设备的设备设置里撤销本机（Apple 设备在「设置 › 高级 › 设备与配对 › 设备」，网页端在「设置 › 高级 › 设备」，Android 在「设置 › 设备」）。"
+            "value": "没能退出 %1$@。请在另一台设备的设备设置里撤销本机（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「高级 › 设备」）。"
           }
         }
       }
@@ -103462,13 +103462,13 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona サーバーのセットアップ画面、または接続済みデバイスの設定で「デバイス › 新しいデバイスを接続」（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「デバイス」）から新しいコードを出してください。"
+            "value": "Persona サーバーのセットアップ画面、または接続済みデバイスの設定で「デバイス › 新しいデバイスを接続」（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「詳細 › デバイス」）から新しいコードを出してください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 Persona 服务器装好时的屏幕上，或在已连接设备的设置里打开「设备 › 连接新设备」（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「设备」）再生成一个码。"
+            "value": "在 Persona 服务器装好时的屏幕上，或在已连接设备的设置里打开「设备 › 连接新设备」（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「高级 › 设备」）再生成一个码。"
           }
         }
       }
@@ -198944,6 +198944,29 @@
         }
       }
     },
+    "Retrying (#%lld) · %@…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retrying (#%1$lld) · %2$@…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再試行中（%1$lld 回目）・%2$@…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在重试（第 %1$lld 次）· %2$@…"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Retrying automatically…": {
       "extractionState": "manual",
       "localizations": {
@@ -206239,13 +206262,13 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona サーバーのセットアップ時に表示された QR コード、または接続済みデバイスの設定の「デバイス › 新しいデバイスを接続」（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「デバイス」）のコードを読み取ってください。"
+            "value": "Persona サーバーのセットアップ時に表示された QR コード、または接続済みデバイスの設定の「デバイス › 新しいデバイスを接続」（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「詳細 › デバイス」）のコードを読み取ってください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "扫 Persona 服务器装好时屏幕上的二维码，或已连接设备设置里「设备 › 连接新设备」出的码（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「设备」）。"
+            "value": "扫 Persona 服务器装好时屏幕上的二维码，或已连接设备设置里「设备 › 连接新设备」出的码（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「高级 › 设备」）。"
           }
         }
       }
@@ -214065,13 +214088,13 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona サーバーをセットアップすると画面に QR コードが出ます。接続済みのデバイスで設定からデバイスを開き（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「デバイス」）、「新しいデバイスを接続」を選ぶこともできます。"
+            "value": "Persona サーバーをセットアップすると画面に QR コードが出ます。接続済みのデバイスで設定からデバイスを開き（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「詳細 › デバイス」）、「新しいデバイスを接続」を選ぶこともできます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "装好 Persona 服务器时屏幕上会出二维码；也可以在已连接的设备上打开设置中的设备页（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「设备」），选择「连接新设备」。"
+            "value": "装好 Persona 服务器时屏幕上会出二维码；也可以在已连接的设备上打开设置中的设备页（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「高级 › 设备」），选择「连接新设备」。"
           }
         }
       }
@@ -238138,6 +238161,29 @@
           }
         }
       }
+    },
+    "The connection to the model service dropped": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The connection to the model service dropped"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルサービスとの接続が切れました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "和模型服务的连接断了"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "The connection to this computer dropped": {
       "localizations": {
@@ -320514,6 +320560,466 @@
           "stringUnit": {
             "state": "translated",
             "value": "你的数据和非敏感偏好会保留在 Persona 服务器上，重装兼容版本后可继续使用。"
+          }
+        }
+      }
+    },
+    "Convert to Pinned… [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Pinned…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通常の固定に変更…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转为普通置顶…"
+          }
+        }
+      }
+    },
+    "Direction Ended [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Direction ended"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向を終了しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已结束方向"
+          }
+        }
+      }
+    },
+    "Direction Set [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set as direction"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向に設定しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已设为方向"
+          }
+        }
+      }
+    },
+    "Directions [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Directions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向"
+          }
+        }
+      }
+    },
+    "End Direction Confirmation Message %@ [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” returns to Recent. Its open tasks will try to return to the main chat for follow-up; nothing is closed or deleted."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」は方向を終了して「最近」に戻ります。進行中のタスクはメインチャットへの引き継ぎを試みますが、終了や削除はされません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」将结束方向并回到「最近」，进行中的任务将尝试交回主对话跟进，不会关闭或删除。"
+          }
+        }
+      }
+    },
+    "End Direction [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "End Direction"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向を終了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "结束方向"
+          }
+        }
+      }
+    },
+    "End Direction? [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "End Direction?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向を終了しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "结束方向？"
+          }
+        }
+      }
+    },
+    "End Direction… [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "End Direction…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向を終了…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "结束方向…"
+          }
+        }
+      }
+    },
+    "Move to Pinned Confirmation Message %@ [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” will end as a direction and stay pinned. Open tasks will try to return to the main chat for follow-up."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」は方向を終了して固定を維持します。進行中のタスクはメインチャットへの引き継ぎを試みます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」将结束方向并保留置顶，进行中的任务将尝试交回主对话跟进。"
+          }
+        }
+      }
+    },
+    "Move to Pinned [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Pinned"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通常の固定に変更"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转为普通置顶"
+          }
+        }
+      }
+    },
+    "Move to Pinned? [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Pinned?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通常の固定に変更しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转为普通置顶？"
+          }
+        }
+      }
+    },
+    "Moved to Pinned [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved to Pinned"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通常の固定に変更しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已转为普通置顶"
+          }
+        }
+      }
+    },
+    "Pin [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pin"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "置顶"
+          }
+        }
+      }
+    },
+    "Pinned [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinned"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "置顶"
+          }
+        }
+      }
+    },
+    "Set Pinned as Direction Confirmation Message [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This chat will be unpinned and set as a direction to separately track the tasks it arranges."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定を解除して方向に設定します。このチャットが割り当てたタスクを個別に追跡します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将结束置顶并设为方向，这个对话会单独跟进它安排的任务。"
+          }
+        }
+      }
+    },
+    "Set as Direction Confirmation Message [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After becoming a direction, this chat separately tracks the tasks it arranges."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向にすると、このチャットが割り当てたタスクを個別に追跡します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为方向后，这个对话会单独跟进它安排的任务。"
+          }
+        }
+      }
+    },
+    "Set as Direction [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set as Direction"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向にする"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为方向"
+          }
+        }
+      }
+    },
+    "Set as Direction? [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set as Direction?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向にしますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为方向？"
+          }
+        }
+      }
+    },
+    "Set as Direction… [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set as Direction…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向にする…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为方向…"
+          }
+        }
+      }
+    },
+    "Unpin [Conversation Pins]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unpin"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定を解除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消置顶"
           }
         }
       }

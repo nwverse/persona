@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
@@ -87,6 +88,16 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 		cfg = s.settings(ctx)
 	}
 	tools := prompts.WireTools(toolNames, cfg.collaborationRolesOn())
+	if coveredByTaskOn(cfg) {
+		// The default-off covered_by_task switch adds covered_by_todo_id to task_review's schema (#31238).
+		for i := range tools {
+			if tools[i].Name == "task_review" {
+				tr := prompts.TaskReviewTool(s.toolLanguage(ctx), true)
+				tools[i].Description, tools[i].InputSchema = tr.Description, tr.InputSchema
+				break
+			}
+		}
+	}
 	// The knowledge-history module's four kb_history_* tools are declared in its module.json mcp_tools and listed
 	// through its provider seam (knowledgeuihost.Tools, knowledge/knowledge_ui.go): static per build and switch, so
 	// discovery before the layer is built lists them exactly as the switch says.
@@ -155,6 +166,12 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 		return s.resourceTool(ctx, call.MachineID, call.SessionID, call.Name, args)
 	case "persona_settings":
 		return s.toolPersonaSettings(ctx, call, args) // settings_tool.go
+	case exttools.DiscoverTool:
+		if !s.extensionDiscoveryCaller(ctx, call.MachineID, call.SessionID) || s.callerRestrictions(ctx, s.canonical(call.MachineID), call.SessionID) != (callerRestrictions{}) {
+			return exttools.NotOfferedResult(call.Name)
+		}
+		reader, _ := s.ext.(exttools.TaskOfferReader)
+		return exttools.Discover(i18n.With(ctx, s.lang(ctx)), reader, args)
 	case externalSourcesReadTool, externalSourcesWriteTool:
 		return s.externalSources().RunSourceTool(ctx, call, args)
 	case watchSourceTool:
@@ -1296,10 +1313,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			// What an engine that runs only its own launchers ran in place of what was asked (#8140).
 			Instead *proto.StartInstead `json:"instead"`
 		}
-		// The node builds the session and starts the agent before answering; a machine waking from sleep or a
-		// launcher cold start can take minutes. Like agent_send's resume branch, this wait is detached from the
-		// conversation's turn and given agentStartTimeout instead of the old 100s.
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
+		// Cold starts can outlive the calling turn. Bound each phase independently of the approval card.
+		startContext := func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
+		}
+		sctx, cancel := startContext()
 		defer cancel()
 		// Start with a local placeholder; the model names the returned session in the background.
 		title := localTabName(a.Prompt)
@@ -1371,23 +1389,20 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// returns (#30249); its own hint is read right before the start.
 		todoTitle, _ := s.taskTitle(ctx, "", a.Prompt)
 		defer s.tasks.starting.Add(self, duphints.NewTask(am.ID, a.Cwd, todoTitle, a.Prompt, nil), time.Now(), len(a.SecretEnv) > 0)()
-		// Secrets for this run (secret_handoff.go): checked, then asked on the card, for the computer and launcher it
-		// starts with; resolved and staged right before the start.
 		var hand *secretHandoff
-		approvedBy := ""
+		var approvedBy, answer string
 		if len(a.SecretEnv) > 0 {
+			cancel() // Preparation is complete. The card has its own deadline on the caller's context.
 			if hand, err = s.handoffPrepare(ctx, am.ID, am.Name, params, a.SecretEnv); err != nil {
 				return "", fmt.Errorf("%w; no agent was started", err)
 			}
 			tab, _ := params["tab_name"].(string)
-			by, answer, err := s.handoffApprove(ctx, machine, self, hand, tab, a.Cwd, a.Prompt)
-			if err != nil {
-				return "", err
+			approvedBy, answer, err = s.handoffApprove(ctx, machine, self, hand, tab, a.Cwd, a.Prompt)
+			if err != nil || approvedBy == "" {
+				return answer, err
 			}
-			if by == "" {
-				return answer, nil
-			}
-			approvedBy = by
+			sctx, cancel = startContext()
+			defer cancel()
 		}
 		if runs != "" {
 			note = " Preset " + tier + ": runs on " + runs + "." + note
@@ -1450,7 +1465,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// (#30248). They are staged right before the start, below, and zeroed on every way out.
 		var values *handoffValues
 		if hand != nil {
-			var answer string
 			if values, answer = s.handoffResolve(sctx, hand, approvedBy); values == nil {
 				return answer, nil
 			}
