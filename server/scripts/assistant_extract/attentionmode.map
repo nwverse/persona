@@ -40,8 +40,10 @@
 #   through s.attentionMode() and the hooks. notify_decision_gate_test.go sets the clock and stores the mode through
 #   the hooks.
 # - attentionmode/attention_test.go (new) also tests the mode on a fake Host: the routes, the stored key, the profile,
-#   the end by the system, the cache, the refusals, the focus read through the Host, and the loop.
-# - docs/server/server.md "Attention modes" names the package's attention.go and Loop.
+#   the end by the system, the cache, the refusals, the focus read through the Host, the loop, and the line logged
+#   for an end the store refuses. They call the component's own names, not the hooks.
+# - docs/server/server.md "Attention modes" names the package's attention.go and Loop, and the Attention row of
+#   docs/architecture/overview.md links it beside the root's attention.go.
 #
 # What stays in the root, and why: attention.go, the side described above, which keeps the file's name, so the text
 # that names it (agent_control.go, push_quiet.go, service.go, service_run.go, docs/architecture/overview.md) stays
