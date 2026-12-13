@@ -31,7 +31,7 @@ export function pendingDesktopProposal(work: ToolTurnProjection | undefined): De
   return undefined;
 }
 
-export interface DesktopWaitRow { ownerTarget?: string; held?: boolean; localOperation?: unknown; nextStep?: unknown }
+export interface DesktopWaitRow { ownerTarget?: string; held?: object; localOperation?: string; nextStep?: object }
 
 /**
  * A blocked desktop turn whose last row is a next-step card the phone can still answer is not waiting on the
