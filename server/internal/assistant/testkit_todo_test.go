@@ -701,7 +701,7 @@ func rolloutDecision() map[string]any {
 			{"label": "先灰度 10%", "leads_to": "今天放 10%，明天看数据再全量"},
 			{"label": "直接全量", "leads_to": "今天全部用户都用上，出问题要整体回滚"},
 		},
-		"cost_of_waiting": "新版本每天晚一天上线", "prior_decision": "none", "new_context": "new evidence"}
+		"cost_of_waiting": "新版本每天晚一天上线", "prior_decision": fixturePriorDecision, "new_context": fixtureNewContext}
 }
 
 // dropTableDecision is a complete needs_user review of a step that cannot be undone.
@@ -712,7 +712,7 @@ func dropTableDecision() map[string]any {
 			{"label": "先留着", "leads_to": "继续占空间，迁移算没收尾"},
 			{"label": "先导出再删", "leads_to": "多花半天，数据留一份备份"},
 		},
-		"cost_of_waiting": "磁盘两周后写满", "prior_decision": "previous cleanup kept the table", "new_context": "migration finished"}
+		"cost_of_waiting": "磁盘两周后写满", "prior_decision": fixturePriorDecision, "new_context": fixtureNewContext}
 }
 
 // reviewErr is task_review with args as given (nothing filled in), and its error.
@@ -1754,10 +1754,13 @@ func listedAsk(t *testing.T, s *Service, id string) map[string]any {
 	if _, there := x["ask"]; there && ask == nil {
 		t.Fatalf("to-do %s: ask %v", id, x["ask"])
 	}
+	for _, key := range []string{"question", "detail"} {
+		if text, ok := ask[key].(string); ok {
+			ask[key] = stripFixtureBrief(text)
+		}
+	}
 	return ask
 }
-
-// decidePushes are the "decide" pushes asked of the hub, as JSON (what goes over the bus).
 func decidePushes(t *testing.T, f *fakeHub) []map[string]any {
 	t.Helper()
 	var out []map[string]any
@@ -4312,5 +4315,5 @@ func ryokanDecision() map[string]any {
 			{"label": "Kaede", "leads_to": "The cheapest, twenty minutes out"},
 			{"label": "Tsuki", "leads_to": "The quietest, at the top of the budget"},
 		},
-		"cost_of_waiting": "Rooms for that weekend sell out", "prior_decision": "none", "new_context": "the trip date changed"}
+		"cost_of_waiting": "Rooms for that weekend sell out", "prior_decision": fixturePriorDecision, "new_context": fixtureNewContext}
 }

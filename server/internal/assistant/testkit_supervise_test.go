@@ -14,11 +14,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -76,7 +78,20 @@ func askOf(s *Service, id string) *acceptAsk {
 		return nil
 	}
 	cp := *a
+	cp.EvidenceDetail = stripFixtureBrief(cp.EvidenceDetail)
 	return &cp
+}
+
+const fixturePriorDecision = "none in fixture"
+const fixtureNewContext = "new fixture context"
+
+// stripFixtureBrief removes the standard decision brief from records that older assertions compare exactly;
+// the brief itself is covered in decisionbrief and in the entry-point validation tests.
+func stripFixtureBrief(s string) string {
+	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.En, i18n.Ja} {
+		s = strings.ReplaceAll(s, "\n\n"+decisionbrief.ContextText(l, fixturePriorDecision, fixtureNewContext), "")
+	}
+	return s
 }
 
 func acceptCardOf(posts []string) string {
@@ -227,7 +242,7 @@ func asDecision(args map[string]any) {
 	if _, ok := args["cost_of_waiting"]; !ok {
 		args["cost_of_waiting"] = "任务停着等你"
 	}
-	for key, value := range map[string]string{"prior_decision": "none in the fixture", "new_context": "new fixture context"} {
+	for key, value := range map[string]string{"prior_decision": fixturePriorDecision, "new_context": fixtureNewContext} {
 		if _, ok := args[key]; !ok {
 			args[key] = value
 		}
