@@ -3083,6 +3083,13 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder recordingMetaSection() {
+    // A fast detail reply can arrive in the same render pass as the previous recording's teardown.
+    ForEach([this.workspace.selected.key()], (_key: string) => {
+      this.recordingMetaRows()
+    }, (key: string) => key)
+  }
+
+  @Builder recordingMetaRows() {
     if (this.activeRecordingMeta()) {
       Column({ space: Tokens.spaceS }) {
         PersonaSectionLabel({ text: tr('recording_meta_section') })

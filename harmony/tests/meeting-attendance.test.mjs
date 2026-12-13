@@ -15,6 +15,8 @@ const live = (rev = 4, attendance = 'listener', can_speak = true, state = 'ready
 test('the recording facts use one role row for both layouts, and release it off screen', () => {
   const page = source('ets/components/KnowledgeWorkspacePage.ets');
   const facts = page.slice(page.indexOf('@Builder recordingMetaSection()'), page.indexOf('@Builder minutesArtifactBadge('));
+  // A second recording can be ready in the same render pass that clears the first one.
+  assert.match(facts, /ForEach\(\[this.workspace.selected.key\(\)\]/);
   assert.match(facts, /MeetingAttendanceRow\(/);
   assert.match(facts, /recording:\s*this.workspace.selected/);
   assert.match(facts, /detail:\s*this.workspace.detail/);
