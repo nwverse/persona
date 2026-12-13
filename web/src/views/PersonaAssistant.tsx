@@ -13,14 +13,11 @@ import { spacePage } from "../lib/conversation-page";
 import { healthModuleOff, healthReadOnly } from "../lib/health-archive";
 import { navigate } from "../lib/router";
 import { lazyPage } from "../lib/lazy-page";
-import { stripBase } from "../lib/base";
-import { sendLinkText } from "../lib/drafts";
-import { LINK_TEXT_MAX, LINK_TEXT_PAGE, linkTextParam, readLinkText, withoutLinkText } from "../lib/link-text";
 import { hubHas, refreshAssistant, useStore } from "../lib/store";
 import { NEW_CONVERSATION, usePickedLauncher, usePickedStartMachine } from "../lib/assistant-chat";
 import { adoptedConversation } from "../lib/outbox";
 import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from "../lib/main-clear";
-import { cx, EASE, IconButton, Loading, toast } from "../ui/atoms";
+import { cx, EASE, IconButton, Loading } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { warmMarkdown } from "../ui/MarkdownOnDemand";
 import { whenIdle } from "../ui/stream/idle";
@@ -32,6 +29,7 @@ import { AssistantModelPill } from "./chat/ModelPill";
 import { PersonaAvatar, usePersona } from "./assistant/Persona";
 import { ChatOnlyNote, FailureCard, ReadinessCard, useReadinessGate } from "./assistant/Readiness";
 import { ShellHeaderSlots, ShellSwitch } from "./ShellSwitch";
+import { OverlayBoundary } from "./LazyOverlay";
 import { useComposerAction } from "../core/ChatSlots";
 import { StartSessionButton } from "./StartSessionButton";
 import { conversationTitle } from "./assistant/conversations";
@@ -55,8 +53,8 @@ const starting = new Set<string>();
 const loadStart = () => import("./assistant/start-conversation");
 const StartPending = lazyPage(() => loadStart().then((m) => m.StartPending));
 
-/** The input box's move between the page's middle and the bottom (#1697). */
-const MOVE_MS = 220;
+/** The input box's move between the page's middle and the bottom, and the conversation coming in (#1697). */
+export const MOVE_MS = 220;
 const NO_SESSIONS: never[] = [];
 const noop = () => {};
 
@@ -138,20 +136,13 @@ function useAssistantMachine(manager: string | undefined): { machine: string; er
 }
 
 /** Applies the address's `text` (lib/link-text.ts) to the box with this draft key once, then takes it off the address
- *  so a reload or Back does not fill the box again. It only fills the box: nothing is sent. */
+ *  so a reload or Back does not fill the box again. It only fills the box: nothing is sent. Its code loads only for an
+ *  address that carries one (assistant/link-text-apply.ts). */
 function useLinkText(key: string | null) {
-  const raw = typeof location !== "undefined" && LINK_TEXT_PAGE.test(stripBase(location.pathname)) ? linkTextParam(location.search) : null;
+  const search = typeof location !== "undefined" ? location.search : "";
   useEffect(() => {
-    if (raw === null || key === null) return;
-    navigate(withoutLinkText(stripBase(location.pathname), location.search), true);
-    const link = readLinkText(raw);
-    if (!link) return;
-    if ("tooLong" in link) {
-      toast(t("chat-composer.link_text_too_long", { max: LINK_TEXT_MAX }), "error");
-      return;
-    }
-    if (sendLinkText(key, link.text)) toast(t("chat-composer.link_text_added"), "ok");
-  }, [raw, key]);
+    if (key !== null && search.includes("text=")) import("./assistant/link-text-apply").then((m) => m.applyLinkText(key)).catch(() => {});
+  }, [search, key]);
 }
 
 export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { sid?: string; fresh?: boolean; routed?: RoutedConversation; at?: string; onToggleSidebar: () => void }) {
@@ -365,7 +356,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       setFailedOut(f?.retryable ? out : null);
       void refreshReadiness({ force: true });
     };
-    return loadStart().then((m) => m.startFromStarter({ out, wanted, main: Boolean(main), retry: startRetry, starting, chosen, from, failed }), (e: unknown) => (failed(codedFailure(e)), null));
+    return loadStart().then((m) => m.startFromStarter({ out, wanted, main: Boolean(main), assistant, retry: startRetry, starting, chosen, from, failed }), (e: unknown) => (failed(codedFailure(e)), null));
   };
   useEffect(() => void StartPending.preload().catch(() => {}), []);
 
@@ -396,6 +387,11 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       }))
     : SUGGESTIONS.map((x) => ({ key: x, title: x, onClick: () => fill(x) }));
   const pickedStartMid = usePickedStartMachine();
+  const preparing = (
+    <div className="mx-auto min-h-0 w-full flex-1 reading px-5 pt-7 sm:px-8" data-start-wait>
+      <Loading label={t("chat-chatview.preparing")} />
+    </div>
+  );
   const setup = Boolean(gate.step);
   const mid = (!main && pickedStartMid) || assistant?.machine_id || "";
   return (
@@ -434,9 +430,13 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       <div className={docked ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[10vh]"}>
         <div className={docked ? "contents" : "w-full max-w-[640px]"} style={docked ? undefined : { animation: `fade-up 450ms ${EASE} backwards` }}>
           {sending ? (
-            // the conversation's middle with the message on its way: in the start's chunk, in long before a Send
-            <Suspense fallback={null}>
-              <StartPending sending={sending} mid={mid} still={Boolean(main && cleared)} />
+            // the conversation's middle with the message on its way: in the start's chunk, in long before a Send. Until it
+            // is, "Preparing" holds its place (the box stays at the bottom), and if it never comes (offline, a redeploy)
+            // too: the start, which waits for the same chunk, then says so in its card, not the page's boundary
+            <Suspense fallback={preparing}>
+              <OverlayBoundary open onClose={noop} fallback={preparing} ownNotice>
+                <StartPending sending={sending} mid={mid} still={Boolean(main && cleared)} />
+              </OverlayBoundary>
             </Suspense>
           ) : docked ? (
             // The main conversation's empty layout after a clear or an automatic rotation.

@@ -14,7 +14,7 @@ import { navigate } from "../../lib/router";
 import { assistantLaunchers } from "../../lib/session-models";
 import { getState, hubHas, refreshAssistant } from "../../lib/store";
 import { reportError } from "../../lib/error-hook";
-import type { Session } from "../../lib/types";
+import type { AssistantInfo, Session } from "../../lib/types";
 import { t } from "../../i18n";
 import type { Outgoing } from "../chat/Composer";
 
@@ -30,6 +30,8 @@ export interface StarterStart {
   wanted: () => boolean;
   /** The page starts the main conversation. */
   main: boolean;
+  /** The assistant the page showed at Send: a manager switched while the chunk loads does not change what it starts. */
+  assistant: AssistantInfo | null;
   /** The page's in-doubt receipt for a first message (lib/assistant-turn.ts `startConversation`): a call's start keeps
    *  none, so it never takes over or clears a typed message's. */
   retry: StartRetry;
@@ -47,12 +49,10 @@ export interface StarterStart {
  *  it started: what the hub started all the same is listed, and on the main page it is the main conversation now, which
  *  the page reads before this settles). Only a failure to start says so: once the conversation started, a slip in
  *  noting it or moving the page is reported, never shown as a failed start. */
-export async function startFromStarter({ out, wanted, main, retry, starting, chosen, from, failed }: StarterStart): Promise<Session | null> {
+export async function startFromStarter({ out, wanted, main, assistant, retry, starting, chosen, from, failed }: StarterStart): Promise<Session | null> {
   if (!wanted()) return null;
-  // the page's assistant, and whether the hub takes a start's native speed (`assistant_start_service_tier`), as the store
-  // has them now
-  const { assistant, features } = getState();
-  const serviceTier = hubHas(features, ASSISTANT_START_SERVICE_TIER_FEATURE);
+  // whether the hub takes a start's native speed (`assistant_start_service_tier`)
+  const serviceTier = hubHas(getState().features, ASSISTANT_START_SERVICE_TIER_FEATURE);
   let request: { body: Record<string, unknown>; headers: ReturnType<typeof ownerHeaders>; launcher: string | undefined; route: boolean };
   try {
     // what the model pill picked for this new chat (#5033): launcher, model, effort and native speed stay independent

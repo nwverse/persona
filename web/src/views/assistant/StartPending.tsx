@@ -11,13 +11,12 @@ import { getState } from "../../lib/store";
 import { EASE, Loading } from "../../ui/atoms";
 import { t } from "../../i18n";
 import type { Outgoing } from "../chat/Composer";
+import { MOVE_MS } from "../PersonaAssistant";
 import { UserBubble } from "../chat/SegmentView";
 import { DayLine } from "./Tasks";
 
 /** How long a start may take before the page says it is still at it (#1697). */
 export const SLOW_START_MS = 8000;
-/** The conversation coming in, as the box moves to the bottom (the page's MOVE_MS). */
-const MOVE_MS = 220;
 
 /** The first message `sending` on its way, on computer `mid`; `still`: the main conversation's empty layout after a
  *  clear was there already, so it comes in without moving. Drawn as the message is sent, it takes that moment for the
