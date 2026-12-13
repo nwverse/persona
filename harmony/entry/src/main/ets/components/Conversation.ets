@@ -21,7 +21,7 @@ import { composerModelVariant, conversationActionLayout } from '../core/Conversa
 import { nativeActionOrder } from '../core/UIPlacementProjection';
 import type { NativePlacementActions, UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { SavedPromptShortcuts } from './SavedPromptShortcuts';
-import { messageSentTime, pendingDesktopProposal, waitsOnClaudeDesktop } from '../core/ConversationMetadata';
+import { answerableHere, messageSentTime, pendingDesktopProposal, waitsOnClaudeDesktop } from '../core/ConversationMetadata';
 import type { DesktopSessionProposal } from '../core/ConversationMetadata';
 import { deviceLookQuoteInk, DeviceLookColorSet } from '../core/DeviceLook';
 import { ConversationMarkdownCache, parseMarkdown, markdownInlineText, structuredBubble } from '../core/Markdown';
@@ -175,7 +175,8 @@ import { WorkingArcSpinner } from './StatusMotionMarks';
 import { TurnChangesCard } from './WorkStepsCard';
 import { CloseoutCard } from './CloseoutCard';
 import { shownSessionCloseout, stripCloseoutBlock } from '../core/Closeout';
-import { WorkflowCallCard, WorkflowSection, SubagentCard, CollaborationRoleRow } from './WorkflowSubagentCards';
+import { WorkflowCallCard, WorkflowSection, SubagentCard, CollaborationRoleRow, ChildSessionCard } from './WorkflowSubagentCards';
+import { ChildCard, ChildRowInput, PlacementMessage, childCardsOf, placeChildCards } from '../core/ChildCards';
 import { buildSubagentPayload, parseSessionSubagents, parseSessionWorkflows, shownWorkflows, workflowRunId } from '../core/WorkflowCards';
 import type { SubagentItem, WorkflowRun } from '../core/WorkflowCards';
 import { BotmuxExternalTriggerBanner, BotmuxMessagesView } from './BotmuxMessagesView';
@@ -3598,8 +3599,10 @@ export struct Conversation {
       press:Math.max(0,(point ?? y+height/2)-top),fontScale:this.environment.fontScale};
     this.liftMessage=message; this.liftSelectOnOpen=select; this.liftGeneration=this.model.connectionGeneration();
     this.liftScope=this.model.scope();
+    // The lifted content keeps its message and frame after dismissal: its bound props are re-read while it
+    // animates away, and an undefined message there crashed the app. liftOpen=false already stops every action.
     const presentation: PhoneLiftPresentation={content:():void => this.liftedContent(),didDismiss:():void => {
-      this.liftOpen=false; this.liftMessage=undefined; this.liftFrame=undefined; this.ownedLift=undefined;
+      this.liftOpen=false; this.ownedLift=undefined;
     }};
     this.liftHost.present(presentation); this.ownedLift=presentation; this.liftOpen=true;
     Haptics.tap();
@@ -3708,6 +3711,9 @@ export struct Conversation {
   @Computed get visibleHeaderWorkflows(): WorkflowRun[] {
     return shownWorkflows(this.sessionWorkflows);
   }
+  // The child sessions folded under this one (core/ChildCards.ts): rows read only when the session list changes, placed per exchange.
+  @Computed get childCardRows(): ChildCard[] { const s = this.model.selected, sid = s.session || s.id; return s.kind !== 'session' ? [] : childCardsOf(this.model.sessions.filter((r: ResourceRow) => r.raw.includes(sid)).map((r: ResourceRow): ChildRowInput => ({ machine: r.machine, session: r.session || r.id, title: r.title, state: r.state, data: r.data() })), s.machine, sid, new Set<string>(this.sessionSubagents.map((a: SubagentItem) => a.session_id))); }
+  @Computed get childCardPlaces(): Map<string, ChildCard[]> { return placeChildCards(this.childCardRows.length ? this.model.messages.map((m: ChatMessage): PlacementMessage => ({ id: m.id, role: m.role, at: m.at })) : [], this.childCardRows, !this.model.hasMoreMessages); }
   @Computed get sessionSubagents(): SubagentItem[] {
     return parseSessionSubagents(this.currentSessionData as Object as Record<string, Object> | undefined);
   }
@@ -3839,6 +3845,9 @@ export struct Conversation {
       if (row.role === 'user' || row.role === 'assistant') break;
     }
     return undefined;
+  }
+  @Computed get desktopQuestionHere(): boolean {
+    return this.desktopWait && this.canSendNextStep() && answerableHere(this.model.messages, this.model.target(), (row: ChatMessage) => this.nextStepCurrent(row));
   }
   @Computed get handoffComputer(): ResourceRow | undefined {
     return this.model.selectedScreenMachine();
@@ -4713,22 +4722,10 @@ export struct Conversation {
         }.alignItems(VerticalAlign.Center).id('chat.work.' + entry.item.message!.id)
       } else if (entry.item.message!.work) {
         this.workBody(entry)
-        Repeat<WorkflowRun>(this.workflowsForWork(entry.item.message!.work!))
-          .each((wf: RepeatItem<WorkflowRun>) => {
-            WorkflowCallCard({
-              run: wf.item,
-              onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
-            })
-          })
-          .key((run: WorkflowRun) => workflowRunId(run))
-        Repeat<SubagentItem>(this.subagentsForWork(entry.item.message!.work!))
-          .each((sub: RepeatItem<SubagentItem>) => {
-            SubagentCard({
-              subagent: sub.item,
-              onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
-            })
-          })
-          .key((subagent: SubagentItem) => subagent.id)
+        Repeat<WorkflowRun>(this.workflowsForWork(entry.item.message!.work!)).each((wf: RepeatItem<WorkflowRun>) => {
+          WorkflowCallCard({ run: wf.item, onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId) }) }).key((run: WorkflowRun) => workflowRunId(run))
+        Repeat<SubagentItem>(this.subagentsForWork(entry.item.message!.work!)).each((sub: RepeatItem<SubagentItem>) => {
+          SubagentCard({ subagent: sub.item, onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId) }) }).key((subagent: SubagentItem) => subagent.id)
         if (this.model.botmuxDisplayMode === 'decode') {
           ForEach(extractBotmuxRepliesFromWork(entry.item.message!.work!), (reply: BotmuxSyntheticReply) => {
             BotmuxMessagesView({
@@ -4987,6 +4984,8 @@ export struct Conversation {
       if (entry.item.message!.localOperation && this.model.canCheckLocalMessage(entry.item.message!.localOperation)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => this.confirmChecked(entry.item.message!.localOperation))
       if (entry.item.message!.localOperation && this.model.canRestoreMessage(entry.item.message!.localOperation)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('restore_draft')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('restore_draft', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('restore_draft')).bindTips(tr('restore_draft')).onClick(() => this.restoreDraft(entry.item.message!))
       if (entry.item.message!.role === 'assistant' && this.cardReplyAttached(entry.item.id).length > 0) CardReplyAttachedList({ items: this.cardReplyAttached(entry.item.id), cardId: entry.item.id })
+      if (!entry.item.joinsNext) Repeat<ChildCard>(this.childCardPlaces.get(entry.item.message!.id) ?? []).each((child: RepeatItem<ChildCard>) => {
+        ChildSessionCard({ card: child.item, onOpen: (machine: string, session: string): void => this.openSubagentSession(session, machine) }) }).key((card: ChildCard) => card.machine + '/' + card.session + '/' + card.status)
     }.width('100%').alignItems(entry.item.message!.role === 'user' && !entry.item.message!.taskBrief ? HorizontalAlign.End : HorizontalAlign.Start)
       .padding({ left: Tokens.page, right: Tokens.page, top: entry.item.message!.work ? 0 : Tokens.fine, bottom: entry.item.message!.work ? 0 : Tokens.fine })
   }
@@ -6701,7 +6700,7 @@ export struct Conversation {
         .bindMenu(this.actionsVisible, this.actionsMenu, this.actionMenuOptions(this.actionsRequest)).id('chat.more.fallback')
       if (!this.viewingHistory) this.taskDock()
       Column({ space: Tokens.gap }) {
-        if (!this.viewingHistory && this.desktopWait) {
+        if (!this.viewingHistory && this.desktopWait && !this.desktopQuestionHere) {
           ConversationDesktopWaitCard({
             proposal: this.desktopProposal,
             handoffComputer: this.handoffComputer,
