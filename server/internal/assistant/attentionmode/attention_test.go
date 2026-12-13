@@ -18,7 +18,8 @@ import (
 )
 
 // fakeHost is the attention mode's Host for its own tests: a mux, an optional store, the spaces of the conversations
-// it knows, its machine and the tracks it knows. It records every publish and every space it was asked for.
+// it knows, its machine and the tracks it knows. It records every publish, every space it was asked for and every
+// line it logs.
 type fakeHost struct {
 	mux     *http.ServeMux
 	store   platform.Store
@@ -88,10 +89,7 @@ func (h *fakeHost) spacesAsked() []string {
 func newMode(t *testing.T, st platform.Store, now func() time.Time) (*Component, *fakeHost) {
 	t.Helper()
 	h := newFakeHost(st)
-	c := New(h, &Clock{})
-	if now != nil {
-		c.UseModeClock(now)
-	}
+	c := New(h, &Clock{now: now})
 	c.Routes()
 	return c, h
 }
@@ -254,10 +252,10 @@ func TestRoutesStoreTheModeAndItEnds(t *testing.T) {
 	if got := c.Now(context.Background()); got.Active() || c.Profile(context.Background()) != nil {
 		t.Fatalf("after its end: %+v", got)
 	}
-	if next := c.EndIfDue(context.Background()); !next.IsZero() {
+	if next := c.attentionDue(context.Background()); !next.IsZero() {
 		t.Errorf("next end %v", next)
 	}
-	if got := c.StoredMode(context.Background()); got.Mode != assistantwire.AttentionNormal || got.SetBy != assistantwire.AttentionBySystem || !got.SetAt.Equal(now) {
+	if got := c.attentionStored(context.Background()); got.Mode != assistantwire.AttentionNormal || got.SetBy != assistantwire.AttentionBySystem || !got.SetAt.Equal(now) {
 		t.Errorf("stored after its end: %+v", got)
 	}
 	if h.publishCount() != 2 {
@@ -298,7 +296,7 @@ func TestPutRefusals(t *testing.T) {
 func TestModeReadsAreCached(t *testing.T) {
 	st := &platformtest.MemStore{}
 	c, _ := newMode(t, st, nil)
-	if err := c.PutMode(context.Background(), assistantwire.Attention{Mode: assistantwire.AttentionQuiet, Until: time.Now().Add(time.Hour)}); err != nil {
+	if err := c.putAttention(context.Background(), assistantwire.Attention{Mode: assistantwire.AttentionQuiet, Until: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	st.FailSettings(errors.New("down"))
@@ -320,7 +318,7 @@ func TestDefersQuestionReadsTheTaskThroughTheHost(t *testing.T) {
 	h.spaces["origin-b"] = "qa-other"
 	put := func(mode string, f *assistantwire.AttentionFocus) {
 		t.Helper()
-		if err := c.PutMode(context.Background(), assistantwire.Attention{Mode: mode, Until: now.Add(time.Hour), Focus: f}); err != nil {
+		if err := c.putAttention(context.Background(), assistantwire.Attention{Mode: mode, Until: now.Add(time.Hour), Focus: f}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -354,6 +352,29 @@ func TestDefersQuestionReadsTheTaskThroughTheHost(t *testing.T) {
 	}
 }
 
+// An end the store refuses is logged, and the mode it could not end stays stored.
+func TestAFailedEndIsLogged(t *testing.T) {
+	st := &platformtest.MemStore{}
+	now := time.Date(2026, 11, 22, 21, 30, 0, 0, time.UTC)
+	c, h := newMode(t, st, func() time.Time { return now })
+	if err := c.putAttention(context.Background(), assistantwire.Attention{Mode: assistantwire.AttentionQuiet, Until: now.Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	st.FailPuts(errors.New("down"))
+	if next := c.attentionDue(context.Background()); !next.IsZero() {
+		t.Errorf("next end %v", next)
+	}
+	h.mu.Lock()
+	logs := strings.Join(h.logs, "\n")
+	h.mu.Unlock()
+	if logs != "assistant: attention: back to normal: down" {
+		t.Errorf("logged %q", logs)
+	}
+	if got := c.attentionStored(context.Background()); got.Mode != assistantwire.AttentionQuiet || h.publishCount() != 1 {
+		t.Errorf("stored %+v, published %d times, after a failed end", got, h.publishCount())
+	}
+}
+
 // readSignal is a store that says when a read of a setting has returned.
 type readSignal struct {
 	*platformtest.MemStore
@@ -377,8 +398,12 @@ func TestLoopEndsTheModeOnTime(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { c.Loop(ctx); close(done) }()
-	<-st.read // the loop found no mode: it sleeps until it is woken
-	if err := c.PutMode(context.Background(), assistantwire.Attention{Mode: assistantwire.AttentionFragment,
+	select {
+	case <-st.read: // the loop found no mode: it sleeps until it is woken
+	case <-time.After(10 * time.Second):
+		t.Fatal("Loop did not read the stored mode")
+	}
+	if err := c.putAttention(context.Background(), assistantwire.Attention{Mode: assistantwire.AttentionFragment,
 		SetBy: assistantwire.AttentionByUser, Until: time.Now().Add(200 * time.Millisecond)}); err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +413,7 @@ func TestLoopEndsTheModeOnTime(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the mode did not end")
 	}
-	if got := c.StoredMode(context.Background()); got.Mode != assistantwire.AttentionNormal || got.SetBy != assistantwire.AttentionBySystem {
+	if got := c.attentionStored(context.Background()); got.Mode != assistantwire.AttentionNormal || got.SetBy != assistantwire.AttentionBySystem {
 		t.Errorf("stored after its end: %+v", got)
 	}
 	cancel()
