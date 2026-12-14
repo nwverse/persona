@@ -30,7 +30,7 @@
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
-| [assistant-view-v17-charts](#assistant-view-v17-charts) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [assistant-view-v17-charts](#assistant-view-v17-charts) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [labeled-task-deliverables](#labeled-task-deliverables) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [settings-v2](#settings-v2) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [tasks-kernel](#tasks-kernel) | `P1` | `api-migration` | `shipped` | `shipped` | `experiment` | `shipped` | `experiment` |
@@ -39,7 +39,7 @@
 | [counts-view](#counts-view) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [question-reads-sync](#question-reads-sync) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [archived-agent-deeplink-search](#archived-agent-deeplink-search) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
-| [remote-file-conflict-edit-zip](#remote-file-conflict-edit-zip) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
+| [remote-file-conflict-edit-zip](#remote-file-conflict-edit-zip) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [agent-engine-switch](#agent-engine-switch) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [scheduled-cron-editor](#scheduled-cron-editor) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [sidebar-navigation-sync](#sidebar-navigation-sync) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
@@ -74,7 +74,7 @@
 | [collaboration-role-contract](#collaboration-role-contract) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [assistant-direction-mentions](#assistant-direction-mentions) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `experiment` |
 | [assistant-conversation-pins](#assistant-conversation-pins) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
-| [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `gap` | `gap` | `gap` |
+| [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -314,7 +314,7 @@
    - **Server** (`shipped`): Validates the v17 chart fields, fills the value of a missing point, and fits extension views for older clients.
    - **Web** (`shipped`): Advertises UI v17 and renders reference lines and bands, mixed series kinds, independent left and right axes and units, and missing-point gaps with dash readouts. Legacy single-axis charts keep their existing renderer and right-side tick layout.
    - **iOS** (`gap`): Receives fitted charts until the renderer advertises UI v17.
-   - **Android** (`gap`): Receives fitted charts until the renderer advertises UI v17.
+   - **Android** (`shipped`): Advertises UI v17 and renders reference lines and bands, mixed bar/line/area series, independent left and right axes and units, and missing-point gaps with dash readouts and touch inspection. Legacy single-axis charts keep JChart unchanged.
    - **Harmony** (`gap`): Receives fitted charts until the renderer advertises UI v17.
 5. **Exit bar**: Each renderer draws the optional chart fields and verifies the fallback with older hubs before advertising UI v17.
 6. **Evidence**:
@@ -498,12 +498,12 @@
    - **Server** (`shipped`): Enforces `expected_mtime` and `expected_sha256` on `/files/write` and serves cancellable multi-item/directory `/files/zip` archives.
    - **Web** (`shipped`): `FileBrowserPanel` and `file-ops.ts` support CAS-checked remote text edits (with conflict handling) and multi-item/directory ZIP downloads.
    - **iOS** (`shipped`): `DevModels.swift`, `FolderEdits.swift`, and `FolderTransfers.swift` implement `/files/write` conflict-safe editing and `/files/zip` downloads.
-   - **Android** (`gap`): Supports single-file preview, compare, and download (`FileDownload.kt`, `FileEdits.kt`), but lacks CAS-checked remote text save (`expected_sha256`) and `/files/zip` multi-item/directory download.
+   - **Android** (`shipped`): `HubSessionFiles.kt`, `FileTextEditor.kt`, `FileCopyAndZip.kt`, `FileDownload.kt`, and `FilesScreen.kt` implement revision/SHA-256-checked `/files/write` with 409 conflict recovery plus cancellable `/files/copy`, `/files/zip`, `/files/operations/{oid}`, and multi-item/directory ZIP downloads.
    - **Harmony** (`shipped`): `RemoteFileEdit.ts`, `FileEditSheet.ets`, `SessionWorkspace.ets`, and `SessionTools.ets` enforce `expected_mtime`/`expected_sha256`-checked `/files/write` with conflict recovery and cancellable `/files/zip` multi-item/directory archive downloads.
 5. **Exit bar**: Android and Harmony support `expected_mtime`/`expected_sha256`-verified remote text editing with conflict recovery and `/files/zip` directory/multi-item downloads.
 6. **Evidence**:
-   - Issues: [#5947](https://github.com/nwverse/persona/issues/5947)
-   - Paths: `server/internal/hub/machine_files.go`, `server/internal/devices/fileoperation.go`, `web/src/lib/file-ops.ts`, `web/src/views/machines/FileBrowserPanel.tsx`, `apple/Shared/DevModels.swift`, `apple/Persona/Views/Session/FolderEdits.swift`, `apple/Persona/Views/Session/FolderTransfers.swift`, `android/feature/files/src/main/kotlin/persona/feature/files/FileDownload.kt`, `android/feature/files/src/main/kotlin/persona/feature/files/FileEdits.kt`, `harmony/entry/src/main/ets/core/RemoteFileEdit.ts`, `harmony/entry/src/main/ets/components/FileEditSheet.ets`, `harmony/entry/src/main/ets/models/SessionWorkspace.ets`, `harmony/entry/src/main/ets/components/SessionTools.ets`
+   - Issues: [#5947](https://github.com/nwverse/persona/issues/5947), [#31467](https://github.com/nwverse/persona/issues/31467), [#31509](https://github.com/nwverse/persona/issues/31509)
+   - Paths: `server/internal/hub/machine_files.go`, `server/internal/devices/fileoperation.go`, `web/src/lib/file-ops.ts`, `web/src/views/machines/FileBrowserPanel.tsx`, `apple/Shared/DevModels.swift`, `apple/Persona/Views/Session/FolderEdits.swift`, `apple/Persona/Views/Session/FolderTransfers.swift`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/SessionFiles.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HubSessionFiles.kt`, `android/feature/files/src/main/kotlin/persona/feature/files/FileTextEditor.kt`, `android/feature/files/src/main/kotlin/persona/feature/files/FileCopyAndZip.kt`, `android/feature/files/src/main/kotlin/persona/feature/files/FileDownload.kt`, `android/feature/files/src/main/kotlin/persona/feature/files/FileEdits.kt`, `android/feature/files/src/main/kotlin/persona/feature/files/FilesScreen.kt`, `harmony/entry/src/main/ets/core/RemoteFileEdit.ts`, `harmony/entry/src/main/ets/components/FileEditSheet.ets`, `harmony/entry/src/main/ets/models/SessionWorkspace.ets`, `harmony/entry/src/main/ets/components/SessionTools.ets`
 
 ### agent-engine-switch
 
@@ -1226,10 +1226,10 @@
 4. **Client status**:
    - **Server** (`shipped`): An empty prompt opens an idle conversation; tests pin it as the call-first start (#31271).
    - **Web** (`experiment`): The Starter's starter.trailingAction slot and the voice module's dialing hand-off (#31271).
-   - **iOS** (`gap`): StarterComposer passes no voice entry and VoiceAvailability answers noConversation without a session.
+   - **iOS** (`shipped`): The composer's phone icon opens the conversation with an empty prompt and calls it: a system call on the iPhone, the voice chat in the app on the iPad. Refused at the tap while another voice chat in the app is on; Opening and Still opening, and a 2-minute limit; the iPad's dial given up when the starter leaves the screen; Siri's Ask Persona does not take the page's one-start hold yet (#31254).
    - **Android** (`gap`): NewChatPage has no call button and voice speaks protocol 1 (#31272, #31058).
    - **Harmony** (`gap`): The Persona tab offers no call before a main conversation exists (#31273).
 5. **Exit bar**: Every client calls from the new-conversation screen and the call connects in a listed conversation, also when its start takes over 20 seconds.
 6. **Evidence**:
    - Issues: [#31254](https://github.com/nwverse/persona/issues/31254), [#31271](https://github.com/nwverse/persona/issues/31271), [#31272](https://github.com/nwverse/persona/issues/31272), [#31273](https://github.com/nwverse/persona/issues/31273)
-   - Paths: `server/internal/assistant/start_voice_test.go`, `server/internal/modules/voice/empty_target_test.go`, `web/src/modules/voice/dialing.ts`, `web/src/views/PersonaAssistant.tsx`, `docs/assistant/voice.md`
+   - Paths: `server/internal/assistant/start_voice_test.go`, `server/internal/modules/voice/empty_target_test.go`, `apple/PersonaTests/StarterCallTests.swift`, `apple/PersonaUITests/StarterCallUITests.swift`, `web/src/modules/voice/dialing.ts`, `web/src/views/PersonaAssistant.tsx`, `docs/assistant/voice.md`
