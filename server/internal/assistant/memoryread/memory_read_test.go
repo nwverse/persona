@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,27 +21,37 @@ var (
 	errCode = errors.New("coded by the host")
 )
 
+// readerKey marks the ctx a test calls ExtensionMemory with. The root reads the reading extension's grant from ctx
+// (extensionHides), so every Host call must get the caller's ctx.
+type readerKey struct{}
+
 // fakeHost answers the Host from a list of files per space, encoded and decoded as the node's answer is, and records
 // every call whole.
 type fakeHost struct {
-	spaces []string
-	hidden map[string]bool
-	files  map[string][]map[string]any // the node's list for a space
-	fail   map[string]error            // a space whose list fails
-	hides  []string                    // each ExtensionHides call's space
-	ops    []map[string]any            // each Memory call's op, as it was asked
-	coded  []error                     // each CallError call's error
-	logs   []string
+	spaces  []string
+	hidden  map[string]bool
+	files   map[string][]map[string]any // the node's list for a space
+	fail    map[string]error            // a space whose list fails
+	readers []any                       // each MemorySpaces, ExtensionHides and Memory call's ctx value under readerKey
+	hides   []string                    // each ExtensionHides call's space
+	ops     []map[string]any            // each Memory call's op, as it was asked
+	coded   []error                     // each CallError call's error
+	logs    []string
 }
 
-func (h *fakeHost) MemorySpaces(context.Context) []string { return h.spaces }
+func (h *fakeHost) MemorySpaces(ctx context.Context) []string {
+	h.readers = append(h.readers, ctx.Value(readerKey{}))
+	return h.spaces
+}
 
-func (h *fakeHost) ExtensionHides(_ context.Context, space string) bool {
+func (h *fakeHost) ExtensionHides(ctx context.Context, space string) bool {
+	h.readers = append(h.readers, ctx.Value(readerKey{}))
 	h.hides = append(h.hides, space)
 	return h.hidden[space]
 }
 
-func (h *fakeHost) Memory(_ context.Context, op map[string]any, out any) error {
+func (h *fakeHost) Memory(ctx context.Context, op map[string]any, out any) error {
+	h.readers = append(h.readers, ctx.Value(readerKey{}))
 	h.ops = append(h.ops, maps.Clone(op))
 	space, _ := op["space"].(string)
 	if err := h.fail[space]; err != nil {
@@ -66,6 +77,20 @@ func file(name, content string) map[string]any {
 	return map[string]any{"name": name, "content": content, "updated_at": day}
 }
 
+// readMemory is ExtensionMemory on h, called with a ctx that carries the test's name under readerKey. It fails t
+// unless each Host call that takes a ctx got that one: MemorySpaces once, then every ExtensionHides and Memory call.
+func readMemory(t *testing.T, h *fakeHost, p assistantwire.AssistantMemoryParams) (assistantwire.AssistantMemoryResult, error) {
+	t.Helper()
+	readers, hides, ops := len(h.readers), len(h.hides), len(h.ops)
+	got, err := New(h).ExtensionMemory(context.WithValue(context.Background(), readerKey{}, t.Name()), p)
+	want := slices.Repeat([]any{t.Name()}, 1+len(h.hides)-hides+len(h.ops)-ops)
+	if !reflect.DeepEqual(h.readers[readers:], want) {
+		t.Errorf("the Host's calls got the readers %v, want the caller's %q in each of %d", h.readers[readers:], t.Name(),
+			len(want))
+	}
+	return got, err
+}
+
 // Every space the reading extension may be shown is listed, the main track's first: a hidden one is never asked for, a
 // track whose list fails is logged and left out, the index is no entry, and the frontmatter is read.
 func TestExtensionMemoryReadsEveryShownSpace(t *testing.T) {
@@ -82,7 +107,7 @@ func TestExtensionMemoryReadsEveryShownSpace(t *testing.T) {
 		},
 		fail: map[string]error{"broken": errors.New("node gone")},
 	}
-	got, err := New(h).ExtensionMemory(context.Background(), assistantwire.AssistantMemoryParams{})
+	got, err := readMemory(t, h, assistantwire.AssistantMemoryParams{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +142,7 @@ func TestExtensionMemoryMainTrackFailureIsTheAnswer(t *testing.T) {
 	offline := errors.New("offline")
 	h := &fakeHost{spaces: []string{"", "travel"}, fail: map[string]error{"": offline},
 		files: map[string][]map[string]any{"travel": {file("travel.md", "x")}}}
-	got, err := New(h).ExtensionMemory(context.Background(), assistantwire.AssistantMemoryParams{IncludeContent: true})
+	got, err := readMemory(t, h, assistantwire.AssistantMemoryParams{IncludeContent: true})
 	if !errors.Is(err, errCode) || !errors.Is(err, offline) {
 		t.Fatalf("err %v, want the host's code of %v", err, offline)
 	}
@@ -160,7 +185,7 @@ func TestExtensionMemoryContentBounds(t *testing.T) {
 		assistantwire.AssistantMemoryEntry{Name: "two.md", Size: 2, Modified: day, Truncated: true, Track: "travel"},
 		assistantwire.AssistantMemoryEntry{Name: "one.md", Size: 1, Modified: day, Content: "q", Track: "travel"},
 		assistantwire.AssistantMemoryEntry{Name: "empty.md", Modified: day, Track: "travel"})
-	got, err := New(h).ExtensionMemory(context.Background(), assistantwire.AssistantMemoryParams{IncludeContent: true})
+	got, err := readMemory(t, h, assistantwire.AssistantMemoryParams{IncludeContent: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +193,7 @@ func TestExtensionMemoryContentBounds(t *testing.T) {
 		t.Fatalf("got %d entries, want %d; first difference: %s", len(got.Entries), len(want), firstDiff(got.Entries, want))
 	}
 
-	got, err = New(h).ExtensionMemory(context.Background(), assistantwire.AssistantMemoryParams{})
+	got, err = readMemory(t, h, assistantwire.AssistantMemoryParams{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +219,7 @@ func firstDiff(got, want []assistantwire.AssistantMemoryEntry) string {
 // No memory written is no entries, which the apps read as an empty list, never null.
 func TestExtensionMemoryWithoutFilesIsAnEmptyList(t *testing.T) {
 	h := &fakeHost{spaces: []string{""}, files: map[string][]map[string]any{}}
-	got, err := New(h).ExtensionMemory(context.Background(), assistantwire.AssistantMemoryParams{IncludeContent: true})
+	got, err := readMemory(t, h, assistantwire.AssistantMemoryParams{IncludeContent: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,6 +246,8 @@ func TestMemoryFrontmatter(t *testing.T) {
 		{"---\ndescription: a\ntype: b\n---\nx", "a", "b"},
 		{"\xef\xbb\xbf---\r\ndescription: 'a: b'\r\n---\r\n", "a: b", ""}, // after a byte-order mark
 		{"---\nmetadata:\n  type: project\ndescription: d\n---", "d", "project"},
+		{"---\ntype: a\nmetadata:\n  type: b\n---", "", "a"}, // a top-level type beats metadata's, above it
+		{"---\nmetadata:\n  type: b\ntype: a\n---", "", "a"}, // or below it
 		{"---\ndescription: never closed\n", "", ""},
 		{"text\n---\ndescription: not at the top\n---", "", ""},
 		{"", "", ""},
