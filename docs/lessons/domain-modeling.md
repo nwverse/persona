@@ -50,3 +50,8 @@ traps the compiler does not stop, each with what to write instead.
   equivalence for both default forms, including historical rows; keep extra scope metadata in the opt-in combined
   projection. Reuse the existing tree builder and generated count record for additive space projections, so the
   Assistant root package shrinks rather than growing a parallel state implementation (#31889).
+
+- **An upstream root breach still fails the absolute guard.** Matching the merge base is not enough when that base
+  already exceeds the fixed source/file limit. Move unchanged pure rendering and track-policy helpers into their
+  existing components, consolidate tests into an existing file, and share fixtures across test shards. Never add an
+  allowance or raise a baseline to make the inherited failure disappear (#31908).
