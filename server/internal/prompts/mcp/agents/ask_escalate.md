@@ -49,7 +49,8 @@ Hand routed cards to the owner only for owner-only decisions (secrets, spending,
     },
     "why_owner": {
       "type": "string",
-      "enum": ["irreversible", "visible_to_others", "priority", "acceptance", "only_owner_knows"]
+      "enum": ["irreversible", "visible_to_others", "priority", "acceptance", "only_owner_knows"],
+      "description": "with push grading, irreversible, visible_to_others and only_owner_knows push; others wait in Needs you"
     },
     "p0": {
       "type": "boolean",
