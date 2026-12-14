@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -38,7 +39,9 @@ func TestSupervisorRoutes(t *testing.T) {
 		{MachineID: "node-a", SessionID: "lead-space-1", Space: "space-alpha"},
 		{MachineID: "node-a", SessionID: "side-1", Space: "space-alpha"},
 	}))
-	service := assistant.New(assistant.Options{Hub: newDispatchSpyHub(), Store: func() assistant.Store { return store }, Logf: t.Logf})
+	hub := newDispatchSpyHub()
+	hub.sessions = append(hub.sessions, proto.Session{MachineID: "node-a", SessionID: "side-1", Assistant: true, Space: "space-alpha", Status: proto.StatusIdle})
+	service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Logf: t.Logf})
 	const path = "/api/v1/assistant/spaces/space-alpha/supervisor"
 	const tracks = "/api/v1/assistant/tracks"
 	const assign = `{"conversation_id":"side-1"}`
@@ -119,4 +122,12 @@ func TestSupervisorRoutes(t *testing.T) {
 	if body = request("GET", tracks, "", 200); strings.Contains(body, `"supervisor":`) {
 		t.Fatal(body)
 	}
+	t.Run("USM10Delete", func(t *testing.T) {
+		request("PUT", path, assign, 200)
+		request("DELETE", "/api/v1/assistant/conversations/side-1", `{"machine_id":"node-a"}`, 200)
+		if got := findTrack(t, service, "space-alpha"); got.Supervisor != nil {
+			t.Fatal(got.Supervisor)
+		}
+		request("PUT", path, assign, 409)
+	})
 }

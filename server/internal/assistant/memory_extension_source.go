@@ -228,7 +228,12 @@ func (s *Service) withStandingMemory(ctx context.Context, machine, session, snap
 }
 
 func (s *Service) withStandingMemoryWith(ctx context.Context, machine, session, snapshot string, dedup *memrecall.TurnDedup) string {
-	return appendSnapshotSection(snapshot, s.standingMemorySectionWith(ctx, machine, session, dedup))
+	snapshot = appendSnapshotSection(snapshot, s.standingMemorySectionWith(ctx, machine, session, dedup))
+	// Space contexts return before the direction snapshot adds its rulebooks.
+	if seat, _ := s.activeSupervisor(ctx, session); seat.IsSpace() {
+		snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
+	}
+	return snapshot
 }
 
 // agentStartMemory is the memory block for an Agent started outside a plan: general query-selected entries on the owner's computer, never sensitive ones.

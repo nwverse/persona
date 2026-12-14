@@ -41,7 +41,7 @@ func (s *Service) leaderRulebooksSectionWith(ctx context.Context, machine, sessi
 		return ""
 	}
 	project := ""
-	if d, ok, _ := s.directionSnapshot(ctx, session); ok {
+	if d, ok, _ := s.directionSnapshot(ctx, session); ok && d.EndedAt == nil {
 		project = d.Project
 	}
 	personal := s.ownersPersonal(ctx, machine, session)

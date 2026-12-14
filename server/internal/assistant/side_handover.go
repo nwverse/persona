@@ -332,9 +332,6 @@ func (s *Service) handOverReview(ctx context.Context, t Todo, side, to string, n
 		}
 	}
 	detail := fmt.Sprintf("派出它的对话过了 %d 分钟没验收，转给你验收", int(waited.Minutes())) // i18n-ignore: the supervision message is the assistant's prompt
-	if reason == "ended" {
-		detail = i18n.T(s.lang(ctx), "assistant-supervisors.ended", i18n.Args{"title": t.Title})
-	}
 	s.signalHandedOverReview(t.ID, to, reviewKey(&v), detail)
 }
 

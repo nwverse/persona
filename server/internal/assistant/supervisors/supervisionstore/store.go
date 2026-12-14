@@ -3,7 +3,6 @@ package supervisionstore
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -231,7 +230,7 @@ func (d Directory) ReconcileSpaces(ctx context.Context) error {
 
 const invalidSpaceSeat = `NOT EXISTS(SELECT FROM assistant_conversation_spaces c WHERE c.session_id=s.conversation_id AND c.space=s.space_slug)
  OR EXISTS(SELECT FROM settings WHERE key='assistant.archived' AND nullif(value->s.conversation_id,'null'::jsonb) IS NOT NULL)
- OR EXISTS(SELECT FROM settings st CROSS JOIN LATERAL jsonb_each(st.value) e WHERE st.key=$1 AND e.value->>'session_id'=s.conversation_id)`
+ OR EXISTS(SELECT FROM jsonb_each((SELECT value FROM settings WHERE key=$1)) e WHERE e.value->>'session_id'=s.conversation_id)`
 
 // EndSpaceConversation cannot revoke a direction that has since claimed the same ID.
 func (d Directory) EndSpaceConversation(ctx context.Context, id, reason string) error {
@@ -252,13 +251,8 @@ func (d Directory) endSupervisor(ctx context.Context, id, reason string, spaceOn
 		if err := lockProjection(ctx, tx); err != nil {
 			return err
 		}
-		query := `UPDATE assistant_supervisors s SET ended_at=now(),updated_at=now(),end_reason=$2 WHERE conversation_id=$1 AND ended_at IS NULL`
-		args := []any{id, reason}
-		if spaceOnly {
-			query += " AND scope='space' AND (" + strings.ReplaceAll(invalidSpaceSeat, "$1", "$3") + ")"
-			args = append(args, db.ConversationDeletionsKey)
-		}
-		tag, err := tx.Exec(ctx, query, args...)
+		tag, err := tx.Exec(ctx, `UPDATE assistant_supervisors s SET ended_at=now(),updated_at=now(),end_reason=$3
+ WHERE conversation_id=$2 AND ended_at IS NULL AND (NOT $4::boolean OR (scope='space' AND (`+invalidSpaceSeat+`)))`, db.ConversationDeletionsKey, id, reason, spaceOnly)
 		ended = tag.RowsAffected() > 0
 		return err
 	})
