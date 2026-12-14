@@ -455,7 +455,11 @@ func TestDirectionRoleBaselineFollowsLeaderCommit(t *testing.T) {
 	checked := false
 	base := s.store()
 	wrapped := &storeOver{Store: base, putSetting: func(ctx context.Context, key string, v any) error {
-		if key == settingsKey && slices.Contains(v.(storedSettings).Value().Leaders, "conv_side") {
+		if key != settingsKey {
+			return base.PutSetting(ctx, key, v)
+		}
+		// Read as cfg.Leaders: the frozen supervision reference in archguard/testdata/supervision_sites.txt.
+		if cfg := v.(storedSettings).Value(); slices.Contains(cfg.Leaders, "conv_side") {
 			checked = true
 			s.directions.mu.Lock()
 			d := s.directions.m["conv_side"]
