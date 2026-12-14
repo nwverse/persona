@@ -1396,7 +1396,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	s.clearBacklogHintForTask(self, t.ID)
 	displayMax := maxTotalReworkRounds
-	if isStalledReworkKind(a.ReworkKind) && v.Round <= reworkCap {
+	if reworkescalation.IsStalledKind(a.ReworkKind) && v.Round <= reworkCap {
 		displayMax = reworkCap
 	}
 	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: reworkChecks(checks), Note: note})
