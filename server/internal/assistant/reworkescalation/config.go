@@ -1,6 +1,7 @@
 package reworkescalation
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -127,4 +128,24 @@ func validKind(k string) bool {
 	default:
 		return false
 	}
+}
+
+// SettingStore is the narrow read the config needs; platform.Store satisfies it.
+type SettingStore interface {
+	Setting(ctx context.Context, key string, out any) (bool, error)
+}
+
+// Load reads and validates the stored document. A missing document or a nil store yields the off default; a
+// corrupt document is returned as an error so the caller fails closed (no escalation) rather than guessing.
+func Load(ctx context.Context, st SettingStore) (Config, error) {
+	cfg := DefaultConfig()
+	if st == nil {
+		return cfg, nil
+	}
+	var raw json.RawMessage
+	found, err := st.Setting(ctx, SettingKey, &raw)
+	if err != nil || !found {
+		return cfg, err
+	}
+	return Parse(raw)
 }

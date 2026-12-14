@@ -1,6 +1,7 @@
 package reworkescalation
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 )
@@ -68,5 +69,32 @@ func TestParseRejectsBadValues(t *testing.T) {
 		if _, err := Parse(json.RawMessage(b)); err == nil {
 			t.Errorf("expected error for %s", b)
 		}
+	}
+}
+
+type memSettingStore struct {
+	raw   json.RawMessage
+	found bool
+}
+
+func (m memSettingStore) Setting(_ context.Context, _ string, out any) (bool, error) {
+	if !m.found {
+		return false, nil
+	}
+	*out.(*json.RawMessage) = m.raw
+	return true, nil
+}
+
+func TestLoadMissingAndCorrupt(t *testing.T) {
+	cfg, err := Load(context.Background(), memSettingStore{})
+	if err != nil || cfg.Enabled() {
+		t.Fatalf("missing store: cfg=%+v err=%v", cfg, err)
+	}
+	if _, err := Load(context.Background(), memSettingStore{found: true, raw: json.RawMessage(`{bad`)}); err == nil {
+		t.Fatal("corrupt document must fail closed with an error")
+	}
+	cfg, err = Load(context.Background(), memSettingStore{found: true, raw: json.RawMessage(`{"enabled":true,"ladders":{"dev":["next"]}}`)})
+	if err != nil || !cfg.Enabled() || cfg.Ladder("dev")[0] != "next" {
+		t.Fatalf("valid load: %+v err=%v", cfg, err)
 	}
 }
