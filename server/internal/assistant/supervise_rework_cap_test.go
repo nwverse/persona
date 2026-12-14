@@ -159,7 +159,6 @@ func TestTaskReviewExternalInputAndSubstantiveNewReset(t *testing.T) {
 		t.Fatalf("expected stalled refusal at stalled=2, got %v", err)
 	}
 
-	// external_input is still allowed at stalled==2; wording is pinned in reworkescalation/reply_test.go.
 	res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkExternalInput, "note": "upstream merge conflict"})
 	if !strings.Contains(res, reworkExternalInput) {
 		t.Fatalf("external_input at stalled=2 reply: %q", res)
