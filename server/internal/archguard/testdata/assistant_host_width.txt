@@ -28,6 +28,7 @@ autofresh             18   # embeds platform.Base
 externalsources       18   # embeds platform.Base, platform.Request
 urgentcall            17   # embeds platform.Base, platform.Routes
 sessionreview         16   # embeds platform.Base, platform.Routes
+machinehandoff        16   # embeds nothing
 availability          15   # embeds platform.Base, platform.Routes, platform.SessionLookup
 captures              15   # embeds platform.Routes
 fleetlive             15   # embeds platform.Base
@@ -59,6 +60,7 @@ missingreply          7    # embeds platform.Base, platform.SessionLookup
 spaceborrow           7    # embeds nothing
 spacereview           7    # embeds nothing
 skillimport           7    # embeds platform.Base
+attentionmode         6    # embeds platform.Routes
 northstar             6    # embeds platform.Base, platform.Routes
 notifylog             6    # embeds platform.Base, platform.Routes
 ownerstyle            6    # embeds platform.Base, platform.Routes

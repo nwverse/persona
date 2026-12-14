@@ -20,24 +20,34 @@ n=0 failed=""; for f in $(find scripts -name 'test_*.py' -not -path '*/node_modu
 
 **Core UI Governance** runs on every PR, independently of full CI. Maintainers can also dispatch
 `.github/workflows/ui-governance.yml` with an open PR number. A depth-two checkout contains the synthetic merge and its
-parents. The job reads the merge tree as data and loads `scripts/ci/changed_ratchets.py` and its imports from the base
-parent only. It checks the event's base and head against those parents and does not build Go or web code.
-For the equivalent local check, run `python3 -I -B scripts/ci/changed_ratchets.py --ui-only --base <base> --head <head>`
-from a trusted checkout. Unrelated paths need no placement scan. Migrated hosts cannot gain raw actions. Web Core
-production sources, including pending and new hosts, cannot add or reassign `ui-placement-ok:` comments. The frozen
-inventory uses control signatures and counts, not line numbers. Remove obsolete comments and run the placement guard
-with `--update` to retire allowances. Registry mismatches and legacy defaults cannot grow.
+parents. The job verifies both parents against the PR event. With `blob:none` and non-cone sparse checkout of
+`/scripts/ci/`, it archives the base parent's guards and reads the merge as Git objects. No client or Go build runs.
+The merge hook runs the same gate as part of the full changed ratchets; `pr_watch_verify.py` uses `--ui-only` in
+`semantic_only`. From a trusted checkout containing both commits, reproduce it with:
 
-The gate compares the public Go recommendation with client registrations and declared fallbacks separately for
-compact and regular Web, iOS, Android and HarmonyOS, plus regular macOS. The incremental check compares the base
-and merge projections after applying global, size and device overrides. New optional entries and newly supported
-scopes must start `hidden`. Moving from `hidden` to `more` or `pinned`, or from `more` to `pinned`, fails even if
-both sides agree. Existing recommendations can stay as they are. Optional entries can lose exposure, but protected
-entries cannot be removed or weakened. The Go projection golden checks the Python reader in tests, not at PR runtime.
+```sh
+python3 -I -B scripts/ci/changed_ratchets.py --ui-only --base origin/main --head HEAD
+```
+
+The [five incremental checks](../architecture/core-ui-governance.md#incremental-enforcement) cover Web Core
+exemption fingerprints and migrated raw actions; placement parity and hidden defaults across nine device scopes;
+the 495 top-level IDs and Core Web page, Settings category and Labs declarations; Web header mounts and caller
+actions; and Apple, Android and HarmonyOS host controls. Existing debt is not credit for another entry. Register new
+optional entries as `hidden` in each supported scope. Moving from `hidden` to `more` or `pinned`, or from `more` to
+`pinned`, fails even if client and server agree. Preserve protected defaults. For changes to existing entries, keep
+their identities and bindings, and follow the [maintenance steps](../architecture/core-ui-governance.md#maintaining-a-change).
+
+Only the Web header, its placement inputs, local children and action suppliers need Node.js. CI sets
+`PERSONA_UI_FETCH_TYPESCRIPT=1` so the trusted guard downloads just TypeScript at the base `web/package-lock.json`
+version, verifies the tarball's SHA-512 integrity and extracts only the compiler to a temporary directory. It never
+runs npm, lifecycle scripts or candidate code. Locally, the guard uses the trusted checkout's `web/node_modules/typescript`
+and checks its version. If needed, run `npm ci --ignore-scripts` in that trusted `web/` directory or point
+`PERSONA_UI_TYPESCRIPT` at the absolute path of a trusted `lib/typescript.js`. Native-only and unrelated changes
+neither start Node nor download dependencies. Native checks read only affected builders and placement definitions.
 
 Guard edits are named in the log, must preserve the guard files, and trigger parity under the trusted rules. Python edits
-are syntax-checked, not executed. Exit 1 means a new violation; exit 2 means verification was impossible. Resolve the
-conflict or restore the missing inputs and retry. Neither result is approval.
+are syntax-checked, not executed. Exit 1 means a violation; exit 2 means verification was impossible. Resolve merge
+conflicts, restore missing tools or inputs, or fix invalid host syntax and retry. Neither result is approval.
 
 Before merging a PR, run the relevant
 commands in `docs/operations/development-workflow.md` ("Build and verify") locally, inspect required screenshots and run `scripts/privacy_check.py`. The `CI required` check is
@@ -2301,7 +2311,7 @@ TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port> TEST_RUNNER_PERSONA_SHOTS=<
 - Covered: the Today section's switch mirroring the watch and today's day listed once, paused by a call, the consent sheet before the first start (Not Now, the switch asking first, Agree), Erase Last 10 Minutes reaching the hub as an erased gap, the recap ready (a time chip opening the transcript at its line), being written and failed with Retry, the largest text size, a page without all-day recording unchanged, and a hub without the flag. Screenshots go to `TEST_RUNNER_PERSONA_SHOTS` as `allday-<appearance>-<name>.png`; run once per appearance (switch it with `simctl ui`).
 - The watch's side has no UI test: screenshot it with the watch arguments in the End-to-end table's Watch row. `RecordingDayStreamTests` (unit tests) runs the watch-to-phone stream in process.
 
-## SSH tunnels (`apple/Packages/PersonaSSH`, [network.md](network.md#经-ssh-隧道连-hub直连不通时的后备))
+## SSH tunnels (`apple/Packages/PersonaSSH`, [network.md](network.md#connecting-to-hub-through-ssh-fallback-when-direct-access-fails))
 
 **Package tests** (real sshd + mock hub, no root, no local SSH-config changes):
 
@@ -2683,7 +2693,9 @@ hosting controller for compatible desktop composers (`LayoutIsland`, `DesignSyst
 iOS shell and regular-width card inputs retain their original tree: single-line→key-bar card, separate hosting controller makes long-text accessibility snapshots hang, so this isolation optimization does not apply.
 `ComposerGrowTests` verifies multiline growth, above keyboard, shrink to one line, compact and regular-width iOS navigation.
 
-### 全页面性能 UI 测试（#5730）
+<a id="全页面性能-ui-测试5730"></a>
+
+### Performance UI tests for every page (the previous tracker's #5730)
 
 `./scripts/app/perf-test.sh [launch|agents|assistant|composer|inbox|settings|machines|sidebar …]` runs with an optimized Debug build, an independent mock per suite and a shared simulator lock. Point `PERF_SIM` at an existing dedicated simulator; `PERF_ONLY=PerfMachinesTests/testMachineDetailScroll` runs a single case; use `PERF_SKIP_BUILD=1` only after confirming DerivedData matches the current source. Both compilation and execution go through `xcode-slot`; the script refuses to overwrite an existing output directory.
 
