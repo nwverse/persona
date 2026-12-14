@@ -27,6 +27,8 @@ function mount(p: WorkProps, g = group(true)) {
   act(() => root.render(<WorkGroup g={g} p={p} />));
   return {
     text: () => host.textContent ?? "",
+    // the steps done and the time: "narrow" while they give way to the retry in a narrow column (turn-capsule.css)
+    yields: () => host.querySelector('[data-slot="meta"]')?.getAttribute("data-yield") ?? null,
     rerender: (next: WorkGroupNode) => act(() => root.render(<WorkGroup g={next} p={p} />)),
     done: () => {
       act(() => root.unmount());
@@ -40,14 +42,17 @@ describe("a Persona conversation's live capsule during a model retry (#30411)", 
     const view = mount({ ...props, lineStyle: "assistant" });
     try {
       expect(view.text()).toContain("正在回复…");
+      expect(view.yields()).toBeNull();
       act(() => receiveLive({ machine_id: "m", session_id: "s", live: { verb: "Generating", ...retry } }));
       expect(view.text()).toContain("正在重试（第 1 次）· 和模型服务的连接断了…");
       expect(view.text()).not.toContain("正在回复…");
       expect(view.text()).not.toContain("EOF");
+      expect(view.yields()).toBe("narrow");
       // Output again: the runtime's next line has no retry.
       act(() => receiveLive({ machine_id: "m", session_id: "s", live: { verb: "Generating", tokens_down: 40 } }));
       expect(view.text()).toContain("正在回复…");
       expect(view.text()).not.toContain("重试");
+      expect(view.yields()).toBeNull();
     } finally {
       view.done();
     }
@@ -60,6 +65,7 @@ describe("a Persona conversation's live capsule during a model retry (#30411)", 
     try {
       expect(agents.text()).toContain("正在回复…");
       expect(agents.text()).not.toContain("重试");
+      expect(agents.yields()).toBeNull();
       expect(other.text()).toContain("正在回复…");
       expect(other.text()).not.toContain("重试");
     } finally {

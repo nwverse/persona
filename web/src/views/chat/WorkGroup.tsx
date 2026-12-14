@@ -192,7 +192,8 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
   const thinkingOnlyHeading = thinkingOnly ? thinkingOnlyTitle() : "";
   // In a Persona conversation the dock bar is hidden, so a model retry shows here instead of "Replying…" (#30411).
   const liveRetry = useSessionLiveRetry(p.mid, p.sid, topLiveCapsule && style === "assistant");
-  const liveHeading = (liveRetry && retryWords(liveRetry)) || p.liveLabel;
+  const retryHeading = liveRetry ? retryWords(liveRetry) : null;
+  const liveHeading = retryHeading || p.liveLabel;
   const heading = p.nested && actions?.text ? actions.text : topLiveCapsule && liveHeading ? liveHeading : thinkingOnlyHeading || groupTitle(g);
   const [loading, setLoading] = useState(false);
   // a fetch that failed (the hub restarting, the network): the group says so, and "Retry" runs it again
@@ -287,6 +288,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
           liveGroup={g}
           meta={loading ? <Spinner size={11} /> : undefined}
           metaDivider
+          metaYields={Boolean(retryHeading)}
           disclosure={disclosure || chevron}
           opens={opens}
           open={open}
