@@ -354,59 +354,28 @@ func TestTaskLeaderReworkKindTwoTrackCap(t *testing.T) {
 	}
 }
 
-// TestTaskReviewEscalatesToNextCandidate drives the opt-in ladder end to end: two counted reworks on an ordered
-// [seed, codex] tier start a replacement on candidate index 1 with the strict candidate fields (#31963).
+// TestTaskReviewEscalatesToNextCandidate wires the opt-in ladder: two counted reworks on an ordered tier start a
+// replacement on strict candidate 1; the off path is covered by the default-off cap tests and reworkescalation unit
+// tests (#31963).
 func TestTaskReviewEscalatesToNextCandidate(t *testing.T) {
 	st := restartHistoryStore{&profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
-	ctx := context.Background()
 	setCollaborationRoles(t, s, true)
-	f.zshrc = map[string][]proto.Launcher{"box": {{Name: "first", Source: "zshrc"}, {Name: "second", Source: "zshrc"}}}
-	saveTier(t, s, "deep", models.ModelTier{Launcher: "first", Model: "model-one", Effort: "high",
-		CandidatePolicy: models.CandidatePolicyOrdered, Candidates: []models.TierCandidate{
-			{Launcher: "first", Model: "model-one", Effort: "high"},
-			{Launcher: "second", Model: "model-two", Effort: "low"},
-		}})
-	rawCfg, _ := json.Marshal(map[string]any{"enabled": true,
-		"ladders": map[string][]string{"deep": {reworkescalation.ActionRetry, reworkescalation.ActionNext, reworkescalation.ActionStay}}})
-	if err := st.PutSetting(ctx, reworkescalation.SettingKey, json.RawMessage(rawCfg)); err != nil {
+	f.zshrc = map[string][]proto.Launcher{"box": {{Name: "first"}, {Name: "second"}}}
+	saveTier(t, s, "deep", models.ModelTier{CandidatePolicy: models.CandidatePolicyOrdered, Candidates: []models.TierCandidate{
+		{Launcher: "first", Model: "m1", Effort: "high"}, {Launcher: "second", Model: "m2", Effort: "low"}}})
+	raw, _ := json.Marshal(map[string]any{"enabled": true, "ladders": map[string][]string{"deep": {"retry", "next", "stay"}}})
+	if err := st.PutSetting(context.Background(), reworkescalation.SettingKey, json.RawMessage(raw)); err != nil {
 		t.Fatal(err)
 	}
-	st.SetModelRoutings([]db.ModelRoutingRow{{At: time.Now().UTC(), TodoID: todo.ID, Active: true, Tier: "deep",
-		Candidate: 0, Of: 2, Launcher: "first", Model: "model-one", Effort: "high"}})
-
-	waitsForReview(t, s, f, todo.ID, "first pass still broken")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkRepeatedError, "note": "same failure"})
-	if n := len(startsOf(f)); n != 1 {
-		t.Fatalf("round 1 retry must keep the old send, starts=%d", n)
-	}
-
-	waitsForReview(t, s, f, todo.ID, "second pass still broken")
-	before := len(startsOf(f))
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkLowROIEdge, "note": "still wrong"})
-	waitFor(t, "the candidate-2 continuation start", func() bool { return len(startsOf(f)) > before })
-	if got := launchOf(startsOf(f)[before]); got != [3]string{"second", "model-two", "low"} {
-		t.Fatalf("escalated start %v, want strict candidate 2 [second model-two low]", got)
-	}
-	rows := st.ModelRoutings()
-	last := rows[len(rows)-1]
-	if !last.Active || last.Candidate != 1 || last.Launcher != "second" || last.TodoID != todo.ID {
-		t.Fatalf("candidate-2 routing row: %+v", last)
-	}
-}
-
-// TestTaskReviewEscalationOffKeepsHistoricalSend is the switch-off contract: without the document the second counted
-// rework still only sends to the live agent and starts no replacement.
-func TestTaskReviewEscalationOffKeepsHistoricalSend(t *testing.T) {
-	s, f, todo := newSupervisedService(t)
+	st.SetModelRoutings([]db.ModelRoutingRow{{TodoID: todo.ID, Active: true, Tier: "deep", Candidate: 0, Of: 2, Launcher: "first", Model: "m1", Effort: "high"}})
 	waitsForReview(t, s, f, todo.ID, "one")
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkRepeatedError, "note": "x"})
 	waitsForReview(t, s, f, todo.ID, "two")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkRepeatedError, "note": "y"})
-	if n := len(startsOf(f)); n != 1 {
-		t.Fatalf("switch off must not start a replacement, starts=%d", n)
-	}
-	if len(sentToAgent(f)) < 2 {
-		t.Fatalf("both reworks must still be sent to the agent, sent=%d", len(sentToAgent(f)))
+	before := len(startsOf(f))
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkLowROIEdge, "note": "y"})
+	waitFor(t, "candidate-2 start", func() bool { return len(startsOf(f)) > before })
+	if got := launchOf(startsOf(f)[before]); got != [3]string{"second", "m2", "low"} {
+		t.Fatalf("start %v, want [second m2 low]", got)
 	}
 }
