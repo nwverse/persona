@@ -156,8 +156,15 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	n.cx.publication.Lock()
 	defer n.cx.publication.Unlock()
 	var cards []proto.Interaction
+	skippable := map[string]bool{}
 	for _, c := range n.codexCardsNow(ctx, "") {
 		cards = append(cards, c.ix)
+		// A desktop history projection may have assigned the preceding item's time for display.
+		// A legacy projection has no proof of which time it used.
+		if c.ix.IsNativeCodexQuestion() && !c.ask.SyntheticAt &&
+			(c.desktop == nil || c.desktop.path != "" || c.ask.RecordedAppTime) {
+			skippable[c.ix.ID] = true
+		}
 	}
 	// The questions of Claude sessions outside Persona's terminals ride along: the hub keeps them as it keeps these
 	// (claudeoutside_ask.go). So do the commands waiting for input in agy panes (agyinput.go).
@@ -173,6 +180,7 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	n.cx.mu.Lock()
 	var list []proto.Interaction
 	var ids []string
+	var skipIDs []proto.CodexQuestionID
 	var occurrences []string
 	var outsideAsks map[string]string
 	for _, ix := range cards {
@@ -192,6 +200,10 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 		}
 		if ix.TerminalOnly {
 			occurrence += ":terminal"
+		}
+		if skippable[ix.ID] {
+			skipIDs = append(skipIDs, proto.CodexQuestionID(ix.ID))
+			occurrence += ":skippable"
 		}
 		occurrences = append(occurrences, occurrence)
 		if strings.HasPrefix(ix.ID, outsideAskPrefix) {
@@ -240,7 +252,9 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 		if list == nil {
 			list = []proto.Interaction{}
 		}
-		if err := n.peer.Notify("codex.interactions", map[string]any{"interactions": list, "native_evidence": true, "question_facts": facts}); err == nil {
+		if err := n.peer.Notify("codex.interactions", proto.CodexInteractions{
+			Interactions: list, NativeEvidence: true, Facts: facts, SkippableQuestions: skipIDs,
+		}); err == nil {
 			n.cx.mu.Lock()
 			n.cx.sentOccurrences = key
 			n.cx.lastNativePublish = now
@@ -543,6 +557,7 @@ func (c *codexCards) readAsks(id, path string, readNow bool) ([]transcript.Codex
 		}
 		c.askOccurrences[key] = occurrence
 		open[i].At = occurrence.at
+		open[i].SyntheticAt = true
 		t.asks.StampOpen(open[i].CallID, occurrence.at)
 		seen[key] = true
 	}
@@ -857,7 +872,9 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 		return n.cursorAnswer(ctx, session, id, createdAt, r) // an approval box in a Cursor pane (cursorask.go)
 	}
 	if r.Cancel {
-		return fmt.Errorf("question cancellation is unavailable for terminal-only questions")
+		// Skipping an async rollout card is a Persona action. There is no question-only
+		// cancellation through the rollout, terminal, or desktop reply transport.
+		return fmt.Errorf("question cancellation is unavailable through this Codex answer route")
 	}
 	if waitUntilIdle {
 		unlock, ok := n.typing.tryLock(session)

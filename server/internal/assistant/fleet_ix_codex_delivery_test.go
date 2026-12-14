@@ -53,6 +53,103 @@ func checkQueuedAnswers(t *testing.T, node *cardNode, wantInterrupts int) {
 	}
 }
 
+func TestSkipNativeCodexQuestionSurvivesRelisting(t *testing.T) {
+	ft, node := newCardFleet(t, true)
+	s := ft.s
+	ix := proto.Interaction{
+		ID: "cxq_skip", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex", CanQueueAnswer: true,
+		ToolName: "request_user_input_async", ToolUseID: "call_example", NativeQuestionIndices: []int{0, 1},
+		Questions: []proto.Question{{Question: "Color?"}, {Question: "Size?"}}, CreatedAt: time.Now().UTC(),
+	}
+	list := func(service *Service, item proto.Interaction, skippable bool) {
+		t.Helper()
+		sync := proto.CodexInteractions{Interactions: []proto.Interaction{item}, NativeEvidence: true}
+		if skippable {
+			sync.SkippableQuestions = []proto.CodexQuestionID{proto.CodexQuestionID(item.ID)}
+		}
+		raw, err := json.Marshal(sync)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.syncCodexInteractions("mac", raw)
+	}
+	list(s, ix, false)
+	if pending, _ := s.pendingIx(ix.ID); pending.CanCancel {
+		t.Fatal("an older node's card acquired Skip without a stable occurrence")
+	}
+	list(s, ix, true)
+	if cards := s.pendingInteractions(); len(cards) != 1 || !cards[0].CanCancel {
+		t.Fatalf("stable native question did not gain Skip: %+v", cards)
+	}
+	previous := ix
+	previous.ID, previous.NativeQuestionIndices, previous.Questions = "cxq_previous", []int{0}, ix.Questions[:1]
+	list(s, previous, true)
+	list(s, ix, true)
+	if _, ok := s.pendingIx(previous.ID); !ok {
+		t.Fatal("fixture did not retain the older shape of the same call")
+	}
+	cancel := proto.Resolution{Cancel: true}
+	mixed := proto.Resolution{Cancel: true, Answers: map[string]string{"Color?": "Green"}}
+	if err := s.resolveAnswer(t.Context(), ix.ID, mixed, false, nil, nil); !errors.Is(err, errInvalidQuestionCancel) {
+		t.Fatalf("mixed cancellation = %v", err)
+	}
+	injected := errors.New("could not save skip")
+	s.setStore(func() Store {
+		return &fleetOver{fleetMem: ft.st, finishOccurrence: func(context.Context, proto.Interaction, string, *proto.Resolution) (bool, bool, error) {
+			return false, false, injected
+		}}
+	})
+	if err := s.resolveAnswer(t.Context(), ix.ID, cancel, false, nil, nil); !errors.Is(err, injected) {
+		t.Fatalf("failed cancellation = %v", err)
+	}
+	if _, ok := s.pendingIx(ix.ID); !ok {
+		t.Fatal("a failed write removed the pending question")
+	}
+	s.setStore(func() Store { return ft.st })
+	h := s.fleetHandler(http.NotFoundHandler())
+	post := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/v1/interactions/"+ix.ID+"/resolve", strings.NewReader(`{"cancel":true}`))
+		req.Header.Set("X-Persona-Interaction-Created-At", ix.CreatedAt.Format(time.RFC3339Nano))
+		result := httptest.NewRecorder()
+		h.ServeHTTP(result, req)
+		return result
+	}
+	if got := post(); got.Code != http.StatusOK {
+		t.Fatalf("skip request: %d %s", got.Code, got.Body.String())
+	}
+	if got := post(); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"already":true`) {
+		t.Fatalf("retry: %d %s", got.Code, got.Body.String())
+	}
+	node.mu.Lock()
+	calls := len(node.answers)
+	node.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("skip sent %d answers to the node", calls)
+	}
+	status, kept, err := ft.st.InteractionOutcome(t.Context(), ix.ID)
+	if err != nil || status != "cancelled" || kept == nil || !kept.IsQuestionCancel() {
+		t.Fatalf("stored skip = %s %+v %v", status, kept, err)
+	}
+	list(s, ix, true)
+	if cards := s.pendingInteractions(); len(cards) != 0 {
+		t.Fatalf("the skipped question or its older shape is still pending: %+v", cards)
+	}
+	restarted, _ := newCardFleet(t, false)
+	restarted.s.setStore(func() Store { return ft.st })
+	list(restarted.s, ix, true)
+	remaining := ix
+	remaining.ID, remaining.NativeQuestionIndices, remaining.Questions = "cxq_remaining", []int{1}, ix.Questions[1:]
+	list(restarted.s, remaining, false)
+	if cards := restarted.s.pendingInteractions(); len(cards) != 0 {
+		t.Fatalf("restarted manager republished the skipped call: %+v", cards)
+	}
+	remaining.CreatedAt = ix.CreatedAt.Add(time.Second)
+	list(restarted.s, remaining, true)
+	if cards := restarted.s.pendingInteractions(); len(cards) != 1 || cards[0].ID != remaining.ID {
+		t.Fatalf("a new occurrence was suppressed: %+v", cards)
+	}
+}
+
 func TestTerminalCodexAnswerQueue(t *testing.T) {
 	for _, finish := range []string{"confirmed", "session ended", "unconfirmed", "interrupt"} {
 		t.Run(finish, func(t *testing.T) {

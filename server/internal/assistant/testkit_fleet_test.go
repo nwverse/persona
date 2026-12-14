@@ -3082,6 +3082,21 @@ func (m *fleetMem) InteractionRecord(_ context.Context, id string) (*db.Interact
 	return nil, nil
 }
 
+func (m *fleetMem) SkippedCodexQuestion(_ context.Context, ix proto.Interaction) (bool, error) {
+	m.fmu.Lock()
+	defer m.fmu.Unlock()
+	for _, row := range m.recs {
+		other := row.Interaction
+		if other.IsNativeCodexQuestion() && other.MachineID == ix.MachineID && other.SessionID == ix.SessionID &&
+			other.ToolUseID == ix.ToolUseID && other.CreatedAt.Equal(ix.CreatedAt) {
+			if r := m.res[other.ID]; m.status[other.ID] == "cancelled" && r != nil && r.IsQuestionCancel() {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // delegateFleet is a manager with agents.delegate on and one agent session on "mac", whose assistant.delegate decides
 // with decide; calls counts how often it was asked.
 type delegateFleet struct {

@@ -38,7 +38,7 @@ import (
 
 // codexAppHistoryVersion changes when already-written JSONL no longer matches what the converter produces. A mark
 // without it is a legacy cache and is rebuilt once, even when the App database has not changed.
-const codexAppHistoryVersion = 4
+const codexAppHistoryVersion = 5
 
 // codexAppHistoryWait bounds one read of the history database; a long chat's turns stream in well under it.
 const codexAppHistoryWait = 30 * time.Second
@@ -417,7 +417,8 @@ func writeCodexAppHistory(ctx context.Context, db string, t codexAppThread, path
 		row, err := r.ReadBytes('\n')
 		if parts := strings.SplitN(strings.TrimSuffix(string(row), "\n"), "\x1f", 8); len(parts) == 8 {
 			ordinal, _ := strconv.ParseInt(parts[0], 10, 64)
-			if ms, _ := strconv.ParseInt(parts[5], 10, 64); ms > 0 {
+			ms, _ := strconv.ParseInt(parts[5], 10, 64)
+			if ms > 0 {
 				at = time.UnixMilli(ms)
 			}
 			if cur == nil || cur.ordinal != ordinal {
@@ -436,6 +437,9 @@ func writeCodexAppHistory(ctx context.Context, db string, t codexAppThread, path
 			}
 			cur.last = at
 			if item := codexRolloutItem(parts[6], []byte(parts[7])); item != nil && !cur.done {
+				if ms > 0 && item["type"] == "AgentMessage" && item["delivery"] == "async" {
+					item["timestamp_recorded"] = true
+				}
 				if cur.final {
 					line(at, "event_msg", map[string]any{"type": "item_completed", "item": item})
 				} else {

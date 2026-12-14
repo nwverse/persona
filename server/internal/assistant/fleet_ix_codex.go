@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
@@ -18,16 +19,36 @@ var (
 
 const codexAnnouncedFor = 24 * time.Hour
 
+type skippedCodexQuestionStore interface {
+	SkippedCodexQuestion(context.Context, proto.Interaction) (bool, error)
+}
+
+func checkSkippedCodexQuestion(ctx context.Context, store Store, ix proto.Interaction) (bool, error) {
+	st, ok := store.(skippedCodexQuestionStore)
+	if !ok {
+		return false, nil
+	}
+	ctx, done := context.WithTimeout(ctx, historyTimeout)
+	defer done()
+	return st.SkippedCodexQuestion(ctx, ix)
+}
+
 func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) {
 	p, ok := codexq.ParseSyncPayload(params)
 	if !ok {
 		return
 	}
+	store := s.store()
+	_, canStoreSkip := store.(skippedCodexQuestionStore)
 	lang := s.commandInputLang(p.Interactions)
 	listed := codexq.BuildListed(machine, p.Interactions, reservedCard,
 		func(ix proto.Interaction) { s.logf("[%s] codex card %s: %v", machine, ix.ID, errReservedCard) },
 		func(ix proto.Interaction, input bool) proto.Interaction {
 			ix = screencard.CleanTitle(ix)
+			if ix.IsNativeCodexQuestion() {
+				ix.CanCancel = canStoreSkip && p.NativeEvidence && !ix.CreatedAt.IsZero() &&
+					slices.Contains(p.SkippableQuestions, proto.CodexQuestionID(ix.ID))
+			}
 			if input {
 				ix = commandInputCard(lang, ix)
 			}
@@ -43,7 +64,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		})
 	s.fleet.mu.Lock()
 	m := s.ixMapLocked()
-	loadRec := codexq.RecordLoader(s.store(), s.runCtx, historyTimeout)
+	loadRec := codexq.RecordLoader(store, s.runCtx, historyTimeout)
 	recs := codexq.ResolveCollisions(machine, listed, func(id string) (string, bool) {
 		if pd := m[id]; pd != nil {
 			return pd.ix.MachineID, true
@@ -51,7 +72,13 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		return "", false
 	}, loadRec)
 	existing := make([]codexq.ExistingCard, 0, len(m))
+	var changed []*pending
 	for id, pd := range m {
+		if next, ok := listed[id]; ok && pd.codex && pd.ix.IsNativeCodexQuestion() &&
+			sameDurableApprovalOccurrence(pd.ix, next) && pd.nativeCanSkip != next.CanCancel {
+			pd.nativeCanSkip = next.CanCancel
+			changed = append(changed, pd)
+		}
 		existing = append(existing, codexq.NewExistingCard(id, pd.ix, pd.codex, pd.answerIntent, pd.answerDelivery, pd.nativeSourceUnknown, pd.nativeTerminalOnly))
 	}
 	diff := codexq.ReconcileExisting(machine, p.NativeEvidence, p.Facts, existing, listed, sameDurableApprovalOccurrence)
@@ -59,7 +86,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 	diff.EachCompleted(func(id string, out codexq.Outcome) {
 		completed = append(completed, nativeQuestionOutcome{p: m[id], Outcome: out})
 	})
-	var changed, gone, screens []*pending
+	var gone, screens []*pending
 	diff.EachChanged(func(id string, sourceUnknown, terminalOnly, setTerminal bool) {
 		pd := m[id]
 		if setTerminal {
@@ -81,6 +108,16 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		intent, skip := codexq.RestoreIntent(recs[ix.ID], ix, sameDurableApprovalOccurrence)
 		if skip {
 			continue
+		}
+		if ix.IsNativeCodexQuestion() {
+			skipped, err := checkSkippedCodexQuestion(s.runCtx(), store, ix)
+			if err != nil {
+				s.logf("check skipped Codex call: %v", err)
+				continue
+			}
+			if skipped {
+				continue
+			}
 		}
 		pd := s.newCodexPending(machine, ix, intent)
 		for id, old := range m {
@@ -154,7 +191,7 @@ func (s *Service) newCodexPending(machine string, ix proto.Interaction, intent *
 
 func (s *Service) codexPending(machine string, ix proto.Interaction) *pending {
 	ix.AlwaysHonored, ix.ToolTitle, ix.ToolNameTitle, ix.NoHandBack = nil, "", "", false
-	p := &pending{ix: ix, codex: true}
+	p := &pending{ix: ix, codex: true, nativeCanSkip: ix.CanCancel}
 	p.local = func(answerCtx context.Context, r proto.Resolution) error {
 		return codexq.AnswerLocal(answerCtx, ix, r, codexAnswerTimeout, codexAskedAgain, codexCard{s, p, ix, machine})
 	}

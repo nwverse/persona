@@ -149,6 +149,36 @@ func statOf(t *testing.T, p string) os.FileInfo {
 	return st
 }
 
+func TestCodexAppHistoryDistinguishesRecordedAndInheritedQuestionTimes(t *testing.T) {
+	n := remoteTestNode(t)
+	home, project := n.codexHome(), t.TempDir()
+	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, "", project, "Example chat", time.Now(), 0))
+	ask := func(id string) [2]string {
+		return [2]string{"agentMessage", fmt.Sprintf(`{"id":%q,"text":"Choose a color","delivery":"async","questions":[{"title":"Choose a color","options":["Blue","Green"]}]}`, id)}
+	}
+	writeCodexHistory(t, home, []historyTurn{{thread: appChat, id: "example-turn", status: "completed", ordinal: 0,
+		items: [][2]string{ask("recorded"), ask("inherited")}}})
+	sqliteWrite(t, filepath.Join(home, "thread_history_1.sqlite"), "UPDATE thread_items SET created_at_ms = 0 WHERE rollout_ordinal = 1;")
+	id, _ := readChat(t, n, appChat)
+	src, _, ok := n.codexAppHistoryChat(id)
+	if !ok {
+		t.Fatal("missing desktop history source")
+	}
+	data, err := os.ReadFile(n.codexAppHistoryFile(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asks transcript.CodexAsks
+	for line := range strings.SplitSeq(string(data), "\n") {
+		asks.Feed([]byte(line))
+	}
+	open := asks.Open()
+	if len(open) != 2 || open[0].CallID != "recorded" || !open[0].RecordedAppTime ||
+		open[1].CallID != "inherited" || open[1].RecordedAppTime || !open[0].At.Equal(open[1].At) {
+		t.Fatalf("same display time lost its per-item provenance: %+v", open)
+	}
+}
+
 // The transcript of an App chat whose rollout is gone is its history in the App's database, written as a rollout: only
 // this chat's finished turns, in order, a failed one with its error, an interrupted one marked, one with no item kept; a
 // turn still running is left for later. The list writes nothing. Read again with no change, the file stays as it is; once

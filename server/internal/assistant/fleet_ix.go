@@ -71,6 +71,7 @@ type pending struct {
 	// answerDelivery is guarded by fleet.mu and projected onto copies of ix.
 	answerIntent                   *db.CodexQuestionIntent
 	nativeTerminalOnly             bool
+	nativeCanSkip                  bool
 	nativeSourceUnknown            bool
 	answerDelivery                 proto.AnswerDelivery
 	answerWaitReason               string
@@ -1704,7 +1705,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 			deny := false
 			r.Allow = &deny
 		}
-		if err := validateInteractionDecision(p.ix, r); err != nil {
+		if err := validateInteractionDecision(p.displayInteraction(), r); err != nil {
 			s.fleet.mu.Unlock()
 			return err
 		}
@@ -1779,6 +1780,22 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	if p != nil && p.local != nil && authorization != nil {
 		s.fleet.mu.Unlock()
 		return fmt.Errorf("standing authorizations require a hook-waited card")
+	}
+	if p != nil && p.codex && p.ix.IsNativeCodexQuestion() && r.Cancel {
+		olderCards, err := s.skipNativeCodexQuestionLocked(ctx, p, r, by)
+		s.fleet.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		expected.attribute()
+		for _, old := range olderCards {
+			if err := s.recordEndOccurrenceStrictBy(old.ix, "cancelled", db.EndedByCleared, nil); err != nil {
+				s.logf("retire older card for skipped Codex question: %v", err)
+			}
+			s.finished(old)
+		}
+		s.notifyCodexSettled(p, p.ix, "cancelled", by, &r)
+		return nil
 	}
 	if p != nil && p.local != nil {
 		p.stopReminderLocked()
@@ -2935,6 +2952,16 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 		)
 		if rec != nil && rec.Status == "pending" && sameDurableApprovalOccurrence(ix, rec.Interaction) {
 			if ix.IsNativeCodexQuestion() {
+				skipped, err := checkSkippedCodexQuestion(ctx, store, ix)
+				if err != nil || skipped {
+					s.fleet.mu.Unlock()
+					releaseAdmission()
+					if err != nil {
+						retry = append(retry, ix)
+						s.logf("check skipped restored Codex call: %v", err)
+					}
+					continue
+				}
 				p := s.codexPending(ix.MachineID, ix)
 				p.nativeTerminalOnly, p.ix.TerminalOnly = ix.TerminalOnly, false
 				p.nativeSourceUnknown = true
