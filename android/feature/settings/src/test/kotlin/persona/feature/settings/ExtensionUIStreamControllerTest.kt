@@ -8,6 +8,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.contracts.api.ExtensionViewAction
 import persona.core.contracts.generated.*
 import persona.core.contracts.stream.*
 
@@ -257,6 +258,31 @@ class ExtensionUIStreamControllerTest {
             """{"sections":[{"key":"health","items":[{"type":"chart","key":"week","kind":"bar","right_unit":"h","reference_lines":[{"value":8000}],"series":[{"points":[{"label":"Mon","value":9000}]}]}]}]}"""
         ).jsonObject
         assertThrows(IllegalArgumentException::class.java) { NativeStreamSchema.validate("UIStreamView", chartWithV17) }
+        controller.close()
+    }
+
+    @Test fun fieldDraftDrivesStreamVisibilityWithoutChangingTheTreeOrSubmitKey() = runTest {
+        val connection = Connection()
+        val controller = controller(connection)
+        val payload = """{"protocol":1,"session":"session-a","epoch":"epoch-a","version":1,"root_key":"root",
+          "view":{"model":{"type":"summary"},"sections":[{"key":"section","items":[
+            {"type":"field","key":"node","kind":"text","label":"Title","name":"title","bind":"type"},
+            {"type":"button","key":"copy","title":"Copy","action":{"id":"local","copy":{"text":"sample"}},
+             "visible":{"${'$'}expr":["eq",["get","type"],"details"]}}]}]}}"""
+        open(controller, connection, payload)
+        val session = controller.adapter.session
+        val tree = requireNotNull(session.state.value.tree)
+        val initial = nativeExtensionDisplay(session.state.value)
+        val section = initial.view!!.sections.single()
+        assertEquals(1, initial.visibleItems(section).size)
+        assertTrue(session.edit("node", JsonPrimitive("details"), expectedTree = tree))
+        val edited = nativeExtensionDisplay(session.state.value)
+        assertEquals(2, edited.visibleItems(section).size)
+        assertEquals(JsonPrimitive("summary"), tree.viewRaw()["model"]!!.jsonObject["type"])
+        assertEquals(JsonObject(mapOf("title" to JsonPrimitive("details"))),
+            nativeStreamValues(session.state.value, "save", ExtensionViewAction("save", submit = true), emptyMap(), emptyMap()))
+        assertFalse(session.event("copy", "local", "press", JsonObject(emptyMap())))
+        assertEquals(1, connection.sent.size)
         controller.close()
     }
 
