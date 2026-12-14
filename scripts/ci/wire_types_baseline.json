@@ -5541,6 +5541,26 @@
     "count": 1,
     "pr": "#24850",
     "why": "A2A session peer wire projection in assistantwire mirrors the historical a2a_sessions peer object's machine_id/session_id strings; shared named ID types land with schema/wire/ids.schema.json (#15397)."
+   },
+   "RolePipelineStage.ID": {
+    "count": 1,
+    "pr": "#32131",
+    "why": "The role pipeline wire document mirrors the existing to-do, machine and session string IDs; shared named ID types land with the schema/wire/ids.schema.json migration (#15397)."
+   },
+   "RolePipeline.TodoID": {
+    "count": 1,
+    "pr": "#32131",
+    "why": "The role pipeline wire document mirrors the existing to-do, machine and session string IDs; shared named ID types land with the schema/wire/ids.schema.json migration (#15397)."
+   },
+   "RolePipelineStageSession.MachineID": {
+    "count": 1,
+    "pr": "#32131",
+    "why": "The role pipeline wire document mirrors the existing to-do, machine and session string IDs; shared named ID types land with the schema/wire/ids.schema.json migration (#15397)."
+   },
+   "RolePipelineStageSession.SessionID": {
+    "count": 1,
+    "pr": "#32131",
+    "why": "The role pipeline wire document mirrors the existing to-do, machine and session string IDs; shared named ID types land with the schema/wire/ids.schema.json migration (#15397)."
    }
   },
   "ptr-time": {
