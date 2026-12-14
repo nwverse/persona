@@ -90,3 +90,16 @@ func TestNextEffortOrderAcrossVocabularies(t *testing.T) {
 		t.Fatalf("codex low->%q ok=%v", got, ok)
 	}
 }
+
+func TestCountFailuresResetsAtAcceptance(t *testing.T) {
+	verdicts := []string{"rework", "rework", "accepted", "rework"}
+	kinds := []string{"repeated_error", "low_roi_edge", "", "external_input"}
+	if n := CountFailures(verdicts, kinds, DefaultExcludedKinds); n != 0 {
+		t.Fatalf("post-acceptance window should count only the trailing excluded rework = 0, got %d", n)
+	}
+	verdicts2 := []string{"rework", "rework"}
+	kinds2 := []string{"repeated_error", "external_input"}
+	if n := CountFailures(verdicts2, kinds2, DefaultExcludedKinds); n != 1 {
+		t.Fatalf("one non-excluded failure expected, got %d", n)
+	}
+}

@@ -90,6 +90,26 @@ func CountsTowardLadder(kind string, excluded []string) bool {
 	return !slices.Contains(excluded, kind)
 }
 
+// CountFailures counts the rework rounds since the task's last acceptance (or its start) whose kind advances the
+// ladder. verdicts/kinds are parallel review-history slices, oldest first; an acceptance before the last row resets
+// the window (matching the ledger's reworkedSinceAccepted). Scalars/slices keep the package free of exported records.
+func CountFailures(verdicts, kinds []string, excluded []string) int {
+	n := 0
+	for i := len(verdicts) - 1; i >= 0; i-- {
+		switch verdicts[i] {
+		case "rework":
+			if CountsTowardLadder(kinds[i], excluded) {
+				n++
+			}
+		case "accepted":
+			if i < len(verdicts)-1 {
+				return n
+			}
+		}
+	}
+	return n
+}
+
 // IdleKind is the synthetic rework reason a no-progress/idle stall contributes when idle counting is on. It is not a
 // task_review rework_kind; it only indexes the ladder's failure count.
 const IdleKind = "no_progress"
