@@ -9492,7 +9492,7 @@ type LeaderReportEvent struct {
 	Level string `json:"level,omitempty"`
 }
 
-// SupervisorProjectionID: opaque supervisor, task or session identity in the progress projection.
+// SupervisorProjectionID: opaque supervisor conversation identity in the progress projection.
 type SupervisorProjectionID string
 
 // String returns the ID as it is on the wire.
@@ -9559,8 +9559,8 @@ type SupervisorProjectionCounts struct {
 }
 
 type SupervisorProjectionAgent struct {
-	MachineID SupervisorProjectionID         `json:"machine_id"`
-	SessionID SupervisorProjectionID         `json:"session_id"`
+	MachineID SupervisorProjectionMachineID  `json:"machine_id"`
+	SessionID SupervisorProjectionSessionID  `json:"session_id"`
 	Title     string                         `json:"title"`
 	Agent     string                         `json:"agent"`
 	State     SupervisorProjectionAgentState `json:"state"`
@@ -9568,7 +9568,7 @@ type SupervisorProjectionAgent struct {
 }
 
 type SupervisorProjectionTask struct {
-	ID       SupervisorProjectionID       `json:"id"`
+	ID       SupervisorProjectionTaskID   `json:"id"`
 	Title    string                       `json:"title"`
 	State    SupervisorProjectionState    `json:"state"`
 	Reason   string                       `json:"reason,omitempty"`
@@ -9636,6 +9636,29 @@ func (v SupervisorProjectionWaitKind) Valid() bool {
 		return true
 	}
 	return false
+}
+
+// SupervisorProjectionTaskID: opaque task identity in the progress projection.
+type SupervisorProjectionTaskID string
+
+// String returns the ID as it is on the wire.
+func (v SupervisorProjectionTaskID) String() string { return string(v) }
+
+// SupervisorProjectionMachineID: opaque machine identity in the progress projection.
+type SupervisorProjectionMachineID string
+
+// String returns the ID as it is on the wire.
+func (v SupervisorProjectionMachineID) String() string { return string(v) }
+
+// SupervisorProjectionSessionID: opaque session identity in the progress projection.
+type SupervisorProjectionSessionID string
+
+// String returns the ID as it is on the wire.
+func (v SupervisorProjectionSessionID) String() string { return string(v) }
+
+// SupervisorProjectionAssignment: assignment receipt; empty conversation_id confirms removal.
+type SupervisorProjectionAssignment struct {
+	ConversationID SupervisorProjectionID `json:"conversation_id"`
 }
 
 // ModelErrorCode: error.code of model.complete besides permission_denied (data {scope: "models"}): invalid_params;
@@ -15556,6 +15579,7 @@ var newDef = map[string]func() any{
 	"SupervisorProjectionProgress":    func() any { return new(SupervisorProjectionProgress) },
 	"SpaceSupervisorProjection":       func() any { return new(SpaceSupervisorProjection) },
 	"ScopedSupervisorProjection":      func() any { return new(ScopedSupervisorProjection) },
+	"SupervisorProjectionAssignment":  func() any { return new(SupervisorProjectionAssignment) },
 	"ModelContentPart":                func() any { return new(ModelContentPart) },
 	"ModelMessage":                    func() any { return new(ModelMessage) },
 	"ModelCandidate":                  func() any { return new(ModelCandidate) },

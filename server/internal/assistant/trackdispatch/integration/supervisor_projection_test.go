@@ -99,6 +99,15 @@ func TestSupervisorWireTreeAndScope(t *testing.T) {
 	if !found {
 		t.Fatal(string(read("GET", treePath, "")))
 	}
+	if w := serveReq(s, "scoped", "DELETE", "/api/v1/assistant/spaces/space-alpha/supervisor", ""); w.Code != 403 {
+		t.Fatal(w.Code, w.Body)
+	}
+	for _, slug := range []string{"health", "missing-space"} {
+		if w := serveReq(s, "full", "DELETE", "/api/v1/assistant/spaces/"+slug+"/supervisor", ""); w.Code != 404 {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	read("DELETE", "/api/v1/assistant/spaces/space-alpha/supervisor", "")
 	read("DELETE", "/api/v1/assistant/spaces/space-alpha/supervisor", "")
 	check(json.Unmarshal(read("GET", treePath, ""), &after))
 	if len(after.SpaceSupervisors) != 1 || after.SpaceSupervisors[0].SpaceSlug != "space-beta" {

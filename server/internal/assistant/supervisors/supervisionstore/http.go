@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -164,4 +165,30 @@ func SortLeaders[T any](list []T, rank map[string]int, key func(T) (string, bool
 		}
 		return cmp.Or(at.Compare(bt), cmp.Compare(ai, bi))
 	})
+}
+
+// Routes shares the explicit assignment and removal boundary, including its write and space guards.
+func Routes(handle func(string, http.HandlerFunc), directory func(context.Context) Directory,
+	writer func(http.ResponseWriter, *http.Request) bool, exists func(context.Context, string) bool) {
+	for _, method := range []string{"PUT", "DELETE"} {
+		handle(method+" /api/v1/assistant/spaces/{slug}/supervisor", func(w http.ResponseWriter, r *http.Request) {
+			if !writer(w, r) {
+				return
+			}
+			if !exists(r.Context(), r.PathValue("slug")) {
+				apierr.Write(w, http.StatusNotFound, db.ErrTrackNotFound)
+				return
+			}
+			d := directory(r.Context())
+			if r.Method == http.MethodPut {
+				d.Put(w, r)
+				return
+			}
+			if err := d.SetSpaceSupervisor(r.Context(), r.PathValue("slug"), "", nil); err != nil {
+				WriteError(w, err)
+				return
+			}
+			apierr.WriteJSON(w, wire.SupervisorProjectionAssignment{})
+		})
+	}
 }

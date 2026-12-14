@@ -46,7 +46,7 @@
     "SupervisorProjectionID": {
       "type": "string",
       "x-id": "SupervisorProjectionID",
-      "description": "Opaque supervisor, task or session identity in the progress projection."
+      "description": "Opaque supervisor conversation identity in the progress projection."
     },
     "SupervisorProjectionScope": {
       "type": "string",
@@ -110,10 +110,10 @@
       "type": "object",
       "properties": {
         "machine_id": {
-          "$ref": "#/$defs/SupervisorProjectionID"
+          "$ref": "#/$defs/SupervisorProjectionMachineID"
         },
         "session_id": {
-          "$ref": "#/$defs/SupervisorProjectionID"
+          "$ref": "#/$defs/SupervisorProjectionSessionID"
         },
         "title": {
           "type": "string"
@@ -143,7 +143,7 @@
       "type": "object",
       "properties": {
         "id": {
-          "$ref": "#/$defs/SupervisorProjectionID"
+          "$ref": "#/$defs/SupervisorProjectionTaskID"
         },
         "title": {
           "type": "string"
@@ -297,6 +297,33 @@
       ],
       "x-enum": "closed",
       "description": "The task display wait kind in this HTTP projection; future values decode as unknown."
+    },
+    "SupervisorProjectionTaskID": {
+      "type": "string",
+      "x-id": "SupervisorProjectionTaskID",
+      "description": "Opaque task identity in the progress projection."
+    },
+    "SupervisorProjectionMachineID": {
+      "type": "string",
+      "x-id": "SupervisorProjectionMachineID",
+      "description": "Opaque machine identity in the progress projection."
+    },
+    "SupervisorProjectionSessionID": {
+      "type": "string",
+      "x-id": "SupervisorProjectionSessionID",
+      "description": "Opaque session identity in the progress projection."
+    },
+    "SupervisorProjectionAssignment": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "$ref": "#/$defs/SupervisorProjectionID"
+        }
+      },
+      "required": [
+        "conversation_id"
+      ],
+      "description": "Assignment receipt; empty conversation_id confirms removal."
     }
   }
 }

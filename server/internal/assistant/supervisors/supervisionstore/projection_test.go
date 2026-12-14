@@ -49,7 +49,7 @@ func TestLeadersScopeCompatibilityAndPrivacy(t *testing.T) {
 			}
 		}
 	}
-	if got := read("?scope=invalid"); got.Code != 400 || !strings.Contains(got.Body.String(), "scope") {
+	if got := read("?scope=invalid"); got.Code != 400 || !strings.Contains(got.Body.String(), `"code":"bad_request"`) || !strings.Contains(got.Body.String(), `"error":"`) {
 		t.Fatal(got.Code, got.Body)
 	}
 }

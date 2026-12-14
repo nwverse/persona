@@ -9897,7 +9897,7 @@ export interface LeaderReportEvent {
 }
 
 /**
- * Opaque supervisor, task or session identity in the progress projection.
+ * Opaque supervisor conversation identity in the progress projection.
  */
 export type SupervisorProjectionID = string & { readonly __brand: "SupervisorProjectionID" };
 /** A SupervisorProjectionID from its raw string. */
@@ -9957,8 +9957,8 @@ export interface SupervisorProjectionCounts {
 }
 
 export interface SupervisorProjectionAgent {
-  machine_id: SupervisorProjectionID;
-  session_id: SupervisorProjectionID;
+  machine_id: SupervisorProjectionMachineID;
+  session_id: SupervisorProjectionSessionID;
   title: string;
   agent: string;
   state: SupervisorProjectionAgentState;
@@ -9966,7 +9966,7 @@ export interface SupervisorProjectionAgent {
 }
 
 export interface SupervisorProjectionTask {
-  id: SupervisorProjectionID;
+  id: SupervisorProjectionTaskID;
   title: string;
   state: SupervisorProjectionState;
   reason?: string;
@@ -10028,6 +10028,40 @@ export function parseSupervisorProjectionWaitKind(raw: string): SupervisorProjec
   }
   const unknown: UnknownSupervisorProjectionWaitKind = { unknown: raw };
   return unknown;
+}
+
+/**
+ * Opaque task identity in the progress projection.
+ */
+export type SupervisorProjectionTaskID = string & { readonly __brand: "SupervisorProjectionTaskID" };
+/** A SupervisorProjectionTaskID from its raw string. */
+export function supervisorProjectionTaskID(raw: string): SupervisorProjectionTaskID {
+  return raw as SupervisorProjectionTaskID;
+}
+
+/**
+ * Opaque machine identity in the progress projection.
+ */
+export type SupervisorProjectionMachineID = string & { readonly __brand: "SupervisorProjectionMachineID" };
+/** A SupervisorProjectionMachineID from its raw string. */
+export function supervisorProjectionMachineID(raw: string): SupervisorProjectionMachineID {
+  return raw as SupervisorProjectionMachineID;
+}
+
+/**
+ * Opaque session identity in the progress projection.
+ */
+export type SupervisorProjectionSessionID = string & { readonly __brand: "SupervisorProjectionSessionID" };
+/** A SupervisorProjectionSessionID from its raw string. */
+export function supervisorProjectionSessionID(raw: string): SupervisorProjectionSessionID {
+  return raw as SupervisorProjectionSessionID;
+}
+
+/**
+ * Assignment receipt; empty conversation_id confirms removal.
+ */
+export interface SupervisorProjectionAssignment {
+  conversation_id: SupervisorProjectionID;
 }
 
 /**
