@@ -43,7 +43,7 @@ type meetingClock struct {
 	State    assistantwire.WeeklyReviewMeetingCall `json:"state,omitempty"`
 }
 
-func WeeklyBootstrap(_ bool, zone *time.Location) extension.BuiltinBootstrap {
+func WeeklyBootstrap(zone *time.Location) extension.BuiltinBootstrap {
 	if zone == nil {
 		zone = time.UTC
 	}
