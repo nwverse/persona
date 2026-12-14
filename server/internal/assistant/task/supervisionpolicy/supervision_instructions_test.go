@@ -329,6 +329,17 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 		name: "the main conversation on another computer than its route", machine: away, id: main,
 		calls: []string{"Settings #1"},
 	}, {
+		name: "the main conversation on its route's computer, not the assistant's", machine: away, id: main,
+		set:  func(f *fake) { f.settings.mainMachine = away },
+		want: role{text: "led: policy main #1", role: "main"},
+		calls: []string{"Settings #1", "Session away/main", "IsBackgroundCallerOn away/main", "SupervisionRoleOf main",
+			"GuestOf away/main", "LeadIdle  false", "RecordSupervisionRole away/main main",
+			`LeaderPolicy main "policy main #1" idle=true main #1`},
+	}, {
+		name: "the main conversation on the assistant's computer, not its route's", machine: home, id: main,
+		set:   func(f *fake) { f.settings.mainMachine = away },
+		calls: []string{"Settings #1"},
+	}, {
 		name: "a conversation on another computer that leads no direction", machine: away, id: "side",
 		calls: []string{"Settings #1", "SupervisionRoleOf side"},
 	}, {
@@ -657,6 +668,30 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		calls: []string{"ToneRevision", "Session away/lead", "Settings #1", "ConversationOriginOf away/lead",
 			"GuestOf away/lead", "SupervisionRoleOf lead", "DirectionMachine lead #1", "SameMachine away away",
 			"IsBackgroundSession lead", "IsBackgroundCallerOn away/lead", "TwinPlace lead false", "ToneBlock"},
+	}, {
+		name: "the main conversation on its route's computer, not the assistant's", machine: away, id: main, placed: true,
+		set: func(f *fake) {
+			f.settings.mainMachine = away
+			f.list(assistantRow(away, main))
+			f.origins = map[string]noted{main: {origin: "user"}}
+		},
+		want: tonecards.NewSession(main).Snapshot(true).Known(true).Origin("user", "", "").Guest(false).Main(true).
+			Background(false).Scheduled(false),
+		calls: []string{"ToneRevision", "Session away/main", "Settings #1", "ConversationOriginOf away/main",
+			"GuestOf away/main", "IsBackgroundSession main", "IsBackgroundCallerOn away/main", "TwinPlace main false",
+			"ToneBlock"},
+	}, {
+		name: "the main conversation on the assistant's computer, not its route's", machine: home, id: main, placed: true,
+		set: func(f *fake) {
+			f.settings.mainMachine = away
+			f.list(assistantRow(home, main))
+			f.origins = map[string]noted{main: {origin: "user"}}
+		},
+		want: tonecards.NewSession(main).Snapshot(true).Known(true).Origin("user", "", "").Guest(false).Main(false).
+			Background(false).Scheduled(false),
+		calls: []string{"ToneRevision", "Session home/main", "Settings #1", "ConversationOriginOf home/main",
+			"GuestOf home/main", "SupervisionRoleOf main", "IsBackgroundSession main", "IsBackgroundCallerOn home/main",
+			"TwinPlace main false", "ToneBlock"},
 	}, {
 		name: "an origin not noted is the one the node lists", machine: home, id: "chat", placed: true,
 		p: map[string]any{},
