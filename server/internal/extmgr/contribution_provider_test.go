@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/db"
@@ -112,6 +113,25 @@ func signedProvider(t *testing.T, h *Manager, key marketKey, id, version string,
 		t.Fatal(err)
 	}
 	return p
+}
+
+// The host contract must match each shipped manifest even when none of the
+// corresponding programs is registered in the binary.
+func TestProviderAliasContractsPostgres(t *testing.T) {
+	key := newMarketKey(t)
+	useOfficialMarket(t, "github:example/plugins", key.text)
+	ids := settings.BuiltinModuleAliases()
+	h := providerHost(t, ids...)
+	loadProviders(t, h)
+	for _, id := range ids {
+		t.Run(id, func(t *testing.T) {
+			signedProvider(t, h, key, id, "1.1.0", providerManifest(t, id))
+			slot, err := h.BuiltinInstallation(t.Context(), id)
+			if err != nil || !slot.FreshOfficial() || slot.provider.Record.TrustedBuiltin() {
+				t.Fatalf("fresh provider for shipped manifest: %v", err)
+			}
+		})
+	}
 }
 
 func TestProviderFreshOfficialPostgres(t *testing.T) {
