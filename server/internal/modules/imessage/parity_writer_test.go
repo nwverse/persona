@@ -6,22 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/ext"
+	standard "github.com/nwverse/persona/server/extensions/imessage"
+	"github.com/nwverse/persona/server/extensions/imessage/reader"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/imessagewire"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // TestWriteParityGoldens is the opt-in writer that gives the official imessage package (nwverse/persona-extensions,
 // extensions/imessage) one reproducible source of parity goldens for issue #16271 (slice T16271-2). It records, as
-// JSON, what the built-in answers on the synthetic testdata/home:
+// JSON, what the built-in answers on the synthetic Messages home:
 //
-//   - reader/*.json: every reader case through the same serveLocalConnector the node dispatches, as
+//   - reader/*.json: every reader case through the same standard.ServeReader the node dispatches, as
 //     {method, params, mac, result} or {method, params, mac, error:{code, message}};
 //   - hub/status.json: the built-in Remote's Status and Detail for the list and Caller-failure cases;
 //   - hub/inbox.json: the canned node answers, the Inbox things after look, and Collect with Hand to Persona off;
@@ -46,11 +47,11 @@ func TestWriteParityGoldens(t *testing.T) {
 	}
 	// Writing the reader cases needs the real sqlite3 -json path. Unlike the ordinary tests, a missing or old
 	// sqlite3 is a fatal setup error here: the goldens cannot be produced without it.
-	sqlite := parityWriterSQLite(t)
+	sqlite := fixtureSQLite(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
-	home, err := filepath.Abs("testdata/home")
+	home, err := filepath.Abs(messagesHome)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,12 +67,7 @@ func TestWriteParityGoldens(t *testing.T) {
 
 	// The reader is the one the parity consumer drives too: the synthetic home by absolute path, sqlite3 from PATH,
 	// the resident-node via value and the Persona app path the launchd guide names.
-	r := &Reader{
-		Home:       home,
-		SQLite:     sqlite,
-		Via:        "launchd",
-		Executable: "/Applications/Persona.app/Contents/MacOS/personad",
-	}
+	r := reader.New(home, sqlite, "launchd", "/Applications/Persona.app/Contents/MacOS/personad")
 	readerResults := map[string]any{}
 	runReader := func(name, method string, params any, mac bool) any {
 		t.Helper()
@@ -79,7 +75,11 @@ func TestWriteParityGoldens(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: marshal params: %v", name, err)
 		}
-		res, callErr := serveLocalConnector(ctx, r, mac, method, rawParams)
+		local := r
+		if !mac {
+			local = nil
+		}
+		res, callErr := standard.ServeReader(ctx, local, method, rawParams)
 		entry := parityReaderGolden{Method: method, Params: rawParams, Mac: mac}
 		if callErr != nil {
 			entry.Error = parityErrorOf(callErr)
@@ -98,9 +98,9 @@ func TestWriteParityGoldens(t *testing.T) {
 	// The conversation list: the full app view, a two-conversation page with its next cursor, and the
 	// contacts-only view Hand to Persona uses.
 	allChats := runReader("chats_all", imessagewire.MethodChats,
-		map[string]any{"id": ID, "limit": 50}, true).(ChatsPage)
+		map[string]any{"id": ID, "limit": 50}, true).(reader.ChatsPage)
 	smallChats := runReader("chats_small", imessagewire.MethodChats,
-		map[string]any{"id": ID, "limit": 2}, true).(ChatsPage)
+		map[string]any{"id": ID, "limit": 2}, true).(reader.ChatsPage)
 	runReader("chats_small_next", imessagewire.MethodChats, map[string]any{
 		"id": ID, "limit": 2, "before": smallChats.Before,
 	}, true)
@@ -111,10 +111,10 @@ func TestWriteParityGoldens(t *testing.T) {
 	// Every conversation of the full list gets its own history golden: once as the app's own view (no keep, codes
 	// as stored) and once as Persona's contacts-only view (the unkept code conversation answers no_chat).
 	for _, chat := range allChats.Chats {
-		runReader("older_"+chat.ID, imessagewire.MethodOlder, map[string]any{
+		runReader("older_"+string(chat.ID), imessagewire.MethodOlder, map[string]any{
 			"id": ID, "chat": chat.ID, "limit": 200,
 		}, true)
-		runReader("older_contacts_"+chat.ID, imessagewire.MethodOlder, map[string]any{
+		runReader("older_contacts_"+string(chat.ID), imessagewire.MethodOlder, map[string]any{
 			"id": ID, "chat": chat.ID, "limit": 200, "keep": KeepContacts,
 		}, true)
 	}
@@ -126,7 +126,7 @@ func TestWriteParityGoldens(t *testing.T) {
 	}, true)
 	smallChanges := runReader("changes_small", imessagewire.MethodChanges, map[string]any{
 		"id": ID, "cursor": "", "limit": 3, "days": 36500, "keep": KeepContacts,
-	}, true).(ChangesPage)
+	}, true).(reader.ChangesPage)
 	runReader("changes_small_next", imessagewire.MethodChanges, map[string]any{
 		"id": ID, "cursor": smallChanges.Next, "limit": 3, "days": 36500, "keep": KeepContacts,
 	}, true)
@@ -177,7 +177,7 @@ type parityReaderGolden struct {
 	Error  *parityRPCError `json:"error,omitempty"`
 }
 
-// parityRPCError is the error envelope the parity consumer compares: the *rpc.Error code (empty for errors the
+// parityRPCError is the error envelope the parity consumer compares: the *ext.Error code (empty for errors the
 // in-process handler returns without a wire code) and its message.
 type parityRPCError struct {
 	Code    string `json:"code"`
@@ -185,28 +185,11 @@ type parityRPCError struct {
 }
 
 func parityErrorOf(err error) *parityRPCError {
-	var re *rpc.Error
+	var re *ext.Error
 	if errors.As(err, &re) {
 		return &parityRPCError{Code: re.Code, Message: re.Message}
 	}
 	return &parityRPCError{Code: "", Message: err.Error()}
-}
-
-// parityWriterSQLite locates a sqlite3 that supports -json for the writing run. It is the fatal counterpart of
-// sqlite3WithJSON's skip: a parity run must produce the reader cases, not silently omit them.
-func parityWriterSQLite(t *testing.T) string {
-	t.Helper()
-	sqlite, err := exec.LookPath("sqlite3")
-	if err != nil {
-		t.Fatalf("the parity writer needs sqlite3 (SQLite 3.33 or newer with -json) on PATH: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, sqlite, "-json", ":memory:", "SELECT 1 AS n").CombinedOutput()
-	if err != nil || !strings.Contains(string(out), `"n"`) {
-		t.Fatalf("the parity writer needs sqlite3 >= 3.33 with -json at %s: %s", sqlite, strings.TrimSpace(string(out)))
-	}
-	return sqlite
 }
 
 // parityWriteJSON writes v as two-space-indented JSON with one trailing newline, the golden file convention.
@@ -280,12 +263,12 @@ func writeHubStatus(t *testing.T, ctx context.Context, hubDir string, readerResu
 	if err := os.WriteFile(deniedSQLite, []byte(shim), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	home, err := filepath.Abs("testdata/home")
+	home, err := filepath.Abs(messagesHome)
 	if err != nil {
 		t.Fatal(err)
 	}
-	deniedList, err := serveLocalConnector(ctx, &Reader{Home: home, SQLite: deniedSQLite, Via: "ssh"},
-		true, imessagewire.MethodList, nil)
+	deniedList, err := standard.ServeReader(ctx, reader.New(home, deniedSQLite, "ssh", ""),
+		imessagewire.MethodList, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

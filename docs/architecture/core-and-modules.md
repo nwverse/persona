@@ -227,7 +227,10 @@ Because a missing flag means off, every flag a client gates on has to be announc
   client-only and extension-supplied modules.
   `PUT /api/v1/assistant/modules` takes `{"module":"<id>","state":"enabled"}` and returns the
   same view. `state` accepts `enabled` or `disabled`. The request sets one override atomically and preserves the other
-  switches.
+  switches. When the manager cannot verify an installation, the HTTP view and the settings tool include
+  an optional `unavailable` map from module ID to capability reason code. The ID is absent from the switch,
+  opt-in, loaded and hot-reload lists. Its saved choice stays untouched. Other switches still work. A full
+  replacement requires every installation on the approval card to be readable through commit.
   Name the target explicitly with `X-Persona-Manager` for a write. Reads can also use the roster default.
 - On the web, **Settings › Integrations** shows each assistant's built-in capabilities and their settings. The catalog
   chooses the real resource for a built-in module that shares its address with a service, extension or connector.
@@ -275,7 +278,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | `server/internal/node/imessageport` | `imessage` | The node's built-in Messages reader follows `module.imessage` (the approved package decides the flag once it takes the id): with the module off the node answers as a computer without Messages, the manager sends it no `connector.*` call and drops `imessage` from the node's built-in programs. On a node announcing `builtin_handoffs: ["imessage"]` a running official package reader answers `plugin.node.call {id: imessage}` instead of the built-in |
 | `server/internal/node/iphoneport` | `phone-extra` | The node lists no `iphone` program and has none of its methods; the manager drops `iphone` from the node's built-in programs, so it offers and calls no phone control |
 | `server/internal/node/screenport` | `screen-share` | The node offers no screen session: a live screen is the plain relayed stream; the clients hide screen sharing (flag gone) |
-| `server/internal/nodecmd/commandport` (`AddCommand`) | `office`, `phone-extra` | **Binary-only**: `personad office` / `personad iphone` run as their own process with no hub, so they stay until a build without the module. The `persona-office` skill still ships to agents, as it does in a build without `office` |
+| `server/internal/nodecmd/commandport` (`AddCommand`) | `office`, `phone-extra` | **Binary-only**. The local commands stay until a build omits the module. The built-in `persona-office` script requires the Office command. The official skill supplies its own program on either build. |
 
 A node learns the switch at its next `node.configure` (on every connection): its first `node.info` is answered before
 that, which is why the manager filters the node's built-in programs itself. Client-only modules (`modapi.ClientModules`)
@@ -416,12 +419,26 @@ workers before another module change can start them again. Switching on restores
 options and token source before the new connector can run. An installed extension holding the `github` connector id
 keeps it through either change. When that extension gives up the id, the built-in connector returns if its module is on.
 
+The built-in GitHub connector uses `server/extensions/github` for host and account identities, notification rules,
+thread references, search queries and read-tool JSON. The module supplies `githubwire.ValidRepo` so the manager can
+validate repositories even in builds without GitHub. Credentials, HTTP requests and stored state stay in the connector.
+The extension has its own Go module. Run `GOWORK=off GOPROXY=off go test -race -count=1 ./...` from its directory.
+`TestStandardExtensionsArePortable` checks standalone modules that the server's `./...` pattern skips.
+
 The iMessage connector (`server/internal/modules/imessage`, #13936) is the same kind of connector, with a second side:
 the reader of a Mac's Messages runs in that Mac's node. The manager reaches the connector through the contract
 `server/internal/imessagewire` (the id, manager.json's `imessage` section, the `Caller` and its errors, the `Remote`
 interface it drives) and the port `server/internal/extmgr/imessageport`, which `server/internal/modules/all` fills.
-`imessagewire` also holds the reader's page and status shapes (`reader.go`), which the manager decodes.
-The node reaches the module's handler of the hub's `connector.*` RPCs (`imessage.ServeLocal`) through the port
+The built-in module reads Messages through `server/extensions/imessage/reader`. The reader owns SQLite access,
+contact matching, typedstream decoding and cursors. It has no server-internal dependencies. The manager still
+decodes the page and status shapes in `imessagewire`. `TestReaderPagesMatchHostContract` checks the reader's
+output against those shapes on synthetic data.
+For owners reading Messages on one selected Mac, the Darwin program in `server/extensions/imessage/cmd/imessage-node`
+and the built-in fallback share one dispatcher. The program uses the extension SDK over stdio. Its `node.json`
+fragment declares only the single-Mac picker and the leased reader. The manager still verifies the official
+source and selection before starting a package. A computer without the handoff capability keeps its built-in
+reader and reports the upgrade requirement. There is no separate local command that bypasses the host.
+The node reaches the fallback for the hub's `connector.*` RPCs (`imessage.ServeLocal`) through the port
 `server/internal/node/imessageport`, which the node's composition root `server/internal/modules/all/node` fills;
 `server/internal/nodecmd` links that root (it is listed in `testdata/module_roots.txt`, and a root may import either
 list), so `personad node`, persona-node and the manager's local node all have it, and persona-node still links no part
@@ -492,9 +509,9 @@ needs in its own terms:
 - the built-in program `iphone` (phone control): `server/internal/node/iphoneport` (`Provide`, `Get`, the `Bridge`
   interface of its methods over `proto` types). Without it `node.info` lists no `iphone` program, so the hub offers no
   phone control on that computer, and the program's methods are unknown.
-- optional terminal engines (Tern, Rex): `server/internal/node/engineport` (`Provide`, `Get`, the `Provider`
-  interface). The `engines-extra` module (`server/internal/modules/engines-extra`) supplies `ternhost`/`terncli` and
-  `rexhost`/`rexcli` through `server/internal/modules/all/node/enginesextra.go`; without it or when switched off,
+- optional terminal engines (Tern, Rex) use [in-process drivers](../integrations/engines.md#optional-terminal-drivers).
+  The composition root in `server/internal/modules/all/node/enginesextra.go` binds each factory and probe with
+  `engineport.NewDriver` and provides both through `server/internal/node/engineport`. With `engines-extra` absent or off,
   `node.info` reports Tern and Rex as unavailable without calling external binaries, selecting Tern or Rex returns an
   error, and core engines keep working.
 
@@ -518,7 +535,8 @@ from the node's info; a device command stays in the binary ("The switch").
 The modules of this kind:
 
 - `office` (`server/internal/modules/office`, #14258): `personad office …`, the Office files generator
-  (`docs/assistant/office.md`), in `internal/modules/office/office`.
+  (`docs/assistant/office.md`), shares its implementation in `server/extensions/office` with the official skill.
+  The module keeps the legacy flag and catalog metadata.
 - `screen-share` (`server/internal/modules/screen-share`, #14258): the node's screen sessions
   (`internal/modules/screen-share/screenlink`, the relays and direct routes of `docs/extensions/computer-use.md`) and
   the measuring tool `vncbench`. Its manifest's flag `module.screen-share` replaces the id's place in
@@ -566,16 +584,14 @@ platform compiles cannot hide a violation (`TestModuleGuardsSeeEveryBuild` prove
   (a stale line fails); it is empty.
 - **`TestModulesUseOnlyTheSPI`**: every file of a module, tests included, imports only the standard library, third-party
   packages, `modapi` and the other contract packages (pure, so nothing more comes with them), the leaf libraries, its
-  own packages, and the modules its `module.json` needs. A module it only wants may be left out of the build (`persona_without_<id>`), so it is reached
+  own packages (including `server/extensions/<id>` under the same ID), and the modules its `module.json` needs.
+  A module it only wants may be left out of the build (`persona_without_<id>`), so it is reached
   through the kernel, never imported. Each module directory has a `module.json` whose id is the directory's name.
   Known exceptions are debt in `testdata/module_services.txt`, which only shrinks (a stale line fails): `<module id>
   <core package>` for any of the module's files, `<module id> (test) <core package>` for its tests only, no wildcards.
-  The lines are the GitHub and iMessage connectors' tests, which run them through the connector registry and gate, the
-  conformance suite and the subscription service with the modules' own fixtures, the Health module's water import
-  test on the real SQL (`health (test) internal/db`), `recording internal/kb`: the recordings'
-  storage (the `kb.Recording` model with its `Engine` and `Store`) stays in the knowledge base until it offers a
-  recording port, and `knowledge-history internal/kb`: the history import writes into the knowledge base, the core's memory. A declared core-service dependency is a known debt, not a precedent: the assistant, the hub and the
-  extension host are never listed.
+  The Health module exercises the real water intake SQL in tests (`health (test) internal/db`). Recording
+  still uses the knowledge base's storage handle (`recording internal/kb`). The assistant, hub and extension
+  host are never listed.
 - **`TestLibrariesAreLeaves`**: the leaf libraries (`testdata/libraries.txt`) are the core's packages a module may use
   that hold no state and own no feature (localization, the extension SDK, small helpers). Each depends only on the
   standard library, third-party packages, the contracts and the other libraries, so a module that uses one reaches no
@@ -618,13 +634,22 @@ then the built-in module's flag stands as before.
 
 ### Modules from extensions
 
+For owners using an existing settings switch on a build without its built-in, `modapi.ExtensionAliases`
+keeps the required contributions and runtime available as a contract. The manager checks the installed
+package against that contract and the signed official catalog. The switch follows the installation,
+and the module flag still waits for its runtime. A fresh provider has its own grants and storage.
+Only a verified handoff carries built-in identity, and restoring built-in code requires a local predecessor.
+
 An installed extension may supply a module's flag (#16254), so a module can move out of the binary into an
 extension package without its clients noticing. Only the host decides which: `modapi.ExtensionModules`
 (`server/internal/modapi/modapi.go`) lists the module ids an extension may supply and the contributions
-(`<point>/<id>`) each needs; today it is `volc` (`transcription/volc`, `speech/volc`), `voice` (`voice/voice`
-only, #16264: switching its meeting transcription off keeps the calls) and `imessage` (`connectors/imessage`,
-#16271: the official Messages package takes the built-in Messages connector over and the node's built-in reader
-follows the flag). A package never names the module it claims.
+(`<point>/<id>`) each needs. A package never names the module it claims.
+
+- `volc` needs both `transcription/volc` and `speech/volc`.
+- `voice` needs only `voice/voice`, so switching meeting transcription off keeps calls available (#16264).
+- `imessage` needs `connectors/imessage` when the official package takes over the built-in Messages connector.
+  The node's built-in reader follows the flag (#16271).
+- `office` needs `skills/persona-office` with the program the host grants to Assistant and Agents (#31852).
 
 - **Who is a provider** (`server/internal/extmgr/module_providers.go`): the registry's record of the listed id, a
   package installed on the hub's machine (`source: installed`, not a remote plugin installed from `remote:` without a
@@ -913,7 +938,7 @@ both core data, and the evolution guide keeps reading existing data in the core.
   `knowledgeuihost.Tools(switch)` in `assistant/tools.go` and routes each call to the layer via the knowledge
   component's `HistoryTool` (the space `NoKBWrite` guard runs first and still refuses the three writes). `Tools` is
   static per build and switch and needs no layer, so tool discovery before `New` builds the layer lists the tools
-  exactly as the switch says; the names are reserved against kernel modules in `reservedCoreToolNames`. The layer keeps
+  exactly as the switch says; the names are reserved against kernel modules in `reservedCoreToolNames`. The driver keeps
   the import's shared state (one call in flight, the source running, the process's instance); the core keeps the loop
   that wakes it on the knowledge base's schedule (`kbhistory_service.go`), the selection itself and its candidates
   route, which asks the layer for the chats and uses the host's read plan for each.
@@ -921,9 +946,14 @@ both core data, and the evolution guide keeps reading existing data in the core.
   owner wrote before the split, keeps switching off both the pages' flag and the import (`modapi.ImpliedOff`); the
   stored row is not rewritten (`TestModulesRowKnowledgeUIAlsoSwitchesOffTheHistoryImport`). A row a newer manager saved
   with `knowledge-history` alone means nothing to an older one: rolled back, that manager runs the import again.
-- **Shared with the core**: the knowledge base (`knowledge-history internal/kb`, "Guards" above) is the importer's
-  only remaining exception in `testdata/module_services.txt`. The host keeps the approval fingerprints private and
-  returns the listing, approval status and widening verdict to the driver.
+- **Driver and host** (#31852). The layer creates one `server/extensions/knowledge-history` driver per manager
+  for the tools and the scheduled runs. The driver chooses sources and pages, paces calls, retries deferred
+  work and resumes from the existing status, anchor journal and temporary media cache. Its Go module depends
+  on the shared `sdk/go/history` records and `sdk/go/textfmt` helpers. The server's wire packages alias those
+  records so the host and driver see identical cursors, message identities and checkpoint JSON.
+  The module adapts `assistantwire.KBHistoryAssets` and backs up the open archive. The host alone resolves
+  consent, enforces retention, rechecks each write and publishes day files and attachments. The driver has
+  no core service exception.
 - **Tests**: the import's own tests moved with it (`kbhistory`); the assistant's tests of the tools and the
   candidates route through the Service stay in `internal/assistant`, read the import's files from the knowledge
   base's directory and skip without the module (`needsKnowledgeUIModule`). The consent slice and its adapter have
