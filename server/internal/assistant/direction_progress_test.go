@@ -131,7 +131,7 @@ func TestLeaderProgress(t *testing.T) {
 	res, err := runJSON(t, e.s, "conv_lead_a", "leader_progress", map[string]any{
 		"reached": "侧栏分组上线并实测", "doing": "平板布局，卡在模拟器排队", "needs_you": "确认平板要不要双栏",
 		"links": []string{"https://example.com/pull/7", "https://example.com/pull/7", " https://example.com/doc "}})
-	if err != nil || !strings.Contains(res, "Reported as the direction") {
+	if err != nil || !strings.Contains(res, "Reported as the supervisor") {
 		t.Fatalf("progress: %s %v", res, err)
 	}
 	var got []assistantwire.LeaderReportEvent
@@ -170,6 +170,7 @@ func TestUSM07SpaceProgress(t *testing.T) {
 	if _, err := s.toolLeaderProgress(ctx, "lead-space", []byte(`{"doing":"review sample"}`)); err != nil {
 		t.Fatal(err)
 	}
+	e.leaderTask("sample internal title", "lead-space")
 	snapshot := func() string { return s.Context(ctx, ContextParams{SessionID: "conv_main"}).Text }
 	if got := snapshot(); !strings.Contains(got, "space_slug=space-alpha") || !strings.Contains(got, "review sample") {
 		t.Fatal(got)
@@ -185,7 +186,7 @@ func TestUSM07SpaceProgress(t *testing.T) {
 		}
 	}
 	s.trackReg.mu.Unlock()
-	if got := snapshot(); strings.Contains(got, "review sample") || !strings.Contains(got, "scope=space") {
+	if got := snapshot(); strings.Contains(got, "review sample") || strings.Contains(got, "sample internal title") || !strings.Contains(got, "scope=space") || !strings.Contains(got, "open=1") {
 		t.Fatal(got)
 	}
 }

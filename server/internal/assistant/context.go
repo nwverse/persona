@@ -103,11 +103,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 				c.Directions = append(c.Directions, prompts.ContextDirection{ID: id, Name: names[id]})
 			}
 		}
-		for _, lead := range s.briefLeaders(ctx, time.Now()) {
-			if lead.SpaceSlug != "" {
-				c.SpaceSupervisors = append(c.SpaceSupervisors, lead)
-			}
-		}
+		c.SpaceSupervisors = s.supervisorSummaries(ctx, time.Now(), true)
 	case c.Leader:
 		c.LeaderName = s.leaderNames(ctx, []string{p.SessionID})[p.SessionID]
 		c.LeaderStatus = s.directionStatus(ctx, p.SessionID)
@@ -548,7 +544,7 @@ func (s *Service) snapshotAgents(ctx context.Context, devices []Device, web stri
 	for _, m := range devices {
 		list, off, _ := s.sessionsMuted(ctx, m.ID)
 		for _, c := range list {
-			if c.Assistant || c.HiddenByDirectory() || c.FoldedUnder() != "" || c.IsSubagent || c.IsCodexSubagent() {
+			if c.Assistant || c.HiddenByDirectory() || s.privateSupervisor(ctx, runSpace(c)) || c.FoldedUnder() != "" || c.IsSubagent || c.IsCodexSubagent() {
 				continue
 			}
 			c.State = c.FoldedState()
@@ -792,6 +788,7 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 	if err != nil {
 		return nil, 0
 	}
+	hidden := s.privateSeats(ctx)
 	var out []prompts.SnapshotPlan
 	seen := map[string]bool{}
 	for i := len(items) - 1; i >= 0; i-- { // newest first
@@ -803,6 +800,9 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 		seen[it.Ref] = true
 		sp := prompts.SnapshotPlan{ID: p.ID, At: p.CreatedAt.In(loc), Tasks: len(p.Tasks)}
 		for _, t := range p.Tasks {
+			if hidden[t.Supervisor] {
+				continue
+			}
 			if len(sp.Titles) == 3 {
 				break
 			}

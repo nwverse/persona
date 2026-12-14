@@ -314,8 +314,8 @@ func TestLeaderConversationHeldDecisionEscalatesWhenPushed(t *testing.T) {
 			args := waitingDecision()
 			args["todo_id"] = todo.ID
 			res, err := runJSON(t, s, "lead1", "task_review", args)
-			if a := askOf(s, todo.ID); err != nil || a == nil || !a.ForBriefing {
-				t.Fatalf("main's needs_user: %s %v, ask %+v", res, err, a)
+			if a := askOf(s, todo.ID); err != nil || a == nil || !a.ForBriefing || a.RaisedBy != "lead1" {
+				t.Fatalf("leader's needs_user: %s %v, ask %+v", res, err, a)
 			}
 			escalated := func() bool {
 				id := superviseSignal{Todo: todo.ID, Kind: sigEscalated}.id()

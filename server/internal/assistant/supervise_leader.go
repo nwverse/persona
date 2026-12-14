@@ -32,7 +32,7 @@ func (s *Service) isLeader(ctx context.Context, id string) bool {
 	return id != cfg.Main && slices.Contains(cfg.Leaders, id)
 }
 
-// validateSupervisorLead checks a chosen direction against its stored identity. A real leader can be offline.
+// Validate both seat kinds, including offline supervisors. Outside directions only report.
 func (s *Service) validateSupervisorLead(ctx context.Context, id string) error {
 	if seat, ok := s.activeSupervisor(ctx, id); ok && seat.IsSpace() {
 		return nil

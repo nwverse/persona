@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -101,7 +102,7 @@ func (s *Service) toolLeaderProgress(ctx context.Context, self string, args json
 		return "", fmt.Errorf("arguments: %v", err)
 	}
 	if !s.supervisionRoleOf(ctx, self).IsLeader() {
-		return "", errors.New("only a leader conversation reports progress: tell the user in your reply instead")
+		return "", errors.New("only an active supervisor reports progress")
 	}
 	p, err := normalizeLeaderProgress(a, time.Now().UTC())
 	if err != nil {
@@ -112,9 +113,9 @@ func (s *Service) toolLeaderProgress(ctx context.Context, self string, args json
 		return "", err
 	}
 	if !told {
-		return "Kept as the direction's latest progress (this hub tells no extensions).", nil
+		return "Kept as the supervisor's latest progress (this hub tells no extensions).", nil
 	}
-	return "Reported as the direction's latest progress: an extension that keeps the work log (if one is installed) shows it.", nil
+	return "Reported as the supervisor's latest progress: an extension that keeps the work log (if one is installed) shows it.", nil
 }
 
 // leaderProgressReport keeps p as leader lead's latest and tells the extensions that subscribe (false: this hub tells
@@ -305,7 +306,7 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 		if seat, _ := s.activeSupervisor(ctx, id); seat.IsSpace() {
 			name = cmp.Or(seat.Name, name, id) + " [space:" + seat.Space + "]"
 			if s.privateSupervisor(ctx, seat.Space) {
-				name = "Private space"
+				name = s.privateSpaceName(ctx)
 			}
 		}
 		out[id] = cmp.Or(clip(oneLine(name), 80), id)
@@ -320,7 +321,22 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 // shows its parts, an older one only the stale marker with that timestamp, so last night's closeout is never called
 // today's missing summary.
 func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.BriefLeader {
-	ids := s.supervisors(ctx).ActiveIDs(ctx)
+	return s.supervisorSummaries(ctx, now, false)
+}
+
+func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spacesOnly bool) []prompts.BriefLeader {
+	seats, _ := s.supervisors(ctx).ActiveSupervisors(ctx)
+	var ids []string
+	todos := make(map[string][]Todo, len(seats))
+	for _, seat := range seats {
+		if !spacesOnly || seat.IsSpace() {
+			ids = append(ids, seat.ID)
+			todos[seat.ID] = nil
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
 	progress := map[string]leaderProgress{}
 	l, loc := s.lang(ctx), s.location(ctx)
 	var out []prompts.BriefLeader
@@ -332,12 +348,14 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 		maps.Copy(progress, b.told.Progress)
 	}
 	b.mu.Unlock()
-	todos := make(map[string][]Todo, len(ids))
+
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
 		if t.Supervision != nil && t.DoneAt == nil {
 			id := t.Supervision.Supervisor
-			todos[id] = append(todos[id], copyTodoLocked(t))
+			if _, ok := todos[id]; ok {
+				todos[id] = append(todos[id], copyTodoLocked(t))
+			}
 		}
 	}
 	s.todos.mu.RUnlock()
@@ -377,7 +395,11 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 		if d := s.directionOf(id); seat.IsDirection() && d != nil && d.Progress != nil {
 			p = *d.Progress
 		}
-		p.Brief(&bl, now, loc, s.privateSupervisor(ctx, seat.Space))
+		private := s.privateSupervisor(ctx, seat.Space)
+		p.Brief(&bl, now, loc, private)
+		if private {
+			bl.ID, bl.SpaceSlug = "", ""
+		}
 		out = append(out, bl)
 	}
 	return out
@@ -389,4 +411,19 @@ func (s *Service) privateSupervisor(ctx context.Context, slug string) bool {
 	}
 	track, ok := s.trackEntryOf(ctx, slug)
 	return ok && track.Config.SpacePrivacy
+}
+
+func (s *Service) privateSpaceName(ctx context.Context) string {
+	return i18n.T(s.lang(ctx), "assistant-supervisors.private")
+}
+
+func (s *Service) privateSeats(ctx context.Context) map[string]bool {
+	seats, _ := s.supervisors(ctx).Spaces(ctx)
+	hidden := map[string]bool{}
+	for _, seat := range seats {
+		if s.privateSupervisor(ctx, seat.Space) {
+			hidden[seat.ID] = true
+		}
+	}
+	return hidden
 }

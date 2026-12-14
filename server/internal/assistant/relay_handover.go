@@ -7,11 +7,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 )
 
 // Hand-overs of the owner's words to and from a direction's lead (#11699, docs/assistant/unified-entry.md "Across a
-// relay"). A conversation_send that carries a verified quote (relay_quote.go) and has a direction's lead conversation
-// (isLeader, not a task leader Agent) on either end is one hand-over, recorded once the send is accepted: sent at once
+// relay"). A conversation_send that carries a verified quote (relay_quote.go) and has an active supervisor
+// (a conversation, not a task leader Agent) on either end is one hand-over, recorded once the send is accepted: sent at once
 // or queued. A send refused at once (its model has the error), one without a quote and one between two conversations
 // neither of which is a lead have none. Its state follows what the relay does with the message, written where the relay
 // decides it and only once it is true, with one log line per change:
@@ -50,27 +52,7 @@ var handoverMoves = map[string][]string{
 	handoverNotDelivered: {handoverQueued},
 }
 
-// handover is one hand-over of the owner's words.
-type handover struct {
-	ID      string `json:"id"`
-	From    string `json:"from"`     // the sending conversation
-	To      string `json:"to"`       // the receiving conversation …
-	ToTitle string `json:"to_title"` // … by its name when it was sent
-	// Conversation and MessageID: where the owner wrote the words (the quote's; for a part of a message, that message).
-	Conversation string    `json:"conversation"`
-	MessageID    string    `json:"message_id"`
-	State        string    `json:"state"`
-	Code         string    `json:"code,omitempty"` // not_delivered: why
-	At           time.Time `json:"at"`             // when it was made
-	ChangedAt    time.Time `json:"changed_at"`     // when it last changed
-	// AnswerAt: when an answer to it went into the sender while its own message was in doubt (queued after a try that
-	// may have gone in); it is answered once that try is found to have gone in, and it is cleared when the message is
-	// sent again instead.
-	AnswerAt time.Time `json:"answer_at,omitzero"`
-	// ResentAt: when its message was last sent again after the looks for an earlier try missed, or moved to another
-	// receiver: an answer named before then (gone in, queued or on its way) does not count.
-	ResentAt time.Time `json:"resent_at,omitzero"`
-}
+type handover = supervisequeue.Handover
 
 // handoverBook holds the hand-overs. Its lock is taken before the relay lock (handoverToAnswer, backgroundLost), never
 // after it.

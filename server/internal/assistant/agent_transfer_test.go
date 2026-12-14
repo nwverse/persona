@@ -225,7 +225,8 @@ func TestAgentTransferIsAnAssistantTool(t *testing.T) {
 }
 
 func TestUSM05SpaceAdoption(t *testing.T) {
-	s, _ := transferEnv(t)
+	s, f := transferEnv(t)
+	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "side-other", Assistant: true, Space: "space-alpha"}, proto.Session{MachineID: "server", SessionID: "side0001", Assistant: true, Space: "space-alpha"}, proto.Session{MachineID: "server", SessionID: "lead-space", Assistant: true, Space: "space-alpha"})
 	spaceSupervised(s, "space-alpha", "lead-space")
 	s.convSpaces.mu.Lock()
 	for _, id := range []string{"side0001", "side-other", "lead-space"} {
@@ -234,6 +235,9 @@ func TestUSM05SpaceAdoption(t *testing.T) {
 	s.convSpaces.mu.Unlock()
 	task := onBoxTask(t, s, "sidew001", "side0001", false, "Checks pass")
 	args := []byte(`{"machine":"box","session_id":"sidew001"}`)
+	if !s.liveSideSupervisor(t.Context(), "side-other") || s.sideOwnsAgent(t.Context(), "side-other", "box", "sidew001") {
+		t.Fatal("expected a live peer without authority")
+	}
 	if _, err := s.toolAgentSupervise(t.Context(), "side-other", args); err == nil {
 		t.Fatal("peer adopted another conversation's agent")
 	}

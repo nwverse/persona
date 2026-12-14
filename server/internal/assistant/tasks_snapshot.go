@@ -24,12 +24,13 @@ func (s *Service) snapshotOpenTodos(ctx context.Context, web string) ([]prompts.
 		return nil, 0
 	}
 	asked := s.askedInSnapshot(ctx)
+	hidden := s.privateSeats(ctx)
 	s.todos.mu.RLock()
 	list := make([]Todo, 0, len(s.todos.todos))
 	var failed []Todo
 	for _, t := range s.todos.todos {
 		switch {
-		case asked[t.ID]:
+		case asked[t.ID] || hidden[t.Origin] || hidden[supervisorOf(*t)]:
 		case t.DoneAt == nil:
 			list = append(list, copyTodoLocked(t))
 		case t.failedStart():
@@ -121,6 +122,7 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 		return nil
 	}
 	asked := s.askedInSnapshot(ctx)
+	hidden := s.privateSeats(ctx)
 	s.todos.mu.RLock()
 	children := map[string]taskapp.SnapshotChildren{}
 	for _, row := range s.todos.todos {
@@ -132,7 +134,7 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 			children[parentID] = children[parentID].Count(outcome)
 		}
 		t := copyTodoLocked(row)
-		if asked[t.ID] {
+		if asked[t.ID] || hidden[t.Origin] || hidden[supervisorOf(t)] {
 			continue // questions have their own line in the snapshot
 		}
 		if t.DoneAt == nil || (includeRecent && t.Origin != "" && time.Since(*t.DoneAt) < 24*time.Hour && time.Since(t.UpdatedAt) < 7*24*time.Hour) {

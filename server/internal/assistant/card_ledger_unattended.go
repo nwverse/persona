@@ -55,20 +55,21 @@ func todoHeld(t Todo, cfg Settings) bool {
 
 func (s *Service) unattendedBySupervisor(ctx context.Context, list []Todo) ([]Todo, []Todo) {
 	cfg := s.settings(ctx)
-	seats, _ := s.supervisors(ctx).ActiveSupervisors(ctx)
+	seats, _ := s.supervisors(ctx).Spaces(ctx)
+	spaces := map[string]string{}
 	for _, seat := range seats {
-		if seat.IsSpace() {
-			for i, t := range list {
-				if cmp.Or(supervisorOf(t), t.Origin) == seat.ID {
-					if s.privateSupervisor(ctx, seat.Space) {
-						list[i].Title = "Private space"
-					} else {
-						list[i].Title = "[space:" + seat.Space + "] " + t.Title
-					}
-					if t.Supervision == nil {
-						list[i].Supervision = &Supervision{Supervisor: seat.ID}
-					}
-				}
+		spaces[seat.ID] = seat.Space
+	}
+	for i, t := range list {
+		id := cmp.Or(supervisorOf(t), t.Origin)
+		if slug := spaces[id]; slug != "" {
+			if s.privateSupervisor(ctx, slug) {
+				list[i].Title = s.privateSpaceName(ctx)
+			} else {
+				list[i].Title = "[scope=space space_slug=" + slug + "] " + t.Title
+			}
+			if t.Supervision == nil {
+				list[i].Supervision = &Supervision{Supervisor: id}
 			}
 		}
 	}

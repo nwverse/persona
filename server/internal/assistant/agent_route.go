@@ -248,7 +248,7 @@ func (s *Service) transferRefused(ctx context.Context, c proto.Session, t Todo, 
 }
 
 // toolAgentTransfer exposes Move to without sending or interrupting the running Agent.
-// Main may move any open supervised task; a direction lead may hand off only one it supervises.
+// Main may move any open supervised task. A supervisor may hand off its own tasks.
 func (s *Service) toolAgentTransfer(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	main := s.isMain(ctx, self)
 	if !main && !s.supervisionRoleOf(ctx, self).IsLeader() {

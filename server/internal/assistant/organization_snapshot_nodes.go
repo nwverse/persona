@@ -87,7 +87,7 @@ func (b *organizationBuild) makeSupervisorNodes() {
 			node.Scope, node.SpaceSlug = "space", seat.Space
 			node.DisplayName = cmp.Or(seat.Name, seat.Space)
 			if b.s.privateSupervisor(b.ctx, seat.Space) {
-				node.DisplayName = "Private space"
+				node.DisplayName = b.s.privateSpaceName(b.ctx)
 			}
 		}
 		node.ParentID = orgString(mainID)

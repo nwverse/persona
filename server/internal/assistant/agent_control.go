@@ -408,9 +408,9 @@ func (s *Service) interruptLanded(ctx context.Context, machine, id string) bool 
 // ---- agent_supervise ----
 
 // toolAgentSupervise takes agent machine/session under the supervision of conversation self, the main conversation or a
-// direction's lead (within leadTakeAllowed, #12953): a task of it already
+// supervisor (within leadTakeAllowed, #12953): a task of it already
 // gets the new done_when / expect_minutes; an agent of no task becomes one (a todo of this conversation with the
-// agent on it, as an answered agent_start makes); another conversation's task, or the user's own todo, stays theirs.
+// agent on it). A space supervisor may take over dispatched work in that space.
 func (s *Service) toolAgentSupervise(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		taskContractInput
