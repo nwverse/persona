@@ -25,9 +25,10 @@ const (
 
 // AssistantPageActionRow is one tap.
 type AssistantPageActionRow struct {
-	Exposure int64 `json:"-"`
-	ID       string
-	PageID   string
+	Operation *Operation `json:"-"`
+	Exposure  int64      `json:"-"`
+	ID        string
+	PageID    string
 	// Dedupe is the tap's hash (page, version, action, values, device): a second one within AssistantPageTapDedupe is
 	// the same tap.
 	Dedupe      string
@@ -112,7 +113,7 @@ func (d *DB) BeginAssistantPageAction(ctx context.Context, a AssistantPageAction
 	a.Dedupe = assistantPageTapKey(a)
 	var out *AssistantPageActionRow
 	created := false
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	write := func(tx pgx.Tx) error {
 		p, err := lockAssistantPage(ctx, tx, a.PageID)
 		if err != nil {
 			return err
@@ -120,11 +121,17 @@ func (d *DB) BeginAssistantPageAction(ctx context.Context, a AssistantPageAction
 		if err := p.kept(); err != nil {
 			return err
 		}
-		old, err := scanPageAction(tx.QueryRow(ctx, `SELECT `+pageActionColumns+` FROM assistant_page_actions
+		if a.Operation != nil {
+			if p.Version != a.PageVersion || a.Operation.CheckVersion(p.Version) != nil {
+				return ErrVersionConflict
+			}
+		} else {
+			old, err := scanPageAction(tx.QueryRow(ctx, `SELECT `+pageActionColumns+` FROM assistant_page_actions
 			WHERE page_id = $1 AND dedupe = $2 AND at > $3 ORDER BY at DESC LIMIT 1`, a.PageID, a.Dedupe, a.At.Add(-AssistantPageTapDedupe)))
-		if err != nil || old != nil {
-			out = old
-			return err
+			if err != nil || old != nil {
+				out = old
+				return err
+			}
 		}
 		var n int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM assistant_page_actions WHERE page_id = $1 AND at > $2`,
@@ -149,6 +156,14 @@ func (d *DB) BeginAssistantPageAction(ctx context.Context, a AssistantPageAction
 		_, err = appendBehavior(ctx, tx, behaviorEvent{Actor: "owner", Entity: "page", Target: a.PageID, Version: a.PageVersion, Event: "tap", Exposure: a.Exposure})
 		created = err == nil
 		return err
+	}
+	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if a.Operation == nil {
+			return write(tx)
+		}
+		return a.Operation.apply(ctx, tx, func() (string, int64, error) {
+			return a.ID, a.PageVersion, write(tx)
+		})
 	})
 	return out, created, err
 }

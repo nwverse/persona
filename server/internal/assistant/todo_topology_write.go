@@ -3,8 +3,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"fmt"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -58,6 +56,10 @@ func (s *Service) writeTodoTopology(ctx context.Context, prepare func() error, w
 		defer s.todos.mu.Unlock()
 		for _, row := range w.created {
 			updated = append(updated, s.addTodoRowLocked(row))
+			if ledger := w.ledgers[row.ID]; ledger != nil {
+				s.todos.todos[row.ID].Supervision = ledger
+				updated[len(updated)-1] = formatOwnedTodo(copyTodoLocked(s.todos.todos[row.ID]))
+			}
 			categoryChanges = append(categoryChanges, row.ID)
 		}
 		for _, row := range w.edited {
@@ -282,26 +284,44 @@ func (s *Service) insertTaskTodo(ctx context.Context, row db.TodoRow, repositori
 	return updated[0], nil
 }
 
-func (s *Service) insertToolTodo(ctx context.Context, row db.TodoRow, plan db.TodoEdit, bindings *repository.CreateBindings, blockers todoBlockerBindings) (Todo, bool, error) {
+func (s *Service) insertToolTodo(ctx context.Context, row db.TodoRow, plan db.TodoEdit, bindings *repository.CreateBindings, blockers todoBlockerBindings, op *db.Operation, leader bool) (Todo, bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return Todo{}, false, err
 	}
-	if _, transactional := s.store().(topology.Store); !transactional && s.todoDB() != nil && !blockers.needed(row.After) {
-		// A single ordinary write still works with a store that has no multi-row transaction.
-		todo, err := s.insertTodo(ctx, row, bindings)
-		return todo, false, err
+	if op == nil {
+		if _, transactional := s.store().(topology.Store); !transactional && s.todoDB() != nil && !blockers.needed(row.After) {
+			// A single ordinary write still works with a store that has no multi-row transaction.
+			todo, err := s.insertTodo(ctx, row, bindings)
+			return todo, false, err
+		}
 	}
 	if f := s.pieceWriteHook; f != nil && row.PartOf != "" {
 		f(row.ID)
 	}
 	var duplicate Todo
 	updated, err := s.writeTodoTopology(ctx, nil, func(w *todoTopologyWrite) error {
+		if op != nil {
+			if w.pg == nil {
+				return errors.New("operation receipts require a transactional store")
+			}
+			var ledger *db.TodoSupervisionRow
+			if leader {
+				initial := &Supervision{Supervisor: row.Origin, UpdatedAt: w.at}
+				w.ledgers = map[string]*Supervision{row.ID: initial}
+				saved := initial.row(row.ID)
+				saved.StateGuard = db.TodoSupervisionGuard{DirectionID: &row.Origin, DirectionIfEmpty: true}
+				ledger = &saved
+			}
+			return w.pg.CreateWithReceipt(ctx, op, row.ID, s.store(), ledger, func() error {
+				return w.createBoundTodo(ctx, row, bindings, blockers)
+			})
+		}
 		if t, ok := s.openTodoLike(row.Title, row.Kind, plan); ok {
 			duplicate = t
 			if err := w.lockTodos(ctx, []string{t.ID}); err != nil {
 				return err
 			}
-			return checkTodoCreateRetry(ctx, w.listBlockers, t, row, bindings, blockers)
+			return topology.CheckCreateRetry(ctx, w.listBlockers, todoRowOf(t), row, bindings, blockers)
 		}
 		return w.createBoundTodo(ctx, row, bindings, blockers)
 	})
@@ -312,36 +332,4 @@ func (s *Service) insertToolTodo(ctx context.Context, row db.TodoRow, plan db.To
 		return duplicate, true, nil
 	}
 	return updated[0], false, nil
-}
-
-// Require matching bindings before treating a title match as a retry.
-func checkTodoCreateRetry(ctx context.Context, list func(context.Context, string) ([]db.TodoBlockerRow, error), t Todo, requested db.TodoRow, bindings *repository.CreateBindings, blockers todoBlockerBindings) error {
-	if requested.PartOf != "" && requested.PartOf != t.PartOf {
-		return fmt.Errorf("to-do %s already exists with a different part_of", t.ID)
-	}
-	if bindings != nil {
-		return fmt.Errorf("to-do %s already exists; associations were not changed: read todo_repositories_get and edit with todo_repositories_set", t.ID)
-	}
-	conflict := fmt.Errorf("to-do %s already exists with different prerequisites or PR blockers", t.ID)
-	for _, dep := range requested.After {
-		if !slices.Contains(t.After, dep) {
-			return conflict
-		}
-	}
-	if len(blockers) == 0 {
-		return nil
-	}
-	rows, err := list(ctx, t.ID)
-	if err != nil {
-		return err
-	}
-	for _, ref := range blockers {
-		if !slices.ContainsFunc(rows, func(row db.TodoBlockerRow) bool {
-			return row.Kind == topology.PRMerged && topology.SameTarget(row.Kind, row.TargetRef, ref) &&
-				row.State != db.TodoBlockerStateCancelled
-		}) {
-			return conflict
-		}
-	}
-	return nil
 }

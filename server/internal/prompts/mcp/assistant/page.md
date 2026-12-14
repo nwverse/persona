@@ -20,6 +20,7 @@ Draft dashboard via view, from_view (own card, shown version) or watch. Owner ke
     "items": {"type": "array", "items": {"type": "object"}, "description": "<=50 components replacing existing key+type"},
     "alert_text": {"type": "string", "maxLength": 120},
     "version": {"type": "integer"},
+    "reply_to_action": {"type":"string","description":"On update or patch answering a page tap, copy reply_to_action from its action tag."},
     "expected_version": {"type":"integer","minimum":1,"maximum":9007199254740990},
     "idempotency_key": {"type":"string","minLength":1,"maxLength":128,"pattern":"\\S"},
     "note": {"type": "string", "maxLength": 120, "description": "history"},

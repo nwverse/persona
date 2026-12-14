@@ -172,6 +172,7 @@ func (s *Component) pageWrites(c PageCaller, p *db.AssistantPageRow) bool {
 
 // pageToolInput is the page tool's arguments (prompts/mcp/assistant/page.md).
 type pageToolInput struct {
+	ReplyToAction   string          `json:"reply_to_action"`
 	Action          string          `json:"action"`
 	ID              string          `json:"id"`
 	Title           string          `json:"title"`
@@ -214,6 +215,9 @@ func (in *pageToolInput) decode(args json.RawMessage) error {
 	}{pageToolInput: in}
 	if err := json.Unmarshal(args, &raw); err != nil {
 		return err
+	}
+	if in.ReplyToAction != "" && in.Action != "patch" && in.Action != "update" {
+		return errors.New("reply_to_action requires update or patch")
 	}
 	if in.Action == "patch" {
 		if err := checkPatchNulls(args); err != nil {
@@ -454,7 +458,7 @@ func (s *Component) pageUpdate(ctx context.Context, st PageStore, c PageCaller, 
 	case !hasWatch:
 		return "", errors.New("view is required: the whole page as a View (or watch)")
 	}
-	u := db.AssistantPageUpdate{ID: p.ID, Expected: cmp.Or(in.Version, p.Version), View: storedView, Watch: storedWatch, ClearWatch: clearWatch,
+	u := db.AssistantPageUpdate{ID: p.ID, ReplyToAction: in.ReplyToAction, Expected: cmp.Or(in.Version, p.Version), View: storedView, Watch: storedWatch, ClearWatch: clearWatch,
 		By: db.AssistantPageWriter{Kind: db.AssistantPageByAgent, Machine: c.machine, Session: c.session, Note: note}, At: time.Now()}
 	if in.Title != "" || in.Icon != "" {
 		if p.Status != db.AssistantPageDraft {

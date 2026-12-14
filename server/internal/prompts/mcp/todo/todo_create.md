@@ -7,6 +7,18 @@ Record work/reminders; run via task_plan. Reuse the original to-do for the same 
     "title"
   ],
   "properties": {
+    "origin_op_id": {
+      "type": "string",
+      "description": "Stable caller key for exactly one creation. Reuse with identical input to recover its receipt. Replaces title matching. Omit for topic_message_id."
+    },
+    "payload_sha": {
+      "type": "string",
+      "description": "Optional payload digest for origin_op_id."
+    },
+    "expected_version": {
+      "type": "integer",
+      "description": "With origin_op_id, creation expects zero."
+    },
     "title": {
       "type": "string",
       "description": "One-line task in user's language."
