@@ -16,9 +16,8 @@
 #   calling s.spaceCloseRoutes().
 # - The generated zzspaceclose_wire.go becomes the root's space_close.go, so the root gains no file name: the alias;
 #   the outcomes WillClose, WillArchive, Blocked, WorkspaceClose, WorkspaceKeep and WorkspaceDone under their old names
-#   (the root's space close tests compare the answers with them); the accessor s.spaceClose() (the component made on
-#   each use on &s.spaceCloses); the forwarder spaceCloseRoutes; and the adapter spaceCloseHost with the Service in a
-#   field.
+#   (the root's space close tests compare the answers with them); the forwarder spaceCloseRoutes, which makes the
+#   component once on &s.spaceCloses and binds its route; and the adapter spaceCloseHost with the Service in a field.
 # - The component's state is the Book the root hands to New, not a field of its own: spaceCloseBook is exported as
 #   Book and c.spaceCloses reads c.book. The six outcomes above are exported under those names.
 # - The root names the rewrite leaves stay in the root, whose agent_archives.go and agent_archive_close.go this move

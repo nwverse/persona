@@ -10,7 +10,7 @@ import (
 )
 
 // The space close's side of the root package (#7891, #19120, internal/assistant/spaceclose): the Service field's type,
-// the component on each use, the names the rest of the package calls it by, and the Host it reaches the rest of the
+// the route's binding, the names the rest of the package calls it by, and the Host it reaches the rest of the
 // assistant through. Closing a space (docs/protocol/protocol.md "Close a space") is the component's; the archive it
 // runs each Agent through, its refusals and "Archive and close" stay here (agent_archives.go, agent_archive_close.go).
 
@@ -29,16 +29,13 @@ const (
 	spaceCloseWorkspaceDone  = spaceclose.WorkspaceDone
 )
 
-// spaceClose is the Service's space close. It holds no state but the Service's spaceCloses field, so each use makes
-// it on that field, on a Service a test builds as a literal too.
-func (svc *Service) spaceClose() *spaceclose.Component {
-	return spaceclose.New(spaceCloseHost{svc}, &svc.spaceCloses, agentArchiveTimeout, archiveCloseClosed, archiveCloseNotRunning,
-		archiveCloseFailed)
+// spaceCloseRoutes binds the space close's route (service.go). The handler keeps the component made here, the only
+// one the root makes: it holds no state but the Service's spaceCloses field, which it reads and writes on every
+// request.
+func (svc *Service) spaceCloseRoutes() {
+	spaceclose.New(spaceCloseHost{svc}, &svc.spaceCloses, agentArchiveTimeout, archiveCloseClosed, archiveCloseNotRunning,
+		archiveCloseFailed).Routes()
 }
-
-// spaceCloseRoutes binds the space close's route (service.go). The handler keeps the component made here, which reads
-// and writes the Service's spaceCloses field on every request.
-func (svc *Service) spaceCloseRoutes() { svc.spaceClose().Routes() }
 
 // spaceCloseHost is the space close's Host: the Service it forwards to, held in a field (platform_host.go says why).
 type spaceCloseHost struct{ s *Service }

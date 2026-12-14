@@ -57,8 +57,8 @@ type Host interface {
 	EnsureArchiveSource(ctx context.Context, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) context.Context
 }
 
-// Component is the space close on one Book. It keeps no state of its own: the root makes one on each use, on the Book
-// its Service holds.
+// Component is the space close on one Book. It keeps no state of its own: the root makes one when it binds the route,
+// on the Book its Service holds.
 type Component struct {
 	host Host
 	book *Book
