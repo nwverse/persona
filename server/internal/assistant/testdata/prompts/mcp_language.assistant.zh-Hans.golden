@@ -15,7 +15,7 @@
   },
   {
     "name": "ask_user",
-    "description": "Ask multiple-choice questions. internal scope leaves execution choices to the supervisor; unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock is an in-app action. Never ask for credentials. Non-action owner decisions need prior_decision (or none), new_context and recommend per question. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; output-inspection asks are refused.",
+    "description": "Ask multiple-choice questions. internal scope leaves execution choices to the supervisor; unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock is an in-app action. Never ask for credentials. Non-action owner decisions need prior_decision, new_context and recommend per question. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; output-inspection asks are refused.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -57,11 +57,11 @@
         },
         "prior_decision": {
           "type": "string",
-          "description": "Owner decisions: earlier owner position and date, or \"none\"."
+          "description": "earlier owner position and date, or \"none\"."
         },
         "new_context": {
           "type": "string",
-          "description": "Owner decisions: what changed or why that decision does not cover this."
+          "description": "what changed or why that decision does not cover this."
         },
         "wait": {
           "type": "boolean",
@@ -73,7 +73,7 @@
         },
         "reversible": {
           "type": "boolean",
-          "description": "True allows the recommended default; false for irreversible or outward actions."
+          "description": "True permits the default; false for deletion, external sends, spending or production changes."
         },
         "context_view": {
           "type": "object",
@@ -122,7 +122,7 @@
               },
               "recommend": {
                 "type": "string",
-                "description": "Option label; required for owner decisions."
+                "description": "Option label."
               },
               "options": {
                 "type": "array",
@@ -231,7 +231,7 @@
   },
   {
     "name": "schedule_followup",
-    "description": "Without a task, `at` wakes a model once to recheck. On tasks prefer model-free hub watches for CI/releases/approvals/jobs. Avoid Monitor/sleep polling; Monitor only \u003c=10m, changes-only. Wakes reset hops \u003c=1/10m. `at`: RFC3339/30m/2h/1d. Repeat once via `every` (5m-7d) or 5-field `cron` (user zone, \u003e=5m, aliases, 0/7=Sun, day OR; check next runs); never chain. `until`: no bare clock time.\n\nInherit Main launcher/model/effort and permissions; overrides need `new_conversation`. `fresh_each_run`: new chat/run with state note.\n\nLink with `todo_id` (omit=keep, \"\"=clear). Recurring runs measure progress from run 2 and ask on stalls even with `push: asked`. `stall_policy: keep_waiting` requires `waiting_kind=external` (\u003c=72h). Recurring (`every`/`cron`/promotion/edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`. One-offs record the linked run without a card.",
+    "description": "Without a task, `at` wakes a model once. On tasks prefer task_review watches. Wakes reset hops ≤1/10m. `at`: RFC3339/30m/2h/1d. Repeat once via `every` (5m-7d) or 5-field `cron` (user zone, ≥5m, aliases, 0/7=Sun, day OR; check next runs); never chain. `until`: no bare clock time.\n\nInherit Main launcher/model/effort and permissions; overrides need `new_conversation`. `fresh_each_run`: new chat/run with state note.\n\nLink with `todo_id` (omit=keep, \"\"=clear). Recurring runs measure progress from run 2 and ask on stalls even with `push: asked`. `stall_policy: keep_waiting` requires `waiting_kind=external` (≤72h). Recurring (`every`/`cron`/promotion/edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`) or audited in `autonomous`. One-offs record the linked run without a card.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1564,7 +1564,7 @@
   },
   {
     "name": "ask_escalate",
-    "description": "Hand routed cards to the owner only for owner-only decisions (secrets, spending, deletion, outward messages, irreversible or goal changes); otherwise use interaction_answer. Exactly one of todo_id or interaction_id. Ordinary owner decisions need reason, recommend, prior_decision (or none) and new_context; personal action, secret and form cards are exempt. Do not ask twice.",
+    "description": "Hand routed cards to the owner only for owner-only decisions (secrets, spending, deletion, outward messages, irreversible or goal changes); otherwise use interaction_answer. Exactly one of todo_id or interaction_id. Ordinary owner decisions need recommend, prior_decision and new_context; personal action, secret and form cards are exempt. Do not ask twice.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1601,11 +1601,11 @@
         },
         "reason": {
           "type": "string",
-          "description": "what the owner must decide"
+          "description": "what the user must decide and why, in their language"
         },
         "recommend": {
           "type": "string",
-          "description": "recommended choice; required for ordinary decisions"
+          "description": "recommended choice"
         },
         "prior_decision": {
           "type": "string",
@@ -1623,11 +1623,12 @@
             "priority",
             "acceptance",
             "only_owner_knows"
-          ]
+          ],
+          "description": "with push grading, irreversible, visible_to_others and only_owner_knows push; others wait in Needs you"
         },
         "p0": {
           "type": "boolean",
-          "description": "act now"
+          "description": "true if the user must act now; pushes even with push grading"
         }
       }
     },
@@ -3993,12 +3994,12 @@
             "properties": {
               "criterion": {
                 "type": "string",
-                "description": "done_when text or unique prefix"
+                "description": "exact text or unique prefix…"
               },
               "index": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "1-based done_when index"
+                "description": "done_when, 1-based"
               },
               "met": {
                 "type": "boolean"
@@ -4109,11 +4110,11 @@
         },
         "until": {
           "type": "string",
-          "description": "duration/RFC3339; default 2h for URLs, else 24h"
+          "description": "duration/RFC3339"
         },
         "recheck_url_if_approval_required": {
           "type": "string",
-          "description": "Job URL for recheck; requires until."
+          "description": "job URL; set until"
         },
         "link": {
           "type": "string"
@@ -4222,7 +4223,7 @@
         },
         "delivery_review_key": {
           "type": "string",
-          "description": "Latest changed-delivery key; keeps owner Pass"
+          "description": "latest changed-delivery key; keeps Pass"
         },
         "user_check": {
           "type": "boolean",
@@ -4271,7 +4272,7 @@
                 "internal",
                 "owner"
               ],
-              "description": "date needs consent; owner: card or needs_user"
+              "description": "owner: card ID or needs_user"
             },
             "url": {
               "type": "string",
@@ -4335,24 +4336,17 @@
                 "match": {
                   "type": "string",
                   "maxLength": 2048,
-                  "description": "字面量子串；多值用 match_any / match_regex。"
+                  "description": "字面量子串"
                 },
                 "match_any": {
                   "type": "array",
-                  "minItems": 1,
-                  "maxItems": 32,
                   "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 2048
-                  },
-                  "description": "Any literal substring"
+                    "type": "string"
+                  }
                 },
                 "match_regex": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 2048,
-                  "description": "Go RE2; output \u003c= 1 MiB"
+                  "description": "Go RE2"
                 }
               },
               "description": "read-only check"
@@ -4458,7 +4452,7 @@
                   }
                 }
               },
-              "description": "wake on reply (from req in groups)"
+              "description": "reply wake; from req in groups"
             },
             "reply": {
               "type": "object",
