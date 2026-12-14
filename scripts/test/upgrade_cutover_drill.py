@@ -176,7 +176,7 @@ def overlay(root, *, client=False):
     # the running program's upgrade logic remain the real ones.
     overrides = {}
     replacements = {"proto/proto.go": ("MinClientProtocol = 0", "MinClientProtocol = 2")} if client else {
-        "upgrade/hub_policy.go": ("return Registry{}", "return drillRegistry()"),
+        "upgrade/hub_policy.go": ("return webBundleReviewRegistry()", "return drillRegistry()"),
         "db/migration_ledger.go": ("{BaselineGeneration, BaselineGeneration}", "{2, 2}"),
         "hub/devices_handover.go": (
             "out.NodePackagesURL, out.NodePackagesProxy = h.nodePackages()",
@@ -686,6 +686,13 @@ class Lab:
             for database in DATABASES:
                 self.sql(database, "CREATE TABLE upgrade_drill_entries (id int PRIMARY KEY, body text NOT NULL)")
                 self.sql(database, f"INSERT INTO upgrade_drill_entries VALUES (1, '{database}-first')")
+        if self.scenario == "controlled":
+            self.sql("hub", """INSERT INTO web_bundle_reviews VALUES
+                ('receipt','owner','manager','install','ext','page','activation','digest','static','[]','','job',
+                 'machine','session','run','PASS','ok','[]','',now());
+                INSERT INTO web_bundle_grants VALUES ('active','owner','manager','install','ext','page',
+                 'activation','digest','receipt','device','revision',now(),NULL);
+                INSERT INTO web_bundle_consents VALUES ('owner','manager','install','ext','disabled',NULL,NULL,now())""")
 
     def release(self, directory, *, successor=False):
         name = self.platform
@@ -717,6 +724,9 @@ class Lab:
                         protocol=self.api("/api/v1/health")["protocol"], files={name: add_artifact("personad", binary)})
         if self.controlled:
             manifest["hub_preflight"] = POLICY
+        else:
+            exported = self.run("export", [binary, "hub", "preflight", "--export"], capture=True)
+            manifest["hub_preflight"] = json.loads(exported)["hub_preflight"]
         if self.companions:
             manifest["programs"] = {program: {name: add_artifact(program, self.root / f"{role}-{program}")}
                                     for program in self.companions}
@@ -880,6 +890,11 @@ class Lab:
         check(True, "fresh install and 1-to-2 cutover use the same target layout assertions")
 
     def verify_data(self, database, *, migrated):
+        if database == "hub" and self.scenario == "controlled":
+            retained = self.sql(database, """SELECT to_regclass('web_bundle_reviews') IS NULL,
+                EXISTS (SELECT FROM web_bundle_grants WHERE id='active' AND revoked_at IS NULL),
+                EXISTS (SELECT FROM web_bundle_consents WHERE page_id='disabled' AND revoked_at IS NOT NULL)""")
+            check(retained == ("t|t|t" if migrated else "f|t|t"), "Web page grants and revocations survived the switch")
         table = "upgrade_drill_bodies" if migrated else "upgrade_drill_entries"
         rows = self.sql(database, f"SELECT id, body FROM {table} ORDER BY id")
         require(rows == f"1|{database}-first\n2|{database}-last", "exact seeded rows survived in " + database)
@@ -1100,7 +1115,7 @@ class Lab:
                     "hard block left B serving")
 
         for label, version, name, part, code in (
-                ("database generation", -2, "'upgrade:drill'", "upgrade:hub", "database_incompatible"),
+                ("database generation", -3, "'upgrade:drill'", "upgrade:hub", "database_incompatible"),
                 ("oversized candidate self-check", 20990101000000, "'20990101000000_' || repeat('x', 65536) || '.sql'",
                  "hub", "check_required")):
             self.sql("hub", f"INSERT INTO schema_migrations(version,name,part) VALUES ({version},{name},'{part}')")

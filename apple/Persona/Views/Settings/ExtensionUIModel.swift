@@ -28,8 +28,8 @@ nonisolated extension ExtensionUIPlace: Identifiable {
 
 /// Only a mounted native page host can offer a concrete presentation. An
 /// extension's preferred layout never determines what the app advertises.
-nonisolated enum ExtensionConversationPresentation: String {
-    case sheet, page
+nonisolated enum ExtensionConversationPresentation: String, Equatable, Sendable {
+    case panel, sheet, page
 }
 
 nonisolated extension ExtensionUIContext {
@@ -196,13 +196,23 @@ nonisolated enum ReservedExtensionUI {
 }
 
 extension APIClient {
+    var extensionUIHeaders: [String: String] {
+        extensionsAPI && ExtensionSlotCatalog.supported ? ["X-Persona-UI-Capabilities": "web_bundle"] : [:]
+    }
+
     /// What enabled extensions draw at a placement (a launcher's section: only the extensions whose gateway it is).
     /// No placement: every slot's but launchers' sections (docs/extensions/extensions.md「UI slots」). Placements this app does not
     /// draw are left out.
     func pluginUI(placement: String?, launcher: String? = nil, machine: String? = nil) async throws -> [ExtensionUIPlace] {
+        try await extensionCatalog(placement: placement, launcher: launcher, machine: machine).map(\.place)
+    }
+
+    @concurrent func extensionCatalog(placement: String? = nil, launcher: String? = nil,
+                                      machine: String? = nil) async throws -> [ExtensionSlotCatalog.Page] {
         let query = ["placement": placement, "launcher": launcher, "machine": machine].compactMapValues { $0?.isEmpty == false ? $0 : nil }
-        let list: ExtensionUIPlaces = try await get(extensionPath("/-/ui"), query: query)
-        return list.ui.filter { $0.placement.isEmpty || ExtensionUIPlace.slots.contains($0.placement) }
+        let data = try await request("GET", extensionPath("/-/ui"), query: query, extraHeaders: extensionUIHeaders)
+        let list = try JSON.decoder.decode(ExtensionSlotCatalog.self, from: data)
+        return list.ui.filter { $0.place.placement.isEmpty || ExtensionUIPlace.slots.contains($0.place.placement) }
     }
 
     /// Draws (no action) or uses a control (an action, with the fields' values it sends).
@@ -296,6 +306,8 @@ extension APIClient {
     @ObservationIgnored private(set) var stream: ExtensionPageStream?
     @ObservationIgnored private(set) var visible = false
     @ObservationIgnored let isExtensionPage: Bool
+    /// Static `plugin` and `ui` identifier validation cached once at init so redraws avoid repeated regex matching.
+    @ObservationIgnored let hasValidConversationOriginIDs: Bool
     @ObservationIgnored weak var conversationHost: (any ExtensionConversationHost)?
     @ObservationIgnored var mountedAccess: ConversationAccess?
     @ObservationIgnored var conversation: ExtensionConversation?
@@ -455,6 +467,10 @@ extension APIClient {
 
     static let maxDepth = 8
 
+    nonisolated static func isValidConversationIdentifier(_ value: String) -> Bool {
+        value.wholeMatch(of: /[a-z0-9][a-z0-9_-]{0,31}/) != nil
+    }
+
     init(plugin: String, ui: String, context: ExtensionUIContext = .here(), state: String? = nil, depth: Int = 1,
          deps: Deps = .live(group: AppModel.shared.hub?.group ?? ""), manager: String? = nil) {
         self.plugin = plugin
@@ -464,6 +480,7 @@ extension APIClient {
         // says what the app's renderer draws (both 8): only a page opens the native stream.
         let isPage = context.uiVersion == ExtensionUIContext.pageVersion && (context.size == nil || context.size == "full")
         self.isExtensionPage = isPage && !ReservedExtensionUI.httpOnly(plugin)
+        self.hasValidConversationOriginIDs = Self.isValidConversationIdentifier(plugin) && Self.isValidConversationIdentifier(ui)
         self.context = context.drawnByApp().offeringConversation(nil)
         self.initialState = state
         self.depth = depth

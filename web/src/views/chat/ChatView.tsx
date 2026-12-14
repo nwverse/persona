@@ -1,5 +1,6 @@
 // One conversation: an agent in herdr on one of your computers, or a Persona assistant conversation.
 import { useAssistantIdentity } from "../../lib/assistant-identity";
+import { useRpgRoleIcons, type RpgRole } from "../../ui/RpgRoleIcon";
 import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
 import { defaultManager, LinkManager, useShownManager } from "../../lib/manager-choice";
 import { ReviewSourceContext } from "../../ui/review-source-context";
@@ -8,12 +9,13 @@ import { usePromptCacheExpired } from "../../lib/prompt-cache";
 import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import type { TextAnchor } from "../../lib/comments";
-import { attentionReason, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
+import { attentionReason, copyableSessionId, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
 import { conversationPage } from "../../lib/conversation-page";
 import { navigate, subscribeRoute, syncRouteAfterReplace, type SessionView } from "../../lib/router";
 import { canShowTerminal, composerSlot, otherView, terminalWaits, useSessionView, viewOnlyRow } from "../../lib/session-view";
 import { invalidateOverviewPanel } from "../../lib/use-shortcuts";
+import { runShortcut } from "../../lib/shortcuts";
 import { resumeInTerminal, terminalResume } from "../../lib/agent-resume";
 import { openLink } from "../../lib/links";
 import { closePanel, getPanel, openPanel, togglePanel, usePanel, useSidePanelHeader, type Panel } from "../../lib/panel";
@@ -30,7 +32,7 @@ import { SessionDetailNotice } from "../../ui/SessionDetailNotice";
 import { asBackgroundSupervisorCard, isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../lib/background-supervisor";
 import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markRead, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
-import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../../lib/ui-placements-client";
 import { useCodexThread, waitsForFirstMessage } from "../../lib/codex-waiting";
 import { useManualRead } from "../../lib/manual-read";
 import { foldRows } from "../../lib/folded-rows";
@@ -72,9 +74,10 @@ import {
 import { Button, copyText, cx, Dialog, IconButton, Loading, Menu, toast, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
 import { Icon } from "../../ui/icons";
+import { subscribe as subscribeLook } from "../../ui/look";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../ui/code-terminal";
-import { useSidebarDerivedNav } from "../../lib/labs";
+import { useSidebarDerivedNav, workspaceLab } from "../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../lib/shell-entry";
 const SessionRelationBar = lazy(() => import("./SessionRelationBar").then((m) => ({ default: m.SessionRelationBar })));
@@ -86,7 +89,7 @@ const PutInTerminal = lazy(() => import("./PutInTerminal").then((m) => ({ defaul
 import { scrollBehavior } from "../../ui/stream/motion";
 import { segmentChanges, shiftAbove, type SizeChange } from "./offscreen";
 import type { GlideOptions } from "./glide";
-import { AGENT_COMMANDS, Composer, type Outgoing } from "./Composer";
+import { AGENT_COMMANDS, Composer, StopButton, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
 import { CollapsedComposerModel } from "./CollapsedComposerModel";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, openPickerCommand } from "../../lib/composer-commands";
@@ -111,6 +114,7 @@ import {
   CONVERSATION_ARCHIVE,
   CONVERSATION_ASK_ON_SIDE,
   CONVERSATION_BACKGROUND_ACTIVITY,
+  CONVERSATION_CHAT_WIDTH,
   CONVERSATION_CLEAR,
   CONVERSATION_COMPACT,
   CONVERSATION_COPY_SESSION_ID,
@@ -132,6 +136,7 @@ import {
   CONVERSATION_SHARE,
   CONVERSATION_TASKS,
   CONVERSATION_TERMINAL,
+  chatWidthControl,
   projectConversationHeaderPlacements,
   resolveConversationHeaderPlacements,
   type ChatHeaderOfferedAction,
@@ -234,7 +239,7 @@ import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip }
 import type { DecisionScroll } from "../assistant/decision-scroll";
 import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/decision-pager";
-import { isConversationReplyCard } from "../../lib/decision-details";
+import { isConversationReplyCard } from "../../lib/conversation-reply-card";
 import { currentLanguage, t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import type { ReviewDraftInput } from "../../sharing/ReviewShareDialog";
@@ -581,8 +586,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   embedded?: boolean;
   /** A task's or an Agent's side panel (TaskPanel, AgentPanel): the header is the panel's (PanelChrome). */
   panel?: PanelChrome;
-  /** The SidePanel that owns an embedded chat with its own header. */
-  embeddedPanel?: "team" | "sides" | "subagent";
+  /** The SidePanel that owns an embedded chat with its own header (a task's or an Agent's under the workspace's tabs,
+   *  #30419: Clear Context hands that panel its replacement as it does a chat with the panel's chrome). */
+  embeddedPanel?: "team" | "sides" | "subagent" | "task" | "agent";
   /** The work browser has verified that this session has an interactive pane. Standalone chats use their existing policy. */
   terminalAvailable?: boolean;
   /** Under the header: the assistant page's manager switcher (docs/assistant/managers.md "Clients"). */
@@ -709,6 +715,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const narrowPage = useMedia(NARROW);
   const phoneViewport = useMedia(PHONE);
   const publicPlacements = usePublicUIPlacements();
+  const readOnlyPlacements = usePublicUIPlacementsReadOnly();
+  const topicsLayout = useMemo(() => publicPlacements && !readOnlyPlacements
+    ? { base: publicPlacements, formFactor: phoneViewport ? "compact" : "regular" } as const
+    : undefined, [publicPlacements, readOnlyPlacements, phoneViewport]);
   const chromePlacements = useMemo(
     () => projectConversationChrome(publicPlacements, phoneViewport ? "compact" : "regular"),
     [publicPlacements, phoneViewport],
@@ -3937,7 +3947,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // one-line layout.
   const [barShown, setBarShown] = useState(false);
   const inBarRow = barShown && !short;
-  // centred on the row where there is room for them between two equal halves (from `sm` up, as the bar's Interrupt);
+  // centred on the row where there is room for them between two equal halves (from `sm` up);
   // a narrow row keeps them at its start, clear of the time's card
   const wideRow = useMedia("(min-width: 640px)");
   const centrePills = inBarRow && wideRow;
@@ -3952,7 +3962,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         wait={wait} subtasks={subtasks} command={command}
         hideForegroundVerb={assistantSpeedShown ? true : Boolean(dockTurnClock && clocks > 0)}
         backgroundRound={canStopBackgroundRound}
-        onStop={(!isAssistantMode && canStopForeground) || canStopBackgroundRound ? interrupt : undefined}
+        onStop={canStopBackgroundRound ? interrupt : undefined}
         stopping={stopping} onShown={setBarShown} />
     </Suspense>
   ) : null;
@@ -4383,8 +4393,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setScrollTop(sc, sc.scrollHeight);
   }, [setScrollTop]);
   const stageHost = useMemo(
-    () => ({ host: stageEl, visible: view === "chat", compact: stageCompact, syncScroll: syncStageScroll }),
-    [stageEl, view, stageCompact, syncStageScroll],
+    () => ({ host: stageEl, visible: view === "chat", compact: stageCompact, narrow: compactDock, syncScroll: syncStageScroll }),
+    [stageEl, view, stageCompact, compactDock, syncStageScroll],
   );
 
   const page = (
@@ -4434,8 +4444,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
       {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
-      {chromePlacements.showTopicsBar && isAssistant && !embedded && !notFound && (
+      {(!topicsLayout || chromePlacements.showTopicsBar) && isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
+          layout={topicsLayout}
           key={`${mid}/${sid}`}
           sid={sid}
           mid={mid}
@@ -4466,6 +4477,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       <div data-chat-pane className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <ChatStageContext.Provider value={stageHost}>
       <ViewLayer bare={!switchable} on={view === "chat"} from="start">
+      {/* the conversation, and beside it the column a module's stage may take (a live call's avatar, Side by side); over
+          it the stage's cover, under which only the dock stays (styles.css [data-chat-call]) */}
+      <div data-chat-call className="relative flex min-h-0 min-w-0 flex-1">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {/* what a stopped agent said of its own work, above the transcript and not part of it (#3612) */}
       {closeoutShown && session && (
         <Suspense fallback={null}>
@@ -4525,7 +4540,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       <div className="relative min-h-0 flex-1">
         <ChatActionsContext.Provider value={actions}>
         <div ref={scrollRef} onScroll={onScroll} data-chat-scroll data-chat-draft-key={draftKey} data-chat-context-window={detached || undefined} className="relative h-full overflow-y-auto [overflow-anchor:none]">
-          <div data-chat-content className="mx-auto flex w-full max-w-[880px] flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
+          <div data-chat-content className="mx-auto flex w-full max-w-(--chat-stream-max) flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
             {sectionScope && skillManager && <Suspense fallback={null}>
               <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} scope={sectionScope} history={live.history} onSection={setAutoFreshSection} />
             </Suspense>}
@@ -4765,7 +4780,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       <div
         data-chat-dock
         // The dock stays in normal flow: the upper box shrinks and scrolls before the composer; neither draws over the chat.
-        className="mx-auto flex min-h-0 max-h-(--dock-max) w-full max-w-[880px] flex-col gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2"
+        className="mx-auto flex min-h-0 max-h-(--dock-max) w-full max-w-(--chat-composer-max) flex-col gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2"
         style={{ "--dock-max": dockMax } as React.CSSProperties}
         onInput={pendingRecap ? dismissRecap : undefined}
         onFocus={onDockFocus}
@@ -4773,8 +4788,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       >
         {/* everything over the composer: it shrinks and scrolls before the composer does (the composer grew, and its
             cards, task questions and notes stood taller than the dock, drawn up over the chat or pushing it to nothing);
-            the box clips what is in it, so its children keep a little room for their shadows (p-1; -m-1 gives it back) */}
-        <div ref={dockAbove} data-chat-dock-above data-scroll-box hidden={Boolean(picker) || composerLockedByHistory} className="-m-1 flex min-h-0 shrink flex-col gap-2 overflow-y-auto overscroll-contain p-1 empty:hidden">
+            the box clips what is in it, so its children keep a little room for their shadows (p-1; -m-1 gives it back).
+            Its bottom keeps 6 px (pb-1.5, -mb-1.5): the tray entries' row (Tasks.tsx), often last here, reaches 6 px out
+            for its touch area, and any more than this box keeps is a scrollbar beside them (#31584) */}
+        <div ref={dockAbove} data-chat-dock-above data-scroll-box hidden={Boolean(picker) || composerLockedByHistory} className="-m-1 -mb-1.5 flex min-h-0 shrink flex-col gap-2 overflow-y-auto overscroll-contain p-1 pb-1.5 empty:hidden">
         {/* a phone on its side: the plan's pill, the run's status and the queue share one line. One wrapper either way
             (no box of its own otherwise), so the pill and a flyout pinned on it stay when the phone turns */}
         {(pills || running || (short && queue)) && (
@@ -4944,9 +4961,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           disabled={composerDisabled}
           top={short ? undefined : queue}
           hideTopWhenCollapsed={!hasQueue}
+          collapsedAction={!isAssistantMode && foregroundWorking && canStopForeground
+            ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
           modelSummary={session ? <CollapsedComposerModel session={session} isAssistantChat={isAssistantChat} /> : undefined}
         >
-          {({ autoFocus, top }) => (
+          {({ autoFocus, top, collapsed }) => (
             <Composer
               draftKey={draftKey}
               commentImagesRef={commentImagesRef}
@@ -4963,10 +4982,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               onEditLastMessage={onEditLastMessage}
               loadingDraft={editingLast}
               // Persona's conversations too, the main one included (#1467): the node stops their turn like an agent's
-              onStop={canStopForeground ? interrupt : undefined}
-              // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
-              // the bar has none (Persona's conversations, a narrow screen)
-              stopInBar={Boolean(dockBarShown && running && canStopForeground && runningWorking)}
+              onStop={canStopForeground && !collapsed ? interrupt : undefined}
               stopping={stopping}
               commands={commands}
               suggestion={session?.suggestion}
@@ -4994,6 +5010,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         )}
         </ComposerLayout.Provider>
         </div>
+      </div>
+      </div>
+      <div data-chat-stage-side className="flex min-h-0 shrink-0 empty:hidden" />
+      <div data-chat-stage-cover className="absolute inset-0 z-20 empty:hidden" />
       </div>
       </ViewLayer>
       </ChatStageContext.Provider>
@@ -5267,6 +5287,16 @@ export const Header = memo(function Header({
   takeoverBusy?: boolean;
 }) {
   const preferTab = useHerdrTabName();
+  const rpgIcons = useRpgRoleIcons();
+  const headerRpgRole: RpgRole | undefined = !rpgIcons
+    ? undefined
+    : assistant && main
+      ? "wizard"
+      : direction
+        ? "wraith"
+        : session && !assistant
+          ? rpgIcons.sessionRpgRole(session)
+          : undefined;
   const primaryTab = session && !assistant && !direction ? sessionDisplayTab(session, preferTab) : "";
   const title = primaryTab || baseTitle;
   const titleDetail = primaryTab && session ? sessionTitleDetail(session, preferTab) : "";
@@ -5368,6 +5398,18 @@ export const Header = memo(function Header({
     ? () => openSideTerminal(session.machine_id, session.session_id)
     : undefined;
   const showFiles = Boolean(session && !assistant && session.cwd);
+  // Settings › Labs › "Right-hand workspace" (#30419): the side panel's own buttons fold into one Workspace button, in an
+  // Agent chat Files' place, in a Persona chat Tasks'; Screen and Terminal are its tabs (⌘J and ⋯ still switch the middle).
+  // As ⌘B it closes the panel or brings back the one closed last, else Files or Tasks.
+  const workspaceAgent = !chrome && showFiles && workspaceLab();
+  const workspace = workspaceAgent || Boolean(!chrome && assistant && placement && workspaceLab());
+  const toWorkspace = (first: () => void) => ({
+    label: t("chat-chatview.workspace"),
+    icon: "workspace" as const,
+    pressed: Boolean(panel),
+    checked: Boolean(panel),
+    onSelect: () => { if (!runShortcut("right-panel")) first(); },
+  });
   const flipView = () => view && onView?.(otherView(view));
   const openFiles = () => session && togglePanel({ kind: "files", mid: session.machine_id, sid: session.session_id, cwd: session.cwd });
   const openGit = () => session && togglePanel({ kind: "git", mid: session.machine_id, sid: session.session_id, cwd: session.current_cwd || session.current_worktree || session.cwd });
@@ -5467,11 +5509,13 @@ export const Header = memo(function Header({
         : undefined;
   const offeredHeaderActions: ChatHeaderOfferedAction[] = [];
   if (placement) {
+    const tasks = () => placement.onSelect(CONVERSATION_TASKS);
     offeredHeaderActions.push({
       id: CONVERSATION_TASKS,
       pressed: placement.checked,
       checked: placement.checked,
-      onSelect: () => placement.onSelect(CONVERSATION_TASKS),
+      onSelect: tasks,
+      ...(workspace && assistant && toWorkspace(tasks)),
     });
   }
   if (resolvedLocateTarget) {
@@ -5486,15 +5530,20 @@ export const Header = memo(function Header({
     });
   }
   if (overview) {
+    const showingSubagent = panelVisible && panel?.kind === "subagent";
     offeredHeaderActions.push({
       id: CONVERSATION_SESSION_OVERVIEW,
       overviewTrigger: true,
+      active: showingSubagent,
       pressed: overview.open,
       checked: overview.open,
       ariaDescription: running > 0 ? t("chat-chatview.background_running", { count: running }) : undefined,
       ariaControls: overview.open ? overview.id : undefined,
       badgeCount: running > 0 && !overview.open ? running : undefined,
-      onSelect: overview.toggle,
+      onSelect: () => {
+        if (showingSubagent) closePanel();
+        if (!showingSubagent || !overview.open) overview.toggle();
+      },
     });
   }
   if (showFiles) {
@@ -5504,6 +5553,8 @@ export const Header = memo(function Header({
       active: here("files") || here("git"),
       checked: here("files"),
       onSelect: openFiles,
+      // with the terminal's dot while it waits on a dialog
+      ...(workspaceAgent && { ...toWorkspace(openFiles), attentionDot: termDot ? { terminalWaits: true } : undefined }),
     });
   }
   if (showNewChatButton) {
@@ -5575,7 +5626,7 @@ export const Header = memo(function Header({
       onSelect: () => { if (agentArchiveOffer !== "busy") void archiveAgent(session, false, appArchiveDeps); },
     });
   }
-  if (showTerminal && phone && !(isAgentMenu && !chrome && terminalVisible)) {
+  if (showTerminal && (phone || workspaceAgent) && !(isAgentMenu && !chrome && terminalVisible)) {
     offeredHeaderActions.push({
       id: CONVERSATION_TERMINAL,
       menuKey: "terminal",
@@ -5673,7 +5724,7 @@ export const Header = memo(function Header({
       menuKey: "sid",
       label: t("chat-chatview.copy_session_id"),
       icon: "copy",
-      onSelect: () => { void copyText(session.session_id); },
+      onSelect: () => { void copyText(copyableSessionId(session)); },
     });
   }
   if (session && !archived && offerSessionDelete(session, features)) {
@@ -5699,6 +5750,13 @@ export const Header = memo(function Header({
       menuKey: "background-activity",
       onSelect: () => { void BackgroundActivity.preload().then(onActivity, onActivity); },
     });
+  }
+  const widthControl = chatWidthControl.useModule(!compactHeaderWidth && Boolean(projectedPlacements?.regular.entries.some(
+    (entry) => entry.id === CONVERSATION_CHAT_WIDTH && entry.visibility !== "hidden",
+  )));
+  const chatWidth = useSyncExternalStore(subscribeLook, () => widthControl?.chatWidth(), () => undefined);
+  if (widthControl && chatWidth) {
+    offeredHeaderActions.push({ id: CONVERSATION_CHAT_WIDTH, ...widthControl.chatWidthAction(chatWidth) });
   }
   const { toolbar, overflow, overflowIds } = resolveConversationHeaderPlacements(
     logicalWidth,
@@ -5872,7 +5930,13 @@ export const Header = memo(function Header({
         {pinned && !assistant && <span role="img" aria-label={t("chat-chatview.pinned")} title={t("chat-chatview.pinned")} className="mr-1 flex shrink-0 text-ink-3"><Icon name="pin" size={13} /></span>}
         {session?.loop && !assistant && <LoopMark session={session} now={now} onOpen={() => openBackgroundPanel(session.machine_id, session.session_id)} />}
         {session && !assistant && <AgentDeviceMark session={session} machineName={machineName} />}
-        {assistant && !headBesidePage && <span data-chat-face className="mr-1.5 flex shrink-0"><AssistantFace session={session} last={last} /></span>}
+        {rpgIcons && headerRpgRole ? (
+          <span data-chat-role-icon={headerRpgRole} className="mr-1.5 flex shrink-0">
+            <rpgIcons.RpgRoleIcon role={headerRpgRole} size={26} />
+          </span>
+        ) : (
+          assistant && !headBesidePage && <span data-chat-face className="mr-1.5 flex shrink-0"><AssistantFace session={session} last={last} /></span>
+        )}
         {editing && session ? (
           <TitleEditor session={session} title={primaryTab ? session.title || baseTitle : title} onDone={() => setEditing(false)} />
         ) : assistant && main && items.length > 0 ? (
@@ -5947,9 +6011,9 @@ export const Header = memo(function Header({
         </span>
       )}
       {/* at every width, a press away (the owner, 2026-12-04): on a phone too, beside the ⋯ rather than in it */}
-      {screenOffered && <IconButton icon="monitor" label={t("chat-chatview.screen")} onClick={openScreen} active={screenOpen} />}
+      {screenOffered && !workspace && <IconButton icon="monitor" label={t("chat-chatview.screen")} onClick={openScreen} active={screenOpen} />}
       {/* the terminal: one button to the other view at every width (cindy's terminal is one of its right sidebar's tabs) */}
-      {view && onView && !toolbarHasTerminal && (terminalVariant === "icon-label" ? (
+      {view && onView && !toolbarHasTerminal && !workspaceAgent && (terminalVariant === "icon-label" ? (
         <ChatHeaderActions action={{
           key: CONVERSATION_TERMINAL,
           icon: view === "chat" ? "terminal" : "chat",

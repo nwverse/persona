@@ -311,7 +311,8 @@ type Slot = { key: string; action: Action; event: "press" | "change" | "submit" 
 export function nativeStreamSlots(s: UIStreamSnapshot): Slot[] {
   const out: Slot[] = [];
   // Event slots belong to native surfaces; Action.submit only controls value collection.
-  const add = (k: string, a: Action | undefined, event: Slot["event"] = "press") => { if (a) out.push({ key: k, action: a, event }); };
+  // UI v18 local copy actions never trigger stream RPC callbacks.
+  const add = (k: string, a: Action | undefined, event: Slot["event"] = "press") => { if (a && !a.copy) out.push({ key: k, action: a, event }); };
   for (const top of [s.view.search, s.view.filter, s.view.tabs]) add(s.root_key, top?.action, "change");
   for (const b of s.view.review?.buttons ?? []) add(s.root_key, b.action, "submit");
   add(s.root_key, s.view.review?.discard);
@@ -460,6 +461,12 @@ export class ExtensionUIStreamSession {
     this.openingRequest = { request: "open", protocol: 1, request_id: this.id(), extension: this.identity.extension, contribution: this.identity.contribution, context: this.options.context, state: this.options.state ?? "" };
     this.publish({ phase: "opening", error: undefined });
     this.control(this.openingRequest);
+  }
+  retryOpenWithoutConversation() {
+    const { conversation_presentations, ...context } = this.options.context;
+    this.options.context = Object.freeze(context);
+    this.openingRequest = undefined;
+    this.refresh();
   }
   private recover(reason: string) {
     if (this.state.phase === "closed") return;

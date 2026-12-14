@@ -257,11 +257,17 @@ object MachineManagementModule {
         override val secretReferencesAvailable: Flow<Boolean> = features.map(::supportsExtensionSecretReferences).distinctUntilChanged()
         // Extensions' UI slots (docs/extensions/extensions.md "UI slots") and the badge events of the selected hub.
         override val slotsAvailable: Flow<Boolean> = features.map { "extension_ui_slots" in it || "plugin_ui_slots" in it }.distinctUntilChanged()
+        private val richPages by lazy { persona.feature.settings.extensionWebBundleSupported() }
+        override val webBundles = runtime.selected.flatMapLatest { group ->
+            val connection = group?.connectionOrNull
+            if (connection == null || group.data == null || !richPages) flowOf(null)
+            else HttpExtensionManagement(connection, available, webBundleCapable = true).webBundles
+        }
         override val nativeStream = runtime.selected.flatMapLatest { group ->
             val connection = group?.connectionOrNull
             if (group == null || connection == null || group.data == null) flowOf(null) else extensionStreamBindings(connection) {
                 val data = checkNotNull(group.data)
-                "${group.id}:${data.scope.hubId}:${data.scope.pairingGeneration}" to (group.namespace ?: "primary")
+                data.scope.path to (group.namespace ?: "primary")
             }
         }
         // A source subscription saved, run or deleted (#2041) draws the subscription pages again, as an invalidate of theirs.
@@ -288,7 +294,9 @@ object MachineManagementModule {
         override suspend fun notificationCategories() = api().notificationCategories()
         // A hub without the `extensions` feature (before #1844, or no hello yet) answers under /api/v1/plugins only;
         // a newer one under both.
-        private fun api() = runtime.connection().let { HttpExtensionManagement(it, available, legacy = "extensions" !in it.serverFeatures.value) }
+        private fun api(webBundleCapable: Boolean = false) = runtime.connection().let {
+            HttpExtensionManagement(it, available, legacy = "extensions" !in it.serverFeatures.value, webBundleCapable = webBundleCapable)
+        }
         private val updates = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1)
         // Installs in steps (docs/protocol/protocol.md "Extension install, upgrade and uninstall progress"): the hub's pushes, and
         // null to list them again ([extensionOperationUpdates]).
@@ -318,7 +326,7 @@ object MachineManagementModule {
         override suspend fun clearSecret(id: String, name: String) = api().clearSecret(id, name)
         override suspend fun removeHandoffRule(id: String, rule: String) = api().removeHandoffRule(id, rule)
         override suspend fun listing() = api().listing()
-        override suspend fun uiPlaces(placement: String, launcher: String?, machine: String?) = api().uiPlaces(placement, launcher, machine)
+        override suspend fun uiPlaces(placement: String, launcher: String?, machine: String?) = api(richPages).uiPlaces(placement, launcher, machine)
         override suspend fun renderUi(extension: String, ui: String, context: ExtensionUiContext?, state: String?) =
             api().renderUi(extension, ui, context, state)
         override suspend fun uiAction(
@@ -438,12 +446,19 @@ object MachineManagementModule {
         private fun api() = HttpHubUpdates(runtime.connection())
         override suspend fun status() = api().status()
         override suspend fun check() = api().check()
+        override suspend fun check(preview: Boolean) = api().check(preview)
         override suspend fun start(now: Boolean) = api().start(now)
         override suspend fun start(now: Boolean, confirmClientCompat: String?) = api().start(now, confirmClientCompat)
         override suspend fun settings(auto: Boolean?, noticeSeen: Boolean?) = api().settings(auto, noticeSeen)
         override suspend fun settings(auto: Boolean?, noticeSeen: Boolean?, hideUpdateNotice: Boolean?) =
             api().settings(auto, noticeSeen, hideUpdateNotice)
+        override suspend fun settings(auto: Boolean?, noticeSeen: Boolean?, hideUpdateNotice: Boolean?, source: String?) =
+            api().settings(auto, noticeSeen, hideUpdateNotice, source)
+        override suspend fun cancel() = api().cancel()
         override suspend fun history() = api().history()
+        override suspend fun changelog(since: String?, lang: String?) = api().changelog(since, lang)
+        override suspend fun changelogSettings() = api().changelogSettings()
+        override suspend fun setChangelogAutoPopup(enabled: Boolean) = api().setChangelogAutoPopup(enabled)
     }
 
     // Settings › Managers (docs/assistant/managers.md): the selected group's hub, reading the list again on its `managers` pushes.

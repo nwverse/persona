@@ -50,6 +50,7 @@ type segmentHandoff struct {
 }
 
 type segmentTarget struct {
+	ResumeSession     string `json:"resume_session,omitempty"`
 	Registered        bool   `json:"registered"`
 	Engine            string `json:"engine"`
 	SupervisionPolicy bool   `json:"supervision_policy"`
@@ -62,11 +63,19 @@ func knownSegmentTarget(target segmentTarget) bool {
 	return target.Registered && target.Prepare && proto.AssistantEngineKind(target.Engine) != ""
 }
 func (s *Service) logicalTarget(ctx context.Context, machine, launcher string) (segmentTarget, error) {
+	return s.checkLogicalTarget(ctx, machine, launcher, "")
+}
+
+func (s *Service) checkLogicalTarget(ctx context.Context, machine, launcher, resume string) (segmentTarget, error) {
 	var target segmentTarget
 	if err := s.models().LauncherScopeErr(ctx, machine, launcher); err != nil {
 		return target, err
 	}
-	raw, err := s.logicalPhysical(switchProtocolPhysical(ctx, 0), machine, "assistant.segment.check", map[string]any{"launcher": launcher})
+	params := map[string]any{"launcher": launcher}
+	if resume != "" {
+		params["resume_session"] = resume
+	}
+	raw, err := s.logicalPhysical(switchProtocolPhysical(ctx, 0), machine, "assistant.segment.check", params)
 	if err != nil {
 		return target, err
 	}
@@ -866,11 +875,14 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 					return err
 				}
 				if len(prev) > 0 {
-					handoff = prev
+					handoff, err = forwardLogicalHandoff(prev, source.MachineID, p.MachineID)
+					if err != nil {
+						return err
+					}
 				}
 			}
 			if len(handoff) == 0 {
-				h, err := s.logicalSwitchHandoff(ctx, st, c)
+				h, err := s.logicalSwitchHandoff(ctx, st, c, p.MachineID)
 				if err != nil {
 					return err
 				}
@@ -892,14 +904,31 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 		}
 		method := "assistant.segment.receipt"
 		instructions := make(map[string]any)
+		// notes: the preparation's move of a leader's notes block (direction_notes.go, #31715). The target is a new
+		// process, so its policy takes the direction's notes as a send that finds the leader idle would, not the block
+		// the source was last given; the first input keeps that policy (applyPreparedLeadPolicy). The move counts once
+		// the node has the prepared policy or may have it, and is put back when the preparation never went.
+		var notes *notesCarry
+		defer func() { s.notesSendOutcome(ctx, notes, false) }()
 		if !claimed {
-			policyErr := s.putSupervisionInstructions(ctx, c.MachineID, c.SessionID, instructions)
+			pctx := ctx
+			var carry *notesCarry
+			leader := s.isLeader(ctx, c.SessionID)
+			if leader {
+				pctx, carry = withNotesCarry(ctx)
+			}
+			policyErr := s.putSupervisionInstructions(pctx, c.MachineID, c.SessionID, instructions)
 			var preparedPolicy string
-			if s.isLeader(ctx, c.SessionID) {
+			if leader {
 				preparedPolicy, _ = instructions["supervision_instructions"].(string)
 			}
 			var won bool
 			won, err = st.ClaimConversationPreparation(ctx, c.MachineID, c.SessionID, op.OperationID, preparedPolicy)
+			if err == nil && won && policyErr == nil {
+				notes = carry
+			} else {
+				s.notesSendOutcome(ctx, carry, false)
+			}
 			if err != nil {
 				return err
 			}
@@ -941,12 +970,14 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 		}
 		if targetSession == "" {
 			raw, err := s.logicalPhysical(switchProtocolPhysical(ctx, c.Epoch), p.MachineID, method, params)
+			// A failed receipt lookup leaves the earlier prepare unconfirmed. Only
+			// a definite failure of the initial prepare can reject it here.
+			if err != nil && method == "assistant.segment.prepare" && logicalNotTaken(err) {
+				return s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "preparation refused", err)
+			}
+			s.notesSendOutcome(ctx, notes, true) // the node runs the prepared policy, or may (in doubt)
+			notes = nil
 			if err != nil {
-				// A failed receipt lookup leaves the earlier prepare unconfirmed. Only
-				// a definite failure of the initial prepare can reject it here.
-				if method == "assistant.segment.prepare" && logicalNotTaken(err) {
-					return s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "preparation refused", err)
-				}
 				_ = st.ResolveConversationPreparation(ctx, c.MachineID, c.SessionID, op.OperationID, "in_doubt", "preparation receipt pending")
 				return err
 			}
@@ -1287,7 +1318,16 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 		s.withSwitchExec(ctx, queued.Params, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
 		// Fingerprinted like the preparation and a direct send: a choice that no longer checks goes on as before
 		// rather than holding the queue.
-		if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
+		if a.Model == "" && !proto.IsExternalLauncher(a.Launcher) {
+			delete(queued.Params, "model")
+			purpose := s.conversationModelPurpose(ctx, c.MachineID, c.SessionID)
+			if err := preservePermissionMode(queued.Params, func() error { return s.models().ApplyModel(ctx, purpose, queued.Params) }); err != nil {
+				s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
+			}
+			if _, set := queued.Params["model"]; !set {
+				queued.Params["model"] = ""
+			}
+		} else if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
 			s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
 		}
 		// The active segment's mode is inherited state, not the queued caller's explicit choice. A Claude segment uses
@@ -1475,7 +1515,11 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 	for _, t := range h.Recent {
 		turns = append(turns, prompts.HandoffTurn{Role: t.Role, Text: t.Text})
 	}
-	return segmentrotate.RenderBoundedHandoffWithProtocols(language, h.FromLauncher, h.FromModel, h.Summary, turns, h.OpenTodos, h.WorkflowProtocols, h.Partial, text)
+	return segmentrotate.RenderSegment(prompts.SegmentHandoff{
+		Language: language, FromLauncher: h.FromLauncher, FromModel: h.FromModel,
+		Previous: prompts.EngineHandoffTranscript{Engine: h.FromEngine, Session: h.NativeSessionID, Path: h.TranscriptPath},
+		Summary:  h.Summary, Recent: turns, OpenTodos: h.OpenTodos, WorkflowProtocols: h.WorkflowProtocols, Partial: h.Partial, Text: text,
+	})
 }
 
 func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items []proto.Item) (string, string) {
@@ -1541,13 +1585,39 @@ func (s *Service) handoffOpenTodos(ctx context.Context, sid string) string {
 	return segmentrotate.FormatOpenTodoPointers(string(s.lang(ctx)), ptrs)
 }
 
-func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStore, c *db.LogicalConversation) (mainHandoff, error) {
+// A segment switched away before its first turn forwards the original handoff, including any preparation metadata.
+func forwardLogicalHandoff(prev json.RawMessage, from, to string) (json.RawMessage, error) {
+	if from != "" && from == to {
+		return prev, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(prev, &fields); err != nil {
+		return nil, err
+	}
+	delete(fields, "transcript_path")
+	return json.Marshal(fields)
+}
+
+func (h *mainHandoff) setPreviousSession(a conversationlog.Segment, target string, source mainHandoff) {
+	if a.MachineID == "" || a.MachineID != target {
+		return
+	}
+	h.FromEngine = proto.AssistantEngineKind(a.Engine)
+	h.NativeSessionID = cmp.Or(source.NativeSessionID, a.SessionID)
+	if h.FromEngine == "agy" {
+		h.NativeSessionID = strings.TrimPrefix(h.NativeSessionID, "agy-")
+	}
+	h.TranscriptPath = source.TranscriptPath
+}
+
+func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStore, c *db.LogicalConversation, target string) (mainHandoff, error) {
 	var h mainHandoff
 	raw, err := s.logicalHistory().Call(ctx, st, c, DeviceAssistantHandoff, json.RawMessage(`{}`))
 	if err != nil {
 		// When the active source machine is offline and Postgres has no covered page yet,
 		// degrade to a partial handoff carrying any persisted summary instead of blocking failover.
 		if a, ok := c.Active(); ok && (errors.Is(busError(err), apierr.ErrOffline) || errors.Is(busError(err), rpc.ErrClosed) || s.machinePhysicallyOffline(ctx, a.MachineID)) {
+			h.setPreviousSession(a, target, mainHandoff{})
 			h.Partial = true
 			h.SummarySource = proto.HandoffSummaryNone
 			h.SummaryFallback = "source machine offline"
@@ -1584,22 +1654,33 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 				if clean := sanitizeLogicalHandoffText(source.Summary); clean != "" {
 					h.Summary = clean
 					h.SummarySource = proto.HandoffSummaryPersisted
-					return boundLogicalHandoff(h), nil
 				}
 			}
 		}
-	}
-	// The source engine's own compaction result is always preferred. The logical
-	// handoff already reads persisted summaries; ask its active source live once too,
-	// bypassing any stale empty database summary cache.
-	if a, ok := c.Active(); ok {
-		var source mainHandoff
-		if err = s.logicalHistory().PhysicalCall(withLiveHistoryRead(ctx), a.MachineID, DeviceAssistantHandoff, map[string]any{"session_id": a.SessionID}, &source); err == nil {
-			if clean := sanitizeLogicalHandoffText(source.Summary); clean != "" {
-				h.Summary = clean
-				h.SummarySource = proto.HandoffSummaryRuntime
-				return boundLogicalHandoff(h), nil
+
+		// A cached summary needs only the local reference. Otherwise fetch both in the existing live read.
+		local := a.MachineID != "" && a.MachineID == target
+		if h.Summary == "" || local {
+			params := map[string]any{"session_id": a.SessionID}
+			if h.Summary != "" {
+				params["reference_only"] = true
+			} else if local {
+				params["include_reference"] = true
 			}
+			var source mainHandoff
+			if err := s.logicalHistory().PhysicalCall(withLiveHistoryRead(ctx), a.MachineID, DeviceAssistantHandoff, params, &source); err != nil {
+				source = mainHandoff{}
+			}
+			h.setPreviousSession(a, target, source)
+			if h.Summary == "" {
+				if clean := sanitizeLogicalHandoffText(source.Summary); clean != "" {
+					h.Summary = clean
+					h.SummarySource = proto.HandoffSummaryRuntime
+				}
+			}
+		}
+		if h.Summary != "" {
+			return boundLogicalHandoff(h), nil
 		}
 	}
 	if len(h.Recent) == 0 {

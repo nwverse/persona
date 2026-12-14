@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -56,6 +57,7 @@ type Permissions struct {
 	AuthRelay bool `json:"auth_relay,omitempty"`
 	// Storage is installation-scoped logical data, separate from credentials.
 	Storage *StoragePermission `json:"storage,omitempty"`
+	Secrets *SecretsPermission `json:"secrets,omitempty"`
 }
 
 var hostPattern = lazyre.New(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -84,6 +86,9 @@ func (p Permissions) validate() error {
 	if err := p.Storage.validate(); err != nil {
 		errs = append(errs, err)
 	}
+	if err := p.Secrets.validate(); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 
@@ -96,6 +101,9 @@ func (p Permissions) normalized() Permissions {
 	out.Network = slices.Compact(slices.Sorted(slices.Values(p.Network)))
 	out.Hub = slices.Compact(slices.Sorted(slices.Values(p.Hub)))
 	out.Storage = p.Storage.normalized()
+	if p.Secrets != nil {
+		out.Secrets = &SecretsPermission{Keys: slices.Sorted(slices.Values(p.Secrets.Keys))}
+	}
 	return out
 }
 
@@ -121,7 +129,7 @@ func (p Permissions) Covers(q Permissions) bool {
 		q.UsageGateways && !p.UsageGateways || q.AgentRuntimes && !p.AgentRuntimes || q.ErrorReports && !p.ErrorReports ||
 		q.RoutineFacts && !p.RoutineFacts ||
 		q.MeetingAudio && !p.MeetingAudio ||
-		q.AuthRelay && !p.AuthRelay || !p.Storage.covers(q.Storage) || !p.browserCovers(q) {
+		q.AuthRelay && !p.AuthRelay || !p.Storage.covers(q.Storage) || len(q.Secrets.addedSince(p.Secrets)) != 0 || !p.browserCovers(q) {
 		return false
 	}
 	for _, s := range q.Hub {
@@ -177,6 +185,10 @@ func (r *NodeRuntime) consent() *nodeConsent {
 // A plugin without a node program digests as it did before there were any (what installed plugins were granted holds),
 // and so does one whose connectors do not send as the user.
 func Digest(m *Manifest) string {
+	return digestWithWebBundles(m, webBundleCapabilities(m))
+}
+
+func digestWithWebBundles(m *Manifest, pages []webBundleCapability) string {
 	b, _ := json.Marshal(struct {
 		RunsCode        bool         `json:"runs_code"`
 		Permissions     Permissions  `json:"permissions"`
@@ -207,11 +219,27 @@ func Digest(m *Manifest) string {
 		MCPTools []string `json:"mcp_tools,omitempty"`
 		// Schedules: the ids of the declared scheduled jobs (contributes.schedules, #13402) are agreed to like a
 		// permission (nil when there are none, so every other digest stays byte-identical).
-		Schedules []string `json:"schedules,omitempty"`
+		Schedules  []string              `json:"schedules,omitempty"`
+		WebBundles []webBundleCapability `json:"web_bundles,omitempty"`
 	}{m.Runtime != nil, m.Permissions.normalized(), m.Topics(), m.Surfaces(), m.NodeProgram().consent(), m.ToolsConsent(), sendsAsUserIDs(m), outboundSenderIDs(m),
-		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m), mcpToolConsent(m), scheduleIDs(m)})
+		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m), mcpToolConsent(m), scheduleIDs(m), pages})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func AutoUpgradeNeedsConsent(current *Extension, next *Manifest) bool {
+	if MorePermissions(current, next) {
+		return true
+	}
+	granted := current.Record.GrantedDigest
+	if granted == "" {
+		granted = Digest(current.Full)
+	}
+	prior := webBundleCapabilities(current.Full)
+	if digestWithWebBundles(next, prior) == granted {
+		return false
+	}
+	return len(prior) == 0 || digestWithWebBundles(next, nil) != granted
 }
 
 // hostIntegrationConsent identifies the integration without its version: a
@@ -315,6 +343,44 @@ func webShellsLine(l i18n.Lang, title string, list []WebShellItem) PermissionLin
 	}
 	return PermissionLine{Key: "web_shells", Title: title,
 		Detail: permissionText(l, "web_shells_detail", i18n.Args{"names": strings.Join(names, permissionText(l, "list_separator"))})}
+}
+
+func webBundlesLine(lang i18n.Lang, title string, pages []webBundleCapability) PermissionLine {
+	var details []string
+	for _, page := range pages {
+		tier := "web_bundle_static"
+		if page.Tier == wire.WebBundleTierPrivileged {
+			tier = "web_bundle_privileged"
+		}
+		detail := permissionText(lang, tier, i18n.Args{"page": page.Page})
+		var operations []string
+		for _, action := range page.AllowedActions {
+			policy := page.ActionMetadata[action]
+			key := "web_bundle_action"
+			switch {
+			case policy.Verify == wire.WebBundleVerificationBiometric:
+				key = "web_bundle_biometric"
+			case policy.Verify == wire.WebBundleVerificationBiometricOrConfirm:
+				key = "web_bundle_biometric_or_confirm"
+			case policy.Destructive:
+				key = "web_bundle_destructive"
+			case policy.Confirm:
+				key = "web_bundle_confirm"
+			}
+			if policy.Destructive && policy.Verify != "" {
+				action = permissionText(lang, "web_bundle_destructive", i18n.Args{"action": action})
+			}
+			operations = append(operations, permissionText(lang, key, i18n.Args{"action": action}))
+		}
+		for _, query := range page.AllowedQueries {
+			operations = append(operations, permissionText(lang, "web_bundle_query", i18n.Args{"query": query}))
+		}
+		if len(operations) > 0 {
+			detail += permissionText(lang, "label_separator") + strings.Join(operations, permissionText(lang, "list_separator"))
+		}
+		details = append(details, detail)
+	}
+	return PermissionLine{Key: "web_bundles", Title: permissionText(lang, title), Detail: strings.Join(details, permissionText(lang, "sentence_separator"))}
 }
 
 // newRepositoryHosts are the hosts m's repository_providers claim that old's did not (old nil: all of them).
@@ -647,6 +713,9 @@ func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translatio
 	if grant := m.Permissions.Storage; grant != nil {
 		out = append(out, storageLine(l, grant))
 	}
+	if grant := m.Permissions.Secrets; grant != nil {
+		out = append(out, managedSecretsLine(l, grant.Keys))
+	}
 	if m.Permissions.AuthRelay {
 		out = append(out, permissionLine(l, "auth_relay"))
 	}
@@ -718,6 +787,9 @@ func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translatio
 			title = permissionText(l, "surfaces_external_title")
 		}
 		out = append(out, PermissionLine{Key: "ui_surfaces", Title: title, Detail: surfacesDetail(l, m, surfaces)})
+	}
+	if pages := webBundleCapabilities(m); len(pages) > 0 {
+		out = append(out, webBundlesLine(l, "web_bundles_title", pages))
 	}
 	if shells := m.WebShells(); len(shells) > 0 {
 		out = append(out, webShellsLine(l, permissionText(l, "web_shells_title"), shells))
@@ -865,6 +937,9 @@ func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Transla
 	if !old.Permissions.Storage.covers(m.Permissions.Storage) {
 		out = append(out, storageLine(l, m.Permissions.Storage))
 	}
+	if added := m.Permissions.Secrets.addedSince(old.Permissions.Secrets); len(added) != 0 {
+		out = append(out, managedSecretsLine(l, added))
+	}
 	if m.Permissions.AuthRelay && !old.Permissions.AuthRelay {
 		out = append(out, permissionLine(l, "auth_relay"))
 	}
@@ -921,6 +996,9 @@ func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Transla
 	}
 	if len(surfaces) > 0 {
 		out = append(out, PermissionLine{Key: "ui_surfaces", Title: permissionText(l, "surfaces_more_title"), Detail: surfacesDetail(l, m, surfaces)})
+	}
+	if pages := expandedWebBundles(old, m); len(pages) > 0 {
+		out = append(out, webBundlesLine(l, "web_bundles_more_title", pages))
 	}
 	if shells := newWebShells(old, m); len(shells) > 0 {
 		out = append(out, webShellsLine(l, permissionText(l, "web_shells_more_title"), shells))

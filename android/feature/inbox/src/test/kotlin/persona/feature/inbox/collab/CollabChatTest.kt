@@ -70,14 +70,20 @@ class CollabChatTest {
         var text by mutableStateOf("")
         var selected by mutableStateOf(emptyList<ParticipantID>())
         var sending by mutableStateOf(false)
+        val source = MutableStateFlow(UIPlacementEditorState())
         rule.setContent {
-            PersonaTheme(darkTheme = false, reduceMotion = true) {
-                CollabComposer(text, selected, members, enabled = true, sending = sending,
-                    onText = { text = it },
-                    onToggle = { selected = if (it in selected) selected - it else selected + it },
-                    onSend = { sending = true })
+            CompositionLocalProvider(LocalUIPlacementState provides source) {
+                PersonaTheme(darkTheme = false, reduceMotion = true) {
+                    CollabComposer(text, selected, members, enabled = true, sending = sending,
+                        onText = { text = it },
+                        onToggle = { selected = if (it in selected) selected - it else selected + it },
+                        onSend = { sending = true })
+                }
             }
         }
+        rule.onNodeWithContentDescription("Mention members").assertDoesNotExist()
+        rule.onNodeWithContentDescription("More message actions").assertDoesNotExist()
+        rule.runOnIdle { source.value = collabPlacement(UIPlacementVisibility.Pinned) }
         rule.onNodeWithContentDescription("Send").assertIsNotEnabled()
         rule.onNode(hasSetTextAction()).performTextInput("Review this")
         rule.onNodeWithContentDescription("Mention members").performClick()
@@ -96,7 +102,7 @@ class CollabChatTest {
     }
 
     @Test fun removingARecipientStillWorksWhenTheMentionPickerIsHidden() {
-        val source = MutableStateFlow(placement(UIPlacementVisibility.More))
+        val source = MutableStateFlow(collabPlacement(UIPlacementVisibility.More))
         var selected by mutableStateOf(listOf(architect))
         rule.setContent {
             CompositionLocalProvider(LocalUIPlacementState provides source) {
@@ -108,17 +114,10 @@ class CollabChatTest {
         }
         rule.onNodeWithContentDescription("More message actions").assertIsDisplayed()
         rule.onNodeWithContentDescription("Mention members").assertDoesNotExist()
-        rule.runOnIdle { source.value = placement(UIPlacementVisibility.Hidden) }
+        rule.runOnIdle { source.value = collabPlacement(UIPlacementVisibility.Hidden) }
         rule.onNodeWithContentDescription("More message actions").assertDoesNotExist()
         rule.onNodeWithContentDescription("Remove mention of Architect").performClick()
         rule.runOnIdle { assertTrue(selected.isEmpty()) }
-    }
-
-    private fun placement(visibility: UIPlacementVisibility): UIPlacementEditorState {
-        val entry = UIPlacementEntry(SecondaryAction.CollaborationMentions.id, UIPlacementBinding(hosts = listOf("android")), visibility)
-        val buckets = listOf(UIPlacementBucket(UIPlacementScope("global"), SecondaryPlacementRegion.Messages.region.id, listOf(entry)))
-        return UIPlacementEditorState(UIPlacementSnapshot(UIPlacementLayout(baseline = buckets),
-            UIPlacementRecommendation("example", buckets)), UIPlacementAccess.Ready)
     }
 
     private fun message(position: Long) = GroupMessage(
@@ -173,4 +172,15 @@ class CollabChatTest {
         rule.runOnIdle { focused = true }
         rule.runOnIdle { assertTrue(reads.isNotEmpty() && reads.all { it in 1L until 80L }) }
     }
+}
+
+/** A user choice for the optional group controls, independent of the manager's shared switch. */
+internal fun collabPlacement(visibility: UIPlacementVisibility): UIPlacementEditorState {
+    val binding = UIPlacementBinding(hosts = listOf("android"))
+    val entries = listOf(SecondaryAction.NewCollaboration, SecondaryAction.CollaborationMentions).map {
+        UIPlacementEntry(it.id, binding, visibility)
+    }
+    val buckets = listOf(UIPlacementBucket(UIPlacementScope("global"), SecondaryPlacementRegion.Messages.region.id, entries))
+    return UIPlacementEditorState(UIPlacementSnapshot(UIPlacementLayout(baseline = buckets),
+        UIPlacementRecommendation("example", buckets)), UIPlacementAccess.Ready)
 }

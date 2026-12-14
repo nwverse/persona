@@ -119,6 +119,8 @@
     <string name="agents_connection_local_network">ローカルネットワークへのアクセスが必要</string>
     <string name="agents_connection_certificate">ハブの証明書が変わりました</string>
     <string name="agents_connection_revoked">ペアリングが無効です</string>
+    <string name="agents_connection_app_too_old">アプリのアップデートが必要</string>
+    <string name="agents_connection_hub_too_old">サーバーのアップデートが必要</string>
     <string name="agents_row_view_only">閲覧のみ</string>
     <string name="agents_row_todo">ToDo・%1$s</string>
     <plurals name="agents_row_requests">
@@ -355,6 +357,8 @@
     <string name="agents_model">モデル</string>
     <string name="agents_model_locked">選択できません</string>
     <string name="agents_model_default">デフォルト</string>
+    <string name="agents_model_follow_launcher">ランチャーのデフォルトに従う</string>
+    <string name="agents_model_follow_agents">Agents 設定に従う</string>
     <string name="agents_model_loading">モデルを読み込み中…</string>
     <string name="agents_model_loading_detail">「%1$s」のモデル一覧</string>
     <string name="agents_model_failed">モデル一覧を読み込めません</string>

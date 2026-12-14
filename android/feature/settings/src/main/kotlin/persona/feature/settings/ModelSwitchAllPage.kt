@@ -26,6 +26,7 @@ import persona.core.contracts.generated.ModelSwitchBinding
 import persona.core.contracts.generated.ModelSwitchSkipCode
 import persona.core.contracts.generated.ModelSwitchSourceGroup
 import persona.core.contracts.generated.ModelSwitchSourceHealth
+import persona.core.contracts.generated.ModelSwitchTargetKind
 import persona.core.designsystem.*
 
 /**
@@ -224,8 +225,13 @@ internal fun ModelSwitchAllPage(model: ModelSwitchAllModel, onBack: () -> Unit) 
             }
             preview.changes.forEachIndexed { index, change ->
                 item("change-${change.kind.raw}-${change.id}") {
-                    val afterText = change.afterCandidates?.takeIf { it.isNotEmpty() }?.map { bindingText(it) }?.joinToString(" + ")
+                    val afterBinding = change.afterCandidates?.takeIf { it.isNotEmpty() }?.map { bindingText(it) }?.joinToString(" + ")
                         ?: bindingText(change.after)
+                    val afterText = if (change.kind == ModelSwitchTargetKind.Routine) {
+                        stringResource(R.string.settings_switch_all_routine_follows, afterBinding)
+                    } else {
+                        afterBinding
+                    }
                     JGroupItem(GroupPosition.of(index, preview.changes.size)) {
                         JRow(change.name, Modifier.testTag("switch-all-change-${change.id}"),
                             subtitle = "${bindingText(change.before)} → $afterText", subtitleLines = 4, chevron = false,
@@ -292,7 +298,13 @@ internal fun ModelSwitchAllPage(model: ModelSwitchAllModel, onBack: () -> Unit) 
                 JButton(stringResource(R.string.settings_switch_all_preview), { scope.launch { model.preview() } },
                     Modifier.testTag("switch-all-preview"), kind = JButtonKind.Secondary, size = JButtonSize.Small,
                     enabled = state.canPreview && state.busy == null, loading = state.busy == ModelSwitchAllBusy.Preview)
-                JButton(stringResource(R.string.settings_switch_all_apply, state.preview?.changes?.size ?: 0), { scope.launch { if (model.apply()) onBack() } },
+                val changeCount = state.preview?.changes?.size ?: 0
+                val applyLabel = if (changeCount > 0) {
+                    stringResource(R.string.settings_switch_all_apply, changeCount)
+                } else {
+                    stringResource(R.string.settings_switch_all_apply_idle)
+                }
+                JButton(applyLabel, { scope.launch { if (model.apply()) onBack() } },
                     Modifier.testTag("switch-all-apply"), size = JButtonSize.Small,
                     enabled = state.canApply, loading = state.busy == ModelSwitchAllBusy.Apply)
             }
@@ -444,10 +456,11 @@ private fun LazyListScope.directionPins(
     }
     leads.forEachIndexed { index, lead ->
         val id = lead.directionId.raw
+        val title = directionLeadTitle(lead)
         val pin = state.pins?.pins.orEmpty().firstOrNull { it.directionId == lead.directionId }
         item("pin-$id") {
             JGroupItem(GroupPosition.of(index, leads.size), Modifier.padding(top = if (index == 0) Tokens.Space.s else Tokens.Space.flush)) {
-                JRow(lead.title, Modifier.testTag("direction-pin-row-$id"),
+                JRow(title, Modifier.testTag("direction-pin-row-$id"),
                     subtitle = pin?.let { pinText(it, sourceName) } ?: stringResource(R.string.settings_switch_all_direction_follows),
                     chevron = false, enabled = state.pinBusy == null,
                     trailing = {
@@ -455,7 +468,7 @@ private fun LazyListScope.directionPins(
                             if (pin != null) JTextButton(stringResource(R.string.settings_switch_all_direction_unpin),
                                 { scope.launch { model.clearPin(lead)?.let(say) } }, Modifier.testTag("direction-unpin-$id"))
                             JTextButton(stringResource(if (pin != null) R.string.settings_switch_all_direction_edit else R.string.settings_switch_all_direction_pin),
-                                { model.editPin(ModelPinDraft(id, lead.title, pin?.provider ?: state.pinSources.firstOrNull()?.provider.orEmpty(), pin?.model.orEmpty(), pin?.effort.orEmpty())) },
+                                { model.editPin(ModelPinDraft(id, title, pin?.provider ?: state.pinSources.firstOrNull()?.provider.orEmpty(), pin?.model.orEmpty(), pin?.effort.orEmpty())) },
                                 Modifier.testTag("direction-pin-$id"))
                         }
                     })

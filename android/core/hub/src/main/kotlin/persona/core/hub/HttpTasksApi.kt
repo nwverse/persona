@@ -813,8 +813,59 @@ class HttpTasksApi internal constructor(
             put("choice", choice)
         }, slow = true)["todo"] ?: error("no todo in the answer")))
 
+    override suspend fun checkTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "check", parkAt)
+    }
+
+    override suspend fun stopTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "stop", parkAt)
+    }
+
+    private suspend fun controlTaskWatch(todoId: String, action: String, parkAt: String) {
+        try {
+            call(path("todos", todoId, "watch", action), "POST", buildJsonObject {
+                put("park_at", parkAt)
+            })
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+                throw persona.core.contracts.api.TaskWatchUnsupportedException()
+            }
+            throw failure
+        }
+    }
+
     override suspend fun acceptTask(todoId: String, askedAt: String) {
         call(path("todos", todoId, "accept"), "POST", buildJsonObject { put("asked_at", askedAt) })
+    }
+
+    override suspend fun acceptVerifications(
+        conversation: String,
+        items: List<persona.core.contracts.api.AcceptVerificationItem>,
+    ): persona.core.contracts.api.AcceptVerificationsResponse {
+        val normalized = items.map { item ->
+            persona.core.contracts.api.AcceptVerificationItem(
+                todoId = item.todoId.trim(),
+                askedAt = item.askedAt?.trim()?.takeIf(String::isNotEmpty),
+            )
+        }
+        val body = JsonCodec.encodeToJsonElement(
+            persona.core.contracts.api.AcceptVerificationsRequest.serializer(),
+            persona.core.contracts.api.AcceptVerificationsRequest(
+                conversation = conversation.trim(),
+                items = normalized,
+            ),
+        )
+        return try {
+            JsonCodec.decodeFromJsonElement(
+                persona.core.contracts.api.AcceptVerificationsResponse.serializer(),
+                call(path("todos", "accept-verifications"), "POST", body, slow = true),
+            )
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+                throw persona.core.contracts.api.AcceptVerificationsUnsupportedException()
+            }
+            throw failure
+        }
     }
 
     override suspend fun answerTask(todoId: String, askedAt: String, answer: persona.core.contracts.api.AskAnswer) {

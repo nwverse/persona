@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 )
 
 // runtimePushBudget is what a push of 300 sessions may allocate (TestRuntimeSessionsPushAllocatesOneList).
@@ -89,11 +91,12 @@ func TestRuntimeSessionsPushKeepsTheLastList(t *testing.T) {
 	}
 }
 
-// Reading resume_argv, transcript, earlier_transcripts and codex_thread in one pass gives what reading them one at a
-// time gives, also for a push where one of the fields has the wrong type and only the others read.
+// Reading resume_argv, transcript, earlier_transcripts, codex_thread and agy_conversation in one pass gives what
+// reading them one at a time gives, also for a push where one of the fields has the wrong type and only the others read.
 func TestRuntimeRowExtrasReadsAsEachAlone(t *testing.T) {
 	const id, tr = `"0e000000-0000-4000-8000-000000000001"`, `"0e000000-0000-4000-8000-0000000000ff"`
 	const e1, e2 = `"0e000000-0000-4000-8000-0000000000e1"`, `"0e000000-0000-4000-8000-0000000000e2"`
+	const agyUpper = `"2586FBD7-0A15-45B4-88D9-C9900C30A2F1"`
 	for _, params := range []string{
 		`{"sessions":[{"session_id":` + id + `,"transcript":` + tr + `,"earlier_transcripts":[` + e1 + `,` + tr + `,"not an id",` + e1 + `,` + e2 + `]}]}`,
 		`{"sessions":[{"session_id":` + id + `,"earlier_transcripts":[` + e1 + `]}]}`,
@@ -107,6 +110,9 @@ func TestRuntimeRowExtrasReadsAsEachAlone(t *testing.T) {
 		`{"sessions":[{"session_id":"paseo-c1","codex_thread":` + tr + `},{"session_id":"bad id","codex_thread":` + tr + `},{"session_id":"paseo-c2","codex_thread":"not a thread"}]}`,
 		`{"sessions":[{"session_id":"paseo-c1","codex_thread":7,"transcript":` + tr + `}]}`,
 		`{"sessions":[{"session_id":"paseo-c1","codex_thread":` + tr + `,"resume_argv":"pi"}]}`,
+		`{"sessions":[{"session_id":"paseo-a1","agy_conversation":` + agyUpper + `},{"session_id":"bad id","agy_conversation":` + agyUpper + `},{"session_id":"paseo-a2","agy_conversation":"not a uuid"},{"session_id":"agy-2586fbd7-0a15-45b4-88d9-c9900c30a2f1","agy_conversation":` + agyUpper + `}]}`,
+		`{"sessions":[{"session_id":"paseo-a1","agy_conversation":7,"codex_thread":` + tr + `}]}`,
+		`{"sessions":[{"session_id":"paseo-a1","agy_conversation":` + agyUpper + `,"resume_argv":"pi"}]}`,
 		`{"sessions":[{"session_id":` + id + `,"transcript":` + tr + `}],"unlisted_transcripts":[` + tr + `,"not an id",` + id + `]}`,
 		`{"sessions":[{"session_id":` + id + `,"transcript":` + tr + `}],"unlisted_transcripts":` + tr + `}`,
 		`{"sessions":[{"session_id":` + id + `,"resume_argv":"pi"}],"unlisted_transcripts":[` + tr + `]}`,
@@ -116,8 +122,9 @@ func TestRuntimeRowExtrasReadsAsEachAlone(t *testing.T) {
 	} {
 		got := runtimeRowExtras(json.RawMessage(params), 4)
 		unlisted, said := unlistedTranscripts(json.RawMessage(params))
-		each := rowExtras{resumeArgvs(json.RawMessage(params)), runtimeTranscripts(json.RawMessage(params)),
-			earlierTranscripts(json.RawMessage(params)), runtimeCodexThreads(json.RawMessage(params)), unlisted, said}
+		each := rowExtras{resumeArgvs(json.RawMessage(params)), runtimeextras.Transcripts(json.RawMessage(params), namesTranscript),
+			runtimeextras.EarlierTranscripts(json.RawMessage(params), namesTranscript, validID),
+			runtimeCodexThreads(json.RawMessage(params)), runtimeAgyConversations(json.RawMessage(params)), unlisted, said}
 		if !reflect.DeepEqual(got, each) {
 			t.Errorf("%s:\nread %+v\nwas  %+v", params, got, each)
 		}
@@ -131,6 +138,9 @@ func TestRuntimeRowExtrasReadsAsEachAlone(t *testing.T) {
 	}
 	if got := runtimeCodexThreads(json.RawMessage(`{"sessions":[{"session_id":"paseo-c1","codex_thread":` + tr + `},{"session_id":"paseo-c2","codex_thread":"x"}]}`)); len(got) != 1 || got["paseo-c1"] != "0e000000-0000-4000-8000-0000000000ff" {
 		t.Errorf("codex threads read as %v", got)
+	}
+	if got := runtimeAgyConversations(json.RawMessage(`{"sessions":[{"session_id":"paseo-a1","agy_conversation":` + agyUpper + `},{"session_id":"paseo-a2","agy_conversation":"x"},{"session_id":"agy-2586fbd7-0a15-45b4-88d9-c9900c30a2f1","agy_conversation":` + agyUpper + `}]}`)); len(got) != 1 || got["paseo-a1"] != "2586fbd7-0a15-45b4-88d9-c9900c30a2f1" {
+		t.Errorf("agy conversations read as %v", got)
 	}
 	// The earlier sessions a row names: each once, never its transcript, ids Claude uses only, and only beside a transcript.
 	got := runtimeRowExtras(json.RawMessage(`{"sessions":[{"session_id":`+id+`,"transcript":`+tr+`,"earlier_transcripts":[`+e1+`,`+tr+`,"not an id",`+e1+`,`+e2+`]},{"session_id":"paseo-c1","earlier_transcripts":[`+e1+`]}]}`), 2).earlier

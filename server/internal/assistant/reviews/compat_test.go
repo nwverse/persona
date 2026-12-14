@@ -23,9 +23,162 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/extmgr/storage"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestWeeklyCompatUnavailableSettings(test *testing.T) {
+	bridge := NewWeeklyCompat(nil)
+	if _, err := bridge.Setting(test.Context()); !errors.Is(err, storage.ErrUnavailable) {
+		test.Fatal(err)
+	}
+	if _, err := bridge.PrepareSetting(test.Context(), nil); !errors.Is(err, storage.ErrUnavailable) {
+		test.Fatal(err)
+	}
+}
+
+type meetingHost struct {
+	*cutoverHost
+	cards atomic.Int32
+}
+
+func (host *meetingHost) Insert(ctx context.Context, row db.TodoRow) error {
+	return host.phone.database.CreateTodo(ctx, row)
+}
+
+func (host *meetingHost) Change(ctx context.Context, row db.TodoAppointment, edit *db.TodoEdit) error {
+	ctx = db.WithAppointmentGuard(ctx, row)
+	if edit == nil {
+		return host.phone.database.DeleteTodo(ctx, row.TodoID)
+	}
+	_, err := host.phone.database.EditTodo(ctx, row.TodoID, *edit, time.Now().UTC())
+	return err
+}
+
+func (host *meetingHost) Ask(context.Context, string, json.RawMessage) (string, error) {
+	host.cards.Add(1)
+	return appointments.CardPrefix + rand.Text(), nil
+}
+
+func (host *meetingHost) request(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+	if !strings.HasPrefix(method, "appointments.") {
+		return nil, errors.New("unavailable")
+	}
+	value, err := appointments.Request(ctx, method, params, host, host.phone.database, "", host.zone, i18n.En)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(value)
+}
+
+func TestWeeklyOwnerBookingAndCall(test *testing.T) {
+	database := reviewDatabase(test)
+	putLegacy(test, database, "weekly_review.review.2026-W40", assistantwire.WeeklyReview{
+		ID: "2026-W40", State: "ready", Title: "Planning", Version: 1, To: "2026-10-05T00:00:00Z",
+	})
+	putLegacy(test, database, "assistant", json.RawMessage(`{"weekly_review":`+custom+`}`))
+	host := &meetingHost{cutoverHost: &cutoverHost{phone: &cutoverPhone{replayPhone: replayPhone{database: database}}, zone: time.UTC}}
+	client := startWeeklyWith(test, database, time.UTC, host.request)
+	client.exerciseOwnerMeeting(test, host)
+	var refs, tombstones int
+	checkWeekly(test, database.QueryRow(test.Context(), `SELECT count(DISTINCT external_ref), count(*) FILTER (WHERE todo_id IS NULL)
+		FROM todo_appointments WHERE installation=$1 AND external_ref <> '2026-W40'`, WeeklyID).Scan(&refs, &tombstones))
+	if refs != 3 || tombstones != 2 {
+		test.Fatalf("references=%d tombstones=%d", refs, tombstones)
+	}
+}
+
+func (client *weeklyClient) exerciseOwnerMeeting(test *testing.T, host *meetingHost) *assistantwire.WeeklyReviewMeeting {
+	test.Helper()
+	ctx, database := test.Context(), host.phone.database
+	read := func(body string) *assistantwire.WeeklyReviewMeeting {
+		test.Helper()
+		method, path := "POST", meeting
+		if body == "" {
+			method, path = "GET", detail
+		}
+		var review assistantwire.WeeklyReview
+		raw := client.send(test, method, path, body, "full", 200)
+		if bytes.Contains(raw, []byte(`"appointment_ref"`)) || bytes.Contains(raw, []byte(`"approval_id"`)) {
+			test.Fatal("private authorization or reference escaped the bridge")
+		}
+		checkWeekly(test, json.Unmarshal(raw, &review))
+		if review.ID != "2026-W40" || review.Meeting == nil || host.cards.Load() != 0 {
+			test.Fatalf("review=%+v cards=%d", review, host.cards.Load())
+		}
+		return review.Meeting
+	}
+	book := func() *assistantwire.WeeklyReviewMeeting {
+		test.Helper()
+		offer := read("")
+		if len(offer.Slots) == 0 {
+			test.Fatal("missing slots")
+		}
+		picked := read(`{"choice":"slot","at":"` + offer.Slots[0] + `"}`)
+		if picked.At != offer.Slots[0] || picked.TodoID == "" || read("").TodoID != picked.TodoID {
+			test.Fatalf("booking: %+v", picked)
+		}
+		return picked
+	}
+	for _, headers := range []http.Header{nil, {assistantwire.RoleHeader: {"full", "full"}},
+		{assistantwire.RoleHeader: {"full"}, assistantwire.ExtensionHeader: {"sample"}},
+		{assistantwire.RoleHeader: {"full"}, extwire.HeaderPaired: {"1"}}} {
+		req := httptest.NewRequest("POST", meeting, strings.NewReader(`{"choice":"call"}`))
+		for name, values := range headers {
+			for _, value := range values {
+				req.Header.Add(name, value)
+			}
+		}
+		reply := httptest.NewRecorder()
+		client.mux.ServeHTTP(reply, req)
+		if reply.Code != http.StatusForbidden {
+			test.Fatalf("unsafe meeting mutation: %d", reply.Code)
+		}
+	}
+	for _, field := range []string{`"preview":true`, `"approval_id":"intent_forged"`, `"appointment_ref":"foreign"`} {
+		client.send(test, "POST", meeting, `{"choice":"call",`+field+`}`, "full", 400)
+	}
+	first := book()
+	if raw := client.send(test, "GET", detail, "", "answer", 200); bytes.Contains(raw, []byte(first.TodoID)) {
+		test.Fatal("read-only request exposed an owner to-do identifier")
+	}
+	if repeated := read(`{"choice":"slot","at":"` + first.At + `"}`); repeated.TodoID != first.TodoID {
+		test.Fatal("retry replaced the existing booking")
+	}
+	if moved := book(); moved.TodoID != first.TodoID || moved.At == first.At {
+		test.Fatalf("move: %+v", moved)
+	}
+	checkWeekly(test, database.DeleteTodo(ctx, string(first.TodoID)))
+	second := book()
+	if second.TodoID == first.TodoID {
+		test.Fatal("reused deleted to-do")
+	}
+	read(`{"choice":"skip"}`)
+	third := book()
+	if third.TodoID == second.TodoID {
+		test.Fatal("reused cancelled to-do")
+	}
+	slot, err := client.host.BuiltinInstallation(ctx, WeeklyID)
+	checkWeekly(test, err)
+	autonomous := httptest.NewRequest("POST", meeting, strings.NewReader(`{"choice":"call"}`))
+	autonomous.Header.Set(assistantwire.RoleHeader, "full")
+	pending := httptest.NewRecorder()
+	checkWeekly(test, slot.Dispatch(pending, autonomous, meeting))
+	if pending.Code != http.StatusConflict || host.cards.Load() != 1 || host.phone.rings.Load() != 0 {
+		test.Fatalf("unapproved call: status=%d cards=%d rings=%d", pending.Code, host.cards.Load(), host.phone.rings.Load())
+	}
+	host.cards.Store(0)
+	if called := read(`{"choice":"call"}`); called.TodoID != third.TodoID || called.Call != "ringing" || host.phone.rings.Load() != 1 {
+		test.Fatalf("manual call: %+v, rings=%d", called, host.phone.rings.Load())
+	}
+	var why, matter string
+	checkWeekly(test, database.QueryRow(ctx, `SELECT why, matter FROM urgent_calls`).Scan(&why, &matter))
+	if why != "review" || matter != "appointment:review:2026-W40" {
+		test.Fatalf("wrong review destination: %q %q", why, matter)
+	}
+	return third
+}
 
 const (
 	collection = "/api/v1/weekly-reviews"
@@ -41,18 +194,37 @@ type weeklyClient struct {
 }
 
 func startWeekly(test *testing.T, database *db.DB) *weeklyClient {
+	return startWeeklyWith(test, database, time.UTC, nil)
+}
+
+func startWeeklyWith(test *testing.T, database *db.DB, zone *time.Location, assistant func(context.Context, string, json.RawMessage) (json.RawMessage, error)) *weeklyClient {
+	test.Helper()
+	return startWeeklyAt(test, database, zone, assistant, weeklyHome(test), "")
+}
+
+func weeklyHome(test *testing.T) string {
 	test.Helper()
 	dir, err := os.MkdirTemp("", "wr-")
 	if err != nil {
 		test.Fatal(err)
 	}
 	test.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func startWeeklyAt(test *testing.T, database *db.DB, zone *time.Location, assistant func(context.Context, string, json.RawMessage) (json.RawMessage, error), dir, caFile string) *weeklyClient {
+	test.Helper()
 	client := &weeklyClient{mux: http.NewServeMux()}
+	config := &extmgr.Config{Listen: ":18660", Token: rand.Text(), PublicURL: "http://hub.example:18660"}
+	config.ExtensionMarket.CAFile = caFile
 	host := extmgr.New(extmgr.Options{
-		Dir: dir, Store: database, Config: &extmgr.Config{Listen: ":18660", Token: rand.Text(), PublicURL: "http://hub.example:18660"},
-		BuiltinBootstraps:    map[string]extension.BuiltinBootstrap{WeeklyID: WeeklyBootstrap(true, time.UTC)},
-		BuiltinModuleAliases: []string{WeeklyID}, Timezone: func() string { return "UTC" }, Lang: func() i18n.Lang { return i18n.En },
+		Dir: dir, Store: database, Config: config,
+		BuiltinBootstraps:    map[string]extension.BuiltinBootstrap{WeeklyID: WeeklyBootstrap(true, zone)},
+		BuiltinModuleAliases: []string{WeeklyID}, Timezone: zone.String, Lang: func() i18n.Lang { return i18n.En },
 		Assistant: func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+			if assistant != nil {
+				return assistant(ctx, method, params)
+			}
 			if client.unavailable.Load() || method != assistantwire.MethodAppointmentsAvailability && method != assistantwire.MethodAppointmentsStatus {
 				return nil, errors.New("unavailable")
 			}
@@ -83,7 +255,7 @@ func startWeekly(test *testing.T, database *db.DB) *weeklyClient {
 		test.Fatal("manager did not start")
 	}
 	client.WeeklyCompat = NewWeeklyCompat(host)
-	client.Bind(client.mux.HandleFunc)
+	BindWeekly(func() WeeklyCompat { return client.WeeklyCompat }, func(pattern string, handler http.HandlerFunc) { client.mux.HandleFunc(pattern, handler) }, nil)
 	return client
 }
 
@@ -139,6 +311,8 @@ func TestWeeklyCompatArchiveAndRoutes(test *testing.T) {
 	lead := strings.Repeat("一日", 32<<10)
 	history := assistantwire.WeeklyReview{ID: "2026-W40", State: "ready", Version: 2, Title: "Original", Pages: []assistantwire.WeeklyReviewPage{{Kind: "summary", Lead: lead}}, Meeting: &assistantwire.WeeklyReviewMeeting{State: "offered", Minutes: 15}}
 	putLegacy(test, database, "weekly_review.review.2026-W40", history)
+	var original []byte
+	checkWeekly(test, database.QueryRow(ctx, `SELECT value::text FROM settings WHERE key='weekly_review.review.2026-W40'`).Scan(&original))
 	client := startWeekly(test, database)
 	state := savedState(test, database)
 	if len(state.Entries) != 6 || len(state.Blobs) != 1 {
@@ -148,10 +322,6 @@ func TestWeeklyCompatArchiveAndRoutes(test *testing.T) {
 		if state.Entries[key].Revision == "" {
 			test.Fatalf("missing %s", key)
 		}
-	}
-	var original []byte
-	if err := database.QueryRow(ctx, `SELECT value::text FROM settings WHERE key='weekly_review.review.2026-W40'`).Scan(&original); err != nil {
-		test.Fatal(err)
 	}
 	dormant, err := client.host.BuiltinInstallation(ctx, WeeklyID)
 	if err != nil {
@@ -264,22 +434,20 @@ func TestWeeklyCompatFailedImportIsIsolated(test *testing.T) {
 	}
 }
 
-type weeklyApproval struct {
-	ask func(proto.Interaction) bool
-}
-
-func (host weeklyApproval) AskSetting(_ context.Context, card proto.Interaction) (proto.Resolution, error) {
-	allow := host.ask(card)
-	return proto.Resolution{Allow: &allow}, nil
-}
-
-func (host weeklyApproval) WaitSetting(ctx context.Context, card proto.Interaction, operation approval.Operation) (approval.Outcome, error) {
-	answer, err := host.AskSetting(ctx, card)
-	if err != nil || !answer.UserAllowed() {
-		return approval.Outcome{Text: operation.Denied}, err
+func TestWeeklySettingCardLanguages(test *testing.T) {
+	client := startWeekly(test, reviewDatabase(test))
+	proposal, err := client.PrepareSetting(test.Context(), json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"assistant":false,"conversations":false,"agents":true,"chats":false,"knowledge":false}}`))
+	if err != nil {
+		test.Fatal(err)
 	}
-	text, err := operation.Apply(ctx, answer)
-	return approval.Outcome{Text: text}, err
+	const english = "Weekly review: off, Friday 17:00, sources todos+assistant+conversations+agents+chats+knowledge, meeting ring → on, Monday 09:30, sources todos+agents, meeting ring"
+	const chinese = "每周回顾：已关闭，周五 17:00，来源 待办+助手+对话+Agent+聊天+知识库，会议 打电话 → 已开启，周一 09:30，来源 待办+Agent，会议 打电话"
+	if proposal.CardText(i18n.En) != english || proposal.CardText(i18n.ZhHans) != chinese {
+		test.Errorf("unexpected cards: %s / %s", proposal.CardText(i18n.En), proposal.CardText(i18n.ZhHans))
+	}
+	if japanese := proposal.CardText(i18n.Ja); japanese == english || japanese == chinese || japanese == "" {
+		test.Errorf("missing Japanese card: %s", japanese)
+	}
 }
 
 func TestWeeklyCompatSetting(test *testing.T) {
@@ -292,17 +460,21 @@ func TestWeeklyCompatSetting(test *testing.T) {
 	}
 	cards := 0
 	change := func(raw string, allow bool, concurrent func()) error {
-		_, err := client.ChangeSetting(ctx, json.RawMessage(raw), assistantwire.ToolCall{SessionID: "conversation"}, weeklyApproval{ask: func(card proto.Interaction) bool {
-			cards++
-			if card.SessionID != "conversation" || card.ID == "" || !card.ExpiresAt.After(card.CreatedAt) || card.DecisionClass != proto.SettingDecisionClass(WeeklySetting, "set", false) ||
-				card.ToolName != "persona_settings" || card.Kind != proto.IxPermission || !strings.Contains(string(card.ToolInput), WeeklySetting) || !strings.Contains(card.Summary, "14:30") {
-				test.Fatalf("bad card: %+v", card)
-			}
-			if concurrent != nil {
-				concurrent()
-			}
-			return allow
-		}})
+		proposal, err := client.PrepareSetting(ctx, json.RawMessage(raw))
+		if err != nil {
+			return err
+		}
+		cards++
+		if !strings.Contains(proposal.CardText(i18n.En), "14:30") {
+			test.Fatalf("bad card: %s", proposal.CardText(i18n.En))
+		}
+		if concurrent != nil {
+			concurrent()
+		}
+		if !allow {
+			return nil
+		}
+		_, err = proposal.Apply(ctx)
 		return err
 	}
 	if err := change(`{}`, true, nil); err == nil || cards != 0 {

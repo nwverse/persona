@@ -1,5 +1,19 @@
 # Lessons: web UI and interactions
 
+## Test local module loading separately from Electron request filtering (#31301)
+
+Electron 45.3.2 executed the opaque guest's `blob:null` imports without an `onBeforeRequest` event. A working
+page alone therefore cannot prove that the session policy accepts those scripts. After building Desktop and Web,
+run `node web/e2e/extension-web-bundle.mjs <loopback Web origin> <screenshot directory> electron` against the Web
+preview. It checks execution and replays the actual import map URLs and frame through the policy. The page's CSP
+stops fetch before Electron sees it, so a separate sandboxed frame without CSP verifies cancellation by the session.
+
+## WebSocket admission precedes the first message (#30851)
+
+The browser cannot set the app's HTTP headers on a WebSocket. Put the Web platform and both protocols on the
+upgrade URL; `client_hello` is too late. A rejection also starts with `hello`, but carries only the version, build
+and protocol contract. Do not announce a live connection or start reads while waiting for its error or close.
+
 ## A link box belongs in a link bar (#29513)
 
 `.share-link-box` (ui/share-tokens.css) sizes itself as a flex item of a row (`flex: 1 1 16rem`). Put straight into a
@@ -71,6 +85,17 @@ the calendar's `scrollTop = …` (open at the moment or the first to-do) silentl
 day opened at 0:00, and its head and All day row scrolled away with the page. A view that scrolls inside itself (an
 axis, a board) needs `min-h-0` on every flex ancestor and no scrolling ancestor; check it in a browser by comparing the
 inner box's `scrollHeight` with its `clientHeight` after the page loads.
+
+## A child that reaches out of a scrolling box needs that much padding in it (#31584)
+
+The box over the chat's composer scrolls (`overflow-y: auto`) and pads 4 px for its children's shadows, taking the
+padding back with a negative margin. The tray entries' row in it scrolls sideways, so it clips too, and #24591 made it
+pad 6 px for the capsules' touch area, also taken back with negative margins. Its border box then reached 6 px past
+its row, 2 px past the outer box's padding. That is scrollable overflow, so whenever the row was the box's last child
+the box scrolled by 2 px and drew a scrollbar beside it (always shown with classic scrollbars). Nothing in jsdom sees
+it. When a child pads and pulls back inside a box that scrolls, the box needs at least that much padding on that
+edge. Write the pairing next to both numbers and check in a browser that the box's `scrollHeight` equals its
+`clientHeight` (`web/e2e/ui/dock-scroll-box.spec.ts`).
 
 ## Apply Markdown rendering limits to blocks (#26219)
 
@@ -201,6 +226,16 @@ case folding in `lib/file-find.ts` added about 250 B to the palette's chunk when
 `vite build` failed on `main` from then on. Code an idle page needs only once it is open (the palette's file matcher and
 the file list's loader) goes in a module it imports on first use (`views/palette/FilesSection.tsx` imports
 `lib/file-find.ts` with `import()`), with only what it draws kept static (`lib/file-hits.ts`).
+
+A re-export does not keep a module off the first screen (#31625). `src/chunk-groups.ts` puts every module in App's static
+import closure into `app-first`, so a first-screen file that imports one helper from a module puts everything of that
+module any page uses on every first screen, also when the module only re-exports the helper from a smaller file (#16955
+relied on Rollup leaving such a module out; the Vite 8 chunk groups do not). Move the helper to its own file and have the
+first-screen importers name that file; the old module re-exports it for its lazy callers and tests. `lib/model-change.ts`
+reading `isOrchestratorModelId` through `lib/orchestrator-models.ts`'s re-export instead of from
+`lib/orchestrator-model-id.ts` measured 632 B more (ja). Before such a split, check what the rest of the module takes
+with it: `lib/extension-ui.ts`, on the first screen only for `KNOWN_ITEMS`, would move `lib/extension-ui-v6.ts` into the
+idle tier through the idle chart and view pages, over `IDLE_TIER_BUDGET`.
 
 ## Split a click-only overlay without moving its owner state
 

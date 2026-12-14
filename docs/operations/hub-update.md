@@ -208,8 +208,10 @@ The Hub keeps Git objects in `update/development/repo-cache.git`, separate from 
 Each build fetches the pinned commit with up to 1,024 levels of history and checks out the Web and
 server inputs in a new detached worktree. The build holds the cache lock while it uses that worktree
 so a concurrent repair cannot remove its Git objects. The installer discards the build directory after
-staging. The next build prunes its Git registration and rebuilds an unusable cache once. Checking for
-updates still fetches only commit metadata and never waits for the build lock.
+staging. The next build prunes its Git registration. If a fetch or checkout fails, the helper
+checks the local Git object graph and rebuilds the cache once only if that check fails. A network
+failure leaves a healthy cache in place for the next attempt. Checking for updates still fetches
+only commit metadata and never waits for the build lock.
 
 The private Web build runs its usual prebuild privacy check against an index of the checked-out
 inputs, captured before dependency installation. Repository hooks, CI and release scans still check
@@ -274,12 +276,13 @@ Link/connector node updates retain their own idle and commit checks; direct SSH 
 replaces the program and restarts the node, so it can interrupt work. See [node-update.md](node-update.md).
 
 The compile gate runs `npm ci` and `npm run build:development` for Web, generates runtime packages,
-then runs tagged `go build`. Package targets include the Hub's platform, the last known
-OS and architecture of computers across all owners, and the reported platforms of connected
-independent assistants. Machines on the same platform share `personad` and `persona-node` builds.
-The Hub builds `persona-manager` only for itself and the platforms of connected independent
-assistants, and `persona-hub` only for itself. The build helper requests a nice increment of 10
-when supported. Its tools inherit that priority; the running Hub does not. Web assets
+then runs tagged `go build`. Package targets include the Hub's platform and the last known
+OS and architecture of registered computers and independent assistants across all owners.
+The Hub uses the last handshake for an offline assistant, even if no computer shares its platform.
+Machines on the same platform share `personad` and `persona-node` builds. The Hub builds
+`persona-manager` for itself and the independent assistants, and `persona-hub` only for itself.
+The build helper requests a nice increment of 10 when supported. Its tools inherit that
+priority; the running Hub does not. Web assets
 are embedded and precompressed. No full tests, vet, mobile builds, release publication or hosted
 CI are required. The development command retains TypeScript, Vite, WebAssembly, localization
 and asset-graph checks, but skips the release's first-screen/idle performance budgets. The
@@ -1130,13 +1133,15 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      - No watchdog is started: the entry process is the watchdog.
    - **Without an entry process** (Windows, `PERSONA_HUB_EDGE=0`): start the watchdog first (below), then `syscall.Exec` the new binary with the same arguments and environment
      (the program the hub runs as: `persona-hub` for a hub run as `persona-hub`, see "Programs swapped together with personad").
-     Carry the socket passed by systemd along (`LISTEN_FDS`, `execListenEnv` in `listen.go`; this step used to be missing, so the new process failed because the port was occupied);
+     Carry the socket passed by systemd along (`LISTEN_FDS`, `osproc.ExecKeepingListeners`; this step used to be missing, so the new process failed because the port was occupied);
      restart under the same process id, without relying on the service manager.
    - The local node is a child process of the hub and exits with it; the new hub starts it with the new binary. It runs as the `personad` beside the manager's program (or as that program when no `personad` of its build is there), and as `persona-node` only when one of the new build is beside it, which the update does not put there ([../server/server.md](../server/server.md) ("Programs")).
 7. **Confirm**: on startup the new hub sees `pending.json`; success requires all three conditions below (delete pending, write update history, broadcast "Updated to …"):
    - HTTP is up;
    - The database is connected;
    - Every machine that was online before restart reconnects within 2 minutes (offline machines do not count).
+   After confirmation cleanup, a local slot checks every 30 seconds for idle before [refreshing the replaced edge](hub-restart.md#blue-green-switching-the-hubs-edge-internalhubedge).
+   This separate handoff never uses the earlier **Update Now** override. The replacement edge advertises its own controlled cutover protocol.
 8. **Rollback**, two layers:
    - **The new process itself**: if conditions are not met within 2 minutes, or startup count exceeds 3 (repeated crashes under a service manager), replace with `.prev` and `exec` it.
      If the startup count cannot be written to `pending.json` (disk full, read-only, wrong directory owner), roll back immediately too: without a stored count, repeated crashes can never reach 3 (#2613).

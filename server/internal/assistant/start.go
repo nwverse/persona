@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
+	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
@@ -76,7 +77,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn()}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -540,6 +541,12 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		if _, err := s.models().FinishMainChatModel(ctx, machine, purpose, params, false); err != nil {
 			return proto.Session{}, false, err
 		}
+		// The owner's own new conversation on Model configuration's launcher: not on one already known to be at its
+		// usage limit (limit_fallback.go). A launcher, model, runtime or channel picked for it stands as picked.
+		if ownerStartOf(ctx) && p.GuestTools == nil && p.Space == "" && p.Launcher == "" && p.Model == "" &&
+			strings.TrimSpace(p.Runtime) == "" && strings.TrimSpace(p.Channel) == "" && p.Orchestrator.Empty() {
+			s.limitFallbackStartLauncher(ctx, machine, purpose, params)
+		}
 	}
 	// A guest's profile is its own: the main chat's setting is for the user's conversations only. So is the Inbox AI
 	// twin's: it acts on what strangers sent, and the user's own setup (allow rules, hooks, MCP servers) stays out of it
@@ -856,6 +863,9 @@ type mainHandoff struct {
 	// For: the new main conversation it waits in, started without a message (Android starts it empty, then sends).
 	// A cleared external choice reserves this ID before its start, so retries cannot create another conversation.
 	For               string                     `json:"for,omitempty"`
+	FromEngine        string                     `json:"from_engine,omitempty"`
+	NativeSessionID   string                     `json:"native_session_id,omitempty"`
+	TranscriptPath    string                     `json:"transcript_path,omitempty"`
 	FromLauncher      string                     `json:"from_launcher,omitempty"`
 	FromModel         string                     `json:"from_model,omitempty"`
 	Summary           string                     `json:"summary,omitempty"`
@@ -1292,6 +1302,15 @@ func (s *Service) renderHandoff(ctx context.Context, handoff mainHandoff, text, 
 
 type appStartTimingKey struct{}
 
+// ownerConversationStartKey marks the context of a start appConversationStart.ownerStart says is the owner's own.
+type ownerConversationStartKey struct{}
+
+// ownerStartOf reports whether ownerConversationStartKey marked ctx.
+func ownerStartOf(ctx context.Context) bool {
+	owner, _ := ctx.Value(ownerConversationStartKey{}).(bool)
+	return owner
+}
+
 // appConversationStart keeps the authenticated input to the app's first turn.
 // Workspace mentions are resolved when it runs, including for a queued start.
 type appConversationStart struct {
@@ -1303,6 +1322,23 @@ type appConversationStart struct {
 	ReportTasks bool             `json:"report_tasks,omitempty"`
 	HumanStart  bool             `json:"human_start,omitempty"`
 	ReplyInput  bool             `json:"reply_input,omitempty"`
+}
+
+// ownerStart: the conversation starts with the owner's own request, so its first round is theirs
+// (availability.RoundOwner) and it is one a backup launcher carries on (limit_fallback.go). That is a start that is
+// not a guest's, from the owner's app or a full-role caller (OriginUser), or from their own Lark /agent or mention
+// (OriginLarkAgent). Another extension's start is not the owner's word; scheduled tasks, relays from other
+// conversations and reviewers never start through here.
+func (app appConversationStart) ownerStart() bool {
+	if app.Guest || app.Start.GuestTools != nil {
+		return false
+	}
+	switch app.Start.Origin {
+	case "", OriginUser, OriginLarkAgent:
+		return true
+	default:
+		return false
+	}
 }
 
 type appConversationStarted struct {
@@ -1321,9 +1357,18 @@ func (s *Service) launchAppConversation(ctx context.Context, app appConversation
 	p.OpenedBy, p.OriginDeviceID = app.OpenedBy, app.Device
 	p.Human = own && app.Via == "" && (app.HumanStart || app.ReplyInput)
 	ctx, note := models.WithLauncherNote(ctx)
+	owner := app.ownerStart()
+	if owner {
+		ctx = context.WithValue(ctx, ownerConversationStartKey{}, true)
+	}
 	sess, err := s.Start(ctx, p)
 	if err != nil {
 		return appConversationStarted{}, err
+	}
+	if owner {
+		// The node runs the first message with the start, and no owner message is seen for it (AvailOwnerSpoke): without
+		// this its round would be RoundOther, and a usage limit or gateway failure on it would wait instead of falling back.
+		s.availStartedBy(sess.MachineID, sess.SessionID, availability.RoundOwner, time.Now())
 	}
 	if !app.Guest && app.Via == "" && (app.HumanStart || app.ReplyInput) && (p.Origin == "" || p.Origin == OriginUser) {
 		sharedelegation.RecordAssistantOwnerText(ctx, s.store(), sess.MachineID, sess.SessionID, p.ClientMsgID, ownerText)
@@ -1362,6 +1407,9 @@ func (s *Service) reconcileAppConversationStart(ctx context.Context, lang i18n.L
 			s.originSet(cctx, sess.MachineID, sess.SessionID, sess.Origin, sess.OriginRef, sess.OpenedBy)
 			s.noteConversationSpaces(cctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: app.Start.Space}})
 			s.setConversationOriginDevice(sess.SessionID, string(app.Device))
+			if app.ownerStart() {
+				s.availStartedBy(sess.MachineID, sess.SessionID, availability.RoundOwner, time.Now())
+			}
 			if !app.Start.Untitled {
 				s.titleNew(sess.MachineID, sess.SessionID, time.Now())
 			}
@@ -1885,12 +1933,12 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if handled, err := s.larkAgentFollowsCurrentModel(ctx, machine, sid, p, lang); handled {
 		return err
 	}
-	if handled, err := s.logicalSendModel(ctx, machine, sid, p); handled {
-		return err
-	}
 	// A conversation Switch all models made follow the defaults does too, until a model is picked for it again.
 	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor ||
 		s.models().FollowsDefaults(ctx, machine, sid)
+	if handled, err := s.resolveLogicalSendModel(ctx, machine, sid, p, lang, supervisor, followsSetting); handled {
+		return err
+	}
 	inheritedLarkModel, _ := p[larkAgentInheritedModelKey].(bool)
 	delete(p, larkAgentInheritedModelKey)
 	askedEffort, _ := p["effort"].(string)
@@ -1913,9 +1961,12 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			return err
 		}
 	}
+	hasLeadPin := false
 	if !asked && !picked && supervisor {
-		if pin, ok := s.leadPinPick(ctx, machine, sid); ok { // a direction lead's pinned model (direction_pins_host.go)
-			return s.sendOnPick(ctx, machine, sid, p, pin, lang)
+		if _, hasLeadPin = s.models().DirectionModelPin(ctx, sid); hasLeadPin {
+			if pin, ok := s.leadPinPick(ctx, machine, sid); ok { // a direction lead's pinned model (direction_pins_host.go)
+				return s.sendOnPick(ctx, machine, sid, p, pin, lang)
+			}
 		}
 	}
 	l, pick, hasPick, usePick, err := s.models().ResolveSendPick(ctx, machine, sid, p, l, askedEffort, asked, picked, followsSetting)
@@ -1925,11 +1976,12 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if usePick {
 		return s.sendOnPick(ctx, machine, sid, p, pick, lang)
 	}
-	if l == "" && !picked && followsSetting && s.followHandoff(ctx, machine, sid, p) {
+	handedOff := false
+	if l == "" && !picked && followsSetting && !hasLeadPin && s.followHandoff(ctx, machine, sid, p) {
 		// Handed off to the defaults' other kind of agent (follow_handoff.go): the message waits in the switch's queue.
 		// It keeps what the conversation runs, as one that does not follow the setting, should the switch end without
 		// taking over and the message go to its own agent after all.
-		followsSetting = false
+		followsSetting, handedOff = false, true
 	}
 	if l == "" {
 		c, known := s.session(ctx, machine, sid)
@@ -1937,7 +1989,7 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			// Preserve existing runtime inheritance unless the main chat has its
 			// own binding, or its inherited binding already targets this runtime
 			// launcher with a configured model or effort.
-			if p["is_main"] != true {
+			if p["is_main"] != true || handedOff {
 				return nil
 			}
 			record, err := s.models().ModelRecord(ctx, models.PurposeMain)
@@ -1958,6 +2010,8 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			l = c.Launcher // no launcher picked: the one this conversation runs
 			if l != "" {
 				p["launcher"] = l
+			} else if handedOff {
+				return nil
 			}
 			// And the model it runs, so no pick keeps it; one that is no model id (Claude's "<synthetic>") is not.
 			if _, asked := p["model"]; !asked {

@@ -1,7 +1,7 @@
 import SwiftUI
 import PersonaWire
 
-/// An extension's View drawn with the app's design system (docs/extensions/extensions.md「Declarative UI」「UI 版本 3」): each section a
+/// An extension's View drawn with the app's design system (docs/extensions/extensions.md「Declarative UI」「UI version 3」): each section a
 /// section of the form (a divider starts another one), each component a row: text, Markdown, a number with what it is,
 /// a bar, a list row (with an icon, an avatar or a thumbnail), a table, a button, a link opened in the app, a field to
 /// fill in, an empty state, a spinner. Tones are the app's role colors. Controls that ask first ask; the ones that
@@ -802,7 +802,7 @@ private struct ExtensionPageSource: Hashable {
     let group: String
     let manager: String?
     let plugin: String
-    let ui: String
+    var ui: String
     let context: ExtensionUIContext
     let state: String?
     let depth: Int
@@ -827,9 +827,34 @@ struct ExtensionPageView: View {
     }
 
     var body: some View {
-        MountedExtensionPage(source: source, title: title, initial: initial)
-            .id(source)
-            .id(app.link(source.group).map(ObjectIdentifier.init))
+        ExtensionConversationHostContainer(defaultTitle: title) {
+            destination
+                .id(source)
+                .id(app.link(source.group).map(ObjectIdentifier.init))
+        }
+    }
+
+    @ViewBuilder private var destination: some View {
+        #if os(iOS)
+        if let route = ExtensionSlots.shared.webPage(owner: source.plugin, ui: source.ui, group: source.group,
+                                                      manager: source.manager), let api = app.api(source.group) {
+            WebBundlePage(client: .init(api: api.manager(source.manager), route: route),
+                          socket: app.socket(source.group), title: title) { fallback in
+                declarative(fallback)
+            }
+            .id(route)
+        } else {
+            declarative(source.ui)
+        }
+        #else
+        declarative(source.ui)
+        #endif
+    }
+
+    private func declarative(_ ui: String) -> some View {
+        var target = source
+        target.ui = ui
+        return MountedExtensionPage(source: target, title: title, initial: initial).id(target)
     }
 
     static func headerTitle(plugin: String, ui: String, view: String?, opened: String) -> String {
@@ -901,7 +926,7 @@ private struct MountedExtensionPage: View {
         .onTabVisibility(appear: { pageVisible = true; updateVisibility() },
                          disappear: { pageVisible = false; updateVisibility() })
         .onChange(of: phase) { _, _ in updateVisibility() }
-        .onChange(of: page.access(for: conversationHost)) { _, _ in
+        .onChange(of: resolvedConversationAccess) { _, _ in
             page.mountConversationHost(conversationHost)
         }
         .onChange(of: page.popped) { _, popped in
@@ -917,6 +942,11 @@ private struct MountedExtensionPage: View {
         }
         .pluginRefresh(page)
         .refreshable { await page.load() }
+    }
+
+    private var resolvedConversationAccess: ExtensionViewModel.ConversationAccess? {
+        guard page.isExtensionPage, page.hasValidConversationOriginIDs else { return nil }
+        return page.access(for: conversationHost)
     }
 
     private func updateVisibility() {

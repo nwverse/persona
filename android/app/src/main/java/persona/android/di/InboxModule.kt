@@ -11,6 +11,8 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import persona.android.PersonaApp
+import persona.core.contracts.InboxFolderMove
+import persona.core.contracts.InboxFolderSettingsPatch
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
@@ -307,6 +309,8 @@ class InboxDataOwner @Inject constructor(
         override suspend fun saveDraft(target: ReplyTarget, draft: ReplyDraft) = use { it.inbox.saveDraft(target, draft) }
         override suspend fun reply(target: ReplyTarget, request: ReplyRequest) = use { it.inbox.reply(target, request) }
         override suspend fun downloadFile(file: LarkPart.File) = use { it.inbox.downloadFile(file) }
+        override suspend fun sendLarkAttachment(feedId: String, upload: LarkAttachmentUpload) =
+            use { it.inbox.sendLarkAttachment(feedId, upload) }
         override suspend fun replyStatus(target: ReplyTarget, clientId: String) = use { it.inbox.replyStatus(target, clientId) }
         override suspend fun verifyReply(target: ReplyTarget, clientId: String) = use { it.inbox.verifyReply(target, clientId) }
         override suspend fun askPersona(itemId: String, action: InboxAiAction) = use { it.inbox.askPersona(itemId, action) }
@@ -342,6 +346,33 @@ class InboxDataOwner @Inject constructor(
             use { it.inbox.unlinkTaskLink(itemId, task) }
         override suspend fun rebindTaskLink(itemId: String, task: persona.core.contracts.InboxLinkedTask, toTaskId: String) =
             use { it.inbox.rebindTaskLink(itemId, task, toTaskId) }
+        override suspend fun listActiveTasks(itemId: String) =
+            use { it.inbox.listActiveTasks(itemId) }
+        override suspend fun linkTaskToItem(
+            itemId: String,
+            taskId: String,
+            markDone: Boolean,
+            forwardOnce: Boolean,
+            entity: persona.core.contracts.InboxExternalEntity?,
+        ) = use { it.inbox.linkTaskToItem(itemId, taskId, markDone, forwardOnce, entity) }
+        override suspend fun createTaskFromItem(
+            itemId: String,
+            title: String,
+            notes: String?,
+            directionId: String?,
+            partOf: String?,
+            markDone: Boolean,
+            bindEntity: ExternalRef?,
+        ) = use { it.inbox.createTaskFromItem(itemId, title, notes, directionId, partOf, markDone, bindEntity) }
+        override suspend fun createPersonalTodoFromItem(
+            itemId: String,
+            title: String?,
+            dueAt: String?,
+            dueDate: String?,
+            section: String?,
+        ) = use { it.inbox.createPersonalTodoFromItem(itemId, title, dueAt, dueDate, section) }
+        override suspend fun listPersonalTodoSections(itemId: String) =
+            use { it.inbox.listPersonalTodoSections(itemId) }
         override suspend fun handOff(request: InboxHandOffRequest): persona.core.contracts.SessionKey? = use { it.inbox.handOff(request) }
         override suspend fun momentsPost(postId: String, manager: String?) = use { it.inbox.momentsPost(postId, manager) }
         override suspend fun momentsComments(postId: String, manager: String?) = use { it.inbox.momentsComments(postId, manager) }
@@ -364,6 +395,12 @@ class InboxDataOwner @Inject constructor(
             twin: persona.core.inbox.InboxPolicyTwin,
         ) = use { it.inbox.savePolicy(target, tier, twin) }
         override suspend fun removePolicy(id: String, manager: String?) = use { it.inbox.removePolicy(id, manager) }
+        override suspend fun inboxFolders(manager: String?) = use { it.inbox.inboxFolders(manager) }
+        override suspend fun updateInboxFolders(patch: InboxFolderSettingsPatch, manager: String?) =
+            use { it.inbox.updateInboxFolders(patch, manager) }
+        override suspend fun moveInboxItemFolder(record: persona.core.inbox.InboxRecord, move: InboxFolderMove) = use { repositories ->
+            repositories.inbox.moveInboxItemFolder(record, move).inGroup(repositories.names)
+        }
         override suspend fun larkChatPins(feedId: String, accountId: String?, cursor: String?) = use { it.inbox.larkChatPins(feedId, accountId, cursor) }
         override suspend fun larkPinTarget(feedId: String, messageId: String, accountId: String, topic: Boolean) = use { it.inbox.larkPinTarget(feedId, messageId, accountId, topic) }
         override suspend fun larkChangePin(feedId: String, messageId: String, pinId: String?, accountId: String?) =
@@ -377,6 +414,14 @@ class InboxDataOwner @Inject constructor(
         override suspend fun refresh() = use { it.assistant.refresh() }
         override suspend fun updateRecentTaskChats(value: Boolean?) = use { it.assistant.updateRecentTaskChats(value) }
         override suspend fun recentTaskChatsUpdater() = use { it.assistant.recentTaskChatsUpdater() }
+        override suspend fun updateConversationOrder(value: List<String>?) = use { it.assistant.updateConversationOrder(value) }
+        override suspend fun conversationOrderUpdater() = use { it.assistant.conversationOrderUpdater() }
+        override suspend fun updateConversationTagFilters(value: persona.core.contracts.api.ConversationTagFilters) =
+            use { it.assistant.updateConversationTagFilters(value) }
+        override suspend fun conversationTagFiltersUpdater() = use { it.assistant.conversationTagFiltersUpdater() }
+        override suspend fun conversationPinsUpdater() = use { it.assistant.conversationPinsUpdater() }
+        override suspend fun applyAssistantConfig(owner: String, config: persona.core.contracts.api.AssistantConfig) =
+            use { it.assistant.applyAssistantConfig(owner, config) }
         override suspend fun beginConversationArchive(session: SessionKey, archived: Boolean) =
             use { it.assistant.beginConversationArchive(session, archived) }
         override suspend fun mainConversationOf(manager: String) = use { it.assistant.mainConversationOf(manager) }

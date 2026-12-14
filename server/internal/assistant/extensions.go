@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -11,9 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/appointments"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -96,6 +100,26 @@ func (b *BusHub) Answer(ctx context.Context, method string, params json.RawMessa
 
 type appointmentHost struct{ service *Service }
 
+func (host appointmentHost) Calls() *urgentcall.Component { return host.service.urgentcall() }
+
+func (host appointmentHost) StartConversation(ctx context.Context, review assistantwire.WeeklyReviewID, topic, brief string, now time.Time) (string, string) {
+	return host.service.startReviewConversation(ctx, review, topic, brief, now)
+}
+
+func (s *Service) startReviewConversation(ctx context.Context, review assistantwire.WeeklyReviewID, topic, brief string, now time.Time) (string, string) {
+	if strings.TrimSpace(brief) == "" {
+		return "", ""
+	}
+	sess, err := s.startConversation(ctx, startParams{Text: brief, Origin: OriginWeeklyReview, OriginRef: string(review),
+		Source: &proto.MessageSource{Kind: proto.SourceWeeklyReview, Title: topic}})
+	if err != nil {
+		s.logf("assistant: the review meeting's conversation for %s: %v", review, err)
+		return "", ""
+	}
+	s.titleFixed(sess.MachineID, sess.SessionID, now, titleReview, topic)
+	return sess.MachineID, sess.SessionID
+}
+
 func (host appointmentHost) request(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	store, _ := host.service.store().(appointments.Store)
 	cfg := host.service.settings(ctx)
@@ -130,17 +154,12 @@ func (host appointmentHost) Change(ctx context.Context, row db.TodoAppointment, 
 // TellLocal is an event the extensions tell the assistant in this process (feishu.owner, kb.kick…).
 func (b *BusHub) TellLocal(event string, params json.RawMessage) { b.queueEvent(event, params) }
 
+var _ exttools.TaskOfferReader = (*extmgr.Manager)(nil)
+
 // ExtensionTools are the nodes' MCP tools and gated commands that are the extensions' (internal/extmgr, in this
 // process): the connectors', Cua's, ego's, a gated command's card text, lark-cli's settings for the assistant's machine.
 type ExtensionTools interface {
-	AgentTools(ctx context.Context, assistant bool) (agents, assistantOnly []proto.Tool)
-	CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool)
-	// ConnectorTool says whether name is a connector's tool (an extension's), not Cua's or ego's: what a guest
-	// conversation may be given (guest.go).
-	ConnectorTool(name string) bool
-	// ToolAccess classifies an extension-owned tool without executing it. Read-only connector tools and subscription
-	// reads may be used by an Inbox handling chat; writes, computer control and unknown extension actions may not.
-	ToolAccess(name string) (known, readOnly bool)
+	exttools.Provider
 	AssistantSummary(ctx context.Context, tool, summary string) (string, bool)
 	AssistantLark(ctx context.Context) (proto.AssistantLark, error)
 	// AnswerComputerElicit answers the node's computer.elicit (LCU runtime confirmations on the phone/web cards).
@@ -176,6 +195,8 @@ type domainTrackKinds interface {
 // SetExtensions gives the service the extensions' tools (before Run).
 func (s *Service) SetExtensions(e ExtensionTools) {
 	s.ext = e
+	aliases, _ := e.(settings.ModuleAliases)
+	s.moduleChanges.BindAliases(aliases)
 	s.integrationReads, _ = e.(integrationReads)
 	s.trackKindsExt, _ = e.(domainTrackKinds)
 	s.heard, _ = e.(ownerHeard)
@@ -263,5 +284,6 @@ func (s *Service) userTZ() string { return s.settings(context.Background()).Time
 
 // toolsNow are the assistant's tools (a connector's may not shadow one).
 func (s *Service) toolsNow() []proto.Tool {
-	return append(s.Tools(context.Background()), toolsNamed(healthToolNames)...)
+	tools := append(s.Tools(context.Background()), toolsNamed(healthToolNames)...)
+	return append(tools, toolsNamed([]string{exttools.DiscoverTool})...)
 }

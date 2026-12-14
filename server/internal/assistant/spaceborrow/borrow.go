@@ -13,7 +13,7 @@
 // ledger (ledger.go) records the borrow by conversation and by the owner's message that started its turn. Without
 // skips a borrow's whole turn on either sign, so a turn whose envelope was cut or compacted away is still skipped
 // while the ledger holds it; the envelope alone carries the mark across a restart. The root reaches this package
-// through Read, KBWrite and WithArgs; memory dreaming and chat search through Without.
+// through Read, KBWrite and Args; memory dreaming and chat search through Without.
 //
 //persona:layer application
 package spaceborrow
@@ -93,6 +93,11 @@ type Borrow struct {
 // New is borrowing on h.
 func New(h Host) Borrow { return Borrow{host: h, now: time.Now} }
 
+// Args is withArgs with the Host's switch: tools with borrow_space added to conversation_read while borrowing is on.
+func (b Borrow) Args(ctx context.Context, tools []proto.Tool) []proto.Tool {
+	return withArgs(tools, b.host.Enabled(ctx))
+}
+
 type readArgs struct {
 	Space        string `json:"borrow_space"`
 	ID           string `json:"id"`
@@ -100,6 +105,7 @@ type readArgs struct {
 	Mode         string `json:"mode"`
 	IncludeTools bool   `json:"include_tools"`
 	MaxBytes     int    `json:"max_bytes"`
+	Offset       *int   `json:"offset"`
 }
 
 // Read answers conversation_read when its arguments borrow from a space. handled is false when this is no borrow this
@@ -145,7 +151,7 @@ func (b Borrow) Read(ctx context.Context, self string, args json.RawMessage) (te
 		return "", true, errors.New("that space's conversation could not be read: nothing was read")
 	}
 	head := conversationTitle(c) + " " + c.SessionID
-	body := textfmt.FormatTranscriptRead(head, res.Items, a.IncludeTools, a.MaxBytes, a.Mode, nil, nil)
+	body := textfmt.FormatTranscriptRead(head, res.Items, a.IncludeTools, a.MaxBytes, textfmt.TranscriptOffset(a.Offset), a.Mode, nil, nil)
 	ref := newID()
 	book.add(record{id: ref, session: self, machine: machine, space: space, start: start.Seq, at: b.now()})
 	return Envelope(ref, space, turns, body), true, nil

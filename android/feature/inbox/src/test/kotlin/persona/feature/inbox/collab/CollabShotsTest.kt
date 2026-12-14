@@ -26,6 +26,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.HubScope
 import persona.core.contracts.SessionKey
+import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.api.*
 import persona.core.contracts.generated.*
 import persona.core.designsystem.AppStyle
@@ -34,6 +35,7 @@ import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.WindowLayout
 import persona.core.designsystem.resolve
+import persona.core.moduleapi.LocalUIPlacementState
 import persona.feature.inbox.R
 
 /** Real pages and model, synthetic Hub. The local PNGs are for review and contain no device data. */
@@ -43,6 +45,7 @@ import persona.feature.inbox.R
 class CollabShotsTest {
     @get:Rule val rule = createComposeRule()
     private val hub = SampleHub()
+    private val placement = MutableStateFlow(collabPlacement(UIPlacementVisibility.Pinned))
     private var prefix = ""
 
     private fun words(@StringRes id: Int, vararg args: Any) = ApplicationProvider.getApplicationContext<Context>().getString(id, *args)
@@ -88,7 +91,10 @@ class CollabShotsTest {
         }
         var group by mutableStateOf<GroupID?>(null)
         rule.setContent {
-            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale)) {
+            CompositionLocalProvider(
+                LocalUIPlacementState provides placement,
+                LocalDensity provides Density(LocalDensity.current.density, scale),
+            ) {
                 PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
                     key(group) {
                         val model = remember { hub.model(group) }
@@ -196,8 +202,10 @@ class CollabShotsTest {
         val ready = CollabState(CollabSettings(true, true), hub.source, loading = false)
         var state by mutableStateOf(ready)
         rule.setContent {
-            PersonaTheme(reduceMotion = true) {
-                CollabGroupsScreen(model, state, back = {}, open = {})
+            CompositionLocalProvider(LocalUIPlacementState provides placement) {
+                PersonaTheme(reduceMotion = true) {
+                    CollabGroupsScreen(model, state, back = {}, open = {})
+                }
             }
         }
         rule.onNodeWithContentDescription(words(R.string.inbox_collab_new)).performClick()
@@ -241,11 +249,14 @@ class CollabShotsTest {
     }
 
     @Test fun groupAvailability() {
+        placement.value = UIPlacementEditorState()
         val model = hub.model(null)
         var state by mutableStateOf(CollabState(loading = false, problem = CollabProblem.Unsupported))
         rule.setContent {
-            PersonaTheme(style = AppStyle.Brief, darkTheme = true, reduceMotion = true) {
-                CollabGroupsScreen(model, state, back = {}, open = {})
+            CompositionLocalProvider(LocalUIPlacementState provides placement) {
+                PersonaTheme(style = AppStyle.Brief, darkTheme = true, reduceMotion = true) {
+                    CollabGroupsScreen(model, state, back = {}, open = {})
+                }
             }
         }
         val create = words(R.string.inbox_collab_new)
@@ -258,6 +269,8 @@ class CollabShotsTest {
         capture("read-only")
         rule.runOnIdle { state = state.copy(settings = CollabSettings(true, true), groups = emptyList()) }
         rule.onNodeWithText(words(R.string.inbox_collab_empty)).assertIsDisplayed()
+        rule.onNodeWithContentDescription(create).assertDoesNotExist()
+        rule.runOnIdle { placement.value = collabPlacement(UIPlacementVisibility.Pinned) }
         rule.onNodeWithContentDescription(create).assertIsEnabled()
         capture("empty")
     }
@@ -334,6 +347,7 @@ class CollabShotsTest {
         rule.setContent {
             CompositionLocalProvider(
                 LocalDensity provides Density(LocalDensity.current.density, scale),
+                LocalUIPlacementState provides placement,
                 LocalWindowLayout provides WindowLayout(expanded = tablet, regular = tablet),
             ) {
                 PersonaTheme(style = appearance, darkTheme = night, reduceMotion = true) {

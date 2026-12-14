@@ -40,7 +40,7 @@ object PairingModule {
         updates: AppUpdates, diagnostics: SettingsDiagnostics, devices: WiredDeviceSettings, runtime: ConnectionRuntime,
         machines: MachineManagement, models: ModelConfiguration, execution: ExecutionConfig, extensions: ExtensionManagement, providers: ProviderSetup,
         connectors: ConnectorsManagement, channels: ChannelManagement, platform: persona.android.platform.PlatformPairing,
-        hubUpdates: HubUpdates, managers: HubManagers, sent: HubSent, translation: TranslationSettings, triage: AgentTriage, knowledgeSelection: KnowledgeSelection, capsule: persona.android.capsule.CapsuleRuntime,
+        hubUpdates: HubUpdates, sharingSite: SharingSiteApi, managers: HubManagers, sent: HubSent, translation: TranslationSettings, triage: AgentTriage, knowledgeSelection: KnowledgeSelection, capsule: persona.android.capsule.CapsuleRuntime,
         digitalAssistantModel: persona.android.assist.AssistModelRuntime,
         attempts: PairingAttempts, application: Application, readiness: AssistantReadinessSource, feishuBot: FeishuBotSettings,
         standing: StandingAuthorizationsSource, extensionTrust: ExtensionTrustSource, stacks: GroupStacks,
@@ -48,7 +48,7 @@ object PairingModule {
     ) = SettingsServices(pairing, connection, sessions, updates, diagnostics, binding = devices.binding,
         // Explicit: the runtime cannot be a ConnectionEndpoints itself (its HubConnection.state has another type).
         disconnect = { pairing.unpair() }, endpoints = runtime.endpoints, machines = machines, models = models, execution = execution, extensions = extensions, providers = providers,
-        channels = channels, feishuBot = feishuBot, hubUpdates = hubUpdates, managers = managers, sent = sent,
+        channels = channels, feishuBot = feishuBot, hubUpdates = hubUpdates, sharingSite = sharingSite, managers = managers, sent = sent,
         hubs = runtime.hubGroups, tunnels = runtime.hubTunnels, addHub = platform.adding, connectors = connectors,
         translation = translation, triage = triage, knowledgeSelection = knowledgeSelection, capsule = capsule,
         digitalAssistantModel = digitalAssistantModel, pairingAttempts = attempts, readiness = readiness,
@@ -79,12 +79,23 @@ private class SelectedGroupAssistantSettings(
     override suspend fun modelRoles() = api().modelRoles()
     override suspend fun saveModelRole(id: String, input: ModelRoleSaveInput) = api().saveModelRole(id, input)
     override suspend fun deleteModelRole(id: String, revision: Long) = api().deleteModelRole(id, revision)
+    override suspend fun taskLauncherList(machineId: String, refresh: Boolean) = api().taskLauncherList(machineId, refresh)
+    override suspend fun launcherModels(machineId: String, launcher: String) = api().launcherModels(machineId, launcher)
+    override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) = api().launcherModels(machineId, launcher, refresh)
     override suspend fun endConversation(session: SessionKey) = api().endConversation(session)
+    override suspend fun deliverQuietRelays(session: SessionKey) = api().deliverQuietRelays(session)
+    override suspend fun makeDirection(session: SessionKey) = api().makeDirection(session)
+    override suspend fun endDirection(session: SessionKey) = api().endDirection(session)
+    override suspend fun pinConversation(session: SessionKey) = api().pinConversation(session)
+    override suspend fun unpinConversation(session: SessionKey) = api().unpinConversation(session)
+    override suspend fun endDirectionAndPin(session: SessionKey) = api().endDirectionAndPin(session)
     override suspend fun tasks() = api().tasks()
     override suspend fun saveTask(task: ScheduledTask) = api().saveTask(task)
     override suspend fun deleteTask(id: String) = api().deleteTask(id)
     override suspend fun runTask(id: String) = api().runTask(id)
     override suspend fun freshTask(id: String) = api().freshTask(id)
+    override suspend fun skipNextTask(id: String, at: String) = api().skipNextTask(id, at)
+    override suspend fun clearSkipNextTask(id: String, at: String, token: String) = api().clearSkipNextTask(id, at, token)
     override suspend fun runs() = api().runs()
     override suspend fun notes() = api().notes()
     override suspend fun setNotes(text: String) = api().setNotes(text)
@@ -93,6 +104,10 @@ private class SelectedGroupAssistantSettings(
     override suspend fun undoMemoryDream(id: String) = api().undoMemoryDream(id)
     override suspend fun saveMemory(name: String, content: String) = api().saveMemory(name, content)
     override suspend fun deleteMemory(name: String) = api().deleteMemory(name)
+    override suspend fun watches() = api().watches()
+    override suspend fun pauseWatch(id: String) = api().pauseWatch(id)
+    override suspend fun resumeWatch(id: String) = api().resumeWatch(id)
+    override suspend fun deleteWatch(id: String) = api().deleteWatch(id)
 }
 
 /** Selected-group fallback [CapabilitiesCatalogApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */
