@@ -60,6 +60,8 @@ func (nn *nativeNode) set(answer func(method string) (any, error)) {
 	nn.mu.Unlock()
 }
 
+func (s *Service) loadNativeArchives(c context.Context) error { return s.nativeArchives().LoadBook(c) }
+
 func archiveNative(t *testing.T, s *Service, sid string, archived bool) *proto.NativeArchive {
 	t.Helper()
 	w := archiveRequest(s, "mac", sid, roleFull, archived)

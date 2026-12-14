@@ -57,12 +57,6 @@ func (svc *Service) nativeArchiveView(machine, session string) *proto.NativeArch
 // nativeArchivesListed follows machine's new session list (service.go).
 func (svc *Service) nativeArchivesListed(machine string) { svc.nativeArchives().Listed(machine) }
 
-// loadNativeArchives reads the records from the store once, as the first archive does (the root's archive tests read
-// them after a restart).
-func (svc *Service) loadNativeArchives(ctx context.Context) error {
-	return svc.nativeArchives().Load(ctx)
-}
-
 // nativearchiveHost is the native archive's Host: the Service it forwards to, held in a field (platform_host.go says
 // why).
 type nativearchiveHost struct{ s *Service }

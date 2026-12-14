@@ -2579,9 +2579,9 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the node call, the node's own listing of a session (the root reads the physical devices), the read receipt, and
   Persona's own archive records, which the adapter hands over as one loaded snapshot per session list, so no root
   type is in the `Host`. The root's native archive tests run it through a whole `Service` and reach the records' key,
-  a book read with one pending archive and one call of the worker through `hooks.go`; the backoff, a refusal's
-  clearing, the answers of the tool, a wish made during a call, the wait for the answer and the follow of Persona's own
-  restore are the component's own tests, on a fake `Host`.
+  the records' read after a restart, a book read with one pending archive and one call of the worker through
+  `hooks.go`; the backoff, a refusal's clearing, the answers of the tool, a wish made during a call, the wait for the
+  answer and the follow of Persona's own restore are the component's own tests, on a fake `Host`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

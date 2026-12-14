@@ -222,7 +222,7 @@ func (c *Component) nativeArchiveRun(key string, done chan struct{}) {
 
 // nativeArchiveOnce makes one call for key's wish; true when another wish came in meanwhile.
 func (c *Component) nativeArchiveOnce(ctx context.Context, key string) bool {
-	if err := c.Load(ctx); err != nil {
+	if err := c.load(ctx); err != nil {
 		c.host.Logf("native archive: %v", err)
 		return false
 	}
@@ -313,8 +313,8 @@ func (c *Component) nativeArchiveRefusalCleared(rec agentNativeArchive) bool {
 	return rec.Refusal.clearedBy(row, listed)
 }
 
-// Load reads the records from the store once; the wishes made before win over what was read.
-func (c *Component) Load(ctx context.Context) error {
+// load reads the records from the store once; the wishes made before win over what was read.
+func (c *Component) load(ctx context.Context) error {
 	b := c.book
 	b.mu.Lock()
 	loaded := b.loaded

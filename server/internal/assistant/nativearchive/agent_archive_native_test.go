@@ -467,7 +467,7 @@ func TestWishesBeforeTheReadWinOverIt(t *testing.T) {
 	if got := c.View("mac", "s1"); !reflect.DeepEqual(got, &proto.NativeArchive{State: Pending}) {
 		t.Fatalf("view before the read %+v", got)
 	}
-	if err := c.Load(t.Context()); err != nil {
+	if err := c.load(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	c.book.mu.Lock()

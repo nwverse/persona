@@ -23,12 +23,11 @@
 #   the alias; the constants deviceSessionArchive, deviceSessionUnarchive, nativeArchiveDone, nativeArchivePending
 #   and nativeArchiveUnsupported, under the names agent_archive_tools.go and the root's archive tests use; the accessor
 #   s.nativeArchives() (the component made on each use on &s.agentNative, so every use reads one book, on a Service a
-#   test builds as a literal too); the forwarders, loadNativeArchives among them, which the root's archive tests call
-#   after a restart; and the adapter nativearchiveHost with the Service in a field.
+#   test builds as a literal too); the forwarders; and the adapter nativearchiveHost with the Service in a field.
 # - The component's state is the Book the root hands to New (Component{host, book}), not a field of its own:
 #   agentNativeBook is exported as Book and b := &c.agentNative reads b := c.book.
 # - The node's methods and the pending state are exported beside Done and Unsupported (SessionArchive,
-#   SessionUnarchive, Pending), and loadNativeArchives as Load, for the root's aliases and forwarder.
+#   SessionUnarchive, Pending), for the root's aliases; loadNativeArchives stays unexported as load.
 # - Host.PhysicalDevices, which the tool writes for s.physicalDevices(), becomes Host.PhysicalSession(machine,
 #   session), so the devices stay in the root's adapter; recordSessionSeenAt(s, ...) becomes Host.RecordSessionSeenAt;
 #   Host.AgentArchives, a root type, becomes Host.PersonaArchives, an interface over one loaded snapshot of Persona's
@@ -36,12 +35,13 @@
 #   archive is Persona's alone (personaOnly); Listed reads it once for the whole list, as it read the snapshot once.
 #   The Host names Store and Logf rather than embedding platform.Base.
 # - nativearchive/host.go (the package doc, the layer, the Host, PersonaArchives, Component and New);
-#   nativearchive/hooks.go: the records' setting key, a book read with one pending archive in it, and one call of the
-#   worker, which only the root's TestNativeArchiveLegacyPendingLearnsPermanentRefusal and
-#   TestNativeArchiveDoneMarksSessionRead take, as RecordsSettingKey, LoadOnePendingArchive and TryOnce; the doc
-#   comments of Book, the constants and Load, and the root's agent_archives.go named as the root's in the file's doc.
-# - The root's agent_archive_native_test.go writes the old record under the hooks' key, and seeds the book and runs
-#   one call through the hooks instead of the book's fields.
+#   nativearchive/hooks.go: the records' setting key, the records' read, a book read with one pending archive in it,
+#   and one call of the worker, which only the root's archive tests take, as RecordsSettingKey, LoadBook,
+#   LoadOnePendingArchive and TryOnce; the doc comments of Book, the constants and load, and the root's
+#   agent_archives.go named as the root's in the file's doc.
+# - The root's agent_archive_native_test.go writes the old record under the hooks' key, seeds the book and runs one
+#   call through the hooks instead of the book's fields, and declares loadNativeArchives, the read after a restart
+#   that it and agent_archive_generation_test.go call, as a one-line forwarder to LoadBook.
 # - nativearchive/agent_archive_native_test.go (new) tests the component on a fake Host: the backoff, a refusal's
 #   clearing, each answer of the tool kept whole, when a record is asked, a wish made during the call, wishes made
 #   before the read, the wait for the answer, a list following Persona's own restore, and the store's failures. They
