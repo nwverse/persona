@@ -5,12 +5,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-type SecretsPermission struct {
-	Keys []string `json:"keys"`
-}
+type SecretsPermission wire.SecretsPermission
 
 func (grant *SecretsPermission) validate() error {
 	if grant == nil {

@@ -1,6 +1,7 @@
 package extension
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -24,8 +25,12 @@ func TestManagedSecretsPermission(t *testing.T) {
 	if !grant.Allows("profile/key") || grant.Allows("profile/Key") || grant.Allows("vault_key/other") || (*SecretsPermission)(nil).Allows("vault_key") {
 		t.Fatal("secret access was not an exact, case-sensitive grant")
 	}
-	if (&SecretsPermission{Keys: make([]string, 33)}).validate() == nil {
-		t.Fatal("unbounded key list")
+	keys := make([]string, 33)
+	for index := range keys {
+		keys[index] = "key-" + strconv.Itoa(index)
+	}
+	if (&SecretsPermission{Keys: keys[:32]}).validate() != nil || (&SecretsPermission{Keys: keys}).validate() == nil {
+		t.Fatal("expected a maximum of 32 distinct keys")
 	}
 }
 
