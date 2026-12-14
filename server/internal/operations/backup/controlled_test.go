@@ -106,7 +106,7 @@ func TestControlledSnapshotBindsManagerSchema(t *testing.T) {
 	target := it.manager
 	u, err := url.Parse(target.URL)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	q := u.Query()
 	q.Set("search_path", "private")
@@ -114,26 +114,26 @@ func TestControlledSnapshotBindsManagerSchema(t *testing.T) {
 	target.URL = u.String()
 	d, err := db.Attach(it.ctx, target.URL, db.ManagerSet)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	id, err := d.Identity(it.ctx)
 	d.Close()
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	dir := t.TempDir()
 	archive, err := NewManagerControlledBackup(dir, "old", "new", filepath.Join(dir, "state.json"), "")
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	save := func(target Target) error {
 		return archive.Save(it.ctx, filepath.Join(dir, "backups", "snapshot-bound"), nil,
 			[]ControlledDatabase{NewControlledDatabase(target, id, 1, 3)}, nil)
 	}
 	if err := save(it.manager); err == nil || !strings.Contains(err.Error(), "different from the verified") {
-		t.Fatalf("dumped a different schema: %v", err)
+		fatalf(t, "dumped a different schema: %v", err)
 	}
 	if err := save(target); err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 }
