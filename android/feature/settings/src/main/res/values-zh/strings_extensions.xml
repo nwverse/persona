@@ -1,5 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_bundle_official">Persona 官方签名</string>
+    <string name="settings_bundle_signed">签名发布者：%1$s</string>
+    <string name="settings_bundle_unsigned">发布者未经验证</string>
+    <string name="settings_bundle_standard">标准视图</string>
+    <string name="settings_bundle_stop">停用并撤销授权</string>
+    <string name="settings_bundle_review">允许打开此互动页面吗？</string>
+    <string name="settings_bundle_stopped">授权已撤销</string>
+    <string name="settings_bundle_static">此页面离线运行，不能读取扩展数据或执行操作。只打开你信任的来源提供的页面。</string>
+    <string name="settings_bundle_risk">此页面能读取扩展数据，还能在你点按时请求执行操作。请先确认你信任页面来源。</string>
+    <string name="settings_bundle_queries">可读取的数据</string>
+    <string name="settings_bundle_actions">可请求的操作</string>
+    <string name="settings_bundle_biometric">必须通过生物识别</string>
+    <string name="settings_bundle_biometric_or_confirm">需要生物识别，不可用时由你确认</string>
+    <string name="settings_bundle_verify">验证你的身份</string>
+    <string name="settings_bundle_biometric_unavailable">此操作需要生物识别。请检查设备的生物识别设置。</string>
+    <string name="settings_bundle_biometric_cancelled">已取消验证，未执行操作。</string>
+    <string name="settings_bundle_biometric_failed">身份验证失败，请重试。</string>
+    <string name="settings_bundle_files">页面文件</string>
+    <string name="settings_bundle_allow">授权并打开</string>
+    <string name="settings_bundle_confirm">允许这次操作吗？</string>
+    <string name="settings_bundle_action">“%1$s”请求执行“%2$s”。</string>
+    <string name="settings_bundle_continue">仅允许这一次</string>
+    <string name="settings_bundle_failed">无法安全打开此互动页面。</string>
+    <string name="settings_bundle_revoke_failed">此设备已停用页面，但中枢未能撤销授权。请重试。</string>
     <string name="settings_ext_copy_failed">无法复制到剪贴板</string>
     <string name="settings_ext_section">分区</string>
     <string name="settings_ext_dep_ok">已满足</string>
@@ -451,4 +475,11 @@
     <string name="settings_ext_entry_remove_body">保存时将删除此条目及其已保存的密钥。</string>
     <string name="settings_ext_entry_remove_confirm">移除条目</string>
     <string name="settings_ext_model_title">使用的模型</string>
+    <string name="settings_ext_client_ios">iPhone 和 iPad</string>
+    <string name="settings_ext_client_mac">Mac</string>
+    <string name="settings_ext_client_android">Android</string>
+    <string name="settings_ext_client_web">网页端</string>
+    <string name="settings_ext_client_only">仅支持%1$s</string>
+    <string name="settings_ext_client_unavailable">请在支持的设备上打开扩展页面。你仍可在此管理扩展。</string>
+    <string name="settings_ext_view_unsupported_client">此设备无法打开这个扩展界面。</string>
 </resources>

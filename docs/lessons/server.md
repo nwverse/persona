@@ -1,5 +1,17 @@
 # Lessons: hub / node and networking
 
+## A receipt in front of a retry-safe send must not keep what typed nothing (2026-12-14)
+
+The main chat's Agent refused a message before typing it (its sign-in had expired). The node's send log, the hub's
+in-flight send and `sent_messages` all forget such a failure so the same `client_msg_id` can go again, but the
+operation receipt in front of them (`withClientOp`, kind `message`) recorded the 409 as `failed` and replayed it for 30
+days: every retry of the red message came back in a millisecond without reaching the computer, while the same words
+as a new message went. iOS only took a new id after `delivered: "none"`, which this runtime error did not carry. When
+a layer above decides retry semantics, derive them from the layer below (`messageTypedNothing` mirrors
+`messageSendState`), and test the route with the header the apps really send, not only without it. Dropping the
+receipt at once was wrong too: `personad agent send` reads a lost refusal back from `GET /api/v1/ops/{id}`, so the
+receipt stays and only the same request asked again reopens it (`reopenMessageOp`).
+
 ## Identity a node reports must not outrank trust the owner gives (2026-12-13, #31251)
 
 The manager merged hub.json entries by the `machine_uid` their nodes report, and never looked at which entries still
@@ -2342,7 +2354,7 @@ Hub startup takes sockets from `LISTEN_FDS`, then clears the environment. `net.F
 So self-update `syscall.Exec` leaves the new process without either fd or environment; it tries to `bind`, but `personad.socket` owns the port, causing `address already in use`.
 Reproduced on Linux with a minimal program (same `listen.go`, simulating systemd → hub → exec).
 
-Hub now runs behind an entry process that keeps the port; version changes no longer exec (`docs/operations/hub-restart.md` ("Blue-green switching")). Without an entry process, retain systemd fds marked close-on-exec,
+Hub slot switches run behind an entry process that keeps the port (`docs/operations/hub-restart.md` ("Blue-green switching")). When the entry process itself execs, duplicate all live listeners before stopping the accept loops, including ports it bound itself. Holding only systemd's descriptors loses the others; accepting until exec loses connections already taken out of the backlog. Without an entry process, retain systemd fds marked close-on-exec,
 then clear the flag and provide `LISTEN_FDS` / `LISTEN_PID` before exec (`execListenEnv`).
 Don't get fd numbers with `os.File.Fd()`: it switches fds to blocking mode; duplicates share a file description, making the listener blocking too. Record fd numbers beforehand.
 

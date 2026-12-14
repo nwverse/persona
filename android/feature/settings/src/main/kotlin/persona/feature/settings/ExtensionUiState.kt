@@ -1014,6 +1014,8 @@ internal data class ExtensionViewState(
      * section: the section is not drawn at all.
      */
     val unsupported: Boolean = false,
+    /** Non-null when the hub rejected the current client platform (`404 {code: "unsupported_client"}`). */
+    val unsupportedMessage: String? = null,
     /** When the view was last drawn (or tried), for `refresh_after`. */
     val drawnAt: Long? = null,
     /** What the search box holds now (UI version 3); null: as the view says. */
@@ -1137,6 +1139,14 @@ internal class ExtensionViewModel(
      */
     suspend fun load(keepTyped: Boolean = false) = loadSnapshot(state.value.takeUnless { keepTyped })
 
+    private fun ExtensionViewState.withUnsupported(error: ExtensionUiUnsupported): ExtensionViewState = copy(
+        view = if (error.clientMessage != null) null else view,
+        unsupported = true,
+        unsupportedMessage = error.clientMessage,
+        error = null,
+        failure = null,
+    )
+
     private suspend fun loadSnapshot(resetThrough: ExtensionViewState?) {
         if (state.value.loading) return
         mutable.update { it.copy(loading = true) }
@@ -1144,11 +1154,13 @@ internal class ExtensionViewModel(
             val view = pageRequest { api.renderUi(extension, ui, context, currentState()) }
             // drawn again for the same page: the diffs loaded since stay (UI version 5)
             mutable.update {
-                it.withSnapshot(view, resetThrough).copy(error = null, failure = null, unsupported = false)
+                it.withSnapshot(view, resetThrough).copy(error = null, failure = null, unsupported = false, unsupportedMessage = null)
             }
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: ExtensionUiUnsupported) { mutable.update { it.copy(unsupported = true, error = null) } }
-        catch (_: ExtensionUiNotFound) { mutable.update { it.copy(unsupported = true, error = null) } }
+        catch (error: ExtensionUiUnsupported) {
+            mutable.update { it.withUnsupported(error) }
+        }
+        catch (_: ExtensionUiNotFound) { mutable.update { it.copy(unsupported = true, unsupportedMessage = null, error = null, failure = null) } }
         catch (error: Exception) { mutable.update { it.copy(error = ExtensionFailure(R.string.settings_ext_load_failed, failureReasonText(error)), failure = error) } }
         finally { mutable.update { it.copy(loading = false, drawnAt = now()) } }
     }
@@ -1260,12 +1272,24 @@ internal class ExtensionViewModel(
         }
         ExtensionActionOutcome(result.toast?.takeIf { it.isNotBlank() }, result.openUrl?.takeIf(opens), push = result.push, pop = result.pop)
     } catch (cancelled: CancellationException) { throw cancelled }
+    catch (error: ExtensionUiUnsupported) {
+        if (error.clientMessage != null) {
+            mutable.update { it.withUnsupported(error) }
+            ExtensionActionOutcome()
+        } else {
+            ExtensionActionOutcome(error = ExtensionFailure(R.string.settings_ext_action_failed, failureReasonText(error)))
+        }
+    }
     catch (error: Exception) { ExtensionActionOutcome(error = ExtensionFailure(R.string.settings_ext_action_failed, failureReasonText(error))) }
 
     /** Draws the view again without holding the page (a control's answer said nothing). */
     private suspend fun redraw() {
         val view = try { pageRequest { api.renderUi(extension, ui, context, currentState()) } }
         catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: ExtensionUiUnsupported) {
+            if (error.clientMessage != null) mutable.update { it.withUnsupported(error) }
+            return
+        }
         catch (_: Exception) { return }
         mutable.update { s ->
             s.withSnapshot(view).copy(drawnAt = now())
@@ -1304,6 +1328,14 @@ internal class ExtensionViewModel(
             }
             ExtensionActionOutcome(result.toast?.takeIf { it.isNotBlank() }, result.openUrl?.takeIf(opens), push = result.push, pop = result.pop)
         } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: ExtensionUiUnsupported) {
+            if (error.clientMessage != null) {
+                mutable.update { it.withUnsupported(error) }
+                ExtensionActionOutcome()
+            } else {
+                ExtensionActionOutcome(error = ExtensionFailure(R.string.settings_ext_action_failed, failureReasonText(error)))
+            }
+        }
         catch (error: Exception) { ExtensionActionOutcome(error = ExtensionFailure(R.string.settings_ext_action_failed, failureReasonText(error))) }
         finally { if (loadingMore != null) mutable.update { it.copy(loadingMore = null) } }
     }
@@ -1366,8 +1398,8 @@ internal class ExtensionViewModel(
             }
             ExtensionActionOutcome(result.toast?.takeIf { it.isNotBlank() }, result.openUrl?.takeIf(opens), push = result.push, pop = result.pop)
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: ExtensionUiUnsupported) {
-            mutable.update { it.copy(unsupported = true) }
+        catch (error: ExtensionUiUnsupported) {
+            mutable.update { it.withUnsupported(error) }
             ExtensionActionOutcome()
         } catch (error: Exception) {
             ExtensionActionOutcome(error = ExtensionFailure(R.string.settings_ext_action_failed, failureReasonText(error)))

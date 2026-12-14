@@ -252,16 +252,39 @@ fun ChatDestination(
     val selectedWiring by source.current.collectAsStateWithLifecycle()
     val machines by services.sessions().machines.collectAsStateWithLifecycle()
     val roleSession = shownSession ?: historySession?.takeIf { it.key == session }
-    val collaborationRoles = wiring?.scope?.let { it == selectedWiring?.scope && it.hubId == managerChoice.hubId } == true &&
+    val sameAssistantHub = wiring?.scope?.let { it == selectedWiring?.scope && it.hubId == managerChoice.hubId } == true
+    val collaborationRoles = sameAssistantHub &&
         assistantSnapshot.collaborationRolesForChat(
             session, roleSession?.manager, machines.firstOrNull { it.id == session.machineId }?.manager, managerId,
         )
     val style = renderStyle ?: if (route.kind == persona.core.navigation.ConversationKind.Assistant ||
         shownMetadata.any { it.key == session && it.assistant }) ChatRenderStyle.Assistant else ChatRenderStyle.Agent
-    val sharingManager = shownMetadata.firstOrNull { it.key == session }?.manager?.takeIf { it.isNotBlank() }
-    val sharing = remember(wiring?.agentShares, sharingManager, session) {
-        wiring?.agentShares?.let { provider -> sharingManager?.let { owner -> { provider.forSession(session, owner) } } }
-    }?.takeIf { style == ChatRenderStyle.Agent }
+    val untitledDirection = stringResource(R.string.chat_mention_direction_untitled)
+    val directionMentions = remember(
+        historyReadOnly, style, sameAssistantHub, assistantSnapshot, session, roleSession?.manager, roleSession?.space,
+        machines, managerId, shownMetadata, untitledDirection,
+    ) {
+        if (historyReadOnly || style != ChatRenderStyle.Assistant || !sameAssistantHub || !roleSession?.space.isNullOrBlank()) {
+            emptyList()
+        } else {
+            assistantSnapshot.directionMentionsForChat(
+                chat = session,
+                sessionManager = roleSession?.manager,
+                machineManager = machines.firstOrNull { it.id == session.machineId }?.manager,
+                requestManager = managerId,
+                liveSessions = shownMetadata,
+                untitled = untitledDirection,
+            )
+        }
+    }
+    val sharingKind = if (style == ChatRenderStyle.Assistant) ShareTargetKind.Assistant else ShareTargetKind.Agent
+    val sharingManager = shownSession?.manager?.takeIf { it.isNotBlank() }
+        ?: managerId?.takeIf { it.isNotBlank() }
+    val sharing = remember(wiring?.agentShares, sharingManager, session, sharingKind) {
+        wiring?.agentShares?.let { provider ->
+            sharingManager?.let { owner -> { provider.forSession(session, owner, sharingKind) } }
+        }
+    }
     val editor = rememberChatDraftEditor(if (historyReadOnly) null else wiring, session)
     val composer by (editor?.composer ?: remember { MutableStateFlow<ChatComposerState?>(null) }).collectAsStateWithLifecycle()
     val error by (editor?.error ?: remember { MutableStateFlow<Int?>(null) }).collectAsStateWithLifecycle()
@@ -359,6 +382,7 @@ fun ChatDestination(
                     review = wiring?.review.takeUnless { historyReadOnly },
                     translation = wiring?.translation,
                     skillCatalog = wiring?.skillCatalog.takeUnless { historyReadOnly },
+                    directionMentions = directionMentions,
                     replyTranslationMode = translationPrefs?.replyMode ?: ReplyTranslationMode.Bilingual,
                     onReplyTranslationModeChange = translationSettings?.let { settings ->
                         { mode -> settings.update { it.copy(replyMode = mode) } }

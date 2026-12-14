@@ -956,6 +956,8 @@ data class Session(
     @SerialName("service_tier") val serviceTier: String? = null,
     /** Advertised live speed choices for this running session; empty on an older hub or when speed switching is unsupported. */
     @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
+    /** Current computer after a logical chat moves. Routing and identity still use [machineId]. */
+    @SerialName("execution_machine_id") val executionMachineId: String? = null,
 ) {
     val key: SessionKey get() = SessionKey(machineId, sessionId)
     /** True for an archived non-assistant Agent session kept outside the active list. */
@@ -1494,6 +1496,8 @@ data class QuestionOption(
     @SerialName("description") val description: String? = null,
     /** A manager-local answer (`defer`); absent from older hubs and from choices that message the Agent. */
     @SerialName("action") val action: String? = null,
+    /** What the option would look like (a mockup, snippet or config; Claude Code AskUserQuestion `preview`). */
+    @SerialName("preview") val preview: String? = null,
 )
 
 @KeepGeneratedSerializer

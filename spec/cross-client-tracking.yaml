@@ -1,5 +1,69 @@
 schema_version: 1
 items:
+  - id: extension-page-uploads
+    title: Files from the user on extension pages
+    priority: P2
+    kind: feature
+    client_changes:
+      - Open the file picker for an action with upload and check the files against the page declaration.
+      - Upload them in the manager's chunks with progress, then send the action with the uploads.
+    impact: People hand files such as books or exports to an extension page instead of copying them onto the server.
+    rollout: Additive manifest field, action flag and routes; older clients send the action without files. Not deployed.
+    clients:
+      server:
+        status: experiment
+        note: Declaration, consent, chunked upload routes with limits and expiry, hand-off to ui.action.
+      web:
+        status: experiment
+        note: Picker, client checks, chunked upload and progress on pages drawn over HTTP; en, zh-Hans and ja strings.
+      ios:
+        status: gap
+        note: Sends the action without files; no document picker yet.
+      android:
+        status: gap
+        note: Sends the action without files; no document picker yet.
+      harmony:
+        status: gap
+        note: Sends the action without files; no document picker yet.
+    exit_bar: Verify and ship server and Web; add the native document pickers and the native stream path.
+    evidence:
+      issues: [29546]
+      paths:
+        - server/internal/extmgr/extension_uploads.go
+        - web/src/lib/extension-upload.ts
+        - docs/extensions/extensions.md
+  - id: extension-side-panel
+    title: Extension side panel pages
+    priority: P2
+    kind: feature
+    client_changes:
+      - Draw a side_panel contribution in the right-hand side panel beside any page and keep it open across pages.
+      - Open it from the extension page header and from the command palette.
+    impact: People keep an extension page such as a book or a checklist beside their work without losing its state.
+    rollout: Additive placement; clients that do not know it filter it out of the UI list. Not deployed.
+    clients:
+      server:
+        status: experiment
+        note: Slot, consent, push and stream rules for side_panel.
+      web:
+        status: experiment
+        note: Panel kind extension, header toggle, command palette entry, en, zh-Hans and ja strings.
+      ios:
+        status: gap
+        note: Ignores the placement; no side panel host for extension pages yet.
+      android:
+        status: gap
+        note: Ignores the placement; no side panel host for extension pages yet.
+      harmony:
+        status: gap
+        note: Ignores the placement; no side panel host for extension pages yet.
+    exit_bar: Verify and ship server and Web; decide the iPad and Android tablet presentation.
+    evidence:
+      issues: [29519]
+      paths:
+        - server/internal/extension/ui.go
+        - web/src/views/extensions/ExtensionSidePanel.tsx
+        - docs/extensions/extensions.md
   - id: scheduled-run-outcomes
     title: Distinguish scheduled run receipts from execution outcomes
     priority: P1
@@ -1199,15 +1263,15 @@ items:
         status: shipped
         note: "`ExtensionClientSupport.swift`, `ExtensionMarketModel.swift`, `ExtensionMarketViews.swift`, `ExtensionsModel.swift`, and `ExtensionsViews.swift` decode declared `clients` in canonical `ExtensionPlatform` order, render localized platform badges in marketplace and installed rows/details/previews, and display the unsupported-device notice while preserving all install and management actions."
       android:
-        status: gap
-        note: Existing Android request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
+        status: shipped
+        note: "`ExtensionClientSupport.kt`, `ExtensionMarketScreen.kt`, `ExtensionsScreen.kt`, `ExtensionUiState.kt`, `ExtensionUiScreen.kt`, and `HttpExtensionManagement.kt` decode declared `clients` in canonical `ExtensionPlatform.ALL` order, render localized platform badges and unsupported-device notices across marketplace/preview/installed views, and display the hub's `404 unsupported_client` notice on direct extension pages while preserving all install and management actions."
       harmony:
         status: n/a
         note: The extension platform contract does not declare Harmony as a separate renderer.
     desktop_note: The desktop shell uses the Web platform. The contract accepts mac for native Mac renderer requests.
     exit_bar: Native clients display platform support while preserving their existing install and management actions.
     evidence:
-      issues: [22675, 23620]
+      issues: [22675, 23620, 31671, 31701]
       paths:
         - schema/extension/manifest.schema.json
         - server/internal/extmgr/extension_ui.go
@@ -1219,6 +1283,16 @@ items:
         - apple/Persona/Views/Settings/ExtensionsModel.swift
         - apple/Persona/Views/Settings/ExtensionsViews.swift
         - apple/PersonaTests/ExtensionClientSupportTests.swift
+        - android/core/contracts/src/main/kotlin/persona/core/contracts/api/ExtensionMarkets.kt
+        - android/core/contracts/src/main/kotlin/persona/core/contracts/api/HubExtension.kt
+        - android/core/contracts/src/main/kotlin/persona/core/contracts/api/ExtensionUi.kt
+        - android/core/hub/src/main/kotlin/persona/core/hub/HttpExtensionManagement.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionClientSupport.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionMarketScreen.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionsScreen.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiState.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiScreen.kt
+        - android/feature/settings/src/test/kotlin/persona/feature/settings/ExtensionClientSupportTest.kt
         - docs/extensions/extensions.md
 
   - id: extension-compose-handoff
@@ -1984,8 +2058,8 @@ items:
         status: shipped
         note: "`AgentSharingSheet`, `AgentSharingModel`, `AssistantTopBar`, `ChatView`, `AgentActionMenu`, and Settings › Hub › Sharing links (`SharingSiteSettingsView`) (#26838, #26899). Neither Persona conversations (#29040, #31232) nor Agent sessions (#30772) render a standalone top-bar Share button; Persona opens Share as the title menu's first item (`assistant-share`), and Agent sessions open Share from the `⋯` menu (`agent-share`)."
       android:
-        status: gap
-        note: "`AgentShareSheet` still follows the earlier flow (#26554)."
+        status: shipped
+        note: "`AgentShareSheet`, `AgentShareModel`, `SharePreviewMarkdown`, `ChatChrome`, `AssistantMenu`, `AgentsScreen`, and Settings › Hub › Sharing links (`SharingSiteSettingsScreen`) (#26554, #31548). Share defaults to the Persona title menu's first item and the `⋯` / More menu (`core/conversation.share` default `more`) unless explicitly pinned in Interface Layout; developer items fold into one Developer submenu."
       harmony:
         status: experiment
         note: "One sheet checks links, catalog and sharing address on open. Settings and the sheet offer address setup. Both Persona conversations and Agent sessions default `core/conversation.share` to More (`⋯`) unless explicitly pinned (#30772, #31232). See #26769 for default and private sharing addresses."

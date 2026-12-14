@@ -83,6 +83,7 @@ private class SelectedGroupAssistantSettings(
     override suspend fun launcherModels(machineId: String, launcher: String) = api().launcherModels(machineId, launcher)
     override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) = api().launcherModels(machineId, launcher, refresh)
     override suspend fun endConversation(session: SessionKey) = api().endConversation(session)
+    override suspend fun deliverQuietRelays(session: SessionKey) = api().deliverQuietRelays(session)
     override suspend fun makeDirection(session: SessionKey) = api().makeDirection(session)
     override suspend fun endDirection(session: SessionKey) = api().endDirection(session)
     override suspend fun pinConversation(session: SessionKey) = api().pinConversation(session)
@@ -107,6 +108,11 @@ private class SelectedGroupAssistantSettings(
     override suspend fun pauseWatch(id: String) = api().pauseWatch(id)
     override suspend fun resumeWatch(id: String) = api().resumeWatch(id)
     override suspend fun deleteWatch(id: String) = api().deleteWatch(id)
+    override suspend fun standingAuthorizations() = api().standingAuthorizations()
+    override suspend fun revokeStandingAuthorization(id: String) = api().revokeStandingAuthorization(id)
+    override suspend fun outboundMessages() = api().outboundMessages()
+    override suspend fun setAgentCommunication(enabled: Boolean) = api().setAgentCommunication(enabled)
+    override suspend fun outboundApprovalStatus(approvalId: String) = api().outboundApprovalStatus(approvalId)
 }
 
 /** Selected-group fallback [CapabilitiesCatalogApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */

@@ -9,6 +9,7 @@ import (
 // trackRoutes are the assistant's tracks and track kinds (#13472, docs/assistant/health.md "Tracks and kinds"): only
 // a full-access client (the user in the app) creates or changes either.
 var trackRoutes = []string{
+	"PUT /api/v1/assistant/spaces/{slug}/supervisor",
 	"GET /api/v1/assistant/tracks",
 	"POST /api/v1/assistant/tracks",
 	"PUT /api/v1/assistant/tracks/{slug}",
@@ -166,21 +167,36 @@ type TrackSidebar struct {
 	Icon  string `json:"icon,omitempty"`
 }
 
+// TrackSupervisor is the current read-only assignment.
+type TrackSupervisor struct {
+	ConversationID string `json:"conversation_id"`
+	Name           string `json:"name"`
+	State          string `json:"state"`
+}
+
+func ActiveTrackSupervisor(id, name string) *TrackSupervisor {
+	if id == "" {
+		return nil
+	}
+	return &TrackSupervisor{ConversationID: id, Name: name, State: "active"}
+}
+
 // Track is one track as the user's apps see it: its kind and its effective config (the kind's, with what the track
 // sets).
 type Track struct {
-	Slug              string          `json:"slug"`
-	Kind              string          `json:"kind"`
-	Title             string          `json:"title"`
-	Icon              string          `json:"icon"`
-	Description       string          `json:"description"`
-	DefaultCategories []string        `json:"default_categories"`
-	Template          string          `json:"template"`
-	Config            TrackKindConfig `json:"config"`
-	Builtin           bool            `json:"builtin"`
-	Archived          bool            `json:"archived"`
-	Revision          int64           `json:"revision"`
-	DispatchEditable  bool            `json:"dispatch_editable,omitempty"`
+	Supervisor        *TrackSupervisor `json:"supervisor,omitempty"`
+	Slug              string           `json:"slug"`
+	Kind              string           `json:"kind"`
+	Title             string           `json:"title"`
+	Icon              string           `json:"icon"`
+	Description       string           `json:"description"`
+	DefaultCategories []string         `json:"default_categories"`
+	Template          string           `json:"template"`
+	Config            TrackKindConfig  `json:"config"`
+	Builtin           bool             `json:"builtin"`
+	Archived          bool             `json:"archived"`
+	Revision          int64            `json:"revision"`
+	DispatchEditable  bool             `json:"dispatch_editable,omitempty"`
 }
 
 // Tracks is GET /api/v1/assistant/tracks: every track, the built-in ones and archived ones included.

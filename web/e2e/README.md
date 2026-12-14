@@ -785,3 +785,30 @@ shell. Then a 360 × 740 window with a mouse (`360-light-mouse`: no key bar, the
 inside the window. Screenshots: `<run>-saved-commands`, `-command-filled`, `-tab-menu`, `-rename-dialog`, `-renamed`,
 `-rename-refused`, `-other-tab-menu`, `-close-confirm`, `-all-closed`, `360-light-mouse-saved-commands`; a failing run
 leaves `<run>-FAILED.png`.
+
+## Extension side panel pages (#29519)
+
+```sh
+MOCK_EXTENSIONS=1 MOCK_EXTENSION_SIDE_PANEL=1 PORT=18791 python3 scripts/mock/mock_hub.py
+PERSONA_HUB_URL=http://127.0.0.1:18791 npx vite --port 18792
+node web/e2e/extension-side-panel.mjs http://127.0.0.1:18792 <artifact-directory> [Chromium executable]
+```
+
+A made-up reader extension (`scripts/mock/extension_side_panel_mock.py`) has a Library `nav_page` and a Reading
+`side_panel`. The script opens the panel from the Library page's header and turns two of its pages. It then moves the
+app to Overview, the Inbox and the main chat without a reload, and checks that the panel is the same DOM element at the
+same page each time. It closes the panel with ×, opens it again from ⌘K, and checks that the page it was on comes
+back. The run covers light and dark at 1280×800 and one shot at a phone's width. Screenshots and `results.json` go to
+the artifact directory; a 240-second watchdog bounds the run.
+
+## Files from the user on an extension page (#29546)
+
+```sh
+node web/e2e/extension-upload.mjs http://127.0.0.1:18792 <artifact-directory> [Chromium executable]
+```
+
+The same mock and Vite as "Extension side panel pages" above. The made-up reader's Library page has an Import button
+(`action.upload`; the page declares `.txt` and `.epub` up to 1 MB, three at a time). The script picks a `.pdf` first
+and checks that it is refused before anything goes up. It then picks a 150 KB text and a small epub, with each chunk held
+for a moment, and checks that the progress shows, that the text goes in three 64 KB chunks in order, and that both books
+reach the shelf. The run covers light and dark.
