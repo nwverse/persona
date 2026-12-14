@@ -100,6 +100,7 @@ function clientFor(status: WebBundlePageStatus): ExtensionWebBundleClient {
     getStatus: vi.fn(async () => status),
     authorize: vi.fn(async () => status), revoke: vi.fn(async () => status),
     loadBundle: vi.fn(async () => makePayload()),
+    queryData: vi.fn(async () => ({ data: {} })),
     invokeAction: vi.fn(async () => ({ state: "complete" })),
   };
 }
@@ -450,6 +451,7 @@ describe("ExtensionWebBundleHost and ExtensionWebBundleView", () => {
       }),
       revoke: vi.fn(async () => pending),
       loadBundle: vi.fn(() => new Promise<WebBundlePayload>((resolve) => { resolvePayload = resolve; })),
+      queryData: vi.fn(async () => ({ data: {} })),
       invokeAction: vi.fn(async () => ({ state: "complete" })),
     };
 
