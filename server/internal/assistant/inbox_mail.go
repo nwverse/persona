@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/mailwire"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -177,7 +178,11 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		return it.Mail.Thread, it.Mail.Generation == generation
 	}}
 	var changed []*InboxItem
+	previous := make(map[string]bool)
 	for _, it := range items {
+		if it.Mail.Generation < generation {
+			inboxreconcile.IndexMail(previous, it.MailReceipts, it.Mail.MessageID)
+		}
 		if it.Mail.Generation < generation && len(it.Mail.UIDs) != 0 {
 			// Old UIDs can now target unrelated mail. Preserve the history and invalidate the targets.
 			b.roundWrite(it)
@@ -189,7 +194,7 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		}
 		index.file(it)
 	}
-	msgs := f.Messages
+	msgs := inboxreconcile.WithoutMailReplays(f.Messages, previous)
 	superseded, stay := b.supersedeSubjectless(index, msgs, now)
 	changed = append(changed, superseded...)
 	threads := map[string][]assistantwire.InboxMailSummary{}
@@ -305,6 +310,7 @@ func fillMail(it *InboxItem, a assistantwire.InboxMailAccount, msgs []assistantw
 	for _, m := range msgs {
 		it.Mail.UIDs = append(it.Mail.UIDs, m.UID)
 	}
+	it.MailReceipts = inboxreconcile.RememberMail(it.MailReceipts, it.Mail.MessageID, msgs)
 	it.Mail.MessageID, it.Mail.From = newest.MessageID, newest.From
 	setInboxExternalPath(it, "", connector.InboxThing{})
 	it.Mail.Direct = false
@@ -345,29 +351,9 @@ func (b *inboxBook) mailBaseline(key string, f assistantwire.InboxMailFolder) (b
 	if b.mailBaselines == nil {
 		b.mailBaselines = map[string]uint32{}
 	}
-	validity := b.mailBaselines[key+"#v"]
-	renumbered := false
-	if f.UIDValidity != 0 && validity != f.UIDValidity {
-		b.mailBaselines[key+"#v"] = f.UIDValidity
-		b.mailBaselinesDirty = true
-		if validity != 0 {
-			renumbered = true
-			b.mailBaselines[key+"#e"]++
-		}
-	}
-	generation = b.mailBaselines[key+"#e"]
-	var newest uint32
-	for _, m := range f.Messages {
-		newest = max(newest, m.UID)
-	}
-	baseline, since = b.mailBaselines[key]
-	if since && !renumbered && (newest >= baseline || validity != 0 && f.UIDValidity != 0) {
-		return baseline, true, generation
-	}
-	// When either validity is unknown (including an upgrade), retain the original lower-page heuristic.
-	b.mailBaselines[key] = newest
-	b.mailBaselinesDirty = true
-	return newest, false, generation
+	baseline, since, generation, dirty := inboxreconcile.MailBaseline(b.mailBaselines, key, f)
+	b.mailBaselinesDirty = b.mailBaselinesDirty || dirty
+	return baseline, since, generation
 }
 
 // loadMailBaselines reads the mail accounts' baselines kept; false when the database could not be read.
