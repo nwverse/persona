@@ -135,6 +135,11 @@ describe("attachment blocks in a personal agent's conversation (#31778)", () => 
     state.list = { ...state.list, sessions: [], hints: [] };
     state.messages = page([{ type: "attachment", kind: "image", name: "Generated image 1", url: "https://example.com/i/1.png" }]);
     await act(async () => root.render(<AgentsView id="pac:a" onToggleSidebar={() => {}} />));
+    // the shared consent gate is a lazy chunk (ui/ExternalImage.tsx)
+    await act(async () => {
+      await import("../../ui/ExternalImageGate");
+      await new Promise((r) => setTimeout(r, 0));
+    });
     expect(document.querySelector("img[alt='Generated image 1']")).toBeNull();
     const ask = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("example.com"));
     expect(ask).toBeTruthy();
