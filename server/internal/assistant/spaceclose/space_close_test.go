@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -72,18 +73,48 @@ type fakeHost struct {
 	sets       map[string]error
 	node       map[string]func(params map[string]any) (any, error)
 	onClose    func() // runs, under the fake's lock, at each ArchiveAndClose
-	// gate, when set, holds each ArchiveAndClose until four are in flight (or two seconds pass); most is the most that
-	// were in flight at once.
-	gate           chan struct{}
+	// arrived, when set, hears of each ArchiveAndClose as it starts, and release then holds it until the test closes
+	// release, which the test does on every path; most is the most that were in flight at once.
+	arrived        chan<- struct{}
+	release        <-chan struct{}
 	inFlight, most int
 
-	reads     []string // the machine of each ArchivedInventory
+	kept
+}
+
+// kept is everything the fake records, for a test to compare whole: every call that reads the list, calls the node,
+// changes the archive, publishes, logs, answers an error or reads a request's archive source.
+type kept struct {
+	reads     []string // the machine of each ArchivedInventory, marked when the list timeout did not bound it
 	calls     []nodeCall
 	ops       []archiveOp
 	published []string
 	logs      []string
 	written   []error // WriteAgentArchiveError's errors
 	requested []proto.ArchiveSource
+}
+
+// take is what the fake recorded since the last take; it starts again from nothing.
+func (h *fakeHost) take() kept {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	k := h.kept
+	h.kept = kept{}
+	return k
+}
+
+// byID is k with its archive operations in the order of their session ids, for the confirmation's, which run at once.
+func (k kept) byID() kept {
+	k.ops = slices.Clone(k.ops)
+	slices.SortStableFunc(k.ops, func(a, b archiveOp) int { return strings.Compare(a.id, b.id) })
+	return k
+}
+
+func sameKept(t *testing.T, got, want kept) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the fake kept %+v\nwant %+v", got, want)
+	}
 }
 
 func newFakeHost() *fakeHost {
@@ -152,17 +183,11 @@ func (h *fakeHost) ArchiveAndClose(ctx context.Context, machine, id string) (str
 	h.mu.Lock()
 	h.inFlight++
 	h.most = max(h.most, h.inFlight)
-	gate := h.gate
-	if gate != nil && h.inFlight == 4 {
-		close(gate)
-		h.gate = nil
-	}
+	arrived, release := h.arrived, h.release
 	h.mu.Unlock()
-	if gate != nil {
-		select {
-		case <-gate:
-		case <-time.After(2 * time.Second):
-		}
+	if arrived != nil {
+		arrived <- struct{}{}
+		<-release
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -294,9 +319,8 @@ func TestPreviewSaysWhatHappensToEachAgent(t *testing.T) {
 	if p := b.plans[out.Token]; !reflect.DeepEqual(p, spaceClosePlan{machine: "mac", sessions: []string{"a1", "a2"}, expires: now.Add(spaceCloseTTL)}) {
 		t.Fatalf("plan %+v", p)
 	}
-	if !reflect.DeepEqual(h.reads, []string{"mac"}) || h.calls != nil || h.ops != nil || h.published != nil || h.logs != nil {
-		t.Fatalf("a preview did more than read the list: %v %v %v %v %v", h.reads, h.calls, h.ops, h.published, h.logs)
-	}
+	// A preview only reads the list.
+	sameKept(t, h.take(), kept{reads: []string{"mac"}})
 }
 
 func TestPreviewSaysWhyABusyAgentBlocksIt(t *testing.T) {
@@ -320,12 +344,14 @@ func TestPreviewSaysWhyABusyAgentBlocksIt(t *testing.T) {
 	if out.Ready || out.Token != "" || !out.ExpiresAt.IsZero() || !reflect.DeepEqual(out.Agents, want) || len(b.plans) != 0 {
 		t.Fatalf("busy preview %+v, plans %v", out, b.plans)
 	}
+	sameKept(t, h.take(), kept{reads: []string{"mac"}})
 	// Nothing to act on is not ready either.
 	h.lists = [][]proto.Session{{row("old", func(r *proto.Session) { r.Archived = true })}}
 	out, err = c.previewSpaceClose(context.Background(), en, "mac", spaceCloseRequest{Sessions: []string{"old"}}, time.Now())
 	if err != nil || out.Ready || out.Token != "" || len(b.plans) != 0 {
 		t.Fatalf("nothing to close: %+v %v", out, err)
 	}
+	sameKept(t, h.take(), kept{reads: []string{"mac"}})
 }
 
 func TestPreviewReadsTheWorkspace(t *testing.T) {
@@ -344,23 +370,22 @@ func TestPreviewReadsTheWorkspace(t *testing.T) {
 	if !out.Ready || !reflect.DeepEqual(out.Workspace, ws) || b.plans[out.Token].workspace != "w1" {
 		t.Fatalf("workspace %+v %+v", out, out.Workspace)
 	}
-	if want := []nodeCall{{"mac", "worktree.status", map[string]any{"cwd": "/code/app"}}}; !reflect.DeepEqual(h.calls, want) {
-		t.Fatalf("calls %+v", h.calls)
-	}
+	sameKept(t, h.take(), kept{reads: []string{"mac"}, calls: []nodeCall{{"mac", "worktree.status", map[string]any{"cwd": "/code/app"}}}})
 	// Another engine's workspace stays open, and its folder is not asked about.
-	h.calls = nil
 	out, err = c.previewSpaceClose(context.Background(), en, "mac", spaceCloseRequest{Sessions: []string{"a1", "a2"}, WorkspaceID: "w1", Kind: "orca"}, time.Now())
 	ws = &spaceCloseWorkspace{WorkspaceID: "w1", Kind: "orca", Action: WorkspaceKeep, Path: "/code/app",
 		Reason: i18n.T(en, "hub-space_close.workspace_engine")}
-	if err != nil || !out.Ready || !reflect.DeepEqual(out.Workspace, ws) || b.plans[out.Token].workspace != "" || h.calls != nil {
-		t.Fatalf("orca workspace %+v %+v %v", out.Workspace, h.calls, err)
+	if err != nil || !out.Ready || !reflect.DeepEqual(out.Workspace, ws) || b.plans[out.Token].workspace != "" {
+		t.Fatalf("orca workspace %+v %v", out.Workspace, err)
 	}
+	sameKept(t, h.take(), kept{reads: []string{"mac"}})
 	// A relative path is not the node's to read.
 	h.lists = [][]proto.Session{{row("a1", func(r *proto.Session) { r.Cwd = "code/app" })}}
 	out, err = c.previewSpaceClose(context.Background(), en, "mac", spaceCloseRequest{Sessions: []string{"a1"}, WorkspaceID: "w1", Kind: "herdr"}, time.Now())
-	if err != nil || out.Workspace.Path != "code/app" || out.Workspace.Action != WorkspaceClose || h.calls != nil {
-		t.Fatalf("relative path %+v %+v %v", out.Workspace, h.calls, err)
+	if err != nil || out.Workspace.Path != "code/app" || out.Workspace.Action != WorkspaceClose {
+		t.Fatalf("relative path %+v %v", out.Workspace, err)
 	}
+	sameKept(t, h.take(), kept{reads: []string{"mac"}})
 	// Another workspace's Agent gives the workspace neither its path nor its kind.
 	other := row("x", func(r *proto.Session) {
 		r.Cwd, r.WorkspaceID, r.SpaceID, r.SpaceKind = "/elsewhere", "w2", "w2", "orca"
@@ -368,9 +393,10 @@ func TestPreviewReadsTheWorkspace(t *testing.T) {
 	h.lists = [][]proto.Session{{other, row("a1", func(r *proto.Session) { r.Cwd, r.SpaceKind = "", "" })}}
 	out, err = c.previewSpaceClose(context.Background(), en, "mac", spaceCloseRequest{Sessions: []string{"a1"}, WorkspaceID: "w1"}, time.Now())
 	ws = &spaceCloseWorkspace{WorkspaceID: "w1", Action: WorkspaceKeep, Reason: i18n.T(en, "hub-space_close.workspace_engine")}
-	if err != nil || !reflect.DeepEqual(out.Workspace, ws) || h.calls != nil {
-		t.Fatalf("another workspace's row %+v %+v %v", out.Workspace, h.calls, err)
+	if err != nil || !reflect.DeepEqual(out.Workspace, ws) {
+		t.Fatalf("another workspace's row %+v %v", out.Workspace, err)
 	}
+	sameKept(t, h.take(), kept{reads: []string{"mac"}})
 }
 
 func post(t *testing.T, h *fakeHost, mid, role string, body string) (int, map[string]any) {
@@ -421,15 +447,16 @@ func TestTheRouteRefusesWhatItCannotDo(t *testing.T) {
 	if status, _ := post(t, h, "mac", "", string(raw)); status != http.StatusBadRequest {
 		t.Errorf("too many Agents: %d", status)
 	}
-	if !reflect.DeepEqual(h.reads, []string{"mac"}) || h.ops != nil || h.written != nil || h.published != nil {
-		t.Fatalf("a refusal did something: %v %v %v %v", h.reads, h.ops, h.written, h.published)
-	}
+	// Only the stale list was read; the unknown token and undo read their request's source first.
+	sameKept(t, h.take(), kept{reads: []string{"mac"}, requested: []proto.ArchiveSource{
+		{Kind: proto.ArchiveSourceSpaceClose, Action: proto.ArchiveActionSpaceClose, Device: "Laptop"},
+		{Kind: proto.ArchiveSourceSpaceClose, Action: proto.ArchiveActionSpaceCloseUndo, Device: "Laptop"}}})
 	// A failed read of the list is the archive's error to answer.
 	h.listErr = errors.New("no list")
-	if status, _ := post(t, h, "mac", "", `{"preview":true,"sessions":["a1"]}`); status != http.StatusTeapot ||
-		!reflect.DeepEqual(h.written, []error{h.listErr}) {
-		t.Fatalf("list failure: %d %v", status, h.written)
+	if status, _ := post(t, h, "mac", "", `{"preview":true,"sessions":["a1"]}`); status != http.StatusTeapot {
+		t.Fatalf("list failure: %d", status)
 	}
+	sameKept(t, h.take(), kept{reads: []string{"mac"}, written: []error{h.listErr}})
 }
 
 func TestConfirmAnswersEachAgentsOutcome(t *testing.T) {
@@ -474,22 +501,24 @@ func TestConfirmAnswersEachAgentsOutcome(t *testing.T) {
 		!reflect.DeepEqual(u, spaceCloseUndo{machine: "mac", sessions: []string{"closed", "open", "idle"}, expires: now.Add(spaceCloseTTL)}) {
 		t.Fatalf("undo %q %+v", out.UndoToken, u)
 	}
-	// Each Agent went through the archive once, under the space close's source; the list was published once.
-	src := proto.ArchiveSource{Kind: proto.ArchiveSourceSpaceClose, Action: proto.ArchiveActionSpaceClose}
-	var wantOps []archiveOp
-	for _, id := range ids {
-		wantOps = append(wantOps, archiveOp{op: "archive_close", machine: "mac", id: id, archived: true, source: src})
-	}
-	slices.SortFunc(h.ops, func(a, b archiveOp) int { return slices.Index(ids, a.id) - slices.Index(ids, b.id) })
-	if !reflect.DeepEqual(h.ops, wantOps) || !reflect.DeepEqual(h.published, []string{"mac"}) || !reflect.DeepEqual(h.reads, []string{"mac"}) {
-		t.Fatalf("ops %+v published %v reads %v", h.ops, h.published, h.reads)
-	}
-	if want := []string{"space close mac/broken: disk full"}; !reflect.DeepEqual(h.logs, want) {
-		t.Fatalf("logs %q", h.logs)
-	}
+	// The list was read once; each Agent went through the archive once, under the space close's source; the storage
+	// failure was logged; the list was published once; the node was not called.
+	sameKept(t, h.take().byID(), kept{reads: []string{"mac"}, ops: closeOps(slices.Sorted(slices.Values(ids))...),
+		published: []string{"mac"}, logs: []string{"space close mac/broken: disk full"}})
 	if _, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now); err == nil {
 		t.Fatal("a token spent twice")
 	}
+	sameKept(t, h.take(), kept{})
+}
+
+// closeOps are the confirmation's archive-and-close of ids on mac, under the space close's own source.
+func closeOps(ids ...string) []archiveOp {
+	src := proto.ArchiveSource{Kind: proto.ArchiveSourceSpaceClose, Action: proto.ArchiveActionSpaceClose}
+	var ops []archiveOp
+	for _, id := range ids {
+		ops = append(ops, archiveOp{op: "archive_close", machine: "mac", id: id, archived: true, source: src})
+	}
+	return ops
 }
 
 func TestConfirmRefusesWhatChangedSinceThePreview(t *testing.T) {
@@ -520,9 +549,11 @@ func TestConfirmRefusesWhatChangedSinceThePreview(t *testing.T) {
 	if _, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now); err != h.listErr {
 		t.Fatalf("list failure: %v", err)
 	}
-	if h.ops != nil || h.calls != nil || h.published != nil || len(b.undos) != 0 {
-		t.Fatalf("a refused confirmation changed something: %v %v %v", h.ops, h.calls, h.published)
+	// Each confirmation but the other machine's read the list, and none changed anything.
+	if len(b.undos) != 0 {
+		t.Fatalf("a refused confirmation left an undo: %v", b.undos)
 	}
+	sameKept(t, h.take(), kept{reads: []string{"mac", "mac", "mac"}})
 }
 
 func isRefusal(err error, status int, code string) bool {
@@ -547,28 +578,70 @@ func closeAll(t *testing.T, h *fakeHost, after []proto.Session) *spaceCloseWorks
 	return out.Workspace
 }
 
-// The confirmation closes four Agents at once, no more: each close waits for its node.
+// The confirmation closes four Agents at once and no more: each close waits for its node, and a fifth waits for one of
+// the four to end.
 func TestConfirmClosesFourAgentsAtOnce(t *testing.T) {
 	h := newFakeHost()
 	ids := []string{"a1", "a2", "a3", "a4", "a5", "a6"}
 	var rows []proto.Session
-	h.closes = map[string]closeAnswer{}
 	for _, id := range ids {
 		rows = append(rows, row(id, nil))
 		h.closes[id] = closeAnswer{outcome: testClosed}
 	}
 	h.lists = [][]proto.Session{rows}
-	h.gate = make(chan struct{})
+	arrived, release := make(chan struct{}, len(ids)), make(chan struct{})
+	h.arrived, h.release = arrived, release
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	defer free()
 	c, b := newTestClose(h)
 	now := time.Now().UTC()
 	token, _ := b.plan(spaceClosePlan{machine: "mac", sessions: ids, expires: now.Add(spaceCloseTTL)}, now)
-	out, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now)
-	if err != nil || len(out.Agents) != len(ids) || len(h.ops) != len(ids) {
-		t.Fatalf("confirm %+v %v", out, err)
+	type result struct {
+		out spaceCloseDone
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now)
+		done <- result{out, err}
+	}()
+	// Four closes start, and the fake holds each of them...
+	for n := range 4 {
+		select {
+		case <-arrived:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%d closes started, want 4", n)
+		}
+	}
+	// ...so a fifth that started now would run beside them.
+	select {
+	case <-arrived:
+		t.Fatal("a fifth close started while four ran")
+	case <-time.After(200 * time.Millisecond):
+	}
+	free()
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the confirmation did not end once its closes could")
+	}
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	var want []spaceCloseAgent
+	for _, id := range ids {
+		want = append(want, spaceCloseAgent{SessionID: id, Title: "t-" + id, Outcome: testClosed, Archived: true})
+	}
+	if !reflect.DeepEqual(res.out.Agents, want) || res.out.Workspace != nil ||
+		!reflect.DeepEqual(b.undos[res.out.UndoToken], spaceCloseUndo{machine: "mac", sessions: ids, expires: now.Add(spaceCloseTTL)}) {
+		t.Fatalf("confirm %+v", res.out)
 	}
 	if h.most != 4 {
 		t.Fatalf("%d closes at once, want 4", h.most)
 	}
+	sameKept(t, h.take().byID(), kept{reads: []string{"mac"}, ops: closeOps(ids...), published: []string{"mac"}})
 }
 
 func TestConfirmClosesTheWorkspaceLast(t *testing.T) {
@@ -589,12 +662,9 @@ func TestConfirmClosesTheWorkspaceLast(t *testing.T) {
 		{"mac", "worktree.delete", map[string]any{"workspace_id": "w1", "kind": spaceCloseHerdr, "close_only": true, "preview": true}},
 		{"mac", "worktree.delete", map[string]any{"workspace_id": "w1", "kind": spaceCloseHerdr, "close_only": true, "preview_token": "node-token"}},
 	}
-	if !reflect.DeepEqual(h.calls, want) || !reflect.DeepEqual(h.reads, []string{"mac", "mac"}) {
-		t.Fatalf("calls %+v reads %v", h.calls, h.reads)
-	}
-	if want := []string{"space close mac: closed workspace w1"}; !reflect.DeepEqual(h.logs, want) {
-		t.Fatalf("logs %q", h.logs)
-	}
+	// The list is read again before the workspace closes; a3, gone, is not logged; the workspace's close is.
+	sameKept(t, h.take().byID(), kept{reads: []string{"mac", "mac"}, calls: want, ops: closeOps("a1", "a2", "a3"),
+		published: []string{"mac"}, logs: []string{"space close mac: closed workspace w1"}})
 }
 
 func TestConfirmKeepsTheWorkspaceWhenItCannotCloseIt(t *testing.T) {
@@ -602,37 +672,43 @@ func TestConfirmKeepsTheWorkspaceWhenItCannotCloseIt(t *testing.T) {
 	keep := func(reason, detail string) *spaceCloseWorkspace {
 		return &spaceCloseWorkspace{WorkspaceID: "w1", Kind: spaceCloseHerdr, Action: WorkspaceKeep, Reason: reason, Detail: detail}
 	}
+	// The node's close is asked for a preview, then confirmed with the node's token.
+	preview := nodeCall{"mac", "worktree.delete", map[string]any{"workspace_id": "w1", "kind": spaceCloseHerdr, "close_only": true,
+		"preview": true}}
+	confirm := nodeCall{"mac", "worktree.delete", map[string]any{"workspace_id": "w1", "kind": spaceCloseHerdr, "close_only": true,
+		"preview_token": "node-token"}}
 	for _, tc := range []struct {
 		name   string
 		after  []proto.Session
 		listOK bool
 		answer func(map[string]any) (any, error)
 		want   *spaceCloseWorkspace
-		calls  int
+		calls  []nodeCall
 	}{
-		{"an Agent started since", []proto.Session{row("new", nil)}, true, nil, keep(i18n.T(en, "hub-space_close.workspace_busy"), ""), 0},
+		{"an Agent started since", []proto.Session{row("new", nil)}, true, nil, keep(i18n.T(en, "hub-space_close.workspace_busy"), ""), nil},
 		{"a live Agent of the space", []proto.Session{row("new", func(r *proto.Session) { r.WorkspaceID = "" })}, true, nil,
-			keep(i18n.T(en, "hub-space_close.workspace_busy"), ""), 0},
-		{"the list cannot be read", nil, false, nil, keep(failed, ""), 0},
+			keep(i18n.T(en, "hub-space_close.workspace_busy"), ""), nil},
+		{"the list cannot be read", nil, false, nil, keep(failed, ""), nil},
 		{"the node's words", nil, true, func(map[string]any) (any, error) {
 			return nil, &rpc.Error{Code: "busy", Message: "  the pane is in use  "}
-		}, keep(failed, "  the pane is in use  "), 1},
+		}, keep(failed, "  the pane is in use  "), []nodeCall{preview}},
 		{"an error without words", nil, true, func(map[string]any) (any, error) {
 			return nil, &rpc.Error{Code: "busy", Message: " "}
-		}, keep(failed, (&rpc.Error{Code: "busy", Message: " "}).Error()), 1},
-		{"a plain failure", nil, true, func(map[string]any) (any, error) { return nil, errors.New("timeout") }, keep(failed, "timeout"), 1},
+		}, keep(failed, (&rpc.Error{Code: "busy", Message: " "}).Error()), []nodeCall{preview}},
+		{"a plain failure", nil, true, func(map[string]any) (any, error) { return nil, errors.New("timeout") }, keep(failed, "timeout"),
+			[]nodeCall{preview}},
 		{"the close fails", nil, true, func(p map[string]any) (any, error) {
 			if p["preview"] == true {
 				return proto.WorktreeDeletePreview{PreviewToken: "node-token"}, nil
 			}
 			return nil, errors.New("pane busy")
-		}, keep(failed, "pane busy"), 2},
+		}, keep(failed, "pane busy"), []nodeCall{preview, confirm}},
 		{"not removed", nil, true, func(p map[string]any) (any, error) {
 			if p["preview"] == true {
 				return proto.WorktreeDeletePreview{PreviewToken: "node-token"}, nil
 			}
 			return proto.WorktreeDeleteResult{Removed: false, State: "kept"}, nil
-		}, keep(failed, "kept"), 2},
+		}, keep(failed, "kept"), []nodeCall{preview, confirm}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newFakeHost()
@@ -646,15 +722,20 @@ func TestConfirmKeepsTheWorkspaceWhenItCannotCloseIt(t *testing.T) {
 				// The list is read before the Agents close, then fails when it is read again for the workspace.
 				h.onClose = func() { h.listErr = errors.New("no list") }
 				out, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now)
-				if err != nil || !reflect.DeepEqual(out.Workspace, tc.want) || h.calls != nil {
-					t.Fatalf("workspace %+v calls %v err %v", out.Workspace, h.calls, err)
+				if err != nil || !reflect.DeepEqual(out.Workspace, tc.want) {
+					t.Fatalf("workspace %+v err %v", out.Workspace, err)
 				}
+				sameKept(t, h.take().byID(), kept{reads: []string{"mac", "mac"}, calls: tc.calls, ops: closeOps("a1", "a2"),
+					published: []string{"mac"}})
 				return
 			}
 			ws := closeAll(t, h, tc.after)
-			if !reflect.DeepEqual(ws, tc.want) || len(h.calls) != tc.calls || h.logs != nil {
-				t.Fatalf("workspace %+v calls %+v logs %q", ws, h.calls, h.logs)
+			if !reflect.DeepEqual(ws, tc.want) {
+				t.Fatalf("workspace %+v", ws)
 			}
+			// Nothing is logged when the workspace stays open.
+			sameKept(t, h.take().byID(), kept{reads: []string{"mac", "mac"}, calls: tc.calls, ops: closeOps("a1", "a2", "a3"),
+				published: []string{"mac"}})
 		})
 	}
 }
@@ -680,9 +761,8 @@ func TestUndoRestoresWhatTheCloseArchived(t *testing.T) {
 	for _, id := range []string{"back", "gone", "stuck", "busy"} {
 		wantOps = append(wantOps, archiveOp{op: "set", machine: "mac", id: id, source: src})
 	}
-	if !reflect.DeepEqual(h.ops, wantOps) || h.published != nil || h.reads != nil {
-		t.Fatalf("ops %+v published %v reads %v", h.ops, h.published, h.reads)
-	}
+	// The undo restores in the close's order, reads no list, publishes nothing and logs nothing.
+	sameKept(t, h.take(), kept{ops: wantOps})
 	// Nothing restored still answers an empty list, and the token is spent.
 	h.sets = map[string]error{"gone": &refusal{status: http.StatusNotFound}}
 	token, _ = b.undo(spaceCloseUndo{machine: "mac", sessions: []string{"gone"}, expires: now.Add(spaceCloseTTL)}, now)
@@ -693,34 +773,36 @@ func TestUndoRestoresWhatTheCloseArchived(t *testing.T) {
 	if _, err := c.undoSpaceClose(context.Background(), en, "mac", token, now); !isRefusal(err, http.StatusGone, "undo_expired") {
 		t.Fatalf("undo twice: %v", err)
 	}
+	sameKept(t, h.take(), kept{ops: []archiveOp{{op: "set", machine: "mac", id: "gone", source: src}}})
 }
 
+// The route carries each request's archive source, and acts on the machine's own id when a request names the machine
+// by another id the fleet resolves to it (one it absorbed).
 func TestTheRouteCarriesTheRequestsSource(t *testing.T) {
 	h := newFakeHost()
+	h.machines["absorbed"] = "mac"
 	h.lists = [][]proto.Session{{row("a1", nil)}}
 	h.closes = map[string]closeAnswer{"a1": {outcome: testClosed}}
 	c, _ := newTestClose(h)
 	c.Routes()
-	status, preview := post(t, h, "mac", "full", `{"preview":true,"sessions":["a1"]}`)
+	status, preview := post(t, h, "absorbed", "full", `{"preview":true,"sessions":["a1"]}`)
 	if status != http.StatusOK || preview["ready"] != true {
 		t.Fatalf("preview %d %+v", status, preview)
 	}
+	// The preview's token is the machine's own, so a confirmation that names it by its own id spends it.
 	raw, _ := json.Marshal(map[string]any{"token": preview["token"]})
 	status, done := post(t, h, "mac", "", string(raw))
 	if status != http.StatusOK || done["undo_token"] == nil {
 		t.Fatalf("confirm %d %+v", status, done)
 	}
 	raw, _ = json.Marshal(map[string]any{"undo_token": done["undo_token"]})
-	if status, undone := post(t, h, "mac", "", string(raw)); status != http.StatusOK || !reflect.DeepEqual(undone, map[string]any{"restored": []any{"a1"}}) {
+	if status, undone := post(t, h, "absorbed", "", string(raw)); status != http.StatusOK || !reflect.DeepEqual(undone, map[string]any{"restored": []any{"a1"}}) {
 		t.Fatalf("undo %d %+v", status, undone)
 	}
 	closeSrc := proto.ArchiveSource{Kind: proto.ArchiveSourceSpaceClose, Action: proto.ArchiveActionSpaceClose, Device: "Laptop"}
 	undoSrc := proto.ArchiveSource{Kind: proto.ArchiveSourceSpaceClose, Action: proto.ArchiveActionSpaceCloseUndo, Device: "Laptop"}
-	if want := []proto.ArchiveSource{closeSrc, undoSrc}; !reflect.DeepEqual(h.requested, want) {
-		t.Fatalf("requested %+v", h.requested)
-	}
-	want := []archiveOp{{op: "archive_close", machine: "mac", id: "a1", archived: true, source: closeSrc}, {op: "set", machine: "mac", id: "a1", source: undoSrc}}
-	if !reflect.DeepEqual(h.ops, want) {
-		t.Fatalf("ops %+v", h.ops)
-	}
+	ops := []archiveOp{{op: "archive_close", machine: "mac", id: "a1", archived: true, source: closeSrc},
+		{op: "set", machine: "mac", id: "a1", source: undoSrc}}
+	sameKept(t, h.take(), kept{reads: []string{"mac", "mac"}, ops: ops, published: []string{"mac"},
+		requested: []proto.ArchiveSource{closeSrc, undoSrc}})
 }
