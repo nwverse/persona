@@ -456,22 +456,15 @@ nonisolated enum SessionModes {
         return parts.map { $0.capitalized }.joined(separator: " ")
     }
 
-    /// Model display names for the composer. The session keeps its original model ID.
+    /// Model display names for the composer (pinned to `ModelNames.displayName` / `spec/fixtures/model-names/names.json`).
+    /// The session keeps its original model ID. For Antigravity Gemini effort-suffixed variants (`gemini-4-carbon-high`),
+    /// strips the effort suffix because the composer displays thinking effort separately.
     static func modelName(_ model: String?) -> String? {
         guard let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let raw = Fmt.model(model) else { return nil }
-        if let gpt = gptModelName(raw) { return gpt }
         if let gemini = geminiModelName(raw) { return gemini }
-        // A context-window suffix ("[1m]") is not part of the version; the name keeps no 1M marker.
-        let lower = raw.lowercased().replacingOccurrences(of: #"\[[^\]]*\]$"#, with: "", options: .regularExpression)
-        for family in ["fable", "opus", "sonnet", "haiku"] {
-            guard let r = lower.range(of: family) else { continue }
-            // The version follows the family in today's ids; a date (8 digits) and older ids' leading version do not.
-            let after = lower[r.upperBound...].split { $0 == "-" || $0 == "." || $0 == "_" }
-            let version = after.prefix { $0.allSatisfy(\.isNumber) && $0.count <= 2 }.prefix(2).joined(separator: ".")
-            return family.capitalized + (version.isEmpty ? "" : " " + version)
-        }
-        return raw
+        let named = ModelNames.displayName(model)
+        return named.isEmpty ? nil : named
     }
 }
 
