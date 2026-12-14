@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension/denohost"
+	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/imessagewire"
@@ -47,6 +48,10 @@ type Config struct {
 	ExtensionMarket ExtensionMarketConfig `json:"extension_market,omitempty"`
 	// ExtensionResources configures per-extension soft memory limits (GOMEMLIMIT) and Linux OOM eviction priority.
 	ExtensionResources extensionResourcesConfig `json:"extension_resources,omitempty"`
+	// ExtensionSandboxGrants are the paths the owner lets one extension's macOS sandbox read, and the helper programs
+	// it may run, keyed by extension id or storage key (#31778, docs/extensions/extensions.md "Sandbox"). Only this
+	// machine's config sets them; an extension cannot. Absent: the default sandbox, unchanged.
+	ExtensionSandboxGrants map[string]sandbox.Grant `json:"extension_sandbox_grants,omitempty"`
 	// ExtensionRuntime pins the shared engine; missing/unsupported enforcement blocks source activation.
 	ExtensionRuntime *denohost.Config  `json:"extension_runtime,omitempty"`
 	UIPageSessions   PageSessionLimits `json:"ui_page_sessions,omitempty"`
