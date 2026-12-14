@@ -1,4 +1,4 @@
-package hub
+package storeguard_test
 
 import (
 	"go/ast"
@@ -41,7 +41,7 @@ func extractCreateTables(sql string) []string {
 // setTables are the tables migrations/<part> makes.
 func setTables(t *testing.T, part string) []string {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join("..", "db", "migrations", part, "*.sql"))
+	files, err := filepath.Glob(filepath.Join("..", "..", "db", "migrations", part, "*.sql"))
 	if err != nil || len(files) == 0 {
 		t.Fatalf("migrations/%s: %v", part, err)
 	}
@@ -78,7 +78,7 @@ type dbFunc struct {
 	names   []string
 }
 
-func dbFuncs(t *testing.T) map[string]dbFunc { return dbFuncsIn(t, filepath.Join("..", "db")) }
+func dbFuncs(t *testing.T) map[string]dbFunc { return dbFuncsIn(t, filepath.Join("..", "..", "db")) }
 
 func dbFuncsIn(t *testing.T, dir string) map[string]dbFunc {
 	t.Helper()
@@ -205,9 +205,9 @@ func tablesTouched(funcs map[string]dbFunc, m string, all []string) []string {
 	return out
 }
 
-// internalPath is dir (relative to internal/hub) as a path under internal/.
+// internalPath is dir (relative to internal/hub/storeguard) as a path under internal/.
 func internalPath(dir string) string {
-	return strings.TrimPrefix(filepath.Clean(filepath.Join("hub", dir)), "hub/")
+	return strings.TrimPrefix(filepath.Clean(filepath.Join("hub", "storeguard", dir)), "hub/")
 }
 
 // goSources are the non-test Go files of dir. A listed directory with none fails: it moved or is gone, and a scan of it
@@ -232,13 +232,13 @@ func goSources(t *testing.T, dir string) []string {
 func managerDirs(t *testing.T) []string {
 	t.Helper()
 	var dirs []string
-	err := filepath.WalkDir("../assistant", func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir("../../assistant", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return err
 		}
 		// What the go tool skips: testdata, and directories starting with "." or "_".
 		name := d.Name()
-		if path != "../assistant" && (name == "testdata" || name[0] == '.' || name[0] == '_') {
+		if path != "../../assistant" && (name == "testdata" || name[0] == '.' || name[0] == '_') {
 			return filepath.SkipDir
 		}
 		files, err := filepath.Glob(filepath.Join(path, "*.go"))
@@ -253,13 +253,13 @@ func managerDirs(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"../assistant", "../assistant/platform", "../assistant/ownerwords/source"} {
+	for _, want := range []string{"../../assistant", "../../assistant/platform", "../../assistant/ownerwords/source"} {
 		if !slices.Contains(dirs, want) {
 			t.Fatalf("the walk of internal/assistant found %d directories but not internal/%s: the walk is broken",
 				len(dirs), internalPath(want))
 		}
 	}
-	return append(dirs, "../devices", "../extmgr", "../extension", "../mailwire", "../modules/mail", "../agents")
+	return append(dirs, "../../devices", "../../extmgr", "../../extension", "../../mailwire", "../../modules/mail", "../../agents")
 }
 
 // storeMethods are the methods of *db.DB that the interfaces declared in the non-test files of dir ask for.
@@ -390,7 +390,7 @@ func TestStoresTouchTheirOwnTables(t *testing.T) {
 		tables []string
 		set    string
 	}{
-		{[]string{"."}, hubTables, "hub"},
+		{[]string{".."}, hubTables, "hub"},
 		{managerDirs(t), managerTables, "manager"},
 	} {
 		for _, dir := range side.dirs {
@@ -469,7 +469,7 @@ func settingKeys(t *testing.T, dir string) map[string]string {
 // Each side keeps its own settings (hub_settings, a manager's settings): the hub uses no key a manager does, so it
 // never reads what a manager wrote (it gets that over the bus), and the other way round.
 func TestSettingsKeysAreOneSidesOwn(t *testing.T) {
-	hub := settingKeys(t, ".")
+	hub := settingKeys(t, "..")
 	if len(hub) < 10 {
 		t.Fatalf("found only %d of the hub's setting keys: the scan is broken", len(hub))
 	}
