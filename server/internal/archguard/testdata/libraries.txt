@@ -23,6 +23,7 @@ internal/secretkey
 internal/textfmt
 internal/tokenuse
 internal/transcript
+github.com/nwverse/persona/sdk/go/textfmt
 github.com/nwverse/persona/sdk/go/ext
 internal/apierr
 internal/deeplink

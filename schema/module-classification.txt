@@ -72,6 +72,8 @@ gradle :module:* *
 go sdk/go core
 go sdk/go/ext core
 go sdk/go/exttest core
+go sdk/go/history core
+go sdk/go/textfmt core
 go sdk/go/wire core
 go server/cmd/briefing briefing
 go server/cmd/password-wasm core
