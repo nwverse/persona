@@ -478,6 +478,9 @@ class BaselineRaiseTests(RepositoryCase):
         self.assertEqual(code, 1)
         self.assertIn("the merge raises a baseline", err.getvalue())
         self.assertIn('adds "docs/c.png"', err.getvalue())
+        self.assertTrue(err.getvalue().startswith("Violated: "))
+        self.assertRegex(err.getvalue(), r"\nFix: .*Never raise baselines\.\nVerify: "
+                                         r"python3 scripts/ci/changed_ratchets.py --base origin/main --head HEAD\n$")
 
     def test_the_discovery_skips_files_that_hold_no_counts(self):
         for path in ("android/app/src/main/baseline-prof.txt", "spec/fixtures/screen-tiers/signals/baseline_window.json",

@@ -1027,7 +1027,13 @@ def main(argv=None):
     for note in notes:
         print("changed ratchets: " + note, file=sys.stderr)
     if failures:
-        print("\n".join(failures), file=sys.stderr)
+        if args.ui_only:  # UI governance reports one path-prefixed line per finding.
+            print("\n".join(failures), file=sys.stderr)
+            return 1
+        print("Violated: the merge adds ratchet failures", *failures, sep="\n", file=sys.stderr)
+        print("Fix: Correct the reported source or move tests to the feature they cover. Never raise baselines.",
+              file=sys.stderr)
+        print("Verify: python3 scripts/ci/changed_ratchets.py --base origin/main --head HEAD", file=sys.stderr)
         return 1
     if args.ui_only:
         print("Core UI Governance: no new violations")
