@@ -10,9 +10,9 @@
 # node, the archive routes, a restart, the read receipts) and keep the root's names, so no test-only name is exported
 # by the tool.
 # The rewrite moves the file (git mv; the root then gets a new agent_archive_native.go, below), turns s.logf, the
-# node call and the archive store into Host methods, reads the session key with archiveread.RuntimeListID and the
-# not-found code as proto.CodeNotFound (the same "not_found"), makes the Service's agentNative field the component's
-# state and exports what the rest of the package calls. Then the hand edits, which the move's commit lists:
+# node call and the archive store into Host methods, reads the session key with archiveread.RuntimeListID, keeps the
+# name of the not-found code, makes the Service's agentNative field the component's state and exports what the rest of
+# the package calls. Then the hand edits, which the move's commit and the later ones list:
 # - agent_archive_close.go, agent_archive_idle.go, agent_archive_tools.go, agent_archives.go and service.go come back
 #   from the commit before the move (git checkout): they keep calling nativeArchiveWanted, nativeArchiveAsked,
 #   nativeArchiveAwaited, nativeArchiveView and nativeArchivesListed, and agent_archive_tools.go keeps nativeArchiveDone
@@ -28,10 +28,12 @@
 #   agentNativeBook is exported as Book and b := &c.agentNative reads b := c.book.
 # - The node's methods and the pending state are exported beside Done and Unsupported (SessionArchive,
 #   SessionUnarchive, Pending), for the root's aliases; loadNativeArchives stays unexported as load.
+# - The not-found code, which the rewrite leaves under its root name, is a constant of the package's own,
+#   codeSessionNotFound (the same "not_found"), as in undelivered/shared.go.
 # - Host.PhysicalDevices, which the tool writes for s.physicalDevices(), becomes Host.PhysicalSession(machine,
 #   session), so the devices stay in the root's adapter; recordSessionSeenAt(s, ...) becomes Host.RecordSessionSeenAt;
 #   Host.AgentArchives, a root type, becomes Host.PersonaArchives, an interface over one loaded snapshot of Persona's
-#   records (the root's archiveSnapshotRow) whose Lookup tells the session, whether it is archived and whether the
+#   records (the root's loadedArchiveSnapshot) whose Lookup tells the session, whether it is archived and whether the
 #   archive is Persona's alone (personaOnly); Listed reads it once for the whole list, as it read the snapshot once.
 #   The Host names Store and Logf rather than embedding platform.Base.
 # - nativearchive/host.go (the package doc, the layer, the Host, PersonaArchives, Component and New);
@@ -58,9 +60,9 @@
 host nodeCall NodeCall
 host archiveStore Store
 
-# Root objects: a shared package.
+# Root objects: a shared package, and a constant the package declares itself.
 ident runtimeListID archiveread.RuntimeListID github.com/nwverse/persona/server/internal/assistant/archiveread
-ident codeSessionNotFound proto.CodeNotFound github.com/nwverse/persona/server/internal/proto
+ident codeSessionNotFound codeSessionNotFound
 
 # The exported names of what the rest of the package uses.
 export agentNativeBook Book

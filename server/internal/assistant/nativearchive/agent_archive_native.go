@@ -46,6 +46,10 @@ const (
 	nativeArchiveIdentityConflict = "identity_conflict"
 )
 
+// codeSessionNotFound is what a node, or the runtime it asks, answers for a session it does not have (the root's
+// agents_work_act.go).
+const codeSessionNotFound = "not_found"
+
 var (
 	// nativeArchiveCallTimeout bounds one node call (the node's own bound on a Codex command is 30 s).
 	nativeArchiveCallTimeout = 40 * time.Second
@@ -258,7 +262,7 @@ func (c *Component) nativeArchiveOnce(ctx context.Context, key string) bool {
 		next.State, next.Error, next.Tries = Unsupported, res.Reason, 0
 	case re != nil && strings.HasPrefix(re.Message, "unknown method"): // a node older than native archive
 		next.State, next.Error, next.Tries = Unsupported, "", 0
-	case re != nil && (re.Code == nativeArchiveIdentityConflict || re.Code == proto.CodeNotFound || re.Code == proto.CodeResumeUnknown):
+	case re != nil && (re.Code == nativeArchiveIdentityConflict || re.Code == codeSessionNotFound || re.Code == proto.CodeResumeUnknown):
 		next.State, next.Error, next.Tries = Unsupported, err.Error(), 0
 		next.Refusal = &nativeArchiveRefusal{
 			IdentityConflict: re.Code == nativeArchiveIdentityConflict,

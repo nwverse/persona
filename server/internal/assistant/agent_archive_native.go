@@ -17,8 +17,8 @@ import (
 // reads and writes.
 type agentNativeBook = nativearchive.Book
 
-// The node's archive methods and the states of a session in its tool's archive, under the names
-// agent_archive_tools.go and the root's archive tests use.
+// The node's archive methods and the states of a session in its tool's archive, under their old names:
+// agent_archive_tools.go reads nativeArchiveDone and nativeArchiveUnsupported; the rest serve the root's tests only.
 const (
 	deviceSessionArchive     = nativearchive.SessionArchive
 	deviceSessionUnarchive   = nativearchive.SessionUnarchive
@@ -85,14 +85,14 @@ func (h nativearchiveHost) RecordSessionSeenAt(ctx context.Context, machine, ses
 
 // PersonaArchives is the archive's records as last published (agentArchiveBook.snapshot), loaded once here.
 func (h nativearchiveHost) PersonaArchives() nativearchive.PersonaArchives {
-	return archiveSnapshotRow{m: h.s.agentArchives.snapshot.Load()}
+	return loadedArchiveSnapshot{m: h.s.agentArchives.snapshot.Load()}
 }
 
-// archiveSnapshotRow is one loaded snapshot of Persona's archive records as the native archive reads them. A nil m
+// loadedArchiveSnapshot is one loaded snapshot of Persona's archive records as the native archive reads them. A nil m
 // (no snapshot published yet) has no record.
-type archiveSnapshotRow struct{ m *map[string]agentArchive }
+type loadedArchiveSnapshot struct{ m *map[string]agentArchive }
 
-func (r archiveSnapshotRow) Lookup(key string) (s proto.Session, archived, personaOnly, ok bool) {
+func (r loadedArchiveSnapshot) Lookup(key string) (s proto.Session, archived, personaOnly, ok bool) {
 	if r.m == nil {
 		return proto.Session{}, false, false, false
 	}
