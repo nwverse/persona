@@ -77,7 +77,7 @@ object ChatWiringModule {
             }
             val host = AssistantHostBindings(active.scope.path, active.assistantManagement, active.drafts,
                 active.coroutineScope, available, machines, conversations, active.mainSender, hello = active.connection.currentHello,
-                connection = active.connection, agentShares = active.agentShares, chatContent = { key, options ->
+                connection = active.connection, agentShares = active.agentShares, knowledge = session?.knowledge, chatContent = { key, options ->
                 ChatDestination(ChatRoute(key.machineId, key.sessionId,
                     kind = if (options.assistant) ConversationKind.Assistant else ConversationKind.Agent), navigator,
                     renderStyle = if (options.assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
@@ -86,7 +86,8 @@ object ChatWiringModule {
                     historyReadOnly = options.readOnlyNote != null,
                     healthChat = options.healthChat,
                     onLatestItemChanged = options.onLatestItemChanged,
-                    historyFooter = options.readOnlyNote?.let { note -> { persona.core.designsystem.JNotice(note, status = persona.core.designsystem.Status.Offline) } })
+                    historyFooter = options.readOnlyNote?.let { note -> { persona.core.designsystem.JNotice(note, status = persona.core.designsystem.Status.Offline) } },
+                    terminalPanes = session?.panes.takeIf { session?.demo == null })
             })
             CompositionLocalProvider(LocalAssistantHost provides host, LocalAssistantManagers provides managers) { key(active.scope.path) { content() } }
         }
@@ -190,6 +191,8 @@ private class RoutedAssistantManagement(
     override suspend fun unarchiveConversation(session: SessionKey) = api().unarchiveConversation(session)
     override suspend fun deleteConversation(session: SessionKey) = api().deleteConversation(session)
     override suspend fun setConversationTags(session: SessionKey, tags: List<String>) = api().setConversationTags(session, tags)
+    override suspend fun conversationProject(session: SessionKey) = api().conversationProject(session)
+    override suspend fun setConversationProject(session: SessionKey, project: String) = api().setConversationProject(session, project)
     override suspend fun saveConversationGroups(
         groups: List<ConversationGroup>,
         expected: List<ConversationGroup>,

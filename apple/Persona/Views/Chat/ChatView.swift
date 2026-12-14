@@ -957,7 +957,12 @@ struct ChatView: View {
         }
         // Going to the background is the last chance before iOS may end the app: a cold relaunch (the dev chat is
         // restored, AppModel.rememberChat) then opens at the same line, not only after leaving the chat.
-        .onChange(of: scenePhase) { _, phase in if !backgroundActivity, phase == .background { rememberReadPosition() } }
+        .onChange(of: scenePhase) { _, phase in
+            #if DEBUG
+            if !backgroundActivity, phase == .inactive { scratch.inactiveTransitions += 1 }
+            #endif
+            if !backgroundActivity, phase == .background { rememberReadPosition() }
+        }
         #if os(iOS)
         .onChange(of: questionReadRoute) { _, _ in updateQuestionReads() }
         #endif
@@ -1089,6 +1094,9 @@ struct ChatView: View {
     }
 
     private func currentLines() -> [ChatLine] {
+        #if DEBUG || PERF_SIGNPOST
+        ChatBaseline.count("transcriptProjection")
+        #endif
         let historyActive = editBranches.viewingHistory || editBranches.activeEdit?.optimisticCutItemID != nil
         let branchView = historyActive ? branchProjection : nil
         let items = branchView?.visibleItems ?? store.items
@@ -1145,6 +1153,10 @@ struct ChatView: View {
         let engineHistoryKey = ""
         let engineHistoryVersion = 0
         #endif
+        let liveModelState = branchView?.viewingHistory != true && frozen == nil && viewing == nil
+        let askedModel = liveModelState ? ModelNames.effectiveRequestedModel(session: session) : nil
+        let replyModelAgent = liveModelState ? session?.agent : nil
+        let activeModelFallback = liveModelState ? session?.modelFallback : nil
         let key = ChatScratch.LinesKey(store: "\(shownKey.machineID)/\(shownKey.sessionID)", version: frozen == nil ? store.version : cut,
                                        first: items.first?.id, live: branchView?.viewingHistory == true ? nil : (frozen == nil ? liveTurnID : frozen?.live), open: openWork,
                                        runs: openRuns, frozen: branchView != nil ? nil : frozen, feed: ChatLines.feedKey(allFeed), feedEarliest: feedEarliest,
@@ -1161,7 +1173,9 @@ struct ChatView: View {
                                        processLayout: messageProcessLayout,
                                        botmuxMode: botmuxMode, botmuxSession: isBotmuxSession, branchStamp: branchStamp,
                                        collaborationRoles: model.collaborationRolesEnabled(for: shownKey),
-                                       engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion)
+                                       engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion,
+                                       askedModel: askedModel, replyModelAgent: replyModelAgent,
+                                       activeModelFallback: activeModelFallback)
         if scratch.linesKey == key { return scratch.lines }
         var blocks = store.blocks
         if branchView != nil {
@@ -1196,6 +1210,8 @@ struct ChatView: View {
             }
         }
         lines = ModelChanges.mark(lines)
+        lines = ModelChanges.markReplyModels(lines, asked: askedModel, replyModelAgent: replyModelAgent,
+                                             activeModelFallback: activeModelFallback, stale: !liveModelState)
         #if os(iOS)
         // An Agent's long finished answers as several rows: one row many screens tall stuttered whenever it was on
         // screen (#4970). Persona's own conversation keeps its boxed answers whole.
@@ -1907,18 +1923,21 @@ struct ChatView: View {
             } else if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) {
                 card
             } else if minimalReplies, case .assistant = r {
-                rowView(r, isLatest: false, live: true)
+                rowView(r, isLatest: false, live: true, replyModel: line.replyModel)
                     .unfolding(Unfolding(revealing: scratch.revealingReply?.id == line.id
                                          && (scratch.revealingReply?.until ?? .distantPast) > .now))
             } else {
                 rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt,
-                        compactSourceLabel: line.compactSourceLabel)
+                        compactSourceLabel: line.compactSourceLabel, replyModel: line.replyModel)
             }
         case .answerPart(let item, let part, let index, let count):
             VStack(alignment: .leading, spacing: 0) {
                 AssistantTextPart(item: item, part: part, index: index, count: count).equatable()
                     .chatMark(index == 0 ? "chat.answer." + item.id : "chat.answer.\(item.id).\(index)")
-                if index == count - 1 { ReplyUsageFooter(item: item) }
+                if index == count - 1 {
+                    if let replyModel = line.replyModel { ReplyModelLabel(model: replyModel, itemID: item.id).equatable() }
+                    ReplyUsageFooter(item: item)
+                }
             }
         case .feed(let item): FeedLine(item: item, group: shownKey.group)
         case .quick(let result): QuickResultCard(result: result)
@@ -1964,15 +1983,20 @@ struct ChatView: View {
             // Close to the bubble below it, like the photos on a message being sent (the list's spacing is 14).
             SentPhotos(images: items.compactMap(\.image)).padding(.bottom, -8)
         case .work(let id, let items, let live, let start, let end):
-            WorkLine(items: items, live: live, start: start, end: end, open: isOpen(id, live: live), agents: live ? agentsWorking : nil,
-                     compaction: live ? model.liveCompaction(key) : nil,
-                     retryLabel: live ? assistantRetryLabel : nil,
-                     accepting: live && items.isEmpty && sendPhase == .processing && !status.isActive,
-                     minimal: minimalReplies,
-                     openTerminal: live && style == .dev && session?.canTerminal == true ? { openTerminal() } : nil) {
-                toggleWork(id, fromHeader: true)
+            VStack(alignment: .leading, spacing: 0) {
+                WorkLine(items: items, live: live, start: start, end: end, open: isOpen(id, live: live), agents: live ? agentsWorking : nil,
+                         compaction: live ? model.liveCompaction(key) : nil,
+                         retryLabel: live ? assistantRetryLabel : nil,
+                         accepting: live && items.isEmpty && sendPhase == .processing && !status.isActive,
+                         minimal: minimalReplies,
+                         openTerminal: live && style == .dev && session?.canTerminal == true ? { openTerminal() } : nil) {
+                    toggleWork(id, fromHeader: true)
+                }
+                .equatable()
+                if !live, let replyModel = line.replyModel {
+                    ReplyModelLabel(model: replyModel, itemID: nil).equatable()
+                }
             }
-            .equatable()
             .modifier(WorkHeadReport(id: id, moved: workHeadMoved))
         case .workStep(let group, let item, let first):
             Group {
@@ -2201,8 +2225,14 @@ struct ChatView: View {
         Task { @MainActor in
             await Task.yield()
             // Flipped: anchoring at the scroll view's bottom is the top of the screen — the line starts the page.
+            #if DEBUG || PERF_SIGNPOST
+            ChatBaseline.count("entryWrite")
+            #endif
             position.scrollTo(id: id, anchor: .bottomLeading)
             try? await Task.sleep(for: .milliseconds(300))
+            #if DEBUG || PERF_SIGNPOST
+            ChatBaseline.count("entryWrite")
+            #endif
             position.scrollTo(id: id, anchor: .bottomLeading)
             try? await Task.sleep(for: .milliseconds(100))
             landed()
@@ -2603,11 +2633,24 @@ struct ChatView: View {
         // Still on the way to the saved place (an older page loading): what is on screen is not where you read.
         if case .line = entry { return }
         if follow.near || scratch.visibleLines.isEmpty {
+            #if DEBUG || PERF_SIGNPOST
+            let boundary: StaticString = scenePhase == .background ? "Background clear anchor" : "View clear anchor"
+            let interval = ChatBaseline.begin(boundary)
+            defer { ChatBaseline.end(boundary, interval) }
+            #endif
+            #if DEBUG
+            if scenePhase == .background, follow.near { scratch.latestCheckpoints += 1 }
+            #endif
             UserDefaults.standard.removeObject(forKey: readKey)
             return
         }
         // Persona's conversation: a message, not the hub's lines (a task card, a day), which may come in after the
         // transcript on the next launch and not be there yet to land on.
+        #if DEBUG || PERF_SIGNPOST
+        let boundary: StaticString = scenePhase == .background ? "Background reading anchor" : "View reading anchor"
+        let interval = ChatBaseline.begin(boundary)
+        defer { ChatBaseline.end(boundary, interval) }
+        #endif
         let order = currentLines().filter { line in
             guard style == .assistant else { return true }
             switch line.content {
@@ -2623,6 +2666,9 @@ struct ChatView: View {
         } else {
             UserDefaults.standard.set(top, forKey: readKey)
         }
+        #if DEBUG
+        if scenePhase == .background { scratch.savedCheckpoints += 1 }
+        #endif
     }
 
     private func prefetchOlder() {
@@ -2659,11 +2705,17 @@ struct ChatView: View {
                 return
             }
             withAnimation(Theme.Motion.standard, completionCriteria: .removed) {
+                #if DEBUG || PERF_SIGNPOST
+                ChatBaseline.count("followWrite")
+                #endif
                 position.scrollTo(edge: .top)
             } completion: {
                 reconcileNewestGeometry()
             }
         } else {
+            #if DEBUG || PERF_SIGNPOST
+            ChatBaseline.count("followWrite")
+            #endif
             position.scrollTo(edge: .top)
         }
     }
@@ -3126,7 +3178,12 @@ struct ChatView: View {
                 // What the footer takes of the page: the pending cards grow into the rest while the keyboard is up.
                 // Exact, like the cards' own height inside it (`PendingCards.shown`): the cards take one from the other for
                 // what the footer holds besides them, which must not move with their own height (#1580).
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerRoom.footer = $0 }
+                .onGeometryChange(for: CGFloat.self) { geometry in
+                    #if DEBUG || PERF_SIGNPOST
+                    ChatBaseline.count("footerMeasurement")
+                    #endif
+                    return geometry.size.height
+                } action: { footerRoom.footer = $0 }
                 #if DEBUG
                 // Where the foot of the conversation actually landed on the window, noted with the shell's events so
                 // a test can read the whole history after a push instead of racing it (#25538): the footer went below
@@ -3718,8 +3775,12 @@ struct ChatView: View {
             let newest = lines.last?.id ?? ""
             let shown = Set(scratch.visibleLines)
             let lastShown = lines.lastIndex { shown.contains($0.id) }.map { lines.count - 1 - $0 } ?? -1
-            let handoff = streamScrollFixture?.handoff.summary.label ?? ""
-            Text("bottom=\(follow.near ? 1 : 0) follows=\(follow.follows ? 1 : 0) mode=\(follow.mode) frozen=\(frozen == nil ? 0 : 1) arrow=\(arrowShows ? 1 : 0) newestShown=\(shown.contains(newest) ? 1 : 0) behind=\(lastShown) items=\(store.items.count) withheld=\(store.items.count - (frozen.map { f in Self.prefixCount(store.items) { ($0.seq, $0.part) <= (f.seq, f.part) } } ?? store.items.count)) \(handoff)key=\(key.machineID)/\(key.sessionID)")
+            let detail = if ChatBaseline.lifecycle {
+                "inactive=\(scratch.inactiveTransitions) latest=\(scratch.latestCheckpoints) saved=\(scratch.savedCheckpoints) assistant=\(style == .assistant ? 1 : 0)"
+            } else {
+                (streamScrollFixture?.handoff.summary.label ?? "") + "key=\(key.machineID)/\(key.sessionID)"
+            }
+            Text(verbatim: "bottom=\(follow.near ? 1 : 0) follows=\(follow.follows ? 1 : 0) mode=\(follow.mode) frozen=\(frozen == nil ? 0 : 1) arrow=\(arrowShows ? 1 : 0) newestShown=\(shown.contains(newest) ? 1 : 0) behind=\(lastShown) items=\(store.items.count) withheld=\(store.items.count - (frozen.map { f in Self.prefixCount(store.items) { ($0.seq, $0.part) <= (f.seq, f.part) } } ?? store.items.count)) \(detail)")
                 .font(Theme.Font.label).opacity(Self.scrollProbeVisible ? 1 : 0.01).allowsHitTesting(false)
                 .accessibilityIdentifier("chat.scrollState")
         }
@@ -4496,6 +4557,9 @@ struct ChatView: View {
         }
         // The part over the footer: what the page shows of the list, as the follow, the landings and the navigator take it.
         .onGeometryChange(for: ListFrame.self, of: { g in
+            #if DEBUG || PERF_SIGNPOST
+            ChatBaseline.count("transcriptMeasurement")
+            #endif
             let whole = g.frame(in: .global)
             var f = whole
             f.size.height = max(0, f.height - under)
@@ -7222,7 +7286,8 @@ struct ChatView: View {
     }
 
     @ViewBuilder private func rowView(_ row: ChatRow, isLatest: Bool, live: Bool, showsSource: Bool = true,
-                                     hidesPrompt: Bool = false, compactSourceLabel: String? = nil) -> some View {
+                                     hidesPrompt: Bool = false, compactSourceLabel: String? = nil,
+                                     replyModel: ReplyModel? = nil) -> some View {
         switch row {
         case .user(let i):
             userRow(i, showsSource: showsSource, hidesPrompt: hidesPrompt, compactSourceLabel: compactSourceLabel)
@@ -7234,6 +7299,7 @@ struct ChatView: View {
                 } else {
                     AssistantText(item: i).equatable().chatMark("chat.answer." + i.id)
                 }
+                if let replyModel { ReplyModelLabel(model: replyModel, itemID: i.id).equatable() }
                 ReplyUsageFooter(item: i)
             }
         case .thinking(let i):
@@ -8065,7 +8131,7 @@ struct Composer: View, Equatable {
     private var modesTitle: SessionModes.ComposerTitle? {
         let effort = setsModes || setsEffortOnly
         if let name = assistantEffectiveName {
-            return SessionModes.composerTitle(model: name, effort: effort ? SessionModes.effortLabel(model.session(key)?.effort) : nil)
+            return SessionModes.composerTitle(model: name, effort: effort ? SessionModes.effortLabel(SessionModes.explicitEffort(model.session(key)?.effort)) : nil)
         }
         return SessionModesMenu.title(model.session(key), setsModes: effort)
             ?? (effort || canPickModel || canSwitchEngine ? .init(model: model.session(key)?.agentLabel ?? String(localized: "Model [Assistant View c98e11]")) : nil)
@@ -8421,16 +8487,24 @@ struct Composer: View, Equatable {
                                offersRoles: offersRoleMentions,
                                mentions: mentions,
                                commands: promptCommands,
-                               models: canPickModel ? PromptItems.composerModels(running: model.session(key)?.model, list: runningModels) : [],
-                               modelID: PromptItems.runningModelID(model.session(key)?.model, list: runningModels),
+                               models: canPickModel ? PromptItems.composerModels(running: model.session(key)?.shownModel, list: runningModels) : [],
+                               modelID: PromptItems.runningModelID(model.session(key)?.shownModel, list: runningModels),
                                assistantModelName: assistantModelPickAvailable ? (assistantEffectiveName ?? String(localized: "Change Model…")) : nil,
                                assistantPick: openAssistantModel,
                                pickModel: { id in
-                                   switch PromptItems.modelPick(id, running: model.session(key)?.model, list: runningModels) {
+                                   let currentSession = model.session(key)
+                                   switch PromptItems.modelPick(id, running: currentSession?.shownModel, list: runningModels) {
                                    case .typeID: typingModel = true // #1644: through …/modes
                                    case .keep: break
                                    // a session whose node takes the model (#6294): through …/modes, never as a message
-                                   case .send where model.session(key)?.picksModelByModes == true: Task { await model.setModes(key, model: id) }
+                                   case .send where currentSession?.picksModelByModes == true:
+                                       let keptEffort = SessionModes.keptEffort(current: currentSession?.effort, targetID: id, list: runningModels)
+                                       Task {
+                                           let applied = await model.setModes(key, model: id)
+                                           if applied, let keptEffort {
+                                               await model.setModes(key, effort: keptEffort)
+                                           }
+                                       }
                                    case .send(let text): model.sendNow(key, text: text, images: []) // photos and quotes stay for the message
                                    }
                                },
@@ -9404,6 +9478,10 @@ struct ChatLine: Identifiable {
     var modelNames: (from: String, to: String)?
     /// An upstream refusal's reason on a model-change divider whose switch the refusal's fallback names (#24333).
     var refusalReason: String?
+    /// The folded upstream refusal record attached to a model-change divider so `markReplyModels` preserves fallback state.
+    var refusalFallback: ModelRefusal?
+    /// The answering model metadata rendered under a finished reply or finished work-only exchange (#26534).
+    var replyModel: ReplyModel?
     var plan: ChatPlan?
     /// A dispatch attempt inside an open work line, drawn as a quiet role row instead of an ordinary tool row.
     var collaborationTrace: CollaborationCall?
@@ -9516,6 +9594,7 @@ struct ChatLine: Identifiable {
     /// `line` drawn as `row` under its own id: the list keeps its place (`ChatLines.hidingCloseout`).
     static func replacing(_ line: ChatLine, with row: ChatRow) -> Self {
         var replaced = Self(id: line.id, content: .row(row))
+        replaced.replyModel = line.replyModel
         #if os(iOS)
         replaced.questionRead = line.questionRead
         #endif
@@ -9551,10 +9630,12 @@ struct ChatLine: Identifiable {
     static func placeMap(_ result: PlaceMapResult) -> Self { Self(.placeMap(result)) }
     static func day(_ date: Date) -> Self { Self(.day(date)) }
     static func modeChange(id: String, _ change: APIClient.ModeChange) -> Self { Self(.modeChange(id: id, change: change)) }
-    static func modelChange(id: String, from: String, to: String, reason: String? = nil) -> Self {
+    static func modelChange(id: String, from: String, to: String, reason: String? = nil,
+                            refusalFallback: ModelRefusal? = nil) -> Self {
         var line = Self(.modelChange(id: id, from: from, to: to))
         line.modelNames = (replyModelName(from), replyModelName(to))
         line.refusalReason = reason
+        line.refusalFallback = refusalFallback
         return line
     }
     #if canImport(PersonaAgentSwitch)
@@ -10678,6 +10759,9 @@ final class ChatScratch {
         var collaborationRoles = false
         var engineHistoryKey = ""
         var engineHistoryVersion = 0
+        var askedModel: String? = nil
+        var replyModelAgent: String? = nil
+        var activeModelFallback: ModelRefusal? = nil
     }
     #if canImport(PersonaAgentSwitch)
     /// Next oldest `engine_history` window to load on scroll-up (`EngineTimeline.next`), kept unobserved in scratch.
@@ -10741,6 +10825,9 @@ final class ChatScratch {
     #if DEBUG
     var startMends = 0 // lists built again for a misplaced newest end (#7382), for the scroll probe
     var missingRowMends = 0 // lists built again for a missing visible row hole (#22618), for the scroll probe
+    var inactiveTransitions = 0
+    var latestCheckpoints = 0
+    var savedCheckpoints = 0
     #endif
     #if DEBUG
     /// Landings that left nothing drawn (`ChatView.mendBlankLanding`, `probe.chat-rows`).

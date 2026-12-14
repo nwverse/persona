@@ -254,6 +254,8 @@ internal fun ChatActions.inGroup(names: GroupNames): ChatActions {
             source.retryUndelivered(names.rawSession(session), messageId)
         override suspend fun deleteUndelivered(session: Session, messageId: String) =
             source.deleteUndelivered(names.rawSession(session), messageId)
+        override suspend fun stopBackgroundAndSendUndelivered(session: Session, messageId: String) =
+            source.stopBackgroundAndSendUndelivered(names.rawSession(session), messageId)
         override suspend fun info(session: Session) = source.info(names.rawSession(session))
         override suspend fun completeRow(session: Session) = source.completeRow(names.rawSession(session))?.let(names::session)
         override suspend fun completeRow(session: Session, includeArchived: Boolean) =
@@ -468,6 +470,14 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun unarchiveConversation(session: SessionKey) = source.unarchiveConversation(names.raw(session))
         override suspend fun deleteConversation(session: SessionKey) = source.deleteConversation(names.raw(session))
         override suspend fun setConversationTags(session: SessionKey, tags: List<String>) = source.setConversationTags(names.raw(session), tags)
+        override suspend fun conversationProject(session: SessionKey) =
+            source.conversationProject(names.raw(session))?.let { view ->
+                view.copy(machineId = view.machineId.takeIf(String::isNotBlank)?.let(names::machineId).orEmpty())
+            }
+        override suspend fun setConversationProject(session: SessionKey, project: String) =
+            source.setConversationProject(names.raw(session), project).let { view ->
+                view.copy(machineId = view.machineId.takeIf(String::isNotBlank)?.let(names::machineId).orEmpty())
+            }
         override suspend fun saveConversationGroups(
             groups: List<ConversationGroup>,
             expected: List<ConversationGroup>,

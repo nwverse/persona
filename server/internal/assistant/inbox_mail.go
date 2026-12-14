@@ -3,8 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"fmt"
 	"maps"
 	"slices"
@@ -13,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/mailwire"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -139,12 +139,13 @@ func (b *inboxBook) mailAnswered(it *InboxItem, list, unseen []assistantwire.Inb
 // empty once they are gone says nothing about which mails go together: those are grouped by who sent them too, so a
 // subject-less mail from one person is not folded under another's (#4852).
 func mailThread(subject string, from ...string) string {
-	s := strings.ToLower(strings.Join(strings.Fields(inboxview.StripMailSubjectPrefix(subject)), " "))
-	if s == "" && len(from) > 0 && strings.TrimSpace(from[0]) != "" {
-		s = "\x00from:" + strings.ToLower(strings.TrimSpace(from[0]))
+	// The upgrade looks up the old subjectless item without a sender.
+	// New messages supply an address so each sender gets a separate thread.
+	var sender string
+	if len(from) > 0 {
+		sender = from[0]
 	}
-	sum := sha1.Sum([]byte(s))
-	return hex.EncodeToString(sum[:6])
+	return mailwire.ThreadKey(subject, sender)
 }
 
 // applyMail turns one account's latest pages into items: unseen messages grouped by folder and thread, and mail that
@@ -177,7 +178,11 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		return it.Mail.Thread, it.Mail.Generation == generation
 	}}
 	var changed []*InboxItem
+	previous := make(map[string]bool)
 	for _, it := range items {
+		if it.Mail.Generation < generation {
+			inboxreconcile.IndexMail(previous, it.MailReceipts, it.Mail.MessageID)
+		}
 		if it.Mail.Generation < generation && len(it.Mail.UIDs) != 0 {
 			// Old UIDs can now target unrelated mail. Preserve the history and invalidate the targets.
 			b.roundWrite(it)
@@ -189,7 +194,7 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		}
 		index.file(it)
 	}
-	msgs := f.Messages
+	msgs := inboxreconcile.WithoutMailReplays(f.Messages, previous)
 	superseded, stay := b.supersedeSubjectless(index, msgs, now)
 	changed = append(changed, superseded...)
 	threads := map[string][]assistantwire.InboxMailSummary{}
@@ -301,10 +306,7 @@ func fillMail(it *InboxItem, a assistantwire.InboxMailAccount, msgs []assistantw
 	it.Count = len(msgs)
 	it.UpdatedAt, _ = time.Parse(time.RFC3339, newest.Date)
 	it.Last = strconv.FormatUint(uint64(newest.UID), 10)
-	it.Mail.UIDs = it.Mail.UIDs[:0]
-	for _, m := range msgs {
-		it.Mail.UIDs = append(it.Mail.UIDs, m.UID)
-	}
+	it.Mail.UIDs, it.MailReceipts = inboxreconcile.RememberMail(it.MailReceipts, it.Mail.MessageID, msgs)
 	it.Mail.MessageID, it.Mail.From = newest.MessageID, newest.From
 	setInboxExternalPath(it, "", connector.InboxThing{})
 	it.Mail.Direct = false
@@ -356,10 +358,7 @@ func (b *inboxBook) mailBaseline(key string, f assistantwire.InboxMailFolder) (b
 		}
 	}
 	generation = b.mailBaselines[key+"#e"]
-	var newest uint32
-	for _, m := range f.Messages {
-		newest = max(newest, m.UID)
-	}
+	newest := inboxreconcile.NewestUID(f.Messages)
 	baseline, since = b.mailBaselines[key]
 	if since && !renumbered && (newest >= baseline || validity != 0 && f.UIDValidity != 0) {
 		return baseline, true, generation

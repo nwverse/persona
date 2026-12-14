@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -97,7 +98,7 @@ fun CoreTaskDetailScreen(
     address: TaskAddress,
     controller: CoreTasksController,
     canWrite: Boolean,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)?,
     onOpenTask: (TaskAddress) -> Unit,
     onOpenSession: (SessionKey) -> Unit,
     modifier: Modifier = Modifier,
@@ -105,6 +106,11 @@ fun CoreTaskDetailScreen(
     sessions: List<Session> = emptyList(),
     loadLaunchers: (suspend (String) -> List<AgentLauncher>)? = null,
     standingAuthorizations: StandingAuthorizationsSource? = null,
+    onOpenTerminal: ((SessionKey) -> Unit)? = null,
+    onDeleted: (() -> Unit)? = null,
+    shownAgentKey: SessionKey? = null,
+    showLinkedAgentsInPane: Boolean = false,
+    trailingHeaderActions: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val detailRead by controller.store.detail.collectAsStateWithLifecycle()
     val timelineRead by controller.store.timeline.collectAsStateWithLifecycle()
@@ -310,6 +316,7 @@ fun CoreTaskDetailScreen(
                     )
                 }
             }
+            trailingHeaderActions?.invoke(this)
         },
     ) {
         if (detail == null) {
@@ -391,33 +398,22 @@ fun CoreTaskDetailScreen(
                 val reviewAt = CoreTaskDetailFormat.effectiveReviewAt(content.decisionReview, ask)
                 item(key = "core-detail-ask") {
                     Spacer(Modifier.height(Tokens.Space.m))
-                    CoreTaskAskCard(
+                    CoreTaskAskCardHost(
+                        address = address,
+                        controller = controller,
                         ask = ask,
+                        agents = content.agents,
+                        reviewAt = reviewAt,
+                        isDecisionAsk = isDecisionAsk,
                         canWrite = canWrite,
-                        canDismiss = isDecisionAsk && reviewAt != null,
                         busy = busy,
-                        onAccept = { input -> runAction(acceptedToast) { controller.accept(address, input) } },
-                        onAnswerAsk = { askId, input ->
-                            actionError = null
-                            scope.launch {
-                                controller.answerAsk(address, askId, input).onSuccess { reply ->
-                                    showAnsweredFeedback(reply, askId, reviewAt)
-                                }.onFailure { err ->
-                                    actionError = err.message?.takeIf(String::isNotBlank) ?: fallbackError
-                                }
-                            }
-                        },
-                        onAnswerAskText = { askId, text ->
-                            actionError = null
-                            val result = controller.answerAsk(address, askId, TodoAskAnswer(text = text))
-                            result.onSuccess { reply ->
-                                showAnsweredFeedback(reply, askId, reviewAt)
-                            }.onFailure { err ->
-                                actionError = err.message?.takeIf(String::isNotBlank) ?: fallbackError
-                            }
-                            result.isSuccess
-                        },
+                        overlays = overlays,
+                        acceptedToast = acceptedToast,
+                        fallbackError = fallbackError,
+                        onActionError = { actionError = it },
+                        onAnsweredFeedback = ::showAnsweredFeedback,
                         onDismissDecision = { reviewAt?.let(::runDismissDecision) },
+                        onOpenTerminal = onOpenTerminal,
                     )
                 }
             }
@@ -477,6 +473,8 @@ fun CoreTaskDetailScreen(
             timelineLoading = timelineRead.load is TaskLoadState.Loading && timelineRead.key == address.id,
             onOpenSession = onOpenSession,
             onOpenLink = openLink,
+            shownAgentKey = shownAgentKey,
+            showLinkedAgentsInPane = showLinkedAgentsInPane,
         )
     }
 
@@ -490,7 +488,7 @@ fun CoreTaskDetailScreen(
         loadLaunchers = loadLaunchers,
         overlays = overlays,
         onActionError = { actionError = it },
-        onDeleted = onBack,
+        onDeleted = { (onDeleted ?: onBack)?.invoke() },
     )
     CoreTaskCommunicationGrantsDialog(commGrantsState, machines)
 }
@@ -571,7 +569,7 @@ private fun CoreTaskDetailMenu(
 
 private fun LazyListScope.coreTaskDetailEmptyOrError(
     load: TaskLoadState<CoreTaskDetail>,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)?,
     onRetry: () -> Unit,
 ) {
     when (load) {
@@ -592,12 +590,14 @@ private fun LazyListScope.coreTaskDetailEmptyOrError(
                             kind = JButtonKind.Primary,
                             size = JButtonSize.Medium,
                         )
-                        JButton(
-                            text = stringResource(R.string.agents_tasks_kernel_go_back),
-                            onClick = onBack,
-                            kind = JButtonKind.Secondary,
-                            size = JButtonSize.Medium,
-                        )
+                        if (onBack != null) {
+                            JButton(
+                                text = stringResource(R.string.agents_tasks_kernel_go_back),
+                                onClick = onBack,
+                                kind = JButtonKind.Secondary,
+                                size = JButtonSize.Medium,
+                            )
+                        }
                     }
                 },
             )
@@ -784,6 +784,8 @@ private fun LazyListScope.coreTaskDetailBodySections(
     timelineLoading: Boolean,
     onOpenSession: (SessionKey) -> Unit,
     onOpenLink: (String) -> Unit,
+    shownAgentKey: SessionKey? = null,
+    showLinkedAgentsInPane: Boolean = false,
 ) {
     val content = detail.task.content
     val terminal = TasksKernelFormat.isTerminal(detail.task.summary.phase)
@@ -839,6 +841,8 @@ private fun LazyListScope.coreTaskDetailBodySections(
         onOpenSession = onOpenSession,
         onLinkAgent = onLinkAgent,
         onUnlinkAgent = onUnlinkAgent,
+        shownAgentKey = shownAgentKey,
+        showInPane = showLinkedAgentsInPane,
     )
     coreTaskExternalRunSection(externalRun = content.externalRun, onOpenLink = onOpenLink)
     coreTaskDecisionsSection(

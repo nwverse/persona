@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -119,6 +120,9 @@ func (c *Conn) Run(ctx context.Context) {
 
 // endpoint asks for the connection's address.
 func (c *Conn) endpoint(ctx context.Context) (string, *clientConfig, bool, error) {
+	if c.api.tokens != nil {
+		return c.tokenSourceEndpoint(ctx)
+	}
 	body, _ := json.Marshal(map[string]string{"AppID": c.api.appID, "AppSecret": c.api.appSecret})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.api.domain+"/callback/ws/endpoint", bytes.NewReader(body))
 	if err != nil {
@@ -150,6 +154,53 @@ func (c *Conn) endpoint(ctx context.Context) (string, *clientConfig, bool, error
 	official := (c.api.domain == DomainFeishu || c.api.domain == DomainLark) &&
 		resp.Request.URL.String() == req.URL.String() && verifiedTLS(resp)
 	return out.Data.URL, out.Data.ClientConfig, official, nil
+}
+
+// tokenSourceEndpoint is the address the app's token source gives (NewWithTokens). It counts as the official endpoint's
+// only on the two clouds and only for a host of the app's own cloud (feishu.cn or larksuite.com, or a name under it):
+// the dial itself still has to be wss with a verified TLS peer on that host before callbacks are marked official. A
+// private deployment's, or another host's, never is.
+func (c *Conn) tokenSourceEndpoint(ctx context.Context) (string, *clientConfig, bool, error) {
+	raw, ping, err := c.api.tokens.Endpoint(ctx)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if raw == "" {
+		return "", nil, false, &APIError{Op: "endpoint", Msg: "the token source answered no address"}
+	}
+	var cfg *clientConfig
+	if ping > 0 {
+		cfg = &clientConfig{PingInterval: int(ping / time.Second)}
+	}
+	return raw, cfg, cloudHost(c.api.domain, raw), nil
+}
+
+// cloudHost says whether raw's host is the cloud of domain's: feishu.cn for Feishu's open platform, larksuite.com for
+// Lark's, or a name under it. Any other domain (a private deployment) has none.
+func cloudHost(domain, raw string) bool {
+	cloud := platformCloud(domain)
+	if cloud == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == cloud || strings.HasSuffix(host, "."+cloud)
+}
+
+// platformCloud is the cloud's own domain of one of the two open platforms, read from its constant (DomainFeishu,
+// DomainLark): the platform's host without its "open." label. "" for any other domain.
+func platformCloud(domain string) string {
+	if domain != DomainFeishu && domain != DomainLark {
+		return ""
+	}
+	u, err := url.Parse(domain)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "open.")
 }
 
 func verifiedTLS(resp *http.Response) bool {
