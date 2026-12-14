@@ -67,8 +67,8 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park external wait
         "type": "object",
         "required": ["met"],
         "properties": {
-          "criterion": {"type": "string", "description": "done_when text or unique prefix"},
-          "index": {"type": "integer", "minimum": 1, "description": "1-based done_when index"},
+          "criterion": {"type": "string", "description": "exact text or unique prefix…"},
+          "index": {"type": "integer", "minimum": 1, "description": "done_when, 1-based"},
           "met": {"type": "boolean"},
           "evidence": {"type": "string"},
           "artifacts": {"type":"array","maxItems":8,"items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
@@ -110,11 +110,11 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park external wait
     },
     "until": {
       "type": "string",
-      "description": "duration/RFC3339; default 2h for URLs, else 24h"
+      "description": "duration/RFC3339"
     },
     "recheck_url_if_approval_required": {
       "type": "string",
-      "description": "Job URL for recheck; requires until."
+      "description": "job URL; set until"
     },
     "link": {
       "type": "string"
@@ -211,7 +211,7 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park external wait
         },
         "target": {"type": "string", "maxLength": 200},
         "wake": {"type": "string", "maxLength": 600},
-        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "date needs consent; owner: card or needs_user"},
+        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "owner: card ID or needs_user"},
         "url": {"type": "string", "maxLength": 2000},
         "interaction_id": {"type": "string", "maxLength": 200},
         "pr_event": {
@@ -265,7 +265,7 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park external wait
             "thread": {"type": "string"},
             "from": {"type": "array", "items": {"type": "string"}}
           },
-          "description": "wake on reply (from req in groups)"
+          "description": "reply wake; from req in groups"
         },
         "reply": {
           "type": "object",
