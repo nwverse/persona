@@ -37,105 +37,105 @@ What follows compares item by item the surfaces that are **actually visible in p
 | Web green / red / orange values | See the §4 token table. Note that Web light mode's `--red-tint` is `#f7f8f9`, almost neutral gray, so the failure conclusion card shows no visible red in light mode |
 | Whether iOS has Later / Don't handle (the Web action referred to as "Dismiss"; its actual wording is Don't handle) | The task decision row does not: there is no corresponding write-API call in `apple/Persona/Views/Assistant/Tasks` or `TasksStore`; Web's `TaskDecision` has Later (defers only for this browser session) and Dismiss (persisted, undoable). I did not expand and inspect every item in the "Actions" menu one by one |
 
-## 2. 差异、取舍和理由
+## 2. Differences, trade-offs and reasons
 
-判断标准（顺序不代表优先级）：**单手**（拇指够得到、点击区够大、不用先展开再点）、**信息密度**、**两端一致**、**可发现性**（看得出能点、看得出下一步）。
-不默认哪一端为准。
+Criteria (listed in no order of priority): **one-handed use** (reachable by the thumb, large enough targets, no need to expand first and then tap), **information density**, **consistency across the two ends**, **discoverability** (it is obvious that something is tappable and what the next step is).
+Neither end is taken as the default reference.
 
-### D1 进度行：状态字的位置
+### D1 Progress rows: where the status word sits
 
-- iOS：标题左，状态字**右对齐成一列**，灰色；第二行是在做什么。
-- Web（#5569 之前）：状态字紧跟标题（同一行、小灰字），第二行是在做什么；行尾的图标不是统一的 `›`：已完成是绿勾，
-  needs_you / 打断 / 用量限制 / 失败（`blocked`）是橙色 ⓘ，其余才是 `›`。
-- **选 iOS 的右对齐状态列，加上 Web 的行尾 `›`。** 行尾槽位固定宽：能点开的行一律 `›`，已完成是勾，只有用量限制是橙色 ⓘ
-  （needs_you / 打断 / 失败改成 `›`，不再是 ⓘ）。状态字颜色见 §3.2。
-- 理由：状态是扫一眼要比较的东西，右对齐成一列比跟在不等长的标题后面好扫（密度、单手扫读）；iOS 的行没有任何「可点」提示，Web 的 `›` 让整行可点这件事一眼可见（可发现性）。Web 状态字跟标题走的写法在长标题被截断时会把状态挤没，右列不会。
+- iOS: title on the left, status word **right-aligned into a column**, in gray; the second line says what is being done.
+- Web (before #5569): the status word follows the title directly (same line, small gray text), and the second line says what is being done; the icon at the row end is not uniformly `›`: completed is a green check,
+  needs_you / interrupted / usage limit / failed (`blocked`) get the orange ⓘ, and only the rest get `›`.
+- **Choose iOS's right-aligned status column together with Web's trailing `›`.** The trailing slot has a fixed width: every openable row gets `›`, completed gets a check, and only usage limit gets the orange ⓘ
+  (needs_you / interrupted / failed change to `›`, no longer ⓘ). For status-word colors see §3.2.
+- Reason: the status is what you compare at a glance, and a right-aligned column is easier to scan than one following titles of unequal length (density, one-handed scanning); iOS rows give no "tappable" affordance at all, while Web's `›` makes it obvious at a glance that the whole row is tappable (discoverability). When a long title is truncated, Web's title-following status word gets squeezed out; the right column does not.
 
-### D2 状态词
+### D2 Status words
 
-- iOS：Starting / Working / Usage Limit / Unread / Needs You / Interrupted · N agents（首字母大写）。
-- Web：Not started / Working / Usage limit / Unread（句首大写）。
-- **选 iOS 的 `Starting`；大小写各用平台惯例（iOS Title Case，Web 句首大写），不强求一致。**
-- 理由：这个状态是「马上要开始」，说 `Not started` 会让人以为卡住了；任务真的没起来是另一个状态（`Didn't start: <原因>`）。大小写是平台习惯（HIG 对按钮 / 标签用 Title Case），统一反而别扭。
+- iOS: Starting / Working / Usage Limit / Unread / Needs You / Interrupted · N agents (Title Case).
+- Web: Not started / Working / Usage limit / Unread (sentence case).
+- **Choose iOS's `Starting`; each platform keeps its own capitalization convention (iOS Title Case, Web sentence case); consistency is not forced.**
+- Reason: this state means "about to start right away"; calling it `Not started` makes people think it is stuck. A task that genuinely failed to start is a different state (`Didn't start: <reason>`). Capitalization is a platform convention (the HIG calls for Title Case on buttons / labels); forcing the two to match would look awkward.
 
-### D3 用量限制的颜色和信息
+### D3 Usage-limit color and information
 
-- iOS：灰点 + 「Usage Limit」，没有第二行原因，没有重置时间。
-- Web（#5569 之前）：橙色时钟 + 「Usage limit」；托盘行的第二行就是 agent 最后一句话（碰巧是「You've hit your usage limit.」），
-  **没有**重置时间（重置时间只在 To-dos 页、任务板、`TaskDock` 的提示里有），行尾橙色 ⓘ。
-- **选 Web。** 用 `caution` 角色色（iOS `Theme.caution`，Web `--orange`）画时钟，第二行写原因和重置时间。
-- 理由：用量限制是用户可以做点什么（等、换账号、继续）的状态，灰点读起来像「已结束」；原因和重置时间是用户决定要不要等的唯一依据。
+- iOS: a gray dot plus "Usage Limit"; no second line with the reason and no reset time.
+- Web (before #5569): an orange clock plus "Usage limit"; the tray row's second line is the agent's last sentence (coincidentally "You've hit your usage limit."),
+  with **no** reset time (reset times appear only on the To-dos page, the task board and the `TaskDock` tooltip), and the row end has the orange ⓘ.
+- **Choose Web.** Draw the clock in the `caution` role color (iOS `Theme.caution`, Web `--orange`), and put the reason and reset time on the second line.
+- Reason: a usage limit is a state the user can act on (wait, switch account, continue), and a gray dot reads like "ended"; the reason and reset time are the only basis for deciding whether to wait.
 
-### D4 Needs you 托盘：紧凑行 vs 内联展开
+### D4 Needs you tray: compact rows vs inline expansion
 
-- iOS：进度行是**紧凑行**（标题 + 状态 + 一两行摘要）；计划卡、消息卡、简报行在托盘里是**展开的**，拍板行放不下按钮时收进「Actions」菜单；
-  托盘窗口很矮（约 280 pt），一屏看 2–3 行。
-- Web：有些行直接展开成可答的卡（计划批准、选项题、Bash 批准都在原地，按钮在卡底），一张卡就超过一屏；另一些（没有问题的 Agent、
-  只是在等的任务、失败行）是紧凑的一行。两端都不是统一的紧凑或展开。
-- **不选其一，做成「折叠行 + 一键展开原地答」**：默认紧凑行（iOS 的密度），点行或行里的主按钮就在原地展开成 Web 那样的可答卡，答完收回。
-- 理由：单手场景下，要答的东西一多，Web 的全展开会把后面的卡挤出屏、要一直滚；iOS 的紧凑行答一道题要多一次点击和一次页面跳转。折叠 + 原地展开两头都保住。这条有产品含义，见 P2。
+- iOS: progress rows are **compact rows** (title + status + one or two summary lines); plan cards, message cards and briefing rows are **expanded** in the tray, and when a decision row cannot fit its buttons they fold into the "Actions" menu;
+  the tray window is short (about 280 pt), showing 2–3 rows per screen.
+- Web: some rows are drawn already expanded as answerable cards (plan approval, option questions and Bash approval all happen in place, with buttons at the card bottom), and a single card is taller than a screen; others (Agents with no questions,
+  tasks that are merely waiting, failed rows) are a single compact line. Neither end is uniformly compact or expanded.
+- **Choose neither alone; make it "folded rows plus one-tap expansion to answer in place"**: compact rows by default (iOS density); tapping the row or its primary button expands it in place into a Web-style answerable card, which folds back after the answer.
+- Reason: in one-handed use, once there are many things to answer, Web's full expansion pushes the later cards off screen and forces constant scrolling; iOS's compact rows cost one extra tap and one page transition per question. Folding plus in-place expansion keeps both advantages. This has product implications; see P2.
 
-### D5 计划卡（待开始）
+### D5 Plan card (waiting to start)
 
-两端结构几乎一样：小标题（图标 + 「Start like this」）→ 任务标题（多个任务带编号）→ chip 行（机器 / 目录 / 模型 / 权限）→ why → 「Start these directly」→ 按钮行。差异：
+Both ends have almost the same structure: a small heading (icon + "Start like this") → task title (multiple tasks are numbered) → chip row (machine / directory / model / permission) → why → "Start these directly" → button row. The differences:
 
-| 点 | iOS | Web | 选 |
+| Aspect | iOS | Web | Choice |
 | --- | --- | --- | --- |
-| 按钮行位置 | 跟在内容后面，长了会滚出屏（iOS 补） | `sticky bottom-0`，卡比托盘高时按钮仍贴托盘底（#3822） | **Web**：单手最怕按钮被滚走 |
-| 按钮宽度 | 已经是 Start 撑满（`maxWidth: .infinity`），另两个按内容 | Start 撑满，另两个按内容 | 一致，不用改。真正的差距是下面的吸底和 brief |
-| 「直接开始」 | 圆形勾选 +「Start These Directly」 | 方形 checkbox +「Start these right away from now on」 | **控件用各平台原生的；文案用 Web 的**：「from now on」说清了这是一条持续生效的偏好，不是只对这次 |
-| 标题字号 | `bodyStrong`（17 semibold） | 14.5 px semibold | 各用自己的，见 §4（Web 整体字号比 iOS 小一档，是平台差异不是错误） |
-| brief / 工作区 | 没有 | 卡里有 `task.brief` 折叠和工作区编辑 | **Web**：开始前能看到任务被什么标准验收，iOS 补 |
+| Button-row position | Follows the content; when the card is long, the row scrolls off screen (iOS to add) | `sticky bottom-0`; when the card is taller than the tray the buttons stay pinned to the tray bottom (#3822) | **Web**: in one-handed use the buttons scrolling away is the worst outcome |
+| Button width | Start already fills the width (`maxWidth: .infinity`); the other two fit their content | Start fills the width; the other two fit their content | The same; no change needed. The real gaps are the bottom pinning and the brief below |
+| Start-directly option | Round checkmark + "Start These Directly" | Square checkbox + "Start these right away from now on" | **Use each platform's native control; use Web's copy**: "from now on" makes clear this is a persistent preference, not just for this time |
+| Title font size | `bodyStrong` (17 semibold) | 14.5 px semibold | Each keeps its own; see §4 (Web's overall type size is one step smaller than iOS's; this is a platform difference, not an error) |
+| Brief / workspace | None | The card has a folded `task.brief` and workspace editing | **Web**: before starting, the criteria the task is accepted against are visible; iOS to add |
 
-### D6 聊天里的已开始任务（交接卡）
+### D6 Started tasks in chat (the hand-off card)
 
-- iOS：一个按钮样式的行，「Dispatched: <标题>」，多个任务时先写「Dispatched N」再列标题。
-- Web：卡片：箭头图标、标题、NEW 标、时间、**状态**（Working / Unread…），右上 ↗；失败时下面一行红字原因。
-- **选 Web 的卡片形态**（带状态和时间）。
-- 理由：派出去之后用户最想知道的是「现在怎么样了」，iOS 这行只有标题，要点开才知道；Web 卡片在聊天里就能看到状态变化。（iOS 的截图：`ios-handoff-receipt-*`，每张里都有「Dispatched: 标题」那一行，它是一条灰底的整行按钮，只有标题和「Open ›」，没有状态也没有时间。）
+- iOS: a button-styled row, "Dispatched: <title>"; with multiple tasks it first says "Dispatched N" and then lists the titles.
+- Web: a card: arrow icon, title, NEW badge, time, **status** (Working / Unread…), and ↗ at the top right; when it fails, a red line below gives the reason.
+- **Choose Web's card form** (with status and time).
+- Reason: after a task is dispatched, what users most want to know is "how is it going now"; iOS's row has only the title, so they have to tap in to learn it, while the Web card shows status changes right in the chat. (iOS screenshots: `ios-handoff-receipt-*`; every one contains the "Dispatched: <title>" row, a full-width gray-background button with only the title and "Open ›", no status and no time.)
 
-### D7 结论卡：画不画、画成什么样
+### D7 Conclusion cards: whether to draw them and what they look like
 
-- iOS（截图 `ios-handoff-receipt-{done,stopped,failed,interrupted}-*`）：`ReceiptCard`：左图标（✓ 绿 / 时钟灰 / ✕ 红）+ 标题（「X is done / stopped, not done yet / didn't start / was interrupted」）+ 摘要最多 4 行（Markdown 链接）+ 「PR」「View」两个按钮；底色是状态色 12% 透明，stopped 用灰。
-- Web（`OutcomeReceipt`，活的，只是聊天里 `simplified` 时被短路）：同样结构，另有「Show all」展开、Copy / Quote、验收提示行；
-  #5569 之前线上只画被打断的批次卡。
-- **选：两端都画结论卡，结构取 iOS 的，加上 Web 的「Show all」和 Copy / Quote。** 对 Web 是恢复，对 iOS 是补两个小功能。
-- 理由：结论里有 Agent 最后一段话和 PR，是任务的交付物；只靠交接卡的状态字，用户在聊天里看不到「做完了什么」，要去 Agent 页翻。摘要 4 行截断但无法展开是 iOS 现在的缺口。Web 是否有意去掉结论卡见 P3。
+- iOS (screenshots `ios-handoff-receipt-{done,stopped,failed,interrupted}-*`): `ReceiptCard`: a left icon (✓ green / clock gray / ✕ red) plus a title ("X is done / stopped, not done yet / didn't start / was interrupted") plus a summary of at most 4 lines (Markdown links) plus two buttons, "PR" and "View"; the background is the status color at 12% opacity, and stopped uses gray.
+- Web (`OutcomeReceipt`, live, but short-circuited in chat when `simplified`): the same structure, plus a "Show all" expansion, Copy / Quote and an acceptance-hint line;
+  before #5569 production drew only interrupted batch cards.
+- **Choose: both ends draw conclusion cards, with iOS's structure plus Web's "Show all" and Copy / Quote.** For Web this is a restoration; for iOS it adds two small features.
+- Reason: the conclusion contains the agent's last message and the PR, the task's deliverables; with only the hand-off card's status word, users cannot see "what was done" in the chat and have to go looking on the Agent page. A summary truncated to 4 lines with no way to expand it is iOS's current gap. Whether Web deliberately removed conclusion cards is covered by P3.
 
-四种结论态的统一规格见 §3.3。
+The unified specification for the four conclusion states is in §3.3.
 
-### D8 要你拍板：行内布局
+### D8 Needs your decision: row layout
 
-- iOS：`BriefAcceptRow` 用 `ViewThatFits`：按钮放得下就一行，放不下就收成「Actions」菜单；文字占整行宽。
-- Web：`AcceptRow` 文字在左、按钮在右同一行；430 px 宽下文字被挤成约 4 个字一行（`web-brief-to-verify-*`，「选缓存方案」那一条）。
-- **选 iOS 的 `ViewThatFits`；窄屏下 Web 把按钮换到文字下面（堆叠），而不是收菜单。**
-- 理由：文字被挤成一窄列是明显缺陷，可读性第一。收进菜单会让主操作（Accept / Take recommendation）多一次点击，单手场景下不如把按钮堆到下面、主按钮满宽。iOS 也建议同改：放不下时堆叠，而不是菜单。
+- iOS: `BriefAcceptRow` uses `ViewThatFits`: when the buttons fit they stay on one row; when they do not, they fold into the "Actions" menu; the text takes the full row width.
+- Web: `AcceptRow` puts text on the left and buttons on the right on the same row; at 430 px width the text is squeezed to about four characters per line (`web-brief-to-verify-*`, the 「选缓存方案」 item). <!-- i18n-ignore -->
+- **Choose iOS's `ViewThatFits`; on narrow screens Web moves the buttons below the text (stacked) instead of folding them into a menu.**
+- Reason: squeezing the text into a narrow column is an obvious defect; readability comes first. Folding the buttons into a menu costs one extra tap for the primary action (Accept / Take recommendation); in one-handed use it is better to stack the buttons below with the primary button full width. iOS is advised to make the same change: stack when they do not fit, rather than using a menu.
 
-### D9 要你拍板：Later / Don't handle
+### D9 Needs your decision: Later / Don't handle
 
-- iOS：没有（拍板行的 Later / 不处理都没有；回复草稿有一个「Do not handle」）。
-- Web：**Later**（只在这个浏览器会话里推迟）+ **Don't handle**（落库、可撤销，`assistant-tasks.dismiss_draft`；中文「稍后 / 不处理」，日文「あとで / 対応しない」），吸底。
-- **统一用词是 Later / Don't handle**（Web 本来就这样，不是「Dismiss」）：**Don't handle** 落库、可撤销（hub `POST /todos/{id}/decision-dismiss`
-  和 `decision-undo-dismiss`），**Later** 只在这次 App 会话里推迟，按拍板轮次计；iOS 补，回复草稿的「Do not handle」改成「Don't handle」。
-- 理由：拍板项不想现在处理时，不能只有「答」一条路，否则它永远占着 Needs you 的计数（见 #3804）。可撤销的「不处理」比确认对话框轻。
+- iOS: none (the decision row has neither Later nor Don't handle; the reply draft has a "Do not handle").
+- Web: **Later** (defers only for this browser session) + **Don't handle** (persisted, undoable, `assistant-tasks.dismiss_draft`; Chinese 「稍后 / 不处理」, Japanese 「あとで / 対応しない」), pinned to the bottom. <!-- i18n-ignore -->
+- **The unified wording is Later / Don't handle** (Web already uses it; it is not "Dismiss"): **Don't handle** is persisted and undoable (hub `POST /todos/{id}/decision-dismiss`
+  and `decision-undo-dismiss`), while **Later** only defers within this App session, scoped per decision round; iOS should add both, and the reply draft's "Do not handle" should become "Don't handle".
+- Reason: when a decision item is not something the user wants to deal with right now, answering cannot be the only way, otherwise it keeps occupying the Needs you count forever (see #3804). An undoable "Don't handle" is lighter than a confirmation dialog.
 
-### D10 颜色：失败和中断的底色
+### D10 Color: the failure and interruption background fill
 
-- iOS：失败 / 中断卡底色 = `danger` 12% 透明，深浅色都是红底。
-- Web：`--red-tint`，浅色 `#f7f8f9`（几乎灰），深色 `#1f2022`（几乎黑）；红只在图标和文字上。`--red-tint` 是**有意**中性的
-  （`styles.css` 的注释，`theme-contrast.test.ts` 和 `extension-theme.test.ts` 钉着它等于 `--inset`，约 45 个文件在用）。
-- **选 iOS：底色用 `danger` 的 12%。** 落地时**不改 `--red-tint`**，加一个新 token `--danger-wash`（`--red` 的 12% 混色），只给失败 / 中断结论卡和
-  Needs you 里的失败行用（见 §4.4 和 §7）。
-- 理由：失败是要用户注意的状态，浅色下和普通灰卡片分不出来是缺陷；两端同一个语义色按同一个比例混合，也方便做 token 表。
-  对比度（实测，WCAG）：12% 红叠在浅色画布上，`--red` 4.31、`--ink-2` 4.37、`--ink-3` 4.12，都不到 4.5；叠在浅色 surface 上 4.78 / 4.85 / 4.57。
-  所以失败 / 中断卡和托盘里失败行上的**字一律用 `--ink`**（画布和 surface 上都在 11:1 以上，`theme-contrast.test.ts` 钉着）；`--red` 和 `--accent` 在浅色画布上都不到 4.5（`--accent` 在 12% 红底上只有 2.7–3.0），只给图标用，Retry / Remove 也写成 `--ink`。
+- iOS: the failure / interruption card background = `danger` at 12% opacity; in both light and dark mode it is a red fill.
+- Web: `--red-tint`, `#f7f8f9` in light mode (almost gray) and `#1f2022` in dark mode (almost black); red appears only on icons and text. `--red-tint` is **deliberately** neutral
+  (a comment in `styles.css`; `theme-contrast.test.ts` and `extension-theme.test.ts` pin it equal to `--inset`; about 45 files use it).
+- **Choose iOS: the background uses `danger` at 12%.** When implementing, **do not change `--red-tint`**; add a new token `--danger-wash` (a 12% mix of `--red`), used only for failure / interruption conclusion cards and
+  failed rows in Needs you (see §4.4 and §7).
+- Reason: failure is a state that needs the user's attention; being indistinguishable from ordinary gray cards in light mode is a defect. Mixing the same semantic color at the same ratio on both ends also makes the token table straightforward.
+  Contrast (measured, WCAG): 12% red over a light canvas gives `--red` 4.31, `--ink-2` 4.37 and `--ink-3` 4.12, all below 4.5; over a light surface the ratios are 4.78 / 4.85 / 4.57.
+  So the **text on failure / interruption cards and on failed tray rows always uses `--ink`** (above 11:1 on both canvas and surface, pinned by `theme-contrast.test.ts`); `--red` and `--accent` are both below 4.5 on a light canvas (`--accent` is only 2.7–3.0 on the 12% red background), so they are used only for icons, and Retry / Remove are also set in `--ink`.
 
-### D11 圆角、间距、字号
+### D11 Corner radii, spacing and font sizes
 
-- iOS 卡圆角 14、控件 10、气泡 20；Web 卡圆角 10、控件 8。
-- **各平台保留自己的圆角**，但在 token 表里记成「同一个角色」，不要求数值相等。iOS 的大圆角是系统风格，Web 用 14 会在桌面密度下显得松。
-- 内边距：两端卡片都是 16（iOS `Space.l`，Web `p-4`），gap 8 / 12 对应 `Space.s` / `Space.m`，已经一致。
-- 字号：Web 写死的 `text-[14.5px] / [13px] / [12px] / [12.5px]` 要收成命名 token（§4），否则不能检查一致性；`12.5px` 这一档在 iOS 没有对应，并入 12 或 13。
+- iOS card radius 14, controls 10, bubbles 20; Web card radius 10, controls 8.
+- **Each platform keeps its own radii**, but the token table records them as "the same role"; equal values are not required. iOS's large radii are the system style; using 14 on Web would look loose at desktop density.
+- Padding: cards on both ends are 16 (iOS `Space.l`, Web `p-4`); gaps 8 / 12 correspond to `Space.s` / `Space.m`, already matching.
+- Font sizes: Web's hard-coded `text-[14.5px] / [13px] / [12px] / [12.5px]` must be consolidated into named tokens (§4), otherwise consistency cannot be checked; the `12.5px` step has no iOS counterpart and is merged into 12 or 13.
 
 ## 3. 融合后的卡片结构
 
