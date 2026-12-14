@@ -213,10 +213,13 @@ func (h *Manager) storageRoutes(api *http.ServeMux) {
 		purged, err := ps.reg.PurgeRetainedSpace(r.Context(), scope, in.Source, actorOr(r, "owner"))
 		var left *extension.LeftoverError
 		if errors.As(err, &left) {
-			writeExtensionResponseError(w, r, http.StatusInternalServerError, "cleanup_failed", left)
+			h.logf("extensions: removing retained files in %s: %v", left.Path, left.Err)
+			writeExtensionResponseError(w, r, http.StatusInternalServerError, "cleanup_failed",
+				i18n.Err("extension-storage.cleanup_failed", i18n.Args{"path": left.Path}))
 			return
 		}
 		if err != nil {
+			h.logf("extensions: purging retained data for %s: %v", scope.PublicID, err)
 			writeStorageHTTPError(w, r, err)
 			return
 		}
