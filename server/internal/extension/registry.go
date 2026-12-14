@@ -412,6 +412,11 @@ func (r *Registry) Load(ctx context.Context) error {
 			// A pre-existing, unrelated install keeps its own slot. It has no
 			// authority to restore or expose a built-in under its identity.
 			next := r.loadInstalledRow(ctx, row)
+			if _, module := r.moduleHolds[row.ID]; module && cur.Record.standardBuiltin && !row.BuiltinPredecessor {
+				delete(r.handoffs, row.ID)
+				r.extensions[row.ID] = next
+				continue
+			}
 			r.yielded[row.ID] = cur
 			if !row.VerifiedBuiltinPredecessor() || r.keptOff[row.ID] != nil {
 				next.Problem = ErrIdentity.Error()
@@ -504,7 +509,7 @@ func (r *Registry) loadBuiltinRow(p *Extension, row Record) {
 func (r *Registry) loadInstalledRow(ctx context.Context, row Record) *Extension {
 	p := r.fromRow(row)
 	if p.Problem == "" && len(p.Full.WebBundleItems()) > 0 {
-		sealed, err := verifyWebPackage(ctx, p.Full, p.Dir, r.platform)
+		sealed, err := verifyWebPackageFor(ctx, p.Full, p.Dir, r.platform, restorePackage)
 		if err != nil {
 			p.Warnings = append(p.Warnings, err.Error())
 		} else {
@@ -521,7 +526,7 @@ func (r *Registry) fromRow(row Record) *Extension {
 	row.ExpectedRetention = time.Time{}
 	row.ExpectedConfig, row.DeleteSecrets = nil, nil
 	p := &Extension{Record: row}
-	m, err := Parse(row.Manifest)
+	m, err := parseManifest(row.Manifest, restorePackage)
 	if err != nil {
 		var loose Manifest
 		_ = json.Unmarshal(row.Manifest, &loose)
