@@ -113,11 +113,11 @@ func ApplyControlledMigration(ctx context.Context, d *DB, m ControlledMigration,
 			return err
 		}
 		if m.standaloneManager != "" {
-			target, err := layout.target(ctx, tx)
+			identity, err := layout.identity(ctx, tx)
 			if err != nil {
 				return err
 			}
-			if target.identity() != m.standaloneManager {
+			if identity != m.standaloneManager {
 				return fmt.Errorf("%w: standalone Manager database or schema changed", ErrMigrationPrerequisite)
 			}
 			if err := RequirePrivateManagerDatabase(ctx, tx); err != nil {

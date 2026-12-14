@@ -42,15 +42,15 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 		logf = func(string, ...any) {}
 	}
 	rep := CopyReport{Rows: map[string]int64{}}
-	fromID, err := from.target(ctx)
+	fromID, err := from.Identity(ctx)
 	if err != nil {
 		return rep, err
 	}
-	toID, err := to.target(ctx)
+	toID, err := to.Identity(ctx)
 	if err != nil {
 		return rep, err
 	}
-	if fromID.physical == toID.physical {
+	if SamePhysicalDatabase(fromID, toID) {
 		return rep, ErrSameDatabase
 	}
 	order, err := to.copyOrder(ctx)
@@ -167,7 +167,7 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 				return fmt.Errorf("%s: sequences: %w", t, err)
 			}
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('in', $1)`, fromID.identity())
+		_, err := tx.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('in', $1)`, fromID)
 		return err
 	})
 	return rep, err
@@ -199,60 +199,48 @@ func dumpFormats(ctx context.Context, tx pgx.Tx) error {
 }
 
 // Identity binds a database to the schema the migration runner will actually use.
-// The public schema keeps the historical system/database spelling in move receipts.
+// Public keeps the historical system/database form. Non-public targets append
+// /schema. Escaping the name components keeps embedded slashes unambiguous.
 func (d *DB) Identity(ctx context.Context) (string, error) {
-	target, err := d.target(ctx)
-	if err != nil {
-		return "", err
-	}
-	return target.identity(), nil
-}
-
-type databaseTarget struct {
-	physical, schema string
-}
-
-func (t databaseTarget) identity() string {
-	if t.schema == "public" {
-		return t.physical
-	}
-	return t.physical + "/" + url.PathEscape(t.schema)
-}
-
-func (d *DB) target(ctx context.Context) (databaseTarget, error) {
-	var target databaseTarget
+	var id string
 	err := ReadSnapshot(ctx, d, func(tx pgx.Tx) error {
 		var err error
-		target, err = readTarget(ctx, tx)
+		id, err = SnapshotIdentity(ctx, tx)
 		return err
 	})
-	return target, err
+	return id, err
 }
 
-// SnapshotIdentity checks the same ledger resolution on the exporting connection.
+// SamePhysicalDatabase compares Identity results for operations that require
+// separate databases even when their migration targets are different schemas.
+func SamePhysicalDatabase(a, b string) bool {
+	systemA, targetA, _ := strings.Cut(a, "/")
+	systemB, targetB, _ := strings.Cut(b, "/")
+	nameA, _, _ := strings.Cut(targetA, "/")
+	nameB, _, _ := strings.Cut(targetB, "/")
+	return systemA == systemB && nameA == nameB
+}
+
+// SnapshotIdentity uses the ledger resolution of the exporting connection.
 func SnapshotIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
-	target, err := readTarget(ctx, tx)
+	layout, err := readMigrationLayout(ctx, tx)
 	if err != nil {
 		return "", err
 	}
-	return target.identity(), nil
+	return layout.identity(ctx, tx)
 }
 
-func readTarget(ctx context.Context, tx pgx.Tx) (databaseTarget, error) {
-	layout, err := readMigrationLayout(ctx, tx)
-	if err != nil {
-		return databaseTarget{}, err
-	}
-	return layout.target(ctx, tx)
-}
-
-func (l migrationLayout) target(ctx context.Context, tx pgx.Tx) (databaseTarget, error) {
+func (l migrationLayout) identity(ctx context.Context, tx pgx.Tx) (string, error) {
 	var sys int64
 	var name string
 	if err := tx.QueryRow(ctx, `SELECT system_identifier, pg_catalog.current_database() FROM pg_catalog.pg_control_system()`).Scan(&sys, &name); err != nil {
-		return databaseTarget{}, err
+		return "", err
 	}
-	return databaseTarget{fmt.Sprintf("%d/%s", sys, url.PathEscape(name)), l.schema}, nil
+	id := fmt.Sprintf("%d/%s", sys, url.PathEscape(name))
+	if l.schema != "public" {
+		id += "/" + url.PathEscape(l.schema)
+	}
+	return id, nil
 }
 
 // MovedIn: d is the default manager's own database and the copy that filled it went through (CopyTables), at.
