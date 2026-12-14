@@ -8,8 +8,18 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors"
 	a "github.com/nwverse/persona/server/internal/assistant/supervisors/supervisorsadapt"
 )
+
+// Record pairs the storage representation with its domain scope for callers.
+type Record struct {
+	a.Record
+	kind supervisors.Scope
+}
+
+func (r Record) IsDirection() bool { return r.kind == supervisors.ScopeDirection() }
+func (r Record) IsSpace() bool     { return r.kind == supervisors.ScopeSpace() }
 
 // Cache belongs to one service. Published maps are immutable. Serializing
 // misses with invalidation keeps an older read from overtaking a commit.
@@ -20,23 +30,56 @@ type Cache struct {
 	err   error
 }
 type snapshot struct {
-	byID, bySpace map[string]a.Record
-	all           []a.Record
+	byID, bySpace map[string]Record
+	all           []Record
 }
 
-func (c *Cache) Invalidate() {
+func (c *Cache) Invalidate() { c.Forget() }
+
+// ProfileChanged keeps the last-good role index consistent with a committed profile.
+func (c *Cache) ProfileChanged(main, background string, leaders []string) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.until = time.Time{}
-	c.mu.Unlock()
+	if c.last == nil {
+		return
+	}
+	next := newSnapshot()
+	for _, id := range leaders {
+		if id == main || id == background {
+			continue
+		}
+		if old := c.last.byID[id]; old.IsDirection() {
+			next.add(old.Record)
+		} else {
+			next.add(a.Record{ID: id, Scope: "direction"})
+		}
+	}
+	for _, v := range c.last.all {
+		if v.IsSpace() {
+			next.add(v.Record)
+		}
+	}
+	c.last = next
 }
 
+// Shared connects short-lived directories to a service-owned cache.
 func (d Directory) Shared(c *Cache, leaders []string, tracks func(func(string, string, string)), changed func(context.Context, []string, []string)) Directory {
 	d.cache = c
 	d.leaders, d.tracks, d.changed = leaders, tracks, changed
 	return d
 }
 
-func (s *snapshot) add(v a.Record) {
+func (s *snapshot) add(row a.Record) {
+	v := Record{Record: row}
+	switch row.Scope {
+	case "direction":
+		v.kind = supervisors.ScopeDirection()
+	case "space":
+		v.kind = supervisors.ScopeSpace()
+	default:
+		return
+	}
 	if v.ID == "" {
 		return
 	}
@@ -88,6 +131,10 @@ func (d Directory) load(ctx context.Context, s *snapshot) error {
 	})
 }
 
+func newSnapshot() *snapshot {
+	return &snapshot{byID: make(map[string]Record), bySpace: make(map[string]Record)}
+}
+
 func (d Directory) read(ctx context.Context) (*snapshot, error) {
 	c := d.cache
 	c.mu.Lock()
@@ -95,10 +142,13 @@ func (d Directory) read(ctx context.Context) (*snapshot, error) {
 	if time.Now().Before(c.until) {
 		return c.last, c.err
 	}
-	fresh := &snapshot{byID: make(map[string]a.Record), bySpace: make(map[string]a.Record)}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	fresh := newSnapshot()
 	if err := d.load(ctx, fresh); err != nil {
 		log.Printf("refresh active supervisors: %v", err)
 		if c.last == nil || c.err != nil {
+			fresh = newSnapshot()
 			memory := d
 			memory.repo = nil
 			_ = memory.load(ctx, fresh)
@@ -111,7 +161,7 @@ func (d Directory) read(ctx context.Context) (*snapshot, error) {
 	return c.last, c.err
 }
 
-func clone(v a.Record) a.Record {
+func clone(v Record) Record {
 	v.Projects = slices.Clone(v.Projects)
 	v.Outside = slices.Clone(v.Outside)
 	if v.CreatedAt != nil {
@@ -121,31 +171,65 @@ func clone(v a.Record) a.Record {
 	return v
 }
 
-func (d Directory) ActiveSupervisor(ctx context.Context, id string) (a.Record, bool) {
+func (d Directory) ActiveSupervisor(ctx context.Context, id string) (Record, bool) {
 	s, _ := d.read(ctx)
 	v, ok := s.byID[id]
 	return clone(v), ok
 }
-func (d Directory) SpaceSupervisorOf(ctx context.Context, slug string) (a.Record, bool) {
+
+func (d Directory) SpaceSupervisorOf(ctx context.Context, slug string) (Record, bool) {
 	s, _ := d.read(ctx)
 	v, ok := s.bySpace[slug]
 	return clone(v), ok
 }
-func (d Directory) ActiveSupervisors(ctx context.Context) ([]a.Record, error) {
+
+func (d Directory) ActiveSupervisors(ctx context.Context) ([]Record, error) {
 	s, err := d.read(ctx)
-	out := make([]a.Record, 0, len(s.all))
+	out := make([]Record, 0, len(s.all))
 	for _, v := range s.all {
 		out = append(out, clone(v))
 	}
 	return out, err
 }
-func (d Directory) Spaces(ctx context.Context) ([]a.Record, error) {
+
+func (d Directory) Spaces(ctx context.Context) ([]Record, error) {
 	all, err := d.ActiveSupervisors(ctx)
-	return slices.DeleteFunc(all, func(v a.Record) bool { return !v.IsSpace() }), err
+	return slices.DeleteFunc(all, func(v Record) bool { return !v.IsSpace() }), err
 }
 
-// SpaceLeads pins the assignment snapshot for a whole custody walk.
-func (d Directory) SpaceLeads(ctx context.Context) func(string) string {
+// Place resolves the entire custody walk against one snapshot. A lead
+// must be placed before a member, since the ledger keeps the first role.
+func (d Directory) Place(ctx context.Context, ids []string, home func(string) (string, bool), place func(string, string, bool)) {
 	snap, _ := d.read(ctx)
-	return func(slug string) string { return snap.bySpace[slug].ID }
+	for _, id := range ids {
+		slug, known := home(id)
+		if !known || slug == "" {
+			continue
+		}
+		lead := snap.bySpace[slug].ID
+		if lead != "" && lead != d.main {
+			place(lead, slug, true)
+		}
+		if lead != id {
+			place(id, slug, false)
+		}
+	}
+}
+
+// Forget removes known revocations from the fallback as well. A database
+// outage immediately after commit cannot resurrect an ended seat.
+func (c *Cache) Forget(ids ...string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.until = time.Time{}
+	if c.last == nil || len(ids) == 0 {
+		return
+	}
+	next := newSnapshot()
+	for _, v := range c.last.all {
+		if !slices.Contains(ids, v.ID) {
+			next.add(v.Record)
+		}
+	}
+	c.last = next
 }

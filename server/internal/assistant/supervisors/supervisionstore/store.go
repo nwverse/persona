@@ -17,7 +17,6 @@ import (
 
 type repository interface {
 	Transaction(context.Context, func(pgx.Tx) error) error
-
 	Tracks(context.Context) ([]db.Track, error)
 }
 
@@ -52,8 +51,9 @@ func (d Directory) role(id string, v supervisorsadapt.Record) s.Role {
 }
 
 func (d Directory) SupervisionRoleOf(ctx context.Context, id string) supervisionrole.Role {
-	v, _ := d.ActiveSupervisor(ctx, id)
-	switch d.role(id, v) {
+	snap, _ := d.read(ctx)
+	v := snap.byID[id]
+	switch d.role(id, v.Record) {
 	case s.RoleMain():
 		return supervisionrole.RoleMain()
 	case s.RoleLeader():
@@ -69,7 +69,7 @@ func (d Directory) SupervisionChainAbove(ctx context.Context, id, slug string) [
 	snap, _ := d.read(ctx)
 	v, lead := snap.byID[id], snap.bySpace[slug]
 	var p []string
-	chain := s.EscalationChain(d.role(id, v), conversation(id), conversation(lead.ID), conversation(d.main))
+	chain := s.EscalationChain(d.role(id, v.Record), conversation(id), conversation(lead.ID), conversation(d.main))
 	for _, hop := range supervisorsadapt.StoreChain(chain) {
 		p = append(p, hop.ID)
 	}
@@ -84,6 +84,7 @@ type Target struct {
 func NewTarget(space, origin, supervisor string) Target {
 	return Target{space: space, origin: origin, supervisor: supervisor}
 }
+
 func (t Target) WithPrivacyBlocked() Target {
 	t.privacyBlocked = true
 	return t
@@ -93,16 +94,17 @@ func (d Directory) CanGovern(ctx context.Context, id string, t Target) bool {
 	if t.privacyBlocked {
 		return false
 	}
-	v, _ := d.ActiveSupervisor(ctx, id)
+	snap, _ := d.read(ctx)
+	v := snap.byID[id]
 	home, f := outcome.Unpack(supervisorsadapt.Jurisdiction(v.Space))
 	space, g := outcome.Unpack(supervisorsadapt.Jurisdiction(t.space))
-	return f == nil && g == nil && d.role(id, v).CanGovern(conversation(id), home, s.NewTarget(space, conversation(t.origin), conversation(t.supervisor)))
+	return f == nil && g == nil && d.role(id, v.Record).CanGovern(conversation(id), home, s.NewTarget(space, conversation(t.origin), conversation(t.supervisor)))
 }
 
 var ErrAssignment = i18n.Err("assistant-supervisors.invalid")
 
 func lockProjection(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('assistant_supervisors'))`)
+	_, err := tx.Exec(ctx, `SELECT assistant_lock_supervisors()`)
 	return err
 }
 
@@ -122,7 +124,7 @@ func (d Directory) validate(ctx context.Context, tx pgx.Tx, slug, id string) err
  SELECT coalesce((SELECT min(nullif(space,'')) FROM registrations),''),
  coalesce((SELECT value->($1::text)->>'origin' FROM settings WHERE key='assistant.origins'),''),
  EXISTS(SELECT FROM profile WHERE value->>'main'=$1 OR value->>'background_supervisor'=$1)
- OR EXISTS(SELECT FROM settings WHERE key='assistant.archived' AND nullif(value->($1::text),'null'::jsonb) IS NOT NULL)
+ OR EXISTS(SELECT FROM settings WHERE key IN ('assistant.archived','assistant.guests') AND nullif(value->($1::text),'null'::jsonb) IS NOT NULL)
  OR EXISTS(SELECT FROM todo_agents a JOIN todos t ON t.id=a.todo_id WHERE a.session_id=$1 AND a.released_at IS NULL AND t.done_at IS NULL)
  OR EXISTS(SELECT FROM settings CROSS JOIN LATERAL jsonb_each(settings.value) e WHERE settings.key=$2 AND e.value->>'session_id'=$1)`, id, db.ConversationDeletionsKey).Scan(&space, &origin, &blocked)
 	if err != nil {
@@ -143,6 +145,7 @@ func RestrictedOrigin(origin string) bool {
 	return false
 }
 
+// EndSpaceSupervisorTx uses the track writer's transaction. Its caller invalidates the cache after commit.
 func EndSpaceSupervisorTx(ctx context.Context, tx pgx.Tx, slug string) error {
 	_, err := tx.Exec(ctx, `UPDATE assistant_supervisors SET ended_at=now(),updated_at=now(),end_reason='space change'
  WHERE scope='space' AND space_slug=$1 AND ended_at IS NULL`, slug)
@@ -150,7 +153,11 @@ func EndSpaceSupervisorTx(ctx context.Context, tx pgx.Tx, slug string) error {
 }
 
 func (d Directory) committed(ctx context.Context, old, next string) {
-	d.cache.Invalidate()
+	if old != "" && old != next {
+		d.cache.Forget(old)
+	} else {
+		d.cache.Invalidate()
+	}
 	if d.changed != nil && old != next {
 		var before, after []string
 		if old != "" {

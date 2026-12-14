@@ -141,7 +141,7 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 		}
 	}
 
-	checkLastGood(t, st)
+	t.Run("LastGood", func(t *testing.T) { checkLastGood(t, st) })
 	// Direct writes also drive the rollback profile without leaking space assignments.
 	check(st.Transaction(ctx, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE assistant_supervisors SET ended_at=now() WHERE conversation_id='lead-dir-2' AND ended_at IS NULL`)
@@ -175,7 +175,7 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 	if v, _ := d.SpaceSupervisorOf(ctx, edit.Slug); v.ID != "side-1" {
 		t.Fatal("legacy edit dropped")
 	}
-	checkProjection(t, st, d, rows[0])
+	t.Run("ArchiveEligibilityAndProjection", func(t *testing.T) { checkProjection(t, st, d, rows[0]) })
 }
 
 func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
@@ -275,6 +275,11 @@ func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
 	}
 	if scalar(`SELECT jsonb_array_length(value->'leaders') FROM settings WHERE key='assistant'`) != 3 || scalar(revision) != rev+3 {
 		t.Fatal("lost update or redundant CAS")
+	}
+	_, saved, err := st.CompareSettingRevision(ctx, "assistant", rev, map[string]any{"leaders": []string{"lead-dir-1"}})
+	check(err)
+	if saved {
+		t.Fatal("stale CAS overwrote new seats")
 	}
 	check(d.EndSupervisor(ctx, "new-a", "first"))
 	check(exec(`INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('new-a','direction')`))

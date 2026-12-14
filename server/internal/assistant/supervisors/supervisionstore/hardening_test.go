@@ -91,4 +91,12 @@ func checkLastGood(t *testing.T, st *db.DB) {
 	if d.SupervisionRoleOf(ctx, "lead-dir-1") != supervisionrole.RoleLeader() || repo.reads != 2 {
 		t.Fatal("lost cached authority")
 	}
+	cache.ProfileChanged("main-1", "background-1", []string{"next"})
+	if d.SupervisionRoleOf(ctx, "lead-dir-1").IsLeader() || !d.SupervisionRoleOf(ctx, "next").IsLeader() {
+		t.Fatal("stale profile after commit")
+	}
+	cache.Forget("next")
+	if d.SupervisionRoleOf(ctx, "next").IsLeader() {
+		t.Fatal("revoked seat restored during outage")
+	}
 }

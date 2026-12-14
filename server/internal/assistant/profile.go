@@ -694,7 +694,7 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
 	}
 	if !slices.Equal(previous.Leaders, v.Leaders) || previous.Main != v.Main || previous.BackgroundSupervisor != v.BackgroundSupervisor {
-		s.directions.seats.Invalidate()
+		s.directions.seats.ProfileChanged(v.Main, v.BackgroundSupervisor, v.Leaders)
 	}
 	gateChanged = floor != deliveryGateOf(v)
 	notify = !slices.Equal(previous.ordinaryPins(), v.PinnedConversations)

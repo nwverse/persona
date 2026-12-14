@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
-	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisorsadapt"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -245,20 +244,10 @@ func (s *Service) custodyPlaces(ctx context.Context, conversations map[string]bo
 		return
 	}
 	told := s.conversationSpaces(ctx, ids)
-	leads := s.supervisors(ctx).SpaceLeads(ctx)
-	for _, id := range ids {
-		if t := told[id]; !t.known || t.space == "" {
-			continue
-		}
-		space := told[id].space
-		lead := leads(space)
-		if lead != "" && lead != main {
-			facts.Place(lead, space, true)
-		}
-		if lead != id {
-			facts.Place(id, space, false)
-		}
-	}
+	s.supervisors(ctx).Place(ctx, ids, func(id string) (string, bool) {
+		t := told[id]
+		return t.space, t.known
+	}, facts.Place)
 }
 
 // spaceLeadAbove is the supervisor of conversation self's space when that is another conversation than self and main:
@@ -276,7 +265,9 @@ func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 	return supervisionstore.Open(s.store(), cfg.Main, cfg.BackgroundSupervisor, func(ctx context.Context, id string) bool {
 		origin, guest := s.conversationAgyRestriction(ctx, id)
 		_, _, external, err := s.externalAgentOriginOf(ctx, "", id)
-		return guest || origin == OriginInbox || external || err != nil
+		source, _, _, _, _, sourceErr := s.conversationOriginOf(ctx, "", id)
+		return guest || origin == OriginInbox || external || err != nil || sourceErr != nil ||
+			supervisionstore.RestrictedOrigin(source) || s.activeTodoOf(cfg.MachineID, id) != ""
 	}).Shared(&s.directions.seats, cfg.Leaders, func(add func(string, string, string)) {
 		for _, e := range s.tracks(ctx) {
 			if !e.Archived {
@@ -286,7 +277,9 @@ func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 	}, func(ctx context.Context, before, after []string) {
 		s.prefs.profile.Expire()
 		s.tracksChanged()
-		s.directionRolesChanged(ctx, before, after)
+		// Space-only conversations keep their fingerprint in the role supplement.
+		spaceOnly := func(id string) bool { return s.directionOf(id) == nil }
+		s.directionRolesChanged(ctx, slices.DeleteFunc(before, spaceOnly), slices.DeleteFunc(after, spaceOnly))
 		s.mcpChanges.Notify()
 	})
 }
@@ -305,11 +298,11 @@ func (s *Service) supervisionRoleOf(ctx context.Context, id string) supervisionr
 	return s.supervisors(ctx).SupervisionRoleOf(ctx, id)
 }
 
-func (s *Service) activeSupervisor(ctx context.Context, id string) (supervisorsadapt.Record, bool) {
+func (s *Service) activeSupervisor(ctx context.Context, id string) (supervisionstore.Record, bool) {
 	return s.supervisors(ctx).ActiveSupervisor(ctx, id)
 }
 
-func (s *Service) spaceSupervisorOf(ctx context.Context, slug string) (supervisorsadapt.Record, bool) {
+func (s *Service) spaceSupervisorOf(ctx context.Context, slug string) (supervisionstore.Record, bool) {
 	return s.supervisors(ctx).SpaceSupervisorOf(ctx, slug)
 }
 

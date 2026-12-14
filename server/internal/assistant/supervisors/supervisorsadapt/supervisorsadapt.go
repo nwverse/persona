@@ -103,6 +103,3 @@ func Conversation(raw string) outcome.Of[supervisors.ConversationID, supervisors
 func Jurisdiction(raw string) outcome.Of[supervisors.Space, supervisors.Fail] {
 	return supervisors.ParseSpace(raw)
 }
-
-func (r Record) IsDirection() bool { return storedScope(r.Scope) == supervisors.ScopeDirection() }
-func (r Record) IsSpace() bool     { return storedScope(r.Scope) == supervisors.ScopeSpace() }

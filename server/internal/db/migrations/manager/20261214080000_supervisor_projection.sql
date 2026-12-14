@@ -1,19 +1,42 @@
--- A row trigger alone is too late: the executor already owns the row.
--- Both generations of manager must acquire this lock before either row.
+-- Legacy UPDATE already owns the profile tuple when its row trigger runs.
+-- Direct writers pin that same tuple before the advisory lock and any seat.
+-- Fence first creation only on a fresh database. Unrelated settings writes
+-- (including writer lease renewal) must never queue behind this projection.
+CREATE OR REPLACE FUNCTION assistant_lock_supervisors() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM settings WHERE key='assistant') THEN
+        LOCK TABLE settings IN SHARE ROW EXCLUSIVE MODE;
+    END IF;
+    PERFORM 1 FROM settings WHERE key='assistant' FOR UPDATE;
+    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisors'));
+END $$;
+
 CREATE OR REPLACE FUNCTION assistant_lock_projection() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisors'));
+    IF pg_trigger_depth()=1 THEN
+        PERFORM assistant_lock_supervisors();
+    END IF;
     RETURN NULL;
 END $$;
-DROP TRIGGER IF EXISTS assistant_lock_projection ON settings;
-CREATE TRIGGER assistant_lock_projection BEFORE INSERT OR UPDATE OR DELETE ON settings
-    FOR EACH STATEMENT EXECUTE FUNCTION assistant_lock_projection();
 DROP TRIGGER IF EXISTS assistant_lock_projection ON assistant_supervisors;
 CREATE TRIGGER assistant_lock_projection BEFORE INSERT OR UPDATE OR DELETE ON assistant_supervisors
     FOR EACH STATEMENT EXECUTE FUNCTION assistant_lock_projection();
 DROP TRIGGER IF EXISTS assistant_lock_projection ON assistant_outside_directions;
 CREATE TRIGGER assistant_lock_projection BEFORE INSERT OR UPDATE OR DELETE ON assistant_outside_directions
     FOR EACH STATEMENT EXECUTE FUNCTION assistant_lock_projection();
+
+-- These records can change eligibility, including by first insert. Wait
+-- for any ongoing assignment before committing the change. Validation
+-- reads them without taking a second set of tuple locks.
+CREATE OR REPLACE FUNCTION assistant_guard_candidate() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisors'));
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS assistant_guard_candidate ON settings;
+CREATE TRIGGER assistant_guard_candidate AFTER INSERT OR UPDATE ON settings
+    FOR EACH ROW WHEN (NEW.key IN ('assistant.archived','assistant.deleted_conversations','assistant.origins','assistant.guests'))
+    EXECUTE FUNCTION assistant_guard_candidate();
 
 ALTER TABLE assistant_supervisors ADD COLUMN IF NOT EXISTS end_reason text NOT NULL DEFAULT '';
 
@@ -22,7 +45,7 @@ RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     leaders jsonb := CASE WHEN jsonb_typeof(profile->'leaders')='array' THEN profile->'leaders' ELSE '[]' END;
 BEGIN
-    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisors'));
+    IF pg_trigger_depth()=0 THEN PERFORM assistant_lock_supervisors(); END IF;
     IF jsonb_typeof(book) IS DISTINCT FROM 'object' THEN book := '{}'; END IF;
     leaders := leaders - coalesce(profile->>'main','') - coalesce(profile->>'background_supervisor','');
     UPDATE assistant_supervisors SET ended_at=clock_timestamp(),updated_at=now()
@@ -84,10 +107,20 @@ BEGIN
         IF TG_OP='UPDATE' AND NEW.key='assistant' AND NEW.value->'leaders' IS NOT DISTINCT FROM OLD.value->'leaders'
             AND NEW.value->'main' IS NOT DISTINCT FROM OLD.value->'main'
             AND NEW.value->'background_supervisor' IS NOT DISTINCT FROM OLD.value->'background_supervisor' THEN RETURN NULL; END IF;
-    ELSIF TG_OP='DELETE' OR (TG_OP='UPDATE' AND OLD.direction_id<>NEW.direction_id) THEN
-        UPDATE assistant_supervisors SET outside_json=NULL,updated_at=now()
-          WHERE scope='direction' AND conversation_id=OLD.direction_id AND ended_at IS NULL AND outside_json IS NOT NULL;
+    ELSE
+        -- The binding table is authoritative, including an explicit removal.
+        IF TG_OP='DELETE' OR (TG_OP='UPDATE' AND OLD.direction_id<>NEW.direction_id) THEN
+            UPDATE assistant_supervisors SET outside_json=NULL,updated_at=now()
+              WHERE scope='direction' AND conversation_id=OLD.direction_id AND ended_at IS NULL AND outside_json IS NOT NULL;
+        END IF;
+        IF TG_OP<>'DELETE' THEN
+            UPDATE assistant_supervisors SET outside_json=jsonb_build_object('machine_id',NEW.machine_id,'session_id',NEW.session_id),updated_at=now()
+              WHERE scope='direction' AND conversation_id=NEW.direction_id AND ended_at IS NULL
+                AND outside_json IS DISTINCT FROM jsonb_build_object('machine_id',NEW.machine_id,'session_id',NEW.session_id);
+        END IF;
+        RETURN NULL;
     END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisors'));
     PERFORM assistant_sync_directions((SELECT value FROM settings WHERE key='assistant'),
                                      (SELECT value FROM settings WHERE key='assistant.directions'));
     RETURN NULL;
@@ -103,6 +136,8 @@ BEGIN
     IF pg_trigger_depth()>1 OR (TG_OP='INSERT' AND NEW.scope='space') OR
        (TG_OP='DELETE' AND OLD.scope='space') OR
        (TG_OP='UPDATE' AND OLD.scope='space' AND NEW.scope='space') THEN RETURN NULL; END IF;
+    IF TG_OP='UPDATE' AND (OLD.scope,OLD.conversation_id,OLD.sort_order,OLD.ended_at IS NULL)
+        IS NOT DISTINCT FROM (NEW.scope,NEW.conversation_id,NEW.sort_order,NEW.ended_at IS NULL) THEN RETURN NULL; END IF;
     SELECT coalesce(jsonb_agg(conversation_id ORDER BY sort_order,seat_id),'[]')
     INTO ids FROM assistant_supervisors WHERE scope='direction' AND ended_at IS NULL;
     -- A real membership change must advance CAS exactly once.
