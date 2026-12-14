@@ -259,13 +259,13 @@ describe("space supervisor controls", () => {
     expect(writes()).toEqual([]);
   });
 
-  it("keeps supervisor status reachable from an existing space conversation", async () => {
+  it("shows supervisor status in an existing space conversation", async () => {
     hub.supervisor = "c1";
     act(() => root.render(<Space slug="money" sid="c1" onToggleSidebar={() => {}} />));
     await flush();
     const entry = host.querySelector("[data-space-supervisor-entry]");
-    expect(entry?.textContent, JSON.stringify({ html: host.innerHTML, calls: hub.calls })).toBe(t("spaces.supervisor_open", { name: "Money supervisor" }));
-    expect(entry?.getAttribute("href")).toBe("/tracks/money/new");
+    expect(entry?.textContent).toBe(t("spaces.supervisor_open", { name: "Money supervisor" }));
+    expect(entry?.tagName).toBe("SPAN");
   });
 
   it("assigns once, shows busy immediately and refreshes the current assignment", async () => {
