@@ -68,7 +68,7 @@ function WorkspaceSegments({ items, value, onChange, end }: {
               role="radio"
               aria-checked={on}
               data-selected={on}
-              data-segment={it.id}
+              data-workspace-segment={it.id}
               data-testid={it.testId}
               tabIndex={on ? 0 : -1}
               onClick={() => choose(i)}

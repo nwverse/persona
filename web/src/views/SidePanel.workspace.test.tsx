@@ -156,8 +156,8 @@ it("is one segmented control where the panel covers the page (a phone): the same
   await render(true);
   expect(host.querySelector('[role="tablist"]')).toBeNull();
   const segs = () => [...host.querySelectorAll<HTMLButtonElement>('[data-workspace-segments] [role="radiogroup"] > [role="radio"]')];
-  const seg = (id: string) => segs().find((b) => b.dataset.segment === id)!;
-  expect(segs().map((b) => b.dataset.segment)).toEqual(["overview", "files", "terminal"]);
+  const seg = (id: string) => segs().find((b) => b.dataset.workspaceSegment === id)!;
+  expect(segs().map((b) => b.dataset.workspaceSegment)).toEqual(["overview", "files", "terminal"]);
   expect(seg("files").getAttribute("aria-checked")).toBe("true");
   // one keyboard stop, the chosen segment
   expect(segs().map((b) => b.tabIndex)).toEqual([-1, 0, -1]);
@@ -175,7 +175,7 @@ it("is one segmented control where the panel covers the page (a phone): the same
   expect(getPanel()).toEqual(files);
   // what a message opens is the temporary segment, chosen
   act(() => openPanel({ kind: "link", url: "https://example.com/notes" }));
-  expect(segs().map((b) => b.dataset.segment)).toEqual(["overview", "files", "terminal", "temp"]);
+  expect(segs().map((b) => b.dataset.workspaceSegment)).toEqual(["overview", "files", "terminal", "temp"]);
   expect(seg("temp").getAttribute("aria-checked")).toBe("true");
   expect(seg("temp").textContent).toBe("example.com");
 });
