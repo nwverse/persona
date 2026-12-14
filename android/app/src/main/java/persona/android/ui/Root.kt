@@ -258,6 +258,17 @@ private fun PersonaRootContent(
                         }
                     }
                     active.phone?.let { PhoneConfirmationHost(it.confirmations) }
+                    val hubConnState by active.connection.state.collectAsStateWithLifecycle()
+                    HubWhatsNewAutoPopupHost(
+                        hubUpdates = services.hubUpdates,
+                        hubIdentity = active.identity,
+                        connectionState = hubConnState,
+                        enabled = !shell.automation && active.demo == null,
+                        readSettings = services.readSettings,
+                        onNavigate = { key ->
+                            openNavigation.value = { router -> router.parse(RouteInput.Internal(key)) }
+                        },
+                    )
                 }
                 persona.core.designsystem.JToastHost(toast, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = persona.core.designsystem.ToastTopBarClearance), toastDock)
             }
@@ -1259,7 +1270,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                 panes = shell.terminalPanes.takeIf { session.demo == null }, sessions = session.sessions,
                 routed = shell::groupTerminal,
                 resumer = SessionTerminalResumer({ session.sessions.sessions.value }, { session.agentsWiring.state.value.creation },
-                    { session.sessions.machines.value })) }
+                    { session.sessions.machines.value }),
+                machines = session.machines.takeIf { session.demo == null },
+                hostAbilities = session.hostAbilities) }
                 ?: run {
                     entry<TerminalRoute> { UnavailablePage(stringResource(R.string.app_demo_no_terminal), navigator) }
                     entry<persona.core.navigation.TerminalPanesRoute> { UnavailablePage(stringResource(R.string.app_demo_no_terminal), navigator) }

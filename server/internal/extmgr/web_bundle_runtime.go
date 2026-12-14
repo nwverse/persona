@@ -57,16 +57,22 @@ func (h *Manager) webBundleRuntime(w http.ResponseWriter, r *http.Request, op ex
 		return
 	}
 	defer lease.Close()
-	bundle := p.ReviewableWebBundle(r.PathValue("page"))
+	bundle := p.ActiveWebBundle(r.PathValue("page"))
 	if invoke {
 		h.webBundleAction(w, r, request, p, bundle, lease)
+		return
+	}
+	encoded, err := bundle.Payload(use.WebBundleInstance).Encode()
+	if err != nil {
+		writeExtensionResponseError(w, r, http.StatusInternalServerError, "web_bundle_payload_too_large", i18n.Err("extension-source.package_too_big"))
 		return
 	}
 	if err := lease.Check(); err != nil {
 		writeWebBundleError(w, r, err)
 		return
 	}
-	writeJSON(w, bundle.Payload(use.WebBundleInstance))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = w.Write(encoded)
 }
 
 func webBundleStale() error { return &rpc.Error{Code: extwire.CodeWebBundleStale} }
