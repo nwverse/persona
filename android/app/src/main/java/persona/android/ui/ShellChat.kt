@@ -143,6 +143,8 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     fun closeFiles() { pane = null; openedFileMachine = null; openedPath = null; openedLine = null }
     if (editor != null && storedComposer == null) return
     val hostAbilities by session.hostAbilities.collectAsStateWithLifecycle()
+    val translationSettings = wiring?.translationSettings
+    val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
     // ultracode's quota line (#582) reads this chat's hub
     androidx.compose.runtime.CompositionLocalProvider(
         persona.feature.chat.LocalUsageRead provides wiring?.usage,
@@ -215,7 +217,12 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                                 SettingsPageRoute(SettingsPage.StandingAuthorizations)
                         })
                     },
-                    preferHerdrTabName = preferHerdrTabName),
+                    preferHerdrTabName = preferHerdrTabName,
+                    translation = wiring?.translation,
+                    replyTranslationMode = translationPrefs?.replyMode ?: ReplyTranslationMode.Bilingual,
+                    onReplyTranslationModeChange = translationSettings?.let { settings ->
+                        { mode -> settings.update { it.copy(replyMode = mode) } }
+                    }),
                 renderStyle = if (assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
                 composerState = composer, composerService = wiring?.composer,
                 onDraftChanged = editor?.let { it::changed },
@@ -225,13 +232,14 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                 BackHandler { closeFiles() }
                 val targetMachine = openedFileMachine ?: key.machineId
                 val targetCwd = if (openedFileMachine != null && openedFileMachine != key.machineId) "" else cwd.ifBlank { "~" }
+                val targetHome = machines.firstOrNull { it.id == targetMachine }?.home
                 CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
                     SessionFilesScreen(route.copy(machineId = targetMachine, sessionId = key.sessionId), targetCwd, requireNotNull(session.files), ::closeFiles, { path ->
                         composer.value = insertFilePath(composer.value, path, insertionFocused)
                         closeFiles()
                         composer.focusRequest++
                     }, initialPane = pane!!, initialPath = openedPath, initialLine = openedLine,
-                        connection = connectionState)
+                        connection = connectionState, home = targetHome)
                 }
             }
             if (terminal != null && !assistant) CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {

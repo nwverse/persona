@@ -83,6 +83,12 @@ Optional (for each one present, the SDK declares the capability in `runtime.hell
 | `listHistory({since, until, cursor, limit})` | Sessions active in a time window, archived, finished and offline ones too (`caps.history`); returns `{rows, next_cursor, complete}`. See "History" below |
 | `watchChanged(id, watching, {transcript})` | The phone starts / stops watching a session (when a new node connects or the runtime stops, all stop): for runtimes that only follow a session while someone is watching (Paseo subscribes to the timeline per session). A watch is the one sign that someone has the chat open: every App watches a chat it opens, the manager watches only the turn of a message a channel delivered there, and background reads never watch. A runtime whose engine would start a stopped agent just to read it (Paseo loads an agent it let go, relaunching its provider, #8132) reads such a session only while it is watched, and answers other reads from what it already has or refuses them with `RpcError(…, 'not_loaded')` (`items`, `item`) |
 
+The SDK caches send results in memory. A driver that owns pending input can opt into
+`createQueueJournal` in `integrations/runtime-sdk/lib/queue-journal.js` (#17774). Restore before listing the queue,
+save changes before acknowledging them and mark dispatch immediately before the native write. The driver supplies
+private atomic storage, decides which settings can be reused and confirms delivery from native evidence.
+Antigravity uses this helper. Drivers that hand off to a native queue keep that queue as the sole owner.
+
 In `createRuntime`'s options, a runtime that runs several Agents can also pass `launchers: [{name, model, agent, models, auto_accept}]`: besides `launcher`, the new-session form then has these entries, one per provider,
 each with the Agent and models it starts; when they change later, call `rt.launchersChanged(list)`. `auto_accept: true` marks an entry whose Agents ask for approval
 unless a switch is on, which its `start` turns on for `permission_mode: "bypassPermissions"` (Paseo's Auto Accept): the manager starts its own Agents there in
@@ -1387,7 +1393,11 @@ while oversized folded cores (such as the leader core exceeding Agy's declaratio
 weighted budget with both meta-tools kept strictly smaller than every other declared tool (#10756); withheld core tools
 are merged into `persona_tools_search` (and `work_tools_search` / empty-name `persona_call`) responses and rewritten
 from `persona_tool_call` / `persona_call` into direct upstream `tools/call` requests so server-side per-name rules and
-gates keep working without deadlocking (#25770).
+gates keep working without deadlocking (#25770). agy 1.5.26 and later load an ACP server's tools lazily through
+`call_mcp_tool` and refuse a name missing from its `tools/list` ("tool X is not enabled for server persona_<hex>"), so
+for them the proxy passes a folded list through whole, with schema cleaning only and no eager-load hint. The companion
+hands the proxy the version agy reports in its ACP `initialize` reply (`agentInfo.version`) as `PERSONA_AGY_VERSION` on
+the `persona` server's `mcpServers` entry; an older, unknown or unreported version keeps the trim (#31520).
 
 Ordinary local sessions get an ACP identity before their first Persona MCP discovery. A managed prompt requires
 the current ACP worker and a nonempty tool list from its Persona proxy. A preload timeout or failed discovery
@@ -1442,6 +1452,22 @@ Session inventory, watch cursors, item pages and live item pushes read `transcri
 Antigravity Agent and Assistant sessions publish waiting messages in `Session.queued`, using an empty string for a
 photo-only message. Send Now cancels only the active prompt and starts the next queued message when it settles.
 Interrupt cancels the active prompt and clears the queue.
+
+Once Antigravity returns `queued: true`, the companion owns the input (#17774). It flushes a private queue file
+in the conversation's brain directory and replaces it atomically before acknowledging an enqueue or an edit.
+The file is scoped to the runtime, launcher and session prefix. It holds the ordered text, pictures and client IDs.
+It excludes environment variables, context, policies and credentials. A write failure leaves the old queue intact.
+
+After a restart the queue is visible again. Send Now can resume plain inputs in order when their execution
+settings still match. For requests that need fresh context or authorization, including the main Assistant's write
+policy, use Edit to return each input to the composer and resend it with the current settings from the node.
+For several such inputs, take them back and resend them in order, then use Send Now once all are refreshed.
+
+Before writing a queued prompt to ACP, including a steer into a running turn, the companion saves a dispatch
+marker. An unconfirmed dispatch stays visible and blocks resuming the queue. Check the conversation before
+withdrawing it. A matching explicit native user input clears the marker and the payload. When the export lacks
+a client ID, this requires a text-only match at the expected input ordinal, after the saved step and at or after
+dispatch. The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
 
 An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new `CHECKPOINT` (#28400).
 For automatic compaction the node sends `silent_compaction: true`. The companion reports `session.compaction.checkpoint`
@@ -1551,6 +1577,21 @@ The script runs signed out, sends no prompt and spends no tokens. It checks:
 
 It prints one `PASS` / `FAIL` / `TIMEOUT` line (exit 0 / 1 / 2) and removes its copies. Raise `VERIFIED_AGY` in
 the same PR as a passing run on a new agy version.
+
+To see what agy actually sends, run `scripts/test/agy-sandbox/run.sh --mode all` on a Linux machine (#31540). It is a
+troubleshooting tool for a new agy version or an odd behaviour, not part of CI or any merge check. It runs agy
+unmodified (the official release, sha512 checked against its manifest and cached per version, or `--agy-bin`) in
+bwrap, where only `/usr`, a synthetic `/etc` and the run directory are visible, or, where bwrap cannot run (a
+container that refuses mounts), in unshare namespaces, where the host's files stay visible. The network namespace has
+only `lo`. A fake egress answers DNS with 127.0.0.1, terminates TLS with a throwaway CA (agy trusts `SSL_CERT_FILE` and
+`AGY_CA_CERT`) and plays a scripted Gemini model at `GOOGLE_GEMINI_BASE_URL` with a fake API key, so no account is
+used. A fake MCP server offers 10 probe tools; the script calls one of them and ends the turn. Every request is
+recorded with secrets redacted. The verdict says, per probe tool, whether the first model request that declares tools
+declares it with its schema, lists it in the system prompt's `<mcp_servers>` block (eager or lazy) or leaves it out,
+and lists the hosts agy contacted and what the sandbox could see and write. The modes differ in how the tools are
+attached (agy's default, `alwaysLoad`, the `_meta.antigravity` placements) plus `update`, which runs `agy update`
+against the fake release server. What it found for agy 1.5.30 is in `docs/lessons/agents.md` ("What a real agy
+sends, seen without an account or a network").
 
 ### Runtime token usage
 

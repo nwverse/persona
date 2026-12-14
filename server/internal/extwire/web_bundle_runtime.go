@@ -1,5 +1,12 @@
 package extwire
 
+import (
+	"encoding/json"
+	"errors"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
 const webBundleRuntimePath = "/api/v1/extensions/{id}/web-bundles/{page}"
 
 type WebBundlePlace struct {
@@ -21,6 +28,14 @@ type WebBundlePayload struct {
 	Resources WebBundleResources `json:"resources,omitzero"`
 }
 
+func (payload WebBundlePayload) Encode() ([]byte, error) {
+	raw, err := json.Marshal(payload)
+	if len(raw) > WebBundlePayloadBytesMost {
+		return nil, errors.New("web_bundle payload exceeds the encoded size limit")
+	}
+	return raw, err
+}
+
 // WebBundleInstance pins a page and any action confirmation to the grant it opened with.
 type WebBundleInstance struct {
 	WebBundleIntent
@@ -29,14 +44,27 @@ type WebBundleInstance struct {
 	BackendArtifactDigest PageDigest            `json:"backend_artifact_digest,omitempty"`
 }
 
-const WebBundleActionBytesMost = 16 << 10
+const (
+	WebBundlePayloadBytesMost       = wire.WebBundlePayloadBytesMost
+	WebBundleActionBytesMost        = wire.WebBundleActionBytesMost
+	WebBundleQueryRequestBytesMost  = wire.WebBundleQueryRequestBytesMost
+	WebBundleQueryResponseBytesMost = wire.WebBundleQueryResponseBytesMost
+)
 
 type WebBundleActionRequest struct {
 	WebBundleInstance
-	UserGesture bool              `json:"user_gesture"`
-	Confirmed   bool              `json:"confirmed,omitempty"`
-	Payload     map[string]string `json:"payload,omitempty"`
+	UserGesture bool                `json:"user_gesture"`
+	Confirmed   bool                `json:"confirmed,omitempty"`
+	Payload     map[string]string   `json:"payload,omitempty"`
+	Params      wire.WebBundleValue `json:"params,omitempty"`
 }
+
+type WebBundleDataQueryRequest struct {
+	WebBundleInstance
+	Params wire.WebBundleValue `json:"params,omitempty"`
+}
+
+type WebBundleDataQueryResponse = wire.UIQueryResult
 
 // WebBundlePageState is opaque state supplied by the extension for the guest page.
 type WebBundlePageState string
@@ -44,8 +72,9 @@ type WebBundlePageState string
 // WebBundleActionResponse projects data from the existing ui.action result.
 // It carries text for the guest and never opens URLs or pages in Persona.
 type WebBundleActionResponse struct {
-	Toast string             `json:"toast,omitempty"`
-	State WebBundlePageState `json:"state,omitempty"`
+	Toast string              `json:"toast,omitempty"`
+	State WebBundlePageState  `json:"state,omitempty"`
+	Data  wire.WebBundleValue `json:"data,omitempty"`
 }
 
 // WebBundleEventType identifies a Web bundle event sent by the hub.

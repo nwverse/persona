@@ -3,7 +3,7 @@
 // Link a tracking issue with a plan to graduate or remove the trial.
 // Put permanent module switches in General and other lasting preferences in their owning category. Keep irreversible
 // changes, internal debug controls and placeholder demos out of Labs. ConfigurationForm draws each trial's source.
-import { useEffect, useLayoutEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useState } from "react";
 import { t } from "../../i18n";
 import type { ConfigurationDocument, ConfigurationGroup, ConfigurationSource } from "../../lib/configuration/contract";
 import { ConfigurationController } from "../../lib/configuration/controller";
@@ -14,6 +14,7 @@ import { markLabsSeen } from "../../lib/labs-seen-write";
 import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
 import { KB_TOPIC_TREE_ID, kbTopicTreeLabsSource } from "../../lib/labs-kb-topic-tree";
 import { collaborationRolesLabsSource } from "../../lib/labs-collaboration-roles";
+import { coveredByTaskLabsSource } from "../../lib/labs-covered-by-task";
 import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
 import { CODE_PROJECTS_LABS_ID, codeProjectsLabsSource } from "../../lib/labs-code-projects";
 import { SIDEBAR_DERIVED_NAV_ID, sidebarDerivedNavLabsSource } from "../../lib/labs-sidebar-derived-nav";
@@ -160,6 +161,31 @@ function FocusedDirectionsLab({ manager, fresh }: { manager: string; fresh: bool
   );
 }
 
+function TaskTabsPreview({ on }: { on: boolean }) {
+  const notes = t("tasks-core.section_notes");
+  const progress = t("tasks-core.tab_progress");
+  const criteria = t("tasks-core.brief_criteria");
+  return (
+    <div className="mt-2 grid grid-cols-2 gap-2 text-submeta text-ink-2" data-settings-preview="task-detail-tabs" data-preview-value={on ? "on" : "off"}>
+      {[false, true].map((tabs) => (
+        <div key={String(tabs)} aria-current={tabs === on || undefined}
+          className={`flex min-w-0 flex-col gap-1.5 rounded-control bg-surface p-2 ${tabs === on ? "ring-1 ring-accent" : "border border-line"}`}>
+          <strong>{t(tabs ? "settings-labs.graph_preview_after" : "settings-labs.graph_preview_before")}</strong>
+          {tabs ? (
+            <>
+              <span className="rounded-chip border border-line bg-inset p-1">{notes}</span>
+              <span className="flex flex-wrap gap-x-2 text-ink-3"><span className="border-b border-ink text-ink">{t("tasks-core.tab_overview")}</span>{progress}</span>
+              <span>{criteria}</span>
+            </>
+          ) : <><span>{progress}</span><span>{criteria}</span><span>{notes}</span></>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const RoleIconOverridesPanel = lazy(() => import("./RoleIconOverridesPanel"));
+
 function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly LabId[] }) {
   const healthManager = useKnownDefault();
   const card = (id: LabId, source: ConfigurationSource, field: string = id) => (
@@ -179,8 +205,24 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
       {manager ? (
         <>
           {ASSISTANT_LABS.map((id) => card(id, assistantSources[id](manager)))}
+          <div key={`labs:covered-by-task:${manager}`} data-settings-group="covered-by-task-lab" className="mb-6">
+            <ConfigurationForm source={coveredByTaskLabsSource(manager)} tocTitle={labTocTitle} />
+          </div>
           <div key={`labs:focused-directions:${manager}`} className="mb-6">
             <FocusedDirectionsLab manager={manager} fresh={newIds.includes("focused_directions")} />
+          </div>
+          <div data-settings-group="task-detail-tabs-lab" className="mb-6">
+            <ConfigurationForm source={uiLabSource(manager, "task_detail_tabs")} tocTitle={labTocTitle}
+              fieldBadge={newIds.includes("task_detail_tabs") ? { id: "task_detail_tabs", content: <Pill tone="accent">{t("settings-labs.new_badge")}</Pill> } : undefined}
+              fieldExtra={(field, _ctl, state) => <TaskTabsPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />}
+            />
+          </div>
+          <div data-settings-group="rpg-role-icons-lab" className="mb-6">
+            <ConfigurationForm source={uiLabSource(manager, "rpg_role_icons")} tocTitle={labTocTitle}
+              fieldBadge={newIds.includes("rpg_role_icons") ? { id: "rpg_role_icons", content: <Pill tone="accent">{t("settings-labs.new_badge")}</Pill> } : undefined}
+              fieldExtra={(field, _ctl, state) => state.doc?.values[field.id] === true
+                ? <Suspense fallback={null}><RoleIconOverridesPanel /></Suspense> : null}
+            />
           </div>
           <div key={`labs:assistant-visual-answers:${manager}`} className="mb-6">
             <VisualAnswersLab manager={manager} />

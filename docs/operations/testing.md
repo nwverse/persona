@@ -18,7 +18,38 @@ n=0 failed=""; for f in $(find scripts -name 'test_*.py' -not -path '*/node_modu
 
 ## Hosted CI
 
-**No workflow runs automatically for a pull request, branch push, merge queue or schedule.** Before merging a PR, run the relevant
+**Core UI Governance** runs on every PR, independently of full CI. Maintainers can also dispatch
+`.github/workflows/ui-governance.yml` with an open PR number. A depth-two checkout contains the synthetic merge and its
+parents. The job verifies both parents against the PR event. With `blob:none` and non-cone sparse checkout of
+`/scripts/ci/`, it archives the base parent's guards and reads the merge as Git objects. No client or Go build runs.
+The merge hook runs the same gate as part of the full changed ratchets; `pr_watch_verify.py` uses `--ui-only` in
+`semantic_only`. From a trusted checkout containing both commits, reproduce it with:
+
+```sh
+python3 -I -B scripts/ci/changed_ratchets.py --ui-only --base origin/main --head HEAD
+```
+
+The [five incremental checks](../architecture/core-ui-governance.md#incremental-enforcement) cover Web Core
+exemption fingerprints and migrated raw actions; placement parity and hidden defaults across nine device scopes;
+the 495 top-level IDs and Core Web page, Settings category and Labs declarations; Web header mounts and caller
+actions; and Apple, Android and HarmonyOS host controls. Existing debt is not credit for another entry. Register new
+optional entries as `hidden` in each supported scope. Moving from `hidden` to `more` or `pinned`, or from `more` to
+`pinned`, fails even if client and server agree. Preserve protected defaults. For changes to existing entries, keep
+their identities and bindings, and follow the [maintenance steps](../architecture/core-ui-governance.md#maintaining-a-change).
+
+Only the Web header, its placement inputs, local children and action suppliers need Node.js. CI sets
+`PERSONA_UI_FETCH_TYPESCRIPT=1` so the trusted guard downloads just TypeScript at the base `web/package-lock.json`
+version, verifies the tarball's SHA-512 integrity and extracts only the compiler to a temporary directory. It never
+runs npm, lifecycle scripts or candidate code. Locally, the guard uses the trusted checkout's `web/node_modules/typescript`
+and checks its version. If needed, run `npm ci --ignore-scripts` in that trusted `web/` directory or point
+`PERSONA_UI_TYPESCRIPT` at the absolute path of a trusted `lib/typescript.js`. Native-only and unrelated changes
+neither start Node nor download dependencies. Native checks read only affected builders and placement definitions.
+
+Guard edits are named in the log, must preserve the guard files, and trigger parity under the trusted rules. Python edits
+are syntax-checked, not executed. Exit 1 means a violation; exit 2 means verification was impossible. Resolve merge
+conflicts, restore missing tools or inputs, or fix invalid host syntax and retry. Neither result is approval.
+
+Before merging a PR, run the relevant
 commands in `docs/operations/development-workflow.md` ("Build and verify") locally, inspect required screenshots and run `scripts/privacy_check.py`. The `CI required` check is
 not a PR gate. A scheduler explicitly dispatches full CI on the latest `main`; a failure is fixed separately. Local PR verification
 and scheduled post-merge CI are both required operational checks, not substitutes for one another. The independent
@@ -372,6 +403,7 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | --- | --- | --- | --- | --- |
 | Fixed sleeps | `time.Sleep` calls per Go test file under `server/` and `sdk/go/` | `scripts/ci/sleep_baseline.json` | `scripts/ci/sleep_ratchet.py` (guards, check-fast, merge) | `--update` |
 | Web font sizes | hard-coded px font sizes per `web/src` file | `scripts/ci/web_font_baseline.json` | `scripts/ci/web_font_ratchet.py` (guards, merge) | `--update` |
+| Core UI placements | Raw actions in migrated Web hosts, legacy defaults, and inline exemptions in all Web Core production sources | `scripts/ci/ui_placement_baseline.json`, `spec/ui-governance/legacy_exemptions.json` | `scripts/ci/ui_placement_ratchet.py` (guards, merge) | `--update` |
 | Web design tokens | per `web/src` file and kind (token files exempt): hex colors, `rounded-[…]`, `shadow-[…]`, `duration-` / `delay-` / `ease-` / `animate-[…]`, and `sticky` beside `overflow-hidden` in one class list | `scripts/ci/web_token_baseline.json` | `scripts/ci/web_token_ratchet.py` (guards) | `--update` |
 | Web e2e waits | `networkidle` per browser end-to-end script (`scripts/test/*_e2e.py`, `web/e2e/`) | `scripts/ci/web_e2e_wait_baseline.json` | `scripts/ci/web_e2e_wait_ratchet.py` (guards) | `--update` |
 | Prompt language | CJK prompt templates without language handling | `scripts/ci/prompt_language_baseline.json` | `scripts/ci/prompt_language_ratchet.py` (guards) | `--update` |
@@ -678,6 +710,70 @@ binary even when it passes its own `-gcflags`: pass `-ldflags=` on its command l
 `dlv test --build-flags=-ldflags=`, or set `GOFLAGS` to a value without it. An empty `GOFLAGS` does not help when the
 value comes from `go env -w`: Go then reads that one. The PR watcher does not pass the switch on: to keep DWARF there,
 give it a `GOFLAGS` with its own `-gcflags` or `-ldflags` (`-ldflags=`, for example).
+
+## Test steps without go test's vet
+
+`go test` runs a subset of `go vet`'s checks on each package it tests (`-vet` in `go help testflag`). It starts when
+the package has compiled, and the package's tests wait for it. For `internal/assistant` that is on the test build's
+critical path. The runs below also run a full `go vet` over the same packages, and no such run passes unless that vet
+passed. There, `scripts/ci/server-shards.py --vetted` adds `-vet=off` to the `go test` commands of those packages:
+the warm, listing and test runs.
+
+Where it applies:
+
+- `scripts/ci/affected.sh`: the affected Go tests. 'Go vet (affected packages, Linux)' vets the same `packages.txt`
+  beside them, and its failure fails the script. The repo-wide guard packages outside `packages.txt` keep go test's
+  vet.
+- `scripts/ci/server.sh` with every lane (no argument, or `all`): the node, managers and other shards. 'Server vet'
+  (`go vet ./...` in `server/`) runs before them in the same run, and its failure ends the run.
+- `scripts/ci/full.sh`: the same three shards, when the server-build lane is in the same run. That lane runs
+  'Server vet', and its failure fails the run. full.sh tells the shard lanes with `PERSONA_CI_SERVER_VETTED=1`.
+
+Where it does not:
+
+- Each hosted server job (`.github/workflows/server-test.yml`) runs one lane, and only the build lane runs
+  'Server vet'. A `full.sh` run without server-build (`PERSONA_CI_FULL_INCLUDE`, `PERSONA_CI_FULL_EXCLUDE`) is the
+  same.
+- The core-only shards and the steps with a build tag (`persona_core_only`, `persona_without_*`, `build-tags.txt`)
+  compile files their tag selects, which the untagged vet has not read. `--race` keeps it for the same reason: the
+  race tag adds the `race_test.go` files.
+- `scripts/check-fast.sh`, `scripts/test/test-server.sh`, the `sdk/go` and sample extension tests, and every other
+  `go test` in the CI scripts.
+
+Nothing is checked less:
+
+- go test's checks are all in `go vet`'s default set, which runs every analyzer `go tool vet help` lists. With Go
+  1.27, go test runs atomic, bools, buildtag, directive, errorsas, ifaceassert, nilfunc, printf, slog, stdversion,
+  stringintconv and tests (`defaultVetFlags` in `cmd/go/internal/test/test.go`).
+- `go vet` checks each package with its test files, as go test does.
+- The assistant root package's shard tags only leave test files out ("Shard tags for the assistant root package's
+  tests" above). In each tag group, every package of the root's test build compiles some of the files it compiles with
+  no tag, and no other package comes in.
+
+Measured on one machine (32 CPUs) with CI's test flags (`scripts/test/go_trimpath.sh --test`), interleaved, each
+build recompiling only the test builds it names, with their dependencies cached:
+
+- `go test -c` of `./internal/assistant` with no tag, the build `go test ./internal/assistant` makes, four builds each
+  way: wall time 40.0-40.6 s became 36.6-37.0 s (mean 40.4 to 36.8 s, 9% less) and user CPU 200-210 s became
+  182-190 s (mean 204 to 186 s, 9% less). Peak memory stayed at 9.8-10.6 GiB. No go test that passes `-vet=off` here
+  makes this build.
+- The same package with each of its six tag groups' tags, two builds each way per group: the builds those make.
+  A shard that tests this package, and `affected.sh` when it does, builds the six groups one after another while it
+  lists their tests. Each group's mean wall time fell by 0.65-1.3 s (4-6%) and its user CPU by 9-11%. Summed over
+  the six groups, the mean wall time went from 127.70 s to 121.55 s (6.15 s, 5% less) and the mean user CPU from
+  629 s to 568 s (10% less). Peak memory stayed at 4.2-5.8 GiB.
+- One `go test -c` of the 352 other packages under `internal/assistant/` that have tests, three builds with vet and
+  four without: user CPU 683-692 s became 636-660 s (mean 688 to 646 s, 6% less). Wall time 29.5-32.2 s became
+  27.4-30.0 s; the two ranges overlap. A fourth build with vet, the first of the series (37.7 s, 813 s user), is left
+  out.
+
+To keep go test's vet, set `PERSONA_GO_TEST_VET=1` (any value but empty or `0`):
+
+```sh
+PERSONA_GO_TEST_VET=1 bash scripts/ci/affected.sh
+PERSONA_GO_TEST_VET=1 bash scripts/ci/server.sh
+PERSONA_GO_TEST_VET=1 bash scripts/ci/full.sh
+```
 
 ## Heavy build slots
 
@@ -1473,7 +1569,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   Run both styles in actual light/dark; `TEST_RUNNER_PERSONA_SHOTS=<directory>` saves images, `TEST_RUNNER_PERSONA_FILE_LINK_APPEARANCE` only names them.
 - Video preview: synthesize 120-second >2 MiB H.264/AAC MP4 (e.g. `ffmpeg -f lavfi -i testsrc2=size=640x360:rate=30 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 120 -c:v libx264 -b:v 3M -g 30 -pix_fmt yuv420p -c:a aac -movflags +faststart /tmp/preview.mp4`); `ffmpeg -i /tmp/preview.mp4 -c copy /tmp/preview-tail.mp4` creates tail-index version. `MOCK_FILES=1 MOCK_VIDEO_FILE=/tmp/preview.mp4`, optionally `MOCK_VIDEO_DELAY=0.01` per 32 KiB network chunk. `GET /mock/video-reads` reports Range starts/ends, bytes sent, active/cancelled; `?reset=1` clears. Mock correctly returns 206, Content-Range, ETag, If-Match 412, never counts a full response as Range success.
   `VideoFileUITests` checks chat-file open/close/reopen in same process; `TEST_RUNNER_PERSONA_VIDEO_HUB` dedicated mock. Switch actual `xcrun simctl ui <udid> appearance light|dark`; both styles × both appearances, inspect screenshots; `TEST_RUNNER_PERSONA_VIDEO_APPEARANCE` only names them. `TEST_RUNNER_PERSONA_VIDEO_FIXTURE=/tmp/preview.mp4` enables `VideoFileTests/nativeVideoPlaysSeeksAndCleansUp`: starts without full download, seeks to 90 seconds/resumes, reads only needed later ranges, cleans temporary cache; repeat tail-index version. `ffprobe -select_streams v:0 -show_packets -show_entries packet=pts_time,pos,flags -of json` finds 90-second keyframe `pos`; pass `TEST_RUNNER_PERSONA_VIDEO_SEEK_BYTE` to verify exact byte coverage. Without fixture integration test skips, not passes. `VideoFileResourceTests` covers direct middle/tail reads, chunk reuse, boundaries, version/length errors, cancellation cleanup; `VideoFileHTTPTests` covers auth/Range, ignored ranges, short chunks, old node errors; adding `TEST_RUNNER_PERSONA_VIDEO_HUB` runs real HTTP middle/tail/412 regressions. node/hub `TestDownload*` verifies bounded large-file reads, Range, old nodes, invalid ranges, changed files, cancellation.
-- Sending video (#981, docs/protocol/protocol.md ("Sending video")): AVAssetWriter synthesizes a 6-second H.264 MOV (no ffmpeg required, gradient with sweeping bar, no real video); `xcrun simctl addmedia <udid> <file>` adds to Photos.
+- Sending video (#981, docs/protocol/protocol.md ("Sending videos")): AVAssetWriter synthesizes a 6-second H.264 MOV (no ffmpeg required, gradient with sweeping bar, no real video); `xcrun simctl addmedia <udid> <file>` adds to Photos.
   Give another to `MOCK_SENT_VIDEO=<file>` (chat card sent by "another device", file only on computer); uploaded videos are stored by mock and downloadable.
   `VideoSendTests` uses real PHPicker: pick video in Agent and new assistant chats, inspect upload progress/card, check `<persona-file>` in `/mock/sent`, open system player from card;
   another test opens computer-only card, downloading first. `TEST_RUNNER_PERSONA_VIDEO_SEND_HUB`, style via `TEST_RUNNER_PERSONA_UI_STYLE=beautiful`,
@@ -1493,7 +1589,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
 - Terminal disconnect: `MOCK_SCREEN_FAIL_AFTER=3:14` returns 503 after 3 seconds of terminal reads, recovers 14 seconds later;
   `-openSession macbook/a1f3c2d4-0000-4000-8000-000000000001 -openPane terminal`; red "Last updated N seconds ago · Retry" should appear, then disappear on recovery.
   Timing starts at first request, not mock startup; if old App polls during build, start App before mock.
-- Gap healing (`docs/protocol/protocol.md` ("Item continuity")): `MOCK_GAP=1`, uninstall/reinstall App, `-openSession macbook/a1f3c2d4-0000-4000-8000-000000000001`.
+- Gap healing (`docs/protocol/protocol.md` ("Continuity of items")): `MOCK_GAP=1`, uninstall/reinstall App, `-openSession macbook/a1f3c2d4-0000-4000-8000-000000000001`.
   Starts with 8 rows; writes 6 more after 2 seconds but pushes only last 2 (`from_seq` 12); log should show `items after_seq=8` about 1.5 seconds later,
   work shows "Tool 5". Use timeout-bounded waits, not success-only `until grep`.
 - Hand-off write-back card (#5932): `MOCK_TASKS=1 MOCK_HANDOFF_CARD=1` puts an item handed to the main conversation, with that conversation's reply suggestion, into the Inbox and its write-back card into the main conversation's feed, so the chat draws the card and "Wrap up: 示例客户" over the composer; confirming the card files the item as replied. `MOCK_HANDOFF_CARD=sent` starts with the reply sent.
@@ -1801,7 +1897,7 @@ The iPad's floating keyboard (#2565): the same mock, `-only-testing:PersonaUITes
 of the screen docks it; the keyboard stays floating for later runs, so the test docks it again however it ends. If a run was
 killed half way, the next one docks it first.
 
-输入框展开（#5685）：同一隔离 mock，运行 `ComposerExpandTests` 和 `ComposerGrowthTests`。所有 `xcodebuild` 前加 `~/.local/bin/xcode-slot`，用 `-parallel-testing-enabled NO`，小屏和大屏依次验证，不同时启动两台模拟器。`testAdaptiveThresholdAndFourStates` 在实际输入中寻找阈值，验证未达阈值无按钮、到阈值右上角按钮、停止长高、展开 / 收起不改文字、光标恢复、删除后按钮消失。`TEST_RUNNER_PERSONA_UI_LANGUAGE=zh-Hans|en|ja` 验证两种按钮的无障碍标签；`TEST_RUNNER_PERSONA_EXPECTED_LINES=<行数>` 可断言指定设备的实际阈值。用 `xcrun xcresulttool export attachments --path <结果.xcresult> --output-path <截图目录>` 导出 `01-below-threshold`、`02-at-threshold`、`03-expanded`、`04-collapsed` 四张附件，再人工检查。深浅色由 `simctl ui <udid> appearance light|dark` 切换。键盘截图使用 `sim-boot.sh --profile stock`；每台跑完就 shutdown，任务结束删除自建模拟器。真实横屏用支持横屏的 iPad；当前 iPhone 的 `Info.plist` 只允许竖屏，不能把设置了 `PERSONA_ORIENTATION=landscape` 当作已经旋转。测试会断言 App 窗口宽度大于高度。部分运行时的 `app.screenshot()` 在旋转后会出现错向 / 黑边，功能测试通过不等于截图可用，不用这种截图做视觉验收。
+Composer expansion (the previous tracker's #5685): against the same isolated mock, run `ComposerExpandTests` and `ComposerGrowthTests`. Prefix every `xcodebuild` with `~/.local/bin/xcode-slot`, use `-parallel-testing-enabled NO`, and verify small and large screens in turn; do not start two simulators at once. `testAdaptiveThresholdAndFourStates` finds the threshold in real input and verifies that below the threshold there is no button, at the threshold the top-right button appears, growth stops, expanding and collapsing does not change the text, the cursor is restored, and the button disappears after deletion. `TEST_RUNNER_PERSONA_UI_LANGUAGE=zh-Hans|en|ja` checks the accessibility labels of the two buttons; `TEST_RUNNER_PERSONA_EXPECTED_LINES=<line count>` can assert the actual threshold for a given device. Export the four attachments `01-below-threshold`, `02-at-threshold`, `03-expanded` and `04-collapsed` with `xcrun xcresulttool export attachments --path <result.xcresult> --output-path <screenshot directory>`, then inspect them by hand. Switch light and dark with `simctl ui <udid> appearance light|dark`. Keyboard screenshots use `sim-boot.sh --profile stock`; shut each simulator down when its run finishes and delete the self-created simulators when the task ends. For real landscape use an iPad that supports landscape; the current iPhone `Info.plist` allows portrait only, so setting `PERSONA_ORIENTATION=landscape` must not be treated as the device having rotated. The test asserts the App window is wider than tall. On some simulator runtimes `app.screenshot()` after rotation comes out misoriented or with black bars; a passing functional test does not mean the screenshot is usable, so do not use such screenshots for visual acceptance.
 
 Notification buttons (`NotificationActionTests`) use mock, not real hub:
 `PORT=18791 python3 scripts/mock/mock_hub.py &`, `TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:18791 xcodebuild test … -only-testing:PersonaUITests/NotificationActionTests`.
@@ -2215,7 +2311,7 @@ TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port> TEST_RUNNER_PERSONA_SHOTS=<
 - Covered: the Today section's switch mirroring the watch and today's day listed once, paused by a call, the consent sheet before the first start (Not Now, the switch asking first, Agree), Erase Last 10 Minutes reaching the hub as an erased gap, the recap ready (a time chip opening the transcript at its line), being written and failed with Retry, the largest text size, a page without all-day recording unchanged, and a hub without the flag. Screenshots go to `TEST_RUNNER_PERSONA_SHOTS` as `allday-<appearance>-<name>.png`; run once per appearance (switch it with `simctl ui`).
 - The watch's side has no UI test: screenshot it with the watch arguments in the End-to-end table's Watch row. `RecordingDayStreamTests` (unit tests) runs the watch-to-phone stream in process.
 
-## SSH tunnels (`apple/Packages/PersonaSSH`, [network.md](network.md#经-ssh-隧道连-hub直连不通时的后备))
+## SSH tunnels (`apple/Packages/PersonaSSH`, [network.md](network.md#connecting-to-hub-through-ssh-fallback-when-direct-access-fails))
 
 **Package tests** (real sshd + mock hub, no root, no local SSH-config changes):
 
@@ -2597,20 +2693,22 @@ hosting controller for compatible desktop composers (`LayoutIsland`, `DesignSyst
 iOS shell and regular-width card inputs retain their original tree: single-line→key-bar card, separate hosting controller makes long-text accessibility snapshots hang, so this isolation optimization does not apply.
 `ComposerGrowTests` verifies multiline growth, above keyboard, shrink to one line, compact and regular-width iOS navigation.
 
-### 全页面性能 UI 测试（#5730）
+<a id="全页面性能-ui-测试5730"></a>
 
-`./scripts/app/perf-test.sh [launch|agents|assistant|composer|inbox|settings|machines|sidebar …]` 用优化 Debug 构建、各套件独立 mock 和共享模拟器锁运行。指定已有的专用模拟器 `PERF_SIM`，`PERF_ONLY=PerfMachinesTests/testMachineDetailScroll` 可只运行一项；`PERF_SKIP_BUILD=1` 只在确认 DerivedData 与当前源码一致时使用。编译和执行均经过 `xcode-slot`，输出目录已存在时拒绝覆盖。
+### Performance UI tests for every page (the previous tracker's #5730)
 
-| 测试文件（`apple/PersonaUITests/`） | 入口及主要跳转 |
+`./scripts/app/perf-test.sh [launch|agents|assistant|composer|inbox|settings|machines|sidebar …]` runs with an optimized Debug build, an independent mock per suite and a shared simulator lock. Point `PERF_SIM` at an existing dedicated simulator; `PERF_ONLY=PerfMachinesTests/testMachineDetailScroll` runs a single case; use `PERF_SKIP_BUILD=1` only after confirming DerivedData matches the current source. Both compilation and execution go through `xcode-slot`; the script refuses to overwrite an existing output directory.
+
+| Test file (`apple/PersonaUITests/`) | Entry points and main navigation |
 | --- | --- |
 | `PerfLaunchTests.swift` | Fresh-state cold and restored-snapshot warm process launches to the first frame; large Agents / Assistant / history mock, no frame probe |
-| `PerfAgentsTests.swift` | Agents 列表、筛选、开对话、长历史/图片/输入、工作详情、子 Agent 往返、提问卡后滚动、终端、文件/代码、图片翻页、链接卡片 |
-| `PerfAssistantTests.swift` | 主对话滚动/流式/输入/推送、侧栏、切会话/归档、tab 往返、任务坞、欢迎页、助手资料/定时任务、知识库、待办 |
-| `PerfInboxTests.swift` | 收件箱滚动/搜索/推送、飞书与邮件详情往返、群聊/话题/线程/消息页 |
-| `PerfSettingsTests.swift` | 设置滚动及 push/pop、扩展/市场/详情/搜索、定时任务及运行记录 |
-| `PerfMachinesTests.swift` | 机器网格、详情 push/pop、完整历史滚动、选点/范围切换、两页前台推送和指标轮询 |
+| `PerfAgentsTests.swift` | Agents list, filters, opening a conversation, long history/images/input, Work-line detail, sub-Agent round trips, scrolling after a question card, terminal, files/code, image paging, link cards |
+| `PerfAssistantTests.swift` | Main conversation scroll/streaming/input/idle under live pushes, sidebar, switching/archiving conversations, tab round trips, task dock, welcome page, assistant profile/scheduled tasks, knowledge base, to-dos |
+| `PerfInboxTests.swift` | Inbox scroll/search/idle under live pushes, Lark and mail detail round trips, group chat/topic/thread/message pages |
+| `PerfSettingsTests.swift` | Settings scroll and push/pop, extensions/market/details/search, scheduled tasks and run history |
+| `PerfMachinesTests.swift` | Machines grid, detail push/pop, full-history scroll, point scrubbing and range switching, idle under live pushes on both pages and metric polling |
 
-`PerfTestCase.swift` 统一 `launchPinned()`、配对、模拟器系统提示处理、原始 frame 附件及各测量入口。需要 mock 的性能测试在普通 UI 测试中跳过；跳过不算测量成功。当前清单覆盖本轮盘点的主要场景，不等于 App 的每个设置叶子页都已有独立性能测量。
+`PerfTestCase.swift` centralizes `launchPinned()`, pairing, handling simulator system prompts, raw frame attachments and the measurement entry points. Performance tests that need a mock are skipped in ordinary UI test runs; a skip does not count as a successful measurement. The current list covers the main scenarios in this review pass and does not mean every Settings leaf page of the App already has its own performance measurement.
 
 The `launch` lane uses `XCTApplicationLaunchMetric(waitUntilResponsive: false)` and never passes `-showFrameProbe`. Cold
 resets the pairing and deletes the development snapshot before every launch; the lane installs the built app after boot,
@@ -2629,10 +2727,10 @@ Every frame-probe measured run also has `main_thread_blocks`: the DEBUG watchdog
 main-thread stacks (#4264). `PerfAssistantTests/testWelcomePageIdle` fails when this count is not zero; the other scenarios
 attach the evidence without enforcing the 100 ms budget. A missing report fails that assertion rather than passing as no blocks.
 
-机器和收件箱的 `measureVerifiedGlide()` 在 App 内固定持有一个真正可滚动的 UIKit 列表，避免 XCUITest 元素位置查询随树变化漂移；一轮显式 warm-up 加 N 轮正式样本，并验证样本归属、帧数、时长和实际位移。其他手势、输入和跳转入口仍是诊断测量：XCUITest 查询/手势开销混在窗口内，报告标成 `legacy_unverified`，不能作纯 App 的 60 FPS 证据。
+The machines and Inbox `measureVerifiedGlide()` pins a genuinely scrollable UIKit list inside the App to keep XCUITest element-position queries from drifting as the tree changes; it runs one explicit warm-up round plus N formal sample rounds and verifies sample attribution, frame count, duration and actual displacement. Other gesture, input and navigation entry points remain diagnostic measurements: XCUITest query/gesture overhead is mixed into the window, so the report labels them `legacy_unverified` and they cannot serve as evidence of pure-App 60 FPS.
 In a chat the glide tells the list a finger is on it (`PagePerf.touch`, as `-showPagePerf` does), so the chat stops following its newest end and the list really moves (`PerfLongInputTests`, #5676).
 
-`scripts/app/perf_report.py` 优先导出 xcresult 原始 frame 附件，保存各轮与来源；缺样、失败、工具错误不写成通过。FPS 是 CADisplayLink 回调 cadence，不是 GPU 呈现帧率；hitch 是自定义迟到时间，run-loop busy 不是 CPU 时间。看最低 cadence、最差 hitch 和最长帧，不能只看中位数。`--final-acceptance` 只检查样本完整性，不证明稳定 60 FPS。回归测试：`python3 scripts/app/test_perf_report.py`。
+`scripts/app/perf_report.py` prefers the raw frame attachments exported from the xcresult (log summaries are only a fallback) and keeps each round and its source; missing samples, failures and tool errors are not written as passes. FPS is the CADisplayLink callback cadence, not the GPU presentation frame rate; hitch is a custom lateness measure, and run-loop busy is not CPU time. Look at the lowest cadence, the worst hitch and the longest frame, not only the median. `--final-acceptance` only checks sample completeness and does not prove stable 60 FPS. Regression test: `python3 scripts/app/test_perf_report.py`.
 
 Launch entries use their XCTest metric instead of `frames.json`: the report retains the raw values and units and adds median,
 minimum / maximum and spread in milliseconds for cold and warm tests. Missing, invalid or incomplete launch measurements fail
