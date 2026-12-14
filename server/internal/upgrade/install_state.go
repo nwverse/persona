@@ -451,9 +451,24 @@ func (s InstallState) withAttempt(id AttemptID, fn func(installRecord) error) er
 	return fn(r)
 }
 
+// Record only the failed operation alongside the recovery material. Receipt
+// history stays in PostgreSQL, and SQL errors can contain private row data.
+func (s InstallState) recordCutoverFailure(id AttemptID, operation string) error {
+	return s.withAttempt(id, func(r installRecord) error {
+		if r.Phase != mayCommit && r.Phase != commitUnknown {
+			return ErrInstallTransition
+		}
+		return s.saveDiagnostic(r, commitUnknown, commitUnknown+": "+operation)
+	})
+}
+
 func (s InstallState) savePhase(r installRecord, next string) error {
+	return s.saveDiagnostic(r, next, recoveryReason(next))
+}
+
+func (s InstallState) saveDiagnostic(r installRecord, next, reason string) error {
 	r.Phase = next
-	r.Reason = recoveryReason(next)
+	r.Reason = reason
 	r.NextSteps = nil
 	if r.Reason != "" {
 		r.NextSteps = []string{
