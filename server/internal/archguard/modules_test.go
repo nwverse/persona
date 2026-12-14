@@ -145,32 +145,32 @@ func TestStandardExtensionImports(t *testing.T) {
 	}
 }
 
-// TestStandardExtensionsArePortable checks transitive dependencies, including
-// tests, from each independently buildable module's own dependency graph.
-// TestStandardExtensionImports also covers files excluded on this platform.
+// A nested Go module is outside the server's ./... pattern. Check its full
+// test dependency graph offline as well as the direct imports in every build.
 func TestStandardExtensionsArePortable(t *testing.T) {
-	mods, err := filepath.Glob("../../extensions/*/go.mod")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(mods) == 0 {
-		t.Fatal("no standalone extension modules found")
+	mods, err := filepath.Glob(filepath.Join("..", "..", "extensions", "*", "go.mod"))
+	if err != nil || len(mods) == 0 {
+		t.Fatalf("find standalone standard extensions: %v, %v", mods, err)
 	}
 	for _, mod := range mods {
 		dir := filepath.Dir(mod)
 		t.Run(filepath.Base(dir), func(t *testing.T) {
-			cmd := exec.Command("go", "list", "-deps", "-test", "./...")
-			cmd.Dir = dir
-			cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("offline dependency check: %v\n%s", err, out)
-			}
-			for _, dep := range strings.Fields(string(out)) {
-				if under(dep, modulePath+"internal") {
-					t.Errorf("standalone extension depends on %s", dep)
+			run := func(args ...string) string {
+				t.Helper()
+				cmd := exec.CommandContext(t.Context(), "go", args...)
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
 				}
+				return string(out)
 			}
+			deps := run("list", "-mod=readonly", "-deps", "-test", "./...")
+			if strings.Contains(deps, modulePath+"internal/") {
+				t.Fatal("standalone extension depends on a private server package")
+			}
+			run("test", "-mod=readonly", "-count=1", "./...")
 		})
 	}
 }
