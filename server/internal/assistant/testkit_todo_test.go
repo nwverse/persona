@@ -26,6 +26,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -47,6 +48,13 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/workspaceboard"
 )
+
+const (
+	askTodoKeep   = askround.Keep
+	askTodoPrefix = askround.Prefix
+)
+
+var askClaimHold = askround.ClaimHold
 
 // testSpaceKindOwner is the extension the hub says contributes the space kind (extmgr/track_kinds.go).
 const testSpaceKindOwner = "space-conversations"
@@ -4130,7 +4138,8 @@ func spaceSupervised(s *Service, space, lead string) {
 	s.trackReg.mu.Lock()
 	defer s.trackReg.mu.Unlock()
 	s.trackReg.list, s.trackReg.at = append(s.builtinTracks(), trackEntry{Slug: space, Config: assistantwire.TrackKindConfig{
-		Supervision: "leaders"}, Supervisor: lead}), time.Now()
+		Supervision: "none"}, Supervisor: lead}), time.Now()
+	s.directions.seats.Invalidate()
 }
 
 // briefingOn gives s one daily routine with facts on (enabled as given), due within the hour: what a held decision
