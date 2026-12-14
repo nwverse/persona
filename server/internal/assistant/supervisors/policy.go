@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Space names a jurisdiction. Its zero value is the main space.
+// Space names a jurisdiction. The zero Space is the main space.
 type Space struct{ space string }
 
 func ParseSpace(raw string) (out outcome.Of[Space, Fail]) {
@@ -16,7 +16,7 @@ func ParseSpace(raw string) (out outcome.Of[Space, Fail]) {
 	return out.Ok(Space{space: raw})
 }
 
-// Role is a participant's authority. Zero grants no rights.
+// Role is a participant's authority. The zero Role is unauthorized.
 type Role struct{ role uint8 }
 
 func RoleMain() Role       { return Role{role: 1} }
@@ -51,7 +51,7 @@ func ValidateAssign(candidate Seat, role Role, home, requested Space) (out outco
 	return out.Ok(candidate)
 }
 
-// Target's zero value is unclaimed work in the main space.
+// The zero Target is unclaimed work in the main space.
 type Target struct {
 	space              Space
 	origin, supervisor ConversationID
@@ -81,7 +81,7 @@ func (role Role) CanGovern(self ConversationID, jurisdiction Space, t Target) bo
 	return false
 }
 
-// Chain is visited nearest first. A missing hop is skipped.
+// Chain is visited nearest first. The zero Chain is empty.
 type Chain struct{ self, lead, main ConversationID }
 type ChainVisitor interface{ VisitConversationID(id ConversationID) }
 

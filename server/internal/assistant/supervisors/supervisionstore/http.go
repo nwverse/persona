@@ -1,4 +1,4 @@
-package supervisorsadapt
+package supervisionstore
 
 import (
 	"context"

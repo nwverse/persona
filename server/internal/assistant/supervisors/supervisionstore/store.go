@@ -1,11 +1,10 @@
-package supervisorsadapt
+package supervisionstore
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisorsadapt"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -34,20 +33,8 @@ func Open(store any, main, background string, restricted func(context.Context, s
 	return Directory{repo, main, background, restricted}
 }
 
-type View struct {
-	ID        string          `json:"id"`
-	Scope     string          `json:"scope"`
-	Space     string          `json:"space_slug,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	MachineID string          `json:"machine_id,omitempty"`
-	Outside   json.RawMessage `json:"outside,omitempty"`
-	Projects  json.RawMessage `json:"projects,omitempty"`
-	Notes     string          `json:"notes,omitempty"`
-	CreatedAt time.Time       `json:"at"`
-}
-
-func (d Directory) lookup(ctx context.Context, where, arg string) (View, bool) {
-	var v View
+func (d Directory) lookup(ctx context.Context, where, arg string) (supervisorsadapt.Record, bool) {
+	var v supervisorsadapt.Record
 	if d.repo == nil || arg == "" {
 		return v, false
 	}
@@ -57,14 +44,14 @@ func (d Directory) lookup(ctx context.Context, where, arg string) (View, bool) {
 	})
 	return v, err == nil
 }
-func (d Directory) ActiveSupervisor(ctx context.Context, id string) (View, bool) {
+func (d Directory) ActiveSupervisor(ctx context.Context, id string) (supervisorsadapt.Record, bool) {
 	return d.lookup(ctx, "conversation_id=$1", id)
 }
-func (d Directory) SpaceSupervisorOf(ctx context.Context, slug string) (View, bool) {
+func (d Directory) SpaceSupervisorOf(ctx context.Context, slug string) (supervisorsadapt.Record, bool) {
 	return d.lookup(ctx, "scope='space' AND space_slug=$1", slug)
 }
-func (d Directory) Spaces(ctx context.Context) ([]View, error) {
-	out := []View{}
+func (d Directory) Spaces(ctx context.Context) ([]supervisorsadapt.Record, error) {
+	out := []supervisorsadapt.Record{}
 	if d.repo == nil {
 		return out, nil
 	}
@@ -76,7 +63,7 @@ func (d Directory) Spaces(ctx context.Context) ([]View, error) {
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var v View
+			var v supervisorsadapt.Record
 			if err := rows.Scan(&v.ID, &v.Scope, &v.Space, &v.Name, &v.CreatedAt); err != nil {
 				return err
 			}
@@ -91,9 +78,9 @@ func conversation(raw string) s.ConversationID {
 	id, _ := outcome.Unpack(s.ParseConversationID(raw))
 	return id
 }
-func (d Directory) role(id string, v View) s.Role {
+func (d Directory) role(id string, v supervisorsadapt.Record) s.Role {
 	var active opt.Option[s.Seat]
-	if seat, f := outcome.Unpack(Restore(Record{ID: v.ID, Scope: v.Scope})); f == nil {
+	if seat, f := outcome.Unpack(supervisorsadapt.Restore(supervisorsadapt.Record{ID: v.ID, Scope: v.Scope})); f == nil {
 		active = opt.Some(seat)
 	}
 	return s.RoleOf(conversation(id), conversation(d.main), conversation(d.background), active)
@@ -112,30 +99,33 @@ func (d Directory) SupervisionRoleOf(ctx context.Context, id string) supervision
 	}
 }
 
-type path []string
-
-func (p *path) VisitConversationID(id s.ConversationID) { *p = append(*p, id.Wire()) }
 func (d Directory) SupervisionChainAbove(ctx context.Context, id, slug string) []string {
 	v, _ := d.ActiveSupervisor(ctx, id)
 	lead, _ := d.SpaceSupervisorOf(ctx, slug)
-	var p path
-	s.EscalationChain(d.role(id, v), conversation(id), conversation(lead.ID), conversation(d.main)).Accept(&p)
+	var p []string
+	chain := s.EscalationChain(d.role(id, v), conversation(id), conversation(lead.ID), conversation(d.main))
+	for _, hop := range supervisorsadapt.StoreChain(chain) {
+		p = append(p, hop.ID)
+	}
 	return p
 }
 
 type Target struct {
-	Space, Origin, Supervisor string
-	PrivacyBlocked            bool
+	space, origin, supervisor string
+	privacyBlocked            bool
 }
 
+func NewTarget(space, origin, supervisor string, privacyBlocked bool) Target {
+	return Target{space, origin, supervisor, privacyBlocked}
+}
 func (d Directory) CanGovern(ctx context.Context, id string, t Target) bool {
-	if t.PrivacyBlocked {
+	if t.privacyBlocked {
 		return false
 	}
 	v, _ := d.ActiveSupervisor(ctx, id)
 	home, f := outcome.Unpack(s.ParseSpace(v.Space))
-	space, g := outcome.Unpack(s.ParseSpace(t.Space))
-	return f == nil && g == nil && d.role(id, v).CanGovern(conversation(id), home, s.NewTarget(space, conversation(t.Origin), conversation(t.Supervisor)))
+	space, g := outcome.Unpack(s.ParseSpace(t.space))
+	return f == nil && g == nil && d.role(id, v).CanGovern(conversation(id), home, s.NewTarget(space, conversation(t.origin), conversation(t.supervisor)))
 }
 
 var ErrAssignment = i18n.Err("assistant-supervisors.invalid")
@@ -151,7 +141,7 @@ func (d Directory) validate(ctx context.Context, slug, id string) error {
 	if err != nil {
 		return err
 	}
-	seat, f := outcome.Unpack(Restore(Record{ID: id, Scope: "space"}))
+	seat, f := outcome.Unpack(supervisorsadapt.Restore(supervisorsadapt.Record{ID: id, Scope: "space"}))
 	requested, g := outcome.Unpack(s.ParseSpace(slug))
 	if f != nil || g != nil {
 		return ErrAssignment
@@ -162,7 +152,7 @@ func (d Directory) validate(ctx context.Context, slug, id string) error {
 			continue
 		}
 		home, h := outcome.Unpack(s.ParseSpace(r.Space))
-		if r.Deleted || r.Archived || h != nil || !s.ValidateAssign(seat, d.role(id, View{}), home, requested).IsOk() {
+		if r.Deleted || r.Archived || h != nil || !s.ValidateAssign(seat, d.role(id, supervisorsadapt.Record{}), home, requested).IsOk() {
 			return ErrAssignment
 		}
 		found = true

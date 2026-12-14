@@ -3,8 +3,8 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"maps"
 	"net/http"
 	"slices"
@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -594,14 +593,7 @@ func directionLeaderView(id string, d *direction, title string, pnames map[strin
 // told of (installed after they were made); the events keep it up to date from then on.
 func (s *Service) directionRoutes() {
 	s.handle("GET /api/v1/assistant/leaders", func(w http.ResponseWriter, r *http.Request) {
-		list, err := s.directionList(r.Context())
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		raw, _ := json.Marshal(map[string]any{"leaders": list})
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_, _ = w.Write(raw)
+		supervisionstore.Leaders(s.supervisors(r.Context()), w, r, s.directionList)
 	})
 }
 

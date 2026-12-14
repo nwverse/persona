@@ -1,4 +1,4 @@
-package supervisorsadapt_test
+package supervisionstore_test
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
-	a "github.com/nwverse/persona/server/internal/assistant/supervisors/supervisorsadapt"
+	a "github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"

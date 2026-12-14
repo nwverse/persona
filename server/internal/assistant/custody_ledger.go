@@ -2,15 +2,18 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisorsadapt"
 	"maps"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
-	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // Custody: who answers for a dispatched agent (package custody). Every launch path records the party that started an
@@ -269,13 +272,41 @@ func (s *Service) spaceLeadAbove(ctx context.Context, self string) string {
 	return ""
 }
 
-// spaceSupervisor is the conversation space's configuration names as its supervisor (spaceprofile), "" for none.
+func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
+	cfg := s.settings(ctx)
+	return supervisionstore.Open(s.store(), cfg.Main, cfg.BackgroundSupervisor, func(ctx context.Context, id string) bool {
+		origin, guest := s.conversationAgyRestriction(ctx, id)
+		return guest || origin == OriginInbox
+	})
+}
+func (s *Service) migrateSupervisors(ctx context.Context) {
+	s.supervisors(ctx).Migrate(ctx, func(slug string, err error) {
+		s.logf("space supervisor migration %q: %v", slug, err)
+		if main := s.settings(ctx).Main; main != "" && err == supervisionstore.ErrAssignment {
+			s.relayOrQueue(ctx, main, relayMsg{From: "supervisors", FromTitle: "Persona", Tool: taskEndTool, Text: i18n.T(s.lang(ctx), "assistant-supervisors.warning", i18n.Args{"space": slug}), At: time.Now().UTC()})
+		}
+	})
+	s.tracksChanged()
+}
+func (s *Service) supervisionRoleOf(ctx context.Context, id string) supervisionrole.Role {
+	return s.supervisors(ctx).SupervisionRoleOf(ctx, id)
+}
+func (s *Service) activeSupervisor(ctx context.Context, id string) (supervisorsadapt.Record, bool) {
+	return s.supervisors(ctx).ActiveSupervisor(ctx, id)
+}
+func (s *Service) spaceSupervisorOf(ctx context.Context, slug string) (supervisorsadapt.Record, bool) {
+	return s.supervisors(ctx).SpaceSupervisorOf(ctx, slug)
+}
+func (s *Service) supervisionChainAbove(ctx context.Context, id string) []string {
+	space, _ := s.conversationSpace(ctx, id)
+	return s.supervisors(ctx).SupervisionChainAbove(ctx, id, space)
+}
+func (s *Service) canGovern(ctx context.Context, id string, t supervisionstore.Target) bool {
+	return s.supervisors(ctx).CanGovern(ctx, id, t)
+}
 func (s *Service) spaceSupervisor(ctx context.Context, space string) string {
-	e, ok := s.trackEntryOf(ctx, space)
-	if !ok {
-		return ""
-	}
-	return spaceprofileadapt.ReadSupervision(e.Config.Supervision, string(e.Override)).Supervisor
+	v, _ := s.spaceSupervisorOf(ctx, space)
+	return v.ID
 }
 
 // custodyLevels is the chain of the agent machine/session as rows, nearest first; nil when no record names it.

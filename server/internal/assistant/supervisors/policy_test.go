@@ -41,11 +41,14 @@ func TestSupervisorPolicy(t *testing.T) {
 	if s.ValidateAssign(seat, s.RoleSide(), beta, alpha).IsOk() || s.RoleLeader().CanGovern(lead, alpha, s.NewTarget(beta, lead, lead)) {
 		t.Fatal("cross-space authority")
 	}
-	if !s.RoleSide().CanGovern(side, alpha, s.NewTarget(alpha, side, lead)) || !s.RoleLeader().CanGovern(lead, s.Space{}, s.Target{}) {
+	var home s.Space
+	var work s.Target
+	var absent s.ConversationID
+	if !s.RoleSide().CanGovern(side, alpha, s.NewTarget(alpha, side, lead)) || !s.RoleLeader().CanGovern(lead, home, work) {
 		t.Fatal("owned or adoptable work")
 	}
 	var got hops
-	s.EscalationChain(s.RoleSide(), side, s.ConversationID{}, main).Accept(&got)
+	s.EscalationChain(s.RoleSide(), side, absent, main).Accept(&got)
 	if !slices.Equal(got, []string{"side-1", "main-1"}) {
 		t.Fatal(got)
 	}

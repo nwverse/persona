@@ -1,15 +1,24 @@
 package supervisorsadapt
 
 import (
+	"encoding/json"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors"
 	"github.com/nwverse/persona/server/internal/domainkit/fail"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
+	"time"
 )
 
 // Record is the stored seat: plain and tagged, owned by this adapter.
 type Record struct {
-	ID    string `json:"id"`
-	Scope string `json:"scope"`
+	ID        string          `json:"id"`
+	Scope     string          `json:"scope"`
+	Space     string          `json:"space_slug,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	MachineID string          `json:"machine_id,omitempty"`
+	Outside   json.RawMessage `json:"outside,omitempty"`
+	Projects  json.RawMessage `json:"projects,omitempty"`
+	Notes     string          `json:"notes,omitempty"`
+	CreatedAt *time.Time      `json:"at,omitempty"`
 }
 
 // Restore is the stored seat r holds: a part that does not parse fails with supervisors's failure, and a stored word
@@ -64,3 +73,16 @@ type scopeWord struct{ word string }
 
 func (x *scopeWord) VisitDirection() { x.word = "direction" }
 func (x *scopeWord) VisitSpace()     { x.word = "space" }
+
+type hops []Record
+
+func (h *hops) VisitConversationID(id supervisors.ConversationID) {
+	*h = append(*h, Record{ID: id.Wire()})
+}
+
+// StoreChain lists the conversations in escalation order.
+func StoreChain(chain supervisors.Chain) []Record {
+	var h hops
+	chain.Accept(&h)
+	return h
+}
