@@ -5,9 +5,16 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+const waits = vi.hoisted(() => ({ on: false }));
 vi.mock("../lib/session-view", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/session-view")>()),
   canShowTerminal: () => true,
+  terminalWaits: () => waits.on,
+}));
+
+vi.mock("../core/module-host", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../core/module-host")>()),
+  standaloneOn: () => true,
 }));
 
 import { t } from "../i18n";
@@ -28,8 +35,8 @@ let root: Root;
 
 const render = () => act(async () => {
   root.render(
-  <SidePanel deps={{ renderPanel: (p, { onClose }) => <PanelHeader icon="folder" title={p.kind} onClose={onClose} /> }} />,
-);
+    <SidePanel deps={{ renderPanel: (p, { onClose }) => <div data-kind={p.kind}><PanelHeader icon="folder" title={p.kind} onClose={onClose} /></div> }} />,
+  );
   // the tab row loads apart from the panel (views/WorkspaceRow.tsx)
   await import("./WorkspaceRow");
 });
@@ -44,6 +51,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  waits.on = false;
   act(() => root.unmount());
   host.remove();
   act(() => closePanel());
@@ -85,4 +93,66 @@ it("shows no tabs beside a page that is not an Agent chat", async () => {
   act(() => openPanel(files));
   await render();
   expect(host.querySelector('[role="tablist"]')).toBeNull();
+});
+
+it("keeps the Terminal tab's terminal mounted, out of sight and reach, while another tab is shown", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  act(() => openPanel(files));
+  await render();
+  act(() => tabs()[1]!.click());
+  const term = host.querySelector('[data-kind="terminal"]');
+  expect(term).not.toBeNull();
+  expect(host.querySelector('[data-kept-panel="terminal"]')!.getAttribute("data-workspace-kept")).toBe("shown");
+  act(() => tabs()[0]!.click());
+  const layer = host.querySelector('[data-kept-panel="terminal"]')!;
+  expect(layer.getAttribute("data-workspace-kept")).toBe("kept");
+  expect(layer.hasAttribute("inert")).toBe(true);
+  expect(layer.getAttribute("aria-hidden")).toBe("true");
+  expect(host.querySelector('[data-kind="files"]')).not.toBeNull();
+  // the same terminal, never mounted again
+  expect(host.querySelector('[data-kind="terminal"]')).toBe(term);
+  act(() => tabs()[1]!.click());
+  expect(host.querySelector('[data-kind="terminal"]')).toBe(term);
+  expect(host.querySelectorAll('[data-kind="terminal"]')).toHaveLength(1);
+  // closing the panel lets it go
+  act(() => closePanel());
+  expect(host.querySelector('[data-kind="terminal"]')).toBeNull();
+});
+
+it("marks the Terminal tab while the terminal waits on a dialog, until it is chosen", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  waits.on = true;
+  act(() => openPanel(files));
+  await render();
+  expect(tabs()[1]!.querySelector("[data-terminal-waits]")).not.toBeNull();
+  expect(tabs()[0]!.querySelector("[data-terminal-waits]")).toBeNull();
+  act(() => tabs()[1]!.click());
+  expect(tabs()[1]!.querySelector("[data-terminal-waits]")).toBeNull();
+});
+
+it("keeps the Screen tab's screen connected for 30 seconds after another tab is chosen, then lets it go", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+    Object.assign(getState(), { machines: [{ id: "m1", name: "Mac", online: true, computer: { enabled: true, screen_sharing: true } }] });
+    act(() => openPanel({ kind: "screen", mid: "m1" }));
+    await render();
+    const screen = host.querySelector('[data-kind="screen"]');
+    expect(screen).not.toBeNull();
+    act(() => tabs().find((b) => b.dataset.tab === "files")!.click());
+    expect(host.querySelector('[data-kept-panel="screen"]')!.getAttribute("data-workspace-kept")).toBe("kept");
+    act(() => vi.advanceTimersByTime(29_000));
+    act(() => tabs().find((b) => b.dataset.tab === "screen")!.click());
+    // back within 30 seconds: the same screen, never connected again
+    expect(host.querySelector('[data-kind="screen"]')).toBe(screen);
+    act(() => tabs().find((b) => b.dataset.tab === "files")!.click());
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(host.querySelector('[data-kind="screen"]')).toBeNull();
+    // chosen again: a new one
+    act(() => tabs().find((b) => b.dataset.tab === "screen")!.click());
+    expect(host.querySelector('[data-kind="screen"]')).not.toBeNull();
+    expect(host.querySelector('[data-kind="screen"]')).not.toBe(screen);
+  } finally {
+    vi.useRealTimers();
+  }
 });
