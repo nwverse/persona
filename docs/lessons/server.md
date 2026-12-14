@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## Test what a rollback writer leaves behind (#31852)
+
+A successful reopen misses writes made by the previous release. Exercise its update and delete paths against
+the expanded schema, then query conflicts before reading the edited booking. A foreign key with `ON DELETE SET NULL`
+erases the evidence that an appointment had a reminder. Persist that evidence separately and test that a stale
+occurrence creates neither a call nor a receipt, even when the earlier writer's clock runs behind.
+
 ## A receipt in front of a retry-safe send must not keep what typed nothing (2026-12-14)
 
 The main chat's Agent refused a message before typing it (its sign-in had expired). The node's send log, the hub's
@@ -1959,6 +1966,8 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 - A write that downloads images inside it must be able to abort as a whole: written with placeholders after a stop cut the downloads short, the page's cursor moves on and
   the images are lost for good (a later read only adds the same message again, with its image, as a duplicate line). `kb.ErrDownloadAborted` from the download aborts
   `WriteHistory`, and the page is read again after the resume.
+- A history tool can hold the call lock for an entire request timeout (#31852). Recheck the host gate after
+  waiting for the lock. A chat listing also checks STOP after discovery, before starting its detached request.
 - Every call to a fragile source goes through the same safety path, a tool's too: a list call made from a chat turn was cancelled with the turn and its timeout only made a
   note, so the next call of the tool asked again. Detach its context, and stop the import on a timeout as the driver does.
 - `filepath.WalkDir` does not follow a link at its root: a backup of a data directory that is a link archived nothing, succeeded, and three runs later had pruned every real
@@ -3553,6 +3562,13 @@ wrapped network errors, which carry addresses, stream query parameters and certi
 An ordinary update can replace a completed cutover's `.prev` files. Archive the predecessor executables and their
 restore targets alongside the database dumps, and verify recovery after a real same-generation update. A Manager
 snapshot also records an absent package selection so recovery clears a selection written by the newer launcher.
+
+## Check the cutover destination after the process handoff (#31759)
+
+An older writer can read a new attempt and silently drop `to_generation` when it acknowledges shutdown. Resolve
+the range from the candidate declaration and live receipts even when the first step alone would land inside the
+write window. Check the intent again under the journal lock after backup. Pin that attempt's recovery directory
+during rotation because a clock correction can put a newly published snapshot outside the three newest names.
 
 ## A new screenshot is not an old resolved exchange (#9124)
 

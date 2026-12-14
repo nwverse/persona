@@ -25,9 +25,12 @@ var movedClusters = []struct {
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
+	{"node", "host", nil, []string{"InertEscape", "DefaultSubmitGap", "ShellProgram", "StripSpinner",
+		"IsClaudeCmd", "AgentOfCmd", "FillSpaceDirectories", "PasteGap", "ProgName"}},
 	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
-	{"assistant", "modules/knowledge-history/kbhistory", []string{"kb_history"}, nil}, // moved on into the history import module (#14407, #16266)
+	{"assistant", "../extensions/knowledge-history", []string{"kb_history"}, nil}, // moved on into the portable driver (#31852)
+	{"modules/knowledge-history/kbhistory", "../extensions/knowledge-history", []string{"pace", "retry", "media_staging", "status", "tools", "call", "source", "anchor", "run"}, nil},
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
 	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module, now knowledge-history (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
@@ -598,6 +601,26 @@ var movedClusters = []struct {
 	// so the row has no prefix. It lists the top-level names that left; the rest were methods, which the check does not
 	// read.
 	{"assistant", "assistant/fleetstate", nil, []string{"askBook", "askRow"}},
+	// The cards' history (#7891): GET /api/v1/interactions/history and what an extension's token is shown of the
+	// cards, in the feed component beside the scope that reads the same spaces and conversations.
+	// interaction_history.go moved whole and no root file keeps its stem (the root's interaction_history_test.go
+	// keeps its name; the check does not read tests). The row lists the top-level names that left; the rest were
+	// Service methods, which the check does not read (feed_wire.go keeps serveInteractionHistory as a forwarder).
+	{"assistant", "assistant/feed", []string{"interaction_history"}, []string{"historyRecord", "historyTime",
+		"reanswerable"}},
+	// The secret fill (#7891, #20352): whether a computer can take a fill of secrets into a page or an app now, why its
+	// node cannot take a secret, machines_list's secret_fill fact and the fill's card or Always rules, a component that
+	// holds no state. The root keeps the file's name, secret_fill.go, for its side (the accessor, the Host adapter and
+	// the forwarders SecretFillReady, ApproveSecretFill and secretNodeMissing), so the row has no prefix. Every name
+	// that left was a Service method, which the check does not read, so the row lists none: the root may not declare
+	// again a name the package exports.
+	{"assistant", "assistant/secretfill", nil, nil},
+	// The MCP tool discovery (#7891): the assistant's answer to a personad mcp tool discovery, the revision that names
+	// the list and the watch for its next change, a component whose Host adapter and forwarders are in the root's
+	// mcp_tools_changes.go, which stays as its side, so the row has no prefix. The set declared no top-level name the
+	// root gave up (revisionDiscoveryKey stays as an alias; the rest were Service methods, which the check does not
+	// read), so the row lists none, and the root may not declare a name the package exports.
+	{"assistant", "assistant/mcpdiscovery", nil, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

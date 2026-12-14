@@ -461,6 +461,7 @@ class ManualWorkflowTests(unittest.TestCase):
             self.assertEqual(checkout['ref'], '${{ github.sha }}')
             self.assertEqual(checkout['fetch-depth'], '2')
             self.assertEqual(checkout['persist-credentials'], 'false')
+        self.assertEqual(jobs['static']['if'], "github.event.pull_request.state == 'open'")
         self.assertNotIn('setup-go', str(jobs['static']))
         self.assertEqual(jobs['archguard']['needs'], 'static')
         self.assertIn("needs.static.outputs.archguard == 'true'", jobs['archguard']['if'])
@@ -886,7 +887,7 @@ class ServerTestGoFlagsTests(unittest.TestCase):
         fixtures = self.root / "fixtures"
         fixtures.mkdir()
         # The module directories the optional steps look for.
-        for module in ("office", "recording", "volc", "voice", "lark", "github", "imessage", "briefing", "mail"):
+        for module in ("recording", "voice", "lark", "github", "imessage"):
             (self.root / "server/internal/modules" / module).mkdir(parents=True)
         self.environment = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                                 TMPDIR=str(fixtures), FIXTURE_STEPS=str(self.steps), GOFLAGS="-mod=readonly")
