@@ -304,7 +304,7 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 			name = directionName(nil, titles[id].title, "")
 		}
 		if seat, _ := s.activeSupervisor(ctx, id); seat.IsSpace() {
-			name = cmp.Or(seat.Name, name, id) + " [space:" + seat.Space + "]"
+			name = cmp.Or(name, seat.Name, id) + " [space:" + seat.Space + "]"
 			if s.privateSupervisor(ctx, seat.Space) {
 				name = s.privateSpaceName(ctx)
 			}

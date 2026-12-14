@@ -141,6 +141,7 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 	if s.isMain(ctx, session) {
 		s.addSourceSyncToSnapshot(ctx, &snapshot)
 	}
+	snapshot = livesnapshot.Visible(snapshot, s.privateSeats(ctx), nil)
 	text := livesnapshot.Fit(livesnapshot.Scope(snapshot, session), autonomy.SnapshotBudget(cfg.OrchestrationPolicy, snapshotBudget))
 	text = appendSnapshotSection(text, prompts.RenderDirectionNotes(s.directionPrompt(ctx, session)))
 	text = appendSnapshotSection(text, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
@@ -262,7 +263,7 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		return "", 0
 	}
 	cfg := s.settings(ctx)
-	out := *snap
+	out := livesnapshot.Visible(*snap, s.privateSeats(ctx), func(slug string) bool { return s.privateSupervisor(ctx, slug) })
 	out.Now = time.Now().In(zoneOf(cfg.Timezone))
 	out.Language = answerLanguage(s.hello(ctx).Locale)
 	// The recently notified list is read live (the cached snapshot may be 45 s behind), from the log's in-memory view
@@ -544,11 +545,11 @@ func (s *Service) snapshotAgents(ctx context.Context, devices []Device, web stri
 	for _, m := range devices {
 		list, off, _ := s.sessionsMuted(ctx, m.ID)
 		for _, c := range list {
-			if c.Assistant || c.HiddenByDirectory() || s.privateSupervisor(ctx, runSpace(c)) || c.FoldedUnder() != "" || c.IsSubagent || c.IsCodexSubagent() {
+			if c.Assistant || c.HiddenByDirectory() || c.FoldedUnder() != "" || c.IsSubagent || c.IsCodexSubagent() {
 				continue
 			}
 			c.State = c.FoldedState()
-			a := prompts.SnapshotAgent{Label: agentLabel(c), Machine: m.ID, Session: short(c.SessionID),
+			a := prompts.SnapshotAgent{Space: runSpace(c), Label: agentLabel(c), Machine: m.ID, Session: short(c.SessionID),
 				Link: sessionLink(web, m.ID, c.SessionID, false), Ultracode: ultracodeState(c.Ultracode), Plan: snapshotPlan(c)}
 			w := c.Work
 			if w != nil && w.Phase != proto.WorkWorking {
@@ -788,7 +789,6 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 	if err != nil {
 		return nil, 0
 	}
-	hidden := s.privateSeats(ctx)
 	var out []prompts.SnapshotPlan
 	seen := map[string]bool{}
 	for i := len(items) - 1; i >= 0; i-- { // newest first
@@ -800,8 +800,8 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 		seen[it.Ref] = true
 		sp := prompts.SnapshotPlan{ID: p.ID, At: p.CreatedAt.In(loc), Tasks: len(p.Tasks)}
 		for _, t := range p.Tasks {
-			if hidden[t.Supervisor] {
-				continue
+			if t.Supervisor != "" {
+				sp.Supervisors = append(sp.Supervisors, t.Supervisor)
 			}
 			if len(sp.Titles) == 3 {
 				break

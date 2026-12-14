@@ -350,12 +350,8 @@ func (s *Service) snapshotAsked(ctx context.Context) []prompts.SnapshotAsked {
 	}
 	list := slices.Clone(b.List())
 	b.Unlock()
-	hidden := s.privateSeats(ctx)
 	return askround.SnapshotLines(list, s.location(ctx), time.Now(), askSnapshotMax,
-		func(id string) bool {
-			t, ok := s.todoNow(id)
-			return ok && t.DoneAt == nil && !hidden[t.Origin] && !hidden[supervisorOf(t)]
-		},
+		func(id string) bool { t, ok := s.todoNow(id); return ok && t.DoneAt == nil },
 		func(a askTodo) bool {
 			return s.userWroteSince(ctx, string(a.MachineID), string(a.SessionID), a.AskedAt)
 		})

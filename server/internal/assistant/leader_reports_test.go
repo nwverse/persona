@@ -77,6 +77,7 @@ func TestLeaderReportsStuckOncePerDay(t *testing.T) {
 		t.Run(map[bool]string{false: "original", true: "USM04"}[space], func(t *testing.T) {
 			e := directionEnv(t, &memStore{})
 			if space {
+				setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main" })
 				spaceSupervised(e.s, "space-alpha", "conv_lead_a")
 				e.s.noteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: e.s.settings(t.Context()).MachineID, SessionID: "conv_lead_a", Space: "space-alpha"}})
 			} else {
@@ -103,6 +104,9 @@ func TestLeaderReportsStuckOncePerDay(t *testing.T) {
 			}
 			if space && got[0].SpaceSlug != "space-alpha" {
 				t.Fatal(got)
+			}
+			if space {
+				waitForLeaderStuck(t, e.s, idle, "[space:space-alpha]")
 			}
 			first := got[0].ID
 			if got = e.reports(start.Add(3*time.Hour), true); len(got) != 0 {
