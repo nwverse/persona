@@ -151,6 +151,15 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
                     with server.origin_lock:
                         self.assertEqual(server.origin_requests, count)
 
+    def test_confirmation_retry_can_refresh_layers_but_cannot_rewrite_or_duplicate_history(self):
+        row = {"to_build": 2, "source": "web-dev", "result": "updated", "ended": "t1",
+               "layers": [{"layer": "hub", "state": "confirming"}]}
+        retry = dict(row, layers=[{"layer": "hub", "state": "not_needed"}])
+        before = drill.confirmation_history([row], 2)
+        self.assertEqual(drill.confirmation_history([{"to_build": 1}, retry], 2), before)
+        for changed in ([row, retry], [dict(retry, ended="t2")], [dict(retry, result="failed")], []):
+            self.assertNotEqual(drill.confirmation_history(changed, 2), before)
+
     def test_web_cleanup_blocker_releases_detached_directory_after_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             web = Path(directory) / "web"

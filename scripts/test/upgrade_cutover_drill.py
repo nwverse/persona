@@ -518,6 +518,13 @@ def publish(directory):
             worker.join()
 
 
+def confirmation_history(records, build):
+    # finishConfirmation refreshes the layer summary from the live fleet
+    # on retry. The original result, timestamps and all other fields must survive.
+    return [{key: value for key, value in row.items() if key != "layers"}
+            for row in records if row["to_build"] == build]
+
+
 def public_event(event, private):
     raw = json.dumps(event, ensure_ascii=False)
     return (event.get("redacted") is True and all(value not in raw for value in private)
@@ -1656,7 +1663,7 @@ esac
         hub_log = self.directory / "hub.log"
 
         def history():
-            return [item for item in self.api(UPDATE + "/history")["history"] if item["to_build"] == self.new["build"]]
+            return confirmation_history(self.api(UPDATE + "/history")["history"], self.new["build"])
 
         with block_web_cleanup(blocker):
             self.apply_backup(backup_id)
