@@ -95,7 +95,8 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 	t.Helper()
 	s, f, d, _ := logicalPair(t, "codex")
 	ctx := t.Context()
-	f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Agent: "claude", Title: "Project notes", Rev: 100})
+	source := proto.Session{SessionID: "side-chat", Assistant: true, Agent: "claude", Title: "Project notes", Rev: 100, Cwd: "/home/u/.persona/assistant"}
+	f.setSessions("server", source)
 	s.originSet(ctx, "server", "side-chat", OriginUser, "", "")
 	target := "server"
 	if via == "space" {
@@ -140,6 +141,7 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 				return f.DeviceCall(ctx, DeviceCall{Device: id, Method: method, Params: raw})
 			}
 		}
+		nodes.setSessions("server", []proto.Session{source})
 		s.devs = spaceDevs{fleetDevs: nodes}
 	}
 	mustDo(t, s.advanceLogicalConversation(ctx, d, c))
