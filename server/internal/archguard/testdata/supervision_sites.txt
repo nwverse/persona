@@ -1,0 +1,5 @@
+# Exact existing supervision references, shrink-only. Never add a permission.
+# Key: file|declaration|symbol|formatted-expression SHA256 prefix|occurrence.
+# Includes tests; no file-wide exemption. Deleted references require deleted lines.
+# Existing sites are compatibility projections/validation, legacy routing or fixtures;
+# their presence does not endorse using a projection to decide a new role or permission.
