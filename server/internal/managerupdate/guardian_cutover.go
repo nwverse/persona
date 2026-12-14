@@ -84,6 +84,9 @@ func (c *Controller) finishGuardianCutover(p Plan, r Receipt) (Receipt, error) {
 		return r, err
 	}
 	if cutover.active() {
+		if err := cutover.confirmable(); err != nil {
+			return r, err
+		}
 		if err := retirePackageSelection(p.Dir); err != nil {
 			return r, err
 		}
@@ -137,14 +140,19 @@ func (c *Controller) stopForCutover(ctx context.Context, p Plan, cutover manager
 		}
 		switch status.Phase() {
 		case upgrade.Quiesced():
-			return nil
+			// A previous Manager can rewrite the journal while acknowledging shutdown.
+			return checkManagerHandoff(status.Intent().Cutover())
 		case upgrade.Prepared():
 		default:
 			return upgrade.ErrInstallTransition
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("previous Manager did not acknowledge that its database writers stopped: %w", ctx.Err())
+			err := fmt.Errorf("previous Manager did not acknowledge that its database writers stopped: %w", ctx.Err())
+			if status.Intent().Cutover().ManagerChain() {
+				return errors.Join(errManagerBridge, err)
+			}
+			return err
 		case <-tick.C:
 		}
 	}

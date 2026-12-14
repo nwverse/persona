@@ -22,6 +22,8 @@ import (
 
 const controlledStartupWait = 5 * time.Minute
 
+var errManagerBridge = errors.New("install the bridge release for the Manager and its launcher before upgrading across multiple generations")
+
 var standaloneRegistry = upgrade.HubMigrationRegistry
 var standaloneCompatibility = db.CurrentCompatibility
 var standalonePublishedPolicy = upgrade.PublishedHubPolicy
@@ -64,7 +66,7 @@ func selectManagerCutover(ctx context.Context, dir string, from int64, activeDat
 	if err != nil {
 		return plan, target, err
 	}
-	database, err := db.Attach(ctx, target.URL, db.ManagerSet)
+	database, err := db.AttachReadOnly(ctx, target.URL, db.ManagerSet)
 	if err != nil {
 		return plan, target, err
 	}
@@ -79,11 +81,22 @@ func selectManagerCutover(ctx context.Context, dir string, from int64, activeDat
 	if err != nil {
 		return plan, target, err
 	}
-	if err := plan.Select(ctx, database, ledger, db.ManagerMigrationTrack(), from); err != nil || plan.Empty() {
+	track := db.ManagerMigrationTrack()
+	// The guardian and the package probe run the candidate's compiled catalog.
+	// A serving worker (activeDatabase set) only knows its own release.
+	if activeDatabase == "" {
+		if _, err := standaloneRegistry().ResolveMigrationRange(standaloneCompatibility(track), from, ledger); err != nil {
+			return plan, target, err
+		}
+	}
+	if err := plan.Select(ctx, database, ledger, track, from); err != nil || plan.Empty() {
 		return plan, target, err
 	}
-	if shared, err := database.HasHubTables(ctx); err != nil || shared {
-		return plan, target, errors.Join(errors.New("controlled Manager upgrades require a separate database"), err)
+	if activeDatabase != "" && !plan.IncludesDatabase(track, activeDatabase) {
+		return plan, target, errors.New("Manager database changed during selection")
+	}
+	if err := db.RequirePrivateManagerDatabase(ctx, database); err != nil {
+		return plan, target, err
 	}
 	return plan, target, nil
 }
@@ -191,6 +204,10 @@ func AdmitManagerStartup(ctx context.Context, dir string, build update.Build, ur
 	if status.Phase() != upgrade.Quiesced() || !executableMatchesManager(build, status.Intent()) {
 		return false, state.ManagerRecoveryError()
 	}
+	plan := status.Intent().Cutover()
+	if err := checkManagerHandoff(plan); err != nil {
+		return false, err
+	}
 	from, to := status.Intent().ManagerVersions()
 	archive, err := backup.NewManagerControlledBackup(dir, from, to, developmentStatePath(dir), i18n.Terminal())
 	if err != nil {
@@ -217,10 +234,25 @@ func AdmitManagerStartup(ctx context.Context, dir string, build update.Build, ur
 	// package. Its supervisor can still stop it and claim rollback before it acquires may_commit.
 	ctx, cancel := context.WithTimeout(ctx, controlledStartupWait-upgrade.CutoverStartupReserve)
 	defer cancel()
-	if err := state.ExecuteCutover(ctx, status.AttemptID(), standaloneRegistry(), standalonePublishedPolicy, standaloneCompatibility, []backup.Target{database}, archive, programs, nil, nil, nil); err != nil {
+	if err := state.ExecuteCutover(ctx, status.AttemptID(), plan.BindManagerTarget(standaloneRegistry()), standalonePublishedPolicy, standaloneCompatibility, []backup.Target{database}, archive, programs, nil, nil, nil); err != nil {
 		return false, fmt.Errorf("standalone Manager cutover: %w", err)
 	}
 	return true, nil
+}
+
+func checkManagerHandoff(plan upgrade.CutoverPlan) error {
+	raw, err := standalonePublishedPolicy()
+	if err != nil {
+		return err
+	}
+	from, err := ManagerCutoverGeneration(raw)
+	if err != nil {
+		return err
+	}
+	if err := plan.CheckManagerHandoff(from); err != nil {
+		return errors.Join(errManagerBridge, err)
+	}
+	return nil
 }
 
 func blockManagerRollback(state upgrade.InstallState, id upgrade.AttemptID, cause error) error {
