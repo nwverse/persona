@@ -1,5 +1,28 @@
 # Lessons: extension settings lifecycle
 
+- A Messages ROWID belongs to one Mac (#31852). Bind a legacy cursor to its original Mac before the
+  first selection change, even if syncing has yet to start. Keep each Mac's position in the same
+  checkpoint as the archived page. Test a switch with an outstanding read and an admitted commit.
+
+- The connector host caches status (#31852). When a selected computer reconnects, a successful
+  check inside the program can still leave the host showing it offline. Notify the host and wake
+  the existing watcher, including when the newest conversation has stayed the same.
+
+- A disabled alias in the saved modules row may fence a retired producer (#31852). Filter those entries
+  before expanding parent switches. Filtering afterwards also drops a real disable inherited from the
+  parent, such as turning off the knowledge pages and their history importer together.
+
+- A signed package can supply a settings switch without inheriting a built-in installation (#31852).
+  Verify its declared contributions and market before projecting or writing the switch. Keep archive access
+  tied to the original installation, and check for a local rollback target even after a verified handoff.
+
+- After a GitHub connector handback, the same slot can hold a different login at the same epoch (#31852).
+  Compare the saved sign-in on reload, retire conflicting epochs, and check the selected computer and
+  host again after a token request returns. Test a revoked login separately from restoring business data.
+
+- A trimmed build can succeed while a manager import still brings in the GitHub extension (#31852).
+  Check the command dependency graph with `go list -deps` under both `persona_without_github` and `persona_core_only`.
+
 - A reserved skill name can outlive its built-in command (#31852). Keep the name reserved for verified
   packages even on trimmed nodes. Include the available built-ins in the Agent plugin version so a different
   build never reuses a directory that still contains a script it cannot run.

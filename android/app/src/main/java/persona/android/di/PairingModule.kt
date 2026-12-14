@@ -90,6 +90,8 @@ private class SelectedGroupAssistantSettings(
     override suspend fun pinConversation(session: SessionKey) = api().pinConversation(session)
     override suspend fun unpinConversation(session: SessionKey) = api().unpinConversation(session)
     override suspend fun endDirectionAndPin(session: SessionKey) = api().endDirectionAndPin(session)
+    override suspend fun conversationProject(session: SessionKey) = api().conversationProject(session)
+    override suspend fun setConversationProject(session: SessionKey, project: String) = api().setConversationProject(session, project)
     override suspend fun saveConversationGroups(
         groups: List<ConversationGroup>,
         expected: List<ConversationGroup>,
@@ -185,12 +187,18 @@ class WiredPairingService @Inject constructor(application: Application, private 
     override suspend fun pair(request: PairingRequest) = pair(request) {}
 
     // The runtime replaces the pairing and carries over the same hub's saved routes.
-    override suspend fun pair(request: PairingRequest, progress: (PairingProgress) -> Unit) = pair(request, progress) { it, access -> runtime.pair(it, access) }
+    override suspend fun pair(request: PairingRequest, progress: (PairingProgress) -> Unit) =
+        pair(request, progress) { credentials, access, hubName, mesh -> runtime.pair(credentials, access, hubName, mesh) }
 
     /** Pairs one more hub next to the existing ones (settings › hub › "Add hub"); the same checks as [pair]. */
-    suspend fun addHub(request: PairingRequest, progress: (PairingProgress) -> Unit) = pair(request, progress) { it, access -> runtime.addHub(it, access) }
+    suspend fun addHub(request: PairingRequest, progress: (PairingProgress) -> Unit) =
+        pair(request, progress) { credentials, access, hubName, mesh -> runtime.addHub(credentials, access, hubName, mesh) }
 
-    private suspend fun pair(request: PairingRequest, progress: (PairingProgress) -> Unit, save: suspend (HubCredentials, HubAccess?) -> Unit) = lock.withLock {
+    private suspend fun pair(
+        request: PairingRequest,
+        progress: (PairingProgress) -> Unit,
+        save: suspend (HubCredentials, HubAccess?, String?, List<persona.core.contracts.MeshHub>?) -> Unit,
+    ) = lock.withLock {
         var networking: HubPairingClient? = null
         try {
             progress(PairingProgress(PairingStage.Parse))
@@ -198,9 +206,19 @@ class WiredPairingService @Inject constructor(application: Application, private 
             val parsed = request.parsedPairingLink()?.copy(access = request.access)
                 ?: request.copy(url = request.url.trim(), token = request.token.trim())
             val addresses = HubPairingClient.addresses(parsed)
+            val viaCandidates = HubPairingClient.viaCandidates(parsed)
             // A link's `url` behind a proxy with a public CA's certificate (#2622): that origin alone is checked like any site.
             val proxied = setOfNotNull(HubPairingClient.systemTrustedOrigin(parsed))
-            networking = HubPairingClient(parsed.hub, parsed.fp, addresses, app.clientVersion(), parsed.access, systemOrigins = proxied, appBuild = app.clientBuild())
+            networking = HubPairingClient(
+                parsed.hub,
+                parsed.fp,
+                addresses,
+                app.clientVersion(),
+                parsed.access,
+                systemOrigins = proxied,
+                appBuild = app.clientBuild(),
+                viaCandidates = viaCandidates,
+            )
             var replacedPrevious = false
             val result = networking.pair(
                 parsed.token,
@@ -212,7 +230,7 @@ class WiredPairingService @Inject constructor(application: Application, private 
             val saved = HubCredentials(result.address, result.hubId, result.fingerprint,
                 result.candidates, result.token, result.deviceId, systemOrigins = result.systemOrigins.toList())
             withContext(NonCancellable) {
-                save(saved, parsed.access)
+                save(saved, parsed.access, result.hubName, result.mesh)
                 if (replacedPrevious && result.deviceId != null) {
                     runtime.forgetUnrevokedDeviceId(result.hubId)
                 }

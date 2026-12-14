@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	gh "github.com/nwverse/persona/server/extensions/github"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -37,8 +38,8 @@ type (
 
 // Sources of the token.
 const (
-	SourceMachine = githubwire.SourceMachine
-	SourceDevice  = githubwire.SourceDevice
+	SourceMachine = gh.SourceMachine
+	SourceDevice  = gh.SourceDevice
 )
 
 // Why a token could not be had (TokenSource's errors, errors.Is).
@@ -69,6 +70,9 @@ func httpClient(cfg Config) *http.Client {
 	if err != nil {
 		return &http.Client{Timeout: timeout, Transport: refuse{fmt.Errorf("%w: %v", errBadProxy, err)}}
 	}
+	// GitHub redirects log downloads to signed URLs. Those hosts never get
+	// the API credential, even on a subdomain or a different port.
+	cl.CheckRedirect = gh.CheckRedirect
 	return cl
 }
 
@@ -80,11 +84,12 @@ type Connector struct {
 	api     string
 	client  *http.Client
 
-	mu     sync.Mutex
-	token  string
-	acct   account // account.go: whose the token is, and the epoch everything account-scoped is read under
-	status connectorwire.Status
-	poke   chan struct{}
+	mu              sync.Mutex
+	accountRestored bool
+	keptAccount     accountRecord
+	acct            gh.Account // account.go: whose the token is, and the epoch everything account-scoped is read under
+	status          connectorwire.Status
+	poke            chan struct{}
 	// repoll wakes Watch: the account changed (adopt), so the inbox is read as the new one now, not a poll later.
 	repoll chan struct{}
 	// rateLow: under a tenth of the hour's core requests are left (X-RateLimit-Remaining); only notifications are
@@ -110,9 +115,6 @@ type Connector struct {
 	opts  InboxOptions // rules.go
 	etags etagCache    // thread.go: answers kept for If-None-Match, failed checks' logs, avatars
 
-	// Where the token comes from (source.go): a computer's gh login (machineID, through fetch) or the device flow.
-	source    string
-	machineID string
 	// scopes: what the token in use may do (X-OAuth-Scopes), known once GitHub answered with them.
 	scopes      []string
 	scopesKnown bool
@@ -250,19 +252,14 @@ func (c *Connector) searchQuotaLow() bool {
 
 // New is the connector for cfg, reading the token of machine (its display name) through fetch.
 func New(cfg Config, machine string, fetch TokenSource) *Connector {
-	api := "https://api.github.com"
-	if h := cfg.Host(); h != "github.com" {
-		api = "https://" + h + "/api/v3"
-	}
-	if cfg.APIRoot != "" {
-		api = cfg.APIRoot
-	}
-	waiting, source := "正在读取 "+machine+" 上的 gh 登录…", SourceMachine
+	api, web := gh.Endpoints(cfg.Auth.Host, cfg.APIRoot)
+	waiting := "正在读取 " + machine + " 上的 gh 登录…"
+	choice := gh.AuthSource{Source: SourceMachine, Machine: cfg.Auth.FromMachine}
 	if fetch == nil {
-		waiting, source = notSignedIn, SourceDevice
+		waiting, choice = notSignedIn, gh.DefaultSource("")
 	}
-	return &Connector{cfg: cfg, machine: machine, machineID: cfg.Auth.FromMachine, fetch: fetch, source: source, api: api,
-		web: "https://" + cfg.Host(), client: httpClient(cfg), opts: cfg.Inbox,
+	return &Connector{cfg: cfg, machine: machine, fetch: fetch, api: api, acct: gh.NewAccount(choice),
+		web: web, client: httpClient(cfg), opts: cfg.Inbox,
 		status: connectorwire.Status{State: connectorwire.StateNotSignedIn, Reason: reasonForInitial(fetch), Error: waiting}, poke: make(chan struct{}, 1),
 		repoll: make(chan struct{}, 1)}
 }
@@ -295,7 +292,7 @@ func (c *Connector) Manifest() connectorwire.Manifest {
 		Capabilities: []connectorwire.Capability{connectorwire.CapStatus, connectorwire.CapTools, connectorwire.CapActions, connectorwire.CapEvents,
 			connectorwire.CapInbox, connectorwire.CapSettle, connectorwire.CapArchive, connectorwire.CapLogin, connectorwire.CapOptions, connectorwire.CapThreads,
 			connectorwire.CapMachines},
-		Hosts:     []string{c.cfg.Host()},
+		Hosts:     []string{gh.Host(c.cfg.Auth.Host)},
 		Kinds:     []string{"review_requested", "mention", "team_mention", "assign", "author", "ci_failed"},
 		Autolinks: []string{"#"},
 		VisibleWrites: []connectorwire.VisibleWritePolicy{
@@ -318,11 +315,15 @@ func (c *Connector) Manifest() connectorwire.Manifest {
 func (c *Connector) Status(ctx context.Context) connectorwire.Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.statusLocked(ctx)
+}
+
+func (c *Connector) statusLocked(ctx context.Context) connectorwire.Status {
 	st := c.status
 	switch {
-	case c.source == SourceDevice && c.dev.Token != "":
+	case c.acct.Source() == SourceDevice && c.dev.Token != "" && gh.MatchesHost(c.dev.Host, c.cfg.Auth.Host):
 		st.Via = "设备码登录"
-	case c.source == SourceMachine && c.fetch != nil:
+	case c.acct.Source() == SourceMachine && c.fetch != nil:
 		st.Via = "来自 " + c.machine + " 的 gh 登录"
 	}
 	now := time.Now()
@@ -355,7 +356,7 @@ func (c *Connector) signedIn() bool {
 // MachineOnline: the machine the token comes from just connected, so a token that was missing may be there now.
 func (c *Connector) MachineOnline(id string) {
 	c.mu.Lock()
-	mine := c.source == SourceMachine && id == c.machineID
+	mine := c.acct.Source() == SourceMachine && id == c.acct.Machine()
 	c.mu.Unlock()
 	if !mine {
 		return
@@ -393,15 +394,15 @@ func (c *Connector) Run(ctx context.Context) {
 // check asks GitHub who the token is (fetching one first if there is none) and records the answer (adopt). A
 // failure is recorded only for the credential it was about: one replaced meanwhile has a check of its own.
 func (c *Connector) check(ctx context.Context) {
-	_, _, cred, err := c.credential(ctx, "", tokenAsked)
+	current, err := c.credential(ctx, false, gh.Ask)
 	if err == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if cred == c.acct.cred {
+	if current.Generation() == c.acct.Generation() {
 		c.status.State, c.status.Reason, c.status.Error = c.explain(err)
-		c.status.LoginRefused = errors.Is(err, errUnauthorized)
+		c.status.LoginRefused = errors.Is(err, errUnauthorized) || c.status.LoginRefused && errors.Is(err, ErrOffline)
 	}
 }
 
@@ -417,7 +418,7 @@ func (c *Connector) explain(err error) (state, reason, message string) {
 	switch {
 	case errors.Is(err, errBadProxy):
 		return connectorwire.StateNotConfigured, connectorwire.ReasonBadConfiguration, "manager.json 的 github.proxy 不对（要 http://[用户名:密码@]主机:端口）"
-	case errors.Is(err, errUnauthorized) && c.source == SourceDevice:
+	case errors.Is(err, errUnauthorized) && c.acct.Source() == SourceDevice:
 		return connectorwire.StateNotSignedIn, connectorwire.ReasonUnauthorized, "设备码登录失效了（在 GitHub 上撤销了授权？）：重新登录"
 	case errors.Is(err, errNoDeviceLogin):
 		return connectorwire.StateNotSignedIn, connectorwire.ReasonNeverConfigured, notSignedIn
@@ -430,7 +431,7 @@ func (c *Connector) explain(err error) (state, reason, message string) {
 	case errors.Is(err, ErrNoGh):
 		return connectorwire.StateNotSignedIn, connectorwire.ReasonMissingDependency, m + " 上没有 gh：在那台机器上装好 gh 并运行 gh auth login"
 	case errors.Is(err, ErrNotSignedIn):
-		return connectorwire.StateNotSignedIn, connectorwire.ReasonSignedOut, m + " 上的 gh 没有登录 " + c.cfg.Host() + "，或者登录存在钥匙串里、经 ssh 读不到：" +
+		return connectorwire.StateNotSignedIn, connectorwire.ReasonSignedOut, m + " 上的 gh 没有登录 " + gh.Host(c.cfg.Auth.Host) + "，或者登录存在钥匙串里、经 ssh 读不到：" +
 			"在那台机器上运行 gh auth login --insecure-storage"
 	case errors.Is(err, errUnauthorized):
 		return connectorwire.StateNotSignedIn, connectorwire.ReasonUnauthorized, m + " 上的 gh 登录失效了：在那台机器上运行 gh auth login"
@@ -438,7 +439,7 @@ func (c *Connector) explain(err error) (state, reason, message string) {
 	return connectorwire.StateError, connectorwire.ReasonRuntimeError, "连不上 GitHub：" + Scrub(err.Error())
 }
 
-var errUnauthorized = errors.New("GitHub says the token is not valid (401)")
+var errUnauthorized = gh.ErrUnauthorized
 
 // Get reads path of the REST API into out (JSON; a *[]byte takes the body as it is; nil drops it), refetching the
 // token once if GitHub refuses it.
@@ -459,23 +460,27 @@ func (c *Connector) raw(ctx context.Context, path string) (string, error) {
 // (credential); under a context bound to an account epoch (asEpoch) nothing is sent as another account.
 func (c *Connector) request(ctx context.Context, method, path string, hdr http.Header, body []byte, out any) (int, http.Header, error) {
 	bound, scoped := boundEpoch(ctx)
-	need, refused := tokenAsIs, ""
+	need := gh.AsIs
 	if scoped {
-		need = tokenKnown
+		need = gh.Known
 	}
 	for attempt := 0; ; attempt++ {
-		tok, epoch, _, err := c.credential(ctx, refused, need)
+		current, err := c.credential(ctx, attempt > 0, need)
 		if err != nil {
 			return 0, nil, err
 		}
-		if scoped && bound != epoch {
+		if scoped && bound != current.Epoch() {
 			return 0, nil, errAccountChanged
 		}
-		code, h, err := c.roundTrip(ctx, method, path, hdr, body, out, tok)
-		if code != http.StatusUnauthorized || attempt > 0 {
+		code, h, err := c.roundTrip(ctx, method, path, hdr, body, out, current.Token())
+		if code != http.StatusUnauthorized {
 			return code, h, err
 		}
-		refused = tok // the machine may have signed in again since: ask it once more
+		_, err = c.reject(ctx, current)
+		if !current.CanRefresh(err, attempt > 0) {
+			return code, h, err
+		}
+		c.kickCheck()
 	}
 }
 

@@ -296,6 +296,12 @@ no model set up for it (no provider with a key for the step's purpose) is neithe
 again` once a call for that purpose gets an answer (a failed call is no answer) (#10435; before, such a lane logged "1 model call(s), 1 failed" every 2 minutes). While the
 assistant is not connected, the knowledge base closes once no lane runs; a lane started goes on to the end of its run, as a round did.
 
+After a lane run with a real model failure, the manager sends one P1 owner notice if a model use has been failing for
+at least an hour. The notice names the uses still failing and shows the latest short error. New failing uses join the
+same outage. An answer clears its use, as do six hours without a successful or failed call for that use. Paused,
+unconfigured, and cancelled calls do not reset that clock. The outage ends once every use clears. The manager saves
+the failure times and notice receipt in `assistant.kb_outage` so they survive a restart.
+
 1. **Archive**: every 2 minutes (5 seconds after a Lark live event), inspect the 100 recently active chats in Lark's Messages list, reading only when the list timestamp is newer than the last archive.
    Fetch incrementally by cursor (`afterPosition`); a newly seen chat starts with its latest 100 messages. Append to that day's `messages/*.md` (dates and times in the user's timezone, see "Time zones" below).
    Download images / files / rich-text images to `attachments/<date>/` (up to 20 MB each), leaving `[附件](相对路径)` ("attachment; relative path") in the line; record Lark document links in `docs/`.
@@ -598,8 +604,8 @@ import's own files). The checkpoint therefore answers in a build without the kno
 (`persona_without_knowledge_history`, the legacy `persona_without_knowledge_ui`, `persona_core_only`) or with the
 module switched off (as `knowledge-history`, or as `knowledge-ui`, which switches the import off too) for an import
 the host still holds on disk; with no binding, plan or approval it answers `permission_denied` as for an unselected
-provider. `kb.sent_markers` still goes through the built-in importer's seam while the driver is the in-tree module,
-so it refuses without that module until the import runs as an installed provider (K3–K5 of #16266). Lines an import
+provider. `kb.sent_markers` requires the importer to remain active through the ledger read.
+Lines an import
 already wrote stay in the day files and are read like any other. The marks themselves are the core's: they come from
 the sent ledger and the day files, so an extension's `kb.day` with `sent.read` is marked with or without the module
 (`docs/extensions/extensions.md`, "Messages sent as the user").
@@ -610,7 +616,12 @@ A chat source that can read a conversation backwards hands its older history to 
 so a chat's messages from before it began come in through this separate, read-only import (connector side: `docs/protocol/connector-protocol.md` "History"). The host writes
 the imported pages through `server/internal/kb/history.go`. It uses `server/internal/kb/history_consent.go` for both the driver's consent checks and the provider checkpoint.
 The approval, revocation and widening rules stay in `server/internal/kb/historyconsent`, and its adapter owns the plan and STOP files.
-The knowledge-history module's `server/internal/modules/knowledge-history/kbhistory` picks chats, paces reads and stops on errors.
+The built-in and signed package run the same scheduling program from `server/extensions/knowledge-history`.
+The program chooses the next sources from anonymous status records. It has no KB grant.
+The manager runs the shared driver for pacing, chat selection and recovery, using the trusted adapter in
+`server/internal/knowledgeuihost/historyadapt` to back up the open archive. A replacement process must
+start a new round from the saved plan, anchor journal and chat checkpoints. Disabling or removing the
+program cancels its work and leaves the archive and sent ledger in place.
 The assistant's `kb_history_*` tools control the import. It is **off by default**.
 
 #### Writing

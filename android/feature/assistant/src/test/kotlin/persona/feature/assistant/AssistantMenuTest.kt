@@ -101,6 +101,19 @@ class AssistantMenuTest {
             listOf(Developer),
             assistantMenu(offline = false, modules = emptyList(), main = main, active = main, compact = false, newMain = false, working = false, delete = true).last(),
         )
+        // Conversation project appears right after Back to main on eligible non-main conversations, never on main or blank.
+        assertEquals(
+            listOf(Knowledge, Details, BackToMain, Project),
+            assistantMenu(offline = false, modules = emptyList(), main = main, active = side, compact = false, newMain = false, working = false, project = true).first(),
+        )
+        assertEquals(
+            listOf(Knowledge, Details),
+            assistantMenu(offline = false, modules = emptyList(), main = main, active = main, compact = false, newMain = false, working = false, project = true).first(),
+        )
+        assertEquals(
+            listOf(Knowledge, Details, BackToMain),
+            assistantMenu(offline = false, modules = emptyList(), main = main, active = null, compact = false, newMain = false, working = false, project = true).first(),
+        )
     }
 
     @Test fun copyInfoSaysWhichConversationWhereAndHowToGoOn() {
@@ -149,7 +162,7 @@ class AssistantMenuTest {
         assertEquals("Main chat · glm · Opus 4.5", title(mainRow, main, main = true))
         // A stored pick (#5055) names the launcher and the model its next message runs on, before either.
         val picked = mainRow.copy(modelPick = ModelPick("work", "work/deepseek-v4-flash", "high"))
-        assertEquals("Main chat · work · Deepseek V4 Flash", title(picked, main, main = true))
+        assertEquals("Main chat · work · DeepSeek V4 Flash", title(picked, main, main = true))
         // A pick of the launcher's default model keeps the model it runs now.
         assertEquals("Main chat · work · Opus 4.5", title(mainRow.copy(modelPick = ModelPick("work")), main, main = true))
         // The short names as the rows say them: a dated Claude id, a GPT id, an id with nothing to shorten.
@@ -191,7 +204,7 @@ class AssistantMenuTest {
         val expected = mapOf(
             Share to PersonaIcons.share,
             ConnectionDetails to PersonaIcons.offline, Knowledge to PersonaIcons.knowledge, Details to PersonaIcons.person,
-            BackToMain to PersonaIcons.home, CopyDirectory to PersonaIcons.folder,
+            BackToMain to PersonaIcons.home, Project to PersonaIcons.folder, CopyDirectory to PersonaIcons.folder,
             CopyInfo to PersonaIcons.copy, CopySessionId to PersonaIcons.id, CopyDiagnostics to PersonaIcons.diagnostics,
             Compact to PersonaIcons.compactContext, NewMain to PersonaIcons.newConversation, SessionInfo to PersonaIcons.info,
             // Clear context: the web's mark for it; the icon set has no meaning of iOS's eraser (only its pane /clear has one).
@@ -202,8 +215,11 @@ class AssistantMenuTest {
         )
         assertEquals(AssistantMenuItem.entries.toSet(), expected.keys)
         for ((item, icon) in expected) assertSame(item.toString(), icon, item.icon)
-        // One meaning, one glyph: no two items borrow each other's.
-        assertEquals(expected.size, expected.values.map { it.name }.toSet().size)
+        // One meaning, one glyph within each menu surface (Project sits in the title menu, CopyDirectory inside Developer).
+        val developerItems = assistantDeveloperMenu(active = main, compact = true, sessionInfo = true).toSet()
+        val primaryItems = expected.keys - developerItems
+        assertEquals(primaryItems.size, primaryItems.map { expected.getValue(it).name }.toSet().size)
+        assertEquals(developerItems.size, developerItems.map { expected.getValue(it).name }.toSet().size)
     }
 
     private inner class Hub : AssistantRepository, MessageSender, MainConversationSender {

@@ -6,6 +6,7 @@ import persona.core.contracts.PushInterceptsResponse
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.generated.TodoBoardProjection
 import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoSharedBlocker
 
@@ -28,6 +29,10 @@ data class TodoListSnapshot(
     val closedCursors: List<TodoHistoryCursor> = emptyList(),
     /** Monotonic to-do write high-water mark; null from an older or mixed-manager hub. */
     val todoWriteSeq: Long? = null,
+    /** Server-owned v2 board projection carried on `GET /api/v1/todos`; null on older hubs. */
+    val board: TodoBoardProjection? = null,
+    /** Per-manager v2 board projections on multi-manager hubs; null on single-manager or older hubs. */
+    val boardsByManager: Map<String, TodoBoardProjection>? = null,
 )
 
 /** An opaque continuation belongs to the manager whose list supplied it. */
@@ -183,6 +188,25 @@ interface TasksApi {
      * answer"): one of its options, or a fixed answer that says the owner cannot answer it as asked.
      */
     suspend fun answerTask(todoId: String, askedAt: String, answer: AskAnswer): Unit = error("Task answers unavailable")
+    /**
+     * Same accept route as [answerTask], returning the delivery state (`delivered`: absent/`"yes"`, `"pending"`, or `"none"`).
+     * Defaults to calling [answerTask] and reporting [TaskAnswerDelivery.Delivered] so existing fakes stay compatible.
+     */
+    suspend fun answerTaskWithDelivery(todoId: String, askedAt: String, answer: AskAnswer): TaskAnswerDelivery {
+        answerTask(todoId, askedAt, answer)
+        return TaskAnswerDelivery.Delivered
+    }
+    /**
+     * Answer one of a to-do's own asks (`POST /api/v1/todos/{id}/asks/{ask}/answer`, #10465 / #25534), including
+     * `outcome: "decline"` on a blocked round (`200 answered`, `delivered: "none"`) and resending `chosen`.
+     */
+    suspend fun answerAsk(
+        todoId: String,
+        askId: String,
+        answer: persona.core.contracts.generated.TodoAskAnswer,
+        operationId: String? = null,
+    ): persona.core.contracts.generated.TodoAskAnswered =
+        throw UnsupportedOperationException("Task ask answers unavailable")
     /** Mark a question left for a briefing as handled (`POST /api/v1/later/{id}/handled`). */
     suspend fun markLaterHandled(questionId: String): Unit = error("Later-question handling unavailable")
     /**
@@ -232,4 +256,23 @@ sealed interface AskAnswer {
 
     /** [code]: `decide_yourself`, `not_what_i_asked` or `explain_first`. */
     data class Response(val code: String) : AskAnswer
+}
+
+/** Delivery settlement carried on a `200`/`202` decision answer response (`delivered` field, #25289 / #25534). */
+enum class TaskAnswerDelivery {
+    /** Reached the Agent (or nothing needed to be delivered). */
+    Delivered,
+    /** Recorded before delivery and still on its way to the Agent (`delivered: "pending"`). */
+    Pending,
+    /** Recorded and handed to the supervisor because no Agent could take it (`delivered: "none"`). */
+    RecordedForSupervisor,
+    ;
+
+    companion object {
+        fun fromWire(delivered: String?): TaskAnswerDelivery = when (delivered) {
+            "pending" -> Pending
+            "none" -> RecordedForSupervisor
+            else -> Delivered
+        }
+    }
 }

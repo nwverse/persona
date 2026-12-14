@@ -797,7 +797,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   **Needs you** rows can answer simple things in place (#4090, the same scope as the quick buttons on iOS "Needs you" cards, `lib/quick-answers.ts`): permissions (that need no input) get Allow / Deny; single questions with one choice and at most 4 options, and terminal dialogs the hub read, get option buttons, and the row shows the tool and command. Plans, multi-question, multi-select, typed answers and MCP forms still open the chat. Answers go through the same `resolve` as chat cards; the button spins while sending; once answered the row says "Answered: …" in place for about 1.6 seconds before collapsing (so the next row does not slide up and get clicked by mistake); on failure the row and buttons stay and a toast gives the reason. While an answer to the card is on its way from anywhere (this row, its chat's card, a notification; #2793 `usePendingLine` in `lib/card-answer.ts`), the row's buttons are disabled, also after leaving Overview and coming back, and the row says which answer waits with the card's own line (**Sending: …** / **Sends when connected: …**).
   **Mark all as seen** still marks every done-but-not-seen Agent (the confirmation shows the actual count), including those collapsed into the **Stuck, take a look** and working rows: when there is an **Unread** group it sits right of that heading; when there is no such group but there are done-not-seen Agents, it sits right of the summary sentence at the top. Search (⌘K), todos, and groupings other than by machine in the sidebar / Agents page (by repo / project / status / to-do) still show one Agent per row.
 - **Chat page** (`src/lib/turns.ts`, `src/lib/work-groups.ts`, `views/chat/`): the Persona main conversation, ordinary conversations and Agent sessions share one compact execution presentation (#2602), regardless of visual style or the page used to open the conversation.
-  While a turn runs, tools, thinking and intermediate narration stay behind one live `TurnStatusCapsule` summary, collapsed by default. Its lazily loaded body reads the latest unfinished call from the transcript and shows a localized action and a short target when useful (for example **Reading a file · note.md** or **Running tests**, #22135). Shell prefixes, file names and tool families determine the label without a model request. A short authored description can appear when the label has no better target and the text fits the interface language. The same line shows elapsed time from the exchange start and a finished-step count once the transcript confirms a result. It counts returned calls, including errors, and uses the server's existing count for calls it paired before folding. Opening the summary reveals the calls, and opening a call shows its recorded description, arguments and output. Only the latest assistant text segment is visible outside the summary. Streamed text replaces that slot in place.
+  While a turn runs, tools, thinking and intermediate narration stay behind one live `TurnStatusCapsule` summary, collapsed by default. Its lazily loaded body reads the latest unfinished call from the transcript and shows a localized action and a short target when useful (for example **Reading a file · note.md** or **Running tests**, #22135). Shell prefixes, file names and tool families determine the label without a model request. A short authored description can appear when the label has no better target and the text fits the interface language. The same line shows elapsed time from the exchange start and a finished-step count once the transcript confirms a result. It counts returned calls, including errors, and uses the server's existing count for calls it paired before folding. In a Persona conversation a model request being retried replaces the label with **Retrying (#N) · <reason>…** (#30411); in a chat column narrower than 40rem (`@container/session`) the time and step count fold away meanwhile, so the reason has the row (`metaYields`, `turn-capsule.css`). Opening the summary reveals the calls, and opening a call shows its recorded description, arguments and output. Only the latest assistant text segment is visible outside the summary. Streamed text replaces that slot in place.
   At completion the final result occupies that slot, and intermediate text/tools stay in one **Worked for Xs** summary (**Work details** when its times are unknown). The completed label starts at the prose edge and its disclosure arrow follows the words. Text length, headings, lists, tables and inline images do not exempt intermediate narration from folding. A manual open/close choice holds during the run; completion collapses the summary, and manual inspection remains available afterwards and after history reload. Even a single running tool can be opened. Open summaries fetch the hub's `fold_work` ranges by `from_seq` / `through_seq`, the inner summaries' too; folded summaries do not fetch them just to preview tools.
   **Inside an opened summary, a flat work timeline** (#10247): the manually opened outer summary retains its collapsed default, whole-exchange clock and one latest-text slot. Narration and action groups share one indentation and one rail. Each action group names up to three kinds in first-seen order, joined by middle dots, with the first kind's icon: read, edit, search and command calls use localized counts; other tools keep their existing labels. File actions count distinct known paths (a call without a path counts once); edits combine Edit/Write/MultiEdit/NotebookEdit paths, and other kinds count calls. During execution earlier action groups start collapsed and the current group opens only inside the trace the reader chose to inspect; a superseded current group closes. Each remains manually inspectable. Completed history uses the same flat sequence and retains group disclosure choices; newly loaded completed groups start open. The current run previews non-error edit diffs through the existing renderer (first 40 lines; the edit row still opens all changes). Search and jump-to-step explicitly open every group holding the target, and opening the outer summary fetches folded history even in closed action groups. Without intermediate narration, rows stay directly in the outer summary. Compaction and history gaps retain their existing boundaries. Latest narration and the final reply each appear once.
   Held back by super rule 2: cindy's running preview of the latest five activities, its narration in the open while the turn runs, and its inner summaries folded by default (exception requested in #5162).
@@ -2766,23 +2766,32 @@ reader gets there and stays after they leave). The selected assistant's `labs_se
 assistant's settings omit the field. The renderer choice itself is still per browser. The Labs category reads the
 lightweight `web/src/lib/labs-catalog.ts` and assistant state. The configuration forms load only when needed.
 
-A browser-local experiment outside the seen-tracking catalog: **Keep the sidebar in place** (#21604,
+The selected assistant shares **Keep the sidebar in place**, **New To verify drawer**, **New to-do details**,
+**Clearer task reviews** and **Code projects** across Web and desktop. Older hubs omit the fields and Web keeps
+the browser's existing choices. An upgraded hub sends null until a choice is saved. Web honors an existing browser
+opt-in until the hub stores an explicit value, which then takes precedence. The Code projects lens selection stays local.
+
+In Settings under Safety approvals, owners can let Assistant change reversible display preferences and Labs directly.
+This is off by default. Assistant records each direct change in decision history with its original value for undo.
+The Web sandbox for visual answers and changes to the permission itself still require owner confirmation.
+
+**Keep the sidebar in place** (#21604,
 `web/src/lib/labs-sidebar-keep-place.ts`), off by default. On, opening an Agent from a to-do group in the sidebar holds the
 sidebar's scroll (`holdSidebarScroll`) instead of revealing the same Agent in the Agents section; clicks in the Agents
-section always reveal. Off, nothing changes. The browser stores explicit on and off as `1` and `0` respectively;
+section always reveal. Off, nothing changes. On older hubs the browser stores explicit on and off as `1` and `0` respectively;
 Reset removes the key. A missing key, including one cleared by an older version, still means off.
 
 **Graph cards that fit a phone** (#30400, `web/src/lib/labs-graph-narrow.ts`) is a browser-local experiment outside the
 seen-tracking catalog, stored under `persona.labs.graph_narrow` (`web/src/lib/labs.ts`), off by default; nothing reaches the
-hub, because the look depends on this window's width. On, every graph draws a 6 px arrowhead at the end of each edge and wraps
-a node title to two lines. Top to bottom, `web/src/lib/graph-route.ts` draws the lines and labels: an edge into the next row
-ends at its own point along its target's top, an edge that skips rows or goes back up runs in a lane outside the nodes (never
-under a node box), and a label sits on one line beside its own edge on a spot that covers no node, fold control, line or other
-label, cut with an ellipsis when only a narrower spot is free (the row gap is 20 px taller when the graph has labels). A graph whose inline canvas is narrower than 600 px and whose view sets no `direction` is laid out top to bottom with
-the narrow node pitch (152 wide, 180 apart) and drawn as a still preview as tall as the fitted drawing needs (200 px to 70% of
-the window): a swipe that starts on it scrolls the chat, and a tap opens Full screen, which opens the whole graph when it fits
-at 50% or more. A view that sets `direction` keeps it. Settings › Labs shows a live Before / After miniature beside the switch.
-Off, the graph is drawn exactly as before. Graduation or removal is tracked in #30400.
+hub, because the look depends on this window's width. On, every graph wraps a node title to two lines, and a graph whose inline
+canvas is narrower than 600 px and whose view sets no `direction` is laid out top to bottom and drawn as a still preview as tall as
+the fitted drawing needs (200 px to 70% of the window): a swipe that starts on it scrolls the chat, and a tap opens Full screen,
+which opens the whole graph when it fits at 50% or more. A view that sets `direction` keeps it. Settings › Labs shows a live
+Before / After miniature beside the switch. Off, the graph is drawn as every graph is. What the trial began and #31932 made the
+default for every graph: the arrowheads, the narrow node below a 600 px canvas, and top to bottom `web/src/lib/graph-route.ts`'s
+lines and labels (an edge into the next row ends at its own point along its target's top, an edge that skips rows or goes back up
+runs in a lane outside the nodes, a label sits on one line beside its own edge, the row gap 20 px taller when the graph has
+labels). Graduation or removal of the rest is tracked in #30400.
 
 **Menu for selected words** (#31799, `web/src/lib/labs-selection-menu.ts`) is a browser-local experiment outside the
 seen-tracking catalog, stored under `persona.labs.selection_menu`, off by default. On, a right click on words selected in a
@@ -2799,11 +2808,11 @@ Agents, with progress on hover. Turning it off immediately restores the classic 
 catalog, off by default. Turning it on puts the panel beside an Agent or Persona chat under a row of tabs (see "Side
 panels"), at once. Turning it off goes back to one panel at a time; nothing open is lost.
 
-**New To verify drawer** (#24095) is a browser-local experiment outside the seen-tracking catalog, off by default.
+**New To verify drawer** (#24095) is off by default.
 Turning it on immediately gives the main chat's To verify drawer more room, puts the selected task's summary and
 deliverables first, and keeps the review actions in reach. Turning it off restores the original drawer.
 
-**New to-do details** (#24096, `web/src/lib/labs-todo-detail-layout.ts`) is a browser-local experiment, off by default.
+**New to-do details** (#24096, `web/src/lib/labs-todo-detail-layout.ts`) is off by default.
 It changes the layout of open and newly opened to-dos immediately. Turning it off restores the previous layout while
 preserving the same saved to-do data. The trial can use the existing task view or the classic to-do list.
 
@@ -2814,8 +2823,8 @@ dashboard. Turning it off restores the original overview and detail return actio
 records, and drafts. The Labs page shows both layouts using the same sample content and keeps the trial inactive when Health
 is unavailable. The tracking issue records the trial feedback and the decision to graduate or remove it.
 
-**Clearer task reviews** (#24097, `web/src/lib/labs-review-report.ts`) is off by default and applies only in the current
-browser. Once saved, it explains who handles reviews, shows the existing check count in the Assistant tray and opens task
+**Clearer task reviews** (#24097, `web/src/lib/labs-review-report.ts`) is off by default. Once saved, it
+explains who handles reviews, shows the existing check count in the Assistant tray and opens task
 conversations with a short preview of the latest report. The tray describes a current reply only for tasks assigned to
 that conversation. Other rows use the task's review state. Turning the trial off restores the previous tray and full
 report behavior immediately. Use feedback on the clarity of the tray and access to full reports to decide whether to
@@ -3745,8 +3754,9 @@ resumes the conversation's earlier session of it.
   after none waits asks). The dialog: "Switch Agent?", "The new Agent engine continues through a handoff summary, so
   reasoning and other content cannot be guaranteed to carry over perfectly; switching back still lets you continue the
   original engine's session. Switching also interrupts the prompt cache once and may increase token usage.", a "Don't
-  remind me again" checkbox, then **Switch Agent** and **Keep Current Agent** (in that order). The panel stays open under
-  it; **Keep Current Agent**, Escape, the backdrop and Back keep everything as it was; **Switch Agent** records the pick and
+  remind me again" checkbox, then **Keep Current Agent** and **Switch Agent**, laid out as every other confirmation (the
+  shared `Dialog` title, `text-meta` text, the primary action last; #32076). The panel stays open under
+  it; **Keep Current Agent**, the close button, Escape, the backdrop and Back keep everything as it was; **Switch Agent** records the pick and
   closes the panel. "Don't remind me again" is kept in this browser only when ticked and confirmed
   (`persona.engineSwitch.skipConfirm`; removing it brings the question back).
 - **Recording**: the same `POST …/modes {"launcher", "from", "model"?, "effort"?}` as a switch to another launcher; the node

@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/codexq/codexqtest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
@@ -1359,7 +1360,7 @@ func (m *memA2AStore) A2ACount(ctx context.Context, owner, machine, session, con
 	return len(rows), err
 }
 
-func (m *memA2AStore) A2AUpdate(_ context.Context, r db.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
+func (m *memA2AStore) A2AUpdate(_ context.Context, r *db.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old, ok := m.rows[r.ID]
@@ -1367,7 +1368,7 @@ func (m *memA2AStore) A2AUpdate(_ context.Context, r db.A2ARow, _ time.Time, _ *
 		return false, nil
 	}
 	r.Revision++
-	m.rows[r.ID] = r
+	m.rows[r.ID] = *r
 	return true, nil
 }
 
@@ -3180,6 +3181,11 @@ func (m *fleetMem) InteractionRecord(_ context.Context, id string) (*db.Interact
 		}
 	}
 	return nil, nil
+}
+
+func (m *fleetMem) SkippedCodexQuestion(ctx context.Context, ix proto.Interaction) (bool, error) {
+	rows, err := m.Interactions(ctx, ix.MachineID, ix.SessionID, 0)
+	return codexqtest.SkippedCall(ix, rows), err
 }
 
 // delegateFleet is a manager with agents.delegate on and one agent session on "mac", whose assistant.delegate decides

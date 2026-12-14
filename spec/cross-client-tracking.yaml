@@ -81,8 +81,13 @@ items:
         status: experiment
         note: History, task editor and overview presentation are tracked separately in issue 30117.
       ios:
-        status: gap
-        note: The profile, settings, history and Inbox need native phase handling and simulator verification.
+        status: experiment
+        note: >-
+          Decodes `run_states` with legacy `runs` fallback, closed-set `ScheduledRunPhase` with explicit unknown-phase
+          handling, and `last_phase` / `last_phase_at`. Overview, settings/proactive views, run history, task editor,
+          and Inbox history separate confirmed completion from receipt, running, unconfirmed/unknown, failed, skipped,
+          and legacy states, and keep execution or explicitly labeled source chats openable in en, zh-Hans and ja;
+          verified with iOS Simulator unit/UI tests and light, dark, and `.xxxLarge` captures (pending live hub rollout).
       android:
         status: experiment
         note: >-
@@ -96,7 +101,7 @@ items:
         note: Verify support for the additive history and summary fields.
     exit_bar: Verify receipt, delayed completion, failure, uncertainty and chat navigation with mixed client versions.
     evidence:
-      issues: [30116, 30117, 31559]
+      issues: [30116, 30117, 31559, 31885]
       paths:
         - server/internal/assistant/schedule/schedule_lifecycle.go
         - server/internal/assistant/schedule/schedule_lifecycle_test.go
@@ -108,6 +113,15 @@ items:
         - android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveText.kt
         - android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveComponents.kt
         - android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/TaskEditor.kt
+        - apple/Shared/APIClient.swift
+        - apple/Shared/AssistantNotifications.swift
+        - apple/Persona/Views/Assistant/AssistantProfileView.swift
+        - apple/Persona/Views/Settings/AssistantRoutinesModel.swift
+        - apple/Persona/Views/Settings/AssistantProactiveViews.swift
+        - apple/Persona/Features/Overview/OverviewModel.swift
+        - apple/Persona/Features/Overview/OverviewSectionsView.swift
+        - apple/Persona/Views/Inbox/InboxHistoryRows.swift
+        - apple/Persona/Views/Inbox/InboxHistoryList.swift
   - id: scheduled-task-tags
     title: Scheduled task tags and tag filtering
     priority: P2
@@ -273,7 +287,7 @@ items:
       - Offer an owner-controlled Deliver now action for quiet and deferred relays without a throwaway message.
       - Parse both quiet and deferred sender labels and distinguish queue admission from execution.
     impact: Owners can release quiet relays while preserving sender provenance and non-interrupting delivery.
-    rollout: Web and HarmonyOS offer delivery beside the queue. Wake defaults stay unchanged. iOS and Android remain follow-up work.
+    rollout: Web, HarmonyOS and iOS offer delivery beside the queue. Wake defaults stay unchanged. Android remains follow-up work.
     clients:
       server:
         status: experiment
@@ -282,8 +296,8 @@ items:
         status: experiment
         note: Guarded queue action and three-language feedback; 217 focused tests, production build, first-screen budget, and isolated light/dark narrow-screen checks pass. Two unrelated full-suite failures reproduce on the base.
       ios:
-        status: gap
-        note: Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
+        status: experiment
+        note: PersonaKit parses quiet and deferred relay labels; the iOS queue strip offers guarded single-flight Deliver now over relays/deliver with conversation-scoped admission/error feedback and en/zh-Hans/ja copy. Verified with PersonaKit tests, Xcode unit/UI tests, Apple guards, and light/dark/xxxLarge screenshots.
       android:
         status: gap
         note: Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
@@ -292,7 +306,7 @@ items:
         note: Owners can deliver quiet and deferred messages from the queue. The client reports admission and waits for the Hub to update the rows.
     exit_bar: Verify and ship the server and Web action, then add native queue-strip parity or record a product decision.
     evidence:
-      issues: [28393, 30926]
+      issues: [28393, 30926, 31884]
       paths:
         - server/internal/assistantwire/relays_deliver.go
         - server/internal/assistant/keptwatch/deliver.go
@@ -301,6 +315,14 @@ items:
         - harmony/entry/src/main/ets/components/ComposerTopStrip.ets
         - harmony/entry/src/main/ets/models/RelayDelivery.ets
         - harmony/tests/composer-queue-craft.test.mjs
+        - apple/Packages/PersonaKit/Sources/PersonaKit/QueuedRelay.swift
+        - apple/Packages/PersonaKit/Tests/PersonaKitTests/QueuedRelayTests.swift
+        - apple/Shared/APIClient.swift
+        - apple/Persona/App/AppModel.swift
+        - apple/Persona/Views/Chat/ComposerTopSlot.swift
+        - apple/Persona/Views/Chat/QueueRows.swift
+        - apple/PersonaTests/QueueSteerTests.swift
+        - apple/PersonaUITests/PersonaQueueUITests.swift
   - id: park-watch-auto-approve
     title: Default-off automatic command-watch approval
     priority: P2
@@ -423,8 +445,8 @@ items:
         status: experiment
         note: Default-off switch in outward-message settings; task details and Agent session information show exact scope and owner-confirmed revocation. Local full-app light/dark desktop/phone verification uses synthetic APIs; deployed transport acceptance remains pending.
       ios:
-        status: gap
-        note: Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
+        status: experiment
+        note: Standing Authorizations exposes the default-off Agent communication switch with owner approval polling on the selected manager. Settings, task details, and Agent session overview show exact active scope and owner-confirmed revocation; deployed transport acceptance remains pending.
       android:
         status: gap
         note: Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
@@ -433,12 +455,20 @@ items:
         note: Settings exposes the default-off switch and owner approval. Task details and Agent session information show grants for that task or exact machine and session, with confirmed revocation on the selected manager. Device and deployed acceptance remain pending.
     exit_bar: Owner accepts the scoped workflow after deployment and mobile settings and revocation surfaces match the server contract.
     evidence:
-      issues: [22464, 29288]
+      issues: [22464, 29288, 31885]
       paths:
         - server/internal/assistant/agent_communication.go
         - server/internal/assistant/agent_communication_test.go
         - web/src/views/settings/OutboundMessages.tsx
         - web/src/views/settings/StandingAuthorizations.tsx
+        - apple/Persona/Views/Assistant/AgentCommunication.swift
+        - apple/Persona/Views/Assistant/AgentCommunicationViews.swift
+        - apple/Persona/Views/Assistant/StandingAuthorizations.swift
+        - apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift
+        - apple/Persona/Views/Todos/TodoDetailView.swift
+        - apple/Persona/Views/Chat/SessionOverviewSheet.swift
+        - apple/PersonaTests/AgentCommunicationTests.swift
+        - apple/PersonaUITests/AgentCommunicationUITests.swift
         - harmony/entry/src/main/ets/core/AgentCommunication.ts
         - harmony/entry/src/main/ets/components/AgentCommunicationScopesCard.ets
         - harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets
@@ -1874,8 +1904,8 @@ items:
         status: shipped
         note: "Composer button, picker rows, reply model label and detail, mismatch note, switch marker, kept effort, one context format and Session info's model chain."
       ios:
-        status: gap
-        note: "`SessionModes.modelName` keeps its own formatter and the composer names the echoed model; no reply model label or `model_switch` handling yet."
+        status: shipped
+        note: "Shared `ModelNames` formatter pinned to `spec/fixtures/model-names/names.json`, picked-model composer pill and picker rows, reply answering-model label with detail copy sheet and mismatch warning, `model_switch` marker on the next reply, preserved compatible effort, and Session info model chain (#31884)."
       android:
         status: gap
         note: "Tracked in #26575."
@@ -1884,8 +1914,17 @@ items:
         note: "Shared model names, picked and answering models, switch and fallback attribution, effort, context usage and session details (#26576)."
     exit_bar: Every client passes the shared model-names fixture, names the picked model on its composer, labels each reply with the model that answered (loud when it differs from the pick), and draws a switch as a marker on the next reply.
     evidence:
-      issues: [26534, 26575, 26576]
+      issues: [26534, 26575, 26576, 31884]
       paths:
+        - apple/Shared/ModelNames.swift
+        - apple/Persona/Views/Chat/SessionModes.swift
+        - apple/Persona/Views/Chat/ModelChange.swift
+        - apple/Persona/Views/Chat/ReplyModelViews.swift
+        - apple/Persona/Views/Chat/ChatView.swift
+        - apple/Persona/Views/Chat/ReplyUsage.swift
+        - apple/PersonaTests/ModelNamesFixtureTests.swift
+        - apple/PersonaTests/ReplyModelTests.swift
+        - apple/PersonaUITests/ReplyModelUITests.swift
         - harmony/entry/src/main/ets/core/ModelDisplay.ts
         - harmony/entry/src/main/ets/core/ReplyModels.ts
         - harmony/entry/src/main/ets/components/ReplyModelLabel.ets
@@ -2515,3 +2554,36 @@ items:
         - web/src/modules/voice/dialing.ts
         - web/src/views/PersonaAssistant.tsx
         - docs/assistant/voice.md
+  - id: lark-bot-token-source
+    title: Lark bot tokens from an extension instead of the App Secret
+    priority: P2
+    kind: feature
+    client_changes:
+      - Offer a token source choice (App Secret, or an installed extension declaring the app's cloud) in the Lark bot's folded credentials, disabled with a hint when none is installed.
+      - Test and switch through the hub; show the provider and its last result and time, never a value; switching back means entering an App Secret.
+    impact: An organization that does not hand out app secrets can still run the Lark bot, the daily sync and meeting audio through an extension that supplies the tokens.
+    rollout: Additive bot view fields and one route; App Secret stays the default and existing configurations are unchanged. An older hub omits the fields and clients show the secret form as before. Not deployed.
+    clients:
+      server:
+        status: experiment
+        note: "The lark_token_providers extension point, the token source of the bot's app with no fallback to a secret, configured / secret_stored in the bot view, and POST /api/v1/bots/feishu/token-source and …/test (#31910)."
+      web:
+        status: experiment
+        note: "Token source choice, provider picker, test-and-switch and status in the bot's credentials; en, zh-Hans and ja strings (#31910)."
+      ios:
+        status: gap
+        note: "No token source choice; has_secret stays true in extension mode, so the bot still shows as set up."
+      android:
+        status: gap
+        note: "No token source choice; has_secret stays true in extension mode, so the bot still shows as set up (#31924)."
+      harmony:
+        status: gap
+        note: "No Lark bot credentials page and no token source choice (#31925)."
+    exit_bar: Every client shows and switches the token source, and a bot on an extension counts as set up everywhere.
+    evidence:
+      issues: [31910, 31924, 31925]
+      paths:
+        - server/internal/extmgr/bots_tokens.go
+        - server/internal/extmgr/token_providers.go
+        - web/src/views/settings/integrations/FeishuBotTokenSource.tsx
+        - docs/extensions/lark-token-providers.md

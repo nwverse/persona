@@ -443,18 +443,6 @@ func TestDirectionFirstPinWhileSideWorksKeepsItsRole(t *testing.T) {
 	wantDispatched(t, s, "conv_side", mustSupervisionRole(t, supervisionrole.RoleLeader()), "idle send takes leader role")
 }
 
-type directionRolePublicationStore struct {
-	Store
-	check func(Settings)
-}
-
-func (s *directionRolePublicationStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == settingsKey {
-		s.check(v.(storedSettings).Value())
-	}
-	return s.Store.PutSetting(ctx, key, v)
-}
-
 func TestDirectionRoleBaselineFollowsLeaderCommit(t *testing.T) {
 	s, f := notesEnv(t)
 	ctx := context.Background()
@@ -464,19 +452,20 @@ func TestDirectionRoleBaselineFollowsLeaderCommit(t *testing.T) {
 		t.Fatalf("side before its first pin: %q", got)
 	}
 	listLeads(f, proto.Session{SessionID: "conv_side", Status: proto.StatusWorking})
-	checked := false
-	wrapped := &directionRolePublicationStore{Store: s.store(), check: func(cfg Settings) {
-		if !slices.Contains(cfg.Leaders, "conv_side") {
-			return
+	checked, base := false, s.store()
+	wrapped := &storeOver{Store: base, putSetting: func(ctx context.Context, key string, v any) error {
+		stored, _ := v.(storedSettings) // read below as cfg.Leaders, the reference archguard/testdata/supervision_sites.txt freezes
+		if cfg := stored.Value(); key == settingsKey && slices.Contains(cfg.Leaders, "conv_side") {
+			checked = true
+			s.directions.mu.Lock()
+			d := s.directions.m["conv_side"]
+			moved := d != nil && d.RoleInEffect != ""
+			s.directions.mu.Unlock()
+			if moved {
+				t.Error("old-role baseline moved before the leader commit")
+			}
 		}
-		checked = true
-		s.directions.mu.Lock()
-		d := s.directions.m["conv_side"]
-		moved := d != nil && d.RoleInEffect != ""
-		s.directions.mu.Unlock()
-		if moved {
-			t.Error("old-role baseline moved before the leader commit")
-		}
+		return base.PutSetting(ctx, key, v)
 	}}
 	storeFn := func() Store { return wrapped }
 	s.storeFn.Store(&storeFn)

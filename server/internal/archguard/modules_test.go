@@ -145,6 +145,61 @@ func TestStandardExtensionImports(t *testing.T) {
 	}
 }
 
+// A successful build can still pull an omitted module in through an indirect host import.
+func TestTrimmedCommandsExcludeOptionalPackages(t *testing.T) {
+	const github = "extensions/github"
+	engines := []string{"extensions/engines-extra", "internal/modules/engines-extra"}
+	for tag, excluded := range map[string][]string{
+		"persona_without_github":        {github},
+		"persona_without_engines_extra": engines,
+		"persona_core_only":             append(engines, github),
+	} {
+		cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-tags", tag, "./cmd/...")
+		cmd.Dir = filepath.Join("..", "..")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list with %s: %v\n%s", tag, err, out)
+		}
+		for _, dep := range strings.Fields(string(out)) {
+			for _, pkg := range excluded {
+				if under(dep, modulePath+pkg) {
+					t.Errorf("%s includes %s: keep imports of %s behind its build tag", tag, dep, pkg)
+				}
+			}
+		}
+	}
+}
+
+// A nested Go module is outside the server's ./... pattern. Check its full
+// test dependency graph offline as well as the direct imports in every build.
+func TestStandardExtensionsArePortable(t *testing.T) {
+	mods, err := filepath.Glob(filepath.Join("..", "..", "extensions", "*", "go.mod"))
+	if err != nil || len(mods) == 0 {
+		t.Fatalf("find standalone standard extensions: %v, %v", mods, err)
+	}
+	for _, mod := range mods {
+		dir := filepath.Dir(mod)
+		t.Run(filepath.Base(dir), func(t *testing.T) {
+			run := func(args ...string) string {
+				t.Helper()
+				cmd := exec.CommandContext(t.Context(), "go", args...)
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
+				}
+				return string(out)
+			}
+			deps := run("list", "-mod=readonly", "-deps", "-test", "./...")
+			if strings.Contains(deps, modulePath+"internal/") {
+				t.Fatal("standalone extension depends on a private server package")
+			}
+			run("test", "-mod=readonly", "-count=1", "./...")
+		})
+	}
+}
+
 // coreModuleImports are the core's imports of a module, as "<package> <module package>" (a test file's as
 // "<package> (test) <module package>"), and the roots that import internal/modules/all. A root's code may import
 // internal/modules/all; so may any core package's tests, to run as the manager does, and a module's stand-in
