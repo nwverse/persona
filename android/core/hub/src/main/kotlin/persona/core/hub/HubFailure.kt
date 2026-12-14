@@ -28,7 +28,7 @@ class HubFailure(
     override val code: String? = null,
     val retryable: Boolean = true,
     override val delivered: String? = null,
-    val retryAfterSeconds: Long? = null,
+    override val retryAfterSeconds: Long? = null,
     cause: Throwable? = null,
     /** The input the hub refused (`field` of its error body) and its reason (`message`), when it names one. */
     val field: String? = null,
@@ -98,7 +98,8 @@ class HubFailure(
                 // (#4692). A 403 without a code (an old hub) still ends the pairing.
                 response.code == 403 && code != null -> HubError.Server
                 response.code == 401 || response.code == 403 -> HubError.PairingExpired
-                code == "incompatible" -> HubError.Incompatible
+                code == "incompatible" || code == persona.core.contracts.api.HubCompat.CodeAppTooOld ||
+                    code == persona.core.contracts.api.HubCompat.CodeHubTooOld -> HubError.Incompatible
                 response.code == 429 -> HubError.RateLimited
                 else -> HubError.Server
             }

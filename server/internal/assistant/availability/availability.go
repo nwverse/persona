@@ -26,8 +26,9 @@ import (
 // costs per accepted task, by the supervisor's model and effort, is read with them (availability_supervision.go).
 //
 // GET /api/v1/assistant/availability reads them. It is a route of its own, not part of #4601's north-star read
-// (north_star.go): that one reads a single day from the database alone, this one a window of days plus the queues and
-// the acceptance book as the running manager has them. Its top-level fields do not collide with the north star's.
+// (northstar/north_star.go): that one reads a single day from the database alone, this one a window of days plus the
+// queues and the acceptance book as the running manager has them. Its top-level fields do not collide with the north
+// star's.
 const (
 	// ReplyWaitEvent: the owner's message to an assistant conversation got its first reply text. Detail: state (what the
 	// conversation was doing when the message came, the wait* constants), wait (seconds), main, open_tasks (the open
@@ -162,9 +163,10 @@ func (c *Component) AvailInput(machine, session, source string, now time.Time) {
 	b.inputs[k] = availInput{source: source, until: now.Add(AvailInputFor)}
 }
 
-// AvailStartedBy: the manager itself started machine's assistant conversation session for source (the background
-// supervisor, supervise_background.go). Its first round is that source's, not RoundOther as a new conversation's
-// is: the id is known only once the start answered, by when the round may already have been seen starting.
+// AvailStartedBy: machine's assistant conversation session was just started for source: by the manager itself (the
+// background supervisor, supervise_background.go) or for the owner (RoundOwner, start.go launchAppConversation). Its
+// first round is that source's, not RoundOther as a new conversation's is: the id is known only once the start
+// answered, by when the round may already have been seen starting, or even ending.
 func (c *Component) AvailStartedBy(machine, session, source string, now time.Time) {
 	if machine == "" || session == "" || source == "" {
 		return

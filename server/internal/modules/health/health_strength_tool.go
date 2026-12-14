@@ -181,6 +181,8 @@ func (s *Service) toolHealthStrength(ctx context.Context, call assistantwire.Hea
 			return "", err
 		}
 		s.strengthChanged(ctx)
+		// The reference is edited on the strength pages and is not part of the model tool.
+		saved.CatalogKey = ""
 		return strengthJSON(saved)
 	case "log", "draft":
 		if err := checkDraftSets(a.Sets, exercises); err != nil {
@@ -228,7 +230,7 @@ func (s *Service) toolHealthStrength(ctx context.Context, call assistantwire.Hea
 			return "", errors.New("days must be 1 to 366")
 		}
 		now := time.Now().In(strengthLocation(s.h.Location(ctx)))
-		start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).AddDate(0, 0, 1-days)
+		start := strengthDayOffset(now, now.Location(), 1-days)
 		limit := 0
 		if a.ID == "" {
 			limit = 500
@@ -298,6 +300,15 @@ func checkDraftSets(sets []draftSet, exercises []assistantwire.StrengthExercise)
 	}
 	return nil
 }
+
+// StrengthAtlasChanged refreshes the strength pages after the owner changes the trial.
+func (s *Service) StrengthAtlasChanged(ctx context.Context) {
+	if s.catalog != nil && !s.h.StrengthAtlasEnabled(ctx) {
+		s.catalog.cancelTransfer()
+	}
+	s.strengthChanged(ctx)
+}
+
 func (s *Service) strengthChanged(ctx context.Context) {
 	s.event(ctx, map[string]any{"type": "health_strength"})
 }

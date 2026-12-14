@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
-vi.mock("../../lib/ops", () => ({ apiOp: vi.fn(async () => ({})) }));
+// the rest of lib/ops stays real: pages that loadPages() loads read its constants as they load
+vi.mock("../../lib/ops", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/ops")>(), apiOp: vi.fn(async () => ({})) }));
 import { PendingCards } from "./Interactions";
 import { getState, reset } from "../../lib/store";
 import type { AnsweredCard } from "../../lib/store";
@@ -170,6 +171,14 @@ describe("the answered line", () => {
     expect(summary()?.textContent).toContain("已回答");
     expect(summary()?.textContent).toContain("允许");
     expect(summary()?.textContent).toContain("run d1");
+  });
+
+  it("names the command it allowed exactly as the card showed it", () => {
+    const command = "find ~/project -maxdepth 3 -not -path '*/.*' | sort | head -100; du -sh ~/project/*";
+    const ix = { ...perm("glob"), summary: command, tool_input: { command } } as Interaction;
+    render({ answered: [{ ix, resolution: { allow: true }, at: T0 }] });
+    expect(summary()?.textContent).toContain(command);
+    expect(summary()!.querySelector("[data-answered-about]")?.textContent).toBe(command);
   });
 });
 

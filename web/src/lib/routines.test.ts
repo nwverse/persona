@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { initI18n } from "../i18n";
+import { initI18n, t } from "../i18n";
 import {
   taskConversations,
   blankTask, clockLabel, dayLabel, everyLabel, fromLocalInput, fromTemplate, lastRunText, momentLabel, nextHour, nextText, normalizeDays,
@@ -226,6 +226,15 @@ describe("the editor", () => {
     expect(taskBody({ ...saved, inbox: "" }, { ...saved, inbox: "worthy" })).toMatchObject({ inbox: "" });
   });
 
+  it("saves custom Inbox routing and explicitly clears a saved destination", () => {
+    const baseline = task({ inbox: "every" });
+    const edited = { ...baseline, inbox_source: "  Reports ", inbox_folder: "  Work/Briefings " };
+    expect(sameTask(edited, baseline)).toBe(false);
+    expect(taskBody(edited, baseline)).toMatchObject({ inbox_source: "Reports", inbox_folder: "Work/Briefings" });
+    expect(taskBody(baseline, edited)).toMatchObject({ inbox_source: "", inbox_folder: "" });
+    expect(taskBody(edited, edited)).not.toHaveProperty("inbox_source");
+  });
+
   it("edits a cron task: says its rule, checks, compares and saves its expression", () => {
     const cron = task({ repeat: "cron", cron: "*/30 9-18 * * 1-5", cron_text: "每隔 30 分钟, 在 09:00 和 18:59 之间, 星期一至星期五", at: "0001-01-01T00:00:00Z" });
     expect(ruleText(cron)).toBe("*/30 9-18 * * 1-5 · 每隔 30 分钟, 在 09:00 和 18:59 之间, 星期一至星期五");
@@ -367,4 +376,19 @@ it("writes a selected reference only to the rich prompt field while plain and qu
   // Owner typed identical markup before pickers existed (or a tool authored the plain task).
   expect(taskBody({ ...saved, prompt_selections: false }, saved)).toHaveProperty("prompt", text);
   expect(sameTask(saved, { ...saved, prompt_selections: false })).toBe(false);
+});
+
+describe("scheduled execution evidence", () => {
+  it("reads the same phase in the task summary and its history", () => {
+    const now = new Date("2026-12-01T09:00:00Z");
+    const at = now.toISOString();
+    for (const [phase, key] of [["accepted", "status_accepted"], ["running", "status_running"], ["unconfirmed", "status_unconfirmed"], ["future", "status_unconfirmed"]] as const) {
+      const row: Run = { id: "r", kind: "routine", ref_id: "t", title: "Example", at, due: at, status: "failed", error: "Timeout", phase };
+      const word = t(`lib-routines.${key}`);
+      expect(runDetail(row)).toBe(word);
+      const summary = lastRunText({ ...blankTask(), last_phase_at: at, last_phase: phase }, now);
+      expect(summary?.text).toContain(word);
+      expect(summary?.failed).toBe(false);
+    }
+  });
 });

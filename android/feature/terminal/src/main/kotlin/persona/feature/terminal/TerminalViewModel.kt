@@ -1,5 +1,6 @@
 package persona.feature.terminal
 
+import android.util.Log
 import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -72,10 +73,30 @@ data class TerminalUiState(
     val fitted: Boolean get() = control == TerminalControl.Fitted && online
 }
 
-class TerminalViewModel(val key: SessionKey, private val transport: TerminalTransport,
-                        private val parserDispatcher: CoroutineDispatcher = Dispatchers.Default,
-                        private val preferences: TerminalPreferences = MemoryTerminalPreferences(),
-                        private val resumer: TerminalResumer? = null) : ViewModel() {
+class TerminalViewModel internal constructor(
+    val key: SessionKey,
+    private val transport: TerminalTransport,
+    private val parserDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val preferences: TerminalPreferences = MemoryTerminalPreferences(),
+    private val resumer: TerminalResumer? = null,
+    private val frames: TerminalFrames,
+) : ViewModel() {
+    constructor(
+        key: SessionKey,
+        transport: TerminalTransport,
+        parserDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        preferences: TerminalPreferences = MemoryTerminalPreferences(),
+        resumer: TerminalResumer? = null,
+    ) : this(key, transport, parserDispatcher, preferences, resumer, TerminalFrames(
+        shadowEnabled = BuildConfig.TERMINAL_VT_SHADOW,
+        nativeEnabled = { preferences.nativeVtEnabled },
+        reportShadow = { counts ->
+            if (counts.comparedFrames == 1L || counts.comparedFrames % 120 == 0L) {
+                Log.d("TerminalVtShadow", counts.toString())
+            }
+        },
+    ))
+
     private val _state = MutableStateFlow(TerminalUiState(fontSize = preferences.fontSize, drive = preferences.drive))
     val state = _state.asStateFlow()
     private val _notices = MutableSharedFlow<TerminalNotice>(extraBufferCapacity = 4)
@@ -84,7 +105,6 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
     private val _resumeFailures = MutableSharedFlow<String?>(extraBufferCapacity = 1)
     /** Resume session failed: the hub's words, or null when it gave none. */
     val resumeFailures = _resumeFailures.asSharedFlow()
-    private val frames = TerminalFrames()
     private val modifiers = TerminalModifiers()
     private val legacyKeys = KeyBatcher()
     private var legacySending: Job? = null
@@ -107,10 +127,13 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
     private var appliedPhone: TerminalSize? = null
     private val now get() = System.nanoTime() / 1_000_000
 
+    override fun onCleared() { frames.close() }
+
     /** The destination runs this only while STARTED; cancellation releases control before returning. */
     suspend fun run(): Unit = coroutineScope {
         check(!running)
         running = true
+        frames.reopen()
         unsupported = false; retryAt = 0 // a retained page registers again when it becomes visible
         val receiver = launch(start = CoroutineStart.UNDISPATCHED) {
             transport.events.collect { event ->
@@ -222,6 +245,7 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
         }
     }
     fun marked(text: String) { _state.update { it.copy(marked = text) } }
+
     /** A size step up or down, kept on the phone; the view lays out the new grid and a driven pane follows it. */
     fun font(up: Boolean) {
         val size = TerminalFontSize.next(_state.value.fontSize, up)

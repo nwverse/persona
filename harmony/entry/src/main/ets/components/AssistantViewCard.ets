@@ -82,9 +82,9 @@ export struct AssistantViewCard {
       client.scope() === scope && client.target() === target;
   }
 
-  @Monitor('presentation.confirmationRevision') confirmationChanged(): void {
-    const presentation = this.presentation;
+  private handleConfirmationChanged(presentation: AssistantViewModel | undefined): void {
     if (!presentation || !this.effectiveActive()) return;
+    if (this.presentation !== presentation) return;
     const selection = presentation.selectionSnapshot;
     const token = Wire.text(selection, 'token');
     if (!token) return;
@@ -119,10 +119,9 @@ export struct AssistantViewCard {
       } } });
   }
 
-  @Monitor('presentation.effectRevision') effectChanged(): void {
-    const presentation = this.presentation;
-    if (!presentation || !this.effectiveActive() || !presentation.canDispatchEffects()) {
-      presentation?.clearEffect();
+  private handleEffectChanged(presentation: AssistantViewModel): void {
+    if (this.presentation !== presentation || !this.effectiveActive() || !presentation.canDispatchEffects()) {
+      presentation.clearEffect();
       return;
     }
     const effect = presentation.effect;
@@ -166,7 +165,7 @@ export struct AssistantViewCard {
   private usesBareSurface(): boolean {
     const p = this.presentation;
     if (!p) return false;
-    const hasTitleChrome = this.showTitle && !!p.pageTitle;
+    const hasTitleChrome = (this.showTitle || p.pageStack.length > 0) && (!!p.pageTitle || p.pageStack.length > 0);
     const hasRecord = !!(p.actionRecordText || p.actionRecordEntries.length > 0 || p.selectedSummaryKey);
     const hasAttempt = !!(p.canRetryOriginal || p.actionError || p.error || p.acknowledged);
     return !hasTitleChrome && !this.densityCollapsed() && usesBareHTMLSurface({
@@ -189,9 +188,9 @@ export struct AssistantViewCard {
         .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .fontColor(Colors.v35InkSecondary)
     } else {
-      if (this.showTitle && this.presentation.pageTitle) Row({ space: Tokens.gap }) {
+      if ((this.showTitle || this.presentation.pageStack.length > 0) && (this.presentation.pageTitle || this.presentation.pageStack.length > 0)) Row({ space: Tokens.gap }) {
         if (this.presentation.pageStack.length > 0) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('back')).fontSize(Tokens.symbolFont).fontColor([Colors.v35Ink]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('back')).bindTips(tr('back')).onClick(() => this.presentation?.back())
-        Text(this.presentation.pageTitle)
+        if (this.presentation.pageTitle) Text(this.presentation.pageTitle)
           .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('cardTitle'))
           .maxFontScale(Tokens.typeMaxScale('cardTitle'))
@@ -283,20 +282,50 @@ export struct AssistantViewCard {
   }
 
   build() {
-    if (this.usesBareSurface()) {
-      Column({ space: 0 }) {
-        this.cardInnerContent()
-      }.width('100%').alignItems(HorizontalAlign.Start)
-        .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.visibleAreaChanged(visible, ratio))
-        .id('assistant.view.bare_html')
-    } else {
-      Column({ space: 18 }) {
-        this.cardInnerContent()
-      }.width('100%').alignItems(HorizontalAlign.Start)
-        .padding(this.isDenoised() ? (this.env.isCompactSlab ? 16 : 22) : (this.env.isCompactSlab ? 16 : 20))
-        .backgroundColor(Colors.v35Card)
-        .borderRadius(Tokens.radiusSheetCard)
-        .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.visibleAreaChanged(visible, ratio))
-    }
+    Column({ space: 0 }) {
+      if (this.presentation) {
+        AssistantViewEffectsMonitor({
+          presentation: this.presentation,
+          onConfirmation: (target: AssistantViewModel): void => this.handleConfirmationChanged(target),
+          onEffect: (target: AssistantViewModel): void => this.handleEffectChanged(target)
+        })
+      }
+      if (this.usesBareSurface()) {
+        Column({ space: 0 }) {
+          this.cardInnerContent()
+        }.width('100%').alignItems(HorizontalAlign.Start)
+          .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.visibleAreaChanged(visible, ratio))
+          .id('assistant.view.bare_html')
+      } else {
+        Column({ space: 18 }) {
+          this.cardInnerContent()
+        }.width('100%').alignItems(HorizontalAlign.Start)
+          .padding(this.isDenoised() ? (this.env.isCompactSlab ? 16 : 22) : (this.env.isCompactSlab ? 16 : 20))
+          .backgroundColor(Colors.v35Card)
+          .borderRadius(Tokens.radiusSheetCard)
+          .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.visibleAreaChanged(visible, ratio))
+      }
+    }.width('100%')
+  }
+}
+
+@ComponentV2
+struct AssistantViewEffectsMonitor {
+  @Require @Param presentation: AssistantViewModel;
+  @Param onConfirmation: (presentation: AssistantViewModel) => void = () => {};
+  @Param onEffect: (presentation: AssistantViewModel) => void = () => {};
+
+  @Monitor('presentation.confirmationRevision')
+  confirmationChanged(): void {
+    this.onConfirmation(this.presentation);
+  }
+
+  @Monitor('presentation.effectRevision')
+  effectChanged(): void {
+    this.onEffect(this.presentation);
+  }
+
+  build() {
+    Row().width(0).height(0).visibility(Visibility.None).accessibilityLevel('no')
   }
 }

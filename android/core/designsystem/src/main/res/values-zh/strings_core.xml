@@ -459,10 +459,11 @@
     </plurals>
     <string name="designsystem_core_hub_restarting">正在重启，会断开一会儿</string>
     <string name="designsystem_core_hub_confirming">新版本正在确认</string>
-    <string name="designsystem_core_hub_app_too_old">App 版本太旧，配不上这个 hub：请到 TestFlight 更新</string>
+    <string name="designsystem_core_hub_app_too_old">App 版本太旧，配不上这个 Hub：请更新 Android App</string>
     <string name="designsystem_core_hub_too_old">hub 版本太旧，部分功能用不了</string>
     <string name="designsystem_core_hub_updating">hub 正在更新：%1$s</string>
     <string name="designsystem_core_hub_auto_on">hub 会在空闲时自动更新</string>
+    <string name="designsystem_core_hub_auto_paused">hub %1$s 自动更新已暂停：部分设备需要先更新 App</string>
     <string name="designsystem_core_hub_available">hub 有新版本 %1$s</string>
     <string name="designsystem_core_hub_new_image">hub 有新镜像 %1$s</string>
     <string name="designsystem_core_not_measured">未实测</string>
@@ -579,4 +580,23 @@
     <string name="designsystem_core_always_scope_approved">批准的范围在这段对话中持续有效</string>
     <string name="designsystem_core_api_conversation_invalid">此会话已失效：压缩上下文属于另一个账号。请换新会话接着做。</string>
     <string name="designsystem_core_api_conversation_invalid_label">已失效</string>
+    <string name="designsystem_core_api_images_too_large">该对话中的图片数量过多或体积过大，超出了模型限制。</string>
+    <string name="designsystem_core_api_context_too_long">这个对话已经超出模型的上下文长度上限。</string>
+    <string name="designsystem_core_archive_source_not_recorded">未记录</string>
+    <string name="designsystem_core_archive_source_user">手动归档</string>
+    <string name="designsystem_core_archive_source_user_close">手动关闭并归档</string>
+    <string name="designsystem_core_archive_source_user_force">手动强制归档</string>
+    <string name="designsystem_core_archive_source_space_close">关闭空间时归档</string>
+    <string name="designsystem_core_archive_source_assistant">由助手归档</string>
+    <string name="designsystem_core_archive_source_idle_extension">由扩展「%1$s」归档</string>
+    <string name="designsystem_core_archive_source_idle">空闲时归档</string>
+    <string name="designsystem_core_archive_source_auto_closed">关闭后自动归档</string>
+    <string name="designsystem_core_archive_source_task_retired">关联任务完成后自动归档</string>
+    <string name="designsystem_core_archive_source_auto_active">因出现新活动自动恢复</string>
+    <string name="designsystem_core_archive_client_web">网页端</string>
+    <string name="designsystem_core_archive_source_label">归档来源</string>
+    <string name="designsystem_core_archive_reason_label">归档原因</string>
+    <string name="designsystem_core_archived_badge">已归档</string>
+    <string name="designsystem_core_archive_restore">恢复</string>
+    <string name="designsystem_core_archive_restored">已恢复</string>
 </resources>

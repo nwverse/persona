@@ -18,30 +18,33 @@ import (
 // transcript's own row (a Claude session not running in any pane: "Not running") is not listed beside it. A transcript this
 // node cannot find (a config directory it does not know) leaves the content to the runtime.
 
-// runtimeTranscripts reads the transcript of each session in a runtime.sessions push: the Claude session holding its
-// conversation, by id. Only ids Claude itself uses (validID).
-func runtimeTranscripts(params json.RawMessage) map[string]string {
-	var p struct {
-		Sessions []struct {
-			SessionID  string `json:"session_id"`
-			Transcript string `json:"transcript"`
-		} `json:"sessions"`
-	}
-	if json.Unmarshal(params, &p) != nil {
-		return nil
-	}
-	out := map[string]string{}
-	for _, s := range p.Sessions {
-		if namesTranscript(s.SessionID, s.Transcript) {
-			out[s.SessionID] = s.Transcript
-		}
-	}
-	return out
-}
-
 // namesTranscript: a row of session id names Claude session t as its transcript.
 func namesTranscript(id, t string) bool {
 	return t != "" && validID(t) && runtimeIDRe.MatchString(id)
+}
+
+// setEarlier replaces the earlier sessions this runtime's rows name.
+func (h *runtimeConn) setEarlier(m map[string][]string) {
+	h.mu.Lock()
+	h.earlier = m
+	h.mu.Unlock()
+}
+
+// earlierOf is the Claude sessions the conversation of session id ran in before its transcript, newest first, as the
+// runtime answering for it lists it, or as a runtime that left listed it last (runtimeaway.go); nil for any other.
+func (b *runtimeRegistry) earlierOf(id string) []string {
+	if b == nil || id == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.owner[id]
+	if h == nil {
+		return b.awayEarlier(id)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.earlier[id]
 }
 
 // foundTranscripts keeps the transcripts this machine has. One not written yet (a session's first turn just started,
@@ -110,6 +113,36 @@ func (h *runtimeConn) runsTranscript(t string) (s proto.Session, ok bool) {
 		}
 	}
 	return s, ok
+}
+
+// t3codeThreadOf is the T3 Code thread live claude c runs (a thread on Claude): the T3 Code bridge's one row naming c's
+// Claude session as its transcript, when c is a child of the running T3 server. "" otherwise, two rows included: a
+// claude elsewhere that resumed the session (in a terminal, or under a thread's own claude) speaks for itself.
+func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) string {
+	if n.runtimes == nil || c.SessionID == "" {
+		return ""
+	}
+	var rows []string
+	n.runtimes.mu.Lock()
+	for id, h := range n.runtimes.owner {
+		if h == nil || h.superseded {
+			continue
+		}
+		h.mu.Lock()
+		if h.pid == 0 && h.daemon == "" && h.hello.Runtime == t3codeRuntimeID && h.transcripts[id] == c.SessionID {
+			rows = append(rows, id)
+		}
+		h.mu.Unlock()
+	}
+	n.runtimes.mu.Unlock()
+	if len(rows) != 1 {
+		return ""
+	}
+	st, ok := t3codeServerOf(t3codeHome())
+	if p, err := parent(c.pid); !ok || err != nil || p != st.PID {
+		return ""
+	}
+	return rows[0]
 }
 
 // runtimeTranscript is the transcript the node serves session id's content from: its runtime names one and this

@@ -36,22 +36,23 @@ func TestShareAgyProjectionCompleteTurnsAndProvenance(t *testing.T) {
 	if out.Frontier.Adapter != "agy-jsonl.v1" {
 		t.Fatalf("adapter = %q, want agy-jsonl.v1", out.Frontier.Adapter)
 	}
-	if len(out.Messages) != 1 {
-		t.Fatalf("messages = %d, want 1 completed assistant turn: %+v", len(out.Messages), out.Messages)
+	if len(out.Messages) != 3 {
+		t.Fatalf("messages = %d, want 3 (2 user + 1 completed assistant): %+v", len(out.Messages), out.Messages)
 	}
-	// Two USER_INPUT rows (unknown_provenance) + one trailing unfinished turn.
-	if out.Omitted != 3 {
-		t.Fatalf("omitted = %d, want 3 (%v)", out.Omitted, out.Omissions)
+	// Only the trailing unfinished turn is omitted; native USER_INPUT rows are kept as ordinary user messages.
+	if out.Omitted != 1 || out.OmissionCounts["unfinished_turn"] != 1 {
+		t.Fatalf("omitted = %d counts=%v, want 1 unfinished_turn (%v)", out.Omitted, out.OmissionCounts, out.Omissions)
 	}
-	wantOmissions := map[string]bool{"unknown_provenance": true, "unfinished_turn": true}
-	for _, reason := range out.Omissions {
-		delete(wantOmissions, reason)
+	if out.Messages[0].Message.Role != devicewire.PublicShareRoleUser ||
+		out.Messages[0].Message.Text != "Synthetic direct CLI prompt" {
+		t.Fatalf("unexpected first user message: %+v", out.Messages[0].Message)
 	}
-	if len(wantOmissions) != 0 {
-		t.Fatalf("missing expected omission reasons %v in %v", wantOmissions, out.Omissions)
+	if out.Messages[2].Message.Role != devicewire.PublicShareRoleUser ||
+		out.Messages[2].Message.Text != "Second synthetic prompt" {
+		t.Fatalf("unexpected second user message: %+v", out.Messages[2].Message)
 	}
 
-	msg := out.Messages[0]
+	msg := out.Messages[1]
 	if msg.Message.Role != devicewire.PublicShareRoleAssistant || msg.Message.Text != "Synthetic final answer" {
 		t.Fatalf("unexpected assistant message: %+v", msg.Message)
 	}
@@ -84,8 +85,6 @@ func TestShareAgyProjectionCompleteTurnsAndProvenance(t *testing.T) {
 	}
 	encoded := string(raw)
 	for _, forbidden := range []string{
-		"Synthetic direct CLI prompt",
-		"Second synthetic prompt",
 		"Synthetic private reasoning",
 		"More private reasoning",
 		"Synthetic internal notification",
@@ -98,6 +97,89 @@ func TestShareAgyProjectionCompleteTurnsAndProvenance(t *testing.T) {
 	} {
 		if strings.Contains(encoded, forbidden) {
 			t.Fatalf("forbidden/private text %q leaked into projection: %s", forbidden, encoded)
+		}
+	}
+}
+
+func TestShareAgyInterruptedRelayedRunningAndIncompleteTools(t *testing.T) {
+	oversized := strings.Repeat("z", ShareMessageLimit+10)
+	data := []byte(strings.Join([]string{
+		// Unverified user prompt with embedded context snapshot (stripped) and credential (redacted).
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:00:00Z","content":"<USER_REQUEST>\nContent of persona-context://workspace.txt:\n<persona-context>\nprivate workspace note\n</persona-context>\nCheck token=secret-user-token\n</USER_REQUEST>"}`,
+		// Earlier turn interrupted by a new USER_INPUT keeps its partial output marked interrupted=true.
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:00:01Z","content":"Partial reply before interrupt","tool_calls":[{"name":"read_file","args":{"Path":"/workspace/ok.txt"}},{"name":"read_file","args":{"Path":"/workspace/huge.txt"}}]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-02-01T00:00:02Z","content":"ok inline"}`,
+		// Single oversized tool output omits only that tool execution, not the entire turn.
+		`{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-02-01T00:00:03Z","content":"` + oversized + `"}`,
+		// Interrupting user prompt.
+		`{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:01:00Z","content":"<USER_REQUEST>\nSwitch direction\n</USER_REQUEST>"}`,
+		// Partial assistant output interrupted by ERROR_MESSAGE.
+		`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:01:01Z","content":"Partial before stream error","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo hi"}}]}`,
+		`{"step_index":6,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"ERROR","created_at":"2026-02-01T00:01:02Z","error":"stream interrupted"}`,
+		// Relayed/delegated USER_INPUT sources (e.g. SUBAGENT, cross-session) are included as ordinary user messages;
+		// SYSTEM steps stay omitted as unattended_turn.
+		`{"step_index":7,"source":"SUBAGENT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:02:00Z","content":"Subagent report"}`,
+		`{"step_index":8,"source":"SYSTEM","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:02:01Z","content":"Scheduled wake"}`,
+		`{"step_index":9,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:02:02Z","content":"<USER_REQUEST>\n<cross-session-message from-name=\"peer\">Hello from peer</cross-session-message>\n</USER_REQUEST>"}`,
+		// PLANNER_RESPONSE status FINISHED completes normally.
+		`{"step_index":10,"source":"MODEL","type":"PLANNER_RESPONSE","status":"FINISHED","created_at":"2026-02-01T00:02:05Z","content":"Finished normally"}`,
+		// Genuinely still-running trailing turn stays omitted as unfinished_turn.
+		`{"step_index":11,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:03:00Z","content":"<USER_REQUEST>\nFinal active question\n</USER_REQUEST>"}`,
+		`{"step_index":12,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-02-01T00:03:01Z","content":"Still streaming"}`,
+	}, "\n") + "\n")
+
+	out, err := ProjectShareBytes(context.Background(), data, "synthetic-agy-rich", "inc-1", nil)
+	if err != nil || !out.Complete {
+		t.Fatalf("projection failed: %+v %v", out, err)
+	}
+	// Expected messages:
+	// 0: user ("Check token=[REDACTED]")
+	// 1: assistant ("Partial reply before interrupt", 1 surviving tool execution)
+	// 2: user ("Switch direction")
+	// 3: assistant ("Partial before stream error")
+	// 4: user ("Subagent report", from SUBAGENT source)
+	// 5: user ("Hello from peer", unwrapped from cross-session-message)
+	// 6: assistant ("Finished normally")
+	// 7: user ("Final active question")
+	if len(out.Messages) != 8 {
+		t.Fatalf("messages = %d, want 8: %+v", len(out.Messages), out.Messages)
+	}
+	if out.Messages[0].Message.Role != devicewire.PublicShareRoleUser || out.Messages[0].Message.Text != "Check token=[REDACTED]" {
+		t.Fatalf("msg 0 mismatch: %+v", out.Messages[0].Message)
+	}
+	if out.Messages[1].Message.Text != "Partial reply before interrupt" || len(out.Messages[1].Message.Execution) != 1 {
+		t.Fatalf("msg 1 mismatch: %+v", out.Messages[1].Message)
+	}
+	if out.Messages[3].Message.Text != "Partial before stream error" {
+		t.Fatalf("msg 3 mismatch: %+v", out.Messages[3].Message)
+	}
+	if out.Messages[4].Message.Role != devicewire.PublicShareRoleUser || out.Messages[4].Message.Text != "Subagent report" {
+		t.Fatalf("msg 4 mismatch: %+v", out.Messages[4].Message)
+	}
+	if out.Messages[5].Message.Role != devicewire.PublicShareRoleUser || out.Messages[5].Message.Text != "Hello from peer" {
+		t.Fatalf("msg 5 mismatch: %+v", out.Messages[5].Message)
+	}
+	if out.Messages[6].Message.Text != "Finished normally" {
+		t.Fatalf("msg 6 mismatch: %+v", out.Messages[6].Message)
+	}
+	wantCounts := map[string]int{
+		"context_snapshot": 1,
+		"component_limit":  1,
+		"unattended_turn":  1,
+		"unfinished_turn":  1,
+	}
+	for k, want := range wantCounts {
+		if out.OmissionCounts[k] != want {
+			t.Fatalf("omission_counts[%q] = %d, want %d (all=%v)", k, out.OmissionCounts[k], want, out.OmissionCounts)
+		}
+	}
+	if out.OmissionCounts["relayed_turn"] != 0 {
+		t.Fatalf("unexpected relayed_turn omissions: %v", out.OmissionCounts)
+	}
+	raw, _ := json.Marshal(out.Messages)
+	for _, forbidden := range []string{"private workspace note", "secret-user-token", "Scheduled wake", "cross-session-message", "Still streaming"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("forbidden text %q leaked: %s", forbidden, raw)
 		}
 	}
 }
@@ -205,7 +287,7 @@ func TestShareAgyEOFRewritePruneAndRewindFrontiers(t *testing.T) {
 	observed := append(append(append([]byte(nil), base...), []byte(pendingTurn)...), []byte(partialLine)...)
 
 	first, err := ProjectShareBytes(ctx, observed, "source-1", "inc-1", nil)
-	if err != nil || !first.Complete || len(first.Messages) != 1 {
+	if err != nil || !first.Complete || len(first.Messages) != 2 {
 		t.Fatalf("first projection: %+v %v", first, err)
 	}
 
@@ -215,16 +297,16 @@ func TestShareAgyEOFRewritePruneAndRewindFrontiers(t *testing.T) {
 		`{"step_index":10,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:02:00Z","content":"Brand new future turn"}` + "\n"
 	appended := append(append([]byte(nil), observed...), []byte(rest)...)
 	next, err := ProjectShareBytes(ctx, appended, "source-1", "inc-1", &first.Frontier)
-	if err != nil || !next.Complete || len(next.Messages) != 3 {
+	if err != nil || !next.Complete || len(next.Messages) != 4 {
 		t.Fatalf("next projection: %+v %v", next, err)
 	}
 	// Pending turn began before first.Frontier.EOF so its FirstSeen must stay < first.Frontier.EOF.
-	if next.Messages[1].Message.Text != "Pending turn finished" || next.Messages[1].FirstSeen >= first.Frontier.EOF {
-		t.Fatalf("pending turn became future content: firstSeen=%d eof=%d", next.Messages[1].FirstSeen, first.Frontier.EOF)
+	if next.Messages[2].Message.Text != "Pending turn finished" || next.Messages[2].FirstSeen >= first.Frontier.EOF {
+		t.Fatalf("pending turn became future content: firstSeen=%d eof=%d", next.Messages[2].FirstSeen, first.Frontier.EOF)
 	}
 	// Brand new turn began at/after first.Frontier.EOF so it is future-eligible.
-	if next.Messages[2].Message.Text != "Brand new future turn" || next.Messages[2].FirstSeen < first.Frontier.EOF {
-		t.Fatalf("future turn lost eligibility: firstSeen=%d eof=%d", next.Messages[2].FirstSeen, first.Frontier.EOF)
+	if next.Messages[3].Message.Text != "Brand new future turn" || next.Messages[3].FirstSeen < first.Frontier.EOF {
+		t.Fatalf("future turn lost eligibility: firstSeen=%d eof=%d", next.Messages[3].FirstSeen, first.Frontier.EOF)
 	}
 
 	// Same-length byte rewrite (WriteFullTranscript) in accepted prefix must fail closed.
@@ -272,13 +354,13 @@ func TestShareAgyEOFRewritePruneAndRewindFrontiers(t *testing.T) {
 		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:00:11Z","content":"Active answer"}`,
 	}, "\n") + "\n")
 	snap, err := ProjectShareBytes(ctx, preRewind, "source-rewind", "inc-1", nil)
-	if err != nil || !snap.Complete || len(snap.Messages) != 1 || snap.Messages[0].Message.Text != "Active answer" {
+	if err != nil || !snap.Complete || len(snap.Messages) != 2 || snap.Messages[0].Message.Text != "Active prompt" || snap.Messages[1].Message.Text != "Active answer" {
 		t.Fatalf("pre-snapshot rewind: %+v %v", snap, err)
 	}
 	continued := append(append([]byte(nil), preRewind...),
 		[]byte(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:00:20Z","content":"Follow-up answer"}`+"\n")...)
 	snap2, err := ProjectShareBytes(ctx, continued, "source-rewind", "inc-1", &snap.Frontier)
-	if err != nil || !snap2.Complete || len(snap2.Messages) != 2 || snap2.Messages[1].Message.Text != "Follow-up answer" {
+	if err != nil || !snap2.Complete || len(snap2.Messages) != 3 || snap2.Messages[2].Message.Text != "Follow-up answer" {
 		t.Fatalf("post-rewind continuation: %+v %v", snap2, err)
 	}
 
@@ -341,7 +423,7 @@ func TestCaptureAgyShareProjectionInRoot(t *testing.T) {
 	defer root.Close()
 
 	got, err := CaptureAgyShareProjectionInRoot(ctx, root, rel, fullPath, "inc-root", nil)
-	if err != nil || !got.Complete || got.Frontier.Adapter != "agy-jsonl.v1" || len(got.Messages) != 1 {
+	if err != nil || !got.Complete || got.Frontier.Adapter != "agy-jsonl.v1" || len(got.Messages) != 2 {
 		t.Fatalf("capture regular file: %+v %v", got, err)
 	}
 	// Missing file -> source_incomplete.
@@ -377,4 +459,135 @@ func TestShareAgyPrivateKeyAcrossAssistantSegments(t *testing.T) {
 	if strings.Contains(string(raw), "SyntheticSecretSuffix") {
 		t.Fatalf("cross-segment private-key suffix published: %s", raw)
 	}
+}
+
+func TestShareAgyRunningToDoneUpdatesPreserveTurnsAndLiveFrontier(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("one-shot background GENERIC RUNNING->DONE preserves later turns", func(t *testing.T) {
+		data := []byte(strings.Join([]string{
+			`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:00:00Z","content":"Start server"}`,
+			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"npm start"}}]}`,
+			`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-02-01T00:00:02Z","content":"Tool is running as a background task"}`,
+			`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:00:03Z","content":"Server started"}`,
+			`{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:01:00Z","content":"Next question"}`,
+			`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:01:01Z","content":"Second answer"}`,
+			`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-02-01T00:00:02Z","content":"exit 0"}`,
+		}, "\n") + "\n")
+
+		out, err := ProjectShareBytes(ctx, data, "agy-bg-done", "inc-1", nil)
+		if err != nil || !out.Complete {
+			t.Fatalf("projection failed: %+v %v", out, err)
+		}
+		if len(out.Messages) != 4 {
+			t.Fatalf("messages = %d, want 4: %+v", len(out.Messages), out.Messages)
+		}
+		if out.Messages[0].Message.Text != "Start server" ||
+			out.Messages[1].Message.Text != "Server started" ||
+			out.Messages[2].Message.Text != "Next question" ||
+			out.Messages[3].Message.Text != "Second answer" {
+			t.Fatalf("unexpected texts: %+v", out.Messages)
+		}
+		if len(out.Messages[1].Message.Execution) != 1 ||
+			len(out.Messages[1].Message.Execution[0].Results) != 1 ||
+			out.Messages[1].Message.Execution[0].Results[0].Text != "exit 0" {
+			t.Fatalf("expected updated background tool output, got %+v", out.Messages[1].Message.Execution)
+		}
+		if out.Omitted != 0 {
+			t.Fatalf("unexpected omissions: %+v", out.OmissionCounts)
+		}
+	})
+
+	t.Run("live streaming PLANNER_RESPONSE RUNNING->DONE preserves branch, identity, and FirstSeen", func(t *testing.T) {
+		poll1Data := []byte(strings.Join([]string{
+			`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:00:00Z","content":"First prompt"}`,
+			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-02-01T00:00:01Z","content":"Streaming..."}`,
+		}, "\n") + "\n")
+		p1, err := ProjectShareBytes(ctx, poll1Data, "agy-live-stream", "inc-1", nil)
+		if err != nil || !p1.Complete || len(p1.Messages) != 1 {
+			t.Fatalf("poll 1: %+v %v", p1, err)
+		}
+
+		poll2Data := append(append([]byte(nil), poll1Data...), []byte(strings.Join([]string{
+			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-02-01T00:00:01Z","content":"Streaming more..."}`,
+			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:00:01Z","content":"Pre-frontier finished"}`,
+			`{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:01:00Z","content":"Future prompt"}`,
+			`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-02-01T00:01:01Z","content":"Future streaming..."}`,
+		}, "\n")+"\n")...)
+		p2, err := ProjectShareBytes(ctx, poll2Data, "agy-live-stream", "inc-1", &p1.Frontier)
+		if err != nil || !p2.Complete || len(p2.Messages) != 3 {
+			t.Fatalf("poll 2: %+v %v", p2, err)
+		}
+		if p2.Messages[1].Message.Text != "Pre-frontier finished" || p2.Messages[1].FirstSeen >= p1.Frontier.EOF {
+			t.Fatalf("pre-frontier RUNNING turn leaked as future content: firstSeen=%d eof=%d", p2.Messages[1].FirstSeen, p1.Frontier.EOF)
+		}
+		if p2.Messages[2].Message.Text != "Future prompt" || p2.Messages[2].FirstSeen < p1.Frontier.EOF {
+			t.Fatalf("future prompt lost eligibility: firstSeen=%d eof=%d", p2.Messages[2].FirstSeen, p1.Frontier.EOF)
+		}
+
+		poll3Data := append(append([]byte(nil), poll2Data...),
+			[]byte(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:01:01Z","content":"Future finished"}`+"\n")...)
+		p3, err := ProjectShareBytes(ctx, poll3Data, "agy-live-stream", "inc-1", &p2.Frontier)
+		if err != nil || !p3.Complete || len(p3.Messages) != 4 {
+			t.Fatalf("poll 3: %+v %v", p3, err)
+		}
+		if p3.Messages[1].Identity != p2.Messages[1].Identity {
+			t.Fatalf("completed turn identity drifted: %q vs %q", p3.Messages[1].Identity, p2.Messages[1].Identity)
+		}
+		if p3.Messages[3].Message.Text != "Future finished" || p3.Messages[3].FirstSeen < p1.Frontier.EOF || p3.Messages[3].FirstSeen >= p2.Frontier.EOF {
+			t.Fatalf("future RUNNING->DONE turn FirstSeen mismatch: got=%d p1EOF=%d p2EOF=%d", p3.Messages[3].FirstSeen, p1.Frontier.EOF, p2.Frontier.EOF)
+		}
+
+		// Re-writing an already-DONE step must still trigger branch_changed.
+		rewound := append(append([]byte(nil), poll3Data...),
+			[]byte(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:01:01Z","content":"Edited after DONE"}`+"\n")...)
+		bad, err := ProjectShareBytes(ctx, rewound, "agy-live-stream", "inc-1", &p3.Frontier)
+		if err != nil || bad.Complete || bad.Reason != "branch_changed" {
+			t.Fatalf("post-DONE edit accepted: %+v %v", bad, err)
+		}
+	})
+
+	t.Run("live background GENERIC RUNNING->DONE preserves branch and rejects mismatched created_at or type", func(t *testing.T) {
+		poll1Data := []byte(strings.Join([]string{
+			`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:00:00Z","content":"Start server"}`,
+			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"npm start"}}]}`,
+			`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-02-01T00:00:02Z","content":"Running"}`,
+			`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:00:03Z","content":"Server started"}`,
+		}, "\n") + "\n")
+		p1, err := ProjectShareBytes(ctx, poll1Data, "agy-live-bg", "inc-1", nil)
+		if err != nil || !p1.Complete || len(p1.Messages) != 2 {
+			t.Fatalf("poll 1: %+v %v", p1, err)
+		}
+
+		// Mismatched created_at must still trigger branch_changed.
+		badTime := append(append([]byte(nil), poll1Data...),
+			[]byte(`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-02-01T00:05:00Z","content":"Rewound"}`+"\n")...)
+		if res, err := ProjectShareBytes(ctx, badTime, "agy-live-bg", "inc-1", &p1.Frontier); err != nil || res.Complete || res.Reason != "branch_changed" {
+			t.Fatalf("mismatched created_at accepted: %+v %v", res, err)
+		}
+
+		// Mismatched type must still trigger branch_changed.
+		badType := append(append([]byte(nil), poll1Data...),
+			[]byte(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:00:02Z","content":"Wrong type"}`+"\n")...)
+		if res, err := ProjectShareBytes(ctx, badType, "agy-live-bg", "inc-1", &p1.Frontier); err != nil || res.Complete || res.Reason != "branch_changed" {
+			t.Fatalf("mismatched type accepted: %+v %v", res, err)
+		}
+
+		// Matching created_at & type advances without branch_changed and preserves sealed turn identity.
+		poll2Data := append(append([]byte(nil), poll1Data...), []byte(strings.Join([]string{
+			`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-02-01T00:00:02Z","content":"exit 0"}`,
+			`{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T00:01:00Z","content":"Follow up"}`,
+			`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T00:01:01Z","content":"All good"}`,
+		}, "\n")+"\n")...)
+		p2, err := ProjectShareBytes(ctx, poll2Data, "agy-live-bg", "inc-1", &p1.Frontier)
+		if err != nil || !p2.Complete || len(p2.Messages) != 4 {
+			t.Fatalf("poll 2: %+v %v", p2, err)
+		}
+		if p2.Messages[1].Identity != p1.Messages[1].Identity {
+			t.Fatalf("turn 1 identity changed: %q vs %q", p2.Messages[1].Identity, p1.Messages[1].Identity)
+		}
+		if p2.Messages[3].Message.Text != "All good" || p2.Messages[3].FirstSeen < p1.Frontier.EOF {
+			t.Fatalf("future turn mismatch: %+v (p1EOF=%d)", p2.Messages[3], p1.Frontier.EOF)
+		}
+	})
 }

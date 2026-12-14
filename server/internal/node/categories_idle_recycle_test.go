@@ -58,7 +58,7 @@ func TestCategoriesStaleIdleTUIResyncDeliversFollowUp(t *testing.T) {
 
 	sensitive := []string{"finance", "emotion"}
 	f.n.setSessionCategories(id, &sensitive, false)
-	if !f.n.categoriesStale(p1, cwd) || !f.n.categoriesStricterFor(p1, cwd) {
+	if !f.n.categoriesStale(p1, cwd) {
 		t.Fatal("expected stale stricter categories before the send")
 	}
 

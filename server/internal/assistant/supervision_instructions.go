@@ -5,7 +5,9 @@ import (
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,7 +58,7 @@ func (s *Service) supervisionInstructionsWithRole(ctx context.Context, machine, 
 		if machine != cfg.mainRouteMachine() {
 			return "", assistantwire.SupervisionRoleNone, nil
 		}
-	} else if machine != cfg.MachineID {
+	} else if machine != cfg.MachineID && !(s.supervisionRoleOf(ctx, id).IsLeader() && s.sameMachine(machine, s.directionMachine(ctx, cfg, id))) {
 		return "", assistantwire.SupervisionRoleNone, nil
 	}
 	c, known := s.session(ctx, machine, id)
@@ -64,7 +66,7 @@ func (s *Service) supervisionInstructionsWithRole(ctx context.Context, machine, 
 		return "", assistantwire.SupervisionRoleNone, nil
 	}
 	background := (id == cfg.BackgroundSupervisor && cfg.BackgroundSupervisorMachineID == machine) || s.isBackgroundCallerOn(ctx, machine, id)
-	leader := s.isLeader(ctx, id)
+	leader := s.supervisionRoleOf(ctx, id).IsLeader()
 	if !main && !background && !leader {
 		// Side chats genuinely supervise their own open tasks (#4669). Sharing the
 		// directory, a scheduled purpose, or the ability to plan is not a role.
@@ -155,5 +157,61 @@ func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id st
 	} else {
 		delete(p, "supervision_role")
 	}
+	putDirectLeader(p, wireRole == assistantwire.SupervisionRoleLeader && s.leaderDirectOn(ctx, id))
+	// A tone card rides style_instructions (docs/assistant/tone-cards.md), never the caller's: left out (the node keeps what
+	// it has) on a node that cannot take it and wherever toneSessionBlock cannot tell; "" clears one where none applies.
+	delete(p, "style_instructions")
+	if nodes, ok := s.physicalDevices().(nodeAnnouncer); ok && nodes.NodeAnnounced(machine, nodeproto.AssistantStyleInstructions) {
+		if block, _, carries := s.toneSessionBlock(ctx, machine, id, p, true); carries {
+			p["style_instructions"] = block
+		}
+	}
 	return nil
+}
+
+// toneSessionBlock is conversation id's tone card block for its system layer and, when the owner reads it, for its live
+// context (context.go); carries is false while no card is stored, where the manager cannot tell and for a start that
+// never carries one (tonecards.Session). p is the send's (nil for the context): a start's origin and role, a public
+// mention's turn. placed: the caller puts it into the prompt (p's slot, else the snapshot): noted as its card (tonecards.Spoken).
+func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p map[string]any, placed bool) (block, owner string, carries bool) {
+	tc := s.tonecards()
+	if tc.Revision(ctx) == 0 { // nothing ever saved: every send stays as it was (a later empty set clears with "")
+		return "", "", false
+	}
+	v := tonecards.NewSession(id).Public(p["public"] == true).Slot(placed && p != nil).Snapshot(placed && p == nil)
+	if id == "" { // a start or a warm spare: what its params and the manager's start context say
+		startup, _ := ctx.Value(supervisionStartup{}).(supervisionrole.Role)
+		origin, _ := p["origin"].(string)
+		v = v.Known(true).Origin(origin, "", "").Main(startup == supervisionrole.RoleMain()).Guest(p["guest"] != nil).
+			Background(startup == supervisionrole.RoleBackground()).Scheduled(origin == OriginTask && p["task_execution"] == true)
+	} else {
+		c, known := s.session(ctx, machine, id)
+		cfg := s.settings(ctx)
+		origin, ref, ext, _, found, oerr := s.conversationOriginOf(ctx, machine, id)
+		if !found { // not noted: as the node lists it ("" never carries a card unless main or a direction)
+			origin, ref, ext = c.Origin, c.OriginRef, c.OpenedBy
+		}
+		_, guest, gerr := s.guestOf(ctx, machine, id) // unreadable origins or guests: unknown, the node keeps its card
+		v = v.Known(known && c.Assistant && oerr == nil && gerr == nil).Origin(origin, ref, ext).Guest(guest).
+			Main(id == cfg.Main && machine == cfg.mainRouteMachine() || s.supervisionRoleOf(ctx, id).IsLeader() && s.sameMachine(machine, s.directionMachine(ctx, cfg, id))).
+			Background(s.isBackgroundSession(ctx, id) || s.isBackgroundCallerOn(ctx, machine, id)).
+			Scheduled(origin == OriginTask && s.runsScheduledTask(ctx, id))
+		if place, first, known, busy := s.twinPlace(id, origin == OriginInbox); busy {
+			return "", "", false // the Inbox's book is held: leave the twin's card as it is
+		} else if known {
+			v = v.Item(place).First(first)
+		}
+	}
+	return tc.SessionBlock(ctx, v)
+}
+
+// putDirectLeader tells the node that a leader takes the direct launch (leaderDirectOn), the same decision its
+// per-turn context follows; any caller's value is overwritten. Without it (an older manager included) a leader keeps the
+// standard launch.
+func putDirectLeader(p map[string]any, on bool) {
+	if on {
+		p["direct_leader"] = true
+	} else {
+		delete(p, "direct_leader")
+	}
 }

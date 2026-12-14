@@ -8,6 +8,7 @@ import { setImmediate } from "node:timers/promises";
 import { brotliCompressSync, brotliDecompressSync, constants, gzipSync } from "node:zlib";
 import { LANG_MATCHES, LANGS, preferredLanguage } from "./i18n";
 import { rememberHubModules } from "./core/module-hub-storage";
+import { storedKeyAlias } from "./lib/compatibility";
 import { assetsIn } from "./lib/sw-routes";
 import {
   brotliCopies, BROTLI_MIN_SIZE, earlyAssistantScript, earlyCatalogBytes, EARLY_CATALOG_BUDGET, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes,
@@ -118,6 +119,9 @@ describe("inline assistant read", () => {
       cache: options?.cache,
     });
     expect(shape(fetcher.mock.calls[0])).toEqual(shape(fetcher.mock.calls[1]));
+    const headers = new Headers(fetcher.mock.calls[0][1]?.headers);
+    expect(headers.get("X-Persona-Client-Protocol")).toBe("2");
+    expect(headers.get("X-Persona-Min-Hub-Protocol")).toBe("1");
   });
 
   it.each([
@@ -139,7 +143,7 @@ describe("inline assistant read", () => {
     history.replaceState(null, "", address);
     if (token) localStorage.setItem("persona.token", token);
     if (devMode !== undefined) localStorage.setItem("persona.devMode", devMode);
-    if (legacy) localStorage.setItem("jarvis.token", legacy);
+    if (legacy) localStorage.setItem(storedKeyAlias("persona.token")!, legacy);
     if (view) sessionStorage.setItem("persona.viewToken", view);
     const setItem = vi.spyOn(Storage.prototype, "setItem");
     const removeItem = vi.spyOn(Storage.prototype, "removeItem");
@@ -655,7 +659,7 @@ describe("idle tier", () => {
       'const idle = { idle: true };',
       'const Inbox = lazyPage(() => import("./views/Inbox").then((m) => m.Inbox), { idle: true, routes: ["inbox"] });',
       'const Kb = lazyPage(() => import("./views/Kb").then((m) => m.Kb), { routes: ["kb"], idle: true });',
-      'const Todos = lazyPage(() => import("./views/Todos").then((m) => m.Todos), { idle: false, routes: ["todos"] });',
+      'const Tasks = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { idle: false, routes: ["tasks"] });',
       "export function lazyPage(load, opts = {}) {}",
     ].join("\n");
     expect(idleImports(code)).toEqual(["./views/Palette", "./Chart", "./views/Inbox", "./views/Kb"]);

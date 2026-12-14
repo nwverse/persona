@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -75,6 +76,7 @@ import persona.core.contracts.generated.ExtensionViewChangedError
 private const val START_ANSWER_READ_TIMEOUT_SECONDS = 30L
 private const val TODO_REVISION_FEATURE = "todo_revision"
 private const val TODO_REVISION_HEADER = "X-Persona-Todos-Revision"
+private const val TODO_WRITE_SEQ_HEADER = "X-Persona-Todo-Write-Seq"
 private const val TODO_CLOSED_LIMIT = "50"
 private const val MAX_TODO_IMAGE_DOWNLOAD_BYTES = 8L * 1024L * 1024L
 private const val OP_ID_HEADER = "X-Persona-Op-Id"
@@ -158,8 +160,8 @@ class HttpTasksApi internal constructor(
     }
 
     private sealed interface StreamGetResult<out T> {
-        data class NotModified(val revision: String?, val etag: String?) : StreamGetResult<Nothing>
-        data class Ok<T>(val value: T, val revision: String?, val etag: String?) : StreamGetResult<T>
+        data class NotModified(val revision: String?, val etag: String?, val writeSeq: Long? = null) : StreamGetResult<Nothing>
+        data class Ok<T>(val value: T, val revision: String?, val etag: String?, val writeSeq: Long? = null) : StreamGetResult<T>
     }
 
     /**
@@ -184,12 +186,13 @@ class HttpTasksApi internal constructor(
             )
             requestWithOptions(path, "GET", null, options).use { response ->
                 val revision = response.header(TODO_REVISION_HEADER)?.takeIf(String::isNotBlank)
+                val writeSeq = response.header(TODO_WRITE_SEQ_HEADER)?.toLongOrNull()
                 val etag = response.header("ETag")?.takeIf(String::isNotBlank)
                 if (response.code == 304 && ifNoneMatch != null) {
-                    return@withPermit StreamGetResult.NotModified(revision, etag)
+                    return@withPermit StreamGetResult.NotModified(revision, etag, writeSeq)
                 }
                 if (!response.isSuccessful) throw HubFailure.from(response)
-                StreamGetResult.Ok(decodeStream(response, deserializer, empty), revision, etag)
+                StreamGetResult.Ok(decodeStream(response, deserializer, empty), revision, etag, writeSeq)
             }
         }
     }
@@ -204,7 +207,7 @@ class HttpTasksApi internal constructor(
         is StreamGetResult.NotModified -> error("Unexpected 304 without If-None-Match")
     }
 
-    private suspend fun isTodoRevisionCurrent(revision: String): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun isTodoRevisionCurrent(revision: String): Pair<Boolean, Long?> = withContext(Dispatchers.IO) {
         try {
             requestWithOptions(
                 path("todos", "revision"),
@@ -215,14 +218,16 @@ class HttpTasksApi internal constructor(
                     buffered = false,
                     allowNotModified = true,
                 ),
-            ).use { it.code == 304 }
+            ).use {
+                (it.code == 304) to it.header(TODO_WRITE_SEQ_HEADER)?.toLongOrNull()
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: HubFailure) {
             if (failure.kind == HubError.PairingExpired) throw failure
-            false
+            false to null
         } catch (_: Exception) {
-            false
+            false to null
         }
     }
 
@@ -298,8 +303,12 @@ class HttpTasksApi internal constructor(
             closedNextCursor?.takeIf { closedHasMore != false && it.isNotBlank() }
                 ?.let { TodoHistoryCursor(null, it) },
         )
-        return TodoListSnapshot(todos, counts, sharedBlockers.orEmpty(), cursors)
+        return TodoListSnapshot(todos, counts, sharedBlockers.orEmpty(), cursors, todoWriteSeq)
     }
+
+    /** Preserve snapshot identity on an unchanged 304 for callers and [todoList]'s cache check. */
+    private fun TodoListSnapshot.withWriteSeq(seq: Long?): TodoListSnapshot =
+        if (seq == null || seq == todoWriteSeq) this else copy(todoWriteSeq = seq)
 
     private suspend fun fetchTodosStreaming(cached: CachedTodoList?, supportsRevision: Boolean): CachedTodoList {
         suspend fun fetch(bounded: Boolean): CachedTodoList {
@@ -314,12 +323,15 @@ class HttpTasksApi internal constructor(
                     val previous = requireNotNull(sameRead)
                     // An answer with no revision may be partial or have raced an update. Its ETag still applies.
                     previous.copy(
+                        snapshot = previous.snapshot.withWriteSeq(result.writeSeq),
                         revision = result.revision.takeIf { supportsRevision },
                         etag = result.etag ?: previous.etag,
                     )
                 }
                 is StreamGetResult.Ok -> CachedTodoList(
-                    snapshot = result.value.snapshot(),
+                    snapshot = result.value.snapshot().copy(
+                        todoWriteSeq = result.writeSeq ?: result.value.todoWriteSeq,
+                    ),
                     bounded = bounded,
                     revision = result.revision.takeIf { supportsRevision },
                     etag = result.etag,
@@ -347,8 +359,13 @@ class HttpTasksApi internal constructor(
             val supportsRevision = features?.value?.contains(TODO_REVISION_FEATURE) == true
             val cached = cachedTodoList
             val revision = cached?.revision
-            if (cached != null && revision != null && supportsRevision && isTodoRevisionCurrent(revision)) {
-                return@withLock cached.snapshot
+            if (cached != null && revision != null && supportsRevision) {
+                val (current, writeSeq) = isTodoRevisionCurrent(revision)
+                if (current) {
+                    val snapshot = cached.snapshot.withWriteSeq(writeSeq)
+                    if (snapshot !== cached.snapshot) cachedTodoList = cached.copy(snapshot = snapshot)
+                    return@withLock snapshot
+                }
             }
             val fetched = fetchTodosStreaming(cached, supportsRevision)
             if (fetched.snapshot !== cached?.snapshot) {
@@ -412,6 +429,32 @@ class HttpTasksApi internal constructor(
         // An unavailable candidate leaves the result unconfirmed.
         offline?.let { throw it }
         null
+    }
+
+    override suspend fun todoHandoffs(id: String): List<persona.core.contracts.api.TodoContextHandoff> =
+        streamGet(path("todos", id, "handoffs"), persona.core.contracts.api.TodoHandoffList.serializer()) {
+            persona.core.contracts.api.TodoHandoffList()
+        }.first.handoffs
+
+    override suspend fun requestTodoHandoff(
+        id: String,
+        request: persona.core.contracts.api.TodoHandoffRequest,
+    ): persona.core.contracts.api.TodoContextHandoff {
+        val body = JsonCodec.encodeToJsonElement(persona.core.contracts.api.TodoHandoffRequest.serializer(), request)
+        try {
+            return JsonCodec.decodeFromJsonElement<persona.core.contracts.api.TodoHandoffResponse>(
+                call(path("todos", id, "handoff"), "POST", body, slow = true),
+            ).handoff
+        } catch (failure: HubFailure) {
+            // A start refusal can still return the persisted receipt and its delivery outcome.
+            if (!request.preview) {
+                val record = failure.body?.let {
+                    runCatching { JsonCodec.decodeFromString<persona.core.contracts.api.TodoHandoffResponse>(it).handoff }.getOrNull()
+                }
+                if (record?.deliveryStatus != null) return record
+            }
+            throw failure
+        }
     }
 
     // A new to-do is the current assistant's (the client names it on `POST todos`), or the one the caller named for it
@@ -771,8 +814,59 @@ class HttpTasksApi internal constructor(
             put("choice", choice)
         }, slow = true)["todo"] ?: error("no todo in the answer")))
 
+    override suspend fun checkTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "check", parkAt)
+    }
+
+    override suspend fun stopTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "stop", parkAt)
+    }
+
+    private suspend fun controlTaskWatch(todoId: String, action: String, parkAt: String) {
+        try {
+            call(path("todos", todoId, "watch", action), "POST", buildJsonObject {
+                put("park_at", parkAt)
+            })
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+                throw persona.core.contracts.api.TaskWatchUnsupportedException()
+            }
+            throw failure
+        }
+    }
+
     override suspend fun acceptTask(todoId: String, askedAt: String) {
         call(path("todos", todoId, "accept"), "POST", buildJsonObject { put("asked_at", askedAt) })
+    }
+
+    override suspend fun acceptVerifications(
+        conversation: String,
+        items: List<persona.core.contracts.api.AcceptVerificationItem>,
+    ): persona.core.contracts.api.AcceptVerificationsResponse {
+        val normalized = items.map { item ->
+            persona.core.contracts.api.AcceptVerificationItem(
+                todoId = item.todoId.trim(),
+                askedAt = item.askedAt?.trim()?.takeIf(String::isNotEmpty),
+            )
+        }
+        val body = JsonCodec.encodeToJsonElement(
+            persona.core.contracts.api.AcceptVerificationsRequest.serializer(),
+            persona.core.contracts.api.AcceptVerificationsRequest(
+                conversation = conversation.trim(),
+                items = normalized,
+            ),
+        )
+        return try {
+            JsonCodec.decodeFromJsonElement(
+                persona.core.contracts.api.AcceptVerificationsResponse.serializer(),
+                call(path("todos", "accept-verifications"), "POST", body, slow = true),
+            )
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+                throw persona.core.contracts.api.AcceptVerificationsUnsupportedException()
+            }
+            throw failure
+        }
     }
 
     override suspend fun answerTask(todoId: String, askedAt: String, answer: persona.core.contracts.api.AskAnswer) {
@@ -836,19 +930,23 @@ class HttpTasksApi internal constructor(
             JsonCodec.encodeToJsonElement(ExtensionAssistantHTMLActionInput.serializer(), input))
 
     /**
-     * A card's action: the recorded answer, an HTML page's checked link, or one of the two 409s with what their body
-     * carries (the recorded answer; the card's current version and view, `ViewChangedError`).
+     * A card's action: the recorded answer, an accepted non-locking response (`{"ok": true}`), an HTML page's checked
+     * link, or one of the two card-state 409s (`already_answered`, `view_changed`) with what their body carries.
+     * Any other refusal (e.g. `409 task_started`, `503 hand_off_failed`) is thrown as [HubFailure].
      */
     private suspend fun cardCall(path: String, body: JsonElement): AssistantViewAnswer {
         val o = try { call(path, "POST", body) } catch (failure: HubFailure) {
             if (failure.status != 409) throw failure
             val error = failure.body?.let { runCatching { JsonCodec.parseToJsonElement(it) as? JsonObject }.getOrNull() }
-            return if (failure.code == "already_answered") AssistantViewAnswer.AlreadyAnswered(
-                error?.get("action")?.let { runCatching { JsonCodec.decodeFromJsonElement(ExtensionViewAction.serializer(), it) }.getOrNull() })
-            else {
+            return when (failure.code) {
+                "already_answered" -> AssistantViewAnswer.AlreadyAnswered(
+                    error?.get("action")?.let { runCatching { JsonCodec.decodeFromJsonElement(ExtensionViewAction.serializer(), it) }.getOrNull() })
                 // view_changed, or an older hub's plain conflict for the same version check.
-                val changed = error?.let { runCatching { JsonCodec.decodeFromJsonElement(ExtensionViewChangedError.serializer(), it) }.getOrNull() }
-                AssistantViewAnswer.ViewChanged(changed?.version?.takeIf { it > 0 }, changed?.view)
+                "view_changed", "conflict", null -> {
+                    val changed = error?.let { runCatching { JsonCodec.decodeFromJsonElement(ExtensionViewChangedError.serializer(), it) }.getOrNull() }
+                    AssistantViewAnswer.ViewChanged(changed?.version?.takeIf { it > 0 }, changed?.view)
+                }
+                else -> throw failure
             }
         }
         if (o["open"] != null) {
@@ -856,8 +954,11 @@ class HttpTasksApi internal constructor(
             if (open.open.isEmpty() || open.version <= 0) error("no checked link in the answer")
             return AssistantViewAnswer.Open(open.open, open.version)
         }
-        return AssistantViewAnswer.Recorded(JsonCodec.decodeFromJsonElement(ExtensionViewAction.serializer(),
-            o["action"] ?: error("no action in the answer")))
+        o["action"]?.let { action ->
+            return AssistantViewAnswer.Recorded(JsonCodec.decodeFromJsonElement(ExtensionViewAction.serializer(), action))
+        }
+        if ((o["ok"] as? JsonPrimitive)?.booleanOrNull == true) return AssistantViewAnswer.Handled
+        error("no action in the answer")
     }
 
     private fun plan(o: JsonObject): TaskPlan = JsonCodec.decodeFromJsonElement(o["plan"] ?: error("no plan in the answer"))

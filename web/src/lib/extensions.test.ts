@@ -269,13 +269,13 @@ describe("扩展的接口", () => {
     await revokeImpliedEvents("a b");
     expect(calls.map((c) => `${c.method} ${c.url} ${c.body ?? ""}`.trim())).toEqual([
       "GET /api/v1/extensions",
-      "GET /api/v1/extensions/a%20b/-/?entry_lists=1",
-      'PUT /api/v1/extensions/a%20b/-/enabled?entry_lists=1 {"enabled":false}',
-      'PUT /api/v1/extensions/a%20b/-/config?entry_lists=1 {"config":{"x":1}}',
-      'PUT /api/v1/extensions/a%20b/-/config?entry_lists=1&preserve_entries=1 {"config":{"x":2}}',
-      'PUT /api/v1/extensions/a%20b/-/secrets/api_key?entry_lists=1 {"value":"v"}',
-      "DELETE /api/v1/extensions/a%20b/-/secrets/api_key?entry_lists=1",
-      "DELETE /api/v1/extensions/a%20b/-/implied-events?entry_lists=1",
+      "GET /api/v1/extensions/a%20b/-/?entry_lists=1&object_lists=1",
+      'PUT /api/v1/extensions/a%20b/-/enabled?entry_lists=1&object_lists=1 {"enabled":false}',
+      'PUT /api/v1/extensions/a%20b/-/config?entry_lists=1&object_lists=1 {"config":{"x":1}}',
+      'PUT /api/v1/extensions/a%20b/-/config?entry_lists=1&object_lists=1&preserve_entries=1 {"config":{"x":2}}',
+      'PUT /api/v1/extensions/a%20b/-/secrets/api_key?entry_lists=1&object_lists=1 {"value":"v"}',
+      "DELETE /api/v1/extensions/a%20b/-/secrets/api_key?entry_lists=1&object_lists=1",
+      "DELETE /api/v1/extensions/a%20b/-/implied-events?entry_lists=1&object_lists=1",
     ]);
   });
   it("calls a hub from before #1844 on its old routes, and reads its old keys", async () => {
@@ -290,7 +290,7 @@ describe("扩展的接口", () => {
     expect((await listExtensions()).map((p) => p.status)).toEqual(["running"]);
     const d = await extensionDetail("a");
     expect(d.ui).toEqual([{ extension: "a", extension_name: "A", id: "usage", title: "用量", placement: "plugin_page" }]);
-    expect(calls).toEqual(["GET /api/v1/plugins", "GET /api/v1/plugins/a/-/?entry_lists=1"]);
+    expect(calls).toEqual(["GET /api/v1/plugins", "GET /api/v1/plugins/a/-/?entry_lists=1&object_lists=1"]);
   });
   it("refreshes the extension's places after a secret is set or cleared, not after a refused one", async () => {
     // A secret change restarts the extension (registry SetSecret / DeleteSecret), so its sidebar entries, cards and
@@ -335,7 +335,7 @@ describe("扩展的接口", () => {
     const detail = await revokeImpliedEvents("a b", client);
     expect(detail.id).toBe("a b");
     expect(scopedCalls).toEqual([
-      { path: "/extensions/a%20b/-/implied-events?entry_lists=1", init: { method: "DELETE" } },
+      { path: "/extensions/a%20b/-/implied-events?entry_lists=1&object_lists=1", init: { method: "DELETE" } },
     ]);
     expect([slots.refresh.mock.calls.length, fired]).toEqual([1, 1]);
 
@@ -435,7 +435,7 @@ describe("saveFooter", () => {
 
 describe("nodeProgramStatus", () => {
   it("says how a plugin's program is on a machine switched on for it, in words the user can act on", () => {
-    expect(nodeProgramStatus(undefined)).toBe("等待 hub 下发程序");
+    expect(nodeProgramStatus(undefined)).toBe("等待 Persona 服务器下发程序");
     expect(nodeProgramStatus({ machine_id: "m", state: "running", version: "1.2.0" })).toBe("程序运行中 · 1.2.0");
     expect(nodeProgramStatus({ machine_id: "m", state: "error", error: "exit status 3" })).toBe("程序出错：退出码 3");
     expect(exitText("1.0.0 没有起来：exit status 3")).toBe("1.0.0 没有起来：退出码 3");

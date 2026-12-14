@@ -4,14 +4,18 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// IsReadonlyTask recognizes persisted read-only work and both launch permission spellings.
+// IsReadonlyTask recognizes persisted read-only work and both launch permission spellings. capability=plan is the
+// workspace-plus-initial-plan posture, not readonly; dispatchcap owns that distinction for every entry.
 func IsReadonlyTask(readonly bool, permission, capability string) bool {
-	return readonly || strings.TrimSpace(permission) == "plan" || strings.TrimSpace(capability) == "readonly"
+	return dispatchcap.ReadonlyIntent(readonly, permission, capability)
 }
 
 // ReadonlyPermission preserves an explicitly requested plan sandbox in Instructions only mode.
@@ -30,6 +34,25 @@ func CheckReadonlyReuse(id, continuesWhy string, askedMode *string, capability s
 		return false, i18n.Err("assistant-tasks.readonly_reuse", i18n.Args{"todo": id})
 	}
 	return true, nil
+}
+
+// OwnerReadonlyApproval returns the time of an effective owner decision made after the read-only dispatch.
+// Product policy treats that recorded owner engagement as approval for the supervisor's explicit writable
+// continuation. Agent notes, outcomes, superseded decisions and earlier decisions do not qualify.
+func OwnerReadonlyApproval(rows []db.TodoDecisionRow, readonlyAt time.Time) (time.Time, bool) {
+	if readonlyAt.IsZero() {
+		return time.Time{}, false
+	}
+	for _, row := range rows {
+		if row.SupersededBy != "" || !row.CreatedAt.UTC().After(readonlyAt) {
+			continue
+		}
+		switch row.Source {
+		case db.DecisionManual, db.DecisionCard, db.DecisionThread:
+			return row.CreatedAt, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // PermissionRank orders modes by the authority retained across a provider or launcher switch.

@@ -74,7 +74,7 @@ func serveIMessageAIPluginForTest() {
 			return nil, nil
 		},
 		Namespaces: map[string]pserve.Handler{
-			"connector": func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+			"connector": func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 				record(method)
 				switch method {
 				case "status":
@@ -83,6 +83,12 @@ func serveIMessageAIPluginForTest() {
 					return map[string]any{"things": []any{}}, nil
 				case "tools.list":
 					return map[string]any{"tools": []any{}}, nil
+				case "archive.changes":
+					var input struct{ Cursor string }
+					if err := json.Unmarshal(raw, &input); err != nil {
+						return nil, err
+					}
+					return map[string]string{"next": input.Cursor}, nil
 				}
 				return nil, pserve.UnknownMethod(method)
 			},
@@ -405,6 +411,21 @@ func TestIMessageProviderAINodesCallGate(t *testing.T) {
 	}
 }
 
+// The Mac's status can arrive while the package is still reading the initial
+// visibility configuration. Wait for its own handshake before changing it.
+func blockIMessageVisibility(t *testing.T, h *Manager) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := h.extensions.get(imessagewire.ID).proc.Wait(ctx); err != nil {
+		t.Fatalf("initialize Messages package: %v", err)
+	}
+	h.cfg.Inbox.Visibility = &assistantwire.InboxVisibilityConfig{
+		Sources:     []string{imessagewire.ID},
+		DirectChats: true,
+	}
+}
+
 // (e) Inbox visibility naming imessage blocks the source: imessageHeld is true even with the AI atomic on,
 // enforceIMessageVisibility turns the surface AI off and applies the registry hold, and nodes.call answers
 // not_handed.
@@ -412,10 +433,7 @@ func TestIMessageProviderAIVisibilityBlocks(t *testing.T) {
 	ctx := context.Background()
 	h, _, _ := imessageAIHoldHub(t, imessageStatusAnswer("ok"))
 	waitIMessageProviderStatus(t, h, string(imessagewire.ReaderStateOK))
-	h.cfg.Inbox.Visibility = &assistantwire.InboxVisibilityConfig{
-		Sources:     []string{imessagewire.ID},
-		DirectChats: true,
-	}
+	blockIMessageVisibility(t, h)
 	if !h.inboxVisibilityBlocksSource(imessagewire.ID) {
 		t.Fatal("precondition: visibility config must block imessage")
 	}
@@ -750,7 +768,7 @@ func assertIMessageSwitchConsistent(t *testing.T, h *Manager) {
 		return
 	}
 	c := h.connectors.Get(imessagewire.ID)
-	regime := h.imessageRegimeOf(c)
+	regime, _ := h.imessageRegimeOf(c)
 	p := h.imessageProvider.Load()
 	ai := p != nil && p.AI()
 	blocked := h.inboxVisibilityBlocksSource(imessagewire.ID)
@@ -1644,10 +1662,7 @@ func TestIMessageProviderLockFreeGateAtomic(t *testing.T) {
 	// Semantic half: set the visibility control directly (as the config owner would) and read the lock-free
 	// predicate/gate before any enforce/reconcile. The published capability bit comes from the registered package
 	// manifest (the recording plugin does not declare CapInboxVisibility), so the block is visible at once.
-	h.cfg.Inbox.Visibility = &assistantwire.InboxVisibilityConfig{
-		Sources:     []string{imessagewire.ID},
-		DirectChats: true,
-	}
+	blockIMessageVisibility(t, h)
 	if !h.imessageVisibilityBlockedLockFree() {
 		t.Fatal("imessageVisibilityBlockedLockFree must observe the fresh config and the published capability")
 	}

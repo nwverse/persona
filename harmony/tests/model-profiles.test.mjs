@@ -13,9 +13,13 @@ import {
   validateNewProfile,
   validateProfileDraft,
   parseModelProfilesCatalog,
+  parseTier,
+  tierPolicyTags,
   computeApplyDrift,
   shouldConfirmApply,
   profileToDraft,
+  profileEffortOptions,
+  profilePurposeEffortOptions,
   draftToSaveInput,
   isDraftDirty,
   buildCaptureInput,
@@ -261,6 +265,25 @@ test('draftToSaveInput omits standard speed, blank optionals, and forbidden cred
   });
 });
 
+test('tiers decode delegation mode, read-only and ordered policy without changing older records', () => {
+  const modern = parseTier({
+    launcher: 'claude', candidate_policy: 'ordered', delegation_mode: 'always', readonly: true,
+    candidates: [{ launcher: 'claude' }, { launcher: 'codex' }]
+  });
+  assert.equal(modern.candidate_policy, 'ordered');
+  assert.equal(modern.delegation_mode, 'always');
+  assert.equal(modern.readonly, true);
+  assert.deepEqual(tierPolicyTags(modern), ['readonly', 'always', 'ordered']);
+  const legacy = parseTier({ launcher: 'claude' });
+  assert.equal(legacy.delegation_mode, undefined);
+  assert.equal(legacy.readonly, undefined);
+  assert.deepEqual(tierPolicyTags(legacy), []);
+  const orderedOnly = parseTier({ launcher: 'claude', candidate_policy: 'ordered' });
+  assert.deepEqual(tierPolicyTags(orderedOnly), []);
+  const oneCandidate = parseTier({ launcher: 'claude', candidate_policy: 'ordered', candidates: [{ launcher: 'claude' }] });
+  assert.deepEqual(tierPolicyTags(oneCandidate), []);
+});
+
 test('validateProfileDraft checks limits, tier names, effort, speed, and legacy tier models', () => {
   const draft = {
     name: '  ',
@@ -300,6 +323,47 @@ test('validateProfileDraft checks limits, tier names, effort, speed, and legacy 
   };
   const legacyDraft = profileToDraft(legacyProfile);
   assert.deepEqual(validateProfileDraft(legacyDraft), []);
+});
+
+test('profile drafts preserve supported Codex efforts and reject wrong launcher or arbitrary levels', () => {
+  const providers = [
+    { id: 'launcher.custom', name: 'Custom', kind: 'launcher', agent: 'codex' },
+    { id: 'launcher.codex', name: 'Custom Claude', kind: 'launcher', agent: 'claude' }
+  ];
+  const draft = profileToDraft({
+    id: 'work', name: 'Work',
+    purposes: { assistant: { provider: 'launcher.custom', effort: 'minimal' }, kb: { provider: 'api.test', effort: 'off' } },
+    launchers: { custom: { effort: 'ultra' } },
+    tiers: { dev: { launcher: 'custom', effort: 'ultra' } }
+  });
+  assert.deepEqual(validateProfileDraft(draft, providers), []);
+  assert.deepEqual(validateProfileDraft(draft), []);
+  const input = draftToSaveInput(draft, 2);
+  assert.equal(input.purposes.assistant.effort, 'minimal');
+  assert.equal(input.purposes.kb.effort, 'off');
+  assert.equal(input.launchers.custom.effort, 'ultra');
+  assert.equal(input.tiers.dev.effort, 'ultra');
+
+  draft.purposes.assistant.provider = 'launcher.codex';
+  draft.tiers[0].launcher = 'claude';
+  assert.equal(validateProfileDraft(draft, providers).length, 2);
+  draft.purposes.assistant.provider = 'launcher.custom';
+  draft.tiers[0].launcher = 'custom';
+  draft.tiers[0].effort = 'bogus';
+  assert.equal(validateProfileDraft(draft, providers).length, 1);
+});
+
+test('profile effort choices follow the selected or inherited launcher', () => {
+  const base = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const codex = ['minimal', ...base, 'ultra'];
+  const providers = [{ id: 'launcher.custom', name: 'Custom', kind: 'launcher', agent: 'codex' }];
+  assert.deepEqual(profileEffortOptions('launcher.custom', providers, ''), codex);
+  assert.deepEqual(profileEffortOptions('launcher.unknown', [], 'ultra'), [...base, 'ultra']);
+  assert.deepEqual(profileEffortOptions('launcher.unknown', [], 'bogus'), base);
+  assert.deepEqual(profileEffortOptions('launcher.claude', [], 'ultra'), base);
+  assert.deepEqual(profilePurposeEffortOptions('assistant', { provider: '', effort: '' }, {
+    id: 'assistant', name: 'Main chat', kind: 'launcher', effective: { provider: 'launcher.custom' }
+  }, providers), codex);
 });
 
 test('parseProfileChange and describeProfileChange handle dotted launcher names and permission visibility', () => {
@@ -443,7 +507,11 @@ test('ModelProfilesSection UI IDs, SettingsPage wiring, and 4-locale resources a
     for (const k of usedKeys) {
       assert.ok(names.has(k), `${locale}/element/model_profiles.json missing key ${k}`);
     }
+    for (const k of ['mp_tier_policy_readonly', 'mp_tier_policy_always', 'mp_tier_policy_ordered']) {
+      assert.ok(names.has(k), `${locale}/element/model_profiles.json missing key ${k}`);
+    }
   }
+  assert.match(sectionSrc, /tierPolicyTags\(/);
 
   // Review regression guards: 409 conflict reload updates editRevision, top-level @Local draft reassignment, and onWillDismiss clears errors
   assert.match(sectionSrc, /const token = `\$\{this\.profile\.id\}:\$\{this\.revision\}:\$\{this\.syncKey\}`/);

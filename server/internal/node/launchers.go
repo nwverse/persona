@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -59,7 +60,7 @@ var launcherCache struct {
 }
 
 func discoveredAgyWrapperEnv(name string) (map[string]string, bool) {
-	if name == "" || name == agyAgent {
+	if name == "" {
 		return nil, false
 	}
 	launcherCache.Lock()
@@ -75,7 +76,7 @@ func discoveredAgyWrapperEnv(name string) (map[string]string, bool) {
 }
 
 func hasDiscoveredAgyWrapperEnv(name string) bool {
-	if name == "" || name == agyAgent {
+	if name == "" {
 		return false
 	}
 	launcherCache.Lock()
@@ -139,6 +140,8 @@ printf '%s' "$__jl_path"
 printf '\035'
 PATH=$__jl_path
 if [ -n "$ZSH_VERSION" ]; then builtin whence -p claude 2>/dev/null; else builtin type -P claude 2>/dev/null; fi
+printf '\035'
+if [ -n "$ZSH_VERSION" ]; then whence -f agy 2>/dev/null || true; elif [ -n "$BASH_VERSION" ]; then declare -f agy 2>/dev/null || true; fi
 printf '\001persona-launchers-end\001'`
 
 // launcherBegin and launcherEnd frame what launcherScript prints (launcherOutput).
@@ -167,6 +170,11 @@ type launcherFetchObserverKey struct{}
 // A forced refresh requires a discovery newer than the one visible when the request arrived, and reports
 // a failed scan even when an older list exists.
 func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher, error) {
+	list, err := n.shellLaunchers(ctx, refresh...)
+	return n.withAgyProfileLaunchers(list), err
+}
+
+func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Launcher, error) {
 	forced := len(refresh) > 0 && refresh[0]
 	launcherCache.Lock()
 	observed := launcherCache.generation
@@ -282,7 +290,11 @@ var scanLaunchersFunc = func(ctx context.Context) ([]byte, error) {
 
 func scanLaunchers(ctx context.Context, env ...string) ([]byte, error) {
 	began := time.Now()
-	out, err := launcherShellOutput(ctx, launcherScript, env...)
+	script := launcherScript
+	if runtime.GOOS == "windows" {
+		script = powerShellLauncherScript
+	}
+	out, err := launcherShellOutput(ctx, script, env...)
 	// A background child can hold stdout open after a complete scan. A partial frame can be just a banner.
 	if _, complete := launcherOutput(string(out)); !complete {
 		took := time.Since(began).Round(time.Millisecond)
@@ -338,18 +350,24 @@ func launcherListFreshLocked(now time.Time) bool {
 }
 
 // launcherRCFiles are the startup files the login shell reads itself (loginShellProgram: zsh -ic / -lic, or bash):
-// zsh's in $ZDOTDIR (else home), bash's and the profile in home. A file they source is not followed.
+// zsh's in $ZDOTDIR (else home), bash's and the profile in home, and PowerShell 7's user profiles on Windows.
+// A file they source is not followed.
 func launcherRCFiles() []string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil
 	}
 	zdot := cmp.Or(os.Getenv("ZDOTDIR"), home)
-	return []string{
+	files := []string{
 		filepath.Join(zdot, ".zshenv"), filepath.Join(zdot, ".zprofile"), filepath.Join(zdot, ".zshrc"),
 		filepath.Join(zdot, ".zlogin"), filepath.Join(home, ".bash_profile"), filepath.Join(home, ".bash_login"),
 		filepath.Join(home, ".profile"), filepath.Join(home, ".bashrc"),
 	}
+	if runtime.GOOS == "windows" {
+		profileDir := filepath.Join(home, "Documents", "PowerShell")
+		files = append(files, filepath.Join(profileDir, "Microsoft.PowerShell_profile.ps1"), filepath.Join(profileDir, "profile.ps1"))
+	}
+	return files
 }
 
 // launcherRCStamp says each startup file's size and time, through links ("-" for one that is not there); never "".
@@ -387,7 +405,8 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 	cursorPath, rest, _ := strings.Cut(rest, "\x1d")
 	agyPath, rest, _ := strings.Cut(rest, "\x1d")
 	shellNames, rest, _ := strings.Cut(rest, "\x1d")
-	pathVar, claudePath, _ := strings.Cut(rest, "\x1d")
+	pathVar, rest, _ := strings.Cut(rest, "\x1d")
+	claudePath, agyFuncDef, _ := strings.Cut(rest, "\x1d")
 	list = parseLaunchers(helper)
 	if list == nil {
 		list = []proto.Launcher{} // an empty discovery is still a valid cache entry
@@ -469,8 +488,17 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 		{"agy", agyAgent, "Antigravity CLI", agyPath},
 	} {
 		if _, listed := helperRows[bin.name]; strings.TrimSpace(bin.path) != "" && !listed && codex[bin.name] == nil {
-			list = append(list, proto.Launcher{Name: bin.name, Agent: bin.agent, Source: "zshrc",
-				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name]})
+			l := proto.Launcher{Name: bin.name, Agent: bin.agent, Source: "zshrc",
+				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name]}
+			if bin.agent == cursorAgent {
+				l.PermissionModes = cursorACPPermissionModes
+			}
+			list = append(list, l)
+			if bin.agent == agyAgent && taken[bin.name] {
+				if proxyEnv, ok := parseAgyProxyShellOverride(aliases, agyFuncDef); ok {
+					agyEnvs[agyAgent] = proxyEnv
+				}
+			}
 		}
 	}
 	agyAliases, agyAliasEnvs := parseAgyAliases(aliases)
@@ -517,7 +545,7 @@ func codexAliasNames(out string) map[string]bool {
 // one) and starts a refresh in the background when the list is missing or old.
 func (n *Node) cachedLaunchers() []proto.Launcher {
 	list, _ := n.cachedLaunchersWithSettings()
-	return list
+	return n.withAgyProfileLaunchers(list)
 }
 
 func (n *Node) cachedLaunchersWithSettings() ([]proto.Launcher, map[string]string) {
@@ -567,6 +595,51 @@ func (n *Node) inferLauncher(id string) string {
 		return name
 	}
 	return matchLauncher(managed, env.BaseURL, env.Model, env.ConfigDir)
+}
+
+// profileLauncher names the launcher of a stopped Claude session nothing else names (Persona did not start it, or its
+// record lost the launcher) from the profile directory its transcript lives in: the one Claude launcher on this
+// computer, shell or managed, whose CLAUDE_CONFIG_DIR is that directory. Plain claude reads another profile, which may
+// not be signed in and does not hold the transcript (#30251). "" when there is no transcript, it lives in Claude
+// Code's default profile (which every launcher without a directory of its own shares), or no launcher or several
+// name the directory.
+func (n *Node) profileLauncher(id string) string {
+	profile := claudeTranscriptProfile(n.claudeTranscript(id, true))
+	if profile == "" || sameScopePath(profile, filepath.Join(n.home, ".claude")) {
+		return ""
+	}
+	return matchLauncherByConfigDir(slices.Concat(n.cachedLaunchers(), n.managedInferLaunchers()), profile)
+}
+
+// matchLauncherByConfigDir picks the one Claude launcher in list whose config directory is dir, whatever its endpoint
+// and model. Returns "" when none or several do.
+func matchLauncherByConfigDir(list []proto.Launcher, dir string) string {
+	home := userHome()
+	want := normalizeConfigDir(dir, home)
+	matched := ""
+	for _, l := range list {
+		if l.Agent != "" && l.Agent != "claude" || l.ConfigDir == "" || normalizeConfigDir(l.ConfigDir, home) != want {
+			continue
+		}
+		if matched != "" && matched != l.Name {
+			return ""
+		}
+		matched = l.Name
+	}
+	return matched
+}
+
+// claudeLauncherNames lists the Claude Code launchers this computer offers besides plain claude, shell and managed,
+// sorted, for a refusal that asks for the one a session ran on.
+func (n *Node) claudeLauncherNames() []string {
+	names := []string{}
+	for _, l := range slices.Concat(n.cachedLaunchers(), n.managedInferLaunchers()) {
+		if (l.Agent == "" || l.Agent == "claude") && l.Name != "claude" && !isDesktopLauncher(l.Name) {
+			names = append(names, l.Name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 // managedInferLaunchers returns the cached Claude managed-launcher projection so a terminal session started manually

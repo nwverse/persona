@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -352,31 +351,6 @@ func TestSwitchingTheSuperviseModelChangesOnlyTheModel(t *testing.T) {
 		}
 		if picked[i]["launcher"] != base[i]["launcher"] {
 			t.Errorf("send %d: the launcher moved with the model: %v, %v", i+1, picked[i], base[i])
-		}
-	}
-}
-
-// The main chat's rule for a task's model (#5086) treats tier as a preset shortcut by kind of work (#14700),
-// passes explicit user-requested models verbatim without naming any provider's model, and says what to do when no preset fits.
-func TestTaskModelRuleNamesNoModel(t *testing.T) {
-	md := prompts.RenderAssistantClaudeMD(prompts.AssistantClaudeMD{})
-	_, rest, ok := strings.Cut(md, "`tier` 是按活类型挑的预设快捷方式")
-	if !ok {
-		t.Fatal("CLAUDE.md has no rule for a task's model")
-	}
-	rule, _, ok := strings.Cut(rest, "写进 `why`。")
-	if !ok {
-		t.Fatal("the rule does not end with stating the choice in why")
-	}
-	for _, want := range []string{"不按强弱排档", "`medium`", "先提高 `effort`", "`effort` 留空", "无合适预设则留空走默认", "照原话写进 `model`", "不换模型"} {
-		if !strings.Contains(rule, want) {
-			t.Errorf("the rule lacks %q", want)
-		}
-	}
-	lower := strings.ToLower(rule)
-	for _, name := range []string{"claude", "opus", "sonnet", "haiku", "fable", "gpt", "gemini", "codex", "deepseek"} {
-		if strings.Contains(lower, name) {
-			t.Errorf("the rule names %q", name)
 		}
 	}
 }

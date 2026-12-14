@@ -69,30 +69,22 @@ func TestTaskWorkspaceModuleSwitch(t *testing.T) {
 			t.Errorf("unknown module route = %d %s, want 404", w.Code, w.Body)
 		}
 	}
-	put := func(key string, value any) {
-		t.Helper()
-		if err := st.PutSetting(t.Context(), key, value); err != nil {
-			t.Fatal(err)
-		}
+	mustDo(t, st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": false}))
+	live := taskWorkspaceEnv(t, st)
+	assert(live, false)
+	if !compiled {
+		return
 	}
-	assert(taskWorkspaceEnv(t, st), false)
-	put(modulesKey, ModuleSwitch{Enabled: []string{taskWorkspaceID}})
-	put(settingsKey, map[string]bool{"tasks_kernel": false})
-	off := taskWorkspaceEnv(t, st)
-	assert(off, false)
-	put(settingsKey, map[string]bool{"tasks_kernel": true})
-	assert(off, false)
-	on := taskWorkspaceEnv(t, st)
-	if err := on.s.ensureTodosLoaded(t.Context()); err != nil {
-		t.Fatal(err)
+	mustDo(t, live.s.ensureTodosLoaded(t.Context()))
+	for _, enabled := range []bool{true, false, true} {
+		switchTestModule(t, live.s, taskWorkspaceID, enabled)
+		assert(live, enabled)
+		live.must(http.MethodGet, "/api/v1/todos", "")
 	}
-	assert(on, compiled)
 	st.FailKey(settingsKey, errors.New("cannot read settings"))
-	assert(taskWorkspaceEnv(t, st), false)
-	st.FailKey(settingsKey, nil)
-	put(modulesKey, ModuleSwitch{Disabled: []string{taskWorkspaceID}})
-	assert(on, compiled)
-	assert(taskWorkspaceEnv(t, st), false)
+	if !slices.Contains(taskWorkspaceEnv(t, st).s.moduleFeatures(), "module."+taskWorkspaceID) {
+		t.Fatal("an unreadable profile hid the saved Workspace flag")
+	}
 }
 
 func TestTaskWorkspaceBoardPostgres(t *testing.T) {
@@ -149,14 +141,11 @@ func TestTaskWorkspaceBoardPostgres(t *testing.T) {
 		MachineID: "server", SessionID: "agent-1", Status: proto.StatusWorking, Activity: "Running tests", ActivityAt: &activity, UpdatedAt: now,
 	})
 	e.s.tview.now = func() time.Time { return now }
-	const boardPath = taskWorkspacePrefix + "/board"
 	read := func(t *testing.T, params string) assistantwire.TodoBoardProjection {
 		t.Helper()
-		w := e.must(http.MethodGet, boardPath+params, "")
+		response := e.must(http.MethodGet, taskWorkspacePrefix+"/board"+params, "")
 		var board assistantwire.TodoBoardProjection
-		if err := json.Unmarshal(w.Body.Bytes(), &board); err != nil {
-			t.Fatalf("decode board: %v", err)
-		}
+		mustDo(t, json.Unmarshal(response.Body.Bytes(), &board))
 		return board
 	}
 	const legacyPath = "/api/v1/todos?closed_limit=1"
@@ -214,14 +203,14 @@ func TestTaskWorkspaceBoardPostgres(t *testing.T) {
 		legacy.Header().Get(assistantwire.TodoRevisionHeader) != got.Header().Get(assistantwire.TodoRevisionHeader) {
 		t.Fatal("board reads changed the legacy list or its revision")
 	}
-	stale := read(t, "?stale=true")
-	setSettings(t, e.s, func(v *Settings) { v.TodosV2 = new(false) })
-	if got := read(t, "?stale=true"); !reflect.DeepEqual(got, stale) {
-		t.Fatalf("module board changed with the legacy v2 switch: got %+v, want %+v", got, stale)
-	}
-	legacyOff := e.must(http.MethodGet, "/api/v1/todos", "")
-	if bytes.Contains(legacyOff.Body.Bytes(), []byte(`"board":`)) {
-		t.Fatalf("module board enabled the legacy board: %s", legacyOff.Body)
+	projections := map[string]assistantwire.TodoBoardProjection{"": board, "?stale=true": read(t, "?stale=true")}
+	for _, enabled := range []bool{false, true} {
+		setSettings(t, e.s, func(settings *Settings) { settings.TodosV2 = &enabled })
+		for query, want := range projections {
+			if got := read(t, query); !reflect.DeepEqual(got, want) {
+				t.Errorf("board%s with saved todos_v2=%t: got %+v, want %+v", query, enabled, got, want)
+			}
+		}
 	}
 }
 

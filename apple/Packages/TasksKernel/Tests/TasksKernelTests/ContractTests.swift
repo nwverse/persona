@@ -48,6 +48,30 @@ import Testing
     #expect(live.personalTodos(for: TaskManagerID("away")) == .offline)
 }
 
+/// The managers' search (#24893) is the roster's to say, per manager and for a merged read every online one's; never
+/// the hello's, which an older hub may fill from a newer default manager.
+@Test func searchFollowsTheRosterEntriesNotTheHello() throws {
+    let hello: Set<String> = ["tasks_contracts_v1", "tasks_search_v1"]
+    #expect(!TasksDiscovery(helloFeatures: hello).searches(.all))
+    let roster = try JSONDecoder().decode(TaskManagerRoster.self, from: Data("""
+    {"default":"primary","managers":[
+        {"id":"primary","online":true,"tasks_contracts_v1":true,"tasks_search_v1":true},
+        {"id":"secondary","online":true,"tasks_contracts_v1":true},
+        {"id":"away","online":false,"tasks_search_v1":true}
+    ]}
+    """.utf8))
+    let mixed = TasksDiscovery(helloFeatures: hello, roster: roster)
+    #expect(mixed.searches(.manager(primary)))
+    #expect(!mixed.searches(.manager(secondary)))
+    #expect(!mixed.searches(.manager(TaskManagerID("away"))))
+    #expect(!mixed.searches(.all))
+    let alone = try JSONDecoder().decode(TaskManagerRoster.self, from: Data("""
+    {"default":"primary","managers":[{"id":"primary","online":true,"tasks_contracts_v1":true,"tasks_search_v1":true},
+        {"id":"away","online":false}]}
+    """.utf8))
+    #expect(TasksDiscovery(roster: alone).searches(.all))
+}
+
 @Test func readsRosterAndManagerScopedLabsWithoutSendingUnsupportedCAS() async throws {
     let hub = StubHub([
         StubResponse(json: #"{"default":"primary","managers":[{"id":"primary","online":true}]}"#),
@@ -234,4 +258,41 @@ import Testing
     let requests = await hub.requests
     #expect(requests.map { $0.value(forHTTPHeaderField: "X-Persona-Op-Id") } == ["create-once", "create-once"])
     #expect(try jsonBody(requests[1]) as? [String: String] == ["title": "Review the draft"])
+}
+
+/// Blockers (#26743): adding one posts its kind and target on the task's manager and reads back the hub's record with
+/// the blocking task's title; marking one done and removing one go to that gate; the page's gates decode typed, an
+/// unreadable one left out, with the tasks it blocks.
+@Test func blockerWritesUseTheTasksGatesAndThePageReadsThemTyped() async throws {
+    let hub = StubHub([
+        StubResponse(json: """
+        {"gate":{"id":"blk_1","kind":"todo_done","target":"item-0","state":"active","edge_epoch":1,
+        "created_at":"\(stamp)","updated_at":"\(stamp)","target_title":"Organize the test data","target_status":"done"}}
+        """),
+        StubResponse(json: #"{"ok":true}"#),
+        StubResponse(json: #"{"ok":true}"#),
+        StubResponse(json: """
+        {"task":{"id":"item-1","manager":"primary","title":"Review the draft","phase":"waiting","updated_at":"\(stamp)",
+        "notes":"","created_at":"\(stamp)","quiet":false,"agents":[]},"criteria":[],"rounds":[],"decisions":[],
+        "gates":[{"id":"blk_1","kind":"manual_wait","target":"Legal sign-off","state":"active"},{"id":"blk_2"}],
+        "blocks":[{"id":"item-2","title":"Publish the draft"}]}
+        """),
+    ])
+    let client = CoreTasksClient(transport: hub.transport)
+    let gate = try await client.addGate(.task(TaskID("item-0")), to: coreAddress)
+    #expect(gate.kind == .todoDone && gate.targetTitle == "Organize the test data" && gate.targetStatus == .done)
+    try await client.finishGate("blk 1", done: true, at: coreAddress)
+    try await client.finishGate("blk_1", done: false, at: coreAddress)
+    let detail = try await client.detail(coreAddress)
+    #expect(detail.activeGates.map(\.kind) == [.manual])
+    #expect(detail.blocks?.map(\.title) == ["Publish the draft"])
+
+    let requests = await hub.requests
+    #expect(requests.map { $0.httpMethod } == ["POST", "POST", "DELETE", "GET"])
+    #expect(requests.map { $0.url?.path } == ["/api/v1/tasks/item-1/gates", "/api/v1/tasks/item-1/gates/blk 1/satisfy",
+                                              "/api/v1/tasks/item-1/gates/blk_1", "/api/v1/tasks/item-1"])
+    #expect(requests[1].url?.absoluteString.hasSuffix("/gates/blk%201/satisfy") == true)
+    #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Persona-Manager") == "primary" })
+    #expect(try jsonBody(requests[0]) as? [String: String] == ["kind": "todo_done", "target": "item-0"])
+    #expect(CoreTaskGateInput.manual("  Legal sign-off ") == .manual("Legal sign-off"))
 }

@@ -14,7 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, rows []assistantwire.StrengthSet, drafts []assistantwire.StrengthDraft, d *assistantwire.StrengthDraft, now time.Time, loc *time.Location, l i18n.Lang, version int) wire.View {
+func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, rows []assistantwire.StrengthSet, drafts []assistantwire.StrengthDraft, d *assistantwire.StrengthDraft, now time.Time, loc *time.Location, l i18n.Lang, version int, atlas bool) wire.View {
+	loc = strengthLocation(loc)
 	tr := func(key string, args ...i18n.Args) string { return strengthText(l, key, args...) }
 	text := func(v string) wire.Component { return wire.Component{Type: "text", Text: v} }
 	button := func(key, id string) wire.Component {
@@ -49,8 +50,8 @@ func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, 
 		names[e.ID] = e.Name
 	}
 	page := wire.View{Title: tr("title"), Sections: []wire.Section{}}
-	week := strengthDay(now, loc)
-	week = week.AddDate(0, 0, -(int(week.Weekday())+6)%7)
+	localNow := now.In(loc)
+	week := strengthDayOffset(now, loc, -(int(localNow.Weekday())+6)%7)
 	switch p.Page {
 	case "strength.overview":
 		pending, plans := []wire.Component{}, []wire.Component{}
@@ -91,6 +92,13 @@ func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, 
 					}
 					items = append(items, v)
 				}
+				if atlas {
+					if p.CatalogEdit != nil && p.Exercise == e.ID {
+						items = append(items, strengthCatalogEditor(e, l)...)
+					} else {
+						items = append(items, strengthCatalogButton(e, l))
+					}
+				}
 			}
 		}
 		if p.ExercisesOffset+30 < len(es) {
@@ -130,11 +138,15 @@ func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, 
 		}
 		muscles := map[string]int{}
 		for _, e := range es {
+			primary := e.Primary
+			if atlas {
+				primary, _ = strengthMuscleGroups(e)
+			}
 			for _, v := range strengthExerciseSets(rows, e.ID) {
-				if v.At.Before(week) || v.At.After(now) || v.Warmup {
+				if v.At.Before(week) || v.At.After(now) || v.Warmup || atlas && v.DeletedAt != nil {
 					continue
 				}
-				for _, m := range e.Primary {
+				for _, m := range primary {
 					muscles[m]++
 				}
 			}
@@ -145,8 +157,20 @@ func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, 
 		}
 		sort.Strings(keys)
 		items = nil
+		musclesTitle := "muscles"
+		if atlas {
+			musclesTitle = "atlas_muscles"
+			items = strengthMuscleComponents(l, strengthMappedMuscles(keys), nil, false)
+			if len(keys) > 0 {
+				items = append(items, text(tr("muscle_count_note")))
+			}
+		}
 		for _, m := range strengthSlice(keys, p.MusclesOffset, 30) {
-			items = append(items, row(m, tr("set_count", i18n.Args{"count": muscles[m]}), ""))
+			name := m
+			if atlas {
+				name = strengthMuscleName(l, m)
+			}
+			items = append(items, row(name, tr("set_count", i18n.Args{"count": muscles[m]}), ""))
 		}
 		if p.MusclesOffset+30 < len(keys) {
 			items = append(items, button("more", "more_muscles"))
@@ -154,8 +178,8 @@ func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, 
 		if p.MusclesOffset > 0 {
 			items = append(items, button("first", "first_muscles"))
 		}
-		page.Sections = append(page.Sections, section("muscles", items))
-		page.Sections = append(page.Sections, section("last_session", strengthSessionRows(rows, es, loc, l)))
+		page.Sections = append(page.Sections, section(musclesTitle, items))
+		page.Sections = append(page.Sections, section("last_session", strengthSessionRows(rows, es, loc, l, atlas, false)))
 		for _, d := range drafts {
 			if d.Kind == "plan" {
 				plans = []wire.Component{row(tr("plan"), d.PlanDay.Format("2006-01-02"), "draft:"+d.ID)}
@@ -179,6 +203,19 @@ func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, 
 					info = append(info, text(e.Setting))
 				}
 				page.Sections = append(page.Sections, section("setting", info))
+				if atlas {
+					primary, secondary := strengthMuscleGroups(e)
+					reference := strengthMuscleComponents(l, primary, secondary, false)
+					if entry, ok := strengthCatalogByKey(e.CatalogKey); ok {
+						reference = append([]wire.Component{text(tr("catalog_" + entry.key))}, reference...)
+					}
+					if p.CatalogEdit != nil {
+						reference = append(reference, strengthCatalogEditor(e, l)...)
+					} else {
+						reference = append(reference, strengthCatalogButton(e, l))
+					}
+					page.Sections = append(page.Sections, section("catalog_reference", reference))
+				}
 			}
 		}
 		sets := strengthPageSets(rows, p, now, loc)
@@ -200,7 +237,7 @@ func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, 
 		}
 		all := strengthExerciseSets(rows, p.Exercise)
 		days := map[string]float64{}
-		from := strengthDay(now, loc).AddDate(0, 0, 1-p.Days)
+		from := strengthDayOffset(now, loc, 1-p.Days)
 		for _, v := range all {
 			if v.Warmup || v.At.Before(from) || v.At.After(now) {
 				continue
@@ -274,11 +311,12 @@ func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, 
 		}
 		page.Sections = append(page.Sections, wire.Section{Items: actions})
 	case "strength.home":
-		items := strengthSessionRows(rows, es, loc, l)
-		if len(rows) == 0 {
+		items := strengthSessionRows(rows, es, loc, l, atlas, atlas)
+		if len(items) == 0 {
 			items = []wire.Component{text(tr("start_hint"))}
 		}
-		from := strengthDay(now, loc).AddDate(0, 0, -6)
+		y, m, dayNum := localNow.Date()
+		from := intakeDayStart(y, m, dayNum-6, loc)
 		counts := map[string]float64{}
 		for _, v := range rows {
 			if !v.Warmup && v.DeletedAt == nil && !v.At.Before(from) && !v.At.After(now) {
@@ -287,10 +325,14 @@ func drawStrengthPage(p strengthPageState, es []assistantwire.StrengthExercise, 
 		}
 		points := []wire.ChartPoint{}
 		for i := range 7 {
-			day := from.AddDate(0, 0, i)
+			day := time.Date(y, m, dayNum-6+i, 0, 0, 0, 0, time.UTC)
 			points = append(points, wire.ChartPoint{Label: day.Format("01-02"), Value: counts[day.Format("2006-01-02")]})
 		}
-		chart := wire.Component{Type: "chart", Kind: "bar", Title: tr("sets"), Unit: tr("sets_unit"), Series: []wire.ChartSeries{{Name: tr("sets"), Points: points}}}
+		setsTitle := "sets"
+		if atlas {
+			setsTitle = "working_sets"
+		}
+		chart := wire.Component{Type: "chart", Kind: "bar", Title: tr(setsTitle), Unit: tr("sets_unit"), Series: []wire.ChartSeries{{Name: tr(setsTitle), Points: points}}}
 		page.Sections = append(page.Sections, section("recent_days", []wire.Component{chart}))
 		if len(rows) > 0 {
 			records := strengthRecentRecords(rows, es, now, loc, l)
@@ -320,34 +362,64 @@ func strengthExerciseSets(rows []assistantwire.StrengthSet, id string) []assista
 	}
 	return out
 }
-func strengthSessionRows(rows []assistantwire.StrengthSet, es []assistantwire.StrengthExercise, loc *time.Location, l i18n.Lang) []wire.Component {
+func strengthSessionRows(rows []assistantwire.StrengthSet, es []assistantwire.StrengthExercise, loc *time.Location, l i18n.Lang, atlas, compact bool) []wire.Component {
 	if len(rows) == 0 {
 		return nil
 	}
-	last := rows[0]
+	latest := 0
+	if atlas {
+		latest = slices.IndexFunc(rows, func(v assistantwire.StrengthSet) bool { return v.DeletedAt == nil })
+	}
+	if latest < 0 {
+		return nil
+	}
+	last := rows[latest]
+	day := last.At.In(loc).Format("2006-01-02")
 	counts := map[string]int{}
 	total := 0
-	for _, v := range rows {
-		same := v.At.In(loc).Format("2006-01-02") == last.At.In(loc).Format("2006-01-02")
+	for _, v := range rows[latest:] {
+		same := v.At.In(loc).Format("2006-01-02") == day
 		if last.WorkoutID != nil {
 			same = v.WorkoutID != nil && *v.WorkoutID == *last.WorkoutID
 		}
-		if same {
+		if same && (!atlas || v.DeletedAt == nil) {
 			counts[v.ExerciseID]++
 			total++
 		}
 	}
-	summary := last.At.In(loc).Format("2006-01-02") + " · " + strengthText(l, "session_count", i18n.Args{"exercises": len(counts), "sets": total})
-	out := []wire.Component{{Type: "text", Text: summary}}
+	summaryKey := "session_count"
+	if atlas {
+		summaryKey = "atlas_session_count"
+	}
+	summary := day + " · " + strengthText(l, summaryKey, i18n.Args{"exercises": len(counts), "sets": total})
+	items := []wire.Component{{Type: "text", Text: summary}}
+	var primary, secondary []string
 	for _, e := range es {
-		if n := counts[e.ID]; n > 0 {
-			out = append(out, wire.Component{Type: "row", Title: e.Name, Value: strengthText(l, "set_count", i18n.Args{"count": n})})
-			if len(out) == 31 {
-				break
-			}
+		n := counts[e.ID]
+		if n == 0 {
+			continue
+		}
+		if len(items) <= 30 {
+			items = append(items, wire.Component{Type: "row", Title: e.Name, Value: strengthText(l, "set_count", i18n.Args{"count": n})})
+		}
+		if !compact && len(items) == 31 {
+			break
+		}
+		if compact {
+			p, s := strengthMuscleGroups(e)
+			primary = append(primary, strengthMappedMuscles(p)...)
+			secondary = append(secondary, strengthMappedMuscles(s)...)
 		}
 	}
-	return out
+	if !compact {
+		return items
+	}
+	slices.Sort(primary)
+	primary = slices.Compact(primary)
+	slices.Sort(secondary)
+	secondary = slices.DeleteFunc(slices.Compact(secondary), func(key string) bool { return slices.Contains(primary, key) })
+	diagram := strengthMuscleComponents(l, primary, secondary, true)
+	return slices.Insert(items, 1, diagram...)
 }
 
 func strengthSlice[T any](vs []T, offset, limit int) []T {
@@ -355,15 +427,21 @@ func strengthSlice[T any](vs []T, offset, limit int) []T {
 	return vs[offset:min(offset+limit, len(vs))]
 }
 func strengthRecentRecords(rows []assistantwire.StrengthSet, es []assistantwire.StrengthExercise, now time.Time, loc *time.Location, l i18n.Lang) []wire.Component {
-	out := []wire.Component{}
-	from := strengthDay(now, loc).AddDate(0, 0, -29)
+	type recentRecord struct {
+		row wire.Component
+		at  time.Time
+	}
+	loc = strengthLocation(loc)
+	records := []recentRecord{}
+	from := strengthDayOffset(now, loc, -29)
 	for _, e := range es {
 		sets := strengthExerciseSets(rows, e.ID)
 		slices.Reverse(sets)
 		best := map[string]float64{"weight": 0, "e1rm": 0}
 		hasBaseline := false
+		var exRecords []recentRecord
 		for _, v := range sets {
-			if v.Warmup {
+			if v.Warmup || v.DeletedAt != nil {
 				continue
 			}
 			b := strengthBest([]assistantwire.StrengthSet{v})
@@ -371,18 +449,22 @@ func strengthRecentRecords(rows []assistantwire.StrengthSet, es []assistantwire.
 			best["weight"], best["e1rm"] = max(best["weight"], b["weight"]), max(best["e1rm"], b["e1rm"])
 			hasBaseline = true
 			if record && !v.At.Before(from) && !v.At.After(now) {
-				out = append(out, wire.Component{Type: "row", Title: e.Name, Subtitle: v.At.In(loc).Format("2006-01-02"), Value: strengthSetLabel(v.Weight, v.Reps)})
+				exRecords = append(exRecords, recentRecord{
+					row: wire.Component{Type: "row", Title: e.Name, Subtitle: v.At.In(loc).Format("2006-01-02"), Value: strengthSetLabel(v.Weight, v.Reps)},
+					at:  v.At,
+				})
 			}
 		}
+		slices.Reverse(exRecords)
+		records = append(records, exRecords...)
 	}
-	slices.SortStableFunc(out, func(a, b wire.Component) int {
-		if a.Subtitle > b.Subtitle {
-			return -1
-		}
-		if a.Subtitle < b.Subtitle {
-			return 1
-		}
-		return 0
+	slices.SortStableFunc(records, func(a, b recentRecord) int {
+		return b.at.Compare(a.at)
 	})
-	return out[:min(3, len(out))]
+	n := min(3, len(records))
+	out := make([]wire.Component, n)
+	for i := range n {
+		out[i] = records[i].row
+	}
+	return out
 }

@@ -252,6 +252,23 @@ test('a card answered elsewhere is withdrawn from the phone', async (t) => {
   asked({ dismiss: true })
 })
 
+test('a terminated session withdraws pending cards and reports offline instead of blocked', async (t) => {
+  const { ma, node, rt, rows } = await fixture(t)
+  let asked
+  node.resolve = () => new Promise((r) => { asked = r })
+  const s = ma.create()
+  const call = ma.emit(s.id, { type: 'agent.tool_use', name: 'bash', input: { command: 'deploy' }, evaluated_permission: 'ask' })
+  ma.emit(s.id, { type: 'session.status_idle', stop_reason: { type: 'requires_action', event_ids: [call.id] } })
+  await rt.refresh()
+  const sid = `cloud.${s.id}`
+  await until('blocked', () => rows().find((r) => r.session_id === sid)?.status === 'blocked', 5000)
+  await until('asked', () => asked, 3000)
+  ma.emit(s.id, { type: 'session.status_terminated' })
+  await until('withdrawn', () => node.events.some((e) => e.event === 'interaction.cancel'), 5000)
+  await until('offline', () => rows().find((r) => r.session_id === sid)?.status === 'offline', 5000)
+  asked({ dismiss: true })
+})
+
 test('starts a session from the launcher, with its first message, and keeps listing it without a list route', async (t) => {
   const { ma, node, rt, rows, items } = await fixture(t, { ma: { list: false } })
   const { session } = await node.peer.call('session.start', { launcher: 'ma-cloud', cwd: '/tmp', prompt: 'plan a trip', client_msg_id: 'first' })
@@ -1004,7 +1021,7 @@ test('stop aborts interrupt settle-poll wait immediately without leaking its tim
   assert.equal(waitTimers[0].cleared, true, 'stop() must abort and clear interrupt settle-poll timer immediately')
 })
 
-// --- sessions.history (runtime coverage wave 2, B1) -------------------------------------------------------------
+// --- sessions.history -------------------------------------------------------------
 
 const HISTORY_SINCE = '2019-01-01T00:00:00.000Z'
 const HISTORY_UNTIL = '2030-01-01T00:00:00.000Z'
@@ -1124,4 +1141,347 @@ test('sessions.history keeps archived rows flagged and applies the configured ag
   assert.equal(archivedRow.archived, true)
   assert.equal(archivedRow.active_at, '2026-04-01T10:00:00.000Z')
 })
+
+test('sessions.history invalidates cache on session.start and config reload', async (t) => {
+  const ma1 = await startFakeMA()
+  const ma2 = await startFakeMA()
+  t.after(() => ma1.close())
+  t.after(() => ma2.close())
+  const s1 = pinSession(ma1, ma1.create({ title: 'First server' }), '2026-05-01T10:00:00.000Z')
+  const s2 = pinSession(ma2, ma2.create({ title: 'Second server' }), '2026-05-02T10:00:00.000Z')
+
+  const dir = await mkdtemp(join(tmpdir(), 'ma-hist-reload-'))
+  const configPath = join(dir, 'managed-agents.json')
+  const writeProfile = (url, key) => writeFile(configPath, JSON.stringify({
+    profiles: [{
+      id: 'cloud',
+      mode: 'self',
+      base_url: url,
+      api_key: `env:${key}`,
+      start: { agent: 'agent-a', environment_id: 'env-1', label: 'Helper' },
+      poll_seconds: 60,
+      stream: false,
+    }],
+  }), { mode: 0o600 })
+  await writeProfile(ma1.url, 'MA1_KEY')
+
+  const node = await startFakeNode(t, { strict: true })
+  const rt = createManagedAgentsRuntime({
+    configPath,
+    statePath: join(dir, 'state.json'),
+    env: { MA1_KEY: ma1.key, MA2_KEY: ma2.key },
+    pollScale: 0.05,
+    runtimeOptions: { socketPath: node.path, retryMs: 50, pushDelayMs: 10 },
+  })
+  await rt.start()
+  t.after(() => rt.stop())
+  await node.ready
+
+  // Warm historyCatalogs on ma1.
+  const first = await historyCall(node)
+  assert.deepEqual(first.rows.map((r) => r.session_id), [`cloud.${s1.id}`])
+
+  // Starting a new session must immediately appear in sessions.history without waiting for cache TTL.
+  const { session: created } = await node.peer.call('session.start', { launcher: 'ma-cloud', cwd: '/tmp', prompt: 'hello', client_msg_id: 'hist-start-1' })
+  const afterStart = await historyCall(node)
+  assert.ok(afterStart.rows.some((r) => r.session_id === created.session_id), 'newly started session must invalidate historyCatalogs')
+
+  // Reloading profile config to ma2 must immediately serve ma2's catalog instead of ma1's cached entries.
+  await writeProfile(ma2.url, 'MA2_KEY')
+  await rt.reload()
+  const afterReload = await historyCall(node)
+  assert.deepEqual(afterReload.rows.map((r) => r.session_id), [`cloud.${s2.id}`])
+})
+
+test('sessions.history deduplicates extra sessions, reports incomplete on getSession failure, and uses newer loaded event timestamps', async (t) => {
+  const ma = await startFakeMA({ list: true })
+  t.after(() => ma.close())
+  const listed = pinSession(ma, ma.create({ title: 'Stale summary session' }), '2025-01-01T00:00:00.000Z')
+  ma.emit(listed.id, { type: 'agent.message', processed_at: '2026-06-15T12:00:00.000Z', content: [{ type: 'text', text: 'recent reply' }] })
+  listed.updated_at = '2025-01-01T00:00:00.000Z'
+
+  const extraOnly = pinSession(ma, ma.create({ title: 'Extra only session' }), '2026-05-10T00:00:00.000Z')
+  let failExtraGet = false
+  let extraGetCalls = 0
+  const customFetch = async (url, init) => {
+    const u = String(url)
+    if (u.endsWith('/api/v3/sessions') || u.includes('/api/v3/sessions?')) {
+      const res = await fetch(url, init)
+      const json = await res.json()
+      // Omit extraOnly from list output so it is fetched via extraIds.
+      json.data = (json.data ?? []).filter((m) => m.id !== extraOnly.id)
+      return new Response(JSON.stringify(json), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (u.endsWith(`/api/v3/sessions/${extraOnly.id}`)) extraGetCalls++
+    if (failExtraGet && u.endsWith('/api/v3/sessions/sesn-failing')) {
+      return new Response(JSON.stringify({ error: { code: 'InternalError', message: 'boom' } }), { status: 500, headers: { 'Content-Type': 'application/json' } })
+    }
+    return fetch(url, init)
+  }
+
+  const node = await startFakeNode(t, { strict: true })
+  const dir = await mkdtemp(join(tmpdir(), 'ma-hist-dedupe-'))
+  const statePath = join(dir, 'state.json')
+  // Seed started with extraOnly so extraOnly appears in both profile.sessions and started.
+  await writeFile(statePath, JSON.stringify({ started: [{ profile: 'cloud', id: extraOnly.id }] }))
+  const config = parseConfig({
+    profiles: [{
+      id: 'cloud',
+      mode: 'self',
+      base_url: ma.url,
+      api_key: 'env:MA_KEY',
+      sessions: [extraOnly.id, extraOnly.id, 'sesn-failing'],
+      poll_seconds: 60,
+      stream: false,
+    }],
+  })
+  const rt = createManagedAgentsRuntime({
+    config,
+    statePath,
+    env: { MA_KEY: ma.key },
+    fetch: customFetch,
+    pollScale: 0.05,
+    runtimeOptions: { socketPath: node.path, retryMs: 50, pushDelayMs: 10 },
+  })
+  await rt.start()
+  t.after(() => rt.stop())
+  await node.ready
+
+  // Load events for `listed` so s.events holds the newer 2026-06-15 event while meta.updatedAt stays stale at 2025-01-01.
+  await node.peer.call('session.items', { session_id: `cloud.${listed.id}` })
+
+  extraGetCalls = 0
+  failExtraGet = true
+  const res = await historyCall(node)
+  assert.equal(res.complete, false, 'non-404 getSession failure for an extra session must report complete:false')
+  const extraRows = res.rows.filter((r) => r.session_id === `cloud.${extraOnly.id}`)
+  assert.equal(extraRows.length, 1, 'an extra session present in both profile.sessions and started must appear once')
+  assert.equal(extraGetCalls, 1, 'duplicate extra session ids must be fetched only once')
+
+  const juneWindow = await historyCall(node, { since: '2026-06-01T00:00:00.000Z' })
+  const listedRow = juneWindow.rows.find((r) => r.session_id === `cloud.${listed.id}`)
+  assert.ok(listedRow, 'loaded session with a newer event timestamp must not be dropped by stale meta.updatedAt')
+  assert.equal(listedRow.active_at, '2026-06-15T12:00:00.000Z')
+})
+
+test('config reload drops cached rows, sessions, and streams when a profile base_url changes', async (t) => {
+  const ma1 = await startFakeMA({ list: true })
+  const ma2 = await startFakeMA({ list: true })
+  t.after(() => ma1.close())
+  t.after(() => ma2.close())
+
+  // Both servers assign the same first session id (e.g. sesn-1) with distinct transcripts.
+  const s1 = ma1.create({ title: 'Endpoint 1 session' })
+  ma1.emit(s1.id, { type: 'agent.message', content: [{ type: 'text', text: 'Reply from endpoint 1' }] })
+  const s2 = ma2.create({ title: 'Endpoint 2 session' })
+  ma2.emit(s2.id, { type: 'agent.message', content: [{ type: 'text', text: 'Reply from endpoint 2' }] })
+  assert.equal(s1.id, s2.id)
+
+  let failMa2List = true
+  const customFetch = async (url, init) => {
+    const u = String(url)
+    if (failMa2List && u.startsWith(ma2.url) && u.includes('/api/v3/sessions') && !u.includes('/events')) {
+      return new Response(JSON.stringify({ error: { code: 'InternalError', message: 'ma2 list down' } }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    return fetch(url, init)
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'ma-endpoint-reload-'))
+  const configPath = join(dir, 'managed-agents.json')
+  const writeProfile = (url, key) => writeFile(configPath, JSON.stringify({
+    profiles: [{
+      id: 'cloud',
+      mode: 'self',
+      base_url: url,
+      api_key: `env:${key}`,
+      poll_seconds: 60,
+      stream: false,
+    }],
+  }), { mode: 0o600 })
+  await writeProfile(ma1.url, 'MA1_KEY')
+
+  const node = await startFakeNode(t, { strict: true })
+  const rt = createManagedAgentsRuntime({
+    configPath,
+    statePath: join(dir, 'state.json'),
+    env: { MA1_KEY: ma1.key, MA2_KEY: ma2.key },
+    fetch: customFetch,
+    pollScale: 0.05,
+    runtimeOptions: { socketPath: node.path, retryMs: 50, pushDelayMs: 10 },
+  })
+  await rt.start()
+  t.after(() => rt.stop())
+  await node.ready
+
+  const key = `cloud.${s1.id}`
+  const items1 = await node.peer.call('session.items', { session_id: key })
+  assert.deepEqual(items1.items.map((i) => i.text), ['Reply from endpoint 1'])
+  assert.equal(rt.profiles.get('cloud')?.rows.get(s1.id)?.title, 'Endpoint 1 session')
+
+  // Switch the profile's base_url from ma1 to ma2 (same api_prefix /api/v3).
+  await writeProfile(ma2.url, 'MA2_KEY')
+  await rt.reload()
+  await rt.refresh()
+
+  // Old endpoint's rows must not survive into ma2 even when ma2's list call fails.
+  assert.equal(rt.profiles.get('cloud')?.rows.size, 0, 'changing base_url must discard cached rows from the previous endpoint')
+  assert.equal(rt.sessions.has(key), false, 'changing base_url must drop cached session state from the previous endpoint')
+
+  // Reading the same session id now fetches ma2's transcript cleanly instead of serving ma1's cache.
+  failMa2List = false
+  await rt.refresh()
+  const items2 = await node.peer.call('session.items', { session_id: key })
+  assert.deepEqual(items2.items.map((i) => i.text), ['Reply from endpoint 2'])
+})
+
+test('session.start fails cleanly without crashing or polluting state if profile is removed or repointed mid-createSession', async (t) => {
+  const ma1 = await startFakeMA({ list: false })
+  const ma2 = await startFakeMA({ list: false })
+  t.after(() => ma1.close())
+  t.after(() => ma2.close())
+
+  let createArrived
+  let releaseCreate
+  const resetCreateGate = () => {
+    const arrived = new Promise((r) => { createArrived = r })
+    const gate = new Promise((r) => { releaseCreate = r })
+    return { arrived, gate }
+  }
+  let currentGate = resetCreateGate()
+
+  const customFetch = async (url, init) => {
+    const u = String(url)
+    if (init?.method === 'POST' && u.endsWith('/api/v3/sessions')) {
+      const { gate } = currentGate
+      createArrived()
+      await gate
+    }
+    return fetch(url, init)
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'ma-start-reload-'))
+  const configPath = join(dir, 'managed-agents.json')
+  const statePath = join(dir, 'state.json')
+  const writeProfiles = (profiles) => writeFile(configPath, JSON.stringify({ profiles }), { mode: 0o600 })
+  const profileFor = (ma, keyName) => ({
+    id: 'cloud',
+    mode: 'self',
+    base_url: ma.url,
+    api_key: `env:${keyName}`,
+    start: { agent: 'agent-a', environment_id: 'env-1', label: 'Helper' },
+    poll_seconds: 60,
+    stream: false,
+  })
+  await writeProfiles([profileFor(ma1, 'MA1_KEY')])
+
+  const node = await startFakeNode(t, { strict: true })
+  const rt = createManagedAgentsRuntime({
+    configPath,
+    statePath,
+    env: { MA1_KEY: ma1.key, MA2_KEY: ma2.key },
+    fetch: customFetch,
+    pollScale: 0.05,
+    runtimeOptions: { socketPath: node.path, retryMs: 50, pushDelayMs: 10 },
+  })
+  await rt.start()
+  t.after(() => rt.stop())
+  await node.ready
+
+  // Case 1: profile repointed to ma2 while createSession() is in flight on ma1.
+  const repointCall = node.peer.call('session.start', {
+    launcher: 'ma-cloud', cwd: '/tmp', prompt: 'must not leak to ma2', client_msg_id: 'repoint-1',
+  }).then(() => undefined, (err) => err)
+  await currentGate.arrived
+  await writeProfiles([profileFor(ma2, 'MA2_KEY')])
+  await rt.reload()
+  releaseCreate()
+
+  const repointErr = await repointCall
+  assert.equal(repointErr?.code, 'start_failed', `expected start_failed when endpoint changed mid-start, got ${repointErr?.code}: ${repointErr?.message}`)
+  assert.equal(ma2.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/events')).length, 0, 'prompt must never be sent to the repointed endpoint')
+  assert.equal(rt.profiles.get('cloud')?.rows.size, 0, 'repointed profile must not record old endpoint rows')
+  assert.equal(rt.sessions.size, 0, 'repointed profile must not create a session stub bound to the new client')
+
+  // Case 2: profile removed completely while createSession() is in flight on ma2.
+  currentGate = resetCreateGate()
+  const removeCall = node.peer.call('session.start', {
+    launcher: 'ma-cloud', cwd: '/tmp', prompt: 'profile removed', client_msg_id: 'remove-1',
+  }).then(() => undefined, (err) => err)
+  await currentGate.arrived
+  await writeProfiles([])
+  await rt.reload()
+  releaseCreate()
+
+  const removeErr = await removeCall
+  assert.equal(removeErr?.code, 'start_failed', `expected start_failed instead of crash when profile is removed mid-start, got ${removeErr?.code}: ${removeErr?.message}`)
+  assert.equal(rt.sessions.size, 0)
+  const saved = await readFile(statePath, 'utf8').then((raw) => JSON.parse(raw), () => ({ started: [] }))
+  assert.deepEqual(saved.started, [], 'failed starts after profile removal/repoint must not persist into state.json')
+})
+
+test('refreshList skips extra getSession requests when a profile is removed while listSessions is in flight', async (t) => {
+  const ma = await startFakeMA({ list: true })
+  t.after(() => ma.close())
+  const extra = ma.create({ title: 'Extra session' })
+
+  let listArrived
+  let releaseList
+  let gateActive = false
+  const listGate = new Promise((r) => { releaseList = r })
+  const arrived = new Promise((r) => { listArrived = r })
+  let extraGets = 0
+
+  const customFetch = async (url, init) => {
+    const u = String(url)
+    if (gateActive && (!init?.method || init.method === 'GET') && (u.endsWith('/api/v3/sessions') || u.includes('/api/v3/sessions?'))) {
+      gateActive = false
+      listArrived()
+      await listGate
+      return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (u.endsWith(`/api/v3/sessions/${extra.id}`)) extraGets++
+    return fetch(url, init)
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'ma-refresh-reload-'))
+  const configPath = join(dir, 'managed-agents.json')
+  const writeProfiles = (profiles) => writeFile(configPath, JSON.stringify({ profiles }), { mode: 0o600 })
+  await writeProfiles([{
+    id: 'cloud',
+    mode: 'self',
+    base_url: ma.url,
+    api_key: 'env:MA_KEY',
+    sessions: [extra.id],
+    poll_seconds: 60,
+    stream: false,
+  }])
+
+  const node = await startFakeNode(t, { strict: true })
+  const rt = createManagedAgentsRuntime({
+    configPath,
+    statePath: join(dir, 'state.json'),
+    env: { MA_KEY: ma.key },
+    fetch: customFetch,
+    pollScale: 0.05,
+    runtimeOptions: { socketPath: node.path, retryMs: 50, pushDelayMs: 10 },
+  })
+  await rt.start()
+  t.after(() => rt.stop())
+  await node.ready
+
+  extraGets = 0
+  gateActive = true
+  const refreshPromise = rt.refresh()
+  await arrived
+  await writeProfiles([])
+  await rt.reload()
+  releaseList()
+  await refreshPromise
+
+  assert.equal(extraGets, 0, 'refreshList must not continue fetching extra sessions for a profile removed during listSessions')
+})
+
 

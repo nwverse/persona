@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
+import { currentLanguage, initI18n } from "../i18n";
 
 // router.ts listens to popstate at load (no window in node); links.ts only needs navigate from it.
 vi.mock("./router", async (importOriginal) => {
   const router = await importOriginal<typeof import("./router")>();
   return { parse: router.parse, routePath: router.routePath, navigate: vi.fn(), routeAt: () => null };
 });
-vi.mock("./api", () => ({ api: vi.fn(), enc: encodeURIComponent, onCredentialChange: () => () => {}, credentialOwner: () => "test-owner", getToken: () => "tok", isTemporaryViewSession: () => false, ApiError: class extends Error {} }));
+vi.mock("./api", () => ({ api: vi.fn(), enc: encodeURIComponent, onCredentialChange: () => () => {}, onClientCompatRefusal: () => () => {}, credentialOwner: () => "test-owner", getToken: () => "tok", isTemporaryViewSession: () => false, ApiError: class extends Error {} }));
 
 import { api } from "./api";
 import { parseUserText } from "./turns";
@@ -16,6 +17,7 @@ import { NARROW } from "./viewport";
 import {
   activeComposer,
   addContext,
+  contextTextLabel,
   contextXML,
   docKind,
   editMessage,
@@ -294,8 +296,13 @@ describe("where a link opens", () => {
       }
       expect(openSpy).not.toHaveBeenCalled();
 
-      // Same-origin /api/ download/media paths remain valid for <a href={linkHref(...)}>.
+      // Same-origin /api/ download/media paths and known in-app relative routes remain valid.
       expect(linkHref("/api/v1/media/1?token=t")).toBe("/api/v1/media/1?token=t");
+      expect(linkRoute("/reviews/rev_123")).toEqual({ kind: "page", path: "/reviews/rev_123" });
+      expect(linkHref("/reviews/rev_123")).toBe("/reviews/rev_123");
+      expect(opensInApp("/reviews/rev_123")).toBe(true);
+      openLink("/reviews/rev_123");
+      expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual(["/reviews/rev_123"]);
       expect(linkHref("mailto:me@example.com")).toBe("mailto:me@example.com");
 
       // Valid external http(s) links open their normalized URL.
@@ -348,9 +355,17 @@ describe("<persona-context>", () => {
     expect(parseUserText(m).contexts[0].kind).toBe("edit");
   });
 
-  it("names a whole document （整篇）", () => {
+  it("names a whole document （整篇）", async () => {
     expect(newContext("context", "T", "u", "  ").text).toBe(WHOLE);
     expect(newContext("edit", "T", "u", " x ").text).toBe("x");
+    const prev = currentLanguage();
+    try {
+      await initI18n("en");
+      expect(contextTextLabel(WHOLE)).toBe("(Whole document)");
+      expect(contextTextLabel("excerpt")).toBe("excerpt");
+    } finally {
+      await initI18n(prev);
+    }
   });
 });
 
@@ -470,22 +485,23 @@ describe("a document read as another manager (the chat's the link was in)", () =
     }
   });
 
-  it("links its media and the hub's files as that manager", () => {
+  it("links its media and the hub's files as that manager without embedding tokens", () => {
     const md = "Body\n\n![pic](</api/v1/lark/raw/m?x=1>) [file](</api/v1/lark/raw/f>) [site](https://example.com/api/v1/x)";
-    expect(prepareMarkdown(md, "", "k", "/persona", "m-2")).toBe("Body\n\n![pic](</persona/api/v1/lark/raw/m?x=1&manager=m-2&token=k>) [file](</persona/api/v1/lark/raw/f?manager=m-2>) [site](https://example.com/api/v1/x)");
+    expect(prepareMarkdown(md, "", "k", "/persona", "m-2")).toBe("Body\n\n![pic](</persona/api/v1/lark/raw/m?x=1&manager=m-2>) [file](</persona/file?target=%2Fapi%2Fv1%2Flark%2Fraw%2Ff%3Fmanager%3Dm-2>) [site](https://example.com/api/v1/x)");
     expect(prepareMarkdown(md, "", "k", "/persona", "assistant")).toBe(prepareMarkdown(md, "", "k", "/persona"));
-    expect(mediaURL("http://127.0.0.1:3000/api/documents/media/abc", "m-2", "k")).toMatch(/\/api\/v1\/lark\/raw\/documents\/media\/abc\?manager=m-2&token=k$/);
-    expect(mediaURL("http://127.0.0.1:3000/api/documents/media/abc", undefined, "k")).toMatch(/\/api\/v1\/lark\/raw\/documents\/media\/abc\?token=k$/);
+    expect(mediaURL("http://127.0.0.1:3000/api/documents/media/abc", "m-2", "k")).toMatch(/\/api\/v1\/lark\/raw\/documents\/media\/abc\?manager=m-2$/);
+    expect(mediaURL("http://127.0.0.1:3000/api/documents/media/abc", undefined, "k")).toMatch(/\/api\/v1\/lark\/raw\/documents\/media\/abc$/);
     expect(mediaURL("https://example.com/pic.png", "m-2")).toBe("https://example.com/pic.png");
   });
 });
 
 describe("the Markdown export", () => {
-  it("drops the title and source lines, moves media under the hub with the token, and turns <br> into breaks", () => {
+  it("drops the title and source lines, moves media under the hub without tokens, and turns <br> into breaks", () => {
     const md = "# 标题\n\n[Source](<https://example.feishu.cn/docx/x>)\n\n正文\n\n![图](<http://127.0.0.1:3000/api/documents/media/abc?x=1>)\n\n| a | b |\n| --- | --- |\n| 1<br>2 | 3 |\n\n```\nkeep <br> here\n```";
     const out = prepareMarkdown(md, "标题", "t k");
     expect(out.startsWith("正文")).toBe(true);
-    expect(out).toContain("![图](</api/v1/lark/raw/documents/media/abc?x=1&token=t%20k>)");
+    expect(out).toContain("![图](</api/v1/lark/raw/documents/media/abc?x=1>)");
+    expect(out).not.toContain("token=");
     expect(out).toContain(`| 1${BR}2 | 3 |`);
     expect(out).toContain("keep <br> here");
   });
@@ -496,8 +512,8 @@ describe("the Markdown export", () => {
 
   it("puts the hub's media under the sub-path the page is served at", () => {
     const out = prepareMarkdown("正文\n\n![图](</api/v1/lark/raw/m?x=1>) [文件](</api/v1/lark/raw/f>) [站外](https://example.com/api/v1/x)", "", "k", "/persona");
-    expect(out).toContain("![图](</persona/api/v1/lark/raw/m?x=1&token=k>)");
-    expect(out).toContain("[文件](</persona/api/v1/lark/raw/f>)");
+    expect(out).toContain("![图](</persona/api/v1/lark/raw/m?x=1>)");
+    expect(out).toContain("[文件](</persona/file?target=%2Fapi%2Fv1%2Flark%2Fraw%2Ff>)");
     expect(out).toContain("[站外](https://example.com/api/v1/x)");
   });
 });

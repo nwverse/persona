@@ -1,16 +1,18 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -34,11 +36,14 @@ var _ trackWriteStore = (*db.DB)(nil)
 const (
 	trackTitleMax       = 80
 	trackDescriptionMax = 500
-	trackOverrideMax    = 16 << 10
 	trackBodyMax        = 64 << 10
 )
 
 func (s *Service) trackRoutes() {
+	supervisionstore.Routes(s.handle, s.supervisors, spacesWriter, func(ctx context.Context, slug string) bool {
+		e, ok := s.trackEntryOf(ctx, slug)
+		return ok && !e.Builtin
+	})
 	s.handle("GET /api/v1/assistant/tracks", s.trackList)
 	s.handle("POST /api/v1/assistant/tracks", s.trackCreate)
 	s.handle("PUT /api/v1/assistant/tracks/{slug}", s.trackChange)
@@ -56,8 +61,9 @@ func wireTrack(e trackEntry) assistantwire.Track {
 	if cats == nil {
 		cats = []string{}
 	}
-	return assistantwire.Track{Slug: e.Slug, Kind: e.Kind, Title: e.Title, Icon: e.Icon, Description: e.Description,
-		DefaultCategories: cats, Template: e.Template, Config: e.Config, Builtin: e.Builtin, Archived: e.Archived, Revision: e.Revision}
+	return assistantwire.Track{Supervisor: assistantwire.ActiveTrackSupervisor(e.Supervisor, cmp.Or(e.Title, e.Slug)), Slug: e.Slug, Kind: e.Kind, Title: e.Title, Icon: e.Icon, Description: e.Description,
+		DefaultCategories: cats, Template: e.Template, Config: e.Config, Builtin: e.Builtin, Archived: e.Archived, Revision: e.Revision,
+		DispatchEditable: trackdispatch.Editable(e.Slug, e.Builtin, e.Archived)}
 }
 
 // wireKind is k as the apps see it.
@@ -83,18 +89,6 @@ func checkTrackText(title, description, icon string) error {
 	return nil
 }
 
-// trackWriteError answers a registry write's error.
-func trackWriteError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, db.ErrTrackExists), errors.Is(err, db.ErrTrackRevision):
-		apierr.Write(w, http.StatusConflict, err)
-	case errors.Is(err, db.ErrTrackNotFound):
-		apierr.Write(w, http.StatusNotFound, err)
-	default:
-		apierr.Write(w, http.StatusInternalServerError, err)
-	}
-}
-
 // trackWriter is the store a write goes to, or answers 503.
 func (s *Service) trackWriter(w http.ResponseWriter) (trackWriteStore, bool) {
 	st, ok := s.store().(trackWriteStore)
@@ -113,22 +107,6 @@ func decodeTrackBody(w http.ResponseWriter, r *http.Request, v any) bool {
 		return false
 	}
 	return true
-}
-
-// normalOverride is a track's override in its stored form ("{}" for none), or an error when it is not a JSON object
-// or too large.
-func normalOverride(raw json.RawMessage) ([]byte, error) {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return []byte("{}"), nil
-	}
-	if len(trimmed) > trackOverrideMax {
-		return nil, fmt.Errorf("config_override: larger than %d bytes", trackOverrideMax)
-	}
-	if !strings.HasPrefix(trimmed, "{") || !json.Valid([]byte(trimmed)) {
-		return nil, errors.New("config_override: not a JSON object")
-	}
-	return []byte(trimmed), nil
 }
 
 func (s *Service) trackList(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +150,11 @@ func (s *Service) trackCreate(w http.ResponseWriter, r *http.Request) {
 	if in.DefaultCategories != nil {
 		cats = in.DefaultCategories
 	}
-	override, err := normalOverride(in.ConfigOverride)
+	if _, id, err := supervisionstore.SplitOverride(in.ConfigOverride); err != nil || id != nil {
+		apierr.Write(w, http.StatusBadRequest, supervisionstore.ErrAssignment)
+		return
+	}
+	override, err := trackdispatch.NormalOverride(in.ConfigOverride)
 	if err == nil {
 		_, err = effectiveTrackConfig(kind.Config, template, cats, override)
 	}
@@ -190,7 +172,7 @@ func (s *Service) trackCreate(w http.ResponseWriter, r *http.Request) {
 	err = st.InsertTrack(ctx, row)
 	s.tracksChanged()
 	if err != nil {
-		trackWriteError(w, err)
+		supervisionstore.WriteError(w, err)
 		return
 	}
 	s.prepareTrackSoon(in.Slug)
@@ -220,7 +202,12 @@ func (s *Service) trackChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e.Builtin {
-		apierr.Write(w, http.StatusForbidden, errors.New("a built-in track is not changed"))
+		if status, err := trackdispatch.UpdateBuiltin(ctx, s.store(), e.Slug, e.Revision, in); err != nil {
+			apierr.Write(w, status, err)
+			return
+		}
+		s.tracksChanged()
+		s.answerTrack(ctx, w, slug, http.StatusOK)
 		return
 	}
 	if in.Revision != e.Revision {
@@ -229,41 +216,22 @@ func (s *Service) trackChange(w http.ResponseWriter, r *http.Request) {
 	}
 	row := db.Track{Slug: e.Slug, Title: e.Title, Icon: e.Icon, Description: e.Description, DefaultCategories: e.DefaultCategories,
 		Template: e.Template, ConfigOverride: e.Override, ArchivedAt: e.ArchivedAt}
-	if in.Title != nil {
-		row.Title = strings.TrimSpace(*in.Title)
-	}
-	if in.Icon != nil {
-		row.Icon = *in.Icon
-	}
-	if in.Description != nil {
-		row.Description = *in.Description
-	}
-	if in.DefaultCategories != nil {
-		row.DefaultCategories = *in.DefaultCategories
-	}
-	if in.Template != nil {
-		row.Template = *in.Template
-	}
-	if in.Archived != nil {
-		switch {
-		case *in.Archived && row.ArchivedAt == nil:
-			now := time.Now().UTC()
-			row.ArchivedAt = &now
-		case !*in.Archived:
-			row.ArchivedAt = nil
-		}
-	}
+	row = trackdispatch.ApplyEdit(row, in)
 	if err := checkTrackText(row.Title, row.Description, row.Icon); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	var err error
-	if in.ConfigOverride != nil {
-		if row.ConfigOverride, err = normalOverride(in.ConfigOverride); err != nil {
+	raw, lead, err := supervisionstore.SplitOverride(in.ConfigOverride)
+	if err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if raw != nil {
+		if row.ConfigOverride, err = trackdispatch.NormalOverride(raw); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err = rhythmsUnchanged(e.Override, row.ConfigOverride); err != nil {
+		if err = trackdispatch.RhythmsUnchanged(e.Override, row.ConfigOverride); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -282,32 +250,21 @@ func (s *Service) trackChange(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_, err = st.UpdateTrack(ctx, row, in.Revision)
+	if row.ArchivedAt != nil && lead == nil && supervisionstore.Persistent(st) {
+		lead = new(string)
+	}
+	if lead != nil {
+		row.Revision = in.Revision
+		err = s.supervisors(ctx).SetSpaceSupervisor(ctx, slug, *lead, &row)
+	} else {
+		_, err = st.UpdateTrack(ctx, row, in.Revision)
+	}
 	s.tracksChanged()
 	if err != nil {
-		trackWriteError(w, err)
+		supervisionstore.WriteError(w, err)
 		return
 	}
 	s.answerTrack(ctx, w, slug, http.StatusOK)
-}
-
-// rhythmsUnchanged: a track sets its rhythms only when it is created (later, its scheduled tasks are changed as
-// scheduled tasks).
-func rhythmsUnchanged(before, after []byte) error {
-	pick := func(raw []byte) string {
-		var fields map[string]json.RawMessage
-		_ = json.Unmarshal(raw, &fields)
-		var v any
-		if r, ok := fields["rhythms"]; ok && json.Unmarshal(r, &v) == nil {
-			b, _ := json.Marshal(v)
-			return string(b)
-		}
-		return ""
-	}
-	if pick(before) != pick(after) {
-		return errors.New("config_override.rhythms: set only when the track is created; change its scheduled tasks instead")
-	}
-	return nil
 }
 
 // answerTrack answers with track slug as the registry has it now.
@@ -368,7 +325,7 @@ func (s *Service) trackKindCreate(w http.ResponseWriter, r *http.Request) {
 	err = st.InsertTrackKind(ctx, db.TrackKind{Slug: in.Slug, Title: strings.TrimSpace(in.Title), Config: raw})
 	s.tracksChanged()
 	if err != nil {
-		trackWriteError(w, err)
+		supervisionstore.WriteError(w, err)
 		return
 	}
 	s.answerKind(ctx, w, in.Slug, http.StatusCreated)
@@ -432,7 +389,7 @@ func (s *Service) trackKindChange(w http.ResponseWriter, r *http.Request) {
 	_, err = st.UpdateTrackKind(ctx, db.TrackKind{Slug: slug, Title: title, Config: raw}, in.Revision)
 	s.tracksChanged()
 	if err != nil {
-		trackWriteError(w, err)
+		supervisionstore.WriteError(w, err)
 		return
 	}
 	s.answerKind(ctx, w, slug, http.StatusOK)

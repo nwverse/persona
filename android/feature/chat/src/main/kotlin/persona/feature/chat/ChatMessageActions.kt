@@ -43,6 +43,7 @@ internal fun ChatMessageActions(
     onFork: ((String) -> Unit)?,
     rewindMenu: RewindMenu?,
     onDelete: (MessageTarget) -> Unit,
+    onEditPending: ((MessageTarget) -> Unit)? = null,
     imageLimits: ImageLimits = LocalHubImageLimits.current.forAgent(session?.agent),
     eligibilityOf: ((MessageTarget) -> persona.core.domain.rewind.RewindEligibility?)? = null,
     onEditTarget: ((MessageTarget) -> Unit)? = null,
@@ -57,17 +58,16 @@ internal fun ChatMessageActions(
     val starredStore = LocalStarredMessagesStore.current
     val starredChat = LocalStarredChatContext.current
     val starredState = starredStore?.state?.collectAsState()?.value
-    val activeTarget = messageMenu.target
-    val activeItem = activeTarget?.starItem
-    val activeStarSource = if (activeTarget?.pending == null && starredStore != null && starredChat != null && starredState?.canWrite == true) {
-        starredChat.source(activeItem)
-    } else null
-    val starFlag: Boolean? = when {
-        activeStarSource == null || starredState == null -> null
-        starredState.isPending(activeStarSource) -> null
-        starredState.referenceId(activeStarSource) != null -> true
-        activeItem != null && (activeItem.fullSize != null || activeTarget.text.isNotBlank()) -> false
-        else -> null
+    fun starFor(target: MessageTarget): Boolean? {
+        if (target.pending != null || starredState?.canWrite != true) return null
+        val item = target.starItem ?: return null
+        val source = starredChat?.source(item) ?: return null
+        return when {
+            starredState.isPending(source) -> null
+            starredState.referenceId(source) != null -> true
+            item.fullSize != null || target.text.isNotBlank() -> false
+            else -> null
+        }
     }
     val onStar: ((MessageTarget, Boolean) -> Unit)? = if (starredStore != null && starredChat != null) {
         { target, currentlyStarred ->
@@ -132,9 +132,9 @@ internal fun ChatMessageActions(
     MessageMenuSheet(messageMenu, menuWrites,
         onQuote = quoteTarget, onEdit = composer::edit,
         onContext = onContext, onForward = forwarding?.let { pick::open },
-        onNotice = onNotice, onFork = onFork, rewind = rewindMenu, onDelete = onDelete,
+        onNotice = onNotice, onFork = onFork, rewind = rewindMenu, onDelete = onDelete, onEditPending = onEditPending,
         share = shareCardSource(session, LocalPersonaName.current),
-        star = starFlag, onStar = onStar,
+        starFor = ::starFor, onStar = onStar,
         onEditTarget = onEditTarget, eligibilityOf = eligibilityOf, viewingHistory = viewingHistory)
     val targets = pick.sheet ?: return
     if (forwarding == null) return

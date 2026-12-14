@@ -94,14 +94,22 @@ class CheckFastGoGuardListTests(unittest.TestCase):
         packages, test_packages, pattern = go_guard_lists()
         self.assertTrue({"./internal/i18n", "./internal/prompts"} <= set(packages), packages)
         self.assertTrue({"./internal/hub", "./internal/assistant", "./internal/update", "./cmd/persona-hub",
-                         "./cmd/persona-manager", "./cmd/persona-node"} <= set(test_packages), test_packages)
+                         "./cmd/persona-manager", "./cmd/persona-node", "./internal/upgrade",
+                         "./internal/hubcli"} <= set(test_packages), test_packages)
         entries = set(re.fullmatch(r"\^\((.+)\)\$", pattern).group(1).split("|"))
-        for entry in ("TestOneBuild", "TestPersonaHubDoesNotLinkTheManager", "TestPersonaManagerDoesNotLinkTheHub",
+        for entry in ("TestPublishedHubPolicy", "TestBridgePolicy.*", "TestPreflightExportsCompiledDeclaration",
+                      "TestOneBuild", "TestPersonaHubDoesNotLinkTheManager", "TestPersonaManagerDoesNotLinkTheHub",
                       "TestPersonaNodeDoesNotLinkTheHubOrTheManager", "TestGolden.*", "TestNoWholeListMCPToolGoldens",
                       "TestWireSamples", "TestRouteScopes", "TestEveryExtensionRouteIsBounded", "TestPromptSizeRatchet",
-                      "TestSupervisionPolicySizeBudget", "TestModelPurposesDescribeThemselves",
-                      "TestRepositoryRetrievalGuidanceContract", "TestEveryStartPathIsSupervisedOrOptedOut"):
+                      "TestSupervisionPolicySizeBudget", "TestModelPurposesDescribeThemselves"):
             self.assertIn(entry, entries)
+        # The start paths contract moved from the assistant root to archguard in #28601, and the repository guidance
+        # contract into internal/prompts in #29473: each runs as a test of a package GO_GUARD_PKGS runs whole, not as an
+        # entry of GO_GUARD_TESTS.
+        whole = {name for package in packages for path in (ROOT / "server" / package).glob("*_test.go")
+                 for name in GO_TEST_FUNC.findall(path.read_text(encoding="utf-8"))}
+        for name in ("TestEveryStartPathIsSupervisedOrOptedOut", "TestRepositoryRetrievalGuidanceContract"):
+            self.assertIn(name, whole)
 
     def test_a_name_that_is_not_a_func_is_reported(self):
         # The check above on a planted server/: a renamed test, a prefix nothing has, a method and a helper that only
@@ -339,6 +347,18 @@ class CheckFastGuardSuitesTests(ScriptsRepoTestCase):
         self.assertEqual(0, code, out)
         self.assertIn("PASS     frozen migrations", out)
         self.assertIn("server go tests (internal/db)", out)  # no Go module here; the freeze check still ran
+
+    def test_controlled_history_alone_runs_the_freeze_check(self):
+        self.commit_on_top("scripts/ci/migration_freeze.py", "print('freeze-ran')\n", "base")
+        for name in ("migration_step_catalog.go", "step_hub_g0001_to_g0002_reviews.go",
+                     "testdata/generations/manager/sample.dump"):
+            with self.subTest(name=name):
+                path = "server/internal/db/" + name
+                self.write(path, "changed\n")
+                code, out = self.check_fast(path=self.toolchain_without_node_and_go())
+                self.assertEqual(0, code, out)
+                self.assertIn("PASS     frozen migrations", out)
+                (self.repo / path).unlink()
 
     def test_an_unrelated_change_does_not_run_the_freeze_check(self):
         self.write("scripts/ci/migration_freeze.py", "print('freeze-ran')\n")

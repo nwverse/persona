@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/ownerwordstest"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/progress"
@@ -21,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/triage"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/chatsearch"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -51,7 +51,7 @@ func newWorld(t *testing.T) *world {
 	w := &world{t: t, st: &ownerwordstest.Store{}, base: platformtest.NewBase(t), items: map[string][]proto.Item{}}
 	w.base.SetHello(assistantwire.Hello{Locale: "en"})
 	w.host = progresstest.New(w.base, w.st)
-	w.triage = triage.New(w.host)
+	w.triage = triage.New(w.host, w.host)
 	w.p = progress.New(w.host, w.triage)
 	w.base.HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
 		if method != assistantwire.DeviceSessionItems {
@@ -219,7 +219,7 @@ func TestTheBriefIsNeverTheOwnersWords(t *testing.T) {
 	w.task("todo_login", "Fix the login page", []string{"agent-1"}, "please fix the redirect")
 	w.sessions("agent-1")
 	w.run(2 * time.Hour)
-	if _, err := w.p.Start(t.Context()); err != nil {
+	if _, err := w.p.Start(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	s := w.started()

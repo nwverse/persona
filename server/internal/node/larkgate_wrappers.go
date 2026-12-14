@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/shellcmd"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -47,6 +48,25 @@ func wrapperHasOption(list, word string) bool {
 	return false
 }
 
+// isCommandLookupFlag reports whether a single short option word passed to POSIX
+// `command` (before `--`) enables lookup-only mode (`-v`/`-V`), optionally
+// bundled with `-p` (e.g. `-v`, `-V`, `-pv`, `-pV`, `-vp`, `-Vp`).
+func isCommandLookupFlag(word string) (lookup, valid bool) {
+	if !strings.HasPrefix(word, "-") || len(word) < 2 || strings.HasPrefix(word, "--") {
+		return false, false
+	}
+	for i := 1; i < len(word); i++ {
+		switch word[i] {
+		case 'p':
+		case 'v', 'V':
+			lookup = true
+		default:
+			return false, false
+		}
+	}
+	return lookup, true
+}
+
 // unwrapCommand returns a suffix of words, retaining its indexes for syntax metadata.
 func unwrapCommand(words []string) ([]string, bool) {
 	for len(words) > 0 {
@@ -56,9 +76,29 @@ func unwrapCommand(words []string) ([]string, bool) {
 			return words, true
 		}
 		words = words[1:]
-		// command's lookup mode prints names rather than invoking them.
-		if name == "command" && len(words) > 0 && (words[0] == "-v" || words[0] == "-V") {
-			return nil, true
+		// command's lookup mode (-v/-V, optionally combined with -p) prints names rather than invoking them.
+		if name == "command" {
+			lookup := false
+			for len(words) > 0 {
+				w := words[0]
+				if w == "--" {
+					words = words[1:]
+					break
+				}
+				if !strings.HasPrefix(w, "-") || w == "-" {
+					break
+				}
+				isLookup, valid := isCommandLookupFlag(w)
+				if !valid {
+					return words, false
+				}
+				lookup = lookup || isLookup
+				words = words[1:]
+			}
+			if lookup {
+				return nil, true
+			}
+			continue
 		}
 		for len(words) > 0 {
 			w := words[0]
@@ -163,68 +203,12 @@ func shellScriptIndex(words []string) int {
 // executionWord retains whether expansion happens now, rather than when literal
 // shell/eval code is parsed again. Thus sh -c 'echo "$HOME"' remains ordinary.
 func executionWord(word *syntax.Word) (value string, dynamic bool) {
-	var out strings.Builder
-	var walkParts func(parts []syntax.WordPart, inDblQuotes bool)
-	walkParts = func(parts []syntax.WordPart, inDblQuotes bool) {
-		for _, part := range parts {
-			switch p := part.(type) {
-			case *syntax.Lit:
-				if writeUnescapedLit(&out, p.Value, inDblQuotes) {
-					dynamic = true
-					out.WriteByte('$')
-				}
-			case *syntax.SglQuoted:
-				if p.Dollar || inDblQuotes {
-					dynamic = true
-					out.WriteByte('$')
-					continue
-				}
-				out.WriteString(p.Value)
-			case *syntax.DblQuoted:
-				if p.Dollar || inDblQuotes {
-					dynamic = true
-					out.WriteByte('$')
-					continue
-				}
-				walkParts(p.Parts, true)
-			default:
-				dynamic = true
-				out.WriteByte('$')
-			}
-		}
-	}
-	if word != nil {
-		walkParts(word.Parts, false)
-	}
-	return out.String(), dynamic
+	value, dynamic, _ = shellcmd.DecodeWord(word, nil)
+	return
 }
 
-// writeUnescapedLit decodes POSIX shell backslash escapes in a syntax.Lit,
-// matching shellcmd.Split: outside double quotes, every backslash escapes the
-// next byte (and \<newline> disappears); inside double quotes, backslash
-// escapes only ", \, $, `, and <newline>. A trailing bare backslash at the end
-// of a Lit (such as EOF `lark-c\li\` or an unclosed `"foo\`) is dropped and
-// reported so callers fail closed as dynamic.
-func writeUnescapedLit(out *strings.Builder, s string, inDblQuotes bool) (trailingEscape bool) {
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' {
-			if i+1 >= len(s) {
-				return true
-			}
-			next := s[i+1]
-			if next == '\n' {
-				i++
-				continue
-			}
-			if !inDblQuotes || next == '"' || next == '\\' || next == '$' || next == '`' {
-				out.WriteByte(next)
-				i++
-				continue
-			}
-		}
-		out.WriteByte(s[i])
-	}
-	return false
+func writeUnescapedLit(out *strings.Builder, value string, quoted bool) bool {
+	return shellcmd.WriteUnescapedLiteral(out, value, quoted)
 }
 
 // dynamicCommandName reports expansions in an executable position. The test
@@ -234,73 +218,6 @@ func dynamicCommandName(name string) bool {
 		return false
 	}
 	return strings.ContainsAny(name, "$`*?[]{}")
-}
-
-// segmentArgsHaveShellExpansion reports whether the argument words of one split
-// segment's command text contain an expansion the shell performs before the
-// interpreter runs the inline code: a parameter expansion ($VAR, ${VAR}, $5),
-// a command substitution ($(…), `…`) or a process substitution (<(…), >(…)).
-// Unlike a scan of the quote-stripped Words, the parsed AST keeps single-quoted
-// parts literal: '$' and backticks inside a single-quoted Python string are data
-// the shell passes through unchanged. The walk visits every CallExpr, so a
-// wrapper statement such as `time python3 -c "$CODE"` (a *syntax.TimeClause
-// whose inner call is not the top-level statement) is inspected too. A segment
-// the parser cannot read falls back to the quote-stripped word scan the guard
-// used before, so classification never becomes more permissive on an
-// unparseable shape.
-func segmentArgsHaveShellExpansion(segmentText string, decodedWords []string) bool {
-	tree, err := syntax.NewParser().Parse(strings.NewReader(segmentText), "")
-	if err != nil {
-		return decodedWordsContainExpansion(decodedWords)
-	}
-	found := false
-	syntax.Walk(tree, func(node syntax.Node) bool {
-		if found {
-			return false
-		}
-		call, ok := node.(*syntax.CallExpr)
-		if !ok {
-			return true
-		}
-		for _, word := range call.Args[1:] { // argv[0] is the command spelling
-			if wordHasShellExpansion(word) {
-				found = true
-				return false
-			}
-		}
-		return true
-	})
-	return found
-}
-
-// decodedWordsContainExpansion is the pre-AST guard scan over quote-stripped
-// splitter words (used only when the segment text does not parse).
-func decodedWordsContainExpansion(decodedWords []string) bool {
-	if len(decodedWords) <= 1 {
-		return false
-	}
-	return strings.ContainsAny(strings.Join(decodedWords[1:], " "), "$`")
-}
-
-// wordHasShellExpansion walks one parsed shell word for expansion nodes. A
-// *syntax.SglQuoted part has no expansion children: even $'…' ANSI-C quoting
-// only processes backslash escapes, never $ or backticks. $((…)) arithmetic
-// expansion is its own *syntax.ArithmExp word part (it can read/assign shell
-// variables), so it must be detected like a parameter expansion.
-func wordHasShellExpansion(word *syntax.Word) bool {
-	found := false
-	syntax.Walk(word, func(node syntax.Node) bool {
-		if found {
-			return false
-		}
-		switch node.(type) {
-		case *syntax.ParamExp, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ArithmExp:
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
 }
 
 // Inspect partial syntax trees too: a shell can execute complete statements before

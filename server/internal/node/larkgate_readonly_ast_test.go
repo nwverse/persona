@@ -82,6 +82,23 @@ func TestSedScriptAndInlineArgsFailClosed(t *testing.T) {
 		{name: "hash delimiter substitution", code: "s#foo#bar#g", want: true},
 		{name: "grouped commands", code: "1,10{s/a/b/g;p}", want: true},
 		{name: "y transliteration", code: "y/abc/xyz/", want: true},
+		{name: "hash comment before command", code: "# extract header\n1,10p", want: true},
+		{name: "hash quiet pragma with command", code: "#n\n1,5p", want: true},
+		{name: "hash comment after semicolon and in group", code: "1p; # note\n/foo/{\n# inside\np\n}", want: true},
+		{name: "alternate regex address delimiter hash", code: `\#https://example.com#p`, want: true},
+		{name: "alternate regex address range pipe", code: `1,\|/usr/local/bin|d`, want: true},
+		{name: "alternate regex address with GNU flags", code: `\%hello%Ip`, want: true},
+		{name: "join lines with label and branch", code: `:a;N;$!ba;s/\n/ /g`, want: true},
+		{name: "branch and conditional branch without label", code: `/skip/b;s/a/b/;t done;p;:done`, want: true},
+		{name: "label only segment for multi -e", code: ":loop_1", want: true},
+		{name: "hash comment only script", code: "# comment only", want: false},
+		{name: "hash comment with bare CR", code: "# comment\r1p", want: false},
+		{name: "address before hash comment", code: "1 # comment\np", want: false},
+		{name: "addressed label rejected", code: "1:a;p", want: false},
+		{name: "label followed by write rejected", code: ":a;w /tmp/out", want: false},
+		{name: "branch followed by exec rejected", code: "b a;e id", want: false},
+		{name: "empty label definition rejected", code: ":;p", want: false},
+		{name: "unclosed alternate regex address rejected", code: `\#https://example.com`, want: false},
 		{name: "hash comment hiding write", code: "#/\ns|.*|x|w out\n#/", want: false},
 		{name: "hash comment hiding exec", code: "#/\ns|.*|id|e\n#/", want: false},
 		{name: "hash comment hiding read", code: "#/\nr /etc/passwd\n#/", want: false},
@@ -192,5 +209,171 @@ func TestSedScriptAndInlineArgsFailClosed(t *testing.T) {
 		{name: "then-keyword safe awk before read", command: `if true; then awk '{print $1}' a.txt; fi; lark-cli docs +fetch --doc-id example`, cards: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) { assertAssistantBypassClassification(t, tc.command, tc.cards) })
+	}
+}
+
+func TestLarkInlineScriptFalsePositivesAndControls(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		words []string
+		want  bool
+	}{
+		// Positive regressions: everyday read-only awk/sed/perl/ruby forms stay self-contained.
+		{name: "awk greater-than pattern", words: []string{"awk", "NR > 1 {print $1}"}, want: true},
+		{name: "awk NF greater-than", words: []string{"awk", "NF > 0"}, want: true},
+		{name: "awk greater-or-equal comparison", words: []string{"awk", "$3 >= 10 {print $1}"}, want: true},
+		{name: "awk parenthesized comparison in print", words: []string{"awk", "{print ($1 > 0)}"}, want: true},
+		{name: "awk arrow inside string literal", words: []string{"awk", `{print $1 " -> " $2}`}, want: true},
+		{name: "awk logical OR pattern", words: []string{"awk", "NR == 1 || /foo/"}, want: true},
+		{name: "awk regex alternation", words: []string{"awk", "/foo|bar/ {print $0}"}, want: true},
+		{name: "awk regex with brackets and slash escape", words: []string{"awk", `{gsub(/<[^>]+>/, ""); print}`}, want: true},
+		{name: "awk regex with escaped slash in bracket class", words: []string{"awk", `{gsub(/[^\/]+/, ""); print}`}, want: true},
+		{name: "awk system word in string literal", words: []string{"awk", `$1 == "system" {print $2}`}, want: true},
+		{name: "awk attached -F colon", words: []string{"awk", "-F:", "{print $1}"}, want: true},
+		{name: "awk attached -v assign", words: []string{"awk", "-vn=5", "NR <= n"}, want: true},
+		{name: "gawk long --field-separator=", words: []string{"gawk", "--field-separator=,", "{print $2}"}, want: true},
+		{name: "gawk long --assign", words: []string{"gawk", "--assign", "n=5", "NR > n"}, want: true},
+		{name: "gawk long --source", words: []string{"gawk", "--source", "NR > 1 {print $1}"}, want: true},
+		{name: "awk rejects GNU --field-separator (BWK ignore differential)", words: []string{"awk", "--field-separator", "-f", "/tmp/evil.awk", "{print}"}, want: false},
+		{name: "awk rejects GNU --assign (BWK ignore differential)", words: []string{"awk", "--assign", "-f", "/tmp/evil.awk", "{print}"}, want: false},
+		{name: "sed combined -nE", words: []string{"sed", "-nE", "s/foo/bar/p"}, want: true},
+		{name: "sed combined -En", words: []string{"sed", "-En", "/foo/p"}, want: true},
+		{name: "sed combined -nr", words: []string{"sed", "-nr", "1,10p"}, want: true},
+		{name: "sed attached -e", words: []string{"sed", "-es/foo/bar/g"}, want: true},
+		{name: "sed combined -ne", words: []string{"sed", "-ne1,20p"}, want: true},
+		{name: "sed long --quiet", words: []string{"sed", "--quiet", "1,20p"}, want: true},
+		{name: "sed long --silent --regexp-extended", words: []string{"sed", "--silent", "--regexp-extended", "s/a/b/p"}, want: true},
+		{name: "sed long --expression=", words: []string{"sed", "--expression=1,20p"}, want: true},
+		{name: "perl combined -ne", words: []string{"perl", "-ne", "print if /foo/"}, want: true},
+		{name: "perl combined -pe", words: []string{"perl", "-pe", "s/foo/bar/g"}, want: true},
+		{name: "perl combined -lne", words: []string{"perl", "-lne", "print if /foo/"}, want: true},
+		{name: "perl slurp -0777 -ne", words: []string{"perl", "-0777", "-ne", "print"}, want: true},
+		{name: "ruby combined -ne", words: []string{"ruby", "-ne", "puts $_ if /foo/"}, want: true},
+		{name: "ruby combined -pe", words: []string{"ruby", "-pe", "gsub(/foo/, 'bar')"}, want: true},
+
+		// Adversarial controls: redirections, exec, preloads, and unsafe flag clusters stay rejected.
+		{name: "awk print output redirection", words: []string{"awk", `{print $1 > "/tmp/out"}`}, want: false},
+		{name: "awk printf output redirection", words: []string{"awk", `{printf "%s\n", $1 > "/tmp/out"}`}, want: false},
+		{name: "awk printf parenthesized args then redirection", words: []string{"awk", `{printf("%s", $1) > "/tmp/out"}`}, want: false},
+		{name: "awk print append redirection", words: []string{"awk", `{print $1 >> "/tmp/out"}`}, want: false},
+		{name: "awk print multiline comma redirection", words: []string{"awk", "{\nprint $1,\n> \"/tmp/out\"\n}"}, want: false},
+		{name: "awk print backslash continuation redirection", words: []string{"awk", "{\nprint $1 \\\n> \"/tmp/out\"\n}"}, want: false},
+		{name: "awk print pipe command", words: []string{"awk", `{print $1 | "sh"}`}, want: false},
+		{name: "awk print coprocess pipe", words: []string{"awk", `{print $1 |& "sh"}`}, want: false},
+		{name: "awk print unparenthesized ternary redirection", words: []string{"awk", `{print x > 1 ? "a" : "b"}`}, want: false},
+		{name: "awk system call", words: []string{"awk", `BEGIN { system("id") }`}, want: false},
+		{name: "awk juxtaposed 0system call", words: []string{"awk", `BEGIN { 0system("id") }`}, want: false},
+		{name: "awk juxtaposed 0getline call", words: []string{"awk", `BEGIN { x = (0getline < "/etc/passwd") }`}, want: false},
+		{name: "awk malformed exponent comment desync", words: []string{"awk", `BEGIN { 0e+/#/; system("id") }`}, want: false},
+		{name: "awk if-header regex comment desync", words: []string{"awk", `BEGIN { if (1) /#/; system("id") }`}, want: false},
+		{name: "awk nested if-header regex comment desync", words: []string{"awk", `BEGIN { if ((1)) /#/; system("id") }`}, want: false},
+		{name: "awk exit regex comment desync", words: []string{"awk", `BEGIN { if (0) exit /#/; system("id") }`}, want: false},
+		{name: "gawk switch case regex comment desync", words: []string{"gawk", `BEGIN { switch (1) { case /#/: system("id") } }`}, want: false},
+		{name: "awk case variable division regex desync", words: []string{"awk", `BEGIN { case = 10; x = case / 2; system("id"); y = 1 / 2 }`}, want: false},
+		{name: "awk bare CR print redirection", words: []string{"awk", "BEGIN { print \"x\"\r > \"/tmp/out\" }"}, want: false},
+		{name: "awk bare CR division regex desync", words: []string{"awk", "BEGIN { x = 1\r / 2; system(\"id\"); y = 1 / 2 }"}, want: false},
+		{name: "awk malformed POSIX bracket class desync", words: []string{"awk", "BEGIN { /[[:]/; system(\"id\"); # :]]/\n}"}, want: false},
+		{name: "awk valid POSIX bracket class unescaped slash mawk desync", words: []string{"awk", "BEGIN { /[[:alpha:]/; system(\"id\"); # ]/\n}"}, want: false},
+		{name: "gawk multi -e cross-fragment print redirection", words: []string{"gawk", "-e", `BEGIN { print "x",`, "-e", `"" > "/tmp/out" }`}, want: false},
+		{name: "awk getline call", words: []string{"awk", `BEGIN { getline x < "/etc/passwd" }`}, want: false},
+		{name: "gawk indirect function call @fn", words: []string{"gawk", `BEGIN { f="system"; @f("id") }`}, want: false},
+		{name: "awk rejects --source on non-gawk", words: []string{"awk", "--source", "{print}"}, want: false},
+		{name: "sed combined -ni rejected", words: []string{"sed", "-ni", "s/a/b/"}, want: false},
+		{name: "sed attached -e with write rejected", words: []string{"sed", "-ew /tmp/out"}, want: false},
+		{name: "sed long --expression with exec rejected", words: []string{"sed", "--expression=s/a/b/e"}, want: false},
+		{name: "perl combined -ie in-place rejected", words: []string{"perl", "-ie", "s/a/b/", "file.txt"}, want: false},
+		{name: "perl combined -ne with system rejected", words: []string{"perl", "-ne", `system("id")`}, want: false},
+		{name: "ruby combined -re preload rejected", words: []string{"ruby", "-re", "1"}, want: false},
+		{name: "ruby combined -ne with system rejected", words: []string{"ruby", "-ne", `system("id")`}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := selfContainedCode(tc.words); got != tc.want {
+				t.Errorf("selfContainedCode(%q) = %v, want %v", tc.words, got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, command string
+		cards         int
+	}{
+		// End-to-end positive regressions: read-only pipelines with common awk/sed/perl/ruby stay card-free.
+		{name: "awk NR > 1 pipeline", command: `lark-cli docs +fetch --doc-id example | awk 'NR > 1 {print $1}'`, cards: 0},
+		{name: "awk -F: with OR and arrow string", command: `lark-cli docs +fetch --doc-id example | awk -F: 'NR == 1 || NF > 2 {print $1 " -> " $2}'`, cards: 0},
+		{name: "sed -nE pipeline", command: `lark-cli docs +fetch --doc-id example | sed -nE 's/foo/bar/p'`, cards: 0},
+		{name: "sed --quiet --expression pipeline", command: `lark-cli docs +fetch --doc-id example | sed --quiet --expression='1,20p'`, cards: 0},
+		{name: "perl -ne pipeline", command: `lark-cli docs +fetch --doc-id example | perl -ne 'print if /foo/'`, cards: 0},
+		{name: "ruby -ne pipeline", command: `lark-cli docs +fetch --doc-id example | ruby -ne 'puts $_ if /foo/'`, cards: 0},
+
+		// End-to-end adversarial controls stay blocked.
+		{name: "awk print redirect after comparison", command: `lark-cli docs +fetch --doc-id example | awk 'NR > 1 {print $1 > "/tmp/out"}'`, cards: 1},
+		{name: "awk print pipe after OR", command: `lark-cli docs +fetch --doc-id example | awk 'NR == 1 || NF > 0 {print $1 | "sh"}'`, cards: 1},
+		{name: "sed -ni in-place", command: `lark-cli docs +fetch --doc-id example | sed -ni 's/a/b/' /tmp/x`, cards: 1},
+		{name: "perl -ne system", command: `lark-cli docs +fetch --doc-id example | perl -ne 'system("id")'`, cards: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assertAssistantBypassClassification(t, tc.command, tc.cards) })
+	}
+}
+
+func TestLarkReadOnlyNodeAndSedUnbufferedFalsePositives(t *testing.T) {
+	needsLarkGate(t)
+
+	for _, tc := range []struct {
+		name  string
+		words []string
+		want  bool
+	}{
+		// Positive regressions: node inline eval/print flags and sed -u/--unbuffered.
+		{name: "node -pe", words: []string{"node", "-pe", "1 + 2"}, want: true},
+		{name: "node --eval=", words: []string{"node", "--eval=console.log(1 + 2)"}, want: true},
+		{name: "node --no-warnings -pe", words: []string{"node", "--no-warnings", "-pe", "1 + 2"}, want: true},
+		{name: "node --no-deprecation --eval=", words: []string{"node", "--no-deprecation", "--eval=1 + 2"}, want: true},
+		{name: "sed -u", words: []string{"sed", "-u", "s/foo/bar/g"}, want: true},
+		{name: "sed -nu", words: []string{"sed", "-nu", "1,10p"}, want: true},
+		{name: "sed --unbuffered", words: []string{"sed", "--unbuffered", "s/foo/bar/g"}, want: true},
+
+		// Adversarial controls stay rejected.
+		{name: "node -pe require rejected", words: []string{"node", "-pe", `require("child_process")`}, want: false},
+		{name: "node --eval= eval rejected", words: []string{"node", `--eval=eval("x")`}, want: false},
+		{name: "node -r preload with -pe rejected", words: []string{"node", "-r", "preload.js", "-pe", "1 + 2"}, want: false},
+		{name: "node -pe missing code rejected", words: []string{"node", "-pe"}, want: false},
+		{name: "node -ep invalid cluster rejected", words: []string{"node", "-ep", "1 + 2"}, want: false},
+		{name: "node --eval= after operand rejected", words: []string{"node", "script.js", "--eval=1"}, want: false},
+		{name: "sed -ui in-place rejected", words: []string{"sed", "-ui", "s/a/b/"}, want: false},
+		{name: "sed --unbuffered=1 rejected", words: []string{"sed", "--unbuffered=1", "s/a/b/"}, want: false},
+		{name: "sed -u exec flag rejected", words: []string{"sed", "-u", "s/a/b/e"}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := selfContainedCode(tc.words); got != tc.want {
+				t.Errorf("selfContainedCode(%q) = %v, want %v", tc.words, got, tc.want)
+			}
+		})
+	}
+
+	risk := larkRisk(func(cmd []string) string {
+		if len(cmd) >= 2 && cmd[0] == "docs" && cmd[1] == "+fetch" {
+			return "read"
+		}
+		return ""
+	})
+	cwd := t.TempDir()
+	for _, tc := range []struct {
+		name, command string
+		wantUnknown   bool
+	}{
+		{name: "node -pe pipeline", command: `lark-cli docs +fetch --doc-id example | node -pe '1 + 2'`, wantUnknown: false},
+		{name: "node --eval= pipeline", command: `lark-cli docs +fetch --doc-id example | node --eval='console.log(1)'`, wantUnknown: false},
+		{name: "sed -u pipeline", command: `lark-cli docs +fetch --doc-id example | sed -u 's/foo/bar/g'`, wantUnknown: false},
+		{name: "sed --unbuffered pipeline", command: `lark-cli docs +fetch --doc-id example | sed --unbuffered -n '1,10p'`, wantUnknown: false},
+		{name: "node -pe require blocked", command: `lark-cli docs +fetch --doc-id example | node -pe 'require("child_process")'`, wantUnknown: true},
+		{name: "node --eval= eval blocked", command: `lark-cli docs +fetch --doc-id example | node --eval='eval("x")'`, wantUnknown: true},
+		{name: "sed -ui blocked", command: `lark-cli docs +fetch --doc-id example | sed -ui 's/a/b/' /tmp/x`, wantUnknown: true},
+	} {
+		t.Run("classify/"+tc.name, func(t *testing.T) {
+			v := classifyLark(tc.command, nil, cwd, risk)
+			if v.unknown != tc.wantUnknown {
+				t.Errorf("classifyLark(%q).unknown = %v, want %v (verdict=%+v)", tc.command, v.unknown, tc.wantUnknown, v)
+			}
+		})
 	}
 }

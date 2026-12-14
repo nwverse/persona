@@ -1,4 +1,4 @@
-import { test as base, expect, type Page } from "@playwright/test";
+import { test as base, expect, type Page, type Request } from "@playwright/test";
 import type { Todo } from "../../../src/lib/todos";
 
 export const AT = "2026-11-28T08:00:00Z";
@@ -90,19 +90,31 @@ export interface OpenAppOptions {
   viewport?: { width: number; height: number };
   reducedMotion?: "reduce" | "no-preference";
   path?: string;
+  /** Serve the preview through an alternate browser origin, for secure-context tests. */
+  origin?: string;
+  features?: string[];
   inboxItems?: MockInboxItem[];
   todos?: Todo[];
+  storage?: Record<string, string>;
+  apiOverride?: (path: string, request: Request) => unknown;
+  onSocketMessage?: (message: Record<string, unknown>, send: (message: Record<string, unknown>) => void) => void;
 }
 
 export type OpenAppFn = (options?: OpenAppOptions) => Promise<Page>;
 
 export const test = base.extend<{ openApp: OpenAppFn }>({
-  openApp: async ({ page }, use) => {
+  openApp: async ({ page, baseURL }, use, testInfo) => {
     const pageErrors: string[] = [];
     const consoleErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(String(err)));
     page.on("console", (msg) => {
-      if (msg.type() === "error") consoleErrors.push(msg.text());
+      if (msg.type() !== "error") return;
+      // Negative / compatibility API tests may expect a mocked 404 or 502. Keep all other console failures actionable.
+      const expected502 = msg.text() === "Failed to load resource: the server responded with a status of 502 (Bad Gateway)"
+        && testInfo.annotations.some((a) => a.type === "expected-http-502" && a.description === msg.location().url);
+      const expected404 = msg.text() === "Failed to load resource: the server responded with a status of 404 (Not Found)"
+        && testInfo.annotations.some((a) => a.type === "expected-http-404" && a.description === msg.location().url);
+      if (!expected502 && !expected404) consoleErrors.push(msg.text());
     });
 
     const openApp: OpenAppFn = async (options = {}) => {
@@ -113,8 +125,13 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         viewport,
         reducedMotion = "reduce",
         path = "/",
+        origin,
+        features = [],
         inboxItems = DEFAULT_INBOX_ITEMS,
         todos = [],
+        storage = {},
+        apiOverride,
+        onSocketMessage,
       } = options;
 
       if (viewport) await page.setViewportSize(viewport);
@@ -122,10 +139,11 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
       await page.clock.setFixedTime(new Date(AT));
 
       await page.addInitScript(
-        ({ themeArg, surfaceArg, desktopArg }) => {
+        ({ themeArg, surfaceArg, desktopArg, storageArg }) => {
           localStorage.setItem("persona.token", "mock");
           localStorage.setItem("persona.language", "en");
           localStorage.setItem("persona.theme", themeArg);
+          for (const [key, value] of Object.entries(storageArg)) localStorage.setItem(key, value);
           if (surfaceArg === "liquid-glass") {
             localStorage.setItem("persona.surface-style", "liquid-glass");
           } else {
@@ -155,13 +173,20 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
             delete (window as { personaDesktop?: unknown }).personaDesktop;
           }
         },
-        { themeArg: theme, surfaceArg: surfaceStyle, desktopArg: desktopBridge },
+        { themeArg: theme, surfaceArg: surfaceStyle, desktopArg: desktopBridge, storageArg: storage },
       );
 
       await page.route(/^https?:\/\/(?!127\.0\.0\.1|localhost|\[::1\])/, (route) => route.abort());
+      if (origin) await page.route((url) => url.origin === origin, async (route) => {
+        const { pathname, search } = new URL(route.request().url());
+        const response = await route.fetch({ url: new URL(pathname + search, baseURL).href });
+        await route.fulfill({ response });
+      });
       await page.route("**/api/v1/**", (route) => {
         const reqUrl = new URL(route.request().url());
         const apiPath = reqUrl.pathname.replace(/^.*\/api\/v1/, "");
+        const override = apiOverride?.(apiPath, route.request());
+        if (override !== undefined) return route.fulfill({ json: override });
         if (/\/file(?:\/|$)/.test(apiPath)) {
           return route.fulfill({ status: 200, contentType: "image/png", body: PNG_1X1 });
         }
@@ -252,14 +277,17 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
       });
 
       await page.routeWebSocket("**/api/v1/ws**", (ws) => {
-        ws.send(JSON.stringify({ type: "hello", server_version: "demo", hub_name: "Demo hub", features: [] }));
-        ws.onMessage((msg) => {
-          if (String(msg).includes("app_ping")) ws.send(JSON.stringify({ type: "pong" }));
+        const send = (message: Record<string, unknown>) => ws.send(JSON.stringify(message));
+        send({ type: "hello", server_version: "demo", hub_name: "Demo hub", features });
+        ws.onMessage((data) => {
+          const msg = JSON.parse(String(data)) as Record<string, unknown>;
+          if (msg.type === "app_ping") send({ type: "pong" });
+          onSocketMessage?.(msg, send);
         });
       });
 
-      await page.goto(path);
-      await page.locator("[data-app-shell] > main header").first().waitFor({ state: "visible" });
+      await page.goto(origin ? new URL(path, origin).href : path);
+      await page.locator("[data-app-shell] > main").locator("header, [data-settings-v2]").first().waitFor({ state: "visible" });
       await page.evaluate(() => document.fonts.ready);
       return page;
     };
@@ -280,7 +308,6 @@ export async function openSplitPanelAgent(page: Page): Promise<void> {
   await agentRow.waitFor({ state: "visible" });
   await agentRow.click();
   await page.locator("aside[data-side-panel] header").waitFor({ state: "visible" });
-  await page.locator("aside[data-side-panel] textarea").waitFor({ state: "visible" });
 }
 
 export { expect };

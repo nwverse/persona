@@ -8,7 +8,9 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 const sent = vi.hoisted(() => ({ calls: [] as unknown[], finish: (_: unknown) => {} }));
-vi.mock("../../lib/ops", () => ({
+// the rest of lib/ops stays real: pages that loadPages() loads read its constants as they load
+vi.mock("../../lib/ops", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/ops")>(),
   apiOp: vi.fn((_path: string, init: { json: unknown }) => {
     sent.calls.push(init.json);
     return new Promise((done) => { sent.finish = done; });
@@ -106,6 +108,19 @@ describe("an answer on its way", () => {
     expect(getState().interactions[0]?.answer_delivery).toBe("queued");
     expect(host.querySelector("[data-card-pending]")?.textContent).toBe(t("chat-interactions.answer_queued"));
     expect(host.querySelector("fieldset[disabled]")).toBeTruthy();
+  });
+
+  it.each(["queued", "unconfirmed"] as const)("shows the submitted Codex question without proposing another answer (%s)", async (delivery) => {
+    const ix: Interaction = { ...permission, kind: "question", agent: "codex", tool_name: "request_user_input_async",
+      questions: [{ question: "Which color?", multi_select: false, options: [{ label: "Green" }] }],
+      native_question_indices: [0], answer_delivery: delivery, delegating: true };
+    await act(async () => root.render(<InteractionCard ix={ix} />));
+    expect(host.textContent).toContain("Which color?");
+    expect(host.textContent).toContain(t("chat-interactions.question_submitted"));
+    expect(host.querySelector("[data-card-pending]")?.textContent).toBe(t(delivery === "queued" ? "chat-interactions.answer_queued" : "chat-interactions.question_awaiting_receipt"));
+    expect(host.textContent).not.toContain(t("chat-interactions.single_choice_hint"));
+    expect(host.textContent).not.toContain(t("chat-delegate.looking_hint"));
+    expect(host.querySelector("input, button[aria-pressed], [data-card-answer]")).toBeNull();
   });
 
   it("shows the server wait reason and elapsed time, and interrupts the existing delivery only once", async () => {

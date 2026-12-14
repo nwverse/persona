@@ -3,7 +3,6 @@ package node
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
@@ -15,6 +14,15 @@ import (
 // everything after a symbolic link, are kept as given: the path checks that
 // run later must still see them.
 func workspaceDiskCase(path string) string {
+	return workspaceDiskCaseIn(path, nil)
+}
+
+// workspaceDiskCaseIn spells the path like workspaceDiskCase, with one lookup
+// per (on-disk parent, typed component) per pass, including misses. A nil pass
+// looks up each component fresh. If a component is replaced by a symlink after
+// its first lookup, the pass still uses that result, so the walk may continue
+// below it for the rest of the pass.
+func workspaceDiskCaseIn(path string, pass *codexListPass) string {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return path
 	}
@@ -26,16 +34,50 @@ func workspaceDiskCase(path string) string {
 		if part == "" {
 			continue
 		}
-		st, err := os.Lstat(filepath.Join(out, part))
-		if err != nil {
+		stored := pass.storedName(out, part)
+		if !stored.exists {
 			return filepath.Join(append([]string{out}, parts[i:]...)...)
 		}
-		out = filepath.Join(out, workspaceStoredName(out, part, st))
-		if st.Mode()&os.ModeSymlink != 0 {
+		out = filepath.Join(out, stored.name)
+		if stored.symlink {
 			return filepath.Join(append([]string{out}, parts[i+1:]...)...)
 		}
 	}
 	return out
+}
+
+type storedNameKey struct{ dir, part string }
+
+type storedName struct {
+	name    string
+	symlink bool
+	exists  bool
+}
+
+// storedName keeps the first lookup of a component in its respelled parent for this pass, including misses.
+func (p *codexListPass) storedName(dir, part string) storedName {
+	if p == nil {
+		return lookupStoredName(dir, part)
+	}
+	key := storedNameKey{dir, part}
+	stored, ok := p.storedNames[key]
+	if !ok {
+		stored = lookupStoredName(dir, part)
+		if p.storedNames == nil {
+			p.storedNames = make(map[storedNameKey]storedName)
+		}
+		p.storedNames[key] = stored
+	}
+	return stored
+}
+
+func lookupStoredName(dir, part string) storedName {
+	st, err := os.Lstat(filepath.Join(dir, part))
+	if err != nil {
+		return storedName{}
+	}
+	name := workspaceStoredName(dir, part, st)
+	return storedName{name: name, symlink: st.Mode()&os.ModeSymlink != 0, exists: true}
 }
 
 // workspaceStoredName is the entry of dir that is the same file as name. A
@@ -59,36 +101,4 @@ func workspaceStoredName(dir, name string, st os.FileInfo) string {
 		}
 	}
 	return name
-}
-
-// workspaceSamePath reports whether two absolute paths that differ at most in
-// letter case name the same existing file. Git reports a worktree's top level
-// with the stored spelling and lists it with the spelling it was created with;
-// on a case-insensitive volume both are the same directory. Paths that differ
-// in anything but case are never the same here, which keeps the layout checks
-// as strict about symlinks, mounts and moved directories as an exact match.
-func workspaceSamePath(a, b string) bool {
-	if a == b {
-		return true
-	}
-	if !strings.EqualFold(a, b) {
-		return false
-	}
-	sa, err := os.Lstat(a)
-	if err != nil {
-		return false
-	}
-	sb, err := os.Lstat(b)
-	return err == nil && os.SameFile(sa, sb)
-}
-
-// workspaceStillListed reports whether `git worktree list --porcelain` still
-// names path, a checkout whose directory may already be gone. Git for Windows
-// lists paths with forward slashes, so a listed path is compared in native
-// form; nothing else about it is relaxed (#21550).
-func workspaceStillListed(fields []string, path string) bool {
-	return slices.ContainsFunc(fields, func(field string) bool {
-		listed, ok := strings.CutPrefix(strings.TrimSpace(field), "worktree ")
-		return ok && listed != "" && filepath.Clean(filepath.FromSlash(listed)) == path
-	})
 }

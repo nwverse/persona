@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net/http"
 	"slices"
 	"strconv"
@@ -171,26 +172,78 @@ func (s *Component) pageWrites(c PageCaller, p *db.AssistantPageRow) bool {
 
 // pageToolInput is the page tool's arguments (prompts/mcp/assistant/page.md).
 type pageToolInput struct {
-	Action    string          `json:"action"`
-	ID        string          `json:"id"`
-	Title     string          `json:"title"`
-	Icon      string          `json:"icon"`
-	Why       string          `json:"why"`
-	View      json.RawMessage `json:"view"`
-	FromView  json.RawMessage `json:"from_view"`
-	Watch     json.RawMessage `json:"watch"`
-	Reading   json.RawMessage `json:"reading"`
-	Items     json.RawMessage `json:"items"`
-	AlertText string          `json:"alert_text"`
-	Version   int64           `json:"version"`
-	Note      string          `json:"note"`
-	Reason    string          `json:"reason"`
+	Action          string          `json:"action"`
+	ID              string          `json:"id"`
+	Title           string          `json:"title"`
+	Icon            string          `json:"icon"`
+	Why             string          `json:"why"`
+	View            json.RawMessage `json:"view"`
+	FromView        json.RawMessage `json:"from_view"`
+	Watch           json.RawMessage `json:"watch"`
+	Reading         json.RawMessage `json:"reading"`
+	Items           json.RawMessage `json:"items"`
+	AlertText       string          `json:"alert_text"`
+	Version         int64           `json:"version"`
+	ExpectedVersion *int64          `json:"-"`
+	IdempotencyKey  string          `json:"-"`
+	Note            string          `json:"note"`
+	Reason          string          `json:"reason"`
+}
+
+func checkPatchNulls(args json.RawMessage) error {
+	if !bytes.Contains(args, []byte("null")) {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(args, &fields); err != nil {
+		return err
+	}
+	for name, value := range fields {
+		if name != "watch" && isExplicitNullJSON(value) {
+			return fmt.Errorf("%s must not be null", name)
+		}
+	}
+	return nil
+}
+
+func (in *pageToolInput) decode(args json.RawMessage) error {
+	raw := struct {
+		*pageToolInput
+		ExpectedVersion json.RawMessage `json:"expected_version"`
+		IdempotencyKey  json.RawMessage `json:"idempotency_key"`
+	}{pageToolInput: in}
+	if err := json.Unmarshal(args, &raw); err != nil {
+		return err
+	}
+	if in.Action == "patch" {
+		if err := checkPatchNulls(args); err != nil {
+			return err
+		}
+	} else if raw.ExpectedVersion != nil || raw.IdempotencyKey != nil {
+		return errors.New("expected_version and idempotency_key require patch")
+	}
+	if raw.ExpectedVersion != nil {
+		number, ok := new(big.Rat).SetString(string(raw.ExpectedVersion))
+		if !ok || !number.IsInt() || !number.Num().IsInt64() || number.Sign() <= 0 || number.Num().Int64() >= 9007199254740991 {
+			return errors.New("expected_version must be a positive safe version")
+		}
+		version := number.Num().Int64()
+		in.ExpectedVersion = &version
+	}
+	if raw.IdempotencyKey != nil {
+		var key string
+		if err := json.Unmarshal(raw.IdempotencyKey, &key); err != nil || strings.TrimSpace(key) == "" || utf8.RuneCountInString(key) > 128 {
+			return errors.New("invalid idempotency_key")
+		}
+		in.IdempotencyKey = key
+	}
+	return nil
 }
 
 // ToolPage runs the page tool for conversation self on machine.
 func (s *Component) ToolPage(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var in pageToolInput
-	if err := json.Unmarshal(args, &in); err != nil {
+	if err := in.decode(args); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
 	if len(in.FromView) != 0 && in.Action != "create" {
@@ -199,22 +252,12 @@ func (s *Component) ToolPage(ctx context.Context, machine, self string, args jso
 	if routine, routinePage, ok, err := s.host.PageRoutineOf(ctx, machine, self); err != nil {
 		return "", err
 	} else if ok {
-		page, runMachine, runSession, err := s.host.PageRoutineGrant(ctx, machine, self, routine, routinePage, in.Action, in.ID, false)
+		_, runMachine, runSession, err := s.host.PageRoutineGrant(ctx, machine, self, routine, routinePage, in.Action, in.ID, false)
 		if err != nil {
 			return "", err
 		}
-		st, _ := s.PageStore()
-		switch in.Action {
-		case "get":
-			return s.pageGetResponse(ctx, st, page, false)
-		case "patch":
-			return s.pagePatch(ctx, st, page, db.AssistantPageWriter{
-				Kind:    db.AssistantPageByRoutine,
-				Machine: runMachine,
-				Session: runSession,
-			}, in)
-		}
-		return "", fmt.Errorf("forbidden: a dashboard routine may only call page get and page patch on its own page (%s)", routinePage)
+		writer := db.AssistantPageWriter{Kind: db.AssistantPageByRoutine, Machine: runMachine, Session: runSession}
+		return s.usePageSlots(ctx, routine, writer, in, args)
 	}
 	c, err := s.PageCallerOf(ctx, machine, self, false)
 	if err != nil {
@@ -599,7 +642,13 @@ func (s *Component) pageRemove(ctx context.Context, st PageStore, c PageCaller, 
 		s.host.PageRoutineDeleted(ctx, row.ID, cmp.Or(row.RoutineID, p.RoutineID))
 		return assistantwire.ToolJSON(map[string]any{"status": row.Status})
 	}
-	row, changed, err := st.RemoveAssistantPageWithReason(ctx, p.ID, db.AssistantPageRemovedByAgent, reason, time.Now())
+	var row *db.AssistantPageRow
+	var changed bool
+	err = s.pages.events.refresh.changeSlots(ctx, p.ID, pageRoutineBinding{}, true, func(locked context.Context) error {
+		var err error
+		row, changed, err = st.RemoveAssistantPageWithReason(locked, p.ID, db.AssistantPageRemovedByAgent, reason, time.Now())
+		return err
+	})
 	if err != nil {
 		return "", PageWriteError(err)
 	}
@@ -621,7 +670,7 @@ func pagePreview(page *wire.View, title, why string, l i18n.Lang) wire.View {
 
 // PagePreviewWatch builds a draft's preview card, adding the watch summary (Checks, How often, Shows) and switches
 // (Alert me when …, Show on Overview) above the three submit choices when watch is non-nil; often is its routine's
-// rule in words (pageRoutineRule).
+// rule in words (pageroutine's Rule).
 func PagePreviewWatch(page *wire.View, watch *wire.PageWatch, often, title, why string, l i18n.Lang) wire.View {
 	v := wire.View{Title: title, Fallback: pagePreviewFallbackWatch(page, watch, title, l)}
 	if page != nil {
@@ -805,7 +854,7 @@ func (c *Component) RedrawPageOffer(ctx context.Context, p *db.AssistantPageRow,
 		return
 	}
 	if v == nil && HasNonNullJSON(p.View) && !bytes.Equal(bytes.TrimSpace(p.View), []byte("{}")) {
-		v, _ = wire.ParseAgentPage(p.View)
+		v, _ = wire.ParseStoredAgentPage(p.View)
 	}
 	var watch *wire.PageWatch
 	if HasNonNullJSON(p.Watch) {
@@ -899,6 +948,9 @@ func (c *Component) applyPageOffer(w http.ResponseWriter, r *http.Request, st Vi
 	onOverview := values[PageOfferFieldOverview] == "true"
 	device := r.Header.Get(extwire.HeaderDevice)
 	kept, changed, err := ps.KeepAssistantPage(ctx, db.AssistantPageKeep{
+		RoutineSlots: func(page *db.AssistantPageRow) json.RawMessage {
+			return PageJSON(declaredPageSlots(page))
+		},
 		OfferView:  a.Key,
 		Device:     device,
 		Pin:        a.Action == PageOfferKeepPin,
@@ -920,17 +972,9 @@ func (c *Component) applyPageOffer(w http.ResponseWriter, r *http.Request, st Vi
 	}
 	if changed {
 		if kept.RoutineID != "" {
-			if _, err := ps.GrantAssistantPageData(ctx, db.AssistantPageGrantRow{
-				PageID:      kept.ID,
-				GranteeKind: db.AssistantPageGrantRoutine,
-				GranteeRef:  kept.RoutineID,
-				Rights:      db.AssistantPageRightData,
-				GrantedBy:   cmp.Or(device, "owner"),
-				CreatedAt:   now,
-			}); err != nil {
-				c.host.Logf("assistant pages: grant routine %s on keep of %s: %v", kept.RoutineID, kept.ID, err)
+			if granted, err := ps.HasAssistantPageDataGrant(ctx, kept.ID, db.AssistantPageGrantRoutine, kept.RoutineID); err == nil && granted {
+				c.host.ArmPageRoutine(ctx, kept.ID, kept.RoutineID, now)
 			}
-			c.host.ArmPageRoutine(ctx, kept.ID, kept.RoutineID, now)
 		}
 		c.PagesListChanged(ctx)
 		pinned := ""
@@ -1001,7 +1045,7 @@ func (c *Component) ExpirePageOffers(ctx context.Context, expired []db.Assistant
 	}
 }
 
-// ---- the page routines' words, tool and watch draft preview (pages_routine.go keeps their schedule side) ----
+// ---- the page routines' words, tool and watch draft preview (assistant/pageroutine keeps their schedule side) ----
 
 // Preview card watch section and toggle field names.
 const (
@@ -1025,6 +1069,10 @@ func pageRoutineTool(pageID string) proto.Tool {
 		Type        string   `json:"type"`
 		Enum        []string `json:"enum,omitempty"`
 		MaxLength   int      `json:"maxLength,omitempty"`
+		MinLength   int      `json:"minLength,omitempty"`
+		Pattern     string   `json:"pattern,omitempty"`
+		Minimum     int64    `json:"minimum,omitempty"`
+		Maximum     int64    `json:"maximum,omitempty"`
 		Items       *prop    `json:"items,omitempty"`
 		Description string   `json:"description,omitempty"`
 	}
@@ -1038,23 +1086,25 @@ func pageRoutineTool(pageID string) proto.Tool {
 		Required:             []string{"action", "id"},
 		AdditionalProperties: false,
 		Properties: map[string]prop{
-			"action":     {Type: "string", Enum: []string{"get", "patch"}},
-			"id":         {Type: "string", Description: "the dashboard id (" + pageID + ")"},
-			"reading":    {Type: "object", Description: "patch: new watch reading"},
-			"items":      {Type: "array", Items: &prop{Type: "object"}, Description: "patch: replace up to 50 existing components by key and type"},
-			"alert_text": {Type: "string", MaxLength: db.AssistantPageAlertTextMost, Description: "patch: optional note for alert push if rule trips"},
-			"note":       {Type: "string", MaxLength: db.AssistantPageNoteMost, Description: "patch: one-line history note"},
+			"action":           {Type: "string", Enum: []string{"get", "patch"}},
+			"id":               {Type: "string", Description: "the dashboard id (" + pageID + ")"},
+			"reading":          {Type: "object", Description: "patch: new watch reading"},
+			"items":            {Type: "array", Items: &prop{Type: "object"}, Description: "patch: replace up to 50 existing components by key and type"},
+			"alert_text":       {Type: "string", MaxLength: db.AssistantPageAlertTextMost, Description: "patch: optional note for alert push if rule trips"},
+			"note":             {Type: "string", MaxLength: db.AssistantPageNoteMost, Description: "patch: one-line history note"},
+			"expected_version": {Type: "integer", Minimum: 1, Maximum: 9007199254740990},
+			"idempotency_key":  {Type: "string", MinLength: 1, MaxLength: 128, Pattern: `\S`},
 		},
 	})
 	return proto.Tool{
 		Name:        PageToolName,
 		Description: fmt.Sprintf("Read or patch dashboard %s (get and patch only; no create, update, list or remove).", pageID),
-		InputSchema: schema,
+		InputSchema: pageSlotSchema(schema, pageID),
 	}
 }
 
 // pageWatchPreviewSection builds the read-only summary section (Checks, How often, Shows) shown above a watch draft's
-// switches and choices; often is its routine's rule in words (pageRoutineRule).
+// switches and choices; often is its routine's rule in words (pageroutine's Rule).
 func pageWatchPreviewSection(w *wire.PageWatch, often string, l i18n.Lang) wire.Section {
 	return wire.Section{
 		Key: pageWatchSection,

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -18,6 +17,9 @@ import (
 var (
 	loopInspectionRequest = lazyre.New(`^/loop(?:\s|$)`)
 )
+
+// taskStartIDPrefix starts the client message id of a task's first prompt (startTaskAgent).
+const taskStartIDPrefix = "task-start:"
 
 // A runtime's user role also carries peer messages and automated injections. Those
 // exchanges cannot hand over this task merely because their answer sounds final.
@@ -38,7 +40,9 @@ func taskTurnSource(t Todo, items []proto.Item) (from, source string) {
 			}
 		}
 		if source := prompts.ItemSource(it); source != nil && source.Kind == proto.SourceConversation {
-			return source.ConversationID, "side-conversation"
+			if !ownTaskInput(t, it, source) {
+				return source.ConversationID, "side-conversation"
+			}
 		} else if source != nil && source.Kind == proto.SourceMeeting {
 			return from, "meeting" // other people's words: the turn is never the task's (meeting_turns.go)
 		}
@@ -66,6 +70,19 @@ func taskTurnSource(t Todo, items []proto.Item) (from, source string) {
 		}
 	}
 	return from, ""
+}
+
+// ownTaskInput says whether a line with a conversation source (#26538) is the task's own input rather than another
+// conversation's: its start prompt (the start's client id, or its words), or words from the conversation that handed
+// it out or supervises it. The checks after the source (a side-conversation wrapping, a peer, an injection) still apply.
+func ownTaskInput(t Todo, it proto.Item, source *proto.MessageSource) bool {
+	switch id := source.ConversationID; {
+	case strings.HasPrefix(it.ClientMsgID, taskStartIDPrefix):
+		return true
+	case id != "" && (id == t.Origin || t.Supervision != nil && id == t.Supervision.Supervisor):
+		return true
+	}
+	return t.Notes != "" && sameRequest(it.Text, t.Notes)
 }
 
 // A side turn can still submit the task's actual completion report. Require a
@@ -102,15 +119,12 @@ func freshTaskDoneReport(t Todo, items []proto.Item, since time.Time) (text stri
 		if it.Kind != proto.KindToolUse || it.Role != "assistant" || it.ToolUseID == "" || it.TS.IsZero() || it.TS.Before(since) {
 			continue
 		}
-		if it.ToolName != "report_to_supervisor" && !slices.Contains(compat.MCPToolNames([]string{"report_to_supervisor"}), it.ToolName) {
-			continue
-		}
 		var report struct {
 			Kind     string   `json:"kind"`
 			Text     string   `json:"text"`
 			Evidence []string `json:"evidence"`
 		}
-		if json.Unmarshal(it.ToolInput, &report) != nil || report.Kind != upReportDone || strings.TrimSpace(report.Text) == "" ||
+		if json.Unmarshal(workerReportArguments(it), &report) != nil || report.Kind != upReportDone || strings.TrimSpace(report.Text) == "" ||
 			p.Text != clip(oneLine(clip(strings.TrimSpace(report.Text), 2000)), 200) {
 			continue
 		}
@@ -188,7 +202,7 @@ func taskAgentSettled(c proto.Session) bool {
 // or stalled do not hold it (backgroundLeftOver). A turn that stopped on a person also settles with its background
 // work left running (#14899). A structured wait on a single-worker task serves the same purpose.
 func taskAgentSettledReported(c proto.Session, reportedDone bool, reportAt time.Time, reportedWait bool) bool {
-	if c.Status != proto.StatusDone && c.Status != proto.StatusIdle || c.State == proto.StateNeedsYou || c.PendingInteractions > 0 {
+	if c.Compaction.Running() || c.Status != proto.StatusDone && c.Status != proto.StatusIdle || c.State == proto.StateNeedsYou || c.PendingInteractions > 0 {
 		return false
 	}
 	if (c.State == proto.StateWorking || backgroundRunning(c)) &&

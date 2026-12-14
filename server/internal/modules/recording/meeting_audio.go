@@ -233,7 +233,7 @@ func (s *Recordings) audioSocket(w http.ResponseWriter, r *http.Request) {
 				p.fail(codeBadFrame)
 				return
 			}
-			pos = int64(math.Round(at * recordingwire.AudioRate))
+			pos = seekSample(at)
 		case "role":
 			if hasAt {
 				run.roleFrame(at, f.Attendance)
@@ -255,6 +255,15 @@ func (s *Recordings) audioSocket(w http.ResponseWriter, r *http.Request) {
 
 // finiteTime: t is a recording time (a number of 0 or more).
 func finiteTime(t float64) bool { return !math.IsNaN(t) && !math.IsInf(t, 0) && t >= 0 }
+
+// seekSample converts a non-negative finite recording timestamp in seconds to a sample offset without overflowing
+// int64; positions past MaxAudioSeconds clamp just past the limit so the next audio frame fails with audio_full.
+func seekSample(at float64) int64 {
+	if at >= float64(recordingwire.MaxAudioSeconds+1) {
+		return int64(recordingwire.MaxAudioSeconds)*recordingwire.AudioRate + 1
+	}
+	return int64(math.Round(at * recordingwire.AudioRate))
+}
 
 // audioEnd is the phone's end at recording second at on socket p: the recording's end is stored, the audio
 // acknowledged up to it, the job's last sentences sent as lines (within audioEndWait), then the socket closed 1000.
@@ -518,7 +527,7 @@ func (p *phoneSocket) keepAlive(heard *atomic.Int64, ping time.Duration, helpers
 // audioPut is PUT /api/v1/recordings/{id}/audio?at=: audio the hub lacks, uploaded after the meeting (PCM16 16 kHz
 // mono, at most maxAudioBody) → the gaps still left. Refusals in the contract's order: 403, 503, 413 too_large, 410,
 // 404, 400 (at missing or not 0 or more, a body that is not whole samples), 403 kb_read_only, 409 not_hub, 409
-// transcript_expired, 409 transcription_final; 413 audio_full past the 12 hours a recording may hold.
+// transcript_expired, 409 transcription_final; 413 audio_full past the 24 hours a recording may hold.
 func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 	if !meetingCaller(w, r) {
 		return
@@ -536,7 +545,26 @@ func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	at, ok := audioAt(r.URL.Query().Get("at"))
+	query := r.URL.Query()
+	if rec.Kind == recordingwire.RecordingDay {
+		if !s.meetingWritable(r.Context(), e) {
+			apierr.WriteCode(w, http.StatusForbidden, assistantwire.CodeKBReadOnly, i18n.Err("assistant-kb_routes.read_only"))
+			return
+		}
+		from, err := strconv.ParseUint(query.Get("from_sample"), 10, 63)
+		if err != nil || len(query["from_sample"]) != 1 || query.Has("at") {
+			writeMeetingError(w, recordingwire.ErrBadAudio)
+			return
+		}
+		held, err := writersOf(e).PutDayAudio(id, int64(from), raw)
+		if err != nil {
+			writeMeetingError(w, err)
+			return
+		}
+		apierr.WriteJSON(w, map[string]any{"held": held})
+		return
+	}
+	at, ok := audioAt(query.Get("at"))
 	if !ok || len(raw)%2 != 0 {
 		apierr.WriteCode(w, http.StatusBadRequest, codeBadAudio, i18n.Err("assistant-meeting.bad_audio"))
 		return

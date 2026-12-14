@@ -89,8 +89,6 @@
     <string name="agents_grouping_app">アプリ別</string>
     <string name="agents_grouping_recent">最近使用した項目</string>
     <string name="agents_grouping_direction">常駐別</string>
-    <string name="agents_menu_compact">コンパクト表示</string>
-    <string name="agents_menu_detailed">詳細表示</string>
     <string name="agents_menu_display">表示</string>
     <string name="agents_menu_collapse_all">すべて折りたたむ</string>
     <string name="agents_menu_expand_all">すべて展開</string>
@@ -106,7 +104,6 @@
     <string name="agents_history_resume">このセッションを続ける</string>
     <string name="agents_todo_move_title">別のToDoに移動</string>
     <string name="agents_todo_link_title">ToDoに関連付け</string>
-    <string name="agents_new_session_unavailable">セッションの作成はまだこのアプリに接続されていません。</string>
     <string name="agents_close">閉じる</string>
     <string name="agents_approve_blocked">このセッションはスマートフォンから承認できません。セッションを開くか、コンピューターで対応してください。</string>
     <string name="agents_request_fields_elsewhere">このリクエストは許可する前に入力が必要です。会話を開いて入力してください。ここでは拒否のみできます。</string>
@@ -122,6 +119,8 @@
     <string name="agents_connection_local_network">ローカルネットワークへのアクセスが必要</string>
     <string name="agents_connection_certificate">ハブの証明書が変わりました</string>
     <string name="agents_connection_revoked">ペアリングが無効です</string>
+    <string name="agents_connection_app_too_old">アプリのアップデートが必要</string>
+    <string name="agents_connection_hub_too_old">サーバーのアップデートが必要</string>
     <string name="agents_row_view_only">閲覧のみ</string>
     <string name="agents_row_todo">ToDo・%1$s</string>
     <plurals name="agents_row_requests">
@@ -249,11 +248,14 @@
     <string name="agents_hub_notice_turn_off">オフにする</string>
     <string name="agents_hub_notice_got_it">了解</string>
     <string name="agents_hub_notice_update">更新</string>
+    <string name="agents_hub_notice_update_app">アプリを更新</string>
+    <string name="agents_hub_notice_review">確認</string>
     <string name="agents_hub_notice_dismiss">今後表示しない</string>
-    <string name="agents_hub_notice_app_too_old">このアプリはこのハブには古すぎます。TestFlightで更新してください</string>
+    <string name="agents_hub_notice_app_too_old">このアプリはこのハブには古すぎます。Android アプリを更新してください</string>
     <string name="agents_hub_notice_hub_too_old">ハブのバージョンが古く、一部の機能が使えません</string>
     <string name="agents_hub_notice_updating">ハブを更新中：%1$s</string>
     <string name="agents_hub_notice_auto_on">ハブはアイドル時に自動で更新されます</string>
+    <string name="agents_hub_notice_auto_paused">ハブ %1$s の自動更新を一時停止しました：一部端末でアプリの更新が必要です</string>
     <string name="agents_hub_notice_available">ハブの新しいバージョン%1$sがあります</string>
     <string name="agents_hub_notice_new_image">ハブの新しいイメージ%1$sがあります</string>
     <string name="agents_dialog_delete">削除</string>
@@ -355,6 +357,8 @@
     <string name="agents_model">モデル</string>
     <string name="agents_model_locked">選択できません</string>
     <string name="agents_model_default">デフォルト</string>
+    <string name="agents_model_follow_launcher">デフォルトのモデル</string>
+    <string name="agents_model_follow_agents">Agents 設定に従う</string>
     <string name="agents_model_loading">モデルを読み込み中…</string>
     <string name="agents_model_loading_detail">「%1$s」のモデル一覧</string>
     <string name="agents_model_failed">モデル一覧を読み込めません</string>

@@ -312,14 +312,14 @@ node web/e2e/extension-graph.mjs <loopback-web-origin> <artifact-directory> [Chr
 
 Against an exclusively owned mock-backed web server (Vite or `vite preview`), in English, light and dark. It opens a made-up
 "Work" page (a 200-node tree, one part folded by the view, a step selected) and checks what jsdom cannot lay out: the canvas
-holds to 50%–100% on opening, centred on the selected node; the visible nodes in reading order with the group frames, edges
+holds to 50%–125% on opening, centred on the selected node; the visible nodes in reading order with the group frames, edges
 in one SVG and the selected node's ring; the fold beside a node both folds (hiding its subtree behind a +N) and presses a
 node through to its own page and back; a drag pans and the zoom buttons zoom, with Fit centring everything (down to 25%,
 and kept as the person's view across a redraw — Fit survives a live graph's polls); the person's fold, pan and zoom survive
 the page's own redraw with the same key; Full screen covers the window and Esc closes it, the focus returning to the button
 that opened it (the page's Full screen button, a card's preview button); at 390 × 844 the canvas is 70% of the visible height
 clamped to 320–900; and the Overview card draws the same
-graph as a 200-px still preview whose only press is opening Full screen. It waits for the page's finite animations to end,
+graph as a still preview 200–320 px tall whose only press is opening Full screen. It waits for the page's finite animations to end,
 never for a fixed time. Only the mock's own requests leave the browser. Screenshots and `results.json` go to the artifact
 directory; a 180-second watchdog ends the run, and the last line is the verdict.
 
@@ -353,7 +353,7 @@ The URL is an origin without a route or token. The runner uses `playwright-core`
 Checks run in light and dark at 1440 × 900 and 390 × 844. Wide cases verify the visible resting rail in the right
 gutter clear of the scrollbar, leftward bell-shaped expansion, a card opening leftward over the transcript, a bold single-line query and up to three lines of reply, a continuous hover
 bridge, and immediate preview dismissal after mouse-out. They verify body-scroll ownership, click and drag landing,
-keyboard previews and jumps, Escape cancellation and Tab reachability after idle. At 390 px this short fixture has symmetric padding and a separate scrollbar. The 240-input conversation
+keyboard previews and jumps, Escape cancellation and Tab reachability after idle. At 390 px the same 16-input conversation has no rail (#26432), symmetric padding and a separate scrollbar. The 240-input conversation
 reaches every input by keyboard, jumps to three positions and checks native wheel scrolling and viewport-bounded
 rendering with 7–8 px rows.
 
@@ -381,7 +381,7 @@ node web/e2e/user-history-navigation.mjs <loopback-web-origin> <artifact-directo
 
 Serve the production web build on an isolated loopback origin. The runner intercepts data requests and the
 WebSocket with an invented conversation, so this scenario needs only a web server. The default starts with two
-input bodies and a 120-input compact index. Light and dark runs at 1440 × 900 and 390 × 844 check the pixel-sized
+input bodies and a 120-input compact index. Light and dark runs at 1440 × 900 (a phone-width pane has no rail, #26432) check the pixel-sized
 native wheel step, lazy excerpt batches, the visible loading label, a direct context jump and return to the live
 tail after a WebSocket reply. It saves all three states per run and writes the observed requests to `results.json`.
 Pass `120 main 2 large` for the largest app text size.
@@ -785,3 +785,30 @@ shell. Then a 360 × 740 window with a mouse (`360-light-mouse`: no key bar, the
 inside the window. Screenshots: `<run>-saved-commands`, `-command-filled`, `-tab-menu`, `-rename-dialog`, `-renamed`,
 `-rename-refused`, `-other-tab-menu`, `-close-confirm`, `-all-closed`, `360-light-mouse-saved-commands`; a failing run
 leaves `<run>-FAILED.png`.
+
+## Extension side panel pages (#29519)
+
+```sh
+MOCK_EXTENSIONS=1 MOCK_EXTENSION_SIDE_PANEL=1 PORT=18791 python3 scripts/mock/mock_hub.py
+PERSONA_HUB_URL=http://127.0.0.1:18791 npx vite --port 18792
+node web/e2e/extension-side-panel.mjs http://127.0.0.1:18792 <artifact-directory> [Chromium executable]
+```
+
+A made-up reader extension (`scripts/mock/extension_side_panel_mock.py`) has a Library `nav_page` and a Reading
+`side_panel`. The script opens the panel from the Library page's header and turns two of its pages. It then moves the
+app to Overview, the Inbox and the main chat without a reload, and checks that the panel is the same DOM element at the
+same page each time. It closes the panel with ×, opens it again from ⌘K, and checks that the page it was on comes
+back. The run covers light and dark at 1280×800 and one shot at a phone's width. Screenshots and `results.json` go to
+the artifact directory; a 240-second watchdog bounds the run.
+
+## Files from the user on an extension page (#29546)
+
+```sh
+node web/e2e/extension-upload.mjs http://127.0.0.1:18792 <artifact-directory> [Chromium executable]
+```
+
+The same mock and Vite as "Extension side panel pages" above. The made-up reader's Library page has an Import button
+(`action.upload`; the page declares `.txt` and `.epub` up to 1 MB, three at a time). The script picks a `.pdf` first
+and checks that it is refused before anything goes up. It then picks a 150 KB text and a small epub, with each chunk held
+for a moment, and checks that the progress shows, that the text goes in three 64 KB chunks in order, and that both books
+reach the shelf. The run covers light and dark.

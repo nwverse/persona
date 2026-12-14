@@ -49,9 +49,10 @@ type Settings struct {
 	// The reminders while a meeting records (Host.MeetingGuard): none unless a test sets them.
 	MeetingQuiet, MeetingLimit time.Duration
 	MeetingQuietAutoEnd        bool
+	MeetingRoomWebRead         bool
 }
 
-// transcribers is the extensions' transcription contributions (the core's meeting_transcribe_ext.go).
+// transcribers is the extensions' transcription contributions (the core's exttranscribe/meeting_transcribe_ext.go).
 type transcribers interface {
 	TranscriptionInfo(ctx context.Context, ref string) (extwire.TranscriptionInfo, error)
 	TranscriptionDial(ctx context.Context, ref string) (conn *websocket.Conn, done func(), err error)
@@ -74,6 +75,8 @@ type Service struct {
 	guests             map[string]*guestConv // guest conversations, by session id
 	cards              []string              // NoteCard's sources
 	todos              map[string]string     // ActionTodos' to-dos: id → title
+	channelsPushedCnt  int
+	channelPushToCnt   int
 	timings            map[string]time.Duration
 	lists              map[string][]time.Duration
 	now                func() time.Time
@@ -276,6 +279,20 @@ func (s *Service) MeetingGuard(context.Context) (time.Duration, time.Duration, b
 	defer s.mu.Unlock()
 	return s.set.MeetingQuiet, s.set.MeetingLimit, s.set.MeetingQuietAutoEnd
 }
+func (s *Service) MeetingRoomWebRead(context.Context) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.set.MeetingRoomWebRead
+}
+func (s *Service) RoomWorkTools() []recordingwire.RoomWorkTool {
+	return []recordingwire.RoomWorkTool{
+		{Name: "kb_search", Legacy: true},
+		{Name: "kb_list"},
+		{Name: "kb_get"},
+		{Name: "phone_calendar_events", Legacy: true},
+		{Name: "phone_calendar_create_event", Write: true},
+	}
+}
 func (s *Service) MeetingGlossary(context.Context) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -365,13 +382,20 @@ func (s *Service) NoteCard(_ context.Context, source string, _ assistantwire.Not
 	s.cards = append(s.cards, source)
 	s.mu.Unlock()
 }
-func (s *Service) Answered(error) bool                                 { return false }
-func (s *Service) PushRefused(error) bool                              { return false }
-func (s *Service) ChannelsPushed(machine, session, title, body string) {}
+func (s *Service) Answered(error) bool    { return false }
+func (s *Service) PushRefused(error) bool { return false }
+func (s *Service) ChannelsPushed(machine, session, title, body string) {
+	s.mu.Lock()
+	s.channelsPushedCnt++
+	s.mu.Unlock()
+}
 func (s *Service) FeishuPushKeyed(context.Context, string, string, string, string, string) error {
 	return nil
 }
 func (s *Service) ChannelPushTo(context.Context, string, string, string, string, string, func(string) bool) (map[string]error, error) {
+	s.mu.Lock()
+	s.channelPushToCnt++
+	s.mu.Unlock()
 	return nil, nil
 }
 
@@ -591,8 +615,11 @@ func (s *Service) RoomOf(_ context.Context, _, session string) (string, bool, er
 	}
 	return g.Recording, true, nil
 }
-func (s *Service) GuestSetRoom(ctx context.Context, machine, id, recording string) error {
-	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: meetingRoomToolNames(), Kind: guestKindMeeting, Recording: recording})
+func (s *Service) GuestSetRoom(ctx context.Context, machine, id, recording string, tools ...string) error {
+	if len(tools) == 0 {
+		tools = meetingRoomToolNames()
+	}
+	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: append([]string(nil), tools...), Kind: guestKindMeeting, Recording: recording})
 }
 func (s *Service) GuestDrop(_ context.Context, id string) error {
 	s.mu.Lock()

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,8 +20,8 @@ func TestBuildFleetDecorateAndDisplayHideAgentIntroducedUnread(t *testing.T) {
 	u, a, n := proto.Session{MachineID: "m1", SessionID: "u1", State: proto.StateUnread, UpdatedAt: now}, proto.Session{MachineID: "m1", SessionID: "a1", State: proto.StateUnread, UpdatedAt: now}, proto.Session{MachineID: "m1", SessionID: "a2", State: proto.StateNeedsYou, PendingInteractions: 1, UpdatedAt: now}
 	a.SetAgentIntroduced(true)
 	n.SetAgentIntroduced(true)
-	rows := []fleetInput{{Machine: "m1", Session: &u}, {Machine: "m1", Session: &a}, {Machine: "m1", Session: &n}}
-	if off, on := (&fleetRound{}).buildFleet(i18n.En, rows, nil), (&fleetRound{hideAgentIntroducedUnread: true}).buildFleet(i18n.En, rows, nil); off.Unread != 2 || on.Unread != 1 || on.NeedsYou != 1 {
+	rows := []fleetlive.Input{{Machine: "m1", Session: &u}, {Machine: "m1", Session: &a}, {Machine: "m1", Session: &n}}
+	if off, on := (&fleetlive.FleetRound{}).BuildRound(i18n.En, rows, nil), fleetlive.HidingIntroducedRound().BuildRound(i18n.En, rows, nil); off.Unread != 2 || on.Unread != 1 || on.NeedsYou != 1 {
 		t.Fatalf("fleet counts off=%+v on=%+v", off, on)
 	}
 	s, _ := newQuietService(t)
@@ -77,8 +78,7 @@ func TestFinishedPushQuietAgentIntroducedUnread(t *testing.T) {
 		{"off", "", false, true, false, true}, {"quiet", "", true, true, false, false},
 		{"user", "", true, false, false, true}, {"err", "rate limited", true, true, false, true}, {"asks", "", true, true, true, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ft := newFleetTestNoStore(t)
+		runFleetBubble(t, tc.name, func(t *testing.T, ft *fleetTest) { // the push's delay and the 150 ms that see none pass on its clock
 			fastDone(ft)
 			ft.s.setHideAgentIntroducedUnreadCached(tc.hide)
 			w := proto.Session{SessionID: "s1", Title: "T", Cwd: "/app", Agent: "codex", Status: proto.StatusWorking, PaneID: "p1", UpdatedAt: time.Now()}

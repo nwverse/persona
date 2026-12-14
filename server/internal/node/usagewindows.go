@@ -49,6 +49,7 @@ const (
 
 type usageWindowsState struct {
 	round              sync.Mutex // one refreshUsageWindows at a time: the schedule's and usage.windows.refresh's
+	localFileScan      sync.Mutex // a slow filesystem must not leave a new outstanding read on every round
 	restore            sync.Once
 	disk               sync.Mutex // orders saves and removal without holding mu during disk writes
 	mu                 sync.Mutex
@@ -108,6 +109,19 @@ func (n *Node) runUsageWindows(ctx context.Context) {
 // refreshUsageWindows keeps CLI / app-server calls outside the lock, so an RPC can still read local files or return the
 // last sample while the CLIs check accounts. Disabling polling also cancels and discards an in-flight round.
 func (n *Node) refreshUsageWindows(ctx context.Context) {
+	n.refreshUsageWindowsMode(ctx, usageRefreshScheduled)
+}
+
+type usageRefreshMode struct {
+	manual bool
+}
+
+var (
+	usageRefreshScheduled = usageRefreshMode{}
+	usageRefreshManual    = usageRefreshMode{manual: true}
+)
+
+func (n *Node) refreshUsageWindowsMode(ctx context.Context, mode usageRefreshMode) {
 	n.restoreUsageWindows(time.Now())
 	st := &n.usageWin
 	st.round.Lock()
@@ -121,15 +135,17 @@ func (n *Node) refreshUsageWindows(ctx context.Context) {
 	st.cancel = cancel
 	prevClaudeProbes := maps.Clone(st.claudeProbes)
 	prevAgyProbes := maps.Clone(st.agyProbes)
+	prevAccounts := maps.Clone(st.accounts)
 	st.mu.Unlock()
 	defer cancel()
 
 	homes := n.usageWindowCodexHomes()
 	claudeDirs := n.usageWindowClaudeDirs()
-	found := n.collectUsageWindows(time.Now(), homes)
+	found := n.collectUsageWindowsWithClaudeDirs(time.Now(), homes, claudeDirs)
+	maps.Copy(found, n.collectLocalUsageFiles(ctx, time.Now()))
 	collectCodexAppUsage(ctx, homes, found)
 	probeUpdates := n.collectClaudeCLIUsage(ctx, claudeDirs, prevClaudeProbes, found)
-	agyUpdates := n.collectAgyWrapperUsage(ctx, prevAgyProbes, found)
+	agyUpdates := n.collectAgyWrapperUsage(ctx, prevAgyProbes, prevAccounts, found, mode)
 
 	st.mu.Lock()
 	st.cancel = nil
@@ -170,6 +186,8 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 		view := maps.Clone(st.accounts)
 		at := st.at
 		st.mu.Unlock()
+		n.backfillAgyWrapperLaunchers(view)
+		n.filterAgyProfileUsage(view)
 		return formatUsageSnapshot(view, at)
 	}
 	gen := st.scanGen
@@ -196,6 +214,8 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 	if scanned {
 		n.persistUsageWindows()
 	}
+	n.backfillAgyWrapperLaunchers(view)
+	n.filterAgyProfileUsage(view)
 	return formatUsageSnapshot(view, at)
 }
 
@@ -209,7 +229,13 @@ func formatUsageSnapshot(view map[string]proto.UsageNodeAccount, at time.Time) p
 	sort.Strings(keys)
 	out := proto.UsageSnapshot{Enabled: true, CollectedAt: at, Accounts: []proto.UsageNodeAccount{}}
 	for _, k := range keys {
-		out.Accounts = append(out.Accounts, view[k])
+		a := view[k]
+		if a.ReadingSource == proto.UsageReadingLocalFile && len(a.Windows) == 0 && a.Balance == nil {
+			continue
+		}
+		sanitizeClaudeDetailsAccount(&a)
+		normalizeAgyUsageTitle(&a.UsageAccount)
+		out.Accounts = append(out.Accounts, a)
 	}
 	return out
 }
@@ -224,7 +250,10 @@ func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 		}
 	}
 	for k, a := range found {
-		previous := out[k]
+		previous, hadPrev := out[k]
+		if a.ReadingSource == proto.UsageReadingLocalFile && hadPrev && !a.SampledAt.After(previous.SampledAt) {
+			continue
+		}
 		if previous.AccountKey != "" && a.AccountKey == "" && !a.SampledAt.After(previous.SampledAt) {
 			continue
 		}
@@ -235,9 +264,25 @@ func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 				continue
 			}
 			a.Name, a.Plan, a.AccountKey = previous.Name, previous.Plan, previous.AccountKey
+			a.AccountLabel = previous.AccountLabel
+		}
+		// Preserve a carried Claude tier on an unnamed status-line drop across repeated refreshes and CLI sample
+		// expiry while its active plan window still identifies the same account. Named drops (Details != nil) own
+		// their own persona_account metadata and never inherit heuristic plans from unnamed CLI readings.
+		if isClaudeStatusKey(k) && hadPrev && previous.Details == nil && a.Details == nil &&
+			a.Plan == "" && previous.Plan != "" && sameClaudeNodeAccount(previous, a) {
+			a.Plan = previous.Plan
+			if a.Name == "" || a.Name == "Claude" {
+				a.Name = claudeAccountName(previous.Plan)
+			}
+		}
+		if len(a.Launchers) == 0 && len(previous.Launchers) > 0 {
+			a.Launchers = previous.Launchers
 		}
 		out[k] = a
 	}
+	boundLocalUsageFiles(out)
+	carryClaudeCLIPlansToStatus(out)
 	return out
 }
 
@@ -265,6 +310,7 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 	a.Provider = strings.TrimSpace(a.Provider)
 	a.Name = strings.TrimSpace(a.Name)
 	a.Plan = strings.TrimSpace(a.Plan)
+	a.AccountLabel = cleanAgyText(a.AccountLabel, 128)
 	if a.Provider == "" || len(a.Provider) > 64 || a.Name == "" || len(a.Name) > 128 || len(a.Plan) > 128 || len(accountKey) > 128 ||
 		!validUsageSampleTime(a.SampledAt, now) ||
 		a.Windows == nil || len(a.Windows) > 32 {
@@ -294,7 +340,7 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 	n.restoreUsageWindows(now)
 	st := &n.usageWin
 	skipLocalStatus := false
-	if isBuiltinAgy && accountKey == "" && strings.EqualFold(a.Name, "Antigravity") {
+	if isBuiltinAgy && accountKey == "" && agyUsageLabel(a) == "" {
 		st.mu.Lock()
 		if st.off {
 			st.mu.Unlock()
@@ -329,7 +375,7 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 				st.mu.Unlock()
 				return
 			}
-		case accountKey == "" && strings.EqualFold(a.Name, "Antigravity"):
+		case accountKey == "" && agyUsageLabel(a) == "":
 			// Preserve an existing modern verified/named built-in runtime:agy snapshot across transient GetUserStatus
 			// failures (or tier-only placeholder responses) without forging a newer timestamp or duplicate entry.
 			if !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(accounts) {
@@ -389,6 +435,10 @@ func (n *Node) readableUsageCodexHomes(homes []string) []string {
 
 // collectUsageWindows reads the local files of every source once.
 func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]proto.UsageNodeAccount {
+	return n.collectUsageWindowsWithClaudeDirs(now, homes, nil)
+}
+
+func (n *Node) collectUsageWindowsWithClaudeDirs(now time.Time, homes, claudeDirs []string) map[string]proto.UsageNodeAccount {
 	out := map[string]proto.UsageNodeAccount{}
 	pass := newCodexListPass()
 	if n.codices != nil {
@@ -401,6 +451,7 @@ func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]pro
 		}
 	}
 	files, _ := filepath.Glob(filepath.Join(n.dir, "usage", "claude*.json"))
+	var statusKeys []string
 	for _, p := range files {
 		st, err := os.Stat(p)
 		if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 || now.Sub(st.ModTime()) > usageWindowsMaxAge {
@@ -411,7 +462,31 @@ func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]pro
 			continue
 		}
 		if a, ok := parseClaudeStatusLimits(data, st.ModTime(), now); ok {
-			out["claude:"+filepath.Base(p)] = proto.UsageNodeAccount{UsageAccount: a, Details: parseClaudeStatusAccount(data)}
+			key := "claude:" + filepath.Base(p)
+			out[key] = proto.UsageNodeAccount{UsageAccount: a, SourceKey: key, Details: parseClaudeStatusAccount(data)}
+			statusKeys = append(statusKeys, key)
+		}
+	}
+	// Enrich a status-line-only Claude account from local .claude.json only when both the drop and the computer's
+	// Claude config directory are unambiguous (one unnamed drop and one Claude config directory).
+	if len(statusKeys) == 1 {
+		key := statusKeys[0]
+		entry := out[key]
+		if entry.Details == nil {
+			dirs := claudeDirs
+			if dirs == nil {
+				dirs = n.usageWindowClaudeDirs()
+			}
+			if len(dirs) == 1 {
+				local := readClaudeLocalPlan(n.claudeConfigPathForDir(dirs[0]))
+				if entry.Plan == "" {
+					applyClaudeLocalPlan(&entry.UsageAccount, local)
+				}
+				if entry.AccountKey == "" {
+					entry.AccountKey = local.accountKey
+				}
+				out[key] = entry
+			}
 		}
 	}
 	return out

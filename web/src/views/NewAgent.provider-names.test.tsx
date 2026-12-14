@@ -17,10 +17,14 @@ vi.mock("../lib/current-assistant", async () => {
   const store = (await import("../lib/store")) as unknown as { useStore: <T>(select: (s: { machines: unknown[] }) => T) => T };
   return { useScopedMachines: () => store.useStore((s) => s.machines) };
 });
+// since #29558 NewAgent's Add computer entry loads ui-placements-client, which subscribes to these when it loads; no test sends one
 vi.mock("../lib/store", () => ({
   getState: () => state,
   useStore: (selector: (value: typeof state) => unknown) => selector(state),
   hubHas: (features: string[], feature: string, unknown = false) => (features.length ? features.includes(feature) : unknown),
+  onUIPlacementMessage: () => () => {},
+  onHubEvent: () => () => {},
+  onAppSocket: () => () => {},
 }));
 vi.mock("react-dom", async (original) => ({ ...(await original<typeof import("react-dom")>()), createPortal: (children: React.ReactNode) => children }));
 
@@ -127,7 +131,7 @@ describe("New agent: provider display names (#5029)", () => {
     await openPanel();
     const follow = q("[data-follow-row]")!;
     expect(follow.getAttribute("aria-pressed")).toBe("true");
-    expect(follow.textContent).toBe("跟随模型配置我的中转 站 · glm-5");
+    expect(follow.textContent).toBe("跟随模型配置我的中转 站 · GLM 5");
   });
 
   it("names a blocked launcher by its title in its group, its ID beside it in mono in the note and its help", async () => {
@@ -155,7 +159,7 @@ describe("New agent: provider display names (#5029)", () => {
   it("says a picked preset's launcher as \"Title (id)\", an rc alias's as its ID", async () => {
     await flush();
     await openPanel();
-    expect(row("preset:quick").textContent).toContain("我的中转 站 · glm-5");
+    expect(row("preset:quick").textContent).toContain("我的中转 站 · GLM 5");
     expect(row("preset:alias").textContent).toContain("cc_glm");
     act(() => row("preset:quick").click());
     await flush();

@@ -22,6 +22,7 @@ type inboxStore interface {
 	InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error
 	// StoredInboxSources names every source retained, including completed items older than InboxItems holds.
 	StoredInboxSources(ctx context.Context) ([]string, error)
+	StoredInboxSourceLabels(ctx context.Context) ([]db.InboxSourceLabel, error)
 	DoneInboxItems(ctx context.Context, q db.InboxDoneQuery) ([]db.InboxRow, error)
 	DoneInboxDays(ctx context.Context, zone string, connectors bool) ([]db.InboxDay, error)
 	DoneInboxItemsByID(ctx context.Context, ids []string) ([][]byte, error)
@@ -265,6 +266,7 @@ func (s *Service) saveInboxPrepared(ctx context.Context, changed []*InboxItem, p
 		b.mu.Unlock()
 	}
 	b.saving.Unlock()
+	flushInboxHardBrakes(ctx, s, changed, failed)
 	if len(failed) > 0 {
 		// What was not stored is not announced: the apps would otherwise drop items the database still holds open.
 		told = slices.DeleteFunc(told, func(i assistantwire.InboxChangedItem) bool { return failed[i.ID] })

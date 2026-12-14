@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -380,7 +381,7 @@ func (s *store) audioWrite(id string, rec *audioRec, at int64, pcm []byte) (end 
 		return at, err
 	}
 	n, full := int64(len(pcm)/2), false
-	if at+n > audioMost {
+	if at > audioMost || n > audioMost-at {
 		n, full = max(0, audioMost-at), true
 	}
 	end = at + n
@@ -427,12 +428,28 @@ func (s *store) audioSync(id string, rec *audioRec, last int64) (ack float64, mo
 // audio held (during the meeting the gaps are those before ready.from).
 func gapsTo(held [][2]float64, end float64) float64 {
 	if end > 0 {
+		if math.IsInf(end, 0) || end >= float64(MaxAudioSeconds) {
+			return float64(MaxAudioSeconds)
+		}
 		return sampleAt(atSample(end))
 	}
 	if n := len(held); n > 0 {
 		return held[n-1][1]
 	}
 	return 0
+}
+
+// checkedAudioSample converts a recording timestamp in seconds to a sample index without overflowing int64.
+// Finite timestamps past MaxAudioSeconds clamp to audioMost+1 so writes report ErrAudioFull and reads report io.EOF
+// consistently across architectures.
+func checkedAudioSample(at float64) (int64, bool) {
+	if math.IsNaN(at) || math.IsInf(at, 0) || at < 0 {
+		return -1, false
+	}
+	if at >= float64(MaxAudioSeconds+1) {
+		return audioMost + 1, true
+	}
+	return atSample(at), true
 }
 
 // audioGaps are recording id's gaps for a recording that ends at end (0: not known yet), from the audio held now;
@@ -579,8 +596,8 @@ func (w *AudioWriter) Write(at float64, pcm []byte) error {
 	if w.closed.Load() {
 		return os.ErrClosed
 	}
-	s := atSample(at)
-	if s < 0 || len(pcm)%2 != 0 {
+	s, ok := checkedAudioSample(at)
+	if !ok || len(pcm)%2 != 0 {
 		return ErrBadAudio
 	}
 	end, err := w.e.Store.audioWrite(w.id, w.rec, s, pcm)
@@ -636,7 +653,7 @@ func (w *AudioWriter) Close() error {
 // AudioHeld are the spans of recording rawID's audio the hub holds, in seconds (none once it is gone):
 // ErrRecordingDeleted after a delete, ErrNotFound with no upload of it.
 func (e *engine) AudioHeld(rawID string) ([][2]float64, error) {
-	id, rec, err := e.audioReader(rawID)
+	id, rec, day, err := e.audioReader(rawID)
 	if err != nil {
 		return nil, err
 	}
@@ -645,7 +662,7 @@ func (e *engine) AudioHeld(rawID string) ([][2]float64, error) {
 	defer rec.mu.Unlock()
 	st.recFilesMu.RLock()
 	defer st.recFilesMu.RUnlock()
-	if rec.gone() != nil {
+	if rec.gone() != nil || day && !e.dayAudioActiveLocked(id) {
 		return nil, nil
 	}
 	if err := rec.loadLocked(st, id); err != nil {
@@ -655,19 +672,20 @@ func (e *engine) AudioHeld(rawID string) ([][2]float64, error) {
 }
 
 // audioReader is the recording rawID names for reading its audio: ErrRecordingDeleted, ErrNotFound.
-func (e *engine) audioReader(rawID string) (string, *audioRec, error) {
+func (e *engine) audioReader(rawID string) (string, *audioRec, bool, error) {
 	id, ok := RecordingID(rawID)
 	if !ok {
-		return "", nil, ErrNotFound
+		return "", nil, false, ErrNotFound
 	}
 	st := e.Store
 	if gone := st.tombstoned(id); gone {
-		return "", nil, ErrRecordingDeleted
+		return "", nil, false, ErrRecordingDeleted
 	}
-	if _, ok := st.Recording(id); !ok {
-		return "", nil, ErrNotFound
+	r, ok := st.Recording(id)
+	if !ok {
+		return "", nil, false, ErrNotFound
 	}
-	return id, st.audioRec(id), nil
+	return id, st.audioRec(id), r.Kind == RecordingDay, nil
 }
 
 // AudioPut stores a gap upload's audio (PUT …/audio?at=) from recording second at, only what is not held, and
@@ -675,9 +693,9 @@ func (e *engine) audioReader(rawID string) (string, *audioRec, error) {
 // 0 or more, a body that is not whole samples), ErrReadOnly, ErrNotHub, ErrTranscriptExpired, ErrTranscriptionFinal;
 // ErrAudioFull, with the gaps, when some of it lies past MaxAudioSeconds (the rest is stored).
 func (e *engine) AudioPut(rawID string, at float64, pcm []byte) ([][2]float64, error) {
-	s := atSample(at)
+	s, ok := checkedAudioSample(at)
 	var bad error
-	if s < 0 || len(pcm)%2 != 0 {
+	if !ok || len(pcm)%2 != 0 {
 		bad = ErrBadAudio
 	}
 	id, rec, err := e.audioFor(rawID, bad)
@@ -706,11 +724,11 @@ func (e *engine) AudioPut(rawID string, at float64, pcm []byte) ([][2]float64, e
 // n < len(p) where a hole starts (0 when from is in one), io.EOF when nothing is held at or after from (also once the
 // audio is gone). ErrRecordingDeleted, ErrNotFound; ErrBadAudio for a position that is not 0 or more.
 func (e *engine) AudioRead(rawID string, from float64, p []byte) (int, error) {
-	s := atSample(from)
-	if s < 0 {
+	s, ok := checkedAudioSample(from)
+	if !ok {
 		return 0, ErrBadAudio
 	}
-	id, rec, err := e.audioReader(rawID)
+	id, rec, day, err := e.audioReader(rawID)
 	if err != nil {
 		return 0, err
 	}
@@ -719,7 +737,7 @@ func (e *engine) AudioRead(rawID string, from float64, p []byte) (int, error) {
 	defer rec.mu.Unlock()
 	st.recFilesMu.RLock()
 	defer st.recFilesMu.RUnlock()
-	if rec.gone() != nil {
+	if rec.gone() != nil || day && !e.dayAudioActiveLocked(id) {
 		return 0, io.EOF
 	}
 	if err := rec.loadLocked(st, id); err != nil {
@@ -763,6 +781,9 @@ func (e *engine) AudioDelete(rawID string) error {
 // dropAudio removes recording id's audio directory (writes from then on refused with why) and notes it in
 // meeting.json. The caller holds none of the store's locks.
 func (e *engine) dropAudio(id string, why error) error {
+	if r, ok := e.Store.Recording(id); ok && r.Kind == RecordingDay {
+		return ErrNotHub
+	}
 	st := e.Store
 	if st.ReadOnly() {
 		return ErrReadOnly
@@ -883,6 +904,9 @@ func (s *store) audioDue(r *Recording) bool {
 func (e *engine) sweepTranscriptions() {
 	st := e.Store
 	for _, r := range st.Recordings() {
+		if r.Kind == RecordingDay {
+			continue
+		}
 		_, statErr := os.Stat(st.audioPath(string(r.ID)))
 		hasAudio := statErr == nil
 		if t := hubTranscription(r); r.Trimmed() || !hasAudio && (t == nil || t.Done() && !t.AudioGoneAt.IsZero()) {

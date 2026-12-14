@@ -3,7 +3,7 @@
 // & approval routing, device-local outward action confirmations (LocalApprovalSettings), exact approval
 // replies, outbound message policy (lazy OutboundMessages), and standing authorizations (lazy
 // StandingAuthorizations) — preserving every safety confirmation, warning, and lazy chunk boundary.
-import { Suspense, useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useId, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { lazyPage } from "../../lib/lazy-page";
@@ -11,7 +11,7 @@ import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { textareaClass } from "../assistant/parts";
 import { PageBoundary } from "../PageBoundary";
-import { LocalApprovalSettings } from "../SettingsLegacy";
+import { LocalApprovalSettings } from "../settings/LocalApprovalSettings";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { SafetyApprovalsSettings } from "../settings/SafetyApprovalsSettings";
 import { Group, Row, settingsFieldClass, Switch } from "../settings/SettingsParts";
@@ -23,6 +23,8 @@ interface PermissionsProfile {
   manager?: string;
   readonly_mode?: "sandbox" | "prompt";
   approval_mirror_main?: boolean;
+  approval_inline_preview?: boolean;
+  approval_inline_preview_max_chars?: number;
   owner_reply_approval?: boolean;
   persistent_owner_action_cards?: boolean;
   owner_reply_approval_phrases?: string[];
@@ -49,8 +51,12 @@ function PermissionsPageInner({ manager }: { manager: string }) {
   const [reload, setReload] = useState(0);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [mirrorBusy, setMirrorBusy] = useState(false);
+  const [inlinePreviewBusy, setInlinePreviewBusy] = useState(false);
+  const [inlinePreviewMaxCharsDraft, setInlinePreviewMaxCharsDraft] = useState("");
+  const [inlinePreviewMaxCharsError, setInlinePreviewMaxCharsError] = useState("");
   const [ownerApprovalBusy, setOwnerApprovalBusy] = useState(false);
   const [outboundRevision, setOutboundRevision] = useState(0);
+  const readonlyHintId = useId();
   const changed = useCallback(() => setOutboundRevision((n) => n + 1), []);
 
   const scopedApi: typeof api = useCallback(
@@ -67,6 +73,13 @@ function PermissionsPageInner({ manager }: { manager: string }) {
     );
     return () => controller.abort();
   }, [scopedApi, reload]);
+
+  useEffect(() => {
+    if (typeof info?.approval_inline_preview_max_chars === "number") {
+      setInlinePreviewMaxCharsDraft(String(info.approval_inline_preview_max_chars));
+      setInlinePreviewMaxCharsError("");
+    }
+  }, [info?.approval_inline_preview_max_chars]);
 
   const setReadonlyMode = async (mode: "sandbox" | "prompt") => {
     if (readonlyBusy) return;
@@ -96,6 +109,47 @@ function PermissionsPageInner({ manager }: { manager: string }) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
       setMirrorBusy(false);
+    }
+  };
+
+  const setApprovalInlinePreview = async (on: boolean) => {
+    if (inlinePreviewBusy) return;
+    setInlinePreviewBusy(true);
+    setInfo((cur) => (cur ? { ...cur, approval_inline_preview: on } : cur));
+    try {
+      const r = await scopedApi<PermissionsProfile>("/assistant", { method: "PUT", json: { approval_inline_preview: on } });
+      setInfo((cur) => (cur ? { ...cur, approval_inline_preview: r.approval_inline_preview ?? on } : cur));
+    } catch (e) {
+      setInfo((cur) => (cur ? { ...cur, approval_inline_preview: !on } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setInlinePreviewBusy(false);
+    }
+  };
+
+  const saveApprovalInlinePreviewMaxChars = async () => {
+    if (inlinePreviewBusy || !info) return;
+    const raw = inlinePreviewMaxCharsDraft.trim();
+    const parsed = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isInteger(parsed) || parsed < 200 || parsed > 16000) {
+      setInlinePreviewMaxCharsError(t("settings-assistantsettings.approval_inline_preview_max_chars_invalid"));
+      return;
+    }
+    setInlinePreviewMaxCharsError("");
+    if (parsed === info.approval_inline_preview_max_chars) return;
+    setInlinePreviewBusy(true);
+    try {
+      const r = await scopedApi<PermissionsProfile>("/assistant", {
+        method: "PUT",
+        json: { approval_inline_preview_max_chars: parsed },
+      });
+      const next = r.approval_inline_preview_max_chars ?? parsed;
+      setInfo((cur) => (cur ? { ...cur, approval_inline_preview_max_chars: next } : cur));
+      setInlinePreviewMaxCharsDraft(String(next));
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setInlinePreviewBusy(false);
     }
   };
 
@@ -148,6 +202,13 @@ function PermissionsPageInner({ manager }: { manager: string }) {
 
       {/* 2. Read-only protection & approval routing */}
       <Group anchor="protection-routing" title={t("settings-v2.section_protection_routing")}>
+        <Row
+          anchor="assistant-write-boundary"
+          label={t("settings-v2.cli_write_boundary_title")}
+          hint={t("settings-v2.cli_write_boundary_owner")}
+          wrapHint
+          wrapLabel
+        />
         {!info && !error ? (
           <div className="px-4 py-3"><Loading /></div>
         ) : error ? (
@@ -163,11 +224,13 @@ function PermissionsPageInner({ manager }: { manager: string }) {
               anchor="readonly-mode"
               label={t("settings-assistantsettings.readonly_mode")}
               hint={t("settings-assistantsettings.readonly_mode_hint")}
+              hintId={readonlyHintId}
               wrapHint
               stackOnNarrow
             >
               <select
                 aria-label={t("settings-assistantsettings.readonly_mode")}
+                aria-describedby={readonlyHintId}
                 value={info.readonly_mode ?? "sandbox"}
                 disabled={readOnly || readonlyBusy}
                 className={settingsFieldClass}
@@ -191,6 +254,59 @@ function PermissionsPageInner({ manager }: { manager: string }) {
                   label={t("settings-assistantsettings.approval_mirror_main")}
                 />
               </Row>
+            )}
+            {typeof info.approval_inline_preview === "boolean" && (
+              <>
+                <Row
+                  anchor="approval-inline-preview"
+                  label={t("settings-assistantsettings.approval_inline_preview")}
+                  hint={t("settings-assistantsettings.approval_inline_preview_hint")}
+                  wrapHint
+                >
+                  <Switch
+                    on={info.approval_inline_preview}
+                    disabled={inlinePreviewBusy || readOnly}
+                    onChange={(on) => void setApprovalInlinePreview(on)}
+                    label={t("settings-assistantsettings.approval_inline_preview")}
+                  />
+                </Row>
+                {info.approval_inline_preview && (
+                  <Row
+                    anchor="approval-inline-preview-max-chars"
+                    label={t("settings-assistantsettings.approval_inline_preview_max_chars")}
+                    hint={t("settings-assistantsettings.approval_inline_preview_max_chars_hint")}
+                    wrapHint
+                    stackOnNarrow
+                  >
+                    <div className="flex flex-col items-end gap-1">
+                      <input
+                        type="number"
+                        min={200}
+                        max={16000}
+                        step={100}
+                        aria-label={t("settings-assistantsettings.approval_inline_preview_max_chars")}
+                        value={inlinePreviewMaxCharsDraft}
+                        disabled={inlinePreviewBusy || readOnly}
+                        className={cx(settingsFieldClass, "w-28 text-right")}
+                        onChange={(e) => {
+                          setInlinePreviewMaxCharsDraft(e.target.value);
+                          if (inlinePreviewMaxCharsError) setInlinePreviewMaxCharsError("");
+                        }}
+                        onBlur={() => void saveApprovalInlinePreviewMaxChars()}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void saveApprovalInlinePreviewMaxChars();
+                          }
+                        }}
+                      />
+                      {inlinePreviewMaxCharsError && (
+                        <p role="alert" className="text-micro text-red">{inlinePreviewMaxCharsError}</p>
+                      )}
+                    </div>
+                  </Row>
+                )}
+              </>
             )}
           </>
         )}
@@ -235,16 +351,17 @@ function PermissionsPageInner({ manager }: { manager: string }) {
             <OwnerApprovalPhrasesField
               value={info.owner_reply_approval_phrases}
               disabled={ownerApprovalBusy}
+              muted={!info.owner_reply_approval}
               onSave={setOwnerApprovalPhrases}
             />
           </Group>
         )}
 
-      {/* 5. Outbound message policy (lazy chunk preserved) */}
+      {/* The loaded panels own their anchors so a deep link highlights the control when it arrives. */}
       <PageBoundary page="outbound-messages">
         <Suspense
           fallback={
-            <Group anchor="outbound-messages" title={t("settings-outbound.title")}>
+            <Group title={t("settings-outbound.title")}>
               <div className="p-4"><Loading /></div>
             </Group>
           }
@@ -257,7 +374,7 @@ function PermissionsPageInner({ manager }: { manager: string }) {
       <PageBoundary page="standing-authorizations">
         <Suspense
           fallback={
-            <Group anchor="standing-authorizations" title={t("settings-standing.title")}>
+            <Group title={t("settings-standing.title")}>
               <div className="p-4"><Loading /></div>
             </Group>
           }
@@ -272,12 +389,15 @@ function PermissionsPageInner({ manager }: { manager: string }) {
 function OwnerApprovalPhrasesField({
   value,
   disabled,
+  muted,
   onSave,
 }: {
   value: string[];
   disabled: boolean;
+  muted: boolean;
   onSave: (phrases: string[]) => Promise<void>;
 }) {
+  const hintId = useId();
   const [draft, setDraft] = useState(value.join("\n"));
   const [saving, setSaving] = useState(false);
   useEffect(() => {
@@ -300,22 +420,24 @@ function OwnerApprovalPhrasesField({
 
   return (
     <div className="px-4 py-3">
-      <label className="mb-2 block text-meta font-medium text-ink" htmlFor="v2-owner-approval-phrases">
+      <label className={cx("mb-2 block text-meta font-medium", muted ? "text-ink-2" : "text-ink")} htmlFor="v2-owner-approval-phrases">
         {t("settings-assistantsettings.owner_approval_phrases")}
       </label>
       <textarea
         id="v2-owner-approval-phrases"
         aria-label={t("settings-assistantsettings.owner_approval_phrases")}
-        className={cx(textareaClass, "min-h-24 font-mono")}
+        aria-describedby={hintId}
+        className={cx(textareaClass, "min-h-24 font-mono", muted && "opacity-60")}
         value={draft}
         disabled={disabled || saving}
         onChange={(e) => setDraft(e.target.value)}
       />
       <div className="mt-2 flex items-center gap-3">
-        <p className="min-w-0 flex-1 text-label leading-relaxed text-ink-3">
+        <p id={hintId} className="min-w-0 flex-1 text-label leading-relaxed text-ink-3">
+          {muted && <span className="block text-ink-2">{t("settings-assistantsettings.owner_approval_phrases_inactive_hint")}</span>}
           {t("settings-assistantsettings.owner_approval_phrases_hint")}
         </p>
-        <Button disabled={disabled || saving || !changed || phrases.length === 0} onClick={() => void save()}>
+        <Button className={muted ? "opacity-60" : undefined} disabled={disabled || saving || !changed || phrases.length === 0} onClick={() => void save()}>
           {t("settings-assistantsettings.owner_approval_save_phrases")}
         </Button>
       </div>

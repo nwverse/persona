@@ -22,9 +22,9 @@ func namesWithExtras(core []string, extras ...string) []string {
 // TestDecideFoldingLoadAllNeverFolds: load_all=true forces Fold=false and every tool direct even when the list is
 // far over the scene budget.
 func TestDecideFoldingLoadAllNeverFolds(t *testing.T) {
-	names := namesWithExtras(Core(SceneMain), "inbox_move", "computer_run", "mail_send")
+	names := namesWithExtras(Core(SceneMain), "inbox_move", "computer_run", "mail_send", SettingsToolName)
 	in := NewInput(SceneMain, names,
-		WithFolding(true), WithLoadAll(true), WithSizes(sizesMap(names, 4000)))
+		WithFolding(true), WithLoadAll(true), WithDeferring(true), WithSizes(sizesMap(names, 4000)))
 	plan := Decide(in)
 	if plan.Fold() {
 		t.Fatal("load_all=true must set Fold=false")
@@ -41,7 +41,7 @@ func TestDecideFoldingLoadAllNeverFolds(t *testing.T) {
 func TestDecideFoldingSmallListDoesNotFold(t *testing.T) {
 	names := []string{"ask_user", "todo_list", "inbox_move"}
 	in := NewInput(SceneMain, names,
-		WithFolding(true), WithSizes(sizesMap(names, 100))) // 300 bytes << 40 KiB
+		WithFolding(true), WithSizes(sizesMap(names, 100)))
 	plan := Decide(in)
 	if plan.Fold() {
 		t.Fatal("list within budget must set Fold=false")
@@ -65,7 +65,7 @@ func TestDecideFoldingEngagesSceneCore(t *testing.T) {
 	names := append(slices.Clone(extras), core...)
 	slices.Reverse(names)
 	in := NewInput(SceneMain, names,
-		WithFolding(true), WithSizes(sizesMap(names, 2000))) // ~74 KB > 40 KiB
+		WithFolding(true), WithSizes(sizesMap(names, 2000)))
 	plan := Decide(in)
 	if !plan.Fold() {
 		t.Fatal("over-budget Main list must engage folding")
@@ -79,6 +79,42 @@ func TestDecideFoldingEngagesSceneCore(t *testing.T) {
 	}
 	if got := plan.EagerNames(); len(got) != len(core) {
 		t.Errorf("EagerNames len=%d want %d", len(got), len(core))
+	}
+}
+
+func TestDecideFoldingTaskToolsRespectVisibility(t *testing.T) {
+	for _, scene := range []Scene{SceneMain, SceneOrdinary, SceneSpace} {
+		t.Run(scene.Name(), func(t *testing.T) {
+			for _, permitted := range [][]string{{"task_plan", "task_review"}, {"task_plan"}, {"task_review"}, nil} {
+				names := namesWithExtras(permitted, "inbox_move")
+				plan := Decide(NewInput(scene, names, WithFolding(true), WithSizes(sizesMap(names, SceneBudget(scene)+1))))
+				if !plan.Fold() {
+					t.Fatal("over-budget list must engage folding")
+				}
+				if got := plan.EagerNames(); !slices.Equal(got, permitted) {
+					t.Errorf("eager tools = %v, want %v", got, permitted)
+				}
+				if got := plan.FoldedNames(); !slices.Equal(got, []string{"inbox_move"}) {
+					t.Errorf("folded tools = %v, want [inbox_move]", got)
+				}
+			}
+		})
+	}
+}
+
+func TestDecideFoldingConversationSendRespectsVisibility(t *testing.T) {
+	for _, scene := range []Scene{SceneMain, SceneLeader, SceneOrdinary, SceneSpace} {
+		t.Run(scene.Name(), func(t *testing.T) {
+			for _, want := range [][]string{{"conversation_send"}, nil} {
+				names := namesWithExtras(want, "conversation_new")
+				plan := Decide(NewInput(scene, names, WithFolding(true),
+					WithSizes(sizesMap(names, SceneBudget(scene)+1))))
+				if !plan.Fold() || !slices.Equal(plan.EagerNames(), want) {
+					t.Errorf("permitted %v: folding = %v, eager = %v, want folding with eager %v",
+						names, plan.Fold(), plan.EagerNames(), want)
+				}
+			}
+		})
 	}
 }
 
@@ -140,15 +176,14 @@ func TestDecideFoldingPageRoutineKeepsPageDirect(t *testing.T) {
 	}
 }
 
-// TestDecideFoldingSettingsV2AndKernelOverridesApply: the migrated special cases adjust the scene-core base too.
-func TestDecideFoldingSettingsV2AndKernelOverridesApply(t *testing.T) {
-	// Main core contains todo_list/todo_get/todo_update; Task Kernel forces those deferred and task_list eager.
-	names := namesWithExtras(Core(SceneMain), SettingsToolName, "task_list", "task_get", "task_create", "task_update",
-		"agent_archive", "direction_name", "inbox_move", "mail_send", "computer_run", "secret_run",
-		"browser_run", "iphone_do", "cloud_host_action", "model_probe", "machine_redeploy", "launcher_import",
-		"skill_import", "conn_read", "extension_foo", "calendar_create", "mail_read", "phone_notify")
-	plan := Decide(NewInput(SceneMain, names, WithFolding(true), WithTaskKernel(true), WithSettingsV2(true),
-		WithSizes(sizesMap(names, 2000))))
+// TestDecideFoldingSettingsAndKernelOverridesApply: the special cases adjust the scene-core base too.
+func TestDecideFoldingSettingsAndKernelOverridesApply(t *testing.T) {
+	names := []string{
+		"ask_user", "task_plan", "agent_start", "todo_list", "todo_get", "todo_update", SettingsToolName,
+		"task_list", "task_get", "task_create", "task_update", "agent_archive", "direction_name",
+	}
+	plan := Decide(NewInput(SceneMain, names, WithFolding(true), WithTaskKernel(true),
+		WithSizes(sizesMap(names, 4000))))
 	if !plan.Fold() {
 		t.Fatal("fixture should fold")
 	}
@@ -156,23 +191,23 @@ func TestDecideFoldingSettingsV2AndKernelOverridesApply(t *testing.T) {
 		return plan.DeferAt(slices.Index(names, name))
 	}
 	if !mark(SettingsToolName) {
-		t.Error("SettingsV2: persona_settings must be deferred")
+		t.Errorf("%s must be deferred", SettingsToolName)
 	}
-	for _, name := range []string{"task_list", "task_get", "task_create", "task_update"} {
+	for _, name := range []string{"task_plan", "task_list", "task_get", "task_create", "task_update"} {
 		if mark(name) {
 			t.Errorf("TaskKernel: %s must be eager", name)
 		}
 	}
-	for _, name := range []string{"todo_list", "todo_get", "todo_update", "agent_archive", "direction_name"} {
+	for _, name := range []string{"agent_start", "todo_list", "todo_get", "todo_update", "agent_archive", "direction_name"} {
 		if !mark(name) {
 			t.Errorf("TaskKernel: %s must be deferred", name)
 		}
 	}
 }
 
-// TestDecideFoldingKeepsS2FoldedButPresentInST1 documents the ST1 boundary: S2 tools are folded like other
-// non-core tools (discoverable via Search in ST2); the DefaultExcluded exclusion is wired only in ST4.
-func TestDecideFoldingKeepsS2FoldedButPresentInST1(t *testing.T) {
+// TestDecideFoldingKeepsHighSensitivityFolded documents the folding boundary: high-sensitivity tools are folded
+// like other non-core tools and remain discoverable through Search; the scene exclusion is a separate policy.
+func TestDecideFoldingKeepsHighSensitivityFolded(t *testing.T) {
 	names := namesWithExtras(Core(SceneMain), "secret_run", "computer_run", "model_probe", "inbox_move")
 	plan := Decide(NewInput(SceneMain, names, WithFolding(true), WithSizes(sizesMap(names, 3000))))
 	if !plan.Fold() {
@@ -181,7 +216,7 @@ func TestDecideFoldingKeepsS2FoldedButPresentInST1(t *testing.T) {
 	for _, s2 := range []string{"secret_run", "computer_run", "model_probe"} {
 		i := slices.Index(names, s2)
 		if !plan.DeferAt(i) {
-			t.Errorf("ST1: S2 %s should be folded (exclusion arrives in ST4)", s2)
+			t.Errorf("high-sensitivity tool %s should stay folded in this scene", s2)
 		}
 	}
 }
@@ -193,9 +228,9 @@ func TestNewInputDefaultsAndOptions(t *testing.T) {
 		t.Fatalf("zero options changed defaults: %+v", in)
 	}
 	in = NewInput(SceneAgent, []string{"a"}, WithFolding(true), WithLoadAll(true), WithTaskKernel(true),
-		WithSettingsV2(true), WithPageRoutine(true), WithLeader(true), WithGuide(true), WithCleanRound(true),
+		WithPageRoutine(true), WithLeader(true), WithGuide(true), WithCleanRound(true),
 		WithDeferring(true), WithSizes(map[string]int{"a": 1}), WithSensitivity(BuiltinSensitivity))
-	if !in.folding || !in.loadAll || !in.taskKernel || !in.settingsV2 || !in.pageRoutine || !in.leader ||
+	if !in.folding || !in.loadAll || !in.taskKernel || !in.pageRoutine || !in.leader ||
 		!in.guide || !in.cleanRound || !in.deferring || in.sizes["a"] != 1 || in.sensitivity("secret_run") != SensitivityHigh {
 		t.Fatalf("options not applied: %+v", in)
 	}

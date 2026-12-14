@@ -10,9 +10,8 @@ import { t } from "../i18n";
 import { chosen, getSidebarPrefs, placePage, removePageGroup, resetSidebarPrefs, undoSidebarReset, type PageSection } from "../lib/sidebar-pages";
 import { useFolded } from "../lib/use-folded";
 import { useFinePointer } from "../lib/viewport";
-import { Collapse, Menu, sidebarFoldMotion, toast, type MenuItem } from "../ui/atoms";
+import { Collapse, Menu, SidebarFoldChevron, toast, type MenuItem } from "../ui/atoms";
 import { contextMenuProps } from "../ui/context-menu";
-import { Icon } from "../ui/icons";
 import type { MenuAt } from "../ui/menu-model";
 import { lazyDialog } from "./LazyOverlay";
 import { pageLabel, type GoFn, type NavPage, type RegFn } from "./SidebarParts";
@@ -110,7 +109,7 @@ type OpenMenu = { at: MenuAt; items: MenuItem[]; header?: string };
 // Every sessions push re-renders the sidebar: memoized (its props are stable: the list is memoized on the pages and
 // the arrangement), and each row keeps one menu function for its life, so a push renders no page row again (NavRow's
 // sameProps) and a badge renders only its own row.
-export const SidebarPageList = memo(function SidebarPageList({ list, reg, hover, activeKey, go, notice }: { list: PageArrangement; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; /** The hub's notice (an update, a problem), under the list and outside every fold: Settings, where it would sit, is in the assistant's menu. */ notice?: React.ReactNode }) {
+export const SidebarPageList = memo(function SidebarPageList({ list, reg, hover, activeKey, go }: { list: PageArrangement; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
   const [menu, setMenu] = useState<OpenMenu | null>(null);
   const [naming, setNaming] = useState<Naming | null>(null);
   const [drop, setDrop] = useState<PageDrop | null>(null);
@@ -230,7 +229,6 @@ export const SidebarPageList = memo(function SidebarPageList({ list, reg, hover,
         <PageFold key={g.id} id={g.id} title={g.title ?? g.id} pages={g.pages} activeKey={activeKey} onMenu={groupMenu(g)} drag={heading(g.id)}>{g.pages.map(row)}</PageFold>
       ))}
       {list.more.length > 0 && <PageFold id={MORE_GROUP} title={t("sidebar.more_pages")} pages={list.more} activeKey={activeKey} drag={heading(MORE_GROUP)}>{list.more.map(row)}</PageFold>}
-      {notice}
       {menu && <Menu anchor={menu.at.anchor ?? null} point={menu.at.point} onClose={() => setMenu(null)} width={208} header={menu.header} headerAsWritten items={menu.items} />}
       {naming && (
         <PageGroupNameDialog
@@ -263,10 +261,10 @@ function PageFold({ id, title, pages, activeKey, onMenu, drag, children }: { id:
         {...(onMenu ? contextMenuProps((at) => onMenu(at)) : {})}
         {...drag?.drop}
         style={drag ? { position: "relative" } : undefined}
-        className="flex min-w-0 items-center gap-2 rounded-[7px] px-2 sidebar-row text-left text-meta text-ink-2 hover:bg-hover hover:text-ink [@media(pointer:coarse)]:min-h-11"
+        className="flex min-w-0 items-center gap-2 rounded-row px-2 sidebar-row text-left text-meta text-ink-2 hover:bg-hover hover:text-ink [@media(pointer:coarse)]:min-h-11"
       >
         <span aria-hidden className="flex size-4 shrink-0 items-center justify-center text-ink-3">
-          <Icon name="chevron" size={11} stroke={2.2} className="transition-transform" style={{ ...sidebarFoldMotion(open), transform: open ? "none" : "rotate(-90deg)" }} />
+          <SidebarFoldChevron open={open} size={11} stroke={2.2} />
         </span>
         <span className="min-w-0 flex-1 truncate font-medium">{title}</span>
         {waiting > 0 && <span title={waitingLabel} className="shrink-0 text-label font-semibold text-status-needs-ink tabular-nums"><span aria-hidden>{waiting}</span><span className="sr-only">{waitingLabel}</span></span>}

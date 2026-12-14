@@ -554,8 +554,9 @@ func openEgo(ctx context.Context, step func(string)) error {
 const browserMost = 60000
 
 // browserCall runs the assistant's script in ego (browser.call): in the conversation's own task space (its name is
-// the hub's session label, so tabs and snapshot refs carry from one call to the next), with `task` and `page` (its
-// tab p1) at hand; look takes the page's snapshot instead. A screenshot of the page comes back beside the output.
+// the hub's session label, so its tabs carry from one call to the next; ego's snapshot refs may not, staleRefHint),
+// with `task` and `page` (its tab p1) at hand; look takes the page's snapshot instead. A screenshot of the page comes
+// back beside the output.
 func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerResult, error) {
 	var p struct {
 		Session    string `json:"session"`
@@ -632,7 +633,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		} else {
 			clearNote = "fields a secret was filled into by an earlier call could not be cleared yet (" + err.Error() + ")"
 			if !p.Look && !p.Probe {
-				mode.secret = secretModeJS("", nil)
+				mode.secret = secretModeJS("", nil, false)
 			}
 		}
 	}
@@ -652,7 +653,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		for _, it := range p.Secrets.Items {
 			refs = append(refs, it.Ref)
 		}
-		mode.secret = secretModeJS(fill.sock, refs)
+		mode.secret = secretModeJS(fill.sock, refs, len(fill.frameSites) > 0)
 	}
 	// With secrets, the node takes the screenshot itself once the fields are emptied (clearScript).
 	wrapped := browserScriptMode(p.Session, p.Script, p.Look, p.Full, (p.Screenshot || p.Look) && fill == nil && !p.Probe, shot, dlDir,
@@ -681,16 +682,22 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		if cctx.Err() != nil {
 			return nil, fmt.Errorf("超时（%s）", timeout)
 		}
+		if why := egoUnreachable(ctx, text, false); why != "" {
+			return nil, errors.New(why)
+		}
+		if detail := oneLine(text, 4); detail != "" {
+			return nil, fmt.Errorf("ego-browser：%s", withStaleRefHint(detail))
+		}
 		if runErr != nil {
-			if why := egoUnreachable(ctx, text, false); why != "" {
-				return nil, errors.New(why)
-			}
-			return nil, fmt.Errorf("ego-browser：%s", oneLine(text, 4))
+			return nil, fmt.Errorf("ego-browser：%v", runErr)
 		}
 		return nil, errors.New("ego-browser 没有给出结果")
 	}
 	if text != "" {
 		result["console"] = clipOutput(text, browserMost/4)
+	}
+	if msg, ok := result["error"].(string); ok {
+		result["error"] = withStaleRefHint(msg)
 	}
 	if fill != nil {
 		result["secret_fills"], result["secret_fields_cleared"] = fill.count(), cleared
@@ -713,6 +720,17 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	res := &proto.ComputerResult{Output: json.RawMessage(clipJSON(raw))}
 	res.Image = screenshotImage(shot)
 	return res, nil
+}
+
+// staleRefHint follows an ego error about a stale ref: ego's snapshot refs need not outlive the call that took them.
+const staleRefHint = "refs from an earlier browser_run call may be stale: call page.snapshot() in this call and use its refs, or CSS / text targets"
+
+// withStaleRefHint is msg with staleRefHint after it when it names a stale ref.
+func withStaleRefHint(msg string) string {
+	if strings.Contains(msg, "Stale ref") {
+		return msg + " (" + staleRefHint + ")"
+	}
+	return msg
 }
 
 // shotIf is path when a screenshot was asked for.
@@ -858,6 +876,28 @@ function __personaBrowserSiteInit(policy, sites, session) {
     return error;
   };
   const ownTaskSpace = (args) => args.length === 0 || textOf(args[0]) === taskSpaceName;
+  function ownTaskSpaceArgs(args, message) {
+    if (!ownTaskSpace(args)) throw guardRequired(message);
+    const out = [];
+    if (args.length > 0) {
+      out[0] = taskSpaceName;
+      for (let i = 1; i < args.length; i++) out[i] = args[i];
+    }
+    return out;
+  }
+  function sanitizeURLParams(params, targetURL) {
+    const safe = nativeObjectCreate(null);
+    safe.url = targetURL;
+    const src = params && typeof params === "object" ? params : {};
+    const keys = nativeObjectKeys(src);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (key === "url" || leaksRaw(key)) continue;
+      const value = nativeGet(src, key, src);
+      if (value !== undefined) safe[key] = value;
+    }
+    return safe;
+  }
 
   function refused(value, base) {
     let origin = textOf(value);
@@ -932,7 +972,7 @@ function __personaBrowserSiteInit(policy, sites, session) {
       ready: null,
     };
     weakSet(pages, rawPage, state);
-    states.push(state);
+    states[states.length] = state;
     state.ready = (async () => {
       const tree = await rawPage.cdp("Page.getFrameTree", {});
       state.mainFrameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id || "";
@@ -989,7 +1029,9 @@ function __personaBrowserSiteInit(policy, sites, session) {
             const name = textOf(method);
             if (name === "Page.navigate") {
               const base = await rawPage.url();
-              if (!navigationAllowed(params && params.url, base)) throw refused(params && params.url, base);
+              const targetURL = trimmed(params && params.url);
+              if (!navigationAllowed(targetURL, base)) throw refused(targetURL, base);
+              return rawPage.cdp(name, sanitizeURLParams(params, targetURL), options);
             }
             if (name === "Page.navigateToHistoryEntry") {
               throw guardRequired("historical navigation is not available while permissions.browser.sites is declared");
@@ -1005,8 +1047,9 @@ function __personaBrowserSiteInit(policy, sites, session) {
             const state = await pageState(rawPage);
             await state.ready;
             const base = await rawPage.url();
-            if (!navigationAllowed(url, base)) throw refused(url, base);
-            return rawPage.goto(url, options);
+            const targetURL = trimmed(url);
+            if (!navigationAllowed(targetURL, base)) throw refused(targetURL, base);
+            return rawPage.goto(targetURL, options);
           };
         }
         if (prop === "reload") {
@@ -1087,11 +1130,19 @@ function __personaBrowserSiteInit(policy, sites, session) {
           };
         }
         if (prop === "page") return (label) => guardPage(rawTask.page(label));
+        if (prop === "getPage") {
+          const fn = nativeGet(rawTask, "getPage", rawTask);
+          if (typeof fn !== "function") return fn;
+          return async (...args) => {
+            const page = await apply(fn, rawTask, args);
+            return page ? guardPage(page) : page;
+          };
+        }
         if (prop === "pages") {
           return async () => {
             const pages = await rawTask.pages();
             const guarded = [];
-            for (let i = 0; i < pages.length; i++) guarded.push(guardPage(pages[i]));
+            for (let i = 0; i < pages.length; i++) guarded[guarded.length] = guardPage(pages[i]);
             return guarded;
           };
         }
@@ -1141,18 +1192,9 @@ function __personaBrowserSiteInit(policy, sites, session) {
                 if (!navigationAllowed(targetURL)) throw refused(targetURL);
                 throw guardRequired("use task.newPage() and page.goto() so allowlist navigation is guarded");
               }
-              const safe = nativeObjectCreate(null);
-              safe.url = targetURL;
-              const keys = nativeObjectKeys(params || {});
-              for (let i = 0; i < keys.length; i++) {
-                const key = keys[i];
-                if (key === "url" || leaksRaw(key)) continue;
-                const value = nativeGet(params || {}, key, params || {});
-                if (value !== undefined) safe[key] = value;
-              }
-              return rawTask.cdp(name, safe, options);
+              return rawTask.cdp(name, sanitizeURLParams(params, targetURL), options);
             }
-            return rawTask.cdp(method, params, options);
+            return rawTask.cdp(name, params, options);
           };
         }
         const value = nativeGet(rawTask, prop, rawTask);
@@ -1168,9 +1210,9 @@ function __personaBrowserSiteInit(policy, sites, session) {
     return proxy;
   }
 
-  async function openTaskSpace(rawTaskSpace, ...args) {
-    if (!ownTaskSpace(args)) throw guardRequired("the extension may only open its own task space");
-    return guardTask(await rawTaskSpace(...args));
+  async function openTaskSpace(rawTaskSpace, args) {
+    const safeArgs = ownTaskSpaceArgs(args, "the extension may only open its own task space");
+    return guardTask(await apply(rawTaskSpace, undefined, safeArgs));
   }
 
   async function flush() {
@@ -1205,13 +1247,13 @@ function __personaBrowserSiteInit(policy, sites, session) {
     try {
       const claim = globalThis.claimTaskSpace;
       if (typeof claim === "function") globalThis.claimTaskSpace = async (...args) => {
-        if (!ownTaskSpace(args)) throw guardRequired("the extension may only claim its own task space");
-        return guardTask(await claim(...args));
+        const safeArgs = ownTaskSpaceArgs(args, "the extension may only claim its own task space");
+        return guardTask(await apply(claim, undefined, safeArgs));
       };
       const takeOver = globalThis.takeOverTaskSpace;
       if (typeof takeOver === "function") globalThis.takeOverTaskSpace = async (...args) => {
-        if (!ownTaskSpace(args)) throw guardRequired("the extension may only take over its own task space");
-        return guardTask(await takeOver(...args));
+        const safeArgs = ownTaskSpaceArgs(args, "the extension may only take over its own task space");
+        return guardTask(await apply(takeOver, undefined, safeArgs));
       };
     } catch (_) {}
   }
@@ -1250,7 +1292,8 @@ func browserScriptMode(session, script string, look, full, screenshot bool, shot
 	b.WriteString("const __personaSite = __personaBrowserSiteInit(" + jsString(sitePolicy) + ", " + string(sitesJSON) + ", " + jsString(session) + ");\n")
 	b.WriteString("const __personaStringify = JSON.stringify;\n")
 	b.WriteString("const __personaLog = console.log.bind(console);\n")
-	b.WriteString("const __personaTaskSpace = (...__args) => __personaSite.openTaskSpace(__personaRawTaskSpace, ...__args);\n")
+	b.WriteString("try { if (typeof process !== \"undefined\") { void process.stdout; void process.stderr; } } catch (_) {}\n")
+	b.WriteString("const __personaTaskSpace = (...__args) => __personaSite.openTaskSpace(__personaRawTaskSpace, __args);\n")
 	scriptSpace := "__personaTaskSpace"
 	if mode.secret != "" {
 		b.WriteString(browserSecretModeJS)

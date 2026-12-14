@@ -58,7 +58,7 @@ runtime budget enforcing every notification.
 | Memory | [`kb/`](../../server/internal/kb/), [knowledge guide](../assistant/knowledge.md) |
 | Inputs | [`assistant/`](../../server/internal/assistant/), [`connector/`](../../server/internal/connector/), [feature map](../feature-map.md) |
 | Computers | [`devices/`](../../server/internal/devices/), [`node/`](../../server/internal/node/), [`host/`](../../server/internal/host/) |
-| Attention | [`attention.go`](../../server/internal/assistant/attention.go), [`north_star.go`](../../server/internal/assistant/north_star.go), [`hub/push_attention.go`](../../server/internal/hub/push_attention.go) |
+| Attention | [`attention.go`](../../server/internal/assistant/attention.go), [`attentionmode/attention.go`](../../server/internal/assistant/attentionmode/attention.go), [`northstar/north_star.go`](../../server/internal/assistant/northstar/north_star.go), [`hub/push_attention.go`](../../server/internal/hub/push_attention.go) |
 | Core membership / optional features | [Core and modules](core-and-modules.md) |
 
 ## 2. Work: from request to accepted outcome
@@ -324,7 +324,7 @@ Persona supervisors/workers: separate sessions, via managers.
 | Terminal sessions | [`host/`](../../server/internal/host/), [`node/hostherdr.go`](../../server/internal/node/hostherdr.go) |
 | Headless runtime sessions | [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`integrations/`](../../integrations/) |
 | Local history and workspaces | [`transcript/`](../../server/internal/transcript/), [`node/task_workspace.go`](../../server/internal/node/task_workspace.go), [`node/task_workspace_session.go`](../../server/internal/node/task_workspace_session.go) |
-| Manager scheduling | [`assistant/admission.go`](../../server/internal/assistant/admission.go), [`assistant/placement_queue.go`](../../server/internal/assistant/placement_queue.go), [`assistant/resource_queue.go`](../../server/internal/assistant/resource_queue.go) |
+| Manager scheduling | [`assistant/admission.go`](../../server/internal/assistant/admission.go), [`assistant/placement_queue.go`](../../server/internal/assistant/placement_queue.go), [`assistant/sharedresources/`](../../server/internal/assistant/sharedresources/) |
 
 A resident node normally serves one machine. Sessions can share a host/runtime,
 working directory and credentials; private worktrees or sandboxes are not
@@ -353,7 +353,7 @@ manager-mediated reports; this is not an OS firewall between processes.
 Implementation: [Agent states](../protocol/agent-states.md),
 [agent view](../../server/internal/assistant/agentview/),
 [admission](../../server/internal/assistant/admission.go),
-[shared resources](../../server/internal/assistant/resource_queue.go),
+[shared resources](../../server/internal/assistant/sharedresources/),
 [workspace locks](../../server/internal/node/task_workspace_session.go),
 [scoped workers](../../server/internal/assistant/task_spawn.go),
 [usage](../../server/internal/proto/usage.go),
@@ -553,7 +553,7 @@ Relay `once_id`/transcript checks and runtime `client_msg_id` are useful but not
 universal exactly-once tool execution. Never replay external writes simply
 because history is replayed. Sources:
 [native/history listing](../../server/internal/sessionhistory/sessionhistory.go),
-[manager history](../../server/internal/assistant/conversation_history.go),
+[manager history](../../server/internal/assistant/durablehistory/conversation_history.go),
 [history persistence](../../server/internal/db/conversation_history.go),
 [hub history merge](../../server/internal/hub/sessions_history.go),
 [relay retries](../../server/internal/assistant/relay_once.go) and

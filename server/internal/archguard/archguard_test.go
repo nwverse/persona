@@ -15,6 +15,32 @@ const (
 	guardDoc   = `see docs/server/architecture.md "Contract packages"`
 )
 
+// Keep RULE and its counts on one line for merge_assistant_root.py. The domain
+// and Assistant rules already carry a specific fix and a working example.
+func guardDiagnostic(test, finding, fix string) string {
+	if rule, advice, ok := strings.Cut(finding, ". FIX "); ok {
+		finding, _, _ = strings.Cut(rule, ". WHY ")
+		fix = advice
+	}
+	name, _, _ := strings.Cut(test, "/")
+	return "Violated: " + finding + "\nFix: " + fix + ". Never raise baselines." +
+		"\nVerify: cd server && CI_BASE_SHA=origin/main go test -count=1 ./internal/archguard -run '^" + name + "$'"
+}
+
+func TestGuardDiagnostic(t *testing.T) {
+	rule := assistantRootMessage(assistantRootKeys[0], "internal/assistant gained example.go")
+	got := guardDiagnostic("TestAssistantRootOnlyShrinks", rule, "")
+	if !strings.HasPrefix(got, "Violated: RULE assistant-root-files internal/assistant gained example.go\nFix: ") ||
+		!strings.Contains(got, "internal/assistant/<component>") ||
+		!strings.HasSuffix(got, "Never raise baselines.\nVerify: cd server && CI_BASE_SHA=origin/main go test -count=1 ./internal/archguard -run '^TestAssistantRootOnlyShrinks$'") {
+		t.Error(got)
+	}
+	got = guardDiagnostic("TestRootPackageSizeOnlyShrinks/hub", "internal/hub grew", "Move the handler")
+	if !strings.Contains(got, "Fix: Move the handler.") || !strings.HasSuffix(got, "'^TestRootPackageSizeOnlyShrinks$'") {
+		t.Error(got)
+	}
+}
+
 // readList reads a testdata list: one entry per line, `#` starts a comment, blank lines skipped.
 func readList(t *testing.T, name string) []string {
 	t.Helper()
@@ -45,6 +71,16 @@ func listLines(text string) []string {
 		}
 	}
 	return out
+}
+
+func testdataAtBase(t *testing.T, base, name string) (string, bool) {
+	t.Helper()
+	if base == "" {
+		return "", false
+	}
+	path := "server/internal/archguard/testdata/" + name
+	text, found := gitBlobs(t, base, []string{path})[path]
+	return text, found
 }
 
 // listLine is a list's line without its comment, its fields joined by one space; "" when nothing is left.

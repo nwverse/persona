@@ -88,10 +88,13 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   and keeps no rule.
 - **After the approval**: the manager resolves each value from the provider the card named (another that claims the scheme now
   fails with `provider_changed`; purpose `{kind: "agent_run", id: <launcher>, machine}`, approved by `device:<id>` or `rule`,
-  recorded on the provider as every resolution is), stages them (below) right before the start (after a new worktree is made),
-  and the start carries the ticket alone. A start the computer refuses for ultracode is sent again without it on the same
-  ticket, and only a ticket the refused start used up is staged again. The answer lists each variable as `granted`,
-  `declined`, `expired` or `failed` (with the provider's code, such as `not_signed_in`): one that fails stops the start.
+  recorded on the provider as every resolution is) and checks them (16 bytes to 16 KiB of text, below) before the start's
+  to-do is made, so one that fails stops the start with nothing left behind (#30248). It stages them (below) right before
+  the start (after a new worktree is made), and the start carries the ticket alone. A start the computer refuses for
+  ultracode is sent again without it on the same ticket, and only a ticket the refused start used up is staged again. The
+  answer lists each variable as `granted`, `declined`, `expired`, `failed` (with its code, such as `not_signed_in` or
+  `too_short`, and the cause in words: a value under 16 bytes belongs in the prompt, or a browser fill, not `secret_env`)
+  or `not_handed` (fine, but another failed, so nothing was handed over).
   Values are never in the answer, the card, the model's context, a log or an error. The manager zeroes the byte copies it
   holds once the start is sent (at once after staging when no ultracode retry can need them); as on the node, other copies
   (the provider's answer as a string, encoder buffers) may stay in its memory until reused.
@@ -135,7 +138,9 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
 - **Names and values**: 1 to 8 variables, environment variable names that are not the computer's, Persona's or the Agent's own
   and that do not change how programs load, run or connect (`PATH`, `HOME`, `LD_*`, `DYLD_*`, `PERSONA_*`, `ANTHROPIC_*`,
   `CLAUDE_*`, `GIT_*`, `XDG_*`, proxies, CA bundles, `EDITOR` and the like); values of 16 bytes to 16 KiB, so they can be told
-  apart from ordinary text where they are hidden. Not on Windows yet.
+  apart from ordinary text where they are hidden. Not on Windows yet. A shorter value (an account name, a short PIN) is
+  refused with `too_short` once it is fetched, after the approval, and nothing starts: `secret_env` is only for secrets, so
+  a value that is not secret, such as the account name, goes in the prompt (#30248).
 - **Hidden in what the computer sends**: from staging on, the node process (every connection it makes to its manager, so a
   reconnect keeps them) replaces each value with `***` in what it sends: inside every JSON string value (transcript items,
   live text, screens, text files read from the computer, cards and their tool input, and the Agent's own requests to Persona,
@@ -151,12 +156,26 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   (as the node's queue of events kept while its manager is away does, before they are sent). Go cannot reliably wipe memory:
   the node zeroes the copies it holds when they are no longer needed, but other copies may stay in its memory until it is
   reused.
+- **Into a browser page from the Agent**: the values reach the Agent's own process tree only. `ego-browser nodejs` runs its
+  script in a Node.js runtime that ego lite manages, not as a child of the caller, so `process.env` there does not have
+  them, in normal mode or with `--session` (#30256). To sign in to a site, prefer the assistant's own `browser_run` with
+  `page.fill(target, {secret})` ("Filling a page in the browser" below): the value never enters a script. When an Agent
+  must type it itself, it hands the value over on the script's stdin, never on a command line (visible in `ps`) or in a
+  file left behind, and the script never prints it:
+
+  ```sh
+  { node -e 'process.stdout.write("const PW = " + JSON.stringify(process.env.SITE_PASSWORD) + ";\n")'; cat fill.js; } \
+    | ego-browser nodejs
+  ```
+
+  `fill.js` uses `PW` (for example `await page.keyboard.type(PW)`). The node hides the value in what it sends, but not in
+  ego's own records or the Agent's transcript file, so a script that logs it leaks it.
 
 ## Filling a page in the browser
 
 The assistant signs in to a site in the browser on a user's Mac (`browser_run`, ego lite) with values from the provider, and
 never holds them (#20352). Code: `server/internal/extmgr/browser_secrets.go` (the manager),
-`server/internal/assistant/secret_fill.go` (the card), `server/internal/node/browser_fill.go` (the node).
+`server/internal/assistant/secretfill/secret_fill.go` (the card), `server/internal/node/browser_fill.go` (the node).
 
 ```js
 await page.fill("@12", {secret: "op://Personal/Example Login/username"});
@@ -177,7 +196,7 @@ await page.click("text=Verify");
   (never from the kept words) with its `websites` and the field's `kind`; the page `p1` shows when the call starts (a
   `browser.call` probe) is https and on every item's websites: the website's host or a subdomain of it, "www." left off
   the website, the same port when the website names one, never under a website that is a public suffix (`com`,
-  `co.uk`) or below an IP address (`fillSiteMatches`). An item with no websites is refused with words saying to add the
+  `co.uk`) or below an IP address (`extension.FillSiteMatches`). An item with no websites is refused with words saying to add the
   site in the provider. So the sign-in page is opened in an earlier call.
 - **The card** is the hand-off card (`secret_handoff`, approved only on iPhone or the web, "Who may approve a hand-off"):
   `variables` are the fields (`name` the field, `title` the item as the provider describes it), `agent` the browser,
@@ -192,15 +211,28 @@ await page.click("text=Verify");
   stand in for each other.
 - **Outside the script's process**: ego runs the script in Node.js, which can run anything on the Mac, so the value never
   goes into that process. `page.fill(target, {secret})` focuses the target, marks it and asks the node over a socket of
-  the call's own; the node fills it from an ego process of its own: the field's document (a frame of the same site
-  included, never one of another site) and the top document must both be the approved site exactly, and the field an
+  the call's own; the node fills it from an ego process of its own: the field's document (a frame of the same origin
+  included; one of another origin only as the next point says) and the top document must both be the approved origin exactly, and the field an
   `<input>` whose type fits the kind (`concealed` a password field only; a code text, tel, number or password; `text`
   text, email or tel). Refusals name what was wrong, never a value.
+- **Inside a frame of another origin** (#30246: a sign-in form a company serves from another of its hosts): filled only
+  when the frame's own origin is on the websites of every item of the call, matched as the page is
+  (`extension.FillSiteMatches`, the public-suffix rule included; never "the same registrable domain"), and the manager
+  sent those websites (`browser.call`'s `frame_websites`; an older manager or node refuses such a field as before). The
+  script's process only marks the frame's element. The node, from ego processes of its own
+  (`server/internal/node/browser_fill_frame.go`), names the frame and reads its document's `location.origin` in an
+  isolated world of the browser's debugging protocol (never the frame's `src`), checks it, then in one step checks it
+  again and sets the value of the field focused in the frame from that isolated world (input and change events, as a
+  password manager's extension does; never typed, so a frame that takes the focus meanwhile gets nothing). A frame of
+  another site runs in a renderer of its own that the page's session does not reach and is refused, as is a frame with
+  an opaque origin (`about:blank`, `srcdoc`, `data:`). ego forgets a page's snapshot refs on every debugging-protocol
+  call, so after a fill inside a frame a script takes a new snapshot or uses CSS targets.
 - **Restricted while it runs**: the script's `page`, `task` and `taskSpace` keep navigation, waits, clicks, plain typing,
   selects and snapshots; `evaluate`, `waitForFunction`, `cdp`, `fetch`, `events`, `screenshot`, drag and drop, file
   choosers, clipboard paste and key chords with a modifier are refused (`browser_secret_mode`), on every page the task gives.
 - **Emptied at the end**: when the script ends (or fails, or times out) an ego process of the node's empties every field a
-  secret went into, in every page of the task space and their same-site frames, then takes the screenshot the call
+  secret went into, in every page of the task space and their same-origin frames (after a fill inside a frame of another
+  origin, also every frame the page's session reaches, through isolated worlds), then takes the screenshot the call
   returns. Fill and submit in one call. A clearing that does not finish is done again before the conversation's next call,
   which runs restricted until it does.
 - **Hidden in what comes back**: the result, the console output, the page's address and title and any snapshot have the
@@ -213,14 +245,16 @@ start its own ego process with the page at hand, read the field, the page's copi
 state, a heap snapshot) or what the site reflects, and send it anywhere; transforms other than base64 and URL encoding
 (reversed, split, character codes) pass the scrubbing, and a screenshot shows text a site echoes elsewhere. The
 restrictions shut the direct and accidental paths, not a sandbox. A site that matches the item's websites and is itself
-compromised gets the value, as with any password manager; a one-time code goes stale on a slow page or a clock a whole
-period off (retry). Codes split over one box per digit are not filled.
+compromised gets the value, as with any password manager, and so does a frame on them: the card names the page's site,
+not the frame's origin, which is known only once the script runs. A one-time code goes stale on a slow page or a clock a
+whole period off (retry). Codes split over one box per digit are not filled. A sign-in form in a frame of another site
+(a renderer of its own) is still refused, even when that site is on the item's websites.
 
 ## Filling an app
 
 `computer_run` fills a sign-in form in an app on a user's Mac (Cua Driver's `run_steps`) the same way, and the assistant
 never holds the values either (#20352). Code: `server/internal/extmgr/computer_secrets.go` (the manager),
-`server/internal/assistant/secret_fill.go` (the card), `server/internal/node/computer_fill.go` (the node).
+`server/internal/assistant/secretfill/secret_fill.go` (the card), `server/internal/node/computer_fill.go` (the node).
 
 ```json
 {"machine": "studio", "app": "Example Sign In", "steps": [
@@ -429,12 +463,16 @@ Source calls require a process identity the resident node can verify (currently 
 closed. An attempted commit invalidates the provider's cached launcher values, including references spelled by names,
 so a changed credential is asked for again (quietly) at its next use.
 
-Raw provider/op error text is withheld on the write path; only safe structured error codes (`locked`, `not_signed_in`,
-`op_missing`, `offline`, `not_found`, `rate_limited`, `refused`) are mapped to fixed actionable messages. Both
-`describe` and `commit` verify desktop authorization first via non-prompting `op whoami` inside the resident node so a
-locked 1Password app or lapsed authorization fails fast without opening an unattended desktop approval prompt or
-waiting out a timeout. Audit rows (`secret_stored`, `secret_store_failed`) contain only target metadata, requesting
-machine/session and approving device, never ciphertext, plaintext, paths or templates.
+Raw provider/op error text is withheld on the write path; only safe structured error codes (`authorization_required`,
+`locked`, `not_signed_in`, `op_missing`, `offline`, `not_found`, `rate_limited`, `refused`) are mapped to fixed
+actionable messages. Both `describe` and `commit` verify desktop authorization first via non-prompting `op whoami`
+inside the resident node so a locked 1Password app or lapsed authorization fails fast without opening an unattended
+desktop approval prompt or waiting out a timeout. A cold or lapsed process lease is distinct from a concrete lock: it
+answers top-level `authorization_required` with `data {state, reason, legacy_code: "locked", action: "op.authorize"}`.
+The Hub preserves those fields, keeps the previous `locked` / `not_signed_in` / `op_missing` handling unchanged, and
+tells the owner to open **Settings › Extensions › 1Password › Connection › Check again**, approve there, and retry; it
+never says the store check already opened a desktop prompt. Audit rows (`secret_stored`, `secret_store_failed`) contain
+only target metadata, requesting machine/session and approving device, never ciphertext, plaintext, paths or templates.
 Owned byte buffers are cleared when possible; Go and JSON encoders can retain other memory copies until GC.
 
 Desktop authorization remains subject to 1Password's policy: **10 minutes idle, a hard 12-hour limit, and revocation
@@ -444,6 +482,19 @@ authorizes it only for something new (a first reference, a rotated secret, a ref
 minutes without use, discards its output, stops after a failed refresh, and stops before its locally observed 12-hour
 window. A lock or a session authorized earlier than the node observed can still require authorization. Keepalive never
 changes lock settings or approves a prompt. See [1Password's authorization model](https://developer.1password.com/docs/cli/app-integration-security/).
+
+With `onepassword` 0.4.11 or later, **Check again** is the explicit, owner-initiated recovery path: the Hub-side program
+calls the node's `op.authorize` without `quiet`, and the node returns `state` `absent`, `cold`, `awaiting_approval`,
+`authorized` or `locked` (with optional stable `code`, `reason`, `prompt` and fixed non-secret `message`). The node's
+probe is bounded by `min(25s, within_ms - 500ms)`; the Hub gives this Connection action and its `nodes.call` a 35 s
+budget, while ordinary UI actions and node calls keep their existing deadlines. The Hub also strips `quiet` from
+`op.authorize` parameters and requires package version 0.4.11 or newer. An older Hub-side package is stopped before
+its Check again action can silently take the old quiet refresh path, and an unknown method, missing state or stale
+node revision answers `extension_update_required` instead. For this method only, `plugin.node.call` carries the Hub
+package version and identity revision so a node that understands the fence refuses to route the call to a stale
+program; older nodes ignore those optional fields. Catalog upgrades still reload the Hub program and synchronize the
+selected node program through the ordinary extension-upgrade settle flow. The phone approval for a secret write is a
+separate consent step and is never skipped or replaced by desktop authorization.
 
 ## The CLI in the sessions Persona starts
 

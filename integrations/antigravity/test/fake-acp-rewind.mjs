@@ -221,6 +221,11 @@ input.on('line', (line) => {
     return
   }
   if (req.method === 'session/resume' || req.method === 'session/load') {
+    if (snapshot.confirmFirstMcp && !loaded.has(req.params.sessionId)) {
+      const args = req.params.mcpServers?.[0]?.args ?? []
+      // Stand in for the initial proxy. Later resumes intentionally leave their receipt empty.
+      if (args[1] === '--receipt') writeFileSync(args[2], `${process.pid}\n`)
+    }
     loaded.add(req.params.sessionId)
     if (snapshot.resumeDefaults) {
       const def = snapshot.resumeDefaults
@@ -250,8 +255,14 @@ input.on('line', (line) => {
     })
     return
   }
-  if (req.method === 'session/prompt' && snapshot.promptPlan) {
-    const plan = snapshot.promptPlan[prompts++] || {}
+  if (req.method === 'session/prompt' && (snapshot.promptQueue || snapshot.promptPlan)) {
+    let plan
+    if (Array.isArray(snapshot.promptQueue)) {
+      plan = snapshot.promptQueue.shift() || {}
+      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    } else {
+      plan = snapshot.promptPlan[prompts++] || {}
+    }
     const sessionId = req.params.sessionId
     const update = (value) => send({ method: 'session/update', params: { sessionId, update: value } })
     if (plan.thinking) update({ sessionUpdate: 'agent_thought_chunk', content: { text: plan.thinking } })
@@ -291,7 +302,7 @@ input.on('line', (line) => {
         if (plan.checkpoint) append('CHECKPOINT', { source: 'SYSTEM' })
         if (plan.error) append('ERROR_MESSAGE', { content: plan.error })
         if ((plan.reply !== undefined && !plan.streamOnly) || plan.thinking || plan.calls) {
-          let content = plan.reply
+          let content = plan.streamOnly ? undefined : plan.reply
           const extra = {}
           if (plan.reply && plan.truncateReply) {
             const { head, tail } = plan.truncateReply

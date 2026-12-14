@@ -153,6 +153,10 @@ func TestCancelledFailedStartWithParkedContinuation(t *testing.T) {
 			if err := s.linkTodoAgent(context.Background(), second.ID, "box", "legacy-agent", title, "/code/app", "claude"); err != nil {
 				t.Fatal(err)
 			}
+			stoppedAt := time.Now().Add(-time.Minute)
+			s.todos.mu.Lock()
+			s.todos.todos[second.ID].Agents[0].ReleasedAt = &stoppedAt
+			s.todos.mu.Unlock()
 			s.superviseTodo(context.Background(), second.ID, "conv1", brief.Criteria, brief.ExpectNow)
 
 			raw, err := s.todoView(context.Background(), second.ID)
@@ -294,9 +298,7 @@ func TestPendingReviewAndNeedsUserRemainActionable(t *testing.T) {
 func TestLeaderCancelsAFailedWorkerStart(t *testing.T) {
 	s, f := newQuietService(t)
 	startTaskLeader(t, s, f)
-	f.mu.Lock()
-	f.failStart = errors.New("synthetic worker start failure")
-	f.mu.Unlock()
+	f.setFailStart(errors.New("synthetic worker start failure"))
 	res := s.mcpCall(context.Background(), "box", "s1", "task_plan", workerArgs(nil), false)
 	if res.IsError {
 		t.Fatalf("plan the failed worker: %+v", res)

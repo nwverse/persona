@@ -341,7 +341,7 @@ type Session struct {
 	// in its own archive (Codex's archived threads): only on GET /api/v1/sessions/archived rows, nil when the manager
 	// never asked the tool.
 	NativeArchive *NativeArchive `json:"native_archive,omitempty"`
-	// Origin is who opened an assistant conversation and OriginRef what of (docs/protocol/protocol.md"Assistant conversation origins"):
+	// Origin is who opened an assistant conversation and OriginRef what of (docs/protocol/protocol.md"Origin of assistant chats"):
 	// user, channel, inbox, task, spawned, lark_agent, extension; "" is the user's. Set by the manager's fleet from
 	// the assistant's snapshot (internal/assistant/fleet.go).
 	Origin    string `json:"origin,omitempty"`
@@ -349,11 +349,11 @@ type Session struct {
 	// OpenedBy is the extension whose token opened an assistant conversation, by id (docs/protocol/protocol.md "Origin of
 	// assistant chats"): noted when it opens, never backfilled; "" for any other. Set like Origin.
 	OpenedBy string `json:"opened_by,omitempty"`
-	// Compaction is the last compaction the user asked for in an assistant conversation (POST …/compact), kept by the
-	// node until the next one: running, then done or failed (docs/assistant/assistant.md "Manual compaction").
+	// Compaction describes standalone context maintenance, such as /compact or an idle compaction.
+	// The node may retain the completed run after it settles (docs/assistant/assistant.md "Manual compaction").
 	Compaction *Compaction `json:"compaction,omitempty"`
 	// Channels are the channels messages came into this conversation from, newest first ("wechat", "feishu"):
-	// the conversation list draws the latest's icon (docs/extensions/channels.md"Source labels"). Set by the manager's fleet
+	// the conversation list draws the latest's icon (docs/extensions/channels.md"Source markers"). Set by the manager's fleet
 	// (internal/assistant/fleet.go).
 	Channels []string `json:"channels,omitempty"`
 	// Space / slot generalize where an agent lives in its host tool: for herdr a workspace and a tab
@@ -586,6 +586,11 @@ const (
 	// consecutive upstream 5xx turns with no assistant progress in between (#13372). Visibility label: TurnErrorKind stays
 	// transient unless another rule marks it.
 	TurnErrorUpstreamUnavailable = "upstream_unavailable"
+	// TurnErrorCapacityUnavailable: the upstream model service temporarily has no capacity for the requested model
+	// (such as Antigravity HTTP 503 "No capacity available for model ..."; #26409). TurnErrorKind stays transient;
+	// the hub applies short per-model capacity cooldowns, rotates across healthy accounts or candidates, and surfaces
+	// a capacity-queued status instead of an unclassified step error.
+	TurnErrorCapacityUnavailable = "capacity_unavailable"
 	// TurnErrorImagesTooLarge: accumulated pictures in the conversation exceed the model API's size, count or dimension
 	// limit (#13045). Compacting the conversation clears older pictures so the failed turn can be sent again.
 	TurnErrorImagesTooLarge = "images_too_large"
@@ -601,6 +606,16 @@ const (
 	// and the error follows the turn's last input, with TurnErrorKind transient: the cancelled steps never ran, so the
 	// manager continues the conversation once per input (docs/assistant/agent-work.md "Runtime step desync").
 	TurnErrorRuntimeStepDesync = "runtime_step_desync"
+	// TurnErrorUpstreamInvalidArgument: the model service answered the turn with its bare generic HTTP 400 ("Request
+	// contains an invalid argument." with no reason or field violation naming a cause), after which none of the turn's
+	// planned tool calls ran. The runtime sets it with TurnErrorKind transient: it is nothing the user set up wrong, and
+	// the same conversation usually goes on when asked again. The code wins over the permanent words of a 400; readiness
+	// ignores it and it never selects a backup launcher. The default tier never continues it by itself; only the
+	// autonomous tier runs bounded recovery (one continue on the same model, then at most one on another healthy model
+	// of the same launcher without changing fixed-model conversations or saved picks), falling back to the Switch model /
+	// Retry card when exhausted or no healthy alternative exists (docs/assistant/agent-work.md "Upstream invalid
+	// argument").
+	TurnErrorUpstreamInvalidArgument = "upstream_invalid_argument"
 )
 
 // Codes a call refuses with when the assistant's conversation cannot start on a machine (docs/assistant/onboarding.md 4.6, 5.2):
@@ -610,6 +625,9 @@ const (
 	CodeMachinePending  = "machine_pending"  // the machine has not been confirmed as the user's yet
 	CodeClaudeMissing   = "claude_missing"   // Claude Code is not installed (or not on the launcher's PATH) there
 	CodeLauncherMissing = "launcher_missing" // the launcher (a ~/.zshrc function or alias) is not there
+	// CodeModelNotOffered: the requested model is not in the fixed model list of the resolved launcher/channel.
+	// Permanent until the caller picks an offered model or changes launcher.
+	CodeModelNotOffered = "model_not_offered"
 	// CodeLauncherIncompatible: the resolved or requested launcher cannot run this execution mode or origin (for
 	// example an unattested runtime on origin:inbox, or TRAE CLI outside an attested Inbox conversation). Permanent;
 	// retrying cannot help.
@@ -874,6 +892,10 @@ type ModelPick struct {
 	// the alias, and an older client keeps reading the launcher.
 	Runtime string `json:"runtime,omitempty"`
 	Channel string `json:"channel,omitempty"`
+	// Pinned: the conversation keeps this model when Switch all models makes the others follow the defaults
+	// (feature assistant_model_pick_pin, docs/assistant/model-config.md "Pinning a conversation's model"). Absent is
+	// not pinned, as before.
+	Pinned bool `json:"pinned,omitempty"`
 }
 
 // UndeliveredMessage is one of Session.Undelivered: an owner's message its manager keeps after it could not go in.

@@ -3,15 +3,15 @@ package kb
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // ErrSelection is what Validate and ParseSelection refuse a document with (wrapped).
-var ErrSelection = errors.New("selection")
+var ErrSelection = kbwire.ErrSelection
 
 // messageSourceKeyPattern is the legal namespace of a per-source override key: the same rule connector ids and
 // manifest archive_sources use (server/internal/connector/registry.go validID).
@@ -148,6 +148,9 @@ func checkMessageRule(where, name string, r MessageRule) error {
 	}
 	if r.IncludeAll != nil && name != RuleMentions {
 		return selErr("%s: include_all is only for mentions", where)
+	}
+	if r.IgnoreBotSenders != nil && name != RuleMentions {
+		return selErr("%s: ignore_bot_senders is only for mentions", where)
 	}
 	if r.Context != nil {
 		if name != RuleMine && name != RuleMentions {

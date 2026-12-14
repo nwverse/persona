@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 )
 
@@ -111,6 +112,65 @@ func TestPackWritesTheManifestForOlderHubs(t *testing.T) {
 	}
 	if src, _ := os.ReadFile(filepath.Join(dir, "persona-extension.json")); !strings.Contains(string(src), `"tags"`) {
 		t.Fatal("pack changed the source manifest")
+	}
+}
+
+func TestPackCategoryCompatibility(t *testing.T) {
+	dir := t.TempDir()
+	src := `{"manifest_version":1,"id":"example","name":"Example","version":"1.0.0","categories":["sample_tools"],
+ "contributes":{"prompts":[{"id":"hi","kind":"quick","title":"Hi","text":"Say hi."}]}}`
+	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []assistantwire.IntegrationCategoryID
+	}{
+		{"current", []string{"pack", dir}, []assistantwire.IntegrationCategoryID{"sample_tools"}},
+		{"legacy", []string{"pack", "--legacy-manifest", dir}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := extensionBuildCommand(t.Context(), tc.args, io.Discard, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			archive := filepath.Join(dir, "dist", "example-1.0.0.tar.gz")
+			root, err := extension.Stage(t.Context(), extension.Source{Kind: "file", Path: archive}, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(extension.ManifestPath(root))
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy, err := os.ReadFile(filepath.Join(root, extension.LegacyManifestFile))
+			if err != nil || !bytes.Equal(raw, legacy) {
+				t.Fatal("both package manifest names must carry the same contents")
+			}
+			m, err := extension.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(m.Categories, tc.want) || (tc.want == nil && bytes.Contains(raw, []byte(`"categories"`))) {
+				t.Fatalf("packaged categories = %v, want %v", m.Categories, tc.want)
+			}
+			want := tc.want
+			if want == nil {
+				want = []assistantwire.IntegrationCategoryID{"skills_tools"}
+			}
+			if got := m.CatalogCategories(); !slices.Equal(got, want) {
+				t.Fatalf("package catalog categories = %v, want %v", got, want)
+			}
+			index := fmt.Sprintf(`{"market_version":1,"name":"Example","extensions":[{"manifest":%s,"packages":[
+				{"url":"example-1.0.0.tar.gz","sha256":%q}]}]}`, raw, strings.Repeat("a", 64))
+			catalog, warnings, err := extension.ParseIndex([]byte(index))
+			if err != nil || len(warnings) != 0 || len(catalog.Extensions) != 1 {
+				t.Fatalf("catalog = %+v, warnings = %v, error = %v", catalog, warnings, err)
+			}
+			if got := catalog.Extensions[0].Parsed.CatalogCategories(); !slices.Equal(got, want) {
+				t.Fatalf("market categories = %v, package categories = %v", got, want)
+			}
+		})
 	}
 }
 
@@ -258,25 +318,27 @@ func TestPackExtensionRejectsInvalidWebShellBundle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.tarball(nil); err == nil {
+	if _, err := p.tarball(nil, false); err == nil {
 		t.Fatal("expected tarball to fail when declared web_shell dir is missing")
 	}
 }
 
 func TestPackExtensionIncludesStaticWebBundle(t *testing.T) {
 	dir := t.TempDir()
-	const body = "<main>Example</main>"
+	const body = `<main>Example</main><script type="module" src="./assets/index-42.js"></script>`
 	const entry = "web/static/page/nested/index.html"
+	const chunk = "web/static/page/nested/assets/index-42.js"
+	script := `const data="` + strings.Repeat("a", 512<<10) + `";`
 	manifest := fmt.Sprintf(`{
   "manifest_version":1,"id":"static-web","name":"Example","version":"1.0.0",
   "contributes":{"ui":[{"id":"page","title":"Example","placement":"nav_page","web_bundle":{
-    "tier":"static","entry":"nested/index.html","files":[{"path":"nested/index.html","sha256":"%x","bytes":%d}]
+    "tier":"static","entry":"nested/index.html","files":[{"path":"nested/assets/index-42.js","sha256":"%x","bytes":%d},{"path":"nested/index.html","sha256":"%x","bytes":%d}]
   }}]}
-}`, sha256.Sum256([]byte(body)), len(body))
-	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, entry)), 0o755); err != nil {
+}`, sha256.Sum256([]byte(script)), len(script), sha256.Sum256([]byte(body)), len(body))
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, chunk)), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for name, data := range map[string]string{entry: body, extension.ManifestFile: manifest} {
+	for name, data := range map[string]string{entry: body, chunk: script, extension.ManifestFile: manifest} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -291,6 +353,9 @@ func TestPackExtensionIncludesStaticWebBundle(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(root, entry)); err != nil || string(got) != body {
 		t.Fatalf("packed entry = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, chunk)); err != nil || string(got) != script {
+		t.Fatalf("packed script chunk = %d bytes, %v", len(got), err)
 	}
 }
 
@@ -410,10 +475,12 @@ func TestTestExtensionHTTPHealthFailures(t *testing.T) {
 	}
 	t.Setenv("PERSONA_LANG", "en")
 
+	// Short enough to keep the subtests quick, long enough for the freshly built extension to start and write its
+	// socket.txt first: a new binary can take more than a few hundred milliseconds to start (macOS scans it).
 	withShortHealthTimeout := func(t *testing.T) {
 		t.Helper()
 		origTimeout, origPoll := testHealthTimeout, testHealthPoll
-		testHealthTimeout = 250 * time.Millisecond
+		testHealthTimeout = 3 * time.Second
 		testHealthPoll = 20 * time.Millisecond
 		t.Cleanup(func() {
 			testHealthTimeout = origTimeout

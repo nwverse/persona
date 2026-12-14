@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,7 +17,9 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -28,37 +31,37 @@ func TestRoutesAreTheWireOnes(t *testing.T) {
 	needsLarkLayer(t)
 	s := newTestService(t, newFakeHub())
 	got, want := s.Routes(), slices.Concat(assistantwire.Routes, assistantwire.InboxRoutes)
-	if !s.briefingOn() {
-		want = slices.DeleteFunc(want, func(r string) bool { return r == "POST /api/v1/later/{id}/handled" })
-	}
 	if !s.recordingOn() { // the recording module's routes are served only with it (recording.go)
 		want = slices.DeleteFunc(want, func(r string) bool {
-			// Stored photos' list and images are the core's own routes (kb_recording_media.go): they stay.
-			return strings.Contains(r, " /api/v1/recordings") && r != "GET /api/v1/recordings/{id}/photos" &&
-				r != "GET /api/v1/recordings/{id}/photos/{n}"
+			// Stored photos and shared artifacts' lists and images are the core's own routes (kb_recording_media.go): they stay.
+			return strings.Contains(r, " /api/v1/recordings") && r != "GET /api/v1/recordings/{id}/photos" && r != "GET /api/v1/recordings/{id}/photos/{n}" &&
+				r != "GET /api/v1/recordings/{id}/artifacts" && r != "GET /api/v1/recordings/{id}/artifacts/{n}"
 		})
 	}
 	if !s.healthOn() { // the Health module's routes likewise (health_layer.go); Tell Health and workouts stay in the core
 		want = slices.DeleteFunc(want, func(r string) bool {
-			// Every /health route is the module's except the core's own Tell Health (health_tell.go) and workout
-			// upload (workouts.go); the archive routes (assistantwire/health_intake.go) go with the module too.
+			// Every /health route is the module's except the core's own Tell Health (assistant/healthtell) and workout
+			// upload (assistant/workouts); the archive routes (assistantwire/health_intake.go) go with the module too.
 			_, path, _ := strings.Cut(r, " ")
 			return strings.HasPrefix(path, "/api/v1/assistant/health/") &&
 				path != "/api/v1/assistant/health/tell" && path != "/api/v1/assistant/health/workouts"
 		})
 	}
-	if !s.modules.Loaded("weekly-review") { // the weekly review's routes are its module's (internal/modules/weekly-review)
+	if _, bundled := builtinext.LookupProgram("second-opinion"); !bundled {
+		want = slices.DeleteFunc(want, func(route string) bool { return strings.Contains(route, assistantwire.SecondOpinionPath+"/") })
+	}
+	if _, bundled := builtinext.LookupProgram("weekly-review"); !bundled {
 		want = slices.DeleteFunc(want, func(r string) bool {
-			return strings.Contains(r, " /api/v1/weekly-review")
+			return strings.Contains(r, " /api/v1/weekly-review") && r != assistantwire.WeeklyReviewsRoute && r != assistantwire.WeeklyReviewRoute
 		})
 	}
-	if !s.modules.Loaded("personal-todos") {
+	if !s.moduleRuntime.Current().Kernel().Loaded("personal-todos") {
 		want = slices.DeleteFunc(want, func(r string) bool {
 			_, path, _ := strings.Cut(r, " ")
 			return strings.HasPrefix(path, modapi.PersonalTodosPath+"/")
 		})
 	}
-	if !s.modules.Loaded("task-workspace") {
+	if !s.moduleRuntime.Current().Kernel().Loaded("task-workspace") {
 		want = slices.DeleteFunc(want, func(r string) bool {
 			_, path, _ := strings.Cut(r, " ")
 			return strings.HasPrefix(path, modapi.TaskWorkspacePath+"/")
@@ -97,6 +100,28 @@ func TestBusErrorKinds(t *testing.T) {
 	}
 }
 
+// The hub's refusal of a machine another manager owns says so in its data: the read failure is then one that stays until
+// the machine changes hands, while a bare no_device (a machine the hub does not know yet) and an offline machine stay
+// transient.
+func TestBusErrorKeepsTheOtherManagerReason(t *testing.T) {
+	other := json.RawMessage(`{"reason":"` + devicewire.RefusalOtherManager + `"}`)
+	refused := busError(&rpc.Error{Code: assistantwire.CodeNoDevice, Message: "another manager's", Data: other})
+	if !errors.Is(refused, ErrNoDevice) {
+		t.Fatalf("lost its kind: %v", refused)
+	}
+	if class, key := conversationhistory.ClassifyReadFailure(fmt.Errorf("read: %w", refused)); class != conversationhistory.ReadFailurePermanent || key != devicewire.RefusalOtherManager {
+		t.Fatalf("another manager's machine: class %d key %q", class, key)
+	}
+	for _, err := range []error{
+		&rpc.Error{Code: assistantwire.CodeNoDevice, Message: "no such machine"},
+		&rpc.Error{Code: assistantwire.CodeMachineOffline, Message: "offline", Data: other},
+	} {
+		if class, _ := conversationhistory.ClassifyReadFailure(busError(err)); class != conversationhistory.ReadFailureTransient {
+			t.Fatalf("%v: class %d, want transient", err, class)
+		}
+	}
+}
+
 // The whole snapshot a new connection reports reaches the hub: it is sent once the connection counts as up, not
 // while the hello's answer is still being kept (bus.Client calls OnHello before the connection is up, and a snapshot
 // sent then was refused as offline, so the hub showed nothing of the assistant until its next change).
@@ -128,7 +153,11 @@ func TestBusSnapshotWaitsForTheConnection(t *testing.T) {
 	onHello := b.client.OnHello
 	b.client.OnHello = func(res json.RawMessage) error {
 		err := onHello(res)
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-snapshots:
+			t.Error("snapshot reached the hub before the handshake completed")
+		case <-time.After(100 * time.Millisecond):
+		}
 		return err
 	}
 	st := &memStore{}
@@ -169,6 +198,16 @@ func TestBusHubUncompressedOnTheHubsMachine(t *testing.T) {
 		b := NewBusHub(BusOptions{ID: c.id, Deploy: c.deploy, Hub: c.hub, Token: "t"})
 		if b.client.Uncompressed != c.want {
 			t.Errorf("%+v: Uncompressed %v", c, b.client.Uncompressed)
+		}
+	}
+}
+
+func TestIntegrationProjectionCapabilityInHello(t *testing.T) {
+	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:18660", Token: "test-token"})
+	params := b.client.HelloParams().(map[string]any)
+	for _, capability := range []string{assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityNavigationTabs} {
+		if !slices.Contains(params["capabilities"].([]string), capability) {
+			t.Fatalf("manager.hello does not advertise %s", capability)
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
@@ -106,6 +107,9 @@ func TestAssistantResumesAStoppedAgentOnATask(t *testing.T) {
 	if len(starts) != 1 || !maps.Equal(starts[0], map[string]any{"resume_session_id": "stop0001", "prompt": "根因清楚了，接着修", "resume_automatic": true}) {
 		t.Fatalf("session.start: %v", starts)
 	}
+	if raw := startCalls(f, true)[0]; !strings.HasPrefix(fmt.Sprint(raw["client_msg_id"]), "agent-resume:") && !strings.HasPrefix(fmt.Sprint(raw["client_msg_id"]), "asend_") || fmt.Sprint(raw["message_source"]) != "map[conversation_id:conv1 kind:conversation]" {
+		t.Fatalf("the resume's text goes through Persona's route with its source (#26538): %v", raw)
+	}
 	if sent := sentToAgent(f); len(sent) != 0 {
 		t.Fatalf("session.send: %q", sent)
 	}
@@ -170,7 +174,7 @@ func TestAssistantResumeRefusals(t *testing.T) {
 		want           []string
 	}{
 		{"no reason", "free0001", "", true, false, []string{"resume_why is required"}},
-		{"unsupervised", "free0001", "needs its context", false, false, []string{"on no open task of yours", "Give task"}},
+		{"unsupervised", "free0001", "needs its context", false, false, []string{"on no open task of yours", "Give task", `"task": {"title": "…", "done_when": ["…"]}`}},
 		{"another conversation's task", "peer0001", "needs its context", false, false, []string{"of another conversation", "not yours to resume"}},
 		{"the user's own todo", "user0001", "needs its context", false, false, []string{"user's own todo", "not yours to resume"}},
 		{"offline", "free0001", "needs its context", true, true, []string{"could not resume free0001 on box", "agent_start"}},

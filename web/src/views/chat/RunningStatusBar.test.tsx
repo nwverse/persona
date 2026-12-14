@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RunStep } from "../../lib/run-step";
-import { Icon } from "../../ui/icons";
+import { Icon, iconStroke } from "../../ui/icons";
 import { FADE_OUT_MS, LINGER_MS } from "../../ui/motion";
 import { formatBackgroundWhat, RunningStatusView, statusWords, WaitingView } from "./RunningStatusBar";
 
@@ -39,7 +39,6 @@ describe("the Agent session's state words (cindy's, #5312)", () => {
     expect(agent()).toBe("正在思考…");
     expect(agent({ kind: "thinking" })).toBe("正在思考…");
     expect(agent({ kind: "streaming" })).toBe("正在生成…");
-    expect(agent({ kind: "text" })).toBe("正在生成…");
     expect(agent(tool("Edit"))).toBe("正在编辑文件…");
     expect(agent(tool("Write"))).toBe("正在编辑文件…");
     expect(agent(tool("MultiEdit"))).toBe("正在编辑文件…");
@@ -50,6 +49,10 @@ describe("the Agent session's state words (cindy's, #5312)", () => {
     expect(agent(tool("Bash"))).toBe("Bash 运行中…");
     expect(agent(tool("mcp__github__create_issue"))).toBe("GitHub · Create issue 运行中…");
     expect(agent({ kind: "after" })).toBe("进行中");
+  });
+
+  it("says working when the latest reply is already recorded", () => {
+    expect(agent({ kind: "text" })).toBe("进行中");
   });
 
   it("takes the status line's thinking and compacting over the steps, compacting with its own mark", () => {
@@ -189,7 +192,7 @@ describe("RunningStatusView", () => {
       expect(box.textContent).toContain("后台任务 · Build release");
       expect(box.querySelector("[data-running-done]")).toBeNull();
       expect(box.querySelector(".status-done")).toBeNull();
-      expect(box.querySelector("svg")?.getAttribute("stroke-width")).toBe("1.9");
+      expect(box.querySelector("svg")?.getAttribute("stroke-width")).toBe(String(iconStroke(14))); // the library's stroke at 14 px
       expect(box.querySelector("svg")?.outerHTML).toBe(statusIcon("terminal"));
       expect(box.innerHTML).not.toContain(statusIcon("sparkles"));
       act(() => { vi.advanceTimersByTime(LINGER_MS); });

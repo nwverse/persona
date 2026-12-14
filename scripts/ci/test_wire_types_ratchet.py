@@ -134,6 +134,25 @@ class RatchetTests(unittest.TestCase):
         with self.assertRaises(w.WireTypesError):
             w.check(self.root, counter=self.counter({}))
 
+    def test_parse_baseline_rejects_bool_counts_non_objects_and_invalid_exceptions(self):
+        bad_docs = {
+            "bool-metric-count": {"metrics": {"bare-id": {"A.ID": True}}},
+            "bool-wide-count": {"metrics": {}, "wide": {"bare-id": {"A.ID": True}}},
+            "bool-exception-count": {"metrics": {}, "exceptions": {"bare-id": {"A.ID": {"count": True, "pr": "#1", "why": "x"}}}},
+            "unknown-exception-metric": {"metrics": {}, "exceptions": {"no-such-metric": {"A.ID": {"count": 1, "pr": "#1", "why": "x"}}}},
+            "non-dict-exceptions": {"metrics": {}, "exceptions": []},
+            "non-dict-exception-names": {"metrics": {}, "exceptions": {"bare-id": []}},
+            "non-dict-metric-names": {"metrics": {"bare-id": []}},
+            "non-dict-wide-names": {"metrics": {}, "wide": {"bare-id": []}},
+            "bare-hash-pr": {"metrics": {}, "exceptions": {"bare-id": {"A.ID": {"count": 1, "pr": "#", "why": "x"}}}},
+            "non-numeric-pr": {"metrics": {}, "exceptions": {"bare-id": {"A.ID": {"count": 1, "pr": "#abc", "why": "x"}}}},
+            "blank-why": {"metrics": {}, "exceptions": {"bare-id": {"A.ID": {"count": 1, "pr": "#1", "why": "   "}}}},
+            "non-string-why": {"metrics": {}, "exceptions": {"bare-id": {"A.ID": {"count": 1, "pr": "#1", "why": [1]}}}},
+        }
+        for label, doc in bad_docs.items():
+            with self.subTest(label=label), self.assertRaises(w.WireTypesError):
+                w.parse_baseline(json.dumps(doc))
+
     def test_a_missing_baseline_is_not_invented(self):
         self.assertIn("baseline missing", w.check(self.root, counter=self.counter({}))[0])
         with self.assertRaises(w.WireTypesError):
@@ -270,21 +289,34 @@ class MergeGateTests(unittest.TestCase):
         self.git("checkout", "-q", "main")
         return lines, notes
 
+    def assert_cli_verdict(self, branch, code, message):
+        command = [sys.executable, "-B", str(ROOT / "scripts/ci/merge_wire_types.py"), "--root", str(self.root)]
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        head = self.git("rev-parse", "HEAD")
+        by_sha = subprocess.run(command + ["--base", self.base, "--head", head],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(code, by_sha.returncode, by_sha.stderr)
+        self.assertIn(message, by_sha.stdout + by_sha.stderr)
+        for base_ref, head_ref in (("origin/main", "HEAD"), ("HEAD^", branch)):
+            with self.subTest(base=base_ref, head=head_ref):
+                result = subprocess.run(command + ["--base", base_ref, "--head", head_ref],
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual((by_sha.returncode, by_sha.stdout, by_sha.stderr),
+                                 (result.returncode, result.stdout, result.stderr))
+
     def test_a_new_weak_field_is_refused(self):
         self.branch("weak")
         (self.root / "server/internal/proto/a.go").write_text(
             "package proto\ntype Session struct { MachineID string; OwnerSessionID string }\n")
         self.commit("weak")
-        lines, _ = self.run_gate()
-        self.assertEqual(1, len(lines))
-        self.assertIn("Session.OwnerSessionID (new)", lines[0])
+        self.assert_cli_verdict("weak", 1, "Session.OwnerSessionID (new)")
 
     def test_a_typed_field_merges(self):
         self.branch("typed")
         (self.root / "server/internal/proto/a.go").write_text(
             "package proto\ntype SessionID string\ntype Session struct { MachineID string; Owner SessionID }\n")
         self.commit("typed")
-        self.assertEqual([], self.run_gate()[0])
+        self.assert_cli_verdict("typed", 0, "the merge adds no weak type")
 
     def test_an_exception_that_adds_room_is_refused(self):
         self.branch("exception")

@@ -103,6 +103,8 @@ async function context(browser, { width, height, theme, large, extra = {} }) {
   await ctx.addInitScript(({ theme, large, extra }) => {
     if (sessionStorage.getItem("home-terminal-seeded")) return; // a reload keeps what the page wrote
     sessionStorage.setItem("home-terminal-seeded", "1");
+    // This check reads xterm's DOM rows.
+    localStorage.setItem("persona.terminal.webgl", "0");
     localStorage.setItem("persona.token", "mock");
     localStorage.setItem("persona.language", "en");
     localStorage.setItem("persona.theme", theme);
@@ -195,7 +197,7 @@ try {
       const page = await ctx.newPage();
       await page.goto(`${base}/shell`);
       if (mode === "old") {
-        await page.getByText("Update the hub to use Terminal").waitFor();
+        await page.getByText("Update the Persona server to use Terminal").waitFor();
         assert.equal(await page.locator("[data-shell-bar], [data-shell-switcher]").count(), 0, "no computer to switch to");
         await shot(page, `${tag}-page`);
         await page.goto(`${base}/`);

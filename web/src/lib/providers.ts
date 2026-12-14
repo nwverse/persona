@@ -7,7 +7,7 @@ import { hostOf as urlHost } from "./hubs";
 import { displayNameProblem, launcherNameProblem, testableKey } from "./launcher-presets";
 import type { ScopeView } from "./provider-scope";
 import { TIER_SLOTS, type TierSource } from "./provider-tiers";
-import { EFFORTS } from "./session-actions";
+import { EFFORT_IDS } from "./session-actions";
 import { formatList, t } from "../i18n";
 
 export type ProviderAPI = "messages" | "responses" | "chat";
@@ -20,7 +20,7 @@ export type AuthMethod = "bearer" | "api_key";
 export const AUTH_AUTO_FEATURE = "launcher_auth_auto";
 
 /** Claude Code's thinking levels (proto.EffortLevels), in order. */
-export const EFFORT_LEVELS = EFFORTS.map((e) => e.id);
+export const EFFORT_LEVELS = EFFORT_IDS;
 
 /** proto.ProviderModel. */
 export interface ProviderModel extends ReportedMeta {
@@ -46,6 +46,14 @@ export interface ReportedMeta {
   no_effort?: boolean;
   image_input?: boolean;
   tool_calls?: boolean;
+}
+
+export interface ProviderModelSync {
+  state: "syncing" | "ready" | "failed";
+  /** The last complete, nonempty catalog from the gateway, even after a failed refresh. */
+  synced_at?: string;
+  /** Models still selected in current settings and absent from that catalog. */
+  unlisted_models?: string[];
 }
 
 const META_KEYS = ["max_output_tokens", "all_efforts", "no_effort", "image_input", "tool_calls"] as const;
@@ -79,6 +87,9 @@ export interface ProviderView extends ScopeView {
   key_reference?: SecretReference;
   auth?: AuthMethod;
   models?: ProviderModel[];
+  /** Full gateway catalog for the settings browser; models is the durable checked selection. */
+  catalog_models?: ProviderModel[];
+  model_sync?: ProviderModelSync;
   opus_model?: string;
   sonnet_model?: string;
   haiku_model?: string;
@@ -236,10 +247,28 @@ export const chosenAuth = (f: ProviderForm): "" | AuthMethod => (f.auth === "aut
 export const asksAuth = (f: Pick<ProviderForm, "kind" | "agent" | "api">): boolean =>
   f.kind === "api" ? f.api === "messages" : f.agent !== "codex" && f.agent !== "agy";
 
-/** The form an existing provider opens with: its models checked, the default among them even when not listed. */
+/** The form an existing provider opens with: the full gateway catalog as rows, each checked only when it is in
+ *  the durable selection (v.models); the default among them even when not listed. Older servers send no
+ *  catalog_models, so models doubles as the row universe and keeps the previous all-checked behavior. */
 export function formFromView(v: ProviderView): ProviderForm {
-  const models = (v.models ?? []).map((m) => formModel(m));
-  if (v.model && !models.some((m) => m.id === v.model)) models.unshift(formModel({ id: v.model }));
+  const selectedIds = new Set((v.models ?? []).map((m) => m.id));
+  if (v.model) selectedIds.add(v.model);
+  const universe = v.catalog_models && v.catalog_models.length > 0 ? v.catalog_models : (v.models ?? []);
+  const models: ProviderForm["models"] = [];
+  const seen = new Set<string>();
+  for (const m of universe) {
+    if (!m.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    models.push(formModel(m, selectedIds.has(m.id)));
+  }
+  // Keep selected rows the catalog omitted (hand-entered / "not listed by gateway") as checked.
+  for (const m of v.models ?? []) {
+    if (m.id && !seen.has(m.id)) {
+      seen.add(m.id);
+      models.push(formModel(m, true));
+    }
+  }
+  if (v.model && !models.some((m) => m.id === v.model)) models.unshift(formModel({ id: v.model }, true));
   return {
     ...newForm(),
     kind: v.kind ?? "launcher",

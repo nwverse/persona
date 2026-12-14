@@ -18,6 +18,38 @@ type Metadata struct {
 	// Runtime names what the child is (claude, codex, ...) for the session host's list; empty for a runner launched
 	// before it was recorded. It is not conversation state.
 	Runtime string `json:"runtime,omitempty"`
+	// LaunchFailure is set, and nothing else, when the runner could not start the child it was given (a working
+	// directory that is gone, a program that cannot run). Only the launch handshake carries it; recorded metadata never
+	// does.
+	LaunchFailure *LaunchFailure `json:"launch_failure,omitempty"`
+}
+
+// LaunchFailureCode says why a runner could not start the child it was given.
+type LaunchFailureCode string
+
+const (
+	// LaunchFailureChildStart: the child itself could not be started (its program, its working directory).
+	LaunchFailureChildStart LaunchFailureCode = "child_start"
+	// LaunchFailureRunnerSetup: the runner's own set-up for the child failed (its names, its journal, the child's pipes).
+	LaunchFailureRunnerSetup LaunchFailureCode = "runner_setup"
+)
+
+// LaunchFailureCodes are the values of LaunchFailureCode, in order.
+var LaunchFailureCodes = []LaunchFailureCode{LaunchFailureChildStart, LaunchFailureRunnerSetup}
+
+// Valid reports whether v is one of LaunchFailureCodes.
+func (v LaunchFailureCode) Valid() bool {
+	switch v {
+	case LaunchFailureChildStart, LaunchFailureRunnerSetup:
+		return true
+	}
+	return false
+}
+
+// LaunchFailure is why a runner could not start its child: a closed code callers branch on, and the system's words.
+type LaunchFailure struct {
+	Code    LaunchFailureCode `json:"code"`
+	Message string            `json:"message,omitempty"`
 }
 
 type Handshake struct {
@@ -26,6 +58,8 @@ type Handshake struct {
 	StartTime string `json:"start_time"`
 	Protocol  string `json:"protocol"`
 	LastSeq   uint64 `json:"last_seq"`
+	// NoReplay attaches as a control-only client without validating LastSeq or streaming output events.
+	NoReplay bool `json:"no_replay,omitempty"`
 }
 
 type RequestType string
@@ -94,5 +128,11 @@ type Ended struct {
 }
 
 func (m Metadata) Handshake(last uint64) Handshake {
-	return Handshake{m.Conv, m.PID, m.StartTime, m.RunnerProtocol, last}
+	return Handshake{
+		Conv:      m.Conv,
+		PID:       m.PID,
+		StartTime: m.StartTime,
+		Protocol:  m.RunnerProtocol,
+		LastSeq:   last,
+	}
 }

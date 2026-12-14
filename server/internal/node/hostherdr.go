@@ -93,6 +93,9 @@ func herdrAgentFor(launch host.Launcher, kind string) string {
 // it): "" unless they take `VAR=val cmd`, so csh, pwsh, nu, xonsh, elvish and a shell not known get the command as
 // before, without it.
 func typedHerdrAgent(launch host.Launcher, kind string, shells ...string) string {
+	if powerShellPane(shells...) {
+		return herdrAgentFor(launch, kind)
+	}
 	if !takesAssign(shells...) {
 		return ""
 	}
@@ -118,6 +121,9 @@ var assignShells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash"
 func withHerdrAgent(agent, cmd string) string {
 	if agent == "" {
 		return cmd
+	}
+	if runtime.GOOS == "windows" {
+		return localEnvironment(herdrAgentEnv, agent, cmd)
 	}
 	return herdrAgentEnv + "=" + agent + " " + cmd
 }
@@ -317,7 +323,26 @@ func (h *herdrHost) PaneProcesses(ctx context.Context, pane host.PaneRef) ([]int
 	if err != nil {
 		return nil, err
 	}
-	return t.c.PaneProcesses(ctx, t.id)
+	pids, err := t.c.PaneProcesses(ctx, t.id)
+	if err != nil {
+		return nil, err
+	}
+	return translateHerdrPIDs(t.c, pids), nil
+}
+
+// PaneForegroundProcesses returns the raw foreground process entries reported by herdr along with
+// how herdr's PID namespace relates to this node's (pidNSSame, pidNSForeign with ns, or pidNSUnknown).
+func (h *herdrHost) PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, pidNSState, string, error) {
+	t, err := h.target(ctx, pane.ID)
+	if err != nil {
+		return nil, pidNSUnknown, "", err
+	}
+	procs, err := t.c.PaneForeground(ctx, t.id)
+	if err != nil {
+		return nil, pidNSUnknown, "", herdrPaneError(err)
+	}
+	state, ns := classifyPeerPIDNS(t.c.PeerPID())
+	return procs, state, ns, nil
 }
 
 // herdrProcessName names a foreground process by argv0, else argv[0] (herdr 0.9.5+), else its process name.
@@ -398,6 +423,11 @@ func (h *herdrHost) PaneShellAtRest(ctx context.Context, pane host.PaneRef) (boo
 		}
 	}
 	if shellPID > 1 {
+		translated, ok := translateHerdrPIDChecked(t.c, shellPID)
+		if !ok {
+			return false, nil
+		}
+		shellPID = translated
 		readProcs := h.listProcs
 		if readProcs == nil {
 			readProcs = listProcs

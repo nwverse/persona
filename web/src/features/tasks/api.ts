@@ -4,6 +4,7 @@
 // reads, independent `(manager, id)` cold-read detail, and all Core write commands.
 
 import { api, apiBlob, ApiError, credentialOwner, enc } from "../../lib/api";
+import { uuid } from "../../lib/format";
 import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
 import type { Manager, ManagerList } from "../../lib/managers";
 import type { AssistantInfo } from "../../lib/types";
@@ -49,13 +50,15 @@ import {
   CAPABILITY_TASKS_CONTRACTS,
   CAPABILITY_TASKS_INBOX,
   CAPABILITY_TASKS_WRITE_ROUTES,
-  CODE_ASSISTANT_OFFLINE,
   CODE_TASK_NOT_FOUND,
-  CODE_TASKS_CONTRACTS_UNAVAILABLE,
+  CODE_TASK_SEARCH_UNAVAILABLE,
   TASK_REVISION_HEADER,
 } from "./types";
 
 import type { TaskListApiFilter } from "./cache";
+
+// Kept apart so the first screen can tell these refusals apart without loading this client.
+export { isTaskManagerOfflineError, isTasksContractsUnavailableError } from "./errors";
 
 export interface TasksListReadOptions {
   /** Target a specific manager via X-Persona-Manager; omit to follow the current scope. */
@@ -64,6 +67,8 @@ export interface TasksListReadOptions {
   filter?: TaskListApiFilter;
   limit?: number;
   cursor?: string;
+  /** The words the managers search titles and notes by (`q`); only where `tasksSearchOnHub` says they take it. */
+  search?: string;
   etag?: string;
   signal?: AbortSignal;
   owner?: string;
@@ -165,21 +170,25 @@ export function isTaskNotFoundError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404 && err.code === CODE_TASK_NOT_FOUND;
 }
 
-/** Whether the error indicates Task Kernel / Core Task routes are turned off or unsupported on the target Manager. */
-export function isTasksContractsUnavailableError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 409 && err.code === CODE_TASKS_CONTRACTS_UNAVAILABLE;
+/** Whether the hub refused a search a manager it would ask cannot serve (#25604): search the loaded rows instead. */
+export function isTaskSearchUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409 && err.code === CODE_TASK_SEARCH_UNAVAILABLE;
 }
 
-/** Whether the error indicates the owning Manager is currently offline. */
-export function isTaskManagerOfflineError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 503 && err.code === CODE_ASSISTANT_OFFLINE;
-}
-
-function newOpId(prefix = "task"): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `${prefix}-${crypto.randomUUID()}`;
+/**
+ * Whether the Tasks list is searched on the managers (#25604, `tasks_search_v1`): the roster entry of the manager
+ * read, or of every online manager for a merged read. Never from the hello alone, which an older hub may fill from a
+ * newer default manager; without it the page searches the rows it has loaded.
+ */
+export function tasksSearchOnHub({ roster, targetManager }: { roster?: ManagerList | null; targetManager?: string }): boolean {
+  if (!roster) return false;
+  const target = targetManager?.trim();
+  if (target) {
+    const entry = roster.managers.find((m) => m.id === target);
+    return entry?.online === true && entry.tasks_search_v1 === true;
   }
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const online = roster.managers.filter((m) => m.online);
+  return online.length > 0 && online.every((m) => m.tasks_search_v1 === true);
 }
 
 // ── Thin flat list & revision reads (never requests `board`) ─────────────────
@@ -189,6 +198,7 @@ export async function listTasks(opts: TasksListReadOptions = {}): Promise<TasksL
   if (opts.filter) query.filter = opts.filter;
   if (opts.limit !== undefined) query.limit = String(opts.limit);
   if (opts.cursor) query.cursor = opts.cursor;
+  if (opts.search?.trim()) query.q = opts.search.trim();
   const headers: Record<string, string> = { ...(managerHeaders(opts.manager) ?? {}) };
   if (opts.etag) headers["If-None-Match"] = opts.etag;
 
@@ -312,7 +322,8 @@ export function readTaskImageBlob(
 
 // ── Core Task write operations ───────────────────────────────────────────────
 
-export async function createTask(input: TaskCreateInput, manager?: string, opId = newOpId("create")): Promise<TaskWriteReply> {
+// The hub keeps a receipt for a create or an answer under its X-Persona-Op-Id and takes only a bare UUID there.
+export async function createTask(input: TaskCreateInput, manager?: string, opId = uuid()): Promise<TaskWriteReply> {
   const headers: Record<string, string> = { ...(managerHeaders(manager) ?? {}), "X-Persona-Op-Id": opId };
   return api<TaskWriteReply>("/tasks", {
     method: "POST",
@@ -371,7 +382,7 @@ export async function answerTaskAsk(
   askId: string,
   input: TaskAskAnswerInput,
   manager?: string,
-  opId = newOpId("ask"),
+  opId = uuid(),
 ): Promise<TaskAskAnswered> {
   const headers: Record<string, string> = { ...(managerHeaders(manager) ?? {}), "X-Persona-Op-Id": opId };
   return api<TaskAskAnswered>(`/tasks/${enc(id)}/asks/${enc(askId)}/answer`, {

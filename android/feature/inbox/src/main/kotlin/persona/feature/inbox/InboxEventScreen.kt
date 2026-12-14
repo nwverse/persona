@@ -35,6 +35,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import persona.core.moduleapi.SecondaryAction.InboxHandOff
+import persona.core.moduleapi.SecondaryAction.InboxStatus
+import persona.core.moduleapi.SecondaryPlacementRegion
+import persona.core.moduleapi.rememberSecondaryPlacement
 import persona.core.contracts.InboxSuggestion
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
@@ -42,7 +46,9 @@ import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.inbox.InboxFollowTarget
 import persona.core.domain.inbox.InboxTier
+import persona.core.domain.inbox.canCreateInboxPersonalTodo
 import persona.core.domain.inbox.canGovernInboxTaskLinks
+import persona.core.domain.inbox.supportsInboxPersonalTodos
 import persona.core.domain.inbox.supportsTasksInbox
 import persona.core.domain.inbox.terminalThreadState
 import persona.core.navigation.AppTab
@@ -146,6 +152,16 @@ fun InboxEventScreen(
     val canGovernTaskLinks = remember(tasksInboxAvailable, viewerRole) {
         canGovernInboxTaskLinks(tasksInboxAvailable = tasksInboxAvailable, viewerRole = viewerRole)
     }
+    val personalTodosAvailable = remember(hubFeatures, managerRoster, record?.manager) {
+        supportsInboxPersonalTodos(hubFeatures, managerRoster, record?.manager)
+    }
+    val canAddPersonalTodo = remember(personalTodosAvailable, viewerRole, effectiveDone) {
+        canCreateInboxPersonalTodo(
+            personalTodosAvailable = personalTodosAvailable,
+            viewerRole = viewerRole,
+            isDone = effectiveDone,
+        )
+    }
     val processingAction: (@Composable () -> Unit)? = record?.let { current ->
         inboxProcessingSession(current)?.let { session ->
             {
@@ -181,6 +197,25 @@ fun InboxEventScreen(
             ChainTarget.Inline, ChainTarget.None -> Unit
         }
     }
+    val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.InboxDetail)
+    var revealHandOff by rememberSaveable(route.itemId) { mutableStateOf(false) }
+    val canHandOff = handOff != null && (!effectiveDone || listedRecord == null)
+    val handOffShown = placement.pinned(InboxHandOff) || placement.more(InboxHandOff) && revealHandOff
+    val detailActions = placement.order(listOf(InboxStatus, InboxHandOff))
+    val statusLabel = stringResource(if (effectiveDone) R.string.inbox_move_back else R.string.inbox_done)
+    val handOffLabel = stringResource(R.string.inbox_hand_to_ai)
+    val changeStatus: () -> Unit = {
+        if (record != null) {
+            markingDone = true
+            val capturedRouteId = route.itemId
+            scope.launch {
+                try { repository.setDone(record.item.id, !effectiveDone); if (currentItemId == capturedRouteId) setError(null); navigator.back() }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { if (currentItemId == capturedRouteId && feedback?.failure(e, operation = true) != true) setError(res.getString(R.string.inbox_failed_retry)) }
+                finally { markingDone = false }
+            }
+        }
+    }
     JListPage(
         title = record?.item?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.inbox_item),
         onBack = navigator::back, largeTitle = false, refreshing = refreshing,
@@ -195,25 +230,33 @@ fun InboxEventScreen(
             }
         },
         actions = {
-            if (record != null) JIconButton(PhIcons.CheckCircle, stringResource(if (effectiveDone) R.string.inbox_move_back else R.string.inbox_done),
-                enabled = !markingDone, onClick = {
-                    markingDone = true
-                    val capturedRouteId = route.itemId
-                    scope.launch {
-                        try { repository.setDone(record.item.id, !effectiveDone); if (currentItemId == capturedRouteId) setError(null); navigator.back() }
-                        catch (e: CancellationException) { throw e }
-                        catch (e: Exception) { if (currentItemId == capturedRouteId && feedback?.failure(e, operation = true) != true) setError(res.getString(R.string.inbox_failed_retry)) }
-                        finally { markingDone = false }
-                    }
-                })
-            if (record != null) InboxSameMatterMenu(repository, record, onLinked = { lineageRevision++ }, externalSources = externalSources)
+            if (record != null && placement.pinned(InboxStatus)) {
+                JIconButton(PersonaIcons.success, statusLabel, changeStatus, enabled = !markingDone)
+            }
+            InboxDetailMore(detailActions.filter(placement::more).mapNotNull { action ->
+                when (action) {
+                    InboxStatus -> record?.let { JAction(statusLabel, PersonaIcons.success, enabled = !markingDone, onClick = changeStatus) }
+                    InboxHandOff -> if (canHandOff) JAction(handOffLabel, PersonaIcons.agentChat, checked = revealHandOff) {
+                        revealHandOff = !revealHandOff
+                    } else null
+                    else -> null
+                }
+            })
+            if (record != null) InboxSameMatterMenu(
+                repository = repository,
+                record = record,
+                onLinked = { lineageRevision++ },
+                externalSources = externalSources,
+                onFolderMoved = { if (listedRecord == null) lookupAttempt++ },
+            )
         },
         bottomBar = if (record == null || handOff == null) null else ({
             InboxHandOffBar(
                 repository = repository,
                 model = handOff,
                 // A completed item opened from history can still be handed off; live Done rows stay read-only.
-                enabled = !effectiveDone || listedRecord == null,
+                enabled = canHandOff,
+                offerHandOff = handOffShown,
                 onDraftReply = if (draftComposer != null) ({ setError(null); drafting = true }) else null,
                 onOpen = { destination -> setError(null); openHandOff(destination) },
             )
@@ -241,6 +284,9 @@ fun InboxEventScreen(
                     else Spacer(Modifier.weight(1f))
                     threadState?.let { JTag(stringResource(inboxThreadStateLabelRes(it))) }
                     JTextButton(stringResource(R.string.inbox_event_view_source), { navigator.navigate(pages.open(record)) }, icon = PhIcons.ArrowSquareOut)
+                }
+                record.item.folder?.takeIf { it.isNotEmpty() }?.let { folderPath ->
+                    InboxRowFolderBadge(folderPath)
                 }
             }
         }
@@ -298,7 +344,11 @@ fun InboxEventScreen(
                 }
             }
         }
-        if (record.event.linkedTasks.isNotEmpty()) {
+        val showTaskWorkflowSection = record.event.linkedTasks.isNotEmpty() ||
+            record.event.linkedPersonalTodos.isNotEmpty() ||
+            canGovernTaskLinks ||
+            canAddPersonalTodo
+        if (showTaskWorkflowSection) {
             item("event-task-links") {
                 val capturedRouteId = route.itemId
                 InboxTaskLinksSection(
@@ -311,6 +361,8 @@ fun InboxEventScreen(
                     onMutated = { if (listedRecord == null) lookupAttempt++ },
                     isRouteActive = { currentItemId == capturedRouteId },
                     modifier = Modifier.padding(bottom = Tokens.Space.s),
+                    canAddPersonalTodo = canAddPersonalTodo,
+                    personalTodosAvailable = personalTodosAvailable,
                 )
             }
         }
@@ -437,7 +489,7 @@ private fun AdaptiveEventStateLine(
                                 tint = palette.caution)
                             tone == InlineTone.Failed -> JIcon(PhIcons.WarningCircle, null, size = Tokens.Space.Standard.l,
                                 tint = palette.danger.dot)
-                            tone == InlineTone.Done -> JIcon(PhIcons.CheckCircle, null, size = Tokens.Space.Standard.l,
+                            tone == InlineTone.Done -> JIcon(PersonaIcons.success, null, size = Tokens.Space.Standard.l,
                                 tint = palette.positive)
                         }
                         Text(text, Modifier.weight(1f), style = textStyle, color = ink)

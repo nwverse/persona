@@ -38,7 +38,7 @@ func (s *Service) todoAcceptRoute() {
 		}
 		ctx := withOwnerDecisionAnswer(r.Context())
 		if ownerFindingDropRequest(r) {
-			ctx = withOwnerFindingDrop(ctx)
+			ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
 		}
 		if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
 			ctx = withoutCompositeOneShot(ctx)
@@ -108,6 +108,9 @@ func (s *Service) todoAcceptRoute() {
 		if errors.Is(err, errDecisionOption) {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
+		} else if errors.As(err, new(answerRecorded)) { // a blocked round takes only its recorded answer (#25534)
+			writeTypedNothing(w, http.StatusConflict, "answer_recorded", err)
+			return
 		}
 		if errors.Is(err, db.ErrTodoDeliveryChanged) || errors.Is(err, db.ErrTodoRepositoryRevision) {
 			s.logf("task %s: acceptance delivery guard: %v", r.PathValue("id"), err)
@@ -124,6 +127,14 @@ func (s *Service) todoAcceptRoute() {
 		if errors.Is(err, db.ErrTodoStateConflict) {
 			s.logf("task %s: acceptance round guard: %v", r.PathValue("id"), err)
 			writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_accept_round_changed", i18n.Err("assistant-reports.accept_round_changed"))
+			return
+		}
+		if errors.Is(err, errAcceptDeliveryHost) {
+			writeTypedNothing(w, http.StatusUnprocessableEntity, "accept_not_taken", err)
+			return
+		}
+		if errors.Is(err, errAcceptDeliveryQuery) {
+			writeTypedNothing(w, http.StatusServiceUnavailable, "accept_not_taken", err)
 			return
 		}
 		if errors.Is(err, errAcceptStore) { // nothing accepted: the button works again once the store answers
@@ -151,7 +162,7 @@ func (s *Service) todoAcceptRoute() {
 			// (apierr.Call): on this route the apps already installed (iOS, Android, older web pages) read any 409 as
 			// "this round is over" and lock the button, though nothing reached the agent. 423 Locked (the terminal is
 			// held by the dialog) is a failure to every one of them, which shows the hub's sentence and keeps the button.
-			writeNodeRefusal(w, err)
+			writeNodeRefusal(w, http.StatusLocked, err)
 			return
 		}
 		if err != nil { // another delivery failure: nothing typed or taken, the button works again
@@ -171,17 +182,20 @@ func (s *Service) todoAcceptRoute() {
 			return
 		}
 		s.recordSecondOpinionDecisionOutcome(ctx, r.PathValue("id"), secondopinionadapt.ClassifyDecisionAcceptAction(in.Option, in.Response, preRec, in.Answers != nil), preHash)
-		reply := acceptRouteReply{OK: true}
+		reply := acceptRouteReply{OK: true, StillRunning: result.stillRunning.stillRunning()}
 		if result.delivery == "blocked" && result.undelivered != nil {
 			body := apierr.CallStatusBody(w, http.StatusLocked, result.undelivered)
-			body["recorded"] = true
-			body["delivered"] = "pending"
+			body["recorded"], body["delivered"] = true, "none" // nothing typed; the answer kept (#25289)
 			apierr.WriteBody(w, http.StatusLocked, body)
 			return
 		}
 		if result.delivery == "pending" {
 			reply.Delivered = "pending"
-			apierr.WriteBody(w, http.StatusAccepted, map[string]any{"ok": true, "delivered": "pending"})
+			body := map[string]any{"ok": true, "delivered": "pending"}
+			if reply.StillRunning != nil {
+				body["still_running"] = reply.StillRunning
+			}
+			apierr.WriteBody(w, http.StatusAccepted, body)
 			return
 		}
 		if result.undelivered != nil {
@@ -246,9 +260,10 @@ func decisionNotDeliveredReason(err error, l i18n.Lang) string {
 // acceptRouteReply is the accept route's answer to a decision taken. Delivered "none": it was recorded and handed to the
 // task's supervisor because no Agent could take it now, Reason saying why.
 type acceptRouteReply struct {
-	OK        bool   `json:"ok"`
-	Delivered string `json:"delivered,omitempty"` // pending: recorded, Agent delivery not confirmed
-	Reason    string `json:"reason,omitempty"`
+	OK           bool                            `json:"ok"`
+	Delivered    string                          `json:"delivered,omitempty"` // pending: recorded, Agent delivery not confirmed
+	Reason       string                          `json:"reason,omitempty"`
+	StillRunning *assistantwire.TodoStillRunning `json:"still_running,omitempty"` // what its Agent still runs (#25811)
 }
 
 const timeKeyLayout = time.RFC3339Nano

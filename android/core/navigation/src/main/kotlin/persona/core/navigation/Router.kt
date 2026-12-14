@@ -63,7 +63,7 @@ class Router(
         NewTodoRoute -> ResolvedRoute(AppTab.Agents, key)
         is CompareRunsRoute -> key.takeIf { it.groupId.isNotBlank() }?.let { ResolvedRoute(AppTab.Agents, it) }
         ConnectionSettingsRoute -> resolve(SettingsPageRoute(SettingsPage.Diagnostics))
-        PairingRoute, SavedPromptsRoute, is SettingsPageRoute -> ResolvedRoute(AppTab.Persona, key)
+        PairingRoute, SavedPromptsRoute, AssistantRepositoriesRoute, AssistantSkillsRoute, is SettingsPageRoute -> ResolvedRoute(AppTab.Persona, key)
         is ExtensionUiRoute -> key.takeIf { it.extensionId.isNotBlank() && it.uiId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is ExtensionRoute -> key.takeIf { it.extensionId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is InboxItemRoute -> key.takeIf { it.itemId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
@@ -169,15 +169,24 @@ class Router(
 
     /** Additional destinations accepted from a route-table link without changing RouteInput.Internal's old contract. */
     private fun resolveLinkedScreen(key: NavKey): ResolvedRoute? = when (key) {
+        OverviewRoute, WorkspaceBoardRoute, SidebarScheduleRoute, StarredMessagesRoute -> ResolvedRoute(AppTab.Persona, key)
         TodosRoute -> ResolvedRoute(AppTab.Agents, key)
         is TodoDetailRoute -> key.takeIf { it.todoId.isNotBlank() }?.let { ResolvedRoute(AppTab.Agents, it) }
+        CoreTasksRoute -> ResolvedRoute(AppTab.Persona, key)
+        is CoreTaskDetailRoute -> key.takeIf { it.manager.isNotBlank() && it.taskId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
+        PersonalTodosRoute -> ResolvedRoute(AppTab.Persona, key)
+        is PersonalTodoDetailRoute -> key.takeIf { it.manager.isNotBlank() && it.todoId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is CompareRunsRoute -> key.takeIf { it.groupId.isNotBlank() }?.let { ResolvedRoute(AppTab.Agents, it) }
+        is SpaceRoute -> key.takeIf { it.spaceId.isNotBlank() && '/' in it.spaceId }?.let { ResolvedRoute(AppTab.Agents, it) }
         MachinesRoute -> ResolvedRoute(AppTab.Persona, key)
         is MachineDetailRoute -> key.takeIf { it.machineId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
+        TerminalPanesRoute -> ResolvedRoute(AppTab.Agents, key)
+        is HomeTerminalRoute -> ResolvedRoute(AppTab.Agents, key)
         is TerminalRoute -> key.takeIf { it.machineId.isNotBlank() && it.sessionId.isNotBlank() }?.let { ResolvedRoute(AppTab.Agents, it) }
         is ModelPurposeRoute -> key.takeIf { it.purposeId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is ChannelRoute -> key.takeIf { it.channelId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is ConnectorRoute -> key.takeIf { it.connectorId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
+        is CapabilityDetailRoute -> key.takeIf { it.kind.isNotBlank() && it.id.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is ManagerRoute -> key.takeIf { it.managerId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         else -> resolve(key)
     }
@@ -258,8 +267,8 @@ fun restoreSecondaryParents(stack: MutableList<NavKey>) {
     while (index < stack.size) {
         val key = stack[index]
         val parent = when (key) {
-            PairingRoute, ConnectionSettingsRoute, SavedPromptsRoute, is SettingsPageRoute, is ExtensionRoute,
-            is ModelProviderRoute, is ChannelRoute, is ManagerRoute, is ConnectorRoute,
+            PairingRoute, ConnectionSettingsRoute, SavedPromptsRoute, AssistantRepositoriesRoute, AssistantSkillsRoute, is SettingsPageRoute, is ExtensionRoute,
+            is ModelProviderRoute, is ChannelRoute, is ManagerRoute, is ConnectorRoute, is CapabilityDetailRoute,
             ExtensionMarketRoute, ExtensionMarketsRoute, is ExtensionCatalogRoute -> SettingsRoute.takeUnless { hasSettings }
             // An extension page keeps the Assistant, Inbox or Settings stack it was opened from.
             is ExtensionUiRoute -> null

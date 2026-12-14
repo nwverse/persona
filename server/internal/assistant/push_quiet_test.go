@@ -56,9 +56,7 @@ func (e *routeEnv) announced(id string) bool {
 // so a failure names the step.
 func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = 2 * time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	step := func(name string, f func(t *testing.T)) bool {
 		return t.Run(name, func(st *testing.T) {
@@ -136,7 +134,7 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 	})
 	// The supervisor may still escalate what is the owner's alone.
 	step("escalated", func(t *testing.T) {
-		if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "要推远端",
+		if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "要推远端",
 			"why_owner": "irreversible"}); err != nil {
 			t.Fatal(err)
 		}
@@ -151,9 +149,7 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 // and long after, even with its supervisor busy, without an owner notification.
 func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = 2 * time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
@@ -187,9 +183,7 @@ func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 // elapsed time, with internal reminders and no owner push.
 func TestQuietQuestionHasNoAbsoluteDeadline(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = 2 * time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	e.raise(askQuestion("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
@@ -246,9 +240,7 @@ func TestQuietOwnerOnlyNeedsYouReleaseStopsAtTheLastRung(t *testing.T) {
 // A parked card stays with its supervisor when the switch goes off: no timeout hands it to the owner either way.
 func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, time.Minute)
 	on := true
 	e.s.setQuietForTest(&on)
 	t.Cleanup(func() { e.s.setQuietForTest(nil) })
@@ -278,9 +270,7 @@ func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 // leader, not to the owner; and nothing goes to the owner's held list either (a P1 would push with the switch off).
 func TestQuietOffPermissionCardGoesBackToItsSupervisor(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = 2 * time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, false)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
@@ -329,7 +319,7 @@ func TestEscalateLevelByWhyOwner(t *testing.T) {
 			cards := e.feishuCards()
 			e.raise(askPermission("ix1", "worker-1"))
 			e.noticeWith("lead1", "interaction_id=ix1")
-			args := map[string]any{"todo_id": e.todo.ID, "reason": "要推到远端分支"}
+			args := map[string]any{"todo_id": e.todo.ID, "reason": "要推到远端分支", "recommend": "Proceed", "prior_decision": "none", "new_context": "new case"}
 			for k, v := range tc.args {
 				args[k] = v
 			}
@@ -365,7 +355,7 @@ func TestEscalateRejectsAnUnknownWhyOwner(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "x",
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x",
 		"why_owner": "urgent"}); err == nil || !strings.Contains(err.Error(), "why_owner") {
 		t.Fatalf("err %v", err)
 	}
@@ -454,7 +444,7 @@ func TestHeldEscalationIsNotReEscalatable(t *testing.T) {
 	pushQuietFor(t, e.s, true)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
-	res, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "x",
+	res, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x",
 		"why_owner": "priority"})
 	if err != nil || !strings.Contains(res, "without a push") {
 		t.Fatalf("first escalation: %s %v", res, err)
@@ -491,7 +481,7 @@ func TestHeldEscalationIsNotReEscalatable(t *testing.T) {
 	// An urgent P0 escalation stamps P0 on the Interaction as well.
 	e.raise(askPermission("ix2", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix2")
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "urgent", "p0": true}); err != nil {
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "urgent", "p0": true}); err != nil {
 		t.Fatalf("P0 escalation: %v", err)
 	}
 	waitFor(t, "P0 interaction shown", func() bool {

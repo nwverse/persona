@@ -49,14 +49,18 @@ const besideChat = (el: HTMLElement) => Boolean(el.parentElement) && getComputed
 const chatBeside = (el: HTMLElement) => el.parentElement?.querySelector<HTMLElement>(":scope > [data-chat-pane]") ?? null;
 
 /** The overview beside the chat (ui/use-panel-motion.ts): it opens and closes with the side panels' motion, so ChatView
- *  keeps it mounted from its first opening on and says whether it is `open`. */
-export function SessionOverview({ open = true, ...props }: OverviewProps & { open?: boolean }) {
-  const presence = usePanelMotion(open ? true : null, { enabled: !props.hidden, side: "right", push: true, page: chatBeside, float: floatOverview, when: besideChat });
+ *  keeps it mounted from its first opening on and says whether it is `open`. `inPanel`: the right-hand workspace's
+ *  Overview tab (#30419, D3), filling the side panel's place for it, which moves with the panel. */
+export function SessionOverview({ open = true, inPanel, ...props }: OverviewProps & { open?: boolean; inPanel?: boolean }) {
+  const presence = usePanelMotion(open && !inPanel ? true : null, { enabled: !props.hidden, side: "right", push: true, page: chatBeside, float: floatOverview, when: besideChat });
+  if (inPanel) return <OverviewBody {...props} inPanel panelRef={noRef} floating={false} leaving={false} />;
   if (!presence.shown) return null;
   return <OverviewBody {...props} panelRef={presence.ref} floating={presence.floating} leaving={presence.leaving} />;
 }
 
-function OverviewBody({ id, session, machineName, items, tasks, children, onJumpToCall, focusSubagents, hidden, panelRef, floating, leaving }: OverviewProps & { panelRef: (el: HTMLElement | null) => void; floating: boolean; leaving: boolean }) {
+const noRef = () => {};
+
+function OverviewBody({ id, session, machineName, items, tasks, children, onJumpToCall, focusSubagents, hidden, inPanel, panelRef, floating, leaving }: OverviewProps & { inPanel?: boolean; panelRef: (el: HTMLElement | null) => void; floating: boolean; leaving: boolean }) {
   const [infoOpen, setInfoOpen] = useState(false);
   const subagentsSection = useRef<HTMLElement>(null);
   const finished = useMemo(() => finishedBackgroundTasks(items, tasks), [items, tasks]);
@@ -89,9 +93,10 @@ function OverviewBody({ id, session, machineName, items, tasks, children, onJump
   };
 
   return (
-    <aside ref={panelRef} id={id} data-session-overview data-floating={floating || undefined} inert={leaving || undefined} aria-labelledby={`${id}-title`} hidden={hidden}
+    <aside ref={panelRef} id={id} data-session-overview data-in-panel={inPanel || undefined} data-floating={floating || undefined} inert={leaving || undefined} aria-labelledby={`${id}-title`} hidden={hidden}
       className="session-overview flex min-h-0 shrink-0 flex-col bg-surface">
-      <h2 id={`${id}-title`} className="shrink-0 border-b border-line px-3 py-2.5 text-sm font-semibold text-ink">{t("chat-chatview.session_overview")}</h2>
+      {/* in the workspace's tab, the tab names it */}
+      <h2 id={`${id}-title`} className={inPanel ? "sr-only" : "shrink-0 border-b border-line px-3 py-2.5 text-sm font-semibold text-ink"}>{t("chat-chatview.session_overview")}</h2>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3">
         <Environment session={session} machineName={machineName} onInfo={() => setInfoOpen(true)} />
         <OverviewContext session={session} />
@@ -176,15 +181,24 @@ function SwarmRoster({ mid, sid }: { mid: string; sid: string }) {
 }
 
 function Environment({ session, machineName, onInfo }: Pick<OverviewProps, "session" | "machineName"> & { onInfo: () => void }) {
-  const worktree = Boolean(session.worktree && session.repo_root && session.worktree !== session.repo_root);
-  const worktreePath = worktree && (session.worktree !== session.cwd || !session.branch);
+  // The environment card follows the agent's current directory after a `cd` into a worktree (#26986); the start
+  // worktree fields still drive the sidebar grouping elsewhere.
+  const currentCwd = session.current_cwd || session.cwd;
+  const hasCurrentPlace = Boolean(session.current_worktree || session.current_cwd);
+  // An explicit current_branch wins; absent with a current place means detached there (do not show the start branch).
+  const currentBranch = session.current_branch !== undefined
+    ? session.current_branch
+    : hasCurrentPlace ? "" : session.branch;
+  const currentWorktree = session.current_worktree || session.worktree;
+  const worktree = Boolean(currentWorktree && session.repo_root && currentWorktree !== session.repo_root);
+  const worktreePath = worktree && (currentWorktree !== currentCwd || !currentBranch);
   const rows: { label: string; icon: IconName; value: string | undefined; badge?: string }[] = [
     { label: t("chat-sessioninfo.machine"), icon: "monitor", value: machineName },
-    { label: t("chat-sessiondialogs.folder"), icon: "folder", value: shortPath(session.cwd) },
-    { label: t("chat-sessioninfo.branch"), icon: "git", value: session.branch, badge: worktree && !worktreePath ? t("chat-sessionoverview.worktree") : undefined },
+    { label: t("chat-sessiondialogs.folder"), icon: "folder", value: shortPath(currentCwd) },
+    { label: t("chat-sessioninfo.branch"), icon: "git", value: currentBranch, badge: worktree && !worktreePath ? t("chat-sessionoverview.worktree") : undefined },
   ];
   if (worktreePath) {
-    rows.push({ label: t("chat-sessionoverview.worktree"), icon: "folder", value: shortPath(session.worktree) });
+    rows.push({ label: t("chat-sessionoverview.worktree"), icon: "folder", value: shortPath(currentWorktree) });
   }
   return (
     <section className="py-3">

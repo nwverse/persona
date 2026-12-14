@@ -32,7 +32,8 @@ import (
 //     notes come the filed project's name and goal, which change rarely; the project's one-line status, which a
 //     summary rewrite changes, goes into the per-message context instead (context.go), so it never restarts a leader.
 //     A change reaches the policy only on a send that finds the leader idle (notesInEffect, #11392): the node refuses
-//     to restart a process at work, and the owner's message was lost with that refusal.
+//     to restart a process at work, and the owner's message was lost with that refusal. A switch's preparation is
+//     such a send for its new segment (advanceLogicalSwitch, #31715).
 //   - a new Agent started for the direction (a task the leader supervises, an agent_start from the leader, or an
 //     Agent working in the direction's project): a block beside the project background before its first prompt.
 
@@ -331,7 +332,7 @@ func (s *Service) leaderPolicy(ctx context.Context, id, policy string, idle bool
 	return policy, nil
 }
 
-// directionRolesChanged moves a proven supplement baseline onto a direction record before leader membership changes.
+// directionRolesChanged moves a proven supplement baseline onto a direction record after leader membership commits.
 // A pre-upgrade process with no recorded baseline stays unknown: assuming its old side/leader role would invent a
 // compact fingerprint it never received, so its working sends correctly retain the complete legacy policy instead.
 func (s *Service) directionRolesChanged(ctx context.Context, before, after []string) {
@@ -372,7 +373,6 @@ func (s *Service) directionRolesChanged(ctx context.Context, before, after []str
 				if transition.ended {
 					d.EndedAt = &now
 				}
-				b.m[id] = d
 			} else if d.Outside == nil && d.MachineID == "" && machine != "" {
 				d.MachineID, changed = machine, true
 			}
@@ -382,6 +382,7 @@ func (s *Service) directionRolesChanged(ctx context.Context, before, after []str
 					key := supervisionRoleKey(machine, id)
 					if held, ok := validSupervisionRole(s.supRoles.m[key]); ok && held == transition.role {
 						d.RoleInEffect = supervisionRoleWord(held)
+						b.m[id] = d
 						delete(s.supRoles.m, key)
 						err := s.saveSupervisionRolesLocked(ctx)
 						s.supRoles.dirty = err != nil

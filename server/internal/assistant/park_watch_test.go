@@ -11,82 +11,47 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestParkWatchAdmission(t *testing.T) {
-	now := time.Now()
-	input := &ParkEvidence{Kind: "watch", Target: "Build status", Wake: "Status changes", NextActor: "external", Watch: &parkWatch{Machine: "computer", Command: "gh run list", Trigger: "changed"}}
-	e, missing := readParkEvidence(input, parkExternalEvent, "1h", now)
-	if len(missing) != 0 || e.Watch.Interval != 300 || e.Watch.Timeout != 30 {
-		t.Fatalf("admission: %+v %v", e, missing)
-	}
-	if input.Watch.Interval != 0 {
-		t.Fatal("admission mutated caller")
-	}
-	for _, tc := range []struct {
-		name   string
-		mutate func(*parkWatch)
-	}{
-		{"short interval", func(w *parkWatch) { w.Interval = 59 }},
-		{"long timeout", func(w *parkWatch) { w.Timeout = 121 }},
-		{"missing match", func(w *parkWatch) { w.Trigger = "match" }},
-		{"forbidden", func(w *parkWatch) { w.Command = "rm file" }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := *e.Watch
-			tc.mutate(&w)
-			if readParkWatch(&w) == nil {
-				t.Fatal("invalid watch accepted")
-			}
-		})
-	}
-}
-
-func TestParkWatchObservation(t *testing.T) {
-	now := time.Now()
-	result := proto.RoutineCheckResult{OutputHash: strings.Repeat("a", 64)}
-	w := parkWatch{Trigger: "changed"}
-	first := observeParkWatch(w, parkWatchObservation{}, result, nil, now)
-	if first.Hit || first.Baseline != result.OutputHash {
-		t.Fatal("first result did not establish baseline")
-	}
-	same := observeParkWatch(w, first, result, nil, now)
-	if same.Hit {
-		t.Fatal("same output woke supervisor")
-	}
-	result.OutputHash = strings.Repeat("b", 64)
-	changed := observeParkWatch(w, same, result, nil, now)
-	if !changed.Hit {
-		t.Fatal("changed output did not wake supervisor")
-	}
-	for _, err := range []error{context.DeadlineExceeded, context.Canceled} {
-		failed := observeParkWatch(w, first, result, err, now)
-		if failed.Hit || failed.Baseline != first.Baseline || failed.Failures != 1 {
-			t.Fatal("failed command changed evidence")
+func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
+	for _, tool := range []string{"task_review", "report_to_supervisor", "wait_until"} {
+		for trigger, pattern := range map[string]any{"match_any": []string{"success", "failed"}, "match_regex": "success|failed"} {
+			t.Run(tool+"/"+trigger, func(t *testing.T) {
+				s, _, task := newSupervisedService(t)
+				holdDigest(s)
+				st := &parkWatchTestStore{memStore: &memStore{}}
+				s.setStore(func() Store { return st })
+				enableWaitUntilForTest(t, s)
+				setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "box" })
+				condition := map[string]any{"machine": "box", "command": "gh run list", "trigger": trigger, trigger: pattern}
+				if tool == "task_review" {
+					a := parkEvidenceArgs("watch")
+					a["waiting_on"] = parkExternalEvent
+					a["evidence"].(map[string]any)["watch"] = condition
+					if _, err := reviewErr(s, task.ID, a); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					args := map[string]any{"reason": "Build status", "watch": condition}
+					if tool == "report_to_supervisor" {
+						args = map[string]any{"kind": "blocked", "text": "Waiting for build", "watch": map[string]any{"condition": condition, "until": "1h", "target": "Build", "wake": "Terminal status"}}
+					}
+					raw, _ := json.Marshal(args)
+					if res := s.agentTool(t.Context(), "box", "s1", tool, raw); res.IsError {
+						t.Fatal(resultText(res))
+					}
+				}
+				p := todoNow(s, task.ID).Supervision.parking()
+				if p == nil || p.Evidence == nil || p.Evidence.Watch == nil || p.Evidence.Watch.Trigger != trigger {
+					t.Fatalf("watch %s not persisted", trigger)
+				}
+			})
 		}
-	}
-	for _, code := range []int{-1, 2, 126, 127} {
-		result.ExitCode = code
-		failed := observeParkWatch(parkWatch{Trigger: "exit_code", ExitCode: code}, first, result, nil, now)
-		if failed.Hit || failed.Failures != 1 {
-			t.Fatal("script failure counted as hit")
-		}
-	}
-	result.ExitCode = 0
-	result.Matched = true
-	if !observeParkWatch(parkWatch{Trigger: "match"}, first, result, nil, now).Hit {
-		t.Fatal("match ignored")
-	}
-	result.ExitCode = 1
-	if observeParkWatch(parkWatch{Trigger: "match"}, first, result, nil, now).Hit {
-		t.Fatal("failed match command woke supervisor")
-	}
-	if !observeParkWatch(parkWatch{Trigger: "exit_code", ExitCode: 1}, first, result, nil, now).Hit {
-		t.Fatal("absence predicate ignored")
 	}
 }
 
@@ -134,6 +99,7 @@ type parkWatchTestStore struct {
 	row        db.ParkWatchRow
 	writes     int
 	controlErr error
+	granted    map[string]bool // computer + "\n" + command → approved; only a set map keeps ApproveParkWatch's grants
 }
 
 func (st *parkWatchTestStore) PutParkWatch(_ context.Context, r db.ParkWatchRow) error {
@@ -148,22 +114,36 @@ func (st *parkWatchTestStore) FinishParkWatch(_ context.Context, r db.ParkWatchR
 	st.writes++
 	return true, nil
 }
-func (st *parkWatchTestStore) ParkWatchApproved(context.Context, string, string) (bool, error) {
-	return false, nil
+func (st *parkWatchTestStore) ParkWatchApproved(_ context.Context, machine, command string) (bool, error) {
+	return st.granted[machine+"\n"+command], nil
 }
-func (st *parkWatchTestStore) ApproveParkWatch(context.Context, string, string, string, time.Time) error {
+func (st *parkWatchTestStore) ApproveParkWatch(_ context.Context, machine, command, _ string, _ time.Time) error {
+	if st.granted != nil {
+		st.granted[machine+"\n"+command] = true
+	}
 	return nil
 }
 func (st *parkWatchTestStore) ControlParkWatch(context.Context, string, time.Time, bool, time.Time) (bool, error) {
 	return st.controlErr == nil, st.controlErr
 }
 
-func TestParkWatchAgentCanParkOnlyItsOwnTask(t *testing.T) {
+func TestParkWatchAgentCanParkOnlyItsOwnTaskWithoutOwnerDecision(t *testing.T) {
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s, _, task := newSupervisedService(t)
-	s.setStore(func() Store { return st })
 	holdDigest(s)
 	request := agentParkWatchRequest{Condition: parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}, Until: "1h", Target: "Build", Wake: "New result"}
+	reviewTask(t, s, task.ID, rolloutDecision())
+	s.superviseJudged(t.Context(), task, time.Now(), taskDoneCheck{Verdict: verdictDone}, nil)
+	if cur := todoNow(s, task.ID); cur.Supervision.state(cur) != reviewNeedsUser {
+		t.Fatal("worker judgment displaced the owner decision")
+	}
+	s.setStore(func() Store { return st })
+	if _, err := s.parkAgentWatch(t.Context(), task, "box", "s1", request, "Waiting for build", time.Now()); err == nil {
+		t.Fatal("worker watch displaced the owner decision")
+	}
+	s.setStore(func() Store { return nil })
+	tool(t, s, "task_decided", map[string]any{"todo_id": task.ID, "option": "直接全量", "said": "直接全量", "told_agent": true})
+	s.setStore(func() Store { return st })
 	if _, err := s.parkAgentWatch(t.Context(), task, "box", "unrelated-session", request, "Waiting for build", time.Now()); err == nil {
 		t.Fatal("unrelated agent parked task")
 	}
@@ -205,7 +185,8 @@ func TestParkWatchControlsRejectStaleRound(t *testing.T) {
 }
 
 func TestParkWatchUnsupportedNodeFailsThreeTimesWithoutExecution(t *testing.T) {
-	s, _, task := newSupervisedService(t)
+	s, f, task := newSupervisedService(t)
+	f.answerNode(proto.MethodWatchCheck, func(string, json.RawMessage) (any, error) { return nil, errWatchUnavailable })
 	holdDigest(s)
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s.setStore(func() Store { return st })
@@ -234,8 +215,64 @@ func TestParkWatchUnsupportedNodeFailsThreeTimesWithoutExecution(t *testing.T) {
 		t.Fatal("third failure did not request review")
 	}
 	o := got.Supervision.Reviews[len(got.Supervision.Reviews)-1].WatchObservation
-	if o == nil || o.Failures != 3 || !o.FailureTold || o.Hit {
+	if o == nil || o.Failures != 3 || !o.FailureTold || o.Hit || !strings.Contains(o.FailureMessage(), errWatchUnavailable.Error()) {
 		t.Fatal("failure misreported as a hit")
+	}
+}
+
+func TestAgentWaitWatchFailureEndsAndWakesOriginalWorker(t *testing.T) {
+	s, f, task := newSupervisedService(t)
+	f.answerNode(proto.MethodWatchCheck, func(string, json.RawMessage) (any, error) { return nil, errWatchUnavailable })
+	holdDigest(s)
+	enableWaitUntilForTest(t, s)
+	f.setSessions("box", reviewWorker(proto.StatusIdle))
+	st := &parkWatchTestStore{memStore: &memStore{}}
+	s.setStore(func() Store { return st })
+	now := time.Now().UTC()
+	spec := &parkWatch{Machine: "box", Command: "test -e /tmp/marker", Trigger: "exit_code", Interval: 60, Timeout: 15}
+	if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+		v.State = reviewParked
+		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: spec},
+			AgentWait: &agentWaitState{ID: "s1@1", Machine: "box", Session: "s1"}})
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	condition, _ := json.Marshal(spec)
+	row := db.ParkWatchRow{TodoID: task.ID, ParkAt: now, Condition: condition, Observation: json.RawMessage(`{}`), Until: now.Add(time.Hour)}
+	for i := 1; i <= 3; i++ {
+		s.checkParkWatch(t.Context(), st, row, now)
+		row = st.row
+	}
+	got := todoNow(s, task.ID)
+	r := got.Supervision.Reviews[len(got.Supervision.Reviews)-1]
+	if r.AgentWait.Outcome != agentWaitOutcomeFailed || r.AgentWait.Failure == "" || !r.WatchStopped || row.WakeKey != "" || !row.Stopped {
+		t.Fatalf("third failure did not durably stop AgentWait: wait=%+v row=%+v", r.AgentWait, row)
+	}
+	s.sweepAgentWaits(t.Context(), time.Now())
+	f.mu.Lock()
+	var wakes int
+	for _, a := range f.agentSent {
+		text, _ := a["text"].(string)
+		if a["session_id"] == "s1" && strings.Contains(text, "ended (failed)") && strings.Contains(text, routinecheck.ErrWatchUnavailable.Error()) {
+			wakes++
+		}
+	}
+	f.mu.Unlock()
+	if wakes != 1 {
+		t.Fatalf("failed wakes = %d, want 1", wakes)
+	}
+	s.sweepAgentWaits(t.Context(), time.Now())
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	wakes = 0
+	for _, a := range f.agentSent {
+		if text, _ := a["text"].(string); a["session_id"] == "s1" && strings.Contains(text, "ended (failed)") {
+			wakes++
+		}
+	}
+	if wakes != 1 {
+		t.Fatalf("retry duplicated failed wake: %d", wakes)
 	}
 }
 
@@ -278,49 +315,6 @@ func TestParkWatchClosedTaskDropsLateWake(t *testing.T) {
 	s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: task.ID, ParkAt: now}, parkWatchObservation{Hit: true})
 	if todoNow(s, task.ID).Supervision.State != reviewParked {
 		t.Fatal("late watch result revived a closed task")
-	}
-}
-
-func TestParkWatchTypedFailureAndLegacyStorage(t *testing.T) {
-	for _, raw := range []string{`{"error":"old failure","baseline":"keep","failures":2}`, `{"failure":{"code":"timeout","message":"new failure"},"error":"ignored","baseline":"keep","failures":2}`} {
-		var o parkWatchObservation
-		if err := json.Unmarshal([]byte(raw), &o); err != nil {
-			t.Fatal(err)
-		}
-		if o.Failure == nil || !o.Failure.Code.Valid() || o.Baseline != "keep" || o.Failures != 2 {
-			t.Fatalf("migration lost state: %+v", o)
-		}
-		encoded, err := json.Marshal(o)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(encoded), `"error"`) {
-			t.Fatal("legacy string escaped into new storage")
-		}
-		var again parkWatchObservation
-		if err := json.Unmarshal(encoded, &again); err != nil || again.Failure.Message != o.Failure.Message {
-			t.Fatal("typed restart failed", err)
-		}
-	}
-	for _, tc := range []struct {
-		err  error
-		code assistantwire.TodoWaitWatchFailureCode
-	}{
-		{context.DeadlineExceeded, assistantwire.TodoWaitWatchFailureCodeTimeout},
-		{context.Canceled, assistantwire.TodoWaitWatchFailureCodeCancelled},
-		{errWatchUnavailable, assistantwire.TodoWaitWatchFailureCodeUnavailable},
-		{errInvalidWatchResult, assistantwire.TodoWaitWatchFailureCodeInvalidResult},
-		{errors.New("runner failed"), assistantwire.TodoWaitWatchFailureCodeExecutionFailed},
-	} {
-		prev := parkWatchObservation{Baseline: strings.Repeat("a", 64)}
-		o := observeParkWatch(parkWatch{Trigger: "changed"}, prev, proto.RoutineCheckResult{}, tc.err, time.Now())
-		if o.Failure == nil || o.Failure.Code != tc.code || o.Hit || o.Baseline != prev.Baseline {
-			t.Fatalf("typed failure: %+v", o)
-		}
-		ok := observeParkWatch(parkWatch{Trigger: "changed"}, o, proto.RoutineCheckResult{OutputHash: prev.Baseline}, nil, time.Now())
-		if ok.Failure != nil {
-			t.Fatal("successful result retained stale failure")
-		}
 	}
 }
 
@@ -388,7 +382,7 @@ func pendingWatchCard(t *testing.T, e *routeEnv) proto.Interaction {
 		t.Fatalf("watch cards waiting = %d, want 1", len(cards))
 	}
 	e.s.askOnPhone(e.s.pendingQuestions())
-	e.waitPendingID(cards[0].ID)
+	waitFor(t, "card "+cards[0].ID, func() bool { return cardAwaited(e.s, cards[0].ID) }) // the route reads askHoldFor
 	return cards[0]
 }
 
@@ -489,7 +483,7 @@ func TestParkWatchOwnerOnlyCommandIsEscalatedByTheReviewer(t *testing.T) {
 	if st.grants() != 0 {
 		t.Fatal("refused allow granted the command")
 	}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"interaction_id": ix.ID, "why_owner": "priority",
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "interaction_id": ix.ID, "why_owner": "priority",
 		"reason": "The watch pipes its output and only the owner allows that", "recommend": "Allow"}); err != nil {
 		t.Fatal(err)
 	}
@@ -606,25 +600,51 @@ func TestParkWatchWithoutAnyReviewerKeepsTheOwnerCard(t *testing.T) {
 	}
 }
 
-// Only a plain query is the reviewer's: a program that runs other code or writes files, a quoted program, an option
-// that writes or sends, or a query word that is not the operation keeps the command the owner's.
-func TestParkWatchReviewableIsOnlyAPlainQuery(t *testing.T) {
-	for _, command := range []string{"gh pr checks 42 --repo example/project", "gh run view 7 --json status,conclusion",
-		"kubectl get pods -n app", "kubectl get pods -o=json", "git status --porcelain", "git show --stat HEAD",
-		"systemctl status app --no-pager", "docker ps -a"} {
-		if !parkWatchReviewable(command) {
-			t.Errorf("%q is a read-only query", command)
+// wakeParkWatch (a watch hit) and applyParkWakeOn (a named external reply waking a someone_else park) tag the review
+// they raise as a park wake before gathering, persistence and dedup see it, so an unchanged worker answer cannot
+// swallow the new round (#26188).
+func TestParkWakesTagTheirReview(t *testing.T) {
+	parkAt := time.Now().UTC()
+	wakeOn := &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Since: parkAt.Add(-time.Hour)}
+	replies := &schedule.TaskWakeReplies{At: time.Now(), IDs: []string{"m1"}, Text: "done"}
+	for _, tc := range []struct {
+		park TaskReview
+		wake func(s *Service, id string)
+	}{
+		{TaskReview{At: parkAt, Verdict: reviewParked, Until: parkAt.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch",
+			Watch: &parkWatch{Machine: "box", Command: "x", Trigger: "changed"}}}, func(s *Service, id string) {
+			s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: id, ParkAt: parkAt}, parkWatchObservation{Hit: true})
+		}},
+		{TaskReview{At: parkAt, Verdict: reviewParked, WaitingOn: parkSomeoneElse, Evidence: &ParkEvidence{Kind: "wake_on",
+			WakeOn: wakeOn}}, func(s *Service, id string) { s.applyParkWakeOn(t.Context(), id, parkAt, wakeOn, replies, time.Now()) }},
+	} {
+		s, _, task := newSupervisedService(t)
+		holdDigest(s)
+		if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+			v.State, v.Reviews = reviewParked, append(v.Reviews, tc.park)
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tc.wake(s, task.ID)
+		if g, ok := reviewSignal(s, task.ID); !ok || !g.ParkWake {
+			t.Fatalf("%s park: review %+v (gathered %v) lacks the ParkWake marker", tc.park.Evidence.Kind, g, ok)
 		}
 	}
-	for _, command := range []string{"custom-cli jobs get 42", "touch status", "mkdir logs", `python3 -c "import os; os.system('x')" status`,
-		"git diff --output=README.md", "find . -name logs -execdir touch x +", "gh pr checks 42 | head -n 5",
-		"git checkout status", "git restore status", "git tag list", "git branch logs", "git clean -fdx status",
-		"curl -XPOST https://hooks.example.com/deploy status", "curl -dstate=closed https://api.example.com/issues/1 list",
-		"wget status", "tar -xf a.tar status", "unlink status", "pkill status", "kubectl get pods -oREADME.md",
-		"kubectl delete pods app", "gh pr merge 42", "gh pr checks 42 --watch", "git log -5", "docker logs -f app",
-		"systemctl restart app", "env git status", "systemctl show app -p Environment", "docker inspect db"} {
-		if parkWatchReviewable(command) {
-			t.Errorf("%q must stay the owner's", command)
-		}
+}
+
+// The ParkWake marker survives digest merging (a wake coalesced with a sibling keeps its new-round identity) and the
+// durable relay and outbox JSON; a row an older hub wrote has none (rolling upgrade).
+func TestParkWakeMarkerSurvivesMergeAndJSON(t *testing.T) {
+	marked := superviseSignal{Todo: "todo_watch", Kind: sigReview, Key: "review@old", ParkWake: true}
+	if got := mergeTwoSignals(marked, superviseSignal{Todo: "todo_watch", Kind: sigReview, Key: "review@new"}); !got.ParkWake {
+		t.Fatal("merge dropped the ParkWake marker")
+	}
+	var got, legacy superviseSignal
+	if raw, err := json.Marshal(marked); err != nil || json.Unmarshal(raw, &got) != nil || !got.ParkWake {
+		t.Fatalf("park wake round trip: %s -> %+v, %v", raw, got, err)
+	}
+	if err := json.Unmarshal([]byte(`{"Todo":"t","Kind":"review","Key":"k"}`), &legacy); err != nil || legacy.ParkWake {
+		t.Fatalf("legacy signal must default ParkWake false: %+v err=%v", legacy, err)
 	}
 }

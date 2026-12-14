@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/compat"
 	"path"
 	"slices"
@@ -48,10 +49,10 @@ func (s *Service) spaceCwd(ctx context.Context, d Device, space string) string {
 	return ""
 }
 
-// healthClaudeMD is the health space's CLAUDE.md for machine here (prompts/assistant/health_claude_md.md).
-func (s *Service) healthClaudeMD(ctx context.Context, here string) string {
+// healthPrompt is what the health space's CLAUDE.md for machine here is rendered from (prompts/assistant/health_claude_md.md).
+func (s *Service) healthPrompt(ctx context.Context, here string) prompts.AssistantHealthClaudeMD {
 	hello := s.hello(ctx)
-	d := prompts.AssistantHealthClaudeMD{Owner: strings.TrimSpace(hello.Owner), Notes: s.notes(ctx), Language: answerLanguage(hello.Locale)}
+	d := prompts.AssistantHealthClaudeMD{Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Notes: s.notes(ctx), Language: answerLanguage(hello.Locale)}
 	if items, present, err := s.healthItems(ctx); err != nil {
 		s.logf("health prompt: items unavailable: %v", err)
 	} else if present {
@@ -69,7 +70,7 @@ func (s *Service) healthClaudeMD(ctx context.Context, here string) string {
 			d.StateDir = path.Dir(cwd)
 		}
 	}
-	return prompts.RenderAssistantHealthClaudeMD(d)
+	return d
 }
 
 // spaceOf is the space of an assistant conversation: its own Space when the hub set it, else its directory's.
@@ -465,8 +466,8 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 	}
 	source := cardSecretForm
 	// Approval belongs to this exact proposal, track and decision authority, including cache hits.
-	key := outboundKey(self, tool, text, summary, space, source, string(input))
-	allowed, outcome, err = s.outbound.confirm(ctx, key, func() (bool, string, error) {
+	key := outboundonce.Key(self, tool, text, summary, space, source, string(input))
+	allowed, outcome, err = s.outbound.Confirm(ctx, key, func() (bool, string, error) {
 		l := s.lang(ctx)
 		now := time.Now().UTC()
 		ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: home, SessionID: self, Kind: proto.IxPermission, ToolName: tool,

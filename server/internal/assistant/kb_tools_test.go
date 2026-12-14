@@ -3,11 +3,13 @@ package assistant
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -199,23 +201,18 @@ func TestKBGetCutsAResultPastTheCeiling(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	full := oldKBGet(t, e, kb.KindChat, "lark-big")
 	out, err := runTool(s, "c1", "kb_get", map[string]any{"kind": "chats", "id": "lark-big"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := e.Store.Path(kb.KindChat, "lark-big")
-	kept, cut, ok := strings.Cut(out, "[kb_get cut here")
-	if !ok || !strings.HasSuffix(kept, "\n") || !strings.HasPrefix(full, kept) {
-		t.Fatalf("not cut at a line's end:\n%s", out)
+	if len(out) > knowledge.DefaultKBGetMaxBytes || !utf8.ValidString(out) ||
+		!strings.Contains(out, "Path: "+path) || !strings.Contains(out, "[kb_get omitted ") ||
+		!strings.Contains(out, "pass offset=") || !strings.Contains(out, `"name": "Big group"`) {
+		t.Fatalf("bounded head+tail kb_get mismatch (len=%d):\n%s", len(out), out)
 	}
-	rest := full[len(kept):]
-	line := prompts.RenderKBGetCut(prompts.KBGetCut{Chars: utf8.RuneCountInString(rest), Tokens: knowledge.EstTokens(rest), Path: path})
-	if "[kb_get cut here"+cut != line+"\n" {
-		t.Errorf("cut line %q, want %q", "[kb_get cut here"+cut, line)
-	}
-	if n := knowledge.EstTokens(out); n > knowledge.GetMaxTokens || n < knowledge.GetMaxTokens-knowledge.GetCutReserve-knowledge.EstTokens(path)-50 {
-		t.Errorf("%d tokens after the cut", n)
+	if page, err := runTool(s, "c1", "kb_get", map[string]any{"kind": "chats", "id": "lark-big", "offset": 200, "max_bytes": 2048}); err != nil || len(page) > 2048 || !strings.Contains(page, "[kb_get page offset=") {
+		t.Fatalf("paginated kb_get: len=%d err=%v\n%s", len(page), err, page)
 	}
 	if out, err := runTool(s, "c1", "kb_get", map[string]any{"kind": "chats", "id": "lark-small"}); err != nil || out != oldKBGet(t, e, kb.KindChat, "lark-small") {
 		t.Errorf("a small chat:\n%s (%v)", out, err)
@@ -255,6 +252,84 @@ func TestKBProjectTreeTools(t *testing.T) {
 	}
 	if got := tool("kb_get", `{"kind":"projects","id":"garden-app"}`); !strings.Contains(got, "- child: seeds · Seeds [active]") {
 		t.Fatalf("kb_get: %s", got)
+	}
+}
+
+func TestKBToolsHideOperationReplayMetadata(t *testing.T) {
+	service := newKBService(t, newFakeHub())
+	store := kbEng(t, service).Store
+	if err := store.PutChat(&kb.Chat{ID: "related", Name: "Related chat"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutProject(&kb.Project{Slug: "source", Name: "Source"}); err != nil {
+		t.Fatal(err)
+	}
+	const marker, opID = "_kb_applied_ops", "private-metadata"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(opID)))
+	assertPublic := func(result string) {
+		t.Helper()
+		for _, token := range []string{marker, opID, digest, "kb-op:"} {
+			if strings.Contains(result, token) {
+				t.Fatalf("internal replay metadata in result: %s", result)
+			}
+		}
+	}
+	tool := func(name, args string) string {
+		t.Helper()
+		result, err := runTool(service, "example", name, json.RawMessage(args))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return result
+	}
+	assertPublic(tool("kb_update", `{"kind":"projects","id":"source","name":"Orchard search","log":"Orchard log","chats":["related"],"op_id":"private-metadata"}`))
+	assertPublic(tool("kb_update", `{"kind":"projects","id":"source","milestone":{"title":"Ordinary milestone"}}`))
+	assertPublic(tool("kb_update", `{"kind":"chats","id":"related","name":"Ordinary name"}`))
+	for _, entity := range []struct{ kind, id, expected string }{
+		{kb.KindProject, "source", "Ordinary milestone"},
+		{kb.KindChat, "related", "Ordinary name"},
+	} {
+		raw, err := os.ReadFile(store.Path(entity.kind, entity.id, "meta.json"))
+		if err != nil || !bytes.Contains(raw, []byte(marker)) {
+			t.Fatalf("missing on-disk replay metadata in %s: %s, %v", entity.id, raw, err)
+		}
+		result := tool("kb_get", fmt.Sprintf(`{"kind":%q,"id":%q}`, entity.kind, entity.id))
+		assertPublic(result)
+		if !strings.Contains(result, entity.expected) {
+			t.Fatalf("ordinary update missing for %s: %s", entity.id, result)
+		}
+	}
+	matches := func(query string) []kb.Match {
+		t.Helper()
+		w := httptest.NewRecorder()
+		service.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/kb/projects/source?q="+url.QueryEscape(query), nil))
+		var response struct {
+			Matches []kb.Match `json:"matches"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Matches == nil {
+			t.Fatalf("HTTP matches for %q: %d %s", query, w.Code, w.Body)
+		}
+		assertPublic(w.Body.String())
+		return response.Matches
+	}
+	for _, query := range []string{marker, opID, digest, "kb-op:"} {
+		result := tool("kb_search", fmt.Sprintf(`{"kind":"projects","query":%q,"messages":false}`, query))
+		if strings.Contains(result, "projects/source") || strings.Contains(result, "Orchard") {
+			t.Fatalf("MCP search leaked a match for %q: %s", query, result)
+		}
+		if got := matches(query); len(got) != 0 {
+			t.Fatalf("HTTP leaked matches for %q: %+v", query, got)
+		}
+	}
+	result := tool("kb_search", `{"kind":"projects","query":"Orchard","messages":false}`)
+	assertPublic(result)
+	if !strings.Contains(result, "Orchard log") || len(matches("Orchard")) != 2 {
+		t.Fatalf("search lost visible metadata or log: %s", result)
+	}
+	result = tool("kb_get", `{"kind":"projects","id":"source","section":"log"}`)
+	assertPublic(result)
+	if !strings.Contains(result, "Orchard log") {
+		t.Fatalf("log pagination lost visible evidence: %s", result)
 	}
 }
 
@@ -323,7 +398,7 @@ func TestKBSensitiveDocsThroughTheRoot(t *testing.T) {
 	setTestExtensionTrust(t, ctx, store, "plain-reader", assistantwire.ExtensionTrustThirdParty, nil)
 	e := kbEng(t, s)
 	for _, d := range []kb.DocWrite{
-		{ID: "whoop-weekly-2026-w48", Title: "WHOOP Weekly 2026-W48", Summary: "Recovery 81%", Body: "HealthTokenSecret HRV 72ms", Category: "health"},
+		{ID: "wearable-weekly-2000-w01", Title: "Wearable Weekly 2000-W01", Summary: "Recovery 50%", Body: "HealthTokenSecret HRV 50ms", Category: "health"},
 		{ID: "finance-2026-11", Title: "Monthly Bills 2026-11", Body: "FinanceTokenSecret total 1200", Category: "finance"},
 		{ID: "private-note", Title: "Private Reflection", Body: "PrivateTokenSecret personal reflection", Sensitive: true},
 		{ID: "public-notes", Title: "Team Notes", Body: "PublicTokenOpen sprint retro", Category: "notes"},
@@ -343,9 +418,9 @@ func TestKBSensitiveDocsThroughTheRoot(t *testing.T) {
 	// private-note is sensitive with no category (kbDocInfoUse: the information is not known): only an owner-trusted
 	// extension reads it, a granted third party no more than a plain one.
 	for ext, want := range map[string]map[string]bool{
-		"plain-reader":  {"whoop-weekly-2026-w48": false, "finance-2026-11": false, "private-note": false, "public-notes": true},
-		"health-reader": {"whoop-weekly-2026-w48": true, "finance-2026-11": false, "private-note": false, "public-notes": true},
-		"enkeep-memory": {"whoop-weekly-2026-w48": true, "finance-2026-11": true, "private-note": true, "public-notes": true},
+		"plain-reader":  {"wearable-weekly-2000-w01": false, "finance-2026-11": false, "private-note": false, "public-notes": true},
+		"health-reader": {"wearable-weekly-2000-w01": true, "finance-2026-11": false, "private-note": false, "public-notes": true},
+		"enkeep-memory": {"wearable-weekly-2000-w01": true, "finance-2026-11": true, "private-note": true, "public-notes": true},
 	} {
 		for id, read := range want {
 			if got := reads(ext, id); got != read {
@@ -354,20 +429,20 @@ func TestKBSensitiveDocsThroughTheRoot(t *testing.T) {
 		}
 	}
 
-	if out, err := s.toolKB(ctx, "kb_search", json.RawMessage(`{"query":"HealthTokenSecret","kind":"docs","messages":false}`)); err != nil || !strings.Contains(out, "whoop-weekly-2026-w48") {
+	if out, err := s.toolKB(ctx, "kb_search", json.RawMessage(`{"query":"HealthTokenSecret","kind":"docs","messages":false}`)); err != nil || !strings.Contains(out, "wearable-weekly-2000-w01") {
 		t.Fatalf("user assistant kb_search health: %q %v", out, err)
 	}
-	if out, err := s.toolKB(ctx, "kb_get", json.RawMessage(`{"kind":"docs","id":"whoop-weekly-2026-w48"}`)); err != nil || !strings.Contains(out, "HealthTokenSecret") || !strings.Contains(out, "Recovery 81%") {
+	if out, err := s.toolKB(ctx, "kb_get", json.RawMessage(`{"kind":"docs","id":"wearable-weekly-2000-w01"}`)); err != nil || !strings.Contains(out, "HealthTokenSecret") || !strings.Contains(out, "Recovery 50%") {
 		t.Fatalf("user assistant kb_get health: %q %v", out, err)
 	}
 	outwardCtx := withOutwardReader(ctx)
-	if out, err := s.toolKB(outwardCtx, "kb_search", json.RawMessage(`{"query":"HealthTokenSecret","messages":false}`)); err != nil || strings.Contains(out, "whoop-weekly-2026-w48") {
+	if out, err := s.toolKB(outwardCtx, "kb_search", json.RawMessage(`{"query":"HealthTokenSecret","messages":false}`)); err != nil || strings.Contains(out, "wearable-weekly-2000-w01") {
 		t.Fatalf("outward kb_search leaked health doc: %q %v", out, err)
 	}
-	if out, err := s.toolKB(outwardCtx, "kb_list", json.RawMessage(`{"kind":"docs"}`)); err != nil || strings.Contains(out, "whoop-weekly-2026-w48") || !strings.Contains(out, "public-notes") {
+	if out, err := s.toolKB(outwardCtx, "kb_list", json.RawMessage(`{"kind":"docs"}`)); err != nil || strings.Contains(out, "wearable-weekly-2000-w01") || !strings.Contains(out, "public-notes") {
 		t.Fatalf("outward kb_list leaked sensitive doc: %q %v", out, err)
 	}
-	if _, err := s.toolKB(outwardCtx, "kb_get", json.RawMessage(`{"kind":"docs","id":"whoop-weekly-2026-w48"}`)); !errors.Is(err, kb.ErrNotFound) {
+	if _, err := s.toolKB(outwardCtx, "kb_get", json.RawMessage(`{"kind":"docs","id":"wearable-weekly-2000-w01"}`)); !errors.Is(err, kb.ErrNotFound) {
 		t.Fatalf("outward kb_get health doc = %v, want ErrNotFound", err)
 	}
 	if out, err := s.toolKB(outwardCtx, "kb_get", json.RawMessage(`{"kind":"docs","id":"public-notes"}`)); err != nil || !strings.Contains(out, "PublicTokenOpen") {

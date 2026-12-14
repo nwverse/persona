@@ -17,16 +17,17 @@ export const AGY_CONVERSATION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}
 // Input is trimmed first so leading whitespace cannot bypass the zero-year prefix guard.
 export function historyMs(value) {
   if (value instanceof Date) {
-    return Number.isFinite(value.getTime()) ? value.getTime() : 0;
+    const t = value.getTime();
+    return Number.isFinite(t) && t > 0 && t <= 8.64e15 ? t : 0;
   }
   if (typeof value === "number") {
-    return Number.isFinite(value) && Math.abs(value) <= 8.64e15 ? value : 0;
+    return Number.isFinite(value) && value > 0 && value <= 8.64e15 ? value : 0;
   }
   if (typeof value === "string") {
     const s = value.trim();
     if (s && !/^000[01]-/.test(s)) {
       const t = Date.parse(s);
-      return Number.isFinite(t) && t > 0 ? t : 0;
+      return Number.isFinite(t) && t > 0 && t <= 8.64e15 ? t : 0;
     }
   }
   return 0;
@@ -61,22 +62,8 @@ export function scanBrainIds(brainRoot) {
   return ids;
 }
 
-// agyDiskMs is the newest real time observable for one CLI conversation: the metadata/state/created-at times the
-// caller already parsed, the full and compact transcript logs' mtimes and the native conversations database. The
-// brain directory's own mtime is deliberately excluded: it changes when any child (a marker or cache file) is added
-// and can be far newer than the conversation's last activity. Returns 0 when no time source is readable.
-export function agyDiskMs(agyDir, rawId, metadataTimes = []) {
-  const logs = join(agyDir, "brain", rawId, ".system_generated", "logs");
-  return Math.max(
-    ...metadataTimes.map(historyMs),
-    fileMtimeMs(join(logs, "transcript_full.jsonl")),
-    fileMtimeMs(join(logs, "transcript.jsonl")),
-    fileMtimeMs(join(agyDir, "conversations", `${rawId}.db`)),
-  );
-}
-
-// desktopDiskMs is the Desktop companion's equivalent: its brain transcript logs plus the hub
-// conversation/trajectory timestamps the caller parsed.
+// desktopDiskMs is the newest real time observable for one Desktop conversation: its brain transcript logs' mtimes
+// plus the hub conversation/trajectory timestamps the caller parsed. Returns 0 when no time source is readable.
 export function desktopDiskMs(base, rawId, hubTimes = []) {
   const logs = join(base, "brain", rawId, ".system_generated", "logs");
   return Math.max(

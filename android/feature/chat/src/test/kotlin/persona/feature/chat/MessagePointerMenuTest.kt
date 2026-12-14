@@ -195,6 +195,7 @@ class MessagePointerMenuTest {
                         val clipboard = context.getSystemService(ClipboardManager::class.java)
                         assertEquals(target.text, clipboard.primaryClip?.getItemAt(0)?.text?.toString())
                     }
+                    MessageAction.Translate -> Unit
                     MessageAction.Select -> {
                         assertEquals(target, menu.selecting)
                         assertNull(menu.target)
@@ -218,6 +219,7 @@ class MessagePointerMenuTest {
                         rule.waitForIdle()
                         assertEquals("rewind:${target.id}:${RewindRestore.CodeAndConversation}", events.last())
                     }
+                    MessageAction.RewindCode, MessageAction.Usage -> error("Only available as placed actions")
                     MessageAction.Delete -> assertEquals("delete:${target.id}", events.last())
                 }
             }

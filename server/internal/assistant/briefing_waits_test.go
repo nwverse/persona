@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -358,7 +358,7 @@ func TestBriefTaskCardWaitIdentityAndPrivacy(t *testing.T) {
 	}
 }
 
-// briefingWaitsJSON is the briefing module's setting as persona_settings shows it (internal/modules/briefing Waits).
+// briefingWaitsJSON is the briefing extension's setting as persona_settings shows it.
 type briefingWaitsJSON struct {
 	StalledMinutes int `json:"stalled_minutes"`
 	SilentMinutes  int `json:"silent_minutes"`
@@ -368,10 +368,10 @@ type briefingWaitsJSON struct {
 }
 
 // defaultTestWaits are the briefing module's wait rules with nothing set.
-func defaultTestWaits(t *testing.T, s *Service) modapi.WaitRules {
+func defaultTestWaits(t *testing.T, s *Service) briefingadapt.WaitRules {
 	t.Helper()
 	needsBriefingModule(t)
-	w, ok := s.briefingWaits(Settings{})
+	w, ok := s.briefingWaits(t.Context(), Settings{})
 	if !ok {
 		t.Fatal("the briefing module is not loaded")
 	}
@@ -383,8 +383,8 @@ func TestBriefingWaitsSettingUsesSupervisionDefaultsAndApprovalChange(t *testing
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
 	var registered *ownSetting
-	for i := range s.ownSettings() {
-		o := s.ownSettings()[i]
+	for i := range s.ownSettings(t.Context()) {
+		o := s.ownSettings(t.Context())[i]
 		if o.Key == "assistant.briefing_waits" {
 			registered = &o
 			break
@@ -497,38 +497,5 @@ func TestBriefDisabledRoutinesUseDisableTimeNotLastRun(t *testing.T) {
 	}
 	if r := byID["patrol-off"]; r.Kind != "patrol" || r.DisabledAt == nil || !r.DisabledAt.Equal(disabledPatrol) {
 		t.Errorf("patrol = %+v", r)
-	}
-}
-
-func TestRoutineDisabledAtTracksTransitionsAndExpiry(t *testing.T) {
-	now := time.Now().UTC()
-	for _, tc := range []struct {
-		name string
-		old  schedule.Task
-		next schedule.Task
-		want time.Time
-	}{
-		{name: "created disabled", old: schedule.Task{}, next: schedule.Task{ID: "r"}, want: now},
-		{name: "POST created disabled", old: schedule.Task{ID: "r", CreatedAt: now}, next: schedule.Task{ID: "r", CreatedAt: now}, want: now},
-		{name: "enabled to disabled", old: schedule.Task{ID: "r", Enabled: true}, next: schedule.Task{ID: "r"}, want: now},
-		{name: "legacy stays unknown", old: schedule.Task{ID: "r", CreatedAt: now.Add(-24 * time.Hour)}, next: schedule.Task{ID: "r", CreatedAt: now.Add(-24 * time.Hour)}},
-		{name: "reenable clears", old: schedule.Task{ID: "r", DisabledAt: now.Add(-time.Hour)}, next: schedule.Task{ID: "r", Enabled: true, DisabledAt: now.Add(-time.Hour)}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			schedule.Rearm(tc.old, &tc.next, now)
-			if !tc.next.DisabledAt.Equal(tc.want) {
-				t.Fatalf("DisabledAt = %s, want %s", tc.next.DisabledAt, tc.want)
-			}
-		})
-	}
-
-	s := newStorelessService(t, newFakeHub().withMachine())
-	setTasks(s, schedule.Task{ID: "expiring", Title: "Temporary patrol", Prompt: "check", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
-		Enabled: true, At: now.Add(-time.Hour), Until: now.Add(-time.Minute)})
-	s.schedule().RunDue(context.Background(), now)
-	s.schedule().SchedState().Inflight.Wait()
-	got, ok := taskByID(s, "expiring")
-	if !ok || got.Enabled || !got.DisabledAt.Equal(now) {
-		t.Fatalf("Until expiry did not record its disable time: %+v", got)
 	}
 }

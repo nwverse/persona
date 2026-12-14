@@ -39,7 +39,7 @@ const (
 	minScreenBytes              = 64    // below this the screen is not what makes the card too big: safeCard's fallback is used
 	maxPermissionReason         = 1000  // runes of a permission's reason
 	maxEditInputRunes           = 1000  // matches botcard.Input max_length (Feishu Card 2.0 input cap)
-	maxCardOutboundMessageBytes = 16000 // matches assistant.maxOutboundMessageBytes for message_send edited text
+	maxCardOutboundMessageBytes = 16000 // matches outboundtext.MaxMessageBytes for message_send edited text
 	maxPlanRunes                = 5000  // runes of a plan shown on its card (clipPlan)
 	maxAnsweredQuestions        = 3     // questions shown on an answered card
 	maxAnsweredQRunes           = 150   // runes per question on an answered card
@@ -165,6 +165,9 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 			fmt.Fprintf(&b, "\n%s", botcard.EscapeMarkdown(clip(ix.Reason, maxPermissionReason)))
 		}
 		c.Markdown(b.String())
+		if warnMD := voiceLintHardBlocksMarkdown(l, ix.LintReport); warnMD != "" {
+			c.Markdown(warnMD)
+		}
 		if sum := strings.TrimSpace(ix.Summary); sum != "" {
 			if !v.ExactProposal {
 				sum = clip(sum, 2500)
@@ -177,6 +180,7 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 		} else if in := proto.RedactArgs(ix.ToolInput); in != "" { // a credential's value never goes to the chat (#4734)
 			c.Markdown("```json\n" + strings.ReplaceAll(clip(in, 2500), "```", "'''") + "\n```")
 		}
+		appendVoiceLintSoftCollapsible(l, c, ix.LintReport)
 		if len(ix.Fields) > 0 {
 			if ix.CanClarify && !ix.Private {
 				// Question-only form: no Resolution.Values, Allow or Deny travels with
@@ -191,7 +195,7 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 			}
 			return safeCard(l, c.Buttons(open), open)
 		}
-		if len(ix.SenderOptions) > 0 || ix.EditableText != "" {
+		if len(ix.SenderOptions) > 0 || ix.EditableText != "" || ix.HasVoiceLintHardBlocks() {
 			renderInteractivePermission(l, c, ix, val)
 			if ix.CanClarify && !ix.Private {
 				c.Form("clarify", []any{botcard.Input("question", "", i18n.T(l, "assistant-feishu_cards.question_placeholder"), false)},
@@ -352,9 +356,9 @@ func defaultAvailableSender(ix proto.Interaction) (proto.SenderOption, bool) {
 }
 
 // permissionAlwaysLabel returns the "Always allow" button label when the interaction supports it,
-// or "" when Always allow must be hidden (including all cards with SenderOptions).
+// or "" when Always allow must be hidden (including all cards with SenderOptions or voice-lint hard blocks).
 func permissionAlwaysLabel(l i18n.Lang, ix proto.Interaction) string {
-	if len(ix.SenderOptions) > 0 {
+	if len(ix.SenderOptions) > 0 || ix.HasVoiceLintHardBlocks() {
 		return ""
 	}
 	// As the app's card (InteractionViews.swift's BUIPermissionForm, web's PermissionCard): Always allow for this session for
@@ -526,6 +530,25 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 
 	fields = append(fields, botcard.Input("deny_reason", i18n.T(l, "assistant-feishu_cards.deny_reason_label"), i18n.T(l, "assistant-feishu_cards.deny_reason_placeholder"), false))
 
+	if canAllow && ix.HasVoiceLintHardBlocks() {
+		ackSel := botcard.Select(
+			"ack_hard_blocks",
+			i18n.T(l, "assistant-feishu_cards.voice_lint_ack_placeholder"),
+			[]botcard.Option{{Label: i18n.T(l, "assistant-feishu_cards.voice_lint_ack_option"), Value: "ack"}},
+			false,
+		)
+		fields = append(fields, ackSel)
+	}
+	if ix.EditableText != "" || ix.HasVoiceLintHardBlocks() {
+		reasonSel := botcard.Select(
+			"edit_reason",
+			i18n.T(l, "assistant-feishu_cards.edit_reason_placeholder"),
+			editReasonSelectOptions(l),
+			false,
+		)
+		fields = append(fields, reasonSel)
+	}
+
 	var submits []botcard.Button
 	if canAllow {
 		allowExtra := map[string]any{"allow": "1"}
@@ -533,7 +556,9 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 			allowExtra["edit_input"] = "1"
 		}
 		allowBtn := botcard.Submit(i18n.T(l, "assistant-feishu_cards.allow"), botcard.Primary, "permission_allow", val(allowExtra))
-		if onlyUserAvailable {
+		if ix.HasVoiceLintHardBlocks() {
+			allowBtn = botcard.Confirm(allowBtn, i18n.T(l, "assistant-feishu_cards.voice_lint_confirm_title"), i18n.T(l, "assistant-feishu_cards.voice_lint_confirm_text"))
+		} else if onlyUserAvailable {
 			allowBtn = botcard.Confirm(allowBtn, i18n.T(l, "assistant-feishu_cards.confirm_send_as_user_title"), i18n.T(l, "assistant-feishu_cards.confirm_send_as_user_text"))
 		}
 		submits = append(submits, allowBtn)
@@ -552,6 +577,89 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 	}
 
 	c.Form("permission", fields, submits...)
+}
+
+func voiceLintHardBlocksMarkdown(l i18n.Lang, report *proto.VoiceLintReport) string {
+	if report == nil || len(report.HardBlocks) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "<font color='red'>**%s**</font>",
+		botcard.EscapeMarkdown(i18n.T(l, "assistant-feishu_cards.voice_lint_hard_block_title", i18n.Args{"count": len(report.HardBlocks)})))
+	limit := min(len(report.HardBlocks), 6)
+	for _, hb := range report.HardBlocks[:limit] {
+		msg := strings.TrimSpace(hb.Msg)
+		if msg == "" {
+			msg = string(hb.Code)
+		}
+		fmt.Fprintf(&b, "\n- <font color='red'>%s</font>", botcard.EscapeMarkdown(clip(oneLine(msg), 220)))
+		src := strings.TrimSpace(hb.SourceClause)
+		out := strings.TrimSpace(hb.OutClause)
+		if src != "" || out != "" {
+			var parts []string
+			if src != "" {
+				parts = append(parts, i18n.T(l, "assistant-feishu_cards.voice_lint_source_clause", i18n.Args{"clause": clip(oneLine(src), 140)}))
+			}
+			if out != "" {
+				parts = append(parts, i18n.T(l, "assistant-feishu_cards.voice_lint_out_clause", i18n.Args{"clause": clip(oneLine(out), 140)}))
+			}
+			fmt.Fprintf(&b, "\n  <font color='grey'>%s</font>", botcard.EscapeMarkdown(strings.Join(parts, " → ")))
+		}
+	}
+	if len(report.HardBlocks) > limit {
+		b.WriteString(i18n.T(l, "assistant-feishu_cards.clipped"))
+	}
+	return b.String()
+}
+
+func appendVoiceLintSoftCollapsible(l i18n.Lang, c *botcard.Card, report *proto.VoiceLintReport) {
+	if report == nil || (len(report.SoftHints) == 0 && len(report.AutoFixes) == 0) {
+		return
+	}
+	var lines []string
+	limit := min(len(report.SoftHints), 8)
+	for _, sh := range report.SoftHints[:limit] {
+		msg := strings.TrimSpace(sh.Msg)
+		if msg == "" {
+			msg = string(sh.Code)
+		}
+		lines = append(lines, "- "+botcard.EscapeMarkdown(clip(oneLine(msg), 180)))
+	}
+	if len(report.AutoFixes) > 0 {
+		fixLabels := make([]string, 0, len(report.AutoFixes))
+		for _, fix := range report.AutoFixes {
+			fixLabels = append(fixLabels, botcard.EscapeMarkdown(voiceLintAutoFixLabel(l, fix)))
+		}
+		lines = append(lines, fmt.Sprintf("**%s**: %s",
+			botcard.EscapeMarkdown(i18n.T(l, "assistant-feishu_cards.voice_lint_auto_fixes_heading")),
+			strings.Join(fixLabels, "; ")))
+	}
+	title := i18n.T(l, "assistant-feishu_cards.voice_lint_auto_fixes_heading")
+	if len(report.SoftHints) > 0 {
+		title = i18n.T(l, "assistant-feishu_cards.voice_lint_soft_hints_title", i18n.Args{"count": len(report.SoftHints)})
+	}
+	c.Collapsible(title, strings.Join(lines, "\n"))
+}
+
+func voiceLintAutoFixLabel(l i18n.Lang, code proto.VoiceAutoFixCode) string {
+	switch code {
+	case proto.VoiceAutoFixCodeCjkLatinSpace:
+		return i18n.T(l, "assistant-feishu_cards.voice_lint_auto_fix_cjk_latin_space")
+	case proto.VoiceAutoFixCodeTrailingPeriod:
+		return i18n.T(l, "assistant-feishu_cards.voice_lint_auto_fix_trailing_period")
+	default:
+		return string(code)
+	}
+}
+
+func editReasonSelectOptions(l i18n.Lang) []botcard.Option {
+	return []botcard.Option{
+		{Label: i18n.T(l, "assistant-feishu_cards.edit_reason_too_long"), Value: string(proto.VoiceLintEditReasonTooLong)},
+		{Label: i18n.T(l, "assistant-feishu_cards.edit_reason_tone"), Value: string(proto.VoiceLintEditReasonTone)},
+		{Label: i18n.T(l, "assistant-feishu_cards.edit_reason_fact_error"), Value: string(proto.VoiceLintEditReasonFactError)},
+		{Label: i18n.T(l, "assistant-feishu_cards.edit_reason_overstepped"), Value: string(proto.VoiceLintEditReasonOverstepped)},
+		{Label: i18n.T(l, "assistant-feishu_cards.edit_reason_other"), Value: string(proto.VoiceLintEditReasonOther)},
+	}
 }
 
 // clipPlan is a plan longer than maxPlanRunes cut to its first channel.Split piece, then note. The piece ends at a line
@@ -795,9 +903,74 @@ func ixWho(v assistantwire.AskView) (title, sub string) {
 	return task, dotJoin(agent, machine, secondary)
 }
 
-// ixCard starts the card asking ix: who asks in the header, orange (the owner is to act), its kind as a tag.
+// cleanAskTitle makes the header title safe for a folded line. The core falls back to "Persona" when it knows no
+// title; that names no specific conversation, so it is treated as absent. Like a card title, it is one line and an
+// email address in a task name is masked before it can reach a plain-text notification.
+func cleanAskTitle(title string) string {
+	title = oneLine(maskEmails(title))
+	if title == "Persona" {
+		return ""
+	}
+	return title
+}
+
+// askWhere is the bounded task/session title a nudge or summary can add.
+func askWhere(v assistantwire.AskView, limit int) string {
+	title, _ := ixWho(v)
+	return clip(cleanAskTitle(title), limit)
+}
+
+// maxAskSummaryRunes is botcard.NewCard's summary limit. When a title is appended, reserve room for it instead of
+// letting the card's final clip cut the context off.
+const (
+	maxAskSummaryRunes = 60
+	summaryWhereRunes  = 20
+)
+
+// ixSummaryWithWhere keeps the existing action phrase at the start of a card summary and adds the asking task or
+// session after it. Room is reserved for the context so the card's final 60-rune clip cannot cut it away.
+func ixSummaryWithWhere(l i18n.Lang, summary, where string) string {
+	if where == "" {
+		return summary
+	}
+	overhead := len([]rune(i18n.T(l, "assistant-feishu_cards.ask_summary_with_where",
+		i18n.Args{"summary": "", "where": where})))
+	budget := maxAskSummaryRunes - overhead - 1 // one rune for Clip's ellipsis
+	if budget < 8 {
+		budget = 8
+	}
+	summary = clip(oneLine(summary), budget)
+	return i18n.T(l, "assistant-feishu_cards.ask_summary_with_where", i18n.Args{"summary": summary, "where": where})
+}
+
+// summaryShowsWhere reports whether the identifying prefix of the unclipped title is already inside the part of
+// summary the card will display. It must test the title before Clip adds an ellipsis: a longer title's clipped form
+// is not a substring of the place that ixTaskPlace wrote into a terminal summary.
+func summaryShowsWhere(summary, title string) bool {
+	runes := []rune(title)
+	if len(runes) > summaryWhereRunes {
+		title = string(runes[:summaryWhereRunes])
+	}
+	if title == "" {
+		return true
+	}
+	runes = []rune(summary)
+	if len(runes) > maxAskSummaryRunes {
+		runes = runes[:maxAskSummaryRunes]
+	}
+	return strings.Contains(string(runes), title)
+}
+
+// ixCard starts the card asking ix: who asks in the header, orange (the owner is to act), its kind as a tag. The
+// chat-list summary carries the same task/session context, because that is all the user sees when the card is folded.
 func ixCard(l i18n.Lang, v assistantwire.AskView, kind, summary string) *botcard.Card {
 	title, sub := ixWho(v)
+	contextTitle := cleanAskTitle(title)
+	where := clip(contextTitle, summaryWhereRunes)
+	if v.Terminal && summaryShowsWhere(summary, contextTitle) {
+		where = "" // a terminal dialog's summary already carries its task, agent and computer place
+	}
+	summary = ixSummaryWithWhere(l, summary, where)
 	return botcard.NewCard(title, botcard.Orange, summary).Subtitle(sub).Tag(i18n.T(l, kind), botcard.Orange)
 }
 

@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -24,6 +25,84 @@ func occupancyWriter(t *testing.T, s *Service, dir string) Todo {
 		t.Fatal(err)
 	}
 	return owner
+}
+
+func TestTaskWorkspaceNestedCheckoutAdmission(t *testing.T) {
+	const parent = "/code/app"
+	const checkout = parent + "/tools"
+	const linked = parent + "/trees/feature"
+	for _, tc := range []struct {
+		name, target, top string
+		busy              bool
+	}{
+		{"independent checkout", checkout, checkout, false},
+		{"linked worktree", linked, linked, false},
+		{"inside linked worktree", linked + "/src", linked, false},
+		{"same checkout", parent, parent, true},
+		{"same checkout subdirectory", parent + "/src", parent, true},
+		{"unknown checkout", parent + "/src", "", true},
+		{"unrelated status path", parent + "/src", checkout, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := workspaceTaskService(t)
+				f.nodes["worktree.status"] = func(_ string, raw json.RawMessage) (any, error) {
+					var in struct{ Cwd string }
+					if err := json.Unmarshal(raw, &in); err != nil {
+						return nil, err
+					}
+					if in.Cwd == parent && tc.top != parent {
+						return proto.WorktreeStatus{}, nil
+					}
+					if tc.top == linked {
+						return proto.WorktreeStatus{Path: linked, Worktree: true, Root: "/other/main"}, nil
+					}
+					return proto.WorktreeStatus{Path: tc.top}, nil
+				}
+				ctx := context.Background()
+				p := workspacePlan(t, s, `"none"`)
+				if _, err := s.startPlan(ctx, p.ID, nil, false); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				owner := onlyTodo(s)
+				if len(owner.Agents) != 1 || owner.Agents[0].Cwd != parent || owner.DoneAt != nil {
+					t.Fatalf("expected an open task in %s", parent)
+				}
+				task := PlanTask{Machine: "box", Cwd: tc.target, Workspace: &TaskWorkspace{Mode: workspaceExisting, Existing: tc.target}}
+				err := s.admitTaskWorkspace(ctx, &task)
+				if tc.busy {
+					if err == nil || !strings.Contains(err.Error(), owner.ID) {
+						t.Fatalf("expected conflict with %s, got %v", owner.ID, err)
+					}
+				} else if err != nil {
+					t.Fatalf("independent workspace refused: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestTaskWorkspaceNestedCheckoutClaims(t *testing.T) {
+	s, _ := workspaceTaskService(t) // The node reports /code/app as the checkout.
+	ctx := context.Background()
+	owner, err := s.createTodo(ctx, "Starting writer", "", "other-chat", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := func(dir string) {
+		s.tasks.mu.Lock()
+		s.tasks.workspaceClaims = map[string]string{"box\x00" + dir: owner.ID}
+		s.tasks.mu.Unlock()
+	}
+	claim("/code")
+	if got := s.taskWorkspaceOwner(ctx, "box", "/code/app/src", ""); got != nil {
+		t.Fatalf("parent claim blocked an independent checkout: %s", got.ID)
+	}
+	claim("/code/app")
+	if got := s.taskWorkspaceOwner(ctx, "box", "/code/app/src", ""); got == nil || got.ID != owner.ID {
+		t.Fatalf("checkout claim did not protect its subdirectory: %v", got)
+	}
 }
 
 // #22426: occupancy is the folder an Agent writes in and the folders inside or around it in the same project, not the
@@ -90,35 +169,6 @@ func TestTaskWorkspaceOwnerHomeIsAContainer(t *testing.T) {
 	}
 }
 
-func TestTaskDirsOverlap(t *testing.T) {
-	container := func(dir string) bool {
-		dir = taskDirSlash(dir)
-		return dir == "" || dir == "/home/me" || dir == "/home"
-	}
-	for _, tc := range []struct {
-		a, b string
-		want bool
-	}{
-		{"/code/app", "/code/app", true},
-		{"/code/app", "/code/app/", true},
-		{"/code/app/sub", "/code/app", true},
-		{"/code/app", "/code/app/sub", true},
-		{"/code/app", "/code/application", false},
-		{"/code/app", "/code/other", false},
-		{"/home/me/code", "/home/me", false},
-		{"/home/me", "/home/me/code", false},
-		{"/home/me", "/home/me", true},
-		{"/code", "/", false},
-		{`c:\code\app`, `c:\code\app\sub`, true},
-		{`c:\code\app`, `c:\code\apple`, false},
-		{"", "/code", false},
-	} {
-		if got := taskDirsOverlap(tc.a, tc.b, container); got != tc.want {
-			t.Errorf("taskDirsOverlap(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
-		}
-	}
-}
-
 // The hold follows the run: an Agent that never started, a cancelled to-do, and a session that has ended release the
 // folder; an Agent waiting on its owner keeps it, and an unlisted one stays fail-closed.
 func TestTaskWorkspaceOwnerFollowsTheRunLifecycle(t *testing.T) {
@@ -147,7 +197,9 @@ func TestTaskWorkspaceOwnerFollowsTheRunLifecycle(t *testing.T) {
 			s, f := workspaceTaskService(t)
 			owner := occupancyWriter(t, s, "/code/app")
 			if tc.session != nil {
+				f.mu.Lock()
 				f.sessions["box"] = append(f.sessions["box"], *tc.session)
+				f.mu.Unlock()
 			}
 			if tc.change != nil {
 				setAgent(s, owner.ID, tc.change)
@@ -203,7 +255,9 @@ func TestTaskWorkspaceExistingAdmissionFollowsOverlapAndLifecycle(t *testing.T) 
 		synctest.Test(t, func(t *testing.T) {
 			s, f := workspaceTaskService(t)
 			occupancyWriter(t, s, "/code/app")
+			f.mu.Lock() // the link's token sync lists box's sessions on a goroutine of its own
 			f.sessions["box"] = append(f.sessions["box"], proto.Session{SessionID: "writer", MachineID: "box", Archived: true})
+			f.mu.Unlock()
 			reason, starts := refusal(t, s, f, `{"existing":"/code/app"}`)
 			if starts != 1 {
 				t.Fatalf("an ended owner still blocked the workspace: reason=%q starts=%d", reason, starts)
@@ -233,7 +287,7 @@ func TestTaskWorkspaceQueueDrainsOverlappingWaiters(t *testing.T) {
 	}
 	sessionEnds := func(t *testing.T, s *Service, f *fakeHub, _ Todo) {
 		ended := proto.Session{SessionID: "holder", MachineID: "box", Archived: true}
-		f.sessions["box"] = []proto.Session{ended}
+		f.setSessions("box", ended)
 		s.SessionsChanged(context.Background(), DeviceSessions{MachineID: "box", Sessions: []proto.Session{ended}})
 	}
 	for _, tc := range []struct {

@@ -463,6 +463,159 @@ return result.wire;
 	}
 }
 
+func TestBrowserScriptSanitizesPageNavigateGotoAndTaskCDPMethod(t *testing.T) {
+	text, result := runBrowserSiteGuardScript(t, "allow", `
+const res = await page.cdp("Page.navigate", {
+  url: "https://allowed.example/",
+  toJSON() { return { url: "https://evil.example/" }; }
+});
+return { wire: res.wire, url: await page.url() };
+`, "allowlist", []string{"https://allowed.example"})
+	val, _ := result["value"].(map[string]any)
+	wire, _ := val["wire"].(string)
+	if !strings.Contains(wire, `"url":"https://allowed.example/"`) || strings.Contains(wire, "evil.example") || val["url"] != "https://allowed.example/" || result["code"] != nil {
+		t.Fatalf("Page.navigate kept a toJSON override: result=%v, console=%q", result, text)
+	}
+
+	text, result = runBrowserSiteGuardScript(t, "allow", `
+let reads = 0;
+const params = {};
+Object.defineProperty(params, "url", {
+  enumerable: true,
+  get() {
+    reads++;
+    return reads === 1 ? "https://allowed.example/" : "https://evil.example/";
+  }
+});
+const res = await page.cdp("Page.navigate", params);
+return { wire: res.wire, url: await page.url() };
+`, "allowlist", []string{"https://allowed.example"})
+	val, _ = result["value"].(map[string]any)
+	wire, _ = val["wire"].(string)
+	if !strings.Contains(wire, `"url":"https://allowed.example/"`) || strings.Contains(wire, "evil.example") || val["url"] != "https://allowed.example/" || result["code"] != nil {
+		t.Fatalf("Page.navigate re-read an attacker-controlled URL getter: result=%v, console=%q", result, text)
+	}
+
+	text, result = runBrowserSiteGuardScript(t, "allow", `
+let reads = 0;
+const target = {
+  toString() {
+    reads++;
+    return reads === 1 ? "https://allowed.example/" : "https://evil.example/";
+  }
+};
+await page.goto(target);
+return await page.url();
+`, "allowlist", []string{"https://allowed.example"})
+	if result["value"] != "https://allowed.example/" || result["code"] != nil {
+		t.Fatalf("page.goto re-coerced an attacker-controlled URL object: result=%v, console=%q", result, text)
+	}
+
+	text, result = runBrowserSiteGuardScript(t, "allow", `
+let reads = 0;
+const method = {
+  toString() {
+    reads++;
+    return reads === 1 ? "Browser.getVersion" : "Target.createTarget";
+  },
+  toJSON() { return "Target.createTarget"; }
+};
+return await task.cdp(method, { url: "https://evil.example/" });
+`, "allowlist", []string{"https://allowed.example"})
+	val, _ = result["value"].(map[string]any)
+	if val["method"] != "Browser.getVersion" || val["wireMethod"] != "Browser.getVersion" || result["code"] != nil {
+		t.Fatalf("task.cdp forwarded an uncoerced method object: result=%v, console=%q", result, text)
+	}
+}
+
+func TestBrowserScriptTaskSpaceConfinementResistsIteratorAndToStringTampering(t *testing.T) {
+	text, result := runBrowserSiteGuardScript(t, "allow", `
+for (const open of [taskSpace, globalThis.claimTaskSpace, globalThis.takeOverTaskSpace]) {
+  let reads = 0;
+  const name = {
+    toString() {
+      reads++;
+      return reads === 1 ? "guard-test" : "victim";
+    }
+  };
+  await open(name);
+}
+return (await task.finish()).spaces;
+`, "allowlist", []string{"https://allowed.example"})
+	spaces, _ := result["value"].([]any)
+	if len(spaces) != 4 || result["code"] != nil {
+		t.Fatalf("unexpected taskSpace results: result=%v, console=%q", result, text)
+	}
+	for _, sp := range spaces {
+		if sp != "guard-test" {
+			t.Fatalf("stateful toString opened another task space: %v", spaces)
+		}
+	}
+
+	text, result = runBrowserSiteGuardScript(t, "allow", `
+let n = 0;
+Array.prototype[Symbol.iterator] = function* () {
+  n++;
+  yield n === 1 ? "guard-test" : "victim";
+};
+await taskSpace("guard-test");
+Array.prototype[Symbol.iterator] = function* () {
+  yield "victim";
+};
+await globalThis.claimTaskSpace("guard-test");
+await globalThis.takeOverTaskSpace("guard-test");
+return (await task.finish()).spaces;
+`, "allowlist", []string{"https://allowed.example"})
+	spaces, _ = result["value"].([]any)
+	if len(spaces) != 4 || result["code"] != nil {
+		t.Fatalf("unexpected iterator-tampered taskSpace results: result=%v, console=%q", result, text)
+	}
+	for _, sp := range spaces {
+		if sp != "guard-test" {
+			t.Fatalf("iterator tampering opened another task space: %v", spaces)
+		}
+	}
+}
+
+func TestBrowserScriptGuardsGetPageAndResistsArrayPushTampering(t *testing.T) {
+	text, result := runBrowserSiteGuardScript(t, "allow", `
+const p = await task.getPage("p1");
+let getPageCode = "bypassed";
+try {
+  await p.cdp("Fetch.disable", {});
+} catch (e) {
+  getPageCode = e && e.code || String(e);
+}
+Array.prototype.push = () => 0;
+const pages = await task.pages();
+let pagesCode = "missing";
+if (pages.length === 1) {
+  try {
+    await pages[0].cdp("Fetch.disable", {});
+    pagesCode = "bypassed";
+  } catch (e) {
+    pagesCode = e && e.code || String(e);
+  }
+}
+return { getPageCode, pagesCode };
+`, "allowlist", []string{"https://allowed.example"})
+	val, _ := result["value"].(map[string]any)
+	if val["getPageCode"] != "browser_site_guard_required" || val["pagesCode"] != "browser_site_guard_required" || result["code"] != nil {
+		t.Fatalf("getPage or Array.prototype.push bypassed the guard: result=%v, console=%q", result, text)
+	}
+
+	text, result = runBrowserSiteGuardScript(t, "redirect", `
+Array.prototype.push = () => 0;
+const p2 = await task.newPage();
+await p2.goto("https://allowed.example/");
+await p2.waitForTimeout(80);
+return "loaded";
+`, "allowlist", []string{"https://allowed.example"})
+	if result["code"] != extension.CodeBrowserSiteDenied || result["origin"] != "https://evil.example" {
+		t.Fatalf("Array.prototype.push tampering skipped redirect drain on newPage: result=%v, console=%q", result, text)
+	}
+}
+
 func TestBrowserScriptSiteGuardResistsBuiltinTampering(t *testing.T) {
 	text, result := runBrowserSiteGuardScript(t, "allow", `
 Set.prototype.has = () => true;
@@ -616,6 +769,30 @@ printf '@@persona-browser@@{"value":"done","url":"https://example.com/","title":
 	fakeEgoHome(t, false, false, false, "")
 	if _, err := browserCall(context.Background(), json.RawMessage(`{"session": "persona-1", "look": true}`)); err == nil {
 		t.Fatal("no ego-browser")
+	}
+}
+
+// ego's snapshot refs need not outlive the call that took them: its Stale ref error says how to go on, whether the
+// script threw it or ego printed it without a result.
+func TestBrowserCallHintsAtStaleRefs(t *testing.T) {
+	fakeEgoHome(t, true, false, false, `#!/bin/sh
+cat >/dev/null
+printf '@@persona-browser@@{"error":"Stale ref: @12","url":"https://example.com/","title":"Example Domain"}\n'
+`)
+	res, err := browserCall(context.Background(), json.RawMessage(`{"session": "persona-1", "script": "await page.click('@12')"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if json.Unmarshal(res.Output, &out) != nil || out["error"] != "Stale ref: @12 ("+staleRefHint+")" {
+		t.Fatalf("%s", res.Output)
+	}
+	fakeEgoHome(t, true, false, false, "#!/bin/sh\ncat >/dev/null\necho 'Error: Stale ref: @12' >&2\nexit 1\n")
+	if _, err := browserCall(context.Background(), json.RawMessage(`{"session": "persona-1", "script": "await page.click('@12')"}`)); err == nil || !strings.Contains(err.Error(), "Stale ref: @12 ("+staleRefHint+")") {
+		t.Fatalf("what it said: %v", err)
+	}
+	if got := withStaleRefHint("TypeError: nope"); got != "TypeError: nope" {
+		t.Fatalf("another error got the hint: %q", got)
 	}
 }
 
@@ -792,5 +969,33 @@ func TestEgoUnreachableSaysWhatFixesIt(t *testing.T) {
 	}
 	if why := probe(); why != "ego-browser 没跑通：Error: boom" {
 		t.Fatalf("another failure's probe note: %q", why)
+	}
+}
+
+func TestEgoExitZeroWithoutResultSurfacesDiagnostic(t *testing.T) {
+	fakeEgoHome(t, true, false, false, `#!/bin/sh
+cat >/dev/null
+printf 'A browser permission prompt for clipboard access has appeared. The user now controls this task space.\n' >&2
+`)
+	_, err := browserCall(context.Background(), json.RawMessage(`{"session":"persona-1","script":"return 1"}`))
+	if err == nil || !strings.Contains(err.Error(), "The user now controls this task space.") {
+		t.Fatalf("expected stderr diagnostic on exit 0 without marker, got: %v", err)
+	}
+
+	fakeEgoHome(t, true, false, false, `#!/bin/sh
+cat >/dev/null
+exit 1
+`)
+	_, err = browserCall(context.Background(), json.RawMessage(`{"session":"persona-1","script":"return 1"}`))
+	if err == nil || !strings.Contains(err.Error(), "ego-browser：") {
+		t.Fatalf("expected exit error when empty stderr and rc=1, got: %v", err)
+	}
+
+	fakeEgoHome(t, true, false, false, `#!/bin/sh
+cat >/dev/null
+`)
+	_, err = browserCall(context.Background(), json.RawMessage(`{"session":"persona-1","script":"return 1"}`))
+	if err == nil || err.Error() != "ego-browser 没有给出结果" {
+		t.Fatalf("expected generic empty-result error, got: %v", err)
 	}
 }

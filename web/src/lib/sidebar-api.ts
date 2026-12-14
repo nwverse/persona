@@ -5,6 +5,7 @@ import { browserStorage, storedValue, storeValue } from "./compatibility";
 // so they only gain the few lines that listen.
 import { AGENT_GROUPINGS, agentGrouping, HIGHLIGHTS_GROUPING, type AgentGrouping } from "./agent-groups";
 import { noteFoldAll } from "./fold-all";
+import { noteSidebarWalk } from "./sidebar-engaged";
 
 export const GROUPING_KEY = "persona.agentGrouping";
 export const PREVIOUS_GROUPING_KEY = "persona.agentPreviousGrouping";
@@ -128,7 +129,8 @@ export function stepSidebarRow(dir: 1 | -1, root: ParentNode = document): boolea
   if (!rows.length) return false;
   const to = rows[stepIndex(rows.length, rows.findIndex((a) => a.getAttribute("aria-current") === "page"), dir)];
   if (!to) return false;
-  // the row's own click opens it (and closes a drawer), as a tap would
+  // the row's own click opens it (and closes a drawer), as a tap would; the order holds still for the next step
+  noteSidebarWalk();
   to.click();
   to.scrollIntoView({ block: "nearest" });
   return true;
@@ -143,4 +145,70 @@ export function holdSidebarScroll(key: string, now = Date.now()) {
 }
 export function sidebarScrollHeld(key: string, now = Date.now()): boolean {
   return held !== null && held.key === key && now < held.until;
+}
+
+// ── locate current conversation in sidebar ───────────────
+
+export interface SidebarLocateTarget {
+  /** Sidebar row key matching `sidebarActiveKey` / `rowKey` (`s:<mid>/<sid>`, `j:<sid>`, or `persona`). */
+  key: string;
+  /** Structured Agent identity so different machines with the same title never collide and filter checks stay exact. */
+  session?: { machineId: string; sessionId: string };
+}
+
+export interface SidebarLocateRequest extends SidebarLocateTarget {
+  id: number;
+}
+
+/** Computes the sidebar target identity for the conversation currently shown in ChatView. Titles never participate. */
+export function sidebarLocateTarget({ mid, sid, assistant, main, mainId }: {
+  mid: string;
+  sid: string;
+  assistant?: boolean;
+  main?: boolean;
+  mainId?: string;
+}): SidebarLocateTarget {
+  if (assistant) {
+    return { key: main || !sid || (mainId !== undefined && sid === mainId) ? "persona" : `j:${sid}` };
+  }
+  return {
+    key: `s:${mid}/${sid}`,
+    session: { machineId: mid, sessionId: sid },
+  };
+}
+
+let locateSeq = 0;
+let pendingLocate: SidebarLocateRequest | null = null;
+const locateListeners = new Set<(req: SidebarLocateRequest) => void>();
+
+/** Requests the sidebar to open (if collapsed), unfold only the groups along the path to `target`, and scroll to it.
+ *  Re-clicking while the same target's locate is still pending collapses into that in-flight request. */
+export function locateInSidebar(target: SidebarLocateTarget): SidebarLocateRequest {
+  if (held?.key === target.key) held = null;
+  if (pendingLocate && pendingLocate.key === target.key) {
+    const req = pendingLocate;
+    locateListeners.forEach((f) => f(req));
+    return req;
+  }
+  const req: SidebarLocateRequest = {
+    id: ++locateSeq,
+    key: target.key,
+    ...(target.session ? { session: { ...target.session } } : {}),
+  };
+  pendingLocate = req;
+  locateListeners.forEach((f) => f(req));
+  return req;
+}
+
+export function getPendingSidebarLocate(): SidebarLocateRequest | null {
+  return pendingLocate;
+}
+
+export function clearSidebarLocate(id?: number): void {
+  if (id === undefined || pendingLocate?.id === id) pendingLocate = null;
+}
+
+export function onSidebarLocate(listener: (req: SidebarLocateRequest) => void): () => void {
+  locateListeners.add(listener);
+  return () => void locateListeners.delete(listener);
 }

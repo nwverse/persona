@@ -37,8 +37,14 @@ async function fixture(t, options = {}, startParams = {}) {
   const calls = () => readFileSync(join(directory, 'calls.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse)
   const update = (value) => appendFileSync(join(directory, 'updates.jsonl'), `${JSON.stringify(value)}\n`)
   const chunk = async (text, expected = text) => {
+    // The fake ACP can see the next prompt before the node receives the previous stream end.
+    // Identical replies must still wait for a new delta.
+    const previous = node.last('session.delta')
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
-    await until(`live text ${expected}`, () => node.last('session.delta')?.text === expected, 15_000)
+    await until(`live text ${expected}`, () => {
+      const current = node.last('session.delta')
+      return current !== previous && current?.text === expected
+    }, 15_000)
   }
   const promptCount = (count) => until(`${count} prompts started`, () => calls().filter((r) => r.method === 'session/prompt').length === count, 15_000)
   return { node, directory, calls, update, chunk, promptCount, runtime }
@@ -50,8 +56,8 @@ test('AGY companion publishes background lifecycles and clears running work when
   mkdirSync(logs, { recursive: true })
   const file = join(logs, 'transcript.jsonl')
   const row = () => node.last('runtime.sessions')?.sessions.find(session => session.session_id === SESSION)
-  const started = new Date(Date.now() - 60_000).toISOString()
-  const ended = new Date().toISOString()
+  const started = new Date().toISOString()
+  const ended = new Date(Date.now() + 1_000).toISOString()
   const taskID = n => `${RAW}/task-${n}`
   const step = (step_index, type, data) => ({ step_index, type, created_at: started, ...data })
   const start = (index, n, description) => step(index, 'GENERIC', {
@@ -99,7 +105,16 @@ test('AGY companion publishes background lifecycles and clears running work when
 })
 
 test('AGY companion clears TimerCondition-cancelled and expired one-shot timers on quiet sessions', { timeout: 20_000 }, async (t) => {
-  const { node, directory } = await fixture(t)
+  const realNow = Date.now
+  // Model an ACP process and session that have been live for 60s so the 59s-old one-shot timer below
+  // falls inside the active ACP lifecycle while still crossing the 60s expiry grace window quickly.
+  const clockMock = t.mock.method(Date, 'now', () => realNow() - 60_000)
+  let node, directory
+  try {
+    ({ node, directory } = await fixture(t))
+  } finally {
+    clockMock.mock.restore()
+  }
   const logs = join(directory, 'config', 'brain', RAW, '.system_generated', 'logs')
   mkdirSync(logs, { recursive: true })
   const file = join(logs, 'transcript.jsonl')
@@ -157,6 +172,61 @@ test('AGY streams one assistant message at a time across tool calls', { timeout:
   await chunk('complete.', 'The change is complete.')
   update({ end: true })
   await until('live text cleared at completion', () => node.last('session.delta')?.text === '', 15_000)
+})
+
+test('AGY pushes both stream boundaries and the saved reply across tool calls', { timeout: 20_000 }, async (t) => {
+  const { node, directory, update, chunk, promptCount } = await fixture(t, {}, { assistant: true })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Inspect the report.', assistant: true })
+  await promptCount(1)
+  await chunk('First')
+
+  const progress = 'First I will read the report.'
+  const tools = ['read', 'check', 'summarize']
+  const updates = [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: progress.slice('First'.length) } }]
+  for (const toolCallId of tools) {
+    updates.push(
+      { sessionUpdate: 'tool_call', toolCallId, name: toolCallId },
+      { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', rawOutput: 'Done.' },
+    )
+  }
+  const firstBoundary = node.events.length
+  appendFileSync(join(directory, 'updates.jsonl'), updates.map((event) => JSON.stringify(event)).join('\n') + '\n')
+  await until('tool results', () => node.all('session.items').flatMap(({ items }) => items)
+    .filter(({ kind }) => kind === 'tool_result').length >= tools.length)
+  const work = node.events.slice(firstBoundary)
+  assert.ok(work.some(({ event, params }) => event === 'session.delta' && params.text === ''))
+  const progressBatch = work.find(({ event, params }) => event === 'session.items' &&
+    params.items.some((item) => item.text === progress))
+  assert.ok(progressBatch)
+
+  const final = 'The report is complete. ' + 'All recorded checks passed. '.repeat(18).trimEnd()
+  await chunk(final)
+  const beforeEnd = node.events.length
+  const page = await node.peer.call('session.items', { session_id: SESSION })
+  const user = page.items.find(({ role }) => role === 'user')
+  const exported = [
+    { ...userStep(0, user.text), created_at: user.ts },
+    replyStep(1, progress),
+    ...tools.flatMap((name, index) => [
+      { ...replyStep(2 + index * 2, ''), tool_calls: [{ name, args: {} }] },
+      { step_index: 3 + index * 2, type: 'GENERIC', status: 'DONE', content: 'Done.' },
+    ]),
+    replyStep(2 + tools.length * 2, final),
+    { step_index: 3 + tools.length * 2, type: 'CHECKPOINT' },
+  ]
+  transcripts(directory, exported, exported)
+  update({ end: true })
+
+  await until('cleared the final stream', () => node.last('session.delta')?.text === '')
+  const tail = node.events.slice(beforeEnd)
+  const replyIndex = tail.findIndex(({ event, params }) => event === 'session.items' &&
+    params.items.some(({ text }) => text === final))
+  const clearIndex = tail.findIndex(({ event, params }) => event === 'session.delta' && params.text === '')
+  assert.ok(replyIndex >= 0 && replyIndex < clearIndex, 'send the complete reply before clearing the final live text')
+  assert.equal(tail[replyIndex].params.history, progressBatch.params.history)
+  assert.equal(tail[clearIndex].params.session_id, SESSION)
+  const saved = await node.peer.call('session.items', { session_id: SESSION })
+  assert.ok(saved.items.some(({ text }) => text === final))
 })
 
 for (const withTool of [true, false]) {
@@ -274,76 +344,86 @@ function subagentReceipt(index, child, at) {
     }, null, 2) }
 }
 
-test('parallel subagent receipts and native summaries keep the quiet parent prompt alive', async (t) => {
-  const logs = []
-  const { node, directory, promptCount } = await fixture(t, {
-    exportPollMs: 20, promptInactivityMs: 550, log: (line) => logs.push(line),
-  })
-  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
-  const one = '22222222-2222-4222-8222-222222222221'
-  const two = '22222222-2222-4222-8222-222222222222'
-  const unrelated = '22222222-2222-4222-8222-222222222223'
-  const put = (writes) => {
-    const db = new DatabaseSync(join(directory, 'config/conversation_summaries.db'))
-    try {
-      db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
-      const insert = db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 0, 0, 1, '', '[]', ?)")
-      for (const [id, status] of writes) insert.run(id, 'CASCADE_RUN_STATUS_' + status, new Date().toISOString())
-    } finally { db.close() }
-  }
-
-  await node.peer.call('session.send', { session_id: SESSION, text: 'Run two reviews.' })
-  await promptCount(1)
-  put([[one, 'RUNNING'], [two, 'RUNNING'], [unrelated, 'RUNNING']])
-  const at = new Date().toISOString()
-  const steps = [
-    userStep(0, 'Run two reviews.'),
-    { ...replyStep(1, ''), created_at: at, tool_calls: [{ name: 'invoke_subagent' }, { name: 'invoke_subagent' }] },
-    subagentReceipt(2, one, at), subagentReceipt(3, two, at), replyStep(4, 'Waiting for both reviews.'),
-    { ...replyStep(5, ''), created_at: at, tool_calls: [{ name: 'read_file' }] },
-    subagentReceipt(6, unrelated, at),
+test('send_message in BG_TOOL_NAMES and BG_PENDING_TOOL_NAMES invalidates listedIncStates across split appends', async (t) => {
+  const { node, directory, runtime } = await fixture(t, { exportPollMs: 20, refreshMs: 0, watchPollMs: 5000 })
+  const child = '22222222-2222-4222-8222-222222222261'
+  const logsDir = join(directory, 'config', 'brain', RAW, '.system_generated', 'logs')
+  mkdirSync(logsDir, { recursive: true })
+  const fullFile = join(logsDir, 'transcript_full.jsonl')
+  const t0 = new Date(Date.now() - 10_000).toISOString()
+  const t1 = new Date().toISOString()
+  const initial = [
+    { ...userStep(0, 'Start.'), created_at: t0 },
+    { ...replyStep(1, ''), created_at: t0, tool_calls: [{ name: 'invoke_subagent' }] },
+    subagentReceipt(2, child, t0),
+    { ...replyStep(3, 'Started.'), created_at: t0 },
   ]
-  transcripts(directory, steps, steps)
-  const holds = () => logs.filter((line) => line.includes('keeping the wait')).length
-  await until('first inactivity check', () => holds() || row()?.turn_error)
-  assert.equal(row()?.turn_error, undefined, 'live children must keep the parent prompt open')
-  put([[one, 'IDLE']])
-  await until('second inactivity check', () => holds() > 1 || row()?.turn_error)
-  assert.equal(row()?.turn_error, undefined, 'the second child is still running')
-  put([[two, 'IDLE']])
-  await until('a stalled parent expires once both children are idle', () => row()?.turn_error?.includes('prompt inactive'))
-  assert.equal(holds(), 2, 'completed children must no longer extend the wait')
+  writeFileSync(fullFile, initial.map((s) => JSON.stringify(s)).join('\n') + '\n')
+  const refresh = async (title) => {
+    const before = node.all('runtime.sessions').length
+    await node.peer.call('session.rename', { session_id: SESSION, title })
+    await until(`listSessions ${title}`, () => node.all('runtime.sessions').length > before, 10_000)
+  }
+  await refresh('seed-inc')
+  assert.equal(runtime._debugStats().listedIncCount, 1, 'listedIncStates should seed on initial read')
+
+  // Split batch 1: PLANNER_RESPONSE calls [read_file (slot 6), send_message (slot 7)] before results arrive.
+  appendFileSync(fullFile, [
+    { ...userStep(4, 'Wake child.'), created_at: t1 },
+    { ...replyStep(5, ''), created_at: t1, tool_calls: [
+      { name: 'read_file', args: { Path: '/tmp/notes.md' } },
+      { name: 'send_message', args: { Recipient: child, Message: 'Continue.' } },
+    ] },
+  ].map((s) => JSON.stringify(s)).join('\n') + '\n')
+  await refresh('after-send-planner')
+  assert.equal(runtime._debugStats().listedIncCount, 1, 'listedIncStates should re-seed after PLANNER_RESPONSE(send_message)')
+
+  // Split batch 2a: read_file finishes at slot 6; send_message slot 7 remains tracked in pendingBgSlots.
+  appendFileSync(fullFile, JSON.stringify({
+    step_index: 6, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: t1, content: 'notes content',
+  }) + '\n')
+  await refresh('after-read-slot')
+
+  // Split batch 2b: send_message receipt arrives at slot 7; BG_PENDING_TOOL_NAMES invalidates and re-seeds cleanly.
+  appendFileSync(fullFile, [
+    { step_index: 7, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: t1, content: `Message sent to "${child}".` },
+    { ...replyStep(8, 'Woke child.'), created_at: t1 },
+  ].map((s) => JSON.stringify(s)).join('\n') + '\n')
+  await refresh('after-send-receipt')
+  const row = node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+  assert.equal(row?.last_text, 'Woke child.')
+  assert.equal(runtime._debugStats().listedIncCount, 1, 'listedIncStates should re-seed cleanly after split send_message receipt')
 })
 
-test('an exported subagent report renews the prompt inactivity window once', async (t) => {
-  const windowMs = 650
-  const { node, directory, chunk, promptCount, runtime } = await fixture(t, {
-    exportPollMs: 20, promptInactivityMs: windowMs,
+test('an exported subagent report stays visible without renewing the foreground deadline', async (t) => {
+  let elapsed = 0
+  const { node, directory, chunk, promptCount, calls } = await fixture(t, {
+    exportPollMs: 20, workClock: () => elapsed,
   })
-  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
+  const row = () => node.last('runtime.sessions')?.sessions.find(session => session.session_id === SESSION)
   const send = 'Wait for a report.'
   await node.peer.call('session.send', { session_id: SESSION, text: send })
   await promptCount(1)
   await chunk('Waiting for the review.')
-  const steps = [userStep(0, send), replyStep(1, 'Waiting for the review.')]
-  transcripts(directory, steps, steps)
-  await new Promise((resolve) => setTimeout(resolve, windowMs / 2))
+  const steps = [userStep(0, send), { ...replyStep(1, 'Waiting for the review.'), status: 'RUNNING' }]
+  elapsed = 16 * 60_000 - 1
   const at = new Date().toISOString()
-  const report = { step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: at,
-    content: 'The following is a <SYSTEM_MESSAGE> from the system.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=' + at +
-      ' sender=22222222-2222-4222-8222-222222222221 priority=MESSAGE_PRIORITY_HIGH content=Review complete.' }
-  const withReport = [...steps, report]
-  transcripts(directory, withReport, withReport)
-  await new Promise((resolve) => setTimeout(resolve, windowMs * 0.7))
-  assert.equal(row()?.turn_error, undefined, 'the original deadline must not expire after a newly exported report')
-  assert.equal(runtime.idle(), false, 'the native prompt is still pending')
-  await until('an unchanged report stops extending the watchdog', () => row()?.turn_error?.includes('prompt inactive'))
-  assert.equal(row()?.status === 'working', false)
+  steps.push({ step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: at,
+    content: '<SYSTEM_MESSAGE>\n[Message] timestamp=' + at +
+      ' sender=22222222-2222-4222-8222-222222222221 priority=MESSAGE_PRIORITY_HIGH content=Review complete.\n</SYSTEM_MESSAGE>' })
+  transcripts(directory, steps, steps)
+  assert.equal(row()?.status, 'working')
+  elapsed++
+  await until('the foreground is released at its original deadline', () => row()?.status === 'idle' && row().turn_error)
+  const page = await node.peer.call('session.items', { session_id: SESSION })
+  assert.match(JSON.stringify(page.items), /Review complete./)
+  assert.equal(calls().filter(m => m.method === 'session/cancel').length, 0)
 })
 
-test('foreground settlement does not disable recovery when background work ends silently', async (t) => {
+test('foreground completion survives a silent background finish while the native prompt remains open', async (t) => {
+  let elapsed = 0
   const { node, directory, chunk, promptCount, runtime } = await fixture(t, {
-    exportPollMs: 20, bgWaitGraceMs: 0, promptInactivityMs: 400,
+    exportPollMs: 20, bgWaitGraceMs: 0, workClock: () => elapsed,
   })
   const send = 'Start a background check.'
   await node.peer.call('session.send', { session_id: SESSION, text: send })
@@ -365,7 +445,11 @@ test('foreground settlement does not disable recovery when background work ends 
   transcripts(directory, steps, steps)
   const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
   await until('background completion appears on the session', () => row()?.background_ended?.length)
-  await until('a still-stuck prompt expires after its task finishes', () => row()?.turn_error?.includes('prompt inactive'), 1200)
+  elapsed = 16 * 60_000
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Next foreground input.' })
+  await promptCount(2)
+  assert.equal(row()?.turn_error, undefined)
+  assert.equal(runtime.idle(), false)
 })
 
 test('autonomous wakes stream work and settle only once native work is idle and exported', async (t) => {
@@ -1891,8 +1975,50 @@ test('short conversation rewrite exceeding byte cap emits a lightweight history-
   assert.equal(resetBatch.to_seq, 6)
 })
 
+test('steer during a streamed reply preserves the native ordering', { timeout: 20_000 }, async (t) => {
+  const { node, directory, update, chunk, promptCount } = await fixture(t, { exportPollMs: 20 })
+  const request = 'Check the change.'
+  const steer = 'Also check the tests.'
+  const complete = 'The change is ready.'
+  await node.peer.call('session.send', { session_id: SESSION, text: request })
+  await promptCount(1)
+  await chunk('The change is ')
+
+  const ack = await node.peer.call('session.send', {
+    session_id: SESSION, text: steer, steer: true, client_msg_id: 'follow-up',
+  })
+  assert.deepEqual(ack, { ok: true })
+  await promptCount(2)
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ready.' } })
+  await until('second message chunk is streamed', () => node.last('session.delta')?.text?.endsWith('ready.'))
+  assert.equal(node.last('session.delta').text, complete)
+
+  const texts = async () => (await node.peer.call('session.items', { session_id: SESSION })).items
+    .filter((item) => item.kind === 'text').map(({ role, text }) => [role, text])
+  assert.deepEqual(await texts(), [['user', request]], 'sending the steer must leave the whole reply streaming')
+
+  // ACP can start the next reply before the export catches up with the input between them.
+  await chunk('The tests ', complete + 'The tests ')
+  const exported = [userStep(0, request), replyStep(1, complete), userStep(2, steer)]
+  transcripts(directory, exported, exported)
+  const ordered = [['user', request], ['assistant', complete], ['user', steer]]
+  await until('the exported input sets the live transcript order', async () => (await texts()).length === ordered.length)
+  assert.deepEqual(await texts(), ordered)
+  const live = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(live.items.find((item) => item.text === steer)?.client_msg_id, 'follow-up')
+  assert.equal(live.items.find((item) => item.text === steer)?.queued, true)
+
+  await until('only the follow-up reply remains streaming', () => node.last('session.delta')?.text === 'The tests ')
+  await chunk('pass.', 'The tests pass.')
+  exported.push(replyStep(3, 'The tests pass.'))
+  transcripts(directory, exported, exported)
+  update({ end: true })
+  await until('the steered prompt is done', () => sessionStatus(node) === 'done')
+  assert.deepEqual(await texts(), [...ordered, ['assistant', 'The tests pass.']])
+})
+
 test('mid-turn steer delivers session/prompt immediately without queuing or ending the active turn', { timeout: 20_000 }, async (t) => {
-  const { node, calls, update, chunk, promptCount } = await fixture(t)
+  const { node, calls, directory, update, chunk, promptCount } = await fixture(t, { exportPollMs: 20 })
   const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
   await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task.' })
   await promptCount(1)
@@ -1905,7 +2031,14 @@ test('mid-turn steer delivers session/prompt immediately without queuing or endi
   assert.equal(row()?.queued, undefined)
   await until('session stays working across steer handoff', () => row()?.status === 'working', 10_000)
 
+  const exported = [
+    userStep(0, 'Initial task.'), replyStep(1, 'Working on step 1.'), userStep(2, 'Mid-turn interjection.'),
+  ]
+  transcripts(directory, exported, exported)
+  await until('the native transcript confirms the mid-turn boundary', () => node.last('session.delta')?.text === '')
   await chunk('Steered reply.')
+  exported.push(replyStep(3, 'Steered reply.'))
+  transcripts(directory, exported, exported)
   update({ end: true })
   await until('steered turn finishes cleanly', () => row()?.status === 'done' && node.last('session.delta')?.text === '', 10_000)
   const prompts = calls().filter((c) => c.method === 'session/prompt')

@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,9 +21,10 @@ import (
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Every Claude conversation runs in a detached runner (E1 removed the local switch and the direct spawn path):
+// Every Claude conversation runs in a detached runner (the local switch and direct spawn path are gone):
 // the hosted stdin/stdout round trip works, runner stderr stays in the runner log and out of the node log, killing
 // the runner ends the watched conversation, and a resume starts a replacement runner with --resume.
 func TestAssistantRunnerHostingAndResume(t *testing.T) {
@@ -242,12 +245,7 @@ func TestAssistantRunnerReclaimsWhatAnEarlierNodeLeft(t *testing.T) {
 	for _, left := range []string{"running", "names"} {
 		t.Run(left, func(t *testing.T) {
 			f := cliTestBash(t)
-			dir, err := os.MkdirTemp("", "nrr-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { os.RemoveAll(dir) })
-			f.n.dir = dir
+			f.n.dir = shortTempDir(t) // its runners' unix socket paths stay short (macOS)
 			writeScript(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLI, 0700)
 			id := newUUID()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -255,19 +253,25 @@ func TestAssistantRunnerReclaimsWhatAnEarlierNodeLeft(t *testing.T) {
 			cwd := t.TempDir()
 			var p *assistantProc
 			if left == "running" {
+				var err error
 				if p, err = f.n.spawnClaude(id, cwd, "claude", false, false, cliExec()); err != nil {
 					t.Fatal(err)
 				}
 				if err := p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := f.n.prepareRunnerProcess(ctx, id, runnerproto.Resources{}, false); err == nil {
+				if _, err := f.n.prepareRunnerProcess(ctx, id, id, runnerproto.Resources{}, false); err == nil {
 					t.Fatal("a second launch reclaimed a runner this process owns")
 				}
-				// The node process that launched it is gone: nothing of this process owns the runner any more.
-				ownedRunners.Delete(id)
+				// The node process that launched it is gone, with its control connection, gate listener and launch slot (its
+				// reader closes the listener, then frees the slot). Nothing adopts the runner.
+				if _, ok := p.runner.handOff(runnerHandoverWithin); !ok {
+					t.Fatal("the runner was not handed off")
+				}
+				cliWait(t, "the earlier node to let the runner go", func() bool { return runnerSlots.owner(id) == nil })
+				liveAssistants.Delete(p)
 			} else {
-				leaveOwnerlessRunnerNames(t, dir, id)
+				leaveOwnerlessRunnerNames(t, f.n.dir, id)
 			}
 			next, err := f.n.spawnClaude(id, cwd, "claude", left == "running", false, cliExec())
 			if err != nil {
@@ -280,11 +284,10 @@ func TestAssistantRunnerReclaimsWhatAnEarlierNodeLeft(t *testing.T) {
 				if !strings.Contains(f.file("cli-argv"), "--resume "+id) {
 					t.Fatal("replacement did not resume")
 				}
-				select {
-				case <-p.exited:
-				case <-ctx.Done():
-					t.Fatal("the earlier runner's conversation did not end")
-				}
+				m := p.runner.meta
+				cliWait(t, "the earlier runner and its CLI to end", func() bool {
+					return !(osproc.ProcIdentity{Start: m.StartTime}).StillIs(m.PID) && !(osproc.ProcIdentity{Start: m.ChildStartTime}).StillIs(m.ChildPID)
+				})
 			}
 			next.stop()
 			select {
@@ -323,5 +326,45 @@ func leaveOwnerlessRunnerNames(t *testing.T, dir, id string) {
 		}
 		ln.(*net.UnixListener).SetUnlinkOnClose(false)
 		ln.Close()
+	}
+}
+
+// A data folder whose path leaves no directory for a conversation's runner socket names (a long custom data folder,
+// with no short runtime directory and a long home) refuses the start in words, data_dir_too_long with the folder and
+// nothing delivered, before anything is bound: not the bare "invalid argument" a bind would give.
+func TestRunnerStartHandlesADataFolderTooLongForItsSockets(t *testing.T) {
+	n, _ := testNode(t)
+	long := filepath.Join(shortTempDir(t), strings.Repeat("d", 90))
+	n.dir = long
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("HOME", long)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(long, ".cache"))
+	t.Setenv("LOCALAPPDATA", long)
+	if runtime.GOOS != "windows" {
+		if err := runnerPathsFit(long, newUUID()); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.ReadFile(filepath.Join(long, "run", "runner-root"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(string(root)) })
+		if filepath.Dir(string(root)) != "/tmp" {
+			t.Fatalf("root=%q", root)
+		}
+		return
+	}
+	id := newUUID()
+	_, err := n.prepareRunnerProcess(context.Background(), id, id, runnerproto.Resources{}, true)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != "data_dir_too_long" {
+		t.Fatalf("error = %v, want data_dir_too_long", err)
+	}
+	var data map[string]any
+	if json.Unmarshal(re.Data, &data) != nil || data["folder"] != long || data["delivered"] != "none" {
+		t.Fatalf("refusal data = %s", re.Data)
+	}
+	if _, err := os.Stat(filepath.Join(long, "run")); !os.IsNotExist(err) {
+		t.Fatalf("something was made for the runner before the refusal: %v", err)
 	}
 }

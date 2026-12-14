@@ -5,15 +5,24 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/history"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// DayMessage is one message of a day page.
+// DayMessage is one message of a day page. The sent fields are set only on a line a model wrote and Persona sent from
+// the owner's account (docs/extensions/extensions.md "Messages sent as the user"): Authored says whether the owner
+// edited the model's text (model or model_edited), ToneCard names the tone card it was written with, if any, and
+// ToneCardVersion that card's version, when the row knows it.
 type DayMessage struct {
-	SentBy       string     `json:"sent_by,omitempty"`
-	SentLedgerID int64      `json:"sent_ledger_id,omitempty"`
-	RecalledAt   *time.Time `json:"recalled_at,omitempty"`
-	N            int        `json:"n"`
-	Text         string     `json:"text"`
+	SentBy          string                `json:"sent_by,omitempty"`
+	SentLedgerID    int64                 `json:"sent_ledger_id,omitempty"`
+	RecalledAt      *time.Time            `json:"recalled_at,omitempty"`
+	Authored        proto.SentAuthored    `json:"authored,omitempty"`
+	ToneCard        proto.ToneCardID      `json:"tone_card,omitempty"`
+	ToneCardVersion proto.ToneCardVersion `json:"tone_card_version,omitempty"`
+	N               int                   `json:"n"`
+	Text            string                `json:"text"`
 }
 
 // Detail is everything about one entity: its metadata, compressed context, a project's timeline, a chat's latest text.
@@ -43,6 +52,12 @@ type Detail struct {
 	Recap json.RawMessage `json:"recap,omitempty"`
 	// Points: a topic's knowledge points (points.json, docs/assistant/knowledge.md "Topics"), grouped by Path.
 	Points []TopicPoint `json:"points,omitempty"`
+	// Fingerprint: a topic's points and the fields organizing reads, as one opaque string, for an organizing
+	// kb.update's expected_fingerprint (docs/assistant/knowledge.md "Organizing topics").
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// Organizing: the pending, applying, stale and rejected organizing batches (merge proposals among them) that name
+	// a topic.
+	Organizing []TopicBatch `json:"organizing,omitempty"`
 	// Profiles: a person's profiles by writer ("user", "ext:<id>"), as written (Summary shows them too); none when no
 	// one wrote one.
 	Profiles map[string]ProfileRecord `json:"profiles,omitempty"`
@@ -232,7 +247,7 @@ type Entry struct {
 // return and test them without importing the knowledge base.
 var (
 	ErrNotFound = errors.New("not found")
-	ErrReadOnly = errors.New("the knowledge base is read-only")
+	ErrReadOnly = history.ErrReadOnly
 )
 
 // TaggingFieldLocked: the user set field of t by hand, so no automatic writer changes it.

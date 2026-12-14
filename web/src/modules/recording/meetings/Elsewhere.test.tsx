@@ -96,7 +96,7 @@ describe("ending one from here", () => {
     act(() => click('[data-testid="meeting-elsewhere-end"]'));
     await act(async () => click('[data-testid="meeting-elsewhere-end-confirm"]'));
     await act(async () => {});
-    expect(toasts).toEqual(["hub 还没更新，这里结束不了。请到正在录音的那台设备上结束。"]);
+    expect(toasts).toEqual(["Persona 服务器还没更新，这里结束不了。请到正在录音的那台设备上结束。"]);
     expect(host.querySelector('[data-testid="meeting-elsewhere-end"]')).not.toBeNull();
   });
 
@@ -154,9 +154,12 @@ describe("meetings recorded on another device", () => {
     expect(start).toHaveBeenCalledOnce();
   });
 
-  it("renders lark and unknown devices like computer in elsewhere rows", async () => {
+  it("renders lark as Feishu meeting bot and unknown devices like computer in elsewhere rows", async () => {
     const computer = deviceName("computer");
-    expect(deviceName("lark")).toBe(computer);
+    const lark = deviceName("lark");
+    expect(lark).not.toBe(computer);
+    expect(lark).not.toBe(deviceName("phone"));
+    expect(lark).not.toBe(deviceName("watch"));
     expect(deviceName("unknown-device")).toBe(computer);
     expect(deviceName("phone")).not.toBe(computer);
     expect(deviceName("watch")).not.toBe(computer);
@@ -165,7 +168,7 @@ describe("meetings recorded on another device", () => {
     hub.answer = { now: [larkRow] };
     const el = await draw();
     const rowText = el.querySelector('[data-testid="meeting-elsewhere"]')?.textContent ?? "";
-    expect(rowText).toContain(computer);
+    expect(rowText).toContain(lark);
     expect(rowText).toContain("Team standup");
   });
 });

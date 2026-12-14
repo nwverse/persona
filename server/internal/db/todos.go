@@ -39,12 +39,13 @@ type TodoImage struct {
 }
 
 type TodoRow struct {
-	ID        string     `json:"id"`
-	Title     string     `json:"title"`
-	Notes     string     `json:"notes"`
-	DoneAt    *time.Time `json:"done_at"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	Appointment *TodoAppointment `json:"-"`
+	ID          string           `json:"id"`
+	Title       string           `json:"title"`
+	Notes       string           `json:"notes"`
+	DoneAt      *time.Time       `json:"done_at"`
+	CreatedAt   time.Time        `json:"created_at"`
+	UpdatedAt   time.Time        `json:"updated_at"`
 	// Origin is the assistant conversation that opened it as a task, PlanID the plan it came from (#930); empty
 	// for a todo made by hand.
 	Origin string `json:"origin"`
@@ -68,6 +69,10 @@ type TodoRow struct {
 	RemindAt   *time.Time `json:"remind_at"`
 	RemindedAt *time.Time `json:"reminded_at"`
 	Priority   string     `json:"priority"`
+	// OwnerRequested records hub-verified owner-request provenance set at creation time (#26979).
+	// OwnerPriorityOverride records that the owner explicitly demoted or deferred this to-do so the system never re-elevates it.
+	OwnerRequested        bool `json:"owner_requested,omitempty"`
+	OwnerPriorityOverride bool `json:"owner_priority_override,omitempty"`
 	// Project is the slug of the knowledge-base project the todo belongs to (#2581), "" for none.
 	Project string `json:"project"`
 	// Kind is "" for a to-do or a task, or KindConcern (#3561). Set when it is made, never changed.
@@ -110,6 +115,9 @@ type TodoRow struct {
 	WaitingOn   string `json:"waiting_on,omitempty"`
 	SplitFrom   string `json:"split_from,omitempty"`
 	MergedInto  string `json:"merged_into,omitempty"`
+	// CoveredBy names the open task already carrying this task's remaining work (#31238); "" when not registered.
+	// Unlike MergedInto it does not close or merge the source; the hub records it via SetTodoCoveredBy.
+	CoveredBy string `json:"covered_by,omitempty"`
 	// ItemType is the optional explicit 2-type classification ("personal" or "task"), or "" (SQL NULL) when unset (#15758).
 	ItemType string `json:"item_type,omitempty"`
 	// Images are the to-do's pictures, in the order the client supplied them. CreateTodo stores Data atomically with
@@ -125,6 +133,10 @@ type TodoRow struct {
 	LifecycleState    string     `json:"lifecycle_state,omitempty"`
 	LastReviewedAt    *time.Time `json:"last_reviewed_at,omitempty"`
 	ReviewCount       int        `json:"review_count,omitempty"`
+	// Thread and Source are raw provenance/binding JSON used by the material visual hash.
+	// They stay server-only; their public typed projections have separate readers.
+	Thread json.RawMessage `json:"-"`
+	Source json.RawMessage `json:"-"`
 	// LifecycleProtected is a creation-only hint that an ask is irreversible or outward-facing, so its lifecycle
 	// default leaves expires_at unset. It is not a column: todoDest and the INSERT/UPDATE column lists ignore it.
 	LifecycleProtected bool `json:"-"`
@@ -306,14 +318,14 @@ type TodoAgentRow struct {
 }
 
 const todoColumns = `id, title, notes, done_at, created_at, updated_at, origin, plan_id, start_error, done_by, done_reason, reopened_at, quiet,
-	due_at, due_date, remind_at, reminded_at, priority, project, kind, seen_at, auto_seen_undone, inbox_item, part_of, after_ids, restored_at, someday_until, require_accepted_after, responsible, audience, direction_id, direction_stored, conversation_id, waiting_kind, waiting_on, COALESCE(item_type, ''), split_from, merged_into, external_run, review_at, expires_at, review_interval_sec, lifecycle_state, last_reviewed_at, review_count`
+	due_at, due_date, remind_at, reminded_at, priority, owner_requested, owner_priority_override, project, kind, seen_at, auto_seen_undone, inbox_item, part_of, after_ids, restored_at, someday_until, require_accepted_after, responsible, audience, direction_id, direction_stored, conversation_id, waiting_kind, waiting_on, COALESCE(item_type, ''), split_from, merged_into, covered_by, external_run, review_at, expires_at, review_interval_sec, lifecycle_state, last_reviewed_at, review_count, thread, source`
 
 // todoDest is where a row of todoColumns is scanned to.
 func todoDest(r *TodoRow) []any {
 	dest := []any{&r.ID, &r.Title, &r.Notes, &r.DoneAt, &r.CreatedAt, &r.UpdatedAt, &r.Origin, &r.PlanID, &r.StartError, &r.DoneBy,
-		&r.DoneReason, &r.ReopenedAt, &r.Quiet, &r.DueAt, &r.DueDate, &r.RemindAt, &r.RemindedAt, &r.Priority, &r.Project, &r.Kind,
-		&r.SeenAt, &r.AutoSeenUndone, &r.InboxItem, &r.PartOf, &r.After, &r.RestoredAt, &r.SomedayUntil, &r.RequireAcceptedAfter, &r.Responsible, &r.Audience, &r.DirectionID, &r.DirectionStored, &r.ConversationID, &r.WaitingKind, &r.WaitingOn, &r.ItemType, &r.SplitFrom, &r.MergedInto}
-	return append(dest, &r.ExternalRun, &r.ReviewAt, &r.ExpiresAt, &r.ReviewIntervalSec, &r.LifecycleState, &r.LastReviewedAt, &r.ReviewCount)
+		&r.DoneReason, &r.ReopenedAt, &r.Quiet, &r.DueAt, &r.DueDate, &r.RemindAt, &r.RemindedAt, &r.Priority, &r.OwnerRequested, &r.OwnerPriorityOverride, &r.Project, &r.Kind,
+		&r.SeenAt, &r.AutoSeenUndone, &r.InboxItem, &r.PartOf, &r.After, &r.RestoredAt, &r.SomedayUntil, &r.RequireAcceptedAfter, &r.Responsible, &r.Audience, &r.DirectionID, &r.DirectionStored, &r.ConversationID, &r.WaitingKind, &r.WaitingOn, &r.ItemType, &r.SplitFrom, &r.MergedInto, &r.CoveredBy}
+	return append(dest, &r.ExternalRun, &r.ReviewAt, &r.ExpiresAt, &r.ReviewIntervalSec, &r.LifecycleState, &r.LastReviewedAt, &r.ReviewCount, &r.Thread, &r.Source)
 }
 
 // ListTodos returns all todos ordered by created_at DESC, with image metadata but without image bytes.
@@ -396,8 +408,11 @@ func (d *DB) GetTodo(ctx context.Context, id string) (*TodoRow, error) {
 	return getTodo(ctx, d.pool, id, false)
 }
 
-// LockTodoTx returns a to-do and holds its row lock through the caller's transaction.
+// LockTodoTx locks any appointment before its to-do, including for callers that prelock a set of rows.
 func LockTodoTx(ctx context.Context, tx pgx.Tx, id string) (*TodoRow, error) {
+	if _, err := lockTodoAppointmentTx(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	return getTodo(ctx, tx, id, true)
 }
 
@@ -461,7 +476,24 @@ func (d *DB) CreateTodo(ctx context.Context, t TodoRow) error {
 
 // CreateTodoTx inserts a new todo and its images in a caller's transaction.
 func CreateTodoTx(ctx context.Context, tx pgx.Tx, t TodoRow) error {
-	return createTodo(ctx, tx, t)
+	if t.Appointment == nil {
+		return createTodo(ctx, tx, t)
+	}
+	if t.ItemType != ItemTypePersonal || t.Origin != "" || t.DueAt == nil || t.DoneAt != nil {
+		return ErrAppointmentChanged
+	}
+	appointment := *t.Appointment
+	appointment.Title, appointment.DueAt, appointment.UpdatedAt = t.Title, t.DueAt, t.UpdatedAt
+	if err := CreateAppointmentTx(ctx, tx, appointment); err != nil {
+		return err
+	}
+	if err := createTodo(ctx, tx, t); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE todo_appointments SET todo_id=$2, projected_todo_id=$2 WHERE binding=$1`, appointment.Binding, t.ID); err != nil {
+		return err
+	}
+	return checkAppointmentCaller(ctx, appointment.Owner)
 }
 
 func createTodo(ctx context.Context, executor interface {
@@ -485,12 +517,12 @@ func createTodo(ctx context.Context, executor interface {
 		return err
 	}
 	_, err = executor.Exec(ctx, `INSERT INTO todos (id, title, notes, done_at, created_at, updated_at, origin, plan_id, start_error, done_by,
-		done_reason, reopened_at, quiet, due_at, due_date, remind_at, reminded_at, priority, project, kind, inbox_item, part_of, after_ids, require_accepted_after, responsible, audience, direction_id, conversation_id, waiting_kind, waiting_on, item_type, split_from, external_run, direction_stored,
+		done_reason, reopened_at, quiet, due_at, due_date, remind_at, reminded_at, priority, owner_requested, owner_priority_override, project, kind, inbox_item, part_of, after_ids, require_accepted_after, responsible, audience, direction_id, conversation_id, waiting_kind, waiting_on, item_type, split_from, external_run, direction_stored,
 		review_at, expires_at, review_interval_sec, lifecycle_state, last_reviewed_at, review_count)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, true,
-		$34, $35, $36, $37, $38, $39)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, true,
+		$36, $37, $38, $39, $40, $41)`,
 		t.ID, t.Title, t.Notes, t.DoneAt, t.CreatedAt, t.UpdatedAt, t.Origin, t.PlanID, t.StartError, t.DoneBy, t.DoneReason, t.ReopenedAt, t.Quiet,
-		t.DueAt, t.DueDate, t.RemindAt, t.RemindedAt, t.Priority, t.Project, t.Kind, t.InboxItem, t.PartOf, nonNilIDs(t.After), t.RequireAcceptedAfter, resp, t.Audience, strings.TrimSpace(t.DirectionID), strings.TrimSpace(t.ConversationID), t.WaitingKind, strings.TrimSpace(t.WaitingOn), nullableItemType(t.ItemType), t.SplitFrom, externalRun,
+		t.DueAt, t.DueDate, t.RemindAt, t.RemindedAt, t.Priority, t.OwnerRequested, t.OwnerPriorityOverride, t.Project, t.Kind, t.InboxItem, t.PartOf, nonNilIDs(t.After), t.RequireAcceptedAfter, resp, t.Audience, strings.TrimSpace(t.DirectionID), strings.TrimSpace(t.ConversationID), t.WaitingKind, strings.TrimSpace(t.WaitingOn), nullableItemType(t.ItemType), t.SplitFrom, externalRun,
 		t.ReviewAt, t.ExpiresAt, t.ReviewIntervalSec, t.LifecycleState, t.LastReviewedAt, t.ReviewCount)
 	if err != nil {
 		return err
@@ -527,14 +559,15 @@ type TodoEdit struct {
 	// PersonalFields saves the personal checklist details in the same transaction as the to-do edit.
 	PersonalFields *PersonalTodoFieldsEdit
 	// RestartWorkAt starts a new work round at this time when Done is false, even if the task was already open.
-	RestartWorkAt *time.Time
-	SetDue        bool
-	DueAt         *time.Time
-	DueDate       *time.Time
-	SetRemind     bool
-	RemindAt      *time.Time
-	Priority      *string
-	Project       *string
+	RestartWorkAt         *time.Time
+	SetDue                bool
+	DueAt                 *time.Time
+	DueDate               *time.Time
+	SetRemind             bool
+	RemindAt              *time.Time
+	Priority              *string
+	OwnerPriorityOverride *bool
+	Project               *string
 	// Origin: the conversation (or agent) the task belongs to now; a task whose supervisor was handed to another
 	// conversation moves with it (assistant/task_leader.go rehome).
 	Origin *string
@@ -622,6 +655,9 @@ func (e TodoEdit) Apply(cur *TodoRow, at time.Time) {
 	}
 	if e.Priority != nil {
 		cur.Priority = *e.Priority
+	}
+	if e.OwnerPriorityOverride != nil {
+		cur.OwnerPriorityOverride = *e.OwnerPriorityOverride
 	}
 	if e.Project != nil {
 		cur.Project = *e.Project
@@ -717,8 +753,15 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	if e.WaitingOn != nil && utf8.RuneCountInString(strings.TrimSpace(*e.WaitingOn)) > MaxTodoWaitingOnLen {
 		return nil, ErrTodoWaitingOnTooLong
 	}
-	cur, err := LockTodoTx(ctx, tx, id)
+	linked, err := lockTodoAppointmentTx(ctx, tx, id)
 	if err != nil {
+		return nil, err
+	}
+	cur, err := getTodo(ctx, tx, id, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkAppointment(ctx, cur); err != nil {
 		return nil, err
 	}
 	if cur.Kind == KindConcern && cur.DoneAt == nil && e.Done != nil && *e.Done {
@@ -740,15 +783,15 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	}
 	_, err = tx.Exec(ctx, `UPDATE todos SET title = $2, notes = $3, updated_at = $4,
 		due_at = $5, due_date = $6, remind_at = $7, reminded_at = $8,
-		priority = $9, project = $10, origin = $11, part_of = $12, after_ids = $13, inbox_item = $14,
-		require_accepted_after = $15, responsible = $16, audience = $17, direction_id = $18, item_type = $19,
-		direction_stored = direction_stored OR $20, quiet = $21,
-		conversation_id = $22, waiting_kind = $23, waiting_on = $24,
-		review_at = $25, expires_at = $26, review_interval_sec = $27, lifecycle_state = $28,
-		last_reviewed_at = $29, review_count = $30
+		priority = $9, owner_priority_override = $10, project = $11, origin = $12, part_of = $13, after_ids = $14, inbox_item = $15,
+		require_accepted_after = $16, responsible = $17, audience = $18, direction_id = $19, item_type = $20,
+		direction_stored = direction_stored OR $21, quiet = $22,
+		conversation_id = $23, waiting_kind = $24, waiting_on = $25,
+		review_at = $26, expires_at = $27, review_interval_sec = $28, lifecycle_state = $29,
+		last_reviewed_at = $30, review_count = $31
 		WHERE id = $1`,
 		cur.ID, cur.Title, cur.Notes, cur.UpdatedAt, cur.DueAt, cur.DueDate, cur.RemindAt, cur.RemindedAt,
-		cur.Priority, cur.Project, cur.Origin, cur.PartOf, nonNilIDs(cur.After), cur.InboxItem,
+		cur.Priority, cur.OwnerPriorityOverride, cur.Project, cur.Origin, cur.PartOf, nonNilIDs(cur.After), cur.InboxItem,
 		cur.RequireAcceptedAfter, resp, cur.Audience, cur.DirectionID, nullableItemType(cur.ItemType), e.DirectionID != nil, cur.Quiet,
 		cur.ConversationID, cur.WaitingKind, cur.WaitingOn,
 		cur.ReviewAt, cur.ExpiresAt, cur.ReviewIntervalSec, cur.LifecycleState, cur.LastReviewedAt, cur.ReviewCount)
@@ -764,6 +807,12 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 		if err := upsertPersonalTodoFieldsTx(ctx, tx, id, *e.PersonalFields); err != nil {
 			return nil, err
 		}
+	}
+	if linked && (cur.ItemType != ItemTypePersonal || cur.Origin != "") {
+		return cur, cancelTodoAppointmentTx(ctx, tx, id)
+	}
+	if linked {
+		return cur, syncTodoAppointmentTx(ctx, tx, cur)
 	}
 	return cur, nil
 }
@@ -883,8 +932,19 @@ func (d *DB) SetTodoSomeday(ctx context.Context, id string, until *time.Time) (r
 			change.Lifecycle = "open"
 		}
 		cur.SomedayUntil = until
+		setOwnerOverride := until != nil && cur.OwnerRequested && !cur.OwnerPriorityOverride
+		if setOwnerOverride {
+			cur.OwnerPriorityOverride = true
+		}
 		if err := edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(cur)}); err != nil {
 			return err
+		}
+		// Write the flag after the state write: a separate UPDATE before WriteTodoStateTx changes the row xmin and
+		// trips its optimistic lockTodoState check (ErrTodoStateConflict, #27974).
+		if setOwnerOverride {
+			if _, err := tx.Exec(ctx, `UPDATE todos SET owner_priority_override = true WHERE id = $1`, id); err != nil {
+				return err
+			}
 		}
 		row = cur
 		return nil
@@ -908,9 +968,18 @@ func (d *DB) ClaimTodoReminder(ctx context.Context, id string, remindAt, now tim
 // over one the user gave meanwhile. False (and no error) when the title had changed or the todo is gone.
 func (d *DB) RetitleTodo(ctx context.Context, id, from, to string, at time.Time) (*TodoRow, bool, error) {
 	var r TodoRow
-	err := d.pool.QueryRow(ctx, `UPDATE todos SET title = $3, updated_at = $4 WHERE id = $1 AND title = $2
-		RETURNING `+todoColumns, id, from, to, at).
-		Scan(todoDest(&r)...)
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		linked, err := lockTodoAppointmentTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `UPDATE todos SET title = $3, updated_at = $4 WHERE id = $1 AND title = $2
+			RETURNING `+todoColumns, id, from, to, at).Scan(todoDest(&r)...)
+		if err != nil || !linked {
+			return err
+		}
+		return syncTodoAppointmentTx(ctx, tx, &r)
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -942,6 +1011,9 @@ func (d *DB) FailTodo(ctx context.Context, id, startError string, at time.Time, 
 				change.Lifecycle = "open"
 			}
 			if err := edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(cur)}); err != nil {
+				return err
+			}
+			if err := syncTodoAppointmentTx(ctx, tx, cur); err != nil {
 				return err
 			}
 		}
@@ -988,7 +1060,7 @@ func (d *DB) RetryTodo(ctx context.Context, id string, at time.Time, failureAt .
 		queued := edit.run()
 		run = &queued
 		row = cur
-		return nil
+		return syncTodoAppointmentTx(ctx, tx, cur)
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1084,7 +1156,27 @@ func writeTodoCompletion(ctx context.Context, tx pgx.Tx, cur *TodoRow, edit todo
 	at = at.Truncate(time.Microsecond)
 	cur.projectCompletion(&at, by, reason, "")
 	cur.UpdatedAt = at
-	return edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(cur), Supervision: ledger})
+	if err := edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(cur), Supervision: ledger}); err != nil {
+		return err
+	}
+	return syncTodoAppointmentTx(ctx, tx, cur)
+}
+
+// SetTodoCoveredBy records the forward "covered by another running task" relation (#31238). An empty target clears it.
+// It only updates the relation column and timestamp; it never closes or topology-merges the source, unlike
+// ProjectMerged. The caller validates the target and the feature gate.
+func (d *DB) SetTodoCoveredBy(ctx context.Context, id, target string, at time.Time) (*TodoRow, error) {
+	at = at.UTC()
+	var row TodoRow
+	err := d.pool.QueryRow(ctx, `UPDATE todos SET covered_by = $2, updated_at = $3 WHERE id = $1 RETURNING `+todoColumns,
+		id, strings.TrimSpace(target), at).Scan(todoDest(&row)...)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrTodoNotFound
+		}
+		return nil, err
+	}
+	return &row, nil
 }
 
 // ProjectMerged records the legacy representation of a merged source.
@@ -1108,13 +1200,27 @@ func CloseMergedTodoTx(ctx context.Context, tx pgx.Tx, source, target string, at
 		return nil, err
 	}
 	_, err = tx.Exec(ctx, `UPDATE todos SET merged_into = $2 WHERE id = $1`, source, target)
-	return row, err
+	if err != nil {
+		return nil, err
+	}
+	return row, syncTodoAppointmentTx(ctx, tx, row)
 }
 
 // DeleteTodo removes a todo and its owned rows. Incoming prerequisite edges keep
 // their target_ref, and prior settlements for waiting dependents become invalid.
 func (d *DB) DeleteTodo(ctx context.Context, id string) error {
 	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		if expected, guarded := ctx.Value(appointmentGuardKey{}).(TodoAppointment); guarded {
+			if expected.TodoID != id {
+				return ErrAppointmentChanged
+			}
+			if err := LockAppointmentTx(ctx, tx, expected); err != nil {
+				return err
+			}
+		}
+		if err := cancelTodoAppointmentTx(ctx, tx, id); err != nil {
+			return err
+		}
 		var deleted bool
 		err := tx.QueryRow(ctx, `WITH removed AS (DELETE FROM todos WHERE id = $1 RETURNING id, require_accepted_after),
 			remembered AS (INSERT INTO deleted_request_gates (id) SELECT id FROM removed WHERE require_accepted_after ON CONFLICT DO NOTHING)

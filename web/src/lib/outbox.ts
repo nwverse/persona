@@ -6,7 +6,7 @@ import { conversationDeleted, conversationKeyDeleted, onConversationDeleted } fr
 // those that fails comes here (keepFailed), so its words stay in the chat and not in the box, as in the apps (#1122).
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
-import { api, ApiError, credentialOwner, errorText, getToken, sessionPath } from "./api";
+import { api, ApiError, credentialOwner, errorText, getToken, isWriteBlockedByCompat, sessionPath } from "./api";
 import { pickedLauncher, pickedModel, conversationKey } from "./assistant-chat";
 import { showLauncherNote, startConversation } from "./assistant-start";
 import { removeStoredValue, storedValue, storeValue } from "./compatibility";
@@ -92,13 +92,13 @@ export function outboxMessage(e: OutboxEntry): UserMessage {
 
 type Described = Pick<OutboxEntry, "text" | "images" | "at"> & Partial<Pick<OutboxEntry, "id" | "wordsOnly">>;
 
-const seenAs = (e: Described & Partial<Pick<OutboxEntry, "inDoubt">>): Sent => ({
+export const outboxSent = (e: Described & Partial<Pick<OutboxEntry, "inDoubt">>): Sent => ({
   id: e.wordsOnly ? undefined : e.id, text: parseUserText(e.text).text, images: e.images, at: e.at, inDoubt: e.inDoubt,
 });
 
 /** The transcript has this message: one of its latest user messages, or an item the hub tied to it, is its copy (lib/echo.ts). */
 export function arrived(e: Described, users: Seen[]): boolean {
-  return users.some((u) => isEcho(seenAs(e), u));
+  return users.some((u) => isEcho(outboxSent(e), u));
 }
 
 /** What stays once the transcript moved: arrived ones go (one copy each), and sent ones past the grace; sending and
@@ -109,7 +109,7 @@ export function arrived(e: Described, users: Seen[]): boolean {
  *  `users`: the latest user messages and the items the hub tied to a message (taggedSeen). `claimed`: the ones that
  *  already answered one, kept across calls. A definite new-id failure never settles by words alone: its Retry must stay. */
 export function settle(list: OutboxEntry[], users: Seen[], now: number, claimed = new Set<string>()): OutboxEntry[] {
-  const shown = echoed(list.filter((e) => e.state !== "failed" || (!e.newId && (e.restored || e.inDoubt))), users, seenAs, claimed);
+  const shown = echoed(list.filter((e) => e.state !== "failed" || (!e.newId && (e.restored || e.inDoubt))), users, outboxSent, claimed);
   const tied = new Set(users.flatMap((u) => u.client_msg_id ?? []));
   return list.filter((e) => !shown.has(e) && !(e.state === "failed" && !e.wordsOnly && tied.has(e.id)) && (e.state !== "sent" || now - (e.acceptedAt ?? e.at) < SENT_GRACE_MS));
 }
@@ -187,11 +187,16 @@ function dialogOpenText(dialog: unknown): string {
 export const conversationSwitching = (e: unknown): boolean =>
   e instanceof ApiError && e.status === 409 && e.body.reason === "switching" && e.body.delivered === "none";
 
+/** Only the message outbox interprets a lost 409 body: it could have said op_id_reused, not that the draft was refused. */
+function unknownMessageDelivery(e: ApiError): boolean {
+  return e.body.delivered === "unknown" || (e.status === 409 && e.bodyReadFailed);
+}
+
 /** Why it didn't go, in words. */
 export function failureText(e: unknown): string {
   if (e instanceof ApiError && e.code === "input_draft") return t("lib-outbox.input_draft");
   if (e instanceof ApiError && e.code === "dialog_open") return dialogOpenText(e.body.dialog);
-  if (e instanceof ApiError && e.body.delivered === "unknown") return inDoubtReason(e.code, e.body.relay_reason) ?? t("lib-outbox.delivery_unknown");
+  if (e instanceof ApiError && unknownMessageDelivery(e)) return inDoubtReason(e.code, e.body.relay_reason) ?? t("lib-outbox.delivery_unknown");
   if (conversationSwitching(e)) return t("lib-outbox.conversation_switching");
   return errorText(e);
 }
@@ -274,7 +279,7 @@ function failureDetails(err: unknown): FailureDetails {
 /** A failed entry's fields for the error its send ended with. */
 function failedWith(err: unknown): FailureDetails & Pick<OutboxEntry, "state" | "clearable" | "newId" | "inDoubt" | "relay"> {
   // A retry whose ID is already reserved must check that operation before another send can use a fresh ID.
-  const inDoubt = err instanceof ApiError && (err.body.delivered === "unknown" || err.code === "op_id_reused");
+  const inDoubt = err instanceof ApiError && (unknownMessageDelivery(err) || err.code === "op_id_reused");
   const relay = err instanceof ApiError && typeof err.body.relay_reason === "string" ? err.body.relay_reason : undefined;
   return {
     ...failureDetails(err),
@@ -681,7 +686,7 @@ export function startOutboxRechecks(): () => void {
     timer = setTimeout(() => {
       const includeChecked = scanAll;
       scanAll = false;
-      if (!getToken() || navigator.onLine === false) return;
+      if (!getToken() || navigator.onLine === false || isWriteBlockedByCompat()) return;
       const owner = credentialOwner();
       for (const [key, entries] of Object.entries(getState().outbox)) {
         const split = key.indexOf("/");
@@ -749,6 +754,7 @@ export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDo
 
 /** Sends again every message of this conversation that waits for its compaction (waitsForCompaction). */
 export function retryCompactionWaiters(mid: string, sid: string): void {
+  if (isWriteBlockedByCompat()) return;
   for (const e of list(outboxKey(mid, sid))) if (waitsForCompaction(e)) void retryOutbox(mid, sid, e.id);
 }
 

@@ -155,7 +155,7 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 	}
 	tierDesc := ""
 	if strings.TrimSpace(t.Tier) != "" {
-		if p, _, err := s.models().ActiveModelProfile(ctx); err == nil && p != nil {
+		if p, err := s.models().ActiveTiers(ctx); err == nil && p != nil {
 			if own, ok := p.LookupTier(t.Tier); ok {
 				tierDesc = p.Tiers[own].Description
 			}
@@ -244,12 +244,8 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 		return cmp.Or(strings.Join(s.launcherAlternatives(ctx, m, *t, name), ", "), "—")
 	}
 	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-		Draft: assistantwire.LaunchDraftInput{
-			Machine: m.ID, Host: t.Host, Launcher: name, Model: model, ReadonlyWork: t.Readonly,
-			LegacyPermissionMode: t.Permission, Todo: t.TodoID,
-		},
-		DraftFn: launchadapt.DraftFromTaskPlan, SkipModelDefaults: model == "",
-		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		Draft:   assistantwire.LaunchDraftInput{Machine: m.ID, Host: t.Host, Launcher: name, Model: model, ReadonlyWork: t.Readonly, LegacyPermissionMode: t.Permission, Todo: t.TodoID},
+		DraftFn: launchadapt.DraftFromTaskPlan, SkipModelDefaults: model == "", FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	})
 	if err != nil {
 		var lr *assistantwire.LaunchRefusalError

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -16,11 +17,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Divider
+import com.pico.spatial.ui.design.Icon
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TitleBar
@@ -120,6 +123,18 @@ fun DetachedAgentWindow(
                                 maxLines = 1,
                             )
                         }
+                        if (machine != null && machine.online) {
+                            SpatialSecondaryIconButton(
+                                onClick = { controller.openRemoteScreenWindow(context, machine) },
+                                modifier = Modifier.spatialCompactHitTarget(),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_spacepro_screen),
+                                    contentDescription = stringResource(R.string.spacepro_open_remote_screen),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
                         SpatialSessionReviewHeaderAction(
                             state = state,
                             session = s,
@@ -200,6 +215,7 @@ fun DetachedAgentWindow(
                             interactions = pendingForSession,
                             reviewedPlanIds = state.reviewedPlanIds,
                             resolvingInteractionIds = state.resolvingInteractionIds,
+                            interactionAckResetGenerations = state.interactionAckResetGenerations,
                             onMarkPlanRead = controller::markPlanReviewed,
                             onResolve = controller::resolveInteraction,
                             onQuickReply = controller::sendQuickPrompt,
@@ -221,6 +237,7 @@ fun DetachedAgentWindow(
                         onSendQuickPrompt = controller::sendQuickPrompt,
                         onToggleToolGroup = controller::toggleToolGroupExpanded,
                         onRetryItems = controller::retrySessionItems,
+                        onLoadChatImage = controller::loadChatImage,
                         photoActions = photoActions,
                     )
                 }

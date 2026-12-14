@@ -7,42 +7,35 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/activityread"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// What an extension granted assistant.read reads of the assistant's conversations (#1288, docs/extensions/extensions.md
-// "Assistant conversations"): the conversations of the assistant's own space (never the health space's, never a
-// guest's), and of each only the words, the user's and the assistant's. The hub checked the grant; this only reads.
+// Extension assistant.read: the assistant's own conversations, only the user's and assistant's words; the hub checked the grant (#1288).
 
 const (
 	conversationsLimit     = 50
 	conversationsLimitMost = 200
 	messagesLimit          = 200
 	messagesLimitMost      = 500
-	// messagesScanPages bounds how many of the node's pages (500 items each) one call reads: a long conversation is
-	// scanned over several calls, each returning next_seq.
+	// messagesScanPages bounds the node pages (500 items each) one call reads before returning next_seq.
 	messagesScanPages = 8
 	messagesNodePage  = 500
 )
 
-// slashCommandRe is a message that is only a slash command (/compact, /clear, /model x…): an instruction to the
-// tool, not the user's words.
-var slashCommandRe = lazyre.New(`^/[A-Za-z][\w:-]*(\s[^\n]*)?$`)
+var slashCommandRe = conversationhistory.SlashCommandRe // a slash-only instruction, not the user's words
 
 // conversationsRequest answers assistant.conversations and assistant.messages; false for any other method.
 func (s *Service) conversationsRequest(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
@@ -58,8 +51,13 @@ func (s *Service) conversationsRequest(ctx context.Context, method string, param
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantConversationsMethod, decode, s.extensionConversations)
 	case assistantwire.MethodAssistantMessages:
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantMessagesMethod, decode, s.extensionMessages)
+	case assistantwire.MethodAssistantSessionPlaces:
+		return models.HandleAssistantRequest(ctx, assistantwire.AssistantSessionPlacesMethod, decode, s.extensionSessionPlaces)
 	case assistantwire.MethodAssistantEntriesList:
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantEntriesListMethod, decode, s.extensionEntries)
+	case assistantwire.MethodAssistantMemoryDeliveriesList:
+		out, err := s.listMemoryDeliveries(ctx, params)
+		return out, true, err
 	case assistantwire.MethodAssistantMemory:
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantMemoryMethod, decode, s.extensionMemory)
 	}
@@ -68,7 +66,17 @@ func (s *Service) conversationsRequest(ctx context.Context, method string, param
 
 func (s *Service) extensionRead(ctx context.Context, p assistantwire.AssistantExtensionRead) (json.RawMessage, error) {
 	switch p.Method {
-	case assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages, assistantwire.MethodAssistantMemory:
+	case assistantwire.MethodActivityRead:
+		var request wire.ActivityReadParams
+		if p.Extension == "" || strictParams(p.Method, p.Params, &request) != nil {
+			return nil, conversationsInvalid(p.Method, "invalid activity request")
+		}
+		result, err := activityread.Read(s.withExtensionReader(ctx, p.Extension), ownerWordsHost{s, s}, request)
+		if err != nil {
+			return nil, err
+		}
+		return rpc.Marshal(result)
+	case assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages, assistantwire.MethodAssistantSessionPlaces, assistantwire.MethodAssistantMemory:
 	default:
 		return nil, conversationsInvalid(assistantwire.MethodAssistantExtensionRead, "method must be an assistant read")
 	}
@@ -109,24 +117,13 @@ func conversationsInvalid(method, message string) error {
 	return &rpc.Error{Code: bus.CodeInvalidParams, Message: method + ": " + message}
 }
 
-func parseTimeParam(method, name, v string, required bool) (time.Time, error) {
-	if v == "" {
-		if required {
-			return time.Time{}, conversationsInvalid(method, name+" is required (an RFC 3339 time)")
-		}
-		return time.Time{}, nil
-	}
-	t, err := time.Parse(time.RFC3339, v)
-	if err != nil {
-		return time.Time{}, conversationsInvalid(method, name+" must be an RFC 3339 time")
-	}
-	return t, nil
+// ownConversations lists the assistant's non-guest conversations the reader's grant and category visibility allow.
+func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.Session, string, error) {
+	return conversationReader{service: s}.list(ctx, archived)
 }
 
-// ownConversations are the assistant's conversations the reading extension may read (extensionHidesConversation,
-// scene 6: by each conversation's categories and the extension's grant; a plain read, with no extension named, is a
-// third party's with none), no guest's.
-func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.Session, string, error) {
+func (reader conversationReader) list(ctx context.Context, archived bool) ([]proto.Session, string, error) {
+	s := reader.service
 	here := s.settings(ctx)
 	if here.MachineID == "" {
 		return nil, "", nil
@@ -139,8 +136,8 @@ func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.
 	addList := func(machine string, list []proto.Session) {
 		for _, c := range list {
 			mid := cmp.Or(c.MachineID, machine)
-			if !c.Assistant || c.IsDeleted() || c.Archived && !archived || s.isGuest(ctx, mid, c.SessionID) ||
-				s.extensionHidesConversation(ctx, c) {
+			if !c.Assistant || c.IsAssistantSubagent() || c.IsDeleted() || c.Archived && !archived || s.isGuest(ctx, mid, c.SessionID) ||
+				reader.hides(ctx, c) {
 				continue
 			}
 			c.MachineID = mid
@@ -164,6 +161,9 @@ func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.
 func conversationsCallError(err error) error {
 	var re *rpc.Error
 	switch {
+	case isLogicalRefusal(err, "private_segment"):
+		// A merge or segment switch can land after Find resolved the root; old cached ids stay "not found".
+		return &rpc.Error{Code: assistantwire.CodeConversationNotFound, Message: "conversation is not available"}
 	case errors.Is(err, apierr.ErrOffline), errors.Is(err, rpc.ErrClosed), errors.As(err, &re) && re.Code == assistantwire.CodeMachineOffline:
 		return &rpc.Error{Code: assistantwire.CodeMachineOffline, Message: "the assistant's computer is not connected"}
 	case errors.Is(err, ErrNoDevice):
@@ -175,11 +175,11 @@ func conversationsCallError(err error) error {
 func (s *Service) extensionConversations(ctx context.Context, p assistantwire.AssistantConversationsParams) (assistantwire.AssistantConversationsResult, error) {
 	m := assistantwire.MethodAssistantConversations
 	out := assistantwire.AssistantConversationsResult{Items: []assistantwire.AssistantConversation{}}
-	since, err := parseTimeParam(m, "since", p.Since, true)
+	since, err := conversationhistory.ParseTimeParam(m, "since", p.Since, true)
 	if err != nil {
 		return out, err
 	}
-	until, err := parseTimeParam(m, "until", p.Until, false)
+	until, err := conversationhistory.ParseTimeParam(m, "until", p.Until, false)
 	if err != nil {
 		return out, err
 	}
@@ -193,24 +193,27 @@ func (s *Service) extensionConversations(ctx context.Context, p assistantwire.As
 	if err != nil {
 		return out, err
 	}
-	// The live inventory is bounded by the node's 7-day / 100-conversation offline caps and skips Codex's
-	// archived_sessions; conversationhistory adds the node's assistant history window for older or archived
-	// requests and owns the wire mapping, sort and offset paging (the assistant root ratchet stays closed).
+	// Live inventory has offline caps; conversationhistory adds the history window and owns mapping and paging.
 	return conversationhistory.Run(ctx, s.conversationHistoryOptions(ctx, p.IncludeArchived).Read(since, until, p.Limit, p.Offset, main), list), nil
 }
 
-// conversationHistoryOptions builds the injected callbacks the conversationhistory package needs from the
-// Service's live state; keeping them here avoids an import cycle on root-package origin types.
+// extensionSessionPlaces uses the same logical index and placeFacts as assistant.conversations, without a history scan.
+func (s *Service) extensionSessionPlaces(ctx context.Context, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+	return s.conversationHistoryOptions(ctx, false).SessionPlaces(ctx, p.IDs)
+}
+
+// conversationHistoryOptions wires the Service's live state into the history package without an import cycle.
 func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchived bool) conversationhistory.Options {
 	here := s.settings(ctx)
-	machines := []string{here.MachineID}
-	primary := s.canonical(here.MachineID)
-	for _, mid := range s.assistantMachines(ctx, here) {
-		if canon := s.canonical(mid); canon != "" && canon != primary {
-			machines = append(machines, mid)
-		}
-	}
+	machines := s.assistantMachines(ctx, here)
 	origins, _ := s.conversationOrigins()
+	_, logicalIndex, logicalErr := s.readLogicalIndex(false)
+	logical := func(machine, id string) (*db.LogicalConversation, error) {
+		if logicalErr != nil {
+			return nil, logicalErr
+		}
+		return s.physicalLogicalIndex(logicalIndex, machine, id)
+	}
 	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(
 		func(ctx context.Context, machine, id string) bool { return s.isGuest(ctx, machine, id) },
 		func(ctx context.Context, c proto.Session) bool { return s.extensionHidesConversation(ctx, c) },
@@ -219,20 +222,28 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 			_, ok, err := s.deletedConversation(ctx, machine, id)
 			return err == nil && ok
 		},
-	).Book(
+	).Logical(logical, s.physicalSameMachine).Kept(s.durableHistory()).Book(
 		func(id string) (string, bool) { o, ok := origins[id]; return o.origin, ok },
 		func(id string) (time.Time, bool) { _, t := s.titleOf(id); return t, !t.IsZero() },
-	).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
+	).Places(func(ctx context.Context, ids []string) (map[string]string, map[string]string) {
+		told := s.conversationSpaces(ctx, ids)
+		spaces := make(map[string]string, len(told))
+		for id, t := range told {
+			if t.known {
+				spaces[id] = t.space
+			}
+		}
+		leaders := map[string]string{}
+		for _, id := range ids {
+			if s.supervisionRoleOf(ctx, id).IsLeader() {
+				leaders[id], _ = s.leaderBoundProject(ctx, id)
+			}
+		}
+		return spaces, leaders
+	}).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
 }
 
-// ownTitle is the conversation's title, "" while it has none (the node then gives the directory's name or Claude
-// Code's default).
-func ownTitle(c proto.Session) string {
-	if t := strings.TrimSpace(c.Title); t != "" && t != "Claude Code" && t != path.Base(c.Cwd) {
-		return t
-	}
-	return ""
-}
+func ownTitle(c proto.Session) string { return conversationhistory.OwnTitle(c) }
 
 func (s *Service) extensionMessages(ctx context.Context, p assistantwire.AssistantMessagesParams) (assistantwire.AssistantMessagesResult, error) {
 	m := assistantwire.MethodAssistantMessages
@@ -245,11 +256,11 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 	if strings.TrimSpace(p.ID) == "" {
 		return out, conversationsInvalid(m, "id is required")
 	}
-	since, err := parseTimeParam(m, "since", p.Since, false)
+	since, err := conversationhistory.ParseTimeParam(m, "since", p.Since, false)
 	if err != nil {
 		return out, err
 	}
-	until, err := parseTimeParam(m, "until", p.Until, false)
+	until, err := conversationhistory.ParseTimeParam(m, "until", p.Until, false)
 	if err != nil {
 		return out, err
 	}
@@ -263,8 +274,7 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 	if err != nil {
 		return out, err
 	}
-	// Find covers the live inventory plus the B4 history window, so conversations older than the live cap or
-	// in Codex archived_sessions are still readable through assistant.messages.
+	// Find covers live and history rows, old and archived conversations included, and the durable copy (#28304).
 	c, err := conversationhistory.Find(ctx, s.conversationHistoryOptions(ctx, true), list, p.ID)
 	if err != nil {
 		return out, &rpc.Error{Code: assistantwire.CodeConversationNotFound, Message: m + ": no conversation " + p.ID + " in the assistant's own space"}
@@ -313,32 +323,4 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 	return out, nil
 }
 
-// extensionMessage is item as an extension reads it: the user's words or the assistant's reply; false for anything
-// else (tools, thinking, notices, images, what Persona typed in for the model, another session's message, a slash
-// command).
-func extensionMessage(it proto.Item) (assistantwire.AssistantMessage, bool) {
-	if it.Kind != proto.KindText {
-		return assistantwire.AssistantMessage{}, false
-	}
-	msg := assistantwire.AssistantMessage{Seq: it.Seq, At: it.TS, Truncated: it.FullSize > 0}
-	switch it.Role {
-	case "user":
-		if it.From != "" || it.Injected != nil || prompts.ItemSource(it) != nil || it.ClientMsgID == "" && !prompts.UserAuthoredContext(it.Text) && prompts.ParseInjected(it.Text) != nil {
-			return msg, false
-		}
-		text := transcript.StripInjected(it.Text)
-		if text == "" || slashCommandRe.MatchString(text) {
-			return msg, false
-		}
-		msg.Role, msg.Text = "user", text
-	case "assistant":
-		text := strings.TrimSpace(wire.AssistantCardText(it.Text))
-		if text == "" {
-			return msg, false
-		}
-		msg.Role, msg.Text = "assistant", text
-	default:
-		return msg, false
-	}
-	return msg, true
-}
+var extensionMessage = conversationhistory.Message // what assistant.messages gives of an item

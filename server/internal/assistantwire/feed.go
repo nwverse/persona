@@ -7,12 +7,44 @@ import (
 
 // FeedItem is one item the hub inserted into an assistant conversation. Clients merge it with the transcript by At.
 type FeedItem struct {
-	ID           string          `json:"id"`
-	Conversation string          `json:"conversation"`
-	At           time.Time       `json:"at"`
-	Kind         string          `json:"kind"`
-	Ref          string          `json:"ref,omitempty"`
+	ID           string    `json:"id"`
+	Conversation string    `json:"conversation"`
+	At           time.Time `json:"at"`
+	Kind         string    `json:"kind"`
+	Ref          string    `json:"ref,omitempty"`
+	// TodoWriteSeq is the to-do write high-water mark when this task or plan item was published; older hubs omit it.
+	TodoWriteSeq uint64          `json:"todo_write_seq,omitempty"`
 	Body         json.RawMessage `json:"body,omitempty"`
+}
+
+// FeedNotice is the kind of a line the hub writes into a conversation. Its ref is the to-do id for a task notice, and
+// its body is a FeedNoticeBody. The web reads it in web/src/lib/feed.ts (feedNotice).
+const FeedNotice = "notice"
+
+// FeedNoticeBody is a notice's body.
+type FeedNoticeBody struct {
+	Text string `json:"text"`
+}
+
+// FeedAnsweredBody is the body of a line of kind "answered", the conversation's record of a task's card the user dealt
+// with (internal/assistant/cardanswer.FeedBody writes it): a line for the collapsed row, and every question with its
+// answer in full for when the row is opened (#1231). Question and Answer stay one clipped line each: older apps draw
+// only them, and older records have nothing else.
+type FeedAnsweredBody struct {
+	Question string             `json:"question"`
+	Answer   string             `json:"answer"`
+	Items    []FeedAnsweredItem `json:"items,omitempty"`
+	// By is "assistant" when the assistant answered for the user (internal/assistant/delegate.go), with Reason; Answer
+	// says so too, for the apps that draw only it.
+	By     string `json:"by,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// FeedAnsweredItem is one question of a card and what the user answered, newlines kept. Answer is empty when there is
+// nothing to say beyond the summary (a dismissed card's questions say "ignored" themselves).
+type FeedAnsweredItem struct {
+	Question string `json:"question"`
+	Answer   string `json:"answer,omitempty"`
 }
 
 // FeedEventType identifies a conversation feed broadcast.

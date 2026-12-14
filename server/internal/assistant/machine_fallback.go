@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,13 +32,6 @@ const (
 	machineFallbackKeep           = 7 * 24 * time.Hour
 	machineFallbackSweepTimeout   = 2 * time.Minute
 )
-
-// conversationSwitchMachineFallback marks a batch opened by automatic cross-machine failover.
-type conversationSwitchMachineFallback struct {
-	SourceMachine string `json:"source_machine"`
-	TargetMachine string `json:"target_machine"`
-	Drained       bool   `json:"drained,omitempty"`
-}
 
 func machineFallbacksOf(v Settings) []string {
 	return cleanMachineFallbacks(v.MachineFallbacks)
@@ -104,7 +99,7 @@ func (s *Service) isFailoverEligibleOffline(ctx context.Context, machine, sid st
 	if sid == cfg.Main && (machine == cfg.mainRouteMachine() || machine == cfg.MachineID) {
 		return true
 	}
-	if slices.Contains(cfg.Leaders, sid) && (s.sameMachine(machine, s.directionMachine(ctx, cfg, sid)) || s.sameMachine(machine, cfg.MachineID)) {
+	if s.supervisionRoleOf(ctx, sid).IsLeader() && (s.sameMachine(machine, s.directionMachine(ctx, cfg, sid)) || s.sameMachine(machine, cfg.MachineID)) {
 		return true
 	}
 	if st, ok := s.store().(logicalConversationStore); ok {
@@ -152,7 +147,7 @@ func (s *Service) machineFallbackConversations(ctx context.Context) [][2]string 
 	if cfg.Main != "" {
 		add(cfg.mainRouteMachine(), cfg.Main)
 	}
-	for _, leader := range cfg.Leaders {
+	for _, leader := range s.supervisors(ctx).ActiveIDs(ctx) {
 		if d := s.directionOf(leader); d != nil && d.Outside != nil {
 			continue
 		}
@@ -167,8 +162,8 @@ func (s *Service) machineFallbackConversations(ctx context.Context) [][2]string 
 func (s *Service) machineFallbackCandidate(ctx context.Context, current models.ConversationExecution) (targetMachine, targetLauncher, passed string) {
 	cfg := s.settings(ctx)
 	fallbacks := machineFallbacksOf(cfg)
-	if len(fallbacks) == 0 {
-		return "", "", "none configured"
+	if len(fallbacks) == 0 || proto.IsAgyAccountLauncher(current.Launcher) {
+		return "", "", "no eligible backup computer"
 	}
 	var skipped []string
 	for _, cand := range fallbacks {
@@ -212,7 +207,7 @@ func (s *Service) machineFallbackLauncher(ctx context.Context, machine, preferre
 	if list, known := s.models().LaunchersHere(ctx, machine); known {
 		agentOf := s.models().CandidateAgentLookup(ctx, machine, list, known)
 		for _, l := range list {
-			if l.Source != proto.ExternalLauncherSource {
+			if l.Source != proto.ExternalLauncherSource && !l.IsAgyProfile() {
 				discovered = append(discovered, discoveredFallback{name: l.Name, agent: cmp.Or(l.Agent, agentOf(l.Name))})
 			}
 		}
@@ -317,26 +312,25 @@ func (s *Service) machineFallbackStart(ctx context.Context, st logicalSwitchStor
 		return
 	}
 
-	book := &s.conversationSwitches
-	book.mu.Lock()
-	defer book.mu.Unlock()
-	state, _, err := s.loadConversationSwitches(ctx)
+	s.convswitch().Lock()
+	defer s.convswitch().Unlock()
+	state, _, err := s.convswitch().Load(ctx)
 	if err != nil {
 		s.logf("machine fallback %s/%s: switch state: %v", logicalMachine, short(sid), err)
 		return
 	}
-	if s.runConversationSwitchesLocked(ctx, &state) {
-		if err := s.saveConversationSwitches(ctx, state); err != nil {
+	if s.convswitch().RunLocked(ctx, &state) {
+		if err := s.convswitch().Save(ctx, state); err != nil {
 			s.logf("machine fallback %s/%s: switch state: %v", logicalMachine, short(sid), err)
 			return
 		}
 	}
-	defer func() { book.settle(state) }()
+	defer func() { s.convswitch().Settle(state) }()
 
-	if conversationSwitchPending(state, logicalMachine, sid) {
+	if convswitch.Pending(state, logicalMachine, sid) {
 		return
 	}
-	// Re-read the logical conversation under book.mu so epoch fencing reflects the latest state.
+	// Re-read the logical conversation with the book held so epoch fencing reflects the latest state.
 	c, err = st.LogicalConversation(ctx, logicalMachine, sid)
 	if err != nil || (c != nil && (c.Deleted || c.Switch != nil)) {
 		return
@@ -348,7 +342,7 @@ func (s *Service) machineFallbackStart(ctx context.Context, st logicalSwitchStor
 			return
 		}
 	}
-	item := conversationSwitchItem{
+	item := convswitch.ConversationSwitchItem{
 		Machine:        logicalMachine,
 		ConversationID: sid,
 		ExpectedEpoch:  epoch,
@@ -359,27 +353,27 @@ func (s *Service) machineFallbackStart(ctx context.Context, st logicalSwitchStor
 			PermissionMode: cmp.Or(current.PermissionMode, "default"),
 		},
 		OperationID: randomHex(16),
-		Outcome:     conversationSwitchQueued,
+		Outcome:     convswitch.Queued,
 	}
-	batch := conversationSwitchBatch{
+	batch := convswitch.ConversationSwitchBatch{
 		ID:        randomHex(16),
 		CreatedAt: now.UTC(),
-		Items:     []conversationSwitchItem{item},
+		Items:     []convswitch.ConversationSwitchItem{item},
 		FirstTurn: false,
-		MachineFallback: &conversationSwitchMachineFallback{
+		MachineFallback: &convswitch.ConversationSwitchMachineFallback{
 			SourceMachine: current.Machine,
 			TargetMachine: targetMachine,
 		},
 	}
 	state.Batches = append(state.Batches, batch)
-	if err := s.saveConversationSwitches(ctx, state); err != nil {
+	if err := s.convswitch().Save(ctx, state); err != nil {
 		s.logf("machine fallback %s/%s: save batch: %v", logicalMachine, short(sid), err)
 		return
 	}
 	s.logf("machine fallback %s/%s: %s offline past threshold → %s/%s (batch %s)",
 		logicalMachine, short(sid), current.Machine, targetMachine, targetLauncher, batch.ID)
-	if s.runConversationSwitchesLocked(ctx, &state) {
-		if err := s.saveConversationSwitches(ctx, state); err != nil {
+	if s.convswitch().RunLocked(ctx, &state) {
+		if err := s.convswitch().Save(ctx, state); err != nil {
 			s.logf("machine fallback %s/%s: save batch progress: %v", logicalMachine, short(sid), err)
 		}
 	}
@@ -387,7 +381,7 @@ func (s *Service) machineFallbackStart(ctx context.Context, st logicalSwitchStor
 
 // machineFallbacksLocked wakes queued undelivered and relay messages once a failover batch
 // finishes switching, and prunes old settled failover batches.
-func (s *Service) machineFallbacksLocked(ctx context.Context, state *conversationSwitchState, now time.Time) bool {
+func (s *Service) machineFallbacksLocked(ctx context.Context, state *convswitch.ConversationSwitchState, now time.Time) bool {
 	changed := false
 	for i := range state.Batches {
 		b := &state.Batches[i]
@@ -399,9 +393,9 @@ func (s *Service) machineFallbacksLocked(ctx context.Context, state *conversatio
 		anySwitched := false
 		for _, item := range b.Items {
 			switch item.Outcome {
-			case conversationSwitchSwitched:
+			case convswitch.Switched:
 				anySwitched = true
-			case conversationSwitchRefused:
+			case convswitch.Refused:
 			default:
 				allSettled = false
 			}
@@ -411,8 +405,8 @@ func (s *Service) machineFallbacksLocked(ctx context.Context, state *conversatio
 		}
 		if anySwitched {
 			for _, item := range b.Items {
-				if item.Outcome == conversationSwitchSwitched {
-					s.wakeUndeliveredFor(item.Machine, item.ConversationID)
+				if item.Outcome == convswitch.Switched {
+					s.keptMessages().WakeFor(item.Machine, item.ConversationID)
 					s.wakeRelaysFor(item.Machine, item.ConversationID)
 				}
 			}
@@ -426,14 +420,14 @@ func (s *Service) machineFallbacksLocked(ctx context.Context, state *conversatio
 	return changed
 }
 
-func pruneMachineFallbacks(state *conversationSwitchState, now time.Time) bool {
+func pruneMachineFallbacks(state *convswitch.ConversationSwitchState, now time.Time) bool {
 	before := len(state.Batches)
-	state.Batches = slices.DeleteFunc(state.Batches, func(b conversationSwitchBatch) bool {
+	state.Batches = slices.DeleteFunc(state.Batches, func(b convswitch.ConversationSwitchBatch) bool {
 		if b.MachineFallback == nil || !b.MachineFallback.Drained || now.Sub(b.CreatedAt) <= machineFallbackKeep {
 			return false
 		}
 		for _, item := range b.Items {
-			if item.Outcome != conversationSwitchSwitched && item.Outcome != conversationSwitchRefused {
+			if item.Outcome != convswitch.Switched && item.Outcome != convswitch.Refused {
 				return false
 			}
 		}
@@ -553,21 +547,39 @@ func (s *Service) setMachineFallbacks(ctx context.Context, raw json.RawMessage) 
 	if s.store() == nil {
 		return nil, errors.New("no database on this hub")
 	}
-	list := func(l i18n.Lang, names []string) string {
+	savedMsg := i18n.T(s.lang(ctx), "assistant-settings_tool.machine_fallbacks_saved", i18n.Args{"value": settings.FormatFallbackList(s.lang(ctx), value)})
+	namesByID := s.machineApprovalNames(ctx, append(slices.Clone(before), value...))
+	show := func(l i18n.Lang, ids []string) string {
+		names := make([]string, 0, len(ids))
+		for _, id := range ids {
+			names = append(names, namesByID[id])
+		}
 		if len(names) == 0 {
 			return i18n.T(l, "assistant-settings_tool.none")
 		}
-		return strings.Join(names, " → ")
+		return strings.Join(names, " · ")
 	}
-	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_machine_fallbacks", i18n.Args{"before": list(l, before), "after": list(l, value)})
-	}, apply: func(ctx context.Context) (string, error) {
-		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.MachineFallbacks = value; return nil }); err != nil {
-			return "", err
-		}
-		s.settingsChanged(ctx)
-		return i18n.T(s.lang(ctx), "assistant-settings_tool.machine_fallbacks_saved", i18n.Args{"value": list(s.lang(ctx), value)}), nil
-	}}, nil
+	details, _ := json.Marshal(map[string][]string{"before": settings.NonNilStrings(before), "after": settings.NonNilStrings(value)})
+	return &ownChange{
+		preview:        &settingChangePreview{details: details},
+		proposalDigest: settingProposalDigest("assistant.machine_fallbacks", "set", strings.Join(before, "\n"), strings.Join(value, "\n")),
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_machine_fallbacks", i18n.Args{"before": show(l, before), "after": show(l, value)})
+		},
+		cardDiff: func(l i18n.Lang) *settings.CardDiff {
+			return settings.NewCardDiff(l, []settings.CardDiffGroup{{
+				Title:  i18n.T(l, "assistant-settings_tool.title_machine_fallbacks"),
+				Fields: []settings.CardDiffField{settings.DiffField(settings.DiffLabel(l, "order"), show(l, before), show(l, value))},
+			}})
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.MachineFallbacks = value; return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return savedMsg, nil
+		}, reversible: s.settingsReversible(ctx, settings.NonNilStrings(before), settings.NonNilStrings(value), func(v Settings) any { return v.MachineFallbacks },
+			func(v *Settings) error { v.MachineFallbacks = value; return nil }, savedMsg, nil)}, nil
 }
 
 func (s *Service) setMachineFallbackMinutes(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -583,6 +595,7 @@ func (s *Service) setMachineFallbackMinutes(ctx context.Context, raw json.RawMes
 	if s.store() == nil {
 		return nil, errors.New("no database on this hub")
 	}
+	savedMsg := i18n.T(s.lang(ctx), "assistant-settings_tool.machine_fallback_minutes_saved", i18n.Args{"value": value})
 	return &ownChange{cardText: func(l i18n.Lang) string {
 		return i18n.T(l, "assistant-settings_tool.change_machine_fallback_minutes", i18n.Args{"before": before, "after": value})
 	}, apply: func(ctx context.Context) (string, error) {
@@ -591,6 +604,7 @@ func (s *Service) setMachineFallbackMinutes(ctx context.Context, raw json.RawMes
 			return "", err
 		}
 		s.settingsChanged(ctx)
-		return i18n.T(s.lang(ctx), "assistant-settings_tool.machine_fallback_minutes_saved", i18n.Args{"value": value}), nil
-	}}, nil
+		return savedMsg, nil
+	}, reversible: s.settingsReversible(ctx, before, value, func(v Settings) any { return v.MachineFallbackMinutes },
+		func(v *Settings) error { vCopy := value; v.MachineFallbackMinutes = &vCopy; return nil }, savedMsg, nil)}, nil
 }

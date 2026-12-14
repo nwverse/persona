@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -41,7 +42,7 @@ func countLiveExecutionLeases(t *testing.T, ctx context.Context, obs *pgx.Conn, 
 
 // concurrentNodeHub wraps *fakeHub so concurrent DeviceCall RPCs run without serializing on fakeHub.mu.
 type concurrentNodeHub struct {
-	*fakeHub
+	Hub
 	onCall func(ctx context.Context, p DeviceCall) (json.RawMessage, bool, error)
 }
 
@@ -51,7 +52,7 @@ func (h *concurrentNodeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.
 			return out, err
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 func setupLeaseService(t *testing.T, database *db.DB, epoch string, onCall func(context.Context, DeviceCall) (json.RawMessage, bool, error), sessions ...string) (*Service, *fakeHub) {
@@ -59,7 +60,7 @@ func setupLeaseService(t *testing.T, database *db.DB, epoch string, onCall func(
 	f := newFakeHub().withMachine()
 	var hub Hub = f
 	if onCall != nil {
-		hub = &concurrentNodeHub{fakeHub: f, onCall: onCall}
+		hub = &concurrentNodeHub{Hub: f, onCall: onCall}
 	}
 	s := withSettings(t, f, New(Options{Hub: hub, Store: func() Store { return database }, Logf: func(string, ...any) {}}))
 	s.epoch = epoch
@@ -77,7 +78,7 @@ func setupLeaseService(t *testing.T, database *db.DB, epoch string, onCall func(
 	return s, f
 }
 
-// #18578 PR-2 Case 1: with MaxConns=1 and an independent observer connection, logical send, tool, and interaction
+// #18578 case 1: with MaxConns=1 and an independent observer connection, logical send, tool, and interaction
 // paths keep idle in transaction == 0 while blocked in node RPCs or human approval, never deadlock the single
 // connection pool, and still fence concurrent switches via durable leases or pending interactions.
 func TestLogicalLeaseMaxConns1ZeroIdleInTransaction(t *testing.T) {
@@ -359,7 +360,7 @@ func TestLogicalLeaseMaxConns1ZeroIdleInTransaction(t *testing.T) {
 	}
 }
 
-// #18578 PR-2 Case 2: reproduces the production 1+7 saturation pattern on a MaxConns=8 pool (1 blocked human
+// #18578 case 2: reproduces pool saturation on a MaxConns=8 pool (1 blocked human
 // approval + 7 blocked logical send RPCs). None hold transactions across I/O, so concurrent re-entrant reads and
 // lightweight settings reads never deadlock and complete well under 200ms.
 func TestLogicalLeaseIncident1Plus7NoDeadlockAndFastRead(t *testing.T) {
@@ -518,7 +519,7 @@ func TestLogicalLeaseIncident1Plus7NoDeadlockAndFastRead(t *testing.T) {
 	}
 }
 
-// #18578 PR-2 Case 3: two independent *Service instances sharing one Postgres database concurrently run logical
+// #18578 case 3: two independent *Service instances sharing one Postgres database concurrently run logical
 // sends, segment switches, and deletions. Durable leases and DB triggers enforce mutual exclusion against switches
 // without deadlocks or corruption, while deletion always wins and cascades leases away.
 func TestLogicalLeaseDualServiceConcurrentStress(t *testing.T) {
@@ -845,7 +846,7 @@ func TestLogicalLeaseDualServiceConcurrentStress(t *testing.T) {
 	}
 }
 
-// #18578 PR-2 compile-time gate: PhysicalCtx composite literals may only live in physical_ctx.go so no caller
+// #18578 compile-time gate: PhysicalCtx composite literals may only live in physical_ctx.go so no caller
 // can mint an unleased PhysicalCtx to bypass logicalPhysical's boundary checks.
 func TestPhysicalCtxIsTheOnlyRouteToANode(t *testing.T) {
 	entries, err := os.ReadDir(".")
@@ -858,7 +859,11 @@ func TestPhysicalCtxIsTheOnlyRouteToANode(t *testing.T) {
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || name == "physical_ctx.go" {
 			continue
 		}
-		file, err := parser.ParseFile(fset, filepath.Clean(name), nil, 0)
+		src, err := os.ReadFile(name)
+		if err == nil && !bytes.Contains(src, []byte("PhysicalCtx")) {
+			continue // a PhysicalCtx composite literal names its type: a file without the word has none
+		}
+		file, err := parser.ParseFile(fset, filepath.Clean(name), src, parser.SkipObjectResolution)
 		if err != nil {
 			t.Fatalf("parse %s: %v", name, err)
 		}

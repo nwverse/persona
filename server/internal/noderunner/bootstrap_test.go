@@ -9,13 +9,17 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/testhome"
 )
 
 func TestMain(m *testing.M) {
@@ -23,7 +27,20 @@ func TestMain(m *testing.M) {
 		runBootstrapTestHelper(os.Args[2:])
 		return
 	}
-	os.Exit(m.Run())
+	if len(os.Args) > 1 && os.Args[1] == "runner" && os.Getenv("PERSONA_TEST_REAL_RUNNER") == "1" { // the real runner
+		if err := Command(context.Background(), os.Args[2:], "test"); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(testhome.Main(m.Run))
+}
+
+func TestTestsRunInAThrowAwayHome(t *testing.T) {
+	current, legacy := compat.EnvNames("PERSONA_HOME")
+	if !testhome.Active() || os.Getenv(current) != "" || os.Getenv(legacy) != "" {
+		t.Fatalf("not isolated: active %v, %s=%q, %s=%q", testhome.Active(), current, os.Getenv(current), legacy, os.Getenv(legacy))
+	}
 }
 
 func runBootstrapTestHelper(args []string) {
@@ -286,4 +303,37 @@ func TestPrepareDecodeErrorKillsChild(t *testing.T) {
 		t.Fatalf("missing helper identity file %s", pidFile)
 	}
 	assertHelperGone(t, pid, id, "Prepare failed decoding endpoints")
+}
+
+// A child the runner cannot start (here its working directory is gone) fails the launch with why, as a direct start's
+// error says it: the node shows it in the conversation's start failure (start claude: …).
+func TestLaunchSaysWhyTheChildCouldNotStart(t *testing.T) {
+	t.Setenv("PERSONA_TEST_REAL_RUNNER", "1")
+	dir, err := os.MkdirTemp("", "nr-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	p, err := Prepare(ctx, binary, dir, filepath.Join(dir, "logs"), "launch-error", runnerproto.Resources{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, m, err := p.Launch(ctx, runnerproto.Child{Argv: []string{binary, "-test.run=^$"}, Cwd: filepath.Join(dir, "gone")})
+	if err == nil {
+		t.Fatal("a child launched in a directory that is gone")
+	}
+	cause, ok := strings.CutPrefix(err.Error(), "runner child launch failed: ")
+	if !ok || cause == "" || runtime.GOOS != "windows" && !strings.Contains(cause, syscall.ENOENT.Error()) {
+		t.Fatalf("launch error %q, want why the child could not start", err)
+	}
+	if m.ChildPID != 0 || m.LaunchFailure == nil || m.LaunchFailure.Code != runnerproto.LaunchFailureChildStart {
+		t.Fatalf("a child that never started: metadata %+v, failure %+v", m, m.LaunchFailure)
+	}
+	p.Wait() // the runner ends by itself
 }

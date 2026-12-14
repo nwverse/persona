@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"time"
@@ -19,7 +20,7 @@ import (
 // bring to the owner is pushed after all (sweepWaitingDecisions), so it is late at worst, never lost. With no daily
 // briefing with facts on at all, a decision that can wait is never pushed: it stays in Needs you, where the owner
 // answers it, and its reversible default is taken at its deadline as any other's (the supervisor's call that it can
-// wait is not overruled by the owner's choice not to have briefings, 11-23).
+// wait is not overruled by turning briefings off).
 
 const (
 	// decisionWaitDeadline: a decision is held only when a briefing is due at least this long before its deadline, so
@@ -165,7 +166,7 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 		}
 		s.logf("task %s: its decision could wait, but %s: pushed", id, why)
 		if s.heldEscalates(ctx, t, &a) { // held back when it was raised (supervise_review.go)
-			s.escalateToMain(t, t.Supervision.Round, a.Reason, a.Recommend)
+			s.escalateToMain(ctx, cmp.Or(a.RaisedBy, t.Supervision.Supervisor), t, t.Supervision.Round, a.Reason, a.Recommend)
 		}
 	}
 }
@@ -178,10 +179,8 @@ func (s *Service) heldEscalates(ctx context.Context, t Todo, a *acceptAsk) bool 
 	if t.Supervision == nil {
 		return false
 	}
-	if a.RaisedBy != "" {
-		return !s.isMain(ctx, a.RaisedBy)
-	}
-	return s.isLeader(ctx, t.Supervision.Supervisor)
+	role := s.supervisionRoleOf(ctx, cmp.Or(a.RaisedBy, t.Supervision.Supervisor))
+	return role.IsLeader() || role.IsBackground()
 }
 
 // heldForBriefing: a is a decision that waits for a briefing to bring it to the owner.

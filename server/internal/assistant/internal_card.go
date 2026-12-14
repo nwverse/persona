@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -63,10 +62,13 @@ func (s *Service) activeInternalCard(ix proto.Interaction) bool {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
-	if ix.ToolName == "ask_user" || src == cardConfirmOutbound || src == cardExtensionApproval || src == cardDeviceControl {
+	if ix.ToolName == "ask_user" || src == cardConfirmOutbound || src == cardExtensionApproval {
 		return true
 	}
-	if s.settings(context.Background()).supervisorConversation(ix.SessionID) {
+	if src == cardDeviceControl {
+		return !s.interactiveOwnerDeviceControl(context.Background(), ix)
+	}
+	if s.supervisorConversation(context.Background(), ix.SessionID) {
 		return !s.ownerStartedSupervisorPermission(context.Background(), ix)
 	}
 	unattended, _ := s.unattendedAssistantPermission(context.Background(), ix)
@@ -78,7 +80,8 @@ func (s *Service) activeInternalCard(ix proto.Interaction) bool {
 // immediate side-chat approval. Missing turn evidence closes a new internal route
 // unanswered; an origin alone never grants permission to review a new card.
 func (s *Service) unattendedAssistantPermission(ctx context.Context, ix proto.Interaction) (bool, error) {
-	if ix.Kind != proto.IxPermission || s.inputCardSource(ix, false) != cardAgentPermission ||
+	src := s.inputCardSource(ix, false)
+	if ix.Kind != proto.IxPermission || (src != cardAgentPermission && src != cardDeviceControl) ||
 		!s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) {
 		return false, nil
 	}
@@ -97,10 +100,6 @@ type turnInput struct {
 	err   error
 }
 
-func isHubDispatchedClientMsgID(id string) bool {
-	return cardpolicy.IsHubDispatchedClientMsgID(id)
-}
-
 // permissionTurnInput reads who started the latest turn of the conversation that raised ix. The first owner message
 // decides it even after background notices, as an owner keeps an interactive approval for what they asked for.
 func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction) turnInput {
@@ -117,25 +116,14 @@ func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction)
 		if it.Role != "user" || it.ToolUseID != "" || (it.Kind != proto.KindText && it.Kind != proto.KindImage) {
 			continue
 		}
-		if source := prompts.ItemSource(it); source != nil {
-			switch source.Kind {
-			case proto.SourcePatrol, proto.SourceFollowup, proto.SourceConversation, proto.SourceSupervision, proto.SourceExtension, proto.SourceNotice:
-				background = true
-				continue
-			}
+		owner, automated, err := cardpolicy.PermissionTurnItem(it)
+		if err != nil {
+			return turnInput{err: err}
 		}
-		// Inbox follow-up notices predate MessageSource. Keep
-		// its exact injected template, while protected owner messages stay owner input.
-		if it.ClientMsgID == "" && !prompts.UserAuthoredContext(it.Text) {
-			if in := prompts.ParseInjected(it.Text); in != nil && in.Kind == proto.InjectedSystem && in.State == "inbox" {
-				background = true
-				continue
-			}
-		}
-		if it.ClientMsgID != "" && !isHubDispatchedClientMsgID(it.ClientMsgID) || prompts.UserAuthoredContext(it.Text) {
+		if owner {
 			return turnInput{owner: true}
 		}
-		return turnInput{err: errors.New("unattended permission input provenance unavailable")}
+		background = background || automated
 	}
 	if !background {
 		return turnInput{err: errors.New("unattended permission has no current input")}
@@ -144,11 +132,41 @@ func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction)
 }
 
 // ownerStartedSupervisorPermission: a supervising conversation (main, background supervisor, leader) asks for a tool
-// permission in a turn the owner started. The owner is the one waiting for it, so it is theirs to allow at once, as a
-// side conversation's is (#17771): its reviewer could only decline it and has no to-do to escalate it to (#18719).
+// or device-control permission in a turn the owner started. The owner is the one waiting for it, so it is theirs to
+// allow at once, as a side conversation's is (#17771): its reviewer could only decline it and has no to-do to escalate
+// it to (#18719).
 func (s *Service) ownerStartedSupervisorPermission(ctx context.Context, ix proto.Interaction) bool {
-	if ix.Kind != proto.IxPermission || s.inputCardSource(ix, false) != cardAgentPermission ||
-		!s.settings(ctx).supervisorConversation(ix.SessionID) {
+	src := s.inputCardSource(ix, false)
+	if ix.Kind != proto.IxPermission || (src != cardAgentPermission && src != cardDeviceControl) ||
+		!s.supervisorConversation(ctx, ix.SessionID) {
+		return false
+	}
+	in := s.permissionTurnInput(ctx, ix)
+	return in.err == nil && in.owner
+}
+
+// interactiveOwnerDeviceControl reports whether a non-six-class device_control permission card was raised in an
+// owner-started interactive Assistant turn (main/supervisor conversation or non-space side chat, never a dispatched
+// agent or unattended run), so it stays immediately answerable in-app instead of being held by a supervisor.
+func (s *Service) interactiveOwnerDeviceControl(ctx context.Context, ix proto.Interaction) bool {
+	if ix.Kind != proto.IxPermission || ix.SessionID == "" {
+		return false
+	}
+	if s.supervisorConversation(ctx, ix.SessionID) {
+		return s.ownerStartedSupervisorPermission(ctx, ix)
+	}
+	machine := s.canonical(ix.MachineID)
+	if _, ok := s.custodyChain(ctx, machine, ix.SessionID); ok {
+		return false
+	}
+	if _, ok := s.custodyConversationChain(ctx, ix.SessionID); ok {
+		return false
+	}
+	if unattended, err := s.unattendedAssistantPermission(ctx, ix); err != nil || unattended {
+		return false
+	}
+	c, err := s.assistantConversation(ctx, ix.SessionID)
+	if err != nil || !c.Assistant {
 		return false
 	}
 	in := s.permissionTurnInput(ctx, ix)
@@ -210,19 +228,26 @@ func (s *Service) internalReviewer(ctx context.Context, ix proto.Interaction) (s
 		}
 		return s.canonical(s.conversationMachine(ctx, id, ""))
 	}
-	if cfg.supervisorConversation(ix.SessionID) && ix.SessionID != cfg.Main {
+	if s.supervisorConversation(ctx, ix.SessionID) && ix.SessionID != cfg.Main {
 		return cfg.Main, machineOf(cfg.Main) // a source task cannot send a supervisor's own approval downwards
 	}
 	if ix.SessionID == cfg.Main && cfg.Main != "" {
 		s.background.mu.Lock()
 		defer s.background.mu.Unlock()
 		cfg = s.settings(ctx)
-		if cfg.BackgroundSupervisor != "" && cfg.BackgroundSupervisor != ix.SessionID {
+		home = s.canonical(cfg.MachineID)
+		if cfg.BackgroundSupervisor != "" && cfg.BackgroundSupervisor != ix.SessionID &&
+			s.backgroundReviewerAvailable(ctx, cfg, cfg.BackgroundSupervisor) {
 			return cfg.BackgroundSupervisor, machineOf(cfg.BackgroundSupervisor)
 		}
-		if id, err := s.startBackground(ctx); err == nil && id != ix.SessionID {
-			cfg = s.settings(ctx)
+		old := cfg.BackgroundSupervisor
+		if id, err := s.startBackground(ctx); err == nil && id != "" && id != ix.SessionID {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			cfg = s.settings(rctx)
 			return id, machineOf(id)
+		} else if err != nil && old != "" {
+			s.logf("internal reviewer: background supervisor %s is unavailable and starting a replacement failed: %v", short(old), err)
 		}
 		return "", home
 	}

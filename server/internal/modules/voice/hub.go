@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -125,10 +126,25 @@ func localizeVoiceHubError(l i18n.Lang, msg string) (string, bool) {
 		strings.Contains(low, "edited message text must be valid utf-8"),
 		strings.Contains(low, "invalid mention in message_send"):
 		return i18n.T(l, "voice-session.edited_text_invalid"), true
-	case strings.Contains(low, "permission resolution requires allow"):
+	case strings.Contains(low, "permission resolution requires allow"),
+		strings.Contains(low, "voice_lint_ack_required"),
+		strings.Contains(low, "review and acknowledge the highlighted fact warnings"),
+		strings.Contains(low, "approved_text_mismatch"),
+		strings.Contains(low, "approved text did not match the draft on this card"),
+		strings.Contains(low, "invalid_edit_reason"),
+		strings.Contains(low, "invalid edit reason"):
 		return i18n.T(l, "voice-session.outbound_approval_on_screen"), true
 	}
 	return msg, false
+}
+
+// localizeVoiceHubCodeOrError checks structured hub error codes first, then falls back to message matching.
+func localizeVoiceHubCodeOrError(l i18n.Lang, code, msg string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "voice_lint_ack_required", "approved_text_mismatch", "invalid_edit_reason":
+		return i18n.T(l, "voice-session.outbound_approval_on_screen"), true
+	}
+	return localizeVoiceHubError(l, msg)
 }
 
 func (h *hubClient) call(ctx context.Context, method, path string, body, out any) error {
@@ -251,6 +267,44 @@ func (h *hubClient) meetingRoom(ctx context.Context, id string) (*liveRoom, erro
 	}
 	err := h.call(ctx, "GET", "/api/v1/recordings/"+url.PathEscape(id)+"/live?parts=room", nil, &out)
 	return out.Room, err
+}
+
+// meetingArtifacts reads recording id's shared materials (GET /api/v1/recordings/{id}/artifacts) and
+// summarizes them for the realtime voice layer. Best-effort: callers ignore errors so older hubs or
+// empty recordings never block a meeting call from starting.
+func (h *hubClient) meetingArtifacts(ctx context.Context, id string) ([]prompts.VoiceMeetingArtifact, error) {
+	var out struct {
+		Artifacts []struct {
+			N       int       `json:"n"`
+			Kind    string    `json:"kind"`
+			Source  string    `json:"source"`
+			Title   string    `json:"title"`
+			Sharer  string    `json:"sharer"`
+			Content string    `json:"content"`
+			Caption string    `json:"caption"`
+			EndedAt time.Time `json:"ended_at"`
+		} `json:"artifacts"`
+	}
+	if err := h.call(ctx, "GET", "/api/v1/recordings/"+url.PathEscape(id)+"/artifacts", nil, &out); err != nil {
+		return nil, err
+	}
+	raw := make([]prompts.VoiceMeetingArtifact, 0, len(out.Artifacts))
+	for _, a := range out.Artifacts {
+		snippet := strings.TrimSpace(a.Content)
+		if snippet == "" {
+			snippet = strings.TrimSpace(a.Caption)
+		}
+		raw = append(raw, prompts.VoiceMeetingArtifact{
+			N:       a.N,
+			Kind:    a.Kind,
+			Source:  a.Source,
+			Title:   a.Title,
+			Sharer:  a.Sharer,
+			Active:  a.Source == "magic_share" && a.EndedAt.IsZero(),
+			Snippet: snippet,
+		})
+	}
+	return sanitizeMeetingArtifacts(raw), nil
 }
 
 // machineOnline: the hub has machine id connected (false when it does not know it).

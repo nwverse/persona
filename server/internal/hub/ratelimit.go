@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,26 @@ type authLimiter struct {
 
 func authSourceKey(r *http.Request) string {
 	ip := remoteIP(r)
+	peer := authAddressKey(ip)
+	// Only the immediate loopback proxy can vouch for the last address it appends.
+	// Keep the peer in the key; never use a client-supplied address further left.
+	if ip.IsLoopback() {
+		peer = ip.String()
+		values := r.Header.Values("X-Forwarded-For")
+		if len(values) != 0 {
+			last := values[len(values)-1]
+			if comma := strings.LastIndexByte(last, ','); comma >= 0 {
+				last = last[comma+1:]
+			}
+			if client := forwardedIP(last); client.IsValid() {
+				return peer + "|" + authAddressKey(client)
+			}
+		}
+	}
+	return peer
+}
+
+func authAddressKey(ip netip.Addr) string {
 	if !ip.IsValid() {
 		return "unknown"
 	}
@@ -34,6 +55,14 @@ func authSourceKey(r *http.Request) string {
 		return netip.PrefixFrom(ip, 64).Masked().String()
 	}
 	return ip.String()
+}
+
+// A higher, per-peer budget also covers proxies that fail to append the real XFF address.
+func authProxyPeerKey(r *http.Request) string {
+	if ip := remoteIP(r); ip.IsLoopback() && hasForwardingHeaders(r) {
+		return ip.String()
+	}
+	return ""
 }
 
 func maskedSource(r *http.Request) string {
@@ -60,7 +89,7 @@ func (l *authLimiter) sweep(now time.Time) {
 	l.nextSweep = now.Add(time.Minute)
 }
 
-// retry is checked before authentication performs any database lookup. Only a blocked source waits: a table filled
+// retry applies to failed authentication, after credentials have been checked. A table filled
 // by someone cycling through many prefixes must not lock every other phone out (fail makes room instead), and the
 // tokens are far too long to guess one attempt at a time anyway.
 func (l *authLimiter) retry(key string, now time.Time, cfg SecurityConfig) time.Duration {
@@ -114,6 +143,68 @@ func (l *authLimiter) fail(key string, now time.Time, cfg SecurityConfig) int {
 	}
 	l.buckets[key] = b
 	return b.failures
+}
+
+// vouchedTokens are the credentials (by hash) a member's center accepted for requests through it lately: a source the
+// member blocked for other credentials' failures still has these checked as often as they come (refuseBlockedSource).
+// A refusal drops one; an entry only lifts the member's limit, the center still checks every request.
+type vouchedTokens struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+const (
+	vouchedFor   = 15 * time.Minute
+	vouchedLimit = 1024
+)
+
+// add keeps cred until vouchedFor from now, or until it expires when sooner.
+func (v *vouchedTokens) add(cred string, now, expires time.Time) {
+	if cred == "" {
+		return
+	}
+	until := now.Add(vouchedFor)
+	if !expires.IsZero() && expires.Before(until) {
+		until = expires
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.until == nil {
+		v.until = map[string]time.Time{}
+	}
+	if len(v.until) >= vouchedLimit {
+		first, at := "", time.Time{}
+		for k, t := range v.until {
+			if !now.Before(t) {
+				delete(v.until, k)
+			} else if first == "" || t.Before(at) {
+				first, at = k, t
+			}
+		}
+		if len(v.until) >= vouchedLimit {
+			delete(v.until, first) // the one that ends first
+		}
+	}
+	v.until[hashToken(cred)] = until
+}
+
+func (v *vouchedTokens) has(cred string, now time.Time) bool {
+	if cred == "" {
+		return false
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	t, ok := v.until[hashToken(cred)]
+	return ok && now.Before(t)
+}
+
+func (v *vouchedTokens) drop(cred string) {
+	if cred == "" {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	delete(v.until, hashToken(cred))
 }
 
 // securityError owns authentication/ingress logs, including failed WS handshakes. The request logger skips

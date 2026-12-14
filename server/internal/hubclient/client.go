@@ -19,6 +19,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -94,6 +95,14 @@ func New(base *url.URL, token string, lang i18n.Lang, timeout time.Duration, fea
 	}
 	return &Client{base: base, token: token, hdr: hdr, http: hc}
 }
+
+// WithManager scopes subsequent requests to the manager that supplied the settings.
+func (c Client) WithManager(id string) *Client {
+	c.hdr = c.hdr.Clone()
+	c.hdr.Set(assistantwire.ManagerHeader, id)
+	return &c
+}
+
 func (c *Client) endpoint(path string, q url.Values) string {
 	u := *c.base
 	u.RawPath, u.RawQuery = strings.TrimRight(u.EscapedPath(), "/")+path, q.Encode()
@@ -143,6 +152,27 @@ func (c *Client) JSON(ctx context.Context, method, path string, query url.Values
 	}
 	return int64(len(body)), err
 }
+
+// PutJSON sends a single settings change and decodes the server's read-back.
+func (c *Client) PutJSON(ctx context.Context, path string, payload []byte, limit int64, out any) error {
+	return c.WriteJSON(ctx, http.MethodPut, path, nil, payload, limit, out)
+}
+
+// WriteJSON sends one JSON change with routing parameters and decodes the read-back.
+func (c *Client) WriteJSON(ctx context.Context, method, path string, query url.Values, payload []byte, limit int64, out any) error {
+	resp, body, err := c.exchange(ctx, method, path, query, "", payload, limit)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return c.httpError(resp, body)
+	}
+	if json.Unmarshal(body, out) != nil {
+		return ErrResponse
+	}
+	return nil
+}
+
 func (c *Client) PostOperation(ctx context.Context, path, id string, payload []byte, limit int64) (int, []byte, error) {
 	resp, b, err := c.exchange(ctx, http.MethodPost, path, nil, id, payload, limit)
 	if err != nil {

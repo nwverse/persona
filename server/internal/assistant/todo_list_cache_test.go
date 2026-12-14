@@ -62,6 +62,41 @@ func TestTodoListResponseCacheValidator(t *testing.T) {
 	}
 }
 
+func TestTodoListNotesCacheValidator(t *testing.T) {
+	env := newTodoEnv(t, repositorystore.New(todoTestDB(t)))
+	todoViewClock(env)
+	row := env.create("Draft")
+	const path = "/api/v1/todos?closed_limit=50"
+	read := func(fields, tag string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, path+fields, nil)
+		r.Header.Set(RoleHeader, roleFull)
+		r.Header.Set("If-None-Match", tag)
+		w := httptest.NewRecorder()
+		env.s.ServeHTTP(w, r)
+		return w
+	}
+	for _, fields := range []string{"", "&fields=list"} {
+		other := read(fields, "")
+		tag := other.Header().Get("ETag")
+		if other.Code != http.StatusOK || tag == "" {
+			t.Fatalf("read %q: status %d, tag %q", fields, other.Code, tag)
+		}
+		w := read("&fields=notes", tag)
+		if notesTag := w.Header().Get("ETag"); w.Code != http.StatusOK || !strings.HasPrefix(notesTag, `W/"tm1-`) || notesTag == tag {
+			t.Fatalf("notes read with %q validator: status %d, tag %q", fields, w.Code, notesTag)
+		}
+	}
+	tag := read("&fields=notes", "").Header().Get("ETag")
+	if same := read("&fields=notes", tag); same.Code != http.StatusNotModified || same.Body.Len() != 0 {
+		t.Fatalf("same projection: status %d, body %s", same.Code, same.Body)
+	}
+	env.must(http.MethodPatch, "/api/v1/todos/"+row.ID, `{"notes":"Updated notes"}`)
+	if edited := read("&fields=notes", tag); edited.Code != http.StatusOK || edited.Header().Get("ETag") == tag ||
+		!strings.Contains(edited.Body.String(), `"notes":"Updated notes"`) {
+		t.Fatalf("edited notes: status %d, ETag %q, body %s", edited.Code, edited.Header().Get("ETag"), edited.Body)
+	}
+}
+
 func TestTodoListResponseCacheReusesProjection(t *testing.T) {
 	for _, concurrent := range []bool{false, true} {
 		name := "refresh"
@@ -70,7 +105,7 @@ func TestTodoListResponseCacheReusesProjection(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
-			env := newTodoEnv(t, store)
+			env := newTodoEnv(t, overrideRepos(store.Store, store))
 			todoViewClock(env)
 			setTodosV2Enabled(t, env.s, true)
 			row := env.create("List cache fixture")
@@ -203,7 +238,7 @@ func TestTodoListResponseCacheRefreshesChangedInputs(t *testing.T) {
 func TestTodoListResponseCacheRefreshesProjectRename(t *testing.T) {
 	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
 	hub := newFakeHub().withMachine()
-	env := &todoEnv{t: t, f: hub, s: newKBServiceOn(t, hub, store)}
+	env := &todoEnv{t: t, f: hub, s: newKBServiceOn(t, hub, overrideRepos(store.Store, store))}
 	todoViewClock(env)
 	setTodosV2Enabled(t, env.s, true)
 	engine := kbEng(t, env.s)
@@ -242,7 +277,7 @@ func TestTodoListResponseCacheRefreshesProjectRename(t *testing.T) {
 
 func TestTodoListResponseCacheRefreshesMainHandover(t *testing.T) {
 	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
-	env := newTodoEnv(t, store)
+	env := newTodoEnv(t, overrideRepos(store.Store, store))
 	todoViewClock(env)
 	setTodosV2Enabled(t, env.s, true)
 	row, err := env.s.newTodo(t.Context(), "Prepare the release", "", "conv1", "", true)
@@ -275,7 +310,7 @@ func TestTodoListResponseCacheRefreshesMainHandover(t *testing.T) {
 
 func TestTodoListResponseCacheSeparatesQueriesAndVisibility(t *testing.T) {
 	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
-	env := newTodoEnv(t, store)
+	env := newTodoEnv(t, overrideRepos(store.Store, store))
 	todoViewClock(env)
 	setSettings(t, env.s, func(settings *Settings) { settings.Main = "conv1" })
 	env.sessions("server", scopeListed()...)
@@ -324,7 +359,7 @@ func TestTodoListResponseCacheSeparatesQueriesAndVisibility(t *testing.T) {
 
 func TestTodoListResponseCacheSeparatesSelectedFields(t *testing.T) {
 	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
-	env := newTodoEnv(t, store)
+	env := newTodoEnv(t, overrideRepos(store.Store, store))
 	todoViewClock(env)
 	setTodosV2Enabled(t, env.s, true)
 	env.must(http.MethodPost, "/api/v1/todos", `{"title":"Release checklist","notes":"Draft notes\nDetailed checks"}`)
@@ -380,7 +415,7 @@ func TestTodoListResponseCacheExpiresAtProjectionBoundary(t *testing.T) {
 
 func TestTodoListResponseCacheChecksLiveSessions(t *testing.T) {
 	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
-	env := newTodoEnv(t, store)
+	env := newTodoEnv(t, overrideRepos(store.Store, store))
 	clock := todoViewClock(env)
 	setTodosV2Enabled(t, env.s, false)
 	row := env.create("Review the draft")
@@ -400,13 +435,13 @@ func TestTodoListResponseCacheChecksLiveSessions(t *testing.T) {
 		t.Fatal("unchanged live run did not reuse the cached response")
 	}
 	version := env.s.trevision.listRevision()
-	session.State, session.Status, session.Asks = proto.StateNeedsYou, proto.StatusBlocked, "Which draft is current?"
+	session.State, session.Status = proto.StateIdle, proto.StatusIdle
 	env.f.setSessions("server", session)
 	if version != env.s.trevision.listRevision() {
 		t.Fatal("session fixture advanced the todo revision")
 	}
-	if after := read(); after != assistantwire.TodoListSectionNeedsYou {
-		t.Fatalf("changed run projected as %s, want needs you", after)
+	if after := read(); after != assistantwire.TodoListSectionTodo {
+		t.Fatalf("stopped run projected as %s, want to do", after)
 	}
 }
 
@@ -424,7 +459,7 @@ func (store *todoListBlockerFailure) ListTodoReadinessBlockers(ctx context.Conte
 
 func TestTodoListResponseCacheDoesNotKeepDegradedProjection(t *testing.T) {
 	store := &todoListBlockerFailure{todoReadScopeStore: &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}}
-	env := newTodoEnv(t, store)
+	env := newTodoEnv(t, overrideRepos(store.Store, store))
 	todoViewClock(env)
 	setTodosV2Enabled(t, env.s, true)
 	row := env.create("Prepare the release")

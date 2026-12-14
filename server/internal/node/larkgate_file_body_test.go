@@ -247,7 +247,7 @@ func TestLarkFileBodyBypassModeUnchanged(t *testing.T) {
 			wantCards:    0,
 		},
 		{
-			name:         "outbound file body still confirms in bypass",
+			name:         "outbound file body stays confirmed in Full access", // reconciled owner-send red line
 			command:      `ex POST /conversations/7/messages @msg.json`,
 			wantDecision: "deny",
 			wantCards:    1,

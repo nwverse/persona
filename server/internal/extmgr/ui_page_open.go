@@ -15,6 +15,12 @@ import (
 )
 
 func (h *Manager) pageAuthorize(ctx context.Context, s *pageSession) error {
+	h.uiPages.mu.Lock()
+	fn := h.uiPages.authorize
+	h.uiPages.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, s)
+	}
 	_, err := h.withUI(ctx, s.extension, s.contribution, uiRequestFromParams(s.params), func(_ *extension.Extension, hp *hubExtension, item extension.UIItem, _ extension.UISlot, _ extension.UIParams) (extension.ActionResult, error) {
 		if item.ID != s.contribution || hp.proc != s.process || s.process.Generation() != s.run {
 			return extension.ActionResult{}, pageError("expired")
@@ -67,7 +73,7 @@ func (h *Manager) pageOpen(ctx context.Context, who extwire.UIPrincipal, req wir
 	in.lang = i18n.Resolve(who.Lang)
 	var frame json.RawMessage
 	_, err := h.withUI(ctx, req.Extension, req.Contribution, in, func(p *extension.Extension, hp *hubExtension, item extension.UIItem, slot extension.UISlot, params extension.UIParams) (extension.ActionResult, error) {
-		if hp.proc == nil || !extension.FullPage(item.Placement) {
+		if hp.proc == nil || !extension.StackPage(item.Placement) {
 			return extension.ActionResult{}, pageError("negotiation")
 		}
 		if params.ViewerDeviceID == "" {

@@ -26,6 +26,10 @@ import PersonaWire
     /// The Persona rows' search and dialogs (`AssistantSidebarUI`), shared by the head, the rows in the Agents list and
     /// the presenters around the column. Lazy: made when the column is first drawn (P3).
     @ObservationIgnored lazy var ui = AssistantSidebarUI()
+    /// The new conversation's page id beside this sidebar (`StarterCall.page`, #31254): one per window, kept here because
+    /// the page (`AssistantView`, the split's root) is drawn anew when the window's width crosses compact and regular and
+    /// the split becomes one stack, while a call from it is on its way (`StarterDialer.pageDisappeared`).
+    @ObservationIgnored lazy var starterPage = UUID()
     /// The Separate layout's Agents tab (#8596): the Persona tab's part, whose Pages heading gives the line the head's face
     /// stands on (`AssistantSidebarUI.rowsLeading`). The Agents tab has no Pages heading, and its own list's rows start at
     /// another inset on the iPad than on the open Duo, so it takes the Persona tab's line once that is measured.
@@ -34,6 +38,8 @@ import PersonaWire
     /// (#8359, `SidebarPageRoots`). A pick replaces the root; only what is opened inside the page is pushed.
     /// Starts as a constant, no call: `RootView` holds a `UnifiedSidebar` in `@State` (performance rule P3).
     private(set) var roots = SidebarPageRoots.start
+    /// The direction Agent pushed over the Assistant conversation beside or under the sidebar.
+    var directionAgent: SessionKey?
     /// The root in front.
     var root: SidebarPageRoot { roots.current }
     // The column's one selected row (#11032) is the root in front, read by each kind of row below: at most one of them
@@ -54,6 +60,7 @@ import PersonaWire
     @discardableResult
     func select(_ root: SidebarPageRoot, path: Binding<NavigationPath>, contentChanged: Bool = false,
                 fresh: Bool = false) -> SidebarPageRoots.Step {
+        if directionAgent != nil { directionAgent = nil }
         if root != askedFromOutside { askedFromOutside = nil }
         return apply(path: path) { roots.select(root, path: path.wrappedValue, contentChanged: contentChanged, fresh: fresh) }
     }
@@ -67,6 +74,7 @@ import PersonaWire
     /// switch; a notification's chat of another assistant stays, as `AppModel.assistantManagerChanged` keeps it).
     func forget(path: Binding<NavigationPath>, keepingAsked: Bool = false) {
         if keepingAsked, let asked = askedFromOutside, roots.current == asked { return }
+        if directionAgent != nil { directionAgent = nil }
         askedFromOutside = nil
         // Nothing to forget: written again all the same, the roots drew everything that reads them again, on every
         // choice of the Agents tab, in the frame the tab bar's lens starts in (#10270).
@@ -250,6 +258,7 @@ struct UnifiedSidebarColumn<Agents: View>: View {
     private func persona(_ part: AssistantSidebarPart) -> AssistantSidebar {
         AssistantSidebar(current: state.atRoot ? model.assistantCurrent : nil,
                          open: open,
+                         openDirectionAgent: { openDirectionAgent($0) },
                          newConversation: { show(.newConversation) },
                          openProfile: { show(.profile) },
                          openRoutines: { show(.routines) },
@@ -276,6 +285,11 @@ struct UnifiedSidebarColumn<Agents: View>: View {
     private func open(_ key: SessionKey) {
         model.assistantCurrent = key
         show(.conversation)
+    }
+
+    private func openDirectionAgent(_ key: SessionKey) {
+        router?.sidebarDirectionAgent = key
+        if !inDrawer { showList?.hideOverlay?() }
     }
 
     private func show(_ page: ShellPage) {

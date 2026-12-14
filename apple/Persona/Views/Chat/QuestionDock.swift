@@ -223,8 +223,10 @@ nonisolated enum QuestionDockLogic {
             return nil
         }
 
-        // Return-to-bottom auto-expand only when collapsed by scroll, never overriding a manual collapse.
-        if collapseReason == .scroll, clamped <= QuestionDockLogic.scrollExpandThreshold {
+        // Return-to-bottom auto-expand only when collapsed by scroll and the user is no longer dragging
+        // (expanding mid-drag shifts the inverted ScrollView's bottom edge upward under the finger),
+        // never overriding a manual collapse.
+        if collapseReason == .scroll, !userDragging, clamped <= QuestionDockLogic.scrollExpandThreshold {
             return .expand
         }
         return nil
@@ -510,6 +512,8 @@ struct QuestionDockEntry: View {
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: Theme.Space.xs) {
+                // The web's `DecisionEntry` (#26826): the hand in the needs-you ink, on the entries' fill.
+                ActionBarEntryMark(kind: .hand)
                 Text("To Decide [Question Pager]")
                 if let text = CountBadge.text(count) { Text(text).monospacedDigit() }
                 ThemedIcon(Theme.Icon.expand).rotationEffect(.degrees(open ? 0 : 180))
@@ -517,7 +521,7 @@ struct QuestionDockEntry: View {
                     Text("+\(arrived)").monospacedDigit().accessibilityIdentifier("action-bar.to-decide.arrived")
                 }
             }
-            .dockCapsule(open ? .selected : .waiting(.needsYou))
+            .dockCapsule(open ? .selected : .active)
             .background(Theme.pageBackground, in: .capsule)
             .fixedSize()
         }

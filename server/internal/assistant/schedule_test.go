@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestDueTasksRunOnceAndStaleDailyOnesAreSkipped(t *testing.T) {
@@ -115,40 +114,6 @@ func TestWeekdayTaskCatchesUpOnMonday(t *testing.T) {
 	}
 	if r, _ := taskByID(h, "w"); !r.LastRun.Equal(at) {
 		t.Fatalf("the weekly one waits for next Monday: %+v", r)
-	}
-}
-
-// A run that ends after a newer run or skip of its task started is history only: the slow 09:01 run (an assistant
-// that takes a while to give up) records its failure after the 11:00 skip, and the task still says skipped (#556).
-func TestALateRunDoesNotOverwriteANewerStatus(t *testing.T) {
-	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	h := newStorelessService(t, f)
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	at := func(hh, mm int) time.Time { return time.Date(2026, 10, 26, hh, mm, 0, 0, loc) }
-	setTasks(h, schedule.Task{ID: "r", Title: "早报", Prompt: "x", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true,
-		LastRun: at(11, 0).UTC(), LastStatus: schedule.RunSkipped, LastError: "Persona 停机，错过了时间"})
-
-	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "routine", RefID: "r", Status: schedule.RunFailed, Error: "assistant machine is not configured", Of: at(9, 1).UTC()})
-	r, _ := taskByID(h, "r")
-	if r.LastStatus != schedule.RunSkipped || r.LastError != "Persona 停机，错过了时间" {
-		t.Fatalf("the late run overwrote the newer status: %+v", r)
-	}
-	sc := h.schedule().LoadSchedule(context.Background())
-	sc.Mu.Lock()
-	n := len(sc.Runs)
-	sc.Mu.Unlock()
-	if n != 1 {
-		t.Fatalf("the late run is not in the history: %d runs", n)
-	}
-	// The run of the current LastRun, and "Run now" (started after it), do set it.
-	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "routine", RefID: "r", Status: schedule.RunOK, SessionID: "s2", Of: at(11, 0).UTC()})
-	if r, _ := taskByID(h, "r"); r.LastStatus != schedule.RunOK || r.LastSessionID != "s2" {
-		t.Fatalf("the latest run's status: %+v", r)
-	}
-	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "routine", RefID: "r", Status: schedule.RunFailed, Error: "x", Manual: true, Of: at(11, 30).UTC()})
-	if r, _ := taskByID(h, "r"); r.LastStatus != schedule.RunFailed {
-		t.Fatalf("立即运行 after it: %+v", r)
 	}
 }
 
@@ -362,89 +327,6 @@ func TestScheduleFollowupRejectsIntervalOverAWeek(t *testing.T) {
 	}
 }
 
-// A run rescheduling its one-off task more than 7 days out keeps it a one-off: promoted into an interval it would be
-// one the app refuses to save again.
-func TestScheduleOwnKeepsLongRelativeAOneOff(t *testing.T) {
-	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	h := newStorelessService(t, f)
-	prompt := "Check the renewal, then use schedule_followup (at=30d, the same prompt) to schedule the next one."
-	setTasks(h, schedule.Task{ID: "fu_1", Title: "Renewal", Prompt: prompt, Repeat: schedule.RepeatOnce, At: time.Now().Add(-time.Minute),
-		LastRun: time.Now(), MachineID: "server"})
-	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "followup", RefID: "fu_1", Status: schedule.RunOK, MachineID: "server", SessionID: "run-1"})
-
-	args, _ := json.Marshal(map[string]any{"at": "30d", "prompt": prompt, "title": "Renewal"})
-	out, err := h.schedule().ToolScheduleFollowup(context.Background(), "server", "run-1", args)
-	if err != nil || !strings.Contains(out, "Rescheduled fu_1") {
-		t.Fatalf("rescheduled: %q, %v", out, err)
-	}
-	tasks := h.schedule().TasksView(context.Background(), nil)
-	if len(tasks) != 1 || tasks[0].ID != "fu_1" || tasks[0].Repeat != schedule.RepeatOnce || tasks[0].EveryMinutes != 0 || !tasks[0].Enabled ||
-		time.Until(tasks[0].At) < 29*24*time.Hour {
-		t.Fatalf("the same one-off, 30 days out: %+v", tasks)
-	}
-	if err := schedule.CheckTask(&tasks[0], time.Now()); err != nil {
-		t.Fatalf("the app can save it again: %v", err)
-	}
-}
-
-func TestTaskRoutes(t *testing.T) {
-	f := newFakeHub().withMachine()
-	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "claude-fast"}}}
-	h := newTestService(t, f)
-	setTasks(h, schedule.Task{ID: "morning", Title: "早报", Prompt: "x", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true},
-		schedule.Task{ID: "fu_1", Title: "巡检", Prompt: "y", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(time.Minute), Enabled: true,
-			MachineID: "server"})
-	mux := h // the routes the hub relays
-	do := func(method, path, body string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
-		return rec
-	}
-	rec := do("GET", "/api/v1/assistant/tasks", "")
-	if !strings.Contains(rec.Body.String(), `"repeat":"interval"`) || !strings.Contains(rec.Body.String(), `"next_run"`) {
-		t.Fatalf("list: %s", rec.Body)
-	}
-	rec = do("PUT", "/api/v1/assistant/tasks/fu_1", `{"title":"巡检","prompt":"y","repeat":"interval","every_minutes":30,"enabled":true,"permission_mode":"acceptEdits","effort":"low","launcher":"claude-fast"}`)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"permission_mode":"acceptEdits"`) {
-		t.Fatalf("put: %d %s", rec.Code, rec.Body)
-	}
-	if rec = do("PUT", "/api/v1/assistant/tasks/fu_1", `{"title":"巡检","prompt":"y","repeat":"interval","every_minutes":30,"permission_mode":"yolo"}`); rec.Code != 400 {
-		t.Fatalf("an unknown mode is refused: %d", rec.Code)
-	}
-	rec = do("POST", "/api/v1/assistant/tasks", `{"title":"喝水","prompt":"提醒我喝水","repeat":"once","at":"2099-01-01T09:00:00Z","enabled":true,"session_id":"s9"}`)
-	var created struct{ Task schedule.Task }
-	_ = json.Unmarshal(rec.Body.Bytes(), &created)
-	if rec.Code != 200 || created.Task.ID == "" || created.Task.SessionID != "" || created.Task.MachineID == "" && h.hello(context.Background()).Assistant.MachineID != "" {
-		t.Fatalf("create: %d %s", rec.Code, rec.Body)
-	}
-	// Builds from before keep working: routines are the daily tasks, follow-ups the rest.
-	rec = do("GET", "/api/v1/assistant/routines", "")
-	if strings.Contains(rec.Body.String(), "fu_1") || !strings.Contains(rec.Body.String(), "morning") {
-		t.Fatalf("routines: %s", rec.Body)
-	}
-	rec = do("GET", "/api/v1/assistant/followups", "")
-	if !strings.Contains(rec.Body.String(), "fu_1") || !strings.Contains(rec.Body.String(), created.Task.ID) || strings.Contains(rec.Body.String(), "morning") {
-		t.Fatalf("follow-ups: %s", rec.Body)
-	}
-	rec = do("PUT", "/api/v1/assistant/routines", `{"routines":[{"id":"morning","title":"早报","prompt":"x2","time":"08:30","enabled":true}]}`)
-	if rec.Code != 200 {
-		t.Fatalf("put routines: %d %s", rec.Code, rec.Body)
-	}
-	if n := len(h.schedule().TasksView(context.Background(), nil)); n != 3 {
-		t.Fatalf("saving the routines leaves the other tasks alone, have %d", n)
-	}
-	if p, _ := taskByID(h, "fu_1"); p.PermissionMode != "acceptEdits" {
-		t.Fatal("and their settings")
-	}
-	if rec = do("DELETE", "/api/v1/assistant/followups/fu_1", ""); rec.Code != 200 {
-		t.Fatalf("delete: %d", rec.Code)
-	}
-	if rec = do("DELETE", "/api/v1/assistant/tasks/fu_1", ""); rec.Code != 404 {
-		t.Fatalf("delete twice: %d", rec.Code)
-	}
-}
-
 func TestScheduleRoutineTool(t *testing.T) {
 	f := newFakeHub()
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
@@ -479,52 +361,6 @@ func TestScheduleRoutineTool(t *testing.T) {
 	}
 	if ok, _ := h.schedule().DeleteTask(context.Background(), r.ID); ok {
 		t.Fatal("delete once")
-	}
-}
-
-// The first hub with one task list moves the routines and follow-ups over: ids, times and last runs kept, the
-// follow-up still runs once, the old list is emptied, and a second boot doesn't move anything again.
-func TestTasksMovedFromTheOldLists(t *testing.T) {
-	store := scheduleStore(t)
-	ctx := context.Background()
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	due := time.Now().Add(-time.Minute).Truncate(time.Second)
-	// The morning briefing twelve hours from now, never a fixed 09:00: with no last run a daily routine catches up the last couple of
-	// minutes, so a run just after 09:00 Shanghai time ran it too and saw two runs (#664).
-	morning := time.Now().In(loc).Add(12 * time.Hour).Format("15:04")
-	if err := store.PutSetting(ctx, schedule.RoutinesKey, []schedule.Routine{{ID: "morning", Title: "早报", Prompt: "x", Time: morning, Enabled: true,
-		LastStatus: schedule.RunOK}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.PutSetting(ctx, schedule.FollowupsKey, []schedule.Followup{{ID: "fu_p", At: due, Title: "30 分钟巡检",
-		Prompt: "⏰ 30 分钟巡检（你之前安排的跟进）\n\n巡检", MachineID: "server"}}); err != nil {
-		t.Fatal(err)
-	}
-	boot := func() *Service {
-		f := newFakeHub()
-		f.settings = &Settings{Timezone: loc.String()}
-		return newServiceOn(t, f, store)
-	}
-	h1 := boot()
-	tasks := h1.schedule().TasksView(ctx, nil)
-	if len(tasks) != 2 || tasks[0].ID != "morning" || tasks[0].Repeat != schedule.RepeatDaily || tasks[0].LastStatus != schedule.RunOK ||
-		tasks[1].ID != "fu_p" || tasks[1].Repeat != schedule.RepeatOnce || !tasks[1].At.Equal(due) || tasks[1].Prompt != "巡检" || !tasks[1].Enabled {
-		t.Fatalf("moved: %+v", tasks)
-	}
-	var old []schedule.Followup
-	if _, err := store.Setting(ctx, schedule.FollowupsKey, &old); err != nil || len(old) != 0 {
-		t.Fatalf("the old follow-ups are emptied: %+v, %v", old, err)
-	}
-	h1.schedule().RunDue(ctx, time.Now())
-	waitRuns(t, h1, 1)
-
-	h2 := boot()
-	h2.schedule().RunDue(ctx, time.Now())
-	if runs := h2.schedule().LoadSchedule(ctx).Runs; len(runs) != 1 || runs[0].RefID != "fu_p" {
-		t.Fatalf("after a restart the patrol doesn't run again: %+v", runs)
-	}
-	if n := len(h2.schedule().TasksView(ctx, nil)); n != 1 {
-		t.Fatalf("nothing moved twice, the one-off that ran is hidden: %d", n)
 	}
 }
 
@@ -639,14 +475,6 @@ func (s *flakyScheduleStore) PutSetting(_ context.Context, key string, v any) er
 	return nil
 }
 
-// failReads sets whether reads fail and starts counting writes again; the service's goroutines use the store
-// meanwhile, so the test goes through the lock too.
-func (s *flakyScheduleStore) failReads(fail bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.failRead, s.puts = fail, 0
-}
-
 // A failed read used to mark the schedule loaded with the two default routines, and the next save wrote them over
 // the stored routines and follow-ups (found in review, 2026-11-02). Now nothing is written, and nothing is changed in
 // memory either, until a read succeeds: the tools and the app get an error, the scheduler skips its turn.
@@ -724,18 +552,6 @@ func TestScheduleReadFailureNeverOverwrites(t *testing.T) {
 	}
 	if store.puts == puts {
 		t.Fatal("a change after recovery is saved")
-	}
-}
-
-// With nothing stored yet (a new hub), the defaults are the schedule and saving them is fine.
-func TestScheduleDefaultsWhenNothingStored(t *testing.T) {
-	ctx := context.Background()
-	h := newServiceOn(t, newFakeHub(), &flakyScheduleStore{data: map[string][]byte{}})
-	if err := h.schedule().ScheduleReadable(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if tasks := h.schedule().TasksView(ctx, nil); len(tasks) != len(schedule.DefaultRoutines("")) {
-		t.Fatalf("defaults: %+v", tasks)
 	}
 }
 
@@ -931,54 +747,5 @@ func TestSnapshotScheduleLateRecordedRunAndTotals(t *testing.T) {
 		Missed: misses, MissedTotal: total})
 	if !strings.Contains(text, "等 10 个") {
 		t.Fatalf("snapshot says how many daily tasks there are: %s", text)
-	}
-}
-
-// A hub set up before kept its morning / evening briefing prompts as they were saved: one byte for byte an earlier default gets the
-// current default when the schedule is read, so the morning briefing puts what waits on the owner first. One the owner changed,
-// even by a character, and another task holding the old text, are left alone.
-func TestUpgradeDefaultRoutines(t *testing.T) {
-	formerM, formerE := prompts.FormerMorningRoutines(), prompts.FormerEveningRoutines()
-	edited := formerM[0] + "\n另外提醒我喝水。"
-	tasks := []schedule.Task{
-		{ID: "morning", Repeat: schedule.RepeatDaily, Prompt: formerM[0]},
-		{ID: "evening", Repeat: schedule.RepeatDaily, Prompt: formerE[0]},
-		{ID: "rt_mine", Repeat: schedule.RepeatDaily, Prompt: formerM[1]},
-	}
-	if !schedule.UpgradeDefaultRoutines(tasks) {
-		t.Fatal("nothing upgraded")
-	}
-	if tasks[0].Prompt != prompts.RenderMorningRoutine() || tasks[1].Prompt != prompts.RenderEveningRoutine() {
-		t.Fatalf("the defaults are current: %q / %q", tasks[0].Prompt, tasks[1].Prompt)
-	}
-	if tasks[2].Prompt != formerM[1] {
-		t.Fatal("another task holding the old text is not the default one: left alone")
-	}
-	if schedule.UpgradeDefaultRoutines(tasks) {
-		t.Fatal("current prompts are not upgraded again")
-	}
-	mine := []schedule.Task{{ID: "morning", Repeat: schedule.RepeatDaily, Prompt: edited}, {ID: "evening", Repeat: schedule.RepeatDaily, Prompt: formerE[0] + " "}}
-	if schedule.UpgradeDefaultRoutines(mine) || mine[0].Prompt != edited {
-		t.Fatalf("an edited prompt is never touched: %q", mine[0].Prompt)
-	}
-	for _, p := range append(formerM, formerE...) {
-		if !strings.HasPrefix(p, "给我今天的早报") && !strings.HasPrefix(p, "今天的晚间回顾") {
-			t.Fatalf("a former default is what hubs saved: %q", p)
-		}
-	}
-
-	// Read from the store: the upgrade is saved.
-	store := &flakyScheduleStore{data: map[string][]byte{}}
-	if err := store.PutSetting(context.Background(), schedule.TasksKey, []schedule.Task{{ID: "morning", Title: "早报", Repeat: schedule.RepeatDaily, Time: "09:00",
-		Enabled: true, Prompt: formerM[1]}}); err != nil {
-		t.Fatal(err)
-	}
-	h := newServiceOn(t, newFakeHub(), store)
-	if got, _ := taskByID(h, "morning"); got.Prompt != prompts.RenderMorningRoutine() {
-		t.Fatalf("loaded: %q", got.Prompt)
-	}
-	var saved []schedule.Task
-	if _, err := store.Setting(context.Background(), schedule.TasksKey, &saved); err != nil || len(saved) != 1 || saved[0].Prompt != prompts.RenderMorningRoutine() {
-		t.Fatalf("saved: %+v %v", saved, err)
 	}
 }

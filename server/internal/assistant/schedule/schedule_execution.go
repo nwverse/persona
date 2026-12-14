@@ -174,7 +174,7 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 	if !ok || !d.Online {
 		return ex, i18n.Err("assistant-schedule.execution_offline")
 	}
-	p := models.ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: machine}
+	p := models.TaskModelPurpose(t.ID, machine)
 	if err := models.CheckModelID(b.Model); err != nil {
 		return ex, err
 	}
@@ -289,8 +289,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	// execution-aware clients. Preserve an equal effective binding rather than creating new pins.
 	if changed && raw["model_revision"] == nil && raw["model"] == nil && raw["cwd"] == nil && raw["execution_machine_id"] == nil && string(patch.Provider) != "null" && string(patch.Effort) != "null" {
 		if b != old.Binding {
-			p := models.ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: c.TaskMachine(ctx, *t)}
-			base, _, err := c.host.Models().ModelBaseline(ctx, p)
+			base, err := c.TaskModelBaseline(ctx, c.TaskMachine(ctx, *t))
 			if err != nil {
 				return nil, err
 			}
@@ -320,7 +319,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 		t.StartGrant = nil // a conversation-backed task cannot use a schedule start grant
 		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b}, nil
 	}
-	p := models.ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: c.TaskMachine(ctx, *t)}
+	p := models.TaskModelPurpose(t.ID, c.TaskMachine(ctx, *t))
 	base, _, err := c.host.Models().ModelBaseline(ctx, p)
 	if err != nil {
 		return nil, err
@@ -447,11 +446,18 @@ var errTaskEditGone = i18n.Err("assistant-schedule.gone")
 func taskEditConfig(t Task) Task {
 	t.RunMachineID, t.RunSessionID, t.RunLauncher, t.RunExecution = "", "", "", nil
 	t.LastRun, t.StatusRun = time.Time{}, time.Time{}
+	t.LastPhase, t.LastPhaseAt = "", time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
+	// A run recorded while the edit is validated may extend the empty-answer streak; MergeTaskEditRuntime keeps it.
+	t.EmptyAnswerFails, t.EmptyAnswerUntil, t.EmptyAnswerInput = 0, time.Time{}, ""
 	t.clearSkip() // a skip can be armed or consumed while a configuration edit is being validated
 	if t.Repeat == RepeatInterval {
 		t.At = time.Time{} // due runs advance At; ArmedAt records a deliberate retime
+	}
+	// A task saved without tags reads back nil, and CheckTask stores no tags as an empty list: the same tags.
+	if len(t.Tags) == 0 {
+		t.Tags = nil
 	}
 	return t
 }
@@ -487,8 +493,15 @@ func MergeTaskEditRuntime(task *Task, before, current Task) error {
 	task.RunMachineID, task.RunSessionID = current.RunMachineID, current.RunSessionID
 	task.RunLauncher, task.RunExecution = current.RunLauncher, current.RunExecution
 	task.LastRun, task.StatusRun = current.LastRun, current.StatusRun
+	task.LastPhase, task.LastPhaseAt = current.LastPhase, time.Time{}
 	task.LastSessionID, task.LastStatus, task.LastError = current.LastSessionID, current.LastStatus, current.LastError
 	task.TodoProgress = current.TodoProgress
+	if task.EmptyAnswerFails == before.EmptyAnswerFails && task.EmptyAnswerUntil.Equal(before.EmptyAnswerUntil) {
+		// Runs recorded while the edit was validated keep their empty-answer streak; an edit that reset it (switched
+		// back on) keeps the reset (#26235).
+		task.EmptyAnswerFails, task.EmptyAnswerUntil, task.EmptyAnswerInput =
+			current.EmptyAnswerFails, current.EmptyAnswerUntil, current.EmptyAnswerInput
+	}
 	if before.Repeat == RepeatInterval && task.Repeat == RepeatInterval && task.EveryMinutes == before.EveryMinutes &&
 		task.ArmedAt.Equal(before.ArmedAt) && task.Enabled == before.Enabled && !current.At.Equal(before.At) {
 		task.At = current.At
@@ -567,8 +580,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 			}
 			if saved {
 				sc.tasksRev = revs[TasksKey]
-				sc.Tasks = curTasks
-				sc.persistedTasks = cloneTasks(curTasks)
+				sc.acceptTasks(curTasks)
 				return nil
 			}
 			var freshTasks []Task
@@ -591,8 +603,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 		c.host.ObserveStoreWriteErr(err)
 		return err
 	}
-	sc.Tasks = tasks
-	sc.persistedTasks = cloneTasks(tasks)
+	sc.acceptTasks(tasks)
 	return nil
 }
 
@@ -624,9 +635,14 @@ type taskRunModel struct {
 
 // taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order. A task
 // on a tier resolves it after the locks are released: a tier with several candidates asks the computer which one can
-// start (tier_pick.go), and the tier's pick stands as the run's own choice.
-func (c *Component) taskRunSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
+// start (tier_pick.go), and the tier's pick stands as the run's own choice. A launcher fallback rerun passes the
+// launcher it starts on instead.
+func (c *Component) taskRunSnapshot(ctx context.Context, t Task, fallback *assistantwire.ModelBinding) (Task, taskRunModel, error) {
 	t, model, err := c.taskRecordSnapshot(ctx, t)
+	if fallback != nil {
+		// A launcher fallback rerun starts on the launcher it was given (schedule_launcher_fallback.go).
+		return t, taskRunModel{effective: *fallback, override: *fallback}, err
+	}
 	if err != nil || t.Tier == "" {
 		return t, model, err
 	}

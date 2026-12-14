@@ -416,13 +416,16 @@ func TestMinutesChunked(t *testing.T) {
 			  "topics":[{"title":"开场","points":[{"text":"开场","line":1}]},
 			            {"title":"收尾","points":[{"text":"收尾","line":300},{"text":"没读到的","line":301}],"decisions":[{"text":"定了","line":150}]}]}`, nil
 		}
-		first := strings.SplitN(strings.SplitN(user, "转写：\n", 2)[1], " ", 2)[0] // "[N]"
+		first := strings.SplitN(strings.SplitN(user, "Transcript:\n", 2)[1], " ", 2)[0] // "[N]"
+		cited := lineNumRe.FindAllStringSubmatch(user, -1)
+		end := cited[len(cited)-1][1] // the part's last line, so no part stops early (partTail)
 		last := ""
 		if strings.Contains(user, "[300] ") {
 			last = `,"points":[{"text":"收尾","line":300}]`
 		}
 		return fmt.Sprintf(`{"headline":"段落概括","conclusions":[{"text":"段落结论","line":%q}],`+
-			`"topics":[{"title":"**开场**","points":[{"text":"**开场**","line":%q},{"text":"不在这段","line":9999}]}]%s}`, first, first, last), nil
+			`"topics":[{"title":"**开场**","points":[{"text":"**开场**","line":%q},{"text":"**开场**","line":%s},{"text":"不在这段","line":9999}]}]%s}`,
+			first, first, end, last), nil
 	}}
 	e := goldenEngine(t, model)
 	now := time.Date(2026, 11, 10, 18, 0, 0, 0, goldenZone)
@@ -434,7 +437,7 @@ func TestMinutesChunked(t *testing.T) {
 	if parts < 3 {
 		t.Fatalf("%d parts", parts)
 	}
-	if !strings.Contains(model.calls[0][1], "这是第 1 / "+fmt.Sprint(parts)+" 段") {
+	if !strings.Contains(model.calls[0][1], "This is part 1 of "+fmt.Sprint(parts)+".") {
 		t.Errorf("part input:\n%s", model.calls[0][1])
 	}
 	mm, _ := e.Store.ReadMinutes(recID)

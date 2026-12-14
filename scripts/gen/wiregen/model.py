@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .names import camel, go_field, lower_camel
@@ -35,9 +35,10 @@ class Field:
     doc: str = ""
     pointer: bool = False  # x-go-pointer: a Go scalar whose absence means something
     literal: object = None  # const fields retain literal types in TypeScript
-    nullable: bool = False  # an optional property accepting an explicit null
+    nullable: bool = False  # a property accepting an explicit null
     legacy_type: str = ""  # x-legacy-type: preserve legacy Go/Swift/Kotlin field type while schema accepts Bindable*
     go_field_name: str = ""  # x-go-field: disambiguate colliding JSON property names in Go's flat union struct
+    side: str = ""  # Optional properties used only by the plugin protocol.
 
 
 def legacy_type_ref(legacy: str) -> TypeRef:
@@ -138,7 +139,7 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
             raw[name] = (f, s)
 
     def resolve(ref: str, here: str) -> str:
-        m = re.fullmatch(r"(?:([a-z.-]+\.json))?#/\$defs/([A-Za-z0-9]+)", ref)
+        m = re.fullmatch(r"(?:([a-z0-9._-]+\.json))?#/\$defs/([A-Za-z0-9]+)", ref)
         if not m:
             raise SchemaError(f"{here}: $ref {ref!r}: only #/$defs/X and <file>.json#/$defs/X")
         f, name = m.group(1) or raw.get(here, (None,))[0], m.group(2)
@@ -296,14 +297,19 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
             req = set(s.get("required", []))
             for fname, fs in s.get("properties", {}).items():
                 options = fs.get("anyOf", [])
-                nullable = fname not in req and len(options) == 2 and options[1] == {"type": "null"}
+                nullable = len(options) == 2 and options[1] == {"type": "null"}
                 field_type = typeof(options[0] if nullable else fs, f"{name}.{fname}")
-                fields.append(Field(fname, field_type, fname in req, fs.get("description", ""),
-                                    bool(fs.get("x-go-pointer")), fs.get("const"), nullable,
-                                    fs.get("x-legacy-type", ""), fs.get("x-go-field", "")))
-                if fields[-1].type.kind == "bool" and fields[-1].type.ref and (fields[-1].required or fields[-1].pointer):
-                    raise SchemaError(f"{name}.{fname}: an x-tristate field is optional (its absence is the third "
-                                      "value) and takes no x-go-pointer")
+                if nullable and fname in req and field_type.kind != "bool":
+                    raise SchemaError(f"{name}.{fname}: required nullable fields support booleans")
+                field = Field(fname, field_type, fname in req, fs.get("description", ""),
+                              bool(fs.get("x-go-pointer")), fs.get("const"), nullable,
+                              fs.get("x-legacy-type", ""), fs.get("x-go-field", ""), fs.get("x-side", ""))
+                if field.side and (field.side not in SIDES or field.required):
+                    raise SchemaError(f"{name}.{fname}: x-side must be plugin and the field must be optional")
+                if field_type.kind == "bool" and field_type.ref and (field.pointer or (field.required and not nullable)):
+                    raise SchemaError(f"{name}.{fname}: an x-tristate field is optional or explicitly nullable "
+                                      "and takes no x-go-pointer")
+                fields.append(field)
             exclusive = []
             for option in s.get("oneOf", []):
                 if set(option) != {"required"} or len(option["required"]) != 1:
@@ -418,7 +424,7 @@ def load_calls(defs: dict[str, Def], schema_dir: Path, schema_files: list[str]) 
                 if unknown or spec.get("from") not in ("hub", "program") or (event and "result" in spec):
                     raise SchemaError(f"{f}: {key} {name}: from (hub | program), params, result (calls only), description")
                 for ref in (spec.get("params"), spec.get("result")):
-                    if ref is not None and (ref not in defs or defs[ref].kind not in ("struct", "any")):
+                    if ref is not None and (ref not in defs or defs[ref].kind not in ("struct", "union", "any")):
                         raise SchemaError(f"{f}: {key} {name}: {ref!r} is not an object definition")
                 calls[name] = Call(name, spec["from"], spec["params"], spec.get("result", ""), event)
     return list(calls.values())
@@ -470,16 +476,20 @@ def reserved_keys(defs: dict[str, Def], d: Def) -> list[str]:
 
 def for_apps(defs: dict[str, Def]) -> dict[str, Def]:
     """The definitions the apps read: none of a plugin-side file's, which the apps' own may not refer to."""
-    apps = {n: d for n, d in defs.items() if not d.side}
+    apps = {n: replace(d, fields=[f for f in d.fields if not f.side]) for n, d in defs.items() if not d.side}
 
     def refs(t: TypeRef):
         while t is not None:
-            if t.kind == "ref":
+            if t.ref:
                 yield t.ref
             t = t.of
 
     for d in apps.values():
         used = [r for t in [*(f.type for f in d.fields), *d.json_types] for r in refs(t)] + d.variants
+        if d.keyed:
+            used.append(d.keyed)
+        if d.union:
+            used.append(d.union)
         for r in used:
             if defs[r].side:
                 raise SchemaError(f"{d.name} refers to {r}, which is {defs[r].side}-side: the apps do not have it")

@@ -367,6 +367,7 @@ func TestOfflineTaskLeaderAcknowledgesOnlyAfterSend(t *testing.T) {
 func TestOfflineLeaderSecondBatchDoesNotAcknowledgeInflightSignal(t *testing.T) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
+	f.setSessions("box")
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	second := todo
 	second.ID = "todo_second_worker"
@@ -548,12 +549,10 @@ func TestUnreachableLeaderWithoutUpperRetriesInCurrentProcess(t *testing.T) {
 	// sendDigest reads main at entry, then webBase before routing. Remove main between those reads so the real escalation
 	// branch has nobody above it despite passing the entry guard. Restore main only after this attempt, before its retry.
 	setMain := func(main string) {
-		s.prefs.mu.Lock()
-		v := *s.prefs.cached
+		record, _, _ := s.prefs.profile.Snapshot()
+		v := record.Value()
 		v.Main = main
-		s.prefs.cached, s.prefs.at = &v, time.Now()
-		s.prefs.gen++
-		s.prefs.mu.Unlock()
+		s.prefs.profile.Replace(new(record.With(v)), time.Now())
 	}
 	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		setMain("")

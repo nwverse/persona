@@ -9,7 +9,7 @@
 // same way, from the next message, so "Recommended" is the provider the chat runs on now and the others keep their own
 // groups. Loaded with the panel, not with the composer.
 import { t } from "../i18n";
-import { quotaReset } from "./quota";
+import { modelQuotaReason } from "./quota";
 import { agentId, agentName, providerAgent } from "./agent-kind";
 import { assistantEngineId } from "./assistant-execution";
 import { explicitLauncherModel } from "./compatibility";
@@ -18,7 +18,7 @@ import { followedModel, type AssistantSetup } from "./assistant-models";
 import { ALL_EFFORTS, defaultModel, effortOfModel, modelName, typedModelOffered, type AgentModel, type LauncherDefault, type LauncherModels } from "./launcher-models";
 import { launcherSupervisionPolicy } from "./launcher-supervision";
 import { validModelId } from "./model-id";
-import { localizeModelDescription } from "./model-copy";
+import { modelRowDescription } from "./model-copy";
 import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
 import { providerTitle } from "./provider-names";
 import { currentModelRow, defaultRunsName, modelLabel, type AssistantLaunchers, type ModelList } from "./session-models";
@@ -28,11 +28,14 @@ import type { ModelPick } from "./types";
 /** A model of a launcher's list as the panel shows it: an ID typed before takes any of Claude Code's efforts (nobody
  *  knows which it has). */
 function panelModel(m: AgentModel, engine: string, starting: boolean): PanelModel {
-  const out: PanelModel = { id: m.id, name: modelName(m), efforts: m.efforts ?? (m.custom && engine === "claude" ? ALL_EFFORTS : []) };
-  if (m.description) out.description = localizeModelDescription(m.description);
+  const efforts = m.effort_options !== undefined ? m.effort_options.map((o) => o.id) : m.efforts;
+  const out: PanelModel = { id: m.id, name: modelName(m), efforts: efforts ?? (m.custom && engine === "claude" ? ALL_EFFORTS : []) };
+  const description = modelRowDescription(m);
+  if (description) out.description = description;
   if (m.resolved) out.resolved = m.resolved;
   if (m.aliases?.length) out.aliases = m.aliases;
   if (m.default_effort) out.defaultEffort = m.default_effort;
+  if (m.context_window) out.context = m.context_window;
   if (starting && engine === "codex") out.speeds = startSpeedOptions(m);
   if (m.custom) out.custom = true;
   if (m.edge_tier) out.edgeTier = m.edge_tier;
@@ -83,9 +86,9 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
     const kind = agentId(providerAgent(l.agent_type || l.agent || "claude", l.name));
     const normalizedKind = assistantEngineId(kind);
     const e = listOf(l.name);
-    const isDefault = info?.def?.provider === l.name;
+    const isDefault = Boolean(def?.provider && def.provider === l.name);
     const configuredModel = explicitLauncherModel(l.model);
-    const configured = (isDefault && explicitLauncherModel(info?.def?.model)) || configuredModel;
+    const configured = (isDefault && explicitLauncherModel(def?.model)) || configuredModel;
     const { defaultRuns, rows } = followDefault(e.list, kind, l.name, configuredModel);
     const p: PanelProvider = { id: l.name, name: providerTitle(l), engine: kind, models: null, isDefault, defaultModel: defaultRuns || undefined };
     if (e.error) p.error = e.error;
@@ -97,15 +100,17 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
       // no list to read (a direct API the computer can't ask, an older hub): the model it is configured with
       if (!models.length && configured && validModelId(configured)) models = [{ id: configured, name: modelLabel(configured), efforts: kind === "claude" ? ALL_EFFORTS : [] }];
       p.models = models.map((m) => {
-        const limits = e.list?.unavailable_models;
-        if (!limits || !Object.prototype.hasOwnProperty.call(limits, m.id)) return m;
-        const reset = limits[m.id];
-        return { ...m, unavailable: [t("ui-modelpanel.quota_exhausted"), reset && t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(reset) })].filter(Boolean).join(" · ") };
+        const unavailable = modelQuotaReason(e.list, m.id);
+        return unavailable ? { ...m, unavailable } : m;
       });
     }
     // the provider it runs on stays as it is, whatever its kind: it is what the panel says the chat runs
     if (running && !o.switching && normalizedKind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });
-    else if (o.supervision && !launcherSupervisionPolicy(l)) p.unavailable = t("chat-modelpanel.supervision_unavailable");
+    // A conversation that needs supervision (a direction leader, the supervisor) may only move to a launcher that
+    // attests the policy; the one it runs on is kept whatever the policy now says (a leader started on an older pick, or
+    // on an extension launcher), so its own models and effort stay pickable. Every other launcher without the policy
+    // stays off with the reason — switching to one would be refused by the hub.
+    else if (o.supervision && !launcherSupervisionPolicy(l) && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.supervision_unavailable");
     else if (typed && typedModelOffered(kind, e.list)) p.typable = true;
     return p;
   });

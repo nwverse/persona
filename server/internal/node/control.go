@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -15,9 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 func newUUID() string {
@@ -142,6 +143,19 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if kind != "claude" && kind != "codex" && kind != traexAgent && kind != ompAgent && workAgentKind(launcher, kind) == "" {
 		return nil, fmt.Errorf("unsupported agent type %q", kind)
 	}
+	if runtime.GOOS == "windows" && kind == "claude" {
+		home, homeErr := os.UserHomeDir()
+		if homeErr != nil {
+			return nil, homeErr
+		}
+		selected := claudeHomeStartDirectory(runtime.GOOS, kind, cwd, home, n.assistantDirOf(".persona/assistant"))
+		if selected != cwd {
+			if err := os.MkdirAll(selected, 0o700); err != nil {
+				return nil, err
+			}
+			cwd = selected
+		}
+	}
 	if execution.SecretTicket != "" {
 		if err := n.secretStartProblem(kind, launcher, resume, execution.SecretTicket); err != nil {
 			return nil, err
@@ -227,13 +241,14 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if codex && execution.SecretTicket != "" { // Codex would start without the values (secretenv.go)
 		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
 	}
-	if mode == "plan" || (codex && codexModeIsReadOnly(mode)) {
+	if mode == "plan" || execution.EnforceReadonly || (codex && codexModeIsReadOnly(mode)) {
 		if codex && kind != traexAgent {
 			if argv, err = n.codexReadonlyArgs(launcher, argv, mode); err != nil {
 				return nil, err
 			}
-		} else if kind != "claude" {
-			// This launcher path has no verified read-only argument mapping.
+		} else if kind != "claude" && !(mode == proto.ModePlan && resume == "" && workAgentKind(launcher, kind) == cursorAgent) {
+			// This launcher path has no verified read-only argument mapping. A new Cursor start has one: --mode plan
+			// (cursorModeFlags).
 			return nil, readonlyStartUnsupported()
 		}
 	}
@@ -255,7 +270,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	resumeWithTranscript := false
 	if resume != "" {
-		if a, ok := n.agent(resume); ok {
+		if a, ok := n.agent(resume); ok && !(a.Agent == "claude" && n.paneProcessStopped(ctx, resume, a.PaneID)) {
 			if codexModeIsReadOnly(mode) && a.Agent == "codex" {
 				return nil, readonlyStartUnsupported() // A live thread without a local rollout cannot acquire CLI flags either.
 			}
@@ -414,8 +429,17 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 	}
 	// No tier alias on the command line for a gateway provider (#10365): its model for that tier, else its default.
+	mcpPolicy := n.agentMCPolicyForStart(id, resume, launcher, cwd)
+	mcpPolicy = n.withResolvedConfigFile(ctx, mcpPolicy, launcher, execution.ConfigDir)
 	spec := claudeLaunch{Source: execution.Source, Launcher: launcher, ConfigDir: execution.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks), Model: modelArg, Effort: effort, managed: managedRestart,
-		Plugins: n.claudeLoadsPlugins(ctx), TaskInstructionFile: instructionFile}
+		Plugins: n.claudeLoadsPlugins(ctx), TaskInstructionFile: instructionFile, Cwd: cwd, MCPPolicy: mcpPolicy}
+	// A managed Space task runs in a sibling isolation directory: authorize its Space data root and exclude the
+	// Space assistant instructions and control tree. Ordinary cwds return unchanged.
+	var spaceSettingsErr error
+	spec.Settings, spec.AdditionalDirs, spaceSettingsErr = n.applySpaceClaudeLaunch(ctx, launcher, cwd, spec.Settings, spec.AdditionalDirs)
+	if spaceSettingsErr != nil {
+		return nil, spaceSettingsErr
+	}
 	if backend := backendLaunchFrom(ctx); backend != nil && mode != "plan" {
 		for _, repo := range backend.executor.journal.Repositories {
 			spec.AdditionalDirs = append(spec.AdditionalDirs, repo.CommonDir)
@@ -423,7 +447,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	lineSpec := spec
 	if execution.FastMode {
-		lineSpec.Settings, err = n.claudeFastModeSettings(ctx, launcher, settings, cwd)
+		lineSpec.Settings, err = n.claudeFastModeSettings(ctx, launcher, lineSpec.Settings, cwd)
 		if err != nil {
 			return nil, speedRefusal("agent_speed_unsupported", "Claude Code fast mode settings could not be prepared without replacing the launcher's settings; nothing started")
 		}
@@ -432,7 +456,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	// (agentAllowedToolsWith): the file this command passes with --mcp-config then registers exactly the
 	// namespace set the permission list names — one persona namespace after persona_contracts_v1 is announced,
 	// both persona and compat.MCPServer for an old or not-yet-negotiated hub. Only mcp.json is rewritten here; the reusable
-	// settings/hooks/plugin files stay owned by node startup and doctor (ST3a).
+	// settings/hooks/plugin files stay owned by node startup and doctor.
 	if err := n.writeAgentMCPConfig(); err != nil {
 		return nil, err
 	}
@@ -440,15 +464,24 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if resumeWithTranscript {
 		args = "--resume " + id
 	}
-	planThen := planThenOf(mode, execution.PlanThen)
-	line := n.claudeCommandLine(lineSpec, args+modeFlags(mode, effort)+planThenFlags(mode, planThen), shellQuote)
+	effectiveMode := mode
+	if resume == "" && effectiveMode == "" {
+		effectiveMode = n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
+	}
+	planThen := planThenOf(effectiveMode, execution.PlanThen)
+	if effectiveMode == "plan" && !execution.EnforceReadonly {
+		readonlyguard.PrepareProjectPlansDirectory(cwd, n.logf)
+	}
+	lineSpec.Mode = effectiveMode
+	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
 	if execution.SecretTicket != "" {
-		line = n.withSecretTicket(line, launcher, execution.SecretTicket, shellQuote)
+		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
 	}
 	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, line, id)
 	if err != nil {
 		return nil, err
 	}
+	defer cleanupHerdrCoreStart(ctx)
 	created, err := n.newTab(ctx, launch, cwd, ws, tabName, id) // retire.go
 	if err != nil {
 		return nil, err
@@ -459,15 +492,18 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 
 	n.notePaneStart(launcher) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
-	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, ConfigDir: execution.ConfigDir, Cwd: cwd, StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
-		PlanThen: planThen, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
+	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, ConfigDir: execution.ConfigDir, Cwd: cwd, MCPPolicy: cloneAgentMCPPolicy(mcpPolicy), StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
+		PlanThen: planThen, DispatchReadonly: execution.EnforceReadonly, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
 	st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
 	if mode != "" {
 		// The mode Persona started it in, for herdr's restore after a node restart (backfillMode, #18250). A start without
 		// one records none: it resumes in its profile's default, as it started.
 		st.AppMode, st.AppModeExplicit = mode, true
+	} else if effectiveMode != "" {
+		st.AppMode = effectiveMode
 	}
 	if prev, ok := n.state.get(id); ok && resume != "" {
+		st.DispatchReadonly = st.DispatchReadonly || prev.DispatchReadonly
 		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
 			st.StartedAt = prev.StartedAt
 		}
@@ -484,7 +520,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		st.EngineHistory = legs
 	}
 	n.putAgentState(ctx, launch, id, st)
-	n.noteModes(id, mode, effort) // shown before the first prompt writes them down
+	n.noteModes(id, effectiveMode, effort) // shown before the first prompt writes them down
 	// The fresh shell at rest first: a question its startup files ask would eat the typed line's head (#2570).
 	if err := n.settleShell(ctx, pane); err != nil {
 		return nil, n.startTabFailed(ctx, launch, created, ws, id, err)
@@ -493,7 +529,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	// node's directory in front, the assistant's environment left out (agentenv.go).
 	shells := n.startPaneShells(ctx, launch, created)
 	cmd := withHerdrAgent(typedHerdrAgent(launch, "claude", shells...), line)
-	cmd = n.agentStartCommand(cmd, shellQuote, shells...)
+	cmd = n.agentStartCommand(cmd, localShellQuote, shells...)
 	if cdFirst(ctx) { // a launcher switch in a shell that is not in the conversation's folder (launcher_switch.go)
 		cmd = cdThen(cwd, cmd, shells...)
 	}
@@ -755,7 +791,7 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	if launcher == "" {
 		launcher = "claude"
 	}
-	if !shellcmd.NameRe.MatchString(launcher) {
+	if !validNodeLauncherName(launcher) {
 		return "", "", fmt.Errorf("invalid launcher %q", launcher)
 	}
 	if resume != "" && !validID(resume) {
@@ -764,6 +800,9 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	kind := agentType
 	if kind == "" {
 		kind = launcherAgentType(launcher)
+		if strings.HasPrefix(launcher, agyProfilePrefix) {
+			kind = agyAgent
+		}
 	}
 	if err := validModesFor(kind, mode, effort); err != nil {
 		return "", "", err
@@ -850,8 +889,14 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 		if _, ok := launch.(*herdrHost); ok {
 			detail = herdrMissingDetail(err, startErr)
 		}
-		return "", refusal(engineMissing, i18n.T(i18n.From(ctx), "rpc-errors.engine_"+reason, i18n.Args{"engine": name}),
-			map[string]any{"detail": detail, "engine": kind, "reason": reason})
+		data := map[string]any{"detail": detail, "engine": kind, "reason": reason}
+		key, args := "rpc-errors.engine_"+reason, i18n.Args{"engine": name}
+		// The other engines this computer has, and where to switch to one (#31300): a computer never set keeps herdr.
+		if others := n.otherAvailableEngines(kind); len(others) > 0 {
+			data["available"] = others
+			key, args["available"] = key+"_switch", engineNamesText(i18n.From(ctx), others)
+		}
+		return "", refusal(engineMissing, i18n.T(i18n.From(ctx), key, args), data)
 	}
 	base := filepath.Base(cwd)
 	for _, w := range wss {
@@ -860,6 +905,27 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 		}
 	}
 	return "", nil
+}
+
+// otherAvailableEngines are the engines this computer was found to have, as last told to the hub (node.info, then
+// engines.changed), other than missing: what an engine_missing refusal offers to switch to. Nothing is probed here.
+func (n *Node) otherAvailableEngines(missing string) []string {
+	var others []string
+	for _, id := range proto.AvailableEngineHosts(n.engRep.found()) {
+		if id != missing {
+			others = append(others, id)
+		}
+	}
+	return others
+}
+
+// engineNamesText is the engines' names as the app shows them, listed in l.
+func engineNamesText(l i18n.Lang, ids []string) string {
+	names := make([]string, 0, len(ids))
+	for _, id := range ids {
+		names = append(names, cmp.Or(proto.EngineNames[id], id))
+	}
+	return strings.Join(names, i18n.T(l, "rpc-errors.engine_list_separator"))
 }
 
 func (n *Node) sessionFor(id string, a host.Agent) *proto.Session {
@@ -947,6 +1013,19 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 	confirmGone := func() error {
 		paneGone = true
 		return n.confirmHerdrPaneGone(ctx, id, a.PaneID)
+	}
+	if before != nil {
+		if err := before(); err != nil {
+			return err
+		}
+	}
+	if ref.Kind == host.Herdr {
+		if err := n.saveFinishedTerminalTail(ctx, n.hosts.Get(host.Herdr), ref, id); err != nil {
+			if herdr.IsPaneNotFound(err) {
+				return confirmGone()
+			}
+			return err
+		}
 	}
 	if before != nil {
 		if err := before(); err != nil {

@@ -227,7 +227,7 @@ func (s *Service) keepRelayLaterWithStatus(to string, msg relayMsg, now time.Tim
 	}
 	msg.QueuedAt = now
 	if msg.watchedKeptSend() && msg.LookBy.IsZero() {
-		msg.LookBy = msg.QueuedAt.Add(keptwatch.LookBy)
+		msg.LookBy = keptwatch.LookByFor(msg.QueuedAt, msg.WakeAt)
 	}
 	next, evictIDs, full := keptwatch.ApplyQuota(q, msg, relayLaterMax, relayLaterExternalMax, isExternalQuietMsg, relayMsgLaterID, func(dropped relayMsg) {
 		if dropped.watchedKeptSend() && dropped.From != to {
@@ -505,7 +505,7 @@ func (s *Service) forgetUnusedOwnerRelayLater(ctx context.Context, sid, clientMs
 		_, has = b.st.LaterSends[key]
 	}
 	b.mu.Unlock()
-	if !has || s.hasKeptUndelivered(ctx, sid, clientMsgID) {
+	if !has || s.keptMessages().HasKept(ctx, sid, clientMsgID) {
 		return
 	}
 	b.mu.Lock()

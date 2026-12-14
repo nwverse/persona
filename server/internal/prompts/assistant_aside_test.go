@@ -15,7 +15,7 @@ func TestAssistantAsideGolden(t *testing.T) {
 		name string
 		a    AssistantAside
 	}{
-		{"en_forked", AssistantAside{Language: "en", Parent: "Main chat", Forked: true, Message: "What did the release Agent say?"}},
+		{"en_forked", AssistantAside{SourceID: "source-main", Language: "en", Parent: "Main chat", Forked: true, Message: "What did the release Agent say?"}},
 		{"en_mid_turn", AssistantAside{Language: "en", Parent: "Main chat", Forked: true, MidTurn: true, Message: "What did the release Agent say?"}},
 		{"en_record", AssistantAside{Language: "en", Parent: "Main chat", Record: record, Message: "What did the release Agent say?"}},
 		{"en_unread", AssistantAside{Language: "en", Message: "What did the release Agent say?"}},
@@ -43,5 +43,25 @@ func TestAssistantAsideGolden(t *testing.T) {
 	}
 	if got != string(want) {
 		t.Fatalf("assistant side chat prompt changed; rerun with UPDATE_GOLDEN=1 and read the diff:\n%s", got)
+	}
+}
+
+func TestAssistantConversationRelayToolGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"assistant", RenderAssistantClaudeMD(AssistantClaudeMD{})},
+		{"space", RenderAssistantSpaceClaudeMD(AssistantSpaceClaudeMD{})},
+		{"aside", RenderAssistantAside(AssistantAside{SourceID: "source-main"})},
+		{"kept notice", RenderRelayKept(RelayKept{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, name := range []string{"`conversation_send`", "`persona_tools_search`", "`persona_tool_call`", "`send_message`"} {
+				if !strings.Contains(tc.text, name) {
+					t.Errorf("relay instructions omit %s", name)
+				}
+			}
+		})
 	}
 }

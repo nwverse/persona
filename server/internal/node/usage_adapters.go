@@ -149,6 +149,22 @@ func (codexUsage) session(path string) string {
 	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
 }
 
+// codexUsageSource uses the registry's public ID for a live report. Two
+// registered homes can contain the same raw thread ID. As in the session
+// list the header takes precedence over a continued segment's filename.
+func codexUsageSource(path, legacy string) string {
+	for dir := filepath.Dir(path); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if base := filepath.Base(dir); base == "sessions" || base == "archived_sessions" {
+			home := canonicalCodexHome(filepath.Dir(dir), "")
+			if id := rolloutThreadID(home, path); id != "" && home != "" {
+				return codexSourceID(home, id, legacy)
+			}
+			break
+		}
+	}
+	return ""
+}
+
 // piUsageFiles: the sessions of pi or of omp (the same format) under the agent's directory,
 // <dir>/sessions/<cwd>/<time>_<id>.jsonl. A node bound to a session scope reads none.
 type piUsageFiles struct {
@@ -196,16 +212,20 @@ type agyUsage struct{}
 func (agyUsage) agent() string           { return agyAgent }
 func (agyUsage) parser() tokenuse.Parser { return tokenuse.NewAgyParser() }
 
-// agyUsageRoots returns the default agy data root plus any extra multi-account roots discovered by the node.
+// agyUsageRoots returns the default agy data root, the data roots of T3 Code's Antigravity profiles
+// (agyT3ProfileRoots) and any extra multi-account roots discovered by the node, each readable directory once by its
+// real path. The T3 profiles come before the learned roots so a directory reached both ways keeps one spelling from
+// one sweep to the next.
 func (n *Node) agyUsageRoots() []string {
 	def := n.agyDataRoot()
 	n.agyRoots.mu.Lock()
 	extra := append([]string(nil), n.agyRoots.extra...)
 	n.agyRoots.mu.Unlock()
 	deadline := time.Now().Add(n.dirProbes.listBudget())
+	roots := append([]string{def}, n.agyT3ProfileRoots(deadline)...)
 	var out []string
 	seen := map[string]bool{}
-	for _, root := range append([]string{def}, extra...) {
+	for _, root := range append(roots, extra...) {
 		if root == "" {
 			continue
 		}
@@ -218,6 +238,34 @@ func (n *Node) agyUsageRoots() []string {
 		}
 		seen[real] = true
 		out = append(out, root)
+	}
+	return out
+}
+
+// agyT3ProfileRoots are the agy data roots of the profiles T3 Code keeps for its Antigravity instances (#27436):
+// <T3 home>/userdata/providers/antigravity/<profile>/antigravity-acp, where agy started by T3 writes its conversations
+// (brain/<id>/...), as T3 Code's own usage reader finds them. One listing of the profiles directory, after a bounded
+// probe of it, and nothing deeper; agyUsageRoots checks each root.
+func (n *Node) agyT3ProfileRoots(deadline time.Time) []string {
+	home := t3codeHome()
+	if home == "" {
+		return nil
+	}
+	profiles := filepath.Join(home, "userdata", "providers", "antigravity")
+	if _, ok := n.dirReadable(profiles, deadline); !ok {
+		return nil
+	}
+	entries, err := os.ReadDir(profiles)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !entry.IsDir() && entry.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		out = append(out, filepath.Join(profiles, name, "antigravity-acp"))
 	}
 	return out
 }

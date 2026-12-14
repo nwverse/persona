@@ -1,5 +1,8 @@
+import type { ReplySource } from '../core/ReplyModels';
+import type { SupervisionActivity } from '../core/SupervisionActivity';
 import type { TurnChangeSet } from '../core/WorkPresentation';
 import type { NextStepProposal, ToolTurnProjection, TranscriptItem } from '../core/Domain';
+import type { CollaborationCall } from '../core/CollaborationTranscript';
 
 // Decode untrusted JSON at the transport boundary. Unknown keys never become executable actions.
 import type { BranchGroupMeta } from '../core/RewindEdit';
@@ -351,6 +354,8 @@ export interface ConversationRecapItem {
 }
 
 export class ChatMessage {
+  collaboration?: CollaborationCall;
+  supervisionActivity?: SupervisionActivity;
   turnChanges?: TurnChangeSet;
   botmux?: BotmuxMessage;
   id: string = '';
@@ -400,6 +405,7 @@ export class ChatMessage {
   unread: boolean = false;
   replyUsage: ReplyTokenUsage | null = null;
   engineSwitch?: EngineSwitchContext;
+  replySource?: ReplySource;
   replyModel: string = '';
   replySeq: number = 0;
   raw: string = '{}';
@@ -408,6 +414,8 @@ export class ChatMessage {
   /** Shallow copy with `turnChanges` omitted when the Hub toggle hides the Changed Files card. */
   withoutTurnChanges(): ChatMessage {
     const copy = new ChatMessage(this.id, this.role, this.text);
+    copy.collaboration = this.collaboration;
+    copy.supervisionActivity = this.supervisionActivity;
     copy.botmux = this.botmux;
     copy.recaps = this.recaps;
     copy.terminalRecap = this.terminalRecap;
@@ -453,6 +461,7 @@ export class ChatMessage {
     copy.unread = this.unread;
     copy.replyUsage = this.replyUsage;
     copy.engineSwitch = this.engineSwitch;
+    copy.replySource = this.replySource;
     copy.replyModel = this.replyModel;
     copy.replySeq = this.replySeq;
     copy.raw = this.raw;

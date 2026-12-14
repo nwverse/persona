@@ -19,11 +19,50 @@ class PhoneToolSettings(context: Context, scope: HubScope, coroutineScope: Corou
     private val store = PreferenceDataStoreFactory.create(scope = coroutineScope) {
         File(context.filesDir, "hub-data/${scope.path}/phone-tools.preferences_pb")
     }
-    val enabled: StateFlow<Set<PhoneSource>> = store.data.map { values ->
+    /** The stored choice; it emits only once DataStore has read the file, never a placeholder empty set. */
+    internal val stored: Flow<Set<PhoneSource>> = store.data.map { values ->
         PhoneSource.entries.filter { values[booleanPreferencesKey(it.name)] == true }.toSet()
-    }.stateIn(coroutineScope, SharingStarted.Eagerly, emptySet())
+    }
+    /** [stored] for synchronous reads; empty until the file has been read. */
+    val enabled: StateFlow<Set<PhoneSource>> = stored.stateIn(coroutineScope, SharingStarted.Eagerly, emptySet())
     suspend fun setEnabled(source: PhoneSource, enabled: Boolean) {
         store.edit { it[booleanPreferencesKey(source.name)] = enabled }
+    }
+
+    /** Remote screen control (`phone_control`): off by default, per pairing. */
+    val remoteControlEnabled: StateFlow<Boolean> = store.data.map { it[KEY_REMOTE_CONTROL] == true }
+        .stateIn(coroutineScope, SharingStarted.Eagerly, false)
+    /** Remote screen control may read verification codes from notifications to log in (on by default). */
+    val allowNotificationOtpAutoLogin: StateFlow<Boolean> = store.data.map { it[KEY_ALLOW_OTP] ?: true }
+        .stateIn(coroutineScope, SharingStarted.Eagerly, true)
+    /** Remote screen control hands payment and transfer confirmations to the person on the phone (on by default). */
+    val blockRealPayment: StateFlow<Boolean> = store.data.map { it[KEY_BLOCK_PAYMENT] ?: true }
+        .stateIn(coroutineScope, SharingStarted.Eagerly, true)
+    /** Optional privileged shell layer (built-in wireless ADB / Shizuku): off by default, dormant until enabled. */
+    val privilegedShellEnabled: StateFlow<Boolean> = store.data.map { it[KEY_PRIVILEGED_SHELL] == true }
+        .stateIn(coroutineScope, SharingStarted.Eagerly, false)
+
+    suspend fun setRemoteControlEnabled(enabled: Boolean) {
+        store.edit { it[KEY_REMOTE_CONTROL] = enabled }
+    }
+
+    suspend fun setAllowNotificationOtpAutoLogin(allowed: Boolean) {
+        store.edit { it[KEY_ALLOW_OTP] = allowed }
+    }
+
+    suspend fun setBlockRealPayment(blocked: Boolean) {
+        store.edit { it[KEY_BLOCK_PAYMENT] = blocked }
+    }
+
+    suspend fun setPrivilegedShellEnabled(enabled: Boolean) {
+        store.edit { it[KEY_PRIVILEGED_SHELL] = enabled }
+    }
+
+    private companion object {
+        val KEY_REMOTE_CONTROL = booleanPreferencesKey("remote_control_enabled")
+        val KEY_ALLOW_OTP = booleanPreferencesKey("remote_control_allow_otp_auto_login")
+        val KEY_BLOCK_PAYMENT = booleanPreferencesKey("remote_control_block_real_payment")
+        val KEY_PRIVILEGED_SHELL = booleanPreferencesKey("remote_control_privileged_shell_enabled")
     }
 }
 

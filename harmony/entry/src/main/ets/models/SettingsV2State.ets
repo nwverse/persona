@@ -5,7 +5,6 @@ import {
 import {
   assistantSnapshotFromRecord,
   hubUpdatePayloadFromRecord,
-  isSettingsV2Enabled,
   type SettingsV2AssistantSnapshot,
   type SettingsV2HubUpdatePayload
 } from '../core/SettingsV2Registry';
@@ -21,14 +20,15 @@ function scopeKeyFor(model?: ClientModel): string {
 }
 
 /**
- * Shared reactive state coordinator for Settings v2 enablement, assistant config snapshots,
- * and Hub update readiness status across `Index.ets`, `SettingsPage.ets`, `SettingsV2View.ets`,
- * and `LabsSettingsPage.ets` without modifying `ClientModel.ets`.
+ * Shared reactive state coordinator for assistant config snapshots and Hub update readiness status
+ * across `Index.ets`, `SettingsV2View.ets`, `LabsSettingsPage.ets`, `PhoneAgentSettingsPage.ets`,
+ * and `SettingsV2Subpages.ets` without modifying `ClientModel.ets`.
  */
 @ObservedV2
 export class SettingsV2StateStore {
   @Trace activeScopeKey: string = '';
   @Trace assistantSnapshot: SettingsV2AssistantSnapshot = {};
+  @Trace assistantRaw: Record<string, Object> = {};
   @Trace hubUpdate: SettingsV2HubUpdatePayload = {};
   @Trace hubUpdateRaw: Record<string, Object> = {};
   @Trace revision: number = 0;
@@ -56,14 +56,6 @@ export class SettingsV2StateStore {
     return this.cachedSnapshots.get(key) || {};
   }
 
-  /** Whether Settings v2 should replace the legacy Settings home for `model`. */
-  isEnabled(model?: ClientModel): boolean {
-    if (!model || !model.profile?.id || model.demo) {
-      return false;
-    }
-    return isSettingsV2Enabled(this.snapshotFor(model));
-  }
-
   /** Returns current cached Hub update payload if active for `model`. */
   hubUpdateFor(model?: ClientModel): SettingsV2HubUpdatePayload {
     if (!model || !model.profile?.id || model.demo) {
@@ -89,6 +81,7 @@ export class SettingsV2StateStore {
     this.fetchedAtByScope.set(key, Date.now());
     this.activeScopeKey = key;
     this.assistantSnapshot = snap;
+    this.assistantRaw = raw;
     this.revision++;
     this.persistSnapshot(model, snap);
   }
@@ -210,6 +203,7 @@ export class SettingsV2StateStore {
       this.fetchedAtByScope.set(key, Date.now());
       if (this.activeScopeKey === key) {
         this.assistantSnapshot = snap;
+        this.assistantRaw = result;
         this.revision++;
       }
       this.persistSnapshot(model, snap);

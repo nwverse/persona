@@ -28,7 +28,7 @@ func parkEvidenceWithoutNextActor(kind string) map[string]any {
 	return a
 }
 
-// parkEvidenceWithoutUntil is an explicit park line omitting until, which readPark refuses for unobserved external URLs (#21277).
+// parkEvidenceWithoutUntil exercises the bounded default for an external URL.
 func parkEvidenceWithoutUntil(kind string) map[string]any {
 	a := parkEvidenceArgs(kind)
 	delete(a, "until")
@@ -72,7 +72,7 @@ func TestAutomaticCloseoutParkingAdmission(t *testing.T) {
 		{"bad explicit evidence cannot fall back", automaticCloseout("deployment rollout-42", "build https://example.org/deployments/rollout-42", map[string]any{"waiting_on": "external_event"}), false},
 		// Only evidence derived from the closeout gets next_actor; what an Agent or an older receipt states keeps its own.
 		{"explicit evidence without next actor", automaticCloseout("reviewer-a replies in the sent thread", "", parkEvidenceWithoutNextActor("person_reply")), false},
-		{"explicit external evidence without until", automaticCloseout("upstream check run 42 completes", "", parkEvidenceWithoutUntil("external_event")), false},
+		{"explicit external evidence without until", automaticCloseout("upstream check run 42 completes", "", parkEvidenceWithoutUntil("external_event")), true},
 		{"recorded review without next actor", automaticCloseout("等上游复审", "pr https://github.com/example/project/pull/42", nil), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -327,7 +327,7 @@ func TestAutomaticCloseoutSummaryDailyAndDurable(t *testing.T) {
 func TestAutomaticCloseoutParkingWriteFailureAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	database := &ledgerDown{DB: taskRecoveryDatabase(t)}
-	s, f, task := newSupervisedServiceOn(t, database)
+	s, f, task := newSupervisedServiceOn(t, overrideDB(database.DB, database))
 	holdDigest(s)
 	now := time.Now().UTC().Truncate(time.Second)
 	a := task.Agents[0]
@@ -348,7 +348,7 @@ func TestAutomaticCloseoutParkingWriteFailureAndRecovery(t *testing.T) {
 	if handled, _ := s.mechanicalSignal(ctx, g, now); !handled {
 		t.Fatal("recovered ledger did not retry automatic admission")
 	}
-	again, _ := restartedOn(t, database)
+	again, _ := restartedOn(t, overrideDB(database.DB, database))
 	holdDigest(again)
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
@@ -520,9 +520,9 @@ func TestAutomaticCloseoutPassivePRUsesExistingWake(t *testing.T) {
 			if err := s.applyPRStatus(ctx, current, fact); err != nil {
 				t.Fatal(err)
 			}
-			current = todoNow(s, task.ID)
-			if current.Supervision.State != reviewPending || !pendingReviewSignal(s, task.ID) || current.DoneAt != nil {
-				t.Fatalf("existing PR observer lost the automatic source wait or accepted it: %+v", current.Supervision)
+			current, toAgent := todoNow(s, task.ID), state == "changes_requested" // a change request goes to the Agent (#25098); a merge or close wakes the supervisor (the owner, 2026-12-08)
+			if want := map[bool]string{false: reviewPending, true: reviewParked}[toAgent]; current.Supervision.State != want || pendingReviewSignal(s, task.ID) == toAgent || current.DoneAt != nil || (len(hub.sentToAgents()) == 1) != toAgent {
+				t.Fatalf("existing PR observer lost the automatic source wait or accepted it: %+v; to Agents: %q", current.Supervision, hub.sentToAgents())
 			}
 		})
 	}
@@ -902,7 +902,7 @@ func TestAutomaticCloseoutStartupBackfillInspectsOnce(t *testing.T) {
 
 func TestAutomaticCloseoutStartupBackfillWriteFailureAndRecovery(t *testing.T) {
 	database := &ledgerDown{DB: taskRecoveryDatabase(t)}
-	s, f, task := newSupervisedServiceOn(t, database)
+	s, f, task := newSupervisedServiceOn(t, overrideDB(database.DB, database))
 	holdDigest(s)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -928,7 +928,7 @@ func TestAutomaticCloseoutStartupBackfillWriteFailureAndRecovery(t *testing.T) {
 	if current.Supervision.State != reviewParked || automaticMetadata(t, current.Supervision)["count"] != float64(1) {
 		t.Fatalf("failed startup write consumed its inspection: %+v", current.Supervision)
 	}
-	again, _ := restartedOn(t, database)
+	again, _ := restartedOn(t, overrideDB(database.DB, database))
 	holdDigest(again)
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)

@@ -39,7 +39,7 @@ data class ChatTaps(
 
     /** Whether [interaction]'s answer buttons work at [now]. */
     fun answerable(interaction: Interaction, now: Instant): Boolean =
-        busyId == null && !interaction.answerLocked && interaction.id !in resolved &&
+        busyId == null && !interaction.answerLocked && !interaction.isSupervisorHeld && interaction.id !in resolved &&
             (interaction.answerDeliveryState != null || interaction.id !in uncertain) &&
             !RequestExpiry.expired(interaction.expiresAt, now)
 
@@ -87,7 +87,10 @@ fun chatBubbles(
 ): List<OutboxMessage> {
     val pending = outbox.filter { message ->
         message.session == session &&
-            items.none { item -> item.id == message.clientMessageId || MessageEcho.tag(item) == message.clientMessageId }
+            items.none { item ->
+                item.id == message.clientMessageId ||
+                    MessageEcho.tag(item)?.equals(message.clientMessageId, ignoreCase = true) == true
+            }
     }
     return dedupeQueuedOutbox(pending, queued)
 }

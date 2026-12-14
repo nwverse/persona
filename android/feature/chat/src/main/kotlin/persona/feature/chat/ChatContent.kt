@@ -201,6 +201,7 @@ internal fun rememberPreparedChatMarkdown(
     id: String,
     streaming: Boolean?,
     gallery: ReplyGallery? = LocalReplyGallery.current,
+    requireCurrentMode: Boolean = false,
 ): ChatMarkdownRenderState? {
     val cache = LocalChatMarkdownCache.current ?: remember { ChatMarkdownCache() }
     val actions = LocalChatRowActions.current
@@ -224,7 +225,7 @@ internal fun rememberPreparedChatMarkdown(
         streaming == true -> linksStream.update(text, linkable = linkable).linkedMarkdown
         else -> remember(text, linkable) { PathLinks.markdown(text, linkable) }
     }
-    return rememberChatMarkdownRenderState(cache, id, source, streaming)
+    return rememberChatMarkdownRenderState(cache, id, source, streaming, requireCurrentMode)
 }
 
 /** The same block renderer serves the viewport and the full-message reader and share card. */
@@ -477,13 +478,18 @@ internal fun ChatPicture(session: SessionKey, item: Item, loader: ImageLoader, a
 @Composable
 private fun WithLiveText(item: Item, update: ChatTextUpdate?, live: StateFlow<String>?, streaming: Boolean,
     content: @Composable (ChatTextUpdate?) -> Unit) {
-    if (update != null || live == null && !streaming) content(update)
-    else if (live == null) content(ChatTextUpdate(item.text.orEmpty(), streaming = true))
-    else {
-        val text by live.collectAsStateWithLifecycle()
-        content(ChatTextUpdate(text, streaming = true))
+    val shown = when {
+        update != null || live == null && !streaming -> update
+        live == null -> ChatTextUpdate(item.text.orEmpty(), streaming = true)
+        else -> {
+            val text by live.collectAsStateWithLifecycle()
+            ChatTextUpdate(text, streaming = true)
+        }
     }
+    content(shown)
 }
+
+private data class WholeReplyInput(val item: Item, val update: ChatTextUpdate?, val hideCloseout: Boolean)
 
 @Composable
 internal fun ChatLineContent(
@@ -516,8 +522,37 @@ internal fun ChatLineContent(
     onTerminal: (() -> Unit)? = null,
     /** A work group's attached views are already shown above its expanded steps. */
     showToolViews: Boolean = true,
+    supervisionActivity: persona.core.domain.tasks.SupervisionActivity? = null,
+    holdWholeReply: Boolean = false,
 ) {
     val res = LocalResources.current
+    val compactAction = LocalChatRowActions.current?.compactResend?.takeIf { it.lineId == line.id }
+    if (compactAction != null && line is ChatLine.Row && (line.row.type == "reply" || line.row.type == "notice")) {
+        val rowItem = line.row.item
+        if (rowItem != null) {
+            val raw = rowItem.item.text.orEmpty()
+            val synthetic = ChatLine.ApiError(
+                item = rowItem,
+                info = persona.core.domain.lines.ApiErrorInfo(
+                    status = null,
+                    reason = persona.core.contracts.CoreText.of(
+                        if (compactAction.kind == persona.core.domain.lines.CONTEXT_TOO_LONG_CODE) {
+                            persona.core.contracts.CoreText.Key.ApiContextTooLong
+                        } else {
+                            persona.core.contracts.CoreText.Key.ApiImagesTooLarge
+                        },
+                    ),
+                    transient = false,
+                    requestId = null,
+                    session = null,
+                    raw = raw,
+                    code = compactAction.kind,
+                ),
+                count = 1,
+            )
+            return ApiErrorLine(synthetic)
+        }
+    }
     if (turnFix != null) {
         val raw = when {
             line is ChatLine.ApiError -> line.info.raw
@@ -542,6 +577,8 @@ internal fun ChatLineContent(
                 }
                 when {
                     injected?.kind == "extension_event" -> ExtensionEventStrip(line.row.id, injected, showDetail = !hideTaskPrompts)
+                    supervisionActivity != null -> SupervisionActivityInput(supervisionActivity,
+                        onToggle = { onToggle(line.id) }, images = userPictures(userImages, session, loader))
                     source != null -> SourceMessage(item, source, showSourceLabel, textUpdates[item.id],
                         images = userPictures(userImages, session, loader), hidePrompt = hideTaskPrompts)
                     injected != null -> InjectedLine(line.row.id, injected, showDetail = !hideTaskPrompts)
@@ -558,11 +595,25 @@ internal fun ChatLineContent(
             }
             "reply" -> line.row.item?.item?.takeUnless { botmuxSentinelHidden(it, agentSession) }?.let { item ->
                 WithLiveText(item, textUpdates[item.id], liveText[item.id], item.id in streamingItemIds) { update ->
-                    val hideCloseout = closeoutReply == line.row.id && update?.streaming != true
+                    val current = WholeReplyInput(item, update, closeoutReply == line.row.id && update?.streaming != true)
+                    var previous by remember(item.id) { mutableStateOf(current) }
+                    // Reverse layout anchors the bottom of a whole item. Until its blocks are ready, changing its
+                    // height underneath a reader would move the words they are reading.
+                    val (shownItem, shownUpdate, hideCloseout) = if (holdWholeReply) previous else current
+                    if (!holdWholeReply) SideEffect { previous = current }
                     // only the block goes; a reply that said nothing else is not drawn at all
-                    if (!hideCloseout || !onlyCloseout(update?.text ?: item.text, cut = item.fullSize != null)) {
-                        MessageContent(item, false, update, boxed = true, hideCloseout = hideCloseout) { target ->
-                            ReplyActionFooter(item, target, streaming = update?.streaming == true, usage = LocalReplyUsage.current[item.id])
+                    if (!hideCloseout || !onlyCloseout(shownUpdate?.text ?: shownItem.text, cut = shownItem.fullSize != null)) {
+                        CompositionLocalProvider(LocalHoldWholeReply provides holdWholeReply) {
+                            MessageContent(shownItem, false, shownUpdate, boxed = true, hideCloseout = hideCloseout) { target ->
+                                val isLiveReply = shownUpdate?.streaming == true || LocalLiveAnswerId.current == shownItem.id
+                                if (!isLiveReply && !LocalInPicture.current) {
+                                    LocalReplyModels.current[shownItem.id]?.let { rm ->
+                                        ReplyModelLabel(model = rm, anchorId = shownItem.id)
+                                    }
+                                }
+                                ReplyActionFooter(shownItem, target, streaming = shownUpdate?.streaming == true,
+                                    usage = LocalReplyUsage.current[shownItem.id])
+                            }
                         }
                     }
                 }
@@ -580,6 +631,7 @@ internal fun ChatLineContent(
         is ChatLine.BotmuxReplies -> BotmuxRepliesLine(line)
         is ChatLine.ModeChange -> ModeChangeDivider(line.change, agentSession)
         is ChatLine.EngineChanged -> EngineChangeDivider(line.change)
+        is ChatLine.Collaboration -> CollaborationRoleRow(line, onToggle)
         // Glass: where the replies' model changed (#5055, ModelChanges.mark), as the transcript names both.
         is ChatLine.ModelChange -> {
             val from = persona.core.domain.lines.ModelChanges.replyModelName(line.from)
@@ -588,7 +640,12 @@ internal fun ChatLineContent(
         }
         is ChatLine.Extra -> {
             val round = line.payload as? persona.core.domain.tasks.BackgroundRound
-            if (round != null) BackgroundRoundLine(round, onToggle) else AssistantExtraLine(line.payload, LocalAssistantTaskHost.current)
+            when {
+                round != null && supervisionActivity != null ->
+                    SupervisionActivityHeader(supervisionActivity, summary = round.summary, onToggle = { onToggle(round.id) })
+                round != null -> BackgroundRoundLine(round, onToggle)
+                else -> AssistantExtraLine(line.payload, LocalAssistantTaskHost.current)
+            }
         }
         is ChatLine.ApiError -> WithLiveText(line.item.item, textUpdates[line.item.id],
             liveText[line.item.id], line.item.id in streamingItemIds) { update ->
@@ -618,29 +675,29 @@ internal fun ChatLineContent(
             }
         }
         is ChatLine.Work -> Column(Modifier.fillMaxWidth()) {
-            // No live preview: ordinary tools, thoughts and intermediate text stay inside the expandable summary. On Glass
-            // Persona's work line is the Agent chat's, ticking while it runs (iOS has one `WorkLine`, #4339 C13).
-            if (style.compactToolSummary && PersonaTheme.style != AppStyle.Glass) AssistantWorkSummary(
-                line, style.hidesThoughts(), active = line.live && !waiting, onToggle = onToggle)
-            else {
-                // Waiting on you, the turn stays the live one (it folds and opens as while it runs), but its line says it
-                // waits: no "Working", no clock, no spinner, as the header says "Waiting for you".
-                val waits = waiting && line.live
-                val agents = LocalChatSubagents.current?.agents.orEmpty()
-                val answered = LocalChatAnsweredCalls.current
-                val taskIndex = LocalChatTaskIndex.current
-                val working = remember(agents, answered, taskIndex) {
-                    if (answered == null) 0 else agentsWorking(agents.values, answered, taskIndex)
+            // Every style uses the live ticking WorkGroup across Agent and Assistant conversations (#4339 C13).
+            // Waiting on you, the turn stays the live one (it folds and opens as while it runs), but its line says it
+            // waits: no "Working", no clock, no spinner, as the header says "Waiting for you".
+            val waits = waiting && line.live
+            val agents = LocalChatSubagents.current?.agents.orEmpty()
+            val answered = LocalChatAnsweredCalls.current
+            val taskIndex = LocalChatTaskIndex.current
+            val working = remember(agents, answered, taskIndex) {
+                if (answered == null) 0 else agentsWorking(agents.values, answered, taskIndex)
+            }
+            val workingLabel = if (style == ChatRenderStyle.Assistant && line.live && !waits && working > 0)
+                pluralStringResource(R.plurals.chat_work_subagents_working, working, working) else null
+            val now by rememberNow(1_000, enabled = line.live && !waits)
+            WorkGroup(workSummary(res, line, recordedDuration, now.takeIf { line.live }, waiting = waits, names = LocalToolNames.current), line.open,
+                { onToggle(line.id) }, running = line.live && !waits,
+                trailing = if (workingLabel != null) ({ Text(workingLabel) }) else null,
+                spokenTrailing = workingLabel,
+                onTerminal = onTerminal?.takeIf { ChatTerminalPlaces.onWorkLine(line.live, PersonaTheme.style) },
+                terminalLabel = stringResource(R.string.chat_screen_open_terminal)) {}
+            if (!line.live && !LocalInPicture.current) {
+                LocalReplyModels.current[line.id]?.let { rm ->
+                    ReplyModelLabel(model = rm, anchorId = line.id)
                 }
-                val workingLabel = if (style == ChatRenderStyle.Assistant && line.live && !waits && working > 0)
-                    pluralStringResource(R.plurals.chat_work_subagents_working, working, working) else null
-                val now by rememberNow(1_000, enabled = line.live && !waits)
-                WorkGroup(workSummary(res, line, recordedDuration, now.takeIf { line.live }, waiting = waits, names = LocalToolNames.current), line.open,
-                    { onToggle(line.id) }, running = line.live && !waits,
-                    trailing = if (workingLabel != null) ({ Text(workingLabel) }) else null,
-                    spokenTrailing = workingLabel,
-                    onTerminal = onTerminal?.takeIf { ChatTerminalPlaces.onWorkLine(line.live, PersonaTheme.style) },
-                    terminalLabel = stringResource(R.string.chat_screen_open_terminal)) {}
             }
         }
         // Every open step sits on the work line's rail, the plan and its items too (Glass, iOS's timeline, #4339 C5).
@@ -662,13 +719,12 @@ internal fun ChatLineContent(
     }
 }
 
-/** Persona's thoughts stay out of its conversation, except on Glass: there its work line counts them and opens to them, as iOS's does. */
+/** Persona's thoughts stay expandable inside the work line across every style (Glass, Brief, Board). */
 @Composable
-private fun ChatRenderStyle.hidesThoughts(): Boolean = hideThoughts && PersonaTheme.style != AppStyle.Glass
+private fun ChatRenderStyle.hidesThoughts(): Boolean = false
 
 /**
- * Whether a compact assistant work fold (Brief/Board) has any step that would actually render when expanded.
- * Thoughts are hidden on Brief/Board, so a live turn that has only started thinking has zero inspectable steps.
+ * Whether a compact work fold has any step that would render when expanded.
  */
 internal fun ChatLine.Work.hasVisibleCompactSteps(hidesThoughts: Boolean): Boolean = steps.any { step ->
     when (step) {
@@ -677,30 +733,16 @@ internal fun ChatLine.Work.hasVisibleCompactSteps(hidesThoughts: Boolean): Boole
     }
 }
 
-@Composable
-private fun AssistantWorkSummary(line: ChatLine.Work, hidesThoughts: Boolean, active: Boolean, onToggle: (String) -> Unit) {
-    val label = when {
-        line.tools > 0 -> pluralStringResource(R.plurals.chat_assistant_checked, line.tools, line.tools)
-        !line.hasVisibleCompactSteps(hidesThoughts) -> return
-        line.live -> stringResource(R.string.chat_work_working)
-        else -> {
-            val replies = line.steps.count { it is WorkItem.Narration }
-            if (replies > 0) stringResource(R.string.chat_work_replies, replies)
-            else stringResource(R.string.chat_work_done)
-        }
-    }
-    AssistantFoldLine(label, line.open, onToggle = { onToggle(line.id) }, active = active)
-}
-
 /**
  * One muted line that opens and closes what it stands for: the work summary, a folded background round (#4314). [leading]:
  * an icon after the caret (a folded card review's eye).
  */
 @Composable
 internal fun AssistantFoldLine(label: String, open: Boolean, modifier: Modifier = Modifier, onToggle: () -> Unit, active: Boolean = false,
-    leading: persona.core.designsystem.icons.PhIcon? = null) {
+    leading: persona.core.designsystem.icons.PhIcon? = null, supporting: String? = null) {
     val state = stringResource(if (open) R.string.chat_tasks_expanded else R.string.chat_tasks_collapsed)
-    val spoken = stringResource(persona.core.designsystem.R.string.designsystem_with_state, label, state)
+    val spokenLabel = supporting?.let { "$label. $it" } ?: label
+    val spoken = stringResource(persona.core.designsystem.R.string.designsystem_with_state, spokenLabel, state)
     Row(modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onToggle)
         .then(Modifier.semantics { stateDescription = state; contentDescription = spoken })
         .padding(vertical = Tokens.Space.s), verticalAlignment = Alignment.CenterVertically,
@@ -709,9 +751,17 @@ internal fun AssistantFoldLine(label: String, open: Boolean, modifier: Modifier 
         JIcon(if (open) PhIcons.CaretDown else PhIcons.CaretRight, decorative = true,
             size = Tokens.Space.m, tint = PersonaTheme.palette.ink3)
         if (leading != null) JIcon(leading, decorative = true, size = Tokens.Space.m, tint = PersonaTheme.palette.ink3)
-        Text(label,
-            style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (supporting == null) {
+            Text(label, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        } else {
+            Column {
+                Text(label, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(supporting, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
 }
 
@@ -753,6 +803,12 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
         }
         is WorkItem.Tool -> {
             val call = step.call
+            // A dispatch attempt stays under the work summary as a role disclosure (web #29768); a successful spawn
+            // was already lifted out as a standalone card.
+            if (LocalCollaborationRoles.current != null && CollaborationCalls.role(call) != null) {
+                CollaborationAttemptRow(call, live = running)
+                return
+            }
             // A Workflow call whose run the session lists draws the run's card (#3435); otherwise the row it always was.
             if (call.name == "Workflow") LocalChatWorkflows.current?.let { workflows ->
                 call.use.item.toolUseId?.let(workflows.runs::get)?.let { run ->
@@ -765,8 +821,8 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
                     return
                 }
             }
-            // Glass draws a subagent as its task card, running or done (#5045, DESIGN_SYSTEM.md 4.7 "Task cards").
-            if (PersonaTheme.style == AppStyle.Glass && Subagents.isAgent(call)) {
+            // Every style draws a subagent as its task card, running or done (#5045, DESIGN_SYSTEM.md 4.7 "Task cards").
+            if (Subagents.isAgent(call)) {
                 SubagentCard(call, live = running, assistant = style == ChatRenderStyle.Assistant)
                 return
             }
@@ -811,8 +867,8 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
                 // Right of the rail on Glass, under the step's words (iOS's timeline, `detailLeading`).
                 if (open) Column(Modifier.unfolding(detailRevealing).fillMaxWidth().workDetail(Tokens.Space.m),
                     verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-                    // A tool that operates a Mac says its steps in words on Glass, its output and picture with them (iOS ComputerToolDetail).
-                    val computer = PersonaTheme.style == AppStyle.Glass && persona.core.domain.ComputerSteps.isComputerTool(call.name)
+                    // A tool that operates a computer says its steps in words across every style (iOS ComputerToolDetail).
+                    val computer = persona.core.domain.ComputerSteps.isComputerTool(call.name)
                     if (diff != null) {
                         toolPath(call.use.item)?.let { DiffHeader(it, diff.added, diff.removed) }
                         DiffView(diff, call.id)

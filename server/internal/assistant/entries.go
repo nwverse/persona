@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/behaviorevents"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -111,8 +113,35 @@ func (s *Service) listEntriesForExtension(ctx context.Context, p proto.Assistant
 	return out, nil
 }
 
+// listMemoryDeliveries answers assistant.memory_deliveries.list for the authenticated extension in ctx. The id is
+// transport identity, never a request field; memoryapp owns validation and retention.
+func (s *Service) listMemoryDeliveries(ctx context.Context, raw json.RawMessage) (proto.AssistantMemoryDeliveriesResult, error) {
+	method := assistantwire.MethodAssistantMemoryDeliveriesList
+	var p proto.AssistantMemoryDeliveriesParams
+	if err := strictParams(method, raw, &p); err != nil {
+		return proto.AssistantMemoryDeliveriesResult{}, err
+	}
+	if err := memoryapp.ValidateDeliveryParams(&p); err != nil {
+		return proto.AssistantMemoryDeliveriesResult{}, conversationsInvalid(method, err.Error())
+	}
+	extID := assistantwire.EntriesReader(ctx)
+	if extID == "" {
+		data, _ := json.Marshal(map[string]string{"scope": extwire.ScopeAssistantEntriesRead})
+		return proto.AssistantMemoryDeliveriesResult{}, &rpc.Error{Code: "permission_denied", Message: method + ": requires assistant.entries.read", Data: data}
+	}
+	st, ok := s.store().(memoryapp.DeliveryStore)
+	if !ok {
+		return proto.AssistantMemoryDeliveriesResult{}, errors.New("memory delivery journal requires the manager database")
+	}
+	return memoryapp.QueryDeliveries(ctx, st, extID, p)
+}
+
 func (s *Service) entriesRoutes() {
 	s.handle("GET /api/v1/assistant/entries", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("behavior_after") {
+			behaviorevents.New(func() any { return s.store() }, s.logf).BehaviorEvents(w, r)
+			return
+		}
 		p, err := entriesQuery(r)
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)

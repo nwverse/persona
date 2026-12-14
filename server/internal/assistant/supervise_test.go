@@ -6,14 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"slices"
-	"strings"
-	"sync"
-	"testing"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -21,6 +13,13 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
 )
 
 // The first signal waits superviseGather; after a message, a notice waits superviseEvery from it, and a signal that
@@ -150,7 +149,6 @@ func TestWatchSignalsSettledAgents(t *testing.T) {
 	for _, c := range agents {
 		todo.Agents = append(todo.Agents, TodoAgent{MachineID: c.MachineID, SessionID: c.SessionID, LinkedAt: c.StateSince})
 	}
-
 	if got := watchSignals(todo, agents, now); len(got) != 0 {
 		t.Errorf("while the newer agent works, want no signals, got %+v", got)
 	}
@@ -170,7 +168,6 @@ func TestWatchSignalsSettledAgents(t *testing.T) {
 			}
 		})
 	}
-
 	agents[2].State, agents[2].Status, agents[2].UpdatedAt = proto.StateUnread, proto.StatusDone, old
 	if got := watchSignals(todo, agents, now); len(got) != 0 {
 		t.Errorf("before the all-stopped interval, want no signals, got %+v", got)
@@ -265,8 +262,6 @@ func TestSupervisionRejectsStaleLedgerOnSameRun(t *testing.T) {
 // (round 1, 2); a third rework goes to the user; accepted closes the todo by review.
 func TestSupervisedTaskRound(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
-	presenceTimes(t, 0, 0)  // the user speaks below; what comes after is not held for them (relay_presence.go)
-	ownerTurnTimes(t, 0, 0) // and no owner-turn gate holds it either (#6394)
 	ctx := context.Background()
 	f.mu.Lock()
 	prompt, _ := f.starts[0]["prompt"].(string)
@@ -274,14 +269,13 @@ func TestSupervisedTaskRound(t *testing.T) {
 	if !strings.Contains(prompt, "验收标准") || !strings.Contains(prompt, "- 浅色 / 深色截图贴进 PR") {
 		t.Fatalf("the agent was not told the criteria:\n%s", prompt)
 	}
-
 	// It stops to ask: the judge says it waits for the user; the main conversation is told so.
 	f.judge = `{"verdict":"needs_user","reason":"问用两种部署走法里的哪一种"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "两种走法：A 先灰度，B 直接全量。你选一个？", 0)
 	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 })
 	n := f.notices()[0]
-	for _, want := range []string{"📋 督办", "Agent 停下了，但没做完（要用户决定：问用两种部署走法里的哪一种；用户还没收到", "task_review needs_user", "验收标准用 todo_get 取原文",
+	for _, want := range []string{"📋 督办", "Agent 停下了，但没做完（要用户决定：问用两种部署走法里的哪一种；用户还没收到", "task_review needs_user", "验收标准用 task_get 取原文",
 		"A 先灰度，B 直接全量", "signal=idle"} {
 		if !strings.Contains(n, want) {
 			t.Errorf("message lacks %q:\n%s", want, n)
@@ -301,14 +295,17 @@ func TestSupervisedTaskRound(t *testing.T) {
 	if s.supervising("conv1") {
 		t.Fatal("still held after the user spoke")
 	}
-
+	// The owner's turn and presence window have ended before the next review.
+	s.relays.mu.Lock()
+	delete(s.relays.ownerTurns, "conv1")
+	delete(s.relays.st.Spoke, "conv1")
+	s.relays.mu.Unlock()
 	// The same stop is told once.
 	s.taskTurnEnded(ctx, "box", "s1")
 	time.Sleep(4 * shortSuperviseTimings.every)
 	if got := len(f.notices()); got != 1 {
 		t.Fatalf("%d messages", got)
 	}
-
 	// The assistant decided; the agent works and is done: waits for review, told again.
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
@@ -320,7 +317,6 @@ func TestSupervisedTaskRound(t *testing.T) {
 	if now := todoNow(s, todo.ID); now.DoneAt != nil || now.Supervision.State != reviewPending {
 		t.Fatalf("not waiting for review: %+v", now.Supervision)
 	}
-
 	review := func(verdict, note string, checks ...ReviewCheck) string {
 		t.Helper()
 		raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": verdict, "note": note, "checks": checks})
@@ -356,7 +352,7 @@ func TestSupervisedTaskRound(t *testing.T) {
 	if _, err := s.runTool(ctx, "server", "conv1", "task_review", raw3); err == nil || !strings.Contains(err.Error(), "sent back 2 times") {
 		t.Fatalf("third rework with no decision: %v", err)
 	}
-	raw3, _ = json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "rework", "note": "还是不对", "why_owner": "priority",
+	raw3, _ = json.Marshal(map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": todo.ID, "verdict": "rework", "note": "还是不对", "why_owner": "priority",
 		"reason": "两轮返工后截图还是不对，怎么办", "recommend": "再返工一轮", "cost_of_waiting": "PR 一直开着",
 		"options": []map[string]string{{"label": "再返工一轮", "leads_to": "再等半小时"}, {"label": "不做了", "leads_to": "关掉任务"}}})
 	if res, err := s.runTool(ctx, "server", "conv1", "task_review", raw3); err != nil || !strings.Contains(res, "waits for the user") {
@@ -412,7 +408,6 @@ func TestDigestBatches(t *testing.T) {
 	if !strings.Contains(n, "有 2 个要你处理") || strings.Index(n, "任务「乙」") > strings.Index(n, "任务「甲」") {
 		t.Fatalf("message:\n%s", n)
 	}
-
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", busy)
 	s.signal(superviseSignal{Todo: ids[0], Kind: sigStalled, Key: "a", Minutes: 25})
@@ -454,35 +449,6 @@ func TestTaskHealth(t *testing.T) {
 		if got, _ := taskHealth(c.todo, c.agents, now); got != c.want {
 			t.Errorf("%+v: %q, want %q", c.todo.Supervision, got, c.want)
 		}
-	}
-}
-
-func TestDuplicateHints(t *testing.T) {
-	task := PlanTask{Title: "iOS 侧边栏显示扩展页面", Prompt: "做 #2813", Machine: "mac", Cwd: "/code/app"}
-	todos := []Todo{
-		{ID: "t1", Title: "iPad 侧边栏", Notes: "见 issues/2813", Agents: []TodoAgent{{MachineID: "box", Cwd: "/x"}}},
-		{ID: "t2", Title: "iOS 侧边栏显示扩展的页面", Agents: []TodoAgent{{MachineID: "box", Cwd: "/y"}}},
-		{ID: "t3", Title: "修登录崩溃", Agents: []TodoAgent{{MachineID: "mac", Cwd: "/code/app/ios"}}},
-		{ID: "t4", Title: "iOS 侧边栏显示扩展页面", DoneAt: new(time.Now())},
-	}
-	sessions := []proto.Session{
-		{MachineID: "mac", SessionID: "abcdef123456", Cwd: "/code/app", Title: "侧边栏扩展页面", State: proto.StateWorking},
-		{MachineID: "mac", SessionID: "zzz", Cwd: "/code/app", Title: "无关的事", State: proto.StateWorking},
-		{MachineID: "mac", SessionID: "yyy", Cwd: "/code/app", Title: "侧边栏扩展页面", State: proto.StateIdle},
-	}
-	got := strings.Join(duplicateHints(task, todos, sessions, nil), "\n")
-	for _, want := range []string{"任务「iPad 侧边栏」（t1）也提到 #2813", "任务「iOS 侧边栏显示扩展的页面」（t2）标题相近", "Agent「侧边栏扩展页面」"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("lacks %q:\n%s", want, got)
-		}
-	}
-	for _, not := range []string{"t3", "t4", "无关", "yyy"} {
-		if strings.Contains(got, not) {
-			t.Errorf("has %q:\n%s", not, got)
-		}
-	}
-	if refs := issueRefs("修 #12 和 #2813，见 https://github.com/o/r/pull/3001"); strings.Join(refs, ",") != "#2813,#3001" {
-		t.Fatalf("refs = %q", refs)
 	}
 }
 
@@ -945,7 +911,7 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 	}
 	needsBriefingModule(t)
 	at := time.Now().Add(time.Second)
-	brief, _ := s.briefingRunner()
+	brief, _ := s.briefingRunner(t.Context())
 	for _, kind := range []string{"morning", "evening"} {
 		facts := brief.FactsAt(ctx, at, kind)
 		if rows := brief.Body(facts, kind).DeferredSupervision; len(rows) != 1 || rows[0].TodoID.String() != todo.ID || rows[0].Reason != "Can wait until the next briefing." {
@@ -1150,11 +1116,11 @@ func TestOwnerResultDoesNotCrossInvestigationsInOneConversation(t *testing.T) {
 	assertOwnerResultClosed(t, s, first.ID, assistantwire.TodoPhaseDone)
 }
 
-func TestOwnerResultIgnoresUnrelatedReplyAfterInvestigation(t *testing.T) {
+func TestOwnerResultIgnoresStaleOrdinaryReply(t *testing.T) {
 	s, f, todo, at := ownerDeliveryTask(t, nil)
-	input := ownerDeliveryInput(at.Add(time.Second), false)
+	input := ownerDeliveryInput(at.Add(-2*time.Second), false)
 	input.Text = "What is the capital of Portugal?"
-	items := ownerDeliveryReply(input, input.TS.Add(time.Second))
+	items := ownerDeliveryReply(input, at.Add(-time.Second))
 	items[1].Text = "Lisbon."
 	ownerDeliveryHistory(f, todo.Origin, items...)
 
@@ -1170,7 +1136,7 @@ func TestOwnerResultIgnoresUnrelatedReplyAfterInvestigation(t *testing.T) {
 	_, pending := s.reports.pending[todo.ID]
 	s.reports.mu.Unlock()
 	if !pending {
-		t.Fatal("the unrelated reply withdrew the pending report")
+		t.Fatal("the stale reply withdrew the pending report")
 	}
 }
 
@@ -1264,7 +1230,7 @@ func TestOwnerResultVisibleReplyKeepsExplicitHumanGates(t *testing.T) {
 			ownerDeliveryHistory(f, todo.Origin, ownerDeliveryReply(ownerDeliveryInput(at, false), at.Add(time.Nanosecond))...)
 			fields := map[string]any{"verdict": reviewAccepted, "user_check": true, "note": investigationAnswer}
 			if verdict == reviewNeedsUser {
-				fields = map[string]any{
+				fields = map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 					"verdict": reviewNeedsUser, "why_owner": "priority", "reason": "Do you want a second comparison?", "recommend": "Keep the result",
 					"options":         []DecisionOption{{Label: "Keep the result", LeadsTo: "Finish the comparison"}, {Label: "Compare again", LeadsTo: "Check the next sample"}},
 					"cost_of_waiting": "The comparison stays open.",
@@ -1327,7 +1293,7 @@ func TestOwnerResultDeliveryPersistsWithReview(t *testing.T) {
 
 func TestOwnerResultDeliveryRollsBackWhenAgentResumes(t *testing.T) {
 	st := &reviewActivityStore{DB: todoTestDB(t)}
-	s, f, todo, at := ownerDeliveryTask(t, st)
+	s, f, todo, at := ownerDeliveryTask(t, overrideDB(st.DB, st))
 	if err := s.holdPushes(t.Context(), todo.Origin); err != nil {
 		t.Fatal(err)
 	}
@@ -1341,7 +1307,7 @@ func TestOwnerResultDeliveryRollsBackWhenAgentResumes(t *testing.T) {
 		"verdict": reviewAccepted, "note": investigationAnswer,
 	}))
 	assertOwnerResultRefused(t, s, todo.ID, err)
-	if row, err := st.GetTodo(t.Context(), todo.ID); err != nil || row.DoneAt != nil {
+	if row, err := st.DB.GetTodo(t.Context(), todo.ID); err != nil || row.DoneAt != nil {
 		t.Fatalf("stale closure escaped rollback: %+v, %v", row, err)
 	}
 	items, err := s.feedItems(t.Context(), todo.Origin, time.Time{})

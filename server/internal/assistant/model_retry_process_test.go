@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,7 +22,7 @@ import (
 // The transport fake uses real database receipts; hub/send_process_test.go tests
 // the production sendOnce transport separately. Every phase is a new OS process.
 type retryProcessHub struct {
-	*fakeHub
+	Hub
 	database *db.DB
 	effects  string
 	crash    bool
@@ -30,7 +31,7 @@ type retryProcessHub struct {
 
 func (h *retryProcessHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method != DeviceSessionSendOnce {
-		return h.fakeHub.DeviceCall(ctx, p)
+		return h.Hub.DeviceCall(ctx, p)
 	}
 	var a map[string]any
 	if err := json.Unmarshal(p.Params, &a); err != nil {
@@ -122,7 +123,7 @@ func TestModelRetryProcessHelper(t *testing.T) {
 	}
 	defer database.Close()
 	f := newFakeHub()
-	hub := &retryProcessHub{fakeHub: f, database: database, effects: os.Getenv("PERSONA_RETRY_EFFECTS"), crash: phase == "seed-crash", outcome: os.Getenv("PERSONA_RETRY_OUTCOME")}
+	hub := &retryProcessHub{Hub: f, database: database, effects: os.Getenv("PERSONA_RETRY_EFFECTS"), crash: phase == "seed-crash", outcome: os.Getenv("PERSONA_RETRY_OUTCOME")}
 	s := newServiceOn(t, f, database)
 	s.hub = hub
 	s.work.switches = &TriageSwitches{}
@@ -145,7 +146,7 @@ func TestModelRetryProcessHelper(t *testing.T) {
 	e := entryOf(t, s, "s1")
 	if phase == "stop" {
 		// A new failure schedules another retry; Stop must persist its retirement.
-		e.WakeAt = ptrRetryTime(time.Now())
+		e.WakeAt = new(time.Now())
 		e.Work.WakeAt = *e.WakeAt
 		s.putWork(ctx, e)
 		s.UserStopped(ctx, SessionRef{MachineID: "box", SessionID: "s1"})
@@ -164,13 +165,7 @@ func TestModelRetryProcessHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := 0
-	for _, ch := range b {
-		if ch == '\n' {
-			n++
-		}
-	}
-	if n != 1 {
+	if n := bytes.Count(b, []byte("\n")); n != 1 {
 		t.Fatalf("side effects=%d: %s", n, b)
 	}
 	got := entryOf(t, s, "s1")
@@ -188,5 +183,3 @@ func TestModelRetryProcessHelper(t *testing.T) {
 		t.Fatal("Stop lost on restart")
 	}
 }
-
-func ptrRetryTime(at time.Time) *time.Time { return &at }

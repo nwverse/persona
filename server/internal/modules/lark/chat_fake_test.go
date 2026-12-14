@@ -43,6 +43,7 @@ type chatData struct {
 	// What the core answers, when a test sets it.
 	resolve        func(t assistantwire.ChatTarget) (assistantwire.ChatResolved, error)
 	answer         func(id string, r proto.Resolution) (bool, error)
+	answerStatus   assistantwire.InteractionResolveStatus
 	view           func(ix proto.Interaction) assistantwire.AskView
 	route          func(ix proto.Interaction) assistantwire.AskRoute
 	sensitive      func(ix proto.Interaction) bool
@@ -57,8 +58,14 @@ type chatData struct {
 	settleAsk      func(todoID string, ok bool)
 	openTodo       func(t assistantwire.ChatOpenTodo) (string, error)
 	acceptReply    func(messageID, text string) bool
+	acceptAction   func(ctx context.Context, a *botcard.CardAction) (string, string)
 	batchDecide    func(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
+	interrupt      func(ctx context.Context, rt assistantwire.ChatResolved) (string, string)
+	findInterrupt  func(match func(*channel.Run) bool) func(proto.Session, func(string) string)
 	resolutionText func(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string
+	mainModel      func(ctx context.Context, machine, main string, l i18n.Lang) (string, string, string, error)
+	launcherModels func(ctx context.Context, machine, launcher string) (proto.LauncherModels, error)
+	pickModel      func(ctx context.Context, main, machine string, pick proto.ModelPick, l i18n.Lang) error
 
 	guest *guestFake
 }
@@ -266,17 +273,24 @@ func (s *Service) ApproveOwnerAction(context.Context, botcard.MessageEvent, stri
 
 func (s *Service) ProjectReviewOwnerInput(context.Context, string, string, string) error { return nil }
 
-func (s *Service) InterruptConversation(_ context.Context, rt assistantwire.ChatResolved) (string, string) {
+func (s *Service) InterruptConversation(ctx context.Context, rt assistantwire.ChatResolved) (string, string) {
 	d := s.ch()
 	s.tmu.Lock()
 	d.stopped = append(d.stopped, assistantwire.ChatTarget{MachineID: rt.Machine, SessionID: rt.Session.SessionID})
+	fn := d.interrupt
 	s.tmu.Unlock()
+	if fn != nil {
+		return fn(ctx, rt)
+	}
 	return "success", "stopped " + rt.Session.SessionID
 }
 
 func (s *Service) TurnPending(string, string) bool { return false }
 
-func (s *Service) FindInterruptibleRun(func(*channel.Run) bool) func(proto.Session, func(string) string) {
+func (s *Service) FindInterruptibleRun(match func(*channel.Run) bool) func(proto.Session, func(string) string) {
+	if fn := s.ch().findInterrupt; fn != nil {
+		return fn(match)
+	}
 	return nil
 }
 
@@ -324,11 +338,17 @@ func (s *Service) PendingQuestion(ix proto.Interaction) string { return strings.
 
 func (s *Service) MainChat(context.Context) (string, string) { return s.ch().main, "server" }
 
-func (s *Service) MainModel(context.Context, string, string, i18n.Lang) (string, string, string, error) {
+func (s *Service) MainModel(ctx context.Context, machine, main string, l i18n.Lang) (string, string, string, error) {
+	if fn := s.ch().mainModel; fn != nil {
+		return fn(ctx, machine, main, l)
+	}
 	return "claude", "", "", nil
 }
 
-func (s *Service) LauncherModels(context.Context, string, string) (proto.LauncherModels, error) {
+func (s *Service) LauncherModels(ctx context.Context, machine, launcher string) (proto.LauncherModels, error) {
+	if fn := s.ch().launcherModels; fn != nil {
+		return fn(ctx, machine, launcher)
+	}
 	return proto.LauncherModels{}, nil
 }
 
@@ -341,7 +361,10 @@ func (s *Service) ListsModel(res proto.LauncherModels, model string) bool {
 	return false
 }
 
-func (s *Service) PickModel(context.Context, string, string, proto.ModelPick, i18n.Lang) error {
+func (s *Service) PickModel(ctx context.Context, main, machine string, pick proto.ModelPick, l i18n.Lang) error {
+	if fn := s.ch().pickModel; fn != nil {
+		return fn(ctx, main, machine, pick, l)
+	}
 	return nil
 }
 
@@ -420,19 +443,23 @@ func (s *Service) AskPending(id string) (proto.Interaction, bool) {
 }
 
 func (s *Service) ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error) {
-	return s.ResolveInteractionAt(ctx, id, r, action, nil)
+	receipt, err := s.ResolveInteractionAt(ctx, id, r, action, nil)
+	return receipt.OK, err
 }
 
-func (s *Service) ResolveInteractionAt(_ context.Context, id string, r proto.Resolution, action string, expected *time.Time) (bool, error) {
+func (s *Service) ResolveInteractionAt(_ context.Context, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error) {
 	d := s.ch()
 	s.tmu.Lock()
 	d.resolved = append(d.resolved, resolvedAnswer{id: id, r: r, action: action, expected: expected})
 	answer := d.answer
+	status := d.answerStatus
 	s.tmu.Unlock()
+	ok := true
+	var err error
 	if answer != nil {
-		return answer(id, r)
+		ok, err = answer(id, r)
 	}
-	return true, nil
+	return assistantwire.InteractionResolveReceipt{OK: ok, Status: status}, err
 }
 
 func (s *Service) ValidateClarifyQuestion(string) error { return nil }
@@ -445,7 +472,10 @@ func (s *Service) ClarifyInteractionAt(context.Context, string, string, string, 
 	return true, nil
 }
 
-func (s *Service) AcceptAction(context.Context, *botcard.CardAction) (string, string) {
+func (s *Service) AcceptAction(ctx context.Context, a *botcard.CardAction) (string, string) {
+	if f := s.ch().acceptAction; f != nil {
+		return f(ctx, a)
+	}
 	return "info", "accepted"
 }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -98,10 +98,18 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     return
   }
   if (msg.method === 'authenticate') {
+    if (existsSync(join(home, 'fail-auth'))) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'OAuth refresh failed' } })
+      return
+    }
     authed = msg.params?.methodId || ''
     if (authed === 'oauth-personal') writeFileSync(join(home, 'oauth-ready'), 'ready')
     record({ kind: 'auth', methodId: authed })
     send({ jsonrpc: '2.0', id: msg.id, result: {} })
+    return
+  }
+  if ((msg.method === 'session/prompt' || msg.method === 'session/close') && existsSync(join(home, 'fail-auth'))) {
+    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } })
     return
   }
   if (msg.method.startsWith('session/') && existsSync(join(home, 'require-oauth')) && !existsSync(join(home, 'oauth-ready'))) {
@@ -121,12 +129,19 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     return
   }
   if (msg.method === 'session/resume') {
+    if (process.env.GEMINI_API_KEY === 'isolated') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Session not found' } })
+      return
+    }
     send({ jsonrpc: '2.0', id: msg.id, result: {} })
     return
   }
   if (msg.method === 'session/prompt') {
     const sid = msg.params?.sessionId
     const promptText = (msg.params?.prompt || []).map((b) => b.text || '').join(' ')
+    if (promptText.includes('exit_on_prompt')) {
+      process.exit(1)
+    }
     if (promptText.includes('ask_refuse')) {
       await askRefusePermission(sid)
     }
@@ -371,6 +386,34 @@ test('superseded channel_rev pool keeps running active turns and is reaped once 
 
   // Once idle, the superseded r1 pool is automatically reaped.
   await until('superseded r1 pool reaped after idle', () => events().some((e) => e.kind === 'exit' && e.pid === r1Pid))
+})
+
+test('a managed Gemini launcher can list and start models when the companion lacks the key', async (t) => {
+  const channel = {
+    id: 'gw-models', auth_mode: 'gemini-api-key', rev: 'r1',
+    env: { GOOGLE_GEMINI_BASE_URL: 'https://gateway.example.test', GEMINI_API_KEY: 'launcher-key', PERSONA_AGY_MODEL_PROVIDER: 'gemini' },
+  }
+  const { home, node, events } = await poolFixture(t, {
+    env: { PERSONA_AGY_MODEL_PROVIDER: 'gemini' },
+    fetchImpl: async (url, options) => {
+      assert.equal(url.origin, channel.env.GOOGLE_GEMINI_BASE_URL)
+      assert.equal(options.headers['x-goog-api-key'], channel.env.GEMINI_API_KEY)
+      return Response.json({ models: [{ name: 'models/gateway-special' }] })
+    },
+  })
+  const list = { launcher: 'agy', refresh: true }
+  await assert.rejects(node.peer.call('launchers.models', list), /GEMINI_API_KEY.*launcher/)
+  const { models } = await node.peer.call('launchers.models', { ...list, channel })
+  assert.deepEqual(models.map(m => m.id), ['gateway-special-high'])
+  const started = await node.peer.call('session.start', { cwd: home, channel, model: models[0].id })
+  assert.ok(started.session.session_id)
+  const runs = events().filter(e => e.kind === 'spawn')
+  assert.ok(runs.some(e => e.argv.includes('acp')))
+  assert.ok(runs.some(e => e.argv.includes('models')))
+  for (const run of runs) {
+    assert.equal(run.key, channel.env.GEMINI_API_KEY)
+    assert.equal(run.base, channel.env.GOOGLE_GEMINI_BASE_URL)
+  }
 })
 
 test('launchers.models isolates native OAuth catalog from managed channel catalog', async (t) => {
@@ -1028,6 +1071,94 @@ test('runtime.binary_update cuts over new sessions live while an active turn fin
   await until('superseded old-binary worker retired', () => events().some((e) => e.kind === 'exit' && e.pid === oldPid))
 })
 
+test('runtime.binary_update cuts over queued and exited assistant workers onto the new binary without respawning the old one', { timeout: 10_000 }, async (t) => {
+  const { home, node, events } = await poolFixture(t, {
+    sharedAcpIdleMs: 0,
+    assistantAcpIdleMs: 300_000,
+    coldStartGateMs: 0,
+  })
+  const asstCwd = join(home, 'cutover-asst')
+  const deadAsstCwd = join(home, 'cutover-asst-dead')
+  mkdirSync(asstCwd)
+  mkdirSync(deadAsstCwd)
+  const scriptPath = join(home, 'fake-acp.mjs')
+  const binV1 = join(home, 'fake-agy')
+  const binV2 = join(home, 'fake-agy-v2')
+  writeFileSync(binV2, `#!/bin/sh\nexport PERSONA_ASSISTANT_BIN=binary-v2\nexec '${process.execPath}' '${scriptPath}' '${home}' "$@"\n`)
+  chmodSync(binV2, 0o700)
+
+  // 1. Assistant session whose worker exited before runtime.binary_update (acp.proc === null).
+  const sDead = await node.peer.call('session.start', { cwd: deadAsstCwd, assistant: true })
+  const deadSid = sDead.session.session_id
+  const deadRawId = toAgyId(deadSid)
+  await node.peer.call('session.send', { session_id: deadSid, assistant: true, text: 'before-exit' })
+  const deadFirst = await until('first turn on exited assistant done', () => events().find((e) => e.kind === 'prompt_done' && e.sessionId === deadRawId))
+  assert.equal(deadFirst.ext, '')
+  await until('exited assistant pid reported', () => node.last('runtime.assistant_pids')?.pids?.[deadSid] === deadFirst.pid)
+  process.kill(deadFirst.pid, 'SIGKILL')
+  await until('exited assistant pid cleared', () => !node.last('runtime.assistant_pids')?.pids?.[deadSid])
+
+  // 2. Active assistant session with a queued follow-up turn while runtime.binary_update fires.
+  const chAsst = {
+    id: 'gw-asst-cutover',
+    auth_mode: 'gemini-api-key',
+    rev: 'r1',
+    env: {
+      GOOGLE_GEMINI_BASE_URL: 'https://asst-cutover.example.com',
+      GEMINI_API_KEY: 'secret-cutover-key',
+      PERSONA_AGY_MODEL_PROVIDER: 'gemini',
+    },
+  }
+  const gate = join(home, 'release-asst-cutover')
+  const sAsst = await node.peer.call('session.start', {
+    cwd: asstCwd,
+    assistant: true,
+    channel: chAsst,
+    env: { OLD_KEY: 'keep-bin-cutover' },
+    prompt: `hold:${gate}`,
+  })
+  const asstSid = sAsst.session.session_id
+  const asstRawId = toAgyId(asstSid)
+  const oldAsstPid = await until('assistant Turn 1 holding on v1', () => events().find((e) => e.kind === 'holding' && e.sessionId === asstRawId)?.pid)
+
+  // Queue Turn 2 (omitting channel and env so cutover must preserve both from the retired worker).
+  const queuedSend = await node.peer.call('session.send', {
+    session_id: asstSid,
+    assistant: true,
+    text: 'queued-after-upgrade',
+  })
+  assert.equal(queuedSend.queued, true)
+
+  const spawnsBeforeUpdate = events().filter((e) => e.kind === 'spawn').length
+  const updated = await node.peer.call('runtime.binary_update', { path: binV2 })
+  assert.equal(updated.ok, true)
+  // Remove binV1 to ensure neither worker can silently respawn the obsolete binary.
+  unlinkSync(binV1)
+
+  // Release Turn 1: Turn 1 finishes on oldAsstPid (v1), Turn 2 cuts over to a new binV2 worker preserving env + channel.
+  writeFileSync(gate, 'go')
+  await until('assistant Turn 1 and queued Turn 2 done', () => events().filter((e) => e.kind === 'prompt_done' && e.sessionId === asstRawId).length === 2)
+  const asstDone = events().filter((e) => e.kind === 'prompt_done' && e.sessionId === asstRawId)
+  assert.equal(asstDone[0].pid, oldAsstPid)
+  assert.equal(asstDone[0].ext, '')
+  assert.notEqual(asstDone[1].pid, oldAsstPid)
+  assert.equal(asstDone[1].ext, 'binary-v2')
+  assert.equal(asstDone[1].oldKey, 'keep-bin-cutover')
+  assert.equal(asstDone[1].key, 'secret-cutover-key')
+  assert.equal(asstDone[1].base, 'https://asst-cutover.example.com')
+  await until('old assistant v1 worker exited', () => events().some((e) => e.kind === 'exit' && e.pid === oldAsstPid))
+
+  // Previously exited assistant session also spawns on binV2 instead of reusing the stale dead client.
+  await node.peer.call('session.send', { session_id: deadSid, assistant: true, text: 'after-exit-upgrade' })
+  await until('exited assistant Turn 2 done on v2', () => events().filter((e) => e.kind === 'prompt_done' && e.sessionId === deadRawId).length === 2)
+  const deadSecond = events().filter((e) => e.kind === 'prompt_done' && e.sessionId === deadRawId)[1]
+  assert.equal(deadSecond.ext, 'binary-v2')
+
+  const spawnsAfterUpdate = events().filter((e) => e.kind === 'spawn').slice(spawnsBeforeUpdate)
+  assert.ok(spawnsAfterUpdate.length >= 2, 'expected v2 spawns for both assistant sessions')
+  assert.deepEqual(spawnsAfterUpdate.filter((e) => e.ext !== 'binary-v2'), [], 'old binary was respawned after runtime.binary_update')
+})
+
 test('cold-start courtesy window does not burn its full duration on every new worker during a long session', { timeout: 10_000 }, async (t) => {
   const { home, node, events, logs } = await poolFixture(t, {
     sharedAcpIdleMs: 0,
@@ -1370,4 +1501,158 @@ test('a node without runtime_pools hears nothing of the shared pool', { timeout:
   const { node } = await poolFixture(t, { sharedAcpIdleMs: 0, sharedAcpMax: 2, coldStartGateMs: 0 })
   await until('a sessions push', () => node.last('runtime.sessions'))
   assert.equal(node.last('runtime.pools'), undefined)
+})
+
+test('launchers.check cleans up checkTurns on authRecovery failure, avoids cold-spawning on dead worker close, and reaps failed temp pool entries (#28974)', { timeout: 15_000 }, async (t) => {
+  // 1. OAuth failure on session/prompt + session/close must NOT leak checkTurns (runtime.idle() stays true)
+  //    and must NOT mask the original session/prompt failure with a paused recovery error from closeSession.
+  {
+    const { home, node, runtime } = await poolFixture(t, {
+      sharedAcpIdleMs: 0,
+      sharedAcpMax: 2,
+      coldStartGateMs: 0,
+    })
+    writeFileSync(join(home, 'fail-auth'), '1')
+    await assert.rejects(
+      node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK' }),
+      err => {
+        assert.match(err.message, /authentication refresh failed/i)
+        assert.doesNotMatch(err.message, /paused/i)
+        return true
+      },
+    )
+    assert.equal(runtime.idle(), true, 'checkTurns must be cleared even when closeSession hits auth failure')
+  }
+
+  // 2. If the check worker exits mid-prompt, finally must NOT cold-spawn a replacement worker for closeSession,
+  //    and the dead temporary-workspace client must be removed from acpPool and clients.
+  {
+    const { home, node, runtime, events } = await poolFixture(t, {
+      sharedAcpIdleMs: 0,
+      sharedAcpMax: 2,
+      coldStartGateMs: 0,
+    })
+    const checkExitCwd = join(home, 'temp-check-exit')
+    mkdirSync(checkExitCwd)
+    const acpSpawnsBefore = events().filter(e => e.kind === 'spawn' && e.argv[0] === 'acp').length
+    await assert.rejects(
+      node.peer.call('launchers.check', { cwd: checkExitCwd, prompt: 'exit_on_prompt' }),
+    )
+    const acpSpawnsAfter = events().filter(e => e.kind === 'spawn' && e.argv[0] === 'acp').length
+    assert.equal(acpSpawnsAfter - acpSpawnsBefore, 1, 'check teardown must pass noSpawn:true and never cold-spawn a dead worker')
+    assert.equal(runtime.idle(), true, 'runtime must remain idle after worker exit during check')
+    assert.equal(runtime._debugStats().poolCount, 1, 'dead non-default check pool entry must be removed')
+    assert.equal(runtime._debugStats().clientCount, 1, 'dead non-default check client must be removed')
+  }
+
+  // 3. Failed startup admission on unique temporary check workspaces must not leak entries into acpPool/clients.
+  {
+    const { home, node, runtime, events } = await poolFixture(t, {
+      sharedAcpIdleMs: 0,
+      sharedAcpMax: 1,
+      coldStartGateMs: 0,
+      checkTimeoutMs: 250,
+    })
+    const activeCwd = join(home, 'active-slot')
+    const tempA = join(home, 'temp-check-a')
+    const tempB = join(home, 'temp-check-b')
+    mkdirSync(activeCwd)
+    mkdirSync(tempA)
+    mkdirSync(tempB)
+    const gate = join(home, 'release-check-leak-gate')
+    await node.peer.call('session.start', { cwd: activeCwd, prompt: `hold:${gate}` })
+    await until('active slot pinned', () => events().some(e => e.kind === 'holding'))
+    const baseline = runtime._debugStats()
+    assert.equal(baseline.poolCount, 2)
+    assert.equal(baseline.clientCount, 2)
+
+    await assert.rejects(node.peer.call('launchers.check', { cwd: tempA, prompt: 'Reply with OK' }))
+    await assert.rejects(node.peer.call('launchers.check', { cwd: tempB, prompt: 'Reply with OK' }))
+
+    const after = runtime._debugStats()
+    assert.equal(after.poolCount, 2, 'failed check startups must not leak entries into acpPool.pools')
+    assert.equal(after.clientCount, 2, 'failed check startups must not leak entries into clients')
+    writeFileSync(gate, 'go')
+    await until('active turn finished', () => events().some(e => e.kind === 'prompt_done'))
+  }
+})
+
+test('session.close handles post-archive closeSession auth failures, emits sessionsChanged, and releases idle non-default pool bindings (#29024)', { timeout: 15_000 }, async (t) => {
+  await t.test('resolves and notifies sessionsChanged when native session/close returns an auth error', async (t) => {
+    const { home, node, events } = await poolFixture(t, {
+      sharedAcpIdleMs: 0,
+      sharedAcpMax: 2,
+      coldStartGateMs: 0,
+    })
+    const started = await node.peer.call('session.start', { cwd: home, prompt: 'hello' })
+    const sid = started.session.session_id
+    await until('turn completed', () => events().some(e => e.kind === 'prompt_done'))
+    await until('session listed before close', () =>
+      (node.last('runtime.sessions')?.sessions || []).some(s => s.session_id === sid))
+
+    const authCountBefore = events().filter(e => e.kind === 'rpc' && e.method === 'authenticate').length
+    const spawnsBefore = events().filter(e => e.kind === 'spawn' && e.argv[0] === 'acp').length
+    writeFileSync(join(home, 'fail-auth'), '1')
+
+    await node.peer.call('session.close', { session_id: sid })
+
+    await until('closed session removed from runtime.sessions', () =>
+      !(node.last('runtime.sessions')?.sessions || []).some(s => s.session_id === sid))
+    const authCountAfter = events().filter(e => e.kind === 'rpc' && e.method === 'authenticate').length
+    const spawnsAfter = events().filter(e => e.kind === 'spawn' && e.argv[0] === 'acp').length
+    assert.equal(authCountAfter, authCountBefore, 'session.close must use noSpawn:true and not trigger OAuth authenticate recovery')
+    assert.equal(spawnsAfter, spawnsBefore, 'session.close must never cold-spawn a replacement worker')
+  })
+
+  await t.test('releases idle non-default sessionPools binding on session.close', async (t) => {
+    const { home, node, runtime, events } = await poolFixture(t, {
+      sharedAcpIdleMs: 0,
+      sharedAcpMax: 2,
+      coldStartGateMs: 0,
+    })
+    const altCwd = join(home, 'alt-close-pool')
+    mkdirSync(altCwd)
+    const started = await node.peer.call('session.start', { cwd: altCwd, prompt: 'hi alt' })
+    const sid = started.session.session_id
+    await until('alt turn completed', () => events().some(e => e.kind === 'prompt_done'))
+    assert.equal(runtime._debugStats().poolCount, 2)
+
+    await node.peer.call('session.close', { session_id: sid })
+
+    // A later failed launchers.check on the same workspace pool exits the worker; because no live
+    // session remains bound in acpPool.sessionPools, cleanupAbortedSharedAcp must reap the pool entry.
+    await assert.rejects(
+      node.peer.call('launchers.check', { cwd: altCwd, prompt: 'exit_on_prompt' }),
+    )
+    assert.equal(runtime._debugStats().poolCount, 1, 'closed session must not pin non-default pool entry in acpPool.sessionPools')
+    assert.equal(runtime._debugStats().clientCount, 1, 'closed session must not pin non-default client in clients')
+  })
+})
+
+test('assistant checks the target channel without prompting or losing the source on refusal', async t => {
+  const { home, node, events } = await poolFixture(t)
+  const cwd = join(home, '.persona', 'assistant')
+  mkdirSync(cwd, { recursive: true })
+  const { session } = await node.peer.call('session.start', { cwd, assistant: true })
+  const session_id = session.session_id
+  const channel = id => ({ id, auth_mode: 'gemini-api-key', env: { GEMINI_API_KEY: id } })
+  const check = id => node.peer.call('session.check_resume', { session_id, channel: channel(id) })
+  await assert.rejects(check('isolated'), /Session not found/)
+  assert.deepEqual(await check('shared'), { loaded_session: session_id })
+  const resumed = events().filter(e => e.method === 'session/resume')
+  assert.equal(resumed.length, 2)
+  assert.ok(resumed.every(e => e.params.sessionId === toAgyId(session_id)))
+  assert.equal(events().filter(e => e.method === 'session/new').length, 1)
+  assert.ok(!events().some(e => e.method === 'session/prompt'))
+  await node.peer.call('session.send', { session_id, text: 'continue', assistant: true, channel: channel('shared') })
+  await until('target turn completed', () => events().some(e => e.kind === 'prompt_done'))
+  const prompt = events().find(e => e.method === 'session/prompt')
+  assert.equal(prompt.params.sessionId, toAgyId(session_id))
+  assert.equal(events().find(e => e.kind === 'spawn' && e.pid === prompt.pid).key, 'shared')
+  await node.peer.call('session.send', { session_id, text: 'back', assistant: true, native_channel: true })
+  await until('native turn completed', () => events().filter(e => e.kind === 'prompt_done').length === 2)
+  const back = events().filter(e => e.method === 'session/prompt').at(-1)
+  assert.equal(back.params.sessionId, toAgyId(session_id))
+  assert.equal(events().find(e => e.kind === 'spawn' && e.pid === back.pid).key, '')
+  assert.equal(events().filter(e => e.method === 'session/new').length, 1)
 })

@@ -21,20 +21,19 @@ import { resetRoster, setRoster } from "../../lib/managers";
 import { closePanel, getPanel } from "../../lib/panel";
 import { stateCount, waitName } from "../../lib/state-labels";
 import { runtimeIdentity, SESSIONS_LOOKUP_FEATURE } from "../../lib/runtime-list";
-import { applyCompleteSessions, getState, refreshTodos, reset } from "../../lib/store";
+import { applyCompleteSessions, getState, patchAssistant, refreshAssistant, refreshTodos, reset } from "../../lib/store";
 import { TODO_STATUS_INFO, type Todo, type TodoAgent } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import {
   groupAssistantLines,
-  handoffAgents,
+  HandoffCard,
   HandoffFeedRun,
   HandoffGroupStateContext,
   lastActive,
   sessionIn,
   shortSessionId,
-  TASK_LINE_SLACK_MS,
 } from "./Handoff";
-import { handoffLiveBucket } from "./HandoffGroup";
+import { handoffAgents, handoffLiveBucket, TASK_LINE_SLACK_MS, taskHandoffs } from "./HandoffGroup";
 import { todoID } from "../../lib/ids-wire";
 import { AssistantActionBar, FeedLineView } from "./Tasks";
 
@@ -58,7 +57,7 @@ const tray = () => host.querySelector<HTMLButtonElement>('[data-tray-entry="runn
 const cards = () => [...host.querySelectorAll<HTMLElement>("[data-handoff-card]")];
 
 beforeEach(() => {
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(String(url).includes("/todos") ? { todos: served } : String(url).includes("/items") ? { items: [], to_seq: 0 } : {}), { headers: { "Content-Type": "application/json" } })));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(String(url).includes("/todos") ? { todos: served, todo_write_seq: 10 } : String(url).includes("/items") ? { items: [], to_seq: 0 } : {}), { headers: { "Content-Type": "application/json" } })));
   history.replaceState(null, "", "/persona");
   host = document.createElement("div");
   document.body.append(host);
@@ -87,6 +86,59 @@ async function show(item: FeedItem, todos: Todo[], sessions: Session[]) {
 }
 
 describe("hand-off cards", () => {
+  it("shows matched roles and Agents before sessions arrive and keeps only the Agent labels when Labs is off", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => Response.json(new URL(input, "http://localhost").pathname.endsWith("/model-roles")
+      ? { revision: 1, roles: { dev: { display_name: "Developer", launcher: "claude" }, review: { display_name: "Reviewer", launcher: "codex" } } }
+      : { manager: BUILTIN_MANAGER, conversations: [], collaboration_roles: true })));
+    await act(async () => { await refreshAssistant(); });
+    const plan: TaskPlan = {
+      id: "role-dispatch", conversation, state: "started",
+      tasks: [
+        { title: "Implement the settings", prompt: "", machine: agent.machine_id, cwd: agent.cwd,
+          resolved: { preset: "dev", preset_display_name: "Development", agent: "claude", legacy_launcher: "gateway" } },
+        { title: "Check the release", prompt: "", machine: agent.machine_id, cwd: agent.cwd,
+          resolved: { preset: "review", runtime: "codex" } },
+        { title: "Check the inventory", prompt: "", machine: agent.machine_id, cwd: agent.cwd, tier: "requested",
+          resolved: { requested_preset: "requested", agent: "codex" } },
+      ],
+    };
+    const standalone: FeedItem = {
+      id: "standalone", conversation, at, kind: "task", ref: "standalone-todo",
+      body: { preset: "writing", agent: "claude" },
+    };
+    await act(async () => root.render(<HandoffFeedRun items={[
+      { id: "role-plan", conversation, at, kind: "plan", ref: plan.id, body: { plan } },
+      standalone,
+    ]} />));
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    await settle();
+    const bindings = () => cards().map((card) => card.querySelector("[data-handoff-binding]")?.textContent);
+    expect(bindings()).toEqual(["@Development · Claude Code", "@Reviewer · Codex", "Codex", "@writing · Claude Code"]);
+    await act(async () => patchAssistant({ collaboration_roles: false }));
+    expect(bindings()).toEqual(["Claude Code", "Codex", "Codex", "Claude Code"]);
+  });
+
+  it("keeps the resolved Agent until a runtime session reports its actual Agent", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ manager: BUILTIN_MANAGER, conversations: [], collaboration_roles: true })));
+    const summary: Session = { ...agent, source_kind: "runtime" };
+    await act(async () => {
+      await refreshAssistant();
+      applyCompleteSessions([summary]);
+      root.render(<HandoffCard handoff={{
+        key: "review-delivery", title: "Review the changes", wake: "started",
+        mid: agent.machine_id, sid: agent.session_id, preset: "review", agentKind: "codex",
+      }} />);
+    });
+    const binding = () => host.querySelector("[data-handoff-binding]")?.textContent;
+    expect(binding()).toBe("@review · Codex");
+
+    await act(async () => applyCompleteSessions([{ ...summary, agent: "claude" }]));
+    expect(binding()).toBe("@review · Claude Code");
+    await act(async () => patchAssistant({ collaboration_roles: false }));
+    expect(binding()).toBe("Claude Code");
+  });
+
   it("renders reference-only feed plans in the timeline, handoff group and pending tray, with an embedded fallback", async () => {
     const conversation = "plan-ref-cards";
     const pendingAt = "2026-11-10T08:01:00Z";
@@ -135,8 +187,12 @@ describe("hand-off cards", () => {
       expect(timeline?.textContent).toContain("Review the draft");
       expect(timeline?.textContent).toContain("Check the archived draft");
       expect(timeline?.querySelectorAll("[data-plan-actions]")).toHaveLength(2);
-      // two or more hand-offs share one card, their rows in view at once (P6 N3)
-      expect(host.querySelector("[data-handoff-group-head]")).not.toBeNull();
+      // two or more hand-offs share one collapsible card, collapsed by default (#30149)
+      const groupToggle = host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!;
+      expect(host.querySelector("[data-handoff-group-head]")).toBe(groupToggle);
+      expect(groupToggle.getAttribute("aria-expanded")).toBe("false");
+      expect(cards()).toHaveLength(0);
+      act(() => groupToggle.click());
       expect(cards().map((card) => card.dataset.handoffCard)).toEqual(["started-ref/0", "started-ref/1", "started-ref/2"]);
 
       const needs = host.querySelector<HTMLButtonElement>('[data-tray-entry="needs"]')!;
@@ -153,8 +209,25 @@ describe("hand-off cards", () => {
     }
   });
 
+  it("confirms a carried-over missing task through the legacy refetch before saying gone", async () => {
+    served = [];
+    await act(async () => {
+      applyCompleteSessions([]);
+      await refreshTodos();
+    });
+    const carried: FeedItem = {
+      id: "carried-missing", conversation, at, kind: "task", ref: "missing-carried",
+      body: { reason: "handover", wake: "active" },
+    };
+    await act(async () => root.render(<HandoffFeedRun items={[carried]} />));
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    await settle();
+    await settle();
+    const list = host.querySelector<HTMLElement>("[data-handoff-group-list]")!;
+    expect(list.textContent).toContain(t("assistant-tasks.handoff_gone"));
+  });
+
   it.each([
-    // a task waiting on its owner says the needs-you state's one name (lib/state-labels.ts, #23160)
     ["en", "Carried over 4 tasks from last main chat", "Waiting", "Needs you"],
     ["zh-Hans", "已承接旧主对话的 4 个任务", "等待中", "需要你"],
     ["ja", "前のメインチャットから4件を引き継ぎました", "待機中", "要対応"],
@@ -300,10 +373,11 @@ describe("hand-off cards", () => {
   it("a task that did not start says why; one removed since says so and opens nothing", async () => {
     const plan: TaskPlan = { id: "plan-two", conversation, state: "started", created_at: at, tasks: [
       { title: "Broken task", prompt: "a", cwd: "/example", machine: "example-computer", todo_id: "broken-task" },
-      { title: "Removed task", prompt: "b", cwd: "/example", machine: "example-computer", todo_id: "removed-task" },
+      { title: "Removed task", prompt: "b", cwd: "/example", machine: "example-computer", todo_id: "removed-task", todo_write_seq: 10 },
     ] };
     getFeedState().plans[plan.id] = plan;
     await show({ id: "plan-event", conversation, at, kind: "plan", ref: plan.id }, [linked("broken-task", "Broken task", [], { start_error: "launcher missing", done_at: at })], []);
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
     const [broken, removed] = cards();
     act(() => broken!.click());
     expect(getPanel()).toEqual({ kind: "task", todo: "broken-task" });
@@ -407,6 +481,7 @@ describe("hand-off cards", () => {
       const fourth = session("fourth-agent", "Fourth Agent", "working");
       const todo = todoWith([row(fourth, hour(12, 2)), row(third, hour(12, 1)), row(second, hour(9, 1), hour(12)), row(first, hour(8, 1), hour(9))]);
       await show(c, [todo], [first, second, third, fourth]);
+      act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
       // in the hub's order (formatTodo: the newest linked first)
       expect(ids()).toEqual([`example-computer/fourth-agent`, `example-computer/third-agent`]);
     });
@@ -460,7 +535,8 @@ describe("the card's words", () => {
   });
 
   it("says when the Agent was last active", () => {
-    const now = Date.parse(at);
+    // Local noon keeps the five-minute-old timestamp on the same calendar day in every time zone.
+    const now = new Date(2026, 10, 10, 12, 0, 0).getTime();
     expect(lastActive({ activity_at: new Date(now - 10_000).toISOString() }, now)).toBe(t("assistant-tasks.handoff_active_now"));
     expect(lastActive({ updated_at: new Date(now - 5 * 60_000).toISOString() }, now)).toMatch(/5/);
     expect(lastActive({}, now)).toBeUndefined();
@@ -523,9 +599,9 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
   const toggleBtn = () => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]");
   const summaryEl = () => host.querySelector<HTMLElement>("[data-handoff-group-summary]");
   const head = () => host.querySelector<HTMLElement>("[data-handoff-group-head]");
-  const more = () => host.querySelector<HTMLButtonElement>("[data-testid=handoff-group-more]");
+  const listEl = () => host.querySelector<HTMLElement>("[data-handoff-group-list]");
 
-  it("two hand-offs share one card under a head that counts them, both rows in view (P6 N3)", async () => {
+  it("collapses 2 hand-offs by default into a compact toggleable summary card (#30149)", async () => {
     const s1 = mkSession("s1", "Agent One", "working");
     const s2 = mkSession("s2", "Agent Two", "working");
     const plan: TaskPlan = {
@@ -544,14 +620,32 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
       [linked("t1", "Task One", [s1]), linked("t2", "Task Two", [s2])],
       [s1, s2],
     );
-    expect(host.querySelector("[data-handoff-group]")?.getAttribute("data-handoff-group")).toBe("open");
-    expect(head()?.textContent).toContain(t("assistant-tasks.multi_handoff_title", { count: 2 }));
-    expect(toggleBtn()).toBeNull();
-    expect(more()).toBeNull();
+    const group = host.querySelector("[data-handoff-group]")!;
+    expect(group.getAttribute("data-handoff-cards")).toBe("2");
+    expect(group.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(head()).toBe(toggleBtn());
+    expect(toggleBtn()!.tagName).toBe("BUTTON");
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn()!.hasAttribute("aria-controls")).toBe(false);
+    expect(head()!.textContent).toContain(t("assistant-tasks.multi_handoff_title", { count: 2 }));
+    expect(summaryEl()!.querySelector('[data-handoff-summary-state="working"]')?.textContent).toBe(stateCount("working", 2));
+    expect(listEl()).toBeNull();
+    expect(cards()).toHaveLength(0);
+
+    act(() => toggleBtn()!.click());
+    expect(group.getAttribute("data-handoff-group")).toBe("expanded");
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn()!.getAttribute("aria-controls")).toBe(listEl()!.id);
     expect(cards()).toHaveLength(2);
+
+    act(() => toggleBtn()!.click());
+    expect(group.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("false");
+    expect(listEl()).toBeNull();
+    expect(cards()).toHaveLength(0);
   });
 
-  it("shows up to five rows at once under a head with the live counts", async () => {
+  it("collapses 5 rows by default under a toggleable head with live counts and expands all on click", async () => {
     const s1 = mkSession("s1", "Agent 1", "working");
     const s2 = mkSession("s2", "Agent 2", "working");
     const s3 = mkSession("s3", "Agent 3", "working");
@@ -583,14 +677,20 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
 
     const group = host.querySelector("[data-handoff-cards]")!;
     expect(group.getAttribute("data-handoff-cards")).toBe("5");
-    expect(group.getAttribute("data-handoff-group")).toBe("open");
-    expect(toggleBtn()).toBeNull();
-    expect(more()).toBeNull();
+    expect(group.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn()!.textContent).toContain(t("assistant-tasks.multi_handoff_expand"));
     expect(head()!.textContent).toContain(t("assistant-tasks.multi_handoff_title", { count: 5 }));
     expect(summaryEl()!.querySelector('[data-handoff-summary-state="starting"]')?.textContent).toBe(t("assistant-tasks.multi_handoff_starting", { count: 2 }));
     expect(summaryEl()!.querySelector('[data-handoff-summary-state="working"]')?.textContent).toBe(stateCount("working", 3));
+    expect(cards()).toHaveLength(0);
 
-    // every row in view, in the plan's order, each opening its own Agent or task
+    // Expanding shows every row in plan order and preserves card click behavior
+    act(() => toggleBtn()!.click());
+    expect(group.getAttribute("data-handoff-group")).toBe("expanded");
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn()!.textContent).toContain(t("chat-interactions.collapse"));
+    expect(toggleBtn()!.getAttribute("aria-controls")).toBe(listEl()!.id);
     expect(cards().map((c) => c.getAttribute("data-handoff-card"))).toEqual([
       "example-computer/s1",
       "example-computer/s2",
@@ -600,27 +700,36 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
     ]);
     act(() => cards()[1]!.click());
     expect(getPanel()).toEqual({ kind: "agent", mid: "example-computer", sid: "s2" });
+
+    // Collapsing again hides all rows
+    act(() => toggleBtn()!.click());
+    expect(group.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(cards()).toHaveLength(0);
   });
 
-  it("past five rows, Show all N opens the rest and Show less folds them again", async () => {
+  it("expands all 7 rows in one click with no secondary Show all fold, and collapses back cleanly", async () => {
     const tasks = Array.from({ length: 7 }, (_, i) => ({ title: `Task ${i + 1}`, prompt: "a", cwd: "/example", machine: "example-computer", todo_id: `t${i + 1}` }));
     const plan: TaskPlan = { id: "plan-seven", conversation, state: "started", created_at: at, tasks };
     getFeedState().plans[plan.id] = plan;
     await show({ id: "plan-seven-ev", conversation, at, kind: "plan", ref: plan.id }, tasks.map((task) => linked(task.todo_id!, task.title, [])), []);
     const group = host.querySelector("[data-handoff-cards]")!;
     expect(group.getAttribute("data-handoff-group")).toBe("collapsed");
-    expect(cards().map((c) => c.getAttribute("data-handoff-card"))).toEqual(["todo:t1", "todo:t2", "todo:t3", "todo:t4", "todo:t5"]);
-    expect(more()!.textContent).toContain(t("ui-disclosure.show_all", { count: 7 }));
-    expect(more()!.getAttribute("aria-expanded")).toBe("false");
-    act(() => more()!.click());
+    expect(cards()).toHaveLength(0);
+    expect(host.querySelector("[data-testid=handoff-group-more]")).toBeNull();
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("false");
+
+    act(() => toggleBtn()!.click());
     expect(group.getAttribute("data-handoff-group")).toBe("expanded");
     expect(cards()).toHaveLength(7);
-    expect(more()!.getAttribute("aria-expanded")).toBe("true");
-    act(() => more()!.click());
-    expect(cards()).toHaveLength(5);
+    expect(host.querySelector("[data-testid=handoff-group-more]")).toBeNull();
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("true");
+
+    act(() => toggleBtn()!.click());
+    expect(group.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(cards()).toHaveLength(0);
   });
 
-  it("highlights urgent attention counts in the head, every row in view in the plan's order", async () => {
+  it("highlights urgent attention counts while collapsed and shows every row in plan order when expanded", async () => {
     const sWorking1 = mkSession("w1", "Working 1", "working");
     const sWorking2 = mkSession("w2", "Working 2", "working");
     const sNeeds = mkSession("n1", "Waiting Agent", "needs_you");
@@ -651,15 +760,22 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
       [sWorking1, sWorking2, sNeeds, sCut],
     );
 
-    // Summary shows semantic tones for all urgent states
+    // Collapsed: no rows or surfaced split-cards, while summary keeps semantic highlights for all urgent states
+    expect(host.querySelector("[data-handoff-group]")?.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(host.querySelector("[data-handoff-surfaced]")).toBeNull();
+    expect(cards()).toHaveLength(0);
     const failedSeg = summaryEl()!.querySelector('[data-handoff-summary-state="failed"]')!;
     const cutSeg = summaryEl()!.querySelector('[data-handoff-summary-state="interrupted"]')!;
     const needsSeg = summaryEl()!.querySelector('[data-handoff-summary-state="needs_you"]')!;
     expect(failedSeg.className).toContain("text-red");
+    expect(failedSeg.className).toContain("font-medium");
     expect(cutSeg.className).toContain("text-red");
+    expect(cutSeg.className).toContain("font-medium");
     expect(needsSeg.className).toContain("text-status-needs-ink");
+    expect(needsSeg.className).toContain("font-medium");
 
-    // every row in view (five at most show at once), in the plan's order, none twice
+    // Expanded: every row in the plan's order, none duplicated
+    act(() => toggleBtn()!.click());
     expect(cards().map((c) => c.getAttribute("data-handoff-card"))).toEqual([
       "example-computer/w1",
       "example-computer/n1",
@@ -669,7 +785,7 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
     ]);
   });
 
-  it("keeps every row in view across live status transitions (starting -> working -> done), the head counting them", async () => {
+  it("keeps manual expand state stable across live status transitions (starting -> working -> done)", async () => {
     const plan: TaskPlan = {
       id: "plan-live",
       conversation,
@@ -688,10 +804,14 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
       [],
     );
     expect(summaryEl()!.textContent).toContain(t("assistant-tasks.multi_handoff_starting", { count: 3 }));
+    expect(cards()).toHaveLength(0);
 
+    // User expands while tasks are starting
+    act(() => toggleBtn()!.click());
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("true");
     expect(cards()).toHaveLength(3);
 
-    // Agents start and move to working
+    // Agents start and move to working -> stays expanded
     const s1 = mkSession("s1", "Agent 1", "working");
     const s2 = mkSession("s2", "Agent 2", "working");
     const s3 = mkSession("s3", "Agent 3", "unread");
@@ -700,7 +820,7 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
       applyCompleteSessions([s1, s2, s3]);
       await refreshTodos();
     });
-    expect(cards()).toHaveLength(3);
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("true");
     expect(summaryEl()!.querySelector('[data-handoff-summary-state="working"]')?.textContent).toBe(stateCount("working", 2));
     expect(summaryEl()!.querySelector('[data-handoff-summary-state="done"]')?.textContent).toBe(stateCount("done", 1));
     expect(cards()).toHaveLength(3);
@@ -712,11 +832,12 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
     await act(async () => {
       applyCompleteSessions([d1, d2, d3]);
     });
+    expect(toggleBtn()!.getAttribute("aria-expanded")).toBe("true");
     expect(cards()).toHaveLength(3);
     expect(summaryEl()!.querySelector('[data-handoff-summary-state="done"]')?.textContent).toBe(stateCount("done", 3));
   });
 
-  it("groups consecutive standalone task feed items into one collapsible summary and splits on intervening messages or open plans", async () => {
+  it("groups consecutive standalone task feed items into collapsed summaries, splits on notices, and persists toggle state via HandoffGroupStateContext", async () => {
     const s1 = mkSession("s1", "Agent 1", "working");
     const s2 = mkSession("s2", "Agent 2", "working");
     const s3 = mkSession("s3", "Agent 3", "needs_you");
@@ -752,31 +873,46 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
 
     const stateMap = new Map<string, boolean>();
     const renderOther = (it: FeedItem) => <FeedLineView item={it} simplified />;
-    act(() => {
-      root.render(
-        <StrictMode>
-          <HandoffGroupStateContext.Provider value={stateMap}>
-            {grouped.map((g) =>
-              g.kind === "handoff_run"
-                ? <HandoffFeedRun key={g.id} items={g.items} renderOther={renderOther} />
-                : <FeedLineView key={g.id} item={(g as Extract<DisplayLine, { kind: "feed" }>).item} simplified />,
-            )}
-          </HandoffGroupStateContext.Provider>
-        </StrictMode>,
-      );
-    });
+    const renderGroups = () => (
+      <StrictMode>
+        <HandoffGroupStateContext.Provider value={stateMap}>
+          {grouped.map((g) =>
+            g.kind === "handoff_run"
+              ? <HandoffFeedRun key={g.id} items={g.items} renderOther={renderOther} />
+              : <FeedLineView key={g.id} item={(g as Extract<DisplayLine, { kind: "feed" }>).item} simplified />,
+          )}
+        </HandoffGroupStateContext.Provider>
+      </StrictMode>
+    );
+    act(() => root.render(renderGroups()));
     await settle();
 
-    // Each run is one card with every row in view (P6 N3: two share a card too)
-    const groups = [...host.querySelectorAll<HTMLElement>("[data-handoff-cards]")];
-    expect(groups).toHaveLength(2);
-    expect(groups[0]!.getAttribute("data-handoff-cards")).toBe("3");
-    expect(groups[0]!.getAttribute("data-handoff-group")).toBe("open");
-    expect(groups[0]!.querySelectorAll("[data-handoff-card]")).toHaveLength(3);
-    expect(groups[1]!.getAttribute("data-handoff-cards")).toBe("2");
-    expect(groups[1]!.getAttribute("data-handoff-group")).toBe("open");
-    expect(groups[1]!.querySelectorAll("[data-handoff-card]")).toHaveLength(2);
+    // Both runs start collapsed
+    const groups = () => [...host.querySelectorAll<HTMLElement>("[data-handoff-cards]")];
+    expect(groups()).toHaveLength(2);
+    expect(groups()[0]!.getAttribute("data-handoff-cards")).toBe("3");
+    expect(groups()[0]!.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(groups()[0]!.querySelectorAll("[data-handoff-card]")).toHaveLength(0);
+    expect(groups()[1]!.getAttribute("data-handoff-cards")).toBe("2");
+    expect(groups()[1]!.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(groups()[1]!.querySelectorAll("[data-handoff-card]")).toHaveLength(0);
     expect(stateMap.size).toBe(0);
+
+    // Expanding the first run records its choice in HandoffGroupStateContext without affecting the second
+    act(() => groups()[0]!.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    expect(groups()[0]!.getAttribute("data-handoff-group")).toBe("expanded");
+    expect(groups()[0]!.querySelectorAll("[data-handoff-card]")).toHaveLength(3);
+    expect(groups()[1]!.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(stateMap.get("f1")).toBe(true);
+
+    // Remounting with the same HandoffGroupStateContext preserves the user's expanded choice
+    act(() => root.render(<div />));
+    act(() => root.render(renderGroups()));
+    await settle();
+    expect(groups()[0]!.getAttribute("data-handoff-group")).toBe("expanded");
+    expect(groups()[0]!.querySelectorAll("[data-handoff-card]")).toHaveLength(3);
+    expect(groups()[1]!.getAttribute("data-handoff-group")).toBe("collapsed");
+    expect(groups()[1]!.querySelectorAll("[data-handoff-card]")).toHaveLength(0);
   });
 
   it("splits around an open plan inside a consecutive plan/task run", async () => {
@@ -871,11 +1007,12 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
     ));
     await settle();
 
-    // The group's head aggregates all 3 taskRows sessions as working (not starting).
+    // The group's head aggregates all 3 taskRows sessions as working (not starting) while collapsed.
     expect(summaryEl()!.querySelector('[data-handoff-summary-state="working"]')?.textContent).toBe(stateCount("working", 3));
     expect(summaryEl()!.querySelector('[data-handoff-summary-state="starting"]')).toBeNull();
 
-    // Each row is in working state, and the session without updated_at uses todo.updated_at instead of "no activity yet".
+    // Expanding shows each row in working state, and the session without updated_at uses todo.updated_at instead of "no activity yet".
+    act(() => toggleBtn()!.click());
     expect(cards()).toHaveLength(3);
     for (const card of cards()) {
       expect(card.querySelector('[data-handoff-state="working"]')?.textContent).toContain(t("lib-state-labels.working"));
@@ -985,7 +1122,8 @@ describe("covered and superseded hand-offs (#21809)", () => {
     expect(summaryEl()?.querySelector('[data-handoff-summary-state="covered"]')?.textContent).toBe(t("assistant-tasks.multi_handoff_covered", { count: 2 }));
     expect(summaryEl()?.querySelector('[data-handoff-summary-state="starting"]')).toBeNull();
 
-    // Every row in view: calm covered rows with target titles and click navigation to the covering to-dos.
+    // Expanding reveals calm covered rows with target titles and click navigation to the covering to-dos.
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
     const allCards = cards();
     expect(allCards).toHaveLength(4);
     const coveredSkipped = allCards[1]!;
@@ -1042,6 +1180,7 @@ describe("covered and superseded hand-offs (#21809)", () => {
     expect(head()?.textContent).toContain(t("assistant-tasks.multi_handoff_covered", { count: 3 }));
     expect(summaryEl()).toBeNull();
 
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
     const allCards = cards();
     expect(allCards).toHaveLength(3);
     expect(allCards[2]!.tagName).toBe("DIV");
@@ -1117,6 +1256,7 @@ describe("covered and superseded hand-offs (#21809)", () => {
         expect(summaryEl()?.querySelector('[data-handoff-summary-state="waiting_prerequisites"]')?.textContent).toBe(bucketLabel);
         expect(summaryEl()?.querySelector('[data-handoff-summary-state="starting"]')).toBeNull();
 
+        act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
         const waitingCard = cards()[2]!;
         expect(waitingCard.querySelector('[data-handoff-state="waiting_prerequisites"]')?.textContent).toBe(rowLabel);
         expect(waitingCard.querySelector('[data-handoff-state="waiting_prerequisites"]')?.textContent).toBe(waitName("prerequisite"));
@@ -1216,6 +1356,7 @@ describe("covered and superseded hand-offs (#21809)", () => {
     );
     expect(summaryEl()?.querySelector('[data-handoff-summary-state="working"]')?.textContent).toBe(stateCount("working", 2));
     expect(summaryEl()?.querySelector('[data-handoff-summary-state="waiting_prerequisites"]')).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
     expect(cards()[2]!.textContent).toContain(t("assistant-tasks.starting_agent"));
     expect(cards()[2]!.querySelector("[data-handoff-prerequisites]")).toBeNull();
   });
@@ -1249,19 +1390,80 @@ describe("covered and superseded hand-offs (#21809)", () => {
     await act(async () => root.render(<StrictMode><AssistantActionBar conversation={conversation} /><div data-chat-scroll><FeedLineView item={item} simplified /></div></StrictMode>));
     await settle();
 
-    expect(summaryEl()?.querySelector('[data-handoff-summary-state="waiting_prerequisites"]')?.textContent).toBe(
-      t("assistant-tasks.multi_handoff_waiting_prerequisites", { count: 1 }),
-    );
-    const prereqEl = cards()[1]!.querySelector<HTMLElement>("[data-handoff-prerequisites]");
-    expect(prereqEl?.textContent).toBe(
-      t("assistant-tasks.multi_handoff_waiting_for_more", {
-        titles: ["Prepare A", "Prepare B"].join(t("assistant-tasks.list_separator")),
-        count: 2,
-      }),
-    );
-    expect(prereqEl?.getAttribute("title")).toBe(
-      ["Prepare A", "Prepare B", "Prepare C", "Prepare D"].join(t("assistant-tasks.list_separator")),
-    );
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    await vi.waitFor(() => {
+      expect(summaryEl()?.querySelector('[data-handoff-summary-state="waiting_prerequisites"]')?.textContent).toBe(
+        t("assistant-tasks.multi_handoff_waiting_prerequisites", { count: 1 }),
+      );
+      const prereqEl = cards()[1]!.querySelector<HTMLElement>("[data-handoff-prerequisites]");
+      expect(prereqEl?.textContent).toBe(
+        t("assistant-tasks.multi_handoff_waiting_for_more", {
+          titles: ["Prepare A", "Prepare B"].join(t("assistant-tasks.list_separator")),
+          count: 2,
+        }),
+      );
+      expect(prereqEl?.getAttribute("title")).toBe(
+        ["Prepare A", "Prepare B", "Prepare C", "Prepare D"].join(t("assistant-tasks.list_separator")),
+      );
+    }, { timeout: 10_000 });
     expect(handoffLiveBucket({ key: "wait-1", title: "Waiting", wake: "created", waitingPrerequisites: true }, getState())).toBe("waiting_prerequisites");
+  });
+
+  it.each([false, true])("excludes worker-spawned subagents from dispatched task counts and handoff rows when collaboration_roles=%s", async (collaborationRoles) => {
+    const w1 = mkSession("worker-1", "Worker 1", "working");
+    const s1 = mkSession("spawned-1", "Subagent 1", "working");
+    const w2 = mkSession("worker-2", "Worker 2", "working");
+    const s2 = mkSession("spawned-2", "Subagent 2", "working");
+
+    const plan: TaskPlan = {
+      id: "plan-with-spawned",
+      conversation,
+      state: "started",
+      created_at: at,
+      tasks: [
+        { title: "Primary task A", prompt: "a", cwd: "/example", machine: "example-computer", todo_id: "todo_primary_a" },
+        { title: "Primary task B", prompt: "b", cwd: "/example", machine: "example-computer", todo_id: "todo_primary_b" },
+      ],
+    };
+    getFeedState().plans[plan.id] = plan;
+
+    const todoA: Todo = {
+      id: "todo_primary_a", title: "Primary task A", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at,
+      agents: [
+        { machine_id: w1.machine_id, session_id: w1.session_id, title: w1.title, linked_at: at, source: "manual" },
+        { machine_id: s1.machine_id, session_id: s1.session_id, title: s1.title, linked_at: at, source: "spawned", via: `${w1.machine_id}/${w1.session_id}` },
+      ],
+    };
+    const todoB: Todo = {
+      id: "todo_primary_b", title: "Primary task B", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at,
+      agents: [
+        { machine_id: w2.machine_id, session_id: w2.session_id, title: w2.title, linked_at: at, source: "manual" },
+        { machine_id: s2.machine_id, session_id: s2.session_id, title: s2.title, linked_at: at, source: "spawned", via: `${w2.machine_id}/${w2.session_id}` },
+      ],
+    };
+
+    // Direct unit check on taskHandoffs: spawned subagents are excluded by default.
+    const direct = taskHandoffs(todoA, { key: "k", title: todoA.title, todoId: todoA.id }, "started", {}, { loaded: true, syncedWriteSeq: 10, refreshPending: false }, at);
+    expect(direct.map((h) => h.sid)).toEqual(["worker-1"]);
+
+    await act(async () => patchAssistant({ manager: BUILTIN_MANAGER, collaboration_roles: collaborationRoles }));
+    await show({ id: "ev-plan-spawned", conversation, at, kind: "plan", ref: plan.id }, [todoA, todoB], [w1, s1, w2, s2]);
+
+    // 2 dispatched tasks (not 4), 2 working (not 4).
+    expect(head()?.textContent).toContain(t("assistant-tasks.multi_handoff_title", { count: 2 }));
+    expect(summaryEl()?.querySelector('[data-handoff-summary-state="working"]')?.textContent).toBe(stateCount("working", 2));
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    expect(cards().map((c) => c.dataset.handoffCard)).toEqual(["example-computer/worker-1", "example-computer/worker-2"]);
+
+    // Standalone task feed item also excludes spawned subagents.
+    const solo: Todo = {
+      id: "todo_solo_spawned", title: "Solo task", origin: conversation, created_at: at, updated_at: at,
+      agents: [
+        { machine_id: w1.machine_id, session_id: w1.session_id, title: w1.title, linked_at: at, source: "manual" },
+        { machine_id: s1.machine_id, session_id: s1.session_id, title: s1.title, linked_at: at, source: "spawned", via: `${w1.machine_id}/${w1.session_id}` },
+      ],
+    };
+    await show({ id: "ev-solo-spawned", conversation, at, kind: "task", ref: solo.id }, [solo], [w1, s1]);
+    expect(cards().map((c) => c.dataset.handoffCard)).toEqual(["example-computer/worker-1"]);
   });
 });

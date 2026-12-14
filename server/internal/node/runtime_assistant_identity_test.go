@@ -163,10 +163,15 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 				}
 			})
 
-			t.Run("external write command is still intercepted by command gate", func(t *testing.T) {
-				_, asked := ask(t, tc.sid, `ex POST /conversations/example/messages '{"text":"hello"}'`)
+			// Full access auto-allows ordinary writes (#25228), but an owner-identity message send is the
+			// absolute per-use red line and still raises its confirmation card (#28424).
+			t.Run("owner message send still asks in bypass mode", func(t *testing.T) {
+				res, asked := ask(t, tc.sid, `ex POST /conversations/example/messages '{"text":"hello"}'`)
 				if len(asked) != 1 {
-					t.Fatalf("got %d approval cards for external write, want 1", len(asked))
+					t.Fatalf("got %d approval cards for owner send (res=%+v), want exactly one confirmation", len(asked), res)
+				}
+				if !asked[0].OutwardWrite {
+					t.Fatalf("owner send card must be marked outward write: %+v", asked[0])
 				}
 			})
 

@@ -26,17 +26,27 @@ func TestCLIErrorKind(t *testing.T) {
 		{"⚠ UNAUTHENTICATED: Session expired.\nPlease sign in again.", CLIErrorSignedOut, "Session expired.\nPlease sign in again."},
 		{"⚠ INTERNAL: Service temporarily unavailable.\nPlease retry.", CLIErrorOther, "Service temporarily unavailable.\nPlease retry."},
 		{"⚠ Error: upstream connection reset", CLIErrorOther, "upstream connection reset"},
+		{"⚠️ Error: upstream connection reset", CLIErrorOther, "upstream connection reset"},
 		{"⚠ API error: quota exceeded for this model", CLIErrorQuota, "quota exceeded for this model"},
+		{"⚠️ API error: quota exceeded for this model", CLIErrorQuota, "quota exceeded for this model"},
 		{"⚠ API error: unauthenticated (401)", CLIErrorSignedOut, "unauthenticated (401)"},
+		{"⚠️ API error: unauthenticated (401)", CLIErrorSignedOut, "unauthenticated (401)"},
+		{"⚠ Verification Required", CLIErrorSignedOut, "Verification Required"},
+		{"⚠️ Verification Required.", CLIErrorSignedOut, "Verification Required."},
+		{"Verification Required", CLIErrorSignedOut, "Verification Required"},
+		{"Verification Required: Please sign in again.", CLIErrorSignedOut, "Verification Required: Please sign in again."},
 		// Known agy stream-interrupted and execution-terminated sentinel strings.
 		{"API error: The stream was interrupted", CLIErrorOther, "API error: The stream was interrupted"},
 		{"API error: The stream was interrupted. Please continue.", CLIErrorOther, "API error: The stream was interrupted. Please continue."},
 		{"⚠ API error: The stream was interrupted.\nPlease continue from where you left off.", CLIErrorOther, "API error: The stream was interrupted.\nPlease continue from where you left off."},
+		{"⚠️ API error: The stream was interrupted.\nPlease continue from where you left off.", CLIErrorOther, "API error: The stream was interrupted.\nPlease continue from where you left off."},
 		{"The stream was interrupted. Please continue.", CLIErrorOther, "The stream was interrupted. Please continue."},
 		{"Agent execution terminated due to error", CLIErrorOther, "Agent execution terminated due to error"},
 		{"Agent execution terminated due to error.", CLIErrorOther, "Agent execution terminated due to error."},
 		{"⚠ Agent execution terminated due to error: backend closed", CLIErrorOther, "Agent execution terminated due to error: backend closed"},
+		{"⚠️ Agent execution terminated due to error: backend closed", CLIErrorOther, "Agent execution terminated due to error: backend closed"},
 		// Normal answers and prose that must not match.
+		{"⚠️ Careful: this deletes files.", "", ""},
 		{"", "", ""},
 		{"OK", "", ""},
 		{"Here is the answer about quota planning.", "", ""},
@@ -51,6 +61,9 @@ func TestCLIErrorKind(t *testing.T) {
 		{"⚠ failed (code 400): x", "", ""},
 		{"The stream was interrupted while reading disk, so I retried.", "", ""},
 		{"The log says Agent execution terminated due to error yesterday.", "", ""},
+		{"Verification required before merging PR.", "", ""},
+		{"The CLI returned ⚠ Verification Required.", "", ""},
+		{"⚠ Verification Required.\nHere is how I handled it.", "", ""},
 	} {
 		if kind, words := CLIErrorKind(c.text); kind != c.kind || words != c.words {
 			t.Errorf("%q: %q %q, want %q %q", c.text, kind, words, c.kind, c.words)

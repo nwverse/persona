@@ -1,4 +1,4 @@
-Create, list, pause, resume, or delete deterministic watch rules over mail, Lark, GitHub, and subscriptions so incoming events match without model polling. Prefer this over `schedule_followup` (`every`) for watching external messages. On create, choose `on_match` explicitly (no default): `notify` pushes source, sender, title, and link directly with zero model calls when the owner only needs to know it arrived; `wake` wakes this or a new conversation to read, summarize, or follow up. Rules stay active until paused or deleted (`one_shot: false` default); set `one_shot: true` only when the owner asked for just the next match. Set `user_requested: true` only when explicitly requested by the owner in this turn (verified on the server; inferred or unattended creates/resumes show a phone confirmation card; pause and delete stay cardless).{{template "shared/mcp_language" .}}
+Create, list, pause, resume, or delete deterministic watch rules over mail, Lark, GitHub, and subscriptions so incoming events match without model polling. Prefer this over `schedule_followup` (`every`) for watching external messages. On create, choose `on_match` explicitly (no default): `notify` pushes source, sender, title, and link directly with zero model calls when the owner only needs to know it arrived; `wake` wakes this or a new conversation to read, summarize, or follow up. Rules stay active until paused or deleted (`one_shot: false` default); set `one_shot: true` only when the owner asked for just the next match. Set `user_requested: true` only when explicitly requested by the owner in this turn (verified on the server; inferred or unattended creates/resumes show a phone confirmation card, or run cardless with an audit entry under `autonomous`; pause and delete stay cardless).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -24,7 +24,7 @@ Create, list, pause, resume, or delete deterministic watch rules over mail, Lark
     },
     "external_ref": {
       "type": "object",
-      "description": "Source to watch. Mail: provider mail with channel set to the account ID from mail_accounts (optional container mailbox). Lark: provider lark with optional container {kind: chat, id: oc_...} and item thread. GitHub: provider github with optional container {kind: repository, id: owner/repo} and item pull_request/issue. Subscription: provider subscription with optional container {kind: source, id: <source_id>}.",
+      "description": "Source to watch. Mail: provider mail with channel set to the account ID from mail_accounts (optional container mailbox). Lark: provider lark with optional container {kind: chat, id: oc_... or numeric chat ID} and item thread. GitHub: provider github with optional container {kind: repository, id: owner/repo} and item pull_request/issue. Subscription: provider subscription with optional container {kind: source, id: <source_id>}.",
       "properties": {
         "provider": {
           "type": "string",

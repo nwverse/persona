@@ -237,7 +237,7 @@ func TestIMessageOfficialFreshInstallAndOrphanAdoptWithoutTriageModel(t *testing
 		_, _ = imessageNode(t, h, imessageConnectorAnswer)
 		orphanManifest := `{"manifest_version":1,"id":"imessage","name":"信息（iMessage）","version":"1.2.3",` +
 			`"contributes":{"connectors":[{"id":"imessage","name":"信息","capabilities":["status","tools","events","inbox","archive","machines"],"kinds":["dm","group"]}]},` +
-			`"configuration":` + string(imessageConfig) + `,"node":{"command":"builtin","machines":"machines"}}`
+			`"configuration":` + string(imessageConfigSchema()) + `,"node":{"command":"builtin","machines":"machines"}}`
 		at := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
 		orphanConfig := json.RawMessage(`{"machines":["mac"]}`)
 		if err := h.store.(*marketTestStore).PutExtension(t.Context(), extension.Record{
@@ -288,8 +288,7 @@ func TestIMessageOfficialEnableAndNeedTriageOnAllBuilds(t *testing.T) {
 	if err := h.store.(extension.Store).PutExtension(t.Context(), officialIMessageRow(imessageTestMarket, true, `{"machines":["mac"]}`)); err != nil {
 		t.Fatal(err)
 	}
-	restartExtensions(h)
-	seedIMessageOfficialMarket(h)
+	restartWithIMessageMarket(t, h)
 	withTriageModel(t, h, false)
 
 	if got := pluginsNeedTriageNames(t, h); len(got) != 0 {
@@ -338,8 +337,7 @@ func TestIMessageOfficialEnableAndNeedTriageOnAllBuilds(t *testing.T) {
 	if err := h.store.(extension.Store).PutExtension(t.Context(), row); err != nil {
 		t.Fatal(err)
 	}
-	restartExtensions(h)
-	seedIMessageOfficialMarket(h)
+	restartWithIMessageMarket(t, h)
 	withTriageModel(t, h, false)
 	if got := pluginsNeedTriageNames(t, h); len(got) != 0 {
 		t.Fatalf("retired-key official imessage must not appear in plugins.need_triage, got %v", got)

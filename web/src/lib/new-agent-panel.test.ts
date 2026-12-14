@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { t } from "../i18n";
 import { codexDefaultModels } from "./launcher-model-binding.fixture";
 import { startPicks, typedModelOffered, type LauncherModels, type PickerTier } from "./launcher-models";
-import { engineChoices, engineSetup, panelSections, shownEffort, type PanelProvider, type SectionsInput } from "./model-panel";
+import { contextSize, engineChoices, engineSetup, panelSections, shownEffort, type PanelProvider, type SectionsInput } from "./model-panel";
 import { choiceCarries, formChoice, newAgentPanel, newAgentPill, type ModelChoice } from "./new-agent-panel";
 import type { ModelList } from "./session-models";
 import type { Launcher } from "./types";
@@ -55,6 +55,23 @@ const panel = (o: Partial<Parameters<typeof newAgentPanel>[0]> = {}) =>
 const provider = (p: ReturnType<typeof panel>, id: string) => p.providers.find((x) => x.id === id)!;
 
 describe("the panel's providers", () => {
+  it("shows an isolated Antigravity model's context and quota without blocking other models or accounts", () => {
+    const models = [
+      { id: "gemini-pro", name: "Gemini Pro", default: true, context_window: 1048576 },
+      { id: "gemini-flash", name: "Gemini Flash", context_window: 524288 },
+    ];
+    const p = panel({
+      launchers: [{ name: "agy@work", agent: "agy" }, { name: "agy@alt", agent: "agy" }],
+      configured: null,
+      listOf: (name) => ({ list: { agent: "agy", models, ...(name === "agy@work" ? { unavailable_models: { "gemini-pro": null } } : {}) } }),
+    });
+    const [fallback, pro, flash] = provider(p, "agy@work").models!;
+    expect(pro).toMatchObject({ context: 1048576, description: t("ui-modelpanel.context", { value: contextSize(1048576) }), unavailable: t("ui-modelpanel.quota_exhausted") });
+    expect(fallback.unavailable).toBe(pro.unavailable);
+    expect(flash.unavailable).toBeUndefined();
+    expect(provider(p, "agy@alt").models?.find((model) => model.id === "gemini-pro")?.unavailable).toBeUndefined();
+  });
+
   it("says which Persona providers pi can use too (#8194)", () => {
     const p = panel({ launchers: [...launchers.slice(0, 4), { name: "p-relay", display_name: "Team relay", source: "persona", pi: true }] });
     expect(provider(p, "p-relay").alsoNote).toBe("pi 也可使用");
@@ -117,7 +134,7 @@ describe("the panel's providers", () => {
     const blocked = provider(panel(), "work_gw");
     expect(blocked.unavailable).toBeTruthy();
     // no list: its Default row alone, named by the model the launcher runs
-    expect(blocked.models?.map((m) => [m.name, m.description])).toEqual([["跟随启动器默认", "glm-5.3"]]);
+    expect(blocked.models?.map((m) => [m.name, m.description])).toEqual([["跟随启动器默认", "GLM 5.3"]]);
   });
 
   it("a provider left out on this computer comes after the launchers, off with the hub's reason (#8109)", () => {
@@ -138,7 +155,7 @@ describe("the panel's providers", () => {
   it("a launcher that fixes its own --model offers its Default row alone, with why, and no typed ID", () => {
     const locked = provider(panel(), "sonnetcc");
     expect(locked.models).toHaveLength(1);
-    expect(locked.models?.[0]).toMatchObject({ id: "default", name: "跟随启动器默认", description: "sonnet · This launcher fixes its own model" });
+    expect(locked.models?.[0]).toMatchObject({ id: "default", name: "跟随启动器默认", description: "Sonnet · This launcher fixes its own model" });
     expect(locked.typable).toBeUndefined();
     expect(locked.locked).toBeUndefined();
   });
@@ -426,7 +443,7 @@ describe("the pill", () => {
   it("a model picked, a launcher's own default, a fixed model, a Codex launcher (reported effort only)", () => {
     expect(newAgentPill({ launchers, runs: "claude", list: lists.claude, choice: { launcher: "claude", model: "opus", effort: "max" }, configured: null, fallback: "" })).toMatchObject({ model: "Opus 5.5", effort: "max" });
     expect(newAgentPill({ launchers, runs: "claude", list: lists.claude, choice: { launcher: "claude", model: "", effort: "" }, configured: null, fallback: "" }).model).toBe("Opus 5.5");
-    expect(newAgentPill({ launchers, runs: "sonnetcc", list: lists.sonnetcc, choice: { launcher: "sonnetcc", model: "", effort: "" }, configured: null, fallback: "" }).model).toBe("sonnet");
+    expect(newAgentPill({ launchers, runs: "sonnetcc", list: lists.sonnetcc, choice: { launcher: "sonnetcc", model: "", effort: "" }, configured: null, fallback: "" }).model).toBe("Sonnet");
     expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "gpt-5.5", effort: "" }, configured: null, fallback: "" })).toMatchObject({ engine: "codex", model: "GPT-5.5" });
     expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "gpt-5.5", effort: "" }, configured: null, fallback: "" }).effort).toBeUndefined();
     expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "gpt-5.5", effort: "high" }, configured: null, fallback: "" })).toMatchObject({ engine: "codex", model: "GPT-5.5", effort: "high" });

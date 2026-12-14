@@ -331,7 +331,7 @@ export default defineConfig({
   // Each test file's worker reuses the code V8 compiled for jsdom, React and Vitest in earlier ones (src/test-compile-cache.ts).
   test: {
     globalSetup: ["scripts/installed-deps.mjs"],
-    setupFiles: ["src/i18n/test-setup.ts", "src/test-compile-cache.ts"],
+    setupFiles: ["src/i18n/test-setup.ts", "src/test-compile-cache.ts", "src/ui/icon-library/test-setup.ts"],
     env: testCompileCacheEnv(),
     execArgv: ["--no-experimental-webstorage"],
     // A late console line (a React act warning from a lazy chunk that settles as the file ends) is forwarded to the
@@ -346,24 +346,34 @@ export default defineConfig({
     chunkSizeWarningLimit: 900,
     rolldownOptions: {
       // The service worker (src/sw.ts) is its own entry at a fixed /sw.js: its scope is the folder it's served from.
-      input: { main: "index.html", admin: "admin/index.html", sw: "src/sw.ts", fonts: "src/ui/font-startup.ts" },
+      input: { main: "index.html", admin: "admin/index.html", sw: "src/sw.ts", fonts: "src/ui/font-startup.ts", "mermaid-frame": "src/lib/mermaid-render-frame.ts" },
       output: {
-        entryFileNames: (chunk) => (chunk.name === "sw" ? "sw.js" : chunk.name === "admin" ? "admin/assets/[name]-[hash].js" : "assets/[name]-[hash].js"),
+        entryFileNames: (chunk) => {
+          if (chunk.name === "sw" || chunk.name === "mermaid-frame") return "[name].js";
+          return chunk.name === "admin" ? "admin/assets/[name]-[hash].js" : "assets/[name]-[hash].js";
+        },
         chunkFileNames: (chunk) => {
           const tier = /^\0i18n-catalog:(client-early|client-rest):/.exec(chunk.facadeModuleId ?? "")?.[1];
           if (tier) return `assets/${tier}-[hash].js`;
           return adminOnly(chunk.moduleIds) ? "admin/assets/[name]-[hash].js" : "assets/[name]-[hash].js";
         },
-        // src/chunk-groups.ts: what App loads at start in one chunk, one per page loaded at idle, and what main.tsx
+        // src/chunk-groups.ts: main.tsx's static dependencies in two chunks (entry-shared, which the admin page also
+        // loads, and entry-first), what App loads at start in one chunk, one per page loaded at idle, and what main.tsx
         // reads before App of the modules with a page of their own (src/modules/standalone.ts, the descriptors it
         // lists, this browser's switch, the flag names) in one: App shares all of it, and main.tsx's top-level await
         // keeps shared code out of main's own chunk, so it would be four chunks under 1 KB, which the first screen
         // counts uncompressed (src/startup-preload.ts firstScreenBytes).
         codeSplitting: codeSplitting({
-          entries: [src("main.tsx"), src("admin/main.tsx"), src("sw.ts"), src("ui/font-startup.ts")],
+          entries: {
+            main: src("main.tsx"),
+            admin: src("admin/main.tsx"),
+            sw: src("sw.ts"),
+            fonts: src("ui/font-startup.ts"),
+          },
           app: [src("ui/extension-theme-provider.tsx"), src("App.tsx")],
           idle: IDLE_PAGES,
           standalone: STANDALONE_CHUNK,
+          mermaid: normalizePath(fileURLToPath(import.meta.resolve("mermaid"))),
         }),
         assetFileNames: (asset) => ((asset.names ?? []).some((n) => n.startsWith("admin")) ? "admin/assets/[name]-[hash][extname]" : "assets/[name]-[hash][extname]"),
       },

@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
+import { AgyAcpClient } from '../lib/acp.js'
 import { toPersonaId } from '../lib/map.js'
+import { createQueuedInputs } from '../lib/queued-inputs.js'
+import { PromptSession } from '../lib/prompt-session.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
 const FAKE_REWIND = fileURLToPath(new URL('./fake-acp-rewind.mjs', import.meta.url))
@@ -45,12 +48,17 @@ setInterval(() => {
   try { raw = readFileSync(\`\${dir}/updates.jsonl\`, 'utf8') } catch { return }
   const lines = raw.split('\\n').filter(Boolean)
   for (const line of lines.slice(consumed)) {
-    const { sessionId: target = sessionId, ...update } = JSON.parse(line)
+    const { sessionId: target = sessionId, worker_pid, ...update } = JSON.parse(line)
+    if (worker_pid !== undefined && worker_pid !== process.pid) continue
     if (update.exit) process.exit(0)
     if (update.end && promptIds.length > 0) {
       cancelled = false
       openPerms.clear()
       while (promptIds.length > 0) send({ id: promptIds.shift(), result: { stopReason: 'end_turn' } })
+    } else if (update.replyTo !== undefined) {
+      const id = update.replyTo
+      promptIds = promptIds.filter(pending => pending !== id)
+      send(update.error ? { id, error: update.error } : { id, result: { stopReason: 'end_turn' } })
     } else if (!update.end) {
       send({ method: 'session/update', params: { sessionId: target, update } })
     }
@@ -61,7 +69,7 @@ setInterval(() => {
 const input = createInterface({ input: process.stdin })
 input.on('line', (line) => {
   const req = JSON.parse(line)
-  appendFileSync(\`\${dir}/calls.jsonl\`, \`\${line}\\n\`)
+  appendFileSync(\`\${dir}/calls.jsonl\`, JSON.stringify({ ...req, worker_pid: process.pid }) + '\\n')
   const ctrl = readControl()
   if (req.method === 'initialize') {
     send({ id: req.id, result: { agentCapabilities: { sessionCapabilities: { additionalDirectories: true } } } })
@@ -167,7 +175,7 @@ async function startFixture(t, initialControl = {}, runtimeOpts = {}) {
   const personadBin = join(dir, 'personad')
   writeFileSync(personadBin, '#!/bin/sh\nexit 0\n')
   chmodSync(personadBin, 0o755)
-  const runtime = createAgyRuntime({
+  const makeRuntime = () => createAgyRuntime({
     agyBin,
     agyDir,
     personadBin,
@@ -177,23 +185,578 @@ async function startFixture(t, initialControl = {}, runtimeOpts = {}) {
     log: () => {},
     ...runtimeOpts,
   })
+  let runtime = makeRuntime()
   t.after(() => runtime.stop())
   runtime.start()
   await n.ready
 
   const pid = toPersonaId(SESSION)
   const calls = () => readFileSync(join(dir, 'calls.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse)
-  const pushUpdate = (u) => appendJsonLine(join(dir, 'updates.jsonl'), u)
+  const pushUpdate = (update) => {
+    const rawId = update.sessionId ?? SESSION
+    const request = calls().findLast(call => call.method === 'session/prompt' && call.params.sessionId === rawId)
+    appendJsonLine(join(dir, 'updates.jsonl'), { worker_pid: request?.worker_pid, ...update })
+  }
   const setControl = (c) => writeFileSync(join(dir, 'control.json'), JSON.stringify(c))
   const row = (id = pid) => n.last('runtime.sessions')?.sessions.find((s) => s.session_id === id)
   const pushedItems = () => n.all('session.items').flatMap((ev) => ev?.items ?? [])
-  return { dir, agyBin, agyDir, personadBin, runtime, n, pid, calls, pushUpdate, setControl, row, pushedItems, a2aTokenRequests: () => a2aTokenRequests }
+  const restart = async () => {
+    const previous = n.peer
+    await runtime.stop()
+    await previous.done // Drain the old socket before observing the next inventory.
+    const before = n.all('runtime.sessions').length
+    runtime = makeRuntime()
+    runtime.start()
+    await until('inventory from the new companion', () => n.all('runtime.sessions').length > before && row(), SLOW)
+  }
+  return { dir, agyBin, agyDir, personadBin, get runtime() { return runtime }, restart, n, pid, calls, pushUpdate, setControl, row, pushedItems, a2aTokenRequests: () => a2aTokenRequests }
 }
 
 function appendJsonLine(path, value) {
-  const prev = readFileSync(path, 'utf8')
-  writeFileSync(path, `${prev}${JSON.stringify(value)}\n`)
+  appendFileSync(path, JSON.stringify(value) + '\n')
 }
+
+function heldPromptExport(fx) {
+  const brain = join(fx.agyDir, 'brain', SESSION)
+  const log = join(brain, '.system_generated', 'logs', 'transcript_full.jsonl')
+  const marker = join(brain, '.persona-turn-completion')
+  let stepIndex = 0
+  const step = (type, source, content, client_msg_id, media) => appendJsonLine(log, {
+    step_index: stepIndex++, type, source, content, status: 'DONE', created_at: new Date().toISOString(),
+    client_msg_id: typeof client_msg_id === 'string' ? client_msg_id : undefined, media,
+  })
+  const promptRequests = () => fx.calls().filter(call => call.method === 'session/prompt')
+  writeFileSync(log, '')
+  return {
+    marker: () => readFileSync(marker, 'utf8').trim(),
+    input: (text, id, media) => step('USER_INPUT', 'USER_EXPLICIT', text, id, media),
+    reply: text => step('PLANNER_RESPONSE', 'MODEL', text),
+    prompts: () => promptRequests().map(call => call.params.prompt[0].text),
+    respond: (index, error) => {
+      const { id, worker_pid } = promptRequests()[index]
+      fx.pushUpdate({ replyTo: id, worker_pid, error })
+    },
+  }
+}
+
+async function heldQueue(t) {
+  const fx = await startFixture(t)
+  const history = heldPromptExport(fx)
+  const call = (method, params) => fx.n.peer.call(method, { session_id: fx.pid, ...params })
+  const queue = async (text, id, options) => {
+    const response = await call('session.send', { assistant: true, text, client_msg_id: id, ...options })
+    assert.deepEqual(response, { ok: true, queued: true })
+  }
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Opening turn', client_msg_id: 'open' })
+  await until('first prompt held by ACP', () => history.prompts().length === 1, SLOW)
+  history.input('Opening turn')
+  const brain = join(fx.agyDir, 'brain', SESSION)
+  const journal = () => join(brain, readdirSync(brain).find(name => name.startsWith('.persona-queue-')))
+  const blockWrites = () => {
+    const path = journal()
+    renameSync(path, path + '.saved')
+    mkdirSync(path) // Force rename to fail even under a privileged test runner.
+    return () => {
+      rmSync(path, { recursive: true })
+      renameSync(path + '.saved', path)
+    }
+  }
+  return { fx, history, call, queue, journal, blockWrites }
+}
+
+test('cold queue retains both acknowledged follow-ups and resumes them once in FIFO order', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  await queue('First follow-up', 'one')
+  await queue('Second follow-up', 'two')
+  await until('both queued before shutdown', () => fx.row()?.queued?.length === 2)
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['First follow-up', 'Second follow-up'])
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+  assert.deepEqual((await call('session.items')).items.filter(i => i.role === 'user').map(i => i.text), ['Opening turn'])
+
+  await queue('First follow-up', 'one')
+  await call('session.queue.send_now')
+  await until('resumed first head', () => history.prompts().length === 2, SLOW)
+  history.input('First follow-up')
+  history.reply('First reply')
+  history.respond(1)
+  await until('resumed second head', () => history.prompts().length === 3, SLOW)
+  history.input('Second follow-up')
+  history.reply('Second reply')
+  history.respond(2)
+  await until('queue drained', () => fx.runtime.idle())
+  await fx.restart()
+  assert.equal(fx.row().queued, undefined)
+  const users = (await call('session.items')).items.filter(i => i.role === 'user')
+  assert.deepEqual(users.slice(1).map(i => [i.text, i.client_msg_id]), [['First follow-up', 'one'], ['Second follow-up', 'two']])
+  await call('session.send', { assistant: true, text: 'First follow-up', client_msg_id: 'one' })
+  assert.deepEqual(history.prompts(), ['Opening turn', 'First follow-up', 'Second follow-up'])
+})
+
+test('a rewritten native history does not inherit a receipt for identical input at the old position', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  await queue('Same body', 'original')
+  history.reply('Ready')
+  history.respond(0)
+  await until('queued input sent', () => history.prompts().length === 2, SLOW)
+  history.input('Same body')
+  history.reply('Done')
+  history.respond(1)
+  await until('settled', () => fx.runtime.idle(), SLOW)
+  await fx.restart()
+  const users = async () => (await call('session.items')).items.filter(item => item.role === 'user')
+  assert.equal((await users()).at(-1).client_msg_id, 'original')
+
+  // After a native rewind the same words can occupy the same input ordinal and step index.
+  const path = join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl')
+  const steps = readFileSync(path, 'utf8').trim().split('\n').map(JSON.parse)
+  for (const step of steps.slice(2)) step.created_at = new Date(Date.parse(step.created_at) + 60_000).toISOString()
+  writeFileSync(path, steps.map(step => JSON.stringify(step) + '\n').join(''))
+  await fx.restart()
+  const replacement = (await users()).at(-1)
+  assert.equal(replacement.text, 'Same body')
+  assert.equal(replacement.client_msg_id, undefined)
+})
+
+test('cold queue retains edits, equal text with distinct IDs and photo-only input, then honors interrupt', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  const image = { mime: 'image/png', data: 'aW1hZ2U=' }
+  await queue('Withdraw me', 'drop')
+  await queue('Same text', 'a')
+  await queue('Same text', 'b')
+  await queue('', 'photo', { images: [image] })
+  await call('session.queue.edit', { keep: [2, 3, 1] })
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['Same text', '', 'Same text'])
+  await assert.rejects(call('session.send', { text: 'Withdraw me', client_msg_id: 'drop' }), { code: 'cancelled' })
+  await queue('Same text', 'b')
+  const edited = await call('session.queue.edit', { keep: [1, 2] })
+  assert.deepEqual(edited, { queue: ['Same text', '', 'Same text'], images: [null, [image], null] })
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['', 'Same text'])
+  await call('session.interrupt')
+  await fx.restart()
+  assert.equal(fx.row().queued, undefined)
+  await assert.rejects(call('session.send', { text: 'Same text', client_msg_id: 'a' }), { code: 'cancelled' })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+// Baseline JPEG with a quantization table, frame and scan.
+const jpeg = Buffer.from('ffd8ffdb0043' + '00'.repeat(65) + 'ffc0000b' + '00'.repeat(9) +
+  'ffda000a' + '00'.repeat(8) + '12ff0034ffd9', 'hex')
+const photo = { mime: 'image/jpeg', data: jpeg.toString('base64') }
+
+test('native image receipts require the cursor, caption and every image in order, including late files', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'queue-media-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const q = createQueuedInputs(dir, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
+  const second = { ...photo, data: Buffer.concat([jpeg, Buffer.from('two')]).toString('base64') }
+  const input = { text: 'Compare', images: [photo, second], clientMsgId: 'photos' }
+  q.replace(SESSION, [], [input])
+  q.dispatch(SESSION, input, 1, 10)
+  const media = input.images.map(({ mime, data }) => ({ mime_type: mime, data }))
+  const step = { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: input.text, media,
+    step_index: 11, created_at: new Date(Math.floor(input.dispatch.at / 1000) * 1000).toISOString() }
+  const check = steps => q.reconcile(SESSION, steps, () => false)
+  for (const change of [{ status: 'RUNNING' }, { step_index: 10 }, { created_at: new Date(0).toISOString() },
+    { source: 'MODEL' }, { content: '' }, { media: [] }, { media: media.slice(1) }, { media: media.toReversed() },
+    { client_msg_id: 'other' }]) {
+    assert.equal(await check([{ ...step, ...change }]), undefined)
+  }
+  assert.equal(await check([{ ...step, content: 'Earlier' }, step]), undefined)
+  const late = [{ ...step, media: [media[0], { mime_type: photo.mime, uri: 'late.jpg' }] }]
+  assert.equal(await check(late), undefined)
+  assert.equal(q.lookup(SESSION, input.clientMsgId), 'uncertain')
+  writeFileSync(join(dir, 'brain', SESSION, 'late.jpg'), Buffer.from(second.data, 'base64'))
+  assert.deepEqual(await check(late), [])
+  assert.equal(q.lookup(SESSION, input.clientMsgId), 'confirmed')
+})
+
+test('cold queue reconciles supervision and native JPEG echoes without IDs and preserves the unsent photo', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  const path = join(fx.agyDir, 'brain', SESSION, 'photo one.jpg')
+  writeFileSync(path, jpeg)
+  const media = [{ mime_type: photo.mime, uri: pathToFileURL(path).href }]
+  await queue('Check progress', 'supervision', { context: 'Supervision update' })
+  await queue('Compare this', 'caption', { images: [photo] })
+  await queue('', 'fresh', { images: [photo] })
+  await call('session.queue.send_now')
+  await until('supervision sent', () => history.prompts().length === 2, SLOW)
+  await call('session.queue.send_now')
+  await until('caption sent', () => history.prompts().length === 3, SLOW)
+  await fx.runtime.stop()
+  history.input('Check progress')
+  history.input('Compare this', undefined, media)
+  history.reply('Compared')
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, [''])
+  assert.equal(fx.row().turn_error, undefined)
+  const snapshot = () => JSON.parse(readFileSync(journal(), 'utf8'))
+  assert.deepEqual(snapshot().inputs.map(i => [i.clientMsgId, i.images, i.dispatch]), [['fresh', [photo], undefined]])
+  assert.deepEqual(snapshot().receipts.map(r => r.clientMsgId), ['supervision', 'caption'])
+  await call('session.queue.send_now')
+  await until('photo-only input written', () => history.prompts().length === 4, SLOW)
+  assert.deepEqual(fx.calls().filter(c => c.method === 'session/prompt').at(-1).params.prompt,
+    [{ type: 'image', mimeType: photo.mime, data: photo.data }])
+  await fx.runtime.stop()
+  history.input('', undefined, [{ ...media[0], uri: 'photo one.jpg' }])
+  history.reply('Received')
+  await fx.restart()
+  assert.equal(fx.row().queued, undefined)
+  assert.deepEqual(snapshot().receipts.map(r => r.clientMsgId), ['supervision', 'caption', 'fresh'])
+  await call('session.send', { text: '', client_msg_id: 'fresh', images: [photo] })
+  assert.equal(history.prompts().length, 4)
+})
+
+test('mismatched native bytes require review while a fresh row can resume and steer independently', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  await queue('Review', 'old', { images: [photo], context: 'Private context' })
+  await queue('Resume', 'next')
+  await call('session.queue.send_now')
+  await until('first steer written', () => history.prompts().length === 2, SLOW)
+  const other = Buffer.concat([jpeg, Buffer.from('different')])
+  history.input('Review', undefined, [{ mime_type: photo.mime, data: other.toString('base64') }])
+  await fx.restart()
+  assert.deepEqual(fx.row().queued_unconfirmed, [0])
+  assert.equal(fx.row().turn_error, undefined)
+  await call('session.queue.send_now')
+  await until('next input resumed', () => history.prompts().length === 3, SLOW)
+  await queue('Steer', 'steer')
+  await call('session.queue.send_now')
+  await until('fresh steer written', () => history.prompts().length === 4, SLOW)
+  await until('only unknown remains', () => fx.row()?.queued?.length === 1)
+  assert.deepEqual(fx.row().queued, ['Review'])
+  await assert.rejects(call('session.queue.send_now'), { code: 'echo_unconfirmed' })
+  await assert.rejects(call('session.send', { text: 'Review', client_msg_id: 'old' }), { code: 'echo_unconfirmed' })
+  await queue('Retained', 'tail', { images: [photo] })
+  const expected_queue = ['Review', 'Retained']
+  await assert.rejects(call('session.queue.edit', { keep: [1], expected_queue, expected_unconfirmed: [1] }), { code: 'queue_changed' })
+  assert.deepEqual(await call('session.queue.edit', { keep: [1], expected_queue, expected_unconfirmed: [0] }), {
+    queue: ['Review', 'Retained'], images: [[photo], [photo]],
+  })
+  history.input('Resume', 'next')
+  history.input('Steer', 'steer')
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['Retained'])
+  assert.equal(fx.row().queued_unconfirmed, undefined)
+  await assert.rejects(call('session.send', { text: 'Review', client_msg_id: 'old' }), { code: 'cancelled' })
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Review', 'Resume', 'Steer'])
+})
+
+test('cold queue isolates uncertain dispatch until a matching native export arrives', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  await queue('Opening turn', 'repeat')
+  await queue('Do this later', 'later')
+  history.reply('Ready')
+  history.respond(0)
+  await until('head written without native echo', () => history.prompts().length === 2, SLOW)
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['Opening turn', 'Do this later'])
+  assert.equal(fx.row().turn_error, undefined)
+  assert.deepEqual(fx.row().queued_unconfirmed, [0])
+  // Prime the rolling history cache before the late native append.
+  assert.equal((await call('session.items')).items.filter(item => item.role === 'user').length, 1)
+  await assert.rejects(call('session.send', { text: 'Opening turn', client_msg_id: 'repeat' }),
+    { code: 'echo_unconfirmed', data: { delivered: 'unknown' } })
+  await queue('Do this last', 'last')
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Opening turn'])
+  history.input('Opening turn', 'repeat')
+  await call('session.items')
+  await until('late export reconciled without another restart', () => fx.row()?.queued?.[0] === 'Do this later', SLOW)
+  await assert.rejects(call('session.queue.edit', {
+    keep: [1, 2], expected_queue: ['Opening turn', 'Do this later', 'Do this last'], expected_unconfirmed: [0],
+  }), { code: 'queue_changed' })
+  await call('session.send_unseen', { text: 'Opening turn', client_msg_id: 'repeat' })
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['Do this later', 'Do this last'])
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Opening turn'])
+})
+
+test('cold queue refuses to replay a steered prompt when a different ID echoes the same text', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  await queue('Same text', 'steered')
+  await call('session.queue.send_now')
+  await until('steer written', () => history.prompts().length === 2, SLOW)
+  history.input('Same text', 'different')
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['Same text'])
+  await assert.rejects(call('session.queue.send_now'), { code: 'echo_unconfirmed' })
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Same text'])
+})
+
+for (const path of ['steer', 'handoff']) {
+  test(`a lost ${path} write receipt cannot dispatch the same head again`, async t => {
+    const { fx, history, call, queue } = await heldQueue(t)
+    await queue('Do once', 'once')
+    const write = AgyAcpClient.prototype._send
+    let lose = true
+    t.mock.method(AgyAcpClient.prototype, '_send', function (request) {
+      const result = write.call(this, request)
+      if (request.method === 'session/prompt' && lose) {
+        lose = false
+        throw new Error('Lost the write receipt')
+      }
+      return result
+    })
+    if (path === 'steer') {
+      await call('session.queue.send_now')
+      await until('steered head reached ACP', () => history.prompts().length === 2, SLOW)
+    }
+    history.reply('Done')
+    history.respond(0)
+    // The companion can go idle before the child reads the last write from the pipe.
+    await until('handoff or duplicate', () => {
+      const count = history.prompts().length
+      return count > 2 || count === 2 && fx.runtime.idle()
+    }, SLOW)
+    assert.deepEqual(history.prompts(), ['Opening turn', 'Do once'])
+    await assert.rejects(call('session.queue.send_now'), { code: 'echo_unconfirmed' })
+    history.input('Do once', 'once')
+    await call('session.items')
+    await until('late input confirmed', () => !fx.row()?.queued, SLOW)
+  })
+}
+
+test('cold queue preserves input for editing without serializing the original execution context', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  const image = { mime: 'image/png', data: 'aW1hZ2U=' }
+  await queue('Plain head', 'plain')
+  await queue('Keep the input', 'private', {
+    env: { EXAMPLE: 'ephemeral-value' }, context: 'ephemeral-context', images: [image],
+  })
+  assert.equal(statSync(journal()).mode & 0o777, 0o600)
+  assert.doesNotMatch(readFileSync(journal(), 'utf8'), /ephemeral/)
+  await fx.restart()
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(await call('session.queue.edit', { keep: [] }), {
+    queue: ['Plain head', 'Keep the input'], images: [null, [image]],
+  })
+  await fx.restart()
+  assert.equal(fx.row().queued, undefined)
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('cold queue returns main Assistant inputs for a fresh node request in order', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  // The node includes its write policy even when the boundary is currently disabled.
+  const policy = { assistant_write_boundary: false, assistant_write_generation: 1 }
+  await queue('First task', 'one', policy)
+  await queue('Second task', 'two', policy)
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['First task', 'Second task'])
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed' })
+  // Edit returns one input to the composer at a time. The first refreshed input must wait
+  // behind the second until both requests have current authority.
+  const fresh = { ...policy, assistant_write_generation: 2 }
+  const first = (await call('session.queue.edit', { keep: [1] })).queue[0]
+  await queue(first, 'fresh-one', fresh)
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed' })
+  const second = (await call('session.queue.edit', { keep: [1] })).queue[0]
+  await queue(second, 'fresh-two', fresh)
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+  await call('session.queue.send_now')
+  await until('first fresh request', () => history.prompts().length === 2, SLOW)
+  history.input(first, 'fresh-one')
+  history.reply('Done')
+  history.respond(1)
+  await until('second fresh request', () => history.prompts().length === 3, SLOW)
+  history.input(second, 'fresh-two')
+  history.reply('Done')
+  history.respond(2)
+  await until('both requests settled', () => fx.runtime.idle(), SLOW)
+  await fx.restart()
+  assert.deepEqual(history.prompts(), ['Opening turn', 'First task', 'Second task'])
+  assert.equal(fx.row().queued, undefined)
+  const users = (await call('session.items')).items.filter(item => item.role === 'user')
+  assert.deepEqual(users.slice(1).map(item => [item.text, item.client_msg_id]),
+    [['First task', 'fresh-one'], ['Second task', 'fresh-two']])
+})
+
+test('cold queue never acknowledges a failed write, edits only after commit and checks storage before ACP', async t => {
+  const { fx, history, call, queue, blockWrites } = await heldQueue(t)
+  await queue('Keep the head', 'first')
+  await queue('Keep the tail', 'second')
+  const restore = blockWrites()
+  const failure = { code: 'queue_unavailable', data: { delivered: 'none' } }
+  await assert.rejects(call('session.send', { text: 'No receipt', client_msg_id: 'failed' }), failure)
+  await assert.rejects(call('session.queue.edit', { keep: [1] }), failure)
+  history.reply('Done')
+  history.respond(0)
+  await until('failed head stopped without draining the tail', () => fx.runtime.idle() && fx.row()?.turn_error, SLOW)
+  assert.deepEqual(fx.row().queued, ['Keep the head', 'Keep the tail'])
+  assert.deepEqual((await call('session.items')).items.filter(i => i.role === 'user').map(i => i.text), ['Opening turn'])
+  restore()
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['Keep the head', 'Keep the tail'])
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('a failed queue clear still cancels the active prompt and parks the remaining input', async t => {
+  const { fx, history, call, queue, blockWrites } = await heldQueue(t)
+  await queue('Keep pending', 'pending')
+  const restore = blockWrites()
+  await assert.rejects(call('session.interrupt'), { code: 'queue_unavailable' })
+  await until('ACP cancellation requested', () => fx.calls().some(c => c.method === 'session/cancel'), SLOW)
+  await until('paused with the pending input', () => fx.runtime.idle() && fx.row()?.queued?.[0] === 'Keep pending', SLOW)
+  restore()
+  await call('session.interrupt')
+  await fx.restart()
+  assert.equal(fx.row().queued, undefined)
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('cold queue rejects a symlink even if the target contains a valid backup', { skip: process.platform === 'win32' }, async t => {
+  const { fx, call, queue, journal } = await heldQueue(t)
+  await queue('Keep this input', 'one')
+  const path = journal()
+  const backup = join(fx.dir, 'backup')
+  renameSync(path, backup)
+  symlinkSync(backup, path)
+  await fx.restart()
+  assert.equal(fx.row().queued, undefined)
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_unavailable' })
+  await assert.rejects(call('session.send', { text: 'A new request' }), { code: 'queue_unavailable' })
+  assert.match(readFileSync(backup, 'utf8'), /Keep this input/)
+})
+
+test('cold queue never overwrites a journal it cannot read', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  await queue('Unrecoverable', 'saved')
+  const path = journal()
+  const original = readFileSync(path, 'utf8')
+  const future = JSON.stringify({ ...JSON.parse(original), version: 42 })
+  writeFileSync(path, future)
+  await fx.restart()
+  assert.ok(fx.row().turn_error)
+  await assert.rejects(call('session.send', { text: 'Do not overwrite' }), { code: 'queue_unavailable' })
+  assert.equal(readFileSync(path, 'utf8'), future)
+  // A compatible backup can be restored without restarting or resubmitting from the client.
+  writeFileSync(path, original)
+  assert.deepEqual(await call('session.queue.edit', { keep: [] }), { queue: ['Unrecoverable'] })
+  await until('storage error cleared', () => !fx.row()?.turn_error, SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('settling successive foregrounds retains one passive ACP request for the session', async () => {
+  const client = new AgyAcpClient()
+  const writes = []
+  const proc = client.proc = {}
+  client.ready = true
+  client._send = request => writes.push(request)
+  const session = new PromptSession(client, SESSION)
+  const run = continuing => session.run([], {
+    cancelled: () => false, continuing,
+    startSteering: send => {
+      send([], { onSent() {} })
+      send([], { onSent() {} })
+    },
+    stopSteering() {},
+    drain: () => false,
+  })
+
+  for (const continuing of [false, true, true]) {
+    const result = run(continuing)
+    session.settle()
+    assert.deepEqual(await result, { semantic: true })
+    assert.deepEqual([...client.pending.keys()], [writes[0].id])
+  }
+  client._onMessage({ id: writes[0].id, result: { stopReason: 'end_turn' } }, proc)
+  await until('the passive request retires', () => !session.open)
+  assert.equal(client.pending.size, 0)
+})
+
+test('a late reply to the held first ACP prompt cannot settle or displace the handed-off queue head', async (t) => {
+  const fx = await startFixture(t, {}, { promptInactivityMs: 0, quietSettleMs: 70, exportPollMs: 20 })
+  const history = heldPromptExport(fx)
+  const send = (text, steer) => fx.n.peer.call('session.send', {
+    session_id: fx.pid, assistant: true, text, steer, client_msg_id: text,
+  })
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Initial request' })
+  await until('initial request written', () => history.prompts().length === 1)
+  await send('First interjection', true)
+  await send('Second interjection', true)
+  await until('both interjections written', () => history.prompts().length === 3)
+  assert.equal((await send('First queued message')).queued, true)
+  assert.equal((await send('Second queued message')).queued, true)
+
+  const initial = ['Initial request', 'First interjection', 'Second interjection']
+  initial.forEach(history.input)
+  history.reply('Reply after the interjections.')
+  await until('semantic completion hands off the first head', () => history.prompts().length === 4)
+  assert.deepEqual(history.prompts(), [...initial, 'First queued message'])
+
+  history.input('First queued message')
+  history.reply('Reply to the first head.')
+  history.respond(3)
+  await until('its own reply hands off the next head with the first ACP request still open', () => history.prompts().length === 5)
+  const ordered = [...initial, 'First queued message', 'Second queued message']
+  assert.deepEqual(history.prompts(), ordered)
+
+  history.respond(0, { code: -32000, message: 'Invalid session for the initial request' })
+  fx.pushUpdate({ sessionUpdate: 'session_info_update', title: 'Reply barrier' })
+  await until('the worker processed the late reply', () => fx.row()?.title === 'Reply barrier')
+  assert.equal(fx.row().status, 'working')
+  assert.equal(fx.row().turn_error, undefined)
+  assert.equal(fx.row().queued, undefined)
+  assert.deepEqual(history.prompts(), ordered)
+  await assert.rejects(fx.n.peer.call('session.queue.send_now', { session_id: fx.pid }), { code: 'nothing_queued' })
+
+  history.input('Second queued message')
+  history.reply('Reply to the second head.')
+  await until('the second head settles', () => fx.row()?.status === 'done' && history.marker())
+  const items = (await fx.n.peer.call('session.items', { session_id: fx.pid, limit: 50 })).items
+  for (const text of ordered.slice(1)) {
+    assert.deepEqual(items.filter(item => item.role === 'user' && item.text === text).map(item => item.client_msg_id), [text])
+  }
+  assert.equal(fx.calls().filter(call => call.method === 'initialize').length, 1)
+  assert.equal(fx.calls().some(call => call.method === 'session/cancel'), false)
+})
+
+test('incompatible queue heads get a retryable undelivered receipt while the native prompt stays open', async (t) => {
+  for (const [boundary, change, rpc] of [
+    ['model', { model: 'other-model' }, 'session/set_model'],
+    ['permission mode', { mode: 'plan' }, 'session/set_mode'],
+    ['guest permission scope', { guest_policy: { kind: 'guest_chat', tools: ['read_note'] }, guest_token: 'guest-example' }, 'session/resume'],
+    ['origin', { origin: 'inbox', origin_token: 'inbox-example', inbox_policy: { deny_read_paths: [] } }, 'session/resume'],
+  ]) {
+    await t.test(boundary, async (t) => {
+      const fx = await startFixture(t, {}, {
+        promptInactivityMs: 0, quietSettleMs: 70, exportPollMs: 20, interruptSettleMs: 120,
+      })
+      const history = heldPromptExport(fx)
+      await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Hold the native request' })
+      await until('initial prompt written', () => history.prompts().length === 1)
+      history.input('Hold the native request')
+      history.reply('The foreground reply is complete.')
+      await until('foreground releases before the native reply', () => fx.row()?.status === 'done' && history.marker())
+      const original = history.marker()
+      const writes = fx.calls().filter(call => call.method === rpc).length
+      const text = 'Keep this message for safe delivery.'
+      const params = { session_id: fx.pid, assistant: true, text, client_msg_id: 'queued-example', ...change }
+      const busy = {
+        code: 'busy', data: { delivered: 'none', reason: 'agy_prompt_busy', retryable: true },
+      }
+      await assert.rejects(fx.n.peer.call('session.send', params), busy)
+      await until('the queue retains the undelivered message', () => fx.row()?.queued?.[0] === text)
+      assert.equal(fx.row().status, 'done')
+      assert.equal(fx.calls().filter(call => call.method === rpc).length, writes)
+      assert.deepEqual(history.prompts(), ['Hold the native request'])
+      await assert.rejects(fx.n.peer.call('session.queue.send_now', { session_id: fx.pid }), busy)
+      assert.equal(fx.calls().some(call => call.method === 'session/cancel'), false)
+
+      assert.equal((await fx.n.peer.call('session.send', params)).queued, true, 'same message id still names the retained head')
+      history.respond(0)
+      await until('the retained head enters after the native request ends', () => history.prompts().length === 2, SLOW)
+      assert.deepEqual(history.prompts(), ['Hold the native request', text])
+      assert.ok(fx.calls().filter(call => call.method === rpc).length > writes, 'the new configuration is applied before delivery')
+      history.input(text)
+      history.reply('Safe delivery finished.')
+      await until('retained message settles', () => fx.row()?.status === 'done' && history.marker() && history.marker() !== original)
+      const items = (await fx.n.peer.call('session.items', { session_id: fx.pid, limit: 20 })).items
+      assert.deepEqual(items.filter(item => item.text === text).map(item => item.client_msg_id), ['queued-example'])
+    })
+  }
+})
 
 test('flushes turn 1 output immediately and publishes synthetic USER_INPUT for queued turn 2 before delayed setup completes', async (t) => {
   const fx = await startFixture(t)
@@ -303,6 +866,12 @@ test('rolls back early synthetic USER_INPUT cleanly when queued turn setup fails
   const finalItems = (await fx.n.peer.call('session.items', { session_id: fx.pid })).items ?? []
   assert.equal(finalItems.some((it) => it.client_msg_id === 'cmsg-fail' || it.text === 'fails in setup'), false,
     'early synthetic USER_INPUT must be rolled back without leaving a ghost step')
+  assert.deepEqual(fx.row().queued, ['fails in setup'])
+  fx.setControl({})
+  await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+  await until('explicit retry after setup was repaired', () =>
+    fx.calls().filter(c => c.method === 'session/prompt').length === 2, SLOW)
+  assert.match(JSON.stringify(fx.calls().findLast(c => c.method === 'session/prompt').params.prompt), /fails in setup/)
 })
 
 test('steers mid-turn immediately when steer: true carries unchanged Assistant options and wrapped interject context', async (t) => {
@@ -352,6 +921,168 @@ test('steers mid-turn immediately when steer: true carries unchanged Assistant o
   fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered reply' } })
   fx.pushUpdate({ end: true })
   await until('session settles cleanly', () => fx.row()?.status !== 'working', SLOW)
+})
+
+test('keeps steering after a foreground reply settles while a background command runs', { timeout: 20_000 }, async (t) => {
+  const fx = await startFixture(t, {}, { bgWaitGraceMs: 0, exportPollMs: 20 })
+  const request = 'Start a background check.'
+  const reply = 'The check has started.'
+  const opts = { model: 'test-model', effort: 'high', assistant: true }
+  await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: request, ...opts })
+  await fx.n.peer.call('session.watch', { session_id: fx.pid, since_seq: 0 })
+  const prompts = () => fx.calls().filter((call) => call.method === 'session/prompt')
+  await until('first prompt reached ACP', () => prompts().length === 1)
+  fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } })
+  await until('the foreground reply is streaming', () => fx.n.last('session.delta')?.text === reply)
+
+  const brain = join(fx.agyDir, 'brain', SESSION)
+  const marker = join(brain, '.persona-turn-completion')
+  const at = new Date().toISOString()
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: request, created_at: at },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command' }], created_at: at },
+    { step_index: 2, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + SESSION + '/task-1', created_at: at },
+    { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: reply, created_at: at },
+  ]
+  const exportSteps = () => {
+    for (const file of ['transcript.jsonl', 'transcript_full.jsonl']) {
+      writeFileSync(join(brain, '.system_generated', 'logs', file), steps.map((step) => JSON.stringify(step)).join('\n') + '\n')
+    }
+  }
+  exportSteps()
+  await until('the foreground reply settled', () => readFileSync(marker, 'utf8').trim())
+  assert.equal(fx.runtime.idle(), false, 'the ACP prompt is still pending')
+  const firstSettlement = readFileSync(marker, 'utf8')
+
+  const sendSteer = (text) => fx.n.peer.call('session.send', { session_id: fx.pid, text, steer: true, ...opts })
+  const first = 'Tell me the next step.'
+  assert.deepEqual(await sendSteer(first), { ok: true })
+  await until('first steer reached ACP', () => prompts().length === 2)
+  assert.equal(readFileSync(marker, 'utf8').trim(), '', 'the old reply must stop settling the resumed turn')
+  const resumedReply = 'Review the output.'
+  fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: resumedReply } })
+  await until('the resumed reply is streaming', () => fx.n.last('session.delta')?.text === resumedReply)
+  assert.ok(fx.n.last('session.live')?.live, 'the settled live tracker must resume with the prompt')
+
+  const second = 'Summarize it too.'
+  assert.deepEqual(await sendSteer(second), { ok: true })
+  await until('second steer reached the same ACP worker', () => prompts().length === 3)
+  assert.equal(fx.row()?.queued, undefined)
+  assert.equal(fx.calls().filter((call) => call.method === 'session/cancel').length, 0)
+  assert.deepEqual(prompts().map((call) => call.params.prompt[0].text), [request, first, second])
+
+  steps.push(
+    { ...steps[0], step_index: 4, content: first },
+    { ...steps[3], step_index: 5, content: resumedReply },
+    { ...steps[0], step_index: 6, content: second },
+    { ...steps[3], step_index: 7, content: 'The output is clear.' },
+  )
+  exportSteps()
+  fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The output is clear.' } })
+  fx.pushUpdate({ end: true })
+  await until('the new reply settles', () => fx.runtime.idle() && readFileSync(marker, 'utf8').trim() && readFileSync(marker, 'utf8') !== firstSettlement)
+})
+
+test('publishes foreground completion after repeated background task wakes and accepts a relay', async (t) => {
+  const fx = await startFixture(t, {}, { bgWaitGraceMs: 0, exportPollMs: 20 })
+  const opts = { model: 'test-model', effort: 'high', assistant: true }
+  const request = 'Run the checks.'
+  await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: request, ...opts })
+  const prompts = () => fx.calls().filter((call) => call.method === 'session/prompt')
+  await until('the prompt reached ACP', () => prompts().length === 1)
+  const brain = join(fx.agyDir, 'brain', SESSION)
+  const marker = join(brain, '.persona-turn-completion')
+  const steps = []
+  const step = (type, fields = {}) => steps.push({
+    step_index: steps.length, type, status: 'DONE', created_at: new Date().toISOString(), ...fields,
+  })
+  const exportSteps = () => {
+    const content = steps.map((s) => JSON.stringify(s)).join('\n') + '\n'
+    for (const file of ['transcript.jsonl', 'transcript_full.jsonl']) {
+      writeFileSync(join(brain, '.system_generated', 'logs', file), content)
+    }
+  }
+  const startShell = (description) => {
+    const id = `${SESSION}/task-${steps.length + 1}`
+    const at = new Date().toISOString()
+    step('PLANNER_RESPONSE', { tool_calls: [{ name: 'run_command', args: { CommandLine: 'example-check' } }] })
+    step('GENERIC', {
+      status: 'RUNNING', created_at: at,
+      content: `Created At: ${at}\nTool is running as a background task with task id: ${id}\nTask Description: ${description}`,
+    })
+    return id
+  }
+  const finishShell = (id) => {
+    const at = new Date().toISOString()
+    step('SYSTEM_MESSAGE', { created_at: at,
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${at} sender=${id} priority=MESSAGE_PRIORITY_HIGH content=Task id "${id}" finished with result: OK\n</SYSTEM_MESSAGE>`,
+    })
+    exportSteps()
+  }
+  const reply = (content) => {
+    step('PLANNER_RESPONSE', { content })
+    exportSteps()
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: content } })
+  }
+  const running = () => fx.row()?.background?.map(({ id }) => id) ?? []
+  const ended = () => fx.row()?.background_ended?.map(({ id }) => id) ?? []
+
+  step('USER_INPUT', { content: request, source: 'USER_EXPLICIT' })
+  const long = startShell('Keep the watcher running')
+  const first = startShell('Check the first report')
+  reply('The checks have started.')
+  await until('the first reply was recorded', () => readFileSync(marker, 'utf8').trim())
+  await until('the first foreground reply releases Working', () => fx.row()?.status === 'done', 2500)
+  assert.deepEqual(running(), [long, first])
+  const worker = fx.row().agy_acp_pid
+  assert.ok(Number.isInteger(worker) && worker > 0)
+
+  finishShell(first)
+  await until('the first report is visible', () => ended().includes(first))
+  assert.equal(fx.row()?.status, 'done')
+  fx.pushUpdate({ sessionUpdate: 'agent_thought_chunk', content: { text: 'Reviewing the first report.' } })
+  await until('model work wakes the foreground', () => fx.row()?.status === 'working')
+  const second = startShell('Check the second report')
+  reply('The first report is ready.')
+  await until('the second foreground reply settles', () => fx.row()?.status === 'done' && running().includes(second))
+  assert.deepEqual(running(), [long, second])
+  assert.deepEqual(ended(), [first])
+
+  finishShell(second)
+  await until('the second report is visible', () => ended().includes(second))
+  assert.equal(fx.row()?.status, 'done')
+  fx.pushUpdate({ sessionUpdate: 'agent_thought_chunk', content: { text: 'Reviewing the second report.' } })
+  await until('model work wakes the foreground again', () => fx.row()?.status === 'working')
+  reply('Both reports are ready.')
+  await until('the final foreground reply settles', () => fx.row()?.status === 'done')
+  assert.deepEqual(running(), [long])
+  assert.deepEqual(ended(), [first, second])
+  assert.equal(fx.row().agy_acp_pid, worker)
+  assert.equal(fx.runtime.idle(), false, 'the ACP request still owns the background command')
+
+  const relay = 'Please summarize both reports.'
+  assert.deepEqual(await fx.n.peer.call('session.send', {
+    session_id: fx.pid, text: relay, client_msg_id: 'relay-example', ...opts,
+  }), { ok: true })
+  await until('the relay reaches the same ACP as the first prompt', () => prompts().length === 2)
+  const queued = ['Compare the reports.', 'List any follow-up actions.']
+  for (const text of queued) {
+    assert.deepEqual(await fx.n.peer.call('session.send', {
+      session_id: fx.pid, text, ...opts,
+    }), { ok: true, queued: true })
+  }
+  await until('both messages are queued', () => fx.row()?.queued?.length === 2)
+  step('USER_INPUT', { content: relay, source: 'USER_EXPLICIT' })
+  reply('Here is a summary.')
+  await until('the first queued message reaches ACP', () => prompts().length === 3)
+  assert.deepEqual(prompts().map((call) => call.params.prompt[0].text), [request, relay, queued[0]])
+  await until('the second queued message stays queued', () => fx.row()?.queued?.length === 1)
+  assert.deepEqual(fx.row().queued, [queued[1]])
+  step('USER_INPUT', { content: queued[0], source: 'USER_EXPLICIT' })
+  reply('Here is the comparison.')
+  await until('the second queued message reaches ACP after the comparison', () => prompts().length === 4)
+  assert.deepEqual(prompts().map((call) => call.params.prompt[0].text), [request, relay, ...queued])
+  assert.equal(fx.calls().some((call) => call.method === 'session/cancel'), false)
 })
 
 test('queues steer: true instead of steering mid-turn when model, mode, effort, or orchestrator changes', async (t) => {
@@ -769,25 +1500,29 @@ test('steered mid-turn USER_INPUT persists .persona-steered-inputs before brain 
   assert.deepEqual(steerRes, { ok: true })
   await until('steered prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
 
-  const liveItems = (await fx.n.peer.call('session.items', { session_id: fx.pid })).items ?? []
-  const liveUsers = liveItems.filter((it) => it.role === 'user')
-  assert.deepEqual(liveUsers.map((u) => [u.text, u.queued === true]), [
-    ['First turn', false],
-    ['Steered mid-turn', true],
-  ])
-
   const steerFile = join(fx.agyDir, 'brain', SESSION, '.persona-steered-inputs')
   assert.equal(existsSync(steerFile), true, 'steered input must persist even before agy creates brain/<rawId>')
 
   // Export persisted steps without step.steered or client_msg_id to exercise .persona-steered-inputs on settle and cold restart.
   const at = '2026-12-05T14:00:00Z'
   mkdirSync(join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs'), { recursive: true })
-  writeFileSync(join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl'), [
+  const steps = [
     { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'First turn' },
     { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'Before steer.' },
     { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Steered mid-turn' },
-    { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'After steer.' },
-  ].map((s) => JSON.stringify(s)).join('\n') + '\n')
+  ]
+  const transcript = join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl')
+  writeFileSync(transcript, steps.map((s) => JSON.stringify(s)).join('\n') + '\n')
+  const liveUsers = await until('the confirmed steer appears in the live transcript', async () => {
+    const { items } = await fx.n.peer.call('session.items', { session_id: fx.pid })
+    const users = items.filter((it) => it.role === 'user')
+    return users.length === 2 && users
+  }, SLOW)
+  assert.deepEqual(liveUsers.map((u) => [u.text, u.queued === true]), [
+    ['First turn', false],
+    ['Steered mid-turn', true],
+  ])
+  appendJsonLine(transcript, { ...steps[1], step_index: 3, content: 'After steer.' })
   const db = new DatabaseSync(join(fx.agyDir, 'conversation_summaries.db'))
   t.after(() => db.close())
   db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
@@ -953,6 +1688,14 @@ test('session.queue.send_now steers head queued item without cancelling active t
     return Array.isArray(q) && q.length === 1 && q[0] === 'Queued second'
   }, SLOW)
 
+  const at = '2026-12-05T14:10:00Z'
+  const transcript = join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl')
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Turn 1' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'Working...' },
+    { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Queued first' },
+  ]
+  writeFileSync(transcript, steps.map((step) => JSON.stringify(step)).join('\n') + '\n')
   await until('steered head item marked queued in live session.items', async () => {
     const items = (await fx.n.peer.call('session.items', { session_id: fx.pid })).items ?? []
     return items.some((it) => it.client_msg_id === 'cmsg-q1' && it.queued === true)
@@ -961,11 +1704,8 @@ test('session.queue.send_now steers head queued item without cancelling active t
   fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'After q1' } })
   fx.pushUpdate({ end: true })
   await until('remaining queued second auto-starts turn 2', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 3, SLOW)
-  const at = '2026-12-05T14:10:00Z'
-  writeFileSync(join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl'), [
-    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Turn 1' },
-    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'Working...' },
-    { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Queued first' },
+  writeFileSync(transcript, [
+    ...steps,
     { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'After q1' },
     { step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Queued second' },
     { step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'After q2' },
@@ -1485,7 +2225,8 @@ test('hardens steer drain bounds, microtask ordering, non-assistant channel swit
 
     // Crash during proxy.check() on steer must NOT respawn an unconfigured ACP worker.
     await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'turn 2 before crash', assistant: true, client_msg_id: 'cmsg-px-2' })
-    await until('turn 2 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
+    await until('turn 2 is working and its prompt reached ACP', () =>
+      fx.row()?.status === 'working' && fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
     const initsBeforeCrash = fx.calls().filter((c) => c.method === 'initialize').length
 
     proxyEntered = new Promise((r) => { proxyEnteredResolve = r })
@@ -1557,6 +2298,138 @@ test('hardens steer drain bounds, microtask ordering, non-assistant channel swit
     fx.pushUpdate({ sessionId: SESSION, sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done 2' } })
     fx.pushUpdate({ sessionId: SESSION, end: true })
     await until('checkCredentials send_now settles', () => fx.row()?.status !== 'working', SLOW)
+  })
+})
+
+test('mid-turn session.modes keeps active turn steer options in sync', async (t) => {
+  await t.test('mid-turn session.modes permission_mode updates steer matching in both directions', async (st) => {
+    const fx = await startFixture(st)
+    await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: 'Turn 1 default', assistant: true })
+    await until('turn 1 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
+
+    await fx.n.peer.call('session.modes', { session_id: fx.pid, permission_mode: 'plan', assistant: true })
+    assert.equal((await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'Matches updated plan mode', mode: 'plan', assistant: true })).queued, true)
+    await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+
+    await until('plan-mode prompt steered without cancelling', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Matches updated plan mode')), SLOW)
+    assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0, 'send_now matching updated plan mode must steer without session/cancel')
+
+    // A queued prompt requesting the old default mode must NOT steer into the plan-mode turn.
+    assert.equal((await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'Needs old default mode', mode: 'default', assistant: true })).queued, true)
+    await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+    await until('stale default-mode prompt triggers session/cancel', () => fx.calls().filter((c) => c.method === 'session/cancel').length === 1, SLOW)
+    await until('default-mode turn starts after cancel', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Needs old default mode')), SLOW)
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+    fx.pushUpdate({ end: true })
+    await until('turn settles', () => fx.row()?.status !== 'working', SLOW)
+  })
+
+  await t.test('mid-turn session.modes effort updates steer matching in both directions', async (st) => {
+    const fx = await startFixture(st)
+    await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: 'Turn 1 medium', effort: 'medium', assistant: true })
+    await until('turn 1 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
+
+    await fx.n.peer.call('session.modes', { session_id: fx.pid, effort: 'high', assistant: true })
+    const steerRes = await fx.n.peer.call('session.send', {
+      session_id: fx.pid,
+      text: 'Steer with updated high effort',
+      effort: 'high',
+      steer: true,
+      assistant: true,
+    })
+    assert.equal(steerRes.queued, undefined, 'steer matching updated high effort must not queue')
+    await until('high-effort steer reached ACP', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Steer with updated high effort')), SLOW)
+    assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0)
+
+    // A queued prompt requesting old medium effort must cancel instead of steering into high effort.
+    assert.equal((await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'Needs old medium effort', effort: 'medium', assistant: true })).queued, true)
+    await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+    await until('stale medium-effort prompt triggers session/cancel', () => fx.calls().filter((c) => c.method === 'session/cancel').length === 1, SLOW)
+    await until('medium-effort turn starts after cancel', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Needs old medium effort')), SLOW)
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+    fx.pushUpdate({ end: true })
+    await until('turn settles', () => fx.row()?.status !== 'working', SLOW)
+  })
+
+  await t.test('mid-turn permission_mode change preserves activeEffort after a stale config_option_update', async (st) => {
+    const fx = await startFixture(st)
+    await fx.n.peer.call('session.start', {
+      cwd: fx.dir,
+      prompt: 'Turn 1 explicit high effort',
+      effort: 'high',
+      permission_mode: 'default',
+      assistant: true,
+    })
+    await until('turn 1 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
+
+    // Stale ACP config_option_update reverts stored thought_level to medium while the turn stays on high.
+    fx.pushUpdate({ sessionUpdate: 'config_option_update', configOptions: [{ id: 'thought_level', currentValue: 'medium' }] })
+    fx.pushUpdate({ sessionUpdate: 'session_info_update', title: 'stale-effort-echo' })
+    await until('stale update processed', () => fx.row()?.title === 'stale-effort-echo', SLOW)
+
+    await fx.n.peer.call('session.modes', { session_id: fx.pid, permission_mode: 'plan', assistant: true })
+    const steerRes = await fx.n.peer.call('session.send', {
+      session_id: fx.pid,
+      text: 'Steer with updated plan mode and original high effort',
+      mode: 'plan',
+      effort: 'high',
+      steer: true,
+      assistant: true,
+    })
+    assert.equal(steerRes.queued, undefined, 'permission_mode update must sync activeMode without overwriting activeEffort with stale stored value')
+    await until('steered prompt reached ACP', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Steer with updated plan mode and original high effort')), SLOW)
+    assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0)
+
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+    fx.pushUpdate({ end: true })
+    await until('turn settles', () => fx.row()?.status !== 'working', SLOW)
+  })
+
+  await t.test('mid-turn session.modes orchestrator updates steer matching in both directions', async (st) => {
+    const fx = await startFixture(st)
+    await fx.n.peer.call('session.start', {
+      cwd: fx.dir,
+      prompt: 'Turn 1 orchestrator',
+      orchestrator: { planner: 'test-model', executor: 'test-model' },
+      assistant: true,
+    })
+    await until('turn 1 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
+
+    await fx.n.peer.call('session.modes', {
+      session_id: fx.pid,
+      orchestrator: { planner: 'other-model' },
+      assistant: true,
+    })
+    const steerRes = await fx.n.peer.call('session.send', {
+      session_id: fx.pid,
+      text: 'Steer matching updated orchestrator',
+      orchestrator: { planner: 'other-model', executor: 'test-model' },
+      steer: true,
+      assistant: true,
+    })
+    assert.equal(steerRes.queued, undefined, 'steer matching merged orchestrator update must not queue')
+    await until('updated orchestrator steer reached ACP', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Steer matching updated orchestrator')), SLOW)
+    assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0)
+
+    assert.equal((await fx.n.peer.call('session.send', {
+      session_id: fx.pid,
+      text: 'Needs old orchestrator planner',
+      orchestrator: { planner: 'test-model', executor: 'test-model' },
+      assistant: true,
+    })).queued, true)
+    await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+    await until('stale orchestrator triggers session/cancel', () => fx.calls().filter((c) => c.method === 'session/cancel').length === 1, SLOW)
+    await until('old orchestrator turn starts after cancel', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Needs old orchestrator planner')), SLOW)
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+    fx.pushUpdate({ end: true })
+    await until('turn settles', () => fx.row()?.status !== 'working', SLOW)
   })
 })
 

@@ -121,6 +121,13 @@ struct SessionOverviewSheet: View {
                     ConversationTopicsSection(key: key, onCloseOverview: { closeOverview() })
                 }
 
+                if let liveSession, liveSession.isArchivedAgent {
+                    Section {
+                        row(Theme.Icon.archive, String(localized: "Archive source"), liveSession.archiveSourceLabel, valueLines: nil)
+                            .accessibilityIdentifier("session-archive-source")
+                    }
+                }
+
                 // 1. Environment (runtime, location, grants/history, copy actions)
                 environmentSections
 
@@ -144,6 +151,9 @@ struct SessionOverviewSheet: View {
             .onChange(of: focusSection) { _, _ in scrollIfFocused(proxy) }
             .onChange(of: subagentsSnapshot.totalCount) { _, _ in
                 if focusSection == .subagents { scrollIfFocused(proxy) }
+            }
+            .onChange(of: liveSession?.background?.count ?? 0) { _, _ in
+                if focusSection == .background { scrollIfFocused(proxy) }
             }
         }
         .task(id: key) {
@@ -180,9 +190,16 @@ struct SessionOverviewSheet: View {
         if let onDismiss { onDismiss() } else { dismiss() }
     }
 
+    /// To the section asked for. As the sheet appears its list has not laid out its later sections yet, and a scroll to
+    /// the last one (Background tasks, from a completion notice's View or the header's activity chips) went nowhere: it
+    /// scrolls once now and once more after a moment.
     private func scrollIfFocused(_ proxy: ScrollViewProxy) {
         guard let focusSection else { return }
         Task { @MainActor in
+            withAnimation(Theme.Motion.standard) {
+                proxy.scrollTo(focusSection, anchor: .top)
+            }
+            try? await Task.sleep(for: .milliseconds(350))
             withAnimation(Theme.Motion.standard) {
                 proxy.scrollTo(focusSection, anchor: .top)
             }
@@ -427,7 +444,7 @@ struct SessionOverviewSheet: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: Theme.Space.xs)
-                ThemedIcon(endedExpanded ? Theme.Icon.collapse : Theme.Icon.expand)
+                DisclosureChevron(open: endedExpanded)
                     .font(Theme.Font.labelStrong)
                     .foregroundStyle(.tertiary)
             }
@@ -552,11 +569,11 @@ struct SessionOverviewSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func row(_ symbol: String, _ label: String, _ value: String?, mono: Bool = false) -> some View {
+    private func row(_ symbol: String, _ label: String, _ value: String?, mono: Bool = false, valueLines: Int? = 2) -> some View {
         LabeledContent {
             Text(value.flatMap { $0.isEmpty ? nil : $0 } ?? "—")
                 .font(mono ? Theme.Font.code : Theme.Font.secondary)
-                .lineLimit(2)
+                .lineLimit(valueLines)
                 .truncationMode(.middle)
                 .multilineTextAlignment(.trailing)
                 .textSelection(.enabled)

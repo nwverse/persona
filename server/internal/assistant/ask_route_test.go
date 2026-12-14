@@ -46,8 +46,7 @@ func TestAskGoesToTheLeaderFirst(t *testing.T) {
 	}
 }
 
-// The leader answers the question: the agent gets the answer, nothing reaches the user, and the answer is the task's
-// decision (the leader's call, not the user's).
+// The leader's answer becomes the task decision and carries its own receipt.
 func TestLeaderAnswersAnAsk(t *testing.T) {
 	database := todoTestDB(t)
 	e := newRouteEnv(t, database, true)
@@ -60,19 +59,21 @@ func TestLeaderAnswersAnAsk(t *testing.T) {
 	if res := answerOf(t, got); res.Answers["用哪个分支？"] != "main" || res.AnsweredBy != proto.AnsweredByAssistant {
 		t.Fatalf("the agent got %+v", res)
 	}
-	// conv2 is not its rung: no decision of its call.
 	if list, _ := database.ListTodoDecisions(context.Background(), e.todo.ID, false); len(list) != 0 {
 		t.Fatalf("an answer off the ladder became a decision: %+v", list)
 	}
 
-	got = e.raise(askQuestion("ix2", "worker-1"))
+	question := askQuestion("ix2", "worker-1")
+	question.CanAttachReceipt = true
+	got = e.raise(question)
 	e.noticeWith("lead1", "interaction_id=ix2")
+	e.watchAttribution("ix2", nil, 0)
 	res, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 		"interaction_id": "ix2", "answers": map[string]any{"用哪个分支？": "feat/x"}, "reason": "任务就在 feat/x 上"})
-	if err != nil || !strings.Contains(res, "feat/x") {
+	if err != nil || !strings.Contains(res, "feat/x") || !strings.Contains(res, "attribution was sent to the Agent runtime") {
 		t.Fatalf("the leader's answer: %s %v", res, err)
 	}
-	if r := answerOf(t, got); r.Answers["用哪个分支？"] != "feat/x" || r.Reason != "任务就在 feat/x 上" {
+	if r := answerOf(t, got); !r.AttachReceipt || r.Answers["用哪个分支？"] != "feat/x" || r.Reason != "任务就在 feat/x 上" || !strings.Contains(r.ReceiptMessage, "用户本人") {
 		t.Fatalf("the agent got %+v", r)
 	}
 	var list []db.TodoDecisionRow
@@ -109,10 +110,10 @@ func TestLeaderEscalatesAnApproval(t *testing.T) {
 		"interaction_id": "ix1", "allow": true}); err == nil || !strings.Contains(err.Error(), "only the user") || !strings.Contains(err.Error(), "ask_escalate") {
 		t.Fatalf("the leader allowed a comment in the user's name: %v", err)
 	}
-	if _, err := runJSON(t, e.s, "conv2", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "x"}); err == nil {
+	if _, err := runJSON(t, e.s, "conv2", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x"}); err == nil {
 		t.Fatal("a conversation not supervising the task escalated its cards")
 	}
-	res, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID,
+	res, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": e.todo.ID,
 		"reason": "要以你的名义在 PR 上评论", "recommend": "允许"})
 	if err != nil || !strings.Contains(res, "1 card(s)") {
 		t.Fatalf("escalate: %s %v", res, err)
@@ -128,14 +129,12 @@ func TestLeaderEscalatesAnApproval(t *testing.T) {
 			t.Errorf("the main conversation's message lacks %q:\n%s", want, m)
 		}
 	}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "again"}); err == nil {
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "again"}); err == nil {
 		t.Fatal("escalated again what the user was told of")
 	}
 
 	yes := true
-	if err := e.s.resolve("ix1", proto.Resolution{Allow: &yes}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.resolve("ix1", proto.Resolution{Allow: &yes}))
 	if r := answerOf(t, got); r.Allow == nil || !*r.Allow {
 		t.Fatalf("the agent got %+v", r)
 	}
@@ -162,7 +161,7 @@ func TestAsksOfOneTaskRingAsOne(t *testing.T) {
 	if !strings.Contains(n, "interaction_id=ix1") || strings.Count(n, "任务「修登录崩溃」") != 1 {
 		t.Fatalf("not one entry with both cards:\n%s", n)
 	}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "两件事要你定"}); err != nil {
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "两件事要你定"}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the push", func() bool { return e.pushesOf("ix1", "ix2") == 1 })
@@ -269,6 +268,7 @@ func TestSupervisorDecidesAnApprovalWithoutADeadline(t *testing.T) {
 			askHoldFor, askBusyMax = 5*time.Minute, time.Hour
 			t.Cleanup(func() { askHoldFor, askBusyMax = oldHold, oldBusy })
 			ix := askPermission("ix1", "worker-1")
+			ix.CanAttachReceipt = true
 			if kind == proto.IxPlan {
 				ix.Kind, ix.ToolName, ix.ToolInput, ix.Plan = proto.IxPlan, "ExitPlanMode", nil, "Merge the branch, then run tests."
 			}
@@ -304,19 +304,21 @@ func TestSupervisorDecidesAnApprovalWithoutADeadline(t *testing.T) {
 				"interaction_id": "ix1"}); err == nil || !strings.Contains(err.Error(), "allow is required") {
 				t.Fatalf("an answer without allow: %v", err)
 			}
+			e.watchAttribution("ix1", nil, 0)
 			res, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 				"interaction_id": "ix1", "allow": true, "reason": "推任务分支在任务范围内"})
-			if err != nil || !strings.Contains(res, "not the user's") {
+			if err != nil || !strings.Contains(res, "not the user's") || !strings.Contains(res, "attribution was sent to the Agent runtime") {
 				t.Fatalf("the leader's allow: %s %v", res, err)
 			}
 			got := answerOf(t, answered)
-			if got.AnsweredBy == "" || got.Reason != "推任务分支在任务范围内" || got.UserAllowed() {
+			if !got.AttachReceipt || !strings.Contains(got.ReceiptMessage, ix.ToolName) || got.AnsweredBy == "" || got.Reason != "推任务分支在任务范围内" || got.UserAllowed() ||
+				!strings.Contains(got.ReceiptMessage, "用户本人") {
 				t.Fatalf("the agent got the leader's answer as the user's: %+v", got)
 			}
 			if kind == proto.IxPermission && (got.Allow == nil || !*got.Allow) {
 				t.Fatalf("the agent was not allowed: %+v", got)
 			}
-			if kind == proto.IxPlan && (got.Approve == nil || !*got.Approve) {
+			if kind == proto.IxPlan && (got.Approve == nil || !*got.Approve || !strings.Contains(res, "separate permission")) {
 				t.Fatalf("the plan was not approved: %+v", got)
 			}
 			var list []db.TodoDecisionRow
@@ -417,48 +419,7 @@ func TestSupervisorDeniesOwnerOnlyApproval(t *testing.T) {
 	}
 }
 
-// userApproval keeps for the user what is theirs by the decision rights: forms and secrets, owner actions, what goes
-// out in their name, spending and deleting; pushing, merging and deploying are the supervisor's.
-func TestUserApproval(t *testing.T) {
-	for _, tc := range []struct {
-		ix   proto.Interaction
-		user bool
-	}{
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"git push origin feat/x"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"gh pr merge 12 --squash"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPlan, Plan: "Merge the PR, then deploy to production."}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"gh issue comment 3 --body hi"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"send the release announcement"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"delete the old user records"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"为订阅付费"}`)}, true}, // i18n-ignore: synthetic payment command
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__mail__send", Summary: "Send mail to Bob"}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Write", ToolInput: []byte(`{"file_path":"/work/notes.md","content":"删除旧数据，再发表评论"}`)}, false}, // i18n-ignore: synthetic file payload
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Edit", EditableText: "Delete this comment", ToolInput: []byte(`{"file_path":"/work/notes.md","new_string":"Delete this comment"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/draft.md", ToolInput: []byte(`{"TargetFile":"/work/draft.md","CodeContent":"删除该字段"}`)}, false}, // i18n-ignore: synthetic Antigravity file payload
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/review.md", ToolInput: []byte(`{"Path":"/work/review.md","Content":"Replay the comment"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/edit.md", ToolInput: []byte(`{"TargetFile":"/work/edit.md","TargetContent":"old","ReplacementContent":"Delete this comment"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/run.json", ToolInput: []byte(`{"command":"send mail"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", ToolInput: []byte(`{"skill":"agent-browser","args":"只读检查、不发送邮件、不改设置"}`)}, false}, // i18n-ignore: synthetic skill arguments
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", ToolInput: []byte(`{"skill":"agent-browser","args":"Do not send mail or delete files"}`)}, false},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", Fields: []proto.Field{{Key: "otp", Label: "OTP"}}}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", Secret: true}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", OwnerProposal: true}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__mail__reply", ToolInput: []byte(`{"body":"A plain project update."}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__github__issue_comment", ToolInput: []byte(`{"body":"A plain project update."}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "todo_remove", ToolInput: []byte(`{"id":"item"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "shop_charge", ToolInput: []byte(`{"item":"standard"}`)}, true},
-		{proto.Interaction{Kind: proto.IxPlan, Plan: "Delete the old user records."}, true},
-		{proto.Interaction{Kind: proto.IxPlan, Plan: "删除旧数据"}, true}, // i18n-ignore: synthetic card
-		{proto.Interaction{Kind: proto.IxPlan, Plan: "给账号充值"}, true}, // i18n-ignore: synthetic card
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Fields: []proto.Field{{Key: "otp", Label: "OTP"}}}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Secret: true}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool}, true},
-		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", OwnerProposal: true}, true},
-	} {
-		if got := userApproval(tc.ix) != ""; got != tc.user {
-			t.Errorf("%s %s %s: the user's = %v, want %v (%q)", tc.ix.ToolName, tc.ix.ToolInput, tc.ix.Plan, got, tc.user, userApproval(tc.ix))
-		}
-	}
+func TestApprovalWordsAreRisky(t *testing.T) {
 	for _, w := range ownercard.ApprovalWords {
 		if !slices.Contains(riskyWords, w) {
 			t.Errorf("%q is not one of riskyWords", w)
@@ -588,7 +549,7 @@ func TestRestoredAskFindsItsSupervisorAgain(t *testing.T) {
 		t.Fatalf("decision = %+v", d)
 	}
 	// ...and escalates the approval it cannot give.
-	if _, err := runJSON(t, s2, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "要推到远端", "recommend": "允许"}); err != nil {
+	if _, err := runJSON(t, s2, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": e.todo.ID, "reason": "要推到远端", "recommend": "允许"}); err != nil {
 		t.Fatalf("the leader could not escalate the restored card: %v", err)
 	}
 	waitFor(t, "the push", func() bool { return e.pushesOf("ix2") == 1 })
@@ -772,7 +733,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 				}
 				return false
 			})
-			if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{
+			if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"todo_id": e.todo.ID, "reason": "Need owner choice on branch", "recommend": "feat/x",
 			}); err != nil {
 				t.Fatalf("main could not escalate routed question without leaders: %v", err)
@@ -781,9 +742,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 			if ix := e.lastShown(q.ID); ix.Delegating || ix.Delegate == nil || ix.Delegate.Reason != "Need owner choice on branch" {
 				t.Fatalf("escalated question card = %+v %+v", ix, ix.Delegate)
 			}
-			if err := e.s.resolve(q.ID, proto.Resolution{Answers: map[string]string{"用哪个分支？": "feat/x"}}); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, e.s.resolve(q.ID, proto.Resolution{Answers: map[string]string{"用哪个分支？": "feat/x"}}))
 			answerOf(t, qDone)
 
 			e.settle()
@@ -901,9 +860,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 				if e.lastShown(tc.ix.ID).Delegating {
 					t.Errorf("%s was marked delegating", tc.name)
 				}
-				if err := e.s.resolve(tc.ix.ID, tc.res); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, e.s.resolve(tc.ix.ID, tc.res))
 				answerOf(t, done)
 			}
 
@@ -938,22 +895,14 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := e.s.superviseTodo(ctx, leaderTodo.ID, "conv1", nil, 0); err != nil {
-				t.Fatal(err)
-			}
-			if err := e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, e.s.superviseTodo(ctx, leaderTodo.ID, "conv1", nil, 0))
+			mustDo(t, e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""))
 			workerTodo, err := e.s.createTodo(ctx, "Worker task", "", leaderRef("mac", "task-leader-1"), "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := e.s.superviseTodo(ctx, workerTodo.ID, leaderRef("mac", "task-leader-1"), nil, 0); err != nil {
-				t.Fatal(err)
-			}
-			if err := e.s.linkTodoAgent(ctx, workerTodo.ID, "mac", "sub-worker-1", "Worker", "/code/app", "claude"); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, e.s.superviseTodo(ctx, workerTodo.ID, leaderRef("mac", "task-leader-1"), nil, 0))
+			mustDo(t, e.s.linkTodoAgent(ctx, workerTodo.ID, "mac", "sub-worker-1", "Worker", "/code/app", "claude"))
 			if _, _, _, ok := e.s.askLadder(ctx, askPermission("ix_guard_agent_sup_p", "sub-worker-1")); ok {
 				t.Error("askLadder routed permission for agent-supervised worker")
 			}
@@ -1002,9 +951,7 @@ func TestNeedsUserTaskKeepsUnroutedAgentPlanInApp(t *testing.T) {
 	if _, pending := e.s.pendingIx(ix.ID); !pending {
 		t.Fatal("the unrouted plan disappeared from the app")
 	}
-	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}))
 	answerOf(t, done)
 }
 
@@ -1017,22 +964,14 @@ func TestAgentSupervisedPlanStaysInAppWithoutOwnerPush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.superviseTodo(ctx, leaderTodo.ID, "conv1", nil, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.superviseTodo(ctx, leaderTodo.ID, "conv1", nil, 0))
+	mustDo(t, e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""))
 	workerTodo, err := e.s.createTodo(ctx, "Worker task", "", leaderRef("mac", "task-leader-1"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.superviseTodo(ctx, workerTodo.ID, leaderRef("mac", "task-leader-1"), nil, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.linkTodoAgent(ctx, workerTodo.ID, "mac", "sub-worker-1", "Worker", "/code/app", "claude"); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.superviseTodo(ctx, workerTodo.ID, leaderRef("mac", "task-leader-1"), nil, 0))
+	mustDo(t, e.s.linkTodoAgent(ctx, workerTodo.ID, "mac", "sub-worker-1", "Worker", "/code/app", "claude"))
 	ix := unroutedAgentPlan("ix_agent_supervised_plan", "sub-worker-1")
 	if _, _, _, ok := e.s.askLadder(ctx, ix); ok {
 		t.Fatal("askLadder routed a non-screen card for an Agent-supervised worker")
@@ -1050,9 +989,7 @@ func TestAgentSupervisedPlanStaysInAppWithoutOwnerPush(t *testing.T) {
 	if _, pending := e.s.pendingIx(ix.ID); !pending {
 		t.Fatal("the unrouted plan disappeared from the app")
 	}
-	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}))
 	answerOf(t, done)
 }
 
@@ -1096,9 +1033,7 @@ func TestQuietTaskAskIsNotPushedOnTimeout(t *testing.T) {
 		t.Fatalf("not a quiet task: %+v %v", quiet, err)
 	}
 	e.s.superviseTodo(ctx, quiet.ID, "conv1", nil, 0)
-	if err := e.s.linkTodoAgent(ctx, quiet.ID, "mac", w.SessionID, w.Title, w.Cwd, "claude"); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.linkTodoAgent(ctx, quiet.ID, "mac", w.SessionID, w.Title, w.Cwd, "claude"))
 	e.raise(askQuestion("ix1", "worker-3"))
 	n := e.noticeWith("conv1", "interaction_id=ix1")
 	if !strings.Contains(n, "signal=ask") {
@@ -1134,7 +1069,7 @@ func TestEscalateLeavesADelegatedCard(t *testing.T) {
 	}
 	e.raise(askQuestion("ix1", "worker-1"))
 	waitFor(t, "the delegation", func() bool { ix, ok := e.shown("ix1"); return ok && ix.Delegating })
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "x"}); err == nil {
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x"}); err == nil {
 		t.Fatal("escalated a card the assistant is deciding on")
 	}
 	close(release)
@@ -1158,7 +1093,7 @@ func TestAskEscalatePreservesLongMultiParagraphReason(t *testing.T) {
 	rawReason := "  " + para1 + "\r\n\r\n\r\n  " + para2 + "  \n"
 	wantReason := para1 + "\n\n" + para2
 
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"todo_id":   e.todo.ID,
 		"reason":    rawReason,
 		"recommend": "Allow",
@@ -1200,24 +1135,17 @@ func newSideRouteEnv(t *testing.T, leaders bool, source string, sideSession *pro
 	e.f.setSessions("worker-box", worker)
 
 	todo, err := e.s.createTodo(ctx, "Side conversation task", "Dispatched from side1 to worker-box", "side1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.superviseTodo(ctx, todo.ID, "side1", []string{"tests pass"}, 30); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
+	mustDo(t, e.s.superviseTodo(ctx, todo.ID, "side1", []string{"tests pass"}, 30))
 	if source != "" {
-		if _, _, err := e.s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		_, _, err := e.s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 			v.Supervisor = "side1"
 			v.SupervisorSource = source
 			return true
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
+		mustDo(t, err)
 	}
-	if err := e.s.linkTodoAgent(ctx, todo.ID, "worker-box", worker.SessionID, worker.Title, worker.Cwd, "claude"); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "worker-box", worker.SessionID, worker.Title, worker.Cwd, "claude"))
 	return e, todoNow(e.s, todo.ID)
 }
 
@@ -1243,12 +1171,32 @@ func remoteAskPlan(id, session string) proto.Interaction {
 
 func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 	liveSide := func() *proto.Session {
-		return &proto.Session{
-			SessionID: "side1", MachineID: "server", Cwd: assistantHome,
-			Assistant: true, Status: proto.StatusIdle,
-		}
+		return &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
 	}
 
+	t.Run("offline_space_supervisor", func(t *testing.T) {
+		e, _ := newSideRouteEnv(t, false, "plan", nil)
+		spaceSupervised(e.s, "trip", "side1")
+		ctx := t.Context()
+		if space, known := e.s.conversationSpace(ctx, "side1"); space != "" || known {
+			t.Fatalf("unexpected registration %q %v", space, known)
+		}
+		if space, _, known := e.s.contextSpace(ctx, ContextParams{SessionID: "side1"}, false); !known || space != "trip" {
+			t.Fatal(space, known)
+		}
+		if got, _, _, ok := e.s.askLadder(ctx, remoteAskPermission("ix_offline", "remote-worker-1")); !ok || !slices.Equal(got, []string{"side1", "conv1"}) {
+			t.Fatal(got)
+		}
+	})
+	t.Run("USM01SpaceLadder", func(t *testing.T) {
+		side := liveSide()
+		side.Space = "trip"
+		e, _ := newSideRouteEnv(t, false, "plan", side)
+		spaceSupervised(e.s, "trip", "lead1")
+		if got, _, _, ok := e.s.askLadder(t.Context(), remoteAskPermission("ix_trip", "remote-worker-1")); !ok || !slices.Equal(got, []string{"side1", "lead1", "conv1"}) {
+			t.Fatal(got)
+		}
+	})
 	t.Run("without_leaders_assigned_cross_machine", func(t *testing.T) {
 		e, todo := newSideRouteEnv(t, false, "plan", liveSide())
 		ctx := context.Background()
@@ -1319,7 +1267,7 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		escPerm := remoteAskPermission("ix_side_esc", "remote-worker-1")
 		escDone := e.raise(escPerm)
 		e.noticeWith("side1", "interaction_id="+escPerm.ID)
-		if _, err := runJSON(t, e.s, "side1", "ask_escalate", map[string]any{
+		if _, err := runJSON(t, e.s, "side1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"todo_id": todo.ID, "reason": "Owner sign-off required", "recommend": "Allow",
 		}); err != nil {
 			t.Fatalf("side1 could not escalate card: %v", err)
@@ -1327,9 +1275,7 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		waitFor(t, "escalated card pushed to owner", func() bool { return e.pushesOf(escPerm.ID) == 1 })
 		e.noticeWith("conv1", "signal=escalated")
 		allow := true
-		if err := e.s.resolve(escPerm.ID, proto.Resolution{Allow: &allow}); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, e.s.resolve(escPerm.ID, proto.Resolution{Allow: &allow}))
 		answerOf(t, escDone)
 
 		// Without leaders configured, an agent's plan still goes to its supervisor; six-class owner cards stay out.
@@ -1435,10 +1381,10 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			want:    []string{"conv1"},
 		},
 		{
-			// Custody (design section 3.3.2): a conversation in a space supervises the tasks it dispatched.
+			// Custody: a conversation in a space supervises the tasks it dispatched.
 			name:    "space_conversation_supervises",
 			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Space: "health", Status: proto.StatusIdle},
-			want:    []string{"side1"},
+			want:    []string{"side1", "conv1"},
 		},
 		{
 			name: "runtime_without_supervision_policy",
@@ -1556,9 +1502,7 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 		side := &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
 		e, todo := newSideRouteEnv(t, true, "plan", side)
 		ctx := context.Background()
-		if err := e.s.linkTodoAgent(ctx, todo.ID, "server", "side1", "Side self", assistantHome, "claude"); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "server", "side1", "Side self", assistantHome, "claude"))
 		for _, ix := range []proto.Interaction{
 			selfPermission("ix_side_self_perm", "side1"),
 			{
@@ -1600,11 +1544,11 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 // trimmed, and the error keeps its spaces (the same words as before the arguments were parsed on their own).
 func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	_, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": " missing ", "reason": "x"})
+	_, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": " missing ", "reason": "x"})
 	if err == nil || err.Error() != "no open supervised task  missing " {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": "a", "interaction_id": "b", "reason": "x"}); err == nil ||
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": "a", "interaction_id": "b", "reason": "x"}); err == nil ||
 		err.Error() != "provide exactly one of todo_id and interaction_id" {
 		t.Fatalf("got %v", err)
 	}

@@ -1,5 +1,19 @@
 # Lessons: Android
 
+## A responsive widget knows its page size at the point of the tap
+
+The launcher picks a RemoteViews variant from the size map. Passing the widget ID alone makes it easy to advance
+by the wrong capacity. Give each instance its own request code and each capacity a distinct intent identifier.
+Extras alone do not distinguish pending intents. Clamp the page independently for each variant without writing
+during layout construction. Test the actual host selection at fractional sizes and right above and below each step.
+
+## A widget update can be caused by its own worker
+
+WorkManager can enable and disable its reschedule receiver around a one-time job. On some launchers the resulting
+package change sends another widget update. Unique work alone cannot coalesce it once the previous job has finished.
+Record automatic attempts before enqueueing, including failures. A repeated broadcast can redraw cached data without
+another fetch. Keep manual refresh independent and check the job count after a real launcher add and resize.
+
 ## A delayed settings GET must not undo an acknowledged PUT (#12680)
 
 A pull-to-refresh can remain pending while a settings switch is saved. Protecting the credential form alone does not
@@ -351,6 +365,17 @@ Test delayed reads, delayed writes, new messages during writes, pairing replacem
 Virtual-clock request timings prove ordering and request counts, not phone frame times or production latency. Run filesystem-backed
 restoration waits with a real timeout: a virtual timeout can fire before the IO dispatcher gets a turn.
 
+## A default method the production binding forgets compiles and fails silently (#30205)
+
+Contract interfaces give newer methods an Unsupported or null default so older fakes keep compiling. A hand-written
+production binding (the Hilt wrappers in `MachineManagementModule`) that does not override such a method still compiles,
+and the shipped app quietly takes the default, while feature tests and screenshots on fakes pass. Switch all models never
+showed on a phone because the model configuration binding did not forward `switchSources`, `switchAll` and
+`restoreOverrides`, and because its gate read the plain catalog, which never carries `switch_all` (only
+`?view=inheritance` does). Make the binding a named class and test it with a `java.lang.reflect.Proxy` delegate: every
+call must reach the delegate, and the test's list of calls must equal the interface's methods, so a new method fails it
+(`ForwardingModelConfigurationTest`). Test a gate's request path against the real HTTP client, not a fake catalog.
+
 ## Host-owned lifecycle controls need real application wiring (#2397)
 
 A fake `ExtensionManagement` can make Auto-upgrade tests pass while the application's handwritten facade silently uses the interface's
@@ -449,6 +474,8 @@ Pitfalls in the new multi-module Android App (`android/`, `docs/android/android.
 - `am start -W` can exit successfully while reporting `Status: timeout` (#21885). Check the launch report before resetting frame counters or swiping, so frames from another screen do not enter the requested scenario's report.
 - Validate every name in a performance capture's `ONLY` filter before contacting ADB (#23366). The build comparison offers
   `chat` only with a `CHAT` session. A silently skipped scenario can make an old report look like a new measurement.
+  Validate the entire ordered style list before ADB as well (#29766). An invalid later style can leave a partial
+  report and stop the app after earlier styles have already run.
 - A page-wait loop cannot bound a blocking `uiautomator dump` on its own (#23182). Pass the remaining wait time to the ADB subprocess so a stalled dump cannot outlive the wait or supply a late observation.
 - Several causes of Android page-switch flicker (isolated frame by frame 2026-11-01): ① Nav3 `NavDisplay` composes only the current tab; changing `key(selected)` rebuilds the whole page, flashing empty state, spinner,
   and "No messages yet" in sequence. Keep visited tabs composed but unplaced while hidden, and disable their back handling with `rememberNavigationEventDispatcherOwner(enabled = false)`.
@@ -488,7 +515,7 @@ Pitfalls in the new multi-module Android App (`android/`, `docs/android/android.
   redraws at 24 fps used p50 12% of one core on the simulator; at 12 fps, p50 was 7.4% (15 samples each). Update slow decorative animations at the lowest frame rate without visible stepping (quantize frame time before writing state,
   read only in draw), not the display refresh rate; stop them in power-saving mode.
 - `JSegmented` must not be inside `horizontalScroll`. Each board-style segment uses `weight(1f, fill = false)`; infinite scroll width shrinks all segments away, leaving a vertical line (plugin-page `segmented`, #1451, found only with Robolectric screenshots; glass and morning were fine). A horizontal row must receive finite parent width.
-- Plugin UI can be screenshotted on the JVM. `feature:settings` `PluginSlotsShotsTest` uses Robolectric native rendering (`@GraphicsMode(NATIVE)`) and `captureToImage()` to save PNGs, with working Chinese fonts and no emulator. Inspect new pure Compose components this way first.
+- Plugin UI can be screenshotted on the JVM. `feature:settings` `ExtensionSlotsShotsTest` uses Robolectric native rendering (`@GraphicsMode(NATIVE)`) and `captureToImage()` to save PNGs, with working Chinese fonts and no emulator. Inspect new pure Compose components this way first.
 - Screenshot-test comments suggesting `-Dpersona.shots=<dir>` do not pass that property to the test JVM through `./gradlew … -D` (convention plugins do not forward it; 2026-11-05, Inbox phase 1). PNGs still go to the module's `build/<name>-shots/`; copy them afterward for another location. Pure `LocalizedFormats` functions (time formatting) throw `RuntimeException` in ordinary JUnit because they use Android `DateFormat`; add `@RunWith(AndroidJUnit4::class)` and run with Robolectric.
 - A large Robolectric run can exhaust the default temporary filesystem even when Gradle's own temporary directory is elsewhere (#2878). `GRADLE_OPTS=-Djava.io.tmpdir=...` configures Gradle, not every forked test JVM. Set `JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=<task-owned directory>` as well so the test processes use the intended filesystem. Keep the original failure result, rerun the full checks, and do not delete another task's caches or reduce test coverage to hide the resource failure.
 - In Robolectric screenshot tests, with `rule.mainClock.autoAdvance = false` (spinners / timers never stop), changing `mutableStateOf` (such as `dark = true`) then calling `advanceTimeByFrame()` may not recompose: snapshot changes are not applied yet, so the dark screenshot is still light (#3350's first pair was identical). After changing state, call `Snapshot.sendApplyNotifications()` before advancing frames, and assert that the images' pixels differ (`LiveTurnShotsTest`).
@@ -655,7 +682,7 @@ Stable task-card upserts are identity hints, not newer than live to-dos by defin
 
 ## Voice chat
 
-- After receiving a WebSocket close frame, OkHttp calls only `onClosing`. If the listener does not call `close()` itself, the connection stays half-closed and `onClosed` never arrives; MockWebServer also fails to shut down ("Gave up waiting for queue to shut down"). Reply with `close` in `onClosing` (`HttpVoicePlugins`), using code 1000. Reserved codes such as 1005 throw when passed to `close`.
+- After receiving a WebSocket close frame, OkHttp calls only `onClosing`. If the listener does not call `close()` itself, the connection stays half-closed and `onClosed` never arrives; MockWebServer also fails to shut down ("Gave up waiting for queue to shut down"). Reply with `close` in `onClosing` (`HttpVoiceExtensions`), using code 1000. Reserved codes such as 1005 throw when passed to `close`.
 - Emulators start with `-no-audio` as required, so `AudioRecord` cannot open and the voice page only shows "Cannot open microphone." For screenshots, use DEBUG argument `debug.voiceAudio fake` (fake audio exists only in the debug source set).
 - The mock hub changes hub_id each launch; restarting breaks the App's pairing identity checks. Change mock behavior with runtime switches (`/mock/voice?mode=…`), not restarts.
 - Glass takes over 100 ms per emulator frame; color animation may take one or two seconds after a state change. Allow over 2 seconds before timed screenshots or they capture the previous state's color. Each `uiautomator dump` takes one or two seconds too; include that time.
@@ -828,6 +855,9 @@ When the APK download reuses the constrained paired connection, HTTP metadata an
 ## The floating capsule resident, reading and fast (#2124)
 
 - `PhoneToolsRuntime.setForeground(false)` controls phone tools, not the WebSocket; check the real PID, foreground service and socket heartbeats before concluding the app is offline in the background.
+- `register_phone` replaces the device's tool table on the hub: never shrink it because the app left the screen, the resident service stopped or the socket dropped. A tool missing from the table reaches the model as `Unknown folded tool`, which it reads as "switched off or not permitted"; keep it registered and refuse the call ("open Persona, then retry"), as iOS does (#26114).
+- The digital assistant overlay (`VoiceInteractionSession`) stops `MainActivity`, so `ProcessLifecycleOwner` says background while the user talks to Persona in it. Feed overlay visibility separately (`AssistOverlayPresence`, one token per session so an old session's late `onDestroy` cannot clear a new `onShow`); let it run foreground-only tools but not take confirmations in-app, since the overlay does not host the confirmation dialog (#26114).
+- A `distinctUntilChanged()` before a retried send remembers a value whose every attempt failed, and the same value never goes out again. Remember only what the far end accepted (#26114).
 - An attached capsule window is not the visible overlay Android 15 requires to start a foreground service from the background: after the first real draw check `windowVisibility`, attachment, `isShown` and the keyguard before publishing the start eligibility.
 - Reads from the capsule reuse the app's read path, which is foreground-gated in places: prove the reply is stably visible in the viewport, the snapshot verified and the captured version current, and have the callback say whether the receipt was confirmed.
 - The Feishu extension decodes a read's `position` as a string (the web sends it so); a JSON number fails to decode and every read comes back 400 "position is required". Messages at or before Feishu's `read_position` count as read, or loaded windows keep conversations unread after a restart.

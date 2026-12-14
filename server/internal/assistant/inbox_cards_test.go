@@ -37,8 +37,8 @@ func TestMessageCardStaysSent(t *testing.T) {
 	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/example:1/reply", string(body)); code != 200 || out["done_by"] != "replied" {
 		t.Fatalf("reply: %d %v", code, out)
 	}
-	if len(rc.got) != 1 || rc.got[0].Text != "确实是 bug，谢谢指出（改过）" {
-		t.Fatalf("sent = %+v", rc.got)
+	if d := h.in.drafts; len(rc.got) != 1 || rc.got[0].Text != "确实是 bug，谢谢指出（改过）" || len(d) != 1 || d[0].Surface != "task_draft" || d[0].Authored != "model_edited" { // #28305: the card's draft goes to the ledger
+		t.Fatalf("sent = %+v, drafts %+v", rc.got, d)
 	}
 	// The clients hear the card changed; a reload draws it sent, with what went out; so does a client that has it
 	// already and asks for what came since.
@@ -357,6 +357,8 @@ func TestMessageCardOfAnItemFiledWhileAnotherReplyIsOutSendsNothing(t *testing.T
 		}
 		r, _ := h.Service.inbox.replies.LoadOrStore(it.ID, &inboxReply{})
 		other := r.(*inboxReply)
+		reached := make(chan struct{})
+		other.beforeLock = sync.OnceFunc(func() { close(reached) })
 		other.mu.Lock() // the other reply is out
 		sent := make(chan error, 1)
 		go func() {
@@ -366,7 +368,13 @@ func TestMessageCardOfAnItemFiledWhileAnotherReplyIsOutSendsNothing(t *testing.T
 			_, _, err := h.Service.sendFromCard(context.Background(), list[0].ID, it.ID, send)
 			sent <- err
 		}()
-		time.Sleep(200 * time.Millisecond) // the card's send is past its checks, waiting on the reply lock
+		select { // the card's send is past its checks, at the reply lock
+		case <-reached:
+		case err := <-sent:
+			t.Fatalf("filed by %s: the card's send ended before the reply lock: %v", by, err)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("filed by %s: the card's send never reached the reply lock", by)
+		}
 		h.Service.inbox.mu.Lock()
 		it.done(time.Now(), by)
 		h.Service.inbox.mu.Unlock()

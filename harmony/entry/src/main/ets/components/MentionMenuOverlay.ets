@@ -15,12 +15,16 @@ export struct MentionMenuOverlay {
   @Local private env: NativeEnvironment = nativeEnvironment;
 
   private rowSymbol(row: MentionRowItem): Resource {
+    if (row.kind === 'direction') return Symbols.spaces;
+    if (row.kind === 'role') return Symbols.agents;
     if (row.kind === 'workspace') return Symbols.apps;
     if (row.kind === 'session') return Symbols.agents;
     return row.dir ? Symbols.folder : Symbols.document;
   }
 
   private rowTint(row: MentionRowItem): ResourceColor {
+    if (row.kind === 'direction') return Colors.link;
+    if (row.kind === 'role') return Colors.ai;
     if (row.kind === 'workspace') return Colors.ai;
     if (row.kind === 'session') return Colors.teal;
     return row.dir ? Colors.link : Colors.secondary;
@@ -28,12 +32,12 @@ export struct MentionMenuOverlay {
 
   @Builder emptyView() {
     Row({ space: Tokens.spaceS }) {
-      if (this.state.emptyState === 'reading') {
+      if (this.state.emptyState === 'reading' || this.state.emptyState === 'reading_roles') {
         LoadingProgress()
           .width(Tokens.spaceL)
           .height(Tokens.spaceL)
           .color(Colors.secondary)
-        Text(tr('mention_reading_folder'))
+        Text(tr(this.state.emptyState === 'reading_roles' ? 'collaboration_role_mentions_loading' : 'mention_reading_folder'))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -60,7 +64,13 @@ export struct MentionMenuOverlay {
 
   @Builder rowItem(row: MentionRowItem, index: number) {
     Column({ space: 0 }) {
-      if (index > 0 && row.group !== this.state.rows[index - 1].group) {
+      if ((row.group === 'directions' || row.group === 'sessions') && (!index || row.group !== this.state.rows[index - 1]?.group)) {
+        Text(tr(row.group === 'directions' ? 'directions_title' : 'mention_section_sessions'))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab)).fontColor(Colors.secondary)
+          .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+          .padding({ left: Tokens.spaceM, top: Tokens.spaceS }).width('100%').textAlign(TextAlign.Start)
+          .id('mention.menu.group.' + row.group)
+      } else if (index > 0 && row.group !== this.state.rows[index - 1]?.group) {
         Divider()
           .strokeWidth(Tokens.divider)
           .color(Colors.hairlineGlass)
@@ -132,7 +142,7 @@ export struct MentionMenuOverlay {
       this.onPick(row);
     })
     .accessibilityGroup(true)
-    .accessibilityText(row.badge ? row.title + ', ' + row.badge + (row.detail ? ', ' + row.detail : '') : row.title)
+    .accessibilityText((row.kind === 'direction' ? tr('directions_title') + ', ' : '') + row.title + (row.badge ? ', ' + row.badge : '') + (row.detail ? ', ' + row.detail : ''))
     .id('mention.menu.row.' + String(index))
   }
 
@@ -147,7 +157,8 @@ export struct MentionMenuOverlay {
               ListItem() {
                 this.rowItem(row, index)
               }
-            }, (row: MentionRowItem, index: number) => row.id + ':' + String(index))
+            }, (row: MentionRowItem, index: number) =>
+              row.id + ':' + String(index) + ':' + row.title + ':' + row.detail + ':' + (this.state.rows[index - 1]?.group || ''))
           }
           .width('100%')
           .constraintSize({ maxHeight: 264 })

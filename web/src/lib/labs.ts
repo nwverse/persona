@@ -1,17 +1,19 @@
+import { useSyncExternalStore } from "react";
+import { useStore } from "./store";
+
 // Settings › Labs' terminal renderer as this browser keeps it (#9877, docs/web/web.md "Labs"). The Labs page shows it
-// through the generic configuration form (lib/labs-terminal.ts turns it into a Document); Single pane terminals read it
-// here, once, when they open (views/session/terminal/feed.ts).
+// through the generic configuration form (lib/labs-terminal.ts turns it into a Document). Both terminal views read it
+// when they open.
 //
 // Scope: this browser only (localStorage). GPU support differs per browser and machine, so the choice never reaches the
 // hub, another browser, another device or another user, and it grants nothing: it picks between two renderers the page
 // already has.
 //
-// Storage: the key and its "1" are the Terminal settings switch's from before Labs, so a saved choice keeps working and
-// an older build reads the same value back. Standard (the default) writes nothing. A value this build does not recognize
-// reads as the default and is left in place until a choice replaces it.
+// Storage: WebGL keeps the old "1" value. Standard uses "0", which an older build also renders as Standard. With no
+// override the current default applies. Unknown values stay in place until a choice replaces them.
 
 export type TerminalRenderer = "standard" | "webgl";
-export const TERMINAL_RENDERERS: readonly TerminalRenderer[] = ["standard", "webgl"];
+export const DEFAULT_TERMINAL_RENDERER: TerminalRenderer = "webgl";
 export const TERMINAL_RENDERER_KEY = "persona.terminal.webgl";
 
 /** Where the value read came from. "invalid": something this build does not recognize was saved (left in place);
@@ -33,117 +35,107 @@ export function readTerminalRenderer(): LabState<TerminalRenderer> {
   try {
     raw = localStorage.getItem(TERMINAL_RENDERER_KEY);
   } catch {
-    return { value: "standard", source: "unreadable", raw: null };
+    return { value: DEFAULT_TERMINAL_RENDERER, source: "unreadable", raw: null };
   }
-  if (raw === null) return { value: "standard", source: "default", raw };
-  return raw === "1" ? { value: "webgl", source: "saved", raw } : { value: "standard", source: "invalid", raw };
+  if (raw === "1") return { value: "webgl", source: "saved", raw };
+  if (raw === "0") return { value: "standard", source: "saved", raw };
+  return { value: DEFAULT_TERMINAL_RENDERER, source: raw === null ? "default" : "invalid", raw };
 }
 
 const listeners = new Set<() => void>();
 
-/** Keeps a renderer: WebGL as "1", Standard as no key. A value that isn't one is refused, and a browser that does not
- *  keep it (storage off, full, or the write not read back) is reported, never taken as saved. */
+/** Keeps a renderer as an explicit choice. A value the source does not offer is refused. */
 export function writeTerminalRenderer(value: TerminalRenderer): LabWrite {
-  if (!TERMINAL_RENDERERS.includes(value)) return { ok: false, reason: "invalid" };
-  const raw = value === "webgl" ? "1" : null;
+  if (value === "webgl") return storeTerminalRenderer("1");
+  if (value === "standard") return storeTerminalRenderer("0");
+  return { ok: false, reason: "invalid" };
+}
+
+export function resetTerminalRenderer(): LabWrite {
+  return storeTerminalRenderer(null);
+}
+
+function storeTerminalRenderer(raw: "0" | "1" | null): LabWrite {
+  return storePreference(TERMINAL_RENDERER_KEY, raw, listeners) ? { ok: true } : { ok: false, reason: "storage" };
+}
+
+function storePreference(key: string, raw: string | null, subscribers: ReadonlySet<() => void>): boolean {
   try {
-    if (raw === null) localStorage.removeItem(TERMINAL_RENDERER_KEY);
-    else localStorage.setItem(TERMINAL_RENDERER_KEY, raw);
-    if (localStorage.getItem(TERMINAL_RENDERER_KEY) !== raw) return { ok: false, reason: "storage" };
+    if (raw === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, raw);
+    if (localStorage.getItem(key) !== raw) return false;
   } catch {
-    return { ok: false, reason: "storage" };
+    return false;
   }
-  listeners.forEach((l) => l());
-  return { ok: true };
+  subscribers.forEach((listener) => listener());
+  return true;
 }
 
 /** Called when the choice may have changed: a write here, or another tab of this browser. */
-export function subscribeTerminalRenderer(l: () => void): () => void {
-  listeners.add(l);
+export function subscribeTerminalRenderer(listener: () => void): () => void {
+  return subscribePreference(TERMINAL_RENDERER_KEY, listeners, listener);
+}
+
+function subscribePreference(key: string, subscribers: Set<() => void>, listener: (event?: StorageEvent) => void): () => void {
+  subscribers.add(listener);
   const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === TERMINAL_RENDERER_KEY) l();
+    if (e.key === null || e.key === key) listener(e);
   };
   if (typeof window !== "undefined") window.addEventListener("storage", storage);
   return () => {
-    listeners.delete(l);
+    subscribers.delete(listener);
     if (typeof window !== "undefined") window.removeEventListener("storage", storage);
   };
 }
 
+export const TERMINAL_LOCAL_OUTPUT_KEY = "persona.labs.terminal_local_output";
+const terminalLocalOutputListeners = new Set<() => void>();
+
+/** Local terminal output is opt-in on this installation. Unreadable or unknown values leave it off. */
+export function terminalLocalOutputEnabled(): boolean {
+  try {
+    return localStorage.getItem(TERMINAL_LOCAL_OUTPUT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeTerminalLocalOutput(enabled: boolean): boolean {
+  return storePreference(TERMINAL_LOCAL_OUTPUT_KEY, enabled ? "1" : null, terminalLocalOutputListeners);
+}
+
+export function subscribeTerminalLocalOutput(listener: (enabled: boolean) => void): () => void {
+  return subscribePreference(TERMINAL_LOCAL_OUTPUT_KEY, terminalLocalOutputListeners, (event) => {
+    // Storage events carry the historical change even if the tab sees both an off and an on after the fact.
+    listener(event ? event.newValue === "1" : terminalLocalOutputEnabled());
+  });
+}
+
 export const SIDEBAR_KEEP_PLACE_KEY = "persona.labs.sidebar_keep_place";
+export const DEFAULT_SIDEBAR_KEEP_PLACE = false;
 
 const sidebarKeepPlaceListeners = new Set<() => void>();
 
-/** Whether the lab is on in this browser; an unreadable store reads as off. */
+/** The saved choice, or null when this browser has no readable override. */
+export function readSidebarKeepPlace(): boolean | null {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_KEEP_PLACE_KEY);
+    return raw === "1" ? true : raw === "0" ? false : null;
+  } catch {
+    return null;
+  }
+}
+
 export function sidebarKeepPlace(): boolean {
-  try {
-    return localStorage.getItem(SIDEBAR_KEEP_PLACE_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return readSidebarKeepPlace() ?? DEFAULT_SIDEBAR_KEEP_PLACE;
 }
 
-export function writeSidebarKeepPlace(on: boolean): boolean {
-  const raw = on ? "1" : null;
-  try {
-    if (raw === null) localStorage.removeItem(SIDEBAR_KEEP_PLACE_KEY);
-    else localStorage.setItem(SIDEBAR_KEEP_PLACE_KEY, raw);
-    if (localStorage.getItem(SIDEBAR_KEEP_PLACE_KEY) !== raw) return false;
-  } catch {
-    return false;
-  }
-  sidebarKeepPlaceListeners.forEach((l) => l());
-  return true;
+export function writeSidebarKeepPlace(on: boolean | null): boolean {
+  return storePreference(SIDEBAR_KEEP_PLACE_KEY, on === null ? null : on ? "1" : "0", sidebarKeepPlaceListeners);
 }
 
-export function subscribeSidebarKeepPlace(l: () => void): () => void {
-  sidebarKeepPlaceListeners.add(l);
-  const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === SIDEBAR_KEEP_PLACE_KEY) l();
-  };
-  window.addEventListener("storage", storage);
-  return () => {
-    sidebarKeepPlaceListeners.delete(l);
-    window.removeEventListener("storage", storage);
-  };
-}
-
-export const SIDEBAR_MAIN_TASKS_KEY = "persona.labs.sidebar_main_tasks";
-
-const sidebarMainTasksListeners = new Set<() => void>();
-
-/** Whether the main chat can expand to its tasks in this browser (#22401). */
-export function sidebarMainTasks(): boolean {
-  try {
-    return localStorage.getItem(SIDEBAR_MAIN_TASKS_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function writeSidebarMainTasks(on: boolean): boolean {
-  const raw = on ? "1" : null;
-  try {
-    if (raw === null) localStorage.removeItem(SIDEBAR_MAIN_TASKS_KEY);
-    else localStorage.setItem(SIDEBAR_MAIN_TASKS_KEY, raw);
-    if (localStorage.getItem(SIDEBAR_MAIN_TASKS_KEY) !== raw) return false;
-  } catch {
-    return false;
-  }
-  sidebarMainTasksListeners.forEach((l) => l());
-  return true;
-}
-
-export function subscribeSidebarMainTasks(l: () => void): () => void {
-  sidebarMainTasksListeners.add(l);
-  const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === SIDEBAR_MAIN_TASKS_KEY) l();
-  };
-  window.addEventListener("storage", storage);
-  return () => {
-    sidebarMainTasksListeners.delete(l);
-    window.removeEventListener("storage", storage);
-  };
+export function subscribeSidebarKeepPlace(listener: () => void): () => void {
+  return subscribePreference(SIDEBAR_KEEP_PLACE_KEY, sidebarKeepPlaceListeners, () => listener());
 }
 
 export const VERIFY_DRAWER_KEY = "persona.labs.verify_drawer";
@@ -195,28 +187,11 @@ export function reviewReportLab(): boolean {
 }
 
 export function writeReviewReportLab(on: boolean): boolean {
-  const raw = on ? "1" : null;
-  try {
-    if (raw === null) localStorage.removeItem(REVIEW_REPORT_KEY);
-    else localStorage.setItem(REVIEW_REPORT_KEY, raw);
-    if (localStorage.getItem(REVIEW_REPORT_KEY) !== raw) return false;
-  } catch {
-    return false;
-  }
-  reviewReportListeners.forEach((l) => l());
-  return true;
+  return storePreference(REVIEW_REPORT_KEY, on ? "1" : null, reviewReportListeners);
 }
 
-export function subscribeReviewReportLab(l: () => void): () => void {
-  reviewReportListeners.add(l);
-  const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === REVIEW_REPORT_KEY) l();
-  };
-  window.addEventListener("storage", storage);
-  return () => {
-    reviewReportListeners.delete(l);
-    window.removeEventListener("storage", storage);
-  };
+export function subscribeReviewReportLab(listener: () => void): () => void {
+  return subscribePreference(REVIEW_REPORT_KEY, reviewReportListeners, () => listener());
 }
 
 export const TODO_DETAIL_LAYOUT_KEY = "persona.labs.todo_detail_layout";
@@ -232,26 +207,82 @@ export function todoDetailLayout(): boolean {
 }
 
 export function writeTodoDetailLayout(on: boolean): boolean {
-  const raw = on ? "1" : null;
-  try {
-    if (raw === null) localStorage.removeItem(TODO_DETAIL_LAYOUT_KEY);
-    else localStorage.setItem(TODO_DETAIL_LAYOUT_KEY, raw);
-    if (localStorage.getItem(TODO_DETAIL_LAYOUT_KEY) !== raw) return false;
-  } catch {
-    return false;
-  }
-  todoDetailLayoutListeners.forEach((listener) => listener());
-  return true;
+  return storePreference(TODO_DETAIL_LAYOUT_KEY, on ? "1" : null, todoDetailLayoutListeners);
 }
 
 export function subscribeTodoDetailLayout(listener: () => void): () => void {
-  todoDetailLayoutListeners.add(listener);
-  const storage = (event: StorageEvent) => {
-    if (event.key === null || event.key === TODO_DETAIL_LAYOUT_KEY) listener();
-  };
-  window.addEventListener("storage", storage);
-  return () => {
-    todoDetailLayoutListeners.delete(listener);
-    window.removeEventListener("storage", storage);
-  };
+  return subscribePreference(TODO_DETAIL_LAYOUT_KEY, todoDetailLayoutListeners, () => listener());
+}
+
+export const SIDEBAR_DERIVED_NAV_KEY = "persona.labs.sidebar_derived_nav";
+
+const sidebarDerivedNavListeners = new Set<() => void>();
+
+/** Whether the 3-tab Assistant sidebar & derived work navigation lab is enabled in this browser (#25221). */
+export function sidebarDerivedNav(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_DERIVED_NAV_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeSidebarDerivedNav(on: boolean): boolean {
+  return storePreference(SIDEBAR_DERIVED_NAV_KEY, on ? "1" : null, sidebarDerivedNavListeners);
+}
+
+export function subscribeSidebarDerivedNav(listener: () => void): () => void {
+  return subscribePreference(SIDEBAR_DERIVED_NAV_KEY, sidebarDerivedNavListeners, () => listener());
+}
+
+/** Whether the 3-tab Assistant sidebar & derived work navigation lab is enabled (#25221): follows the assistant when supported, or this browser otherwise. */
+export function useSidebarDerivedNav(): boolean {
+  const server = useStore((s) => s.assistant?.sidebar_derived_nav);
+  const local = useSyncExternalStore(subscribeSidebarDerivedNav, sidebarDerivedNav, () => false);
+  return typeof server === "boolean" ? server : local;
+}
+
+// Settings › Labs: graph cards that stay readable at phone width. Local to this browser (localStorage), off by
+// default. Off, a graph is drawn exactly as before: the view's own `direction` (right when it sets none), one line per
+// node title, no arrowheads, and a card in the chat that is the full canvas. On, in a narrow card a graph with no
+// `direction` is laid out top to bottom, opens fitted, lets the chat's own scroll through, draws a small arrowhead at
+// the end of each edge, and wraps a node's title to two lines. Nothing is written to the hub: the look depends on the
+// browser's width, which the hub cannot see.
+export const GRAPH_NARROW_KEY = "persona.labs.graph_narrow";
+
+const graphNarrowListeners = new Set<() => void>();
+
+/** Whether the graph-card lab is on in this browser; an unreadable store reads as off. */
+export function graphNarrowLab(): boolean {
+  try {
+    return localStorage.getItem(GRAPH_NARROW_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeGraphNarrowLab(on: boolean): boolean {
+  return storePreference(GRAPH_NARROW_KEY, on ? "1" : null, graphNarrowListeners);
+}
+
+export function subscribeGraphNarrowLab(listener: () => void): () => void {
+  return subscribePreference(GRAPH_NARROW_KEY, graphNarrowListeners, () => listener());
+}
+
+/** The lab's value for drawing, subscribing so a toggle redraws open graphs: `useGraphNarrowLab`. */
+export function useGraphNarrowLab(): boolean {
+  return useSyncExternalStore(subscribeGraphNarrowLab, graphNarrowLab, () => false);
+}
+
+// Settings › Labs › "Right-hand workspace" (#30419, docs/web/web.md "Side panels"), as the chat header reads it while it
+// draws (the switch is changed on the Labs page, away from any chat). The side panel's tabs (lib/workspace.ts) and the
+// Labs page that writes it (lib/labs-workspace.ts) spell the same key in their lazy parts; a test holds the three equal.
+export const WORKSPACE_LAB_KEY = "persona.labs.side_workspace";
+
+export function workspaceLab(): boolean {
+  try {
+    return localStorage.getItem(WORKSPACE_LAB_KEY) === "1";
+  } catch {
+    return false;
+  }
 }

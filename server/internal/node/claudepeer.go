@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -43,7 +44,9 @@ import (
 // takes the sender's name, its mode and the body from that envelope into the transcript line's origin, and a message
 // without one is written with neither (transcript/peer.go peerMessage then has nothing to show). So the node wraps it
 // too, named "Persona" (peerSender), with no from (it has no inbox of its own) and with from-mode only as peerAttest says:
-// the class of whoever's words it carries, never one chosen to suit the receiver.
+// the class of whoever's words it carries, never one chosen to suit the receiver. Inside, a head says whose words they
+// are (peerVoice): the owner's own under prompts/agents/peer_message, anyone else's under prompts/agents/peer_relay,
+// which says the user did not write them (#25790).
 //
 // What the session does with it is its own business, and the sender is not told: it may take it (queued: run as a
 // turn when the session rests, absorbed at the next tool boundary while it works), hold it for the person at the
@@ -93,11 +96,48 @@ const (
 // claudePeer is where a running claude's inbox is and how to reach it, from its sessions/<pid>.json.
 type claudePeer struct {
 	pid      int
-	socket   string // messagingSocketPath
-	protocol int    // peerProtocol
-	keyDir   string // the sessions directory its key file is in
-	source   bool   // source-attested Agent text is never described as the owner's words
-	fromMode string // the class the node states in the envelope's from-mode (peerAttest); "" states none
+	socket   string    // messagingSocketPath
+	protocol int       // peerProtocol
+	keyDir   string    // the sessions directory its key file is in
+	voice    peerVoice // whose words the message carries, which the head says (peerVoiceOf)
+	fromMode string    // the class the node states in the envelope's from-mode (peerAttest); "" states none
+}
+
+// peerVoice is whose words a message to the inbox carries. Only owner is the user's own: a verified owner message
+// (owner_input), the owner's card answer or Stop (ownerDeliveryOf), under the head of prompts/agents/peer_message.
+// Everything else (an Agent's agent_send, source-attested or not, a manager's own message, an answer or Stop the owner
+// did not give) goes under the relay head of prompts/agents/peer_relay, naming from when the manager named the sender
+// (relay_from, withRelayFrom): an Agent's or Persona's words never read as the user's (#25790).
+type peerVoice struct {
+	owner bool
+	from  string
+}
+
+// peerVoiceOf is the voice of the message ctx sends (peerVoice).
+func peerVoiceOf(ctx context.Context) peerVoice {
+	if ownerDeliveryOf(ctx) != nil {
+		return peerVoice{owner: true}
+	}
+	return peerVoice{from: relayFromOf(ctx).From}
+}
+
+type relayFromKey struct{}
+
+// withRelayFrom keeps, for a send through the inbox, who the manager says wrote the text (session.send's relay_from,
+// relay_from_runtime and relay_from_session: the conversation that called agent_send). It only names the sender in the
+// relay head (peerVoice) and on the card of a message the session holds (heldsend.go), never the owner's head, and
+// decides nothing else; the hub drops these fields from the apps' and extensions' sends.
+func withRelayFrom(ctx context.Context, from dialogwire.HeldSend) context.Context {
+	if strings.TrimSpace(from.From) == "" && from.FromSession == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, relayFromKey{}, from)
+}
+
+// relayFromOf is who the manager says wrote the text ctx sends (withRelayFrom), zero when it said nothing.
+func relayFromOf(ctx context.Context) dialogwire.HeldSend {
+	from, _ := ctx.Value(relayFromKey{}).(dialogwire.HeldSend)
+	return from
 }
 
 // peerOf is c's inbox, ok false when its file names none.
@@ -173,7 +213,7 @@ func peerSendAt(ctx context.Context, p claudePeer, sessionID, text, priority str
 		}
 		token = "" // auth is optional on this platform: an inbox whose key file is missing takes the line without it
 	}
-	msg, err := peerMessageFor(sessionID, text, priority, p.fromMode, agentPromptLanguage(ctx), p.source)
+	msg, err := peerMessageFor(sessionID, text, priority, p.fromMode, agentPromptLanguage(ctx), p.voice)
 	if err != nil {
 		return &errPeer{code: peerUnsupported, msg: peerNoInboxMsg, cause: err}
 	}
@@ -205,7 +245,7 @@ func peerSendAt(ctx context.Context, p claudePeer, sessionID, text, priority str
 	return nil
 }
 
-// peerMessage is the message line for text: the user's words with what the model is told of them
+// peerMessage is the message line for text, the owner's own words, with what the model is told of them
 // (prompts/agents/peer_message: the user's own, from the phone, to be answered here), in Claude Code's envelope signed
 // peerSender, for sessionID; msgV 1, a fresh msg_id, priority next (queued behind a running turn, or run when the
 // session rests), stating no from-mode.
@@ -215,26 +255,17 @@ func peerMessage(sessionID, text string) ([]byte, error) {
 
 // peerMessageAt is peerMessage at priority, stating fromMode in the envelope ("" for none).
 func peerMessageAt(sessionID, text, priority, fromMode string) ([]byte, error) {
-	return peerMessageFor(sessionID, text, priority, fromMode, "", false)
+	return peerMessageFor(sessionID, text, priority, fromMode, "", peerVoice{owner: true})
 }
 
-// peerMessageIn is peerMessageAt with the owner preface rendered in language ("" for the default).
-func peerMessageIn(sessionID, text, priority, fromMode, language string) ([]byte, error) {
-	return peerMessageFor(sessionID, text, priority, fromMode, language, false)
-}
-
-// peerMessageForSource is peerMessageAt for source-attested Agent text when source is set: the body goes as it is,
-// without the owner-only phone-message preface.
-func peerMessageForSource(sessionID, text, priority, fromMode string, source bool) ([]byte, error) {
-	return peerMessageFor(sessionID, text, priority, fromMode, "", source)
-}
-
-func peerMessageFor(sessionID, text, priority, fromMode, language string, source bool) ([]byte, error) {
+// peerMessageFor is the message line for text in voice: the owner's own under prompts/agents/peer_message, anyone
+// else's under prompts/agents/peer_relay (peerVoice), the head in language ("" for the default).
+func peerMessageFor(sessionID, text, priority, fromMode, language string, voice peerVoice) ([]byte, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("empty message")
 	}
-	body := text
-	if !source {
+	body := prompts.RenderPeerRelay(prompts.PeerRelay{Language: language, Sender: voice.from, Text: text})
+	if voice.owner {
 		body = prompts.RenderPeerMessage(prompts.PeerMessage{Language: language, Text: text})
 	}
 	return marshalNoEscape(map[string]any{
@@ -418,35 +449,59 @@ func peerSeen(path string, offset int64, needle string) bool {
 // a line is only not confirmed. The notice quotes only the start of the message, the same for every Persona message,
 // so it tells that one of Persona's messages since offset was held, not which.
 func peerHeldSeen(path string, offset int64) bool {
+	_, ok := peerHeldNotice(path, offset)
+	return ok
+}
+
+// peerHeldNotice reads the held-message notice past offset and returns the hold reason the notice names (#25972): the
+// same three classes the on-screen Held dialog shows (screen.heldCauses), plus "" when the notice is a valid held
+// notice but its wording names no reason (older builds, or the generic "being reviewed" line). ok false when no
+// Persona-signed held notice is past offset.
+func peerHeldNotice(path string, offset int64) (dialogwire.HeldCause, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer f.Close()
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return false
+		return "", false
 	}
 	br := bufio.NewReaderSize(f, 64<<10)
 	for {
 		l, err := peerLine(br)
-		if bytes.Contains(l, []byte(peerHeldNotice)) {
+		if bytes.Contains(l, []byte(peerHeldNoticePrefix)) {
 			var e struct {
 				Type    string `json:"type"`
 				Content string `json:"content"`
 			}
-			if json.Unmarshal(l, &e) == nil && e.Type == "system" && strings.HasPrefix(e.Content, peerHeldNotice) &&
+			if json.Unmarshal(l, &e) == nil && e.Type == "system" && strings.HasPrefix(e.Content, peerHeldNoticePrefix) &&
 				strings.Contains(e.Content, "(peer claims name: "+peerSender+")") {
-				return true
+				return heldCauseFromNotice(e.Content), true
 			}
 		}
 		if err != nil {
-			return false
+			return "", false
 		}
 	}
 }
 
-// peerHeldNotice starts the transcript notice of a held peer message (peerHeldSeen).
-const peerHeldNotice = "Held peer message"
+// heldCauseFromNotice maps the reason wording inside Claude Code's "Held peer message" transcript notice to the closed
+// cause set the web card's grey line localizes. The notice carries the same sentences as the on-screen dialog
+// (screen/held.go heldCauses) and the gate's Bro reason map (2.1.337 bundle).
+func heldCauseFromNotice(content string) dialogwire.HeldCause {
+	switch {
+	case strings.Contains(content, "did not attest its permission mode"):
+		return dialogwire.HeldNoMode
+	case strings.Contains(content, "permission mode class doesn't match"):
+		return dialogwire.HeldMismatch
+	case strings.Contains(content, `"crossSessionInbound"`) || strings.Contains(content, "crossSessionInbound"):
+		return dialogwire.HeldSetting
+	}
+	return ""
+}
+
+// peerHeldNoticePrefix starts the transcript notice of a held peer message (peerHeldSeen).
+const peerHeldNoticePrefix = "Held peer message"
 
 // peerScanMax bounds a transcript line peerSeen decodes: a queue-operation or a peer's line carries one inbox message
 // (peerLineMax, JSON-escaped). A longer line (several pasted images inline, a tool result repeating a large output)

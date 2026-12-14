@@ -2,10 +2,13 @@
 // machines' agents are signed in to with how much of each window (5h, 7d …) is used. Pure helpers here cover
 // countdowns, sample age and what the sidebar in views/UsageBars.tsx shows.
 import { useSyncExternalStore } from "react";
-import { formatDate, formatRelative, t as tr } from "../i18n";
+import { formatDate, t as tr } from "../i18n";
 import { api, ApiError, credentialOwner, getToken, subscribeCredentialOwner } from "./api";
 import { afterFirstMessages, isFirstScreenGateOpen } from "./first-screen-gate";
 import { USAGE_ALERT_DEFAULT, usageAlertAt } from "./sidebar-usage";
+import { isBalanceAccount, liveAccounts } from "./usage-live";
+
+export { isBalanceAccount, isWarn, liveAccounts, SAMPLE_MAX_AGE_MS, sampleAge, WARN_PERCENT, windowMinutes } from "./usage-live";
 
 export interface UsageWindow {
   label: string;
@@ -33,6 +36,7 @@ export interface UsageAccount {
   id: string;
   provider: string;
   name: string;
+  account_label?: string;
   plan?: string;
   windows: UsageWindow[];
   /** A remaining amount, for a provider with no rate-limit window (the official DeepSeek launcher). Such an account
@@ -52,6 +56,8 @@ export interface UsageAccount {
   sources?: string[];
   /** The computers (by name) that read it (#1907); an older hub only says `local`. */
   machines?: string[];
+  /** Per-machine local launcher names whose readings backed this account (e.g. `{"m1": ["agy", "agy-alt"]}`). */
+  machine_launchers?: Record<string, string[]>;
   /** Why a gateway's numbers are old: "error" (it could not read this account just now) or, when its own last read
    *  failed, "rejected" (the key was turned away), "unreachable" or "failed" (docs/server/usage-windows.md). */
   problem?: string;
@@ -61,10 +67,6 @@ export interface UsageAccount {
   notice?: string;
 }
 
-/** Samples older than this are dropped (a source that went quiet for days says nothing about now). */
-export const SAMPLE_MAX_AGE_MS = 3 * 24 * 3600_000;
-/** From this used percentage a bar turns to the caution colour (kept for ultracode quota warnings). */
-export const WARN_PERCENT = 80;
 /** Remaining headroom thresholds (percentage points above protection reserve R): green from the alert level the user
  *  chose (lib/sidebar-usage.ts, 20 by default), orange from 5, red below 5. */
 export const REMAINING_OK_HEADROOM = USAGE_ALERT_DEFAULT;
@@ -79,6 +81,11 @@ const roundPct = (p: number) => Math.round(p * 1e6) / 1e6;
 /** Remaining quota share `r = 100 - used`, clamped to [0, 100]. */
 export function remainingPercent(usedPercent: number): number {
   return roundPct(100 - clampPercent(usedPercent));
+}
+
+/** Used quota share clamped to [0, 100], rounded consistently with `remainingPercent`. */
+export function usedPercent(used: number): number {
+  return roundPct(clampPercent(used));
 }
 
 /** Protection reserve `R = 100 - protect_percent` on the remaining-quota scale, or null when unprotected. */
@@ -161,13 +168,6 @@ export function tightestRemaining(a: Pick<UsageAccount, "windows">): TightestWin
   return best!;
 }
 
-/** The window's length in minutes from its label ("5h", "7d", "45m"); the given minutes when the label is not one. */
-export function windowMinutes(w: Pick<UsageWindow, "label" | "window_minutes">): number {
-  const m = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i.exec(w.label.trim());
-  if (m) return Math.round(Number(m[1]) * { m: 1, h: 60, d: 1440, w: 10080 }[m[2].toLowerCase() as "m" | "h" | "d" | "w"]);
-  return w.window_minutes > 0 ? w.window_minutes : 0;
-}
-
 type Countdown = { kind: "due" | "clock" | "span"; text: string };
 
 /** When a window starts over: the span ("45m", "2d 3h", "5d" with no hours left over; each language's own units, "2 天 3 小时"),
@@ -198,40 +198,6 @@ export function resetLabel(resetsAt: string | undefined, now = Date.now()): stri
   if (!c) return "";
   if (c.kind === "due") return c.text;
   return c.kind === "clock" ? tr("usage.reset_at", { time: c.text }) : tr("usage.reset_in", { countdown: c.text });
-}
-
-/** How long ago a sample was taken ("12 seconds ago"); coarser past a minute. "" for a time that is not one. */
-export function sampleAge(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "";
-  const s = Math.max(0, Math.round((now - t) / 1000));
-  const ago = (n: number, unit: Intl.RelativeTimeFormatUnit) => formatRelative(-n, unit, { numeric: "always" });
-  if (s < 60) return ago(s, "second");
-  if (s < 3600) return ago(Math.floor(s / 60), "minute");
-  if (s < 86400) return ago(Math.floor(s / 3600), "hour");
-  return ago(Math.floor(s / 86400), "day");
-}
-
-/** The accounts worth showing: samples within three days, windows that have not reset, accounts that still have one;
- *  each stale once its `stale_at` has passed, however long ago the hub said it (#1905: the last answer is kept while
- *  refreshes fail, and its own stale mark was the hub's at that moment). */
-export function liveAccounts(accounts: UsageAccount[], now = Date.now()): UsageAccount[] {
-  const out: UsageAccount[] = [];
-  for (const a of accounts) {
-    const sampled = Date.parse(a.sampled_at);
-    if (Number.isFinite(sampled) && now - sampled > SAMPLE_MAX_AGE_MS) continue;
-    const windows = a.windows.filter((w) => !w.resets_at || Date.parse(w.resets_at) > now);
-    const staleAt = a.stale_at ? Date.parse(a.stale_at) : NaN;
-    const stale = Boolean(a.stale) || (Number.isFinite(staleAt) && now >= staleAt);
-    if (windows.length || isBalanceAccount(a) || Boolean(a.notice?.trim() || a.headline?.trim())) out.push({ ...a, windows, ...(stale ? { stale } : {}) });
-  }
-  return out;
-}
-
-/** A prepaid-balance account (#11825): it has a balance, or is a DeepSeek account with no window whose first read
- *  failed. A DeepSeek account that does report windows stays an ordinary bar account. */
-export function isBalanceAccount(a: UsageAccount): boolean {
-  return a.balance !== undefined || (a.provider === "deepseek" && a.windows.length === 0);
 }
 
 /** The used percentage of an account's fullest window. A per-model allowance does not count while the plan's own windows
@@ -439,6 +405,96 @@ export function usePinnedUsageAccounts(): readonly string[] {
   return useSyncExternalStore(subscribePinned, getPinnedSnapshot, getPinnedSnapshot);
 }
 
+/** Display scale for subscription usage percentages: remaining headroom (default) or used share. */
+export type UsagePercentScale = "remaining" | "used";
+/** Browser-local storage key for the Remaining / Used display toggle (display-only, shared by sidebar strip and popover). */
+export const USAGE_PERCENT_SCALE_KEY = "persona.usage.percentScale";
+
+export function parseUsagePercentScale(raw: string | null): UsagePercentScale {
+  return raw === "used" ? "used" : "remaining";
+}
+
+let scaleRaw: string | null | undefined;
+let scaleCache: UsagePercentScale = "remaining";
+let scaleVolatile = false;
+const scaleListeners = new Set<() => void>();
+let stopScaleSync: (() => void) | undefined;
+
+function readScaleRaw(): { ok: true; value: string | null } | { ok: false } {
+  try {
+    if (typeof localStorage === "undefined") return { ok: false };
+    return { ok: true, value: localStorage.getItem(USAGE_PERCENT_SCALE_KEY) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function getUsagePercentScale(): UsagePercentScale {
+  if (scaleVolatile) return scaleCache;
+  const res = readScaleRaw();
+  if (!res.ok) return scaleCache;
+  if (res.value === scaleRaw) return scaleCache;
+  scaleRaw = res.value;
+  scaleCache = parseUsagePercentScale(res.value);
+  return scaleCache;
+}
+
+function notifyScale(): void {
+  for (const l of scaleListeners) l();
+}
+
+/** Persist the user's chosen Remaining / Used display scale in this browser (default "remaining" stores nothing). */
+export function setUsagePercentScale(next: UsagePercentScale): UsagePercentScale {
+  const normalized: UsagePercentScale = next === "used" ? "used" : "remaining";
+  const raw = normalized === "remaining" ? null : normalized;
+  let persisted = false;
+  let storageFailed = false;
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (raw) localStorage.setItem(USAGE_PERCENT_SCALE_KEY, raw);
+      else localStorage.removeItem(USAGE_PERCENT_SCALE_KEY);
+      persisted = true;
+    }
+  } catch {
+    storageFailed = true;
+  }
+  scaleVolatile = !persisted && (normalized !== "remaining" || storageFailed);
+  scaleRaw = persisted ? raw : undefined;
+  scaleCache = normalized;
+  notifyScale();
+  return scaleCache;
+}
+
+export function resetUsagePercentScale(): UsagePercentScale {
+  return setUsagePercentScale("remaining");
+}
+
+function subscribeScale(listener: () => void) {
+  scaleListeners.add(listener);
+  if (!stopScaleSync && typeof addEventListener === "function") {
+    const onStorage = (e: StorageEvent) => {
+      if ((e.key === null || e.key === USAGE_PERCENT_SCALE_KEY) && !scaleVolatile) {
+        const res = readScaleRaw();
+        if (res.ok && res.value !== scaleRaw) notifyScale();
+      }
+    };
+    addEventListener("storage", onStorage);
+    stopScaleSync = () => removeEventListener("storage", onStorage);
+  }
+  return () => {
+    scaleListeners.delete(listener);
+    if (scaleListeners.size === 0) {
+      stopScaleSync?.();
+      stopScaleSync = undefined;
+    }
+  };
+}
+
+/** Browser-local Remaining / Used display scale shared by UsageBars, UsagePopover, and UsagePanel. */
+export function useUsagePercentScale(): UsagePercentScale {
+  return useSyncExternalStore(subscribeScale, getUsagePercentScale, getUsagePercentScale);
+}
+
 /** Whether an account can be pinned to the collapsed sidebar strip (has usage windows or a prepaid balance). */
 export function isPinnableUsageAccount(a: UsageAccount): boolean {
   return isBalanceAccount(a) || a.windows.length > 0;
@@ -544,8 +600,6 @@ export function selectSidebarUsageAccounts(
   }
   return { bars, balances, custom };
 }
-
-export const isWarn = (percent: number) => percent >= WARN_PERCENT;
 
 export interface UnconnectedProvider {
   id: string;

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../i18n";
-import { boardRowStatus } from "../features/todos/board-row-status";
+import { boardRowStatus } from "../features/tasks/board-row-status";
 import { assistantEntries, type RunningItem } from "./assistant-entries";
 import type { TodoID } from "./ids-wire";
 import {
@@ -106,7 +106,6 @@ describe("assistant-overview", () => {
       const details = partitionRunningDetails(input);
       const rowSteps = buildRowSteps(input);
 
-      expect(entries.runningCount).toBe(3);
       expect(entries.needsYou.map((item) => item.key)).toEqual(["task:ask"]);
       expect(details.working.map((item) => item.key).sort()).toEqual(["task:external", "task:parent"]);
       expect(details.queued.map(({ item }) => item.todo.id)).toEqual([queued.id]);

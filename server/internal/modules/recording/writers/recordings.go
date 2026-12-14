@@ -120,8 +120,14 @@ func cleanUpload(u *RecordingUpload) error {
 		c.MeetingNo = strings.TrimSpace(c.MeetingNo)
 		c.BotOpenID = recordingwire.CaptureBotID(strings.TrimSpace(string(c.BotOpenID)))
 		c.PageToken = strings.TrimSpace(c.PageToken)
+		c.CardMessageID = recordingwire.CaptureCardID(strings.TrimSpace(string(c.CardMessageID)))
+		c.CardChatID = recordingwire.CaptureChatID(strings.TrimSpace(string(c.CardChatID)))
+		c.Participants = cleanNames(c.Participants)
 		if !c.JoinedAt.IsZero() {
 			c.JoinedAt = c.JoinedAt.UTC()
+		}
+		if !c.OwnerAskedAt.IsZero() {
+			c.OwnerAskedAt = c.OwnerAskedAt.UTC()
 		}
 		u.Capture = &c
 	}
@@ -131,10 +137,10 @@ func cleanUpload(u *RecordingUpload) error {
 
 // cleanUploadCalendar trims the calendar hint, dropping it when it says nothing.
 func cleanUploadCalendar(u *RecordingUpload) error {
-	c := u.Calendar
-	if c == nil {
+	if u.Calendar == nil {
 		return nil
 	}
+	c := *u.Calendar
 	c.Title, c.Location = strings.Join(strings.Fields(c.Title), " "), strings.Join(strings.Fields(c.Location), " ")
 	if len([]rune(c.Title)) > maxCalendarTitle || len([]rune(c.Location)) > maxCalendarTitle {
 		return badRecording("calendar title and location are at most %d characters", maxCalendarTitle)
@@ -142,7 +148,7 @@ func cleanUploadCalendar(u *RecordingUpload) error {
 	if len(c.Attendees) > maxCalendarAttendees {
 		return badRecording("at most %d calendar attendees", maxCalendarAttendees)
 	}
-	names := c.Attendees[:0]
+	var names []string
 	for _, n := range c.Attendees {
 		n = strings.Join(strings.Fields(n), " ")
 		if len([]rune(n)) > maxCalendarName {
@@ -155,8 +161,23 @@ func cleanUploadCalendar(u *RecordingUpload) error {
 	c.Attendees = names
 	if c.Title == "" && c.Location == "" && len(c.Attendees) == 0 {
 		u.Calendar = nil
+	} else {
+		u.Calendar = &c
 	}
 	return nil
+}
+
+// cleanNames is names on one line each, without empty, repeated or overlong ones (over maxCalendarName characters),
+// at most maxCalendarAttendees: a meeting platform's participants, never a reason to refuse the upload.
+func cleanNames(names []string) []string {
+	var out []string
+	for _, n := range names {
+		n = strings.Join(strings.Fields(n), " ")
+		if n != "" && len([]rune(n)) <= maxCalendarName && !slices.Contains(out, n) && len(out) < maxCalendarAttendees {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // PutRecording stores an upload (the whole state of recording id): RecordingStale when a newer revision is there,
@@ -323,7 +344,7 @@ func (e *engine) putRecording(rawID string, u RecordingUpload, now time.Time) (p
 	if err := st.commitRecording(r, u.Segments); err != nil {
 		return put, false, err
 	}
-	if r.HubTranscribed() && r.Conv != nil && r.Conv.Speakers != nil && r.Conv.Speakers.State == SpeakerStateReady {
+	if (r.HubTranscribed() || r.Kind == RecordingDay) && r.Conv != nil && r.Conv.Speakers != nil && r.Conv.Speakers.State == SpeakerStateReady {
 		trimTo := 0.0
 		if exists && prevDuration > 0 && r.Duration > 0 && r.Duration < prevDuration {
 			trimTo = r.Duration

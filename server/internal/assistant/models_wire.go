@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -22,6 +23,29 @@ func (s *Service) models() *models.Component {
 	s.modelsComponent.CompareAndSwap(nil, models.New(modelsHost{s, s, s, s, s}))
 	return s.modelsComponent.Load()
 }
+
+// OrcaChats is what the manager reads of the computers' switches: the devices'. The models ask it through their
+// Host's OrcaChatStarts ("Start new Agents as Orca chats", models/orca_chat_default.go).
+type OrcaChats interface {
+	// OrcaChatStarts: the switch is on for machine id and Orca is in its engine set.
+	OrcaChatStarts(ctx context.Context, id string) bool
+}
+
+// routeOrcaChat is the models' RouteOrcaChat, under the name agents_start.go calls it by.
+func (s *Service) routeOrcaChat(ctx context.Context, m Device, own models.StartPick, params map[string]any, agent models.StartAgent) (models.StartAgent, string) {
+	return s.models().RouteOrcaChat(ctx, m, own, params, agent)
+}
+
+// presetsOn and writePresets are the models' PresetsOn and WritePresets (models/agent_presets.go), under the names
+// dispatch.go's overview for dispatch_read calls them by; a2aComputer is the models' A2AComputer, a row of
+// a2a_sessions' computers.
+func (s *Service) presetsOn(ctx context.Context, machines []Device) models.Presets {
+	return s.models().PresetsOn(ctx, machines)
+}
+
+var writePresets = models.WritePresets
+
+type a2aComputer = models.A2AComputer
 
 // modelsHost is the models component's Host: the Service it forwards to, held in a field (platform_host.go says why).
 type modelsHost struct {
@@ -49,7 +73,7 @@ func (h modelsHost) AssistantDefaultLauncher(ctx context.Context) string {
 func (h modelsHost) AssistantID() string { return h.s.id }
 
 func (h modelsHost) BotmuxOwnerNodeCall(ctx context.Context, machine string) (devicewire.NodeCall, bool) {
-	return h.s.botmuxOwnerNodeCall(ctx, machine)
+	return h.s.botmuxOwner().NodeCall(ctx, machine)
 }
 
 func (h modelsHost) Canonical(machine string) string { return h.s.canonical(machine) }
@@ -111,7 +135,7 @@ func (h modelsHost) MachinePending(ctx context.Context, machine string) bool {
 func (h modelsHost) MainMachine(ctx context.Context) string { return h.s.mainMachine(ctx) }
 
 func (h modelsHost) NameDesktopStart(machine string, started StartedSession) {
-	h.s.nameDesktopStart(machine, started)
+	h.s.agentNaming().NameDesktopStart(machine, started)
 }
 
 func (h modelsHost) NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error) {
@@ -122,8 +146,9 @@ func (h modelsHost) NodeSessionsWhere(machine string, keep func(*proto.Session) 
 	return h.s.nodeSessionsWhere(machine, keep)
 }
 
-func (h modelsHost) OrcaChatDefault(ctx context.Context, m Device, def map[string]any, host string) map[string]any {
-	return h.s.orcaChatDefault(ctx, m, def, host)
+// OrcaChatStarts reads s.orcaChats on each call, not once when the component is made: a test sets the field after.
+func (h modelsHost) OrcaChatStarts(ctx context.Context, machine string) bool {
+	return h.s.orcaChats != nil && h.s.orcaChats.OrcaChatStarts(ctx, machine)
 }
 
 func (h modelsHost) PhysicalDeviceLayer() models.DeviceLayer { return h.s.physicalDevices() }
@@ -174,8 +199,8 @@ func (h modelsHost) SupervisionPickerLaunchers(list []ConfiguredLauncher, unavai
 	return h.s.supervisionPickerLaunchers(list, unavailable, lang)
 }
 
-func (h modelsHost) TaskModelBaseline(ctx context.Context, machine string) (ModelBinding, error) {
-	return h.s.schedule().TaskModelBaseline(ctx, machine)
+func (h modelsHost) TaskModelOn(ctx context.Context, machine string, inherited ModelBinding) (ModelBinding, error) {
+	return h.s.schedule().TaskModelOn(ctx, machine, inherited)
 }
 
 func (h modelsHost) TaskTierCandidates(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error) {
@@ -189,7 +214,7 @@ func (h modelsHost) LatestTurnError(sess proto.Session) (text, kind string) {
 	return latestTurnError(sess)
 }
 
-func (h modelsHost) MissingCode(text string) string   { return missingCode(text) }
+func (h modelsHost) MissingCode(text string) string   { return readiness.MissingCode(text) }
 func (h modelsHost) TransientStartErr(err error) bool { return transientStartErr(err) }
 
 func (h modelsHost) LogicalRefusal(ctx context.Context, code string) error {

@@ -159,7 +159,7 @@ func TestProjectionReadsTheManagersWords(t *testing.T) {
 		{listedTodo{Todo: formatTodo(parked)}, assistantwire.TodoReasonSomeoneElse, "parked"},
 		{listedTodo{Todo: formatTodo(accepted)}, assistantwire.TodoReasonFinishedUnseen, "accepted"},
 		{listedTodo{Todo: formatTodo(needsUser)}, assistantwire.TodoReasonOwnerDecides, "decision"},
-		{listedTodo{Todo: formatTodo(pending)}, assistantwire.TodoReasonFinishedUnseen, "finished"},
+		{listedTodo{Todo: formatTodo(pending)}, assistantwire.TodoReasonPersonaWorking, "persona_working"},
 		{listedTodo{Todo: formatTodo(cancelled)}, assistantwire.TodoReasonClosedUnseen, "canceled"},
 		{listedTodo{Todo: formatTodo(reported)}, assistantwire.TodoReasonClosedUnseen, "reported"},
 		{listedTodo{Todo: formatTodo(auto)}, assistantwire.TodoReasonClosedUnseen, "completed"},
@@ -559,6 +559,7 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	lead := func(fns ...func(*Todo)) func(*Todo) {
 		return func(td *Todo) {
 			td.Supervision = &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+			td.DirectionID = "conv_lead_a"
 			for _, fn := range fns {
 				fn(td)
 			}
@@ -690,13 +691,13 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	}{
 		{"agent_ask", idAgentAsk, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonAgentAsks, treeNeedsYou},
 		{"owner_decide", idOwnerDecide, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides, treeNeedsYou},
-		{"can_wait", idCanWait, assistantwire.TodoListSectionCanWait, assistantwire.TodoReasonCanWait, treeWorking},
+		{"can_wait", idCanWait, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait, treeNeedsYou},
 		{"supervisor_held", idSupHeld, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking, treeWorking},
-		{"pending_review", idReview, assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen, treeReview},
+		{"pending_review", idReview, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking, treeReview},
 		{"pending_review_running", idReviewRunning, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
 		{"working", idWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
-		{"parked_active", idParkedActive, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeWorking},
-		{"parked_expired", idParkedExpired, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeStuck},
+		{"parked_active", idParkedActive, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeWaiting},
+		{"parked_expired", idParkedExpired, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeWaiting},
 		{"parked_real_wake", idParkedWake, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
 		{"delivery_merged_stale", idMergedStale, assistantwire.TodoListSectionTodo, assistantwire.TodoReasonRest, treeStuck},
 		{"delivery_live", idLive, assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen, treeWorking},

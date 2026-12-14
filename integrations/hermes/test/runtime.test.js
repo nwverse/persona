@@ -348,6 +348,11 @@ test('worker exit drains its final response and stop settles without a close eve
   })
   await worker.initialize()
   worker.child.removeAllListeners('close')
+  // Without its close event the drain settles on HermesAcp's bounded drain timer, which is unref'd: a runtime's
+  // connection to the node keeps its process alive meanwhile. Stand in for it, or Node 22's test runner sees an
+  // empty event loop and cancels this test and every one after it.
+  const keepAlive = setInterval(() => {}, 1_000)
+  t.after(() => clearInterval(keepAlive))
   worker.child.stdout.pause()
   const exit = once(worker.child, 'exit')
   const reply = worker.call('session/list', {})
@@ -744,3 +749,125 @@ test('failed overlapping scan clears rescanning instead of permanently poisoning
   assert.ok(res1.rows.some((r) => r.session_id === 'hermes-native-seeded'))
   assert.ok(res2.rows.some((r) => r.session_id === 'hermes-native-seeded'))
 })
+
+test('undated catalog sessions do not fabricate now() and adopt real timestamps on later scans', async (t) => {
+  const { node, cwd, storage, call } = await setup(t)
+  const missingFile = join(storage, 'undated-missing.json')
+  const invalidFile = join(storage, 'undated-invalid.json')
+  const datedFile = join(storage, 'dated-old.json')
+  const ancientTs = '2025-01-01T00:00:00.000Z'
+  const recoveredTs = '2025-02-01T12:00:00.000Z'
+
+  await Promise.all([
+    writeFile(missingFile, JSON.stringify({
+      info: { sessionId: 'undated-missing', cwd },
+      updates: [sessionText('user_message_chunk', 'historical prompt')],
+    })),
+    writeFile(invalidFile, JSON.stringify({
+      info: { sessionId: 'undated-invalid', cwd, updatedAt: 'not-a-timestamp' },
+      updates: [],
+    })),
+    writeFile(datedFile, JSON.stringify({
+      info: { sessionId: 'dated-old', cwd, updatedAt: ancientTs },
+      updates: [],
+    })),
+  ])
+
+  const recentHistory = await call('sessions.history', {
+    since: new Date(Date.now() - 60_000).toISOString(),
+    until: new Date(Date.now() + 60_000).toISOString(),
+  })
+  assert.deepEqual(
+    recentHistory.rows.map((r) => r.session_id),
+    [],
+    'undated sessions must not appear in a recent history window',
+  )
+
+  const allHistory = await call('sessions.history', { since: new Date(0).toISOString() })
+  assert.deepEqual(
+    allHistory.rows.map((r) => r.session_id),
+    ['hermes-dated-old'],
+    'undated sessions must be excluded from history until a real timestamp is reported',
+  )
+
+  const recentListed = node.last('runtime.sessions')?.sessions ?? []
+  assert.equal(recentListed.some((r) => r.session_id === 'hermes-undated-missing'), false)
+  assert.equal(recentListed.some((r) => r.session_id === 'hermes-undated-invalid'), false)
+
+  // A subsequent scan reporting the real persisted timestamp must populate s.updated and replay fallbackTs.
+  await writeFile(missingFile, JSON.stringify({
+    info: { sessionId: 'undated-missing', cwd, updatedAt: recoveredTs },
+    updates: [sessionText('user_message_chunk', 'historical prompt')],
+  }))
+
+  const afterRecovery = await call('sessions.history', { since: new Date(0).toISOString() })
+  const recoveredRow = afterRecovery.rows.find((r) => r.session_id === 'hermes-undated-missing')
+  assert.ok(recoveredRow, 'session must appear in history once a real updatedAt is scanned')
+  assert.equal(recoveredRow.updated_at, recoveredTs)
+
+  const { items } = await call('session.items', { session_id: 'hermes-undated-missing' })
+  assert.equal(items.length, 1)
+  assert.equal(items[0].ts, recoveredTs)
+
+  // Locally created sessions must still receive a current updated_at timestamp.
+  const beforeStart = Date.now()
+  const { session: created } = await call('session.start', { cwd })
+  assert.ok(Number.isFinite(Date.parse(created.updated_at)))
+  assert.ok(Date.parse(created.updated_at) >= beforeStart - 1000)
+})
+
+test('HermesAcp handles synchronous stdin.write throws in answer(), notify(), and call() without unhandled rejections', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'hermes-sync-write-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.off('unhandledRejection', onUnhandled))
+
+  const makeWorker = async () => {
+    const worker = new HermesAcp({ bin: fixture, cwd: root, env: { ...process.env, HERMES_TEST_STATE: root } })
+    t.after(() => worker.stop())
+    await worker.initialize()
+    return worker
+  }
+
+  // 1. answer() must not reject or leak an unhandledRejection when stdin.write() throws synchronously.
+  const w1 = await makeWorker()
+  w1.child.stdin.write = () => { throw new Error('broken pipe in answer') }
+  await assert.doesNotReject(w1.answer({ id: 'rev-1', method: 'session/request_permission', params: {} }, () => ({ outcome: 'cancelled' })))
+  assert.equal(w1.writable, false, 'synchronous stdin.write throw must mark worker unwritable')
+
+  // 2. notify() must return false without throwing when stdin.write() throws synchronously.
+  const w2 = await makeWorker()
+  w2.child.stdin.write = () => { throw new Error('broken pipe in notify') }
+  assert.equal(w2.notify('session/cancel', { sessionId: 's1' }), false)
+  assert.equal(w2.writable, false)
+
+  // 3. call() must reject cleanly, clear pending, and mark worker unwritable on synchronous stdin.write throw.
+  const w3 = await makeWorker()
+  w3.child.stdin.write = () => { throw new Error('broken pipe in call') }
+  await assert.rejects(w3.call('session/list', {}), /Hermes ACP disconnected/)
+  assert.equal(w3.pending.size, 0)
+  assert.equal(w3.writable, false)
+  assert.deepEqual(unhandled, [])
+})
+
+test('HermesAcp stop() still terminates worker when stdin.end() throws synchronously', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'hermes-sync-end-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const worker = new HermesAcp({ bin: fixture, cwd: root, env: { ...process.env, HERMES_TEST_STATE: root } })
+  const pid = worker.child.pid
+  assert.ok(pid)
+  t.after(() => {
+    try { process.kill(-pid, 'SIGKILL') } catch {}
+    try { process.kill(pid, 'SIGKILL') } catch {}
+  })
+  await worker.initialize()
+  worker.child.stdin.end = () => { throw new Error('broken pipe on end') }
+
+  await assert.doesNotReject(worker.stop())
+  assert.equal(worker.closed, true)
+  assert.ok(worker.child.exitCode !== null || worker.child.signalCode !== null, 'worker process must be terminated even when stdin.end() throws')
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+})
+

@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/subscriptions"
@@ -187,14 +188,168 @@ func TestIntegrationSubscriptionsUseEffectiveAlertState(t *testing.T) {
 }
 
 func TestConnectorIntegrationStateStarting(t *testing.T) {
-	got := connectorIntegrationState(connector.StateStarting)
+	got := connectorIntegrationState(connector.Status{State: connector.StateStarting})
 	want := integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
 	if got != want {
 		t.Fatalf("connectorIntegrationState(StateStarting) = %+v, want %+v", got, want)
 	}
-	errGot := connectorIntegrationState(connector.StateError)
+	errGot := connectorIntegrationState(connector.Status{State: connector.StateError})
 	errWant := integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
 	if errGot != errWant {
 		t.Fatalf("connectorIntegrationState(StateError) = %+v, want %+v", errGot, errWant)
+	}
+}
+
+// TestConnectorIntegrationStateNeverConfiguredOnly checks that only a source the connector marks as never
+// configured is neutral setup; every configured-but-broken GitHub condition stays an outage the Inbox banner shows.
+func TestConnectorIntegrationStateNeverConfiguredOnly(t *testing.T) {
+	setup := assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup, Reason: assistantwire.IntegrationReasonNotConfigured}
+	cases := []struct {
+		name string
+		st   connector.Status
+		want assistantwire.IntegrationAvailability
+	}{
+		{"never connected device flow", connector.Status{State: connector.StateNotSignedIn, Reason: connector.ReasonNeverConfigured}, setup},
+		{"never configured state", connector.Status{State: connector.StateNotConfigured, Reason: connector.ReasonNeverConfigured}, setup},
+		{"configured computer offline", connector.Status{State: connector.StateNotSignedIn, Reason: connector.ReasonOffline}, integrationUnavailable(assistantwire.IntegrationReasonNotConnected)},
+		{"authorization revoked after setup", connector.Status{State: connector.StateNotSignedIn, Reason: connector.ReasonUnauthorized}, integrationUnavailable(assistantwire.IntegrationReasonSignedOut)},
+		{"gh signed out after setup", connector.Status{State: connector.StateNotSignedIn, Reason: connector.ReasonSignedOut}, integrationUnavailable(assistantwire.IntegrationReasonNotConnected)},
+		{"gh missing after setup", connector.Status{State: connector.StateNotSignedIn, Reason: connector.ReasonMissingDependency}, integrationUnavailable(assistantwire.IntegrationReasonNotConnected)},
+		{"configured machine removed", connector.Status{State: connector.StateNotConfigured, Reason: connector.ReasonMissingMachine}, integrationUnavailable(assistantwire.IntegrationReasonNotConnected)},
+		{"bad configuration", connector.Status{State: connector.StateNotConfigured, Reason: connector.ReasonBadConfiguration}, integrationUnavailable(assistantwire.IntegrationReasonNotConnected)},
+		{"missing permission", connector.Status{State: connector.StateNoPermission, Reason: connector.ReasonNoPermission}, assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup, Reason: assistantwire.IntegrationReasonNoPermission}},
+		// A connector that has not adopted a granular reason keeps the historic coarse setup state (no reason), so
+		// clients that only suppress reason=not_configured do not hide it by accident.
+		{"legacy coarse signed out", connector.Status{State: connector.StateNotSignedIn}, assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}},
+		{"legacy coarse not configured", connector.Status{State: connector.StateNotConfigured}, assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}},
+		{"legacy coarse no permission", connector.Status{State: connector.StateNoPermission}, assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := connectorIntegrationState(tc.st); got != tc.want {
+				t.Fatalf("connectorIntegrationState(%+v) = %+v, want %+v", tc.st, got, tc.want)
+			}
+		})
+	}
+}
+
+func capabilityExtensionAt(t *testing.T, h *Manager, id string) assistantwire.IntegrationExtensionRead {
+	t.Helper()
+	rows, err := h.CapabilityExtensions(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if string(row.ID) == id {
+			return row
+		}
+	}
+	t.Fatalf("capability projection did not read extension %q", id)
+	return assistantwire.IntegrationExtensionRead{}
+}
+
+func TestCapabilityCatalogRegistryFailure(t *testing.T) {
+	h := newTestManager(t)
+	h.store = newExtensionStore()
+	startTestExtensions(t, h)
+	h.extensions.loadFailed.Store(true)
+	if rows, err := h.CapabilityExtensions(t.Context()); err == nil || len(rows) != 0 {
+		t.Fatalf("partial registry returned as catalog truth: %+v, %v", rows, err)
+	}
+	if rows, err := h.IntegrationExtensions(t.Context()); err != nil || len(rows) == 0 {
+		t.Fatalf("legacy read lost the existing registrations: %+v, %v", rows, err)
+	}
+}
+
+func TestCapabilityCatalogExtensionFacts(t *testing.T) {
+	manager, _ := extensionTestHub(t)
+	manifest := &extension.Manifest{Permissions: extension.Permissions{Hub: []string{extension.ScopeInboxRead}}}
+	installed := &extension.Extension{Record: extension.Record{Source: extension.SourceInstalled, Enabled: true}, Full: manifest}
+	_, offline, _ := nodeStatus([]ExtensionNodeView{{State: "offline"}})
+	if got := manager.extensions.capabilityBlocker(installed, &offline); got != "no_permission" || len(installed.Record.Granted.Hub) != 0 {
+		t.Fatalf("a missing grant must be reported, not granted: %q", got)
+	}
+	installed.Record.Granted = manifest.Permissions
+	if got := manager.extensions.capabilityBlocker(installed, &offline); got != "device_offline" {
+		t.Fatalf("all nodes offline: %q", got)
+	}
+	_, mixed, _ := nodeStatus([]ExtensionNodeView{{State: "offline"}, {State: "running"}})
+	for _, nodes := range []*ExtensionNodeStatusView{nil, &mixed} {
+		if got := manager.extensions.capabilityBlocker(installed, nodes); got != "" {
+			t.Fatalf("no node requirement or a running node: %q", got)
+		}
+	}
+}
+
+func TestCapabilityCatalogConnectorFacts(t *testing.T) {
+	manager, _ := extensionTestHub(t)
+	source := &toggleStatusConnector{}
+	if err := manager.addConnector(source); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		status connector.Status
+		want   assistantwire.CapabilityReasonCode
+	}{
+		{connector.Status{State: connector.StateNotSignedIn, Reason: connector.ReasonOffline}, "device_offline"},
+		{connector.Status{State: connector.StateNotSignedIn, Reason: connector.ReasonSignedOut}, "signed_out"},
+		{connector.Status{State: connector.StateNotSignedIn, Reason: connector.ReasonMissingDependency}, "missing_dependency"},
+		{connector.Status{State: connector.StateNotConfigured, Reason: connector.ReasonMissingMachine}, "not_configured"},
+		{connector.Status{State: connector.StateNoPermission}, "no_permission"},
+		{connector.Status{State: connector.StateStarting}, ""},
+	} {
+		source.setStatus(test.status)
+		rows, err := manager.CapabilityConnectors(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, row := range rows {
+			if row.ID == "sample" {
+				found = true
+				if row.Blocker != test.want || row.Availability != connectorIntegrationState(test.status) {
+					t.Fatalf("status %+v: got %+v, want blocker %q and unchanged availability", test.status, row, test.want)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("missing registered connector")
+		}
+	}
+}
+
+type identifiedCatalogConnector struct{ toolConnector }
+
+func (identifiedCatalogConnector) ExtensionIdentity() (connector.ExtensionIdentity, bool) {
+	return connector.ExtensionIdentity{Extension: "example-provider", Source: extension.SourceHubJSON}, true
+}
+
+func TestCapabilityCatalogGitHubProvenance(t *testing.T) {
+	h := newTestManager(t)
+	startTestExtensions(t, h)
+	readGitHub := func() assistantwire.IntegrationConnectorRead {
+		t.Helper()
+		rows, err := h.CapabilityConnectors(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row.ID == "github" {
+				return row
+			}
+		}
+		t.Fatal("GitHub connector is absent")
+		return assistantwire.IntegrationConnectorRead{}
+	}
+	if h.githubConnector() != nil {
+		if row := readGitHub(); !row.Builtin || row.OwnerExtension != "" || row.Module != "github" {
+			t.Fatalf("built-in GitHub was not recognized: %+v", row)
+		}
+	}
+	if err := h.replaceConnector(identifiedCatalogConnector{toolConnector{id: "github"}}); err != nil {
+		t.Fatal(err)
+	}
+	if row := readGitHub(); row.OwnerExtension != "example-provider" || row.Module != "" || row.Builtin {
+		t.Fatalf("the live extension registration was mistaken for the built-in: %+v", row)
 	}
 }

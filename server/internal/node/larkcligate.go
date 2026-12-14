@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,13 +43,6 @@ var (
 	// unknown risk falls back here: what lark-cli reports wins. Each is "Risk: read" in lark-cli 1.0.54.
 	larkCLIKnownReads = map[string]bool{"docs/+fetch": true, "contact/+search-user": true, "im/+chat-messages-list": true, "im/+messages-search": true,
 		"im/+messages-mget": true, "im/+threads-messages-list": true, "im/+chat-search": true}
-	// larkCLIReadVerbs name what a command does when lark-cli cannot be asked (#11193): a shortcut (`calendar +agenda`,
-	// `task +get-my-tasks`, `im +chat-messages-list`) or a generated method (`calendar events list`) named by one of them
-	// only reads. A shortcut may carry the verb as its whole name or after its last "-"; only get and list also lead a
-	// name. Any other name, a send / reply / create / update / delete included, stays a write.
-	larkCLIReadVerbs      = map[string]bool{"fetch": true, "agenda": true, "search": true, "list": true, "get": true, "mget": true}
-	larkCLILeadReadVerbs  = map[string]bool{"get": true, "list": true}
-	larkCLIMethodReadVerb = map[string]bool{"list": true, "get": true, "search": true, "mget": true, "batch_get": true}
 	// larkCLILocalDownloads read message resources and save them to disk. The CLI rates the save a write.
 	larkCLILocalDownloads = map[string]bool{"im/+messages-resources-download": true}
 	larkCLIDownloadOutput = lazyre.New(`^(?:/tmp/)?lark-im-resources/[A-Za-z0-9_][A-Za-z0-9._-]{0,199}$`)
@@ -103,43 +97,78 @@ func parseLarkCLIArgs(args []string, risk larkRisk, remote, actual bool) (c lark
 	return parseLarkCLIArgsWithOpts(args, risk, larkDownloadOpts{remote: remote}, actual)
 }
 
+// splitLarkCLIArgs separates lark-cli argv into positional command words and the flag tokens with their values. It
+// follows Cobra/pflag's interspersed parsing (mirroring cobra's stripFlags): flags may occur between command words,
+// a bare flag without "=" consumes the next token unless it is a known boolean flag, and an unknown bare flag is
+// assumed to take a value exactly as Cobra does (Lookup fails -> NoOptDefVal empty). "--" ends flag parsing; the rest
+// are positionals Cobra hands to the resolved command, so command-word recovery stops there. leadingUnknown reports an
+// unrecognized flag encountered before the first command word, where the command identity itself cannot be trusted;
+// callers fail closed instead of classifying a possibly wrong route.
+func splitLarkCLIArgs(args []string) (words, flags []string, leadingUnknown bool) {
+	seenWord := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			// Everything after "--" is a positional argument to the resolved command, not a command word; keep it in
+			// flags so the dynamic-expansion scan still sees a "$" there.
+			flags = append(flags, args[i:]...)
+			return words, flags, leadingUnknown
+		case a == "-" || !strings.HasPrefix(a, "-"):
+			words = append(words, a)
+			seenWord = true
+		case strings.HasPrefix(a, "--"):
+			flags = append(flags, a)
+			key, _, inline := strings.Cut(a, "=")
+			if inline {
+				continue
+			}
+			if !larkCLIKnownBoolFlags[key] && !larkCLIKnownValueFlags[key] && !seenWord {
+				leadingUnknown = true
+			}
+			if larkCLIKnownBoolFlags[key] {
+				continue
+			}
+			if i+1 < len(args) { // a value flag consumes the next token even when it starts with "-"
+				i++
+				flags = append(flags, args[i])
+			}
+		default: // short flag(s)
+			flags = append(flags, a)
+			if strings.Contains(a, "=") || len(a) > 2 || larkCLIKnownBoolFlags[a] {
+				continue // attached value (-ofile), a boolean cluster (-vh), or a known boolean short flag
+			}
+			if !larkCLIKnownBoolFlags[a] && !larkCLIKnownValueFlags[a] && !seenWord {
+				leadingUnknown = true
+			}
+			// A bare two-character short flag (-o, -q, or an unknown -x) consumes the next word: Cobra does the
+			// same when the flag has no NoOptDefVal, and an unknown short flag cannot be proven boolean here.
+			if i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		}
+	}
+	return words, flags, leadingUnknown
+}
+
 func parseLarkCLIWithOpts(args []string, risk larkRisk, opts larkDownloadOpts) (c larkCall, deny string, ok bool) {
 	return parseLarkCLIArgsWithOpts(args, risk, opts, false)
 }
 
 func parseLarkCLIArgsWithOpts(args []string, risk larkRisk, opts larkDownloadOpts, actual bool) (c larkCall, deny string, ok bool) {
 	c = larkCall{Gate: -1, CLI: true, Method: "CLI", Args: args}
-	var words, flags []string
-	for _, f := range args {
-		if f == "--profile" || strings.HasPrefix(f, "--profile=") {
-			return c, "lark-cli 的配置档由管理者定（manager.json 的 lark.cli.profile），不要自己传 --profile。", false
-		}
+	if hasLarkCLIProfileFlag(args) {
+		return c, "lark-cli 的配置档由管理者定（manager.json 的 lark.cli.profile），不要自己传 --profile。", false
 	}
-	i := 0
-	for i < len(args) && strings.HasPrefix(args[i], "-") {
-		name, _, inline := strings.Cut(args[i], "=")
-		if !strings.Contains(" --as --format -q --jq -o --output ", " "+name+" ") {
-			break
-		}
-		flags = append(flags, args[i])
-		i++
-		if !inline {
-			if i == len(args) {
-				return c, "", false
-			}
-			flags = append(flags, args[i])
-			i++
-		}
+	// The command words are collected with Cobra/pflag interspersed semantics: a flag may sit between the domain,
+	// resource and verb (`im --as user +messages-send`), and a bare value flag consumes the next token. Stopping at
+	// the first flag used to truncate the route to its domain, which let a send hide behind an interspersed flag.
+	words, flags, leadingUnknown := splitLarkCLIArgs(args)
+	if leadingUnknown {
+		return c, "", false // an unrecognized leading option could move or hide the command path
 	}
-	for ; i < len(args); i++ {
-		a := args[i]
-		if strings.HasPrefix(a, "-") {
-			flags = append(flags, args[i:]...)
-			break
-		}
-		words = append(words, a)
-	}
-	if !actual && (strings.Contains(strings.Join(words, " "), "$") || larkCLIDynamicFlagsUnsafe(flags)) {
+	if !actual && (slices.ContainsFunc(words, func(w string) bool { return strings.Contains(w, "$") }) || larkCLIDynamicFlagsUnsafe(flags)) {
 		return c, "", false // a variable names the command, a sensitive flag, or a flag/positional slot: risk or actor is unknown
 	}
 	c.Path = "/" + strings.Join(words, "/")
@@ -283,27 +312,7 @@ func larkCLIQRCodeOutputSafe(out string, opts larkDownloadOpts) bool {
 	return filepath.Dir(filepath.Dir(out)) == "/tmp" && safeLarkCLITempOutput(out)
 }
 
-// larkCLINamedRead says a lark-cli command's name marks it a read (larkCLIReadVerbs), for when lark-cli gives no risk
-// level: `<service> +<shortcut>` or `<service> <resource…> <method>`. Only the fallback: what lark-cli reports wins.
-func larkCLINamedRead(words []string) bool {
-	if len(words) < 2 {
-		return false
-	}
-	last := words[len(words)-1]
-	if name, shortcut := strings.CutPrefix(last, "+"); shortcut {
-		if len(words) != 2 || name == "" {
-			return false
-		}
-		parts := strings.Split(name, "-")
-		return larkCLIReadVerbs[parts[len(parts)-1]] || len(parts) > 1 && larkCLILeadReadVerbs[parts[0]]
-	}
-	for _, w := range words {
-		if strings.HasPrefix(w, "+") {
-			return false
-		}
-	}
-	return len(words) >= 3 && larkCLIMethodReadVerb[last]
-}
+func larkCLINamedRead(words []string) bool { return larkgateport.NamedRead(words) }
 
 // larkCLIDownloadFlags are the flags of `im +messages-resources-download` (lark-cli 1.0.91 --help), true for those
 // that take a value. The command has no -o: lark-cli rejects it today, but a later version may add one, so a word the
@@ -691,8 +700,8 @@ func flagOn(flags []string, names ...string) bool {
 			}
 			continue
 		}
-		if !inline && !larkCLIBoolFlags[key] {
-			if i+1 < len(flags) && strings.HasPrefix(flags[i+1], "-") {
+		if !inline && !larkCLIUnambiguousBoolFlag(key) {
+			if !larkCLIUnambiguousValueFlag(key) && i+1 < len(flags) && strings.HasPrefix(flags[i+1], "-") {
 				return false
 			}
 			i++ // a value flag consumes even a dash-prefixed argument
@@ -704,6 +713,50 @@ func flagOn(flags []string, names ...string) bool {
 var larkCLIBoolFlags = map[string]bool{
 	"--help": true, "-h": true, "--version": true, "-v": true, "--dry-run": true,
 	"--reply-in-thread": true,
+}
+
+// larkCLIUnambiguousBoolFlag reports whether key is known to take no value argument
+// across every lark-cli subcommand (never overlapping larkCLIKnownValueFlags).
+func larkCLIUnambiguousBoolFlag(key string) bool {
+	return larkCLIBoolFlags[key] || (larkCLIKnownBoolFlags[key] && !larkCLIKnownValueFlags[key])
+}
+
+// larkCLIUnambiguousValueFlag reports whether key is known to always take a value argument
+// across every lark-cli subcommand (never overlapping larkCLIKnownBoolFlags or larkCLIBoolFlags).
+func larkCLIUnambiguousValueFlag(key string) bool {
+	return larkCLIKnownValueFlags[key] && !larkCLIKnownBoolFlags[key] && !larkCLIBoolFlags[key]
+}
+
+// hasLarkCLIProfileFlag reports whether args pass --profile as a flag rather than as
+// the value of an unambiguous value flag or as a positional argument after "--" (when
+// no prior unknown/ambiguous flag could have consumed "--" as its own value).
+func hasLarkCLIProfileFlag(args []string) bool {
+	sawUnknown := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if !sawUnknown {
+				break
+			}
+			continue
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		key, _, inline := strings.Cut(a, "=")
+		if key == "--profile" {
+			return true
+		}
+		if inline || larkCLIUnambiguousBoolFlag(key) {
+			continue
+		}
+		if larkCLIUnambiguousValueFlag(key) {
+			i++
+			continue
+		}
+		sawUnknown = true
+	}
+	return false
 }
 
 // larkCLIReadBoolFlags are read-side boolean flags that take no separate value argument.
@@ -785,13 +838,20 @@ func flagValue(flags []string, name string) string {
 		}
 		key, val, inline := strings.Cut(f, "=")
 		if !inline {
-			if larkCLIBoolFlags[key] {
+			if larkCLIUnambiguousBoolFlag(key) {
 				continue
 			}
-			// An unknown flag may be boolean or consume the next flag as text. Neither
-			// interpretation may retain an earlier bot identity as a bypass exemption.
-			if key != name && (i+1 >= len(flags) || strings.HasPrefix(flags[i+1], "-")) {
-				return ""
+			if key != name {
+				if i+1 >= len(flags) {
+					// A trailing flag of unknown arity cannot change a value already parsed; keep it.
+					break
+				}
+				// An unknown or ambiguous flag followed by another dash token may be a value flag consuming that
+				// token as its value (so a later --as is not an option). Neither interpretation may retain an
+				// earlier bot identity as a bypass exemption.
+				if !larkCLIUnambiguousValueFlag(key) && strings.HasPrefix(flags[i+1], "-") {
+					return ""
+				}
 			}
 			if i+1 >= len(flags) {
 				if key == name {
@@ -917,7 +977,7 @@ func (n *Node) larkCLIBin(c *proto.LarkCLI) string {
 	}
 	if p, _ = exec.LookPath(bin); p == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		out := larkShellOutput(ctx, "command -v "+shellQuote(bin))
+		out := larkShellOutput(ctx, localCommandPath(bin))
 		cancel()
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		if last := strings.TrimSpace(lines[len(lines)-1]); filepath.IsAbs(last) {
@@ -965,7 +1025,7 @@ func (n *Node) larkLoginPATH() []string {
 		return dirs
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	out := larkShellOutput(ctx, `printf '\n`+larkLoginPATHMark+`%s\n' "$PATH"`)
+	out := larkShellOutput(ctx, localEnvironmentRead("PATH", larkLoginPATHMark))
 	cancel()
 	dirs = parseLoginPATH(out)
 	n.mu.Lock()

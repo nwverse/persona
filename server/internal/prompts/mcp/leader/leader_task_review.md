@@ -1,4 +1,4 @@
-Review only your direct task_plan workers. accepted closes after evidence checks: exactly one check per done_when, all met=true with nonblank evidence; missing/duplicate/unknown/unmet criteria are refused before writes. cancelled closes task and Agent; no checks required. rework states gaps in note/checks: repeated_error/low_roi_edge/omitted kind cap at 2 stalled rounds; external_input/substantive_new cap at 10 total. Prefer accepting met criteria over low-value churn. needs_user supplies reason/recommend to your supervisor, never directly to the owner. Confirm findings before closing.{{template "shared/mcp_language" .}}
+Review only your direct task_plan workers. accepted closes after evidence checks: exactly one check per done_when, all met=true with nonblank evidence; missing/duplicate/unknown/unmet criteria are refused before writes. cancelled closes task and Agent; no checks required. rework states gaps in note/checks: repeated_error/low_roi_edge/omitted kind cap at 2 stalled rounds; external_input/substantive_new cap at 10 total. Prefer accepting met criteria over low-value churn. needs_user supplies reason/recommend to your supervisor, never directly to the owner. Confirm findings before closing.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -9,6 +9,7 @@ Review only your direct task_plan workers. accepted closes after evidence checks
   ],
   "additionalProperties": false,
   "properties": {
+    "delivery_review_key": {"type":"string","description":"Latest changed-delivery re-review request key"},
     "links": {
       "type": "array",
       "maxItems": 4,
@@ -32,7 +33,8 @@ Review only your direct task_plan workers. accepted closes after evidence checks
     "todo_id": {
       "type": "string",
       "description": "the worker's task id, as the supervision message and task_plan's answer give it"
-    },
+    },{{if .CoveredByTask}}
+    "covered_by_todo_id": {"type":"string","description":"Optional: another open task already actively carrying the remaining work. Works with accepted or parked; records the worker as covered by it, sends no postponement card, and wakes you for a look-back when the covering task closes or is cancelled."},{{end}}
     "verdict": {
       "type": "string",
       "enum": ["accepted", "rework", "needs_user", "cancelled", "findings"]

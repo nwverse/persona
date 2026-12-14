@@ -1,4 +1,6 @@
+import { i18n } from '@kit.LocalizationKit';
 import type { BranchBannerState, BranchGroupMeta, BranchSwitcherState, BranchVersionEntry, TailBranchSummary } from '../core/RewindEdit';
+import { formatWhen, isMeaningfulTime, parseTimeMs } from '../core/TimeRule';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { IconActions } from '../design/IconActions';
@@ -10,6 +12,15 @@ import { Tokens } from '../design/Tokens';
 import { SessionRevision } from '../models/SessionRevision';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+
+function formatBranchTimestamp(raw: string | undefined, nowMs: number = Date.now()): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  const ms = parseTimeMs(trimmed);
+  if (!Number.isFinite(ms)) return trimmed;
+  if (!isMeaningfulTime(ms, nowMs)) return '';
+  return formatWhen(ms, nowMs, i18n.System.getSystemLanguage());
+}
 
 @ComponentV2
 export struct BranchSwitcherPill {
@@ -118,7 +129,8 @@ export struct HistoryBranchBanner {
           .width('100%')
           .alignItems(VerticalAlign.Center)
           .id('chat.branch.loading')
-        } else if (this.branchError) {
+        }
+        if (this.branchError && !this.viewingHistory) {
           Row({ space: Tokens.spaceS }) {
             Text(trError(this.branchError))
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -151,12 +163,14 @@ export struct HistoryBranchBanner {
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
-        } else if (this.viewingHistory && this.banner !== null) {
+        } else if (this.viewingHistory) {
           Row({ space: Tokens.spaceS }) {
             Text(
-              tr('branch_viewing_banner')
-                .replace('{current}', String(this.banner.version_index))
-                .replace('{total}', String(this.banner.total)),
+              this.banner !== null
+                ? tr('branch_viewing_banner')
+                    .replace('{current}', String(this.banner.version_index))
+                    .replace('{total}', String(this.banner.total))
+                : tr('branch_viewing_readonly_uncounted'),
             )
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
@@ -168,9 +182,11 @@ export struct HistoryBranchBanner {
               .layoutWeight(1)
               .id('chat.branch.banner.text')
             Button(
-              tr('branch_return_current')
-                .replace('{current}', String(this.banner.return_version_index))
-                .replace('{total}', String(this.banner.total)),
+              this.banner !== null
+                ? tr('branch_return_current')
+                    .replace('{current}', String(this.banner.return_version_index))
+                    .replace('{total}', String(this.banner.total))
+                : tr('branch_return_current_short'),
               { type: ButtonType.Capsule },
             )
               .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
@@ -374,8 +390,8 @@ export struct BranchHistorySheet {
                     .fontColor(Colors.ink)
                     .maxLines(2)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  if (entry.created_at) {
-                    Text(entry.created_at)
+                  if (formatBranchTimestamp(entry.created_at)) {
+                    Text(formatBranchTimestamp(entry.created_at))
                       .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                       .minFontScale(Tokens.typeMinScale('caption'))
                       .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -412,8 +428,8 @@ export struct BranchHistorySheet {
                     .fontColor(Colors.ink)
                     .maxLines(2)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  if (tail.created_at) {
-                    Text(tail.created_at)
+                  if (formatBranchTimestamp(tail.created_at)) {
+                    Text(formatBranchTimestamp(tail.created_at))
                       .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                       .minFontScale(Tokens.typeMinScale('caption'))
                       .maxFontScale(Tokens.typeMaxScale('caption'))

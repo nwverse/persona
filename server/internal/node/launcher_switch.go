@@ -378,12 +378,35 @@ func (n *Node) switchTerminalSession(ctx context.Context, id string, engine bool
 	if _, ok := n.terminalOnly(id); ok {
 		return a, nil, ref, unsupported("another agent runs in this terminal")
 	}
-	if _, err := n.paneFor(ctx, id); err != nil {
+	pane, err := n.paneFor(ctx, id)
+	if err != nil {
 		return a, nil, ref, n.noPaneForModes(id)
 	}
 	a, live := n.agent(id)
 	if !live {
-		return a, nil, ref, n.noPaneForModes(id) // a claude in a terminal Persona does not drive
+		h, _, hostErr := n.paneHost(pane)
+		if hostErr != nil || h.Kind() == host.Tmux {
+			return a, nil, ref, n.noPaneForModes(id) // a claude in a terminal Persona does not drive
+		}
+		p, paneErr := n.listedPane(ctx, pane)
+		if paneErr != nil {
+			return a, nil, ref, n.noPaneForModes(id)
+		}
+		if sid := p.SessionID(); sid != "" && sid != id {
+			return a, nil, ref, n.noPaneForModes(id)
+		}
+		proc := n.liveClaudeProcessInfo(ctx, id)
+		if !proc.known() || (proc.pane != "" && proc.pane != pane) {
+			return a, nil, ref, n.noPaneForModes(id)
+		}
+		a = host.Agent{
+			PaneID:      pane,
+			TabID:       p.TabID,
+			WorkspaceID: p.WorkspaceID,
+			Cwd:         paneDir(p),
+			Agent:       "claude",
+			AgentStatus: proto.StatusIdle,
+		}
 	}
 	if a.Agent != "" && a.Agent != "claude" && (!engine || !isSwitchEngine(a.Agent)) {
 		return a, nil, ref, unsupported(a.Agent + " runs in this terminal")
@@ -516,7 +539,7 @@ func (n *Node) checkSwitchConfigDir(id, launcher, dir string, known bool) error 
 var loginShellConfigDir = func(ctx context.Context) (string, bool) {
 	ctx, cancel := context.WithTimeout(ctx, onboardingShellEnvTimeout)
 	defer cancel()
-	out, err := loginShell(ctx, `printf '%s\n' "__PERSONA_CONFIG_DIR__$CLAUDE_CONFIG_DIR" </dev/null`).Output()
+	out, err := loginShell(ctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", "__PERSONA_CONFIG_DIR__")).Output()
 	if err != nil {
 		return "", false
 	}
@@ -955,6 +978,9 @@ func (n *Node) restarting(id string) bool {
 // cdThen is cmd typed after changing to dir, for a shell among shells: `cd <dir> && cmd`, and `cd <dir>; cmd` in nu
 // and elvish, which have no &&.
 func cdThen(dir, cmd string, shells ...string) string {
+	if powerShellPane(shells...) {
+		return "Set-Location -LiteralPath " + powerShellQuote(dir) + "; " + cmd
+	}
 	sep := " && "
 	for _, s := range shells {
 		switch strings.TrimPrefix(filepath.Base(s), "-") {
@@ -1238,7 +1264,7 @@ func (n *Node) quitStillOpen(id, engine string) error {
 		return nil
 	}
 	if engine == agyAgent {
-		if conv := n.agyHandoffConversation(id); conv != "" && agyPresenceHeld(n.agyDataRoot(), conv) {
+		if conv := n.agyHandoffConversation(id); conv != "" && agyPresenceHeld(n.agyRootFor(conv), conv) {
 			return errors.New("an Antigravity process still has the conversation open")
 		}
 		return nil

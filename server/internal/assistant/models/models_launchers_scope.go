@@ -77,6 +77,7 @@ func (l StoredLauncher) SavedRev() string { return strconv.FormatInt(l.Updated.U
 // its model list and save times, so a change of the models alone leaves it.
 func (l StoredLauncher) ProcRevFor(keySealed string) string {
 	l.Models, l.Rev, l.ProcRev, l.Created, l.Updated, l.KeySealed = nil, "", "", time.Time{}, time.Time{}, keySealed
+	l.GatewayCatalog = nil
 	raw, _ := json.Marshal(l)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:12])
@@ -283,7 +284,8 @@ func (c *Component) OwnService(ctx context.Context, machine, agent string) proto
 
 // UsableOn: provider l may be listed on machine's pickers (its scope, and its own-service rule as the node says).
 func (c *Component) UsableOn(ctx context.Context, l StoredLauncher, machine string) bool {
-	return c.usableOnAsking(ctx, l, machine, true)
+	_, snapshot := inheritanceSnapshotFrom(ctx)
+	return c.usableOnAsking(ctx, l, machine, !snapshot)
 }
 
 // usableOnAsking is usableOn; with ask false its own-service rule goes by what machine's node said before only
@@ -502,7 +504,7 @@ func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
 	if len(named) == 0 {
 		return nil
 	}
-	devices := c.host.Devices(ctx)
+	devices := c.host.DeviceList(ctx)
 	if len(devices) == 0 {
 		return nil // the hub does not answer: not the request's fault
 	}

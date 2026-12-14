@@ -63,6 +63,19 @@ export function takeFocusHandoff(): boolean {
 export const focusInColumn = () => typeof document !== "undefined" && Boolean(document.activeElement?.closest("[data-sidebar-column]"));
 export const toggleMaximized = () => set({ ...layout, maximized: !layout.maximized });
 
+/** Opens the full sidebar column when folded to the rail or hidden by maximize (e.g. locate current conversation). */
+export function revealSidebar() {
+  if (!layout.sidebarCollapsed && !layout.maximized) return;
+  if (layout.sidebarCollapsed) {
+    try {
+      localStorage.removeItem(COLLAPSED_KEY);
+    } catch {
+      // storage refused (private mode): the choice lasts this page only
+    }
+  }
+  set({ ...layout, sidebarCollapsed: false, maximized: false });
+}
+
 // another tab folding or opening it
 if (typeof addEventListener !== "undefined") {
   addEventListener("storage", (e) => {
@@ -188,5 +201,8 @@ export const TREE_PANE_DEFAULT = 240;
 export const TREE_PANE_MIN = 160;
 export const TREE_PANE_MAX = 420;
 export const TREE_PANE_VIEWER_MIN = 200;
+/** The narrowest the Files panel's file viewer is drawn beside its tree (#25415): with no room for the tree at its chosen
+ *  width and this, the tree folds away while a file is open and lays over it when asked for. */
+export const FILE_VIEWER_MIN = 360;
 export const FILES_TREE_WIDTH_KEY = "persona.filesTreeWidth";
 export const CHANGES_TREE_WIDTH_KEY = "persona.changesTreeWidth";

@@ -1,6 +1,8 @@
 {
   "region": "Queued messages",
   "status": "Queued, not sent yet",
+  "unconfirmed": "Delivery unconfirmed",
+  "unconfirmed_tip": "Check the chat before sending again. Edit to recover this message or delete it from the queue.",
   "status_short": "Queued",
   "ambient_running": "Running in background",
   "waiting_on": "Waiting on {task}",
@@ -24,6 +26,11 @@
   "relayed_note_no_wake": "Arrives with the next message",
   "relayed_summary_one": "{count} message from another chat",
   "relayed_summary_other": "{count} messages from other chats",
+  "deliver_now": "Deliver now",
+  "delivery_queued_one": "Queued {count} message for delivery.",
+  "delivery_queued_other": "Queued {count} messages for delivery.",
+  "delivery_empty": "No messages were waiting for delivery.",
+  "delivery_failed": "Couldn't queue messages for delivery. Try again.",
   "drag": "Drag queued message {n} to reorder",
   "send_now": "Send now",
   "send_now_tip": "Send all queued messages now, without waiting for {agent}'s next step",
@@ -53,5 +60,6 @@
   "mark_file_other": "{count} files",
   "mark_context_one": "{count} context",
   "mark_context_other": "{count} contexts",
-  "mark_join": ", "
+  "mark_join": ", ",
+  "quote_said": "“{quote}” {note}"
 }

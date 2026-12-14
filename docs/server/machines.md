@@ -18,7 +18,7 @@ owner provenance or permission mode. Details: `docs/assistant/prompts.md` ("Agen
 
 ## Who connects to computers
 
-Product decision: **computers belong to the manager, which connects to them itself**; the hub sees no computers directly, so the bus has nothing to gate between computers and manager (physical separation). During migration there is only one manager, the chief manager (assistant process `personad assistant`), holding all computers.
+Product decision: **computers belong to the manager, which connects to them itself**; the hub sees no computers directly, so the bus has nothing to gate between computers and manager (physical separation). During migration there is only one manager, the chief manager (assistant process `personad assistant`), holding all computers. hub.json's `devices_owner` ([config.md](../operations/config.md)) can name another manager as the one that carries the computers no manager was given; unset, it is the assistant (#28466).
 
 | Part | Code |
 | --- | --- |
@@ -119,9 +119,9 @@ Computers belong to the manager, and so does everything they send: the hub's exi
 | Manager responsibility | Code |
 | --- | --- |
 | Interactions: waiting for `interaction.create`, resumable cards (retain for 3 minutes after node disconnect for hook reclaim; recover from `interactions` after manager restart, without another push on reclaim), expiry, always allow for session, screen cards (read, keypress, recheck), Codex cards, plans answered in terminal, history table, assistant questions/cards, questions from hub-owned features (`fleet.ask`: sending mail, Cua apps, persona_settings) | `fleet_ix.go`, `fleet_ix_screen.go`, `fleet_ix_codex.go`, `fleet_ix_terminal.go`, `fleet_ix_own.go` |
-| Session lists: unified state, background tasks, model errors, seen (`session_seen`), state start time, to-do / quiet / work state / channel markers / assistant-chat titles | `fleet.go`, `fleet_sessions.go`, `fleet_seen.go`, `fleet_work.go`, `fleet_text.go` |
+| Session lists: unified state, background tasks, model errors, seen (`session.seen`), state start time, to-do / quiet / work state / channel markers / assistant-chat titles | `fleet.go`, `fleet_sessions.go`, `fleet_seen.go`, `fleet_work.go`, `fleet_text.go` |
 | Push decisions: waiting and filtering for done notifications (seen, muted, answered through a channel, Inbox twin, notify_user already pushed, no duplicate push for one Stop), card notifications | `fleet_push.go` |
-| Live Activity content (FleetState) and Dynamic Island counts | `fleet_live.go`; which agents and cards need the owner: `server/internal/assistant/fleetcount`, their rows: `server/internal/assistant/fleetcount/fleetcountadapt/render.go` |
+| Live Activity content (FleetState), Persona Link's "Needs you" summary and Dynamic Island counts | `server/internal/assistant/fleetlive`; which agents and cards need the owner: `server/internal/assistant/fleetcount`, their rows: `server/internal/assistant/fleetcount/fleetcountadapt/render.go` |
 | Node MCP tools (`mcp.tools` / `mcp.call` dispatch) and `assistant.lark` | `fleet_tools.go` |
 | `lark.sent`: a write the node's gate proxy forwarded, kept in the sent-as-user ledger | `fleet_events.go` (`NodeRequest`), `extmgr/sent_ledger.go` |
 | `agents.owner_lines`: the user lines of the computer's Agent sessions (#22405), the manager's alone: refused, never forwarded, until the manager answers it (the next step of #22393) | `devices/machine.go` (`managerOnly`); the node's side `server/internal/node/ownerlines.go` |
@@ -259,6 +259,10 @@ reports **machine problems**: what keeps the computer from running Agents now.
   problem would break it: processes or open files at their limit, or a full disk holding Persona's data, the home directory or the start's
   own directory. A full disk holding only another Agent's directory or the temporary directory does not refuse. The admission gate has
   the same line ([launcher-health.md](launcher-health.md) "Execution-agent admission gate"), so a plan task waits or moves instead.
+- **Free space**: the same read also lists each writable disk it looked at with its free and total bytes (`disks` in the sample,
+  `proto.DiskSpace`; read-only filesystems are left out, as above). It costs no read of its own, is not stored (the latest sample only)
+  and is what the admission gate's optional free-disk line compares (`min_free_disk_bytes`,
+  [launcher-health.md](launcher-health.md) "Execution-agent admission gate"). Older nodes send none.
 - **Code**: thresholds and readers `server/internal/sysmon/health*.go`; the node's reading, refusal and log `server/internal/node/machine_health.go`;
   the words `server/internal/apierr/machine_problem.go`.
 
@@ -362,6 +366,34 @@ same sum as that day in **Days** above) and each machine's and each model's part
   quota extension reads it, kept a minute), which is by key, not by machine or model, and not kept by day. A day's
   cost would have to be recorded from such reports first; it is never worked out from a price list.
 
+### Token usage by direction
+
+An owner comparing work across directions can call `GET /api/v1/usage/directions?range=8h|24h|7d` (#24058).
+The default is `24h`. The response covers `[from, to)` in Unix seconds, including the current minute for 8 and 24 hours
+or the current ten minutes for a week. As in the calendar, a row counts where it starts, including hourly backfill.
+The hub relays the request to the manager. Extension tokens and read-only sessions cannot use it.
+
+- Each direction has `total` and separate breakdowns by `roles`, `models`, `launchers` and `agents`, largest first.
+  Each breakdown sums to the same five counts (`in`, `out`, `cache_read`, `cache_write`, `req`). A model key is the
+  ID reported by the transcript. A share is the fraction of that direction's tokens across all four kinds, excluding requests.
+- With `usage.features.sessions`, a live node partitions each bucket by local session after request deduplication.
+  The manager resolves the reporting computer and session to a logical conversation. A registered leader takes priority,
+  including a separate `main` bucket for the main chat. A worker follows its task during the recorded assignment, then
+  the owner's filing if no task applies. A conflicting minute or an unknown owner counts once under `unassigned`
+  with role `unknown`. A shared repository or temporary folder gives no evidence of direction ownership.
+- The manager stores counts per direction and role in `machine_usage.directions` and discards local session keys.
+  Replaying the 26-hour file window replaces the original totals but preserves credited counts on the same key.
+  Moving a worker to another direction cannot move its past usage. One session accounting for a whole bucket can
+  fill an unclaimed balance or attribute new usage. Mixed sessions, a changed key or decreasing counts can leave
+  an ambiguous balance. The manager marks it `unassigned` permanently. If the original claims exceed any corrected
+  counter, the whole corrected bucket is ambiguous. The manager never prorates a claim.
+- Runtime deltas and the regular ten-minute and hourly rollups sum each owner and role.
+  The project view keeps its existing directory key. Pruning a row removes its partition too.
+- `not_split` is the **part of** `unassigned` with missing session evidence, including old nodes, historical backfill
+  and incomplete partitions. Never add it again. Without Postgres, `stored: false` means only the last 26 hours
+  in memory are available and all counts are `not_split`. A node sends no session breakdown to older managers
+  or to a memory-only manager.
+
 ### Token usage by project
 
 The token usage page's **By Project** (#16530): today's, the last 3 days' and the last 7 days' tokens by project, across
@@ -432,6 +464,12 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   so switching ranges never repaints one; the others, and `""`, are slot 0 (Other). `model_days` (the last 7 days) and
   `model_hours` (today's hours) are the columns the web stacks: each column's tokens by slot, `[0]` Other. No cost, as
   for the day above. An older manager sends none of these, and the apps show By project alone.
+- **By machine and by agent** (#29451): each range also carries `machines` (a machine's id as `key` and its name, `""`
+  for one no longer here) and `agents` (the agent as `key`, `""` for usage stored before agents were kept apart), the
+  same total split each way, largest first, so the web's one range picker (Today / 3 days / 7 days) splits the same
+  count by project, model, machine or agent. Machines come from the same rows by directory as the projects; agents
+  from `db.UsageSpans` split by agent, as `GET /api/v1/usage/hours` reads its agents. Both are left out when empty; an
+  older manager sends neither, and the web then has the last 7 days' machines and agents from the hours alone.
 - **The week before** (`node/usage_resplit.go`, `devices/usage_resplit.go`, `db.ResplitUsage`, table `usage_resplit`, migration
   `manager/20261126162313_usage_resplit.sql`): once, a few minutes after connecting to a manager that keeps directories,
   a node asks `usage.resplit.status`; unless done, it re-reads its transcripts from a week ago to where its live window
@@ -529,7 +567,7 @@ removing the **Machine Monitoring** name and entry point.
   the summary and **Show All Checks**; the features show when something needs attention or after **Show All Checks**), the computer and browser sections, **System** (OS, kernel, architecture, model, processor,
   cores, memory, hostname, boot time and uptime, herdr / Claude Code / node versions), **Launchers**, and, when online, connection method and **Reconnect** last.
 - **Updates**: machine online state and Agents update live through hub pushes; numbers poll only while page is visible and App foreground: Machines every 10 seconds, detail's 1-hour range every 10 seconds, other ranges every minute;
-  stops in background (`task(id: scenePhase)`). Pull to refresh (Mac ⌘R, `macRefreshes`) also reloads the machine list.
+  stops in background (`task(id: scenePhase)`). Pull to refresh (Mac ⌘R triggers `.refresh`, which calls `window.reload()`) also reloads the machine list.
 - **Alerts** (`MetricAlert`): CPU ≥ 75% caution, ≥ 90% severe; memory ≥ 80% / 90%; disk ≥ 80% / 90%; load per core ≥ 1 / 2 (the load average over the core count, "What load counts" above). Cards get a status-colored border,
   and tags use icon (status color) + text (body color), not color alone. Every client also shows the node's machine problems ("Health
   problems" above) with the node's severity, worst first and processes and open files before the percentages: a disk problem takes the
@@ -670,6 +708,50 @@ rules alone, for the extension manager to ask before an offload. An extension ca
 the generic `disk_offload` extension point. The whole contract (the tree, the rules, the routes, the extension point
 and what the apps draw) is [machine-usage-map.md](machine-usage-map.md).
 
+## Managed Git storage
+
+Machine Storage can show what a task checked out and what its computer keeps for Git. The Node reads its protected
+workspace receipts, Git registrations and mirror status. The machine's Manager joins the task title and close time,
+operation state and mirror settings. The Hub relays both routes for full devices. An offline computer can still show its
+saved mirror settings. Its live inventory is unavailable and supplies no confirmations.
+
+The inventory lists `managed_worktrees`, `workspace_object_stores` and `repo_mirrors`. Members of a multi-repository
+checkout share an operation ID and workspace path. Checkout sizes exclude the separate Git object stores. Each physical
+common directory appears once, including shared stores and private stores left after an older checkout was removed.
+`active_worktrees` counts present linked checkouts in Git's registrations. Each mirror has its own registration count,
+so tasks using the same repository through a local work store do not hold the mirror open. `retained_refs`,
+`retained_objects` and `mirror_presence` report `present` or `absent` when the Node can observe them.
+
+Sizes are estimates of apparent file bytes. Each section lists at most 96 items and each size walk has a time and entry
+budget. `partial` means the report could not enumerate or size everything. `size_partial` identifies individual size
+estimates that are lower bounds. An unowned checkout discovered through Git registration is visible without a confirmation.
+
+1. `POST …/storage/reclaim` with `dry_run:true` returns the inventory with a `preview_token` for each eligible item.
+   Preview mirrors with `mirror_action:"cache_deleted"` to remove the cache and allow it to be rebuilt, or with
+   `mirror_action:"disabled"` to remove it and persist a disabled setting. The default is cache removal.
+2. Send `confirm:true` and up to 24 `selections`, each with its `resource_id` and opaque `preview_token`. The token
+   expires after ten minutes or a Manager restart. It binds the machine, action, Node identity, size estimate and
+   relevant Git or task version. A changed or invalid token returns 409 `storage_preview_changed`.
+3. Each outcome reports `removed`, the preview's `estimated_bytes` and `size_partial` flag, an optional `skip_reason`
+   and `freed_bytes`. A checkout outcome reports `object_store_presence` as `present` when its common directory was
+   retained. The measured increase in free space includes other filesystem changes during the removal. The result
+   is zero when free space does not increase and null when it cannot be measured. A hard link can keep the file's blocks
+   in use after a removal. When the last checkout also releases its empty workspace container, that removal and its measurement
+   are reported separately.
+
+A selected checkout must belong to the same task closure and workspace revision. It must meet the configured grace
+period when automatic cleanup is enabled. Turning automatic cleanup off still allows explicit cleanup of a closed
+task. In the existing workspace locks the Node checks the checkout identity, Git checkout and HEAD, delivery evidence,
+and whether Git, an Agent, terminal or process is using it. Files outside the registered checkouts block reclaim for
+that workspace. The Node preserves branches and records each removed member before proceeding. A later refusal can
+leave other members available for a fresh preview. Empty, owned object stores are eligible after Git reports no linked
+registrations, refs or objects and the directory contains only Git's
+administrative files. Mirror removal uses the repository's existing removal lock and configuration service.
+
+These routes coexist with the normal hotspot and cache cleanup routes. The legacy `git-worktrees-prune` action still
+runs Git's metadata prune. Each new destructive Node method has its own name, so an older Node cannot ignore a
+confirmation field and fall back to wider removal.
+
 ## Cloud host operations
 
 Many computers are rented instances at a cloud vendor or a hosting panel. An extension that speaks for such a vendor
@@ -703,10 +785,10 @@ diagnostics or credentials are recorded. The request shapes and roles are in
 
 ## Renaming a computer
 
-A computer's name is its hub.json `name`; its id never changes. It can be renamed from the admin page, the web app's machine details (and, once PR 2 lands, the iOS / Mac / Android ones), the computer's
+A computer's name is its hub.json `name`; its id never changes. It can be renamed from the admin page, the web app's machine details, and the iOS, Android and HarmonyOS machine details (the row appears when the hub advertises the `machine_rename` capability), as well as the computer's
 Persona Link (`persona-link name`, the Windows tray) — see [protocol.md](../protocol/protocol.md) "Renaming a computer" and [link.md](../operations/link.md) "The computer's name". The hub writes hub.json and takes it at once:
 `hub/machine_rename.go` updates the entries it hands the manager and the name it shows (`Machine.name()`, never `cfg.Name`: the entry is read without a lock and stays as it was made); the manager keeps the machine
-when only the name changed (`sameConfig` ignores it) and tells the link (`endpoints`'s `machine_name`, part of `linkSays`); a member's rename reaches the center through its record (`derivedName`).
+when only the name changed (`sameConfig` ignores it) and tells the link (`endpoints`'s `machine_name`, part of `linkSays`); a member's rename reaches the center through its record: the manager renames the derived entry (`setName`, `devices/paths_group.go`) and the hub takes the devices state report's `Machine.Name` as-is for derived entries.
 
 ## Switching an ssh computer to Persona Link
 
@@ -739,7 +821,7 @@ runs (#10671).
 | --- | --- |
 | Read-only local facade over the five diagnostic domains | `server/internal/node/machine_ops.go` |
 | Read-only ops CLI and on-demand stdio MCP server (`personad ops` / `persona-node ops`) | `server/internal/machineops/` (`ops.go`, `cli.go`, `mcp.go`) |
-| Opt-in built-in skill (`persona-machine-ops`) and managed installer | `server/internal/assistantskills/builtin/persona-machine-ops/` (`SKILL.md`, `ops.sh`, `references/*.md`), `server/internal/assistantskills/embed.go` |
+| Opt-in built-in skill (`persona-machine-ops`) and managed installer | `server/internal/assistantskills/builtin/persona-machine-ops/` (`SKILL.md`, `references/*.md`; its entry script is `server/internal/assistantskills/builtin/persona-machine-ops/scripts/ops.sh`), `server/internal/assistantskills/embed.go` |
 
 ### Read-only domains covered (#12349–#12353)
 

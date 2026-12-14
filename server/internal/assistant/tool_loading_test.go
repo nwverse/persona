@@ -16,8 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// deferringExt is guestExt with every tool arriving deferred, as a connector program sending defer_loading would
-// have it: the manager's rule alone decides.
+// deferringExt is guestExt with every tool arriving deferred, as a connector program sending defer_loading would have it: the manager's rule alone decides.
 type deferringExt struct{ *guestExt }
 
 func (deferringExt) AgentTools(context.Context, bool) (agents, assistantOnly []proto.Tool) {
@@ -32,8 +31,10 @@ func TestToolLoadingMarksAssistantTools(t *testing.T) {
 	ft := newFleetTest(t)
 	ft.f.hello.Assistant.MachineID = "mac"
 	s := ft.s
-	setSettings(t, s, func(v *Settings) { v.TasksKernel.state = labsOff }) // the compatibility catalog
-	s.SetExtensions(deferringExt{&guestExt{}})                             // lark_chats (core), conn_read, lark_agent_reply and computer_run (not)
+	setSettings(t, s, func(v *Settings) {
+		v.ToolFolding = ptr(false) // legacy DeferLoading marks fixture (#23568)
+	})
+	s.SetExtensions(deferringExt{&guestExt{}}) // lark_chats (core), conn_read, lark_agent_reply and computer_run (not)
 	ctx := context.Background()
 	if err := s.guestSet(ctx, "mac", "g1", []string{"lark_agent_reply", "lark_chats"}); err != nil {
 		t.Fatal(err)
@@ -76,6 +77,12 @@ func TestToolLoadingMarksAssistantTools(t *testing.T) {
 	}
 	for name, deferred := range got {
 		wantDeferred := name == "persona_settings" || !slices.Contains(toolfold.LegacyCoreTools, name)
+		switch name {
+		case "task_create", "task_get", "task_list", "task_update":
+			wantDeferred = false
+		case "agent_archive", "agent_supervise", "task_scope", "todo_get", "todo_list", "todo_update":
+			wantDeferred = true
+		}
 		if deferred != wantDeferred {
 			t.Errorf("%s: deferred %v, want %v", name, deferred, wantDeferred)
 		}
@@ -95,12 +102,12 @@ func TestToolLoadingMarksAssistantTools(t *testing.T) {
 	none("a guest the node did not name", list("g1", true, false))
 	none("an agent", list("a1", false, false))
 	setSettings(t, s, func(v *Settings) { v.SettingsV2.state = labsOff })
-	if deferred, listed := list("o1", true, false)["persona_settings"]; !listed || deferred {
-		t.Fatal("opting out of Settings v2 should keep persona_settings eager")
+	if deferred, listed := list("o1", true, false)["persona_settings"]; !listed || !deferred {
+		t.Fatal("a stored Settings v2 opt-out should keep persona_settings deferred")
 	}
 	setSettings(t, s, func(v *Settings) {
 		on := true
-		v.SettingsV2.state, v.LoadAllTools = labsUnset, &on
+		v.LoadAllTools = &on
 	})
 	none("load_all_tools on", list("o1", true, false))
 }
@@ -151,6 +158,7 @@ func TestLoadAllToolsReachesRunningConversations(t *testing.T) {
 	ft := newFleetTest(t)
 	ft.f.hello.Assistant.MachineID = "mac"
 	s := ft.s
+	setSettings(t, s, func(v *Settings) { v.ToolFolding = ptr(false) }) // legacy DeferLoading marks fixture (#23568)
 	ctx := context.Background()
 	// poll is one call of the watch as personad mcp makes it: how many tools are listed and how many of them deferred,
 	// and the revision to watch from next; listed is 0 when the call ran out of time unchanged.
@@ -224,12 +232,9 @@ func TestToolLoadingUsesTheConversationRole(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main = "main0001"
 		v.Leaders = []string{"lead0001", "main0001"} // main is still main even if present here
-		v.TasksKernel.state = labsOff                // pin the legacy role lists
+		v.ToolFolding = ptr(false)                   // this test asserts the legacy leader/core marks (#23568)
 	})
-	wantLeader := []string{"agent_transfer", "leader_progress", "todo_create", "ask_escalate", "direction_name"}
-	if !slices.Equal(toolfold.LegacyLeaderCoreTools, wantLeader) {
-		t.Fatalf("leader tool defaults changed: %v", toolfold.LegacyLeaderCoreTools)
-	}
+	wantLeader := []string{"leader_progress", "ask_escalate"}
 	for _, tc := range []struct {
 		name, session string
 		deferred      bool
@@ -255,11 +260,6 @@ func TestToolLoadingUsesTheConversationRole(t *testing.T) {
 				i := slices.IndexFunc(res.Tools, func(tool proto.Tool) bool { return tool.Name == name })
 				if i < 0 || res.Tools[i].DeferLoading != tc.deferred {
 					t.Errorf("%s: tool absent or deferred incorrectly (index %d, want %v)", name, i, tc.deferred)
-				}
-			}
-			for _, tool := range res.Tools { // Settings v2, on by default (#25006), defers persona_settings; it stays listed
-				if slices.Contains(toolfold.LegacyCoreTools, tool.Name) && tool.DeferLoading != (tool.Name == toolfold.SettingsToolName) {
-					t.Errorf("shared core tool %s: deferred %v", tool.Name, tool.DeferLoading)
 				}
 			}
 			if !slices.ContainsFunc(res.Tools, func(tool proto.Tool) bool { return tool.Name == toolfold.SettingsToolName }) {

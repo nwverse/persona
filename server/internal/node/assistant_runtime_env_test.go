@@ -817,6 +817,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	hello3 := assistantRuntimeHello()
 	hello3["runtime"], hello3["agent"], hello3["launcher"] = agyRuntimeID, agyRuntimeID, agyRuntimeID
 	hello3["instance"] = "agy-inst-external"
+	hello3["companion_hash"] = builtinAgyPackageHash() // Exercise live handoff with a current external companion.
 	hello3["caps"].(map[string]any)["assistant_environment"] = true
 	host4 := dialRuntime(t, n, hello3)
 	bindWorker(host4)
@@ -854,12 +855,12 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	shared := NewRuntimeHost("test", filepath.Join(sockDir, "rt.sock"))
+	shared := testRuntimeHost(t, "test", filepath.Join(sockDir, "rt.sock"))
 	shared.logger = log.New(io.Discard, "", 0)
 	shared.leaseDisconnectGrace = 40 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := shared.Listen(ctx); err != nil {
+	if err := listenTestRuntime(ctx, shared); err != nil {
 		t.Fatal(err)
 	}
 

@@ -10,7 +10,8 @@ vi.mock("./store", () => ({
 }));
 vi.mock("../ui/atoms", () => ({ toast: vi.fn() }));
 
-import { applyInboxDelta, badgeCount, bulkMessage, connectorReference, conversationRoute, fromLine, getInbox, interactionAsk, interactionMuted, interactionTitle, itemPath, kindLabel, loadOlderDone, loadRoutedItem, mergeMessages, moveToFolder, needFullInbox, refreshInbox, reloadInbox, resetInboxForTests, sections, sendReply, setAllDone, setDocStatus, setDone, shortTime, triage, muteCovers, muteItem, unsentReplies, waitingAgents, withToken, type InboxFilter, type InboxItem, type InboxTriage, type LarkMessage } from "./inbox";
+import { applyInboxDelta, badgeCount, bulkMessage, connectorReference, conversationRoute, getInbox, interactionAsk, interactionAskLine, interactionMuted, interactionTitle, itemPath, kindLabel, loadOlderDone, loadRoutedItem, mergeMessages, moveToFolder, needFullInbox, refreshInbox, reloadInbox, resetInboxForTests, sections, sendReply, setAllDone, setDocStatus, setDone, shortTime, triage, muteCovers, muteItem, unsentReplies, waitingAgents, withToken, type InboxFilter, type InboxItem, type InboxTriage, type LarkMessage } from "./inbox";
+import { fromLine } from "./inbox-now";
 import { labelIsUrgent } from "./inbox-page";
 import { bulkScope, bulkScopeName, canDraft, cardText, connectorSources, contextXML, sourceLine, docChangeLine, emojiLabel, mailAccounts, openTitle, openURL, repeatsSummary, handOffMessage, momentText, nextLarkPosition, partRuns, replyLarkMessage, sendLarkMessage, triageBanner, TRIAGE_REASONS, TRIAGE_SETTINGS, listInboxMutes, muteLine, muteShortName, muteTitle, unmuteInbox } from "./inbox-page";
 import { lineSummary, markdownBody, markdownInSummary, withoutMarks } from "./inbox-markdown";
@@ -176,6 +177,16 @@ describe("等你的 Agent", () => {
     expect(interactionAsk(ix("a", { kind: "permission", tool_name: "Bash", tool_input: { command: "swift test" } }))).toBe("swift test");
   });
 
+  it("says what a card asks in one line, a command exactly as the card shows it", () => {
+    const command = "find ~/project -maxdepth 3 -not -path '*/.*' | sort | head -100;\n  du -sh ~/project/* __init__.py";
+    // a tool approval asks with its command, a terminal prompt with the screen's text: neither is Markdown
+    expect(interactionAskLine(ix("a", { kind: "permission", tool_name: "Bash", summary: command }))).toBe("find ~/project -maxdepth 3 -not -path '*/.*' | sort | head -100; du -sh ~/project/* __init__.py");
+    expect(interactionAskLine(ix("a", { kind: "permission", tool_name: "Bash", tool_input: { command: "rm *.log **/*.tmp" } }))).toBe("rm *.log **/*.tmp");
+    expect(interactionAskLine(ix("a", { kind: "screen", dialog: { question: "Run `ls *.go`?" } as Interaction["dialog"] }))).toBe("Run `ls *.go`?");
+    // a question is the agent's Markdown: its marks go
+    expect(interactionAskLine(ix("a", { questions: [{ question: "Use **which**\n- framework?", options: [] }] }))).toBe("Use which framework?");
+  });
+
   it("names another agent's card by the name it carries, never the engine's id (#8142)", () => {
     // one of Paseo's providers runs under Paseo's own id; the card carries the provider's label
     expect(interactionTitle(ix("a", { agent: "paseo", agent_label: "Grok", kind: "permission" }))).toBe("Grok 等待你批准");
@@ -275,13 +286,13 @@ describe("小工具", () => {
     expect(itemPath("mail:acc/1:t 1:5")).toBe("/inbox/mail:acc%2F1:t%201:5");
   });
 
-  it("hub 的图片带上 token", () => {
-    expect(withToken("/api/v1/lark/media/k", "jd_x")).toBe("/api/v1/lark/media/k?token=jd_x");
-    expect(withToken("/api/v1/lark/media/k?size=48", "jd_x")).toBe("/api/v1/lark/media/k?size=48&token=jd_x");
+  it("keeps hub media URLs tokenless under any sub-path", () => {
+    expect(withToken("/api/v1/lark/media/k", "jd_x")).toBe("/api/v1/lark/media/k");
+    expect(withToken("/api/v1/lark/media/k?size=48", "jd_x")).toBe("/api/v1/lark/media/k?size=48");
     expect(withToken("https://example.com/a.png", "jd_x")).toBe("https://example.com/a.png");
     expect(withToken(undefined, "jd_x")).toBeUndefined();
     // under a reverse proxy's sub-path (docs/web/web.md "Subpaths")
-    expect(withToken("/api/v1/lark/media/k", "jd_x", "/persona")).toBe("/persona/api/v1/lark/media/k?token=jd_x");
+    expect(withToken("/api/v1/lark/media/k", "jd_x", "/persona")).toBe("/persona/api/v1/lark/media/k");
     expect(withToken("https://example.com/a.png", "jd_x", "/persona")).toBe("https://example.com/a.png");
   });
 
@@ -293,6 +304,8 @@ describe("小工具", () => {
     expect(shortTime(new Date(2026, 6, 1, 12, 0).toISOString(), now)).toBe("7月1日");
     expect(shortTime(new Date(2025, 0, 2, 12, 0).toISOString(), now)).toBe("2025-01-02");
     expect(shortTime("0001-01-01T00:00:00Z", now)).toBe("");
+    // the Apple reference date's zero a rewound logical conversation carries (#25251): no pseudo-date, as when() has none
+    expect(shortTime("2001-01-01T00:00:00Z", now)).toBe("");
     expect(shortTime(undefined, now)).toBe("");
   });
 });
@@ -344,6 +357,14 @@ describe("inbox deltas (#9175)", () => {
   const b = item("lark:b:1", { manager: "m1", updated_at: at(20) });
   const c = item("lark:c:1", { manager: "m2", updated_at: at(5) });
   const folded = { ...bot, status: "noise", now: "folded" } satisfies InboxItem;
+  function browserTab() {
+    const tab = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    vi.stubGlobal("document", tab);
+    return (state: "visible" | "hidden") => {
+      tab.visibilityState = state;
+      tab.dispatchEvent(new Event("visibilitychange"));
+    };
+  }
 
   beforeEach(() => {
     resetInboxForTests();
@@ -354,7 +375,7 @@ describe("inbox deltas (#9175)", () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
-    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it("asks for the whole list with since=0, then only what changed since its cursor", async () => {
@@ -405,6 +426,112 @@ describe("inbox deltas (#9175)", () => {
     hub.listeners.get("hello")?.forEach((listen) => listen({}));
     expect(asked(3)).toMatchObject({ folded: null, since: "full.next" });
     await vi.waitFor(() => expect(getInbox().loading).toBe(false));
+  });
+
+  it("holds hidden Inbox pushes and reconnects for a single delta on return", async () => {
+    const visibility = browserTab();
+    vi.useFakeTimers();
+    try {
+      fetcher.mockResolvedValueOnce(ok({ items: [a, b, c], cursor: "base" }, 'W/"i1-base"'))
+        .mockResolvedValue(ok({ items: [{ ...a, title: "changed" }], removed: [c], delta: true, cursor: "next" }));
+      needFullInbox();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetcher).toHaveBeenCalledTimes(1); // No idle polling.
+      visibility("hidden");
+      for (let i = 0; i < 24; i++) {
+        hub.listeners.get("inbox")?.forEach((listen) => listen({}));
+        await vi.advanceTimersByTimeAsync(2_500);
+      }
+      hub.listeners.get("hello")?.forEach((listen) => listen({}));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(getInbox().items).toEqual([a, b, c]);
+      visibility("visible");
+      expect(asked(1)).toMatchObject({ since: "base", tag: 'W/"i1-base"' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getInbox().items).toEqual([{ ...a, title: "changed" }, b]);
+      visibility("hidden");
+      hub.listeners.get("hello")?.forEach((listen) => listen({ resumed: true }));
+      visibility("visible");
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      hub.listeners.get("inbox")?.forEach((listen) => listen({}));
+      expect(asked(2).since).toBe("next"); // Foreground hints still read immediately.
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets an explicit read cover pending hidden changes and forgets them on reset", async () => {
+    const visibility = browserTab();
+    fetcher.mockResolvedValueOnce(ok({ items: [a], cursor: "base" }))
+      .mockResolvedValueOnce(ok({ items: [b], cursor: "fresh" }));
+    needFullInbox();
+    await vi.waitFor(() => expect(getInbox().loading).toBe(false));
+    visibility("hidden");
+    hub.listeners.get("inbox")?.forEach((listen) => listen({}));
+    await reloadInbox();
+    expect(getInbox().items).toEqual([b]);
+    visibility("visible");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    visibility("hidden");
+    hub.listeners.get("hello")?.forEach((listen) => listen({}));
+    resetInboxForTests();
+    visibility("visible");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("catches up after the read already in flight at a hidden reconnect fails", async () => {
+    const visibility = browserTab();
+    let fail!: (reason: Error) => void;
+    fetcher.mockResolvedValueOnce(ok({ items: [a], cursor: "base" }))
+      .mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }))
+      .mockResolvedValueOnce(ok({ items: [b], cursor: "replacement" }));
+    needFullInbox();
+    await vi.waitFor(() => expect(getInbox().loading).toBe(false));
+    const pending = reloadInbox();
+    visibility("hidden");
+    hub.listeners.get("hello")?.forEach((listen) => listen({}));
+    visibility("visible");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    fail(new Error("connection lost"));
+    await pending;
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(asked(2).since).toBe("base");
+    expect(getInbox()).toMatchObject({ items: [b], loading: false, error: "" });
+  });
+
+  it("rechecks visibility before following a push queued during a visible read", async () => {
+    const visibility = browserTab();
+    let finish!: (v: unknown) => void;
+    fetcher.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(ok({ items: [b], cursor: "replacement" }));
+    needFullInbox();
+    hub.listeners.get("inbox")?.forEach((listen) => listen({}));
+    visibility("hidden");
+    finish(ok({ items: [a], cursor: "base" }));
+    await vi.waitFor(() => expect(getInbox().loading).toBe(false));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    visibility("visible");
+    expect(asked(1).since).toBe("base");
+    await vi.waitFor(() => expect(getInbox().items).toEqual([b]));
+  });
+
+  it("keeps a hidden hint if the explicit read meant to cover it fails", async () => {
+    const visibility = browserTab();
+    fetcher.mockResolvedValueOnce(ok({ items: [a], cursor: "base" }))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(ok({ items: [b], cursor: "replacement" }));
+    needFullInbox();
+    await vi.waitFor(() => expect(getInbox().loading).toBe(false));
+    visibility("hidden");
+    hub.listeners.get("inbox")?.forEach((listen) => listen({}));
+    await reloadInbox();
+    expect(getInbox().error).toBeTruthy();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    visibility("visible");
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(asked(2).since).toBe("base");
+    await vi.waitFor(() => expect(getInbox()).toMatchObject({ items: [b], error: "" }));
   });
 
   it.each(["success", "failure"])("discards an in-flight attention %s when the full list is requested", async (outcome) => {
@@ -607,25 +734,60 @@ describe("inbox deltas (#9175)", () => {
     expect(await marked).toBe(true);
   });
 
-  it("without a cursor asks with the validator, and tries deltas again ten minutes later", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-11-16T10:00:00Z"));
-    // a hub or manager without deltas: the whole list, its tag, no cursor
-    fetcher.mockResolvedValueOnce(ok({ items: [a, b] }, 'W/"i1-aa"'));
+  it("recovers deltas after an incomplete reconnect response", async () => {
+    const start = Date.parse("2026-11-16T10:00:00Z");
+    // Keep the response timestamp fixed while waitFor polls for the read to settle.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    fetcher.mockResolvedValueOnce(ok({ items: [a, b], cursor: "m1.before" }));
+    needFullInbox();
+    await vi.waitFor(() => expect(getInbox().loading).toBe(false));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    fetcher.mockResolvedValueOnce(ok({ items: [a] }));
+    hub.listeners.get("hello")?.forEach((listen) => listen({}));
+    await vi.waitFor(() => expect(getInbox().loading).toBe(false));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(asked(1).since).toBe("m1.before");
+    expect(getInbox().items).toEqual([a]);
+
+    clock.mockReturnValue(start + 4_000);
+    fetcher.mockResolvedValueOnce(ok({ items: [a, b] }, 'W/"i1-ready"'));
+    await reloadInbox();
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(asked(2).since).toBeNull();
+
+    clock.mockReturnValue(start + 5_000);
+    fetcher.mockResolvedValueOnce(ok({ items: [a, b], cursor: "m1.after" }));
+    hub.listeners.get("inbox")?.forEach((listen) => listen({}));
+    await vi.waitFor(() => expect(getInbox().loading).toBe(false));
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(asked(3)).toMatchObject({ folded: null, since: "0", tag: 'W/"i1-ready"' });
+
+    fetcher.mockResolvedValueOnce(ok({ items: [c], removed: [{ id: a.id, manager: a.manager }], cursor: "m1.next", delta: true }));
+    await reloadInbox();
+    expect(asked(4).since).toBe("m1.after");
+    expect(getInbox().items).toEqual([b, c]);
+  });
+
+  it("backs off cursor probes while a legacy hub answers with a validator", async () => {
+    let now = Date.parse("2026-11-16T10:00:00Z");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const tag = 'W/"i1-aa"';
+    fetcher.mockResolvedValueOnce(ok({ items: [a, b] }, tag)).mockResolvedValue(notModified);
     await reloadInbox();
     expect(asked(0).since).toBe("0");
-    fetcher.mockResolvedValueOnce(notModified);
-    await reloadInbox();
-    expect(asked(1)).toEqual({ path: "/api/v1/inbox", folded: "omit", since: null, tag: 'W/"i1-aa"' });
-    expect(ids(getInbox().items)).toEqual([a.id, b.id]);
-    vi.setSystemTime(new Date("2026-11-16T10:10:01Z"));
-    fetcher.mockResolvedValueOnce(ok({ items: [b], cursor: "m1.one" }));
-    await reloadInbox();
-    expect(asked(2)).toEqual({ path: "/api/v1/inbox", folded: "omit", since: "0", tag: 'W/"i1-aa"' });
-    expect(ids(getInbox().items)).toEqual([b.id]);
-    fetcher.mockResolvedValueOnce(ok({ items: [], removed: [], cursor: "m1.one", delta: true }));
-    await reloadInbox();
-    expect(asked(3).since).toBe("m1.one");
+
+    for (const delay of [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]) {
+      clock.mockReturnValue(now + delay - 1);
+      await reloadInbox();
+      expect(asked(fetcher.mock.calls.length - 1)).toMatchObject({ since: null, tag });
+
+      now += delay;
+      clock.mockReturnValue(now);
+      await reloadInbox();
+      expect(asked(fetcher.mock.calls.length - 1)).toMatchObject({ since: "0", tag });
+    }
+    expect(getInbox().items).toEqual([a, b]);
   });
 
   it("keeps the cursor and the list it names over a refresh", async () => {
@@ -1164,6 +1326,39 @@ describe("列表状态", () => {
     expect(new Headers(fetcher.mock.calls[0][1].headers).get("X-Persona-Manager")).toBeNull();
   });
 
+  it("thousands at once (#31188): batches of 1000, one after another; a failed one keeps its items; Undo brings back the rest", async () => {
+    const many = Array.from({ length: 2500 }, (_, i) => item(`lark:many:${i}`, { tier: "fyi", version: `v${i}` }));
+    fetcher.mockReset().mockResolvedValueOnce(ok({ items: many }));
+    await reloadInbox();
+    let inFlight = 0;
+    // An older hub's answer: 413 over 1000; the second batch fails as if the hub were away.
+    fetcher.mockImplementation(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { action: string; items: { id: string }[] };
+      if (body.items.length > 1000) return fail(413, "too many items in one request");
+      if (inFlight++) throw new Error("batches overlapped");
+      await Promise.resolve();
+      inFlight--;
+      if (body.action === "done" && body.items[0].id === "lark:many:1000") return fail(503, "assistant offline");
+      const filed = (id: string) => ({ ...many.find((x) => x.id === id)!, ...(body.action === "done" ? { done_at: at(0), done_by: "user" } : {}) });
+      return ok({ changed: body.items.map((x) => filed(x.id)), unchanged: [], skipped: [] });
+    });
+    await setAllDone(getInbox().items, true);
+    const sizes = () => fetcher.mock.calls.slice(1).map(([, init]) => JSON.parse(init.body).items.length);
+    expect(sizes()).toEqual([1000, 1000, 500]);
+    expect(getInbox().items.filter((x) => x.done_at).length).toBe(1500);
+    expect(getInbox().items.slice(1000, 2000).every((x) => !x.done_at)).toBe(true);
+    const [message, tone, action] = vi.mocked(toast).mock.lastCall!;
+    expect([message, tone]).toEqual([expect.stringMatching(/^已将 1500 项标为已处理；另有 1000 项未能修改：.*HTTP 503: assistant offline/), "error"]);
+
+    fetcher.mockClear();
+    vi.mocked(toast).mockClear();
+    action!.run();
+    await vi.waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(fetcher.mock.calls.map(([, init]) => [JSON.parse(init.body).action, JSON.parse(init.body).items.length])).toEqual([["reopen", 1000], ["reopen", 500]]);
+    expect(vi.mocked(toast).mock.lastCall).toEqual(["已移回 1500 项", "ok", undefined]);
+    expect(getInbox().items.every((x) => !x.done_at)).toBe(true);
+  });
+
   it("an answer about one item keeps its manager's stamp", async () => {
     fetcher.mockReset().mockResolvedValueOnce(ok({ items: [{ ...doc, manager: "m-1" }] }));
     await reloadInbox();
@@ -1377,5 +1572,23 @@ describe("an assistant row's Markdown (#9041)", () => {
     const lark = item("lark:f1:1", { summary: "10:00 - 11:00 **review** moved" });
     expect(markdownBody(lark)).toBeUndefined();
     expect(lineSummary(lark)).toBe("10:00 - 11:00 **review** moved");
+  });
+});
+
+describe("interactionAsk for web_publish confirmation cards (D16)", () => {
+  it("returns short summary instead of verbose markdown fallback text", () => {
+    expect(interactionAsk({
+      id: "art_1",
+      kind: "question",
+      machine_id: "hub",
+      session_id: "conv_1",
+      tool_name: "web_publish",
+      summary: "Review and publish: Release Notes",
+      tool_input: { title: "Release Notes" },
+      questions: [{
+        header: "Publish page",
+        question: "**Release Notes**\n\n- Files: 1 (228 B)\n- Network: Standard\n- Default expiry: 7 days",
+      }],
+    })).toBe("Review and publish: Release Notes");
   });
 });

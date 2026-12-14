@@ -22,25 +22,8 @@ import (
 
 // ---- comparing with the configuration ----
 
-// profileRecords reads the records of the categories any of ps names, each once: the view compares every profile
-// with them while it holds models.mu.
-func (c *Component) profileRecords(ctx context.Context, ps []ModelProfile) (map[string]ModelRecord, error) {
-	records := map[string]ModelRecord{}
-	for _, id := range ModelCategoryIDs {
-		if !slices.ContainsFunc(ps, func(p ModelProfile) bool { _, ok := p.Purposes[id]; return ok }) {
-			continue
-		}
-		r, err := c.ModelRecord(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		records[id] = r
-	}
-	return records, nil
-}
-
 // modelProfileChanges is what switching to p would change now: the categories whose choice differs from their records
-// (profileRecords) as ids, and the launcher fields (<launcher>.<field>). For the profile in use: where the
+// as ids, and the launcher fields (<launcher>.<field>). For the profile in use: where the
 // configuration has moved away from it.
 func modelProfileChanges(p ModelProfile, records map[string]ModelRecord, stored []StoredLauncher) []string {
 	changes := []string{}
@@ -166,44 +149,42 @@ func (c *Component) modelProfileViewsLocked(ctx context.Context, profiles []Mode
 	if err != nil {
 		return nil, err
 	}
-	ctx = WithManagedSnapshot(ctx, stored)
-	records, err := c.profileRecords(ctx, profiles)
-	if err != nil {
-		return nil, err
-	}
-	normalizedRecords := make(map[string]ModelRecord, len(records))
+	ctx = WithManagedSnapshot(WithSettingsMemo(ctx), stored)
+	live := c.modelEvaluator(ctx)
+	normalizedRecords := map[string]ModelRecord{}
 	for _, id := range ModelCategoryIDs {
-		r, ok := records[id]
-		if !ok {
+		if !slices.ContainsFunc(profiles, func(p ModelProfile) bool { _, ok := p.Purposes[id]; return ok }) {
 			continue
 		}
-		if r.Binding.Provider == "" && r.Binding.Model != "" {
-			provider, err := c.resolveLegacyModelProvider(ctx, id, nil, records, stored)
-			if err != nil {
-				return nil, err
-			}
-			if provider != "" {
-				r.Binding.Provider = provider
-			}
+		r, err := live.record(id)
+		if err != nil {
+			return nil, err
+		}
+		r.Binding, err = live.normalizeLegacyBinding(id, r.Binding)
+		if err != nil {
+			return nil, err
 		}
 		normalizedRecords[id] = r
 	}
 	trials, trialsKnown := c.ModelProfileTrialSummaries(ctx, time.Now().UTC())
 	providers := c.ModelProviders(ctx)
 	lang := c.RequestCtxLang(ctx)
-	recordCache := maps.Clone(records)
 	for _, p := range profiles {
-		p.Purposes, err = c.normalizeProfilePurposes(ctx, p.Purposes, records, stored)
+		snapshot := profileLauncherSnapshot(stored, p.Launchers)
+		next := live.prospective(p.Purposes, snapshot)
+		p.Purposes, err = next.normalizeProfilePurposes()
 		if err != nil {
 			return nil, err
 		}
 		active := p.ID == activeID
 		pv := ModelProfileView{ModelProfile: p, Active: active, Changes: modelProfileChanges(p, normalizedRecords, stored)}
 		if len(p.Purposes) > 0 {
+			next.overlay = p.Purposes
+			previewProviders := profileModelProviders(providers, snapshot, p.Launchers)
 			resolved := make(map[string]resolvedBinding, len(p.Purposes))
-			for id, b := range p.Purposes {
-				if rb, ok := c.resolveProfilePurposeBinding(ctx, lang, id, b, p.Purposes, recordCache, providers, stored); ok {
-					resolved[id] = rb
+			for id := range p.Purposes {
+				if rb := next.resolveProfilePurposeBinding(lang, id, previewProviders, snapshot); rb != nil {
+					resolved[id] = *rb
 				}
 			}
 			if len(resolved) > 0 {
@@ -226,6 +207,27 @@ func (c *Component) modelProfileViewsLocked(ctx context.Context, profiles []Mode
 		views = append(views, pv)
 	}
 	return views, nil
+}
+
+// profileModelProviders applies prospective model facts to the read-only provider catalog. Availability and
+// capabilities come from the same inventory for every profile.
+func profileModelProviders(providers []ModelProvider, stored []StoredLauncher, fields map[string]LauncherModels) []ModelProvider {
+	if len(fields) == 0 {
+		return providers
+	}
+	out := slices.Clone(providers)
+	for _, l := range stored {
+		if _, ok := fields[l.Name]; !ok || l.ChannelAlias != "" {
+			continue
+		}
+		if i := slices.IndexFunc(out, func(p ModelProvider) bool { return p.ID == LauncherProvider(l.Name) }); i >= 0 {
+			out[i].Model, out[i].Effort = l.Model, l.Effort
+			if l.Kind == "api" && l.API == "chat" {
+				out[i].ModelAliases = apiTierAliasTargets(l)
+			}
+		}
+	}
+	return out
 }
 
 // ---- the routes ----
@@ -275,19 +277,18 @@ func modelProfileStatus(err error) int {
 // with the tiers kept. Unknown optional fields from newer clients are ignored during decoding while known fields are
 // strictly type-checked and validated and credential/endpoint fields are rejected.
 type modelProfileInput struct {
-	Revision            *int64                                `json:"revision"`
-	Name                string                                `json:"name"`
-	Description         string                                `json:"description"`
-	Purposes            map[string]assistantwire.ModelBinding `json:"purposes"`
-	Launchers           map[string]LauncherModels             `json:"launchers"`
-	Tiers               map[string]ModelTier                  `json:"tiers"`
-	Capture             bool                                  `json:"capture"`
-	PinResolved         bool                                  `json:"pin_resolved"`
-	candidatePolicySent map[string]bool
+	Revision    *int64                                `json:"revision"`
+	Name        string                                `json:"name"`
+	Description string                                `json:"description"`
+	Purposes    map[string]assistantwire.ModelBinding `json:"purposes"`
+	Launchers   map[string]LauncherModels             `json:"launchers"`
+	Tiers       map[string]ModelTier                  `json:"tiers"`
+	Capture     bool                                  `json:"capture"`
+	PinResolved bool                                  `json:"pin_resolved"`
+	tierFields  map[string]map[string]json.RawMessage
 }
 
-// UnmarshalJSON remembers which tiers explicitly carried candidate_policy. A plain struct cannot distinguish an
-// older client omitting the field from a newer client explicitly resetting it to "".
+// UnmarshalJSON keeps a tier's submitted keys so older clients can leave fields unchanged.
 func (in *modelProfileInput) UnmarshalJSON(data []byte) error {
 	type plain modelProfileInput
 	var decoded plain
@@ -301,12 +302,7 @@ func (in *modelProfileInput) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*in = modelProfileInput(decoded)
-	in.candidatePolicySent = map[string]bool{}
-	for name, fields := range raw.Tiers {
-		if _, ok := fields["candidate_policy"]; ok {
-			in.candidatePolicySent[name] = true
-		}
-	}
+	in.tierFields = raw.Tiers
 	return nil
 }
 
@@ -401,12 +397,12 @@ func decodeSingleJSONObject(w http.ResponseWriter, r *http.Request, dst any, lim
 // mergeTierInput is the tiers a PUT stores, given the profile's own (was). A tier the body sends without candidates
 // is in an older client's shape, which knows only the flat fields: they replace its first candidate, and the other
 // candidates and the aliases stay as they were, also when that client renamed the tier (renamedTiers). A tier with
-// candidates, or with aliases, says them itself (an empty list clears them). Omitting the tier host keeps its stored
-// value. A tier the body leaves out is removed, as
+// candidates, or with aliases, says them itself (an empty list clears them). Omitting the tier host, candidate_policy,
+// balanced, display_name or prompt keeps its stored value. A tier the body leaves out is removed, as
 // it always was. An alias kept for a client that did not send it gives way to a tier name or an alias the body did
 // send, and to one another tier kept first (in name order): that client cannot see it, so it could not fix the
 // refusal. An alias the body sends itself is checked as it is (checkModelTiers).
-func mergeTierInput(was, in map[string]ModelTier, candidatePolicySent map[string]bool) map[string]ModelTier {
+func mergeTierInput(was, in map[string]ModelTier, fieldsSent map[string]map[string]json.RawMessage) map[string]ModelTier {
 	if in == nil {
 		return nil
 	}
@@ -428,8 +424,25 @@ func mergeTierInput(was, in map[string]ModelTier, candidatePolicySent map[string
 		if ok && t.Host == nil {
 			t.Host = old.Host
 		}
-		if ok && !candidatePolicySent[name] {
-			t.CandidatePolicy = old.CandidatePolicy
+		if ok {
+			if _, sent := fieldsSent[name]["candidate_policy"]; !sent {
+				t.CandidatePolicy = old.CandidatePolicy
+			}
+			if _, sent := fieldsSent[name]["delegation_mode"]; !sent {
+				t.DelegationMode = old.DelegationMode
+			}
+			if _, sent := fieldsSent[name]["readonly"]; !sent {
+				t.Readonly = old.Readonly
+			}
+			if _, sent := fieldsSent[name]["balanced"]; !sent {
+				t.Balanced = keepBalanced(t, old) // a client that does not know balanced pools keeps a pool that still works
+			}
+			if _, sent := fieldsSent[name]["display_name"]; !sent {
+				t.DisplayName = old.DisplayName
+			}
+			if _, sent := fieldsSent[name]["prompt"]; !sent {
+				t.Prompt = old.Prompt
+			}
 		}
 		if t.Aliases == nil {
 			if ok {
@@ -503,6 +516,7 @@ func renamedTiers(was, in map[string]ModelTier) map[string]string {
 }
 
 func (c *Component) ModelProfileRoutes() {
+	c.modelRoleRoutes()
 	view := func(w http.ResponseWriter, r *http.Request) {
 		v, err := c.ModelProfilesView(r.Context())
 		if err != nil {
@@ -522,7 +536,7 @@ func (c *Component) ModelProfileRoutes() {
 	}
 	c.host.Handle("GET /api/v1/model-profiles", view)
 	c.host.Handle("GET /api/v1/model-profiles/{id}/candidates", func(w http.ResponseWriter, r *http.Request) {
-		v, err := c.ModelProfileCandidates(r.Context(), r.PathValue("id"))
+		v, err := c.ModelProfileCandidates(r.Context(), r.PathValue("id"), r.URL.Query().Get("machine"))
 		if err != nil {
 			apierr.Write(w, modelProfileStatus(err), err)
 			return
@@ -543,7 +557,7 @@ func (c *Component) ModelProfileRoutes() {
 		_, err := c.SaveModelProfile(ctx, in.Revision, r.PathValue("id"), RequestActor(r), func(p *ModelProfile, exists bool) error {
 			p.Name, p.Description = in.Name, in.Description
 			if !in.Capture {
-				p.Purposes, p.Launchers, p.Tiers = in.Purposes, in.Launchers, mergeTierInput(p.Tiers, in.Tiers, in.candidatePolicySent)
+				p.Purposes, p.Launchers, p.Tiers = in.Purposes, in.Launchers, mergeTierInput(p.Tiers, in.Tiers, in.tierFields)
 				return nil
 			}
 			purposes, launchers, tiers, err := c.captureModelsWithOptions(ctx, in.PinResolved)
@@ -552,8 +566,8 @@ func (c *Component) ModelProfileRoutes() {
 			}
 			p.Purposes, p.Launchers = purposes, launchers
 			if in.Tiers != nil {
-				p.Tiers = mergeTierInput(p.Tiers, in.Tiers, in.candidatePolicySent)
-			} else if !exists {
+				p.Tiers = mergeTierInput(p.Tiers, in.Tiers, in.tierFields)
+			} else if !exists || c.collaborationRolesEnabled(ctx) {
 				p.Tiers = tiers
 			}
 			return nil
@@ -597,7 +611,9 @@ func (c *Component) ModelProfileRoutes() {
 	}))
 	c.host.Handle("POST /api/v1/model-profiles/{id}/apply", full(func(w http.ResponseWriter, r *http.Request) {
 		if _, err := c.ApplyModelProfile(r.Context(), r.PathValue("id"), RequestActor(r)); err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
+			if !c.writeTriageError(r.Context(), w, err) {
+				apierr.Write(w, modelProfileStatus(err), err)
+			}
 			return
 		}
 		view(w, r)
@@ -609,7 +625,9 @@ func (c *Component) ModelProfileRoutes() {
 			return
 		}
 		if _, err := c.rollbackModelProfileTo(r.Context(), strings.TrimSpace(in.ID), RequestActor(r)); err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
+			if !c.writeTriageError(r.Context(), w, err) {
+				apierr.Write(w, modelProfileStatus(err), err)
+			}
 			return
 		}
 		view(w, r)

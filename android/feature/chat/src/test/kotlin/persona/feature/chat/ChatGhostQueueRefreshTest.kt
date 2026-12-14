@@ -1,7 +1,9 @@
 package persona.feature.chat
 
+import android.content.Context
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -9,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
@@ -37,6 +40,7 @@ import persona.core.contracts.api.SessionsRepository
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalHubFeatures
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.R as DesignR
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "zh-w400dp-h800dp")
@@ -44,6 +48,14 @@ class ChatGhostQueueRefreshTest {
     @get:Rule val rule = createComposeRule()
 
     private val key = SessionKey("hub", "persistent-chat")
+
+    private fun expandSingleItemQueue() {
+        val resources = ApplicationProvider.getApplicationContext<Context>().resources
+        val count = resources.getString(R.string.chat_queue_count, 1)
+        val collapsed = resources.getString(DesignR.string.designsystem_collapsed)
+        rule.onNode(hasContentDescription(count, substring = true) and hasContentDescription(collapsed, substring = true))
+            .performClick()
+    }
 
     private fun fakeChatRepo() = object : ChatRepository {
         override fun observe(session: SessionKey) = MutableStateFlow(ChatSnapshot(items = emptyList(), loading = false))
@@ -106,15 +118,15 @@ class ChatGhostQueueRefreshTest {
             }
         }
 
-        // Initial completeRow shows 4 relayed items folded (no Send Now button).
+        // Initial completeRow shows 4 relayed items folded (no Send Now button); 1 tap flattens relayed rows directly.
         rule.waitUntil(10_000) { reads == 1 }
         rule.waitForIdle()
         rule.onNodeWithContentDescription("排队中 4 条，已收起").performClick()
         rule.waitForIdle()
         rule.onNodeWithContentDescription("排队中 4 条，已展开").assertExists()
-        rule.onNodeWithContentDescription("还有 4 条别的对话在排队").assertExists()
+        rule.onAllNodesWithContentDescription("还有 4 条别的对话在排队").assertCountEquals(0)
         rule.onAllNodesWithText("立即发送").assertCountEquals(0)
-        rule.onAllNodesWithContentDescription("第 1 条", substring = true).assertCountEquals(0)
+        rule.onNodeWithContentDescription("第 1 条：来自「早报」：汇总 1。随下一轮消息送达").assertExists()
 
         // Hub consumes all 4 quiet relays and starts working; summary updates status without rev changing yet.
         rule.runOnIdle {
@@ -126,9 +138,9 @@ class ChatGhostQueueRefreshTest {
         rule.waitForIdle()
         // While completeRow is still in flight, relayed items must NOT become ownQueued or show Send Now.
         rule.onNodeWithContentDescription("排队中 4 条，已展开").assertExists()
-        rule.onNodeWithContentDescription("还有 4 条别的对话在排队").assertExists()
+        rule.onAllNodesWithContentDescription("还有 4 条别的对话在排队").assertCountEquals(0)
         rule.onAllNodesWithText("立即发送").assertCountEquals(0)
-        rule.onAllNodesWithContentDescription("第 1 条", substring = true).assertCountEquals(0)
+        rule.onNodeWithContentDescription("第 1 条：来自「早报」：汇总 1。随下一轮消息送达").assertExists()
 
         // Complete row returns empty queue -> ghost queue vanishes completely.
         secondReadGate.complete(Unit)
@@ -178,6 +190,7 @@ class ChatGhostQueueRefreshTest {
 
         rule.waitUntil(10_000) { reads == 1 }
         rule.waitForIdle()
+        expandSingleItemQueue()
         rule.onNodeWithText("补充一条").assertExists()
         rule.onNodeWithText("立即发送").assertExists()
 
@@ -249,6 +262,7 @@ class ChatGhostQueueRefreshTest {
 
         rule.waitUntil(10_000) { reads == 1 }
         rule.waitForIdle()
+        expandSingleItemQueue()
         rule.onNodeWithText("run tests").assertExists()
 
         // Send Now refreshes completeRow and clears the strip even when sessions.refresh() returns summary rows.

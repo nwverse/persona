@@ -52,7 +52,7 @@ const (
 	sendersWriteKeep = time.Hour           // a write older than this is not kept on disk: sends follow their file within minutes
 	sendersSeekLeast = 1 << 20             // a file smaller than this is read whole
 	sendersProbeMax  = 16 << 20            // bytes one timestamp probe reads at most
-	sendersCacheVer  = 1
+	sendersCacheVer  = 4                   // 2: wrapper scripts count as sends (#25394); 3: and a file passed to one (#28461); 4: the session an agent_send names (#28730)
 )
 
 // sendersCacheFile is where the sending calls are kept, under the node's directory: a rebuildable cache.
@@ -82,13 +82,15 @@ type senderFile struct {
 	Writes  []senderWrite `json:"writes,omitempty"`
 }
 
-// senderCall is one call that sent words somewhere: when, with which tool, aimed at which pane, and its words (and
-// those of the file it read them from) without whitespace; a second form without shell escapes follows a NUL when it
-// differs. session is its file's, set when a query gathers it.
+// senderCall is one call that sent words somewhere: when, with which tool, aimed at which pane (or, for an agent_send,
+// which session: To, its session_id as written), and its words (and those of the file it read them from) without
+// whitespace; a second form without shell escapes follows a NUL when it differs. session is its file's, set when a
+// query gathers it.
 type senderCall struct {
 	At      time.Time `json:"at"`
 	Tool    string    `json:"tool"`
 	Pane    string    `json:"pane,omitempty"`
+	To      string    `json:"to,omitempty"`
 	Words   string    `json:"words"`
 	session string
 }
@@ -237,14 +239,15 @@ func (x *senderIndex) query(ctx context.Context, req proto.SendersRequest, roots
 }
 
 // senderFor is the latest call of another session in l's lookback carrying one of its runs: one aimed at l's pane
-// when l names it and there is one, else the latest of them.
+// when l names it and there is one, else the latest of them. For a line too short for runs (l.Delivered) a call that
+// went elsewhere (sentElsewhere) does not count.
 func senderFor(calls []senderCall, l proto.SenderQuery) (senderCall, bool) {
 	from := l.At.Add(-time.Duration(l.Lookback) * time.Second)
 	hi := sort.Search(len(calls), func(i int) bool { return calls[i].At.After(l.At) })
 	var latest *senderCall
 	for i := hi - 1; i >= 0 && !calls[i].At.Before(from); i-- {
 		c := &calls[i]
-		if c.session == l.Session || !senderCarries(c.Words, l.Windows) {
+		if c.session == l.Session || !senderCarries(c.Words, l.Windows) || l.Delivered && sentElsewhere(*c, l) {
 			continue
 		}
 		if l.Pane == "" || c.Pane == l.Pane {
@@ -258,6 +261,26 @@ func senderFor(calls []senderCall, l proto.SenderQuery) (senderCall, bool) {
 		return *latest, true
 	}
 	return senderCall{}, false
+}
+
+var (
+	// senderHerdrPaneRe is a herdr pane id (w6:p2, the form a session's PaneID has under herdr); senderSessionIDRe a
+	// session id or its first characters (agent_send takes at least six).
+	senderHerdrPaneRe = lazyre.New(`^w[0-9A-Za-z]+:p[0-9A-Za-z]+$`)
+	senderSessionIDRe = lazyre.New(`^[0-9a-f][0-9a-f-]{5,}$`)
+)
+
+// sentElsewhere: c was aimed at another session than l's, as far as its target can be read (#28730). An owner's "ok"
+// is in many calls, so for such a line only a call that may have gone to its session counts: not an agent_send naming
+// another session by its id, nor a herdr call aimed at another herdr pane than the line's. A target the matcher cannot
+// read (a variable, a wrapper script, a tmux target, an agent's alias, a line whose pane is not known) may be the
+// line's own: that call still counts.
+func sentElsewhere(c senderCall, l proto.SenderQuery) bool {
+	if c.To != "" && senderSessionIDRe.Regexp().MatchString(c.To) {
+		return !strings.HasPrefix(l.Session, c.To)
+	}
+	re := senderHerdrPaneRe.Regexp()
+	return c.Pane != "" && l.Pane != "" && c.Pane != l.Pane && re.MatchString(c.Pane) && re.MatchString(l.Pane)
 }
 
 func senderCarries(words string, windows []string) bool {
@@ -545,7 +568,7 @@ func senderLineTime(line []byte, codex bool) (time.Time, bool) {
 var (
 	// senderSendMarks: words a line must hold to send anything (senderVerbRe, agent_send, a2a_send); senderWriteMarks:
 	// to write a file a send may read (Claude Code's Write, a shell heredoc, a Codex patch's added file).
-	senderSendMarks  = [][]byte{[]byte("herdr"), []byte("tmux"), []byte("agent-messages"), []byte("agent_send"), []byte("a2a_send")}
+	senderSendMarks  = [][]byte{[]byte("herdr"), []byte("tmux"), []byte("agent-messages"), []byte("agent_send"), []byte("a2a_send"), []byte(".sh")}
 	senderWriteMarks = [][]byte{[]byte(`"name":"Write"`), []byte("<<"), []byte("Add File:")}
 	senderCodexKinds = [][]byte{[]byte(`"function_call"`), []byte(`"custom_tool_call"`), []byte(`"local_shell_call"`)}
 )
@@ -653,8 +676,10 @@ func (f *senderFile) call(at time.Time, tool string, input json.RawMessage) {
 	text := strings.Join(parts, "\n")
 	f.noteWrites(at, tool, v, text)
 	agentSend := strings.HasSuffix(tool, "agent_send") || strings.HasSuffix(tool, "a2a_send")
-	if !agentSend && (!strings.Contains(text, "herdr") && !strings.Contains(text, "tmux") && !strings.Contains(text, "agent-messages") ||
-		!senderVerbRe.Regexp().MatchString(text)) {
+	direct := (strings.Contains(text, "herdr") || strings.Contains(text, "tmux") || strings.Contains(text, "agent-messages")) &&
+		senderVerbRe.Regexp().MatchString(text)
+	script := !agentSend && !direct && f.runsSender(text)
+	if !agentSend && !direct && !script {
 		return
 	}
 	if f.Cwd != "" && identity.InSpace(f.Cwd) {
@@ -670,6 +695,11 @@ func (f *senderFile) call(at time.Time, tool string, input json.RawMessage) {
 		pane = "" // a variable: not known here
 	}
 	words := text
+	if script {
+		for _, content := range f.argumentFiles(text) {
+			words += "\n" + content
+		}
+	}
 	for _, m := range senderReadRe.Regexp().FindAllStringSubmatch(text, -1) {
 		for _, p := range m[1:] {
 			if p == "" {
@@ -686,7 +716,80 @@ func (f *senderFile) call(at time.Time, tool string, input json.RawMessage) {
 			plain += "\x00" + alt
 		}
 	}
-	f.Calls = append(f.Calls, senderCall{At: at, Tool: tool, Pane: pane, Words: plain})
+	to := ""
+	if m, ok := v.(map[string]any); ok && agentSend {
+		to, _ = m["session_id"].(string)
+		to = strings.TrimSpace(to)
+	}
+	f.Calls = append(f.Calls, senderCall{At: at, Tool: tool, Pane: pane, To: to, Words: plain})
+}
+
+// senderScriptRe finds the shell scripts a command runs: a path ending in .sh, run by a shell or by itself.
+var senderScriptRe = lazyre.New(`(?:^|[\s;&|(])(?:(?:ba|z)?sh\s+)?((?:[~./]|\$HOME/)?[\w./~$-]*\.sh)\b`)
+
+// senderScriptMax is the largest script read to see whether it sends.
+const senderScriptMax = 64 << 10
+
+// senderScripts says, by path, whether a script on this disk names a send command, as of its size and modification
+// time (a script edited since is read again).
+var senderScripts = struct {
+	sync.Mutex
+	m map[string]senderScript
+}{m: map[string]senderScript{}}
+
+type senderScript struct {
+	size  int64
+	mod   time.Time
+	sends bool
+}
+
+// runsSender: the command runs a script file on this disk whose content names a command that sends to another Agent
+// (senderVerbRe): a lane's own wrapper around herdr or tmux (#25394). Its content is a fact on disk, read once per
+// version; a script that is gone, too large or unreadable is no sender.
+func (f *senderFile) runsSender(text string) bool {
+	for _, m := range senderScriptRe.Regexp().FindAllStringSubmatch(text, -1) {
+		if path := f.scriptPath(m[1]); path != "" && scriptSends(path) {
+			return true
+		}
+	}
+	return false
+}
+
+// scriptPath is where a script a command names is: ~ and $HOME expanded, a relative one under the session's directory;
+// "" for one with another variable in it.
+func (f *senderFile) scriptPath(p string) string {
+	home, _ := os.UserHomeDir()
+	for _, pre := range []string{"~/", "$HOME/"} {
+		if rest, ok := strings.CutPrefix(p, pre); ok && home != "" {
+			p = filepath.Join(home, rest)
+		}
+	}
+	if strings.Contains(p, "$") {
+		return ""
+	}
+	if !filepath.IsAbs(p) {
+		if f.Cwd == "" {
+			return ""
+		}
+		p = filepath.Join(f.Cwd, p)
+	}
+	return filepath.Clean(p)
+}
+
+func scriptSends(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > senderScriptMax {
+		return false
+	}
+	senderScripts.Lock()
+	defer senderScripts.Unlock()
+	if s, ok := senderScripts.m[path]; ok && s.size == st.Size() && s.mod.Equal(st.ModTime()) {
+		return s.sends
+	}
+	b, err := os.ReadFile(path)
+	sends := err == nil && senderVerbRe.Regexp().Match(b)
+	senderScripts.m[path] = senderScript{size: st.Size(), mod: st.ModTime(), sends: sends}
+	return sends
 }
 
 // noteWrites keeps the files a call wrote: Claude Code's Write, a shell heredoc (cat > file <<EOF), a Codex patch's
@@ -742,6 +845,25 @@ func (f *senderFile) wrote(at time.Time, path, content string) {
 	if len(f.Writes) > sendersWrites {
 		f.Writes = f.Writes[len(f.Writes)-sendersWrites:]
 	}
+}
+
+// argumentFiles is what the session last wrote to the files a command names as plain arguments. A wrapper script that
+// sends a message file (send-main.sh msg.md, the script reading "$(cat "$1")") sends that file's words, which neither
+// call carries when the file was written by an earlier one (#28461). A line still counts as sent only when its words
+// match the content; one that matches nothing stays the owner's.
+func (f *senderFile) argumentFiles(text string) []string {
+	var out []string
+	for _, arg := range strings.FieldsFunc(text, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(";&|()<>'\"`", r)
+	}) {
+		if strings.HasSuffix(arg, ".sh") || strings.Contains(arg, "$") || !strings.ContainsAny(arg, "./") {
+			continue
+		}
+		if content, ok := f.written(arg); ok {
+			out = append(out, content)
+		}
+	}
+	return out
 }
 
 // written is what the session last wrote to path.

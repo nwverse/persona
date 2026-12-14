@@ -5,6 +5,7 @@ package hubcli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/upgrade"
 )
@@ -54,7 +56,11 @@ const Usage = `  personad hub [run]        run the hub (config ~/.persona/hub.js
                            show it, or set it in hub.json (taken at the hub's next start: personad hub switch)
   personad hub manager-code a one-time code that binds the built-in manager's own service to this hub
                            (service mode; persona-manager join --builtin, docs/assistant/managers.md)
-  personad hub assistant-token  print a new bus token for an assistant run elsewhere (hub.json assistant.external)`
+  personad hub assistant-token  print a new bus token for an assistant run elsewhere (hub.json assistant.external)
+  personad hub component-token <id> [name]
+                           issue or rotate a component bus token and print it
+  personad hub carrier-token [id] [name]
+                           issue or rotate a carrier bus token and print it (default ID: carrier)`
 
 // Word is how the hub's commands are typed after the program's name in what they print: "hub " for personad
 // (`personad hub run`), "" for persona-hub (`persona-hub run`), which sets it.
@@ -64,6 +70,10 @@ var Word = "hub "
 // own, written with its name (so what it says about personad stays personad). Empty: the hub's commands as
 // `personad hub …`, with the program's name in (helpText).
 var Help string
+
+func init() {
+	hub.RegisterLiveNodeModuleFeature("module.engines-extra")
+}
 
 func helpText() string {
 	if Help != "" {
@@ -141,6 +151,18 @@ func Hub(ctx context.Context, build update.Build, args []string) error {
 		}
 		return hub.RunRegisteredSlot(ctx, build, name, *standby)
 	case "preflight": // verified candidate used by the Hub updater
+		if len(rest) == 1 && rest[0] == "--export" {
+			policy, err := upgrade.PublishedHubPolicy()
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(struct {
+				Protocol          int             `json:"protocol"`
+				MinClientProtocol int             `json:"min_client_protocol"`
+				MinAppBuild       int             `json:"min_app_build"`
+				HubPreflight      json.RawMessage `json:"hub_preflight"`
+			}{proto.Protocol, proto.MinClientProtocol, proto.MinAppBuild, policy})
+		}
 		if len(rest) != 0 && (len(rest) != 1 || rest[0] != upgrade.PreflightDatabaseLedgerArg) {
 			return noArguments(sub)
 		}
@@ -165,7 +187,7 @@ func Hub(ctx context.Context, build update.Build, args []string) error {
 		if len(rest) != 0 {
 			return noArguments("doctor")
 		}
-		return hub.Doctor(ctx, os.Stdout)
+		return doctor(ctx, os.Stdout)
 	case "pair":
 		return pair(ctx, rest)
 	case "setup": // docs/assistant/onboarding.md 4.1
@@ -190,8 +212,20 @@ func Hub(ctx context.Context, build update.Build, args []string) error {
 			return noArguments("assistant-token")
 		}
 		return hub.AssistantToken(ctx, os.Stdout)
+	case "component-token", "carrier-token":
+		return peerToken(ctx, sub, rest, os.Stdout, hub.PeerToken)
 	}
 	return clitext.UsageError(fmt.Sprintf("unknown %scommand %q\n%s", Word, sub, helpText()))
+}
+
+func doctor(ctx context.Context, out io.Writer) error {
+	if err := hub.Doctor(ctx, out); err != nil {
+		return err
+	}
+	if st, err := hubedge.Status(hub.ControlPath()); err == nil && st.EdgeReplaced {
+		fmt.Fprintln(out, i18n.T(i18n.Terminal(), "hub-cli.edge_replaced"))
+	}
+	return nil
 }
 
 // noArguments is the usage mistake of arguments after a command that takes none.

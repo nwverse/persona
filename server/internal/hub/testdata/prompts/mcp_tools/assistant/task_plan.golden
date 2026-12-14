@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now; others/owner_step wait for 开始. Queued≠started. Reuse live Agents via agent_send. Writable: done_when; readonly: goal. Edits: readonly=false + write mode. Honor org readonly; owner closes terminals. An explicit repository URL or path takes precedence. Non-repository tasks need no lookup (not a mandatory dispatch preflight). Retry failed starts via task_retry. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. Observation records known input and session references; never answers questions, accepts tasks, resends, or cancels work; normal supervision and `task_review` still apply. Older nodes time out rather than return an unrelated reply. Only an immediately dispatchable single-task plan waits.",
+  "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, cancels. task_review supervision applies. Older nodes time out (no wrong reply).",
   "input_schema": {
     "type": "object",
     "required": [
@@ -15,6 +15,10 @@
       "supervisor": {
         "type": "string",
         "description": "leader id; omit: planner"
+      },
+      "preview_parents": {
+        "type": "boolean",
+        "description": "Read-only parent candidates + evidence"
       },
       "tasks": {
         "type": "array",
@@ -36,24 +40,29 @@
               "description": "Chinese card title, \u003c20 chars."
             },
             "context": {
-              "type": "string",
-              "description": "extra facts"
+              "type": "string"
             },
             "prompt": {
               "type": "string",
               "description": "goal, bounds, facts"
             },
+            "agent_notes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Rule slugs to include in full"
+            },
             "skip_project_memory": {
               "type": "boolean",
-              "description": "default false; true skips project/direction memory in prompt"
+              "description": "default false; true: no project/direction memory in prompt"
             },
             "pool": {
               "type": "string",
-              "description": "pool id/alias"
+              "description": "id/alias"
             },
             "machine": {
-              "type": "string",
-              "description": "machine id"
+              "type": "string"
             },
             "machine_policy": {
               "type": "string",
@@ -66,7 +75,7 @@
             "placement_constraints": {
               "type": "object",
               "additionalProperties": false,
-              "description": "when machine omitted",
+              "description": "if no machine",
               "properties": {
                 "os": {
                   "type": "string",
@@ -84,8 +93,7 @@
                   }
                 },
                 "require_hub": {
-                  "type": "boolean",
-                  "description": "default false"
+                  "type": "boolean"
                 },
                 "workload": {
                   "type": "string",
@@ -106,14 +114,13 @@
             },
             "cwd": {
               "type": "string",
-              "description": "abs or ~/ dir"
+              "description": "绝对路径或 ~/；空间可省略"
             },
             "workspace": {
               "type": [
                 "string",
                 "object"
               ],
-              "description": "new/none/scratch or object",
               "oneOf": [
                 {
                   "type": "string",
@@ -122,6 +129,32 @@
                     "none",
                     "scratch"
                   ]
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "none"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "none": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "scratch"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "scratch": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  }
                 },
                 {
                   "type": "object",
@@ -215,12 +248,10 @@
               ]
             },
             "runtime": {
-              "type": "string",
-              "description": "runtime"
+              "type": "string"
             },
             "channel": {
-              "type": "string",
-              "description": "channel"
+              "type": "string"
             },
             "capability": {
               "type": "string",
@@ -229,20 +260,18 @@
                 "plan",
                 "workspace",
                 "full"
-              ],
-              "description": "capability"
+              ]
             },
             "launcher": {
               "type": "string",
               "description": "legacy alias"
             },
             "host": {
-              "type": "string",
-              "description": "agy or engine"
+              "type": "string"
             },
             "model": {
               "type": "string",
-              "description": "model id/alias"
+              "description": "id/alias"
             },
             "model_aliases": {
               "type": "object",
@@ -259,8 +288,7 @@
                 "plan",
                 "auto",
                 "bypassPermissions"
-              ],
-              "description": "empty: default"
+              ]
             },
             "role": {
               "type": "string",
@@ -281,15 +309,14 @@
                 "goal",
                 "teamwork"
               ],
-              "description": "agy only; empty: none"
+              "description": "agy only"
             },
             "multi_issue_report": {
               "type": "boolean",
-              "description": "multi-issue; needs findings"
+              "description": "needs findings"
             },
             "readonly": {
-              "type": "boolean",
-              "description": "true: no edits/writes"
+              "type": "boolean"
             },
             "work_mode": {
               "type": "string",
@@ -309,11 +336,11 @@
                 "landed",
                 "verified"
               ],
-              "description": "inherit: settings"
+              "description": "Omit by default"
             },
             "user_requested": {
               "type": "boolean",
-              "description": "only if the latest user message asked"
+              "description": "only if user's last message asked"
             },
             "owner_step": {
               "type": "string",
@@ -321,12 +348,11 @@
                 "money",
                 "outward",
                 "irreversible"
-              ],
-              "description": "needs owner Start"
+              ]
             },
             "why": {
               "type": "string",
-              "description": "Chinese reason: machine, dir, model."
+              "description": "Chinese reason: machine/dir/model."
             },
             "done_when": {
               "type": "array",
@@ -334,7 +360,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Checkable results in Chinese; required for writable tasks."
+              "description": "Checkable results (Chinese). Guided writes require; model-led optional."
             },
             "goal": {
               "type": "string",
@@ -346,15 +372,15 @@
               "items": {
                 "type": "string"
               },
-              "description": "Forbidden actions or areas, in Chinese."
+              "description": "Forbidden actions/areas (Chinese)."
             },
             "due": {
               "type": "string",
-              "description": "date, RFC3339 or 2h/3d"
+              "description": "RFC3339 or 2h/3d"
             },
             "continues": {
               "type": "string",
-              "description": "original todo id; needs continues_why"
+              "description": "same delivery; original todo id + continues_why"
             },
             "scope_revision": {
               "type": "string",
@@ -408,30 +434,29 @@
             },
             "audience": {
               "type": "string",
+              "description": "autonomous: caller; human: owner review",
               "enum": [
                 "human",
                 "autonomous"
-              ],
-              "description": "to-do audience"
+              ]
             },
             "direction_id": {
-              "type": "string",
-              "description": "direction id"
+              "type": "string"
             },
             "part_of": {
               "type": "string",
-              "description": "parent request todo"
+              "description": "matter root; separate acceptance"
             },
             "after": {
               "type": "array",
               "items": {
                 "type": "string"
               },
-              "description": "prerequisite pieces"
+              "description": "start prerequisites only"
             },
             "todo_id": {
               "type": "string",
-              "description": "own todo without live Agent"
+              "description": "own todo, no live Agent"
             },
             "inbox_item": {
               "type": "string",
@@ -439,7 +464,7 @@
             },
             "tier": {
               "type": "string",
-              "description": "optional preset; explicit launcher/model/effort/speed override"
+              "description": "preset; launcher/model/effort/speed win"
             },
             "speed": {
               "type": "string",
@@ -451,8 +476,7 @@
               "description": "speed: standard/fast/ultrafast"
             },
             "effort": {
-              "type": "string",
-              "description": "omit: default"
+              "type": "string"
             }
           }
         }

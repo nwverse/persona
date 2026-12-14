@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { initI18n, t } from "../i18n";
-import type { ModelPurpose } from "./model-config";
+import type { ModelProvider, ModelPurpose } from "./model-config";
 import {
   captureProfileInput,
   parseProfileChange,
@@ -36,6 +36,33 @@ const baseProfile: ModelProfile = {
 };
 
 describe("model-profile-editor", () => {
+  it("allows a saved supervise preset alongside 12 custom tiers", () => {
+    const tiers = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`tier-${index + 1}`, { launcher: "claude" }]));
+    const saved = profileToDraft({ ...baseProfile, tiers: { ...tiers, supervise: { launcher: "claude" } } });
+    expect(profileDraftProblems(saved)).toEqual([]);
+    expect(draftToProfileInput(saved, 1).tiers?.supervise).toEqual({ launcher: "claude" });
+
+    const draft = profileToDraft({ ...baseProfile, tiers });
+    draft.tiers.push(saved.tiers.find((tier) => tier.name === "supervise")!);
+    expect(profileDraftProblems(draft)).toContain(t("settings-modelprofiles.err_tiers_limit", { max: 12 }));
+  });
+
+  it("keeps role identity and instructions when saving its profile", () => {
+    const role = {
+      launcher: "gw",
+      display_name: "Delivery review",
+      description: "a".repeat(500),
+      prompt: "Check the acceptance criteria.\nReport any missing evidence.",
+      aliases: ["delivery"],
+      host: "local",
+      candidate_policy: "ordered",
+      candidates: [{ launcher: "gw" }, { launcher: "backup" }],
+    };
+    const draft = profileToDraft({ ...baseProfile, tiers: { "1-review": role } });
+    expect(profileDraftProblems(draft)).toEqual([]);
+    expect(draftToProfileInput(draft, 5).tiers).toEqual({ "1-review": role });
+  });
+
   it("round-trips a profile through draft and save input without emitting config_dir or secrets", () => {
     const draft = profileToDraft(baseProfile, ["assistant", "agent.new", "kb", "inbox.triage", "agent.delegate", "translate"]);
     expect(isProfileDraftDirty(draft, profileToDraft(baseProfile))).toBe(false);
@@ -59,6 +86,43 @@ describe("model-profile-editor", () => {
     });
     expect(JSON.stringify(input)).not.toContain("config_dir");
     expect(JSON.stringify(input)).not.toContain("api_key");
+  });
+
+  it("preserves Codex profile efforts when a custom launcher's metadata is missing", () => {
+    const draft = profileToDraft({
+      id: "captured", name: "Captured", changes: [],
+      purposes: { assistant: { provider: "launcher.work", effort: "minimal" } },
+      launchers: { work: { effort: "ultra" } },
+      tiers: { dev: { launcher: "work", effort: "ultra" } },
+    });
+    expect(profileDraftProblems(draft)).toEqual([]);
+    expect(draftToProfileInput(draft, 3)).toMatchObject({
+      purposes: { assistant: { provider: "launcher.work", effort: "minimal" } },
+      launchers: { work: { effort: "ultra" } },
+      tiers: { dev: { launcher: "work", effort: "ultra" } },
+    });
+
+    const claudeAgents = new Map([["work", "claude"]]);
+    expect(profileDraftProblems(draft, {}, [], [], claudeAgents)).toHaveLength(3);
+    draft.tiers[0].candidates[0].effort = "extreme";
+    expect(profileDraftProblems(draft)).toEqual([
+      t("settings-modelprofiles.err_effort", { where: "dev #1", effort: "extreme" }),
+    ]);
+  });
+
+  it("keeps Codex-only efforts out of direct API and managed Messages purpose bindings", () => {
+    const draft = profileToDraft({
+      id: "captured", name: "Captured", changes: [],
+      purposes: { kb: { provider: "launcher.work", effort: "ultra" } },
+    });
+    const purpose: ModelPurpose = {
+      id: "kb", name: "Knowledge", group: "", kind: "api", revision: 1, override: {}, effective: {},
+    };
+    const codex: ModelProvider = { id: "launcher.work", agent: "codex", name: "Work", kind: "launcher", source: "persona", api: "responses" };
+    expect(profileDraftProblems(draft, {}, [codex], [purpose])).toEqual([]);
+    const invalid = t("settings-modelprofiles.err_effort", { where: "kb", effort: "ultra" });
+    expect(profileDraftProblems(draft, {}, [{ ...codex, kind: "api" }], [purpose])).toEqual([invalid]);
+    expect(profileDraftProblems(draft, {}, [{ ...codex, api: "messages" }], [purpose])).toEqual([invalid]);
   });
 
   it("keeps a tier's runtime and channel, and takes a candidate given by them alone", () => {

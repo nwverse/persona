@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -77,6 +78,7 @@ func sourceSyncCopy(lang i18n.Lang, incident connectorwire.SyncIncident) string 
 const sourceSyncTick = 30 * time.Second
 
 type sourceSyncQueue interface {
+	sourceSyncReader
 	QueueSourceSyncNotices(context.Context, time.Time, func(connectorwire.SyncNotice) assistantwire.Notification) error
 }
 
@@ -87,51 +89,54 @@ type sourceSyncCleanup interface {
 // Sweep on its own clock so an hour or day threshold can elapse between source
 // runs. The briefing can be off and cannot change the push thresholds.
 func (s *Service) sourceSyncLoop(ctx context.Context) {
+	ctx = db.Background(ctx)
 	b, ok := s.currentHub().(*BusHub)
 	if !ok || b.out == nil {
 		return
 	}
-	source, ok := s.ext.(sourceSyncQueue)
-	if !ok {
+	source, canQueue := s.ext.(sourceSyncQueue)
+	store, canClean := b.out.store.(sourceSyncCleanup)
+	if !canQueue || !canClean {
 		return
 	}
-	reader, ok := s.ext.(sourceSyncReader)
-	if !ok {
-		return
-	}
-	store, ok := b.out.store.(sourceSyncCleanup)
-	if !ok {
-		return
-	}
-	if ready, ok := s.ext.(interface{ Started() <-chan struct{} }); ok {
+	var stopped <-chan struct{}
+	if host, ok := source.(interface {
+		Started() <-chan struct{}
+		Stopped() <-chan struct{}
+	}); ok {
+		stopped = host.Stopped()
 		select {
 		case <-ctx.Done():
 			return
-		case <-ready.Started():
+		case <-stopped:
+			return
+		case <-host.Started():
 		}
 	}
 	tick := time.NewTicker(sourceSyncTick)
 	defer tick.Stop()
 	for {
-		if err := s.sweepSourceSync(ctx, b, source, store, reader); err != nil && ctx.Err() == nil {
+		if err := s.sweepSourceSync(ctx, b, source, store); err != nil && ctx.Err() == nil {
 			s.logf("source sync: could not queue or reconcile notices")
 		}
 		select {
 		case <-ctx.Done():
+			return
+		case <-stopped:
 			return
 		case <-tick.C:
 		}
 	}
 }
 
-func (s *Service) sweepSourceSync(ctx context.Context, b *BusHub, source sourceSyncQueue, store sourceSyncCleanup, reader sourceSyncReader) error {
+func (s *Service) sweepSourceSync(ctx context.Context, b *BusHub, source sourceSyncQueue, store sourceSyncCleanup) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	at := time.Now().UTC().Truncate(time.Microsecond)
 	lang := s.lang(ctx)
 	// Reconcile canceled rows even while the hub is offline. handOver does the
 	// same check again against current health before sending.
-	incidents, cleanupErr := reader.SourceSyncIncidents(ctx)
+	incidents, cleanupErr := source.SourceSyncIncidents(ctx)
 	if cleanupErr == nil {
 		var keep []string
 		for _, n := range connectorwire.SyncNotices(incidents, at, false) {

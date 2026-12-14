@@ -221,31 +221,29 @@ func TestDetachedWaitingRestartPostgres(t *testing.T) {
 
 func TestUnjournaledNodeDismissalWithUnreadableHistory(t *testing.T) {
 	for _, target := range []string{"original", "replacement"} {
-		t.Run(target, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ft := newFleetTest(t)
-				ix := detachedTestCard("ix_deferred_dismissal")
-				ix.CreatedAt = time.Now().Add(-time.Hour)
+		runBubble(t, target, func(t *testing.T) {
+			ft := newFleetTest(t)
+			ix := detachedTestCard("ix_deferred_dismissal")
+			ix.CreatedAt = time.Now().Add(-time.Hour)
+			ft.s.record(ix)
+			st, fail := restoreReadFail(ft.st, ix.ID)
+			restarted := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
+			fail.Store(true)
+			restarted.endNodeInteraction(nodeInteractionEnd{ID: ix.ID}, "dismissed", "", nil)
+			elapse(time.Minute)
+			want := "dismissed"
+			if target == "replacement" {
+				// A later occurrence from a device whose clock lags the manager.
+				ix.CreatedAt = ix.CreatedAt.Add(time.Second)
 				ft.s.record(ix)
-				st := &restoreReadFailStore{restoreMem: &restoreMem{fleetMem: ft.st}, id: ix.ID}
-				restarted := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
-				st.fail.Store(true)
-				restarted.endNodeInteraction(nodeInteractionEnd{ID: ix.ID}, "dismissed", "", nil)
-				elapse(time.Minute)
-				want := "dismissed"
-				if target == "replacement" {
-					// A later occurrence from a device whose clock lags the manager.
-					ix.CreatedAt = ix.CreatedAt.Add(time.Second)
-					ft.s.record(ix)
-					want = "pending"
-				}
-				st.fail.Store(false)
-				elapse(time.Minute)
-				got, _, err := st.InteractionOutcome(context.Background(), ix.ID)
-				if err != nil || got != want {
-					t.Fatalf("deferred ID-only dismissal: status=%s want=%s err=%v", got, want, err)
-				}
-			})
+				want = "pending"
+			}
+			fail.Store(false)
+			elapse(time.Minute)
+			got, _, err := st.InteractionOutcome(context.Background(), ix.ID)
+			if err != nil || got != want {
+				t.Fatalf("deferred ID-only dismissal: status=%s want=%s err=%v", got, want, err)
+			}
 		})
 	}
 }
@@ -274,11 +272,11 @@ func TestDetachedRecoveryRetryUsesLatestBatch(t *testing.T) {
 		ix := detachedTestCard("ix_failed_terminal_write")
 		putTerminalOccurrenceJournal(t, ft, ix, "denied", "Nothing was executed.")
 		ft.s.record(ix)
-		st := &recoveryFailStore{restoreMem: &restoreMem{fleetMem: ft.st}, failID: ix.ID}
+		st, setFailID := recoveryFail(ft.st, ix.ID)
 		s := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 		s.recoverApprovalJournals(context.Background())
 		s.recoverApprovalJournals(context.Background())
-		st.setFailID("")
+		setFailID("")
 		elapse(time.Minute)
 		if result := waitFakeApprovalResult(t, ft.f, ix.ID); !strings.Contains(result, "denied") {
 			t.Fatalf("latest recovery did not deliver the recorded denial: %q", result)
@@ -288,30 +286,28 @@ func TestDetachedRecoveryRetryUsesLatestBatch(t *testing.T) {
 
 func TestContendedLegacyNodeEndPinsLiveCardWithoutTimestamp(t *testing.T) {
 	for _, target := range []string{"original", "replacement"} {
-		t.Run(target, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ft := newFleetTest(t)
-				ix := permission("ix_legacy_no_created_at")
-				original := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-				ft.s.record(ix)
-				release := ft.s.lockInteractionAdmission(ix.ID)
+		runBubble(t, target, func(t *testing.T) {
+			ft := newFleetTest(t)
+			ix := permission("ix_legacy_no_created_at")
+			original := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
+			ft.s.record(ix)
+			release := ft.s.lockInteractionAdmission(ix.ID)
+			ft.s.fleet.mu.Lock()
+			ft.s.ixMapLocked()[ix.ID] = original
+			ft.s.fleet.mu.Unlock()
+			ft.s.endNodeInteraction(nodeInteractionEnd{ID: ix.ID}, "dismissed", "", nil)
+			want := 0
+			if target == "replacement" {
 				ft.s.fleet.mu.Lock()
-				ft.s.ixMapLocked()[ix.ID] = original
+				ft.s.fleet.interactions[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
 				ft.s.fleet.mu.Unlock()
-				ft.s.endNodeInteraction(nodeInteractionEnd{ID: ix.ID}, "dismissed", "", nil)
-				want := 0
-				if target == "replacement" {
-					ft.s.fleet.mu.Lock()
-					ft.s.fleet.interactions[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-					ft.s.fleet.mu.Unlock()
-					want = 1
-				}
-				release()
-				synctest.Wait()
-				if got := len(ft.s.pendingInteractions()); got != want {
-					t.Fatalf("pending = %d, want %d", got, want)
-				}
-			})
+				want = 1
+			}
+			release()
+			synctest.Wait()
+			if got := len(ft.s.pendingInteractions()); got != want {
+				t.Fatalf("pending = %d, want %d", got, want)
+			}
 		})
 	}
 }
@@ -322,13 +318,13 @@ func TestLegacyStoredNodeEndNeverRetriesAgainstANewCard(t *testing.T) {
 		ix := detachedTestCard("ix_legacy_stored_end")
 		ix.CreatedAt = time.Time{}
 		ft.s.record(ix)
-		st := &journalReadFailStore{restoreMem: &restoreMem{fleetMem: ft.st}}
-		st.fail.Store(true)
+		st, fail := journalReadFail(ft.st)
+		fail.Store(true)
 		s := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 		s.endNodeInteraction(nodeInteractionEnd{ID: ix.ID}, "dismissed", "", nil)
 		ix.CreatedAt = time.Now()
 		ft.s.record(ix)
-		st.fail.Store(false)
+		fail.Store(false)
 		elapse(time.Minute)
 		status, _, err := st.InteractionOutcome(context.Background(), ix.ID)
 		if err != nil || status != "pending" {
@@ -395,20 +391,15 @@ func TestLegacyDismissBeforeApprovalRecoveryPostgres(t *testing.T) {
 	}
 }
 
-// Intercept a history read between the journal snapshot and its reconciliation.
-type waitingRecoveryStore struct {
-	*expireReadFailStore
+// waitingRecovery is the store of a newWaitingRecoveryTest: its history reads run beforeRead first, to intercept one
+// between the journal snapshot and its reconciliation, and its startup expiration reads fail while fail is set.
+type waitingRecovery struct {
+	store      *restoreOver
+	fail       *atomic.Bool
 	beforeRead func(context.Context, string) error
 }
 
-func (st *waitingRecoveryStore) InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error) {
-	if err := st.beforeRead(ctx, id); err != nil {
-		return nil, err
-	}
-	return st.restoreMem.InteractionRecord(ctx, id)
-}
-
-func newWaitingRecoveryTest(t *testing.T, cards ...proto.Interaction) (*Service, *waitingRecoveryStore) {
+func newWaitingRecoveryTest(t *testing.T, cards ...proto.Interaction) (*Service, *waitingRecovery) {
 	t.Helper()
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
@@ -425,8 +416,15 @@ func newWaitingRecoveryTest(t *testing.T, cards ...proto.Interaction) (*Service,
 	if err := ft.st.PutSetting(t.Context(), approvalJournalKey, entries); err != nil {
 		t.Fatal(err)
 	}
-	st := &waitingRecoveryStore{expireReadFailStore: &expireReadFailStore{restoreMem: &restoreMem{fleetMem: ft.st}}}
-	s := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
+	st := &waitingRecovery{}
+	st.store, st.fail = expireReadFail(ft.st)
+	st.store.interactionRecord = func(ctx context.Context, id string) (*db.InteractionRecord, error) {
+		if err := st.beforeRead(ctx, id); err != nil {
+			return nil, err
+		}
+		return st.store.restoreMem.InteractionRecord(ctx, id)
+	}
+	s := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st.store }, Logf: testLogf(t)})
 	return s, st
 }
 
@@ -446,7 +444,7 @@ func TestSupersededDetachedRecoveryDiscardsHistoryReads(t *testing.T) {
 			a, b := detachedTestCard("ix_first"), detachedTestCard("ix_second")
 			s, st := newWaitingRecoveryTest(t, a, b)
 			// Pass one reads A before its waiting deadline becomes durable.
-			if err := st.UpdateInteractionDeadline(ctx, a.ID, a.CreatedAt, a.CreatedAt); err != nil {
+			if err := st.store.UpdateInteractionDeadline(ctx, a.ID, a.CreatedAt, a.CreatedAt); err != nil {
 				t.Fatal(err)
 			}
 			entered, resume := make(chan struct{}), make(chan struct{})
@@ -475,7 +473,7 @@ func TestSupersededDetachedRecoveryDiscardsHistoryReads(t *testing.T) {
 			case <-done:
 				t.Fatal("first recovery finished before reading the second card")
 			}
-			err := st.UpdateInteractionDeadline(ctx, a.ID, a.CreatedAt, a.ExpiresAt)
+			err := st.store.UpdateInteractionDeadline(ctx, a.ID, a.CreatedAt, a.ExpiresAt)
 			s.recoverApprovalJournals(ctx)
 			close(resume)
 			<-done
@@ -484,7 +482,7 @@ func TestSupersededDetachedRecoveryDiscardsHistoryReads(t *testing.T) {
 			}
 			assertRecoveryDeliveryOpen(t, s)
 			var journal []approvalJournalEntry
-			if _, err := st.Setting(ctx, approvalJournalKey, &journal); err != nil {
+			if _, err := st.store.Setting(ctx, approvalJournalKey, &journal); err != nil {
 				t.Fatal(err)
 			}
 			if len(journal) != 2 || !journal[0].unansweredDetached() || !journal[1].unansweredDetached() {
@@ -589,8 +587,8 @@ func TestOrdinaryJournalDoesNotBlockIDOnlyDismissal(t *testing.T) {
 				old.CreatedAt, old.Finalized = time.Time{}, true
 			}
 			putApprovalJournal(t, ft, old)
-			st := &restoreReadFailStore{restoreMem: &restoreMem{fleetMem: ft.st}, id: ix.ID}
-			st.fail.Store(true)
+			st, fail := restoreReadFail(ft.st, ix.ID)
+			fail.Store(true)
 			s := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 			s.endNodeInteraction(nodeInteractionEnd{ID: ix.ID}, "dismissed", "", nil)
 			status, _, err := st.InteractionOutcome(t.Context(), ix.ID)

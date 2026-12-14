@@ -16,6 +16,12 @@ interface ChatTransport {
     ): SessionListPage = throw SessionListsUnsupported()
     suspend fun sessionCounts(filter: SessionListFilter = SessionListFilter()): SessionListCounts =
         throw SessionListsUnsupported()
+    /** Ranked Agent search (`GET /api/v1/sessions?search=…`); null when unsupported by the hub. */
+    suspend fun searchAgentSessions(
+        query: String,
+        limit: Int = 50,
+        includeArchived: Boolean = false,
+    ): List<Session>? = null
     suspend fun items(session: SessionKey, query: ItemsQuery): ItemsResponse
     /** The session's recorded permission mode changes, oldest first; empty where the hub has no such record. */
     suspend fun modeChanges(session: SessionKey): List<ModeChange> = emptyList()
@@ -59,11 +65,13 @@ data class ItemsQuery(
     val afterSeq: Int? = null,
     val fromSeq: Int? = null,
     val throughSeq: Int? = null,
+    val history: String? = null,
 ) {
     init {
         require(listOfNotNull(beforeSeq, afterSeq, fromSeq, throughSeq).all { it >= 0 })
         require((fromSeq == null) == (throughSeq == null))
         require(fromSeq == null || throughSeq!! >= fromSeq)
+        require(history == null || fromSeq != null)
         require(listOf(beforeSeq != null, afterSeq != null, fromSeq != null).count { it } <= 1)
     }
 }

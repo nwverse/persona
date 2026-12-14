@@ -30,7 +30,7 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 	}
 	params = map[string]any{"cwd": cwd}
 	var addDirs []string
-	var roConfig map[string]any
+	config := make(map[string]any)
 	var roMask uint8
 	for i := 1; i < len(argv); i++ {
 		flag, value, inline := strings.Cut(argv[i], "=")
@@ -39,7 +39,7 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 			continue
 		case "--dangerously-bypass-approvals-and-sandbox", "--yolo":
 			params["sandbox"], params["approvalPolicy"] = "danger-full-access", "never"
-		case "--model", "-m", "--sandbox", "-s", "--ask-for-approval", "-a", "--remote", "--add-dir", "-c":
+		case "--model", "-m", "--sandbox", "-s", "--ask-for-approval", "-a", "--remote", "--add-dir", "-c", "--config":
 			if !inline {
 				i++
 				if i == len(argv) {
@@ -61,12 +61,9 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 					return nil, ""
 				}
 				addDirs = append(addDirs, value)
-			case "-c":
+			case "-c", "--config":
 				if bit := codexReadOnlyNetworkConfigBit(value); bit != 0 {
-					if roConfig == nil {
-						roConfig = map[string]any{}
-					}
-					if err := setSourceOverride(roConfig, value); err != nil {
+					if err := setSourceOverride(config, value); err != nil {
 						return nil, ""
 					}
 					roMask |= bit
@@ -76,11 +73,11 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 				if strings.TrimSpace(key) != "developer_instructions" {
 					return nil, ""
 				}
-				config := map[string]any{}
-				if err := setSourceOverride(config, value); err != nil {
+				override := map[string]any{}
+				if err := setSourceOverride(override, value); err != nil {
 					return nil, ""
 				}
-				instructions, ok := config["developer_instructions"].(string)
+				instructions, ok := override["developer_instructions"].(string)
 				if !ok {
 					return nil, ""
 				}
@@ -96,7 +93,6 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 		if roMask != codexReadOnlyNetworkConfigAllBits || params["sandbox"] != nil {
 			return nil, ""
 		}
-		params["config"] = roConfig
 	}
 	if len(addDirs) != 0 {
 		if endpoint != "" || !filepath.IsAbs(cwd) {
@@ -112,11 +108,17 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 	if e.ServiceTier != "" {
 		params["serviceTier"] = e.ServiceTier
 	}
+	if e.Effort != "" {
+		config["model_reasoning_effort"] = e.Effort
+	}
+	if len(config) != 0 {
+		params["config"] = config
+	}
 	return params, endpoint
 }
 
 func shouldPrepareCodexThread(argv []string, cwd string, runs modelExecution, dedicatedInstructions bool) bool {
-	if runs.Model != "" && runs.Model != "default" || runs.Effort != "" || dedicatedInstructions {
+	if runs.Model != "" && runs.Model != "default" || runs.Effort != "" || runs.ServiceTier != "" || dedicatedInstructions {
 		return true
 	}
 	params, _ := codexStartParams(argv, cwd, runs)
@@ -211,8 +213,11 @@ func codexDaemonNeedsStart(ctx context.Context, socket string) bool {
 	return false
 }
 
-func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe, cwd string, pane []string) *codexRemote {
+func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe string, pane []string) *codexRemote {
 	home = canonicalCodexHome(home, n.home)
+	if home == "" {
+		return nil
+	}
 	socket := filepath.Join(home, "app-server-control", "app-server-control.sock")
 	local := endpoint == "" || endpoint == "unix://" || endpoint == "unix://"+socket
 	if local {
@@ -226,25 +231,29 @@ func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe, cwd s
 		return nil
 	}
 	if codexDaemonNeedsStart(ctx, socket) {
+		daemonDir := n.codexDaemonDir()
+		if daemonDir == "" {
+			return nil
+		}
 		cmd := exec.CommandContext(ctx, exe, "app-server", "daemon", "start")
 		var daemonExtraEnv []string
 		if runtime.GOOS != "windows" {
-			// Load the same proxy, credentials and PATH as the pane on a cold daemon start, while keeping the
-			// 1Password CLI guard intact after interactive rc files run.
+			// Load the launcher's shell environment, then restore the selected Codex home and the
+			// 1Password CLI guard after interactive rc files run.
 			shell := codexStartShellProgram()
 			script := `builtin cd -- "$1" || exit; shift; ` + codexShellRestoreEnv + opGuardShellRestorePathSnippet + `exec "$1" app-server daemon start`
-			var restore []string
+			restore := []string{"CODEX_HOME=" + home}
 			if opGuardActive(n.dir) {
 				restore = append(restore, opGuardEnvList(n.dir)...)
 				restore = append(restore, opGuardBinCarrierEnv+"="+opGuardBinDir(n.dir))
 			}
 			carriers, extraEnv := codexShellEnvCarriers(restore)
 			daemonExtraEnv = extraEnv
-			args := append([]string{shellFlag(shell), script, "persona-codex-daemon", cwd}, carriers...)
+			args := append([]string{shellFlag(shell), script, "persona-codex-daemon", daemonDir}, carriers...)
 			args = append(args, exe)
 			cmd = exec.CommandContext(ctx, shell, args...)
 		}
-		cmd.Dir = cwd
+		cmd.Dir = daemonDir
 		env := append(append(cmd.Environ(), pane...), codexStartMarker, "CODEX_HOME="+home)
 		env = withOpGuardEnv(env, n.dir)
 		cmd.Env = append(env, daemonExtraEnv...)
@@ -271,6 +280,14 @@ type codexPreparedThread struct {
 	server      *codexRemote
 	raw, public string
 	path        string
+}
+
+func (t *codexPreparedThread) attachArgs(argv []string) []string {
+	args := []string{argv[0], "--remote", t.server.spec.Endpoint}
+	if slices.Contains(argv, "--no-alt-screen") {
+		args = append(args, "--no-alt-screen")
+	}
+	return append(args, "resume", t.raw)
 }
 
 func (t *codexPreparedThread) discard() {
@@ -332,7 +349,7 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	c := n.startEffortRemote(ctx, home, endpoint, exe, cwd, pane)
+	c := n.startEffortRemote(ctx, home, endpoint, exe, pane)
 	if c == nil {
 		return nil, nil
 	}
@@ -346,12 +363,6 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 				return nil, err
 			}
 		}
-		cfg, _ := params["config"].(map[string]any)
-		if cfg == nil {
-			cfg = map[string]any{}
-			params["config"] = cfg
-		}
-		cfg["model_reasoning_effort"] = e.Effort
 	}
 	var reply struct {
 		Thread      remoteThreadData

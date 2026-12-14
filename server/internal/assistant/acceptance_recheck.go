@@ -1,0 +1,354 @@
+package assistant
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
+)
+
+// acceptanceRecheckStatus is a read projection of the review ledger, not separate state.
+type acceptanceRecheckStatus struct {
+	Reason      string    `json:"reason"`
+	RequestedAt time.Time `json:"requested_at"`
+	Queued      bool      `json:"queued"`
+}
+
+// deliveryRecheck belongs to the accepted review in the existing durable ledger.
+// A subsequent accepted review supersedes it; ordinary reads never create a request.
+type deliveryRecheck struct {
+	Key      string          `json:"key"`
+	At       time.Time       `json:"at"`
+	Reason   string          `json:"reason"`
+	Delivery *reviewDelivery `json:"delivery"`
+	QueuedAt *time.Time      `json:"queued_at,omitempty"`
+}
+
+func ownerDeliveryReview(v *Supervision) *TaskReview {
+	if v == nil {
+		return nil
+	}
+	for i := len(v.Reviews) - 1; i >= 0; i-- {
+		if v.Reviews[i].Verdict == reviewAccepted {
+			if v.Reviews[i].UserCheck {
+				return &v.Reviews[i]
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func pendingDeliveryRecheck(v *Supervision) *deliveryRecheck {
+	if r := ownerDeliveryReview(v); r != nil {
+		return r.DeliveryRecheck
+	}
+	return nil
+}
+
+func deliveryRecheckKey(at time.Time, delivery *reviewDelivery) string {
+	var keyDelivery *reviewDelivery
+	if delivery != nil {
+		cp := *delivery
+		// Pure metadata bumps (e.g. PR title refresh) increment RepoRevision without changing
+		// the substantive delivery. Key on the substantive delivery snapshot when available.
+		if cp.DeliverySnapshot {
+			cp.RepoRevision = nil
+			cp.Stage = nil
+		}
+		keyDelivery = &cp
+	}
+	raw, _ := json.Marshal(struct {
+		At       time.Time
+		Delivery *reviewDelivery
+	}{at.UTC(), keyDelivery})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func prHeadsChanged(before, after map[string]string) bool {
+	for k, oldHead := range before {
+		if oldHead == "" {
+			continue
+		}
+		if newHead := after[k]; newHead != "" && newHead != oldHead {
+			return true
+		}
+	}
+	return false
+}
+
+func legacyStageCoversDelivery(stage *db.TodoReviewStage, current *reviewDelivery) bool {
+	if stage == nil || current == nil || len(current.DeliveryIssues) > 0 {
+		return false
+	}
+	allowed := map[string]bool{}
+	for _, raw := range append([]string{stage.PR}, stage.PRs...) {
+		if key := normalizePRKey(raw); key != "" {
+			allowed[key] = true
+		}
+	}
+	for _, pr := range current.DeliveryPRs {
+		if !allowed[pr] {
+			return false
+		}
+	}
+	return true
+}
+
+func deliveryChangeReason(before, after *reviewDelivery) string {
+	if before == nil || after == nil {
+		return "delivery"
+	}
+	if before.CompletionMode != after.CompletionMode || (before.Gate != "" && !taskapp.DeliveryGateCovers(before.Gate, after.Gate)) {
+		return "completion"
+	}
+	if before.DeliverySnapshot && after.DeliverySnapshot {
+		if !slices.Equal(before.DeliveryPRs, after.DeliveryPRs) || !slices.Equal(before.DeliveryIssues, after.DeliveryIssues) {
+			if before.Stage != nil && after.Stage != nil &&
+				(before.Stage.PR != after.Stage.PR || !slices.Equal(before.Stage.PRs, after.Stage.PRs)) {
+				return "links"
+			}
+			return "repository"
+		}
+		if prHeadsChanged(before.PRHeads, after.PRHeads) {
+			return "delivery"
+		}
+		if before.Gate == "" {
+			return "delivery"
+		}
+		return ""
+	}
+	if before.Stage == nil {
+		return "delivery"
+	}
+	if after.Stage == nil || before.Stage.PR != after.Stage.PR || !slices.Equal(before.Stage.PRs, after.Stage.PRs) {
+		return "links"
+	}
+	if before.Gate == "" {
+		return "delivery"
+	}
+	if (before.RepoRevision == nil) != (after.RepoRevision == nil) || before.RepoRevision != nil && *before.RepoRevision != *after.RepoRevision {
+		return "repository"
+	}
+	return ""
+}
+
+func (s *Service) currentRecheckDelivery(ctx context.Context, t Todo) (*reviewDelivery, error) {
+	brief, _ := s.committedBriefOfTodo(t.ID)
+	links, issues, excluded, revision, err := s.todoLinkedDeliveryRefs(ctx, t.ID, t.PRURL)
+	if err != nil {
+		return nil, err
+	}
+	prs := deliveryPRURLs(t, links, excluded)
+	return s.deliveryProof(ctx, t, brief.CompletionModeNow, revision, prs, issues)
+}
+
+var (
+	errAcceptDeliveryHost  = i18n.Err("assistant-reports.accept_delivery_host")
+	errAcceptDeliveryQuery = i18n.Err("assistant-reports.accept_delivery_query")
+)
+
+func (s *Service) resolveOwnerPassDelivery(ctx context.Context, t Todo, saved *reviewDelivery) (*reviewDelivery, error) {
+	current, err := s.currentRecheckDelivery(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	_, tracksLinks := s.store().(todoRepositoryStore)
+	legacyIncomplete := saved == nil || saved.Gate == "" || saved.Stage == nil || !saved.DeliverySnapshot || (tracksLinks && saved.RepoRevision == nil)
+
+	if !legacyIncomplete {
+		switch deliveryChangeReason(saved, current) {
+		case "":
+			// Substantive delivery is unchanged. Refresh RepoRevision and Stage for the closure
+			// transaction guard so non-substantive metadata updates (such as PR title refreshes or
+			// reference-link edits) do not block Pass while concurrent writes remain guarded.
+			resolved := *current
+			resolved.Gate = saved.Gate
+			return &resolved, nil
+		case "repository":
+			return nil, db.ErrTodoRepositoryRevision
+		default:
+			return nil, db.ErrTodoDeliveryChanged
+		}
+	}
+
+	// Legacy or schema-upgraded review record (missing VerifiedDelivery, Gate, Stage, DeliverySnapshot, or RepoRevision).
+	// If any preserved fields already indicate a substantive or policy change, reject immediately without forge I/O.
+	if saved != nil {
+		if saved.CompletionMode != current.CompletionMode || (saved.Gate != "" && !taskapp.DeliveryGateCovers(saved.Gate, current.Gate)) {
+			return nil, db.ErrTodoDeliveryChanged
+		}
+		if saved.Stage != nil && current.Stage != nil &&
+			(saved.Stage.PR != current.Stage.PR || !slices.Equal(saved.Stage.PRs, current.Stage.PRs)) {
+			return nil, db.ErrTodoDeliveryChanged
+		}
+		if saved.DeliverySnapshot {
+			if !slices.Equal(saved.DeliveryPRs, current.DeliveryPRs) || !slices.Equal(saved.DeliveryIssues, current.DeliveryIssues) {
+				return nil, db.ErrTodoRepositoryRevision
+			}
+			if prHeadsChanged(saved.PRHeads, current.PRHeads) {
+				return nil, db.ErrTodoDeliveryChanged
+			}
+		} else if saved.Stage != nil && tracksLinks && saved.RepoRevision != nil && current.RepoRevision != nil && *saved.RepoRevision != *current.RepoRevision {
+			if !legacyStageCoversDelivery(saved.Stage, current) {
+				return nil, db.ErrTodoRepositoryRevision
+			}
+		}
+	}
+
+	// A pre-snapshot proof whose Gate, Stage, and RepoRevision still match needs no external forge check.
+	if saved != nil && saved.Gate != "" && saved.Stage != nil &&
+		(!tracksLinks || (saved.RepoRevision != nil && current.RepoRevision != nil && *saved.RepoRevision == *current.RepoRevision)) {
+		resolved := *current
+		resolved.Gate = saved.Gate
+		return &resolved, nil
+	}
+
+	// Re-verify legacy tasks lacking proof fields live against the current delivery gate and mode.
+	qualified, err := s.qualifyDelivery(ctx, t)
+	if err != nil {
+		var lookupErr *deliveryLookupError
+		if errors.As(err, &lookupErr) {
+			return nil, lookupErr.owner
+		}
+		return nil, db.ErrTodoDeliveryChanged
+	}
+	return qualified, nil
+}
+
+func (s *Service) checkLocalDelivery(ctx context.Context, id string, proof *reviewDelivery) error {
+	if s.todoDB() != nil {
+		return nil
+	}
+	t, ok := s.todoNow(id)
+	if !ok {
+		return db.ErrTodoNotFound
+	}
+	current, err := s.currentRecheckDelivery(ctx, t)
+	if err != nil {
+		return err
+	}
+	if deliveryChangeReason(proof, current) != "" {
+		return db.ErrTodoDeliveryChanged
+	}
+	return nil
+}
+
+func (s *Service) requestAcceptanceRecheck(ctx context.Context, id string) error {
+	t, ok := s.todoNow(id)
+	if !ok {
+		return db.ErrTodoNotFound
+	}
+	review := ownerDeliveryReview(t.Supervision)
+	if review == nil || t.DoneAt != nil {
+		return nil
+	}
+	current, err := s.currentRecheckDelivery(ctx, t)
+	if err != nil {
+		return err
+	}
+	at := review.At
+	key := deliveryRecheckKey(at, current)
+	proofGuard := current.guard(db.TodoReviewGuard{})
+	_, _, err = s.updateSupervisionGuarded(ctx, id, func(cur Todo) bool {
+		r := ownerDeliveryReview(cur.Supervision)
+		return cur.DoneAt == nil && r != nil && r.At.Equal(at)
+	}, func(v *Supervision) bool {
+		r := ownerDeliveryReview(v)
+		if r.DeliveryRecheck != nil && r.DeliveryRecheck.Key == key {
+			return false
+		}
+		r.DeliveryRecheck = &deliveryRecheck{Key: key, At: time.Now().UTC(), Reason: deliveryChangeReason(r.VerifiedDelivery, current), Delivery: current}
+		return true
+	}, db.TodoSupervisionGuard{Delivery: &proofGuard})
+	if err != nil {
+		return err
+	}
+	return s.enqueueAcceptanceRecheck(ctx, id)
+}
+
+const sigAcceptanceRecheck = "acceptance_recheck"
+
+func (s *Service) enqueueAcceptanceRecheck(ctx context.Context, id string) error {
+	t, ok := s.todoNow(id)
+	if !ok || t.DoneAt != nil {
+		return nil
+	}
+	pending := pendingDeliveryRecheck(t.Supervision)
+	if pending == nil || t.Supervision.Supervisor == "" {
+		return nil
+	}
+	if !s.signalReplacing(nil, superviseSignal{Todo: id, Kind: sigAcceptanceRecheck, Key: pending.Key, At: pending.At, To: t.Supervision.Supervisor}) {
+		return nil
+	}
+	key := pending.Key
+	_, _, err := s.updateSupervisionGuarded(ctx, id, func(cur Todo) bool {
+		p := pendingDeliveryRecheck(cur.Supervision)
+		return cur.DoneAt == nil && p != nil && p.Key == key
+	}, func(v *Supervision) bool {
+		r := ownerDeliveryReview(v)
+		if r.DeliveryRecheck.QueuedAt != nil {
+			return false
+		}
+		next := *r.DeliveryRecheck
+		at := time.Now().UTC()
+		next.QueuedAt = &at
+		r.DeliveryRecheck = &next
+		return true
+	})
+	return err
+}
+
+// A ledger write can precede its outbox write across a crash or a temporary refusal.
+// Reconciliation resumes that request; the existing durable signal fingerprint prevents a second delivery.
+func (s *Service) sweepAcceptanceRechecks(ctx context.Context) {
+	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && pendingDeliveryRecheck(t.Supervision) != nil }) {
+		if err := s.requestAcceptanceRecheck(ctx, t.ID); err != nil {
+			s.logf("task %s: retry acceptance recheck: %v", t.ID, err)
+		}
+	}
+}
+
+func (s *Service) acceptanceRecheckDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool) {
+	t, ok := s.todoNow(g.Todo)
+	if !ok || t.DoneAt != nil {
+		return prompts.SuperviseEntry{}, false
+	}
+	p := pendingDeliveryRecheck(t.Supervision)
+	if p == nil || p.Key != g.Key {
+		return prompts.SuperviseEntry{}, false
+	}
+	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: sigReview, Link: todoLink(web, t.ID), DoneWhen: t.Supervision.DoneWhen,
+		Detail: prompts.RenderAcceptanceRecheck(prompts.AcceptanceRecheck{Language: answerLanguage(string(s.botLang(ctx))), TodoID: t.ID, Key: p.Key, Reason: p.Reason})}
+	s.setEntryTaskContext(ctx, t, web, &e)
+	return e, true
+}
+
+func (s *Service) confirmAcceptanceRecheck(ctx context.Context, t Todo, key string) error {
+	p := pendingDeliveryRecheck(t.Supervision)
+	stale := errors.New(i18n.T(s.lang(ctx), "assistant-reports.acceptance_recheck_stale", nil))
+	if p == nil || key == "" || key != p.Key {
+		return stale
+	}
+	current, err := s.currentRecheckDelivery(ctx, t)
+	if err != nil {
+		return err
+	}
+	review := ownerDeliveryReview(t.Supervision)
+	if deliveryRecheckKey(review.At, current) != p.Key {
+		if err := s.requestAcceptanceRecheck(ctx, t.ID); err != nil {
+			return err
+		}
+		return stale
+	}
+	return nil
+}

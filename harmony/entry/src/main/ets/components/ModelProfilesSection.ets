@@ -1,5 +1,6 @@
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
+import { modelProviderOptionLabels } from '../core/ModelProviderLabels';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
@@ -13,7 +14,6 @@ import {
   DescribedProfileChange,
   describeProfileChange,
   draftToSaveInput,
-  EFFORT_LEVELS,
   hubSupportsPermissionMode,
   isDraftDirty,
   LauncherFieldEntry,
@@ -37,6 +37,8 @@ import {
   PERMISSION_MODES,
   ProfileApplyDrift,
   profileDisplayName,
+  profileEffortOptions,
+  profilePurposeEffortOptions,
   profileToDraft,
   purposeLabel,
   purposeSummary,
@@ -47,6 +49,7 @@ import {
   SortedPurposeEntry,
   suggestProfileId,
   TIER_SPEEDS,
+  tierPolicyTags,
   tierRunsSummary,
   trimOrUndefined,
   validateNewProfile,
@@ -96,6 +99,8 @@ function toProviderInfoList(rows: Record<string, Object>[]): ModelProviderInfo[]
     name: Wire.text(row, 'name', Wire.text(row, 'id')),
     kind: Wire.text(row, 'kind') || undefined,
     agent: Wire.text(row, 'agent') || undefined,
+    source: Wire.text(row, 'source') || undefined,
+    api: Wire.text(row, 'api') || undefined,
     model: Wire.text(row, 'model') || undefined,
     hidden: Wire.bool(row, 'hidden')
   })).filter((p: ModelProviderInfo): boolean => !!p.id);
@@ -114,6 +119,12 @@ function errorText(err: Object): string {
   }
   const e = err as Error;
   return e && e.message ? e.message : tr('failed');
+}
+
+function profileEffortLabel(effort: string): string {
+  if (effort === 'minimal') return tr('session_effort_minimal');
+  if (effort === 'ultra') return tr('session_effort_ultra');
+  return effort || tr('mp_follow_default');
 }
 
 @ComponentV2
@@ -846,7 +857,7 @@ export struct ModelProfileSheet {
 
   private currentProblems(): string[] {
     const _tick = this.draftTick;
-    return validateProfileDraft(this.draft, this.providers);
+    return validateProfileDraft(this.draft, this.providers, this.purposes);
   }
 
   private canSaveEdit(): boolean {
@@ -873,6 +884,28 @@ export struct ModelProfileSheet {
 
   private selectOptions(values: string[]): SelectOption[] {
     return values.map((v: string): SelectOption => ({ value: v }));
+  }
+
+  private purposeProviderCandidates(purposeId: string): ModelProviderInfo[] {
+    return candidateProvidersForPurpose(purposeId, this.purposes, this.providers, this.draft.purposes[purposeId].provider);
+  }
+
+  private purposeProviderOptions(purposeId: string): SelectOption[] {
+    const labels = modelProviderOptionLabels(this.purposeProviderCandidates(purposeId), tr('model_provider_hidden'));
+    return this.selectOptions([tr('mp_follow_default')].concat(Array.from(labels.values())));
+  }
+
+  private purposeProviderValue(purposeId: string): string {
+    const id = this.draft.purposes[purposeId].provider;
+    if (!id) return tr('mp_follow_default');
+    return modelProviderOptionLabels(this.purposeProviderCandidates(purposeId), tr('model_provider_hidden')).get(id) || id;
+  }
+
+  @Builder private effortSelect(levels: string[], current: string, onChange: (effort: string) => void) {
+    Select(this.selectOptions([tr('mp_follow_default')].concat(levels.map(profileEffortLabel))))
+      .attributeModifier(SelectStyles.inline)
+      .value(profileEffortLabel(current))
+      .onSelect((idx: number) => { onChange(idx <= 0 ? '' : (levels[idx - 1] || '')); })
   }
 
   private sheetTitle(): string {
@@ -998,6 +1031,20 @@ export struct ModelProfileSheet {
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.secondary)
+                if (tierPolicyTags(profile.tiers[tierName]).length) {
+                  Flex({ wrap: FlexWrap.Wrap }) {
+                    ForEach(tierPolicyTags(profile.tiers[tierName]), (tag: string) => {
+                      Text(tr('mp_tier_policy_' + tag))
+                        .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('label'))
+                        .maxFontScale(Tokens.typeMaxScale('label'))
+                        .fontColor(Colors.secondary)
+                        .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: 1, bottom: 1 })
+                        .backgroundColor(Colors.control)
+                        .borderRadius(Tokens.radiusBadge)
+                    }, (tag: string) => tierName + ':' + tag)
+                  }.width('100%')
+                }
                 if (trimOrUndefined(profile.tiers[tierName].description)) {
                   Text(trimOrUndefined(profile.tiers[tierName].description)!)
                     .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
@@ -1329,18 +1376,16 @@ export struct ModelProfileSheet {
 
                 if (this.draft.purposes[purposeId]?.included) {
                   Column({ space: Tokens.spaceXs }) {
-                    Select(this.selectOptions([tr('mp_follow_default')].concat(
-                      candidateProvidersForPurpose(purposeId, this.purposes, this.providers, this.draft.purposes[purposeId].provider)
-                        .map((p: ModelProviderInfo): string => p.name)
-                    )))
+                    Select(this.purposeProviderOptions(purposeId))
                       .attributeModifier(SelectStyles.inline)
-                      .value(
-                        this.draft.purposes[purposeId].provider
-                          ? (this.providers.find((p: ModelProviderInfo): boolean => p.id === this.draft.purposes[purposeId].provider)?.name || this.draft.purposes[purposeId].provider)
-                          : tr('mp_follow_default')
-                      )
+                      .width('100%')
+                      .constraintSize({ minHeight: Tokens.controlTouch })
+                      .responseRegion({ width: '100%', height: '100%' })
+                      .optionWidth(OptionWidthMode.FIT_TRIGGER)
+                      .accessibilityText(tr('model_provider') + ' · ' + this.purposeProviderValue(purposeId))
+                      .value(this.purposeProviderValue(purposeId))
                       .onSelect((idx: number) => {
-                        const candidates = candidateProvidersForPurpose(purposeId, this.purposes, this.providers, this.draft.purposes[purposeId].provider);
+                        const candidates = this.purposeProviderCandidates(purposeId);
                         const nextProvider = idx <= 0 ? '' : (candidates[idx - 1]?.id || '');
                         this.mutatePurpose(purposeId, (entry: ModelProfilePurposeDraft) => {
                           entry.provider = nextProvider;
@@ -1361,15 +1406,18 @@ export struct ModelProfileSheet {
                         });
                       })
 
-                    Select(this.selectOptions([tr('mp_follow_default')].concat(EFFORT_LEVELS.slice())))
-                      .attributeModifier(SelectStyles.inline)
-                      .value(this.draft.purposes[purposeId].effort || tr('mp_follow_default'))
-                      .onSelect((idx: number) => {
-                        const nextEffort = idx <= 0 ? '' : (EFFORT_LEVELS[idx - 1] || '');
-                        this.mutatePurpose(purposeId, (entry: ModelProfilePurposeDraft) => {
-                          entry.effort = nextEffort;
-                        });
-                      })
+                    this.effortSelect(
+                      profilePurposeEffortOptions(
+                        purposeId,
+                        this.draft.purposes[purposeId],
+                        this.purposes.find((p: ModelPurposeInfo): boolean => p.id === purposeId),
+                        this.providers
+                      ),
+                      this.draft.purposes[purposeId].effort,
+                      (effort: string): void => {
+                        this.mutatePurpose(purposeId, (entry: ModelProfilePurposeDraft) => { entry.effort = effort; });
+                      }
+                    )
 
                     if (showsPurposePermissionMode(
                       purposeId,
@@ -1434,13 +1482,11 @@ export struct ModelProfileSheet {
                   })
 
                 Row({ space: Tokens.spaceS }) {
-                  Select(this.selectOptions([tr('mp_follow_default')].concat(EFFORT_LEVELS.slice())))
-                    .attributeModifier(SelectStyles.inline)
-                    .value(tier.effort || tr('mp_follow_default'))
-                    .onSelect((idx: number) => {
-                      const nextEffort = idx <= 0 ? '' : (EFFORT_LEVELS[idx - 1] || '');
-                      this.mutateTier(tier.id, (t: ModelProfileTierDraft) => { t.effort = nextEffort; });
-                    })
+                  this.effortSelect(
+                    profileEffortOptions(`launcher.${tier.launcher}`, this.providers, tier.effort),
+                    tier.effort,
+                    (effort: string): void => { this.mutateTier(tier.id, (t: ModelProfileTierDraft) => { t.effort = effort; }); }
+                  )
 
                   Select(TIER_SPEEDS.map((sp: string): SelectOption => ({
                     value: sp === 'fast' ? tr('mp_speed_fast') : sp === 'ultrafast' ? tr('mp_speed_ultrafast') : tr('mp_speed_standard')

@@ -52,12 +52,7 @@ func TestTaskStartRetriesADroppedLink(t *testing.T) {
 	s, f := newTaskService(t)
 	s.taskRetry = 300 * time.Millisecond
 	f.offline["box"] = true // offline when the task starts
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		f.mu.Lock()
-		f.offline["box"] = false
-		f.mu.Unlock()
-	}()
+	time.AfterFunc(100*time.Millisecond, func() { f.mu.Lock(); f.offline["box"] = false; f.mu.Unlock() })
 	if _, err := s.toolTaskPlan(context.Background(), "conv1", planArgs(true)); err != nil {
 		t.Fatal(err)
 	}
@@ -172,28 +167,6 @@ func TestTaskReceiptWaitsForWorkflow(t *testing.T) {
 	}
 }
 
-func TestResolutionAnswer(t *testing.T) {
-	yes, no := true, false
-	q := proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "怎么改？"}}}
-	for _, c := range []struct {
-		ix   proto.Interaction
-		r    proto.Resolution
-		want string
-	}{
-		{q, proto.Resolution{Answers: map[string]string{"怎么改？": "B"}}, "B"},
-		{q, proto.Resolution{Dismiss: true}, "忽略了"},
-		{proto.Interaction{Kind: proto.IxPlan}, proto.Resolution{Approve: &yes}, "批准了"},
-		{proto.Interaction{Kind: proto.IxPermission}, proto.Resolution{Allow: &no, Message: "先别跑"}, "拒绝了：先别跑"},
-	} {
-		if got := resolutionAnswer("", c.ix, c.r); got != c.want {
-			t.Errorf("resolutionAnswer(%+v) = %q, want %q", c.r, got, c.want)
-		}
-	}
-	if got := interactionQuestion("", proto.Interaction{Kind: proto.IxPlan}); got != "批准计划" {
-		t.Errorf("plan question = %q", got)
-	}
-}
-
 // The "Today" card: one a day per conversation, at the start of the day, with what finished and what waits.
 func TestTodayCard(t *testing.T) {
 	s, f := newTaskService(t)
@@ -231,7 +204,7 @@ func TestTodayCard(t *testing.T) {
 // the scheduled runs that failed or were skipped since yesterday 18:00, newest first, each with a short reason.
 func TestTodayCardListsWhatFailed(t *testing.T) {
 	s, f := newTaskService(t)
-	s.taskRetry = 300 * time.Millisecond
+	s.taskRetry = 10 * time.Millisecond // the wait for box to come back, which it never does
 	ctx := context.Background()
 	f.offline["box"] = true // the task's agent does not start
 	if _, err := s.toolTaskPlan(ctx, "conv1", planArgs(true)); err != nil {
@@ -922,9 +895,7 @@ func TestTaskFinishedWhileItsAgentStarts(t *testing.T) {
 	}
 
 	// The agent that started is a done task's agent: once still, the close loop retires it.
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	f.setSessions("box", idleAgent(time.Now().Add(-time.Hour)))
 	s.closeDoneTaskAgents(ctx, taskCloseRefused{}, doneSeen{})
 	if got := f.retires(); len(got) != 1 || got[0] != "s1" {
@@ -983,14 +954,8 @@ func TestTodayCardListsOnlyFinishedTasks(t *testing.T) {
 // failure gets its own time. On the start's spent context the store refused the write and the task showed "starting" with
 // no agent for ever (#4510).
 func TestTaskStartTimingOutStillEndsTheTask(t *testing.T) {
-	old := taskStartTimeout
-	oldAdoptWait, oldAdoptPoll := taskStartAdoptWait, taskStartAdoptPoll
-	taskStartTimeout = 300 * time.Millisecond
-	taskStartAdoptWait, taskStartAdoptPoll = 300*time.Millisecond, 10*time.Millisecond // #6540: reconcile, then fail at once
-	t.Cleanup(func() {
-		taskStartTimeout = old
-		taskStartAdoptWait, taskStartAdoptPoll = oldAdoptWait, oldAdoptPoll
-	})
+	shorten(t, &taskStartTimeout, 300*time.Millisecond)
+	shortTaskStartAdopt(t) // #6540: reconcile, then fail at once
 	todoStores(t, func(t *testing.T, _ *todoEnv, database *db.DB) {
 		ctx := context.Background()
 		f := newFakeHub()
@@ -1338,9 +1303,7 @@ func TestRetryKeepsWhatTheOtherTasksRecorded(t *testing.T) {
 		}
 		return s.tasks.planEdits.len() == 0
 	})
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	st.mu.Lock()
 	st.then = func(id string) {
 		st.setTask(id, 1, func(task *PlanTask) { task.Error = "open elsewhere again" })

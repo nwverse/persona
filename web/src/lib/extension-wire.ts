@@ -17,6 +17,8 @@ export interface Manifest {
    * from packaged and runtime manifests for compatibility.
    */
   icon?: "assets/icon.png";
+  /** Open category ids for the capability catalog, in primary-first order. Omit to classify by contributions. */
+  categories?: string[];
   /**
    * What the market shows and searches (docs "Extension market"): at most 16, each 1 to 24 characters. Packages and
    * indexes carry the manifest without them (hubs before tags refuse an unknown field); the index entry carries them
@@ -30,6 +32,11 @@ export interface Manifest {
   node?: NodeRuntime;
   activation_events?: ActivationEvent[];
   contributes?: Contributes;
+  /**
+   * Extension-local scopes for conversation intents. IDs must be unique; UI and quick prompt references must belong
+   * to this installation.
+   */
+  conversation_scopes?: ConversationScope[];
   /**
    * Contributions ("<point>/<id>") that start switched off: at install, and at an upgrade the ones the version before
    * did not have (docs "Contribution switches"). Not a connector or a channel bound to one (their switch is the
@@ -369,6 +376,7 @@ export interface Permissions {
    */
   error_reports?: boolean;
   storage?: StoragePermission;
+  secrets?: SecretsPermission;
   /**
    * It is handed the authorization links the user's Agents stop at (only links its contributes.auth_relay names,
    * printed by the Agent's own command) to complete them with the account it is signed in with. Needed by
@@ -384,6 +392,14 @@ export interface Permissions {
  */
 export interface BrowserPermission {
   sites: string[];
+}
+
+/**
+ * Read, write and delete only these exact installation-owned secret names. No wildcards, user-supplied credentials or
+ * business storage access.
+ */
+export interface SecretsPermission {
+  keys: string[];
 }
 
 /**
@@ -1180,6 +1196,36 @@ export interface AgentFilterItem {
 }
 
 /**
+ * Who reads what a write tool produces, declared by the tool or connector (never model-overridable): read_only (no
+ * external write), machine_or_admin (machine/system/API state only), owner_internal (owner-only notes, tasks or
+ * private views), or human_external (content visible to other people, observed by Persona's visible-write boundary).
+ */
+export type VisibleWriteAudience = "read_only" | "machine_or_admin" | "owner_internal" | "human_external" | (string & {});
+export const VISIBLE_WRITE_AUDIENCES = ["read_only", "machine_or_admin", "owner_internal", "human_external"] as const;
+
+/**
+ * Content syntax carried in visible_text_fields so Persona's visible-write boundary parses inline formatting, links
+ * and tables cleanly: plain (default), markdown, html, or xml_fragment.
+ */
+export type VisibleWriteFormat = "plain" | "markdown" | "html" | "xml_fragment" | (string & {});
+export const VISIBLE_WRITE_FORMATS = ["plain", "markdown", "html", "xml_fragment"] as const;
+
+/**
+ * Visible-write classification for one exact write action of a connector (Manifest.VisibleWrites).
+ */
+export interface ConnectorVisibleWrite {
+  /** The exact action name, the connector's id and _ first. */
+  action: string;
+  audience: VisibleWriteAudience;
+  format?: VisibleWriteFormat;
+  /**
+   * Argument JSON field paths carrying human-visible prose (supports top-level, dot-nested and array-wildcard paths
+   * such as operations[].text).
+   */
+  visible_text_fields?: string[];
+}
+
+/**
  * One write action's policy (docs/extensions/connectors.md "Write policies").
  */
 export interface ConnectorWritePolicy {
@@ -1214,6 +1260,21 @@ export interface ConnectorItem {
    * action whose name sends, pays, deletes or touches credentials is refused.
    */
   write_policies?: ConnectorWritePolicy[];
+  /**
+   * Visible-write audience, format and field metadata for exact write actions of this connector (each exact action at
+   * most once).
+   */
+  visible_writes?: ConnectorVisibleWrite[];
+  /**
+   * Connector-specific opaque internal handle prefixes (for example usr_ or ch_) containing at least one delimiter
+   * (_, -, or :) observed when leaked into human-visible prose.
+   */
+  handle_prefixes?: string[];
+  /**
+   * Destination-platform autolink prefixes (for example # or !) that render as clickable links and are exempted from
+   * bare-reference observations.
+   */
+  autolinks?: string[];
   poll_seconds?: number;
   kinds?: string[];
   kind_descriptions?: Record<string, string>;
@@ -1429,6 +1490,19 @@ export type MCPToolAccess = "read" | "write" | (string & {});
 export const MCPTOOL_ACCESSES = ["read", "write"] as const;
 
 /**
+ * The tool's exposure class for the protocol-layer MCP folding policy (#23568). When the field is omitted the class
+ * is normal (the code default). normal is an ordinary tool. outward is a tool that sends or writes outside Persona
+ * (mail_send, message_send…); it may stay in a fixed core set. high is an S2 tool: privileged execution, credential
+ * stores, network/host operations, desktop or device control, or endpoint probing. High tools never enter a fixed
+ * core set and are excluded from tools/list, search and call by default in ordinary, Space and coding-Agent
+ * conversations unless the owner explicitly allowlists the name in MCP tool visibility; in the main conversation they
+ * stay folded and discoverable. Declare high for credential-manager, network-operations, remote-control and
+ * endpoint-probing tools; the hub keeps an exact built-in S2 table and never guesses from names.
+ */
+export type MCPToolSensitivity = "normal" | "outward" | "high" | (string & {});
+export const MCPTOOL_SENSITIVITIES = ["normal", "outward", "high"] as const;
+
+/**
  * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
  * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
  * values.
@@ -1446,6 +1520,13 @@ export interface MCPToolItem {
   description: string;
   input_schema: MCPToolInputSchema;
   access: MCPToolAccess;
+  sensitivity?: MCPToolSensitivity;
+  audience?: VisibleWriteAudience;
+  /**
+   * Argument JSON field paths carrying human-visible prose when audience is human_external (supports top-level,
+   * dot-nested and array-wildcard paths).
+   */
+  visible_text_fields?: string[];
   /**
    * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
    * one under extension dev. Without it only the assistant's conversations get it.
@@ -1520,10 +1601,25 @@ export interface UIItem {
   group?: UIGroup;
   /** An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime. */
   web_bundle?: WebBundle;
+  /** Full pages and side panels only: the files a button of this page (action.upload) may take from the user. */
+  upload?: UIUpload;
 }
 
 /**
- * Static pages have no action bridge. Privileged pages may declare named extension actions.
+ * The files a page takes from the user (docs "Files from the user"): the hub refuses any other type, a larger file
+ * and more files at once, and hands the rest to ui.action as files.
+ */
+export interface UIUpload {
+  /** File name extensions, lowercase with the dot (".epub"). */
+  accept: string[];
+  /** The most one file may be, in bytes (at most 1 GiB). */
+  max_bytes: number;
+  /** The most files one press takes (1 when not said). */
+  max_files?: number;
+}
+
+/**
+ * Static pages have no data or action bridge. Privileged pages may declare named queries and actions.
  */
 export type WebBundleTier = "static" | "privileged";
 export const WEB_BUNDLE_TIERS: readonly WebBundleTier[] = ["static", "privileged"];
@@ -1550,10 +1646,15 @@ export interface WebBundle {
   tier: WebBundleTier;
   /** A listed .html or .htm entry relative to the page directory. */
   entry: string;
-  /** Every file in the page directory, in ascending path order with each path listed once. */
+  /**
+   * Every sealed HTML, script, stylesheet, image, font or JSON file, in ascending path order with each path listed
+   * once.
+   */
   files: WebBundleFile[];
   /** Privileged only. Exact extension action names that the page may request. */
   allowed_actions?: string[];
+  /** Privileged only. Exact read-only queries the page may run without a user gesture. */
+  allowed_queries?: string[];
   /** Privileged only. Optional confirmation requirements keyed by allowed action name. */
   action_metadata?: Record<string, WebBundleActionMetadata>;
 }
@@ -1563,6 +1664,28 @@ export interface WebBundleActionMetadata {
   confirm?: boolean;
   /** Persona asks for destructive confirmation before invoking the action. */
   destructive?: boolean;
+  verify?: WebBundleVerification;
+}
+
+/**
+ * The host must verify this action. Only biometric_or_confirm permits owner confirmation without biometrics.
+ */
+export type WebBundleVerification = "biometric" | "biometric_or_confirm";
+export const WEB_BUNDLE_VERIFICATIONS: readonly WebBundleVerification[] = ["biometric", "biometric_or_confirm"];
+
+/** A WebBundleVerification this app does not know, kept as it came. */
+export interface UnknownWebBundleVerification {
+  unknown: string;
+}
+
+/** A raw WebBundleVerification: one this app knows, or UnknownWebBundleVerification with the raw value. */
+export function parseWebBundleVerification(raw: string): WebBundleVerification | UnknownWebBundleVerification {
+  const known = WEB_BUNDLE_VERIFICATIONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWebBundleVerification = { unknown: raw };
+  return unknown;
 }
 
 export interface WebBundleFile {
@@ -1796,8 +1919,8 @@ export interface SettingsCheckResult {
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | "style_cards" | "appointments" | "model_candidate_effort" | "appointment_calls" | "model_cache_system" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -1876,6 +1999,11 @@ export function viewerDeviceID(raw: string): ViewerDeviceID {
 }
 
 /**
+ * One JSON value whose shape belongs to the extension's named query or action.
+ */
+export type WebBundleValue = null | boolean | number | string | unknown[] | Record<string, unknown>;
+
+/**
  * ui.render's and ui.action's parameters: what to draw, where, for whom.
  */
 export interface UIParams {
@@ -1883,6 +2011,8 @@ export interface UIParams {
   state: string;
   action?: string;
   values?: Record<string, string>;
+  /** Structured Web page action input, independent of the legacy string values. */
+  params?: WebBundleValue;
   /**
    * ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
    * the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
@@ -1891,6 +2021,11 @@ export interface UIParams {
   placement: Placement;
   size: Size;
   ui_version: number;
+  /**
+   * Recognized host presentations for scoped conversation intents, independent of ui_version. If absent, keep the
+   * existing workflow.
+   */
+  conversation_presentations?: WorkspacePresentation[];
   tz?: string;
   locale?: string;
   platform?: Platform;
@@ -1898,6 +2033,60 @@ export interface UIParams {
   machine?: UIMachine;
   launcher?: UILauncher;
   item?: UIInboxItem;
+  /** ui.action only, for an action with upload: the files the user picked, in the order picked. */
+  files?: UIFile[];
+}
+
+/**
+ * A file the user uploaded for an action (docs "Files from the user"): its name as the user's file was called (no
+ * directories), its size in bytes, and where it is now, inside the extension's own data directory. The hub deletes it
+ * when ui.action returns: move or copy it to keep it.
+ */
+export interface UIFile {
+  name: string;
+  size: number;
+  path: string;
+}
+
+/**
+ * A privileged Web bundle action's host-only clipboard result. Value is limited to 4096 UTF-8 bytes. Label and toast
+ * must be public.
+ */
+export interface ProtectedCopy {
+  value: string;
+  clear_after_seconds?: number;
+  label?: string;
+  toast?: string;
+}
+
+/**
+ * A custom page's ui.action reply. Only toast, view.state and optional JSON data reach the page.
+ */
+export interface UIBundleActionResult {
+  toast?: string;
+  view?: View;
+  data?: WebBundleValue;
+  protected_copy?: ProtectedCopy;
+}
+
+/**
+ * A read-only ui.query from an authorized custom page. May run on load or after ui.invalidate, without a user
+ * gesture.
+ */
+export interface UIQueryParams {
+  contribution: string;
+  query: string;
+  params?: WebBundleValue;
+  placement: Placement;
+  size: Size;
+  ui_version: number;
+  platform?: Platform;
+  viewer_device_id?: ViewerDeviceID;
+  locale?: string;
+}
+
+export interface UIQueryResult {
+  data: WebBundleValue;
 }
 
 /**
@@ -1979,6 +2168,11 @@ export interface UIContext {
   locale?: string;
   platform?: Platform;
   ui_version?: number;
+  /**
+   * Explicit opt-in to scoped conversations. The host ignores unknown presentation names. No known value means
+   * unsupported.
+   */
+  conversation_presentations?: string[];
   /**
    * Component types this client cannot draw even within ui_version (such as ["scene"] while rendering v12 "map"). The
    * hub downgrades each listed type in place.
@@ -2127,6 +2321,32 @@ export interface ShortcutRunParams {
 export interface ShortcutResult {
   text?: string;
   view?: View;
+}
+
+/**
+ * One durable acceptance per installation and key. Independent of notification replacement IDs.
+ */
+export type NotifyOccurrenceKey = string & { readonly __brand: "NotifyOccurrenceKey" };
+/** A NotifyOccurrenceKey from its raw string. */
+export function notifyOccurrenceKey(raw: string): NotifyOccurrenceKey {
+  return raw as NotifyOccurrenceKey;
+}
+
+/**
+ * A review identified by its ISO week, never an application URL or path. N-1 projection retires with #30273.
+ */
+export interface NotifyDestination {
+  review: string;
+}
+
+/**
+ * Delivery selection for one notification. A duplicate was already accepted; its physical delivery is not known.
+ */
+export interface NotifyResult {
+  sent: boolean;
+  held?: boolean;
+  reason?: string;
+  duplicate?: boolean;
 }
 
 /**
@@ -2542,6 +2762,48 @@ export type ChartKind = "bar" | "line" | "area" | "candlestick" | "donut" | "pie
 export const CHART_KINDS = ["bar", "line", "area", "candlestick", "donut", "pie"] as const;
 
 /**
+ * A series' own kind in a bar, line or area chart (UI version 17).
+ */
+export type ChartSeriesKind = "bar" | "line" | "area";
+export const CHART_SERIES_KINDS: readonly ChartSeriesKind[] = ["bar", "line", "area"];
+
+/** A ChartSeriesKind this app does not know, kept as it came. */
+export interface UnknownChartSeriesKind {
+  unknown: string;
+}
+
+/** A raw ChartSeriesKind: one this app knows, or UnknownChartSeriesKind with the raw value. */
+export function parseChartSeriesKind(raw: string): ChartSeriesKind | UnknownChartSeriesKind {
+  const known = CHART_SERIES_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownChartSeriesKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A chart's value axis (UI version 17): left (the default) or right.
+ */
+export type ChartAxis = "left" | "right";
+export const CHART_AXISES: readonly ChartAxis[] = ["left", "right"];
+
+/** A ChartAxis this app does not know, kept as it came. */
+export interface UnknownChartAxis {
+  unknown: string;
+}
+
+/** A raw ChartAxis: one this app knows, or UnknownChartAxis with the raw value. */
+export function parseChartAxis(raw: string): ChartAxis | UnknownChartAxis {
+  const known = CHART_AXISES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownChartAxis = { unknown: raw };
+  return unknown;
+}
+
+/**
  * A candlestick's rising candle: green (the default) or red, as the market writes it; the falling one is the other.
  */
 export type CandleRising = "green" | "red" | (string & {});
@@ -2560,10 +2822,11 @@ export const BUTTON_ROLES = ["normal", "destructive"] as const;
 
 /**
  * A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI version
- * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page.
+ * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page. side_panel is a
+ * page the Web opens in the right-hand panel beside any page; clients that do not know it ignore it.
  */
-export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | (string & {});
-export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card"] as const;
+export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | "side_panel" | (string & {});
+export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel"] as const;
 
 /**
  * How much room a view has: compact (a card), full (a page, a section), or for a widget the family it is drawn for
@@ -2596,6 +2859,8 @@ export interface View {
   sections: Section[];
   /** The extension's own, sent back with the next render or action; at most 16 KB. */
   state?: string;
+  /** Sensitive content: clients must not persist this view or its page state in a local cache. */
+  no_cache?: boolean;
   /** Draw again after this many seconds while on screen (30 at least; 0 never). */
   refresh_after?: number;
   search?: Search;
@@ -2624,6 +2889,14 @@ export interface View {
    */
   counts?: ViewCount[];
   /**
+   * The one number of an assistant card that a client folding it into an entry (the main chat's Summary capsule,
+   * #25535) shows on that entry: what on the card waits for the owner's own hand, counted by the hub (the progress
+   * card: its replies nobody answered plus its lines still to sort; its decisions are counted under Needs you
+   * already). Clients draw it as given and never pick it out of counts. Absent for none, and from a hub before it:
+   * the entry then shows no number. The card's root only.
+   */
+  entry_count?: number;
+  /**
    * An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
    * owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`)
    * or nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The
@@ -2648,10 +2921,35 @@ export interface Section {
   icon_color?: Color;
   link?: SectionLink;
   /**
-   * How many rows sit side by side in the section on a wide screen (UI version 8), in reading order; one on a narrow
-   * screen and when absent. Other components keep the whole width.
+   * How many rows (UI version 8) or fields (UI version 18) sit side by side in reading order on wide screens. One on
+   * narrow screens or when absent. Other components keep the whole width unless they opt in with span.
    */
   columns?: number;
+  /** Let the user expand or collapse this section locally. */
+  collapsible?: boolean;
+  /** Initially collapsed. Requires collapsible: true; otherwise sections start expanded. */
+  collapsed?: boolean;
+}
+
+/**
+ * Space in a section's columns (UI version 18): auto takes one column, full starts a new row and spans it.
+ */
+export type ComponentSpan = "auto" | "full";
+export const COMPONENT_SPANS: readonly ComponentSpan[] = ["auto", "full"];
+
+/** A ComponentSpan this app does not know, kept as it came. */
+export interface UnknownComponentSpan {
+  unknown: string;
+}
+
+/** A raw ComponentSpan: one this app knows, or UnknownComponentSpan with the raw value. */
+export function parseComponentSpan(raw: string): ComponentSpan | UnknownComponentSpan {
+  const known = COMPONENT_SPANS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownComponentSpan = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -2702,6 +3000,7 @@ export interface TextComponent {
   type: "text";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   text: BindableString;
   style?: TextStyle;
@@ -2714,6 +3013,7 @@ export interface MetricComponent {
   type: "metric";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   label: BindableString;
   value: BindableString;
@@ -2731,6 +3031,7 @@ export interface ProgressComponent {
   type: "progress";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   label: BindableString;
   ratio: BindableNumber;
@@ -2751,6 +3052,7 @@ export interface RowComponent {
   type: "row";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title: BindableString;
   subtitle?: BindableString;
@@ -2779,6 +3081,7 @@ export interface ButtonComponent {
   type: "button";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title: string;
   action: Action;
@@ -2792,6 +3095,7 @@ export interface LinkComponent {
   type: "link";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title: string;
   url: string;
@@ -2804,10 +3108,15 @@ export interface FieldComponent {
   type: "field";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   name: string;
   label: string;
   kind: FieldKind;
+  /**
+   * Mirror edits to this local View.model key without an RPC. Never on a secret field. Submission still uses name.
+   */
+  bind?: string;
   value?: string;
   choices?: Choice[];
   placeholder?: string;
@@ -2826,6 +3135,7 @@ export interface DividerComponent {
   type: "divider";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
 }
 
@@ -2838,6 +3148,7 @@ export interface ChartComponent {
   type: "chart";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   kind: ChartKind;
   series: ChartSeries[];
@@ -2849,6 +3160,14 @@ export interface ChartComponent {
   center?: string;
   /** candlestick: the color of a rising candle. */
   rising?: CandleRising;
+  /** bar, line and area: dashed target or reference lines across the plot. */
+  reference_lines?: ChartReferenceLine[];
+  /** bar, line and area: shaded ranges (a normal range) under the data. */
+  reference_bands?: ChartReferenceBand[];
+  /**
+   * The unit of the right axis, when a series is on it; unit is the left axis's. Series on one axis share its unit.
+   */
+  right_unit?: string;
 }
 
 /**
@@ -2858,6 +3177,7 @@ export interface StatGridComponent {
   type: "stat_grid";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   stats: Stat[];
 }
@@ -2869,6 +3189,7 @@ export interface SegmentedComponent {
   type: "segmented";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   name: string;
   choices: Choice[];
@@ -2885,6 +3206,7 @@ export interface MarkdownComponent {
   type: "markdown";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   text: string;
 }
@@ -2897,6 +3219,7 @@ export interface TableComponent {
   type: "table";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   columns: TableColumn[];
   rows: (string[])[];
@@ -2921,6 +3244,7 @@ export interface EmptyComponent {
   type: "empty";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title: string;
   detail?: string;
@@ -2937,6 +3261,7 @@ export interface LoadingComponent {
   type: "loading";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title?: string;
 }
@@ -2949,6 +3274,7 @@ export interface HtmlComponent {
   type: "html";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   html: string;
   height?: number;
@@ -2963,12 +3289,15 @@ export interface HeaderComponent {
   type: "header";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title: string;
   subtitle?: string;
   badges?: Badge[];
   facts?: Fact[];
   avatar?: Avatar;
+  /** A cover in place of an avatar. Older apps get the header without the cover. */
+  thumbnail?: Thumbnail;
 }
 
 /**
@@ -2978,6 +3307,7 @@ export interface BreadcrumbComponent {
   type: "breadcrumb";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   crumbs: Crumb[];
 }
@@ -2991,6 +3321,7 @@ export interface FileTreeComponent {
   type: "file_tree";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   entries: TreeEntry[];
   selected?: string;
@@ -3006,6 +3337,7 @@ export interface CodeComponent {
   type: "code";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   path?: string;
   language?: string;
@@ -3038,6 +3370,7 @@ export interface DiffComponent {
   type: "diff";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   path: string;
   old_path?: string;
@@ -3084,6 +3417,7 @@ export interface CommentThreadComponent {
   type: "comment_thread";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title?: string;
   comments: Comment[];
@@ -3099,6 +3433,7 @@ export interface ComposerComponent {
   type: "composer";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   name: string;
   placeholder?: string;
@@ -3115,6 +3450,7 @@ export interface ImageComponent {
   type: "image";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   src: ImageSource;
   /** Read out, and shown when the picture does not load. */
@@ -3134,6 +3470,7 @@ export interface GridComponent {
   type: "grid";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   tiles: Tile[];
   max_columns?: number;
@@ -3147,6 +3484,7 @@ export interface CarouselComponent {
   type: "carousel";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title?: string;
   tiles: Tile[];
@@ -3166,6 +3504,7 @@ export interface GraphComponent {
   type: "graph";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   /** Keeps the person's pan, zoom and folding across redraws of the page. */
   key?: string;
   nodes: GraphNode[];
@@ -3272,6 +3611,7 @@ export interface SceneComponent {
   type: "scene";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   /** Keeps the person's camera across redraws of the page. */
   key?: string;
   /** What the model shows, in a sentence: read out first, and shown when it cannot be drawn. */
@@ -3424,6 +3764,7 @@ export interface MapComponent {
   type: "map";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   /** Keeps camera state across redraws of the page. */
   key?: string;
   title?: string;
@@ -3917,8 +4258,20 @@ export interface ViewChangedError {
 }
 
 /**
- * What a row, a button or a segmented does: ui.action with its id. An object, so later kinds of action (push or pop a
- * page) are fields added here.
+ * Copy text on the device after a user gesture (UI version 18). A sensitive copy must not be persisted. Only clear
+ * the clipboard if it still contains this copy.
+ */
+export interface CopyAction {
+  text: string;
+  sensitive?: boolean;
+  clear_after_seconds?: number;
+  label?: string;
+  toast?: string;
+}
+
+/**
+ * A row, button or control calls ui.action with its id unless it declares another behavior such as navigation, set or
+ * copy.
  */
 export interface Action {
   id: string;
@@ -3949,10 +4302,42 @@ export interface Action {
    */
   set?: SetActionTarget;
   /**
+   * Ask the user for files first: the app offers the files the page's ui contribution declares in upload (manifest),
+   * uploads them to the hub, and sends this action with them; the extension gets them as files. An app that does not
+   * know it sends the action without files.
+   */
+  upload?: boolean;
+  /**
+   * Local clipboard action only. The id identifies the action, never an RPC. Do not combine with other actions,
+   * confirm, submit or values.
+   */
+  copy?: CopyAction;
+  /**
    * Values the action carries (UI version 4; BindableString entries in UI version 14): sent with the page's and the
    * component's values, these winning on a name they share. An older app sends none.
    */
   values?: Record<string, BindableString>;
+}
+
+/**
+ * How to present the destination (UI version 18): a page by default, or a sheet.
+ */
+export type PushPresentation = "page" | "sheet";
+export const PUSH_PRESENTATIONS: readonly PushPresentation[] = ["page", "sheet"];
+
+/** A PushPresentation this app does not know, kept as it came. */
+export interface UnknownPushPresentation {
+  unknown: string;
+}
+
+/** A raw PushPresentation: one this app knows, or UnknownPushPresentation with the raw value. */
+export function parsePushPresentation(raw: string): PushPresentation | UnknownPushPresentation {
+  const known = PUSH_PRESENTATIONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownPushPresentation = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -3961,6 +4346,7 @@ export interface Action {
  */
 export interface Push {
   ui?: string;
+  presentation?: PushPresentation;
   /** Assistant only: a page in the root View.pages. Never combined with ui or state. */
   page?: string;
   state?: string;
@@ -4011,8 +4397,8 @@ export interface Avatar {
 }
 
 /**
- * A small picture at the row's start: an https image the app loads without any credentials, or (UI version 6) a ref
- * the extension serves (ui.image) through the hub; exactly one of url and ref.
+ * A small picture at the start of a row or header: an https image the app loads without any credentials, or (UI
+ * version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
  */
 export interface Thumbnail {
   url?: string;
@@ -4071,6 +4457,32 @@ export interface ChartSeries {
   tone?: Tone;
   points: ChartPoint[];
   color?: Color;
+  /** bar, line and area charts: this series' own kind; the chart's kind when left out. */
+  kind?: ChartSeriesKind;
+  /** bar, line and area charts: the value axis of this series; left when left out. */
+  axis?: ChartAxis;
+}
+
+/**
+ * A dashed line at a value on one axis (UI version 17): a goal, a limit.
+ */
+export interface ChartReferenceLine {
+  value: number;
+  label?: string;
+  tone?: Tone;
+  axis?: ChartAxis;
+}
+
+/**
+ * A shaded range from one value to a higher one on one axis (UI version 17): a normal range. It does not stretch the
+ * axis.
+ */
+export interface ChartReferenceBand {
+  from: number;
+  to: number;
+  label?: string;
+  tone?: Tone;
+  axis?: ChartAxis;
 }
 
 /**
@@ -4085,6 +4497,8 @@ export interface ChartPoint {
   low?: number;
   close?: number;
   volume?: number;
+  /** No reading at this label (UI version 17): a gap, not a zero. value is then 0 and not drawn. */
+  missing?: boolean;
 }
 
 export interface Stat {
@@ -4096,12 +4510,13 @@ export interface Stat {
 }
 
 /**
- * What ui.action answers: a new view, a short message, an https link to open, a page to push or to pop (UI version
- * 3), or nothing (draw again).
+ * What ui.action answers: a view, a short message, navigation, a scoped conversation intent or nothing (draw again).
  */
 export interface ActionResult {
   view?: View;
   toast?: string;
+  protected_copy?: ProtectedCopy;
+  conversation?: ConversationIntent;
   open_url?: string;
   /** Then open this page on top (after a submit: list, detail, edit). */
   push?: Push;
@@ -4286,6 +4701,7 @@ export interface CellStripComponent {
   type: "cell_strip";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title?: BindableString;
   caption?: BindableString;
@@ -4300,6 +4716,7 @@ export interface MatrixGridComponent {
   type: "matrix_grid";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title?: BindableString;
   columns: number;
@@ -4368,6 +4785,7 @@ export interface DiagramComponent {
   type: "diagram";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   alt: string;
   view_box: number[];
@@ -4418,6 +4836,7 @@ export interface FormulaComponent {
   type: "formula";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   title?: BindableString;
   terms: FormulaTerm[];
@@ -4451,6 +4870,7 @@ export interface ControlBarComponent {
   type: "control_bar";
   /** Whether to show this item. Defaults to true. A binding can read the local view model. */
   visible?: BindableBoolean;
+  span?: ComponentSpan;
   key?: string;
   kind: ControlBarKind;
   label?: string;
@@ -5168,6 +5588,112 @@ export interface MessagingError {
 }
 
 /**
+ * An ID: ConversationScopeID.
+ */
+export type ConversationScopeID = string & { readonly __brand: "ConversationScopeID" };
+/** A ConversationScopeID from its raw string. */
+export function conversationScopeID(raw: string): ConversationScopeID {
+  return raw as ConversationScopeID;
+}
+
+/**
+ * An ID: WorkspaceUIID.
+ */
+export type WorkspaceUIID = string & { readonly __brand: "WorkspaceUIID" };
+/** A WorkspaceUIID from its raw string. */
+export function workspaceUIID(raw: string): WorkspaceUIID {
+  return raw as WorkspaceUIID;
+}
+
+/**
+ * An ID: WorkspacePromptID.
+ */
+export type WorkspacePromptID = string & { readonly __brand: "WorkspacePromptID" };
+/** A WorkspacePromptID from its raw string. */
+export function workspacePromptID(raw: string): WorkspacePromptID {
+  return raw as WorkspacePromptID;
+}
+
+/**
+ * A stable opaque lookup key within the installation and scope. Never encode private content, names or credentials.
+ * Possession is not authorization.
+ */
+export type WorkspaceObjectRef = string & { readonly __brand: "WorkspaceObjectRef" };
+/** A WorkspaceObjectRef from its raw string. */
+export function workspaceObjectRef(raw: string): WorkspaceObjectRef {
+  return raw as WorkspaceObjectRef;
+}
+
+/**
+ * An expiring, immutable focus for one interaction on this object. Never a conversation key, instruction or
+ * credential.
+ */
+export type WorkspaceContextRef = string & { readonly __brand: "WorkspaceContextRef" };
+/** A WorkspaceContextRef from its raw string. */
+export function workspaceContextRef(raw: string): WorkspaceContextRef {
+  return raw as WorkspaceContextRef;
+}
+
+export type WorkspaceOperation = "read" | "propose_update";
+export const WORKSPACE_OPERATIONS: readonly WorkspaceOperation[] = ["read", "propose_update"];
+
+/** A WorkspaceOperation this app does not know, kept as it came. */
+export interface UnknownWorkspaceOperation {
+  unknown: string;
+}
+
+/** A raw WorkspaceOperation: one this app knows, or UnknownWorkspaceOperation with the raw value. */
+export function parseWorkspaceOperation(raw: string): WorkspaceOperation | UnknownWorkspaceOperation {
+  const known = WORKSPACE_OPERATIONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWorkspaceOperation = { unknown: raw };
+  return unknown;
+}
+
+export type WorkspacePresentation = "adaptive" | "panel" | "sheet" | "page";
+export const WORKSPACE_PRESENTATIONS: readonly WorkspacePresentation[] = ["adaptive", "panel", "sheet", "page"];
+
+/** A WorkspacePresentation this app does not know, kept as it came. */
+export interface UnknownWorkspacePresentation {
+  unknown: string;
+}
+
+/** A raw WorkspacePresentation: one this app knows, or UnknownWorkspacePresentation with the raw value. */
+export function parseWorkspacePresentation(raw: string): WorkspacePresentation | UnknownWorkspacePresentation {
+  const known = WORKSPACE_PRESENTATIONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWorkspacePresentation = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An extension-local object type, its enabled UI contributions, optional quick prompts and maximum capabilities. The
+ * host may permit less.
+ */
+export interface ConversationScope {
+  id: ConversationScopeID;
+  ui: WorkspaceUIID[];
+  prompts?: WorkspacePromptID[];
+  operations: WorkspaceOperation[];
+}
+
+/**
+ * Ask the host to open an object. The host chooses presentation. A quick prompt suggests an editable draft, never a
+ * send.
+ */
+export interface ConversationIntent {
+  scope: ConversationScopeID;
+  object_ref: WorkspaceObjectRef;
+  context_ref?: WorkspaceContextRef;
+  prompt_id?: WorkspacePromptID;
+  presentation?: WorkspacePresentation;
+}
+
+/**
  * Bounded JSON scalar, not executable content. Strings at most 4096 code points; finite numbers in the JSON-safe
  * range.
  */
@@ -5389,6 +5915,7 @@ export type UIStreamClientEnvelope = {
  */
 export interface UIStreamActionResult {
   toast?: string;
+  conversation?: ConversationIntent;
   open_url?: string;
   push?: UIStreamPush;
   pop?: boolean;
@@ -5401,6 +5928,7 @@ export interface UIStreamActionResult {
  */
 export interface UIStreamPush {
   ui?: string;
+  presentation?: PushPresentation;
   state?: string;
   title?: string;
 }
@@ -6740,3 +7268,11 @@ export interface CodeIntelError {
   code: CodeIntelRouteErrorCode;
   revision?: string;
 }
+
+export const WEB_BUNDLE_FILE_BYTES_MOST = 2097152;
+export const WEB_BUNDLE_FILES_MOST = 256;
+export const WEB_BUNDLE_PAGE_BYTES_MOST = 2097152;
+export const WEB_BUNDLE_PAYLOAD_BYTES_MOST = 13631488;
+export const WEB_BUNDLE_ACTION_BYTES_MOST = 16384;
+export const WEB_BUNDLE_QUERY_REQUEST_BYTES_MOST = 65536;
+export const WEB_BUNDLE_QUERY_RESPONSE_BYTES_MOST = 524288;

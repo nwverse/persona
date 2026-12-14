@@ -49,7 +49,7 @@ func (s core) botCardAction(ctx context.Context, a *botcard.CardAction, action s
 	case "accept":
 		// The hub checked the owner pressed it; marking a task verified approves nothing. The decision is the core's
 		// (its acceptance ledger and decisions), and so is what the toast says.
-		return toast(s.h.AcceptAction(ctx, a))
+		return s.acceptAction(ctx, a)
 	case "batch_decide":
 		return s.batchDecideAction(ctx, a)
 	case "second_opinion":
@@ -149,7 +149,7 @@ func (s core) botCardAction(ctx context.Context, a *botcard.CardAction, action s
 		// A progress card may outlive its run when its final edit was refused.
 		f, _ := s.feishuFeatures(ctx)
 		t := botTarget{Kind: a.Str("k"), MachineID: a.Str("m"), SessionID: a.Str("s")}
-		return toast(s.stopProgressCard(ctx, f, t, a.Context.MessageID))
+		return s.stopAction(ctx, f, t, a.Context.ChatID, a.Context.MessageID)
 	}
 	return toast("info", i18n.T(l, "assistant-feishu_cards.card_expired"))
 }
@@ -157,6 +157,161 @@ func (s core) botCardAction(ctx context.Context, a *botcard.CardAction, action s
 // cardAnswerWait is how long a press waits for its answer to go through before it says "Processing…": the hub has
 // Feishu's 3 seconds, and the press came over the bus (the timing "card_answer_wait").
 const cardAnswerWait = 1500 * time.Millisecond
+
+func acceptInFlightKey(a *botcard.CardAction) string {
+	if a == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(a.Str("id")); id != "" {
+		return "accept:id:" + id
+	}
+	if mid := strings.TrimSpace(a.Context.MessageID); mid != "" {
+		return "accept:mid:" + mid
+	}
+	return ""
+}
+
+func (s core) tryAcquireCardInFlight(key string) bool {
+	if key == "" {
+		return true
+	}
+	s.t.mu.Lock()
+	defer s.t.mu.Unlock()
+	if s.t.cardInFlight == nil {
+		s.t.cardInFlight = map[string]bool{}
+	}
+	if s.t.cardInFlight[key] {
+		return false
+	}
+	s.t.cardInFlight[key] = true
+	return true
+}
+
+func (s core) releaseCardInFlight(key string) {
+	if key == "" {
+		return
+	}
+	s.t.mu.Lock()
+	delete(s.t.cardInFlight, key)
+	s.t.mu.Unlock()
+}
+
+// runCardToastAction executes a toast-returning card action within card_answer_wait (1500 ms) so
+// slow DB/agent/node calls never hit Feishu's 3 s callback timeout. Fast completions return
+// toast(kind, text) inline; slower ones return "Working on it…" and finish in a tracked worker
+// with context.WithoutCancel(ctx) (preserving caller values such as verified owner-button proof),
+// falling back to botNote when the card itself will not reflect the outcome.
+func (s core) runCardToastAction(
+	ctx context.Context,
+	inFlightKey, chatID, mid string,
+	bgTimeout time.Duration,
+	noteOnSuccess bool,
+	run func(context.Context) (kind, text string),
+) *botcard.CardResponse {
+	l := s.botLang(ctx)
+	if !s.tryAcquireCardInFlight(inFlightKey) {
+		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+	}
+	type outcome struct {
+		kind, text string
+	}
+	done := make(chan outcome, 1)
+	s.t.workers.Add(1)
+	go func() {
+		defer s.t.workers.Done()
+		defer close(done)
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bgTimeout)
+		defer cancel()
+		kind, text := run(rctx)
+		done <- outcome{kind: kind, text: text}
+	}()
+	finishInline := func(o outcome, ok bool) *botcard.CardResponse {
+		s.releaseCardInFlight(inFlightKey)
+		if !ok {
+			return toast("error", i18n.T(l, "http-status.unavailable"))
+		}
+		return toast(o.kind, o.text)
+	}
+	handoff := func() *botcard.CardResponse {
+		noteTo := feishuTarget{ChatID: strings.TrimSpace(chatID)}
+		noteMid := strings.TrimSpace(mid)
+		s.t.workers.Add(1)
+		go func() {
+			defer s.t.workers.Done()
+			released := false
+			release := func() {
+				if !released {
+					released = true
+					s.releaseCardInFlight(inFlightKey)
+				}
+			}
+			defer release()
+			o, ok := <-done
+			release()
+			if noteMid == "" {
+				return
+			}
+			var note string
+			switch {
+			case !ok:
+				note = i18n.T(l, "http-status.unavailable")
+			case o.text == "":
+				return
+			case o.kind != "success" || noteOnSuccess:
+				note = o.text
+			default:
+				return
+			}
+			uCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			s.botNoteTo(uCtx, noteTo, noteMid, note)
+		}()
+		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+	}
+	timer := time.NewTimer(s.timing("card_answer_wait"))
+	defer timer.Stop()
+	select {
+	case o, ok := <-done:
+		return finishInline(o, ok)
+	case <-timer.C:
+		select {
+		case o, ok := <-done:
+			return finishInline(o, ok)
+		default:
+			return handoff()
+		}
+	case <-ctx.Done():
+		select {
+		case o, ok := <-done:
+			return finishInline(o, ok)
+		default:
+			return handoff()
+		}
+	}
+}
+
+// acceptAction executes a single-card verification or decision press within Feishu's 3 s callback budget:
+// fast completions return the toast inline; slower DB/agent deliveries return "Working on it…", keep
+// running with caller context values preserved, and reply with botNoteTo if the card will not reflect the result.
+func (s core) acceptAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse {
+	noteOnSuccess := a.Str("asked_at") != "" || a.Str("resp") == "explain_first"
+	return s.runCardToastAction(ctx, acceptInFlightKey(a), a.Context.ChatID, a.Context.MessageID, 2*time.Minute, noteOnSuccess, func(rctx context.Context) (string, string) {
+		return s.h.AcceptAction(rctx, a)
+	})
+}
+
+// stopAction executes a progress card's Stop button within Feishu's 3 s callback budget so a slow
+// remote session.interrupt RPC does not trigger Feishu's gateway timeout; background duration is
+// bounded to 15 s so a stalled node cannot hold the run's progress lock indefinitely.
+func (s core) stopAction(ctx context.Context, f FeishuFeatures, t botTarget, chatID, mid string) *botcard.CardResponse {
+	key := ""
+	if trimmed := strings.TrimSpace(mid); trimmed != "" {
+		key = "stop:mid:" + trimmed
+	}
+	return s.runCardToastAction(ctx, key, chatID, mid, 15*time.Second, false, func(rctx context.Context) (string, string) {
+		return s.stopProgressCard(rctx, f, t, mid)
+	})
+}
 
 // botBatchReplayWindow is how long a completed batch_decide press is remembered per (messageID, payloadDigest)
 // so a rapid double-click or Feishu 3s redelivery returns an idempotent toast without overwriting the redrawn card.
@@ -472,18 +627,45 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			} else if strings.TrimSpace(a.Str("sender")) != "" {
 				return toast("error", i18n.T(l, "assistant-feishu_cards.sender_invalid"))
 			}
+			if always && ix.HasVoiceLintHardBlocks() {
+				return toast("warning", i18n.T(l, "assistant-feishu_cards.voice_lint_ack_required"))
+			}
 			edited, toastResp := resolvePermissionEditedText(l, ix, a, always)
 			if toastResp != nil {
 				return toastResp
 			}
-			r.Allow, r.Always, r.EditedText = &yes, always, edited
+			ack := strings.TrimSpace(a.Str("ack_hard_blocks")) == "ack" || a.Str("ack_hard_blocks") == "1"
+			if ix.HasVoiceLintHardBlocks() && edited == "" && !ack {
+				return toast("warning", i18n.T(l, "assistant-feishu_cards.voice_lint_ack_required"))
+			}
+			editReason, toastResp := resolvePermissionEditReason(l, a, true, edited != "")
+			if toastResp != nil {
+				return toastResp
+			}
+			r.Allow, r.Always, r.EditedText, r.AckHardBlocks, r.EditReason = &yes, always, edited, ack, editReason
+			if ix.DraftSHA256 != "" || ix.LintReport != nil {
+				effective := ix.EditableText
+				if edited != "" {
+					effective = edited
+				}
+				if effective != "" {
+					r.ApprovedTextSHA256 = proto.DraftSHA256(effective)
+				} else if ix.DraftSHA256 != "" {
+					r.ApprovedTextSHA256 = ix.DraftSHA256
+				}
+			}
 			if r.EditedText != "" && !r.PlainAllowWithEditedText() {
 				return toast("error", i18n.T(l, "assistant-feishu_cards.edited_text_invalid"))
 			}
 		} else {
 			// Deny never carries SelectedSender, EditedText, or Always.
+			editReason, toastResp := resolvePermissionEditReason(l, a, false, false)
+			if toastResp != nil {
+				return toastResp
+			}
 			r.Allow = &no
 			r.Message = strings.TrimSpace(a.Form("deny_reason"))
+			r.EditReason = editReason
 		}
 	case ix.Kind == proto.IxScreen && a.Str("opt") != "":
 		r.Option = a.Str("opt")
@@ -497,6 +679,11 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 		r.Keys = []string{a.Str("keys")}
 	default:
 		return toast("error", i18n.T(l, "assistant-feishu_cards.unknown_action"))
+	}
+	// Keep queued questions in the ledger. Their terminal event owns the card edit,
+	// even when it races ahead of the resolve response.
+	if ix.CanQueueAnswer && ix.Kind == proto.IxQuestion && !r.Dismiss {
+		return s.submitQuestionFromCard(ctx, ix, r, action, feishuTarget{ChatID: strings.TrimSpace(a.Context.ChatID)}, a.Context.MessageID)
 	}
 	// This card is closed by the answer below, not again when the interaction ends.
 	// The occurrence check makes the optimistic removal a compare-and-swap: a
@@ -517,8 +704,8 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 	go func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		ok, err := s.h.ResolveInteractionAt(rctx, id, r, action, expected)
-		done <- outcome{ok, err}
+		receipt, err := s.h.ResolveInteractionAt(rctx, id, r, action, expected)
+		done <- outcome{receipt.OK, err}
 	}()
 	select {
 	case o := <-done:
@@ -575,6 +762,75 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			}
 		}()
 		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+	}
+}
+
+// A slow delivery outlives Feishu's callback. An eventual error still reaches the
+// person who tapped. Only interaction.ended edits the original question card.
+func (s core) submitQuestionFromCard(ctx context.Context, ix proto.Interaction, r proto.Resolution, action string, target feishuTarget, messageID string) *botcard.CardResponse {
+	baseCtx := context.WithoutCancel(ctx)
+	done := make(chan *botcard.CardResponse, 1)
+	s.t.workers.Add(1)
+	go func() {
+		defer s.t.workers.Done()
+		defer close(done)
+		cctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
+		defer cancel()
+		done <- s.submitQueueableQuestion(cctx, ix, r, action)
+	}()
+	timer := time.NewTimer(s.timing("card_answer_wait"))
+	defer timer.Stop()
+	handOff := func() *botcard.CardResponse {
+		s.t.workers.Add(1)
+		go func() {
+			defer s.t.workers.Done()
+			resp, ok := <-done
+			if ok && resp != nil && resp.Toast != nil && resp.Toast.Type == "error" && messageID != "" {
+				nctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+				defer cancel()
+				s.botNoteTo(nctx, target, messageID, resp.Toast.Content)
+			}
+		}()
+		return toast("info", i18n.T(s.botLang(ctx), "assistant-feishu_cards.working_on_it"))
+	}
+	select {
+	case resp, ok := <-done:
+		if ctx.Err() != nil {
+			if ok && resp != nil && resp.Toast != nil && resp.Toast.Type == "error" && messageID != "" {
+				s.t.workers.Add(1)
+				go func() {
+					defer s.t.workers.Done()
+					nctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+					defer cancel()
+					s.botNoteTo(nctx, target, messageID, resp.Toast.Content)
+				}()
+			}
+			return toast("info", i18n.T(s.botLang(ctx), "assistant-feishu_cards.working_on_it"))
+		}
+		return resp
+	case <-ctx.Done():
+		return handOff()
+	case <-timer.C:
+		return handOff()
+	}
+}
+
+func (s core) submitQueueableQuestion(ctx context.Context, ix proto.Interaction, r proto.Resolution, action string) *botcard.CardResponse {
+	l := s.botLang(ctx)
+	var occurrence *time.Time
+	if !ix.CreatedAt.IsZero() {
+		occurrence = &ix.CreatedAt
+	}
+	receipt, err := s.h.ResolveInteractionAt(ctx, ix.ID, r, action, occurrence)
+	switch {
+	case err != nil:
+		return toast("error", localizeCardResolveError(l, err, 120))
+	case !receipt.OK:
+		return toast("info", s.h.EndedText(l, string(receipt.Status), "assistant-feishu_cards.already_handled"))
+	case receipt.Status == assistantwire.InteractionResolveStatusQueued:
+		return toast("info", i18n.T(l, "assistant-codex_delivery.awaiting_receipt"))
+	default:
+		return toast("success", s.h.ResolutionText(l, ix, r))
 	}
 }
 
@@ -648,6 +904,21 @@ func resolvePermissionEditedText(l i18n.Lang, ix proto.Interaction, a *botcard.C
 	return edited, nil
 }
 
+func resolvePermissionEditReason(l i18n.Lang, a *botcard.CardAction, isAllow, hasEditedText bool) (proto.VoiceLintEditReason, *botcard.CardResponse) {
+	raw := strings.TrimSpace(a.Str("edit_reason"))
+	if raw == "" {
+		return "", nil
+	}
+	reason := proto.VoiceLintEditReason(raw)
+	if !reason.Valid() {
+		return "", toast("error", i18n.T(l, "assistant-feishu_cards.edit_reason_invalid"))
+	}
+	if isAllow && !hasEditedText {
+		return "", toast("warning", i18n.T(l, "assistant-feishu_cards.edit_reason_requires_edit"))
+	}
+	return reason, nil
+}
+
 // localizeCardResolveError maps known raw backend permission/outbound Go error strings to friendly localized
 // Feishu toast messages instead of surfacing raw English Go errors to end users.
 func localizeCardResolveError(l i18n.Lang, err error, maxRunes int) string {
@@ -655,7 +926,7 @@ func localizeCardResolveError(l i18n.Lang, err error, maxRunes int) string {
 		return ""
 	}
 	msg := strings.TrimSpace(i18n.Localize(err, l))
-	low := strings.ToLower(msg)
+	low := strings.ToLower(strings.TrimSpace(i18n.Localize(err, i18n.En)))
 	switch {
 	case strings.Contains(low, "selected_sender is invalid or unavailable"),
 		strings.Contains(low, "selected sender is unavailable"):
@@ -668,6 +939,18 @@ func localizeCardResolveError(l i18n.Lang, err error, maxRunes int) string {
 		strings.Contains(low, "edited message text must be valid utf-8"),
 		strings.Contains(low, "invalid mention in message_send"):
 		return i18n.T(l, "assistant-feishu_cards.edited_text_invalid")
+	case strings.Contains(low, "voice_lint_ack_required"),
+		strings.Contains(low, "review and confirm the highlighted warnings"),
+		strings.Contains(low, "review and acknowledge the highlighted fact warnings"):
+		return i18n.T(l, "assistant-feishu_cards.voice_lint_ack_required")
+	case strings.Contains(low, "approved_text_mismatch"),
+		strings.Contains(low, "approved text did not match the latest draft"),
+		strings.Contains(low, "approved text did not match the draft on this card"):
+		return i18n.T(l, "assistant-feishu_cards.approved_text_mismatch")
+	case strings.Contains(low, "invalid_edit_reason"),
+		strings.Contains(low, "edit reason is invalid"),
+		strings.Contains(low, "invalid edit reason"):
+		return i18n.T(l, "assistant-feishu_cards.edit_reason_invalid")
 	case strings.Contains(low, "permission resolution requires allow"):
 		return i18n.T(l, "assistant-feishu_cards.unknown_action")
 	}

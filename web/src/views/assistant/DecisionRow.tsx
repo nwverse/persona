@@ -1,19 +1,22 @@
 // A decision for the owner, answered on its card (#3804, docs/assistant/todos.md "Waiting for the owner"): in the Needs
 // you tray as a row, and over an Agent's composer as a raised card in the pending cards' chrome (`dock`, #23243). What it
-// is ("Your decision") and its task, the question in two lines, its link and what makes it the owner's call as chips, and
-// the options as rows, each with what it leads to (the recommended one first, ringed), then what happens when nobody
-// answers. Details shows the rest of the question and the background in place. The answers that are no option — "You
+// is ("Your decision") and its task, the question, its link and what makes it the owner's call as chips, and the options
+// as rows, each with what it leads to (the recommended one first, ringed), then what happens when nobody answers.
+// Needs you keeps the question, detail and source directly readable; the compact dock over an Agent's composer folds
+// the rest of the question and background into Details. The answers that are no option — "You
 // decide", "This isn't what I asked for", "Tell me the background first" — and options past the fourth are in its ⋯ menu.
 // Option answers go through POST /todos/{id}/accept (lib/feed acceptBrief), as the recommendation's OK always did; a
 // written answer uses the decision's ask or routed answer on an older hub (DecisionReply).
 import { cardOffer } from "../../lib/card-actions";
 import { openTask } from "../../lib/handoff";
-import { lazy, Suspense, useId, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
 import { EvidenceLinks } from "./EvidenceLink";
 import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
 import { acceptBrief, type AskAnswer } from "../../lib/accept-brief";
+import { blockedChoice, recordedRefusal } from "../../lib/answer-taken";
+import { parseDecisionBody, type DecisionBody } from "../../lib/decision-body";
 import { clock, when } from "../../lib/format";
 import { navigate } from "../../lib/router";
 import { hubHas, refreshTodos, useStore } from "../../lib/store";
@@ -21,13 +24,15 @@ import { askOptions, type AskResponse, type Todo, type TodoAsk } from "../../lib
 import { parseTodoDecisionOutsideKind } from "../../lib/todo-board-wire";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
 import { CardHead } from "../../ui/CardHead";
-import { Button, cx, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
+import { Button, Collapse, cx, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { DisclosureButton } from "../../ui/Disclosure";
+import { DisclosureButton, DisclosureChevron } from "../../ui/Disclosure";
 import { useClamped } from "../../ui/use-clamped";
 import type { MenuItem } from "../../ui/menu-model";
 import { RecommendedTag } from "../../ui/RecommendedTag";
 import { BriefingMark } from "./BriefingMark";
+import { DecisionContent } from "./DecisionContent";
+import { DecisionVisualEvidence } from "./DecisionVisualEvidence";
 
 const SecondOpinionPanel = lazy(() => import("./SecondOpinionPanel"));
 
@@ -36,7 +41,7 @@ type Answering = { state: "idle" } | { state: "busy"; key: string } | { state: "
 
 /** A dialog that has the Agent's terminal and kept the answer from it (423 dialog_open, #7343): its first line ("" when the
  *  hub could not read it) and the Agent whose terminal it is, when the hub said. */
-type Blocker = { dialog: string; mid?: string; sid?: string };
+type Blocker = { dialog: string; mid?: string; sid?: string; recorded?: boolean };
 
 /** The blocker a failed answer is, or undefined for any other failure. */
 export function dialogBlocker(e: unknown): Blocker | undefined {
@@ -101,8 +106,134 @@ function sourceLines(ask: TodoAsk, loc: string): string[] {
 /** Options shown as rows; any more go into the ⋯ menu (task_review sends at most four). */
 const OPTION_ROWS = 4;
 
-export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnswered, blocked = false, moreItems, hideTitle = false, hideBriefingMark = false, dock = false }: { todo: Pick<Todo, "id" | "title" | "origin" | "manager" | "view">; ask: TodoAsk; rowKey?: string; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; onAnswered?: () => void; blocked?: boolean; /** What else the ⋯ menu offers (#23314): putting the decision aside (Later, Don't handle) and other ways to answer it (Ask in main chat), each group under its heading. */ moreItems?: { aside: MenuItem[]; another: MenuItem[] }; hideTitle?: boolean; hideBriefingMark?: boolean; /** Over an Agent's composer: a raised card, as the pending cards there, instead of the tray's row. */ dock?: boolean }) {
+// The progressive-disclosure bounds: with a separate "what changed" summary, structured or long
+// evidence folds into one bar; without one, a short plain explanation shows whole (PR #22425) and only long or
+// structured evidence folds into a faded preview.
+const EVIDENCE_LONG_CHARS = 220;
+const EVIDENCE_LONG_LINES = 4;
+const EVIDENCE_SHORT_CHARS = 400;
+const EVIDENCE_SHORT_LINES = 6;
+
+/** What changed, never folded, then the earlier decision as one quiet line under it. */
+function DecisionContext({ body, mid }: { body: DecisionBody; mid?: string }) {
+  if (!body.newContext && !body.priorDecision) return null;
+  return (
+    <div data-decision-context className="flex min-w-0 flex-col gap-1.5">
+      {body.newContext && (
+        <div data-decision-new-context className="min-w-0 border-l-2 border-status-needs pl-2.5">
+          <div className="text-submeta font-semibold text-status-needs-ink">{t("assistant-decisionrow.context_changed")}</div>
+          <div className="mt-0.5 text-meta leading-relaxed text-ink"><DecisionContent text={body.newContext} mid={mid} /></div>
+        </div>
+      )}
+      {body.priorDecision && (
+        <div data-decision-prior-decision className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-label leading-snug text-ink-2">
+          <span className="shrink-0 text-submeta font-medium text-ink-3">{t("assistant-decisionrow.context_prior")}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]"><DecisionContent text={body.priorDecision} mid={mid} format="inline" /></span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The evidence with the heading the bar already names taken out, so the full body does not say it twice. */
+function evidenceWithoutTitle(body: DecisionBody): string {
+  const stripped = body.title ? body.evidence.replace(/^[ \t]{0,3}#{1,6}[ \t]+.*(?:\n|$)/, "").trim() : body.evidence;
+  return stripped || body.evidence;
+}
+
+/** The folded evidence bar: the heading it found (or "Review details") and how many items it holds. */
+function EvidenceFold({ body, mid, open, onToggle }: { body: DecisionBody; mid?: string; open: boolean; onToggle: () => void }) {
+  const id = useId();
+  const title = body.title || t("assistant-decisionrow.review_details");
+  const count = body.items > 0 ? t("assistant-decisionrow.detail_items", { count: body.items }) : "";
+  const text = evidenceWithoutTitle(body);
+  return (
+    <div data-decision-detail className="min-w-0 overflow-hidden rounded-control bg-inset shadow-hairline">
+      <button
+        type="button"
+        data-decision-evidence-toggle
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={onToggle}
+        className="touch-hit flex min-h-11 w-full min-w-0 items-center gap-2 px-2.5 py-2 text-left transition-colors enabled:hover:bg-hover"
+      >
+        <DisclosureChevron open={open} className="shrink-0 text-ink-3" />
+        <span className="min-w-0 flex-1 truncate text-label font-medium text-ink-2">{title}</span>
+        {count && <span className="shrink-0 rounded-full bg-surface px-1.5 py-0.5 text-submeta text-ink-3 tabular-nums">{count}</span>}
+      </button>
+      <Collapse open={open} lazy>
+        <div id={id} className="px-2.5 pb-2.5 text-meta leading-relaxed text-ink-2 [overflow-wrap:anywhere]">
+          <DecisionContent text={text} mid={mid} />
+        </div>
+      </Collapse>
+    </div>
+  );
+}
+
+/** Long or structured evidence without a separate summary: a few faded lines and "Show full text". */
+function EvidencePreview({ body, mid, open, onToggle }: { body: DecisionBody; mid?: string; open: boolean; onToggle: () => void }) {
+  const id = useId();
+  const content = useRef<HTMLDivElement>(null);
+  const limit = useRef<HTMLSpanElement>(null);
+  const [size, setSize] = useState({ height: 0, limit: 0 });
+  const cut = size.height > size.limit;
+  const text = evidenceWithoutTitle(body);
+  useLayoutEffect(() => {
+    const words = content.current;
+    const cap = limit.current;
+    if (!words || !cap) return;
+    // Measure the limit independently of the transition so the focused button stays mounted while closing.
+    const measure = () => {
+      const height = words.offsetHeight;
+      const limit = cap.offsetHeight;
+      setSize((previous) => previous.height === height && previous.limit === limit ? previous : { height, limit });
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    observer?.observe(words);
+    observer?.observe(cap);
+    return () => observer?.disconnect();
+  }, [text]);
+  return (
+    <div data-decision-detail className="min-w-0 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
+      <div className="mb-1 flex min-w-0 items-center gap-2">
+        <span className="min-w-0 flex-1 truncate text-submeta font-medium text-ink-3">{body.title || t("assistant-decisionrow.review_details")}</span>
+        {(cut || open) && <DisclosureButton kind="full" open={open} onToggle={onToggle} controls={id} testId="decision-evidence-expand" className="-mr-2 shrink-0" />}
+      </div>
+      <div
+        id={id}
+        className="question-body-preview relative overflow-clip"
+        data-folded={(cut && !open) || undefined}
+        // About four lines before "Show full text"; the limit lives inline so this lazy card adds no first-screen CSS.
+        style={{ "--question-body-limit": "4lh", ...(open && cut ? { maxHeight: size.height } : {}) } as CSSProperties}
+      >
+        <span ref={limit} className="question-body-limit" aria-hidden="true" />
+        <div ref={content} className="text-meta leading-relaxed text-ink-2 [overflow-wrap:anywhere]">
+          <DecisionContent text={text} mid={mid} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** The review detail: whole when short and plain, folded when a new-context summary precedes it or when it is long. */
+function DecisionEvidence({ body, mid, open, onToggle }: { body: DecisionBody; mid?: string; open: boolean; onToggle: () => void }) {
+  if (!body.evidence) return null;
+  const long = body.chars > EVIDENCE_LONG_CHARS || body.lines > EVIDENCE_LONG_LINES;
+  const shortPlain = !body.structured && body.chars <= EVIDENCE_SHORT_CHARS && body.lines <= EVIDENCE_SHORT_LINES;
+  const hasContext = Boolean(body.newContext || body.priorDecision);
+  if (hasContext && (body.structured || long)) return <EvidenceFold body={body} mid={mid} open={open} onToggle={onToggle} />;
+  if (!hasContext && !shortPlain) return <EvidencePreview body={body} mid={mid} open={open} onToggle={onToggle} />;
+  return (
+    <div data-decision-detail className="text-meta leading-relaxed text-ink-2 [overflow-wrap:anywhere]">
+      <DecisionContent text={body.evidence} mid={mid} />
+    </div>
+  );
+}
+
+export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnswered, blocked = false, moreItems, hideTitle = false, hideBriefingMark = false, dock = false }: { todo: Pick<Todo, "id" | "title" | "origin" | "manager" | "view" | "agents">; ask: TodoAsk; rowKey?: string; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; onAnswered?: () => void; blocked?: boolean; /** What else the ⋯ menu offers (#23314): putting the decision aside (Later, Don't handle) and other ways to answer it (Ask in main chat), each group under its heading. */ moreItems?: { aside: MenuItem[]; another: MenuItem[] }; hideTitle?: boolean; hideBriefingMark?: boolean; /** Over an Agent's composer: a raised card, as the pending cards there, instead of the tray's row. */ dock?: boolean }) {
   const options = askOptions(ask);
+  const recommended = ask.recommend && (options.find((o) => o.label === ask.recommend) ?? options.find((o) => o.id === ask.recommend));
   const responses = askResponses(ask);
   const [answering, setAnswering] = useState<Answering>({ state: "idle" });
   const [replyBusyRound, setReplyBusyRound] = useState<string | null>(null);
@@ -112,6 +243,9 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const replyUncertain = replyUncertainRound === ask.asked_at;
   const replyDone = replyDoneRound === ask.asked_at;
   const [blocker, setBlocker] = useState<Blocker>();
+  // The answer a refusal kept on this round (#25289), until the hub's row says it blocked itself (#25490)
+  const [refused, setRefused] = useState<{ round: string; choice: string }>();
+  const kept = blockedChoice(ask) || (refused?.round === ask.asked_at ? refused.choice : "");
   const replyId = useId();
   const todoAsks = useStore((s) => hubHas(s.features, "todo_asks"));
   const secondOpinionOn = useStore((s) => hubHas(s.features, "module.second-opinion"));
@@ -144,14 +278,15 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
         if (res === "handled") void refreshTodos(); // acceptBrief reads them again only when the hub took it
       },
       (e) => {
-        const recorded = e instanceof ApiError && e.status === 423 && e.body.recorded === true;
-        if (recorded) {
-          admitted.current = false; // a later retry resumes this same recorded round after the terminal is cleared
+        // The hub kept the answer but the Agent's computer refused it, nothing typed (#25289): not a failure, and not
+        // on its way either. Said on the card with the way to the terminal; the options stay, and choosing again sends
+        // the same recorded answer.
+        if (recordedRefusal(e)) {
+          admitted.current = false;
           onBusyChange?.(false);
           setAnswering({ state: "idle" });
-          const b = dialogBlocker(e);
-          if (b) setBlocker(b);
-          setAnswering({ state: "done", text: t("assistant-brief.recorded_pending_delivery") });
+          setBlocker({ ...(dialogBlocker(e) ?? { dialog: "" }), recorded: true });
+          if ("option" in body) setRefused({ round: ask.asked_at, choice: body.option });
           return;
         }
         admitted.current = false;
@@ -184,8 +319,9 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   };
   const respond = (r: AskResponse) => answer(`response:${r}`, { response: r }, t("assistant-decisionrow.responded"));
 
-  // ⋯: put it aside, then the other ways to answer (#23314); without the aside group, as before
-  const another: MenuItem[] = [
+  // ⋯: put it aside, then the other ways to answer (#23314); without the aside group, as before. A blocked round takes
+  // only its recorded answer again (#25534): no other way to answer it.
+  const another: MenuItem[] = kept ? [] : [
     ...(moreItems?.another ?? []),
     ...responses.map((r): MenuItem => ({ key: `response:${r}`, label: t(RESPONSE_LABEL[r]), detail: t(RESPONSE_DETAIL[r]), onSelect: () => respond(r) })),
     ...options.slice(fit).map((o, i): MenuItem => ({ key: `option:${fit + i}`, label: armed === fit + i ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label, detail: o.leads_to, onSelect: () => choose(o, fit + i) })),
@@ -208,56 +344,52 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const followUp = ask.follow_up_preview?.trim();
   const source = sourceLines(ask, todo.title);
   const [expanded, setExpanded] = useState(false);
+  // the review detail's own fold: reset with the round, like the rest of the card
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
   // the custom answer opens on request (#23364) and stays open for the round, so nothing typed is ever put away
   const [writing, setWriting] = useState(false);
   useLayoutEffect(() => {
     setExpanded(false);
+    setEvidenceOpen(false);
     setWriting(false);
   }, [todo.id, ask.asked_at]);
-  const questionClamp = useClamped<HTMLParagraphElement>(expanded, "y", question);
-  const canExpand = expanded || questionClamp.cut || Boolean(detail || source.length || ask.background || followUp);
-  const hasLinks = Boolean(ask.link || ask.links?.length);
+  // The hub appends "Earlier decision"/"What changed" to the detail (server decisionbrief.WithContext); lift them
+  // out so the owner reads the new fact before the review log.
+  const body = useMemo(() => parseDecisionBody(detail || (!headline ? question : "")), [detail, headline, question]);
+  // A legacy record sends no headline or detail: its context was lifted out of question, so the question area draws
+  // only the main text and DecisionContext shows the two blocks once.
+  const questionText = !detail && !headline && (body.newContext || body.priorDecision) ? body.evidence || question : question;
+  const questionClamp = useClamped<HTMLDivElement>(expanded, "y", questionText);
+  const backgroundClamp = useClamped<HTMLParagraphElement>(expanded, "y", ask.background);
+  const evidence = detail ? body.evidence : "";
+  const machines = [...new Set(todo.agents?.filter((agent) => !agent.dismissed_at).map((agent) => agent.machine_id))];
+  const mediaMachine = machines.length === 1 ? machines[0] : undefined;
+  const assistant = useStore((s) => s.assistant);
+  const sourceConversation = ask.from?.conversation;
+  const sourceRow = assistant?.conversations.find((row) => row.session_id === sourceConversation);
+  // A quotation belongs to its conversation's computer, not necessarily the task executor's.
+  const sourceMachine = sourceConversation && sourceConversation === assistant?.main
+    ? assistant?.main_machine_id || assistant?.machine_id
+    : sourceRow?.machine_id;
+  const longQuestion = questionText.length > 2000;
+  const longBackground = (ask.background?.length ?? 0) > 2000;
+  // Needs-you keeps the owner's selected direct prose/source layout; the dock over an Agent's
+  // composer stays compact and puts the hub's detail and provenance behind Details.
+  const direct = !dock;
+  const questionCut = direct ? longQuestion && questionClamp.cut : questionClamp.cut;
+  const backgroundCut = direct ? longBackground && backgroundClamp.cut : backgroundClamp.cut;
+  const canExpand = expanded || questionCut || backgroundCut || Boolean(followUp) || Boolean(!direct && (evidence || source.length));
   // what makes it the owner's call, in the decision queue's words (todos.decision_queue_*)
   const mark = ask.why_owner === "irreversible" ? t("assistant-decisionrow.irreversible") : ask.why_owner === "visible_to_others" ? t("assistant-decisionrow.visible_to_others") : "";
 
   return (
-    <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className={cx("flex min-w-0 flex-col gap-1.5 px-3 py-2.5", dock ? "rounded-card bg-surface shadow-card" : "rounded-control bg-field")}>
-      {/* the shell every waiting card has (card audit P1): what it waits on you for and the task, on one line (the task
-          is what the question is about, so it is cut when long), then the question */}
-      {!hideTitle && <CardHead word={t("assistant-tasks.review_needs_user")} name={todo.title} onName={open} nameTitle={t("assistant-brief.open_row", { title: todo.title })} />}
-      <p ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`}>
-        {question}
-      </p>
-      {expanded && detail && (
-        <p data-decision-detail className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
-          {detail}
-        </p>
-      )}
-      {expanded && source.length > 0 && (
-        <div data-decision-source className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-submeta font-medium text-ink-3">{t("assistant-decisionrow.source_head")}</span>
-          {source.map((line, i) => (
-            <span key={i} className="text-label leading-snug text-ink-2 [overflow-wrap:anywhere]">{line}</span>
-          ))}
-        </div>
-      )}
-      {/* an older manager sends no fields, only the line it glued together */}
-      {expanded && source.length === 0 && ask.background && (
-        <p data-decision-background className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
-          {ask.background}
-        </p>
-      )}
-      {/* what an option would post to a group, and where: the very thing the "visible to others" chip warns about */}
-      {expanded && followUp && (
-        <div data-decision-follow-up className="flex min-w-0 flex-col gap-0.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
-          <span className="flex items-center gap-1.5 text-submeta font-medium text-ink-3">
-            <Icon name="send" size={11} className="shrink-0" />
-            {t("assistant-decisionrow.follow_up_head")}
-          </span>
-          <span className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{followUp}</span>
-        </div>
-      )}
-      {(hasLinks || mark || canExpand) && (
+    <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className={cx("@container/decision flex min-w-0 flex-col gap-1.5 px-3 py-2.5 [[data-assistant-tray=needs]_&]:bg-transparent [[data-assistant-tray=needs]_&]:shadow-none", dock ? "rounded-card bg-surface shadow-card" : "rounded-control bg-field")}>
+      {!hideTitle && <CardHead word={t("assistant-tasks.review_needs_user")} name={todo.title} onName={open} nameTitle={t("assistant-brief.open_row", { title: todo.title })} wrapName />}
+      <div ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere] [[data-assistant-tray=needs]_&]:text-[13.5px] [[data-assistant-tray=needs]_&]:font-medium${expanded || direct && !longQuestion ? "" : direct ? " line-clamp-[30]" : " line-clamp-2"}`}>
+        <DecisionContent text={questionText} mid={mediaMachine} format="inline" />
+      </div>
+      {/* the owner's way in and the risk, directly under the decision itself: seen in the first second */}
+      {(ask.link || ask.links?.length || mark || canExpand) && (
         <div data-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <EvidenceLinks ask={ask} todoId={todo.id} chip={dock ? "field" : "surface"} />
           {mark && (
@@ -267,11 +399,46 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
             </span>
           )}
           {canExpand && (
-            // the one fold (ui/Disclosure): "Details", "Hide details" once open
+            // the card's own fold (ui/Disclosure): "Details", "Hide details" once open
             <DisclosureButton kind="details" open={expanded} onToggle={() => setExpanded((v) => !v)} testId="decision-expand" className="shrink-0" />
           )}
         </div>
       )}
+      <DecisionContext body={body} mid={mediaMachine} />
+      {direct ? (
+        <DecisionEvidence body={{ ...body, evidence }} mid={mediaMachine} open={evidenceOpen} onToggle={() => setEvidenceOpen((v) => !v)} />
+      ) : (
+        expanded && evidence && (
+          <div data-decision-detail className="text-meta leading-relaxed text-ink-2 [overflow-wrap:anywhere]">
+            <DecisionContent text={evidence} mid={mediaMachine} />
+          </div>
+        )
+      )}
+      {(direct || expanded) && source.length > 0 && (
+        <div data-decision-source className="flex min-w-0 flex-col gap-0.5">
+          {!direct && <span className="text-submeta font-medium text-ink-3">{t("assistant-decisionrow.source_head")}</span>}
+          {source.map((line, i) => (
+            <span key={i} className="text-label leading-snug text-ink-2 [overflow-wrap:anywhere]"><DecisionContent text={line} sourceText={ask.from?.message} mid={ask.from ? sourceMachine : mediaMachine} format="inline" /></span>
+          ))}
+        </div>
+      )}
+      {/* an older manager sends no fields, only the line it glued together */}
+      {(direct || expanded) && source.length === 0 && ask.background && (
+        <p ref={backgroundClamp.ref} data-decision-background className={`text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]${expanded || direct && !longBackground ? "" : direct ? " line-clamp-[30]" : ""}`}>
+          <DecisionContent text={ask.background} sourceText={ask.from?.message} mid={ask.from ? sourceMachine : mediaMachine} format="inline" />
+        </p>
+      )}
+      {/* what an option would post to a group, and where: the very thing the "visible to others" chip warns about */}
+      {(direct || expanded) && followUp && (
+        <div data-decision-follow-up className="flex min-w-0 flex-col gap-0.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
+          <span className="flex items-center gap-1.5 text-submeta font-medium text-ink-3">
+            <Icon name="send" size={11} className="shrink-0" />
+            {t("assistant-decisionrow.follow_up_head")}
+          </span>
+          <span className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{followUp}</span>
+        </div>
+      )}
+      <DecisionVisualEvidence key={ask.asked_at} ask={ask} todo={todo} />
       {/* held for the briefing (#5803): nothing was pushed for it, which is why it did not ring */}
       {!hideBriefingMark && ask.for_briefing && answering.state !== "done" && !replyDone && <BriefingMark />}
       {ask.response && answering.state !== "done" && !replyDone && (
@@ -279,13 +446,14 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
           {t("assistant-decisionrow.responded")}
         </p>
       )}
-      {terminal && !ask.terminal_option && answering.state !== "busy" && !replyDone && (
+      {terminal && !ask.terminal_option && !kept && answering.state !== "busy" && !replyDone && (
         <Button tone="secondary" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
       )}
-      {blocker && !replyDone && (
+      {blocker && !kept && !replyDone && (
         <div data-decision-blocked role="alert" className="flex min-w-0 items-center gap-2 rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange">
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-            {blocker.dialog ? t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog }) : t("assistant-decisionrow.dialog_open_unnamed")}
+            {blocker.recorded && <span data-decision-recorded className="block">{t("assistant-brief.recorded_refused")}</span>}
+            {(blocker.dialog || !blocker.recorded) && (blocker.dialog ? t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog }) : t("assistant-decisionrow.dialog_open_unnamed"))}
           </span>
           {blocker.mid && blocker.sid && (
             <Button tone="secondary" onClick={() => navigate({ name: "session", mid: blocker.mid!, sid: blocker.sid!, view: "term" })} className="shrink-0">
@@ -317,35 +485,56 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
       )}
       <div className="flex min-w-0 flex-col gap-1.5">
       {answering.state === "done" ? (
-        <p data-decision-done className="truncate text-label text-ink-2" title={answering.text}>
+        <p data-decision-done className="text-label text-ink-2 [overflow-wrap:anywhere]" title={answering.text}>
           {answering.text}
         </p>
       ) : (
         <>
-          {!replyDone && options.length > 0 && (
+          {/* the round's answer is recorded but its Agent's computer refused it (#25490): said as that, with the one
+              thing it takes, sending it again, and the way to the terminal that holds it */}
+          {kept && !replyDone && (
+            <div data-decision-kept className="flex min-w-0 flex-col gap-1.5 pt-0.5">
+              <p role="status" className="rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange [overflow-wrap:anywhere]">
+                {t("todos.ask_blocked", { option: kept })}
+                {blocker?.dialog && <span className="block">{t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog })}</span>}
+              </p>
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <Button tone="primary" icon="send" busy={busy && answering.key === "resend"} disabled={disabled} onClick={() => answer("resend", { option: kept }, t("assistant-decisionrow.chosen", { option: kept }))}>
+                  {t("todos.ask_resend")}
+                </Button>
+                {blocker?.mid && blocker.sid ? (
+                  <Button tone="secondary" onClick={() => navigate({ name: "session", mid: blocker.mid!, sid: blocker.sid!, view: "term" })}>{t("assistant-decisionrow.open_terminal")}</Button>
+                ) : terminal ? (
+                  <Button tone="secondary" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
+                ) : null}
+              </div>
+            </div>
+          )}
+          {!kept && !replyDone && options.length > 0 && (
             <ul className="flex min-w-0 flex-col gap-1.5 pt-0.5">
               {options.slice(0, fit).map((o, i) => {
                 const isArmed = armed === i;
+                const isRecommended = o === recommended;
                 return (
-                  <li key={i} className="flex min-w-0">
+                  <li key={i} className="flex min-w-0 [[data-assistant-tray=needs]_&]:border-t [[data-assistant-tray=needs]_&]:border-line">
                     <button
                       type="button"
                       disabled={disabled}
-                      title={i === 0 ? t("assistant-decisionrow.choose_recommended", { option: o.label, title: todo.title }) : t("assistant-decisionrow.choose", { option: o.label, title: todo.title })}
+                      title={isRecommended ? t("assistant-decisionrow.choose_recommended", { option: o.label, title: todo.title }) : t("assistant-decisionrow.choose", { option: o.label, title: todo.title })}
                       onClick={() => choose(o, i)}
                       className={cx(
-                        "flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left transition-colors disabled:opacity-45",
-                        isArmed ? "bg-ink text-surface" : cx(dock ? "bg-field" : "bg-surface", "enabled:hover:bg-hover", i === 0 && "ring-2 ring-inset ring-status-needs"),
+                        "flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left transition-colors disabled:opacity-45 @max-md/decision:py-2.5",
+                        isArmed ? "bg-ink text-surface" : cx(dock ? "bg-field" : "bg-surface", "enabled:hover:bg-hover [[data-assistant-tray=needs]_&]:bg-transparent [[data-assistant-tray=needs]_&]:enabled:hover:bg-hover", isRecommended && "ring-2 ring-inset ring-status-needs [[data-assistant-tray=needs]_&]:@md/decision:ring-0"),
                       )}
                     >
                       {/* the effect sits beside the label when the whole sentence fits there, else it moves to the next line whole;
                           never cut: seeing what an option does before pressing it is the point of the row (#23243) */}
-                      <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
-                        <span className="shrink-0 text-meta font-semibold whitespace-nowrap">
+                      <span className="flex min-w-0 flex-1 flex-col gap-y-0.5 @md/decision:flex-row @md/decision:flex-wrap @md/decision:items-baseline @md/decision:gap-x-2.5 [[data-assistant-tray=needs]_&]:flex-col [[data-assistant-tray=needs]_&]:items-start">
+                        <span className="min-w-0 max-w-full text-meta font-semibold [overflow-wrap:anywhere] [[data-assistant-tray=needs]_&]:@md/decision:text-[12.5px] [[data-assistant-tray=needs]_&]:@md/decision:font-medium">
                           <span data-decision-option={i} data-decision-armed={isArmed ? "" : undefined}>
                             {isArmed ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label}
                           </span>
-                          {i === 0 && !isArmed && <RecommendedTag />}
+                          {isRecommended && !isArmed && <RecommendedTag />}
                         </span>
                         {o.leads_to && (
                           <span data-decision-leads className={cx("min-w-0 grow text-label [overflow-wrap:anywhere]", isArmed ? "opacity-80" : "text-ink-2")}>
@@ -361,19 +550,19 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
               })}
             </ul>
           )}
-          {replyTarget && !writing && !replyDone && !replyBusy && !replyUncertain && (
+          {replyTarget && !kept && !writing && !replyDone && !replyBusy && !replyUncertain && (
             <button
               type="button"
               data-decision-write
               onClick={() => setWriting(true)}
               disabled={busy || blocked}
-              className="touch-hit flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left text-meta font-medium text-ink-2 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-45"
+              className="touch-hit flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left text-meta font-medium text-ink-2 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-45 [[data-assistant-tray=needs]_&]:text-[12.5px]"
             >
               <Icon name="pencil" size={14} className="shrink-0" />
               {t("assistant-decisionrow.write_another")}
             </button>
           )}
-          {replyTarget && (writing || replyDone || replyBusy || replyUncertain) && (
+          {replyTarget && !kept && (writing || replyDone || replyBusy || replyUncertain) && (
             <DecisionReply
               autoFocus={writing}
               onClose={() => setWriting(false)}
@@ -399,17 +588,20 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
             />
           )}
           {!replyDone && (fallback || ask.cost_of_waiting || items.length > 0) && (
-            <div className="flex min-w-0 items-center gap-2">
-              <p className="flex min-w-0 flex-1 items-center gap-1 text-label text-ink-2 [overflow-wrap:anywhere]">
-                {(fallback || ask.cost_of_waiting) && <Icon name="clock" size={12} className="shrink-0 text-ink-3" />}
-                <span className="min-w-0">
-                  {fallback && <span data-decision-default={ask.default}>{fallback}</span>}
-                  {fallback && ask.cost_of_waiting ? t("assistant-decisionrow.separator") : ""}
-                  {ask.cost_of_waiting && <span data-decision-cost>{t("assistant-decisionrow.cost", { cost: ask.cost_of_waiting })}</span>}
-                </span>
-              </p>
+            <div data-decision-footer className="flex min-w-0 flex-wrap items-start gap-2 @md/decision:flex-nowrap @md/decision:items-center">
+              {(fallback || ask.cost_of_waiting) && (
+                <p className="flex min-w-0 basis-full items-start gap-1 text-label text-ink-2 [overflow-wrap:anywhere] @md/decision:flex-1">
+                  <Icon name="clock" size={12} className="mt-0.5 shrink-0 text-ink-3" />
+                  <span className="min-w-0">
+                    {fallback && <span data-decision-default={ask.default}>{fallback}</span>}
+                    {fallback && ask.cost_of_waiting ? t("assistant-decisionrow.separator") : ""}
+                    {ask.cost_of_waiting && <span data-decision-cost>{t("assistant-decisionrow.cost", { cost: ask.cost_of_waiting })}</span>}
+                  </span>
+                </p>
+              )}
               {items.length > 0 && (
-                <IconButton icon="more" label={t("assistant-decisionrow.more")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={disabled} size={32} />
+                <IconButton icon="more" label={t("assistant-decisionrow.more")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={disabled} size={32}
+                  className="ml-auto @max-md/decision:min-h-11 @max-md/decision:min-w-11" />
               )}
             </div>
           )}

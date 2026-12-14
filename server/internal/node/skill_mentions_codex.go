@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -74,7 +75,7 @@ func (n *Node) codexSkillEntries(cwd string, out codexSkillList) ([]assistantski
 				if rel, err := filepath.Rel(n.home, root); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 					root = "~/" + filepath.ToSlash(rel)
 				}
-				entries = append(entries, assistantskills.Entry{Name: s.Name, Description: s.Description, Path: path,
+				entries = append(entries, assistantskills.Entry{Name: s.Name, Description: s.Description, Path: path, Directory: filepath.Dir(s.Path),
 					Source: s.Scope + " · " + root})
 			}
 		}
@@ -93,6 +94,9 @@ func (n *Node) probeCodexSkills(ctx context.Context, launcher, cwd string, param
 		return err
 	}
 	cmd := exec.CommandContext(ctx, shell, shellFlag(shell), codexShell(n.launcherCommand(launcher)), "persona")
+	if runtime.GOOS == "windows" {
+		cmd = shellCLICommand(ctx, shell, n.launcherCommand(launcher)+" app-server", nil)
+	}
 	cmd.Dir, cmd.Env = cwd, os.Environ()
 	cmd.SysProcAttr = osproc.SessionGroupAttr()
 	cmd.Cancel = func() error { return osproc.StopGroup(cmd.Process.Pid, true) }

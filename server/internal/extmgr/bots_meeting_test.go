@@ -14,19 +14,30 @@ import (
 
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 )
 
 type fakeMeetingService struct {
-	mu      sync.Mutex
-	invites []larkmeetingwire.Invite
-	ended   []larkmeetingwire.Ended
-
-	onInvite func(context.Context, larkmeetingwire.Invite)
-	onEnded  func(context.Context, larkmeetingwire.Ended)
+	mu            sync.Mutex
+	invites       []larkmeetingwire.Invite
+	ended         []larkmeetingwire.Ended
+	onInvite      func(context.Context, larkmeetingwire.Invite)
+	onEnded       func(context.Context, larkmeetingwire.Ended)
+	setAttendance func(context.Context, string, string) (*botcard.CardResponse, error)
 }
 
 func (f *fakeMeetingService) Start(context.Context) {}
+
+func (f *fakeMeetingService) SetAttendance(ctx context.Context, recordingID, attendance string) (*botcard.CardResponse, error) {
+	f.mu.Lock()
+	fn := f.setAttendance
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, recordingID, attendance)
+	}
+	return nil, nil
+}
 
 func (f *fakeMeetingService) OnInvite(ctx context.Context, inv larkmeetingwire.Invite) {
 	f.mu.Lock()
@@ -495,6 +506,27 @@ func TestBotMeetingConfigureEndpoint(t *testing.T) {
 		if out["apply_url"] != wantApplyURL {
 			t.Fatalf("apply_url = %v, want %q", out["apply_url"], wantApplyURL)
 		}
+
+		// Verify all three locales clarify that manual console setup (permissions + events + published version) needs no further action.
+		rep := botcard.ConfigureReport{Issue: botcard.IssuePatchScope}
+		enReason := meetingConfigureReason(i18n.En, rep)
+		for _, want := range []string{"application:application:patch", "already added", "two meeting events", "published", "ignore", "apply link"} {
+			if !strings.Contains(enReason, want) {
+				t.Errorf("en patch_scope reason %q missing %q", enReason, want)
+			}
+		}
+		zhReason := meetingConfigureReason(i18n.ZhHans, rep)
+		for _, want := range []string{"application:application:patch", "手动添加", "两个会议事件", "发布了版本", "忽略", "申请链接"} { // i18n-ignore: verifying localized zh-Hans hub-bots copy
+			if !strings.Contains(zhReason, want) {
+				t.Errorf("zh-Hans patch_scope reason %q missing %q", zhReason, want)
+			}
+		}
+		jaReason := meetingConfigureReason(i18n.Ja, rep)
+		for _, want := range []string{"application:application:patch", "会議権限", "2つの会議イベント", "公開済み", "無視", "申請リンク"} { // i18n-ignore: verifying localized ja hub-bots copy
+			if !strings.Contains(jaReason, want) {
+				t.Errorf("ja patch_scope reason %q missing %q", jaReason, want)
+			}
+		}
 	})
 
 	t.Run("tenant admin review (210302) returns reason and apply link", func(t *testing.T) {
@@ -517,6 +549,27 @@ func TestBotMeetingConfigureEndpoint(t *testing.T) {
 		}
 		if out["apply_url"] != wantApplyURL {
 			t.Fatalf("apply_url = %v, want %q", out["apply_url"], wantApplyURL)
+		}
+
+		// Verify all three locales clarify that manual console setup (permissions + events + published version) needs no further action.
+		rep := botcard.ConfigureReport{Issue: botcard.IssuePatchScope}
+		enReason := meetingConfigureReason(i18n.En, rep)
+		for _, want := range []string{"application:application:patch", "already added", "two meeting events", "published", "ignore", "apply link"} {
+			if !strings.Contains(enReason, want) {
+				t.Errorf("en patch_scope reason %q missing %q", enReason, want)
+			}
+		}
+		zhReason := meetingConfigureReason(i18n.ZhHans, rep)
+		for _, want := range []string{"application:application:patch", "手动添加", "两个会议事件", "发布了版本", "忽略", "申请链接"} { // i18n-ignore: verifying localized zh-Hans hub-bots copy
+			if !strings.Contains(zhReason, want) {
+				t.Errorf("zh-Hans patch_scope reason %q missing %q", zhReason, want)
+			}
+		}
+		jaReason := meetingConfigureReason(i18n.Ja, rep)
+		for _, want := range []string{"application:application:patch", "会議権限", "2つの会議イベント", "公開済み", "無視", "申請リンク"} { // i18n-ignore: verifying localized ja hub-bots copy
+			if !strings.Contains(jaReason, want) {
+				t.Errorf("ja patch_scope reason %q missing %q", jaReason, want)
+			}
 		}
 	})
 
@@ -560,5 +613,80 @@ func TestLarkMeetingHostCaptureAndPreferences(t *testing.T) {
 	tr, att = host.MeetingPreferences(t.Context())
 	if tr != "device" || att != "participant" {
 		t.Fatalf("stored preferences = (%q, %q), want (device, participant)", tr, att)
+	}
+}
+
+func TestLarkMeetingHostWebBaseAndDecorateOwnerCard(t *testing.T) {
+	w := newBotWorld(t)
+	w.pair(t)
+	w.h.cfg.PublicURL = "https://hub.example.test/"
+
+	host := larkMeetingHost{h: w.h}
+	if got := host.WebBase(); got != "https://hub.example.test" {
+		t.Fatalf("WebBase = %q, want https://hub.example.test", got)
+	}
+	if host.UserLocation() == nil {
+		t.Fatal("UserLocation returned nil")
+	}
+
+	// DecorateOwnerCard leaves non-hub links untouched and does not panic without a hub view-link RPC.
+	rawCard := botcard.BuildMeetingCard(i18n.En, larkmeetingwire.MeetingCard{
+		State:       larkmeetingwire.MeetingCardFinal,
+		RecordingID: "11111111-1111-4111-8111-111111111111",
+		WebBase:     host.WebBase(),
+		Title:       "Sync",
+	}).JSON()
+	if got := host.DecorateOwnerCard(w.ctx, rawCard); !strings.Contains(got, "https://hub.example.test/kb/recordings/11111111-1111-4111-8111-111111111111") {
+		t.Fatalf("DecorateOwnerCard altered URL unexpectedly:\n%s", got)
+	}
+}
+
+func TestBotCardActionMeetingAttendance(t *testing.T) {
+	w := newBotWorld(t)
+	w.pair(t)
+
+	var gotRec, gotTo string
+	svc := &fakeMeetingService{
+		setAttendance: func(_ context.Context, recID, att string) (*botcard.CardResponse, error) {
+			gotRec, gotTo = recID, att
+			card := botcard.BuildMeetingCard(i18n.En, larkmeetingwire.MeetingCard{
+				State:       larkmeetingwire.MeetingCardRecording,
+				RecordingID: "rec-1",
+				Title:       "Sync",
+				CanSpeak:    true,
+				Attendance:  larkmeetingwire.MeetingCardAttendanceParticipant,
+			})
+			return &botcard.CardResponse{
+				Toast: &botcard.Toast{Type: "success", Content: "Switched"},
+				Card:  card.Raw(),
+			}, nil
+		},
+	}
+	w.h.bots.meeting = svc
+
+	api, set := w.h.botAPI()
+	ownerAction := &botcard.CardAction{}
+	ownerAction.Operator.OpenID = set.Owner.OpenID
+	ownerAction.Context.ChatID = set.Owner.ChatID
+	ownerAction.Action.Value = map[string]any{"a": "meeting_attendance", "rec": "rec-1", "to": "participant"}
+
+	out := w.h.botCardAction(w.ctx, api, api.AppID(), ownerAction, json.RawMessage(`{}`))
+	if gotRec != "rec-1" || gotTo != "participant" {
+		t.Fatalf("SetAttendance called with (%q, %q), want (rec-1, participant)", gotRec, gotTo)
+	}
+	rawOut, _ := json.Marshal(out)
+	if !strings.Contains(string(rawOut), `"Switched"`) || !strings.Contains(string(rawOut), `"to":"listener"`) {
+		t.Fatalf("unexpected card action response: %s", rawOut)
+	}
+
+	// Non-owner press must be rejected without calling SetAttendance.
+	gotRec, gotTo = "", ""
+	guestAction := &botcard.CardAction{}
+	guestAction.Operator.OpenID = "ou_stranger"
+	guestAction.Context.ChatID = set.Owner.ChatID
+	guestAction.Action.Value = map[string]any{"a": "meeting_attendance", "rec": "rec-1", "to": "listener"}
+	_ = w.h.botCardAction(w.ctx, api, api.AppID(), guestAction, json.RawMessage(`{}`))
+	if gotRec != "" || gotTo != "" {
+		t.Fatalf("non-owner press reached SetAttendance: (%q, %q)", gotRec, gotTo)
 	}
 }

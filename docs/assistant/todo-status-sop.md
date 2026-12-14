@@ -241,10 +241,11 @@ receipt, not delivery acceptance:
   for merge. A supervised task, pending review or unaccepted `live` delivery stays open and awaiting review.
 - Checks: the shared cases (`*_seen*`, `supervised_finished_unseen_seen_stays_awaiting_review`,
   `unfinished_before_just_finished_and_seen_to_check`), `server/internal/assistant/todo_seen_test.go`,
-  `web/src/views/Todos.seen.test.tsx`, `apple/PersonaTests/TodoTriageTests.swift` and `TodosLogicTests.swift`. In a
-  browser and the simulator against the mock hub (`MOCK_TODO_LIST=1`; `MOCK_TODO_SEEN=off` is a hub without it):
-  `node web/e2e/todo-seen.mjs <web URL> [--phase before|after] [--shots <dir>]` and the UI test `TodoSeenTests`
-  (`TEST_RUNNER_PERSONA_TODOS_HUB`, `TEST_RUNNER_PERSONA_SHOTS`).
+  `apple/PersonaTests/TodoTriageTests.swift` and `TodosLogicTests.swift`. The `TodoSeenTests` simulator suite uses the
+  mock hub (`MOCK_TODO_LIST=1`, `MOCK_TODO_SEEN=off` for a hub without seen marks) with
+  `TEST_RUNNER_PERSONA_TODOS_HUB` and `TEST_RUNNER_PERSONA_SHOTS`. The old Web page had its own
+  seen-mark unit test (`Todos.seen.test.tsx`) and browser check (`todo-seen.mjs`), both removed with it in
+  #27863.
 
 ## Header count
 
@@ -379,7 +380,7 @@ Every client follows this document with its own copy of the rules, each with the
 
 | Client | Rules | Tests | Page |
 | :--- | :--- | :--- | :--- |
-| Web | `web/src/lib/todo-triage.ts` | `web/src/lib/todo-triage.test.ts`, `web/src/lib/todo-triage-fixture.test.ts` | `web/src/views/Todos.tsx` |
+| Web | `web/src/lib/todo-triage.ts` | `web/src/lib/todo-triage.test.ts`, `web/src/lib/todo-triage-fixture.test.ts` | Former To-dos page (`Todos.tsx`, removed in #27863) |
 | iOS / Mac | `apple/Shared/TodoTriage.swift` (`TodoTriageLogic`) | `apple/PersonaTests/TodoTriageTests.swift`, `apple/PersonaTests/TodoTriageFixtureTests.swift` | `apple/Persona/Views/Todos/TodosView.swift` |
 | Android | `android/core/domain/src/main/kotlin/persona/core/domain/tasks/TodoTriage.kt` | `android/core/domain/src/test/kotlin/persona/core/domain/tasks/TodoTriageTest.kt`, `TodoTriageFixtureTest.kt` | `android/feature/agents/src/main/kotlin/persona/feature/agents/TodosScreen.kt` |
 | Hub | `server/internal/assistant/todo_triage.go` | `server/internal/assistant/todo_triage_test.go` | none: it tells when a leader's task is stuck (#3483) |
@@ -389,9 +390,8 @@ suites, and the hub. A rule change adds or changes a case there first; copying i
 is not a substitute for replaying the fixture. The hub, web and Android replay every concern case. Until Apple's native
 concern follow-up, its fixture suite replays every non-concern case and keeps the documented compatibility behavior.
 
-A change to an existing rule changes all of them in the same PR. One exception is open: Check and close (#19378) is in
-the hub, the web and Apple, and Android follows in #21616; until then Android files a seen finished turn in Done and
-its fixture suites (`TodoTriageFixtureTest`, the entries cases) fail on the cases that moved. Native differences: iOS / Mac keep restores in the device's
+A change to an existing rule changes all of them in the same PR. Check and close (#19378) is in all four clients:
+the hub, the web, Apple and Android (#21616, #21778). Native differences: iOS / Mac keep restores in the device's
 `UserDefaults` (`todos.restored`) and Android in its local preferences, as the web keeps them per browser; the iOS list
 has no Status | Folder switch (it had no folder view), and the Mac shows a merged row's members as a disclosure under the
 lead. The iOS list draws a row's "N related" inside the lead's row, under its words (Android's card already had it). iOS and
@@ -462,7 +462,7 @@ No client draws from `view` by default yet: the clients switch to it in stage 2,
 row without one. Until then every client, and the hub's own triage for the direction tree and leader reports
 (`todo_triage.go`), follows the rules above. The web's Developing Persona shadow compares the two on real data and
 records what the decided differences (the list above, Steps rolling up and Someday;
-`web/src/features/todos/model/view-legacy.ts` `BY_DESIGN`) do not explain (`docs/web/web.md` "Developing Persona").
+`web/src/features/tasks/todo-view-legacy.ts` `BY_DESIGN`) do not explain (`docs/web/web.md` "Developing Persona").
 
 ## The to-do's timeline (#10465)
 

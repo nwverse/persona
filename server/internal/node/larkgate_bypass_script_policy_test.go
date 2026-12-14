@@ -68,7 +68,7 @@ func TestCommandGatePolicyBypassScriptWireOmitZero(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.Policy != withPolicy.Policy {
+	if !decoded.Policy.Equal(withPolicy.Policy) {
 		t.Fatalf("round-trip policy = %+v, want %+v", decoded.Policy, withPolicy.Policy)
 	}
 }
@@ -157,7 +157,8 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		},
 	}
 
-	t.Run("default_disabled_keeps_strict_cards_for_positive_cases", func(t *testing.T) {
+	// Full access lets these through without the policy too (#25228).
+	t.Run("default_disabled_full_access_allows_positive_cases", func(t *testing.T) {
 		for _, tc := range positiveCases {
 			t.Run(tc.name, func(t *testing.T) {
 				n, fh, _, work := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{RelaxNonGatedBypassScripts: false}, proto.ModeBypass, false)
@@ -166,8 +167,8 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(fh.interactions()) != 1 || res.decision == "" {
-					t.Fatalf("disabled %s: decision=%q cards=%d, want 1 approval card", tc.name, res.decision, len(fh.interactions()))
+				if len(fh.interactions()) != 0 || res.decision != "allow" {
+					t.Fatalf("disabled %s: decision=%q cards=%d, want allow without card", tc.name, res.decision, len(fh.interactions()))
 				}
 			})
 		}
@@ -286,9 +287,9 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		}
 	})
 
-	// Negative / adversarial cases (design.md §3.3 cases 5-13 + extra hard-redline checks):
-	// Every case must remain blocked (card or hard DENY) even when switch 2 is ON in local bypassPermissions.
-	t.Run("redlines_never_relaxed_when_enabled", func(t *testing.T) {
+	// Negative / adversarial cases (design.md §3.3 cases 5-13 + extra hard-redline checks): hard DENY cases stay
+	// denied in local bypassPermissions; the rest, which asked before, now go through in Full access (#25228).
+	t.Run("redlines_deny_and_full_access_allows_the_rest", func(t *testing.T) {
 		extraRules := []proto.LarkRule{
 			{Method: "POST", Path: "/custom/confirm", Action: "confirm"},
 			{Method: "GET", Path: "/denied", Action: "deny"},
@@ -298,12 +299,14 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 			cmd       string
 			authProxy bool
 			wantDeny  bool
+			wantCard  bool // owner outbound message statically bound: reconciled hard boundary still cards in Full access
 			cliRules  []proto.LarkRule
 		}{
 			// Case 5: Redline 1 - variable pointing to lark-cli
 			{
-				name: "5_var_points_to_lark_cli",
-				cmd:  `L=lark-cli; $L im +messages-send --chat-id oc_1 --text hi`,
+				name:     "5_var_points_to_lark_cli",
+				cmd:      `L=lark-cli; $L im +messages-send --chat-id oc_1 --text hi`,
+				wantCard: true,
 			},
 			{
 				name: "5b_loop_var_points_to_lark_cli",
@@ -347,8 +350,9 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 				wantDeny:  true,
 			},
 			{
-				name: "8b_ol_non_proxy_outbound_write_mixed_asks",
-				cmd:  `ADMIN="${X:-~/bin/a}"; $ADMIN ok; ol POST /conversations/1/messages '{"text":"hi"}'`,
+				name:     "8b_ol_non_proxy_outbound_write_mixed_asks",
+				cmd:      `ADMIN="${X:-~/bin/a}"; $ADMIN ok; ol POST /conversations/1/messages '{"text":"hi"}'`,
+				wantCard: true,
 			},
 			{
 				name: "8c_ol_non_proxy_ordinary_write_mixed_asks",
@@ -458,8 +462,14 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 					}
 					return
 				}
-				if len(fh.interactions()) != 1 || res.decision == "" {
-					t.Fatalf("%s: decision=%q reason=%q cards=%d, want 1 approval card", tc.name, res.decision, res.reason, len(fh.interactions()))
+				if tc.wantCard {
+					if len(fh.interactions()) != 1 || res.decision == "allow" {
+						t.Fatalf("%s: decision=%q reason=%q cards=%d, want one confirmed hard-boundary card", tc.name, res.decision, res.reason, len(fh.interactions()))
+					}
+					return
+				}
+				if len(fh.interactions()) != 0 || res.decision != "allow" {
+					t.Fatalf("%s: decision=%q reason=%q cards=%d, want allow without card", tc.name, res.decision, res.reason, len(fh.interactions()))
 				}
 			})
 		}

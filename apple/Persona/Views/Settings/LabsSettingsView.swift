@@ -1,21 +1,22 @@
 import SwiftUI
 
-/// Assistant-scoped experimental toggles surfaced under **Settings › Advanced › Labs** (#18803, #18885).
+/// Assistant-scoped Labs toggles surfaced under **Settings › Advanced › Labs** (#18803, #18885).
 /// Each experiment follows its own `GET/PUT /api/v1/assistant` contract.
 enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
     case agentsHighlights
-    case settingsV2
+    case worktreeBuildCache
+    case collaborationRoles
 
     enum Area: String, CaseIterable, Identifiable, Hashable {
         case agents
-        case settings
+        case assistant
 
         var id: String { rawValue }
 
         var title: String {
             switch self {
             case .agents: String(localized: "Agents [Settings Labs Area]")
-            case .settings: String(localized: "Settings")
+            case .assistant: String(localized: "Assistant")
             }
         }
     }
@@ -24,15 +25,16 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
 
     var area: Area {
         switch self {
-        case .agentsHighlights: .agents
-        case .settingsV2: .settings
+        case .agentsHighlights, .worktreeBuildCache: .agents
+        case .collaborationRoles: .assistant
         }
     }
 
     var title: String {
         switch self {
         case .agentsHighlights: String(localized: "Agents Highlights tab [Settings Labs]")
-        case .settingsV2: String(localized: "Settings preview [Settings Labs]")
+        case .worktreeBuildCache: String(localized: "Warm worktree build cache [Settings Labs]")
+        case .collaborationRoles: String(localized: "Collaboration roles and handoffs [Settings Labs]")
         }
     }
 
@@ -40,15 +42,18 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .agentsHighlights:
             String(localized: "Off by default. Adds a Highlights tab to the Agents list ranked by what needs you, your recent opens and replies, pins, and active work. [Settings Labs]")
-        case .settingsV2:
-            String(localized: "Try the upcoming Settings layout. [Settings Labs]")
+        case .worktreeBuildCache:
+            String(localized: "Off by default. Shares copy-on-write checkouts and warm Cargo target/ and Node node_modules/ caches across new Git worktrees without altering your source tree. [Settings Labs]")
+        case .collaborationRoles:
+            String(localized: "Pass on task context when switching roles or engines. [Settings Labs]")
         }
     }
 
     var symbol: String {
         switch self {
         case .agentsHighlights: Theme.Icon.highlights
-        case .settingsV2: Theme.Icon.settings
+        case .worktreeBuildCache: "externaldrive.badge.checkmark"
+        case .collaborationRoles: Theme.Icon.mention
         }
     }
 
@@ -60,8 +65,10 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .agentsHighlights:
             String(localized: "Takes effect immediately. Turning this on adds the Highlights tab without switching you away from your current view. [Settings Labs]")
-        case .settingsV2:
-            String(localized: "The preview takes effect immediately. [Settings Labs]")
+        case .worktreeBuildCache:
+            String(localized: "Applies immediately to your connected computers. New worktrees start reusing warm caches right away. [Settings Labs]")
+        case .collaborationRoles:
+            String(localized: "After turning this on, edit roles in Settings › Models and use @ to find them in chat. [Settings Labs]")
         }
     }
 
@@ -69,8 +76,10 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .agentsHighlights:
             String(localized: "Turn this off anytime to hide the Highlights tab and return to your previous view. Your sessions and history are kept. [Settings Labs]")
-        case .settingsV2:
-            String(localized: "Turn it off to return to the standard Settings. [Settings Labs]")
+        case .worktreeBuildCache:
+            String(localized: "Turn this off anytime to clear stored worktree caches and return new checkouts to standalone builds. Existing checkouts keep working and clean up safely. [Settings Labs]")
+        case .collaborationRoles:
+            String(localized: "Turn this off anytime to hide roles. Your saved roles and conversation history are kept. [Settings Labs]")
         }
     }
 
@@ -81,7 +90,8 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
     var accessibilityID: String {
         switch self {
         case .agentsHighlights: "settings.labs.agentsHighlights"
-        case .settingsV2: "settings.labs.settingsV2"
+        case .worktreeBuildCache: "settings.labs.worktreeBuildCache"
+        case .collaborationRoles: "settings.labs.collaborationRoles"
         }
     }
 
@@ -89,19 +99,24 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
     func read(from state: APIClient.AssistantState) -> Bool? {
         switch self {
         case .agentsHighlights: state.agentsHighlights
-        case .settingsV2: state.settingsV2
+        case .worktreeBuildCache: state.worktreeBuildCache
+        case .collaborationRoles: state.collaborationRoles
         }
     }
 
-    /// Builds a sparse `PUT /api/v1/assistant` body. Only Agents Highlights accepts an expected value.
+    /// Builds a sparse `PUT /api/v1/assistant` body. Experiments using compare-and-swap send an expected value.
     func writeBody(value: Bool, expected: Bool) -> APIClient.AssistantConfigBody {
         var body = APIClient.AssistantConfigBody()
         switch self {
         case .agentsHighlights:
             body.agentsHighlights = value
             body.expectedAgentsHighlights = expected
-        case .settingsV2:
-            body.settingsV2 = value
+        case .worktreeBuildCache:
+            body.worktreeBuildCache = value
+            body.expectedWorktreeBuildCache = expected
+        case .collaborationRoles:
+            body.collaborationRoles = value
+            body.expectedCollaborationRoles = expected
         }
         return body
     }
@@ -109,7 +124,8 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
     func apply(_ value: Bool, to state: inout APIClient.AssistantState) {
         switch self {
         case .agentsHighlights: state.agentsHighlights = value
-        case .settingsV2: state.settingsV2 = value
+        case .worktreeBuildCache: state.worktreeBuildCache = value
+        case .collaborationRoles: state.collaborationRoles = value
         }
     }
 
@@ -127,6 +143,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         var held: () -> APIClient.AssistantState?
         var saved: (APIClient.AssistantState) -> Void
         var toast: (Toast) -> Void
+        var publishRead: (() -> (APIClient.AssistantState) -> Bool)? = nil
 
         @MainActor static var live: Deps {
             let app = AppModel.shared
@@ -134,7 +151,14 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
             return Deps(api: { scope.api(app) },
                         held: { AssistantSettingsRequestScope(app) == scope ? app.assistantConfig : nil },
                         saved: { state in if AssistantSettingsRequestScope(app) == scope { app.assistantSettingsSaved(state) } },
-                        toast: { app.toast = $0 })
+                        toast: { app.toast = $0 },
+                        publishRead: {
+                            let sequence = app.beginAssistantSettingsRead()
+                            return { state in
+                                AssistantSettingsRequestScope(app) == scope
+                                    && app.assistantSettingsReadSaved(state, sequence: sequence)
+                            }
+                        })
         }
     }
 
@@ -169,17 +193,6 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         return experiment.read(from: state) != nil
     }
 
-    func experiments(in area: LabExperiment.Area) -> [LabExperiment] {
-        if area == .settings {
-            #if os(iOS)
-            guard isSupported(.settingsV2) else { return [] }
-            #else
-            return []
-            #endif
-        }
-        return LabExperiment.experiments(in: area)
-    }
-
     func value(for experiment: LabExperiment) -> Bool {
         guard let state else { return false }
         return experiment.read(from: state) == true
@@ -206,11 +219,13 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         }
         reads += 1
         let read = reads
+        let publishRead = deps.publishRead?()
         if state == nil { loading = true }
         do {
             let confirmed = try await api.assistant()
             guard read == reads else { return }
-            var fresh = confirmed
+            let latest = publishRead?(confirmed) == false ? deps.held() : confirmed
+            guard var fresh = latest else { loading = false; return }
             if let shown = state {
                 for experiment in saving {
                     if let pending = experiment.read(from: shown) {
@@ -221,7 +236,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
             state = fresh
             error = nil
             loading = false
-            deps.saved(confirmed)
+            if publishRead == nil { deps.saved(confirmed) }
         } catch {
             guard read == reads, !error.isCancellation else { return }
             loading = false
@@ -312,23 +327,23 @@ struct LabsSettingsView: View {
                 }
             } else {
                 ForEach(LabExperiment.Area.allCases) { area in
-                    let items = page.experiments(in: area)
-                    if !items.isEmpty {
-                        Section {
-                            ForEach(items) { experiment in
-                                experimentRows(experiment)
-                            }
-                        } header: {
-                            SettingsHeading(area.title)
-                        } footer: {
-                            Text("Try features that are still being finished. If something doesn't work well, come back here and turn it off. [Settings Labs]")
+                    Section {
+                        ForEach(LabExperiment.experiments(in: area)) { experiment in
+                            experimentRows(experiment)
                         }
+                    } header: {
+                        SettingsHeading(area.title)
+                    } footer: {
+                        Text("Try features that are still being finished. If something doesn't work well, come back here and turn it off. [Settings Labs]")
                     }
                 }
                 #if os(iOS)
                 TasksKernelLabSection()
                 #endif
             }
+            #if os(iOS)
+            DeviceLabsSection()
+            #endif
         }
         .accessibilityIdentifier("settings-labs-list")
         .themedGroupedPage()
@@ -368,10 +383,49 @@ struct LabsSettingsView: View {
                 .accessibilityIdentifier(experiment.accessibilityID + ".unsupported")
         }
 
+        LabsSettingNotes(scope: experiment.scopeText, activation: experiment.activationText, rollback: experiment.rollbackText)
+    }
+}
+
+#if os(iOS)
+struct DeviceLabsSection: View {
+    @StoredValue var terminalNativeVT: Bool
+
+    init(defaults: UserDefaults = .standard) {
+        _terminalNativeVT = StoredValue(wrappedValue: false, TerminalPrefs.nativeVT, store: defaults)
+    }
+
+    var body: some View {
+        Section {
+            SettingsSwitchRow(
+                title: String(localized: "Native Terminal Rendering [Settings Labs]"),
+                detail: String(localized: "Off by default. Try a new way to draw live terminals that updates only the rows that change when possible. [Settings Labs]"),
+                symbol: Theme.Icon.terminal,
+                accessibilityID: "settings.labs.terminalNativeVT",
+                isOn: $terminalNativeVT
+            )
+            LabsSettingNotes(
+                scope: String(localized: "This device only. [Settings Labs]"),
+                activation: String(localized: "Starts when the live terminal receives its next complete screen, or when you reopen it. [Settings Labs]"),
+                rollback: String(localized: "Turn this off anytime to switch back to the previous renderer. [Settings Labs]")
+            )
+        } header: {
+            SettingsHeading(String(localized: "This Device [Settings Scope]"))
+        }
+    }
+}
+#endif
+
+private struct LabsSettingNotes: View {
+    let scope: String
+    let activation: String
+    let rollback: String
+
+    var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            detailLine(label: String(localized: "Applies to [Settings Labs]"), value: experiment.scopeText)
-            detailLine(label: String(localized: "Takes effect [Settings Labs]"), value: experiment.activationText)
-            detailLine(label: String(localized: "Going back [Settings Labs]"), value: experiment.rollbackText)
+            detailLine(label: String(localized: "Applies to [Settings Labs]"), value: scope)
+            detailLine(label: String(localized: "Takes effect [Settings Labs]"), value: activation)
+            detailLine(label: String(localized: "Going back [Settings Labs]"), value: rollback)
         }
         .padding(.vertical, Theme.Space.xxs)
     }

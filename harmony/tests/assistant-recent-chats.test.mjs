@@ -7,7 +7,7 @@ registerHooks({
   resolve(specifier,context,next) {
     if (specifier === './Wire' && context.parentURL?.endsWith('AssistantRecentChats.ets'))
       return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
-    if ((specifier === '../core/PhoneDate' || specifier === '../core/ConversationOrder') && context.parentURL?.endsWith('AssistantRecentChats.ets'))
+    if ((specifier === '../core/PhoneDate' || specifier === '../core/ConversationOrder' || specifier === '../core/ConversationPins') && context.parentURL?.endsWith('AssistantRecentChats.ets'))
       return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
     return next(specifier,context);
   },
@@ -36,6 +36,38 @@ test('Recent separates the main chat and directions from scheduled chats and kee
   assert.deepEqual(ids(assistantSidebarChats(both,'','',{recent_task_chats:true},history,'group','assistant').recent),['mine','scheduled']);
 });
 
+test('Sidebar separates ordinary pinned conversations from directions and Recent, keeping pinned scheduled chats visible', () => {
+  const rows = [
+    chat('home'),
+    chat('lead-a'),
+    chat('pin-1'),
+    chat('pin-task', { origin: 'task' }),
+    chat('mine'),
+    chat('background'),
+    chat('archived-pin', { archived: true })
+  ];
+  const history = new ScheduledChatOrigins([], []);
+  const prefs = {
+    main: 'home',
+    leaders: ['lead-a'],
+    background_supervisor: 'background',
+    recent_task_chats: false,
+    conversation_pins_supported: true,
+    pinned_conversations: [
+      { conversation_id: 'pin-task', machine_id: 'computer' },
+      { conversation_id: 'pin-1', machine_id: 'computer' },
+      { conversation_id: 'lead-a', machine_id: 'computer' },
+      { conversation_id: 'home', machine_id: 'computer' },
+      { conversation_id: 'background', machine_id: 'computer' },
+      { conversation_id: 'archived-pin', machine_id: 'computer' }
+    ]
+  };
+  const out = assistantSidebarChats(rows, 'home', 'computer', prefs, history, 'group', 'assistant');
+  assert.deepEqual(ids(out.directions), ['lead-a']);
+  assert.deepEqual(ids(out.pinned), ['pin-task', 'pin-1']);
+  assert.deepEqual(ids(out.recent), ['mine']);
+});
+
 test('older scheduled runs require a matching task title and preserve conversations a task came from',()=>{
   const h=new ScheduledChatOrigins([{session_id:'original',title:'  Weekly review  ',run_session_id:'dedicated',last_session_id:'last'}],[{session_id:'original'},{session_id:'history'}]);
   for (const id of ['dedicated','last','history']) assert.equal(h.contains(chat(id)),true);
@@ -50,6 +82,24 @@ test('Recent takes five newest, preserves a same-id conversation on another comp
   const rows=[chat('z'),chat('a'),chat('b'),chat('old'),chat('x',{updated_at:'2026-08-01T01:02:03.000100Z'}),
     chat('y',{updated_at:'2026-08-01T01:02:03.000800Z'}),chat('home',{machine_id:'second',updated_at:'2026-12-01T00:00:00Z'}),chat('home')];
   assert.deepEqual(ids(assistantSidebarChats(rows,'home','computer',{},new ScheduledChatOrigins([],[]),'group','assistant').recent),['home','y','x','a','b']);
+});
+
+test('opt-in Recent retains running conversations past the limit without changing order or reviving excluded rows', () => {
+  const highest = ['a', 'b', 'c', 'd', 'e'].map(id => chat(id));
+  const rows = [...highest, chat('running'), chat('direct', { state: 'working' }), chat('quiet'), chat('saved'),
+    chat('pinned'), chat('scheduled', { origin: 'task' }), chat('archived', { archived: true }),
+    chat('foreign', { manager: 'other' }), chat('main')];
+  const history = new ScheduledChatOrigins([], []);
+  const ordered = ['saved', ...ids(highest)];
+  const make = running => assistantSidebarChats(rows, 'main', 'computer', { leaders: ['pinned'] },
+    history, 'group', 'assistant', ordered, running);
+  const classic = make();
+  const expanded = make(new Set(['a', 'e', 'running', 'pinned', 'scheduled', 'archived', 'foreign', 'main']));
+  assert.deepEqual(ids(expanded.recent), ['saved', 'a', 'b', 'c', 'd', 'e', 'direct', 'running']);
+  assert.deepEqual(ids(make(new Set()).recent), ['saved', 'a', 'b', 'c', 'd', 'direct']);
+  assert.deepEqual(ids(classic.recent), ['saved', 'a', 'b', 'c', 'd']);
+  assert.deepEqual(ids(expanded.directions), ids(classic.directions));
+  assert.deepEqual(ids(make().recent), ids(classic.recent));
 });
 
 test('a drawer read is shared while visible and cannot apply to a retired assistant, and failures retain its last index',async()=>{
@@ -72,7 +122,7 @@ test('a screen reader hears the native drawer title, localized activity and last
   const now=new Date(2026,10,23,2).getTime(),at=new Date(2026,10,21,22).toISOString();
   const my=chat('mine',{title:'帮我约周五和韩梅梅吃饭',state:'idle',updated_at:at,last_text:'已经在日历里加好了。'});
   const history=new ScheduledChatOrigins([],[]);
-  assert.equal(sidebarConversationLabel(my,history,'zh-CN',now,strings('zh_CN')),'帮我约周五和韩梅梅吃饭，星期六，已经在日历里加好了。');
+  assert.equal(sidebarConversationLabel(my,history,'zh-CN',now,strings('zh_CN')),'帮我约周五和韩梅梅吃饭，11月21日，已经在日历里加好了。');
   const old=chat('old',{title:'Claude Code',status:'blocked',last_text:'# **Review**\n> `notes`',updated_at:at});
   assert.equal(sidebarConversationLabel(old,history,'en-US',now,strings('en_US')),'New Chat, Needs You, Review notes');
   const sparse=chat('empty',{title:'',state:'idle',updated_at:'bad'});
@@ -116,4 +166,29 @@ test('All Chats filters the full owned list by source, preserves scheduled runs,
   }
   const legacy=allAssistantChatGroups([chat('own'),chat('legacy-task')],'main','computer','group','assistant',false,history);
   assert.deepEqual(legacy.map(g=>[g.id,g.rows.map(r=>r.id)]),[['all',['legacy-task','own']],['mine',['own']]]);
+});
+
+test('All Chats entry points and headings share the server total while source chips use their own rows', () => {
+  const read = name => readFileSync(new URL('../entry/src/main/' + name, import.meta.url), 'utf8');
+  const drawer = read('ets/pages/Index.ets');
+  const history = read('ets/components/PhoneAllChats.ets');
+  const sheet = read('ets/components/AutoConversationsSheet.ets');
+  assert.match(drawer, /content: tr\('flow_all_chats'\), labelInfo: this\.model\.allChatsTotal\(\)/);
+  for (const [src, id] of [[drawer, 'spaces.all_chats.total'], [history, 'all_chats.total']]) {
+    const end = src.indexOf(".id('" + id + "')");
+    assert.ok(end > 0);
+    const body = src.slice(src.lastIndexOf("Text(tr('flow_all_chats'))", end), end);
+    assert.match(body, /if \(this\.model\.allChatsTotal\(\)\) \{\s+Text\(this\.model\.allChatsTotal\(\)\)/);
+    assert.match(body, /fontColor\(Colors\.secondary\).*\s+\.accessibilityText\(tr\('phone_all_chats_total'\)/);
+  }
+  assert.match(sheet, /subtitle: this\.model\.allChatsTotal\(\) \? tr\('phone_all_chats_total'\).*: ''/);
+  assert.doesNotMatch(sheet, /subtitle: this\.visibleItems/);
+  assert.match(sheet, /this\.filterChip\(tr\('all'\), this\.partition\.all\.length/);
+  assert.match(history, /this\.filterName\(g\.id\).*String\(g\.rows\.length\)/);
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const labels = JSON.parse(read('resources/' + locale + '/element/string.json')).string;
+    const total = labels.filter(item => item.name === 'phone_all_chats_total');
+    assert.equal(total.length, 1);
+    assert.equal(total[0].value.match(/\{count\}/g)?.length, 1);
+  }
 });

@@ -30,16 +30,25 @@ import { navigate } from "../../lib/router";
 import { quotaReset, weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
 import { hasFinePointer, keyboardFrame } from "../../lib/viewport";
 import { settingsHref } from "../../lib/settings-href";
-import { Button, cx, Spinner } from "../atoms";
+import { Button, cx, Spinner, toast } from "../atoms";
 import { Icon } from "../icons";
 import { NARROW_QUERY, returnFocus, SHEET_QUERY, useMedia } from "../overlay";
-import { AxisColumn, LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
+import { AxisColumn, HiddenLaunchersButton, LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
 import { axisChoices, entryOf, pairSource, routeAxes, routeWords, runtimeName, sourceFor } from "../../lib/route-axes";
 import { effortTitle } from "../../lib/session-actions";
+import { AUTO_EFFORT } from "../../lib/session-models";
 import { Flyout, type FlyoutMode } from "./Flyout";
 import { LauncherRow } from "./LauncherRow";
 import { Row } from "./Row";
-import { useModelGroupRules, usePanelStore } from "./store";
+import { useHiddenLaunchers, useModelGroupRules, usePanelStore } from "./store";
+
+/** A model's thinking efforts in a few words, for a row its list describes no further (#26534): "Thinking effort: Low to
+ *  Max", one level by its name, or that it takes none. */
+function effortRange(efforts: readonly string[]): string {
+  if (!efforts.length) return t("ui-modelpanel.desc_no_efforts");
+  if (efforts.length === 1) return t("ui-modelpanel.desc_effort", { level: effortTitle(efforts[0]) });
+  return t("ui-modelpanel.desc_efforts", { from: effortTitle(efforts[0]), to: effortTitle(efforts[efforts.length - 1]) });
+}
 
 export interface ModelPanelProps {
   /** The element it opens from (the pill); the panel opens above it, right edges aligned. */
@@ -98,8 +107,10 @@ export interface ModelPanelProps {
   banner?: ReactNode;
   /** Inline combination verdict rendered above the model list. */
   routeNote?: ReactNode;
-  /** Notifies parent when the inspected config or active view changes so 4D validation stays in sync. */
-  onInspect?: (config: PanelConfig | null, view: "models" | "routes") => void;
+  /** Notifies parent when the inspected config, active view, or displayed effort row changes so 4D validation and model-specific quotas stay in sync. */
+  onInspect?: (config: PanelConfig | null, view: "models" | "routes", display?: PanelConfig | null) => void;
+  /** Machine ID for browser-local hidden launcher choices (when set, unavailable/redundant launchers can be hidden and restored). */
+  machineId?: string;
 }
 
 /** The body's height (rail and list) when the window has room; the panel's own cap (Cindy's max-h). */
@@ -127,8 +138,25 @@ interface Geometry {
 
 const rowsOf = (list: HTMLElement | null) => (list ? [...list.querySelectorAll<HTMLElement>("[data-panel-row], [data-panel-launcher]")] : []);
 
-export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect }: ModelPanelProps): ReactNode {
+export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId }: ModelPanelProps): ReactNode {
   const store = usePanelStore(scope);
+  const hiddenStore = useHiddenLaunchers(scope, machineId);
+  const effectiveHidden = useMemo(() => {
+    const out = new Set<string>();
+    for (const id of hiddenStore.hidden) {
+      if (id !== state.current?.provider) out.add(id);
+    }
+    return out;
+  }, [hiddenStore.hidden, state.current?.provider]);
+  const shownProviders = useMemo(() => {
+    if (!effectiveHidden.size) return providers;
+    const kept = providers.filter((p) => !effectiveHidden.has(p.id));
+    return kept.length ? kept : providers;
+  }, [providers, effectiveHidden]);
+  const hiddenProviders = useMemo(() => {
+    if (!effectiveHidden.size || shownProviders === providers) return [];
+    return providers.filter((p) => effectiveHidden.has(p.id));
+  }, [providers, shownProviders, effectiveHidden]);
   const listId = useId();
   const dualView = initialView !== undefined;
   const [view, setView] = useState<"models" | "routes">(initialView ?? "routes");
@@ -145,12 +173,12 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   const showPrice = scope === "agent";
   // a wide screen draws three columns: the launcher chosen on the left lists its models in the middle
   const columns = useMedia(COLUMNS_QUERY);
-  const [side, setSide] = useState<string>(() => state.current?.provider ?? providers[0]?.id ?? SAVED_SIDE);
+  const [side, setSide] = useState<string>(() => state.current?.provider ?? shownProviders[0]?.id ?? SAVED_SIDE);
   // the model whose levels and extras the right column and the footer show: the one picked here, else the one that runs
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const input = useMemo(
     () => ({
-      providers,
+      providers: shownProviders,
       state,
       query,
       favorites: store.favorites,
@@ -160,7 +188,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
       openFamilies,
       groupRules,
     }),
-    [providers, state, query, store.favorites, store.recent, store.overrides, presets, openFamilies, groupRules],
+    [shownProviders, state, query, store.favorites, store.recent, store.overrides, presets, openFamilies, groupRules],
   );
   const sections = useMemo(() => launcherSections(input), [input]);
   const quick = useMemo(() => quickPicks(input), [input]);
@@ -170,7 +198,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     () =>
       dualView && view === "models"
         ? modelFirstView({
-            providers,
+            providers: shownProviders,
             state,
             query,
             favorites: store.favorites,
@@ -181,7 +209,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
             groupRules,
           })
         : null,
-    [dualView, view, providers, state, query, store.favorites, store.recent, store.overrides, openFamilies, recommended, groupRules],
+    [dualView, view, shownProviders, state, query, store.favorites, store.recent, store.overrides, openFamilies, recommended, groupRules],
   );
   const toggleLauncher = (id: string) => {
     setFly(null);
@@ -200,18 +228,39 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   const sideSection = columns && side !== SAVED_SIDE ? sections.find((s) => s.provider?.id === side) : undefined;
   // the four dimensions (four-dimension picker): the providers split into engines (runtimes only) and channels (gateways, sign-ins,
   // launchers); the side is the provider of the chosen engine × channel
-  const axes = useMemo(() => routeAxes(providers.map((p) => p.unavailable && p.unavailableUntil ? {
+  const axes = useMemo(() => routeAxes(shownProviders.map((p) => p.unavailable && p.unavailableUntil ? {
     ...p,
     unavailable: [p.unavailable, t("ui-modelpanel.quota_exhausted"), t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })].join(" · "),
-  } : p)), [providers]);
+  } : p)), [shownProviders]);
   // a hub route its launcher already stands for is deduplicated (the route that runs now stays)
   const visibleProviders = useMemo(
-    () => providers.filter((p) => !entryOf(axes, p.id)?.alias || p.id === state.current?.provider),
-    [providers, axes, state.current?.provider],
+    () => shownProviders.filter((p) => !entryOf(axes, p.id)?.alias || p.id === state.current?.provider),
+    [shownProviders, axes, state.current?.provider],
   );
   const visibleSections = useMemo(
     () => sections.filter((s) => !entryOf(axes, s.provider?.id)?.alias || s.provider?.id === state.current?.provider),
     [sections, axes, state.current?.provider],
+  );
+  useEffect(() => {
+    if (side !== SAVED_SIDE && !shownProviders.some((p) => p.id === side)) {
+      setSide(state.current?.provider ?? visibleProviders[0]?.id ?? shownProviders[0]?.id ?? SAVED_SIDE);
+    }
+  }, [side, shownProviders, visibleProviders, state.current?.provider]);
+  const canHideLauncher = useCallback(
+    (p: PanelProvider) => Boolean(machineId) && p.id !== state.current?.provider && (Boolean(p.unavailable || p.locked) || visibleProviders.length > 1),
+    [machineId, state.current?.provider, visibleProviders.length],
+  );
+  const hideLauncher = useCallback(
+    (id: string) => {
+      if (id === state.current?.provider) return;
+      hiddenStore.hide(id);
+      if (side === id) {
+        const next = visibleProviders.find((p) => p.id !== id)?.id ?? state.current?.provider ?? SAVED_SIDE;
+        setSide(next);
+        setSelectedKey(null);
+      }
+    },
+    [state.current?.provider, hiddenStore, side, visibleProviders],
   );
   const matches = visibleProviders.filter((p) =>
     query
@@ -285,8 +334,8 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     if (!onInspectRef.current) return;
     const inspected: PanelConfig | null =
       levelRow?.setup ?? (view === "routes" && side !== SAVED_SIDE ? { provider: side, model: "" } : null);
-    onInspectRef.current(inspected, view);
-  }, [levelRow, view, side]);
+    onInspectRef.current(inspected, view, effortRow?.setup ?? null);
+  }, [levelRow, effortRow, view, side]);
 
   const panel = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
@@ -413,7 +462,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   };
   const help = onHelp && ((provider: string) => leave(() => onHelp(provider)));
   useEffect(() => {
-    const inside = (n: Node | null) => Boolean(n && (panel.current?.contains(n) || anchor.contains(n) || (n instanceof Element && n.closest("[data-model-flyout]"))));
+    const inside = (n: Node | null) => Boolean(n && (panel.current?.contains(n) || anchor.contains(n) || (n instanceof Element && n.closest("[data-model-flyout], [data-menu]"))));
     const down = (e: PointerEvent) => {
       if (!latest.current.held && !inside(e.target as Node | null)) latest.current.onClose();
     };
@@ -422,6 +471,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     };
     const key = (e: globalThis.KeyboardEvent) => {
       if (latest.current.held || e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
+      if (document.querySelector("[data-menu]")) return;
       e.preventDefault();
       e.stopPropagation();
       const { fly: open, onClose: close } = latest.current;
@@ -556,9 +606,15 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     if (ok && !columns) onClose();
     return ok;
   };
-  const pick = (row: PanelRow) => {
+  const pick = async (row: PanelRow) => {
     if (columns) setSelectedKey(row.key);
-    return apply(() => (row.kind === "preset" && row.preset && onPreset ? onPreset(row.preset.key) : onPick(row.setup)), row.setup);
+    const was = state.current?.effort;
+    const ok = await apply(() => (row.kind === "preset" && row.preset && onPreset ? onPreset(row.preset.key) : onPick(row.setup)), row.setup);
+    // a switch keeps the effort (rowSetup); one the new model doesn't take is said, never dropped quietly (#26534)
+    if (ok && row.kind === "model" && !row.current && !state.starting && was && was !== AUTO_EFFORT && !row.setup.effort && !row.model.variants) {
+      toast(t("ui-modelpanel.effort_not_kept", { model: row.model.name, effort: effortTitle(was) }), "info");
+    }
+    return ok;
   };
 
   const star = (row: PanelRow) => {
@@ -737,8 +793,10 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     if (row.kind === "model" && row.model.providerDefault && row.model.description) {
       return { text: searching ? `${name} · ${row.model.description}` : row.model.description };
     }
-    if (!searching && !columns && row.kind === "model" && providers.some((p) => p.id !== row.provider.id && p.models?.some((m) => m.name === row.model.name))) return { text: name };
-    if (!searching && row.kind === "model") return { text: row.model.description ?? "", describes: true };
+    if (!searching && !columns && row.kind === "model" && shownProviders.some((p) => p.id !== row.provider.id && p.models?.some((m) => m.name === row.model.name))) return { text: name };
+    // every model row says what it is in a line (#26534): its list's description, else the thinking it takes (the
+    // provider is the left column's already)
+    if (!searching && row.kind === "model") return { text: row.model.description || effortRange(row.model.efforts), describes: true };
     return { text: name };
   };
 
@@ -835,7 +893,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
             {t("ui-modelpanel.loading")}
           </div>
         )}
-        {checkQuota && <QuotaRecheckButton onCheck={() => onCheckQuota!(p.id)} />}
+        {checkQuota && <QuotaRecheckButton key={`${machineId}\n${p.id}`} onCheck={() => onCheckQuota!(p.id)} />}
         {refresh && (
           <Button
             tone="quiet"
@@ -992,7 +1050,20 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                   <AxisColumn axis="channel" title={t("ui-modelpanel.axis_channel")} options={axisChannels} selected={sideEntry?.channel} frozen={picking} onSelect={chooseChannel} />
                 </>
               ) : (
-                <LauncherColumn providers={visibleProviders} state={state} quotas={quotas} side={side} saved={quick.length > 0 || presetSections.length > 0} frozen={picking} onSide={chooseSide} />
+                <LauncherColumn
+                  providers={visibleProviders}
+                  state={state}
+                  quotas={quotas}
+                  side={side}
+                  saved={quick.length > 0 || presetSections.length > 0}
+                  frozen={picking}
+                  onSide={chooseSide}
+                  canHide={machineId ? canHideLauncher : undefined}
+                  onHide={machineId ? hideLauncher : undefined}
+                  hiddenProviders={hiddenProviders}
+                  onRestore={machineId ? hiddenStore.restore : undefined}
+                  onRestoreAll={machineId ? hiddenStore.restoreAll : undefined}
+                />
               )
             )}
             <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1118,26 +1189,34 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                         {loading && <div role="status" className="flex items-center gap-2 px-3 py-2 text-label text-ink-3"><Spinner size={12} />{t("ui-modelpanel.loading")}</div>}
                       </>
                     ) : (
-                      visibleSections.map((s) => (
-                        <div key={s.key} role="group" aria-label={s.provider!.name} data-panel-section="provider">
-                          <LauncherRow
-                            provider={s.provider!}
-                            state={state}
-                            quota={quotas?.[s.provider!.id]}
-                            expanded={expanded.has(s.provider!.id)}
-                            frozen={picking}
-                            onToggle={() => toggleLauncher(s.provider!.id)}
-                            onReload={onReload}
-                            onHelp={help}
-                          />
-                          {expanded.has(s.provider!.id) && (
-                            <div className="ml-2 border-l border-line pl-1">
-                              {catalogActions(s)}
-                              {renderBlocks(s)}
-                            </div>
-                          )}
-                        </div>
-                      ))
+                      <>
+                        {visibleSections.map((s) => (
+                          <div key={s.key} role="group" aria-label={s.provider!.name} data-panel-section="provider">
+                            <LauncherRow
+                              provider={s.provider!}
+                              state={state}
+                              quota={quotas?.[s.provider!.id]}
+                              expanded={expanded.has(s.provider!.id)}
+                              frozen={picking}
+                              onToggle={() => toggleLauncher(s.provider!.id)}
+                              onReload={onReload}
+                              onHelp={help}
+                              onHide={canHideLauncher(s.provider!) ? () => hideLauncher(s.provider!.id) : undefined}
+                            />
+                            {expanded.has(s.provider!.id) && (
+                              <div className="ml-2 border-l border-line pl-1">
+                                {catalogActions(s)}
+                                {renderBlocks(s)}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                        {hiddenProviders.length > 0 && machineId && (
+                          <div className="mt-1 border-t border-line pt-1">
+                            <HiddenLaunchersButton providers={hiddenProviders} frozen={picking} onRestore={hiddenStore.restore} onRestoreAll={hiddenStore.restoreAll} />
+                          </div>
+                        )}
+                      </>
                     )}
                   </>
                 )}
@@ -1206,7 +1285,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
           extra={!columns && flyRow.kind === "model" && flyRow.current ? currentExtra : undefined}
           setupElsewhere={columns}
           showPrice={showPrice}
-          engines={engines ? engineChoices(providers, flyRow, state) : undefined}
+          engines={engines ? engineChoices(shownProviders, flyRow, state) : undefined}
           onEngine={(choice) => {
             const setup = engineSetup(choice, flyRow.setup);
             void apply(() => onPick(setup), setup);

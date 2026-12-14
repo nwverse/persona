@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,7 +38,7 @@ func imessageMacOf(h *Manager) string {
 }
 
 // hub.json's imessage.machine moves into Settings › Extensions › Messages once (the name becomes the Mac's id, the
-// extension on), and is not put back after the user turns it off; turned off, Messages reads hub.json's again.
+// extension on), and is not put back after the user turns it off.
 func TestIMessageMigratesOnce(t *testing.T) {
 	needsIMessageModule(t)
 	ctx := context.Background()
@@ -53,19 +54,18 @@ func TestIMessageMigratesOnce(t *testing.T) {
 	if ok, _ := store.Setting(ctx, imessageMigratedKey, &done); !ok || !done {
 		t.Fatal("not marked")
 	}
-	// The user turns it off: Messages goes back to hub.json's.
 	if err := h.extensions.reg.SetEnabled(ctx, imessageExtensionID, false, "app"); err != nil {
 		t.Fatal(err)
 	}
-	if got := imessageMacOf(h); got != "示例 Mac" {
-		t.Fatalf("off: reads %q, want hub.json's", got)
+	if got := imessageMacOf(h); got != "" {
+		t.Fatalf("disabled reader fell back to %q", got)
 	}
 	// Started again on the same store: not moved again, still off.
 	h2 := imessageHub(t, store, "示例 Mac")
 	if p := h2.extensions.reg.Get(imessageExtensionID); p.Record.Enabled {
 		t.Fatal("turned on again by the move")
 	}
-	if got := imessageMacOf(h2); got != "示例 Mac" {
+	if got := imessageMacOf(h2); got != "" {
 		t.Fatalf("again: reads %q", got)
 	}
 }
@@ -162,8 +162,17 @@ func TestIMessageManifestAvoidsLegacyConnectorPath(t *testing.T) {
 	if strings.Contains(m.Description, "设置 › 连接器 › 信息") {
 		t.Fatalf("manifest description still hardcodes legacy path: %q", m.Description)
 	}
-	if !strings.Contains(m.Description, "交给 Persona") {
-		t.Fatalf("manifest description missing expected guidance: %q", m.Description)
+	// The manifest's canonical text is English (the translated-builtin pattern, as for iphone/volc); the Chinese
+	// guidance stays in the zh-Hans translation and must keep the "Hand to Persona" wording.
+	if !strings.Contains(m.Description, "Hand to Persona") {
+		t.Fatalf("English manifest description missing Hand to Persona guidance: %q", m.Description)
+	}
+	zh := imessageTranslations()[i18n.ZhHans]
+	if zh == nil || !strings.Contains(zh.Description, "交给 Persona") {
+		t.Fatalf("zh-Hans translation missing 交给 Persona guidance: %+v", zh)
+	}
+	if strings.Contains(zh.Description, "设置 › 连接器 › 信息") {
+		t.Fatalf("zh-Hans description still hardcodes legacy path: %q", zh.Description)
 	}
 	var schema struct {
 		Properties struct {
@@ -179,7 +188,12 @@ func TestIMessageManifestAvoidsLegacyConnectorPath(t *testing.T) {
 	if strings.Contains(desc, "设置 › 连接器 › 信息") {
 		t.Fatalf("machines description still hardcodes legacy path: %q", desc)
 	}
-	if !strings.Contains(desc, "完全磁盘访问权限") {
-		t.Fatalf("machines description missing Full Disk Access guidance: %q", desc)
+	// The canonical schema is English; the original Chinese Full Disk Access guidance lives in the zh-Hans form text.
+	if !strings.Contains(desc, "Full Disk Access") {
+		t.Fatalf("English machines description missing Full Disk Access guidance: %q", desc)
+	}
+	zhForm := zh.Configuration["machines"]
+	if zhForm == nil || !strings.Contains(zhForm.Description, "完全磁盘访问权限") {
+		t.Fatalf("zh-Hans machines form text missing Full Disk Access guidance: %+v", zhForm)
 	}
 }

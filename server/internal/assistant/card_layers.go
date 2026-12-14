@@ -18,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The card ledger: rule 4 of the decision-rights design (2026-11-23, "who decides what"). The owner decides only six
+// The card ledger records the decision rights behind each card or push. The owner decides only six
 // kinds of things; every card or push the manager sends to the owner's phone is recorded with which of the six it is
 // (or none), its source and its owner, counted per day of the owner's time zone. Once a day, after the morning
 // briefing's time, the main conversation (it supervises everything) is told the day before's count: how many, how many
@@ -68,7 +68,7 @@ const (
 	cardPageAlert          = "page_alert"           // views/pages_alert.go: a watch page's alert rule newly tripped
 	cardExternalWatch      = "external_watch"       // inbox_external_watch.go: a deterministic external watch rule matched
 	cardMinutesReady       = "minutes_ready"        // kb_minutes.go: a recording's minutes
-	cardWeeklyReview       = "weekly_review"        // modules_weekly_review_meeting.go: the scheduled review is ready
+	cardWeeklyReview       = "weekly_review"        // a saved weekly review notification
 	cardDayRecap           = "day_recap"            // kb_day.go: the day's recap
 	cardBriefFallback      = "brief_fallback"       // briefing_fallback.go: the briefing itself, when its run failed
 	cardNodeUpdateFailed   = "node_update_failed"   // main.go, nodeupdate.FailedNotice: an automatic update failed (#24921)
@@ -97,14 +97,16 @@ const (
 	cardNotifyUser         = "notify_user"          // tools.go: notify_user
 	cardNotifyScheduled    = "notify_scheduled"     // tools.go: notify_user from an owner-subscribed scheduled or watch task
 	cardNotifyOwnerAsked   = "notify_owner_asked"   // tools.go: notify_user verified by a one-time owner_quote in the conversation
-	cardUrgentCall         = "urgent_call"          // urgent_call_tool.go
+	cardUrgentCall         = "urgent_call"          // urgentcall/urgent_call_tool.go
 	cardDecisionDeadline   = "decision_deadline"    // decision_deadline.go: an ask_user decision past its deadline
 	cardScheduleFailed     = "schedule_failed"      // schedule.go: a scheduled run failed
 	cardScheduleSkipped    = "schedule_skipped"     // schedule.go tellWaitingSkip
 	cardScheduleStreak     = "schedule_streak"      // schedule_streak.go
 	cardScheduleRecovered  = "schedule_recovered"   // schedule_failure_notices.go
 	cardScheduleLimitRetry = "schedule_limit_retry" // schedule_limit_retry.go
-	cardMemoryMerge        = "memory_merge"         // memory_merge.go
+	cardStaleTodoOwner     = "stale_todo_owner"     // stale_todo_owner.go: the configurable stale-to-do owner escalation (#25944)
+	cardOwnerAccepted      = "owner_accepted"       // supervise_review.go pushOwnerAccepted: work the owner asked for is accepted (#27015)
+	cardMemoryMerge        = "memory_merge"         // memorymerge_wire.go TellMerged (memorymerge/memory_merge.go)
 	cardCaptureSorted      = "capture_sorted"       // capture_sort.go
 	cardKBHistory          = "kb_history"           // kbhistory_service.go
 	cardUntagged           = "untagged"             // a push no source was named for
@@ -120,7 +122,7 @@ const (
 	cardAskEscalatedIrreversible = "ask_escalated_irreversible" // ask_route.go: ask_escalate with why_owner irreversible
 
 	// Producer-stamped decision-class sources (untagged legacy sources above stay category 0).
-	cardHealthTellFailed     = "health_tell_failed"    // health_tell.go: isolated Health track unconfirmed failure; owner must inspect in person
+	cardHealthTellFailed     = "health_tell_failed"    // healthtell_wire.go: isolated Health track unconfirmed failure; owner must inspect in person
 	cardSettingsDirection    = "settings_direction"    // persona_settings: goals, direction, delivery bar or autonomy rules
 	cardSettingsOwnerKnows   = "settings_owner_knows"  // persona_settings: personal facts, triage rules, notification or privacy preferences
 	cardSettingsOutward      = "settings_outward"      // persona_settings: outward identity or reply-relay settings
@@ -193,6 +195,8 @@ var cardCategories = map[string]int{
 	cardAgentCardsToOwner: cardCatSubscribed, // the owner's own "Agents' cards come straight to me" setting (#20354)
 	cardNotifyScheduled:   cardCatSubscribed, // an owner-subscribed scheduled or watch task's notify_user
 	cardNotifyOwnerAsked:  cardCatSubscribed, // a one-time notify_user verified against the owner's own request in chat
+	cardStaleTodoOwner:    cardCatSubscribed, // the configurable stale-to-do owner escalation: a reminder with a deep link, not a decision card (#25944)
+	cardOwnerAccepted:     cardCatSubscribed, // the owner asked for the work themselves: its acceptance is the one push about it (#27015)
 
 	// 0, none of the six: a bug each time it reaches the owner.
 	cardConfirmOutbound:    cardCatNone, // work handed to another Agent: nobody outside sees it, the owner's identity is not used
@@ -767,7 +771,7 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 	rows := slices.Clone(b.days[day])
 	b.mu.Unlock()
 	text := cardLedgerReport(day, rows)
-	if u := unattendedReport(s.unattendedHandedOut()); u != "" {
+	if u := unattendedReport(s.unattendedBySupervisor(ctx, s.unattendedHandedOut())); u != "" {
 		text = strings.TrimSpace(text + "\n\n" + u)
 	}
 	if sc := s.selfCheckReportText(ctx, now); sc != "" {

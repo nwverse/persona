@@ -26,6 +26,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -47,6 +48,13 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/workspaceboard"
 )
+
+const (
+	askTodoKeep   = askround.Keep
+	askTodoPrefix = askround.Prefix
+)
+
+var askClaimHold = askround.ClaimHold
 
 // testSpaceKindOwner is the extension the hub says contributes the space kind (extmgr/track_kinds.go).
 const testSpaceKindOwner = "space-conversations"
@@ -262,7 +270,7 @@ func rejectExpiredAnswerWrite(t *testing.T, database *db.DB, table, condition st
 	return remove
 }
 
-const askTodoArgs = `{"why_owner":"priority","questions":[{"question":"Merge the release PR now?","header":"Merge","options":[` +
+const askTodoArgs = `{"why_owner":"priority","prior_decision":"none","new_context":"new fixture context","questions":[{"question":"Merge the release PR now?","header":"Merge","recommend":"Merge (Recommended)","options":[` +
 	`{"label":"Merge (Recommended)","description":"CI is green"},{"label":"Wait","description":"until the review is in"}]}]}`
 
 // askTodoEnv is threadEnv (a paired bot, the main conversation m1 and the conversation c1x1x1 on server) where c1x1x1 asks.
@@ -611,8 +619,14 @@ func assertStyledDecisionPanelAndCardLimits(t *testing.T, cardJSON string, expec
 			continue
 		}
 		panelCount++
-		if exp, ok := el["expanded"].(bool); !ok || exp {
-			t.Errorf("collapsible_panel expanded = %v, want false", el["expanded"])
+		hdr, _ := el["header"].(map[string]any)
+		titleObj, _ := hdr["title"].(map[string]any)
+		hdrTitle, _ := titleObj["content"].(string)
+		// The standalone screenshot group is open; a budget-driven fallback can keep images in
+		// the collapsed details panel, whose title is the details title instead.
+		isShots := hdrTitle == "Visual captures" || hdrTitle == "可视化截图" || hdrTitle == "スクリーンショット"
+		if exp, ok := el["expanded"].(bool); !ok || exp != isShots {
+			t.Errorf("collapsible_panel %q expanded = %v, want %v", hdrTitle, el["expanded"], isShots)
 		}
 		border, _ := el["border"].(map[string]any)
 		if border["color"] != "grey" || border["corner_radius"] != "6px" {
@@ -621,7 +635,6 @@ func assertStyledDecisionPanelAndCardLimits(t *testing.T, cardJSON string, expec
 		if pad, _ := el["padding"].(string); pad == "" {
 			t.Errorf("collapsible_panel missing padding:\n%s", cardJSON)
 		}
-		hdr, _ := el["header"].(map[string]any)
 		icon, _ := hdr["icon"].(map[string]any)
 		if icon["tag"] != "standard_icon" || icon["token"] != "down-small-ccm_outlined" {
 			t.Errorf("collapsible_panel header.icon = %v, want standard_icon down-small-ccm_outlined", hdr["icon"])
@@ -647,7 +660,7 @@ func pastDeadline(t *testing.T, s *Service, id string) {
 	a.Deadline = time.Now().Add(-time.Minute)
 }
 
-const askDeadlineArgsJSON = `{"why_owner":"priority","deadline":"%s","reversible":%s,"questions":[{"question":"Merge the release PR now?","header":"Merge",` +
+const askDeadlineArgsJSON = `{"why_owner":"priority","prior_decision":"none","new_context":"new fixture context","deadline":"%s","reversible":%s,"questions":[{"question":"Merge the release PR now?","header":"Merge",` +
 	`"recommend":"Merge","options":[{"label":"Merge","description":"CI is green"},{"label":"Wait"}]}]}`
 
 // askWith is askTodoEnv.ask with args, the card expiring unanswered.
@@ -696,7 +709,7 @@ func rolloutDecision() map[string]any {
 			{"label": "先灰度 10%", "leads_to": "今天放 10%，明天看数据再全量"},
 			{"label": "直接全量", "leads_to": "今天全部用户都用上，出问题要整体回滚"},
 		},
-		"cost_of_waiting": "新版本每天晚一天上线"}
+		"cost_of_waiting": "新版本每天晚一天上线", "prior_decision": fixturePriorDecision, "new_context": fixtureNewContext}
 }
 
 // dropTableDecision is a complete needs_user review of a step that cannot be undone.
@@ -707,7 +720,7 @@ func dropTableDecision() map[string]any {
 			{"label": "先留着", "leads_to": "继续占空间，迁移算没收尾"},
 			{"label": "先导出再删", "leads_to": "多花半天，数据留一份备份"},
 		},
-		"cost_of_waiting": "磁盘两周后写满"}
+		"cost_of_waiting": "磁盘两周后写满", "prior_decision": fixturePriorDecision, "new_context": fixtureNewContext}
 }
 
 // reviewErr is task_review with args as given (nothing filled in), and its error.
@@ -1254,7 +1267,7 @@ func (h *outboxHub) drop() {
 func (h *outboxHub) waitFor(t *testing.T, want []string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	for !slices.Equal(h.taken(), want) {
+	for !slices.Equal(slices.DeleteFunc(h.taken(), func(s string) bool { return s == "broadcast directions" }), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the hub took %q, want %q", h.taken(), want)
 		}
@@ -1611,6 +1624,7 @@ func planArgsWithStep(t *testing.T, step string) json.RawMessage {
 	return raw
 }
 
+// setTodosV2Enabled writes the stored Labs preference used by rollback binaries.
 func setTodosV2Enabled(t *testing.T, s *Service, on bool) {
 	t.Helper()
 	setSettings(t, s, func(v *Settings) {
@@ -1748,10 +1762,13 @@ func listedAsk(t *testing.T, s *Service, id string) map[string]any {
 	if _, there := x["ask"]; there && ask == nil {
 		t.Fatalf("to-do %s: ask %v", id, x["ask"])
 	}
+	for _, key := range []string{"question", "detail"} {
+		if text, ok := ask[key].(string); ok {
+			ask[key] = stripFixtureBrief(text)
+		}
+	}
 	return ask
 }
-
-// decidePushes are the "decide" pushes asked of the hub, as JSON (what goes over the bus).
 func decidePushes(t *testing.T, f *fakeHub) []map[string]any {
 	t.Helper()
 	var out []map[string]any
@@ -1806,7 +1823,7 @@ func rowAsks(t *testing.T, s *Service, id string) []string {
 // slowAutoLink is the database with its automatic links held until release, so a test can act while one is on its
 // way to the store.
 type slowAutoLink struct {
-	*db.DB
+	DB       *db.DB
 	started  chan struct{}
 	release  chan struct{}
 	finished chan bool // whether the held link was inserted
@@ -1969,7 +1986,7 @@ func batchPlansService(tb testing.TB, st *countingBatchPlanStore) *Service {
 }
 
 type todoReadScopeStore struct {
-	*repositorystore.Store
+	Store    *repositorystore.Store
 	mu       sync.Mutex
 	full     int
 	displays [][]string
@@ -2024,12 +2041,14 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	t.Helper()
 	e := newThreadEnv(t, store)
 	ctx := context.Background()
+	e.f.mu.Lock()
 	e.f.launcherList = []proto.Launcher{
 		{Name: "claude", Agent: "claude"},
 		{Name: "profiles-ag", Agent: "claude"},
 		{Name: "codex", Agent: "codex"},
 	}
 	e.f.ownModels = true
+	e.f.mu.Unlock()
 
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
 	if err != nil {
@@ -2073,6 +2092,7 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	}
 	e.sessions("box", srcSess)
 
+	e.f.mu.Lock()
 	e.f.nodes = map[string]nodeAnswer{
 		DeviceSessionItems: func(_ string, _ json.RawMessage) (any, error) {
 			return map[string]any{
@@ -2102,6 +2122,7 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 			}, nil
 		},
 	}
+	e.f.mu.Unlock()
 	return e, todoNow(e.s, todo.ID), brief
 }
 
@@ -2741,17 +2762,20 @@ func setTestTodoLinkRole(t *testing.T, s *Service, todoID, u, role string) {
 // task (a todo from conversation conv1) whose agent box/s1 worked there and said reply last.
 func outcomeEnv(t *testing.T, st Store, reply string) (*Service, *fakeHub, Todo) {
 	t.Helper()
+	return outcomeEnvWithLog(t, st, reply, testLogf(t))
+}
+
+func outcomeEnvWithLog(t *testing.T, st Store, reply string, logf func(string, ...any)) (*Service, *fakeHub, Todo) {
+	t.Helper()
 	f := newFakeHub().withMachine()
 	f.setSessions("box", proto.Session{SessionID: "s1", Title: "修登录", Cwd: "/code/weather/ios"})
 	// The conversation that hands the task out, outside the health space: its outcome goes to a project (todo_scope.go).
 	f.setSessions("server", proto.Session{SessionID: "conv1", Title: "Persona", Assistant: true})
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: reply})
-	var s *Service
 	if st == nil {
-		s = newKBService(t, f)
-	} else {
-		s = newKBServiceOn(t, f, st)
+		st = &memStore{}
 	}
+	s := newKBServiceOnWithLog(t, f, st, logf)
 	e := kbEng(t, s)
 	if _, err := e.Apply(kb.KindProject, "天气 App", kb.Update{Dirs: []string{"box:/code/weather"}}); err != nil {
 		t.Fatal(err)
@@ -3056,7 +3080,8 @@ func lookupOf(list []proto.Session) triageLookup {
 func todoViewClock(e *todoEnv) *fakeClock {
 	c := &fakeClock{now: time.Now()}
 	e.s.tview.now, e.s.tview.after = c.Now, c.After
-	e.s.tpush.after, e.s.dtree.after = c.After, c.After
+	e.s.tpush.SetAfter(c.After)
+	e.s.dtree.after = c.After
 	return c
 }
 
@@ -3219,6 +3244,18 @@ func (e *todoEnv) must(method, path, body string) *httptest.ResponseRecorder {
 		e.t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
 	}
 	return w
+}
+
+// linkUnlisted links run mid/sid, which its computer does not list, to to-do id as PUT …/agents/{mid}/{sid} does,
+// without the route's check: the route refuses such a run on a computer that is on (#27110), but a to-do still holds
+// one linked while its computer was off, or one its computer stopped listing after the link.
+func (e *todoEnv) linkUnlisted(id, mid, sid string) {
+	e.t.Helper()
+	ctx := context.Background()
+	if err := e.s.linkTodoAgent(ctx, id, mid, sid, "", "", ""); err != nil {
+		e.t.Fatalf("link %s/%s to %s: %v", mid, sid, id, err)
+	}
+	e.s.superviseLinkedTodo(ctx, id)
 }
 
 // create makes a todo by hand.
@@ -3501,18 +3538,6 @@ func (m *memBlockerStore) IncrementTodoBlockerAttempts(_ context.Context, id str
 	m.blockers[id] = r
 	cp := r
 	return &cp, nil
-}
-
-func setBlockersTodosV2Flag(t *testing.T, s *Service, want, expected bool) {
-	t.Helper()
-	body, err := json.Marshal(map[string]any{"todos_v2": want, "expected_todos_v2": expected})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", s.managerIdentity(), "full", string(body))
-	if w.Code != http.StatusOK {
-		t.Fatalf("PUT todos_v2=%v: code=%d body=%s", want, w.Code, w.Body.String())
-	}
 }
 
 func newMergeTrainTask(t *testing.T, s *Service, title, prURL string) Todo {
@@ -4108,12 +4133,13 @@ func custodyWorld(t *testing.T) *Service {
 	return s
 }
 
-// spaceSupervised makes lead the conversation space's configuration names as its supervisor (spaceprofile).
+// spaceSupervised projects an active seat into the in-memory registry.
 func spaceSupervised(s *Service, space, lead string) {
 	s.trackReg.mu.Lock()
 	defer s.trackReg.mu.Unlock()
 	s.trackReg.list, s.trackReg.at = append(s.builtinTracks(), trackEntry{Slug: space, Config: assistantwire.TrackKindConfig{
-		Supervision: "leaders"}, Override: []byte(`{"supervisor":"` + lead + `"}`)}), time.Now()
+		Supervision: "none"}, Supervisor: lead}), time.Now()
+	s.directions.seats.Invalidate()
 }
 
 // briefingOn gives s one daily routine with facts on (enabled as given), due within the hour: what a held decision
@@ -4263,7 +4289,7 @@ func directionFilingSetSessions(e *todoEventEnv, extra ...proto.Session) {
 }
 
 func releaseDecision() map[string]any {
-	return map[string]any{
+	return map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":   "needs_user",
 		"why_owner": "priority",
 		"reason":    "When should we ship?",
@@ -4274,4 +4300,29 @@ func releaseDecision() map[string]any {
 		},
 		"cost_of_waiting": "Release train slips by three days",
 	}
+}
+
+const rolloutReason = "先灰度还是直接全量" // a decision's placeholder reason, for every shard
+
+func deadlinePushes(f *fakeHub, id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, p := range f.pushes {
+		if p.Todo != nil && p.Todo.ID == id {
+			n++
+		}
+	}
+	return n
+}
+
+// ryokanDecision is a complete needs_user review, the fixtures' "Which ryokan?", which can be undone.
+func ryokanDecision() map[string]any {
+	return map[string]any{"verdict": "needs_user", "why_owner": "priority", "reason": "Which ryokan?", "recommend": "Ryokan Hanami",
+		"options": []map[string]string{
+			{"label": "Ryokan Hanami", "leads_to": "Four minutes from Gion, with a late check-in"},
+			{"label": "Kaede", "leads_to": "The cheapest, twenty minutes out"},
+			{"label": "Tsuki", "leads_to": "The quietest, at the top of the budget"},
+		},
+		"cost_of_waiting": "Rooms for that weekend sell out", "prior_decision": fixturePriorDecision, "new_context": fixtureNewContext}
 }

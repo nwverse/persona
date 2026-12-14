@@ -3,7 +3,6 @@ package devices
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -36,11 +35,15 @@ type assistantConversationSnapshot struct {
 }
 
 type assistantShareSnapshot struct {
-	TargetKind              string
-	Machine                 string
-	Session                 string
-	ConversationRole        string
-	Title                   string
+	TargetKind       string
+	Machine          string
+	Session          string
+	ConversationRole string
+	Title            string
+	// AgentLabel is the frozen assistant display name this prospective snapshot will
+	// stamp on the sealed share. Empty on snapshots stored before the field; readers
+	// fall back to assistantShareAgentLabel.
+	AgentLabel              string
 	Owner                   db.SessionShareOwnership
 	Authority               devicewire.AssistantShareAuthority
 	Version                 string
@@ -62,6 +65,18 @@ type assistantSharePreview struct {
 	Version    string
 	Expires    time.Time
 	Insecure   bool
+	// AgentLabel is the name the preview response reports. It is carried before the
+	// version hash so an update preview of a renamed frozen share keeps that name.
+	AgentLabel string
+}
+
+// assistantShareLabel falls back to the product brand for old snapshots/sealed shares
+// that predate the frozen agent_label field.
+func assistantShareLabel(label string) string {
+	if strings.TrimSpace(label) != "" {
+		return label
+	}
+	return assistantShareAgentLabel
 }
 
 func assistantShareActor(c devicewire.Caller) string {
@@ -382,6 +397,7 @@ func (d *Devices) newAssistantSnapshot(ctx context.Context, machine, session str
 	for i := range msgs {
 		msgs[i].Message.ID = devicewire.PublicShareMessageID(rand.Text())
 	}
+	fitAssistantShareWork(msgs)
 	omissions := proj.Omissions()
 	if omissions == nil {
 		omissions = []string{}
@@ -396,6 +412,7 @@ func (d *Devices) newAssistantSnapshot(ctx context.Context, machine, session str
 		Session:                 session,
 		ConversationRole:        conv.ConversationRole,
 		Title:                   conv.Title,
+		AgentLabel:              assistantShareAgentLabel,
 		Owner:                   db.SessionShareOwnership{Machine: machine, SessionID: session, Issuer: c.Issuer, Subject: c.OwnerSubject},
 		Authority:               auth,
 		Expires:                 time.Now().UTC().Add(5 * time.Minute),
@@ -473,22 +490,25 @@ func (d *Devices) assistantShareCatalog(w http.ResponseWriter, r *http.Request) 
 		if err != nil {
 			return err
 		}
+		insecure, transportWarning := d.shareTransportInfo(r)
 		if snap.EmptyAfterFilter || len(snap.Messages) == 0 {
 			body = map[string]any{
-				"can_share":                 false,
-				"reason":                    assistantshare.ReasonEmptyAfterFilter,
-				"can_include_future":        false,
-				"snapshot_id":               id,
-				"snapshot_version":          snap.Version,
-				"expires_at":                snap.Expires,
-				"complete":                  true,
-				"total_messages":            0,
-				"omitted_messages":          snap.Omitted,
-				"omissions":                 snap.Omissions,
-				"omission_counts":           snap.OmissionCounts,
-				"automated_summary_warning": snap.AutomatedSummaryWarning,
-				"messages":                  []map[string]any{},
-				"next_cursor":               nil,
+				"can_share":                       false,
+				"reason":                          assistantshare.ReasonEmptyAfterFilter,
+				"can_include_future":              false,
+				"snapshot_id":                     id,
+				"snapshot_version":                snap.Version,
+				"expires_at":                      snap.Expires,
+				"complete":                        true,
+				"total_messages":                  0,
+				"omitted_messages":                snap.Omitted,
+				"omissions":                       snap.Omissions,
+				"omission_counts":                 snap.OmissionCounts,
+				"automated_summary_warning":       snap.AutomatedSummaryWarning,
+				"requires_insecure_transport_ack": insecure,
+				"transport_warning":               transportWarning,
+				"messages":                        []map[string]any{},
+				"next_cursor":                     nil,
 			}
 			shareReportAssistant(w, auth)
 			return nil
@@ -505,21 +525,28 @@ func (d *Devices) assistantShareCatalog(w http.ResponseWriter, r *http.Request) 
 		for _, m := range page {
 			items = append(items, map[string]any{"message_id": byPublic[string(m.ID)], "role": m.Role, "text": m.Text, "selectable": true})
 		}
+		firstAt, lastAt, recent := shareMessageSummary(snap.Messages)
 		body = map[string]any{
-			"can_share":                 true,
-			"reason":                    nil,
-			"can_include_future":        true,
-			"snapshot_id":               id,
-			"snapshot_version":          snap.Version,
-			"expires_at":                snap.Expires,
-			"complete":                  true,
-			"total_messages":            len(snap.Messages),
-			"omitted_messages":          snap.Omitted,
-			"omissions":                 snap.Omissions,
-			"omission_counts":           snap.OmissionCounts,
-			"automated_summary_warning": snap.AutomatedSummaryWarning,
-			"messages":                  items,
-			"next_cursor":               next,
+			"can_share":                       true,
+			"reason":                          nil,
+			"can_include_future":              true,
+			"snapshot_id":                     id,
+			"snapshot_version":                snap.Version,
+			"expires_at":                      snap.Expires,
+			"complete":                        true,
+			"total_messages":                  len(snap.Messages),
+			"omitted_messages":                snap.Omitted,
+			"omissions":                       snap.Omissions,
+			"omission_counts":                 snap.OmissionCounts,
+			"first_message_at":                firstAt,
+			"last_message_at":                 lastAt,
+			"recent_messages":                 recent,
+			"agent_label":                     assistantShareLabel(snap.AgentLabel),
+			"automated_summary_warning":       snap.AutomatedSummaryWarning,
+			"requires_insecure_transport_ack": insecure,
+			"transport_warning":               transportWarning,
+			"messages":                        items,
+			"next_cursor":                     next,
 		}
 		shareReportAssistant(w, auth)
 		return nil
@@ -531,18 +558,17 @@ func (d *Devices) assistantShareCatalog(w http.ResponseWriter, r *http.Request) 
 }
 
 func (d *Devices) prepareAssistantPreview(ctx context.Context, t *db.ShareTx, p sharePolicy, machine, session string) (assistantSharePreview, bool, error) {
-	if p.Tools != nil && *p.Tools {
-		return assistantSharePreview{}, false, shareFault{400, "invalid_request"}
-	}
-	falseVal := false
-	p.Tools = &falseVal
-
 	auth, err := d.requireAssistantAuthority(ctx)
 	if err != nil {
 		return assistantSharePreview{}, false, err
 	}
 	actor := assistantShareActor(devicewire.CallerOf(ctx))
 	var sealed *sealedShare
+	// The preview must report the same frozen assistant name as the sealed share and
+	// public header. An update reusing the sealed content starts from its stored
+	// AgentLabel (old empty values fall back to the brand); a replacement snapshot
+	// below may override it with that prospective snapshot's label.
+	agentLabel := assistantShareAgentLabel
 	if p.Operation == "update" {
 		row, s, err := d.manageAssistantShare(ctx, t, p.ShareID)
 		if err != nil {
@@ -552,6 +578,7 @@ func (d *Devices) prepareAssistantPreview(ctx context.Context, t *db.ShareTx, p 
 			return assistantSharePreview{}, false, shareMissing()
 		}
 		sealed = &s
+		agentLabel = assistantShareLabel(s.AgentLabel)
 	}
 
 	// Handle empty-after-filter preview gracefully so the owner sees what was hidden and why nothing can be created.
@@ -569,6 +596,7 @@ func (d *Devices) prepareAssistantPreview(ctx context.Context, t *db.ShareTx, p 
 				Messages:   []devicewire.ShareProjectionMessage{},
 				Expires:    time.Now().UTC().Add(5 * time.Minute),
 				Insecure:   insecure,
+				AgentLabel: assistantShareLabel(checkSnap.AgentLabel),
 			}, true, nil
 		}
 	}
@@ -589,6 +617,9 @@ func (d *Devices) prepareAssistantPreview(ctx context.Context, t *db.ShareTx, p 
 		if !ownerMatches(devicewire.CallerOf(ctx), snap.Owner) {
 			return assistantSharePreview{}, false, shareMissing()
 		}
+		if snap.AgentLabel != "" {
+			agentLabel = assistantShareLabel(snap.AgentLabel)
+		}
 		if snap.EmptyAfterFilter || len(snap.Messages) == 0 {
 			return assistantSharePreview{
 				TargetKind: db.ShareTargetAssistant,
@@ -596,6 +627,7 @@ func (d *Devices) prepareAssistantPreview(ctx context.Context, t *db.ShareTx, p 
 				Policy:     p,
 				Messages:   []devicewire.ShareProjectionMessage{},
 				Expires:    time.Now().UTC().Add(5 * time.Minute),
+				AgentLabel: agentLabel,
 			}, true, nil
 		}
 		messages, err = selectShare(snap.Messages, *p.Selection)
@@ -609,6 +641,7 @@ func (d *Devices) prepareAssistantPreview(ctx context.Context, t *db.ShareTx, p 
 			Session:          session,
 			ConversationRole: sealed.ConversationRole,
 			Title:            sealed.ConversationTitle,
+			AgentLabel:       agentLabel,
 			Owner:            sealed.Owner,
 			Authority:        auth,
 			Omissions:        []string{},
@@ -628,6 +661,7 @@ func (d *Devices) prepareAssistantPreview(ctx context.Context, t *db.ShareTx, p 
 		Messages:   messages,
 		Expires:    time.Now().UTC().Add(5 * time.Minute),
 		Insecure:   strings.HasPrefix(origin, "http://"),
+		AgentLabel: agentLabel,
 	}
 	v.Version = shareValueHash(v)
 	return v, false, nil
@@ -658,13 +692,14 @@ func assistantPreviewResponse(t *db.ShareTx, r *http.Request, actor, id string, 
 			"omissions":                       omissions,
 			"omission_counts":                 omissionCounts,
 			"automated_summary_warning":       v.Snapshot.AutomatedSummaryWarning,
+			"agent_label":                     assistantShareLabel(v.AgentLabel),
 			"messages":                        []devicewire.PublicShareMessage{},
 			"next_cursor":                     nil,
 			"transport_warning":               warning,
 			"requires_insecure_transport_ack": v.Insecure,
 		}, nil
 	}
-	page, next, err := sharePage(t, r, actor, id, v.Version, sharePublic(v.Messages, false, id))
+	page, next, err := sharePage(t, r, actor, id, v.Version, sharePublic(v.Messages, v.Policy.Tools != nil && *v.Policy.Tools, id))
 	if err != nil {
 		return nil, err
 	}
@@ -679,6 +714,7 @@ func assistantPreviewResponse(t *db.ShareTx, r *http.Request, actor, id string, 
 		"omissions":                       omissions,
 		"omission_counts":                 omissionCounts,
 		"automated_summary_warning":       v.Snapshot.AutomatedSummaryWarning,
+		"agent_label":                     assistantShareLabel(v.AgentLabel),
 		"messages":                        page,
 		"next_cursor":                     next,
 		"transport_warning":               warning,
@@ -742,31 +778,76 @@ func (d *Devices) assistantSharePreviewRead(w http.ResponseWriter, r *http.Reque
 	return shareEncode(w, body)
 }
 
-func (d *Devices) acknowledgedAssistant(ctx context.Context, t *db.ShareTx, ack shareAck, p sharePolicy, machine, session string) (assistantSharePreview, error) {
-	var v assistantSharePreview
-	if !ack.Sensitive || ack.Policy != sharePolicyVersion || ack.Preview == "" {
-		return v, shareFail("preview_required")
-	}
-	if err := t.Object(ack.Preview, "preview", assistantShareActor(devicewire.CallerOf(ctx)), &v); err != nil || v.TargetKind != db.ShareTargetAssistant {
-		return v, shareFail("preview_changed")
-	}
-	if v.Snapshot.Machine != machine || v.Snapshot.Session != session || shareValueHash(p) != shareValueHash(v.Policy) {
-		return v, shareFail("preview_changed")
-	}
-	if len(v.Messages) == 0 {
-		return v, shareFail(assistantshare.ReasonEmptyAfterFilter)
-	}
-	origin, _ := d.sharingOrigin()
-	if origin == "" {
-		return v, shareFail("public_origin_unavailable")
+// resolveAssistantShareForSave prepares the sealed message selection for
+// assistant share creation or widening updates without requiring a prior
+// preview or sensitive-content acknowledgement. Plain HTTP origins still
+// enforce insecure_transport=true, and older clients that send preview_id
+// keep their preview validation intact.
+func (d *Devices) resolveAssistantShareForSave(ctx context.Context, t *db.ShareTx, ack shareAck, p sharePolicy, machine, session string) (assistantSharePreview, error) {
+	origin, handle := d.sharingOrigin()
+	if origin == "" || len(handle) != 16 {
+		return assistantSharePreview{}, shareFail("public_origin_unavailable")
 	}
 	if strings.HasPrefix(origin, "http://") && !ack.Insecure {
-		return v, shareFail("insecure_transport_ack_required")
+		return assistantSharePreview{}, shareFail("insecure_transport_ack_required")
 	}
-	if _, err := d.requireAssistantAuthority(ctx); err != nil {
+	if ack.Preview != "" {
+		var v assistantSharePreview
+		if err := t.Object(ack.Preview, "preview", assistantShareActor(devicewire.CallerOf(ctx)), &v); err != nil || v.TargetKind != db.ShareTargetAssistant {
+			return v, shareFail("preview_changed")
+		}
+		if v.Snapshot.Machine != machine || v.Snapshot.Session != session || shareValueHash(p) != shareValueHash(v.Policy) {
+			return v, shareFail("preview_changed")
+		}
+		if len(v.Messages) == 0 {
+			return v, shareFail(assistantshare.ReasonEmptyAfterFilter)
+		}
+		if _, err := d.requireAssistantAuthority(ctx); err != nil {
+			return v, err
+		}
+		return v, nil
+	}
+	v, empty, err := d.prepareAssistantPreview(ctx, t, p, machine, session)
+	if err != nil {
 		return v, err
 	}
+	if empty || len(v.Messages) == 0 {
+		return v, shareFail(assistantshare.ReasonEmptyAfterFilter)
+	}
 	return v, nil
+}
+
+// Work details (show_tools) never cost an assistant share the text it could carry without them. They may add up to
+// assistantShareWorkBudget encoded bytes to a share's messages, but never take the messages past
+// assistantShareMessagesBudget: a preview stores its snapshot's messages beside its selection under the 16 MiB object
+// limit, so messages of about half of that are what text alone could always reach.
+const (
+	assistantShareWorkBudget     = 4 << 20
+	assistantShareMessagesBudget = 7 << 20
+)
+
+// fitAssistantShareWork drops the work details of the oldest messages first until msgs fit the budgets above; the
+// text of every message stays.
+func fitAssistantShareWork(msgs []devicewire.ShareProjectionMessage) {
+	total, work := 0, 0
+	sizes := make([]int, len(msgs))
+	for i, m := range msgs {
+		raw, _ := json.Marshal(m)
+		total += len(raw) + 1
+		if len(m.Message.Execution) > 0 {
+			exec, _ := json.Marshal(m.Message.Execution)
+			sizes[i] = len(exec) + len(`,"execution":`)
+			work += sizes[i]
+		}
+	}
+	text := total - work
+	budget := min(text+assistantShareWorkBudget, max(text, assistantShareMessagesBudget))
+	for i := 0; i < len(msgs) && total > budget; i++ {
+		if sizes[i] > 0 {
+			msgs[i].Message.Execution = nil
+			total -= sizes[i]
+		}
+	}
 }
 
 func applyAssistantShareFuture(s *sealedShare, proj assistantshare.Result) {
@@ -791,8 +872,12 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 	if err := shareJSON(w, r, &req); err != nil {
 		return err
 	}
-	if !shareRequestUUID(req.RequestID) || req.Tools {
+	if !shareRequestUUID(req.RequestID) {
 		return shareFault{400, "invalid_request"}
+	}
+	openAt, err := parseShareOpenAt(req.OpenAt, false)
+	if err != nil {
+		return err
 	}
 	auth, err := d.requireAssistantAuthority(r.Context())
 	if err != nil {
@@ -801,7 +886,6 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 	c := devicewire.CallerOf(r.Context())
 	actor := assistantShareActor(c)
 	digest := shareValueHash(req)
-	falseVal := false
 
 	// Capture fresh future frontier outside the share transaction if include_future is requested.
 	var futureProj *assistantshare.Result
@@ -815,12 +899,12 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 			}
 			p, err := targetPolicy(sharePolicy{
 				Operation: "create", SnapshotID: req.SnapshotID, SnapshotVersion: req.SnapshotVersion,
-				Selection: &req.Selection, Future: &req.Future, Tools: &falseVal, Days: req.Days,
+				Selection: &req.Selection, Future: &req.Future, Tools: &req.Tools, Days: req.Days,
 			}, nil)
 			if err != nil {
 				return err
 			}
-			_, err = d.acknowledgedAssistant(r.Context(), t, req.Ack, p, req.Machine, req.Session)
+			_, err = d.resolveAssistantShareForSave(r.Context(), t, req.Ack, p, req.Machine, req.Session)
 			return err
 		}); err != nil {
 			return err
@@ -853,12 +937,12 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 		}
 		p, err := targetPolicy(sharePolicy{
 			Operation: "create", SnapshotID: req.SnapshotID, SnapshotVersion: req.SnapshotVersion,
-			Selection: &req.Selection, Future: &req.Future, Tools: &falseVal, Days: req.Days,
+			Selection: &req.Selection, Future: &req.Future, Tools: &req.Tools, Days: req.Days,
 		}, nil)
 		if err != nil {
 			return err
 		}
-		v, err := d.acknowledgedAssistant(r.Context(), t, req.Ack, p, req.Machine, req.Session)
+		v, err := d.resolveAssistantShareForSave(r.Context(), t, req.Ack, p, req.Machine, req.Session)
 		if err != nil {
 			return err
 		}
@@ -879,10 +963,20 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 		now := time.Now().UTC()
 		authCopy := auth
 		f := v.Snapshot.Frontier
+		title := sanitizeShareText(req.Title, 200)
+		if title == "" {
+			title = sanitizeShareText(v.Snapshot.Title, 200)
+		}
+		var model string
+		if sess, ok := d.Session(req.Machine, req.Session); ok {
+			model = sessionShareModel(sess)
+		}
 		s := sealedShare{
 			TargetKind:         db.ShareTargetAssistant,
 			ConversationRole:   v.Snapshot.ConversationRole,
-			ConversationTitle:  v.Snapshot.Title,
+			ConversationTitle:  title,
+			AgentLabel:         assistantShareAgentLabel,
+			Model:              model,
 			Owner:              db.SessionShareOwnership{Machine: req.Machine, SessionID: req.Session, Issuer: c.Issuer, Subject: c.OwnerSubject},
 			AssistantAuthority: &authCopy,
 			Selection:          req.Selection,
@@ -891,8 +985,8 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 			Excluded:           map[string]bool{},
 		}
 		s.Meta = shareMetadata{
-			ID: rand.Text(), Revision: 1, ContentVersion: 1,
-			Future: req.Future, Tools: false,
+			ID: rand.Text(), Title: title, OpenAt: openAt, Revision: 1, ContentVersion: 1,
+			Future: req.Future, Tools: req.Tools,
 			Created: now, Updated: now, Expires: now.Add(time.Duration(p.Days) * 24 * time.Hour),
 			Status: "active", Publication: "frozen",
 		}
@@ -904,23 +998,27 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 			}
 			applyAssistantShareFuture(&s, *futureProj)
 		}
-		raw := make([]byte, 48)
-		copy(raw, handle)
-		if _, err := rand.Read(raw[16:]); err != nil {
+		token, err := d.mintShareToken(handle)
+		if err != nil {
 			return err
 		}
-		token := base64.RawURLEncoding.EncodeToString(raw)
+		sealedToken, err := d.sealShareToken(token)
+		if err != nil {
+			return err
+		}
 		for i := range s.Messages {
 			s.Messages[i].Message.ID = devicewire.PublicShareMessageID(rand.Text())
 		}
 		row := db.ShareRow{
-			ID:         s.Meta.ID,
-			Issuer:     c.Issuer,
-			Subject:    c.OwnerSubject,
-			Machine:    req.Machine,
-			Session:    req.Session,
-			Hash:       shareHash([]byte(token)),
-			TargetKind: db.ShareTargetAssistant,
+			ID:          s.Meta.ID,
+			Issuer:      c.Issuer,
+			Subject:     c.OwnerSubject,
+			Machine:     req.Machine,
+			Session:     req.Session,
+			Hash:        shareHash([]byte(token)),
+			TokenSealed: sealedToken,
+			TargetKind:  db.ShareTargetAssistant,
+			Active:      true,
 		}
 		if err := saveSealed(t, row, s); err != nil {
 			return err
@@ -928,7 +1026,10 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 		if err := t.PutCreation(actor, req.RequestID, digest, s.Meta.ID); err != nil {
 			return err
 		}
-		body = map[string]any{"share": s.Meta, "public_url": origin + "/share/" + token}
+		publicURL := origin + "/share/" + token
+		metaOut := s.Meta
+		metaOut.PublicURL = publicURL
+		body = map[string]any{"share": metaOut, "public_url": publicURL}
 		shareReportAssistant(w, authCopy)
 		return nil
 	})
@@ -985,7 +1086,8 @@ func (d *Devices) assistantShareList(w http.ResponseWriter, r *http.Request) err
 				s.Meta.Status = "expired"
 				s.Meta.Publication = "frozen"
 			}
-			items = append(items, s.Meta)
+			s.Meta.OpenAt = normalizeShareOpenAt(s.Meta.OpenAt)
+			items = append(items, d.withOwnerURL(row, s.Meta))
 		}
 		return nil
 	})
@@ -998,7 +1100,7 @@ func (d *Devices) assistantShareList(w http.ResponseWriter, r *http.Request) err
 func (d *Devices) assistantShareGet(w http.ResponseWriter, r *http.Request) error {
 	var body any
 	err := d.shareDB().ShareTransaction(r.Context(), func(t *db.ShareTx) error {
-		_, s, err := d.manageAssistantShare(r.Context(), t, r.PathValue("share_id"))
+		row, s, err := d.manageAssistantShare(r.Context(), t, r.PathValue("share_id"))
 		if err != nil {
 			return err
 		}
@@ -1013,7 +1115,14 @@ func (d *Devices) assistantShareGet(w http.ResponseWriter, r *http.Request) erro
 				reason = "manager_owner_unbound"
 			}
 		}
-		body = map[string]any{"share": s.Meta, "can_widen": canWiden, "reason": reason}
+		insecure, transportWarning := d.shareTransportInfo(r)
+		body = map[string]any{
+			"share":                           d.withOwnerURL(row, s.Meta),
+			"can_widen":                       canWiden,
+			"reason":                          reason,
+			"requires_insecure_transport_ack": insecure,
+			"transport_warning":               transportWarning,
+		}
 		return nil
 	})
 	if err != nil {
@@ -1029,11 +1138,11 @@ func (d *Devices) assistantShareMessages(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			return err
 		}
-		page, next, err := sharePage(t, r, assistantShareActor(devicewire.CallerOf(r.Context())), s.Meta.ID, shareVersion(s), sharePublic(s.Messages, false, "editor:"+s.Meta.ID))
+		page, next, err := sharePage(t, r, assistantShareActor(devicewire.CallerOf(r.Context())), s.Meta.ID, shareVersion(s), sharePublic(s.Messages, s.Meta.Tools, "editor:"+s.Meta.ID))
 		if err != nil {
 			return err
 		}
-		body = map[string]any{"revision": s.Meta.Revision, "content_version": s.Meta.ContentVersion, "messages": page, "next_cursor": next}
+		body = map[string]any{"revision": s.Meta.Revision, "content_version": s.Meta.ContentVersion, "messages": page, "next_cursor": next, "agent_label": s.AgentLabel}
 		return nil
 	})
 	if err != nil {
@@ -1047,15 +1156,17 @@ func (d *Devices) assistantSharePatch(w http.ResponseWriter, r *http.Request) er
 	if err := shareJSON(w, r, &req); err != nil {
 		return err
 	}
-	if req.Tools != nil && *req.Tools {
-		return shareFault{400, "invalid_request"}
-	}
 	if len(req.Remove) > 1000 || (req.Selection != nil && req.Remove != nil) {
 		return shareFault{400, "invalid_selection"}
 	}
-	falseVal := false
-	req.Tools = &falseVal
-
+	var nextOpenAt string
+	if req.OpenAt != nil {
+		var err error
+		nextOpenAt, err = parseShareOpenAt(*req.OpenAt, true)
+		if err != nil {
+			return err
+		}
+	}
 	var futureMachine, futureSession string
 	var futureProj *assistantshare.Result
 	if req.Future != nil && *req.Future {
@@ -1078,18 +1189,26 @@ func (d *Devices) assistantSharePatch(w http.ResponseWriter, r *http.Request) er
 			if _, err := d.requireAssistantAuthority(r.Context()); err != nil {
 				return err
 			}
-			if req.Ack == nil {
-				return shareFail("preview_required")
+			var ack shareAck
+			if req.Ack != nil {
+				ack = *req.Ack
+			}
+			contentVer := req.ContentVersion
+			if contentVer == 0 && ack.Preview == "" {
+				contentVer = s.Meta.ContentVersion
+			}
+			if contentVer != s.Meta.ContentVersion {
+				return shareFail("revision_conflict")
 			}
 			p, err := targetPolicy(sharePolicy{
-				Operation: "update", ShareID: s.Meta.ID, Revision: req.Revision, ContentVersion: req.ContentVersion,
+				Operation: "update", ShareID: s.Meta.ID, Revision: req.Revision, ContentVersion: contentVer,
 				SnapshotID: req.SnapshotID, SnapshotVersion: req.SnapshotVersion,
-				Selection: req.Selection, Future: req.Future, Tools: &falseVal, Expires: req.Expires,
+				Selection: req.Selection, Future: req.Future, Tools: req.Tools, Expires: req.Expires,
 			}, &s)
 			if err != nil {
 				return err
 			}
-			if _, err := d.acknowledgedAssistant(r.Context(), t, *req.Ack, p, row.Machine, row.Session); err != nil {
+			if _, err := d.resolveAssistantShareForSave(r.Context(), t, ack, p, row.Machine, row.Session); err != nil {
 				return err
 			}
 			futureMachine, futureSession = row.Machine, row.Session
@@ -1127,7 +1246,7 @@ func (d *Devices) assistantSharePatch(w http.ResponseWriter, r *http.Request) er
 		if req.Expires != nil && (!req.Expires.After(time.Now()) || req.Expires.After(s.Meta.Created.Add(30*24*time.Hour))) {
 			return shareFault{400, "invalid_expiry"}
 		}
-		widening := req.Selection != nil || (req.Future != nil && *req.Future && (!s.Meta.Future || s.Meta.Publication == "paused")) || (req.Expires != nil && req.Expires.After(s.Meta.Expires))
+		widening := req.Selection != nil || (req.Tools != nil && *req.Tools && !s.Meta.Tools) || (req.Future != nil && *req.Future && (!s.Meta.Future || s.Meta.Publication == "paused")) || (req.Expires != nil && req.Expires.After(s.Meta.Expires))
 		contentChanged := false
 		var widenAuth devicewire.AssistantShareAuthority
 		if widening {
@@ -1135,21 +1254,26 @@ func (d *Devices) assistantSharePatch(w http.ResponseWriter, r *http.Request) er
 			if err != nil {
 				return err
 			}
-			if req.Ack == nil {
-				return shareFail("preview_required")
+			var ack shareAck
+			if req.Ack != nil {
+				ack = *req.Ack
 			}
-			if req.ContentVersion != s.Meta.ContentVersion {
+			contentVer := req.ContentVersion
+			if contentVer == 0 && ack.Preview == "" {
+				contentVer = s.Meta.ContentVersion
+			}
+			if contentVer != s.Meta.ContentVersion {
 				return shareFail("revision_conflict")
 			}
 			p, err := targetPolicy(sharePolicy{
-				Operation: "update", ShareID: s.Meta.ID, Revision: req.Revision, ContentVersion: req.ContentVersion,
+				Operation: "update", ShareID: s.Meta.ID, Revision: req.Revision, ContentVersion: contentVer,
 				SnapshotID: req.SnapshotID, SnapshotVersion: req.SnapshotVersion,
-				Selection: req.Selection, Future: req.Future, Tools: &falseVal, Expires: req.Expires,
+				Selection: req.Selection, Future: req.Future, Tools: req.Tools, Expires: req.Expires,
 			}, &s)
 			if err != nil {
 				return err
 			}
-			v, err := d.acknowledgedAssistant(r.Context(), t, *req.Ack, p, row.Machine, row.Session)
+			v, err := d.resolveAssistantShareForSave(r.Context(), t, ack, p, row.Machine, row.Session)
 			if err != nil {
 				return err
 			}
@@ -1193,6 +1317,9 @@ func (d *Devices) assistantSharePatch(w http.ResponseWriter, r *http.Request) er
 		if req.Expires != nil {
 			s.Meta.Expires = *req.Expires
 		}
+		if req.OpenAt != nil {
+			s.Meta.OpenAt = nextOpenAt
+		}
 		if req.Future != nil {
 			reenable := *req.Future && (!s.Meta.Future || s.Meta.Publication == "paused")
 			s.Meta.Future = *req.Future
@@ -1206,7 +1333,10 @@ func (d *Devices) assistantSharePatch(w http.ResponseWriter, r *http.Request) er
 				s.Meta.Pause = nil
 			}
 		}
-		s.Meta.Tools = false
+		if req.Tools != nil {
+			contentChanged = contentChanged || s.Meta.Tools != *req.Tools
+			s.Meta.Tools = *req.Tools
+		}
 		s.Meta.Selection.Count = len(s.Messages)
 		s.Meta.Revision++
 		if contentChanged {
@@ -1219,7 +1349,64 @@ func (d *Devices) assistantSharePatch(w http.ResponseWriter, r *http.Request) er
 		if widening {
 			shareReportAssistant(w, widenAuth)
 		}
-		body = map[string]any{"share": s.Meta}
+		body = map[string]any{"share": d.withOwnerURL(row, s.Meta)}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return shareEncode(w, body)
+}
+
+func (d *Devices) assistantShareIssueLink(w http.ResponseWriter, r *http.Request) error {
+	if err := shareEmptyJSON(w, r); err != nil {
+		return err
+	}
+	var body any
+	err := d.shareDB().ShareTransaction(r.Context(), func(t *db.ShareTx) error {
+		row, s, err := d.manageAssistantShare(r.Context(), t, r.PathValue("share_id"))
+		if err != nil {
+			return err
+		}
+		if s.Meta.Status != "active" || !s.Meta.Expires.After(time.Now()) {
+			return shareMissing()
+		}
+		auth, err := d.requireAssistantAuthority(r.Context())
+		if err != nil {
+			return err
+		}
+		if existingURL := d.recoverShareURL(row, s.Meta); existingURL != "" {
+			metaOut := s.Meta
+			metaOut.PublicURL = existingURL
+			body = map[string]any{"share": metaOut, "public_url": existingURL, "preserved_previous": row.SecondaryHash != ""}
+			shareReportAssistant(w, auth)
+			return nil
+		}
+		if row.SecondaryHash != "" {
+			return shareFail("share_link_unrecoverable")
+		}
+		origin, handle := d.sharingOrigin()
+		if origin == "" || len(handle) != 16 {
+			return shareFail("public_origin_unavailable")
+		}
+		token, err := d.mintShareToken(handle)
+		if err != nil {
+			return err
+		}
+		sealedToken, err := d.sealShareToken(token)
+		if err != nil {
+			return err
+		}
+		row.SecondaryHash = shareHash([]byte(token))
+		row.TokenSealed = sealedToken
+		if err := saveSealed(t, row, s); err != nil {
+			return err
+		}
+		publicURL := origin + "/share/" + token
+		metaOut := s.Meta
+		metaOut.PublicURL = publicURL
+		body = map[string]any{"share": metaOut, "public_url": publicURL, "preserved_previous": true}
+		shareReportAssistant(w, auth)
 		return nil
 	})
 	if err != nil {
@@ -1264,21 +1451,13 @@ func (d *Devices) assistantShareRevoke(w http.ResponseWriter, r *http.Request) e
 	return shareEncode(w, body)
 }
 
-func (d *Devices) shareReadPublicAssistant(w http.ResponseWriter, r *http.Request, t *db.ShareTx, row db.ShareRow, s sealedShare) (any, error) {
+func (d *Devices) shareReadPublicAssistant(w http.ResponseWriter, r *http.Request, t *db.ShareTx, row db.ShareRow, s sealedShare, tokenHash string) (any, error) {
 	if s.AssistantAuthority == nil || string(s.AssistantAuthority.Issuer) == "" || string(s.AssistantAuthority.OwnerSubject) == "" {
 		return nil, shareMissing()
 	}
 	deleted, err := d.shareDB().ConversationDeletedID(r.Context(), row.Session)
 	if err != nil || deleted {
 		return nil, shareMissing()
-	}
-	page, next, err := sharePage(t, r, "public:"+row.Hash, s.Meta.ID, shareVersion(s), sharePublic(s.Messages, false, "public:"+s.Meta.ID))
-	if err != nil {
-		return nil, err
-	}
-	poll := 30
-	if s.Meta.Publication == "live" {
-		poll = 15
 	}
 	auth := *s.AssistantAuthority
 	if auth.Manager == "" {
@@ -1288,15 +1467,15 @@ func (d *Devices) shareReadPublicAssistant(w http.ResponseWriter, r *http.Reques
 		auth.Issuer = wireids.HubID(row.Issuer)
 	}
 	shareReportAssistant(w, auth)
-	return map[string]any{
-		"revision":           s.Meta.Revision,
-		"content_version":    s.Meta.ContentVersion,
-		"expires_at":         s.Meta.Expires,
-		"publication_status": s.Meta.Publication,
-		"poll_after_seconds": poll,
-		"messages":           page,
-		"next_cursor":        next,
-	}, nil
+	title, _, _, _ := sharePublicMetadata(s)
+	if r.URL.Query().Get("meta") == "1" {
+		return publicShareMetaResponse{Title: title}, nil
+	}
+	res, err := publicSharePage(t, r, "public:"+tokenHash, s.Meta.ID, s.Meta.Revision, s.Meta.ContentVersion, s.Meta.OpenAt, sharePublic(s.Messages, s.Meta.Tools, "public:"+s.Meta.ID))
+	if err != nil {
+		return nil, err
+	}
+	return buildPublicShareResponse(s, res, len(s.Messages)), nil
 }
 
 func (d *Devices) ingestAssistantShare(ctx context.Context, id string) error {
@@ -1390,6 +1569,10 @@ func (d *Devices) ingestAssistantShare(ctx context.Context, id string) error {
 			s.Messages = append(s.Messages, m)
 			known[m.Identity] = true
 			changed = true
+		}
+		if changed {
+			// New work details push out the oldest sealed ones (narrowing only), so text keeps its limits.
+			fitAssistantShareWork(s.Messages)
 		}
 		nextFrontier := proj.Frontier()
 		s.AssistantFrontier = &nextFrontier

@@ -6,8 +6,7 @@
 // It is pure: no IO and no clock (the caller passes now). Its input, Facts, is the to-do as GET /api/v1/todos lists it,
 // decoded from the same JSON, plus its canonical state and what
 // the row does not carry: the linked sessions, the steps
-// and the owner's zone. The manager's adapter (internal/assistant/todo_projection.go) builds it; the legacy triage
-// (internal/assistant/todo_triage.go) keeps serving the direction tree and leader reports until they read the view.
+// and the owner's zone. The manager's adapter (internal/assistant/todo_projection.go) builds it.
 package projection
 
 import (
@@ -47,30 +46,39 @@ type Facts struct {
 	StartError   string     `json:"start_error,omitempty"`
 	// DoneBy as the list sends it: auto, review (also for a cancellation: the ledger's cancelled state tells them
 	// apart), reported, or "" when the owner closed it.
-	DoneBy          string       `json:"done_by,omitempty"`
-	ReopenedAt      *time.Time   `json:"reopened_at,omitempty"`
-	CancelledAt     *time.Time   `json:"cancelled_at,omitempty"`
-	CancelledReason string       `json:"cancelled_reason,omitempty"`
-	Agents          []Agent      `json:"agents"`
-	Quiet           bool         `json:"quiet"`
-	Supervision     *Supervision `json:"supervision,omitempty"`
-	PRURL           string       `json:"pr_url,omitempty"`
-	PRStatus        *PRStatus    `json:"pr_status,omitempty"`
-	OtherPRs        []PRStatus   `json:"other_prs,omitempty"`
-	Delivery        *Delivery    `json:"delivery,omitempty"`
-	DueAt           *time.Time   `json:"due_at,omitempty"`
-	DueDate         string       `json:"due_date,omitempty"`
-	Priority        string       `json:"priority,omitempty"`
-	Project         string       `json:"project,omitempty"`
-	Kind            string       `json:"kind,omitempty"`
-	SeenAt          *time.Time   `json:"seen_at,omitempty"`
-	PartOf          string       `json:"part_of,omitempty"`
-	After           []string     `json:"after,omitempty"`
+	DoneBy                  string       `json:"done_by,omitempty"`
+	ReopenedAt              *time.Time   `json:"reopened_at,omitempty"`
+	CancelledAt             *time.Time   `json:"cancelled_at,omitempty"`
+	CancelledReason         string       `json:"cancelled_reason,omitempty"`
+	Agents                  []Agent      `json:"agents"`
+	Quiet                   bool         `json:"quiet"`
+	Supervision             *Supervision `json:"supervision,omitempty"`
+	PRURL                   string       `json:"pr_url,omitempty"`
+	PRStatus                *PRStatus    `json:"pr_status,omitempty"`
+	OtherPRs                []PRStatus   `json:"other_prs,omitempty"`
+	Delivery                *Delivery    `json:"delivery,omitempty"`
+	DueAt                   *time.Time   `json:"due_at,omitempty"`
+	DueDate                 string       `json:"due_date,omitempty"`
+	Priority                string       `json:"priority,omitempty"`
+	OwnerRequested          bool         `json:"owner_requested,omitempty"`
+	OwnerPriorityOverride   bool         `json:"owner_priority_override,omitempty"`
+	PrioritizeOwnerRequests bool         `json:"-"`
+	Project                 string       `json:"project,omitempty"`
+	Kind                    string       `json:"kind,omitempty"`
+	SeenAt                  *time.Time   `json:"seen_at,omitempty"`
+	PartOf                  string       `json:"part_of,omitempty"`
+	After                   []string     `json:"after,omitempty"`
+	// WaitingKind and WaitingOn are the wait the owner or the assistant recorded on the to-do itself (todo_create,
+	// todo_update, task_create, task_update, PATCH /api/v1/todos/{id}). An external one places an open to-do that
+	// nothing else holds in Waiting (ledgerWait), so the pages say what the assistant saved.
+	WaitingKind string `json:"waiting_kind,omitempty"`
+	WaitingOn   string `json:"waiting_on,omitempty"`
 	// ExternalRun is the generic workflow run bound to the to-do (#16160); nil unless one is linked.
 	ExternalRun *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
 	// Ask is the to-do's own open ask, DecisionReview its decision round and whether the owner chose Don't handle on it.
-	Ask            *Ask            `json:"ask,omitempty"`
-	DecisionReview *DecisionReview `json:"decision_review,omitempty"`
+	Ask                *Ask            `json:"ask,omitempty"`
+	DecisionReview     *DecisionReview `json:"decision_review,omitempty"`
+	DecisionLaterUntil time.Time       `json:"-"` // the row's decision_later.later_until (the adapter copies it)
 	// RestoredAt: the owner's latest restore from Inactive, which counts as activity; SomedayUntil: until when the owner
 	// put it off (somedayNoDate and later: with no date), which counts as activity once it passed. The list carries both
 	// once the hub keeps them (#10226).
@@ -80,12 +88,12 @@ type Facts struct {
 	Phase     assistantwire.TaskPhase      `json:"phase,omitempty"`
 	WaitState *assistantwire.TaskWaitState `json:"wait_state,omitempty"`
 	// The current task contract and the provenance of the runtime wait come from the brief and stage ledgers.
-	WorkModeNow       assistantwire.WorkMode       `json:"-"`
-	CompletionModeNow assistantwire.CompletionMode `json:"-"`
-	RuntimeAt         time.Time                    `json:"-"`
-	ObservedWait      bool                         `json:"-"`
-	// RepoGate is the wait on a v2 delivery PR. BlockerWaits also includes live prerequisites without a stored edge.
-	// ActiveBlockers keeps the individual persisted edges for v2 shared-blocker grouping.
+	WorkModeNow            assistantwire.WorkMode `json:"-"`
+	RequiresDeployment     bool                   `json:"-"`
+	RuntimeAt              time.Time              `json:"-"`
+	ObservedDeploymentWait bool                   `json:"-"`
+	// RepoGate is the wait on a delivery PR. BlockerWaits also includes live prerequisites without a stored edge.
+	// ActiveBlockers keeps the individual persisted edges for shared-blocker grouping.
 	RepoGate          *assistantwire.TodoWait           `json:"-"`
 	BlockerWaits      []assistantwire.TodoWait          `json:"-"`
 	BlockerReadFailed bool                              `json:"-"`
@@ -110,16 +118,23 @@ type Facts struct {
 	SupersededByTitle string `json:"-"`
 	// Loc is the owner's time zone, for a due day; nil is UTC.
 	Loc *time.Location `json:"-"`
-	// TodosV2 gates experimental New To-dos & Tasks projection rules (#14620); false preserves legacy behavior identically.
-	TodosV2 bool `json:"-"`
-	// PendingReviewSLAHours overrides the default 24h pending_review quiet window under todos_v2=true when > 0 (#16098).
+	// PendingReviewSLAHours overrides the default 24h pending_review quiet window when > 0 (#16098).
 	// PendingReviewSLADisabled disables pending_review quiet sinking so it surfaces immediately to needs_you.
 	PendingReviewSLAHours    int  `json:"-"`
 	PendingReviewSLADisabled bool `json:"-"`
-	// CanWaitSLAHours overrides the default 48h can_wait auto-escalation window under todos_v2=true when > 0 (#16098).
+	// CanWaitSLAHours overrides the default 48h can_wait auto-escalation window when > 0 (#16098).
 	// CanWaitSLADisabled disables automatic aging of can_wait decisions into active needs_you.
 	CanWaitSLAHours    int  `json:"-"`
 	CanWaitSLADisabled bool `json:"-"`
+}
+
+func (f *Facts) stepWithSLA(index int) *Facts {
+	step := f.Steps[index]
+	step.PendingReviewSLAHours = f.PendingReviewSLAHours
+	step.PendingReviewSLADisabled = f.PendingReviewSLADisabled
+	step.CanWaitSLAHours = f.CanWaitSLAHours
+	step.CanWaitSLADisabled = f.CanWaitSLADisabled
+	return &step
 }
 
 // Agent is one of the to-do's runs (an Agent session) as the list links it (agents[]).
@@ -148,6 +163,10 @@ type Ask struct {
 	Deadline    *time.Time                     `json:"deadline,omitempty"`
 	Default     string                         `json:"default,omitempty"`
 	ForBriefing bool                           `json:"for_briefing,omitempty"`
+	// Delivery "blocked": the round's answer is recorded and the Agent's computer refused it before anything was
+	// typed, so it stays open until answered again (#25490); Chosen is that recorded answer.
+	Delivery string `json:"delivery,omitempty"`
+	Chosen   string `json:"chosen,omitempty"`
 }
 
 // DecisionReview is the decision round under review; DismissalID is set when the owner chose Don't handle on it.
@@ -267,7 +286,9 @@ const (
 	outcomeDone   = "done"
 	outcomeCannot = "cannot"
 	outcomeDecide = "decide"
-	defaultTaken  = "taken"
+	// deliveryBlocked: the ask's recorded answer was refused before anything was typed (#25490).
+	deliveryBlocked = "blocked"
+	defaultTaken    = "taken"
 
 	deliveryLive   = "live"
 	deliveryMerged = "merged"
@@ -316,8 +337,12 @@ func outsideDecisionRow(f Facts) bool { return strings.HasPrefix(f.ID, "todo_od_
 
 // relate fills in what a to-do's facts take from the rest of the list: its steps (the to-dos whose part_of names it,
 // oldest first) and whether a failed start is superseded (a Superseded already set stays). It returns a new list; the
-// steps it attaches carry no steps of their own (steps are one level deep).
+// steps it attaches carry no steps of their own (steps are one level deep), except a step with a stored state: it
+// carries its own steps, so a canonical parent rolls up its whole subtree as the task workspace nests it (#27083).
 func relate(list []Facts) []Facts { return relateAt(list, time.Time{}) }
+
+// maxNestedSteps bounds how deep a canonical step carries its own steps.
+const maxNestedSteps = 8
 
 func relateAt(list []Facts, now time.Time) []Facts {
 	out := slices.Clone(list)
@@ -338,12 +363,30 @@ func relateAt(list []Facts, now time.Time) []Facts {
 			steps[f.PartOf] = append(steps[f.PartOf], f)
 		}
 	}
-	for i := range out {
-		applySuperseded(&out[i])
-		out[i].Steps = steps[out[i].ID]
-		slices.SortStableFunc(out[i].Steps, func(a, b Facts) int {
+	// stepsOf is id's steps, oldest first; a canonical one carries its own (path holds the ancestors, so a part_of
+	// cycle ends).
+	var stepsOf func(id string, path map[string]bool, depth int) []Facts
+	stepsOf = func(id string, path map[string]bool, depth int) []Facts {
+		own := steps[id]
+		if len(own) == 0 {
+			return nil
+		}
+		out := slices.Clone(own)
+		slices.SortStableFunc(out, func(a, b Facts) int {
 			return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
 		})
+		path[id] = true
+		for i := range out {
+			if s := &out[i]; s.Canonical != nil && depth < maxNestedSteps && !path[s.ID] {
+				s.Steps = stepsOf(s.ID, path, depth+1)
+			}
+		}
+		delete(path, id)
+		return out
+	}
+	for i := range out {
+		applySuperseded(&out[i])
+		out[i].Steps = stepsOf(out[i].ID, map[string]bool{}, 1)
 	}
 	return out
 }

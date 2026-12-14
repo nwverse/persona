@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -91,12 +92,13 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	}
 	confirmWrites := key.space || key.remote || n.isRemoteRuntimeSession(key.session) || identity.InSpace(in.Cwd)
 	mode, _ := n.modesOf(key.session)
-	bypass := !confirmWrites && mode == proto.ModeBypass && n.isAssistantSession(key.session) && n.guestOf(key.session) == nil
+	guest, _, _, _, _ := n.guestSessionInfo(key.session, in.Cwd)
+	bypass := !confirmWrites && mode == proto.ModeBypass && origin != originInbox && !guest
 	if confirmWrites && (!known || !larkCallRead(cfg.Gates, c)) {
 		decision = "confirm"
 	}
-	if bypass && known && decision != "allow" && larkCallCanBypass(cfg.Gates, c) {
-		decision = "allow"
+	if bypass && origin != originInbox && decision != "allow" && !larkCallUserMessageSend(c) {
+		decision = "allow" // Full access means no approval cards (#25228); deny rules and Inbox limits refused above
 	}
 	if decision != "allow" {
 		lang := i18n.From(r.Context())
@@ -104,14 +106,26 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 		ix := proto.Interaction{SessionID: key.session, Cwd: in.Cwd, ExecutionCwd: in.Cwd, Kind: proto.IxPermission, ToolName: callTitle(cfg.Gates, c), CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC()}
 		ix.ToolInput, _ = json.Marshal(map[string]any{"command": command})
 		ix.GatedCommand = summarizeGatedCommand(cfg.Gates, v, command)
-		ix.Summary = larkSummaryWithContext(cfg.Gates, []larkCall{c}, n.larkCardContexts(r.Context(), cfg, []larkCall{c}), lang)
+		contexts := n.larkCardContexts(r.Context(), cfg, []larkCall{c})
+		ix.Summary = larkSummaryWithContext(cfg.Gates, []larkCall{c}, contexts, lang)
+		if known {
+			ix.MessagePreview = larkMessagePreviewForCalls(cfg, []larkCall{c}, contexts)
+		}
 		ix.WriteOperation = larkKnownWrite(c)
 		ix.OutwardWrite = !known || larkCallOutwardWrite(cfg.Gates, c)
 		describeLarkDownloadApproval(&ix, cfg.Gates, v, command, false, lang)
-		if known && !confirmWrites && !bypass && !c.isCLIResourceDownload() {
+		// Every outbound emit (including the documented --as bot shortcut) is excluded from a route-only session
+		// Always key: larkPattern carries no --as actor, so a remembered bot route must not later cover --as user.
+		// Guests never persist either scope.
+		if known && !confirmWrites && !bypass && !guest && !c.isCLIResourceDownload() && !larkCallOutboundMessage(c) {
 			ix.AlwaysKeys = []string{"lark:" + larkPattern(c)}
 		}
-		out, err := n.confirmLark(r.Context(), key.session, ix, nil, confirmWrites, ix.ToolName)
+		// Global command-family grants apply to owner-local assistant calls; the helper withholds the
+		// key for any message send, so a family never covers this card's send boundary.
+		if known && !confirmWrites && !guest && origin != originInbox && n.isAssistantSession(key.session) {
+			ix.FamilyKeys = larkFamilyKeys([]larkCall{c}, true)
+		}
+		out, err := n.confirmLark(r.Context(), key.session, ix, nil, confirmWrites, cfg.OutboundVoiceGate == proto.OutboundVoiceGateModeStrict, ix.ToolName)
 		if err != nil || out.decision != "allow" {
 			reply.Reason = out.reason
 			return
@@ -120,13 +134,9 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	reply.Bin = n.larkCLIBin(cfg.CLI)
 	reply.Prefix = larkCLIProfile(cfg.CLI)
 	reply.Allow = reply.Bin != "" && r.Context().Err() == nil
+	if reply.Allow && !larkCallRead(cfg.Gates, c) {
+		larkgateport.ObserveLarkCLIWrite(c.Method, c.Path, in.Args, c.Body, n.logf)
+	}
 }
 
-// shellJoinCLI is display only; execution carries the original argv array.
-func shellJoinCLI(args []string) string {
-	words := make([]string, len(args))
-	for i, arg := range args {
-		words[i] = shellQuote(arg)
-	}
-	return strings.Join(words, " ")
-}
+func shellJoinCLI(args []string) string { return larkgateport.ShellJoinCLI(args, shellQuote) }

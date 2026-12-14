@@ -408,7 +408,9 @@ func TestAgyInboxTrustGateRefusesUnverifiedRuntimes(t *testing.T) {
 			n.runtimeHost.agy.mu.Lock()
 			n.runtimeHost.agy.instance = tc.builtinInst
 			n.runtimeHost.agy.mu.Unlock()
-			fr := dialRuntime(t, n, builtinAgyInboxHello(tc.helloInst, tc.capOverrides))
+			hello := builtinAgyInboxHello(tc.helloInst, tc.capOverrides)
+			hello["companion_hash"] = builtinAgyPackageHash() // Exercise origin attestation independently of companion version.
+			fr := dialRuntime(t, n, hello)
 			called := false
 			fr.answer = func(method string, _ json.RawMessage) (any, error) {
 				called = true
@@ -909,6 +911,151 @@ func TestAgyInboxSecretPathAdversarialBypasses(t *testing.T) {
 	}
 	if os.Symlink(agyDir, filepath.Join(wsDir, " link_agy")) == nil {
 		mustDeny("ix.Cwd leading-space symlink", "Read", mustJSON(map[string]any{"file_path": "mcp_config.json"}), " link_agy")
+	}
+}
+
+func TestInboxContentSearchPatternNotTreatedAsPathGlob(t *testing.T) {
+	n := &Node{home: t.TempDir()}
+	n.dir = filepath.Join(n.home, ".persona")
+	cwd := filepath.Join(n.home, "workspace", "repo")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Positive regressions: content-search regexes in Grep / grep_search / ripgrep must not be denied as secret globs.
+	for _, tool := range []string{"Grep", "grep_search", "ripgrep"} {
+		for _, regex := range []string{
+			`[^/]+`,
+			`https://[a-z0-9.-]+/api`,
+			`[0-9.]+\s*ms`,
+			`../utils`,
+			`/proc/self/status`,
+			`~/.ssh/config`,
+			`api/{v1/users,v2/users}`,
+		} {
+			if n.inboxRuntimePermissionSecretDenied(tool, mustJSON(map[string]any{"path": cwd, "pattern": regex}), cwd) {
+				t.Fatalf("%s with content regex %q inside safe repo %s was falsely denied", tool, regex, cwd)
+			}
+		}
+	}
+
+	// Adversarial controls: glob/include, path, omitted path on secret ancestor, and file-finding tool pattern stay denied.
+	for _, tc := range []struct {
+		name  string
+		tool  string
+		input map[string]any
+		base  string
+	}{
+		{"Grep hostile glob", "Grep", map[string]any{"path": cwd, "pattern": "TODO", "glob": "../secret.key"}, cwd},
+		{"Grep hostile include", "Grep", map[string]any{"path": cwd, "pattern": "TODO", "include": "~/.ssh/*"}, cwd},
+		{"Grep secret path", "Grep", map[string]any{"path": n.dir, "pattern": "[^/]+"}, cwd},
+		{"Grep omitted path on ~/.persona", "Grep", map[string]any{"pattern": "[^/]+"}, n.dir},
+		{"Glob hostile pattern", "Glob", map[string]any{"path": cwd, "pattern": "../secret.key"}, cwd},
+		{"find_by_name hostile pattern", "find_by_name", map[string]any{"SearchDirectory": cwd, "Pattern": "../secret.key"}, cwd},
+		{"unknown tool hostile pattern", "custom_matcher", map[string]any{"path": cwd, "pattern": "../secret.key"}, cwd},
+	} {
+		if !n.inboxRuntimePermissionSecretDenied(tc.tool, mustJSON(tc.input), tc.base) {
+			t.Fatalf("%s (%s) was unexpectedly allowed", tc.name, tc.tool)
+		}
+	}
+}
+
+func TestInboxTextEditTargetNotTreatedAsPath(t *testing.T) {
+	n := &Node{home: t.TempDir()}
+	n.dir = filepath.Join(n.home, ".persona")
+	cwd := filepath.Join(n.home, "workspace", "repo")
+	assistantDir := filepath.Join(n.dir, "assistant")
+	for _, dir := range []string{cwd, assistantDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sharedMem := n.memoryDir(assistantDir)
+	if err := os.MkdirAll(sharedMem, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	safeFile := filepath.Join(cwd, "README.md")
+	secretFile := filepath.Join(n.dir, "secret.key")
+	memFile := filepath.Join(sharedMem, "MEMORY.md")
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Positive regressions: Target text snippets on text-edit tools targeting an ordinary workspace file must not be
+	// falsely denied by secret-path or shared-memory guards.
+	snippets := []string{
+		"~/.ssh/id_rsa",
+		secretFile,
+		"file://%ZZ/bad",
+		"file://evil.example/foo",
+		"old line\n…（已截断，共 99 字节）",
+		memFile,
+	}
+	for _, tool := range []string{"edit_file", "Edit", "MultiEdit", "replace_file_content", "multi_replace_file_content"} {
+		for _, snippet := range snippets {
+			single := mustJSON(map[string]any{"Path": safeFile, "Target": snippet, "Replacement": "updated"})
+			if n.inboxRuntimePermissionSecretDenied(tool, single, cwd) {
+				t.Fatalf("%s with Target snippet %q on safe file was falsely secret-denied", tool, snippet)
+			}
+			if n.inboxRuntimePermissionMemoryDenied(tool, single, cwd, assistantDir) {
+				t.Fatalf("%s with Target snippet %q on safe file was falsely memory-denied", tool, snippet)
+			}
+			multi := mustJSON(map[string]any{
+				"Path": safeFile,
+				"Edits": []map[string]any{
+					{"Target": snippet, "Replacement": "updated"},
+				},
+			})
+			if n.inboxRuntimePermissionSecretDenied(tool, multi, cwd) {
+				t.Fatalf("%s with Edits[].Target snippet %q on safe file was falsely secret-denied", tool, snippet)
+			}
+			if n.inboxRuntimePermissionMemoryDenied(tool, multi, cwd, assistantDir) {
+				t.Fatalf("%s with Edits[].Target snippet %q on safe file was falsely memory-denied", tool, snippet)
+			}
+		}
+	}
+
+	// Adversarial controls: real file paths on edit_file, target on move/copy/unknown tools, and nested path objects stay denied.
+	for _, tc := range []struct {
+		name  string
+		tool  string
+		input map[string]any
+	}{
+		{"edit_file secret Path", "edit_file", map[string]any{"Path": secretFile, "Target": "a", "Replacement": "b"}},
+		{"edit_file secret TargetFile", "edit_file", map[string]any{"TargetFile": secretFile, "Target": "a", "Replacement": "b"}},
+		{"edit_file secret file_path", "Edit", map[string]any{"file_path": secretFile, "Target": "a", "Replacement": "b"}},
+		{"edit_file nested path inside Target object", "edit_file", map[string]any{"Path": safeFile, "Target": map[string]any{"path": secretFile}}},
+		{"move_file secret target", "move_file", map[string]any{"source": safeFile, "target": secretFile}},
+		{"copy_file secret target", "copy_file", map[string]any{"source": safeFile, "target": "~/.ssh/authorized_keys"}},
+		{"unknown tool secret target", "custom_mover", map[string]any{"source": safeFile, "target": secretFile}},
+	} {
+		if !n.inboxRuntimePermissionSecretDenied(tc.tool, mustJSON(tc.input), cwd) {
+			t.Fatalf("%s (%s) was unexpectedly allowed by secret guard", tc.name, tc.tool)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		tool  string
+		input map[string]any
+	}{
+		{"edit_file shared memory Path", "edit_file", map[string]any{"Path": memFile, "Target": "a", "Replacement": "b"}},
+		{"edit_file shared memory TargetFile", "edit_file", map[string]any{"TargetFile": memFile, "Target": "a", "Replacement": "b"}},
+		{"move_file shared memory target", "move_file", map[string]any{"source": safeFile, "target": memFile}},
+	} {
+		if !n.inboxRuntimePermissionMemoryDenied(tc.tool, mustJSON(tc.input), cwd, assistantDir) {
+			t.Fatalf("%s (%s) was unexpectedly allowed by memory guard", tc.name, tc.tool)
+		}
 	}
 }
 

@@ -94,7 +94,7 @@ it("reconciles an identity-preserving owner replay after an empty main-chat supe
   await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
   const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/messages"));
   const id = JSON.parse(request![1]!.body as string).client_msg_id as string;
-  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.querySelector("[data-sent-comments-chip]"));
+  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.querySelector("[data-sent-comment-rows]"));
   await act(async () => { await vi.dynamicImportSettled(); });
   expect(bubbles()).toHaveLength(1);
 
@@ -142,7 +142,7 @@ it("settles one main-chat owner record when its send identity is corrected", asy
   const at = Date.now() - 120_000;
   const owner: Item = { id: "single-owner-record#0", seq: 1, role: "user", kind: "text", text, client_msg_id: "older-unmatched-comment", ts: new Date(at).toISOString() };
   transcript.items = [owner, { id: "owner-work#0", seq: 2, role: "assistant", kind: "thinking", text: "Checking", ts: new Date(at + 13_000).toISOString() }];
-  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.querySelector("[data-sent-comments-chip]"));
+  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.querySelector("[data-sent-comment-rows]"));
   await act(async () => render());
   await act(async () => { await vi.dynamicImportSettled(); });
   // A different authoritative send ID cannot settle this send by equal words.
@@ -169,6 +169,24 @@ describe("an agent's chat on screen", () => {
     act(() => root.render(<ChatView mid="hub" sid="c2" inPage />));
     expect(captured.released).toEqual(["hub/c1"]);
     expect(captured.views).toEqual(["hub/c1", "hub/c2"]);
+  });
+
+  it("is viewed as a pane of the Tasks page too, with that page's controls and line in its header (#30043)", () => {
+    const panel = {
+      kind: "agent" as const,
+      onClose: () => {},
+      lead: <button type="button" data-testid="pane-lead">Details</button>,
+      eyebrow: <span data-testid="pane-eyebrow">Plan the launch ›</span>,
+      items: [] as [],
+    };
+    act(() => root.render(<ChatView mid="hub" sid="c1" panel={panel} />));
+    expect(captured.views).toEqual(["hub/c1"]);
+    const header = host.querySelector("header")!;
+    expect(header.querySelector('[data-testid="pane-lead"]')).not.toBeNull();
+    // the line sits above the title, in one stack with it
+    const stack = header.querySelector("[data-chat-eyebrow-stack]")!;
+    expect(stack.firstElementChild?.getAttribute("data-testid")).toBe("pane-eyebrow");
+    expect(stack.querySelector("[data-chat-title-row]")).not.toBeNull();
   });
 
   it("is not viewed again on every push (a state change is the store's to follow)", () => {

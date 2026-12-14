@@ -3,6 +3,7 @@
 // server/internal/assistant/task_read_detail.go, task_reads.go, task_writes.go,
 // and server/internal/assistantwire/task_{reads,writes,timeline}.go.
 
+import type { TodoStillRunning } from "../../lib/todo-view-wire";
 import type { BriefCriterion, TaskBrief } from "../../lib/brief";
 import type { Supervision } from "../../lib/supervision";
 import type { ExternalBinding, ExternalPolicy, ExternalRef } from "../external-sources/api";
@@ -39,6 +40,7 @@ import type {
   TodoAsk,
   TodoCheck,
   TodoDelivery,
+  TodoDecisionLater,
   TodoImage,
 } from "../../lib/todos";
 
@@ -109,6 +111,8 @@ export const CAPABILITY_TASKS_INBOX = "tasks_inbox_v1";
 export const CODE_TASK_NOT_FOUND = "task_not_found";
 export const CODE_TASKS_CONTRACTS_UNAVAILABLE = "tasks_contracts_unavailable";
 export const CODE_TASK_REVISION_UNAVAILABLE = "task_revision_unavailable";
+/** The hub would not pass a search on: a manager it would ask does not search (#25604). */
+export const CODE_TASK_SEARCH_UNAVAILABLE = "task_search_unavailable";
 export const CODE_ASSISTANT_OFFLINE = "assistant_offline";
 
 export type TaskLinkRole = "delivery" | "reference" | "context";
@@ -129,6 +133,15 @@ export interface TaskGateRecord {
   created_at: string;
   updated_at: string;
   resolved_at?: string;
+  /** A todo_done gate's task as the reader sees it: its title and whether it is open, done or cancelled (#26743). */
+  target_title?: string;
+  target_status?: "open" | "done" | "cancelled" | (string & {});
+}
+
+/** An open task waiting for this one to be done: the task page's Blocks (#26743). */
+export interface TaskDependent {
+  id: string;
+  title: string;
 }
 
 export interface TaskGateInput {
@@ -155,6 +168,7 @@ export interface TaskLinkRecord {
   label?: string;
   url?: string;
   meta?: unknown;
+  inbox_item_ids?: string[];
   created_at: string;
   updated_at: string;
 }
@@ -372,6 +386,7 @@ export interface TaskDetailRow extends TaskSummary {
   supervision?: Supervision | null;
   ask?: TodoAsk | null;
   decision_review?: TaskDecisionDismissalReply | null;
+  decision_later?: TodoDecisionLater;
   delivery?: TodoDelivery | null;
   check?: TodoCheck | null;
   result_report?: TaskResultReport | null;
@@ -392,6 +407,7 @@ export interface TaskDetailsResponse {
   decisions: TaskDecisionRow[];
   links?: TaskLinkRecord[];
   gates?: TaskGateRecord[];
+  blocks?: TaskDependent[];
   handoffs?: TaskContextHandoff[];
 }
 
@@ -412,6 +428,8 @@ export interface TaskWritten {
 
 export interface TaskWriteReply {
   task: TaskWritten;
+  /** What the task's Agent still runs when the owner's Done closed it (#25811). */
+  still_running?: TodoStillRunning | null;
 }
 
 export interface TaskWriteOK {
@@ -449,6 +467,8 @@ export interface TaskAcceptReply {
   ok?: boolean;
   delivered?: string;
   reason?: string;
+  /** What the task's Agent still runs when the owner's Pass closed it (#25811). */
+  still_running?: TodoStillRunning | null;
 }
 
 export interface TaskAskAnswerInput {

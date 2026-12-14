@@ -55,7 +55,7 @@ func TestExpiredAskUserKeepsBoundedBodyInNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.expireWith(`{"why_owner":"priority","questions":[{"question":"Approve the draft?","body_format":"markdown","body":` +
+	e.expireWith(`{"why_owner":"priority","prior_decision":"none","new_context":"new case","questions":[{"question":"Approve the draft?","recommend":"Approve","body_format":"markdown","body":` +
 		string(bodyJSON) + `,"options":[{"label":"Approve"},{"label":"Wait"}]}]}`)
 	todo := e.onlyAskTodo()
 	if todo.Title != "Approve the draft?" {
@@ -139,15 +139,15 @@ func TestAskTodoWaitsInTheBriefingAndTheSnapshot(t *testing.T) {
 }
 
 type askRunOrderStore struct {
-	*db.DB
-	askMu    *sync.Mutex
+	DB       *db.DB
+	askBook  *askTodoBook
 	unlocked bool
 }
 
 func (s *askRunOrderStore) ReadTodoRun(ctx context.Context, id string) (db.TodoRun, error) {
-	s.unlocked = s.askMu.TryLock()
+	s.unlocked = s.askBook.TryLock()
 	if s.unlocked {
-		s.askMu.Unlock()
+		s.askBook.Unlock()
 	}
 	return s.DB.ReadTodoRun(ctx, id)
 }
@@ -155,8 +155,8 @@ func (s *askRunOrderStore) ReadTodoRun(ctx context.Context, id string) (db.TodoR
 func TestInlineDefaultFailureLeavesNoEvidenceAndReadsRunBeforeClaimLock(t *testing.T) {
 	database := todoTestDB(t)
 	store := &askRunOrderStore{DB: database}
-	e := newAskTodoEnv(t, store)
-	store.askMu = &e.s.askTodos.mu
+	e := newAskTodoEnv(t, overrideDB(store.DB, store))
+	store.askBook = &e.s.askTodos
 	e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
 	todo := e.onlyAskTodo()
 	rejectExpiredAnswerWrite(t, database, "todos", `NEW.done_at IS NOT NULL AND OLD.done_at IS NULL`)
@@ -291,20 +291,28 @@ func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
 // An answer claimed but never sent (the assistant restarted right then) does not hold the to-do for good: once the
 // claim has lapsed, the next decision goes back.
 func TestAskTodoAnswerLostInARestartLetsTheNextOneGo(t *testing.T) {
-	old := askClaimHold
-	askClaimHold = 50 * time.Millisecond
-	t.Cleanup(func() { askClaimHold = old })
+	ctx := t.Context()
 	database := todoTestDB(t)
 	e := newAskTodoEnv(t, database)
 	e.expire()
 	todo := e.onlyAskTodo()
-	if _, ok := e.s.claimAskTodo(context.Background(), todo.ID, true); !ok { // claimed, then the process went away
+	if _, ok := e.s.claimAskTodo(ctx, todo.ID, true); !ok { // claimed, then the process went away
 		t.Fatal("no claim")
 	}
+	e.s.askTodos.Lock()
+	e.s.askTodos.List()[0].ClaimedAt = time.Now().Add(-askClaimHold - time.Second)
+	err := e.s.saveAskTodosLocked(ctx)
+	e.s.askTodos.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	again := newAskTodoEnv(t, database)
-	time.Sleep(100 * time.Millisecond)
 	again.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Wait"}`)
-	waitFor(t, "the to-do closed", func() bool { cur := again.get(todo.ID); return cur != nil && cur.DoneAt != nil })
+	waitFor(t, "the to-do closed and its answer settled", func() bool {
+		cur := again.get(todo.ID)
+		a, _ := again.s.askTodoOf(ctx, todo.ID)
+		return cur != nil && cur.DoneAt != nil && !a.AnsweredAt.IsZero()
+	})
 	if got := again.told("c1x1x1"); len(got) != 1 || !strings.Contains(got[0], "Wait") {
 		t.Fatalf("told %q", got)
 	}
@@ -319,6 +327,7 @@ func TestAskTodoHandedToAnAgentIsNoTask(t *testing.T) {
 	e.expire()
 	todo := e.onlyAskTodo()
 	ctx := context.Background()
+	e.f.listSession("server", "a1")
 	e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/server/a1", "")
 	agent := func(status, state, text string) {
 		e.sessions("server", proto.Session{SessionID: "m1", Assistant: true, Status: proto.StatusIdle},
@@ -449,18 +458,18 @@ func TestClaimAskTodoCheckedMissingRunAfterInterleavedDelete(t *testing.T) {
 
 	// Mark the question dropped first in the live book (the winning terminal outcome), as the interleaving
 	// close/delete does; the claim path reads the already-loaded in-memory list.
-	e.s.askTodos.mu.Lock()
-	idx := slices.IndexFunc(e.s.askTodos.list, func(a askTodo) bool { return a.TodoID == todo.ID })
+	e.s.askTodos.Lock()
+	idx := slices.IndexFunc(e.s.askTodos.List(), func(a askTodo) bool { return string(a.TodoID) == todo.ID })
 	if idx < 0 {
-		e.s.askTodos.mu.Unlock()
+		e.s.askTodos.Unlock()
 		t.Fatal("ask todo missing from live book")
 	}
-	e.s.askTodos.list[idx].DroppedAt = time.Now().UTC()
+	e.s.askTodos.List()[idx].DroppedAt = time.Now().UTC()
 	if err := e.s.saveAskTodosLocked(ctx); err != nil {
-		e.s.askTodos.mu.Unlock()
+		e.s.askTodos.Unlock()
 		t.Fatal(err)
 	}
-	e.s.askTodos.mu.Unlock()
+	e.s.askTodos.Unlock()
 	// The interleaving DELETE removes the todo row, so ReadTodoRun returns db.ErrTodoNotFound.
 	if err := database.DeleteTodo(ctx, todo.ID); err != nil {
 		t.Fatal(err)
@@ -479,8 +488,8 @@ func TestClaimAskTodoCheckedMissingRunAfterInterleavedDelete(t *testing.T) {
 // store error from the run read still surfaces instead of being swallowed.
 func TestClaimAskTodoCheckedOtherRunReadErrorStillFailsClosed(t *testing.T) {
 	database := todoTestDB(t)
-	store := &failingRunStore{DB: database, err: context.DeadlineExceeded}
-	e := newAskTodoEnv(t, store)
+	store := &failingRunStore{err: context.DeadlineExceeded}
+	e := newAskTodoEnv(t, overrideDB(database, store))
 	e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
 	todo := e.onlyAskTodo()
 	ctx := context.Background()
@@ -491,7 +500,6 @@ func TestClaimAskTodoCheckedOtherRunReadErrorStillFailsClosed(t *testing.T) {
 }
 
 type failingRunStore struct {
-	*db.DB
 	err error
 }
 

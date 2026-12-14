@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,15 +20,15 @@ import (
 // to main, so leader-dispatched and main-dispatched work are both covered.
 func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lang, web string) ([]prompts.BriefDirection, []prompts.BriefDisabledRoutine) {
 	cfg := s.settings(ctx)
-	waits, ok := s.briefingWaits(cfg)
+	waits, ok := s.briefingWaits(ctx, cfg)
 	if !ok { // the briefing module is off: no wait rows to work out
 		return nil, nil
 	}
-	ids := make([]string, 0, len(cfg.Leaders)+1)
+	var ids []string
 	if cfg.Main != "" {
 		ids = append(ids, cfg.Main)
 	}
-	for _, id := range cfg.Leaders {
+	for _, id := range s.supervisors(ctx).ActiveIDs(ctx) {
 		if id != "" && !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
@@ -45,6 +45,9 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	byID := make(map[string]int, len(ids))
 	for i, id := range ids {
 		dirs[i] = prompts.BriefDirection{ID: id, Name: names[id], Owner: id == cfg.Main, Link: sessionLink(web, s.directionMachine(ctx, cfg, id), id, true)}
+		if seat, _ := s.activeSupervisor(ctx, id); seat.IsSpace() {
+			dirs[i].Scope, dirs[i].SpaceSlug = "space", seat.Space
+		}
 		byID[id] = i
 	}
 	directionOf := func(t Todo) (int, bool) {
@@ -88,6 +91,45 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	}
 
 	todos := s.todosOf(ctx, "*")
+	// Originless to-dos never enter directionOf above, but long-stalled unplanned work is exactly what the owner
+	// cannot see in the unchanged-work digest. List only the 72h+ subset in the main direction's wait rows without
+	// changing that direction's Open/Active/Undispatched task counts. Other directions' stale rows are added in their
+	// normal loop after the existing review/card/agent classification.
+	var unownedStale []prompts.BriefWait
+	staleBrief := map[string]bool{}
+	ownerAsks := s.todoAsks(ctx)
+	staleThresholds := staleTodoThresholdsOf(s.settings(ctx))
+	scheduledStale, scheduledErr := s.staleScheduledTodoIDs(ctx, now)
+	if scheduledErr != nil {
+		s.logf("stale todo: briefing scheduled follow-ups unavailable: %v", scheduledErr)
+		scheduledStale = map[string]bool{}
+	}
+	for _, t := range s.staleOpenTodos() {
+		if scheduledErr != nil || scheduledStale[t.ID] {
+			continue
+		}
+		if !staleTodoEnabled(s.settings(ctx)) || t.DoneAt != nil || !staleTodoOlderThan(t, now, staleThresholds.Brief) {
+			continue
+		}
+		if queued[t.ID] != nil || len(cards[t.ID]) > 0 {
+			continue
+		}
+		if _, waitingOwner := ownerAsks[t.ID]; waitingOwner {
+			continue
+		}
+		staleBrief[t.ID] = true
+		w := staleBriefWait(l, t, web, now, loc)
+		if t.Origin != "" {
+			continue // included in the normal direction loop below
+		}
+		if i, ok := directionOf(t); ok {
+			// todosOf("*") excludes originless rows, so an originless to-do with a recorded supervisor never reaches
+			// that loop. Place its stale row in the resolved direction directly.
+			dirs[i].Waits = append(dirs[i].Waits, w)
+		} else {
+			unownedStale = append(unownedStale, w)
+		}
+	}
 	lists := machineSessions{}
 	reachable := map[string]bool{}
 	for _, d := range s.devices(ctx) {
@@ -107,6 +149,9 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 		queue := queued[t.ID]
 		if len(t.Agents) == 0 && queue == nil && !parkDueExhausted(todoParking(t), now) {
 			d.Undispatched++
+			if staleBrief[t.ID] {
+				d.Waits = append(d.Waits, staleBriefWait(l, t, web, now, loc))
+			}
 			continue
 		}
 		agents := s.taskAgentsIn(ctx, t, lists)
@@ -131,6 +176,9 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 		w.Line = briefWaitLine(l, w, now, loc)
 		d.Waits = append(d.Waits, w)
 	}
+	if main, ok := byID[cfg.Main]; ok {
+		dirs[main].Waits = append(dirs[main].Waits, unownedStale...)
+	}
 	for _, ix := range loose {
 		i := byID[ix.SessionID]
 		w := briefCardWait(ix, l)
@@ -139,13 +187,19 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 		dirs[i].Waits = append(dirs[i].Waits, w)
 	}
 	for i := range dirs {
+		if s.privateSupervisor(ctx, dirs[i].SpaceSlug) {
+			dirs[i].More = len(dirs[i].Waits)
+			dirs[i].Waits = nil
+			dirs[i].Link = ""
+			continue
+		}
 		waits.FoldDirection(&dirs[i])
 	}
 	return dirs, s.briefDisabledRoutines(ctx, now, l, names)
 }
 
 func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Session, cards []proto.Interaction, queue *TaskQueue,
-	now time.Time, waits modapi.WaitRules, reachable map[string]bool, lists map[string]map[string]proto.Session, failed map[string]bool) (prompts.BriefWait, bool) {
+	now time.Time, waits briefingadapt.WaitRules, reachable map[string]bool, lists map[string]map[string]proto.Session, failed map[string]bool) (prompts.BriefWait, bool) {
 	base := prompts.BriefWait{TodoID: t.ID, Title: clip(oneLine(t.Title), 80)}
 	v := t.Supervision
 	if v != nil {

@@ -72,12 +72,12 @@ const REPLY_IMAGES = ":is(div, span)[data-reply-images]";
 const IMAGE_GATE = 'button:is([data-external-image="gate"], [data-external-image="retry"])';
 const KATEX_MATHML = ".katex > .katex-mathml > math";
 const PROSE_BUTTON = `:is(
-  ${CODE_TOOLS} > button:is([data-code-copy], [data-code-wrap], [data-put-in-terminal]),
+  ${CODE_TOOLS} > button:is([data-code-copy], [data-code-wrap], [data-code-share], [data-put-in-terminal]),
   ${QUOTE} > button:is([data-quote-copy], [data-quote-fold]), ${TABLE_COPY} > button,
   ${REPLY_IMAGES} button:is([data-reply-picture], [data-local-image-retry]), ${IMAGE_GATE}
 )[type="button"]`;
 const PROSE_ICON = `:is(
-  svg[aria-hidden="true"]:is(a.path-link .path-link-glyph, ${QUOTE} > .quote-mark, ${PROSE_BUTTON} svg),
+  svg[aria-hidden="true"]:is(a:is(.path-link, .entity-link) .path-link-glyph, ${PROSE_BUTTON} svg),
   .katex > .katex-html[aria-hidden="true"] svg
 )`;
 const PROSE_ELEMENTS = `:is(
@@ -135,14 +135,15 @@ function surfaceRules(root: string, scope: keyof typeof SURFACES, tokens: ThemeT
   const muted = pair?.muted_text ?? pair?.text;
   const colors = pair && [
     `${selector} :is(${CODE_HEAD}, ${REPLY_IMAGES}) { color: var(--ink); }`,
-    `${selector} :is(a, a code) { color: ${pair.text}; }`,
+    // Link capsules use the page's neutral ink and fill together.
+    `${selector} :is(a, a code:not(a > code, a > [data-wf-key] > code)) { color: ${pair.text}; }`,
     `${selector} :is(h4, small, blockquote, th, code:not(a code, pre code)), ${selector} li::marker { color: ${muted}; }`,
     `${selector} code[data-copy-code] { background-color: transparent; }`,
     `${selector} code[data-copy-code]:hover { text-decoration: underline; }`,
     // Quotes and tables read on the validated content surface. Fences keep their own inset and syntax palette.
     `${selector} :is(blockquote, th) { background: none; }`,
     `${selector} :is(blockquote, hr, th, td) { border-color: color-mix(in srgb, currentColor ${BORDER.strong}%, transparent); }`,
-    `${selector} ${QUOTE} > :is(.quote-mark, [data-quote-fold]) { color: inherit; }`,
+    `${selector} ${QUOTE} > [data-quote-fold] { color: inherit; }`,
     `${selector} :is(.code-block, pre, table) { box-shadow: none; }`,
     `${selector} pre {
       color: var(--ink);

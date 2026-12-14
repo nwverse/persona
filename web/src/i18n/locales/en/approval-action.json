@@ -11,6 +11,8 @@
   "action_delete_files": "Delete files or folders",
   "action_move_files": "Move or rename files",
   "action_file_access": "Change file access or ownership",
+  "action_run_tests": "Run tests or checks",
+  "action_elevated_command": "Run a command with administrator privileges",
   "action_display_text": "Display text",
   "action_change_directory": "Change the working folder",
   "action_remote_command": "Connect to another computer to run a command or transfer files",
@@ -41,5 +43,9 @@
   "action_reminder": "Change a reminder",
   "action_move_mail": "Move email to another folder",
   "action_transfer": "Transfer files between computers",
-  "action_unknown": "Run an operation whose effects need review"
+  "action_unknown": "Run an operation whose effects need review",
+  "message_preview_to": "To",
+  "message_preview_mentions": "Mentions",
+  "message_preview_body": "Message",
+  "message_preview_truncated": "Showing the first part of a long message. The full text is in Details."
 }

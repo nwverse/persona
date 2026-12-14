@@ -22,8 +22,11 @@ var errNotRunning = errors.New("not running")
 // call runs one method on the running program.
 func (c *Conn) call(ctx context.Context, method string, params, out any) error {
 	if l := c.cfg.Link; l != nil {
-		ctx, cancel := context.WithTimeout(ctx, callTimeout)
-		defer cancel()
+		// The plugin host owns the single per-call timer for a linked plugin (host.Proc.call bounds the call with
+		// Spec.CallTimeout, 2m for a connector's spec, or a WithCallTimeout override). Do not wrap ctx with another
+		// same-length timeout here: the stacked outer deadline was already done when the host's timer fired, so
+		// host.go's `ctx.Err() == nil` branch never ran and the structured ErrCallTimeout attribution and
+		// p.strike() were skipped, leaving callers with a bare context deadline exceeded.
 		err := l.call(ctx, method, params, out)
 		if errors.Is(err, errNotRunning) {
 			return fmt.Errorf("%s: %w", c.cfg.Name, errNotRunning)
@@ -131,6 +134,17 @@ func (c *Conn) Call(ctx context.Context, name string, args json.RawMessage) (str
 	return a.Text, err
 }
 
+func (c *Conn) WorkspaceAccount(ctx context.Context) (string, error) {
+	var status connector.Status
+	if err := c.call(ctx, serve.MStatus, struct{}{}, &status); err != nil {
+		return "", err
+	}
+	if status.State != connector.StateOK || status.Account == "" {
+		return "", errors.New("workspace: account unavailable")
+	}
+	return status.Account, nil
+}
+
 // CallImages is Call with the pictures and out-of-band views the program answered (connector.ImageTools, #8484): a
 // program that has none, or does not know the fields, answers the text alone.
 func (c *Conn) CallImages(ctx context.Context, name string, args json.RawMessage) (connector.ToolAnswer, error) {
@@ -192,13 +206,22 @@ func (c *Conn) DoWithApproval(ctx context.Context, name string, args json.RawMes
 	if approval.Mode != "" && approval.Mode != connector.ApprovalModeAutoConfirm {
 		return connector.DoResult{}, fmt.Errorf("actions.do: unsupported approval_mode %q", approval.Mode)
 	}
-	var id [16]byte
-	_, _ = rand.Read(id[:])
+	var requestID string
+	if connector.WorkspaceOperation(name) != "" {
+		requestID = connector.WorkspaceWriteID(ctx, c)
+		if requestID == "" {
+			return connector.DoResult{}, connector.ErrPrecheckFailed
+		}
+	} else {
+		var id [16]byte
+		_, _ = rand.Read(id[:])
+		requestID = hex.EncodeToString(id[:])
+	}
 	var out serve.CallResult
 	err := c.call(ctx, serve.MDo, serve.DoParams{
 		Name:          name,
 		Args:          args,
-		RequestID:     hex.EncodeToString(id[:]),
+		RequestID:     requestID,
 		ApprovalMode:  approval.Mode,
 		ApprovalToken: approval.Token,
 		CallFrom:      serve.CallFromContext(ctx),

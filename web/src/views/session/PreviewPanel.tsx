@@ -3,7 +3,8 @@
 // another port), use the page (pointer, wheel, keys, the address bar, back / forward / reload, desktop or phone size),
 // take a screenshot into the message box, or pick an element and comment on it for the agent. Logic in lib/preview.ts.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, enc, errorText } from "../../lib/api";
+import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
+import { signSocketURL } from "../../lib/url-sign";
 import { readElementBounds, sameBounds, type PaneBounds } from "../../lib/comment-marks";
 import { addCodeComment, commentKey } from "../../lib/comment-target";
 import { sendDraft } from "../../lib/drafts";
@@ -15,37 +16,30 @@ import {
   type PreviewMode, type PreviewOption, type PreviewSelectState, type PreviewServers,
 } from "../../lib/preview";
 import { sessionCan } from "../../lib/format";
-import { hasFinePointer } from "../../lib/viewport";
+import { hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
+import { keepPreview, keptPreview } from "../../lib/panel-memory";
 import { navigate } from "../../lib/router";
 import { hubHas, useStore } from "../../lib/store";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button, cx, Dialog, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import type { MenuItem } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { SelectListbox } from "../../ui/SelectListbox";
 import { hasKey, t } from "../../i18n";
 import { PanelHeader } from "../../ui/PanelHeader";
+import { FILE_PREVIEW_PORT, projectFilePreviewToolbar } from "./files/file-preview-toolbar-placements";
 import { Empty } from "./files/parts";
 import { LineBox } from "./files/LineComment";
 
-const KEEP = "persona.preview.";
 const MAX_DPR = 2;
 
-/** The server last shown for a session, so the panel opens on it again. */
+/** The server last shown for a session, so the panel opens on it again (lib/panel-memory.ts, kept in this browser). */
 function remembered(mid: string, sid: string): { port: number; path: string } | null {
-  try {
-    const v = JSON.parse(sessionStorage.getItem(KEEP + `${mid}/${sid}`) ?? "null");
-    return v && typeof v.port === "number" ? { port: v.port, path: typeof v.path === "string" ? v.path : "/" } : null;
-  } catch {
-    return null;
-  }
+  return keptPreview(mid, sid);
 }
 
 function remember(mid: string, sid: string, port: number, path: string) {
-  try {
-    sessionStorage.setItem(KEEP + `${mid}/${sid}`, JSON.stringify({ port, path }));
-  } catch {
-    // private mode: it opens on the first server next time
-  }
+  keepPreview(mid, sid, { port, path });
 }
 
 type Phase =
@@ -75,23 +69,33 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
   const [manualModes, setManualModes] = useState<Record<string, PreviewMode>>({});
   const options = useMemo(() => previewOptions(servers, ports ?? []), [servers, ports]);
   const menu = useMenu();
+  const closeMenu = useRef(menu.close);
+  closeMenu.current = menu.close;
+  const portsRef = useRef(ports);
+  portsRef.current = ports;
   const scopeGen = useRef(0);
   const loadSeq = useRef(0);
+  const loadAbort = useRef<AbortController | null>(null);
 
   // `current` says whether the caller still wants the reply: one that comes back after the panel moved on changes nothing.
   const load = useCallback(async (current: () => boolean = () => true) => {
     const seq = ++loadSeq.current;
     const active = () => seq === loadSeq.current && current();
+    loadAbort.current?.abort();
+    const ac = new AbortController();
+    loadAbort.current = ac;
     try {
-      const res = await api<PreviewServers>(`/machines/${enc(mid)}/preview/servers?cwd=${enc(cwd)}`);
+      const res = await api<PreviewServers>(`/machines/${enc(mid)}/preview/servers?cwd=${enc(cwd)}`, { signal: ac.signal });
       if (!active()) return null;
       setServers(res);
       return res;
     } catch (e) {
-      if (!active()) return null;
+      if (!active() || isAbort(e)) return null;
       if (e instanceof ApiError && e.code === "node_outdated") setPhase({ kind: "old" });
       else setPhase({ kind: "failed", error: errorText(e) });
       return null;
+    } finally {
+      if (loadAbort.current === ac) loadAbort.current = null;
     }
   }, [mid, cwd]);
 
@@ -110,22 +114,38 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
     setPhase({ kind: "loading" });
     setConfirm(null);
     setStarting(false);
+    setOther(false);
+    closeMenu.current();
     void load(() => !gone).then((res) => {
       if (gone || !res) return;
-      const opts = previewOptions(res, ports ?? []);
+      const opts = previewOptions(res, portsRef.current ?? []);
+      // a server kept from before that no longer runs gives way to the first one that does (#25359); one a link asks
+      // for is tried even when the list does not have it
       const want = port ? { port, path: path ?? "/" } : remembered(mid, sid);
-      const pick = want ? opts.find((o) => o.port === want.port) : opts.find((o) => o.listening);
-      if (want && (pick?.listening ?? true)) show({ port: want.port, path: want.path, name: pick?.name ?? `:${want.port}` });
-      else if (pick?.listening) show({ port: pick.port, path: pick.path, name: pick.name });
+      const pick = want ? opts.find((o) => o.port === want.port) : undefined;
+      const first = opts.find((o) => o.listening);
+      if (want && (pick?.listening ?? Boolean(port))) show({ port: want.port, path: want.path, name: pick?.name ?? `:${want.port}` });
+      else if (first && !(port && pick)) show({ port: first.port, path: first.path, name: first.name });
       else setPhase({ kind: "choose" });
     });
     return () => {
       gone = true;
       scopeGen.current++;
       loadSeq.current++;
+      loadAbort.current?.abort();
+      loadAbort.current = null;
     };
     // the session's ports change as it runs: only the first look picks
   }, [load, mid, sid, port, path, show]);
+
+  // If session.ports already reports the started server's port, open it immediately instead of waiting for the next poll.
+  useEffect(() => {
+    if (phase.kind !== "starting") return;
+    const o = phase.option;
+    if ((ports ?? []).some((p) => p.port === o.port)) {
+      show({ port: o.port, path: o.path, name: o.name });
+    }
+  }, [phase, ports, show]);
 
   // waiting for a started server: its port, every 1.5 s, for 90 s. One read at a time and none while the tab is hidden;
   // a reply that comes back after Cancel (or any other phase) is dropped, so it can't open the page or fail the panel.
@@ -141,7 +161,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
       reading = false;
       // no reply: load already moved the panel to failed or old
       if (stopped || !res) return;
-      const now = previewOptions(res, ports ?? []).find((x) => x.port === o.port);
+      const now = previewOptions(res, portsRef.current ?? []).find((x) => x.port === o.port);
       if (now?.listening) show({ port: o.port, path: o.path, name: o.name });
       else if (Date.now() - phase.since > 90_000) {
         toast(t("preview.start_slow", { name: o.name, port: o.port }), "error");
@@ -151,8 +171,9 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
     return () => {
       stopped = true;
       clearInterval(timer);
+      if (reading) loadAbort.current?.abort();
     };
-  }, [phase, load, ports, show]);
+  }, [phase, load, show]);
 
   const start = async (o: PreviewOption) => {
     if (!startable || !session) return;
@@ -185,8 +206,15 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
       radio: true,
       onSelect: () => (o.listening ? show({ port: o.port, path: o.path, name: o.name }) : o.command ? setConfirm(o) : undefined),
     })),
+    // ui-placement-ok: opens custom localhost port dialog from servers menu
     { key: "other", label: t("preview.other_port"), icon: "plus", divider: options.length > 0, onSelect: () => setOther(true) },
   ];
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const previewPortVis = useMemo(
+    () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular").previewPort,
+    [publicPlacements, narrow],
+  );
   const live = phase.kind === "live" ? phase : null;
   const livePortKey = live ? previewPortKey(mid, live.port) : "";
   const liveMode: PreviewMode = live
@@ -228,20 +256,32 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
         subtitle={subtitle}
         onClose={onClose}
         actions={
-          (options.length > 0 || live) && (
-            <button
-              type="button"
-              onClick={menu.open}
-              aria-haspopup="menu"
-              className="flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-[12px] font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-            >
-              {t("preview.servers")}
-              <Icon name="chevron" size={12} />
-            </button>
+          (options.length > 0 || live) && previewPortVis !== "hidden" && (
+            previewPortVis === "more" ? (
+              <span data-ui-placement={FILE_PREVIEW_PORT} className="inline-flex shrink-0 items-center">
+                {/* ui-placement-ok: projected core/files.preview-port overflow trigger */}
+                <IconButton icon="more" label={t("preview.servers")} onClick={menu.open} active={Boolean(menu.anchor)} />
+              </span>
+            ) : (
+              // ui-placement-ok: projected core/files.preview-port switcher
+              <button
+                type="button"
+                data-ui-placement={FILE_PREVIEW_PORT}
+                onClick={menu.open}
+                aria-haspopup="menu"
+                className="flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-label font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+              >
+                {t("preview.servers")}
+                <Icon name="chevron" size={12} />
+              </button>
+            )
           )
         }
       />
-      {menu.anchor && <Menu items={items} anchor={menu.anchor} onClose={menu.close} align="right" width={260} header={t("preview.servers_header")} />}
+      {menu.anchor && (
+        // ui-placement-ok: port selection dropdown menu for core/files.preview-port
+        <Menu items={items} anchor={menu.anchor} onClose={menu.close} align="right" width={260} header={t("preview.servers_header")} />
+      )}
       {live ? (
         <PreviewView
           key={`${mid}:${sid}:${live.port}`}
@@ -268,7 +308,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
           }}
         />
       ) : phase.kind === "loading" ? (
-        <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-ink-3">
+        <div className="flex flex-1 items-center justify-center gap-2 text-tree-row text-ink-3">
           <Spinner />
           {t("preview.loading")}
         </div>
@@ -280,10 +320,12 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
           title={t("preview.load_failed")}
           detail={phase.error}
           action={
+            // ui-placement-ok: retries loading preview server list
             <Button
               icon="retry"
               onClick={() => {
                 const gen = scopeGen.current;
+                setPhase({ kind: "loading" });
                 void load(() => scopeGen.current === gen).then((r) => r && scopeGen.current === gen && setPhase({ kind: "choose" }));
               }}
             >
@@ -300,10 +342,12 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
             <div className="flex items-center gap-2">
               <Spinner />
               {phase.terminal && (
+                // ui-placement-ok: opens terminal showing starting dev server
                 <Button tone="quiet" icon="terminal" onClick={() => navigate({ name: "terminal", mid, id: phase.terminal })}>
                   {t("preview.show_terminal")}
                 </Button>
               )}
+              {/* ui-placement-ok: cancels waiting for dev server startup */}
               <Button tone="quiet" onClick={() => setPhase({ kind: "choose" })}>
                 {t("preview.cancel")}
               </Button>
@@ -319,9 +363,11 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
         title={confirm ? t("preview.start_title", { name: confirm.name }) : ""}
         footer={
           <>
+            {/* ui-placement-ok: dialog cancel action */}
             <Button tone="quiet" onClick={() => setConfirm(null)}>
               {t("preview.cancel")}
             </Button>
+            {/* ui-placement-ok: dialog confirm dev server start */}
             <Button tone="accent" icon="play" busy={starting} onClick={() => confirm && void start(confirm)}>
               {t("preview.start")}
             </Button>
@@ -329,12 +375,12 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
         }
       >
         {confirm && (
-          <div className="flex flex-col gap-3 text-[13px] leading-relaxed text-ink-2">
+          <div className="flex flex-col gap-3 text-meta leading-relaxed text-ink-2">
             <p>{t("preview.start_explain", { machine: machineName })}</p>
-            <pre className="overflow-x-auto rounded-[8px] bg-inset px-3 py-2 font-mono text-[12px] whitespace-pre-wrap text-ink shadow-hairline [overflow-wrap:anywhere]" data-preview-command>
+            <pre className="overflow-x-auto rounded-[8px] bg-inset px-3 py-2 font-mono text-label whitespace-pre-wrap text-ink shadow-hairline [overflow-wrap:anywhere]" data-preview-command>
               {commandLine(confirm)}
             </pre>
-            {confirm.cwd && <p className="text-[12px] text-ink-3">{t("preview.start_in", { cwd: confirm.cwd })}</p>}
+            {confirm.cwd && <p className="text-label text-ink-3">{t("preview.start_in", { cwd: confirm.cwd })}</p>}
           </div>
         )}
       </Dialog>
@@ -368,14 +414,16 @@ function Choose({ servers, options, canStart, onShow, onStart, onOther }: {
           action={
             <div className="flex flex-col items-center gap-3">
               {!servers?.error && (
-                <pre className="max-w-80 rounded-[8px] bg-inset px-3 py-2 text-left font-mono text-[11.5px] leading-[1.5] text-ink-2 shadow-hairline">{LAUNCH_EXAMPLE}</pre>
+                <pre className="max-w-80 rounded-[8px] bg-inset px-3 py-2 text-left font-mono text-submeta leading-[1.5] text-ink-2 shadow-hairline">{LAUNCH_EXAMPLE}</pre>
               )}
               <div className="flex items-center gap-2">
                 {!servers?.error && (
+                  // ui-placement-ok: copies launch.json setup example in empty state
                   <Button icon="copy" onClick={() => void navigator.clipboard?.writeText(LAUNCH_EXAMPLE).then(() => toast(t("preview.copied_example"), "ok"))}>
                     {t("preview.copy_example")}
                   </Button>
                 )}
+                {/* ui-placement-ok: opens manual port entry from empty state */}
                 <Button tone="quiet" onClick={onOther}>
                   {t("preview.other_port")}
                 </Button>
@@ -389,22 +437,24 @@ function Choose({ servers, options, canStart, onShow, onStart, onOther }: {
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pt-3 pb-6" style={{ animation: "fade-in 160ms ease-out both" }}>
-      <div className="px-1 pb-2 text-[12px] font-medium text-ink-3">{t("preview.choose")}</div>
+      <div className="px-1 pb-2 text-label font-medium text-ink-3">{t("preview.choose")}</div>
       <div className="flex flex-col overflow-hidden rounded-[12px] bg-surface shadow-hairline">
         {options.map((o, i) => (
           <div key={o.key} className={cx("flex min-w-0 items-center gap-3 px-3 py-2.5", i > 0 && "border-t border-line")} data-preview-server={o.name}>
             <span className={cx("size-2 shrink-0 rounded-full", o.listening ? "bg-green" : "bg-ink-3/40")} aria-hidden />
             <div className="min-w-0 flex-1">
-              <div className="truncate text-[13px] font-medium text-ink">
+              <div className="truncate text-meta font-medium text-ink">
                 {o.name} <span className="font-normal text-ink-3">:{o.port}</span>
               </div>
-              <div className="truncate font-mono text-[11.5px] text-ink-3">
+              <div className="truncate font-mono text-submeta text-ink-3">
                 {o.listening ? o.title || t("preview.running") : o.command ? commandLine(o) : t("preview.not_running")}
               </div>
             </div>
             {o.listening ? (
+              // ui-placement-ok: opens running dev server row
               <Button onClick={() => onShow(o)}>{t("preview.open")}</Button>
             ) : o.command && canStart ? (
+              // ui-placement-ok: starts stopped dev server row
               <Button icon="play" onClick={() => onStart(o)}>
                 {t("preview.start_short")}
               </Button>
@@ -412,7 +462,8 @@ function Choose({ servers, options, canStart, onShow, onStart, onOther }: {
           </div>
         ))}
       </div>
-      <button type="button" onClick={onOther} className="mt-2 self-start rounded-[8px] px-2 py-1.5 text-[12.5px] font-medium whitespace-nowrap text-accent-ink transition-colors hover:bg-hover">
+      {/* ui-placement-ok: opens manual port entry from chooser list */}
+      <button type="button" onClick={onOther} className="mt-2 self-start rounded-[8px] px-2 py-1.5 text-tree-row font-medium whitespace-nowrap text-accent-ink transition-colors hover:bg-hover">
         {t("preview.other_port")}
       </button>
       <Problems problems={problems} className="" />
@@ -423,7 +474,7 @@ function Choose({ servers, options, canStart, onShow, onStart, onOther }: {
 function Problems({ problems, className = "mx-4" }: { problems: ReturnType<typeof previewProblems>; className?: string }) {
   if (!problems.length) return null;
   return (
-    <div className={cx(className, "mt-3 flex flex-col gap-1 rounded-[10px] bg-inset px-3 py-2 text-[12px] text-ink-3 shadow-hairline")} data-preview-problems>
+    <div className={cx(className, "mt-3 flex flex-col gap-1 rounded-[10px] bg-inset px-3 py-2 text-label text-ink-3 shadow-hairline")} data-preview-problems>
       <div className="font-medium text-ink-2">{t("preview.problems")}</div>
       {problems.map((p, i) => (
         <div key={i} className="truncate">
@@ -453,16 +504,18 @@ function OtherPort({ open, onClose, onOpen }: { open: boolean; onClose: () => vo
       width={360}
       footer={
         <>
+          {/* ui-placement-ok: dialog cancel action */}
           <Button tone="quiet" onClick={onClose}>
             {t("preview.cancel")}
           </Button>
+          {/* ui-placement-ok: dialog open port confirmation */}
           <Button tone="accent" disabled={!ok} onClick={submit}>
             {t("preview.open")}
           </Button>
         </>
       }
     >
-      <label className="flex items-center gap-2 text-[13px] text-ink-2">
+      <label className="flex items-center gap-2 text-meta text-ink-2">
         <span className="font-mono text-ink-3">localhost:</span>
         <input
           autoFocus
@@ -472,7 +525,7 @@ function OtherPort({ open, onClose, onOpen }: { open: boolean; onClose: () => vo
           onKeyDown={(e) => e.key === "Enter" && submit()}
           aria-label={t("preview.other_label")}
           placeholder="3000"
-          className="h-9 w-28 rounded-[8px] bg-field px-2.5 font-mono text-[13px] text-ink outline-none placeholder:text-ink-3 focus:shadow-[0_0_0_1.5px_var(--accent)]"
+          className="h-9 w-28 rounded-[8px] bg-field px-2.5 font-mono text-meta text-ink outline-none placeholder:text-ink-3 focus:shadow-[0_0_0_1.5px_var(--accent)]"
         />
       </label>
     </Dialog>
@@ -524,7 +577,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const [page, setPage] = useState({ url: "", title: "", loading: true, back: false, forward: false });
   const [address, setAddress] = useState(path);
   const [editing, setEditing] = useState(false);
-  const [phone, setPhone] = useState(false);
+  const [phone, setPhone] = useState(() => keptPreview(mid, sid)?.phone === true);
   const [picking, setPicking] = useState(false);
   const [picked, setPicked] = useState<PickedElement | null>(null);
   const [bar, setBar] = useState<Bar | null>(() => (initialNotice ? { kind: "mode_notice", code: initialNotice } : null));
@@ -647,16 +700,18 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       return;
     }
     let gone = false;
+    const ac = new AbortController();
     setGrant(null);
     setIframeSrc(null);
     setIframeLoaded(false);
     const openDirect = async () => {
-      await api(`/machines/${enc(mid)}/ports/${port}/open`, { method: "POST" }).catch(() => undefined);
+      await api(`/machines/${enc(mid)}/ports/${port}/open`, { method: "POST", signal: ac.signal }).catch(() => undefined);
       if (gone) return;
       try {
         const raw = await api<unknown>(`/machines/${enc(mid)}/preview/grant`, {
           method: "POST",
           json: { port, path: at.current || "/" },
+          signal: ac.signal,
         });
         if (gone) return;
         const parsed = parsePreviewGrant(raw);
@@ -668,14 +723,15 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         setIframeSrc(parsed.url);
         setIframeKey((k) => k + 1);
         setLoadGen((n) => n + 1);
-      } catch {
-        if (gone) return;
+      } catch (e) {
+        if (gone || isAbort(e)) return;
         triggerFallback();
       }
     };
     void openDirect();
     return () => {
       gone = true;
+      ac.abort();
     };
   }, [direct, mid, port, grantSeq, triggerFallback]);
 
@@ -732,7 +788,19 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         }
       }
       if (gone) return;
-      const s = new WebSocket(previewSocketURL(location, mid, port, at.current, sizeNow.current!));
+      let wsURL = "";
+      try {
+        wsURL = await signSocketURL(previewSocketURL(location, mid, port, at.current, sizeNow.current!));
+      } catch (e) {
+        if (gone) return;
+        setConn({ kind: "error", code: "unreachable", error: errorText(e) });
+        return;
+      }
+      if (gone || !wsURL) {
+        if (!gone) setConn({ kind: "error", code: "unreachable", error: t("preview.open_failed") });
+        return;
+      }
+      const s = new WebSocket(wsURL);
       s.binaryType = "arraybuffer";
       sock.current = s;
       lastDrawnSeq.current = 0;
@@ -1203,10 +1271,13 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       <div className="flex h-11 shrink-0 items-center gap-1 border-b border-line px-2">
         {!direct && (
           <>
+            {/* ui-placement-ok: browser history back navigation */}
             <IconButton icon="arrowLeft" label={t("preview.back")} onClick={() => { dismissSelect(true, false); send({ t: "back" }); }} disabled={!page.back || conn.kind !== "open"} />
+            {/* ui-placement-ok: browser history forward navigation */}
             <IconButton icon="arrowRight" label={t("preview.forward")} onClick={() => { dismissSelect(true, false); send({ t: "forward" }); }} disabled={!page.forward || conn.kind !== "open"} />
           </>
         )}
+        {/* ui-placement-ok: reloads embedded dev preview page */}
         <IconButton
           icon="retry"
           label={t("preview.reload")}
@@ -1248,18 +1319,24 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             }}
             aria-label={t("preview.address")}
             spellCheck={false}
-            className="h-8 w-full min-w-0 rounded-[8px] bg-field px-2.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-3 focus:shadow-[0_0_0_1.5px_var(--accent)]"
+            className="h-8 w-full min-w-0 rounded-[8px] bg-field px-2.5 font-mono text-label text-ink outline-none placeholder:text-ink-3 focus:shadow-[0_0_0_1.5px_var(--accent)]"
             data-preview-address
           />
         </form>
         {(direct ? !iframeLoaded : page.loading && conn.kind === "open") && <Spinner />}
-        <IconButton icon={phone ? "phone" : "monitor"} label={phone ? t("preview.size_phone") : t("preview.size_desktop")} active={phone} onClick={() => { dismissSelect(true, false); setPhone((p) => !p); }} />
+        {/* ui-placement-ok: switches desktop vs phone viewport simulation */}
+        <IconButton icon={phone ? "phone" : "monitor"} label={phone ? t("preview.size_phone") : t("preview.size_desktop")} active={phone} onClick={() => { dismissSelect(true, false); setPhone(!phone); keepPreview(mid, sid, { port, phone: !phone }); }} />
+        {/* ui-placement-ok: toggles element picker for preview comments */}
         <IconButton icon="target" label={t("preview.pick")} active={!direct && picking} onClick={() => togglePick(!picking)} disabled={!direct && (conn.kind !== "open" || (temporaryAction !== null && !picking))} />
+        {/* ui-placement-ok: opens preview screenshot capture menu */}
         <IconButton icon="image" label={t("preview.screenshot")} onClick={shotMenu.open} disabled={temporaryAction !== null || (!direct && conn.kind !== "open")} />
         {shotMenu.anchor && (
+          // ui-placement-ok: screenshot capture menu
           <Menu
             items={[
+              // ui-placement-ok: captures visible viewport screenshot
               { key: "view", label: t("preview.shot_view"), icon: "image", onSelect: () => shoot(false) },
+              // ui-placement-ok: captures full page screenshot
               { key: "full", label: t("preview.shot_full"), icon: "expand", onSelect: () => shoot(true) },
             ]}
             anchor={shotMenu.anchor}
@@ -1270,12 +1347,15 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         )}
         {canDirect && (
           <>
+            {/* ui-placement-ok: opens preview transport mode menu */}
             <IconButton icon="more" label={t("preview.more")} onClick={moreMenu.open} />
             {moreMenu.anchor && (
+              // ui-placement-ok: preview transport mode menu
               <Menu
                 items={[
                   direct
-                    ? {
+                    ? // ui-placement-ok: switches preview transport to stream mode
+                      {
                         key: "mode_stream",
                         label: t("preview.mode_stream"),
                         icon: "monitor",
@@ -1285,7 +1365,8 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
                           onSelectMode("stream");
                         },
                       }
-                    : {
+                    : // ui-placement-ok: switches preview transport to direct iframe mode
+                      {
                         key: "mode_direct",
                         label: t("preview.mode_direct"),
                         icon: "web",
@@ -1319,9 +1400,10 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         />
       )}
       {!direct && picking && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-line bg-accent/[0.08] px-3 py-1.5 text-[12px] text-ink-2" data-preview-picking>
+        <div className="flex shrink-0 items-center gap-2 border-b border-line bg-accent/[0.08] px-3 py-1.5 text-label text-ink-2" data-preview-picking>
           <Icon name="target" size={13} className="shrink-0 text-accent-ink" />
           <span className="min-w-0 flex-1 truncate">{t("preview.picking")}</span>
+          {/* ui-placement-ok: exits active element picker mode */}
           <button type="button" onClick={() => togglePick(false)} className="shrink-0 rounded-[6px] px-1.5 py-0.5 font-medium whitespace-nowrap text-accent-ink hover:bg-hover">
             {t("preview.cancel")}
           </button>
@@ -1446,13 +1528,13 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
               }}
             />
             {!drawn && !stopped && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-[12.5px] text-ink-3">
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-tree-row text-ink-3">
                 <Spinner />
                 {t("preview.connecting", { machine: machineName })}
               </div>
             )}
             {lost && (
-              <div className="absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full bg-surface px-3 py-1.5 text-[12px] text-ink-2 shadow-overlay" data-preview-lost>
+              <div className="absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full bg-surface px-3 py-1.5 text-label text-ink-2 shadow-overlay" data-preview-lost>
                 <Spinner />
                 {t("preview.reconnecting")}
               </div>
@@ -1480,8 +1562,9 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         />
       )}
       {picked && !key && (
-        <div className="flex shrink-0 items-center gap-2 border-t border-line px-3 py-2 text-[12px] text-ink-3">
+        <div className="flex shrink-0 items-center gap-2 border-t border-line px-3 py-2 text-label text-ink-3">
           <span className="min-w-0 flex-1 truncate">{t("preview.no_box")}</span>
+          {/* ui-placement-ok: closes picked-element banner */}
           <Button tone="quiet" onClick={closeComment}>
             {t("preview.cancel")}
           </Button>
@@ -1493,11 +1576,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
 
 /** Why the page is not shown any more, and what to do. */
 function Stopped({ conn, port, machineName, onRetry, onGone }: { conn: Conn; port: number; machineName: string; onRetry: () => void; onGone: () => void }) {
-  if (conn.kind === "closed") return <Empty icon="web" title={t("preview.closed")} action={<Button icon="retry" onClick={onRetry}>{t("preview.reopen")}</Button>} />;
+  if (conn.kind === "closed") return <Empty icon="web" title={t("preview.closed")} action={
+    // ui-placement-ok: reopens closed preview stream
+    <Button icon="retry" onClick={onRetry}>{t("preview.reopen")}</Button>
+  } />;
   if (conn.kind !== "error") return null;
   switch (conn.code) {
     case "no_browser":
-      return <Empty icon="web" title={t("preview.no_browser_title", { machine: machineName })} detail={<Words>{t("preview.no_browser_detail")}</Words>} action={<Button icon="retry" onClick={onRetry}>{t("preview.retry")}</Button>} />;
+      return <Empty icon="web" title={t("preview.no_browser_title", { machine: machineName })} detail={<Words>{t("preview.no_browser_detail")}</Words>} action={
+        // ui-placement-ok: retries preview after browser error
+        <Button icon="retry" onClick={onRetry}>{t("preview.retry")}</Button>
+      } />;
     case "port_gone":
       return (
         <Empty
@@ -1506,25 +1595,33 @@ function Stopped({ conn, port, machineName, onRetry, onGone }: { conn: Conn; por
           detail={<Words>{t("preview.port_gone_detail")}</Words>}
           action={
             <div className="flex gap-2">
+              {/* ui-placement-ok: retries missing port connection */}
               <Button icon="retry" onClick={onRetry}>{t("preview.retry")}</Button>
+              {/* ui-placement-ok: returns to server list after port closed */}
               <Button tone="quiet" onClick={onGone}>{t("preview.servers")}</Button>
             </div>
           }
         />
       );
     case "offline":
-      return <Empty icon="machine" title={t("preview.offline", { machine: machineName })} action={<Button icon="retry" onClick={onRetry}>{t("preview.retry")}</Button>} />;
+      return <Empty icon="machine" title={t("preview.offline", { machine: machineName })} action={
+        // ui-placement-ok: retries offline preview connection
+        <Button icon="retry" onClick={onRetry}>{t("preview.retry")}</Button>
+      } />;
     case "node_outdated":
       return <Empty icon="info" title={t("preview.old_title")} detail={<Words>{t("preview.old_detail", { machine: machineName })}</Words>} />;
     default:
-      return <Empty icon="info" title={t("preview.open_failed")} detail={conn.error} action={<Button icon="retry" onClick={onRetry}>{t("preview.retry")}</Button>} />;
+      return <Empty icon="info" title={t("preview.open_failed")} detail={conn.error} action={
+        // ui-placement-ok: retries failed preview connection
+        <Button icon="retry" onClick={onRetry}>{t("preview.retry")}</Button>
+      } />;
   }
 }
 
 /** A line over the page: a link it wanted to open elsewhere, a load that failed, a dialog it is waiting on. */
 function PreviewBar({ bar, onClose, send }: { bar: Bar; onClose: () => void; send: (m: Record<string, unknown>) => void }) {
   const [answer, setAnswer] = useState(bar.kind === "dialog" ? (bar.dialog.default ?? "") : "");
-  const row = "flex shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-2 text-[12.5px] text-ink-2";
+  const row = "flex shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-2 text-tree-row text-ink-2";
   if (bar.kind === "external") {
     const url = safeExternal(bar.url);
     return (
@@ -1538,6 +1635,7 @@ function PreviewBar({ bar, onClose, send }: { bar: Bar; onClose: () => void; sen
             {t("preview.open_tab")}
           </a>
         )}
+        {/* ui-placement-ok: dismisses external link notice bar */}
         <IconButton icon="x" label={t("preview.dismiss")} size={24} iconSize={13} onClick={onClose} />
       </div>
     );
@@ -1568,14 +1666,16 @@ function PreviewBar({ bar, onClose, send }: { bar: Bar; onClose: () => void; sen
                 answerIt(false);
               }
             }}
-            className="h-7 min-w-0 flex-1 rounded-[6px] bg-field px-2 text-[12.5px] text-ink outline-none"
+            className="h-7 min-w-0 flex-1 rounded-[6px] bg-field px-2 text-tree-row text-ink outline-none"
           />
         )}
         {d.kind !== "alert" && (
+          // ui-placement-ok: dismisses remote browser dialog
           <Button tone="quiet" onClick={() => answerIt(false)}>
             {t("preview.cancel")}
           </Button>
         )}
+        {/* ui-placement-ok: accepts remote browser dialog */}
         <Button tone="accent" onClick={() => answerIt(true)}>
           {t("preview.ok")}
         </Button>
@@ -1592,8 +1692,10 @@ function PreviewBar({ bar, onClose, send }: { bar: Bar; onClose: () => void; sen
           {text}
         </span>
         {fallback
-          ? <IconButton icon="x" label={t("preview.dismiss")} size={24} iconSize={13} onClick={onClose} />
-          : <Button tone="secondary" className="touch-hit" onClick={onClose}>{t("preview.return_direct")}</Button>}
+          ? // ui-placement-ok: dismisses fallback transport notice
+            <IconButton icon="x" label={t("preview.dismiss")} size={24} iconSize={13} onClick={onClose} />
+          : // ui-placement-ok: returns from temporary stream action to direct preview
+            <Button tone="secondary" className="touch-hit" onClick={onClose}>{t("preview.return_direct")}</Button>}
       </div>
     );
   }
@@ -1605,10 +1707,12 @@ function PreviewBar({ bar, onClose, send }: { bar: Bar; onClose: () => void; sen
         {text}
       </span>
       {bar.kind !== "notice" && (
+        // ui-placement-ok: reloads crashed or failed preview tab
         <button type="button" onClick={() => send({ t: "reload" })} className="shrink-0 rounded-[6px] px-1.5 py-0.5 font-medium whitespace-nowrap text-accent-ink hover:bg-hover">
           {t("preview.reload")}
         </button>
       )}
+      {/* ui-placement-ok: dismisses preview error banner */}
       <IconButton icon="x" label={t("preview.dismiss")} size={24} iconSize={13} onClick={onClose} />
     </div>
   );

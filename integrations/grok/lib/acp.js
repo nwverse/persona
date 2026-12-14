@@ -4,10 +4,11 @@ import { createInterface } from 'node:readline'
 
 // Grok uses ACP over newline-delimited JSON. Requests from a former process must never be answered on its successor.
 export class GrokAcp extends EventEmitter {
-  constructor({ bin = 'grok', args = ['agent', '--no-leader', 'stdio'], env = process.env, log = () => {}, request } = {}) {
+  constructor({ bin = 'grok', args = ['agent', '--no-leader', 'stdio'], env = process.env, log = () => {}, request, killGraceMs = 3000 } = {}) {
     super()
-    Object.assign(this, { bin, args, env, log, request })
+    Object.assign(this, { bin, args, env, log, request, killGraceMs })
     this.pending = new Map()
+    this.retiring = new Map()
     this.nextId = 0
     this.generation = 0
   }
@@ -37,9 +38,12 @@ export class GrokAcp extends EventEmitter {
       }
     })
     // stderr can contain provider credentials or user content. Keep it drained; failures name the protocol operation.
+    child.stderr.on('error', (error) => this.log(`Grok stderr error: ${error?.message ?? error}`))
     child.stderr.resume()
+    child.stdout.on('error', (error) => { void this._retire(child, error) })
+    lines.on('error', (error) => { void this._retire(child, error) })
     child.on('error', (error) => this.lost(child, error))
-    child.stdin.on('error', (error) => { this.lost(child, error); child.kill('SIGTERM') })
+    child.stdin.on('error', (error) => { void this._retire(child, error) })
     child.on('exit', (code, signal) => this.lost(child, new Error(`Grok exited (${signal || code})`)))
     this.starting = this.raw('initialize', {
       protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'persona', version: '0.1.0' },
@@ -50,8 +54,43 @@ export class GrokAcp extends EventEmitter {
         throw new Error('This Grok version does not support the tool hooks required by Persona')
       }
       return value
-    }).catch((error) => { this.lost(child, error); child.kill('SIGTERM'); throw error })
+    }).catch((error) => { void this._retire(child, error); throw error })
     return this.starting
+  }
+
+  _retire(child, error) {
+    this.lost(child, error)
+    return this._terminate(child)
+  }
+
+  _terminate(child) {
+    if (!child || !child.pid || child.exitCode !== null || child.signalCode) return Promise.resolve()
+    const existing = this.retiring.get(child)
+    if (existing) return existing
+    let settled = false
+    const donePromise = new Promise((resolve) => {
+      let timer = null
+      const finish = () => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        child.off('exit', finish)
+        child.off('error', finish)
+        this.retiring.delete(child)
+        resolve()
+      }
+      child.once('exit', finish)
+      child.once('error', finish)
+      if (child.exitCode !== null || child.signalCode) { finish(); return }
+      timer = setTimeout(() => {
+        if (child.exitCode !== null || child.signalCode) { finish(); return }
+        try { if (!child.kill('SIGKILL')) finish() } catch { finish() }
+      }, this.killGraceMs)
+      timer.unref?.()
+      try { if (!child.kill('SIGTERM')) finish() } catch { finish() }
+    })
+    if (!settled) this.retiring.set(child, donePromise)
+    return donePromise
   }
 
   lost(child, error) {
@@ -89,13 +128,13 @@ export class GrokAcp extends EventEmitter {
       child.stdin.write(payload)
     } catch (error) {
       this.log(`Grok ACP answer write failed: ${error?.message ?? error}`)
-      this.lost(child, error)
-      try { child.kill('SIGTERM') } catch {}
+      void this._retire(child, error)
     }
   }
 
   raw(method, params, timeout = 30_000) {
-    if (!this._stdinWritable(this.child)) return Promise.reject(new Error('Grok is not connected'))
+    const child = this.child
+    if (!this._stdinWritable(child)) return Promise.reject(new Error('Grok is not connected'))
     const id = ++this.nextId
     let payload
     try {
@@ -111,10 +150,12 @@ export class GrokAcp extends EventEmitter {
       timer?.unref?.()
       this.pending.set(id, { resolve, reject, timer })
       try {
-        this.child.stdin.write(payload)
+        child.stdin.write(payload)
       } catch (error) {
         clearTimeout(timer)
         this.pending.delete(id)
+        this.log(`Grok ACP ${method} write failed: ${error?.message ?? error}`)
+        void this._retire(child, error)
         reject(error)
       }
     })
@@ -137,8 +178,7 @@ export class GrokAcp extends EventEmitter {
       return true
     } catch (error) {
       this.log(`Grok ACP notify write failed: ${error?.message ?? error}`)
-      this.lost(child, error)
-      try { child.kill('SIGTERM') } catch {}
+      void this._retire(child, error)
       return false
     }
   }
@@ -147,19 +187,10 @@ export class GrokAcp extends EventEmitter {
     this.stopped = true
     return this.stopping ??= (async () => {
       const child = this.child
-      if (!child) return
-      this.lost(child, new Error('Grok runtime stopped'))
-      if (!child.pid || child.exitCode !== null || child.signalCode) return
-      await new Promise((resolve) => {
-        const done = () => { clearTimeout(timer); resolve() }
-        const timer = setTimeout(() => {
-          if (child.exitCode !== null || child.signalCode) { done(); return }
-          try { if (!child.kill('SIGKILL')) done() } catch { done() }
-        }, 3000)
-        timer.unref?.()
-        child.once('exit', done)
-        try { if (!child.kill('SIGTERM')) done() } catch { done() }
-      })
+      if (child) void this._retire(child, new Error('Grok runtime stopped'))
+      while (this.retiring.size > 0) {
+        await Promise.all([...this.retiring.values()])
+      }
     })()
   }
 }

@@ -29,8 +29,11 @@ import persona.core.designsystem.AppFeedback
 import persona.core.designsystem.Haptic
 import persona.core.designsystem.operationFeedback
 import persona.core.domain.ChatTaps
+import persona.core.domain.answer.OutboundSenderRules
 import persona.core.domain.answer.hasEditableText
 import persona.core.domain.answer.hasSenderOptions
+import persona.core.domain.answer.hasVoiceGateMetadata
+import persona.core.domain.answer.hasVoiceLintHardBlocks
 
 /** The page's own message-delivery and request-answer operations, sharing its existing state objects. */
 @Stable
@@ -125,7 +128,10 @@ internal class ChatInteractionController(
                     if (result.offersNext(resolution)) answeredHere.value++
                 }
                 val failure = if (result.withdraw) null else result.notice(resources, interaction, resolution)
-                if (failure != null && (interaction.isCommandInputPermission || interaction.hasSenderOptions || interaction.hasEditableText)) {
+                val voiceGateFailure = result.submission == InteractionSubmission.Refused &&
+                    OutboundSenderRules.isVoiceGateError(result.status, result.code, result.reason)
+                if (failure != null && (interaction.isCommandInputPermission || interaction.hasSenderOptions ||
+                        interaction.hasEditableText || interaction.hasVoiceLintHardBlocks || interaction.hasVoiceGateMetadata || voiceGateFailure)) {
                     commandInputErrors[interaction.id] = failure
                     notice.value = null
                 } else {
@@ -211,7 +217,7 @@ internal class ChatInteractionController(
         paneId: String?,
         conversationLauncher: String?,
         conversationModel: String?,
-        glassAgent: Boolean,
+        agentChat: Boolean,
         onFailed: () -> Unit = {},
         onCleared: (List<ChatLinkContext>) -> Unit,
         routeConflictAllowed: Boolean = false,
@@ -219,7 +225,7 @@ internal class ChatInteractionController(
         if (readOnly.value || !canSend.value) return false
         if (sending.value || submittedDraft.value != null) return false
         if (command == null && ((!hasContent && contexts.isEmpty()) || !ready)) return false
-        val applyingSwitch = command == null && switchesNext(switchSession, glassAgent)
+        val applyingSwitch = command == null && switchesNext(switchSession, agentChat)
         if (applyingSwitch && draft.attachments.isNotEmpty() &&
             switchSession?.let(persona.core.domain.models.AgentModelPanel::pendingEngine) != null) {
             notify(resources.getString(R.string.chat_engine_switch_text_only))
@@ -235,7 +241,7 @@ internal class ChatInteractionController(
                     routeAttachmentPrompt.value = null
                     store.setRoute(key.sessionId, null)
                     send(command, draft, contexts, hasContent, ready, wireText, paneId, conversationLauncher, conversationModel,
-                        glassAgent, onFailed, onCleared, routeConflictAllowed = true)
+                        agentChat, onFailed, onCleared, routeConflictAllowed = true)
                 }
                 return false
             }
@@ -259,7 +265,7 @@ internal class ChatInteractionController(
                 if (routed) {
                     onUserSendCancelled?.invoke(id)
                 } else {
-                    // The user's own message carries a launcher switch waiting on Glass.
+                    // The user's own message carries any waiting launcher or engine switch across every style.
                     if (applyingSwitch) {
                         sender.sendApplyingSwitch(key, wireText, id)
                         drawerSwitch.value = null

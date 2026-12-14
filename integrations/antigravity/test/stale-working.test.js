@@ -39,7 +39,7 @@ async function setupSession(t, {
   summarySteps,
   snapshotExtra = {},
   runtimeOpts = {},
-  triggerStale = 'cancel', // 'cancel' | 'inactive' | 'none'
+  triggerStale = 'cancel', // 'cancel' | 'released' | 'none'
 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'agy-stale-working-'))
   const config = join(home, 'config')
@@ -89,11 +89,9 @@ async function setupSession(t, {
     await until('held prompt reached fake agy', () => calls().some((c) => c.method === 'session/prompt'), SLOW)
     assert.equal((await node.peer.call('session.interrupt', { session_id: SESSION }))?.settled, true)
     await until('row settles out of working via withoutStaleWorking', () => runtime.idle() && row() && row().status !== 'working', SLOW)
-  } else if (triggerStale === 'inactive') {
-    // Prompt inactivity marks turn.inactive = true, which records staleWorkingAt while skipping runTurn's
-    // post-turn setImmediate(readNativeError), isolating prepareTranscript's own readNativeError path.
+  } else if (triggerStale === 'released') {
     await node.peer.call('session.send', { session_id: SESSION, text: 'Interrupt me' })
-    await until('stalled prompt settled via inactivity watchdog', () => runtime.idle() && row() && row().status !== 'working', SLOW)
+    await until('the foreground releases without a result', () => row()?.status === 'idle' && row().turn_error, SLOW)
   }
 
   return { node, runtime, home, config, policyRoot, db, setSummary, calls, row, stepCount }
@@ -105,19 +103,18 @@ test('prepareTranscript and readNativeError backfill unexported native errors un
     metadata: { createdAt: '2026-01-01T00:00:05Z' },
     errorMessage: { error: { userErrorMessage: 'Native provider error 503', errorCode: 503 } },
   }
-  // Use inactivity watchdog so runTurn's setImmediate(readNativeError) is skipped, proving prepareTranscript ->
-  // readNativeError itself honors withoutStaleWorking on session.items.
+  // Keep the native prompt open after the foreground release so only the requested transcript reads the error.
   const { node, calls } = await setupSession(t, {
     extraNativeSteps: [errorStep],
     summarySteps: 6,
-    triggerStale: 'inactive',
-    runtimeOpts: { promptInactivityMs: 250 },
+    triggerStale: 'released',
+    runtimeOpts: { foregroundLimitMs: 250 },
   })
 
   assert.equal(
     calls().filter((c) => c.method === 'GetCascadeTrajectorySteps').length,
     0,
-    'precondition: runTurn inactivity path must not have pre-fetched native errors',
+    'precondition: foreground release must not have pre-fetched native errors',
   )
   const page = await node.peer.call('session.items', { session_id: SESSION })
   assert.ok(
@@ -263,6 +260,39 @@ test('withoutStaleWorking masks stale CANCELING and BUSY summaries after cancel 
     await until(
       `new native step unmasks ${staleStatus}`,
       () => row()?.title === `Active ${staleStatus}` && row()?.status === 'working',
+      SLOW,
+    )
+  }
+})
+
+test('session.interrupt settles stale native-working summaries when no active turn exists and unmasks on newer steps', async (t) => {
+  for (const staleStatus of ['CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_CANCELING', 'CASCADE_RUN_STATUS_BUSY']) {
+    const { node, calls, setSummary, row, stepCount } = await setupSession(t, {
+      summaryStatus: staleStatus,
+      triggerStale: 'none',
+    })
+
+    await until(
+      `initial ${staleStatus} row reports working`,
+      () => row()?.status === 'working',
+      SLOW,
+    )
+
+    const res = await node.peer.call('session.interrupt', { session_id: SESSION })
+    assert.equal(res?.settled, true)
+    assert.equal(calls().some((c) => c.method === 'session/prompt'), false, 'must not spawn a prompt just to interrupt stale state')
+
+    await until(
+      `interrupt clears stale ${staleStatus} out of working`,
+      () => row() && row().status !== 'working',
+      SLOW,
+    )
+
+    setSummary(staleStatus, stepCount + 1)
+    await node.peer.call('session.rename', { session_id: SESSION, title: `Resumed ${staleStatus}` })
+    await until(
+      `new native step unmasks ${staleStatus} after idle interrupt`,
+      () => row()?.title === `Resumed ${staleStatus}` && row()?.status === 'working',
       SLOW,
     )
   }

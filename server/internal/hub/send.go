@@ -321,6 +321,9 @@ var reservedSendFields = []string{
 	"todo_creation_id",
 	"share_mode",
 	"share_delegation",
+	"relay_from", // who wrote a relayed message, which only a manager names (node/claudepeer.go peerVoice, #25790)
+	"relay_from_runtime",
+	"relay_from_session", // the conversation a held message's card tells when the owner declines it (#25941)
 }
 
 // stripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so
@@ -413,16 +416,21 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	if spokeKnown && (!terminal && m.isAssistant(spokeSession) || isText && strings.TrimSpace(text) != "") {
 		// The manager also observes owner messages to Agents before delivery, so a task's decision default can pause.
+		person := personSent(r.Context())
 		spoke := assistantwire.UserSpokeParams{
 			SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: sid},
 			At:         time.Now().UTC(),
+			Sender:     assistantwire.UserSpokeSenderOther,
+		}
+		if person && !terminal {
+			spoke.Sender = assistantwire.UserSpokeSenderPerson
 		}
 		// A person's own app supplies the text for every conversation, including a supervisor / direction
 		// conversation: its needs_user decision cards are answered there too, and this event reaches the manager
 		// before the message is persisted, so the text cannot be recovered from transcript history at this point.
 		// The text carries the send's client_msg_id, the same id its session.assistant_sent names: a choice that
 		// must not settle before delivery waits for it (#13041).
-		if isText && personSent(r.Context()) {
+		if isText && person {
 			spoke.Text = text
 			spoke.ClientMsgID = wireids.ClientMsgID(clientMsgID)
 			// Provenance (#15641) marks a send to an Agent only, never the assistant's own conversations, and says

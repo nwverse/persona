@@ -1290,13 +1290,23 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 		if _, err := s4.editTodo(ctx, todo4.ID, db.TodoEdit{Done: &doneTrue}); err != nil {
 			t.Fatalf("human editTodo close: %v", err)
 		}
-		waitFor(t, "human close cancels active auto_review", func() bool { return autoReviewOf(s4, todo4.ID).State == autoCancelled })
-		s4.supervise.mu.Lock()
-		for _, g := range s4.supervise.pending {
-			if g.Todo == todo4.ID && g.Kind == sigReport && g.Report == upReportDone {
-				t.Fatalf("cancelled auto-review left held done report pending: %+v", g)
+		var heldPending *superviseSignal
+		defer func() {
+			if heldPending != nil {
+				t.Logf("cancelled auto-review left held done report pending: %+v", *heldPending)
 			}
-		}
-		s4.supervise.mu.Unlock()
+		}()
+		waitFor(t, "human close to cancel auto-review and drop held done report", func() bool {
+			s4.supervise.mu.Lock()
+			heldPending = nil
+			for _, g := range s4.supervise.pending {
+				if g.Todo == todo4.ID && g.Kind == sigReport && g.Report == upReportDone {
+					heldPending = &g
+					break
+				}
+			}
+			s4.supervise.mu.Unlock()
+			return heldPending == nil && autoReviewOf(s4, todo4.ID).State == autoCancelled
+		})
 	})
 }

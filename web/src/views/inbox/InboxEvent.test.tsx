@@ -721,6 +721,25 @@ describe("收件箱事件：详情", () => {
     act(() => root.render(<EventBody item={{ ...assistant, source: "github" }} onSource={() => {}} />));
     expect(host.querySelectorAll('[data-chain-id="c1"] button')).toHaveLength(2);
   });
+  it("opens assistant report links on the source machine from the Inbox item", async () => {
+    const item: InboxItem = {
+      ...plain(reply), id: "assistant:report", source: "assistant", kind: "assistant_post",
+      summary: "Daily report", body: "[Daily report](/tmp/daily.html)", suggestion: undefined,
+      handling: undefined, agent: undefined, chain: undefined, connector: { thread: "m1/report-session" },
+    };
+    const reportHref = async (post: InboxItem) => {
+      await act(async () => root.render(<EventBody item={post} onSource={() => {}} />));
+      return host.querySelector("[data-event-text] a")?.getAttribute("href");
+    };
+    expect(await reportHref(item)).toBe("/machines/m1/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, handling: { owner: "manager", state: "looking", machine_id: "m2", session_id: "s2" } }))
+      .toBe("/machines/m2/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, agent: { machine_id: "m3", session_id: "s3", state: "idle" } }))
+      .toBe("/machines/m3/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, connector: undefined, chain: [
+      { id: "link", kind: "session", text: "Conversation", link: { type: "session", machine_id: "m4", session_id: "s4" } },
+    ] })).toBe("/machines/m4/html?path=%2Ftmp%2Fdaily.html");
+  });
   it("labels each kind's buttons", () => {
     act(() => root.render(<EventBody item={agentSuggestion} onSource={() => {}} />));
     expect(buttons()).toEqual(expect.arrayContaining(["驳回", "修改", "开始"]));
@@ -1049,5 +1068,77 @@ describe("收件箱事件：列表", () => {
     expect(titles).toEqual(["需要你", "知悉即可", "已折叠", "已处理"]);
     expect(host.querySelector("[data-event-mark]")).toBeNull();
     expect(host.querySelector(`[data-item="${reply.id}"]`)?.textContent).toContain("AI 分身草拟的回复");
+  });
+});
+
+describe("kind=agent suggestion metadata badges and edit overrides", () => {
+  it("shows new-agent, readonly, tier, and model badges and lets the user toggle readonly before confirming", async () => {
+    const suggestion = {
+      version: 5, kind: "agent" as const, text: "Inspect release dashboard metrics",
+      tier: "bulk", model: "claude-haiku-4-5", readonly: true,
+    };
+    const item = { ...plain(reply), now: "confirm_agent", suggestion };
+    replaceItem(item);
+    await act(async () => root.render(<EventBody item={item} onSource={() => {}} />));
+
+    expect(host.querySelector('[data-agent-mode="new"]')?.textContent).toContain("新开 Agent");
+    expect(host.querySelector("[data-agent-readonly]")?.textContent).toContain("只读");
+    expect(host.querySelector('[data-agent-tier="bulk"]')?.textContent).toContain("bulk");
+    expect(host.querySelector('[data-agent-model="claude-haiku-4-5"]')?.textContent).toContain("claude-haiku-4-5");
+    expect(buttons()).toContain("开始");
+
+    // Open Edit, toggle readonly off, edit prompt, and confirm.
+    const editBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "修改")!;
+    act(() => editBtn.click());
+    const toggle = host.querySelector<HTMLButtonElement>('[data-agent-controls] button[role="switch"]')!;
+    act(() => toggle.click());
+    expect(host.querySelector("[data-agent-readonly]")).toBeNull();
+
+    calls.list = [];
+    calls.suggestion = async () => ({ ...item, suggestion: undefined });
+    const confirmBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "开始")!;
+    await act(async () => confirmBtn.click());
+    expect(calls.list).toEqual([expect.objectContaining({
+      method: "POST",
+      json: expect.objectContaining({ version: 5, action: "confirm", readonly: false }),
+    })]);
+  });
+
+  it("shows continue-agent badge and lets the user confirm directly or switch to starting a new readonly Agent", async () => {
+    const suggestion = {
+      version: 8, kind: "agent" as const, text: "Add summary column to the table",
+      machine_id: "box", session_id: "ag-existing-1", target_title: "Weekly report",
+    };
+    const item = { ...plain(reply), now: "confirm_agent", suggestion };
+    replaceItem(item);
+    await act(async () => root.render(<EventBody item={item} onSource={() => {}} />));
+
+    expect(host.querySelector("[data-suggestion]")?.textContent).toContain("Weekly report");
+    expect(host.querySelector('[data-agent-mode="continue"]')?.textContent).toContain("继续原 Agent");
+    expect(host.querySelector("[data-agent-readonly]")).toBeNull();
+    expect(buttons()).toContain("继续");
+
+    // Open Edit -> toggle "改为新开 Agent" -> readonly switch appears -> confirm sends start_new=true & readonly=true.
+    const editBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "修改")!;
+    act(() => editBtn.click());
+    const switches1 = host.querySelectorAll<HTMLButtonElement>('[data-agent-controls] button[role="switch"]');
+    expect(switches1).toHaveLength(1);
+    act(() => switches1[0].click());
+    expect(host.querySelector('[data-agent-mode="new"]')).not.toBeNull();
+    expect(buttons()).toContain("开始");
+    const switches2 = host.querySelectorAll<HTMLButtonElement>('[data-agent-controls] button[role="switch"]');
+    expect(switches2).toHaveLength(2);
+    act(() => switches2[1].click());
+    expect(host.querySelector("[data-agent-readonly]")).not.toBeNull();
+
+    calls.list = [];
+    calls.suggestion = async () => ({ ...item, suggestion: undefined });
+    const confirmBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "开始")!;
+    await act(async () => confirmBtn.click());
+    expect(calls.list).toEqual([expect.objectContaining({
+      method: "POST",
+      json: expect.objectContaining({ version: 8, action: "confirm", start_new: true, readonly: true }),
+    })]);
+    expect(toast).toHaveBeenCalledWith("Agent 已启动", "ok");
   });
 });

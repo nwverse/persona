@@ -55,6 +55,7 @@ func TestShouldRenderOutboundCard(t *testing.T) {
 		{"plain text with bare url", "See https://example.com/status for details", false},
 		{"shell globs with single star", "Check foo*.go and bar*.go", false},
 		{"plain mention text", `<at user_id="ou_synthetic_1">Alice</at> please check`, false},
+		{"leading mentions with h1 and plain paragraph", `<at user_id="ou_synthetic_1">Alice</at> <at user_id="ou_synthetic_2">Bob</at> # AI News v2` + "\n\nSummary paragraph without other markdown.", true},
 		{"atx heading", "# Daily Summary\nAll green.", true},
 		{"fenced code block", "```go\nfmt.Println(1)\n```", true},
 		{"bullet list", "- Item A\n- Item B", true},
@@ -327,6 +328,133 @@ func TestRenderOutboundCardMentionsAndFooter(t *testing.T) {
 	}
 }
 
+func TestRenderOutboundCardLeadingInlineMentionsBeforeHeadingAndProse(t *testing.T) {
+	t.Run("leading mentions followed by h1 and inline prose mention", func(t *testing.T) {
+		md := strings.Join([]string{
+			`<at user_id="ou_1">Alice</at> <at user_id="ou_2">Bob</at> # Weekly Digest`,
+			"",
+			`Please ask <at user_id="ou_1">Alice</at> to review the release notes.`,
+		}, "\n")
+
+		msgType, content, err := marshalOutboundMessage("bot", md)
+		if err != nil {
+			t.Fatalf("marshalOutboundMessage(bot) err = %v", err)
+		}
+		if msgType != "interactive" {
+			t.Fatalf("msgType = %q, want interactive", msgType)
+		}
+
+		els := cardElements(t, decodeTestCard(t, content))
+		if len(els) != 4 {
+			t.Fatalf("len(elements) = %d, want 4: %#v", len(els), els)
+		}
+		if els[0]["tag"] != "markdown" || els[0]["text_size"] != "heading-2" || els[0]["content"] != "Weekly Digest" {
+			t.Fatalf("element[0] = %#v, want heading-2 Weekly Digest", els[0])
+		}
+		bodyText, _ := els[1]["content"].(string)
+		if bodyText != "Please ask @Alice to review the release notes." {
+			t.Fatalf("element[1] content = %q", bodyText)
+		}
+		if strings.Contains(bodyText, "#") || strings.Contains(bodyText, "@Bob") {
+			t.Fatalf("leading mention or raw # leaked into body: %q", bodyText)
+		}
+		if els[2]["tag"] != "hr" {
+			t.Fatalf("element[2] = %#v, want hr", els[2])
+		}
+		wantFooter := "<font color='grey'><at id=ou_1></at> <at id=ou_2></at></font>"
+		if els[3]["tag"] != "markdown" || els[3]["text_size"] != "notation" || els[3]["content"] != wantFooter {
+			t.Fatalf("footer = %#v, want content %q", els[3], wantFooter)
+		}
+
+		// --as user remains plain text with the original text untouched.
+		userType, userContent, err := marshalOutboundMessage("user", md)
+		if err != nil {
+			t.Fatalf("marshalOutboundMessage(user) err = %v", err)
+		}
+		var userPayload struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal([]byte(userContent), &userPayload); err != nil {
+			t.Fatalf("invalid user text JSON: %v", err)
+		}
+		if userType != "text" || userPayload.Text != md {
+			t.Fatalf("user identity send changed: (%q, %q)", userType, userPayload.Text)
+		}
+	})
+
+	t.Run("leading mentions with punctuation and plain prose or list", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			in       string
+			wantHead string
+			wantBody string
+			wantFoot string
+		}{
+			{
+				name:     "leading mentions with colon before h2 and plain paragraph",
+				in:       `<at user_id="ou_1">Alice</at>, <at user_id="ou_2">Bob</at>: ## Daily Update` + "\n\nAll checks passed.",
+				wantHead: "Daily Update",
+				wantBody: "All checks passed.",
+				wantFoot: "<font color='grey'><at id=ou_1></at> <at id=ou_2></at></font>",
+			},
+			{
+				name:     "leading mention with cjk colon before h1",
+				in:       "\n\n  <at user_id=\"ou_1\">Alice</at>：# Release Notes\n\nPlain summary.", // i18n-ignore: CJK punctuation fixture
+				wantHead: "Release Notes",
+				wantBody: "Plain summary.",
+				wantFoot: "<font color='grey'><at id=ou_1></at></font>",
+			},
+			{
+				name:     "leading mention before prose with inline mention and list",
+				in:       `<at user_id="ou_1">Alice</at> Please ask <at user_id="ou_2">Bob</at> to check:` + "\n- **Item:** ready",
+				wantBody: "Please ask @Bob to check:\n- **Item:** ready",
+				wantFoot: "<font color='grey'><at id=ou_1></at> <at id=ou_2></at></font>",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				msgType, raw, err := marshalOutboundMessage("bot", tc.in)
+				if err != nil {
+					t.Fatalf("marshalOutboundMessage err = %v", err)
+				}
+				if msgType != "interactive" {
+					t.Fatalf("msgType = %q, want interactive (%s)", msgType, raw)
+				}
+				els := cardElements(t, decodeTestCard(t, raw))
+				idx := 0
+				if tc.wantHead != "" {
+					if els[0]["text_size"] != "heading-2" || els[0]["content"] != tc.wantHead {
+						t.Fatalf("element[0] = %#v, want heading-2 %q", els[0], tc.wantHead)
+					}
+					idx = 1
+				}
+				if els[idx]["content"] != tc.wantBody {
+					t.Fatalf("body element = %#v, want %q", els[idx], tc.wantBody)
+				}
+				if els[idx+1]["tag"] != "hr" || els[idx+2]["content"] != tc.wantFoot {
+					t.Fatalf("footer elements = %#v, want %q", els[idx+1:], tc.wantFoot)
+				}
+			})
+		}
+	})
+
+	t.Run("non-leading second line at tag stays inline", func(t *testing.T) {
+		md := "# Status\n\n<at user_id=\"ou_1\">Alice</at> is reviewing."
+		msgType, raw, err := marshalOutboundMessage("bot", md)
+		if err != nil {
+			t.Fatalf("marshalOutboundMessage err = %v", err)
+		}
+		if msgType != "interactive" {
+			t.Fatalf("msgType = %q, want interactive", msgType)
+		}
+		els := cardElements(t, decodeTestCard(t, raw))
+		if els[1]["content"] != "@Alice is reviewing." {
+			t.Fatalf("second-line mention was unexpectedly stripped: %#v", els[1])
+		}
+	})
+}
+
 func TestRenderOutboundCardTableAndCodeBlocks(t *testing.T) {
 	md := strings.Join([]string{
 		"## Build Matrix",
@@ -541,4 +669,190 @@ func TestRunnerSendAndReplyStructuredMarkdownCardAndFallback(t *testing.T) {
 		!strings.Contains(lines[3], "--idempotency-key idem-send-over --as bot") {
 		t.Fatalf("oversized bot fallback line unexpected:\n%s", lines[3])
 	}
+}
+
+func splitCardBodyAndFooter(els []map[string]any) (body, footer string) {
+	var bodyBuf strings.Builder
+	for _, el := range els {
+		if el["tag"] != "markdown" {
+			continue
+		}
+		content, _ := el["content"].(string)
+		if el["text_size"] == "notation" {
+			footer = content
+			continue
+		}
+		bodyBuf.WriteString(content)
+		bodyBuf.WriteByte('\n')
+	}
+	return bodyBuf.String(), footer
+}
+
+func TestRenderOutboundCardContainerClosedEmptyAndListMarkerCodeFences(t *testing.T) {
+	t.Run("unclosed fence in blockquote preserves trailing prose mention and bold repair", func(t *testing.T) {
+		md := strings.Join([]string{
+			"> ```go",
+			"> fmt.Println(\"hi\")",
+			"",
+			`Follow-up for <at user_id="ou_1">Alice</at>: **状态：**正常`, // i18n-ignore: CJK bold fixture
+		}, "\n")
+
+		raw, ok := renderOutboundCard(md, nil)
+		if !ok {
+			t.Fatal("renderOutboundCard returned ok=false")
+		}
+		els := cardElements(t, decodeTestCard(t, raw))
+		body, footer := splitCardBodyAndFooter(els)
+		if !strings.Contains(body, "fmt.Println(\"hi\")") {
+			t.Fatalf("code block missing from body: %q", body)
+		}
+		if !strings.Contains(body, "Follow-up for @Alice: **状态**：正常") { // i18n-ignore: CJK bold assertion
+			t.Fatalf("trailing prose dropped or not repaired: %q", body)
+		}
+		if !strings.Contains(footer, "<at id=ou_1></at>") {
+			t.Fatalf("trailing mention missing from footer: %q (els=%#v)", footer, els)
+		}
+	})
+
+	t.Run("unclosed fence in list item preserves following list item mention and bold repair", func(t *testing.T) {
+		md := strings.Join([]string{
+			"- Step 1:",
+			"  ```go",
+			"  fmt.Println(1)",
+			"",
+			`- Step 2: <at user_id="ou_1">Alice</at> **状态：**正常`, // i18n-ignore: CJK bold fixture
+		}, "\n")
+
+		raw, ok := renderOutboundCard(md, nil)
+		if !ok {
+			t.Fatal("renderOutboundCard returned ok=false")
+		}
+		els := cardElements(t, decodeTestCard(t, raw))
+		body, footer := splitCardBodyAndFooter(els)
+		if !strings.Contains(body, "Step 2: @Alice **状态**：正常") { // i18n-ignore: CJK bold assertion
+			t.Fatalf("following list item dropped or not processed: %q (els=%#v)", body, els)
+		}
+		if !strings.Contains(footer, "<at id=ou_1></at>") {
+			t.Fatalf("trailing list mention missing from footer: %q (els=%#v)", footer, els)
+		}
+	})
+
+	t.Run("unclosed fence in blockquote does not consume following bare top-level fence as closer", func(t *testing.T) {
+		md := strings.Join([]string{
+			"> ```go",
+			"> x := 1",
+			"```",
+			"```",
+			"",
+			"Trailing line.",
+		}, "\n")
+
+		raw, ok := renderOutboundCard(md, nil)
+		if !ok {
+			t.Fatal("renderOutboundCard returned ok=false")
+		}
+		els := cardElements(t, decodeTestCard(t, raw))
+		body, _ := splitCardBodyAndFooter(els)
+		if !strings.Contains(body, "x := 1") || !strings.Contains(body, "Trailing line.") {
+			t.Fatalf("following top-level fence or trailing line corrupted/dropped: %q (els=%#v)", body, els)
+		}
+	})
+
+	t.Run("unclosed fence in list item does not consume column-zero top-level fence as closer", func(t *testing.T) {
+		md := strings.Join([]string{
+			"- Step 1:",
+			"  ```go",
+			"  x := 1",
+			"```",
+			"```",
+			"",
+			"Trailing line.",
+		}, "\n")
+
+		raw, ok := renderOutboundCard(md, nil)
+		if !ok {
+			t.Fatal("renderOutboundCard returned ok=false")
+		}
+		els := cardElements(t, decodeTestCard(t, raw))
+		body, _ := splitCardBodyAndFooter(els)
+		if !strings.Contains(body, "x := 1") || !strings.Contains(body, "Trailing line.") {
+			t.Fatalf("column-zero fence or trailing line corrupted/dropped: %q (els=%#v)", body, els)
+		}
+	})
+
+	t.Run("empty fence after earlier fence preserves trailing mention", func(t *testing.T) {
+		md := strings.Join([]string{
+			"```go",
+			"fmt.Println(1)",
+			"```",
+			"",
+			"```",
+			"```",
+			"",
+			`<at user_id="ou_1">Alice</at> please review`,
+		}, "\n")
+
+		raw, ok := renderOutboundCard(md, nil)
+		if !ok {
+			t.Fatal("renderOutboundCard returned ok=false")
+		}
+		els := cardElements(t, decodeTestCard(t, raw))
+		body, footer := splitCardBodyAndFooter(els)
+		if !strings.Contains(body, "@Alice please review") || strings.Contains(body, `user_id="ou_1"`) {
+			t.Fatalf("trailing mention not rewritten: %q", body)
+		}
+		if !strings.Contains(footer, "<at id=ou_1></at>") {
+			t.Fatalf("trailing mention missing from footer: %q", footer)
+		}
+	})
+
+	t.Run("indented code block containing backticks before empty fence stays intact", func(t *testing.T) {
+		md := strings.Join([]string{
+			"    ```",
+			"    literal indented line",
+			"",
+			"```",
+			"```",
+			"",
+			"After both.",
+		}, "\n")
+
+		raw, ok := renderOutboundCard(md, nil)
+		if !ok {
+			t.Fatal("renderOutboundCard returned ok=false")
+		}
+		els := cardElements(t, decodeTestCard(t, raw))
+		body, _ := splitCardBodyAndFooter(els)
+		if !strings.Contains(body, "literal indented line") || !strings.Contains(body, "After both.") {
+			t.Fatalf("indented code block or trailing prose lost: %q", body)
+		}
+	})
+
+	t.Run("fenced code block starting on bullet or ordered list marker protects literal mention", func(t *testing.T) {
+		for _, prefix := range []string{"- ", "1. "} {
+			indent := strings.Repeat(" ", len(prefix))
+			md := strings.Join([]string{
+				prefix + "```go",
+				indent + `<at user_id="ou_code">Code User</at>`,
+				indent + "```",
+				prefix + "Next item",
+			}, "\n")
+
+			raw, ok := renderOutboundCard(md, nil)
+			if !ok {
+				t.Fatalf("prefix %q: renderOutboundCard returned ok=false", prefix)
+			}
+			els := cardElements(t, decodeTestCard(t, raw))
+			body, footer := splitCardBodyAndFooter(els)
+			if !strings.Contains(body, `<at user_id="ou_code">Code User</at>`) {
+				t.Fatalf("prefix %q: mention inside list-marker fenced code block was rewritten: %q", prefix, body)
+			}
+			if strings.Contains(footer, "ou_code") {
+				t.Fatalf("prefix %q: mention inside list-marker fenced code block leaked to footer: %q", prefix, footer)
+			}
+			if !strings.Contains(body, "Next item") {
+				t.Fatalf("prefix %q: following list item lost: %q", prefix, body)
+			}
+		}
+	})
 }

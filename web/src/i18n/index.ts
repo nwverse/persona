@@ -40,7 +40,9 @@ export const LANG_MATCHES: Record<string, Lang> = Object.fromEntries(
   LANGS.flatMap((l) => META[l].matches.map((m) => [m.toLowerCase(), l] as const)),
 );
 
-const PREF_KEY = "persona.language";
+export const LANGUAGE_KEY = "persona.language";
+export const DEFAULT_LANGUAGE_PREFERENCE = "system";
+export const savedLanguagePreference = () => localStorage.getItem(LANGUAGE_KEY);
 
 /** docs/protocol/i18n.md: a tag's language subtag picks the language whose _meta.json lists it (any Chinese, Traditional too,
  *  is zh-Hans); a language the client has no catalog for falls back to en. */
@@ -57,15 +59,15 @@ export function systemLanguage(): Lang {
 
 export function languagePreference(): LangPreference {
   try {
-    const v = localStorage.getItem(PREF_KEY);
-    return v && LANGS.includes(v) ? v : "system";
+    const saved = savedLanguagePreference();
+    return saved && LANGS.includes(saved) ? saved : DEFAULT_LANGUAGE_PREFERENCE;
   } catch {
-    return "system";
+    return DEFAULT_LANGUAGE_PREFERENCE;
   }
 }
 
 export function preferredLanguage(pref: LangPreference = languagePreference()): Lang {
-  return pref === "system" ? systemLanguage() : pref;
+  return pref === DEFAULT_LANGUAGE_PREFERENCE ? systemLanguage() : pref;
 }
 
 type Catalog = Record<string, string>;
@@ -74,6 +76,28 @@ let lang: Lang = SOURCE_LANG;
 let catalogs: Record<Lang, Catalog> = {};
 /** Counts initI18n calls: the language and catalogs are the last call's, not those of whichever load finishes last. */
 let initCalls = 0;
+/** Bumped whenever entries merge, so components already mounted can redraw instead of keeping a key read early. */
+let catalogVersion = 0;
+const catalogListeners = new Set<() => void>();
+let catalogNotifyQueued = false;
+
+export function subscribeCatalogs(listener: () => void): () => void {
+  catalogListeners.add(listener);
+  return () => catalogListeners.delete(listener);
+}
+
+export function catalogSnapshot(): number {
+  return catalogVersion;
+}
+
+function notifyCatalogs() {
+  if (catalogNotifyQueued) return;
+  catalogNotifyQueued = true;
+  queueMicrotask(() => {
+    catalogNotifyQueued = false;
+    for (const listener of catalogListeners) listener();
+  });
+}
 
 /** A language's catalog module (web/i18n-catalogs.ts): its own entries, and the entries of the fallback languages
  *  (FALLBACK_LANG, SOURCE_LANG) that t() can still reach from it, keyed by language. */
@@ -142,6 +166,8 @@ async function load(forced: Lang | undefined, parts: CatalogLoaders[], start?: {
 function merge(module: CatalogModule) {
   Object.assign(catalogs[lang] ??= {}, module.default);
   for (const [language, entries] of Object.entries(module.fallbacks)) catalogs[language] = Object.assign(catalogs[language] ?? {}, entries);
+  catalogVersion++;
+  notifyCatalogs();
 }
 
 function loadEarly(parts: DeferredCatalogs): Promise<void> | undefined {
@@ -195,8 +221,8 @@ Object.assign(globalThis, { __personaI18nEarly: i18nEarly, __personaI18nRest: i1
 /** Saves the choice; when it changes the language the page reloads in it (no t() result is cached past a reload). */
 export function setLanguagePreference(pref: LangPreference, reload = () => location.reload()) {
   try {
-    if (pref === "system") localStorage.removeItem(PREF_KEY);
-    else localStorage.setItem(PREF_KEY, pref);
+    if (pref === DEFAULT_LANGUAGE_PREFERENCE) localStorage.removeItem(LANGUAGE_KEY);
+    else localStorage.setItem(LANGUAGE_KEY, pref);
   } catch {
     // storage refused (private mode): the choice lasts this page only
   }

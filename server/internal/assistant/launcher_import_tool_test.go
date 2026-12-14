@@ -49,6 +49,7 @@ func launcherImportToolService(t *testing.T, aliases []models.ZshrcAlias, discov
 		return aliases, discoverErr
 	}
 	t.Cleanup(func() { models.ZshrcAliases = old })
+	setSettings(t, s, func(v *Settings) { off := false; v.ToolFolding = &off }) // legacy S2 import-flow fixture (#23568)
 	return s
 }
 
@@ -177,7 +178,7 @@ func TestLauncherImportToolErrorsAreRedacted(t *testing.T) {
 		`{"action":"commit","machine":"m1","names":["gcc"]}`,
 	} {
 		result := launcherImportToolCall(t, s, args)
-		if !result.IsError || toolText(result) != errLauncherImportDiscovery.Error() {
+		if !result.IsError || toolText(result) != models.ErrLauncherImportDiscovery.Error() {
 			t.Fatalf("discovery error result: %+v", result)
 		}
 		requireLauncherImportRedacted(t, toolText(result))
@@ -209,9 +210,9 @@ func TestLauncherImportToolCommitFailuresAreSpecificRedactedAndUnlocked(t *testi
 		want      error
 		committed bool
 	}{
-		{name: "apply", failRead: 2, want: errLauncherImportCommit},
-		{name: "readback", failRead: 3, want: errLauncherImportReadback, committed: true},
-		{name: "readback panic", failRead: 3, panicRead: true, want: errLauncherImportReadback, committed: true},
+		{name: "apply", failRead: 2, want: models.ErrLauncherImportCommit},
+		{name: "readback", failRead: 3, want: models.ErrLauncherImportReadback, committed: true},
+		{name: "readback panic", failRead: 3, panicRead: true, want: models.ErrLauncherImportReadback, committed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newSettingsFaultStore()
@@ -339,6 +340,7 @@ func TestLauncherImportToolCommitHideOriginals(t *testing.T) {
 	s, _ := hideTestHub(t, []models.ZshrcAlias{hideAlias}, map[string][]proto.Launcher{
 		"m1": {{Name: "acc", BaseURL: "https://a.example.com", Model: "a1"}},
 	})
+	setSettings(t, s, func(v *Settings) { v.ToolFolding = ptr(false) }) // legacy S2 commit/approval fixture (#23568)
 	result := runManagedProfileTool(t, s, "launcher_import", map[string]any{
 		"action": "commit", "machine": "m1", "names": []string{"acc"}, "hide_originals": true,
 	}, true, nil, nil)

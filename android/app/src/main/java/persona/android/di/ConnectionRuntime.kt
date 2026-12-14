@@ -2,6 +2,7 @@ package persona.android.di
 
 import persona.android.AppText
 import persona.android.R
+import persona.android.assist.AssistOverlayPresence
 import android.app.Application
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
@@ -116,13 +117,21 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     override val lastHello: Hello? get() = selected.value?.hello?.value
     private val mutableCurrentHello = MutableStateFlow<SocketHello?>(null)
     override val currentHello: StateFlow<SocketHello?> = mutableCurrentHello.asStateFlow()
+    private val mutableCompatibility = MutableStateFlow(HubCompat.Ok)
+    override val compatibility: StateFlow<HubCompat> = mutableCompatibility.asStateFlow()
     override val latestCountsViews get() = selected.value?.connectionOrNull?.latestCountsViews.orEmpty()
     private var started = false
     @Volatile private var startup: Job? = null
-    /** Live cadence: the app is in front, or the floating capsule is usable on an unlocked screen. */
+    /**
+     * Live cadence: the app is in front, the floating capsule is usable on an unlocked screen, or the digital assistant
+     * overlay is open over an unlocked screen.
+     */
     @Volatile private var foreground = false
     @Volatile private var appForeground = false
     @Volatile private var capsuleAttention = false
+    @Volatile private var assistAttention = false
+    /** Whether the connection keeps the live (foreground) cadence now. */
+    internal val liveCadence: Boolean get() = foreground
     /** The last group went away because no hub accepts this phone any more. */
     @Volatile private var lastRevoked = false
 
@@ -158,11 +167,13 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
                 if (group == null) {
                     mutableDiagnostics.value = ConnectionDiagnostics()
                     mutableCurrentHello.value = null
+                    mutableCompatibility.value = HubCompat.Ok
                     mutableState.value = if (lastRevoked) ConnectionState.Revoked else ConnectionState.WaitingForNetwork
                     return@collectLatest
                 }
                 launch { group.diagnostics.collect { mutableDiagnostics.value = it } }
                 launch { group.currentHello.collect { mutableCurrentHello.value = it } }
+                launch { group.compatibility.collect { mutableCompatibility.value = it } }
                 group.state.collect { mutableState.value = it }
             }
         }
@@ -214,11 +225,15 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
             send(session, text, clientMessageId, clearDraft, launcher, model, null)
         override suspend fun send(
             session: SessionKey, text: String, clientMessageId: String, clearDraft: String?, launcher: String?, model: String?, via: String?,
+        ) = send(session, text, clientMessageId, clearDraft, launcher, model, via, emptyList())
+        override suspend fun send(
+            session: SessionKey, text: String, clientMessageId: String, clearDraft: String?, launcher: String?, model: String?,
+            via: String?, images: List<persona.core.contracts.ImagePayload>,
         ) {
             gate.withLock {
                 val group = groupOf(session.machineId) ?: throw IllegalStateException(AppText.get(R.string.app_error_pair_first))
                 checkNotNull(group.data) { AppText.get(R.string.app_error_pair_first) }.messages.send(
-                    GroupKeys.rawKey(session), text, clientMessageId, clearDraft, launcher, model, via)
+                    GroupKeys.rawKey(session), text, clientMessageId, clearDraft, launcher, model, via, images)
             }
         }
         override suspend fun sendApplyingSwitch(session: SessionKey, text: String, clientMessageId: String) {
@@ -265,7 +280,8 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         started = true
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
         appForeground = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-        foreground = appForeground || capsuleAttention
+        foreground = appForeground || capsuleAttention || assistAttention
+        scope.launch(Dispatchers.Main) { AssistOverlayPresence.visible.collect(::setAssistAttention) }
         manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = refreshNetwork()
             override fun onLost(network: Network) = refreshNetwork()
@@ -830,11 +846,21 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         applyForeground(wake = value)
     }
 
+    /**
+     * The digital assistant overlay covers the app, which stops, while the user talks to Persona in it: keep the live
+     * cadence, and validate the connection as soon as it opens so a socket that died meanwhile reconnects at once.
+     */
+    fun setAssistAttention(value: Boolean) {
+        if (assistAttention == value) return
+        assistAttention = value
+        applyForeground(wake = value)
+    }
+
     /** Validates every open connection now, as coming to the front does; a dead socket reconnects. */
     fun wake() { groups.value.forEach { it.onWake() } }
 
     private fun applyForeground(wake: Boolean) {
-        foreground = appForeground || capsuleAttention
+        foreground = appForeground || capsuleAttention || assistAttention
         groups.value.forEach { group ->
             group.setForeground(foreground)
             if (wake) group.onWake()

@@ -33,6 +33,7 @@ type meshStore struct {
 	usedCodes   map[string]bool
 	group       *meshGroup
 	connectors  map[string]db.ConnectorCredential
+	password    *db.ClientPassword
 }
 
 func newMeshStore() *meshStore {
@@ -74,6 +75,9 @@ func (s *meshStore) BeginClientOp(_ context.Context, op db.ClientOp) (*db.Client
 func (s *meshStore) ClientOp(context.Context, string) (*db.ClientOp, error) { return nil, nil }
 func (s *meshStore) FinishClientOp(context.Context, string, string, json.RawMessage) error {
 	return nil
+}
+func (s *meshStore) SettleClientOps(context.Context, []string, string, string, string) ([]db.SettledOp, error) {
+	return nil, nil
 }
 func (s *meshStore) RecoverClientOps(context.Context) error                            { return nil }
 func (s *meshStore) CleanupClientOps(context.Context, time.Time) error                 { return nil }
@@ -620,3 +624,40 @@ func (s *meshStore) FindQueuedPhoneWrite(context.Context, string, json.RawMessag
 }
 
 func (s *meshStore) QueuedPhoneWrites(context.Context) ([]db.PhoneWrite, error) { return nil, nil }
+
+func (s *meshStore) ClientPassword(context.Context) (*db.ClientPassword, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.password == nil {
+		return nil, nil
+	}
+	p := *s.password
+	return &p, nil
+}
+
+func (s *meshStore) SaveClientPassword(_ context.Context, p db.ClientPassword, previous string, revoke bool) (bool, []string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if passwordRevision(s.password) != previous {
+		return false, nil, nil
+	}
+	s.password = &p
+	var ids []string
+	if revoke {
+		for hash, d := range s.tokens {
+			ids = append(ids, d.ID)
+			delete(s.tokens, hash)
+		}
+	}
+	return true, ids, nil
+}
+
+func (s *meshStore) IssuePasswordDevice(_ context.Context, revision string, d db.DeviceToken, hash string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.password == nil || !s.password.Enabled || s.password.Revision != revision {
+		return false, nil
+	}
+	s.tokens[hash] = d
+	return true, nil
+}

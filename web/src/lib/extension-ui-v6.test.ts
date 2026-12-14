@@ -12,14 +12,14 @@ const PATH = "/api/v1/extensions/home/-/image/eyJhIjoxfQ.c2ln";
 
 describe("UI 6：版本", () => {
   it("asks for version 13, which has all of 6", () => {
-    expect(UI_VERSION).toBe(15);
-    expect(uiContext().ui_version).toBe(15);
+    expect(UI_VERSION).toBe(18);
+    expect(uiContext().ui_version).toBe(18);
   });
 });
 
 describe("UI 6：图片的地址", () => {
-  it("loads the hub's path with the device token, under the page's base", () => {
-    expect(imageSrc({ ref: "cam", path: PATH }, "tok")).toBe(`${PATH}?token=tok`);
+  it("loads the hub's path without embedding a device token, under the page's base", () => {
+    expect(imageSrc({ ref: "cam", path: PATH }, "tok")).toBe(PATH);
   });
 
   it("loads an https url as it is, without any token", () => {

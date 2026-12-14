@@ -168,6 +168,11 @@ func (c *Conn) Manifest() connector.Manifest {
 	if len(c.cfg.Manifest.Capabilities) > 0 {
 		m := c.cfg.Manifest
 		m.Proxy = true
+		if m.HistoryFill == "" { // a runtime mode the program reports at init is not a declared capability
+			c.mu.Lock()
+			m.HistoryFill = c.man.HistoryFill
+			c.mu.Unlock()
+		}
 		return m
 	}
 	c.mu.Lock()
@@ -186,7 +191,10 @@ func sameManifest(declared, said connector.Manifest) bool {
 	a, b := norm(declared), norm(said)
 	return slices.Equal(a.Capabilities, b.Capabilities) && slices.Equal(a.Hosts, b.Hosts) && slices.Equal(a.AgentTools, b.AgentTools) &&
 		slices.Equal(a.Unlisted, b.Unlisted) && slices.Equal(a.ConfirmAlways, b.ConfirmAlways) &&
-		slices.Equal(a.WritePolicies, b.WritePolicies) && a.Poll == b.Poll && slices.Equal(a.Kinds, b.Kinds) &&
+		slices.Equal(a.WritePolicies, b.WritePolicies) &&
+		slices.EqualFunc(a.VisibleWrites, b.VisibleWrites, func(x, y connector.VisibleWritePolicy) bool { return x.Equal(y) }) &&
+		slices.Equal(a.HandlePrefixes, b.HandlePrefixes) && slices.Equal(a.Autolinks, b.Autolinks) &&
+		a.Poll == b.Poll && slices.Equal(a.Kinds, b.Kinds) &&
 		slices.Equal(a.ArchiveSources, b.ArchiveSources) && a.MetaDescription == b.MetaDescription && a.CLI == b.CLI
 }
 
@@ -199,6 +207,9 @@ func (c *Conn) Status(context.Context) connector.Status {
 
 func (c *Conn) setState(state, why string) {
 	c.mu.Lock()
+	if state != connector.StateOK {
+		c.man.HistoryFill = "" // a disconnected or restarting generation must not leak its old read mode
+	}
 	if c.peer == nil && c.status.State == state && c.status.Error == why &&
 		c.status.Account == "" && c.status.Via == "" && len(c.status.Guide) == 0 &&
 		c.status.GuideURL == "" && len(c.status.MissingScopes) == 0 &&

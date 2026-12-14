@@ -7,8 +7,33 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/prwait"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 )
+
+// admitPRWait applies draft/closed admission rules to a new PR-bound wait, not to one on the PR the current park (prior)
+// waits on: the PR sweep owns its facts. Provider failures defer to observation; a draft terminal wait gets a warning.
+func (s *Service) admitPRWait(ctx context.Context, e *ParkEvidence, prior *TaskReview) (string, error) {
+	if e == nil || prior != nil && prior.Evidence != nil && prwait.SamePR(prior.Evidence.URL, e.URL) {
+		return "", nil
+	}
+	b := prwait.NewBinding(e.URL, e.Kind, e.PREvent, e.Watch != nil)
+	d := prwait.Check(ctx, b, func(c context.Context, repo string, n int) (prwait.Status, error) {
+		f, ok := s.forge().(prStatusForge)
+		if !ok {
+			return prwait.Status{}, errPRWaitForgeUnavailable
+		}
+		st, err := f.PRStatus(c, repo, n)
+		if err != nil {
+			s.logf("PR wait admission: %s#%d status unavailable: %v", repo, n, err)
+			return prwait.Status{}, err
+		}
+		return prwait.NewStatus(st.State, st.Draft), nil
+	})
+	return d.Warn(), prwait.RefusalError(d)
+}
+
+var errPRWaitForgeUnavailable = fmt.Errorf("PR status forge unavailable")
 
 const (
 	prEventMerged           = "merged"

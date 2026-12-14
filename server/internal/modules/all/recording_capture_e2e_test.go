@@ -62,17 +62,19 @@ func (m *fakeMinutesModel) lastPrompt() string {
 type captureE2EHost struct {
 	recordinghost.Host // nil for methods unused by capture/transcription/minutes
 
-	t          *testing.T
-	runCtx     context.Context
-	kbDir      string
-	eng        *kb.Engine
-	voiceURL   string
-	model      *fakeMinutesModel
-	wakeCh     chan struct{}
-	infoErr    error
-	mu         sync.Mutex
-	readyKnown bool
-	readyOK    bool
+	t                 *testing.T
+	runCtx            context.Context
+	kbDir             string
+	eng               *kb.Engine
+	voiceURL          string
+	model             *fakeMinutesModel
+	wakeCh            chan struct{}
+	infoErr           error
+	mu                sync.Mutex
+	readyKnown        bool
+	readyOK           bool
+	channelsPushedCnt int
+	finalGapWait      time.Duration
 }
 
 func (h *captureE2EHost) Logf(format string, args ...any) { h.t.Logf(format, args...) }
@@ -99,7 +101,7 @@ func (h *captureE2EHost) Timings() (map[string]time.Duration, map[string][]time.
 		"hubTick":          10 * time.Millisecond,
 		"interimShown":     10 * time.Second,
 		"finalEvery":       time.Hour,
-		"finalGapWait":     0,
+		"finalGapWait":     h.finalGapWait,
 		"stopGrace":        150 * time.Millisecond,
 	}, map[string][]time.Duration{"finalRetries": {0, 0}, "finalUnreachableRetries": {0, 0}}
 }
@@ -140,7 +142,11 @@ func (h *captureE2EHost) Notify(context.Context, assistantwire.Notification) err
 func (h *captureE2EHost) NoteCard(context.Context, string, assistantwire.Notification) {}
 func (h *captureE2EHost) Answered(error) bool                                          { return false }
 func (h *captureE2EHost) PushRefused(error) bool                                       { return false }
-func (h *captureE2EHost) ChannelsPushed(string, string, string, string)                {}
+func (h *captureE2EHost) ChannelsPushed(string, string, string, string) {
+	h.mu.Lock()
+	h.channelsPushedCnt++
+	h.mu.Unlock()
+}
 func (h *captureE2EHost) FeishuPushKeyed(context.Context, string, string, string, string, string) error {
 	return nil
 }

@@ -2,8 +2,10 @@ package extmgr
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 
@@ -59,6 +61,20 @@ func (a larkMeetingHost) DialMeetingAudio(ctx context.Context, kind string) (bot
 	return &wsMeetingAudioConn{conn: conn, done: done}, nil
 }
 
+func (a larkMeetingHost) DialVoice(ctx context.Context) (botport.MeetingVoiceConn, error) {
+	conn, done, err := a.h.VoiceDial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &wsMeetingAudioConn{conn: conn, done: done}, nil
+}
+
+// VoiceFeatures is the voice extension's GET /info features (Manager.VoiceFeatures): the meeting bot reads them before
+// it dials a continuous meeting call (#28665).
+func (a larkMeetingHost) VoiceFeatures(ctx context.Context) ([]string, error) {
+	return a.h.VoiceFeatures(ctx)
+}
+
 type wsMeetingAudioConn struct {
 	conn *websocket.Conn
 	done func()
@@ -72,6 +88,10 @@ func (w *wsMeetingAudioConn) Read(ctx context.Context) (bool, []byte, error) {
 
 func (w *wsMeetingAudioConn) WriteText(ctx context.Context, data []byte) error {
 	return w.conn.Write(ctx, websocket.MessageText, data)
+}
+
+func (w *wsMeetingAudioConn) WriteBinary(ctx context.Context, data []byte) error {
+	return w.conn.Write(ctx, websocket.MessageBinary, data)
 }
 
 func (w *wsMeetingAudioConn) Close() error {
@@ -125,11 +145,93 @@ func (a larkMeetingHost) Logf(format string, args ...any) { a.h.logf(format, arg
 
 func (a larkMeetingHost) UserLang() i18n.Lang { return a.h.userLang() }
 
+func (a larkMeetingHost) UserLocation() *time.Location { return a.h.userLocation() }
+
+func (a larkMeetingHost) WebBase() string {
+	if a.h == nil || a.h.cfg == nil {
+		return ""
+	}
+	return strings.TrimRight(strings.TrimSpace(a.h.cfg.PublicURL), "/")
+}
+
+func (a larkMeetingHost) DecorateOwnerCard(ctx context.Context, cardJSON string) string {
+	if a.h == nil || cardJSON == "" {
+		return cardJSON
+	}
+	b := &a.h.bots
+	b.mu.Lock()
+	set := b.set.copy()
+	b.mu.Unlock()
+	if set.Owner == nil || set.Owner.ChatID == "" {
+		return cardJSON
+	}
+	return a.h.decorateFeishuDMCard(ctx, set, set.Owner.ChatID, cardJSON)
+}
+
 func (a larkMeetingHost) Audit(ctx context.Context, action string, detail map[string]any) {
 	a.h.auditBot(ctx, botRecord{action: action, detail: detail})
 }
 
 func (a larkMeetingHost) IsMember() bool { return a.h.isMember() }
+
+// ownerGrants is what the Lark user sync gives a meeting of the owner's grant on the primary bot's app
+// (internal/modules/lark/larksync meeting_grant.go): the one holder of that grant, so a meeting and the daily sync
+// never refresh it twice.
+type ownerGrants interface {
+	OwnerToken(ctx context.Context, ownerOpenID, scope, refused string) (token string, ok bool, err error)
+	AskOwner(ctx context.Context, ownerOpenID, scope string, done func()) (link string, err error)
+	AwaitOwner(ctx context.Context, ownerOpenID string, done func()) bool
+}
+
+// meetingOwnerScope is the user scope the realtime meeting endpoint needs when it is asked as the owner.
+const meetingOwnerScope = "vc:meeting.bot.realtime:write"
+
+func (a larkMeetingHost) grants() (ownerGrants, string) {
+	if a.h == nil || a.h.isMember() {
+		return nil, ""
+	}
+	g, ok := a.h.larkSync().(ownerGrants)
+	if !ok {
+		return nil, ""
+	}
+	b := &a.h.bots
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.set.Owner == nil {
+		return nil, ""
+	}
+	return g, b.set.Owner.OpenID
+}
+
+// OwnerMeetingToken is the owner's user access token for the meeting bot's app, refreshed silently when it must be
+// (refused: the token a call saw refused); ok false when the owner has to authorize first.
+func (a larkMeetingHost) OwnerMeetingToken(ctx context.Context, refused string) (string, bool, error) {
+	g, owner := a.grants()
+	if g == nil || owner == "" {
+		return "", false, nil
+	}
+	return g.OwnerToken(ctx, owner, meetingOwnerScope, refused)
+}
+
+// AskOwnerMeetingGrant starts the owner's one-tap authorization, or joins the one under way, and gives its page; done
+// runs once it is in, while ctx (the waiting meeting's life) has not ended.
+func (a larkMeetingHost) AskOwnerMeetingGrant(ctx context.Context, done func()) (string, error) {
+	g, owner := a.grants()
+	if g == nil || owner == "" {
+		return "", errors.New("the owner's authorization is not available on this server")
+	}
+	return g.AskOwner(ctx, owner, meetingOwnerScope, done)
+}
+
+// AwaitOwnerMeetingGrant joins the owner's authorization under way (one a restart left, or another session's of the
+// same meeting) without starting one; false when there is none.
+func (a larkMeetingHost) AwaitOwnerMeetingGrant(ctx context.Context, done func()) bool {
+	g, owner := a.grants()
+	if g == nil || owner == "" {
+		return false
+	}
+	return g.AwaitOwner(ctx, owner, done)
+}
 
 func (h *Manager) meetingRunContextLocked() context.Context {
 	if h.bots.base != nil {

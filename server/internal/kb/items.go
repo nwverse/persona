@@ -20,21 +20,24 @@ import (
 // ItemSource is defined in the contract package kbwire; the old name stays.
 type ItemSource = kbwire.ItemSource
 
-// CollectItems stores new meetings and events and fills in titles of documents seen in chats. With a selection
-// (Engine.Selection), a document is stored only when it selects it (Selection.DocSelected): one it does not select is
-// not written, and one already stored is left as it is (the selection stops writes; only Prune deletes, by days).
-func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...string) error {
+// ingestItemsResult is what one shared item ingestion batch did. It stays unexported: the exported Engine.IngestItems
+// returns it to the assistant knowledge component, which maps the counts onto its own bus result; the package's
+// shrink-only app-exported-record baseline counts exported record types.
+type ingestItemsResult struct {
+	Written int // new items stored
+	Updated int // existing items changed and rewritten
+	Skipped int // items not written: idempotent unchanged, a selection/ownership gate, a stale revision or an expired document
+}
+
+// IngestItems is the single ingestion core for every connector item. The items.list pull (CollectItems) fetches the
+// batch through the connector's ItemSource and the connector.items.put push hands the batch straight in; both call
+// this with the trusted source id, so deduplication, canonical alignment, Selection gates, ownership checks and
+// atomic writes have one implementation and cannot diverge between push and pull.
+func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
 	if e.Store.ReadOnly() {
-		return ErrReadOnly
+		return ingestItemsResult{}, ErrReadOnly
 	}
-	source := ""
-	if len(sources) > 0 {
-		source = sources[0]
-	}
-	items, err := src.Items(ctx)
-	if err != nil {
-		return err
-	}
+	var res ingestItemsResult
 	now := time.Now().UTC()
 	sel, ret := e.selection(), e.Retention()
 	var aligned itemTokens // built once, on the first item with a canonical key that has no stored copy under its ID
@@ -50,6 +53,7 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 			}
 			if it.Kind == KindDoc && sel != nil {
 				if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read {
+					res.Skipped++
 					continue
 				}
 				checkSource, checkID, checkSignals := source, it.ID, it.Signals
@@ -58,13 +62,19 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 					checkSignals = kbwire.CanonicalSignals(append(slices.Clone(old.Signals), it.Signals...))
 				}
 				if !sel.DocSelected(ret, DocFacts{Source: checkSource, ID: checkID, Signals: checkSignals}) {
+					res.Skipped++
 					continue
 				}
 			}
 			if ok {
 				merged, err := e.mergeCanonical(old, &it, source)
 				if err != nil {
-					return err
+					return res, err
+				}
+				if merged != old { // mergeCanonical wrote the merged item when something changed
+					res.Updated++
+				} else {
+					res.Skipped++
 				}
 				aligned.add(merged) // the names it gained find it for the items after it
 				continue
@@ -72,16 +82,19 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 			it.Seen = now
 			if it.Kind == KindDoc && sel != nil {
 				if days, ok := sel.DocDays(DocFacts{Source: source, ID: it.ID, Signals: it.Signals}); ok && docExpired(&it, now, days) {
+					res.Skipped++
 					continue
 				}
 			}
 			if err := e.Store.PutItem(&it); err != nil {
-				return err
+				return res, err
 			}
+			res.Written++
 			aligned.add(&it)
 			continue
 		}
 		if it.Kind == KindDoc && sel != nil && !sel.DocSelected(ret, DocFacts{Source: source, ID: it.ID, Signals: it.Signals}) {
+			res.Skipped++
 			continue
 		}
 		if ok {
@@ -89,6 +102,7 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 			// with their original source unless a stored chat proves ownership.
 			owner := e.itemSource(old)
 			if owner != source {
+				res.Skipped++
 				continue
 			}
 			if old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
@@ -96,14 +110,18 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 					// Only why it concerns the owner moved: keep them as the source says now, without tagging it again.
 					old.Signals = it.Signals
 					if err := e.Store.PutItem(old); err != nil {
-						return err
+						return res, err
 					}
+					res.Updated++
+				} else {
+					res.Skipped++
 				}
 				continue
 			}
 			if it.Revision < old.Revision {
 				// An older revision arrived late: what is stored stays (a source that sends no revisions sends 0 for
 				// every item, so this never holds for it).
+				res.Skipped++
 				continue
 			}
 			carryOver(&it, old)
@@ -113,21 +131,67 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 			if it.Kind == KindDoc && sel != nil {
 				// Past its days already (an old document a source still lists): not written, as Prune would delete it.
 				if days, ok := sel.DocDays(DocFacts{Source: source, ID: it.ID, Signals: it.Signals}); ok && docExpired(&it, now, days) {
+					res.Skipped++
 					continue
 				}
 			}
 		}
 		if err := e.Store.PutItem(&it); err != nil {
-			return err
+			return res, err
+		}
+		if ok {
+			res.Updated++
+		} else {
+			res.Written++
 		}
 	}
+	return res, nil
+}
+
+// CollectItems stores new meetings and events and fills in titles of documents seen in chats. With a selection
+// (Engine.Selection), a document is stored only when it selects it (Selection.DocSelected): one it does not select is
+// not written, and one already stored is left as it is (the selection stops writes; only Prune deletes, by days).
+//
+// The source-specific step is only the fetch; the write loop is IngestItems, the same core connector.items.put
+// pushes through, and the title completion is FillCollectDocTitles over the shared FillDocTitles helper.
+func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...string) error {
+	if e.Store.ReadOnly() {
+		return ErrReadOnly
+	}
+	source := ""
+	if len(sources) > 0 {
+		source = sources[0]
+	}
+	items, err := src.Items(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := e.IngestItems(ctx, source, items); err != nil {
+		return err
+	}
+	e.FillCollectDocTitles(ctx, src, source)
+	return nil
+}
+
+// FillCollectDocTitles is the connector-pull lane's title-completion phase: up to ten untitled documents owned by
+// source get a title from the connector's items.doc_title call per round; a title the source cannot tell falls
+// back to the URL. It also attributes a legacy document that only recovers its owner through a source chat (for
+// example a doc with an empty Source and Where=<chat id>) to the pulling source, matching the ownership contract
+// pinned by TestCollectItemsConnectorOwnership. The generic FillDocTitles helper in lark.go serves the Lark
+// import path with its own title function and does not perform this source attribution, so the pull lane keeps
+// its own loop here. Callers that drive fetch and ingestion separately for lock granularity (the assistant
+// knowledge lane) call this after the ingestion phase.
+func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, source string) {
+	sel := e.selection()
 	n := 0
 	for _, it := range e.Store.Items(KindDoc) {
 		if it.Title != "" || n >= 10 || ctx.Err() != nil || e.itemSource(it) != source {
 			continue
 		}
-		if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read { // the user keeps it from being read
-			continue
+		if sel != nil {
+			if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read { // the user keeps it from being read
+				continue
+			}
 		}
 		it.Source = source
 		n++
@@ -138,7 +202,6 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 		}
 		_ = e.Store.PutItem(it)
 	}
-	return nil
 }
 
 // BodylessItems returns stored items of kinds that carry a URL but have no body content yet (Content and BodyHash are
@@ -225,10 +288,11 @@ const tagItemsBatch = 40
 
 // TagItems tags documents, meetings and events that are new or changed, tagItemsBatch per call and at most max calls
 // per run; more reports that untagged ones are left for the next round: the cap was reached, the connection is paused or
-// the run ended (not when no model is set up: the next collection asks again). The items of a batch whose call failed
-// wait (retryWait, per item) and the next batch goes on, so a batch the model keeps failing on costs a call now and then
-// rather than every run, and does not hold back the rest; an item changed since (what the model reads of it) is tried
-// at once. A paused connection or no model returns its error at once without counting.
+// the run ended (not when no model is set up: the next collection asks again). The items of a batch whose call failed,
+// or items the model omitted from its reply, wait (retryWait, per item) without setting TaggedAt and the next batch goes
+// on, so items the model fails or omits do not stay permanently locked at relevance 0, cost a call only after backoff
+// rather than every run, and do not hold back the rest; an item changed since (what the model reads of it) is tried at
+// once. A paused connection or no model returns its error at once without counting.
 func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 	if e.Model == nil {
 		return false, nil
@@ -273,7 +337,7 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 		}
 		var out itemTags
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		err := e.modelFor("kb.items").JSONMax(cctx, prompts.RenderKBItems(owner), prompts.RenderKBItemsInput(in), 6000, &out)
+		err := jsonMaxNoThinking(cctx, e.modelFor("kb.items"), prompts.RenderKBItems(owner), prompts.RenderKBItemsInput(in), 6000, &out)
 		cancel()
 		if err != nil {
 			if deferred(ctx, err) {
@@ -286,16 +350,15 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 			e.logf("tag items: %v (%d item(s), failed %d time(s) in a row, next try in %s)", err, len(batch), f.failures, retryWait(f.failures))
 			continue
 		}
-		for _, it := range batch {
-			e.retries().items.clear(it.Kind + "/" + it.ID)
-		}
 		e.Store.applyMu.Lock()
 		now := time.Now().UTC()
+		tagged := make(map[string]bool, len(out.Items))
 		for _, t := range out.Items {
 			it := byID[t.ID]
 			if it == nil {
 				continue
 			}
+			key := it.Kind + "/" + it.ID
 			if _, exists := e.Store.Item(it.Kind, it.ID); !exists {
 				continue
 			}
@@ -303,22 +366,44 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 			it.Note = oneLine(t.Note)
 			if p := e.FindProject(t.Project); p != nil {
 				it.Projects = addUnique(it.Projects, p.Slug)
-				key := it.Kind + "/" + SafeID(it.ID)
+				projKey := it.Kind + "/" + SafeID(it.ID)
 				n := len(p.Items)
-				if p.Items = addUnique(p.Items, key); len(p.Items) != n {
+				if p.Items = addUnique(p.Items, projKey); len(p.Items) != n {
 					_ = e.Store.PutProject(p)
 				}
 			}
 			_ = e.Store.PutItem(it)
 			e.index(it.Kind, it.ID, it.Title, it.Tagging, it.Note, it.At)
+			tagged[key] = true
+		}
+		var skipped []*Item
+		skippedKeys := make(map[string]bool)
+		for _, it := range batch {
+			key := it.Kind + "/" + it.ID
+			if tagged[key] {
+				continue
+			}
+			if _, exists := e.Store.Item(it.Kind, it.ID); exists {
+				skipped = append(skipped, it)
+				skippedKeys[key] = true
+			}
 		}
 		e.Store.applyMu.Unlock()
-		// Ones the model skipped: mark tagged anyway so they do not come back every run.
 		for _, it := range batch {
-			if it.TaggedAt.IsZero() {
-				it.TaggedAt = now
-				_ = e.Store.PutItem(it)
+			key := it.Kind + "/" + it.ID
+			if !skippedKeys[key] {
+				e.retries().items.clear(key)
 			}
+		}
+		// Leave omitted items untagged so Relevance is not permanently locked at 0;
+		// back them off through the retry set so they retry later instead of every run.
+		if len(skipped) > 0 {
+			var f projectRetry
+			for _, it := range skipped {
+				f = e.retries().items.fail(it.Kind+"/"+it.ID, itemAbout(it))
+			}
+			e.logf("tag items: model omitted %d of %d item(s) (failed %d time(s) in a row, next try in %s)",
+				len(skipped), len(batch), f.failures, retryWait(f.failures))
 		}
 	}
 	return len(todo) > 0, nil // the run ended with some not tried
@@ -351,6 +436,9 @@ func (e *Engine) SearchFiltered(query string, messages bool, limit int, skipPath
 	for _, dir := range e.ExtraDirs {
 		if s.full() {
 			break
+		}
+		if readable, _ := e.extraDirAnswers(dir); !readable {
+			continue
 		}
 		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
@@ -395,6 +483,9 @@ func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, sk
 	for _, dir := range e.ExtraDirs {
 		if s.full() {
 			break
+		}
+		if readable, _ := e.extraDirAnswers(dir); !readable {
+			continue
 		}
 		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
@@ -460,13 +551,16 @@ func (e *Engine) SearchKindFiltered(query, kind string, messages bool, limit int
 	}
 	var files []ranked
 	for _, d := range o.files {
-		if !strings.HasPrefix(d.rel, kind+"/") {
+		if !strings.HasPrefix(d.rel, kind+"/") || !kbSearchAllowed(d.rel) {
 			continue
 		}
-		r := 2 * len(list) // a file of no listed entry (a doc without a title yet): last
+		r := 2 * len(list) // a file of no listed entry: last
 		if _, id, ok := entryOf(d.rel); ok {
 			if i, ok := rank[id]; ok {
 				r = i
+			} else if kind == KindDoc && e.isUntitledDocStub(d.rel) {
+				// Untitled docs/<id>.json stubs are hidden from List and Find; exclude them from docs search too.
+				continue
 			}
 		}
 		files = append(files, ranked{d, r})
@@ -504,6 +598,7 @@ type searcher struct {
 	hits      []Hit
 	skip      []func(line string) bool // lines never to give (Search's skip)
 	skipPath  func(rel string) bool    // archive-relative paths skipped before reading
+	folded    func(rel string) bool    // a folded meeting's item, which List leaves out (foldedMeetingFiles)
 	// filter is the search index asked this query (search_index.go); nil without one, and every file is read.
 	filter *searchFilter
 }
@@ -518,7 +613,7 @@ func (e *Engine) newSearcher(query string, limit int, recordings bool) *searcher
 	if match == nil || limit <= 0 {
 		return nil
 	}
-	s := &searcher{e: e, match: match, ws: words(query), limit: limit}
+	s := &searcher{e: e, match: match, ws: words(query), limit: limit, folded: e.foldedMeetingFiles()}
 	if recordings {
 		s.recording = e.Store.recordingSearchView()
 	}
@@ -533,7 +628,7 @@ func (e *Engine) newSearcher(query string, limit int, recordings bool) *searcher
 // filling the limit, then the files left of it are scanned in order. A query no file has costs the stats alone.
 func (s *searcher) scanAll(l []*dirEnt, keep ...func(*dirEnt) bool) {
 	want := func(d *dirEnt) bool {
-		if s.skipPath != nil && s.skipPath(d.rel) {
+		if s.skipPath != nil && s.skipPath(d.rel) || s.folded(d.rel) {
 			return false
 		}
 		return len(keep) == 0 || keep[0](d)
@@ -636,7 +731,8 @@ func Rank(list []Entry) {
 	})
 }
 
-// List returns the entities of a kind as ranked entries; tag filters to those carrying it.
+// List returns the entities of a kind as ranked entries; tag filters to those carrying it. The meetings leave out the
+// other join entries of a meeting a recording carries (meetingFold), so every list shows that meeting once.
 func (e *Engine) List(kind, tag string) []Entry {
 	var out []Entry
 	has := func(t []string) bool {
@@ -652,12 +748,7 @@ func (e *Engine) List(kind, tag string) []Entry {
 	}
 	switch kind {
 	case KindProject:
-		catalog := e.projectSourceLookup()
-		for _, p := range e.Store.Projects() {
-			if has(p.Tags) && p.Live() {
-				out = append(out, e.projectEntry(p, catalog))
-			}
-		}
+		return e.listProjectEntries(has)
 	case KindChat:
 		for _, c := range e.Store.Chats() {
 			if has(c.Tags) {
@@ -673,8 +764,13 @@ func (e *Engine) List(kind, tag string) []Entry {
 			}
 		}
 	case KindDoc, KindMeeting, KindEvent:
-		for _, it := range e.Store.Items(kind) {
-			if has(it.Tags) && it.Title != "" {
+		items := e.Store.Items(kind)
+		var fold meetingFold
+		if kind == KindMeeting { // a meeting its app lists once per join is one entry, its recording's (#28748)
+			fold = e.meetingFold(items)
+		}
+		for _, it := range items {
+			if has(it.Tags) && it.Title != "" && !fold.folds(it.ID) {
 				out = append(out, itemEntry(kind, it))
 			}
 		}
@@ -688,6 +784,35 @@ func (e *Engine) List(kind, tag string) []Entry {
 		return e.listTopics(has) // the biggest first: topics carry no importance of their own
 	}
 	Rank(out)
+	return out
+}
+
+func (e *Engine) listProjectEntries(has func([]string) bool) []Entry {
+	e.Store.metaMu.Lock()
+	defer e.Store.metaMu.Unlock()
+	catalog := e.projectSourceLookup()
+	var out []Entry
+	for _, project := range e.Store.Projects() {
+		if has(project.Tags) && project.Live() {
+			out = append(out, e.projectEntry(project, catalog))
+		}
+	}
+	Rank(out)
+	return out
+}
+
+// Tagged is entries, one kind's List, less those that do not carry tag, in their order: what List(kind, tag) returns,
+// without reading the kind again (an entry carries its entity's tags, and List ranks stably). Entries for no tag.
+func Tagged(entries []Entry, tag string) []Entry {
+	if tag == "" {
+		return entries
+	}
+	var out []Entry
+	for _, en := range entries {
+		if slices.Contains(en.Tags, tag) {
+			out = append(out, en)
+		}
+	}
 	return out
 }
 

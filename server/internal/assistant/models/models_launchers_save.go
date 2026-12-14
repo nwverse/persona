@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,6 +45,8 @@ type LauncherInput struct {
 	Preset string `json:"preset,omitempty"`
 	// DisplayName is the name shown, any language; nil on an update keeps it; empty on a provider the hub names from a preset is the preset's name.
 	DisplayName *string `json:"display_name"`
+	// DefaultPermissionMode (PUT on a Cursor launcher): the default permission mode for new Cursor sessions.
+	DefaultPermissionMode *string `json:"default_permission_mode,omitempty"`
 	// Assign (POST only): the categories (assistant, agent.new) to put on the new provider, each only while it is
 	// still at its default (docs/assistant/onboarding.md 5.4).
 	Assign []string `json:"assign,omitempty"`
@@ -268,8 +271,10 @@ func (in LauncherInput) applyProvider(s *StoredLauncher) {
 	}
 	if in.Models != nil {
 		var models []proto.ProviderModel
+		saved := savedProviderModels(*s)
 		for i, m := range *in.Models {
 			m.ID, m.Name = strings.TrimSpace(m.ID), strings.TrimSpace(m.Name)
+			m.Manual = m.Manual || saved[m.ID].Manual
 			models = append(models, keepReported(m, s.Models, i < len(in.modelsNamed) && in.modelsNamed[i]))
 		}
 		s.Models = models
@@ -579,6 +584,10 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 	if err != nil {
 		return StoredLauncher{}, err
 	}
+	if old != nil && (in.Models != nil && !reflect.DeepEqual(old.Models, l.Models) || gatewayDiscoveryConnection(*old) != gatewayDiscoveryConnection(l) || !slices.Equal(keys, newKeys)) {
+		// An explicit catalog edit or a connection change starts from the snapshot the user just saved.
+		l.GatewayCatalog = nil
+	}
 	l.APIKey, l.Headers, l.HasHeaders, l.Env, l.HasEnv = "", "", false, "", false // only ever stored sealed
 	l.Withheld, l.Rev = false, ""
 	var migrated migratedTierAliases
@@ -590,7 +599,7 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 		} else {
 			candidate = append(candidate, l)
 		}
-		migrated, err = c.migrateTierAliases(WithManagedSnapshot(ctx, candidate), *old, &l)
+		migrated, err = c.migrateTierAliases(ctx, candidate, *old, &l)
 		if err != nil {
 			return StoredLauncher{}, err
 		}
@@ -602,6 +611,9 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 	}
 	if err := c.storeManagedWithKeys(ctx, list, keys, newKeys, migrated.settings); err != nil {
 		return l, err
+	}
+	if canSyncGatewayModels(l) || old != nil && canSyncGatewayModels(*old) {
+		c.invalidateGatewayModelRows(l.Name)
 	}
 	if migrated.profileChanged {
 		c.models.Mu.Unlock()

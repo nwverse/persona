@@ -96,15 +96,15 @@ struct AssistantTextPart: View, Equatable {
         let whole = last ? RowMemo.assistant(message) { _ in AssistantRowText(item.text ?? "") } : nil
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             AnswerPartShown(item: item, text: text, key: key, message: message, index: index)
+                .environment(\.pressesLinks, text.pressesLinks) // #26211
                 .contentShape(.rect)
                 .messageLongPress(id: item.id, card: true, part: index) {
                     AnswerPartsLift(item: item, message: message, pressed: index)
                 }
             if let whole {
                 if let openFile {
-                    // Documents as cards with their first page (#1543), the rest as chips (`AssistantText`).
-                    FileChips(paths: whole.chips, open: openFile.open)
-                    DocumentCards(paths: whole.files.filter(DocumentCards.isDocument), open: openFile.open)
+                    // Pictures as thumbnails, the other files folded past one (#25541, `AssistantText`).
+                    ReplyFileRows(chips: whole.chips, documents: whole.files.filter(DocumentCards.isDocument), open: openFile.open)
                 }
                 PortChips(text: item.text ?? "")
             }
@@ -112,7 +112,8 @@ struct AssistantTextPart: View, Equatable {
         .markdownSoftBreakMode(.lineBreak)
         .lookUpFiles(whole.map { PathRefs.unique(text.asked + $0.chips, limit: 40) } ?? text.asked)
         .task(id: item.id) { if last { await AssistantText.preloadLinks(item) } }
-        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, showsStar: index == 0)
+        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, showsStar: index == 0,
+                          showsShortcuts: last)
         // The list puts its own spacing between rows; the part sits where the answer's next block would.
         .padding(.top, index == 0 ? 0 : part.gap - Theme.Space.l)
     }

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/titleguard"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -19,6 +20,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
+)
+
+var (
+	stripTitleThinking       = titleguard.StripThinking
+	firstTitleLine           = titleguard.FirstLine
+	titleReplyIsThinkingLeak = titleguard.ReplyIsThinkingLeak
 )
 
 // Assistant conversations are titled "MMDD | kind | topic" (docs/assistant/assistant.md "Chat titles", the user's ask on 2026-11-01):
@@ -287,6 +294,7 @@ func (s *Service) renameConversation(ctx context.Context, c proto.Session, title
 		}
 	}
 	s.titleSet(c.MachineID, c.SessionID, title, by)
+	s.invalidateSpaceCatalog()
 	return nil
 }
 
@@ -479,7 +487,7 @@ func (s *Service) titleExchanges(ctx context.Context, machine, id string, limit 
 		for _, it := range page.Items {
 			switch {
 			case it.Kind == proto.KindText && it.Role == "user" && !it.Queued && strings.TrimSpace(it.Text) != "":
-				exchanges = append(exchanges, titleExchange{user: it.Text})
+				exchanges = append(exchanges, titleExchange{user: transcript.DisplayUserPrompt(it)})
 				if len(exchanges) == limit {
 					return exchanges, !page.Fallback
 				}
@@ -529,7 +537,7 @@ func prepareTitleInput(exchanges []titleExchange, hint string) prompts.SessionTi
 var titleContextSourceNote = lazyre.New(`(?m)^[ \t]*[（(][^\n]*(?:\bfeedId\b|\baccount_id\b[^\n]*\bmailbox\b|[:：][ \t]*https?://)[^\n]*[）)][ \t]*$`)
 
 func titleMessageExcerpts(raw string, budget int) (string, []prompts.SessionTitleContext) {
-	raw = transcript.StripInterject(raw)
+	raw = transcript.StripAutomaticPromptContext(transcript.StripInterject(raw))
 	blocks := compat.FindContextBlocks(raw)
 	if len(blocks) == 0 {
 		return raw, nil
@@ -643,7 +651,7 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 		if topic == "" {
 			topic = "新对话"
 		}
-		return day + " | " + titleFallback + " | " + topic, final, answered && (thin || genericTitleText.MatchString(topic))
+		return titleguard.Compose(day, titleFallback, topic, titleguard.LeadingTag(first.User)), final, answered && (thin || genericTitleText.MatchString(topic))
 	}
 	if first.User == "" && len(first.Contexts) == 0 && !refining {
 		return fallback(false, false)
@@ -691,12 +699,12 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 			return "", true, false
 		}
 		if ok && !leaked {
-			return day + " | " + kind + " | " + topic, true, thin || generic
+			return titleguard.Compose(day, kind, topic, titleguard.LeadingTag(first.User)), true, thin || generic
 		}
 		if misformed {
 			if kind != "" && topic != "" && !leaked { // a known kind and a topic that is still too long: cut it
 				topic = cutRunes(topic, max)
-				return day + " | " + kind + " | " + topic, true, thin || genericTitleText.MatchString(topic)
+				return titleguard.Compose(day, kind, topic, titleguard.LeadingTag(first.User)), true, thin || genericTitleText.MatchString(topic)
 			}
 			return fallback(true, true)
 		}

@@ -89,6 +89,19 @@ final class DemoHub {
         machines = all["machines"]?.array ?? []
         sessions = all["sessions"]?.array ?? []
         #if DEBUG
+        if UserDefaults.standard.bool(forKey: "showSampleConversationPins"),
+           case .object(var assistant) = data["assistant"] {
+            let machineID = assistant["machine_id"]?.string ?? "server"
+            assistant["conversation_pins_supported"] = .bool(true)
+            assistant["leaders"] = .array([.string("b2e4d6f8-0000-4000-8000-000000000004")])
+            assistant["pinned_conversations"] = .array([
+                .object([
+                    "conversation_id": .string("b2e4d6f8-0000-4000-8000-000000000003"),
+                    "machine_id": .string(machineID),
+                ]),
+            ])
+            data["assistant"] = .object(assistant)
+        }
         if UserDefaults.standard.bool(forKey: "showSampleBackgroundBlocker") {
             let sampleAt = Self.iso(start.addingTimeInterval(-30))
             let task1At = Self.iso(start.addingTimeInterval(-12 * 60))
@@ -615,6 +628,10 @@ final class DemoHub {
             todos[i] = .object(t)
             return ["ok": true]
         case ("assistant", 4) where p[1] == "tasks": throw refuse() // Run Now
+        case ("assistant", 4) where p[1] == "conversations" && p[3] == "pin" && (method == "POST" || method == "DELETE"):
+            throw refuse()
+        case ("assistant", 4) where p[1] == "directions" && p[3] == "end-and-pin" && method == "POST":
+            throw refuse()
         case ("assistant", 4) where p[1] == "conversations" && (p[3] == "archive" || p[3] == "unarchive"):
             edit(p[2]) { $0["archived"] = .bool(p[3] == "archive") }
             broadcastSessions("server")
@@ -987,7 +1004,10 @@ final class DemoHub {
         guard let mix = Self.usageMix[mid], present(mid, minute) else { return [] }
         let hour = Double(minute % 86400) / 3600
         let work = (1...15).contains(hour) ? max(0.02, sin(Double.pi * (hour - 1) / 14)) : 0.03
-        let jitter = Double(abs((minute / 60 &* 2_654_435_761 &+ mid.count &* 97) % 1000)) / 1000
+        let minuteHash: Int = (minute / 60) &* 2_654_435_761
+        let machineHash: Int = mid.count &* 97
+        let bucket: Int = (minuteHash &+ machineHash) % 1000
+        let jitter = Double(abs(bucket)) / 1000
         let w = work * (0.5 + jitter) * mix.scale
         return mix.runs.map { r in
             let f = w * r.share

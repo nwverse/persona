@@ -22,6 +22,42 @@ export interface HeldOrderOptions {
 
 export type OrdinaryAgentGrouping = "repo" | "space" | "state" | "machine" | "todo";
 export type AgentGrouping = "highlights" | OrdinaryAgentGrouping;
+
+type AtsSessionFields = Pick<Session, "cwd" | "workspace_cwd" | "space_name" | "title" | "todo">;
+
+export function isAtsTaskSession(s: AtsSessionFields): boolean {
+  return /^task_\d+(?:-\d+)?$/.test(s.space_name ?? "")
+    || (s.cwd || s.workspace_cwd || "").includes("/worktrees/task_")
+    || (s.title || "").startsWith("ATS · ");
+}
+
+export function isLocalExternalSession(s: AtsSessionFields & Pick<Session, "started_by_persona" | "assistant">): boolean {
+  return !s.assistant && s.started_by_persona === false && !s.todo && !isAtsTaskSession(s);
+}
+
+export function isActiveAtsSession(s: Session): boolean {
+  const state = activityOf(s);
+  return Boolean(s.starting || s.waiting || s.background_waiting || s.work?.phase === "blocked"
+    || state === "working" || state === "needs_you" || s.state === "working" || s.state === "needs_you"
+    || s.status === "working" || s.status === "needs_you" || s.status === "blocked");
+}
+
+/** Strip noisy ATS / prompt boilerplate prefixes so worker titles stay readable in compact navigation controls. */
+export function cleanWorkerTitle(title: string | undefined, fallback?: string): string {
+  let text = (title ?? "").replace(/\s+/g, " ").trim();
+  text = text.replace(/^ATS\s*·\s*/i, "").trim();
+  const boilerplate = /^(?:你是《[^》]+》(?:\s*[（(]todo_[^）)]+[）)])?\s*(?:的)?|\[To-do context handoff[^\]]*\]\s*)/i;
+  if (boilerplate.test(text)) {
+    const stripped = text.replace(boilerplate, "").replace(/^[：:·\-\s]+/, "").trim();
+    const cleanFallback = (fallback ?? "").replace(/^ATS\s*·\s*/i, "").trim();
+    if (cleanFallback && !boilerplate.test(cleanFallback) && (!stripped || stripped.length > 48)) {
+      text = cleanFallback;
+    } else if (stripped) {
+      text = stripped;
+    }
+  }
+  return text || (fallback ?? "").trim();
+}
 export const HIGHLIGHTS_GROUPING: { key: "highlights"; label: string; short: string } = {
   key: "highlights",
   label: t("lib-agent-groups.by_highlights"),
@@ -225,11 +261,14 @@ function byDate(a: Session, b: Session): number {
 }
 
 /** By status uses the manager's phase and rank, including on a mixed-version fleet. */
-export function buildAgentGroups(all: Session[], machines: Machine[], _grouping: "state", mutes: AgentMutes = NO_MUTES, compareSessions: (a: Session, b: Session) => number = byDate, held?: HeldOrderOptions): AgentGroup[] {
+export function buildAgentGroups(all: Session[], machines: Machine[], _grouping: "state", mutes: AgentMutes = NO_MUTES, compareSessions: (a: Session, b: Session) => number = byDate, held?: HeldOrderOptions, activity?: { phaseOf?: (s: Session) => AgentPhase; rankOf?: (s: Session) => number }): AgentGroup[] {
   const { live } = splitAgentSessions(all, machines);
   const groups = new Map<AgentPhase, AgentGroup>();
+  // the section and the place in it, as of the sidebar's hold when it holds still (lib/agent-sort.ts useActivityPhases)
+  const phaseOf = activity?.phaseOf ?? stateOf;
+  const rankOf = activity?.rankOf ?? ((s: Session) => viewOf(s).rank);
   for (const s of live) {
-    const phase = stateOf(s);
+    const phase = phaseOf(s);
     const section = phase === "idle" && held && isHeldSeen(s, mutes, held) ? "done" : phase;
     let group = groups.get(section);
     if (!group) {
@@ -239,7 +278,7 @@ export function buildAgentGroups(all: Session[], machines: Machine[], _grouping:
     group.sessions.push(s);
   }
   for (const group of groups.values()) {
-    group.sessions.sort((a, b) => viewOf(a).rank - viewOf(b).rank || compareSessions(a, b));
+    group.sessions.sort((a, b) => rankOf(a) - rankOf(b) || compareSessions(a, b));
     if (held) group.heldSeen = group.sessions.filter((s) => isHeldSeen(s, mutes, held));
   }
   const order: AgentPhase[] = ["error", "needs_you", "done", "working", "idle"];

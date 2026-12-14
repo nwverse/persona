@@ -281,6 +281,37 @@ func TestCodexTimestamplessQuestionReplacementGetsANewOccurrence(t *testing.T) {
 	}
 }
 
+func TestCodexSkipPublicationRequiresAnAsyncSourceTimestamp(t *testing.T) {
+	n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut, cxTimestamplessAsk, cxSyncCall)
+	hub := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	n.peer = hub.n.peer
+	n.syncCodexCards(t.Context())
+	waitFor(t, "Codex card inventory", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.codexLists) == 1
+	})
+	hub.mu.Lock()
+	cards, skipIDs := hub.codexLists[0], hub.codexSkipLists[0]
+	hub.mu.Unlock()
+	if len(cards) != 3 || len(skipIDs) != 1 {
+		t.Fatalf("want three cards and one skippable card, got %+v, %v", cards, skipIDs)
+	}
+	for _, card := range cards {
+		if card.CanCancel || (card.ToolUseID == "call_a1") != (proto.CodexQuestionID(card.ID) == skipIDs[0]) {
+			t.Fatalf("unexpected cancellation capability: %+v (skip IDs %v)", card, skipIDs)
+		}
+	}
+	if err := n.codexAnswer(t.Context(), cxID, string(skipIDs[0]), proto.Resolution{Cancel: true}); err == nil {
+		t.Fatal("a direct node cancellation was accepted")
+	}
+	assertTrace(t, f.trace("pane.send_text", "pane.send_keys"), nil)
+	appendLine(t, path, `{"type":"event_msg","payload":{"type":"task_complete"}}`)
+	if cards := n.codexCardsNow(t.Context(), cxID); len(cards) != 2 {
+		t.Fatalf("turn completion did not withdraw only the blocking question: %+v", cards)
+	}
+}
+
 func TestCodexAnswerAsyncWithSingleRowFooter(t *testing.T) {
 	for _, answer := range []string{"Blue", "Use a custom color"} {
 		t.Run(answer, func(t *testing.T) {
@@ -849,9 +880,19 @@ func TestTerminalCodexAnswerChecksRolloutWhileScreenLooksIdle(t *testing.T) {
 }
 
 func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
-	for _, outcome := range []string{"confirmed", "custom", "wrong question", "unknown pane", "lost receipt", "draft", "custom draft", "compaction", "multiple questions", "legacy manager", "native draft choice"} {
+	for _, outcome := range []string{"confirmed", "inline code", "different code", "custom", "wrong question", "unknown pane", "lost receipt", "draft", "custom draft", "compaction", "multiple questions", "legacy manager", "native draft choice"} {
 		t.Run(outcome, func(t *testing.T) {
-			n, f, path := codexNode(t, proto.StatusWorking, cxAsyncCall, cxAsyncOut, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"busy"}}`)
+			sourceQuestion := "Which color should the banner be?"
+			displayQuestion := sourceQuestion
+			if outcome == "inline code" || outcome == "different code" {
+				sourceQuestion = "Which color should `palette.go` use for `Accent`?"
+				displayQuestion = "Which color should palette.go use for Accent?"
+				if outcome == "different code" {
+					displayQuestion = strings.Replace(displayQuestion, "Accent", "Accent2", 1)
+				}
+			}
+			call := strings.ReplaceAll(cxAsyncCall, "Which color should the banner be?", sourceQuestion)
+			n, f, path := codexNode(t, proto.StatusWorking, call, cxAsyncOut, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"busy"}}`)
 			collapsed := "• Working (10s • esc to interrupt)\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6 low · /private/tmp/project\n"
 			if outcome == "multiple questions" {
 				appendLine(t, path, cxToday(strings.ReplaceAll(cxAsyncCall, "call_a1", "call_a2")))
@@ -868,7 +909,7 @@ func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 			}
 			selected := 0
 			render := func() string {
-				title := "Which color should the banner be?"
+				title := displayQuestion
 				if outcome == "wrong question" {
 					title = "An unrelated question?"
 				}
@@ -892,7 +933,7 @@ func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 			if outcome == "custom" || outcome == "custom draft" {
 				answer = "Golden kiwi"
 			}
-			resolution := proto.Resolution{Answers: map[string]string{"Which color should the banner be?": answer}}
+			resolution := proto.Resolution{Answers: map[string]string{sourceQuestion: answer}}
 			writes, texts := 0, 0
 			f.after(func(c herdrCall) {
 				switch {
@@ -908,7 +949,7 @@ func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 				case isKeys("enter")(c):
 					writes++
 					f.setScreen(cxPane, collapsed)
-					if outcome == "confirmed" || outcome == "custom" {
+					if outcome == "confirmed" || outcome == "inline code" || outcome == "custom" {
 						msg, err := codexReplyText(&card, resolution)
 						if err != nil {
 							t.Fatal(err)
@@ -921,7 +962,7 @@ func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 			defer cancel()
 			err := n.codexAnswerAtDelivery(ctx, cxID, card.ix.ID, card.ix.CreatedAt, resolution, true, outcome != "legacy manager")
 			want := ""
-			if outcome != "confirmed" && outcome != "custom" {
+			if outcome != "confirmed" && outcome != "inline code" && outcome != "custom" {
 				want = proto.CodexAnswerBusy
 			}
 			if outcome == "lost receipt" {

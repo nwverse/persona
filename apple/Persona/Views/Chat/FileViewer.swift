@@ -1,3 +1,4 @@
+import PersonaModuleAPI
 import MarkdownUI
 import PDFKit
 import PersonaKit
@@ -92,6 +93,11 @@ nonisolated enum FilePaths {
         return PathRefs.unique(kept, limit: limit)
     }
 
+    /// A picture (`ViewedImages.pictureExtensions`): a thumbnail under an answer rather than a chip (`ReplyFileRows`, #25541).
+    static func isPicture(_ path: String) -> Bool {
+        ViewedImages.pictureExtensions.contains((path as NSString).pathExtension.lowercased())
+    }
+
     /// A picture, a video or a sound: keeps its chip under the message even when its words link it (#1706).
     static func isMedia(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent
@@ -160,26 +166,22 @@ extension View {
 /// at once and is colored in the background; a file bigger than a page loads the next one as the end comes near.
 struct FileViewer: View {
     @Environment(AppModel.self) private var model
+    private var layout: SecondaryLayout<FilePreviewPlacement> { SecondaryLayout(model.link(ref.group)) }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.showInFiles) private var showInFiles
     @State var ref: FileRef
     var key: SessionKey? = nil
     @State private var page: FileViewerModel?
     @State private var history: [FileRef] = []
+    @State private var archiveFilterPresented = false
     /// The archive a file was opened from (#23801): Back shows it again as it was, without listing it again.
     @State private var parked: FileViewerModel?
     #if DEBUG
     @State private var didOpenDebugEntry = false
     #endif
-    @State private var link: LinkTarget?
+    @State private var sheet: FileSheet?
+    @State private var viewingImage: ImageViewing?
     #if os(iOS)
-    /// The file open in the editor (#5829).
-    @State private var editing: EditTarget?
-
-    private struct EditTarget: Identifiable {
-        let id = UUID()
-        let model: FileEditModel
-    }
     @State private var saver = FileSaveModel()
     #endif
 
@@ -193,13 +195,24 @@ struct FileViewer: View {
                     // ‹ after following a file link, else the sheet's ✕ (#9653).
                     if let back = history.last {
                         ToolbarItem(placement: .topBarLeading) {
-                            Button { history.removeLast(); ref = back } label: { Label("Back [Task Sheets 572cf4]", systemImage: Theme.Icon.back) }
+                            Button { history.removeLast(); ref = back } label: { ToolbarIcon(Theme.Icon.back) }
+                                .tint(.primary)
+                                .accessibilityLabel("Back [Task Sheets 572cf4]")
                         }
                     } else {
                         SheetClose(id: "file-close") { dismiss() }
                     }
+                    if layout.choice(.previewReload) == .pinned {
+                        ToolbarItem(placement: .primaryAction) { reloadButton }
+                    }
+                    if layout.choice(.viewMode) == .pinned, let page {
+                        ToolbarItem(placement: .primaryAction) { modeButton(page) }
+                    }
                     #if os(iOS)
-                    if page?.kind != .directory, page?.missing != true, page?.entryProblem == nil,
+                    if layout.choice(.edit) == .pinned {
+                        ToolbarItem(placement: .primaryAction) { editItem }
+                    }
+                    if (ref.entry == nil || layout.shows(.archiveEntryDownload)), page?.kind != .directory, page?.missing != true, page?.entryProblem == nil,
                        page?.archive?.problem != .notFound, page?.preview?.archiveProblem == nil,
                        page?.audio?.archiveProblem == nil { // a file that is gone or refused has nothing to save
                         ToolbarItem(placement: .primaryAction) { download }
@@ -208,7 +221,7 @@ struct FileViewer: View {
                     ToolbarItem(placement: .primaryAction) { menu }
                 }
                 #if os(iOS)
-                .fullScreenCover(item: $editing) { target in
+                .fullScreenCover(item: editorCover) { target in
                     FileEditSheet(edit: target.model) { Task { await open() } }
                 }
                 .safeAreaInset(edge: .bottom) {
@@ -221,27 +234,37 @@ struct FileViewer: View {
                             .accessibilityIdentifier("file-download-progress")
                     }
                 }
-                .fileMover(isPresented: Binding(get: { saver.exporting != nil }, set: { if !$0 { saver.exported(nil, model: model) } }),
-                           file: saver.exporting) { saver.exported($0, model: model) }
-                .sheet(item: $saver.sharing) { shared in
-                    FileShareSheet(url: shared.url) { [saver] in saver.shared() }
-                        .presentationDetents([.medium, .large])
-                        .ignoresSafeArea()
-                }
-                .onDisappear { saver.cancel() }
                 #endif
                 .task(id: ref) { await open() }
-                .onAppear { FrameMeter.shared.start((ref.path as NSString).lastPathComponent) }
-                .onDisappear {
-                    FrameMeter.shared.stop()
-                    page?.close()
-                    if parked !== page { parked?.close() }
+                .onChange(of: layout.choice(.archiveFilter)) { _, choice in
+                    if choice == .hidden { page?.archive?.filter = ""; archiveFilterPresented = false }
+                }
+                .navigationDestination(isPresented: Binding(get: { viewingImage != nil }, set: { if !$0 { viewingImage = nil } })) {
+                    if let viewingImage {
+                        Group {
+                            if let viewed = viewingImage.viewed {
+                                ImageViewer(items: viewed, index: viewingImage.index, closeID: "file-zoom-close")
+                            } else {
+                                ImageViewer(images: viewingImage.images, index: viewingImage.index,
+                                            conversation: viewingImage.conversation, closeID: "file-zoom-close")
+                            }
+                        }
+                        .toolbar(.hidden, for: .navigationBar)
+                    }
                 }
         }
+        .onAppear { FrameMeter.shared.start((ref.path as NSString).lastPathComponent) }
+        .onDisappear {
+            FrameMeter.shared.stop()
+            page?.close()
+            if parked !== page { parked?.close() }
+            #if os(iOS)
+            saver.cancel()
+            #endif
+        }
         .environment(\.openLink, openLink)
-        // A picture in this sheet (the file itself, or one in a Markdown file) opens its own viewer on top of it: the chat
-        // page's (`viewImages`) cannot present while the sheet is up, so it would open only after the sheet closed (#1331).
-        .environment(\.viewImages, nil)
+        // The file and its Markdown images use this stack. Closing the picture returns to the open file.
+        .environment(\.viewImages, { viewingImage = $0 })
         .environment(\.openURL, OpenURLAction { url in
             guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
                 return .systemAction
@@ -249,7 +272,80 @@ struct FileViewer: View {
             openLink(url)
             return .handled
         })
-        .sheet(item: $link) { target in LinkSheet(target: target, key: key) }
+        #if os(iOS)
+        .fileMover(isPresented: Binding(get: { saver.exporting != nil }, set: { if !$0 { saver.exported(nil, model: model) } }),
+                   file: saver.exporting) { saver.exported($0, model: model) }
+        .onChange(of: saver.sharing?.id) { _, _ in shareIfReady() }
+        #endif
+        .sheet(item: detailsSheet, onDismiss: shareIfReady) { route in
+            switch route {
+            case .link(let target):
+                LinkSheet(target: target, key: key)
+            #if os(iOS)
+            case .editor:
+                EmptyView()
+            case .share(let shared):
+                FileShareSheet(url: shared.url) { sheet = nil }
+                    .presentationDetents([.medium, .large])
+                    .ignoresSafeArea()
+                    .onDisappear { saver.shared() }
+            #endif
+            }
+        }
+    }
+
+    private enum FileSheet: Identifiable {
+        case link(LinkTarget)
+        #if os(iOS)
+        case editor(EditTarget)
+        case share(SharedFile)
+        #endif
+
+        var id: String {
+            switch self {
+            case .link(let target): "link:" + target.id
+            #if os(iOS)
+            case .editor(let target): "editor:" + target.id.uuidString
+            case .share(let shared): "share:" + shared.id.uuidString
+            #endif
+            }
+        }
+    }
+
+    private var detailsSheet: Binding<FileSheet?> {
+        Binding {
+            #if os(iOS)
+            if case .editor = sheet { return nil }
+            #endif
+            return sheet
+        } set: { value in
+            #if os(iOS)
+            if case .editor = sheet { return }
+            #endif
+            sheet = value
+        }
+    }
+
+    #if os(iOS)
+    private struct EditTarget: Identifiable {
+        let id = UUID()
+        let model: FileEditModel
+    }
+
+    private var editorCover: Binding<EditTarget?> {
+        Binding {
+            if case .editor(let target) = sheet { return target }
+            return nil
+        } set: { value in
+            if value == nil, case .editor = sheet { sheet = nil }
+        }
+    }
+    #endif
+
+    private func shareIfReady() {
+        #if os(iOS)
+        if sheet == nil, let shared = saver.sharing { sheet = .share(shared) }
+        #endif
     }
 
     private func openLink(_ url: URL) {
@@ -259,13 +355,13 @@ struct FileViewer: View {
                 do {
                     let forwarded = try await model.forwardedURL(port, machine: machine)
                     let name = model.machine(machine)?.title ?? machine.id
-                    link = LinkTarget(url: forwarded, forwarded: "\(name) :\(port.port)")
+                    sheet = .link(LinkTarget(url: forwarded, forwarded: "\(name) :\(port.port)"))
                 } catch {
                     model.toast = Toast(error.localizedDescription, style: .error)
                 }
             }
         } else {
-            link = LinkTarget(url: url)
+            sheet = .link(LinkTarget(url: url))
         }
     }
 
@@ -357,13 +453,29 @@ struct FileViewer: View {
             case .image:
                 ScrollView {
                     meta(page).padding(.horizontal, Theme.Space.l)
-                    // Full width of the sheet (#1331).
-                    Base64Image(payload: ImagePayload(mime: file.mime ?? "image/png", data: file.data ?? ""), title: file.name, fillsWidth: true)
-                        .padding(Theme.Space.l)
+                    if let preview = page.imagePreview, let bytes = page.imageBytes {
+                        Button {
+                            viewingImage = ImageViewing(images: [], index: 0, conversation: [], source: "",
+                                                       viewed: [ViewerImage(bytes: bytes, title: file.name)])
+                        } label: {
+                            Image(uiImage: preview).resizable().scaledToFit()
+                                .clipShape(.rect(cornerRadius: Theme.Radius.control))
+                                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control)
+                                    .stroke(Theme.cardStroke, lineWidth: Theme.Size.hairline))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(file.name)
+                        .accessibilityHint("View full size")
                         .accessibilityIdentifier("file-image")
+                        .padding(Theme.Space.l)
+                    } else {
+                        ImageNotLoaded(canRetry: false) {}
+                            .padding(Theme.Space.l)
+                    }
                 }
             case .pdf:
-                if let doc = page.pdfDocument ?? (file.data.flatMap { Data(base64Encoded: $0) }.flatMap(PDFDocument.init(data:))) {
+                if let doc = page.pdfDocument {
                     PDFKitView(document: doc)
                 } else {
                     EmptyStateView(symbol: Theme.Icon.missingFile, title: String(localized: "Can't Preview"),
@@ -394,7 +506,8 @@ struct FileViewer: View {
             case .archive:
                 if let archive = page.archive {
                     ArchiveFileView(model: archive, open: openEntry, retry: { Task { await open() } },
-                                    downloadArchive: downloadArchive, saveEntry: saveEntry)
+                                    downloadArchive: downloadArchive, saveEntry: saveEntry,
+                                    showsFilter: layout.shows(.archiveFilter) || (layout.choice(.archiveFilter) == .more && archiveFilterPresented))
                 }
             case .empty:
                 EmptyStateView(symbol: Theme.Icon.document, title: String(localized: "This File Is Empty"),
@@ -453,22 +566,20 @@ struct FileViewer: View {
         if let page, let file = page.file, page.kind != .directory, page.kind != .archive, ref.entry == nil,
            features.isEmpty || features.contains("file_write") {
             let limit = FileEditLimit.check(text: page.text, size: file.size, truncated: file.truncated, next: page.next)
-            Section {
-                Button {
-                    let lang = SyntaxLanguage.detect(name: file.name, firstLine: page.text?.prefix(200).split(separator: "\n", maxSplits: 1).first.map(String.init))
-                    var whole = file
-                    whole.text = page.text // every page read (Edit is on only when that is the whole file)
-                    editing = EditTarget(model: FileEditModel(ref: ref, file: whole, language: lang, api: model.api(ref.group)))
-                } label: {
-                    if let reason = limit.reason {
-                        Label { Text("Edit [File Viewer]"); Text(reason) } icon: { ThemedIcon(Theme.Icon.edit) }
-                    } else {
-                        Label("Edit [File Viewer]", systemImage: Theme.Icon.edit)
-                    }
+            Button {
+                let lang = SyntaxLanguage.detect(name: file.name, firstLine: page.text?.prefix(200).split(separator: "\n", maxSplits: 1).first.map(String.init))
+                var whole = file
+                whole.text = page.text // every page read (Edit is on only when that is the whole file)
+                sheet = .editor(EditTarget(model: FileEditModel(ref: ref, file: whole, language: lang, api: model.api(ref.group))))
+            } label: {
+                if let reason = limit.reason {
+                    Label { Text("Edit [File Viewer]"); Text(reason) } icon: { ThemedIcon(Theme.Icon.edit) }
+                } else {
+                    Label("Edit [File Viewer]", systemImage: Theme.Icon.edit)
                 }
-                .disabled(limit != .editable)
-                .accessibilityIdentifier("file-edit")
             }
+            .disabled(limit != .editable)
+            .accessibilityIdentifier("file-edit")
         }
     }
 
@@ -483,10 +594,11 @@ struct FileViewer: View {
             Button { save(.files) } label: { Label("Save to Files", systemImage: Theme.Icon.save) }
             Button { save(.share) } label: { Label("Share", systemImage: Theme.Icon.share) }
         } label: {
-            ThemedIcon(Theme.Icon.save)
+            ToolbarIcon(Theme.Icon.save)
         } primaryAction: {
             save(FileSaveKind.defaultTarget(name))
         }
+        .tint(.primary)
         .disabled(saver.busy)
         .accessibilityLabel("Download")
         .accessibilityHint("Touch and hold for more ways to save")
@@ -500,7 +612,7 @@ struct FileViewer: View {
         // A picture already shown is saved from its bytes; a played video or a QuickLook copy from its file.
         Haptics.tap()
         saver.save(target, ref: ref, name: name, size: size, local: page?.localFile,
-                   base64: page?.kind == .image ? file?.data : nil, model: model)
+                   bytes: file?.truncated == false ? page?.imageBytes : nil, model: model)
     }
     #endif
 
@@ -514,7 +626,7 @@ struct FileViewer: View {
             let name = ref.entry?.archiveName ?? page?.archive?.listing?.name ?? page?.file?.name ?? (ref.path as NSString).lastPathComponent
             let size = ref.entry == nil ? (page?.archive?.listing?.size ?? page?.file?.size ?? 0)
                 : (parked?.archive?.listing?.size ?? parked?.file?.size ?? 0)
-            saver.save(.files, ref: archiveRef, name: name, size: size, local: nil, base64: nil, model: model)
+            saver.save(.files, ref: archiveRef, name: name, size: size, local: nil, bytes: nil, model: model)
         }
         #else
         nil
@@ -537,33 +649,58 @@ struct FileViewer: View {
         { entry, name, size, target in
             Haptics.tap()
             let to: FileSaveTarget = switch target { case .photos: .photos; case .files: .files; case .share: .share }
-            saver.save(to, ref: entry, name: name, size: size, local: nil, base64: nil, model: model)
+            saver.save(to, ref: entry, name: name, size: size, local: nil, bytes: nil, model: model)
         }
         #else
         nil
         #endif
     }
 
-    private var menu: some View {
-        Menu {
-            Button { Task { await open() } } label: {
-                Label("Refresh", systemImage: Theme.Icon.reload)
-            }
+    private var reloadButton: some View {
+        Button { Task { await open() } } label: { Label("Refresh", systemImage: Theme.Icon.reload) }
             .disabled(page != nil && page?.file == nil && page?.error == nil && page?.entryProblem == nil)
             .accessibilityIdentifier("file-reload")
+    }
+
+    @ViewBuilder private func modeButton(_ page: FileViewerModel) -> some View {
+        switch page.kind {
+        case .markdown:
+            changeMode(page, title: page.showSource ? String(localized: "Render Markdown") : String(localized: "View Source [File Viewer 4731a3]"),
+                       symbol: page.showSource ? "doc.richtext" : Theme.Icon.code)
+        case .html:
+            changeMode(page, title: page.showSource ? String(localized: "Preview as Web Page") : String(localized: "View Source [File Viewer 4731a3]"),
+                       symbol: page.showSource ? Theme.Icon.document : Theme.Icon.code)
+        case .notebook where page.notebook != nil:
+            changeMode(page, title: page.showSource ? String(localized: "View as Notebook") : String(localized: "View Source [File Viewer 4731a3]"),
+                       symbol: page.showSource ? Theme.Icon.document : Theme.Icon.code)
+        case .table:
+            changeMode(page, title: page.showSource ? String(localized: "View as Table") : page.preview != nil ? String(localized: "View Source [File Viewer 1d8406]") : String(localized: "View Source [File Viewer 4731a3]"),
+                       symbol: page.showSource ? Theme.Icon.sheet : page.preview != nil ? Theme.Icon.document : Theme.Icon.code)
+        case .json where page.outline != nil:
+            changeMode(page, title: page.showSource ? String(localized: "View as Tree") : String(localized: "View Source [File Viewer 4731a3]"),
+                       symbol: page.showSource ? "list.triangle" : Theme.Icon.code)
+        default:
+            EmptyView()
+        }
+    }
+
+    private func changeMode(_ page: FileViewerModel, title: String, symbol: String) -> some View {
+        Button { page.showSource.toggle() } label: { Label(title, systemImage: symbol) }
+    }
+
+    private var menu: some View {
+        Menu {
+            if layout.shows(.previewReload, at: .more, native: .more) { reloadButton }
             #if os(iOS)
-            editItem
+            if layout.shows(.edit, at: .more, native: .more) { Section { editItem } }
+            if ref.entry != nil, layout.choice(.archiveEntryDownload) == .more, let downloadEntry {
+                Button(action: downloadEntry) { Label("Save to Files", systemImage: Theme.Icon.save) }
+            }
             #endif
             if let page {
+                if layout.shows(.viewMode, at: .more, native: .more) { modeButton(page) }
                 switch page.kind {
-                case .markdown:
-                    Button { page.showSource.toggle() } label: {
-                        Label(page.showSource ? String(localized: "Render Markdown") : String(localized: "View Source [File Viewer 4731a3]"), systemImage: page.showSource ? "doc.richtext" : Theme.Icon.code)
-                    }
                 case .html:
-                    Button { page.showSource.toggle() } label: {
-                        Label(page.showSource ? String(localized: "Preview as Web Page") : String(localized: "View Source [File Viewer 4731a3]"), systemImage: page.showSource ? Theme.Icon.document : Theme.Icon.code)
-                    }
                     if !page.showSource {
                         Toggle(isOn: Binding(get: { page.htmlScripts }, set: { page.htmlScripts = $0 })) {
                             Label("Allow Scripts", systemImage: Theme.Icon.code)
@@ -572,19 +709,7 @@ struct FileViewer: View {
                             Label("Allow Network Access", systemImage: Theme.Icon.openExternal)
                         }
                     }
-                case .notebook where page.notebook != nil:
-                    Button { page.showSource.toggle() } label: {
-                        Label(page.showSource ? String(localized: "View as Notebook") : String(localized: "View Source [File Viewer 4731a3]"), systemImage: page.showSource ? Theme.Icon.document : Theme.Icon.code)
-                    }
-                case .table:
-                    Button { page.showSource.toggle() } label: {
-                        Label(page.showSource ? String(localized: "View as Table") : page.preview != nil ? String(localized: "View Source [File Viewer 1d8406]") : String(localized: "View Source [File Viewer 4731a3]"),
-                              systemImage: page.showSource ? Theme.Icon.sheet : page.preview != nil ? Theme.Icon.document : Theme.Icon.code)
-                    }
-                case .json where page.outline != nil:
-                    Button { page.showSource.toggle() } label: {
-                        Label(page.showSource ? String(localized: "View as Tree") : String(localized: "View Source [File Viewer 4731a3]"), systemImage: page.showSource ? "list.triangle" : Theme.Icon.code)
-                    }
+                case .json:
                     if !page.showSource, let outline = page.outline {
                         Button { outline.setAll(open: false) } label: { Label("Collapse All", systemImage: Theme.Icon.shrink) }
                         if outline.canOpenAll {
@@ -592,6 +717,12 @@ struct FileViewer: View {
                         }
                     }
                 case .archive:
+                    if layout.choice(.archiveFilter) == .more, let archive = page.archive, archive.offersFilter {
+                        Button {
+                            archiveFilterPresented.toggle()
+                            if !archiveFilterPresented { archive.filter = "" }
+                        } label: { Label("Filter Archive", systemImage: Theme.Icon.search) }
+                    }
                     if let archive = page.archive, archive.hasFolders, !archive.filtering {
                         if !archive.expanded.isEmpty {
                             Button { archive.setAll(open: false) } label: { Label("Collapse All", systemImage: Theme.Icon.shrink) }
@@ -624,7 +755,8 @@ struct FileViewer: View {
             } else if let local = page?.localFile {
                 ShareLink(item: local) { Label("Share", systemImage: Theme.Icon.share) }
             }
-        } label: { ThemedIcon(Theme.Icon.moreMenu) }
+        } label: { ToolbarIcon(Theme.Icon.more) }
+        .tint(.primary)
         .accessibilityLabel("More")
         .accessibilityIdentifier("file-menu")
     }
@@ -760,6 +892,9 @@ final class FileViewerModel {
     private(set) var entryTooLarge = false
     /// Decoded once when a PDF arrives so SwiftUI redraws never re-parse PDF bytes in `body` (P4).
     private(set) var pdfDocument: PDFDocument?
+    /// Encoded image bytes for zoom and Save. The sheet only draws a downsampled copy.
+    private(set) var imageBytes: Data?
+    private(set) var imagePreview: UIImage?
     private(set) var file: FileContent?
     private(set) var error: String?
     /// The hub said the file, or a folder above it, is not on the computer (404 not_found, #18227): the page says it is
@@ -927,12 +1062,9 @@ final class FileViewerModel {
             return
         }
         guard let text = f.text else {
-            let mime = f.mime ?? ""
+            let mime = f.mediaType
             kind = mime.hasPrefix("image/") ? .image : mime == "application/pdf" ? .pdf : .binary
-            if kind != .binary, f.stream == true {
-                file = nil // the spinner until the bytes are here
-                await fetchBytes(f)
-            }
+            if kind == .image || kind == .pdf { await loadMedia(f, api: api) }
             return
         }
         text_ = [text]
@@ -1015,8 +1147,11 @@ final class FileViewerModel {
             switch kind {
             case .image:
                 f.mime = ArchiveEntryKind.mime(name: entry.name, listed: entry.mime, kind: kind)
-                f.data = await Task.detached(priority: .userInitiated) { bytes.base64EncodedString() }.value
+                await setImage(bytes)
                 try Task.checkCancellation()
+                file = f
+                self.kind = .image
+                return
             case .pdf:
                 f.mime = ArchiveEntryKind.mime(name: entry.name, listed: entry.mime, kind: kind)
                 pdfDocument = PDFDocument(data: bytes)
@@ -1105,18 +1240,41 @@ final class FileViewerModel {
         if let n = code?.lineCount, n > 0 { focusLine = min(line, n) - 1 }
     }
 
-    /// A streamed image or PDF: its bytes from `/file/download`, whole (the old answer stopped at 2 MB).
-    private func fetchBytes(_ f: FileContent) async {
-        guard let api else { return }
+    /// Keep the download binary. Older hubs still supply Base64 in the file response.
+    private func loadMedia(_ f: FileContent, api: APIClient) async {
+        file = nil
         do {
-            let bytes = try await api.fileBytes(machine: ref.machineID, path: f.path, cwd: ref.cwd)
+            let bytes: Data?
+            if f.stream == true {
+                bytes = try await api.fileBytes(machine: ref.machineID, path: f.path, cwd: ref.cwd)
+            } else if let encoded = f.data {
+                bytes = await Task.detached(priority: .userInitiated) { Data(base64Encoded: encoded) }.value
+            } else {
+                bytes = nil
+            }
+            try Task.checkCancellation()
+            if let bytes {
+                if kind == .image {
+                    await setImage(bytes)
+                } else {
+                    pdfDocument = PDFDocument(data: bytes)
+                }
+            }
+            try Task.checkCancellation()
             var whole = f
-            whole.data = await Task.detached(priority: .userInitiated) { bytes.base64EncodedString() }.value
-            whole.truncated = false
+            whole.data = nil
+            whole.truncated = f.stream != true && f.truncated
             file = whole
         } catch {
-            self.error = error.shown
+            if !error.isCancellation { failed(error) }
         }
+    }
+
+    private func setImage(_ bytes: Data) async {
+        let preview = await ChatImageLoader.decode(bytes, side: 900)
+        guard !Task.isCancelled else { return }
+        imageBytes = bytes
+        imagePreview = preview
     }
 
     private func setCode(_ source: CodeFileSource) {

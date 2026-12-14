@@ -8,8 +8,10 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -17,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/toolschema"
 )
 
-// ST2 protocol-layer MCP tool folding (#23568). When the manager's ST1 decision replies with folding:true,
+// Protocol-layer MCP tool folding (#23568). When the manager's folding decision replies with folding:true,
 // listToolsOnce advertises only the scene's non-deferred core tools (sorted by name, with the existing
 // alwaysLoad hint) plus the two fixed meta-tools below. Every other permitted tool stays in an in-process search
 // snapshot with its exact Portable schema; persona_tools_search reads that snapshot locally and persona_tool_call
@@ -34,7 +36,7 @@ const (
 )
 
 // foldAliasMode reports whether this process is the legacy alias MCP registration
-// (the node injects compat.FoldAliasEnv=1 only on the alias entry, ST3c #23568).
+// (the node injects compat.FoldAliasEnv=1 only on the alias entry, #23568).
 // In alias mode tools/list advertises exactly the two meta-tools and every
 // permitted tool is kept in the local fold snapshot, so the old namespace never
 // duplicates the full catalog while search/call by original name still work.
@@ -119,7 +121,7 @@ func foldGroup(name string) string {
 	case name == "decision_record" || name == "decisions_query" || name == "rulebook_read":
 		return "decisions"
 	case strings.HasPrefix(name, "secret_") || strings.HasPrefix(name, "model_") ||
-		name == "persona_settings" || name == "launcher_import" || name == "skill_import" || name == "page" ||
+		name == "persona_settings" || name == "extension_discover" || name == "launcher_import" || name == "skill_import" || name == "page" ||
 		name == "owner_action_prepare" || name == "owner_messages" || name == "view_show" || name == "view_update" ||
 		name == "view_get" || name == "urgent_call":
 		return "settings"
@@ -181,16 +183,30 @@ const foldUsageInstruction = " This server advertises a small fixed core set plu
 // slow or unreachable node must never delay initialize beyond it; the server then answers with the base instructions.
 const foldInitProbeTimeout = 3 * time.Second
 
-// foldInstructions returns the base initialize instructions, appending the folding usage sentence when a fresh
+// initializeInstructions returns the base initialize instructions, appending the folding usage sentence when a fresh
 // list reply carries folding:true. The probe is a single listToolsOnce (no retry loop, no watcher).
-func foldInstructions(ctx context.Context, base string) string {
+func initializeInstructions(ctx context.Context, base, client string) string {
 	probeCtx, cancel := context.WithTimeout(ctx, foldInitProbeTimeout)
 	defer cancel()
 	snap, err := listToolsOnce(probeCtx, toolSnapshot{})
-	if err != nil || snap.Fold == nil {
+	if err != nil {
 		return base
 	}
-	return base + foldUsageInstruction
+	base += assistantInstructions(snap.Tools)
+	if snap.SOTA != nil {
+		base += " Use persona_tools_search to open deferred tools. Call their original names after the tool list refreshes, or use persona_tool_call with the tool name and arguments." + prompts.MCPLanguageGuidance(snap.ToolLanguage)
+	} else if snap.Fold != nil {
+		base += foldUsageInstruction
+	}
+	// The isolated Claude Code pilot verified English guidance in initialize.instructions.
+	// Other locales and clients keep the rule beside each tool description.
+	if state, ok := ctx.Value(mcpLanguageKey{}).(*atomic.Pointer[string]); ok && client == "claude-code" && snap.ToolLanguage == "en" {
+		if snap.SOTA == nil {
+			base += prompts.MCPLanguageGuidance(snap.ToolLanguage)
+		}
+		state.Store(&snap.ToolLanguage)
+	}
+	return base
 }
 
 // foldSnapshot fetches a current list snapshot for a meta-tool call. Meta calls validate against the live permitted
@@ -201,15 +217,17 @@ func foldSnapshot(ctx context.Context) (toolSnapshot, error) {
 	return listTools(callCtx)
 }
 
-// foldRoute is the outcome of trying the ST2 meta-tool dispatch in tools/call.
+// foldRoute is the outcome of trying the protocol-layer meta-tool dispatch in tools/call.
 type foldRoute struct {
-	matched bool           // the request name is a fold meta-tool or accepted alias
-	answer  map[string]any // a complete tool result (search output or a refusal)
-	rpcErr  *rpcError      // a JSON-RPC invalid-params error (-32602)
-	inner   string         // validated original tool name to continue the ordinary mcp.call chain
-	args    json.RawMessage
-	schema  []byte
-	via     bool // mark the outgoing mcp.call envelope with via:"fold"
+	matched        bool           // the request name is a fold meta-tool or accepted alias
+	answer         map[string]any // a complete tool result (search output or a refusal)
+	deferredAnswer bool           // the connection renders the search result after fencing the promotion
+	rpcErr         *rpcError      // a JSON-RPC invalid-params error (-32602)
+	inner          string         // validated original tool name to continue the ordinary mcp.call chain
+	args           json.RawMessage
+	schema         []byte
+	via            assistantwire.MCPCallVia
+	compactSurface bool // the live folded tool's schema governs a call through the fallback envelope
 }
 
 // routeFoldCall handles persona_tools_search / persona_tool_call and the work_tools_search / persona_call input
@@ -243,34 +261,107 @@ func foldSearchRoute(ctx context.Context, rawArgs json.RawMessage, alias bool) f
 			foldSearchTool+" is unavailable because tool folding is not active for this session.", true))}
 	}
 	var in struct {
-		Query string   `json:"query"`
-		Names []string `json:"names"`
-		Limit int      `json:"limit"`
+		Query   string   `json:"query"`
+		Names   []string `json:"names"`
+		Limit   int      `json:"limit"`
+		Full    *bool    `json:"full"`
+		Compact *bool    `json:"compact"`
 	}
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
 		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: "persona_tools_search: invalid arguments: " + err.Error()}}
 	}
-	return foldRoute{matched: true, answer: renderFoldSearch(st, in.Query, in.Names, in.Limit)}
+	compact := len(in.Names) == 0
+	if in.Full != nil {
+		compact = !*in.Full
+	} else if in.Compact != nil {
+		compact = *in.Compact
+	}
+	render := func(promoted []string) map[string]any {
+		result := renderFoldSearchWithPromotion(st, in.Query, in.Names, in.Limit, compact, promoted)
+		stageSearch(ctx, result, snap.SOTA != nil)
+		return result
+	}
+	if stageFoldPromotion(ctx, snap, in.Query, in.Names, in.Limit, render) {
+		return foldRoute{matched: true, deferredAnswer: true}
+	}
+	return foldRoute{matched: true, answer: render(nil)}
+}
+
+const foldCallEnvelopeExample = `{"name": "<tool_name>", "arguments": {...}}`
+
+func unexpectedFoldEnvelopeKeys(rawArgs json.RawMessage, allowQuery bool) []string {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(rawArgs, &top); err != nil || len(top) == 0 {
+		return nil
+	}
+	var extra []string
+	for k := range top {
+		if k == "name" || k == "arguments" || (allowQuery && k == "query") {
+			continue
+		}
+		extra = append(extra, k)
+	}
+	slices.Sort(extra)
+	return extra
+}
+
+func formatFoldEnvelopeKeys(keys []string) string {
+	const maxShown = 8
+	shown := keys
+	truncated := false
+	if len(shown) > maxShown {
+		shown = shown[:maxShown]
+		truncated = true
+	}
+	raw, err := json.Marshal(shown)
+	if err != nil {
+		return "[]"
+	}
+	if truncated {
+		return string(raw[:len(raw)-1]) + ", ...]"
+	}
+	return string(raw)
 }
 
 func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage) foldRoute {
 	// Syntactic validation first, before any node round trip: the meta envelope is {name, arguments}.
+	allowQuery := metaName == legacyAgyCallName
+	extraKeys := unexpectedFoldEnvelopeKeys(rawArgs, allowQuery)
 	var env struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
+		Query     string          `json:"query"`
 	}
 	if err := json.Unmarshal(rawArgs, &env); err != nil {
-		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: "persona_tool_call: invalid arguments: " + err.Error()}}
+		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602,
+			Message: metaName + ": invalid arguments: " + err.Error() + "; expected " + foldCallEnvelopeExample}}
 	}
 	inner := strings.TrimSpace(env.Name)
-	if inner == "" && metaName != legacyAgyCallName {
-		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: "persona_tool_call: name is required"}}
+	if inner == "" && (!allowQuery || len(extraKeys) > 0) {
+		msg := metaName + ": name is required"
+		if len(extraKeys) > 0 {
+			msg += " (received unexpected top-level keys " + formatFoldEnvelopeKeys(extraKeys) + ` instead of "name")`
+		}
+		msg += "; expected " + foldCallEnvelopeExample + ". Call persona_tools_search first if unsure of the exact tool name."
+		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: msg}}
+	}
+	if inner != "" && len(extraKeys) > 0 {
+		quotedName, _ := json.Marshal(inner)
+		msg := metaName + ": unexpected top-level keys " + formatFoldEnvelopeKeys(extraKeys) +
+			`; nest tool parameters inside "arguments", expected {"name": ` + string(quotedName) + `, "arguments": {...}}.`
+		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: msg}}
 	}
 	innerArgs := bytes.TrimSpace(env.Arguments)
 	if len(innerArgs) == 0 || bytes.Equal(innerArgs, []byte("null")) {
 		innerArgs = json.RawMessage(`{}`) // absent/null arguments mean an empty object, as checkCallParams does
 	} else if innerArgs[0] != '{' {
-		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: "persona_tool_call: arguments must be a JSON object"}}
+		example := foldCallEnvelopeExample
+		if inner != "" {
+			quotedName, _ := json.Marshal(inner)
+			example = `{"name": ` + string(quotedName) + `, "arguments": {...}}`
+		}
+		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602,
+			Message: metaName + ": arguments must be a JSON object; expected " + example}}
 	}
 	snap, err := foldSnapshot(ctx)
 	st := (*foldState)(nil)
@@ -282,7 +373,9 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 			"Tool folding is not active for this session, so "+metaName+" cannot dispatch a folded tool; call the original tool by name.", true))}
 	}
 	if inner == "" {
-		return foldRoute{matched: true, answer: renderFoldSearch(st, "", nil, 0)}
+		result := renderFoldSearch(st, env.Query, nil, 0, true)
+		stageSearch(ctx, result, snap.SOTA != nil)
+		return foldRoute{matched: true, answer: result}
 	}
 	// ④ No meta-tool recursion.
 	if foldMetaNames[inner] {
@@ -300,7 +393,8 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
 			"Unknown folded tool "+inner+": it is not in this session's permitted folding set. Use persona_tools_search to discover available tools.", true))}
 	}
-	return foldRoute{matched: true, inner: inner, args: innerArgs, schema: entry.Schema(), via: true}
+	return foldRoute{matched: true, inner: inner, args: innerArgs, schema: entry.Schema(), via: assistantwire.MCPCallViaFold,
+		compactSurface: snap.SOTA != nil}
 }
 
 // appendFoldParams adds a bounded signature to unclassified tool errors. Many
@@ -352,18 +446,31 @@ func appendFoldParams(res *proto.ToolResult, rawSchema []byte) {
 }
 
 // renderFoldSearch produces the persona_tools_search tool result. An empty query with no names returns the bounded
-// group index; otherwise it returns the ranked tools with their exact Portable schemas and a "more" hint.
-func renderFoldSearch(st *foldState, query string, names []string, limit int) map[string]any {
+// group index; otherwise it returns ranked tools with either compact top-level schema summaries (<= 8 KiB, default for
+// query discovery so runtime ~10 KB output caps do not spill to disk) or exact Portable schemas (<= 24 KiB, default
+// for exact names lookup or when full=true).
+func renderFoldSearch(st *foldState, query string, names []string, limit int, compact bool) map[string]any {
+	return renderFoldSearchWithPromotion(st, query, names, limit, compact, nil)
+}
+
+func renderFoldSearchWithPromotion(st *foldState, query string, names []string, limit int, compact bool, promoted []string) map[string]any {
 	q := strings.TrimSpace(query)
 	if len(names) == 0 && q == "" {
 		// Deterministic group -> names index, bounded to GroupIndexMaxBytes by the library (whole groups drop last).
 		return toolResult(proto.TextResult(string(toolfold.EncodeGroupIndex(st.entries, toolfold.GroupIndexMaxBytes)), false))
 	}
-	hits := toolfold.Search(st.entries, query, names, limit)
+	var hits []toolfold.Entry
+	maxBytes := toolfold.SearchResultMaxBytes
+	if compact {
+		hits = toolfold.SearchCompact(st.entries, query, names, limit)
+		maxBytes = toolfold.CompactSearchMaxBytes
+	} else {
+		hits = toolfold.Search(st.entries, query, names, limit)
+	}
 	tools := make([]map[string]any, 0, len(hits))
 	for _, e := range hits {
 		// Entry.Schema is plain []byte; wrap it as json.RawMessage so the schema is emitted as a JSON object,
-		// not a base64 string (the same Portable bytes the direct list advertises).
+		// not a base64 string (the same Portable bytes the direct list advertises when full).
 		tools = append(tools, map[string]any{
 			"name":        e.Name(),
 			"description": e.Description(),
@@ -374,19 +481,31 @@ func renderFoldSearch(st *foldState, query string, names []string, limit int) ma
 	if len(names) == 0 {
 		more = max(0, toolfold.MatchCount(st.entries, query)-len(hits))
 	}
-	return toolResult(proto.TextResult(encodeFoldSearchReply(tools, more), false))
+	return toolResult(proto.TextResult(encodeFoldSearchReply(tools, more, compact, maxBytes, promoted...), false))
 }
 
-// encodeFoldSearchReply marshals the {"tools":[…],"more":n} text and trims trailing entries if the framing ever
-// exceeds SearchResultMaxBytes (the Search truncation already targets this budget; this is the exact transport guard).
-func encodeFoldSearchReply(tools []map[string]any, more int) string {
+// encodeFoldSearchReply marshals the {"tools":[…],"more":n} text (with "compact":true in compact mode) and trims
+// trailing entries if the framing ever exceeds maxBytes.
+func encodeFoldSearchReply(tools []map[string]any, more int, compact bool, maxBytes int, promoted ...string) string {
+	build := func(items []map[string]any, remaining int) map[string]any {
+		m := map[string]any{"tools": items, "more": remaining}
+		if compact {
+			m["compact"] = true
+		}
+		if len(promoted) > 0 {
+			m["promoted"] = promoted
+		}
+		return m
+	}
+	dropped := 0
 	for len(tools) > 0 {
-		raw, err := json.Marshal(map[string]any{"tools": tools, "more": more})
-		if err == nil && len(raw) <= toolfold.SearchResultMaxBytes {
+		raw, err := json.Marshal(build(tools, more+dropped))
+		if err == nil && len(raw) <= maxBytes {
 			return string(raw)
 		}
 		tools = tools[:len(tools)-1]
+		dropped++
 	}
-	raw, _ := json.Marshal(map[string]any{"tools": []any{}, "more": more})
+	raw, _ := json.Marshal(build([]map[string]any{}, more+dropped))
 	return string(raw)
 }

@@ -107,10 +107,23 @@ nonisolated enum FeishuLinks {
         return ["docx", "wiki", "docs", "sheets", "base", "mindnotes", "file", "slides"].contains(first)
     }
 
+    /// The links the hub can read through lark-cli (server/internal/extmgr/lark_docs.go, #22873).
+    static func hubReadable(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              parts.user == nil, parts.password == nil,
+              let host = parts.host?.lowercased(),
+              ["feishu.cn", "larksuite.com", "larkoffice.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) })
+        else { return false }
+        return parts.percentEncodedPath.range(of: #"^/(docx|wiki)/[A-Za-z0-9]+/?$"#, options: .regularExpression) != nil
+    }
+
     /// The native view a Feishu link opens in, if there is one and the hub has what it reads (`LarkFeatures`):
     /// without it the link is an ordinary web page. `manager`: the one it is read through; nil: the default's.
     static func route(_ url: URL, lark: LarkFeatures, manager: String? = nil) -> FeishuRoute? {
-        if lark.chats, isDoc(url) { return .doc(url: url.absoluteString, title: nil, manager: manager) }
+        if lark.docs, lark.docsOnly ? hubReadable(url) : isDoc(url) {
+            return .doc(url: url.absoluteString, title: nil, manager: manager)
+        }
         if lark.moments, let id = LarkMoments.postID(url.absoluteString) { return .momentsPost(id: id, manager: manager) }
         return nil
     }
@@ -171,7 +184,4 @@ nonisolated enum FeishuTime {
         guard let n = v.double, n > 0 else { return nil }
         return Date(timeIntervalSince1970: n > 1e11 ? n / 1000 : n)
     }
-
-    /// Compact relative time used in Feishu lists: Just now / 5 min ago / 14:05 / Yesterday / Oct 21.
-    static func short(_ d: Date?) -> String { LarkTime.short(d) }
 }

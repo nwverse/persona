@@ -55,8 +55,9 @@ type leaderReportBook struct {
 }
 
 type leaderReportsTold struct {
-	Reviews map[string]time.Time `json:"reviews"`
-	Stuck   map[string]time.Time `json:"stuck"`
+	Progress map[string]leaderProgress `json:"space_progress,omitempty"`
+	Reviews  map[string]time.Time      `json:"reviews"`
+	Stuck    map[string]time.Time      `json:"stuck"`
 	// Since: when reports started on this hub; a review from before it is history, not news.
 	Since time.Time `json:"since"`
 }
@@ -123,7 +124,7 @@ func (s *Service) leaderReportsLoop(ctx context.Context) {
 // leaderReportsSync tells what the leaders' tasks reached or need since the ledger was last read, and with stuckToo
 // which are stuck (that asks the agents' machines for their sessions: the loop's, not each change's).
 func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo bool) {
-	if !s.todoEventsOn() || !s.todosLoaded() {
+	if !s.todosLoaded() {
 		return
 	}
 	b := &s.lreports
@@ -136,11 +137,12 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		return
 	}
 	cfg := s.settings(ctx)
+	seats, _ := s.supervisors(ctx).ActiveSupervisors(ctx)
 	var leads []string
-	for _, id := range cfg.Leaders {
-		if id != "" && id != cfg.Main {
-			leads = append(leads, id)
-		}
+	spaces := map[string]string{}
+	for _, v := range seats {
+		leads = append(leads, v.ID)
+		spaces[v.ID] = v.Space
 	}
 	if len(leads) == 0 {
 		return
@@ -161,15 +163,14 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		return
 	}
 	slices.SortFunc(tasks, func(a, b Todo) int { return a.CreatedAt.Compare(b.CreatedAt) })
-	var asks map[string]todoAsk
-	look, reached := triageLookup(nil), map[string]bool{}
+	var reached map[string]bool
 	var projByID map[string]todoTriage
-	l, loc := s.lang(ctx), s.location(ctx)
-	if stuckToo {
-		asks = s.todoAsks(ctx)
-		lists, r := s.agentSessionLists(ctx, tasks)
-		reached = r
-		look = func(machine, id string) (proto.Session, bool) {
+	l := s.lang(ctx)
+	if stuckToo && len(tasks) > 0 {
+		asks := s.todoAsks(ctx)
+		lists, reachedTasks := s.agentSessionLists(ctx, tasks)
+		reached = reachedTasks
+		look := func(machine, id string) (proto.Session, bool) {
 			for _, c := range lists[machine] {
 				if c.SessionID == id {
 					return c, true
@@ -177,61 +178,60 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 			}
 			return proto.Session{}, false
 		}
-		if cfg.todosV2On() && len(tasks) > 0 {
-			listed := make([]listedTodo, len(tasks))
-			sessions := map[[2]string]proto.Session{}
-			for machine, list := range lists {
-				for _, c := range list {
-					c.MachineID = machine
-					sessions[[2]string{machine, c.SessionID}] = c
-				}
+		loc := s.location(ctx)
+		listed := make([]listedTodo, len(tasks))
+		sessions := map[[2]string]proto.Session{}
+		for machine, list := range lists {
+			for _, c := range list {
+				c.MachineID = machine
+				sessions[[2]string{machine, c.SessionID}] = c
 			}
-			wantCards := map[string]map[string]bool{}
-			for i, t := range tasks {
-				listed[i] = listedTodo{Todo: t}
-				if a, ok := asks[t.ID]; ok {
-					listed[i].Ask = &a
-				}
-				if t.DoneAt == nil || t.StartError != "" {
-					linked := hasParkInteractionLink(t.Supervision)
-					for _, a := range t.Agents {
-						if a.ReleasedAt != nil && !linked || a.DismissedAt != nil {
-							continue
-						}
-						m := s.canonical(a.MachineID)
-						if wantCards[m] == nil {
-							wantCards[m] = map[string]bool{}
-						}
-						wantCards[m][a.SessionID] = true
+		}
+		wantCards := map[string]map[string]bool{}
+		for i, t := range tasks {
+			listed[i] = listedTodo{Todo: t}
+			if a, ok := asks[t.ID]; ok {
+				listed[i].Ask = &a
+			}
+			if t.DoneAt == nil || t.StartError != "" {
+				linked := hasParkInteractionLink(t.Supervision)
+				for _, a := range t.Agents {
+					if a.ReleasedAt != nil && !linked || a.DismissedAt != nil {
+						continue
 					}
-				}
-			}
-			if err := s.listDecisionReviews(ctx, listed); err != nil {
-				s.logf("leader reports decision reviews: %v", err)
-			}
-			s.populateTodoActiveBlockers(ctx, listed)
-			cards := s.todoRunCards(wantCards)
-			facts := make([]projection.Facts, len(listed))
-			for i := range listed {
-				f := projectionFacts(listed[i], sessions, loc)
-				applyTodosV2FactsConfig(&f, cfg)
-				if listed[i].DoneAt == nil || listed[i].StartError != "" {
-					f.Unreached = !reached[listed[i].ID]
-					linked := hasParkInteractionLink(listed[i].Supervision)
-					for _, a := range listed[i].Agents {
-						if a.ReleasedAt != nil && !linked || a.DismissedAt != nil {
-							continue
-						}
-						f.Interactions = append(f.Interactions, cards[[2]string{s.canonical(a.MachineID), a.SessionID}]...)
+					m := s.canonical(a.MachineID)
+					if wantCards[m] == nil {
+						wantCards[m] = map[string]bool{}
 					}
+					wantCards[m][a.SessionID] = true
 				}
-				facts[i] = f
 			}
-			views := projection.Views(facts, now)
-			projByID = make(map[string]todoTriage, len(listed))
-			for i := range listed {
-				projByID[listed[i].ID] = todoTriageFromProjectionView(listed[i], views[i], look)
+		}
+		if err := s.listDecisionReviews(ctx, listed); err != nil {
+			s.logf("leader reports decision reviews: %v", err)
+		}
+		s.populateTodoActiveBlockers(ctx, listed)
+		cards := s.todoRunCards(wantCards)
+		facts := make([]projection.Facts, len(listed))
+		for i := range listed {
+			f := projectionFacts(listed[i], sessions, loc)
+			applyTodoProjectionSettings(&f, cfg)
+			if listed[i].DoneAt == nil || listed[i].StartError != "" {
+				f.Unreached = !reached[listed[i].ID]
+				linked := hasParkInteractionLink(listed[i].Supervision)
+				for _, a := range listed[i].Agents {
+					if a.ReleasedAt != nil && !linked || a.DismissedAt != nil {
+						continue
+					}
+					f.Interactions = append(f.Interactions, cards[[2]string{s.canonical(a.MachineID), a.SessionID}]...)
+				}
 			}
+			facts[i] = f
+		}
+		views := projection.Views(facts, now)
+		projByID = make(map[string]todoTriage, len(listed))
+		for i := range listed {
+			projByID[listed[i].ID] = todoTriageFromProjectionView(listed[i], views[i], look)
 		}
 	}
 	names := s.leaderNames(ctx, leads) // before the book's lock: it reads the titles and the knowledge base
@@ -263,23 +263,17 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		if !reached[t.ID] {
 			continue // an agent's machine could not be asked: it may be running, not stuck
 		}
-		var tr todoTriage
-		if projByID != nil {
-			tr = projByID[t.ID]
-		} else {
-			lt := listedTodo{Todo: t}
-			if a, ok := asks[t.ID]; ok {
-				lt.Ask = &a
-			}
-			tr = triageTodo(lt, look, now, time.Time{}, loc, false) // a failed start is closed: never stuck
-		}
-		stuck := taskStuck(t, tr, reached[t.ID], now)
+		tr := projByID[t.ID]
+		stuck := taskStuck(t, tr, true, now)
 		if last, ok := told.Stuck[t.ID]; stuck && (!ok || now.Sub(last) >= leaderStuckRepeat) {
 			told.Stuck[t.ID] = now
 			key := "stuck|" + t.ID + "|" + now.UTC().Format(time.RFC3339Nano)
 			text := leaderReportText(l, assistantwire.LeaderStuck, t, "", tr.Section)
 			out = append(out, leaderReport(key, lead, assistantwire.LeaderStuck, t, text, now))
-			stuckSigs = append(stuckSigs, superviseSignal{Todo: t.ID, Kind: sigLeaderStuck, Key: key,
+			if s.privateSupervisor(ctx, spaces[lead]) {
+				text = sigLeaderStuck
+			}
+			stuckSigs = append(stuckSigs, superviseSignal{To: cfg.Main, RaisedBy: lead, SpaceSlug: spaces[lead], Todo: t.ID, Kind: sigLeaderStuck, Key: key,
 				Detail: clip(names[lead]+" · "+oneLine(text), 200)})
 		}
 	}
@@ -319,6 +313,15 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		return
 	}
 	for _, r := range out {
+		if !s.todoEventsOn() {
+			break
+		}
+		if slug := spaces[r.Leader]; slug != "" {
+			r.Scope, r.SpaceSlug = "space", slug
+			if s.privateSupervisor(ctx, slug) {
+				r.Text, r.Link = r.Kind, ""
+			}
+		}
 		r.Level = s.leaderReportLevel(ctx, r.Kind)
 		if r.Plan != "" && r.Level == assistantwire.LevelP0 {
 			r.Level = assistantwire.LevelP1 // a plan waiting for Start is P1, as its own push (tasks_plan.go)
@@ -440,20 +443,6 @@ func leaderTaskStuckAfter(t Todo) time.Duration {
 // (concerns.go) and keeps the rules it had.
 func notStarted(t Todo) bool {
 	return len(t.Agents) == 0 && t.Responsible == nil && !t.isConcern()
-}
-
-// leaderSessions finds the sessions of the tasks' agents as the apps get them, asking each machine once; reached says,
-// by to-do id, whether every machine its agents are on answered.
-func (s *Service) leaderSessions(ctx context.Context, tasks []Todo) (triageLookup, map[string]bool) {
-	lists, reached := s.agentSessionLists(ctx, tasks)
-	return func(machine, id string) (proto.Session, bool) {
-		for _, c := range lists[machine] {
-			if c.SessionID == id {
-				return c, true
-			}
-		}
-		return proto.Session{}, false
-	}, reached
 }
 
 // agentSessionLists are the session lists, by machine, of the machines the tasks' active agents are on, each asked

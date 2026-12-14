@@ -40,7 +40,7 @@ import persona.core.designsystem.shownName
 /**
  * Settings › Labs (`SettingsPage.Labs`): reversible experimental trials split by scope —
  * selected assistant trials synced via `GET`/`PUT /api/v1/assistant` (with `expected_*` CAS),
- * plus device-local experiments (`nativeInboxChats`).
+ * plus device-local experiments owned by [AppStyleStore].
  */
 @Composable
 internal fun LabsPage(
@@ -80,7 +80,14 @@ internal fun LabsPage(
     val styleStore = LocalAppStyleStore.current
     val canLoad = !services.demo && assistant.offline == null && scopedApi != null && connection == ConnectionState.Online
 
-    LabsLoadEffect(controller, owner, canLoad)
+    LaunchedEffect(controller, seededConfig?.collaborationRoles, snapshot?.managerId) {
+        if (snapshot?.managerId == owner) {
+            controller.syncCollaborationRoles(seededConfig ?: AssistantConfig(manager = owner))
+        }
+    }
+    LaunchedEffect(controller, owner, canLoad) {
+        if (canLoad) controller.load()
+    }
 
     val pushGradingApi = rememberPushGradingApi(services)
     val requestManager = assistant.choice.manager
@@ -113,17 +120,6 @@ internal fun LabsPage(
             }
         } else null,
     )
-}
-
-@Composable
-private fun LabsLoadEffect(
-    controller: LabsController,
-    owner: String,
-    canLoad: Boolean,
-) {
-    LaunchedEffect(controller, owner, canLoad) {
-        if (canLoad) controller.load()
-    }
 }
 
 @Composable
@@ -251,7 +247,7 @@ private fun LazyListScope.labsAssistantSection(
                 enabledOf = { config.labValue(it) != null && !uiState.isSaving(it) },
                 onToggle = onToggle,
             )
-            if (config.todosV2 == true && uiState.configAuthoritative && todosV2Prefs != null) {
+            if (uiState.configAuthoritative && todosV2Prefs != null) {
                 item("labs-todos-v2-attention-prefs") {
                     Spacer(Modifier.height(Tokens.Space.s))
                     todosV2Prefs(config)
@@ -331,6 +327,9 @@ private fun LazyListScope.labsDeviceSection(styleStore: AppStyleStore) {
     item("labs-native-inbox-chats") {
         DeviceNativeInboxRow(styleStore)
     }
+    item("labs-terminal-native-vt") {
+        DeviceTerminalNativeVtRow(styleStore)
+    }
     item("labs-device-caption") {
         SettingsCaption(
             text = stringResource(R.string.settings_labs_device_scope_caption),
@@ -342,7 +341,7 @@ private fun LazyListScope.labsDeviceSection(styleStore: AppStyleStore) {
 @Composable
 private fun DeviceNativeInboxRow(styleStore: AppStyleStore) {
     val native by styleStore.nativeInboxChats.collectAsState()
-    JGroupItem(GroupPosition.Single) {
+    JGroupItem(GroupPosition(first = true, last = false)) {
         JSwitchRow(
             title = stringResource(R.string.settings_update_v7_native_title),
             checked = native,
@@ -355,14 +354,29 @@ private fun DeviceNativeInboxRow(styleStore: AppStyleStore) {
     }
 }
 
+@Composable
+private fun DeviceTerminalNativeVtRow(styleStore: AppStyleStore) {
+    val native by styleStore.terminalNativeVt.collectAsState()
+    JGroupItem(GroupPosition(first = false, last = true)) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_labs_terminal_native_vt_title),
+            checked = native,
+            onCheckedChange = styleStore::setTerminalNativeVt,
+            modifier = Modifier.testTag("labs-toggle-terminal_native_vt"),
+            subtitle = stringResource(R.string.settings_labs_terminal_native_vt_subtitle),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 2,
+        )
+    }
+}
+
 internal fun AssistantSnapshot.toSeededLabsConfig(owner: String): AssistantConfig? {
     if (managerId != owner) return null
-    if (integrationsV2 == null && todosV2 == null && timelineHighlights == null && agentsHighlights == null) return null
+    if (timelineHighlights == null && agentsHighlights == null && collaborationRoles == null) return null
     return AssistantConfig(
         manager = owner,
-        integrationsV2 = integrationsV2,
-        todosV2 = todosV2,
         timelineHighlights = timelineHighlights,
         agentsHighlights = agentsHighlights,
+        collaborationRoles = collaborationRoles,
     )
 }

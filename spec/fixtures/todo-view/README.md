@@ -64,7 +64,7 @@ failed start reads as open although `done_at` is stored: `done` holds exactly wh
 | `agent_asks_held_by_supervisor` | working · working · `persona_working`, the card `delegating` | rows 2, 5 | waiting · agent_asks |
 | `interrupted_turn` | needs_you · needs_you · `interrupted` | row 2 | waiting · agent_asks |
 | `owner_decides_decision` | needs_you · needs_you · `owner_decides` | row 3 | waiting · owner_decides |
-| `can_wait_decision` | needs_you · can_wait · `can_wait` | row 4 | waiting · owner_decides |
+| `can_wait_decision` | needs_you · needs_you · `can_wait` | row 4 | waiting · owner_decides |
 | `awaits_reply` | needs_you · can_wait · `awaits_reply` | row 4 | just_done · finished_unseen |
 | `agent_running_with_steps` | working · working · `agent_running` | row 5 | working · agent_running |
 | `parked_external` | waiting · waiting · `parked` | row 8 | other · rest |
@@ -155,7 +155,7 @@ no steps.
   shelvable as the SOP's "Shelving" says (an Agent was linked or a conversation handed it out, no due date ahead, not
   an open concern) or its start failed. Never while a computer one of its runs is on did not answer the hub (see
   "Judgement calls"; the cases give every session, so none shows it).
-- `can_wait`: true in the Can wait section.
+- `can_wait`: true for deferred urgency, including visible owner decisions in Needs you; also true for the Can wait section.
 - `asks`: only on rows in Needs you or Can wait that an ask holds there, the most urgent first: a failed start's retry;
   then every run that waits on the owner, the oldest first; then the to-do's own decision, when one also waits.
   - `id`: whose ask it is, `@`, and when it was asked, so a later ask of the same kind never takes an earlier one's id:
@@ -338,14 +338,20 @@ Where the proposal and today's code leave a choice open, these cases make it; ch
   the Needs you row and its urgent count and surfaces it as the calm "to verify" layer (the direction tree's `review`
   state plus `counts.user_check`, and a calm web tray). Its listed `ask` still supplies the existing round-bound Pass
   action. An older hub can still send the Needs you view with reason `verify`; clients honor that authoritative view
-  while the rolling upgrade lasts.
+  while the rolling upgrade lasts. Its canonical row (`needs_review`) reads the same way while none of its runs is live
+  (#29491): Just finished, on the board's pending review, then To do once seen a day ago, never `persona_working`;
+  only later work that runs again, or a supervisor's own `pending_review`, reads as working. Only an accepted review
+  makes it finished work: a `user_check` whose latest review is not an acceptance (none yet, or a later `rework`) keeps
+  the canonical working reading, and the legacy list does not read it as finished either.
 - **A park on someone else is `someone_else`**, with the park's line: row 8 places it, and its `waiting_on` names the
   reason row 10 has for it.
 - **Steps roll up only into Needs you, Working, Waiting and Can wait**, and only when ahead of the parent's own
   section; the oldest step in the most urgent of those leads. A step's Can wait comes after live work: it is listed,
   not counted, so it never pulls a parent that works or waits into the fold (`steps_working_and_limited`), and its ask
   is then on its own page only. A closed parent stays done (6.2 invariant 1), and its open steps are rows of their own
-  then. A step whose finished work nobody has seen does not make its parent look finished.
+  then. A step whose finished work nobody has seen does not make its parent look finished. This holds for this
+  legacy view; a to-do with a stored state reads its whole subtree and lets finished work lead a To-do parent
+  (`docs/assistant/todos.md`, "Design trade-offs and reasons").
 - **A to-do and its steps that all ask show every ask on one row** (`step_and_parent_both_ask`): the row's line and
   first ask are the leading part's, and the count is one (3.4 "Two asks show '2 asks' and the more urgent one", 3.7).
 - **Someday with no date** is `someday_until` at `9999-12-31T00:00:00Z` or later, as the hub stores it: no `until` and

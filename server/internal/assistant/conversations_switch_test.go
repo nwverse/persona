@@ -19,6 +19,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -506,12 +507,12 @@ func TestConversationSwitchRestoreWithInheritedPermissionMode(t *testing.T) {
 		conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"fresh-chat": "switched"})
 
 		// Simulate a batch saved before Target.PermissionMode inherited Before.PermissionMode.
-		state, _, err := r.s.loadConversationSwitches(ctx)
+		state, _, err := r.s.convswitch().Load(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		state.Batches[0].Items[0].Target.PermissionMode = ""
-		if err := r.s.saveConversationSwitches(ctx, state); err != nil {
+		if err := r.s.convswitch().Save(ctx, state); err != nil {
 			t.Fatal(err)
 		}
 
@@ -958,8 +959,8 @@ func TestConversationSwitchRestoreLeavesASwitchThatActivated(t *testing.T) {
 		})
 		return true, "", nil
 	}
-	a := conversationsSwitchArgs{RestoreBatchID: started.BatchID}
-	report, outcome, err := r.s.executeConversationSwitches(context.Background(), a, "", r.s.conversationSwitchResolver("server"), confirm)
+	a := convswitch.ConversationsSwitchArgs{RestoreBatchID: started.BatchID}
+	report, outcome, err := r.s.convswitch().ExecuteSwitches(context.Background(), a, "", r.s.conversationSwitchResolver("server"), confirm)
 	if err != nil || outcome != "" {
 		t.Fatalf("restore: %v %q", err, outcome)
 	}
@@ -1107,16 +1108,16 @@ func TestConversationSwitchRestoreCancelSurvivesACrash(t *testing.T) {
 	conversationSwitchTestDrive(t, restarted, started.BatchID, map[string]string{"fresh-chat": "refused"})
 
 	// After the cancel: the save of its outcome is lost. The next run finds the cancel done by this batch.
-	var state conversationSwitchState
-	if _, err := r.d.Setting(context.Background(), conversationSwitchesKey, &state); err != nil {
+	var state convswitch.ConversationSwitchState
+	if _, err := r.d.Setting(context.Background(), convswitch.SwitchesKey, &state); err != nil {
 		t.Fatal(err)
 	}
 	for bi := range state.Batches {
 		if state.Batches[bi].ID == restoring.BatchID {
-			state.Batches[bi].Items[0].Outcome, state.Batches[bi].Items[0].Reason = conversationSwitchQueued, ""
+			state.Batches[bi].Items[0].Outcome, state.Batches[bi].Items[0].Reason = convswitch.Queued, ""
 		}
 	}
-	if err := r.d.PutSetting(context.Background(), conversationSwitchesKey, state); err != nil {
+	if err := r.d.PutSetting(context.Background(), convswitch.SwitchesKey, state); err != nil {
 		t.Fatal(err)
 	}
 	again := withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return r.d }, Logf: testLogf(t)}))
@@ -1130,7 +1131,7 @@ func TestConversationSwitchRestoreCancelSurvivesACrash(t *testing.T) {
 	}
 }
 
-func conversationSwitchTestReportFrom(t *testing.T, report conversationSwitchReport) conversationSwitchTestReport {
+func conversationSwitchTestReportFrom(t *testing.T, report convswitch.ConversationSwitchReport) conversationSwitchTestReport {
 	t.Helper()
 	raw, err := json.Marshal(report)
 	if err != nil {
@@ -1296,6 +1297,53 @@ func TestConversationSwitchCancelWhileWaitingForPreparation(t *testing.T) {
 				}
 			}
 			t.Fatal("late candidate was not closed")
+		})
+	}
+}
+
+func TestConversationSwitchAgyResumeOrHandoff(t *testing.T) {
+	for _, loaded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("loaded=%t", loaded), func(t *testing.T) {
+			r := newConversationSwitchTestRig(t)
+			launchers := agyWrapperLaunchers("path")
+			r.f.mu.Lock()
+			r.f.launcherList = launchers
+			r.f.mu.Unlock()
+			putRcLaunchers(t, r.s, map[string][]proto.Launcher{"server": launchers})
+			r.f.setSessions("server", proto.Session{SessionID: "fresh-chat", MachineID: "server", Assistant: true, Agent: "agy", Launcher: "agy", SourceKind: proto.SourceRuntime, SourceInstanceID: "agy", Status: proto.StatusIdle, State: proto.StateIdle, Rev: 100})
+			var checked atomic.Bool
+			r.f.answerNode("assistant.segment.check", func(_ string, raw json.RawMessage) (any, error) {
+				var p map[string]any
+				if err := json.Unmarshal(raw, &p); err != nil {
+					return nil, err
+				}
+				result := segmentTarget{Registered: true, Prepare: true, Engine: "agy|runtime:agy", SupervisionPolicy: true}
+				if p["resume_session"] == "fresh-chat" && p["launcher"] == "agy-wrapper" {
+					checked.Store(true)
+					if loaded {
+						result.ResumeSession = "fresh-chat"
+					}
+				}
+				return result, nil
+			})
+			code, raw := conversationSwitchTestCall(t, r.s, http.MethodPost, "/api/v1/assistant/conversation-switches", "", `{"conversation_ids":["fresh-chat"],"launcher":"agy-wrapper"}`)
+			started := conversationSwitchTestDecode(t, code, raw)
+			conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"fresh-chat": convswitch.Switched})
+			state, _, err := r.s.convswitch().Load(t.Context())
+			if err != nil || len(state.Batches) != 1 || len(state.Batches[0].Items) != 1 {
+				t.Fatalf("batch: %+v, %v", state, err)
+			}
+			item := state.Batches[0].Items[0]
+			level, prepares, epoch := proto.SwitchResume, 0, int64(1)
+			if !loaded {
+				level, prepares, epoch = proto.SwitchHandoff, 1, 2
+			} else if item.SummarySource != "" || item.SummaryFallback != "" {
+				t.Fatal("a successful resume must not build a handoff summary")
+			}
+			if !checked.Load() || item.Level != level || item.EpochAfter() != epoch || len(conversationSwitchTestPreparations(r)) != prepares {
+				t.Fatalf("checked=%t, item=%+v, prepares=%d", checked.Load(), item, len(conversationSwitchTestPreparations(r)))
+			}
+			conversationSwitchTestNoSyntheticMessage(t, r)
 		})
 	}
 }

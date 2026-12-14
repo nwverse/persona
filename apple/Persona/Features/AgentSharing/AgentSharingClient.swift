@@ -222,22 +222,44 @@ nonisolated final class AgentSharingAuthorityGate: @unchecked Sendable {
     }
 }
 
+/// Hub-level sharing site transport shared between the Share sheet and Settings › Hub › Sharing links.
+nonisolated protocol AgentSharingSiteTransport: Sendable {
+    func site() async throws -> AgentSharingSite
+    func setSite(origin: String) async throws -> AgentSharingSite
+}
+
 /// Transport contract for device-side Agent sharing routes (`devicewire.ShareRoutes`).
-nonisolated protocol AgentSharingTransport: Sendable {
-    var hubOrigin: URL? { get }
+nonisolated protocol AgentSharingTransport: AgentSharingSiteTransport, Sendable {
     func isScopeValid() -> Bool
     func catalog(snapshotID: String?, cursor: String?) async throws -> AgentShareCatalog
-    func claimPreview(verificationID: String?, cursor: String?) async throws -> AgentShareOwnershipClaimPreview
-    func claimConfirm(verificationID: String, verificationVersion: String) async throws -> AgentShareOwnershipClaimResult
+    func claimConfirm() async throws -> AgentShareOwnershipClaimResult
     func previewCreate(_ policy: AgentShareCreatePolicy) async throws -> AgentSharePreview
     func previewUpdate(_ policy: AgentShareUpdatePolicy, shareID: String) async throws -> AgentSharePreview
     func previewPage(previewID: String, cursor: String) async throws -> AgentSharePreview
-    func create(_ policy: AgentShareCreatePolicy, acknowledgement: AgentShareAcknowledgement, clientRequestID: String) async throws -> AgentShareCreateResponse
+    func create(_ policy: AgentShareCreatePolicy, acknowledgement: AgentShareAcknowledgement?, clientRequestID: String) async throws -> AgentShareCreateResponse
     func list() async throws -> AgentShareListResponse
     func get(shareID: String) async throws -> AgentShareDetailResponse
     func messages(shareID: String, cursor: String?) async throws -> AgentShareMessagePage
     func update(shareID: String, policy: AgentShareUpdatePolicy, acknowledgement: AgentShareAcknowledgement?) async throws -> AgentShareUpdateResponse
+    func issueLink(shareID: String) async throws -> AgentShareIssueLinkResponse
     func revoke(shareID: String, expectedRevision: Int64) async throws -> AgentShareRevokeResponse
+}
+
+/// Hub-scoped sharing site client used by Settings › Hub › Sharing links (`GET`/`PUT /api/v1/sharing/site`).
+nonisolated struct HTTPSharingSiteClient: AgentSharingSiteTransport, Sendable {
+    let api: APIClient
+
+    private var executor: AgentSharingHTTPExecutor {
+        AgentSharingHTTPExecutor(api: api, manager: "", mapMissingRouteToHubOutdated: false, scopeValid: { true })
+    }
+
+    func site() async throws -> AgentSharingSite {
+        try await executor.site()
+    }
+
+    func setSite(origin: String) async throws -> AgentSharingSite {
+        try await executor.setSite(origin: origin)
+    }
 }
 
 /// Strict no-redirect delegate using the completion-handler signature (required for Swift 6.4+ compatibility).
@@ -253,6 +275,8 @@ private nonisolated struct AgentSharingHTTPExecutor: Sendable {
     static let maxRequestBytes = 64 * 1024
     static let maxResponseBytes = 512 * 1024
     static let requestTimeout: TimeInterval = 45
+    static let pageLimit = "25"
+    private static let sitePath = "/api/v1/sharing/site"
 
     private static let noRedirectDelegate = AgentSharingNoRedirectDelegate()
     private static let ephemeralSession: URLSession = {
@@ -274,8 +298,8 @@ private nonisolated struct AgentSharingHTTPExecutor: Sendable {
     let mapMissingRouteToHubOutdated: Bool
     let scopeValid: @Sendable () -> Bool
 
-    func isScopeValid() -> Bool {
-        !manager.isEmpty && scopeValid()
+    func isScopeValid(hubRoute: Bool = false) -> Bool {
+        (hubRoute || !manager.isEmpty) && scopeValid()
     }
 
     func encodeSegment(_ raw: String) -> String {
@@ -288,51 +312,70 @@ private nonisolated struct AgentSharingHTTPExecutor: Sendable {
         return data
     }
 
-    private func ensureScope() throws {
-        guard isScopeValid() else { throw AgentShareError(code: "scope_changed") }
+    private func ensureScope(hubRoute: Bool = false) throws {
+        guard isScopeValid(hubRoute: hubRoute) else { throw AgentShareError(code: "scope_changed") }
+    }
+
+    func site() async throws -> AgentSharingSite {
+        try await perform("GET", path: Self.sitePath, missingRouteCode: "route_not_found", hubRoute: true, as: AgentSharingSite.self)
+    }
+
+    func setSite(origin: String) async throws -> AgentSharingSite {
+        let body = try encodeBody(AgentSharingSiteUpdate(origin: origin))
+        return try await perform("PUT", path: Self.sitePath, body: body, missingRouteCode: "route_not_found", hubRoute: true, as: AgentSharingSite.self)
     }
 
     private func mapErrorCode(
         extracted: String?,
         status: Int,
+        missingRouteCode: String?,
         hasRetryableField: Bool = false,
         hasShareResponseHeader: Bool? = nil
     ) -> String {
-        if mapMissingRouteToHubOutdated {
+        if let missingRouteCode {
             if let extracted {
                 if extracted == "hub_outdated" || extracted == "not_implemented"
                     || extracted == "route_not_found" || extracted == "method_not_allowed" {
-                    return "hub_outdated"
+                    return missingRouteCode
                 }
-                // Older hubs without `/api/v1/assistant-shares/*` fall through `jsonRouteErrors` -> `apierr.Body(404)`
+                // Older hubs without newer routes fall through `jsonRouteErrors` -> `apierr.Body(404)`
                 // which emits `{"code":"not_found","error":"...","retryable":false}` without `shareHeaders`
                 // (`X-Robots-Tag` / `Cross-Origin-Resource-Policy`). Newer hubs always respond through
                 // `shareTransportError` with `shareHeaders` and without `retryable`.
                 if status == 404 && extracted == "not_found" && (hasRetryableField || hasShareResponseHeader == false) {
-                    return "hub_outdated"
+                    return missingRouteCode
                 }
                 return extracted
             }
             if status == 404 || status == 405 || status == 501 {
-                return "hub_outdated"
+                return missingRouteCode
             }
             return "request_failed"
         }
         return extracted ?? "request_failed"
     }
 
-    func perform<T: Decodable>(_ method: String, path: String, query: [String: String] = [:], body: Data? = nil, as type: T.Type) async throws -> T {
-        try ensureScope()
+    func perform<T: Decodable>(
+        _ method: String,
+        path: String,
+        query: [String: String] = [:],
+        body: Data? = nil,
+        missingRouteCode: String? = nil,
+        hubRoute: Bool = false,
+        as type: T.Type
+    ) async throws -> T {
+        let effectiveMissingRouteCode = missingRouteCode ?? (mapMissingRouteToHubOutdated && !hubRoute ? "hub_outdated" : nil)
+        try ensureScope(hubRoute: hubRoute)
         if let body, body.count > Self.maxRequestBytes {
             throw AgentShareError(code: "request_limit")
         }
 
-        let headers: [String: String] = [
-            APIClient.managerHeader: manager,
+        var headers: [String: String] = [
             "Cache-Control": "no-store",
             "Accept": "application/json",
             "Accept-Language": LanguageStore.shared.launched,
         ]
+        if !hubRoute { headers[APIClient.managerHeader] = manager }
 
         let rawData: Data
         if let transport = api.transport {
@@ -347,11 +390,12 @@ private nonisolated struct AgentSharingHTTPExecutor: Sendable {
                 )
                 rawData = try await transport(req)
             } catch let error as APIError {
-                try ensureScope()
+                try ensureScope(hubRoute: hubRoute)
                 let hasRetryable = error.fields["retryable"] != nil || Self.hasRetryableField(in: error.rawBody)
                 let code = mapErrorCode(
                     extracted: Self.sanitizedCode(error.code),
                     status: error.status,
+                    missingRouteCode: effectiveMissingRouteCode,
                     hasRetryableField: hasRetryable
                 )
                 throw AgentShareError(code: code, status: error.status)
@@ -360,7 +404,7 @@ private nonisolated struct AgentSharingHTTPExecutor: Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                throw AgentShareError(code: isScopeValid() ? "request_failed" : "scope_changed")
+                throw AgentShareError(code: isScopeValid(hubRoute: hubRoute) ? "request_failed" : "scope_changed")
             }
         } else {
             let url = api.url(path, query: query)
@@ -384,9 +428,9 @@ private nonisolated struct AgentSharingHTTPExecutor: Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                throw AgentShareError(code: isScopeValid() ? "request_failed" : "scope_changed")
+                throw AgentShareError(code: isScopeValid(hubRoute: hubRoute) ? "request_failed" : "scope_changed")
             }
-            try ensureScope()
+            try ensureScope(hubRoute: hubRoute)
             guard let http = response as? HTTPURLResponse else {
                 throw AgentShareError(code: "invalid_response")
             }
@@ -401,13 +445,14 @@ private nonisolated struct AgentSharingHTTPExecutor: Sendable {
                     let code = mapErrorCode(
                         extracted: Self.extractErrorCode(from: data),
                         status: http.statusCode,
+                        missingRouteCode: effectiveMissingRouteCode,
                         hasRetryableField: Self.hasRetryableField(in: data),
                         hasShareResponseHeader: hasShareHeader
                     )
                     throw AgentShareError(code: code, status: http.statusCode)
                 }
-                if mapMissingRouteToHubOutdated && (http.statusCode == 404 || http.statusCode == 405 || http.statusCode == 501) {
-                    throw AgentShareError(code: "hub_outdated", status: http.statusCode)
+                if let effectiveMissingRouteCode, (http.statusCode == 404 || http.statusCode == 405 || http.statusCode == 501) {
+                    throw AgentShareError(code: effectiveMissingRouteCode, status: http.statusCode)
                 }
                 throw AgentShareError(code: "invalid_response", status: http.statusCode)
             }
@@ -417,13 +462,13 @@ private nonisolated struct AgentSharingHTTPExecutor: Sendable {
             rawData = data
         }
 
-        try ensureScope()
+        try ensureScope(hubRoute: hubRoute)
         if rawData.count > Self.maxResponseBytes {
             throw AgentShareError(code: "response_limit")
         }
         do {
             let decoded = try JSON.decoder.decode(T.self, from: rawData)
-            try ensureScope()
+            try ensureScope(hubRoute: hubRoute)
             return decoded
         } catch let error as AgentShareError {
             throw error
@@ -470,8 +515,6 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
     var isAssistant: Bool = false
     let scopeValid: @Sendable () -> Bool
 
-    var hubOrigin: URL? { api.config.url }
-
     private var executor: AgentSharingHTTPExecutor {
         AgentSharingHTTPExecutor(api: api, manager: manager, mapMissingRouteToHubOutdated: false, scopeValid: scopeValid)
     }
@@ -488,8 +531,15 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
         "/api/v1/sessions/\(encodeSegment(machineID))/\(encodeSegment(sessionID))"
     }
 
-    private func perform<T: Decodable>(_ method: String, path: String, query: [String: String] = [:], body: Data? = nil, as type: T.Type) async throws -> T {
-        try await executor.perform(method, path: path, query: query, body: body, as: type)
+    private func perform<T: Decodable>(
+        _ method: String,
+        path: String,
+        query: [String: String] = [:],
+        body: Data? = nil,
+        missingRouteCode: String? = nil,
+        as type: T.Type
+    ) async throws -> T {
+        try await executor.perform(method, path: path, query: query, body: body, missingRouteCode: missingRouteCode, as: type)
     }
 
     private func encodeBody<Body: Encodable>(_ value: Body) throws -> Data {
@@ -498,38 +548,27 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
 
     // MARK: - devicewire.ShareRoutes
 
+    func site() async throws -> AgentSharingSite {
+        try await executor.site()
+    }
+
+    func setSite(origin: String) async throws -> AgentSharingSite {
+        try await executor.setSite(origin: origin)
+    }
+
     func catalog(snapshotID: String?, cursor: String?) async throws -> AgentShareCatalog {
-        var query = ["limit": "100"]
+        var query = ["limit": AgentSharingHTTPExecutor.pageLimit]
         if let snapshotID, !snapshotID.isEmpty { query["snapshot_id"] = snapshotID }
         if let cursor, !cursor.isEmpty { query["cursor"] = cursor }
         return try await perform("GET", path: "\(sessionPath)/share-catalog", query: query, as: AgentShareCatalog.self)
     }
 
-    func claimPreview(verificationID: String?, cursor: String?) async throws -> AgentShareOwnershipClaimPreview {
-        guard !isAssistant else { throw AgentShareError(code: "source_unsupported") }
-        var query = ["limit": "100"]
-        if let verificationID, !verificationID.isEmpty { query["verification_id"] = verificationID }
-        if let cursor, !cursor.isEmpty { query["cursor"] = cursor }
-        return try await perform("GET", path: "\(sessionPath)/ownership-claim", query: query, as: AgentShareOwnershipClaimPreview.self)
-    }
-
-    func claimConfirm(verificationID: String, verificationVersion: String) async throws -> AgentShareOwnershipClaimResult {
+    func claimConfirm() async throws -> AgentShareOwnershipClaimResult {
         guard !isAssistant else { throw AgentShareError(code: "source_unsupported") }
         struct Payload: Encodable {
-            let verificationID: String
-            let verificationVersion: String
             let confirmed = true
-
-            enum CodingKeys: String, CodingKey {
-                case verificationID = "verification_id"
-                case verificationVersion = "verification_version"
-                case confirmed
-            }
         }
-        let body = try encodeBody(Payload(
-            verificationID: verificationID,
-            verificationVersion: verificationVersion
-        ))
+        let body = try encodeBody(Payload())
         return try await perform("POST", path: "\(sessionPath)/ownership-claim", body: body, as: AgentShareOwnershipClaimResult.self)
     }
 
@@ -561,7 +600,13 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
             showTools: policy.showTools,
             expiresInDays: policy.expiresInDays
         ))
-        return try await perform("POST", path: "\(sessionPath)/share-preview", body: body, as: AgentSharePreview.self)
+        return try await perform(
+            "POST",
+            path: "\(sessionPath)/share-preview",
+            query: ["limit": AgentSharingHTTPExecutor.pageLimit, "order": "desc"],
+            body: body,
+            as: AgentSharePreview.self
+        )
     }
 
     func previewUpdate(_ policy: AgentShareUpdatePolicy, shareID: String) async throws -> AgentSharePreview {
@@ -601,19 +646,25 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
             showTools: policy.showTools,
             expiresAt: policy.expiresAt
         ))
-        return try await perform("POST", path: "\(sessionPath)/share-preview", body: body, as: AgentSharePreview.self)
+        return try await perform(
+            "POST",
+            path: "\(sessionPath)/share-preview",
+            query: ["limit": AgentSharingHTTPExecutor.pageLimit, "order": "desc"],
+            body: body,
+            as: AgentSharePreview.self
+        )
     }
 
     func previewPage(previewID: String, cursor: String) async throws -> AgentSharePreview {
         try await perform(
             "GET",
             path: "\(sessionPath)/share-preview/\(encodeSegment(previewID))",
-            query: ["cursor": cursor, "limit": "100"],
+            query: ["cursor": cursor, "limit": AgentSharingHTTPExecutor.pageLimit, "order": "desc"],
             as: AgentSharePreview.self
         )
     }
 
-    func create(_ policy: AgentShareCreatePolicy, acknowledgement: AgentShareAcknowledgement, clientRequestID: String) async throws -> AgentShareCreateResponse {
+    func create(_ policy: AgentShareCreatePolicy, acknowledgement: AgentShareAcknowledgement?, clientRequestID: String) async throws -> AgentShareCreateResponse {
         struct Payload: Encodable {
             let clientRequestID: String
             let machine: String
@@ -623,8 +674,9 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
             let selection: AgentShareSelection
             let includeFuture: Bool
             let showTools: Bool
+            let openAt: AgentShareOpenAt
             let expiresInDays: AgentShareLifetime
-            let acknowledgement: AgentShareAcknowledgement
+            let acknowledgement: AgentShareAcknowledgement?
 
             enum CodingKeys: String, CodingKey {
                 case clientRequestID = "client_request_id"
@@ -635,6 +687,7 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
                 case selection
                 case includeFuture = "include_future"
                 case showTools = "show_tools"
+                case openAt = "open_at"
                 case expiresInDays = "expires_in_days"
                 case acknowledgement
             }
@@ -648,6 +701,7 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
             selection: policy.selection,
             includeFuture: policy.includeFuture,
             showTools: policy.showTools,
+            openAt: policy.openAt,
             expiresInDays: policy.expiresInDays,
             acknowledgement: acknowledgement
         ))
@@ -663,7 +717,7 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
     }
 
     func messages(shareID: String, cursor: String?) async throws -> AgentShareMessagePage {
-        var query = ["limit": "100"]
+        var query = ["limit": AgentSharingHTTPExecutor.pageLimit]
         if let cursor, !cursor.isEmpty { query["cursor"] = cursor }
         return try await perform("GET", path: "/api/v1/agent-shares/\(encodeSegment(shareID))/messages", query: query, as: AgentShareMessagePage.self)
     }
@@ -678,6 +732,7 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
             let removeMessageIDs: [String]?
             let includeFuture: Bool?
             let showTools: Bool?
+            let openAt: AgentShareOpenAt?
             let expiresAt: String?
             let acknowledgement: AgentShareAcknowledgement?
 
@@ -690,6 +745,7 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
                 case removeMessageIDs = "remove_message_ids"
                 case includeFuture = "include_future"
                 case showTools = "show_tools"
+                case openAt = "open_at"
                 case expiresAt = "expires_at"
                 case acknowledgement
             }
@@ -703,10 +759,21 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
             removeMessageIDs: policy.removeMessageIDs,
             includeFuture: policy.includeFuture,
             showTools: policy.showTools,
+            openAt: policy.openAt,
             expiresAt: policy.expiresAt,
             acknowledgement: acknowledgement
         ))
         return try await perform("PATCH", path: "/api/v1/agent-shares/\(encodeSegment(shareID))", body: body, as: AgentShareUpdateResponse.self)
+    }
+
+    func issueLink(shareID: String) async throws -> AgentShareIssueLinkResponse {
+        try await perform(
+            "POST",
+            path: "/api/v1/agent-shares/\(encodeSegment(shareID))/link",
+            body: Data("{}".utf8),
+            missingRouteCode: "route_not_found",
+            as: AgentShareIssueLinkResponse.self
+        )
     }
 
     func revoke(shareID: String, expectedRevision: Int64) async throws -> AgentShareRevokeResponse {
@@ -720,16 +787,13 @@ nonisolated struct HTTPAgentSharingClient: AgentSharingTransport, Sendable {
 }
 
 /// Bounded, ephemeral, authority-fenced HTTP client for Persona assistant conversation sharing (`/api/v1/assistant-shares/*`).
-/// Never routes to Agent-session endpoints, never sends `show_tools: true`, and maps missing-route 404/405/501
-/// responses from older hubs to `hub_outdated`.
+/// Uses Persona conversation routes and maps missing-route responses from older hubs to `hub_outdated`.
 nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
     let api: APIClient
     let manager: String
     let machineID: String
     let sessionID: String
     let scopeValid: @Sendable () -> Bool
-
-    var hubOrigin: URL? { api.config.url }
 
     private var executor: AgentSharingHTTPExecutor {
         AgentSharingHTTPExecutor(api: api, manager: manager, mapMissingRouteToHubOutdated: true, scopeValid: scopeValid)
@@ -751,18 +815,22 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
         "/api/v1/assistant-shares"
     }
 
+    func site() async throws -> AgentSharingSite {
+        try await executor.site()
+    }
+
+    func setSite(origin: String) async throws -> AgentSharingSite {
+        try await executor.setSite(origin: origin)
+    }
+
     func catalog(snapshotID: String?, cursor: String?) async throws -> AgentShareCatalog {
-        var query = ["limit": "100"]
+        var query = ["limit": AgentSharingHTTPExecutor.pageLimit]
         if let snapshotID, !snapshotID.isEmpty { query["snapshot_id"] = snapshotID }
         if let cursor, !cursor.isEmpty { query["cursor"] = cursor }
         return try await executor.perform("GET", path: "\(conversationPath)/share-catalog", query: query, as: AgentShareCatalog.self)
     }
 
-    func claimPreview(verificationID: String?, cursor: String?) async throws -> AgentShareOwnershipClaimPreview {
-        throw AgentShareError(code: "source_unsupported")
-    }
-
-    func claimConfirm(verificationID: String, verificationVersion: String) async throws -> AgentShareOwnershipClaimResult {
+    func claimConfirm() async throws -> AgentShareOwnershipClaimResult {
         throw AgentShareError(code: "source_unsupported")
     }
 
@@ -773,7 +841,7 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
             let snapshotVersion: String
             let selection: AgentShareSelection
             let includeFuture: Bool
-            let showTools = false
+            let showTools: Bool
             let expiresInDays: AgentShareLifetime
 
             enum CodingKeys: String, CodingKey {
@@ -791,9 +859,16 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
             snapshotVersion: policy.snapshotVersion,
             selection: policy.selection,
             includeFuture: policy.includeFuture,
+            showTools: policy.showTools,
             expiresInDays: policy.expiresInDays
         ))
-        return try await executor.perform("POST", path: "\(conversationPath)/share-preview", body: body, as: AgentSharePreview.self)
+        return try await executor.perform(
+            "POST",
+            path: "\(conversationPath)/share-preview",
+            query: ["limit": AgentSharingHTTPExecutor.pageLimit, "order": "desc"],
+            body: body,
+            as: AgentSharePreview.self
+        )
     }
 
     func previewUpdate(_ policy: AgentShareUpdatePolicy, shareID: String) async throws -> AgentSharePreview {
@@ -830,22 +905,28 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
             snapshotVersion: policy.snapshotVersion,
             selection: policy.selection,
             includeFuture: policy.includeFuture,
-            showTools: policy.showTools == nil ? nil : false,
+            showTools: policy.showTools,
             expiresAt: policy.expiresAt
         ))
-        return try await executor.perform("POST", path: "\(conversationPath)/share-preview", body: body, as: AgentSharePreview.self)
+        return try await executor.perform(
+            "POST",
+            path: "\(conversationPath)/share-preview",
+            query: ["limit": AgentSharingHTTPExecutor.pageLimit, "order": "desc"],
+            body: body,
+            as: AgentSharePreview.self
+        )
     }
 
     func previewPage(previewID: String, cursor: String) async throws -> AgentSharePreview {
         try await executor.perform(
             "GET",
             path: "\(conversationPath)/share-preview/\(encodeSegment(previewID))",
-            query: ["cursor": cursor, "limit": "100"],
+            query: ["cursor": cursor, "limit": AgentSharingHTTPExecutor.pageLimit, "order": "desc"],
             as: AgentSharePreview.self
         )
     }
 
-    func create(_ policy: AgentShareCreatePolicy, acknowledgement: AgentShareAcknowledgement, clientRequestID: String) async throws -> AgentShareCreateResponse {
+    func create(_ policy: AgentShareCreatePolicy, acknowledgement: AgentShareAcknowledgement?, clientRequestID: String) async throws -> AgentShareCreateResponse {
         struct Payload: Encodable {
             let clientRequestID: String
             let machine: String
@@ -854,9 +935,10 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
             let snapshotVersion: String
             let selection: AgentShareSelection
             let includeFuture: Bool
-            let showTools = false
+            let showTools: Bool
+            let openAt: AgentShareOpenAt
             let expiresInDays: AgentShareLifetime
-            let acknowledgement: AgentShareAcknowledgement
+            let acknowledgement: AgentShareAcknowledgement?
 
             enum CodingKeys: String, CodingKey {
                 case clientRequestID = "client_request_id"
@@ -867,6 +949,7 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
                 case selection
                 case includeFuture = "include_future"
                 case showTools = "show_tools"
+                case openAt = "open_at"
                 case expiresInDays = "expires_in_days"
                 case acknowledgement
             }
@@ -879,6 +962,8 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
             snapshotVersion: policy.snapshotVersion,
             selection: policy.selection,
             includeFuture: policy.includeFuture,
+            showTools: policy.showTools,
+            openAt: policy.openAt,
             expiresInDays: policy.expiresInDays,
             acknowledgement: acknowledgement
         ))
@@ -894,7 +979,7 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
     }
 
     func messages(shareID: String, cursor: String?) async throws -> AgentShareMessagePage {
-        var query = ["limit": "100"]
+        var query = ["limit": AgentSharingHTTPExecutor.pageLimit]
         if let cursor, !cursor.isEmpty { query["cursor"] = cursor }
         return try await executor.perform("GET", path: "\(sharesBase)/\(encodeSegment(shareID))/messages", query: query, as: AgentShareMessagePage.self)
     }
@@ -909,6 +994,7 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
             let removeMessageIDs: [String]?
             let includeFuture: Bool?
             let showTools: Bool?
+            let openAt: AgentShareOpenAt?
             let expiresAt: String?
             let acknowledgement: AgentShareAcknowledgement?
 
@@ -921,6 +1007,7 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
                 case removeMessageIDs = "remove_message_ids"
                 case includeFuture = "include_future"
                 case showTools = "show_tools"
+                case openAt = "open_at"
                 case expiresAt = "expires_at"
                 case acknowledgement
             }
@@ -933,11 +1020,22 @@ nonisolated struct HTTPAssistantSharingClient: AgentSharingTransport, Sendable {
             selection: policy.selection,
             removeMessageIDs: policy.removeMessageIDs,
             includeFuture: policy.includeFuture,
-            showTools: policy.showTools == nil ? nil : false,
+            showTools: policy.showTools,
+            openAt: policy.openAt,
             expiresAt: policy.expiresAt,
             acknowledgement: acknowledgement
         ))
         return try await executor.perform("PATCH", path: "\(sharesBase)/\(encodeSegment(shareID))", body: body, as: AgentShareUpdateResponse.self)
+    }
+
+    func issueLink(shareID: String) async throws -> AgentShareIssueLinkResponse {
+        try await executor.perform(
+            "POST",
+            path: "\(sharesBase)/\(encodeSegment(shareID))/link",
+            body: Data("{}".utf8),
+            missingRouteCode: "route_not_found",
+            as: AgentShareIssueLinkResponse.self
+        )
     }
 
     func revoke(shareID: String, expectedRevision: Int64) async throws -> AgentShareRevokeResponse {

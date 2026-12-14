@@ -251,6 +251,7 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   { id: "prev-tab", chord: "Mod+Alt+Left", scope: "session", icon: "arrowLeft" },
   { id: "next-tab", chord: "Mod+Alt+Right", scope: "session", icon: "arrowRight" },
   { id: "sidebar-grouping", chord: "Mod+E", scope: "sidebar", icon: "filter" },
+  { id: "locate-in-sidebar", chord: "Mod+Alt+L", scope: "sidebar", icon: "locate" },
   { id: "prev-row", chord: "Mod+Alt+Up", scope: "sidebar", repeat: true, icon: "up" },
   { id: "next-row", chord: "Mod+Alt+Down", scope: "sidebar", repeat: true, icon: "arrowDown" },
   { id: "collapse-tree", chord: "Mod+Alt+Shift+Up", scope: "sidebar", icon: "chevron" },
@@ -366,9 +367,11 @@ export function sanitizePrefs(raw: unknown, platform: Platform = currentPlatform
   return { overrides: sanitizeOverrides(r.overrides, platform), disabled: [...new Set(disabled)], off: r.off === true };
 }
 
+export const savedShortcutPrefs = () => localStorage.getItem(STORAGE_KEY);
+
 function load(): ShortcutPrefs {
   try {
-    return sanitizePrefs(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null"));
+    return sanitizePrefs(JSON.parse(savedShortcutPrefs() ?? "null"));
   } catch {
     return { ...EMPTY_PREFS };
   }

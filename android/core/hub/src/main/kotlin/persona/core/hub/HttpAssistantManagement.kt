@@ -1,11 +1,21 @@
 package persona.core.hub
 
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.OutboundApprovalResult
+import persona.core.contracts.OutboundApprovalStatus
+import persona.core.contracts.OutboundMessagesState
+import persona.core.contracts.OutboundMessagesUnsupportedException
+import persona.core.contracts.decodeExternalWatchEnvelope
+import persona.core.contracts.decodeExternalWatchList
+import persona.core.contracts.decodeOutboundApprovalResult
+import persona.core.contracts.decodeOutboundMessagesState
 import persona.core.contracts.decodeStandingAuthorizations
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.MemoryDreamStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -35,6 +45,8 @@ class HttpAssistantManagement private constructor(
     private val compactHttp = http.newBuilder().readTimeout(70, TimeUnit.SECONDS).build()
     /** Switching or clearing a conversation's model allows up to 30 s on the hub (`model_pick.go`). */
     private val modelPickHttp = http.newBuilder().readTimeout(MODEL_PICK_TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
+    /** Asking a node to start a CLI and list its models allows up to 70 s on the hub (`models_launchers_routes.go`). */
+    private val modelsHttp = http.newBuilder().readTimeout(MODELS_TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
 
     override fun forManager(manager: String?): AssistantManagement =
         HttpAssistantManagement(base.toString(), token, http, isCurrent, manager.orEmpty())
@@ -44,16 +56,18 @@ class HttpAssistantManagement private constructor(
     private suspend fun request(
         method: String, segments: List<String>, body: JsonElement? = null, client: OkHttpClient = http,
         query: Map<String, String> = emptyMap(),
+        manager: String? = pinnedManager,
     ): JsonObject {
         checkScope()
         val url = base.newBuilder().apply {
             segments.forEach(::addPathSegment)
             query.forEach { (name, value) -> addQueryParameter(name, value) }
-            pinnedManager?.let { setQueryParameter(ManagerQuery, it) }
+            manager?.let { setQueryParameter(ManagerQuery, it) }
         }.build().withRequestManager()
         val payload = body?.toString()?.toRequestBody("application/json".toMediaType())
+            ?: if (method == "POST") ByteArray(0).toRequestBody(null) else null
         val request = Request.Builder().url(url).header("Authorization", "Bearer $token")
-            .apply { pinnedManager?.takeIf(String::isNotBlank)?.let { header(ManagerHeader, it) } }
+            .apply { manager?.takeIf(String::isNotBlank)?.let { header(ManagerHeader, it) } }
             .method(method, payload).build()
         return client.newCall(request).awaitResponse().use { response ->
             checkScope()
@@ -87,6 +101,88 @@ class HttpAssistantManagement private constructor(
         require(id.isNotBlank())
         // One path segment, so a slash or a question mark in an id cannot change the route.
         assistant("DELETE", "standing-authorizations", id)
+    }
+
+    override suspend fun outboundMessages(): OutboundMessagesState = try {
+        decodeOutboundMessagesState(assistant("GET", "outbound-messages"))
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+            throw OutboundMessagesUnsupportedException(failure.message)
+        }
+        throw failure
+    }
+
+    override suspend fun setAgentCommunication(enabled: Boolean): OutboundApprovalResult = try {
+        decodeOutboundApprovalResult(
+            assistant("POST", "outbound-messages", body = buildJsonObject { put("agent_communication", enabled) }),
+        )
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+            throw OutboundMessagesUnsupportedException(failure.message)
+        }
+        throw failure
+    }
+
+    override suspend fun outboundApprovalStatus(approvalId: String): OutboundApprovalStatus {
+        require(approvalId.isNotBlank())
+        return try {
+            decodeOutboundApprovalResult(
+                request("GET", listOf("api", "v1", "assistant", "outbound-messages"), query = mapOf("approval" to approvalId)),
+            ).status
+        } catch (failure: HubFailure) {
+            if (failure.status == 405 || failure.status == 501) {
+                throw OutboundMessagesUnsupportedException(failure.message)
+            }
+            throw failure
+        }
+    }
+
+    override suspend fun watches(): persona.core.contracts.ExternalWatchList = try {
+        decodeExternalWatchList(assistant("GET", "watches"))
+    } catch (failure: HubFailure) {
+        when (failure.status) {
+            403 -> throw ExternalWatchesForbiddenException(failure.message)
+            404, 405, 501 -> throw ExternalWatchesUnsupportedException(failure.message)
+            else -> throw failure
+        }
+    }
+
+    override suspend fun pauseWatch(id: String): persona.core.contracts.ExternalWatch {
+        require(id.isNotBlank())
+        val answer = watchMutation(pause = true) {
+            assistant("POST", "watches", id, "pause", body = buildJsonObject { })
+        }
+        return decodeExternalWatchEnvelope(answer)
+            ?: throw HubFailure(HubError.Protocol, "watch missing", retryable = false)
+    }
+
+    override suspend fun resumeWatch(id: String): persona.core.contracts.ExternalWatch {
+        require(id.isNotBlank())
+        val answer = watchMutation(pause = false) {
+            assistant("POST", "watches", id, "resume", body = buildJsonObject { })
+        }
+        return decodeExternalWatchEnvelope(answer)
+            ?: throw HubFailure(HubError.Protocol, "watch missing", retryable = false)
+    }
+
+    override suspend fun deleteWatch(id: String) {
+        require(id.isNotBlank())
+        watchMutation(pause = false) {
+            assistant("DELETE", "watches", id)
+        }
+    }
+
+    private inline fun <T> watchMutation(pause: Boolean, block: () -> T): T = try {
+        block()
+    } catch (failure: HubFailure) {
+        when {
+            failure.status == 403 -> throw ExternalWatchesForbiddenException(failure.message)
+            failure.status == 404 -> throw ExternalWatchNotFoundException(failure.message)
+            pause && failure.status == 409 &&
+                (failure.code == "watch_already_completed" || failure.message == "watch_already_completed") ->
+                throw ExternalWatchAlreadyCompletedException(failure.message)
+            else -> throw failure
+        }
     }
 
     // Domain spaces (#13500, docs/web/web.md "Domain spaces (#13500)"): a slug or id is one path segment, so a slash in it cannot
@@ -152,13 +248,52 @@ class HttpAssistantManagement private constructor(
     override suspend fun config(): AssistantConfig = JsonCodec.decodeFromJsonElement(assistant())
     override suspend fun updateConfig(update: AssistantConfigUpdate): AssistantConfig =
         JsonCodec.decodeFromJsonElement(assistant("PUT", body = JsonCodec.encodeToJsonElement(update)))
-    override suspend fun modelLedBundlePreview(): ModelLedBundlePreview? = try {
-        JsonCodec.decodeFromJsonElement(assistant("GET", "settings", "model-led-bundle"))
-    } catch (failure: HubFailure) {
-        if (failure.status == 404) null else throw failure
+
+    override suspend fun modelRoles(): ModelRolesView = roleRequest("GET")
+
+    override suspend fun saveModelRole(id: String, input: ModelRoleSaveInput): ModelRoleSave {
+        require(id.isNotBlank() && input.revision >= 0)
+        require(input.previousId != SUPERVISE_ROLE || id == SUPERVISE_ROLE)
+        require(id == SUPERVISE_ROLE || !input.inherit)
+        require(id != SUPERVISE_ROLE || input.default != true)
+        return writeModelRole { roleRequest("PUT", id, body = input.toJson()) }
     }
-    override suspend fun applyModelLedBundle(request: ModelLedBundleApplyRequest): ModelLedBundleApplyResult =
-        JsonCodec.decodeFromJsonElement(assistant("POST", "settings", "model-led-bundle", body = JsonCodec.encodeToJsonElement(request)))
+
+    override suspend fun deleteModelRole(id: String, revision: Long): ModelRoleSave {
+        require(id.isNotBlank() && id != SUPERVISE_ROLE && revision >= 0)
+        return writeModelRole { roleRequest("DELETE", id, query = mapOf("revision" to revision.toString())) }
+    }
+
+    private suspend fun roleRequest(
+        method: String,
+        id: String? = null,
+        body: JsonObject? = null,
+        query: Map<String, String> = emptyMap(),
+    ): ModelRolesView {
+        // Settings and chat hide the feature from their shared snapshot. Recheck the selected
+        // assistant before sending a request from a sheet or composer that may have been open.
+        val config = config()
+        val owner = config.manager?.takeIf(String::isNotBlank)
+        if (config.collaborationRoles != true ||
+            (pinnedManager?.isNotBlank() == true && owner != null && owner != pinnedManager)
+        ) throw ModelRolesUnavailable()
+        return JsonCodec.decodeFromJsonElement(
+            request(
+                method,
+                listOf("api", "v1", "model-roles") + listOfNotNull(id),
+                body,
+                query = query,
+                manager = owner ?: pinnedManager.orEmpty(),
+            ),
+        )
+    }
+
+    private suspend fun writeModelRole(write: suspend () -> ModelRolesView): ModelRoleSave = try {
+        ModelRoleSave.Saved(write())
+    } catch (failure: HubFailure) {
+        if (failure.status == 409) ModelRoleSave.Conflict else throw failure
+    }
+
     override suspend fun launchers(machineId: String): List<AgentLauncher> {
         require(machineId.isNotBlank())
         return request("GET", listOf("api", "v1", "machines", machineId, "launchers")).list("launchers")
@@ -168,11 +303,17 @@ class HttpAssistantManagement private constructor(
         return request("GET", listOf("api", "v1", "machines", machineId, "launchers"),
             query = mapOf("purpose" to "assistant")).list("launchers")
     }
-    override suspend fun launcherModels(machineId: String, launcher: String): LauncherModels? = try {
+    override suspend fun launcherModels(machineId: String, launcher: String): LauncherModels? =
+        launcherModels(machineId, launcher, refresh = false)
+    override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean): LauncherModels? = try {
         require(machineId.isNotBlank() && launcher.isNotBlank())
         JsonCodec.decodeFromJsonElement(request("GET",
             listOf("api", "v1", "machines", machineId, "launchers", launcher, "models"),
-            query = mapOf("purpose" to "assistant")))
+            client = modelsHttp,
+            query = buildMap {
+                put("purpose", "assistant")
+                if (refresh) put("refresh", "1")
+            }))
     } catch (failure: HubFailure) {
         if (failure.status == 404) null else throw failure
     }
@@ -186,6 +327,38 @@ class HttpAssistantManagement private constructor(
                 if (session.machineId.isNotBlank()) put("machine_id", session.machineId)
             }, compactHttp)
         }
+    }
+    override suspend fun deliverQuietRelays(session: SessionKey): QuietRelayDeliveryResult {
+        require(session.sessionId.isNotBlank())
+        val answer = try {
+            assistant("POST", "conversations", session.sessionId, "relays", "deliver")
+        } catch (failure: HubFailure) {
+            return when {
+                failure.status == 403 ->
+                    QuietRelayDeliveryResult.Forbidden(code = failure.code, detail = failure.detail ?: failure.message)
+                failure.status == 409 ->
+                    QuietRelayDeliveryResult.AlreadyDelivering(code = failure.code, detail = failure.detail ?: failure.message)
+                failure.status == 405 || failure.status == 501 ||
+                    (failure.status == 404 && failure.code !in setOf("not_found", "conversation_not_found")) ||
+                    failure.code in setOf("unsupported", "unsupported_feature", "not_supported") ->
+                    QuietRelayDeliveryResult.Unsupported
+                else -> throw failure
+            }
+        } catch (error: SerializationException) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery payload", cause = error, retryable = false)
+        } catch (error: IllegalArgumentException) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery payload", cause = error, retryable = false)
+        }
+        val response = try {
+            JsonCodec.decodeFromJsonElement<QuietRelayDeliveryResponse>(answer)
+        } catch (error: SerializationException) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery payload", cause = error, retryable = false)
+        }
+        val count = response.queuedCount
+        if (count == null || count < 0) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery count", retryable = false)
+        }
+        return if (count == 0) QuietRelayDeliveryResult.NoneWaiting else QuietRelayDeliveryResult.Admitted(count)
     }
     override suspend fun assistantLauncherList(machineId: String): AssistantLaunchers = assistantLauncherList(machineId, refresh = false)
     override suspend fun assistantLauncherList(machineId: String, refresh: Boolean): AssistantLaunchers {
@@ -206,6 +379,14 @@ class HttpAssistantManagement private constructor(
         }
         return shared.copy(default = own.default ?: shared.default)
     }
+    override suspend fun taskLauncherList(machineId: String, refresh: Boolean): AssistantLaunchers {
+        require(machineId.isNotBlank())
+        return JsonCodec.decodeFromJsonElement(request("GET", listOf("api", "v1", "machines", machineId, "launchers"),
+            query = buildMap {
+                put("purpose", "task")
+                if (refresh) put("refresh", "1")
+            }))
+    }
     override suspend fun setModelPick(session: SessionKey, pick: persona.core.contracts.ModelPick): persona.core.contracts.ModelPick {
         require(session.sessionId.isNotBlank() && pick.launcher.isNotBlank())
         val answer = request(
@@ -222,6 +403,20 @@ class HttpAssistantManagement private constructor(
             client = modelPickHttp,
         )
         return (answer["model_pick"] as? JsonObject)?.let { JsonCodec.decodeFromJsonElement<persona.core.contracts.ModelPick>(it) } ?: pick
+    }
+    override suspend fun setModelPickPinned(session: SessionKey, pinned: Boolean): persona.core.contracts.ModelPick {
+        require(session.sessionId.isNotBlank())
+        val answer = request(
+            method = "PUT",
+            segments = listOf("api", "v1", "assistant", "conversations", session.sessionId, "model"),
+            body = buildJsonObject {
+                put("pinned", pinned)
+                if (session.machineId.isNotBlank()) put("machine_id", session.machineId)
+            },
+            client = modelPickHttp,
+        )
+        return (answer["model_pick"] as? JsonObject)?.let { JsonCodec.decodeFromJsonElement<persona.core.contracts.ModelPick>(it) }
+            ?: throw IllegalStateException("model_pick missing")
     }
     override suspend fun clearModelPick(session: SessionKey) {
         require(session.sessionId.isNotBlank())
@@ -326,6 +521,65 @@ class HttpAssistantManagement private constructor(
             put("tags", JsonArray(tags.map(::JsonPrimitive)))
         })
     }
+    override suspend fun saveConversationGroups(
+        groups: List<ConversationGroup>,
+        expected: List<ConversationGroup>,
+    ): ConversationGroupAnswer = JsonCodec.decodeFromJsonElement(
+        conversationGroupErrors {
+            assistant("PUT", "conversation-groups", body = buildJsonObject {
+                put("conversation_groups", encodeConversationGroups(groups))
+                put("expected_conversation_groups", encodeConversationGroups(expected))
+            })
+        },
+    )
+    override suspend fun setConversationGroup(
+        session: SessionKey,
+        group: String,
+        color: String?,
+        expected: List<ConversationGroup>?,
+    ): ConversationGroupAnswer {
+        require(session.sessionId.isNotBlank())
+        return JsonCodec.decodeFromJsonElement(
+            conversationGroupErrors {
+                assistant("PUT", "conversations", session.sessionId, "group", body = buildJsonObject {
+                    put("group", group.trim())
+                    color?.trim()?.takeIf(String::isNotEmpty)?.let { put("color", it) }
+                    expected?.let { put("expected_conversation_groups", encodeConversationGroups(it)) }
+                })
+            },
+        )
+    }
+    override suspend fun renameConversationGroup(
+        from: String,
+        to: String,
+        expected: List<ConversationGroup>?,
+    ): ConversationGroupAnswer {
+        val trimmedFrom = from.trim()
+        val trimmedTo = to.trim()
+        require(trimmedFrom.isNotEmpty() && trimmedTo.isNotEmpty())
+        return JsonCodec.decodeFromJsonElement(
+            conversationGroupErrors {
+                assistant("POST", "conversation-groups", "rename", body = buildJsonObject {
+                    put("from", trimmedFrom)
+                    put("to", trimmedTo)
+                    expected?.let { put("expected_conversation_groups", encodeConversationGroups(it)) }
+                })
+            },
+        )
+    }
+    private fun encodeConversationGroups(groups: List<ConversationGroup>): JsonArray =
+        JsonArray(groups.map { JsonCodec.encodeToJsonElement(ConversationGroup.serializer(), it) })
+    private inline fun <T> conversationGroupErrors(block: () -> T): T = try {
+        block()
+    } catch (failure: HubFailure) {
+        when {
+            failure.status == 409 -> throw ConversationGroupConflictException(failure.message, failure.code, failure)
+            failure.status == 404 -> throw ConversationGroupNotFoundException(failure.message, failure.code, failure)
+            failure.delivered == "unknown" || failure.code == "assistant_in_doubt" ->
+                throw ConversationGroupUnconfirmedException(failure.message, failure.status, failure.code, failure)
+            else -> throw failure
+        }
+    }
     override suspend fun searchChats(query: String, limit: Int): AssistantSearchAnswer? = try {
         val q = query.trim().take(200)
         if (q.isEmpty()) AssistantSearchAnswer()
@@ -354,6 +608,24 @@ class HttpAssistantManagement private constructor(
         require(session.sessionId.isNotBlank())
         assistant("POST", "directions", session.sessionId, "end", body = buildJsonObject { })
     }
+    override suspend fun pinConversation(session: SessionKey): ConversationPinReceipt {
+        require(session.sessionId.isNotBlank())
+        return JsonCodec.decodeFromJsonElement(
+            pinRefusals { assistant("POST", "conversations", session.sessionId, "pin") },
+        )
+    }
+    override suspend fun unpinConversation(session: SessionKey): ConversationPinReceipt {
+        require(session.sessionId.isNotBlank())
+        return JsonCodec.decodeFromJsonElement(
+            pinRefusals { assistant("DELETE", "conversations", session.sessionId, "pin") },
+        )
+    }
+    override suspend fun endDirectionAndPin(session: SessionKey): EndAndPinReceipt {
+        require(session.sessionId.isNotBlank())
+        return JsonCodec.decodeFromJsonElement(
+            pinRefusals { assistant("POST", "directions", session.sessionId, "end-and-pin") },
+        )
+    }
     override suspend fun newMainConversation(carrySummary: Boolean, expect: String?): NewMainResult {
         val body = buildJsonObject {
             put("carry", if (carrySummary) "summary" else "none")
@@ -374,11 +646,29 @@ class HttpAssistantManagement private constructor(
         if (failure.status == 409 && !code.isNullOrBlank()) throw AssistantRefused(code, failure.message)
         throw failure
     }
-    override suspend fun tasks(): List<ScheduledTask> = assistant("GET", "tasks").list("tasks")
+    /** Pin and conversion routes refuse conflicts (409) and tombstones (410) with stable error codes. */
+    private inline fun <T> pinRefusals(block: () -> T): T = try { block() } catch (failure: HubFailure) {
+        val code = failure.code
+        if ((failure.status == 409 || failure.status == 410) && !code.isNullOrBlank()) {
+            throw AssistantRefused(code, failure.message)
+        }
+        throw failure
+    }
+    override suspend fun tasks(): List<ScheduledTask> = tasks(tag = null)
+    override suspend fun tasks(tag: String?): List<ScheduledTask> {
+        val trimmed = tag?.let(ScheduleTags::trim)?.takeIf(String::isNotEmpty)
+        return request(
+            "GET",
+            listOf("api", "v1", "assistant", "tasks"),
+            query = trimmed?.let { mapOf("tag" to it) }.orEmpty(),
+        ).list("tasks")
+    }
     private fun JsonObject.task(): ScheduledTask = JsonCodec.decodeFromJsonElement(getValue("task"))
     override suspend fun saveTask(task: ScheduledTask): ScheduledTask =
         if (task.id.isBlank()) assistant("POST", "tasks", body = task.editable()).task()
         else assistant("PUT", "tasks", taskId(task.id), body = task.editable()).task()
+    override suspend fun patchTask(id: String, patch: ScheduledTaskPatch): ScheduledTask =
+        assistant("PATCH", "tasks", taskId(id), body = patch.toJson()).task()
     private fun taskId(id: String): String {
         require(id.isNotBlank() && '/' !in id && '\\' !in id && id != "." && id != "..")
         return id
@@ -402,12 +692,51 @@ class HttpAssistantManagement private constructor(
         val body = kind?.trim()?.takeIf(String::isNotEmpty)?.let { buildJsonObject { put("kind", it) } }
         return assistant("DELETE", "tasks", taskId(id), "start-grant", body = body).task()
     }
-    override suspend fun runs(): List<Run> = assistant("GET", "runs").list("runs")
+    override suspend fun skipNextTask(id: String, at: String): ScheduledTask {
+        require(at.isNotBlank())
+        return skipNextRequest {
+            assistant("POST", "tasks", taskId(id), "skip-next", body = buildJsonObject { put("at", at) }).task()
+        }
+    }
+    override suspend fun clearSkipNextTask(id: String, at: String, token: String): ScheduledTask {
+        require(at.isNotBlank() && token.isNotBlank())
+        return skipNextRequest {
+            request(
+                method = "DELETE",
+                segments = listOf("api", "v1", "assistant", "tasks", taskId(id), "skip-next"),
+                query = mapOf("at" to at, "token" to token),
+            ).task()
+        }
+    }
+    private inline fun <T> skipNextRequest(block: () -> T): T = try {
+        block()
+    } catch (failure: HubFailure) {
+        when {
+            failure.status == 404 || failure.status == 405 || failure.status == 501 ->
+                throw ScheduleSkipUnsupportedException(failure.message)
+            failure.status == 409 || failure.code == "schedule_skip_changed" ->
+                throw ScheduleSkipConflictException(failure.message)
+            else -> throw failure
+        }
+    }
+    override suspend fun runs(): List<Run> =
+        JsonCodec.decodeFromJsonElement<RunHistory>(assistant("GET", "runs")).effectiveRuns()
     override suspend fun notes(): AssistantNotes = JsonCodec.decodeFromJsonElement(assistant())
     override suspend fun setNotes(text: String) { assistant("PUT", body = buildJsonObject { put("notes", text) }) }
     override suspend fun memory(): List<MemoryFile> = assistant("GET", "memory").list("files")
     override suspend fun memoryCards(): List<MemoryFile> =
         request("GET", listOf("api", "v1", "assistant", "memory"), query = mapOf("view" to "cards")).list("files")
+    override suspend fun memoryDreams(): MemoryDreamStatus? = try {
+        JsonCodec.decodeFromJsonElement(assistant("GET", "memory", "dreams"))
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 403 || failure.status == 405) null else throw failure
+    }
+    override suspend fun undoMemoryDream(id: String): MemoryDreamStatus = try {
+        JsonCodec.decodeFromJsonElement(assistant("POST", "memory", "dreams", memoryName(id), "undo", body = buildJsonObject { }))
+    } catch (failure: HubFailure) {
+        // A refusal could carry more history than the bounded error body. Read the authoritative result.
+        if (failure.status == 409) memoryDreams() ?: throw failure else throw failure
+    }
     private fun memoryName(name: String): String {
         require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
         return name
@@ -653,5 +982,6 @@ class HttpAssistantManagement private constructor(
 
     companion object {
         internal const val MODEL_PICK_TIMEOUT_SECONDS = 40L
+        internal const val MODELS_TIMEOUT_SECONDS = 75L
     }
 }

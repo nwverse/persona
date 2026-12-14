@@ -20,11 +20,11 @@ import (
 )
 
 // poolFreeIOBoundaryHub wraps a *fakeHub and runs `SELECT 1` against a MaxConns=1 *db.DB
-// immediately before every outbound DeviceCall (#18578 PR-3). If any caller holds an open DB
+// immediately before every outbound DeviceCall (#18578). If any caller holds an open DB
 // transaction, connection, or pgx.Rows across the I/O boundary, the single-connection probe
 // deterministically fails with ErrPoolSaturated / context.DeadlineExceeded.
 type poolFreeIOBoundaryHub struct {
-	*fakeHub
+	Hub
 	db       *db.DB
 	probes   atomic.Int64
 	failures atomic.Int64
@@ -53,10 +53,10 @@ func (h *poolFreeIOBoundaryHub) DeviceCall(ctx context.Context, p DeviceCall) (j
 			return out, err
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
-// TestPoolFreeAtIOBoundary verifies both halves of the I/O-boundary fixture (#18578 PR-3):
+// TestPoolFreeAtIOBoundary verifies both halves of the I/O-boundary fixture (#18578):
 //  1. Negative self-check (RED): holding a DB transaction across DeviceCall deterministically
 //     triggers a pool-not-free failure on MaxConns=1.
 //  2. Positive check (GREEN): real logical-conversation send/control RPCs pass SELECT 1 on
@@ -69,8 +69,8 @@ func TestPoolFreeAtIOBoundary(t *testing.T) {
 	fh.setSessions("server", proto.Session{SessionID: "s-phys-1", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusIdle, Rev: 100})
 
 	ioHub := &poolFreeIOBoundaryHub{
-		fakeHub: fh,
-		db:      database,
+		Hub: fh,
+		db:  database,
 		onCall: func(_ context.Context, p DeviceCall) (json.RawMessage, bool, error) {
 			if p.Method == DeviceAssistantSend {
 				return json.RawMessage(`{"ok":true}`), true, nil
@@ -161,7 +161,7 @@ func (*pr3RecoveryDelivery) ReportRecovery(context.Context, db.TodoRecoveryState
 
 // TestTodoRecoverySweepAndExternalInboxLeaseUnderMaxConns1 proves that removing
 // WithTodoRecoverySweep and WithExternalInboxSweep eliminates same-pool re-entry deadlocks
-// under MaxConns=1 + WithStrictReentrant() (#18578 PR-3).
+// under MaxConns=1 + WithStrictReentrant() (#18578).
 func TestTodoRecoverySweepAndExternalInboxLeaseUnderMaxConns1(t *testing.T) {
 	database, obs, _ := openObservedTestDB(t, db.WithMaxConns(1), db.WithDefaultAcquireWait(3*time.Second))
 	ctx := t.Context()

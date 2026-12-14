@@ -143,6 +143,14 @@ type sendOpts struct {
 	// human-input marker and drops any a caller sent). A Claude outside Persona's terminals takes it as the person's
 	// input through its tmux pane, or through Persona's plugin when it has no pane; every other message keeps its inbox.
 	OwnerInput bool `json:"owner_input"`
+	// RelayFrom: who wrote a message that is not the owner's own, as the manager names them (agent_send: the calling
+	// conversation). A Claude outside Persona's terminals is told the message came from them, not from the user
+	// (claudepeer.go peerVoice, #25790); it decides nothing else, and the hub drops it from the apps' and extensions' sends.
+	RelayFrom string `json:"relay_from"`
+	// RelayFromRuntime and RelayFromSession: that conversation's runtime, by its display name, and its session. The card
+	// of a message an outside Claude holds names them, and declining it there tells that session (heldsend.go, #25941).
+	RelayFromRuntime string `json:"relay_from_runtime"`
+	RelayFromSession string `json:"relay_from_session"`
 	// CompactIfFull: the assistant's agent_send (#11137): a Claude Code or Codex Agent whose context is nearly full when
 	// the message would go in is compacted with its own /compact first (compact_before_send.go).
 	CompactIfFull bool `json:"compact_if_full"`
@@ -155,9 +163,10 @@ type sendOpts struct {
 }
 
 // resumeLauncher is the launcher an offline session is resumed with to take a message, and the model to run it
-// with: the one Persona started it with; else the one whose base URL and model its transcript shows (a session
-// started outside Persona); else the hub's pick, with its model; plain claude only when there is none of them. The
-// first two keep the model it ran with.
+// with: the one Persona started it with; else the one whose base URL and model its process showed (a session
+// started outside Persona); else the one launcher whose config directory is the profile its transcript lives in
+// (profileLauncher); else the hub's pick, with its model; plain claude only when there is none of them, marked as a
+// guess (launcherGuessed). The first three keep the model it ran with.
 func (n *Node) resumeLauncher(st sessionState, id string, opts sendOpts) (string, modelExecution) {
 	ran := modelExecution{Model: st.Model, Fingerprint: st.ModelFingerprint}
 	if st.Launcher != "" {
@@ -166,9 +175,13 @@ func (n *Node) resumeLauncher(st sessionState, id string, opts sendOpts) (string
 	if l := n.inferLauncher(id); l != "" {
 		return l, ran
 	}
+	if l := n.profileLauncher(id); l != "" {
+		return l, ran
+	}
 	if opts.Launcher != "" {
 		return opts.Launcher, modelExecution{Model: opts.Model, Effort: opts.Effort, UseEffort: opts.ModelFingerprint != "", Fingerprint: opts.ModelFingerprint}
 	}
+	ran.launcherGuessed = true
 	return "claude", ran
 }
 

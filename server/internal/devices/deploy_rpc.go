@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
@@ -271,7 +272,7 @@ type nodeDeployRecord struct {
 	// attempt is told to the owner once (deploy_notice.go). Records from before both read as a Redeploy's.
 	Auto bool   `json:"auto,omitempty"`
 	From string `json:"from,omitempty"`
-	// Legacy Claude-only hot-update state (isolated in deploy_legacy.go, removed in E2).
+	// Legacy Claude-only hot-update state (isolated in deploy_legacy.go, removed with that path).
 	HotUpdate        bool                 `json:"hot_update,omitempty"`
 	PreviousInstance proto.NodeInstanceID `json:"previous_instance,omitempty"`
 	RunnersBefore    int                  `json:"runners_before,omitempty"`
@@ -280,6 +281,10 @@ type nodeDeployRecord struct {
 	SessionHost        bool   `json:"session_host,omitempty"`
 	PreviousGeneration uint64 `json:"previous_generation,omitempty"`
 	ExpectedGeneration uint64 `json:"expected_generation,omitempty"`
+
+	// Only the running attempt needs to know which RPCs preceded a save error.
+	beginSent  bool
+	commitSent bool
 }
 
 type nodeDeployWatch struct {
@@ -396,12 +401,31 @@ func (m *Machine) canDeployLocked() error {
 func (m *Machine) deployRecordKey() string { return "node.deploy." + m.cfg.ID }
 
 func (m *Machine) saveDeployRecord(ctx context.Context, record nodeDeployRecord) error {
+	return m.saveDeployRecordWithContext(ctx, record, record.Phase, record.TransactionID, record.beginSent || record.TransactionID != "", record.commitSent)
+}
+
+func (m *Machine) saveDeployRecordWithContext(ctx context.Context, record nodeDeployRecord, phase, txID string, beginSent, commitSent bool) error {
 	if m.d.opts.Store == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(db.Background(ctx), 10*time.Second)
 	defer cancel()
-	return m.d.opts.Store.PutSetting(ctx, m.deployRecordKey(), record)
+	if err := m.d.opts.Store.PutSetting(ctx, m.deployRecordKey(), record); err != nil {
+		return formatDeploySaveError(m.cfg.ID, record.State, phase, txID, beginSent, commitSent, err)
+	}
+	return nil
+}
+
+func formatDeploySaveError(machineID, state, phase, txID string, beginSent, commitSent bool, err error) error {
+	if phase == "" {
+		phase = "none"
+	}
+	if txID != "" {
+		return fmt.Errorf("machine=%s state=%s phase=%s begin_sent=%t commit_sent=%t tx_id=%s: %w",
+			machineID, state, phase, beginSent, commitSent, txID, err)
+	}
+	return fmt.Errorf("machine=%s state=%s phase=%s begin_sent=%t commit_sent=%t: %w",
+		machineID, state, phase, beginSent, commitSent, err)
 }
 
 func (m *Machine) deploymentPhase(ctx context.Context, record *nodeDeployRecord, phase string) error {
@@ -526,11 +550,13 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 		err = m.performRPCDeploymentWith(ctx, bin, &record, resuming)
 	}
 	if ctx.Err() == nil {
+		lastPhase, lastTxID := record.Phase, record.TransactionID
+		beginSent := record.beginSent || lastTxID != ""
 		record.State, record.Phase, record.TransactionID, record.Error, record.At = "succeeded", "", "", "", time.Now().UTC()
 		if err != nil {
 			record.State, record.Error = "failed", err.Error()
 		}
-		if saveErr := m.saveDeployRecord(ctx, record); saveErr != nil {
+		if saveErr := m.saveDeployRecordWithContext(ctx, record, lastPhase, lastTxID, beginSent, record.commitSent); saveErr != nil {
 			m.d.logf("[%s] save node deployment: %v", m.cfg.ID, saveErr)
 			if err == nil {
 				err = explain(i18n.Err("devices-deploy.save_result_failed", i18n.Args{"err": saveErr.Error()}), saveErr)
@@ -585,9 +611,13 @@ func (m *Machine) performSessionHostDeployment(ctx context.Context, bin string, 
 		m.online && m.info.Version == record.Target && !samePreviousInstance(m.info, *record)
 	m.mu.Unlock()
 	if already || resumingSwitching {
+		record.beginSent = record.TransactionID != ""
+		record.commitSent = true
 		return m.confirmSessionHostDeployment(ctx, record, nil, nil, "")
 	}
 	record.TransactionID = ""
+	record.beginSent = false
+	record.commitSent = false
 	record.SessionHost = true
 	outcome, err := m.transferAndCommitSessionHostUpdate(ctx, bin, record)
 	if err != nil {
@@ -656,6 +686,8 @@ func (m *Machine) uploadNodeUpdateBinary(
 	if begin.ID == "" {
 		return nil, "", "", nil, i18n.Err("devices-deploy.bad_transaction")
 	}
+	record.beginSent = true
+	record.TransactionID = begin.ID
 	abort := func() {
 		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -726,12 +758,12 @@ func (m *Machine) transferAndCommitSessionHostUpdate(ctx context.Context, bin st
 			m.exitSwitching()
 		}
 	}()
-	record.TransactionID = txID
 	if err := m.deploymentPhase(ctx, record, "switching"); err != nil {
 		return sessionHostCommitOutcome{}, err
 	}
 	watch := newNodeDeployWatch(txID, record.Target)
 	clearWatch := m.setDeployWatch(watch)
+	record.commitSent = true
 	commit, cancelCommit := context.WithTimeout(ctx, deployCommitWait())
 	_, err = buswire.Call(commit, peer, devicewire.NodeUpdateCommitMethod, proto.NodeUpdateCommitParams{ID: txID})
 	cancelCommit()
@@ -742,6 +774,7 @@ func (m *Machine) transferAndCommitSessionHostUpdate(ctx context.Context, bin st
 		}
 		var remote *rpc.Error
 		if errors.As(err, &remote) {
+			record.commitSent = false
 			clearWatch()
 			return sessionHostCommitOutcome{}, explain(i18n.Err("devices-deploy.install_update_failed", i18n.Args{"err": err.Error()}), err)
 		}
@@ -769,6 +802,17 @@ func confirmNodeUpdate(ctx context.Context, peer *rpc.Peer, version string) erro
 	defer cancel()
 	_, err := buswire.Call(confirm, peer, devicewire.NodeUpdateConfirmMethod, proto.NodeUpdateConfirmParams{Version: version})
 	return err
+}
+
+// nextConfirmError keeps the node's own refusal when the last confirm call was cut off by the deadline. The refusal
+// explains why the replacement was not confirmed; a final context deadline exceeded only says that the wait ended.
+func nextConfirmError(previous, current error) error {
+	if previous != nil && current != nil &&
+		(errors.Is(current, context.DeadlineExceeded) || errors.Is(current, context.Canceled)) &&
+		!errors.Is(previous, context.DeadlineExceeded) && !errors.Is(previous, context.Canceled) {
+		return previous
+	}
+	return current
 }
 
 // confirmSessionHostDeployment polls node.info on a session_host_v1 node until its handover
@@ -843,7 +887,7 @@ func (m *Machine) confirmSessionHostDeployment(
 			if err := confirmNodeUpdate(deadline, peer, record.Target); err == nil {
 				return nil
 			} else {
-				lastConfirmErr = err
+				lastConfirmErr = nextConfirmError(lastConfirmErr, err)
 			}
 		} else {
 			lastConfirmErr = nil
@@ -869,7 +913,25 @@ func (m *Machine) confirmSessionHostDeployment(
 
 // Confirm a healthy replacement even if the hub restarted during transfer. An
 // unconfirmed target must never remain installed just because a worker vanished.
+//
+// A queued update that has not been sent yet goes in its turn in the fleet's queue (fleet_updates.go, #28256), as
+// updateOnConnect's does; confirming or resuming one already installed does not wait.
 func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info proto.NodeInfo) {
+	m.nodeUpdateConnectedAt(ctx, peer, info, false)
+}
+
+// nodeUpdateConnectedAt is nodeUpdateConnected; turn: the fleet's queue has given this machine its turn, so a queued
+// update that has not been sent yet starts now instead of being queued. At its turn, the connection it was queued on
+// is looked at only while it is still the machine's: a newer one looked again itself.
+func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, info proto.NodeInfo, turn bool) {
+	if turn {
+		m.mu.Lock()
+		gone := !m.online || peer != nil && m.peer != peer
+		m.mu.Unlock()
+		if gone {
+			return
+		}
+	}
 	cfg := m.d.config()
 	m.mu.Lock()
 	active, linked := m.deploying, m.rpcDeploymentLocked()
@@ -1027,6 +1089,10 @@ func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info 
 		default:
 			pkg := nodePackage{Version: record.Target} // running it already: only confirmed
 			if !replacementProcessReady(info, &record, nil, peer, "") {
+				if !turn {
+					m.d.queueFleetUpdate(m, func(ctx context.Context) { m.nodeUpdateConnectedAt(ctx, peer, info, true) })
+					return
+				}
 				pkg, err = m.d.nodePackageForInfo(ctx, info)
 				if err == nil && (pkg.Version != record.Target || pkg.Fallback && !record.Fallback) {
 					// The build found now is another one than the record's, or the same version now as a fallback (the

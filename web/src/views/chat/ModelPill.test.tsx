@@ -64,6 +64,8 @@ describe("the pill's states", () => {
 
   it.each([
     ["agy", "Gemini 4 Neon (Medium)", "medium", "Gemini 4 Neon", "Medium"],
+    // a variant named for people from its id (#26534): its effort said once
+    ["agy", "Gemini 3 Pro High", "high", "Gemini 3 Pro", "High"],
     ["codex", "GPT-5.5 (Minimal) [1m]", "xhigh", "GPT-5.5 [1m]", "XHigh"],
     ["claude", "Opus 5.5 (1M context) (Max)", "max", "Opus 5.5 (1M context)", "Max"],
     ["opencode", "Example (Ultra)", "ultra", "Example", "Ultra"],
@@ -706,12 +708,14 @@ describe("an Agent's pill", () => {
     expect(modes()).toEqual([{ model: "gemini-4-neon-low" }]);
   });
 
-  it("is a label where nothing switches (offline), and nothing at all without a model", async () => {
-    await show(agent({ status: "offline", state: "offline" }));
+  it("is a label where nothing switches (non-terminal offline), and interactive for stopped Claude terminal sessions", async () => {
+    await show(agent({ status: "offline", state: "offline", agent_surface: "desktop" }));
     expect(pill()).toBeNull();
     expect(host.querySelector('[data-model-pill="label"]')!.textContent).toContain("Opus 5.5");
     expect(calls.map((c) => c.url)).toEqual([expect.stringContaining("/launchers?")]); // a label needs only the launcher's title
-    await show(agent({ status: "offline", state: "offline", model: undefined }));
+    await show(agent({ status: "offline", state: "offline", agent_surface: "desktop", model: undefined }));
     expect(host.innerHTML).toBe("");
+    await show(agent({ status: "offline", state: "offline" }));
+    expect(pill()).not.toBeNull();
   });
 });

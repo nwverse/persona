@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/hmac"
@@ -28,6 +29,10 @@ const (
 )
 
 var overrideModelEnvVars = append(slices.Clone(tierModelVars), workflowSubagentModelEnv)
+
+var gatewayModelSettingsEnv = append(slices.Clone(tierModelVars),
+	"ANTHROPIC_CUSTOM_MODEL_OPTION", "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME", "ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION",
+	"CLAUDE_CODE_MODEL_CAPABILITIES")
 
 // legacyDispatchFallback is the non-Claude model older nodes wrote into a dispatch's settings when none was named.
 // It is only recognized in such a file as an inherited route, never chosen: a gateway need not serve it.
@@ -93,8 +98,10 @@ func dispatchClaudeEnv(env map[string]any, aliases proto.ModelAliases, model, la
 	for key, value := range aliases.Env() {
 		env[key] = value
 	}
+	// Workflow steps that name no model follow CLAUDE_CODE_SUBAGENT_MODEL by themselves; a concrete value here would
+	// replace the model an agent() call names (#28427). Set, so a value the environment carries cannot pin them.
 	if _, set := env[workflowSubagentModelEnv]; !set {
-		env[workflowSubagentModelEnv] = get("CLAUDE_CODE_SUBAGENT_MODEL")
+		env[workflowSubagentModelEnv] = "inherit"
 	}
 	env["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"] = "1"
 	return configured
@@ -127,11 +134,13 @@ func (n *Node) claudeModelAliasSettings(ctx context.Context, launcher, cwd, sett
 	var defaults map[string]string
 	var launcherDefault string
 	var disableSuffix bool
+	var preserveModelClears bool
 	if managed, ok := n.managedLauncher(launcher); ok {
 		disableSuffix = managed.DisableOneMillionSuffix
 		launchEnv := managedEnv(managed)
 		defaults = managedClaudeModelDefaults(managed, launchEnv)
 		launcherDefault = claudeLauncherDefaultModelFor(managed.Model, launchEnv, disableSuffix)
+		preserveModelClears = managedClaudeUsesDefaultGatewayProfile(managed)
 	}
 	settingsInherited, previous := claudeSettingsRouteHistory(env, model, launcherDefault)
 	explicit := aliases.Env()
@@ -160,6 +169,12 @@ func (n *Node) claudeModelAliasSettings(ctx context.Context, launcher, cwd, sett
 		}
 	}
 	if defaults != nil || settingsInherited != nil {
+		// Also when no model is requested: an inherited subagent route follows the session's model (claudeOverrideEnv).
+		for _, key := range inherited {
+			if key == "CLAUDE_CODE_SUBAGENT_MODEL" || key == workflowSubagentModelEnv {
+				env[key] = "inherit"
+			}
+		}
 		// Dispatch can replace inherited values with its fallback, and an explicit alias can equal the default.
 		slices.Sort(inherited)
 		env[claudeInheritedModelRoutesEnv] = strings.Join(inherited, ",")
@@ -168,9 +183,13 @@ func (n *Node) claudeModelAliasSettings(ctx context.Context, launcher, cwd, sett
 		env["ANTHROPIC_MODEL"] = selected
 		merged["model"] = selected
 	} else {
-		// Nothing to name: the launcher runs its own default rather than a model made up here.
-		delete(env, "ANTHROPIC_MODEL")
-		delete(merged, "model")
+		// Let the launcher use its default. Keep empty overrides that mask a model in the user's settings.
+		if !preserveModelClears || env["ANTHROPIC_MODEL"] != "" {
+			delete(env, "ANTHROPIC_MODEL")
+		}
+		if !preserveModelClears || merged["model"] != "" {
+			delete(merged, "model")
+		}
 	}
 	merged["env"] = env
 	raw, err := json.Marshal(merged)
@@ -243,7 +262,11 @@ func managedClaudeModelDefaults(l proto.ManagedLauncher, env []string) map[strin
 }
 
 // claudeOverrideEnv moves the model and its inherited routes together. For a native tier request, Claude keeps
-// its tier definitions and subagents follow the selected tier through its own inherit setting.
+// its tier definitions. An inherited subagent route is always "inherit" (#28427): Claude Code then runs a subagent or
+// workflow step that names no model on the session's current model, which follows /model and which the gateway
+// serves, and one that names a model on that model. A concrete CLAUDE_CODE_SUBAGENT_MODEL would hold every such
+// step on the start model, and a concrete CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL replaces even a model agent() names
+// (Claude Code 2.1.341). Tier routes keep the start model: an unset tier sends the gateway Claude's own ID.
 func claudeOverrideEnv(model string, get func(string) string, inherits func(string) bool) map[string]string {
 	return claudeOverrideEnvFor(model, get, inherits, false)
 }
@@ -253,17 +276,12 @@ func claudeOverrideEnvFor(model string, get func(string) string, inherits func(s
 	model = resolveTierFor(model, get, disableSuffix)
 	out := map[string]string{"ANTHROPIC_MODEL": model}
 	for _, key := range overrideModelEnvVars {
-		if key == "ANTHROPIC_MODEL" || !inherits(key) {
-			continue
-		}
-		subagent := key == "CLAUDE_CODE_SUBAGENT_MODEL" || key == workflowSubagentModelEnv
-		if get(key) == "" && !subagent {
-			continue
-		}
-		if !nativeTier && !isTierAlias(model) {
-			out[key] = model
-		} else if subagent {
+		switch {
+		case key == "ANTHROPIC_MODEL" || !inherits(key):
+		case key == "CLAUDE_CODE_SUBAGENT_MODEL" || key == workflowSubagentModelEnv:
 			out[key] = "inherit"
+		case get(key) != "" && !nativeTier && !isTierAlias(model):
+			out[key] = model
 		}
 	}
 	return out
@@ -350,7 +368,13 @@ func managedClaudeLaunchOverrideFor(args, env []string, defaultModel string, def
 	return args, identity.Environment(env, envList(models)...), nil
 }
 
+var modelSettingsWriteMu sync.Mutex
+
 func writeModelSettings(dir, kind string, out []byte) (string, error) {
+	// Content-addressed settings are shared by concurrent starts. Reuse identical files instead of replacing
+	// a path another Windows child has open, and serialize creation of the directory's HMAC key in this process.
+	modelSettingsWriteMu.Lock()
+	defer modelSettingsWriteMu.Unlock()
 	key, err := loadModelSettingsKey(dir)
 	if err != nil {
 		// A process that cannot persist a key can still reuse its own settings paths safely.
@@ -358,7 +382,34 @@ func writeModelSettings(dir, kind string, out []byte) (string, error) {
 	}
 	mac := hmac.New(sha256.New, key)
 	mac.Write(out)
-	return writeSettings(dir, fmt.Sprintf("%s-%x.json", kind, mac.Sum(nil)), out)
+	name := fmt.Sprintf("%s-%x.json", kind, mac.Sum(nil))
+	path := filepath.Join(dir, "launcher-settings", name)
+	if reused, err := reuseModelSettings(path, out); err != nil {
+		return "", err
+	} else if reused {
+		return path, nil
+	}
+	written, writeErr := writeSettings(dir, name, out)
+	if writeErr != nil {
+		// Another process may have committed this exact payload before Rename met its open reader.
+		if reused, err := reuseModelSettings(path, out); err != nil {
+			return "", err
+		} else if reused {
+			return path, nil
+		}
+	}
+	return written, writeErr
+}
+
+func reuseModelSettings(path string, out []byte) (bool, error) {
+	previous, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(previous, out) {
+		return false, nil
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 var processModelSettingsKey = sync.OnceValue(newModelSettingsKey)
@@ -633,6 +684,56 @@ func (n *Node) mergeManagedSettings(launcher string, l proto.ManagedLauncher, ou
 	return n.mergeManagedStartSettings(launcher, l, ours, "", configDir...)
 }
 
+// managedClaudeUsesDefaultGatewayProfile identifies custom gateways that leave profile selection to the node or shell.
+func managedClaudeUsesDefaultGatewayProfile(l proto.ManagedLauncher) bool {
+	if l.AgentType() != "claude" || anthropicEndpoint(managedBaseURL(l)) {
+		return false
+	}
+	return !slices.ContainsFunc(launcherEnvVars(l.Env), func(kv [2]string) bool {
+		return kv[0] == "CLAUDE_CONFIG_DIR"
+	})
+}
+
+func (n *Node) maskUserGatewayModelSettings(mine, env map[string]any, configDir ...string) {
+	dir := n.defaultClaudeDir()
+	if len(configDir) > 0 {
+		legacyDir := filepath.Join(n.home, ".claude")
+		selected := n.expandClaudeDir(configDir[0])
+		switch {
+		case selected == "", selected == "default":
+			dir = legacyDir
+		case sameScopePath(selected, dir), sameScopePath(selected, legacyDir):
+			dir = selected
+		default:
+			return // a separate session profile provides its own settings
+		}
+	}
+	user, err := readSettingsFile(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		return
+	}
+	if _, set := mine["modelPicker"]; !set {
+		if _, inherited := user["modelPicker"]; inherited {
+			mine["modelPicker"] = map[string]any{"options": []any{}}
+		}
+	}
+	if _, set := mine["model"]; !set {
+		if _, inherited := user["model"]; inherited {
+			// An empty string overrides the selected model and uses the CLI's default.
+			mine["model"] = ""
+		}
+	}
+	userEnv, _ := user["env"].(map[string]any)
+	for _, key := range gatewayModelSettingsEnv {
+		if _, inherited := userEnv[key]; !inherited {
+			continue
+		}
+		if _, set := env[key]; !set {
+			env[key] = ""
+		}
+	}
+}
+
 func (n *Node) mergeManagedStartSettings(launcher string, l proto.ManagedLauncher, ours, worktreeCwd string, configDir ...string) (string, error) {
 	mine := map[string]any{}
 	name := "env-settings.json"
@@ -690,6 +791,9 @@ func (n *Node) mergeManagedStartSettings(launcher string, l proto.ManagedLaunche
 	for _, k := range n.deadSettingsProxies(env, l.BaseURL, configDir...) {
 		env[k] = ""
 		n.logf("launcher %s: the proxy in Claude's settings.json (%s) does not answer; it runs without it", launcher, k)
+	}
+	if managedClaudeUsesDefaultGatewayProfile(l) {
+		n.maskUserGatewayModelSettings(mine, env, configDir...)
 	}
 	if l.AgentType() == "claude" && !l.Withheld {
 		env[managedSettingsConfigEnv] = managedClaudeFingerprint(l)
@@ -787,6 +891,29 @@ func mergeClaudeSettings(theirs, mine map[string]any) map[string]any {
 		out[k] = v
 	}
 	for k, v := range mine {
+		// Windows' session shell policy augments the launcher's environment and permission lists.
+		if runtime.GOOS == "windows" && (k == "env" || k == "permissions") {
+			if our, ok := v.(map[string]any); ok {
+				merged := map[string]any{}
+				if their, ok := theirs[k].(map[string]any); ok {
+					for name, value := range their {
+						merged[name] = value
+					}
+				}
+				for name, value := range our {
+					if k == "permissions" && (name == "allow" || name == "ask" || name == "deny") {
+						previous, _ := merged[name].([]any)
+						additional, valid := value.([]any)
+						if valid {
+							value = append(append([]any{}, previous...), additional...)
+						}
+					}
+					merged[name] = value
+				}
+				out[k] = merged
+				continue
+			}
+		}
 		ourHooks, ok := v.(map[string]any)
 		if k != "hooks" || !ok {
 			out[k] = v

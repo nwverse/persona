@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,7 +16,10 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -44,100 +48,130 @@ func (c *chatTitleOutboundConnector) titleCalls() int {
 	return c.calls
 }
 
+// A new conversation has no id while its first message's prompt is built: the card that prompt carries is noted under
+// the id its start returns, so a message_send in its first turn records it with its version (#28985), the outward card
+// for an as-owner conversation and the owner's for one the owner reads. Under an id the manager chose it is noted before
+// the node answers (the first tool calls can come first), and a start that fails takes it back.
+func TestFirstTurnMessageSendKeepsItsStartsCard(t *testing.T) {
+	h, st, _, _ := outboundTestHub(t)
+	styleFleet(h.Service, "server")
+	ctx, yes, tc := context.Background(), true, h.Service.tonecards()
+	if err := st.PutSetting(ctx, outboundIdentityKey, "user"); err != nil {
+		t.Fatal(err)
+	}
+	for i, origin := range []string{OriginLarkAgent, OriginExtension, OriginUser} {
+		started, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: origin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		card, done := startMessageSendCard(t, h.Service, "server", started.SessionID, fmt.Sprintf(`{"channel":"larkcli","target":"oc_example_group","text":"First turn %d.","idempotency_key":"first-%d"}`, i, i))
+		if _, err := h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes})}); err != nil {
+			t.Fatal(err)
+		}
+		want := map[bool]proto.ToneCardID{true: "tc_00000000000000b1", false: "tc_00000000000000b2"}[origin == OriginUser]
+		if res := <-done; res.err != nil || len(st.audit) != i+1 || st.audit[i].ToneCard != want || st.audit[i].ToneCardVersion != 1 {
+			t.Fatalf("%s: %v %+v", origin, res.err, st.audit)
+		}
+	}
+	var early proto.ToneCardRef
+	h.f.mu.Lock()
+	h.f.onAssistantSend = func(_ *fakeHub, p map[string]any) { id, _ := p["new_session_id"].(string); early = tc.Spoken(id) }
+	h.f.mu.Unlock()
+	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: OriginExtension, NewSessionID: "s_chosen"}); err != nil ||
+		early != (proto.ToneCardRef{ID: "tc_00000000000000b2", Version: 1}) || tc.Spoken("s_chosen") != early {
+		t.Fatalf("a chosen id's card before the start returned: %v %+v", err, early)
+	}
+	h.f.mu.Lock()
+	h.f.failAssistant = errors.New("the launcher is missing")
+	h.f.mu.Unlock()
+	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: OriginExtension, NewSessionID: "s_failed"}); err == nil ||
+		early != (proto.ToneCardRef{ID: "tc_00000000000000b2", Version: 1}) || tc.Spoken("s_failed") != (proto.ToneCardRef{}) {
+		t.Fatalf("a failed start kept its card: %v %+v", err, tc.Spoken("s_failed"))
+	}
+}
+
 func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T) {
 	t.Run("edited allow sends edited body and records edited_from", func(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
-		type result struct {
-			out string
-			err error
+		h.Service.tonecards().Spoke("s1", proto.ToneCardRef{ID: "tc_00000000000000e1", Version: 2}) // a bot's send never keeps it
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"Original assistant draft.","idempotency_key":"edit-1"}`)
+		if card.EditableText != "Original assistant draft." || !card.CanClarify || !card.NoHandBack || card.AlwaysHonored == nil || *card.AlwaysHonored {
+			t.Fatalf("unexpected card flags/text: %+v", card)
 		}
-		done := make(chan result, 1)
-		go func() {
-			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Original assistant draft.","idempotency_key":"edit-1"}`))
-			done <- result{out, err}
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing message_send card")
-		}
-		if card.EditableText != "Original assistant draft." {
-			t.Fatalf("EditableText = %q, want original draft", card.EditableText)
-		}
-		if !card.CanClarify || !card.NoHandBack {
-			t.Fatalf("card flags: CanClarify=%v NoHandBack=%v, want both true", card.CanClarify, card.NoHandBack)
-		}
-		if card.AlwaysHonored == nil || *card.AlwaysHonored {
-			t.Fatalf("AlwaysHonored = %v, want false", card.AlwaysHonored)
-		}
-
 		yes := true
-		if _, err := h.Service.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Owner-edited update."}),
-		}); err != nil {
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Owner-edited update."})}); err != nil {
 			t.Fatal(err)
 		}
 		select {
 		case res := <-done:
-			if res.err != nil {
-				t.Fatalf("edited send failed: %v", res.err)
-			}
 			var body struct {
-				Sent   bool   `json:"sent"`
-				Edited bool   `json:"edited"`
-				Text   string `json:"text"`
+				Sent, Edited bool
+				Text         string
 			}
-			if err := json.Unmarshal([]byte(res.out), &body); err != nil || !body.Sent || !body.Edited || body.Text != "Owner-edited update." {
-				t.Fatalf("tool result = %q, err=%v", res.out, err)
+			if res.err != nil || json.Unmarshal([]byte(res.out), &body) != nil || !body.Sent || !body.Edited || body.Text != "Owner-edited update." {
+				t.Fatalf("tool result = %q, err=%v", res.out, res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("edited message_send did not settle")
 		}
+		if len(c.got) != 1 || c.got[0].Text != "Owner-edited update." || len(st.audit) != 1 {
+			t.Fatalf("transport=%+v audit=%d", c.got, len(st.audit))
+		}
+		row := st.audit[0]
+		if row.Text != "Owner-edited update." || row.Summary != "Owner-edited update." ||
+			row.OriginKind != connectorwire.SentOriginAPI || row.NodeID != "server" || row.Lang != proto.VoiceLintLangEn ||
+			row.PipelineVersion != "" || row.EditReason != "" || row.LintHits != nil || row.Authored != proto.SentAuthoredModelEdited || row.ToneCard != "" || row.ToneCardVersion != 0 {
+			t.Fatalf("bot audit row = %+v", row)
+		}
+		var through map[string]string
+		if err := json.Unmarshal(row.LetThrough, &through); err != nil || through["kind"] != "card" || through["interaction_id"] != card.ID ||
+			through["edited_from"] != "Original assistant draft." || through["outcome"] != "sent" {
+			t.Fatalf("let_through = %+v err=%v", through, err)
+		}
+	})
 
-		if len(c.got) != 1 || c.got[0].Text != "Owner-edited update." {
-			t.Fatalf("transport got %+v", c.got)
+	t.Run("user edited card records origin_kind, lang, pipeline_version, lint_hits, edit_reason and the tone card", func(t *testing.T) {
+		h, st, _, _ := outboundTestHub(t)
+		setSettings(t, h.Service, func(v *Settings) {
+			m := proto.OutboundVoiceGateModeStrict
+			v.Main, v.MainMachineID, v.MachineID, v.OutboundVoiceGate = "s_main", "server", "server", &m
+		})
+		if err := st.PutSetting(context.Background(), outboundIdentityKey, "user"); err != nil {
+			t.Fatal(err)
+		}
+		h.Service.tonecards().Spoke("s_main", proto.ToneCardRef{ID: "tc_00000000000000e1", Version: 2}) // the card its prompt carried (#28985)
+		card, done := startMessageSendCard(t, h.Service, "server", "s_main",
+			`{"channel":"larkcli","target":"oc_example_group","text":"要不我先帮你改一下文档。","idempotency_key":"user-voice-meta"}`) // i18n-ignore: Chinese voice-gate fixture
+		h.Service.tonecards().Spoke("s_main", proto.ToneCardRef{ID: "tc_00000000000000e2"}) // rebound after the text was written
+		if card.LintReport == nil || len(card.LintReport.HardBlocks) == 0 {
+			t.Fatalf("expected card with hard_blocks, got %+v", card)
+		}
+		yes := true
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID,
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "收到，我看下", EditReason: proto.VoiceLintEditReasonOverstepped})}); err != nil { // i18n-ignore: test fixture
+			t.Fatal(err)
+		}
+		if res := <-done; res.err != nil {
+			t.Fatalf("user edited send failed: %v", res.err)
 		}
 		if len(st.audit) != 1 {
 			t.Fatalf("audit rows = %d, want 1", len(st.audit))
 		}
-		row := st.audit[0]
-		if row.Text != "Owner-edited update." || row.Summary != "Owner-edited update." {
-			t.Fatalf("audit row text/summary = %q / %q", row.Text, row.Summary)
-		}
-		var through map[string]string
-		if err := json.Unmarshal(row.LetThrough, &through); err != nil {
-			t.Fatal(err)
-		}
-		if through["kind"] != "card" || through["interaction_id"] != card.ID ||
-			through["edited_from"] != "Original assistant draft." || through["outcome"] != "sent" {
-			t.Fatalf("let_through = %+v", through)
+		r := st.audit[0]
+		if r.OriginKind != connectorwire.SentOriginMain || r.NodeID != "server" || r.Lang != proto.VoiceLintLangZh ||
+			r.PipelineVersion != connectorwire.SentVoicePipelineVersion || r.EditReason != proto.VoiceLintEditReasonOverstepped ||
+			r.LintHits == nil || len(r.LintHits.HardBlocks) == 0 || len(r.LintHits.AutoFixes) != 1 || r.ToneCard != "tc_00000000000000e1" || r.ToneCardVersion != 2 {
+			t.Fatalf("user voice-gate audit row = %+v (lint_hits=%+v)", r, r.LintHits)
 		}
 	})
 
 	t.Run("unchanged edited_text omits edited_from", func(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
-		type result struct {
-			out string
-			err error
-		}
-		done := make(chan result, 1)
-		go func() {
-			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Unchanged body.","idempotency_key":"edit-same"}`))
-			done <- result{out, err}
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing message_send card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"Unchanged body.","idempotency_key":"edit-same"}`)
 		yes := true
-		if _, err := h.Service.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Unchanged body."}),
-		}); err != nil {
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Unchanged body."})}); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -148,15 +182,12 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		case <-time.After(3 * time.Second):
 			t.Fatal("unchanged send did not settle")
 		}
-		if len(c.got) != 1 || c.got[0].Text != "Unchanged body." {
-			t.Fatalf("transport got %+v", c.got)
-		}
 		var through map[string]string
-		if err := json.Unmarshal(st.audit[0].LetThrough, &through); err != nil {
-			t.Fatal(err)
+		if len(c.got) != 1 || c.got[0].Text != "Unchanged body." || json.Unmarshal(st.audit[0].LetThrough, &through) != nil {
+			t.Fatalf("transport=%+v let_through=%s", c.got, st.audit[0].LetThrough)
 		}
-		if _, has := through["edited_from"]; has {
-			t.Fatalf("unexpected edited_from on unchanged send: %+v", through)
+		if _, has := through["edited_from"]; has || st.audit[0].Authored != proto.SentAuthoredModel {
+			t.Fatalf("unexpected edited_from or authorship on unchanged send: %+v %q", through, st.audit[0].Authored)
 		}
 	})
 }
@@ -164,47 +195,31 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing.T) {
 	t.Run("invalid edited envelopes do not consume card", func(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"invalid-edit"}`))
-			done <- err
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"invalid-edit"}`)
 		yes, no := true, false
 		rawOversize := strings.Repeat("界", 5334) // 16002 UTF-8 bytes > 16000
 		if editedAnswerAllowed(card, proto.Resolution{Allow: &yes, EditedText: "\xff\xfe"}) {
 			t.Fatal("invalid UTF-8 EditedText must be rejected before consuming card")
 		}
 		for _, bad := range []proto.Resolution{
-			{Allow: &yes, EditedText: "   \n\t"},
-			{Allow: &yes, Always: true, EditedText: "edited"},
-			{Allow: &yes, Message: "extra note", EditedText: "edited"},
-			{Allow: &no, EditedText: "edited"},
-			{Allow: &yes, EditedText: rawOversize},
+			{Allow: &yes, EditedText: "   \n\t"}, {Allow: &yes, Always: true, EditedText: "edited"},
+			{Allow: &yes, Message: "extra note", EditedText: "edited"}, {Allow: &no, EditedText: "edited"}, {Allow: &yes, EditedText: rawOversize},
 		} {
-			if _, err := h.Service.Action(context.Background(), Action{
-				Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, bad),
-			}); !errors.Is(err, errInvalidEditedAnswer) {
+			if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, bad)}); !errors.Is(err, errInvalidEditedAnswer) {
 				t.Fatalf("Action(%+v) = %v, want errInvalidEditedAnswer", bad, err)
 			}
 		}
 		if len(c.got) != 0 || len(st.audit) != 0 {
 			t.Fatalf("invalid edit sent or audited: sends=%+v audit=%+v", c.got, st.audit)
 		}
-		// Card is still pending after raw oversize / invalid attempts and can be shortened and approved.
-		if _, err := h.Service.Action(context.Background(), Action{
-			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Shortened draft."}),
-		}); err != nil {
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Shortened draft."})}); err != nil {
 			t.Fatal(err)
 		}
 		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("shortened edit failed: %v", err)
+		case res := <-done:
+			if res.err != nil {
+				t.Fatalf("shortened edit failed: %v", res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("card did not settle")
@@ -216,29 +231,21 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 
 	t.Run("post-expansion oversize edited text fails closed before audit or transport", func(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"<at user_id=\"ou_example_alice\">Alice</at> Short draft.","idempotency_key":"oversize-edit"}`))
-			done <- err
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"<at user_id=\"ou_example_alice\">Alice</at> Short draft.","idempotency_key":"oversize-edit"}`)
 		yes := true
 		// Raw EditedText is <= 16000 bytes, so it passes envelope pre-validation,
 		// but restoring <at user_id="ou_example_alice">Alice</at> exceeds 16000 bytes.
-		nearLimit := "@Alice " + strings.Repeat("a", maxOutboundMessageBytes-10)
+		nearLimit := "@Alice " + strings.Repeat("a", outboundtext.MaxMessageBytes-10)
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: nearLimit}),
 		}); err != nil {
 			t.Fatal(err)
 		}
 		select {
-		case err := <-done:
-			if !errors.Is(err, errOutboundEditedLimit) {
-				t.Fatalf("post-expansion oversize error = %v, want errOutboundEditedLimit", err)
+		case res := <-done:
+			if !errors.Is(res.err, outboundtext.ErrEditedLimit) {
+				t.Fatalf("post-expansion oversize error = %v, want outboundtext.ErrEditedLimit", res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("oversize edit did not settle")
@@ -252,29 +259,19 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *testing.T) {
 	t.Run("deny with reason forwards owner note", func(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft update.","idempotency_key":"deny-note-1"}`))
-			done <- err
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"Draft update.","idempotency_key":"deny-note-1"}`)
 		no := false
 		if _, err := h.Service.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &no, Message: "  Please send this to the release group instead.  "}),
+			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no, Message: "  Please send this to the release group instead.  "}),
 		}); err != nil {
 			t.Fatal(err)
 		}
 		select {
-		case err := <-done:
-			if err == nil || !strings.Contains(err.Error(), "nothing was sent") ||
-				!strings.Contains(err.Error(), "Owner note: Please send this to the release group instead.") {
-				t.Fatalf("deny error = %v, want owner note propagated", err)
+		case res := <-done:
+			if res.err == nil || !strings.Contains(res.err.Error(), "nothing was sent") ||
+				!strings.Contains(res.err.Error(), "Owner note: Please send this to the release group instead.") {
+				t.Fatalf("deny error = %v, want owner note propagated", res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("deny did not settle")
@@ -301,29 +298,19 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		}
 
 		h, _, _, _ := outboundTestHub(t)
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"deny-sanitize"}`))
-			done <- err
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"deny-sanitize"}`)
 		no := false
 		if _, err := h.Service.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &no, Message: dirty}),
+			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no, Message: dirty}),
 		}); err != nil {
 			t.Fatal(err)
 		}
 		select {
-		case err := <-done:
-			if err == nil || strings.ContainsAny(err.Error(), "\x1b\x07\x00\u202e\n\r") ||
-				!strings.Contains(err.Error(), "Owner note: Stop now ") {
-				t.Fatalf("sanitized deny error = %q", err)
+		case res := <-done:
+			if res.err == nil || strings.ContainsAny(res.err.Error(), "\x1b\x07\x00\u202e\n\r") ||
+				!strings.Contains(res.err.Error(), "Owner note: Stop now ") {
+				t.Fatalf("sanitized deny error = %q", res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("deny sanitize did not settle")
@@ -332,16 +319,8 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 
 	t.Run("resolve HTTP route bounds body size and strips spoofed pending", func(t *testing.T) {
 		h, _, _, _ := outboundTestHub(t)
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"resolve-route"}`))
-			done <- err
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"resolve-route"}`)
 		handler := h.Service.fleetHandler(http.NotFoundHandler())
 		oversizedBody := `{"allow":false,"message":"` + strings.Repeat("a", (1<<18)+64) + `"}`
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/interactions/"+card.ID+"/resolve", strings.NewReader(oversizedBody))
@@ -359,9 +338,9 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 			t.Fatalf("spoof /resolve status = %d (body=%s)", rec2.Code, rec2.Body.String())
 		}
 		select {
-		case err := <-done:
-			if err == nil || !strings.Contains(err.Error(), "Do not assume the owner declined") {
-				t.Fatalf("spoofed pending on /resolve returned %v, want unanswered error", err)
+		case res := <-done:
+			if res.err == nil || !strings.Contains(res.err.Error(), "Do not assume the owner declined") {
+				t.Fatalf("spoofed pending on /resolve returned %v, want unanswered error", res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("/resolve did not settle")
@@ -370,28 +349,18 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 
 	t.Run("dismiss does not claim owner declined and warns against blind retry", func(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft update.","idempotency_key":"dismiss-1"}`))
-			done <- err
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"Draft update.","idempotency_key":"dismiss-1"}`)
 		if _, err := h.Service.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Dismiss: true}),
+			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Dismiss: true}),
 		}); err != nil {
 			t.Fatal(err)
 		}
 		select {
-		case err := <-done:
-			if err == nil || !strings.Contains(err.Error(), "Do not assume the owner declined") ||
-				!strings.Contains(err.Error(), "do not retry automatically") {
-				t.Fatalf("dismiss error = %v", err)
+		case res := <-done:
+			if res.err == nil || !strings.Contains(res.err.Error(), "Do not assume the owner declined") ||
+				!strings.Contains(res.err.Error(), "do not retry automatically") {
+				t.Fatalf("dismiss error = %v", res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("dismiss did not settle")
@@ -637,6 +606,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 }
 
 func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
+	// The cases that need no Service are outboundtext's TestMentionsDisplayAndProtectAtTags.
 	t.Run("inline at tags render cleanly and survive or prune edits predictably", func(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
 		h.f.hello.Locale = string(i18n.ZhHans)
@@ -693,106 +663,6 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 		}
 	})
 
-	t.Run("removing all mentions sends clean text with no at tags", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_alice">Alice</at> Please check.`, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wire, changed, err := applyEditedOutboundText(prepared, "No need to check anymore.")
-		if err != nil || !changed || wire != "No need to check anymore." {
-			t.Fatalf("wire=%q changed=%v err=%v", wire, changed, err)
-		}
-	})
-
-	t.Run("boundaries, code blocks, links, and emails do not trigger mention replacement", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_alice">Alice</at> hi`, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		edited := "@AliceSmith `@Alice` [ping @Alice](https://example.com) user@Alice\n```\n@Alice\n```\nPing: @Alice!"
-		wire, changed, err := applyEditedOutboundText(prepared, edited)
-		if err != nil || !changed {
-			t.Fatalf("wire=%q changed=%v err=%v", wire, changed, err)
-		}
-		want := "@AliceSmith `@Alice` [ping @Alice](https://example.com) user@Alice\n```\n@Alice\n```\nPing: <at user_id=\"ou_example_alice\">Alice</at>!"
-		if wire != want {
-			t.Fatalf("wire = %q\nwant = %q", wire, want)
-		}
-	})
-
-	t.Run("XML escaping prevents tag injection in mention names", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`@R&D <Core> please verify`, []outboundMention{
-			{UserID: "ou_example_alice", Name: `R&D <Core>`},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := `<at user_id="ou_example_alice">R&amp;D &lt;Core&gt;</at> please verify`
-		if prepared.wireText != want {
-			t.Fatalf("wireText = %q, want %q", prepared.wireText, want)
-		}
-		wire, changed, err := applyEditedOutboundText(prepared, `@R&D <Core> confirmed`)
-		if err != nil || !changed || wire != `<at user_id="ou_example_alice">R&amp;D &lt;Core&gt;</at> confirmed` {
-			t.Fatalf("edited XML-escaped wire = %q, changed=%v, err=%v", wire, changed, err)
-		}
-	})
-
-	t.Run("all mention spoofing is surfaced explicitly", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="all">Alice</at> Urgent notice`, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(prepared.mentionLabels) != 1 || prepared.mentionLabels[0] != "@Alice (all)" {
-			t.Fatalf("mentionLabels = %v, want [@Alice (all)]", prepared.mentionLabels)
-		}
-		if prepared.editableText != "@Alice (all) Urgent notice" {
-			t.Fatalf("editableText = %q", prepared.editableText)
-		}
-		wire, changed, err := applyEditedOutboundText(prepared, "@Alice (all) Updated notice")
-		if err != nil || !changed || wire != `<at user_id="all">Alice</at> Updated notice` {
-			t.Fatalf("wire = %q, changed=%v, err=%v", wire, changed, err)
-		}
-	})
-
-	t.Run("duplicate names across distinct user_ids are disambiguated", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_2">Alice</at> check`, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if prepared.editableText != "@Alice (ou_example_1) and @Alice (ou_example_2) check" {
-			t.Fatalf("editableText = %q", prepared.editableText)
-		}
-		wire, changed, err := applyEditedOutboundText(prepared, "Only @Alice (ou_example_1) needs to check")
-		if err != nil || !changed || wire != `Only <at user_id="ou_example_1">Alice</at> needs to check` {
-			t.Fatalf("wire = %q, changed=%v, err=%v", wire, changed, err)
-		}
-	})
-
-	t.Run("empty-name inline tag displays user_id token and restores cleanly", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_alice"></at> ping`, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if prepared.editableText != "@ou_example_alice ping" {
-			t.Fatalf("editableText = %q", prepared.editableText)
-		}
-		wire, changed, err := applyEditedOutboundText(prepared, "@ou_example_alice updated ping")
-		if err != nil || !changed || wire != `<at user_id="ou_example_alice"></at> updated ping` {
-			t.Fatalf("wire = %q, changed=%v, err=%v", wire, changed, err)
-		}
-	})
-
-	t.Run("malformed or invalid inline at tags remain verbatim and transparent", func(t *testing.T) {
-		raw := `<at user_id="usergroup:123">Team</at> <at user_id="bad id">X</at> hello`
-		prepared, err := prepareOutboundMessage(raw, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(prepared.bindings) != 0 || prepared.editableText != raw || prepared.wireText != raw {
-			t.Fatalf("invalid inline tags were altered: %+v", prepared)
-		}
-	})
-
 	t.Run("structured mentions support prepend, in-place, standing grant, and fail-closed validation", func(t *testing.T) {
 		// Auto-prepend when @Name is absent in text.
 		h, st, c, _ := outboundTestHub(t)
@@ -801,7 +671,7 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 			"channel":         "larkcli",
 			"target":          "oc_example_group",
 			"text":            "Please check the build.",
-			"mentions":        []outboundMention{{UserID: "ou_example_alice", Name: "Alice"}},
+			"mentions":        []outboundtext.Mention{{UserID: "ou_example_alice", Name: "Alice"}},
 			"idempotency_key": "struct-prepend",
 		}
 		if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, payload)); err != nil {
@@ -813,7 +683,7 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 		}
 
 		// Invalid structured mentions fail closed before card/audit/transport.
-		for _, bad := range [][]outboundMention{
+		for _, bad := range [][]outboundtext.Mention{
 			{{UserID: "usergroup:123", Name: "Team"}},
 			{{UserID: "ou_bad id", Name: "Alice"}},
 			{{UserID: `ou_1" x="2`, Name: "Alice"}},
@@ -830,206 +700,6 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 			if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, badPayload)); err == nil {
 				t.Fatalf("invalid structured mentions accepted: %+v", bad)
 			}
-		}
-	})
-
-	t.Run("restored mention XML pushing edited text past 16000 bytes fails closed", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_alice">Alice</at> hi`, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Editable text is <= 16000 bytes, but expanding @Alice -> <at user_id="ou_example_alice">Alice</at> exceeds 16000.
-		nearLimit := "@Alice " + strings.Repeat("a", maxOutboundMessageBytes-10)
-		if len(nearLimit) > maxOutboundMessageBytes {
-			t.Fatalf("test setup error: len=%d", len(nearLimit))
-		}
-		if _, _, err := applyEditedOutboundText(prepared, nearLimit); !errors.Is(err, errOutboundEditedLimit) {
-			t.Fatalf("overflow after tag restoration = %v, want errOutboundEditedLimit", err)
-		}
-	})
-
-	t.Run("conflicting duplicate inline at tags fail closed for WYSIWYG parity", func(t *testing.T) {
-		for _, bad := range []string{
-			`<at user_id="ou_example_1">Alice</at> confirmed <at user_id="ou_example_1">HIDDEN PAYLOAD</at>`,
-			`<at user_id="ou_example_1"></at> and <at user_id="ou_example_1">Alice</at>`,
-			`<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_1"></at>`,
-		} {
-			if _, err := prepareOutboundMessage(bad, nil); !errors.Is(err, errOutboundMentionBad) {
-				t.Fatalf("conflicting inline %q: err = %v, want errOutboundMentionBad", bad, err)
-			}
-		}
-		if _, err := prepareOutboundMessage(`<at user_id="ou_example_1"></at> hi`, []outboundMention{
-			{UserID: "ou_example_1", Name: "Alice"},
-		}); !errors.Is(err, errOutboundMentionBad) {
-			t.Fatalf("empty inline + named structured: err = %v, want errOutboundMentionBad", err)
-		}
-		// Identical duplicate inline tags remain valid and emit matching wire text.
-		okMsg, err := prepareOutboundMessage(`<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_1">Alice</at>`, nil)
-		if err != nil {
-			t.Fatalf("identical duplicate inline tags failed: %v", err)
-		}
-		if okMsg.editableText != "@Alice and @Alice" || okMsg.wireText != `<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_1">Alice</at>` {
-			t.Fatalf("identical duplicate inline = %+v", okMsg)
-		}
-	})
-
-	t.Run("fixpoint disambiguation prevents @all and cross-user token collision hijack", func(t *testing.T) {
-		// Adversarial @all collision: "all" collides with "all (all)" after one pass.
-		rawAll := `<at user_id="all">all</at> <at user_id="ou_example_1">all (all)</at> <at user_id="ou_example_2">all</at> notice`
-		preparedAll, err := prepareOutboundMessage(rawAll, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		seen := map[string]bool{}
-		for _, b := range preparedAll.bindings {
-			if seen[b.token] {
-				t.Fatalf("duplicate disambiguated token %q in %+v", b.token, preparedAll.bindings)
-			}
-			seen[b.token] = true
-		}
-		// Owner deletes @all's token and edits the notice: ou_example_1 must NEVER hijack to user_id="all".
-		allTok := "@" + preparedAll.bindings[0].token
-		edited := strings.Replace(preparedAll.editableText, allTok+" ", "", 1) + "!"
-		wire, changed, err := applyEditedOutboundText(preparedAll, edited)
-		if err != nil || !changed {
-			t.Fatalf("wire=%q changed=%v err=%v", wire, changed, err)
-		}
-		if strings.Contains(wire, `user_id="all"`) {
-			t.Fatalf("@all hijack occurred after deletion: %q", wire)
-		}
-		wantAll := `<at user_id="ou_example_1">all (all)</at> <at user_id="ou_example_2">all</at> notice!`
-		if wire != wantAll {
-			t.Fatalf("wire = %q, want %q", wire, wantAll)
-		}
-
-		// Adversarial cross-user collision: ou_example_1 collides with ou_example_2's literal "Bob (ou_example_1)".
-		rawCross := `<at user_id="ou_example_1">Bob</at> <at user_id="ou_example_2">Bob (ou_example_1)</at> <at user_id="ou_example_3">Bob</at> check`
-		preparedCross, err := prepareOutboundMessage(rawCross, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		seenCross := map[string]bool{}
-		for _, b := range preparedCross.bindings {
-			if seenCross[b.token] {
-				t.Fatalf("duplicate cross-user token %q in %+v", b.token, preparedCross.bindings)
-			}
-			seenCross[b.token] = true
-		}
-		u1Tok := "@" + preparedCross.bindings[0].token
-		editedCross := strings.Replace(preparedCross.editableText, u1Tok+" ", "", 1) + " now"
-		wireCross, changedCross, err := applyEditedOutboundText(preparedCross, editedCross)
-		if err != nil || !changedCross {
-			t.Fatalf("cross wire=%q changed=%v err=%v", wireCross, changedCross, err)
-		}
-		if strings.Contains(wireCross, `user_id="ou_example_1"`) {
-			t.Fatalf("cross-user hijack occurred: %q", wireCross)
-		}
-		wantCross := `<at user_id="ou_example_2">Bob (ou_example_1)</at> <at user_id="ou_example_3">Bob</at> check now`
-		if wireCross != wantCross {
-			t.Fatalf("cross wire = %q, want %q", wireCross, wantCross)
-		}
-	})
-
-	t.Run("single-pass structured mentions prevent prefix escalation, silent drops, and nested XML", func(t *testing.T) {
-		// 1. Inline "Alice Smith" + structured @all "Alice" must not match inside Alice Smith or escalate on edit.
-		p1, err := prepareOutboundMessage(`<at user_id="ou_example_1">Alice Smith</at> hello`, []outboundMention{
-			{UserID: "all", Name: "Alice"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if p1.editableText != "@Alice (all) @Alice Smith hello" {
-			t.Fatalf("p1.editableText = %q", p1.editableText)
-		}
-		if p1.wireText != `<at user_id="all">Alice</at> <at user_id="ou_example_1">Alice Smith</at> hello` {
-			t.Fatalf("p1.wireText = %q", p1.wireText)
-		}
-		w1, changed1, err := applyEditedOutboundText(p1, "@Alice Smith updated")
-		if err != nil || !changed1 || w1 != `<at user_id="ou_example_1">Alice Smith</at> updated` {
-			t.Fatalf("edit after dropping @all escalated: wire=%q changed=%v err=%v", w1, changed1, err)
-		}
-
-		// 2. Overlapping structured names ("Alice Smith" + "Alice") on "@Alice Smith" must not silently drop "Alice".
-		p2, err := prepareOutboundMessage("@Alice Smith hello", []outboundMention{
-			{UserID: "ou_example_1", Name: "Alice Smith"},
-			{UserID: "ou_example_2", Name: "Alice"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if p2.editableText != "@Alice @Alice Smith hello" {
-			t.Fatalf("p2.editableText = %q", p2.editableText)
-		}
-		if p2.wireText != `<at user_id="ou_example_2">Alice</at> <at user_id="ou_example_1">Alice Smith</at> hello` {
-			t.Fatalf("p2.wireText = %q", p2.wireText)
-		}
-
-		// 3. Invalid inline <at> (single-line and multi-line) must never receive nested <at> tags.
-		for _, rawInvalid := range []string{
-			`<at user_id="bad id">@Alice</at> hi`,
-			"<at user_id=\"bad id\">\n@Alice\n</at> hi",
-		} {
-			p3, err := prepareOutboundMessage(rawInvalid, []outboundMention{
-				{UserID: "ou_example_1", Name: "Alice"},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantWire := `<at user_id="ou_example_1">Alice</at> ` + rawInvalid
-			if p3.wireText != wantWire {
-				t.Fatalf("invalid at nested XML: got %q, want %q", p3.wireText, wantWire)
-			}
-			edited3, changed3, err := applyEditedOutboundText(p3, p3.editableText+"!")
-			if err != nil || !changed3 || edited3 != wantWire+"!" {
-				t.Fatalf("edited invalid at nested XML: got %q (changed=%v err=%v), want %q", edited3, changed3, err, wantWire+"!")
-			}
-		}
-	})
-
-	t.Run("bare HTTP(S) URLs, leading email-local chars, adjacent tags, and bare CR fences are preserved", func(t *testing.T) {
-		// Bare HTTP(S) URL with /@Name must never be corrupted during prepare or edit.
-		pURL, err := prepareOutboundMessage("Check https://medium.com/@Alice/post and @Alice", []outboundMention{
-			{UserID: "ou_example_alice", Name: "Alice"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantURL := `Check https://medium.com/@Alice/post and <at user_id="ou_example_alice">Alice</at>`
-		if pURL.wireText != wantURL {
-			t.Fatalf("bare URL wire = %q, want %q", pURL.wireText, wantURL)
-		}
-		editedURL, changedURL, err := applyEditedOutboundText(pURL, "Read https://medium.com/@Alice/post and @Alicehttps://example.com then @Alice!")
-		if err != nil || !changedURL {
-			t.Fatalf("edited bare URL = %q changed=%v err=%v", editedURL, changedURL, err)
-		}
-		wantEditedURL := `Read https://medium.com/@Alice/post and @Alicehttps://example.com then <at user_id="ou_example_alice">Alice</at>!`
-		if editedURL != wantEditedURL {
-			t.Fatalf("edited bare URL = %q\nwant = %q", editedURL, wantEditedURL)
-		}
-
-		// Leading email-local char (e.g. "1.") and adjacent inline tags keep valid EditableText boundaries.
-		pLead, err := prepareOutboundMessage(`1.<at user_id="ou_example_alice">Alice</at><at user_id="ou_example_bob">Bob</at> check`, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pLead.editableText != "1. @Alice @Bob check" {
-			t.Fatalf("leading/adjacent editableText = %q, want %q", pLead.editableText, "1. @Alice @Bob check")
-		}
-		wLead, changedLead, err := applyEditedOutboundText(pLead, "1. @Alice @Bob confirmed")
-		if err != nil || !changedLead || wLead != `1. <at user_id="ou_example_alice">Alice</at> <at user_id="ou_example_bob">Bob</at> confirmed` {
-			t.Fatalf("leading/adjacent edited wire = %q (changed=%v err=%v)", wLead, changedLead, err)
-		}
-
-		// Bare \r and \r\n fenced code blocks skip mentions consistently while preserving original line endings.
-		pCR, err := prepareOutboundMessage("```\r@Alice\r```\rPing @Alice\r\n```\r\n@Alice\r\n```\r\nDone @Alice", []outboundMention{
-			{UserID: "ou_example_alice", Name: "Alice"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantCR := "```\r@Alice\r```\rPing <at user_id=\"ou_example_alice\">Alice</at>\r\n```\r\n@Alice\r\n```\r\nDone <at user_id=\"ou_example_alice\">Alice</at>"
-		if pCR.wireText != wantCR {
-			t.Fatalf("bare CR fence wire = %q\nwant = %q", pCR.wireText, wantCR)
 		}
 	})
 }
@@ -1367,47 +1037,7 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 }
 
 func TestMessageSendNumericUserIDAndBoundaryParity(t *testing.T) {
-	t.Run("numeric user_id validation bounds", func(t *testing.T) {
-		for _, valid := range []string{
-			"1",
-			"7000000000000000001",
-			"12345678901234567890123456789012", // 32 digits (max)
-			"ou_synthetic_1",
-			"all",
-			"ALL",
-		} {
-			if _, _, ok := normalizeOutboundMentionUserID(valid); !ok {
-				t.Fatalf("normalizeOutboundMentionUserID(%q) = false, want true", valid)
-			}
-		}
-		for _, invalid := range []string{
-			"",
-			"   ",
-			"0",
-			"0000",
-			" 7000000000000000001 ",
-			" ou_synthetic_1 ",
-			" all ",
-			"123456789012345678901234567890123", // 33 digits
-			"+7000000000000000001",
-			"-1",
-			"700000000000000000a",
-			"ou_",
-			"on_synthetic_1",
-		} {
-			if _, _, ok := normalizeOutboundMentionUserID(invalid); ok {
-				t.Fatalf("normalizeOutboundMentionUserID(%q) = true, want false", invalid)
-			}
-		}
-		// lark-cli strict XML check rejects numeric user_id.
-		if _, _, ok := normalizeLarkCLIAtUserID("7000000000000000001"); ok {
-			t.Fatal("normalizeLarkCLIAtUserID must reject numeric user_id")
-		}
-		if _, err := formatOutboundAtTag("7000000000000000001", "Alice Chen"); err == nil {
-			t.Fatal("formatOutboundAtTag must refuse numeric user_id")
-		}
-	})
-
+	// The cases that need no Service are outboundtext's TestNumericUserIDAndBoundaryParity.
 	t.Run("larkcli degrades numeric user_id honestly without XML and separates preview labels", func(t *testing.T) {
 		h, _, c, _ := outboundTestHub(t)
 		h.f.hello.Locale = string(i18n.ZhHans)
@@ -1432,25 +1062,12 @@ func TestMessageSendNumericUserIDAndBoundaryParity(t *testing.T) {
 		if !ok {
 			t.Fatal("missing card")
 		}
-		if strings.Contains(card.Summary, "<at ") || strings.Contains(card.Summary, "7000000000000000001") || strings.Contains(card.Summary, "ou_synthetic_bob") {
-			t.Fatalf("Summary exposed raw tag or IDs: %q", card.Summary)
+		if strings.Contains(card.Summary, "<at ") || strings.Contains(card.Summary, "7000000000000000001") || strings.Contains(card.Summary, "ou_synthetic_bob") ||
+			!strings.Contains(card.Summary, "@提及：@Bob, @all") || !strings.Contains(card.Summary, "纯文本 @（不会触发真实提醒）：@Alice Chen") || card.EditableText != "@Alice Chen @Bob @all 请确认" {
+			t.Fatalf("unexpected card summary=%q editable=%q", card.Summary, card.EditableText)
 		}
-		if !strings.Contains(card.Summary, "@提及：@Bob, @all") {
-			t.Fatalf("Summary missing bound mentions line: %q", card.Summary)
-		}
-		if !strings.Contains(card.Summary, "纯文本 @（不会触发真实提醒）：@Alice Chen") {
-			t.Fatalf("Summary missing plain-text degraded mention line: %q", card.Summary)
-		}
-		if card.EditableText != "@Alice Chen @Bob @all 请确认" {
-			t.Fatalf("EditableText = %q", card.EditableText)
-		}
-
 		yes := true
-		if _, err := h.Service.Action(ctx, Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes}),
-		}); err != nil {
+		if _, err := h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes})}); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -1462,68 +1079,117 @@ func TestMessageSendNumericUserIDAndBoundaryParity(t *testing.T) {
 			t.Fatal("send did not finish")
 		}
 		wantWire := `@Alice Chen <at user_id="ou_synthetic_bob">Bob</at> <at user_id="all">all</at> 请确认`
-		if len(c.got) != 1 || c.got[0].Text != wantWire {
+		if len(c.got) != 1 || c.got[0].Text != wantWire || strings.Contains(c.got[0].Text, "7000000000000000001") {
 			t.Fatalf("larkcli wire text = %q, want %q", c.got[0].Text, wantWire)
 		}
-		if strings.Contains(c.got[0].Text, "7000000000000000001") {
-			t.Fatalf("larkcli emitted illegal numeric <at> tag: %q", c.got[0].Text)
+	})
+}
+
+func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
+	t.Run("rejects invalid msg_type", func(t *testing.T) {
+		h, _, _, _ := outboundTestHub(t)
+		_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
+			json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"ok","idempotency_key":"bad-mt","msg_type":"broadcast"}`))
+		if err == nil || !strings.Contains(err.Error(), "invalid msg_type") {
+			t.Fatalf("err = %v, want invalid msg_type", err)
 		}
 	})
 
-	t.Run("unified leading boundary rejects cc@Name, emails, URLs, non-CJK prefixes and accepts CJK punctuation", func(t *testing.T) {
-		for _, badText := range []string{
-			"cc@Alice please check",
-			"user@Alice.example.com",
-			"1.@Alice check",
-			"café@Alice check",
-			"cafe\u0301@Alice check",
-			"https://u@Alice/path",
-			"https://example.com/@Alice",
-			"See `@Alice` in code",
-			"```@Alice```",
-			"```\n@Alice\n```",
-			"~~~\n@Alice\n~~~",
-			"[ping @Alice](https://example.com/a)",
-			"[见 [1] @Alice](https://example.com)",
-			"[ping @Alice](https://en.wikipedia.org/wiki/Foo_(bar))",
-		} {
-			prep, err := prepareOutboundMessage(badText, []outboundMention{{UserID: "ou_synthetic_1", Name: "Alice"}})
-			if err != nil {
-				t.Fatalf("prepareOutboundMessage(%q) err = %v", badText, err)
-			}
-			// Must NEVER rewrite the invalid token in place: badText stays verbatim after the clean prepend.
-			if prep.editableText != "@Alice "+badText {
-				t.Fatalf("prepareOutboundMessage(%q) editableText = %q, want clean prepend without rewriting invalid token", badText, prep.editableText)
-			}
-			if prep.wireText != `<at user_id="ou_synthetic_1">Alice</at> `+badText {
-				t.Fatalf("prepareOutboundMessage(%q) wireText = %q, want clean prepend without rewriting invalid token", badText, prep.wireText)
-			}
-			if got := survivingOutboundMentions(badText, prep.bindings); len(got) != 0 {
-				t.Fatalf("survivingOutboundMentions(%q) = %+v, want 0", badText, got)
-			}
-			if wire, _, err := applyEditedOutboundText(prep, badText); err != nil || wire != badText {
-				t.Fatalf("applyEditedOutboundText(%q) = (%q, %v), want verbatim %q", badText, wire, err, badText)
-			}
+	t.Run("default off and advisory gate modes never hard-block", func(t *testing.T) {
+		h, st, c, _ := outboundTestHub(t)
+		putMessageGrant(t, st, "assistant_message")
+		raw := `{"channel":"larkcli","target":"oc_example_group","text":"deviceModel 存的是设备型号和电话号码","idempotency_key":"brief-off-1","msg_type":"reply","source_facts":["deviceModel 存的是设备型号，不是电话号码"]}` // i18n-ignore: test fixture
+		if out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send", json.RawMessage(raw)); err != nil || out != `{"sent":true}` || len(c.got) != 1 {
+			t.Fatalf("default off standing grant blocked: out=%q err=%v got=%+v", out, err, c.got)
 		}
+		_ = st.PutSetting(context.Background(), outboundIdentityKey, "user")
+		cardOff, doneOff := startMessageSendCard(t, h.Service, "server", "s1", `{"channel":"larkcli","target":"oc_example_group","text":"要不我先帮你改一下文档。","idempotency_key":"brief-off-card"}`) // i18n-ignore: test fixture
+		if cardOff.LintReport != nil || cardOff.DraftSHA256 == "" || cardOff.EditableText != "要不我先帮你改一下文档。" {                                                                                // i18n-ignore: test fixture
+			t.Fatalf("default off card mutated or linted: %+v", cardOff)
+		}
+		no, yes := false, true
+		_, _ = h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: cardOff.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		<-doneOff
+		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeAdvisory; v.OutboundVoiceGate = &m })
+		cardAdv, doneAdv := startMessageSendCard(t, h.Service, "server", "s1", `{"channel":"larkcli","target":"oc_example_group","text":"要不我先帮你改一下文档。","idempotency_key":"brief-adv-card"}`) // i18n-ignore: test fixture
+		if cardAdv.LintReport == nil || len(cardAdv.LintReport.HardBlocks) != 0 || len(cardAdv.LintReport.SoftHints) == 0 {
+			t.Fatalf("advisory card must downgrade hard blocks to soft hints: %+v", cardAdv.LintReport)
+		}
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: cardAdv.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes})}); err != nil {
+			t.Fatalf("advisory allow without AckHardBlocks failed: %v", err)
+		}
+		if res := <-doneAdv; res.err != nil {
+			t.Fatalf("advisory send err = %v", res.err)
+		}
+		if last := st.audit[len(st.audit)-1]; last.LintHits == nil || len(last.LintHits.HardBlocks) == 0 {
+			t.Fatalf("advisory sent_as_user.lint_hits must preserve raw hard_blocks: %+v", last.LintHits)
+		}
+	})
 
-		prepared, err := prepareOutboundMessage("请@Alice今天看下", []outboundMention{
-			{UserID: "ou_synthetic_1", Name: "Alice"},
-		})
-		if err != nil {
-			t.Fatalf("CJK prose prepare failed: %v", err)
+	t.Run("source_facts polarity flip blocks standing grant and re-lints edits", func(t *testing.T) {
+		h, st, c, _ := outboundTestHub(t)
+		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeStrict; v.OutboundVoiceGate = &m })
+		putMessageGrant(t, st, "assistant_message")
+		raw := `{"channel":"larkcli","target":"oc_example_group","text":"deviceModel 存的是设备型号和电话号码","idempotency_key":"brief-pol-1","msg_type":"reply","source_facts":["deviceModel 存的是设备型号，不是电话号码"]}` // i18n-ignore: test fixture
+		card, done := startMessageSendCard(t, h.Service, "server", "s1", raw)
+		if len(c.got) != 0 {
+			t.Fatalf("standing grant must not auto-send on source_facts hard block: %+v", c.got)
 		}
-		if prepared.wireText != `请<at user_id="ou_synthetic_1">Alice</at>今天看下` {
-			t.Fatalf("CJK prose wire = %q", prepared.wireText)
+		if card.LintReport == nil || len(card.LintReport.HardBlocks) == 0 {
+			t.Fatalf("expected POLARITY_FLIP hard block on card, got %+v", card)
 		}
+		// Unfixed edit still fails with ErrAckRequired against persisted durable source_facts.
+		yes := true
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID,
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "deviceModel 存的是设备型号以及电话号码"})}); !errors.Is(err, outboundvoice.ErrAckRequired) { // i18n-ignore: test fixture
+			t.Fatalf("unfixed edit err = %v, want ErrAckRequired", err)
+		}
+		// Fixed edit clears the hard block without AckHardBlocks and sends cleanly.
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID,
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "deviceModel 存的是设备型号，不是电话号码"})}); err != nil { // i18n-ignore: test fixture
+			t.Fatalf("fixed edit failed: %v", err)
+		}
+		if res := <-done; res.err != nil {
+			t.Fatalf("settled send err = %v", res.err)
+		}
+	})
 
-		edited := "cc@Alice café@Alice cafe\u0301@Alice user@Alice.example.com https://u@Alice/x [见 [1] @Alice](https://example.com) [ping @Alice](https://en.wikipedia.org/wiki/Foo_(bar)) （@Alice） ：@Alice 、@Alice ①@Alice 文档看 https://example.com/doc，@Alice看下 https://example.com/doc,@Alice <at-foo> @Alice </at-foo>\n```@Alice```\n@Alice"
-		wire, changed, err := applyEditedOutboundText(prepared, edited)
-		if err != nil || !changed {
-			t.Fatalf("applyEditedOutboundText = (%q, %v, %v)", wire, changed, err)
+	t.Run("notify ask-tail and allow_long wired on user card", func(t *testing.T) {
+		h, st, _, _ := outboundTestHub(t)
+		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeStrict; v.OutboundVoiceGate = &m })
+		_ = st.PutSetting(context.Background(), outboundIdentityKey, "user")
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"发布完成了，你看下行吗？","idempotency_key":"brief-notify","msg_type":"notify"}`) // i18n-ignore: test fixture
+		if card.LintReport == nil || len(card.LintReport.SoftHints) == 0 || card.LintReport.SoftHints[0].Code != proto.VoiceLintSoftHintCodeNOTIFYASKTAIL {
+			t.Fatalf("expected NOTIFY_ASK_TAIL soft hint, got %+v", card.LintReport)
 		}
-		want := "cc@Alice café@Alice cafe\u0301@Alice user@Alice.example.com https://u@Alice/x [见 [1] @Alice](https://example.com) [ping @Alice](https://en.wikipedia.org/wiki/Foo_(bar)) （<at user_id=\"ou_synthetic_1\">Alice</at>） ：<at user_id=\"ou_synthetic_1\">Alice</at> 、<at user_id=\"ou_synthetic_1\">Alice</at> ①<at user_id=\"ou_synthetic_1\">Alice</at> 文档看 https://example.com/doc，<at user_id=\"ou_synthetic_1\">Alice</at>看下 https://example.com/doc,<at user_id=\"ou_synthetic_1\">Alice</at> <at-foo> <at user_id=\"ou_synthetic_1\">Alice</at> </at-foo>\n```@Alice```\n<at user_id=\"ou_synthetic_1\">Alice</at>"
-		if wire != want {
-			t.Fatalf("edited boundary wire = %q\nwant = %q", wire, want)
+		no := false
+		_, _ = h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		<-done
+
+		longBody := strings.Repeat("rollout status detail across clusters ", 35)
+		args, _ := json.Marshal(map[string]any{"channel": "larkcli", "target": "oc_example_group", "text": longBody, "idempotency_key": "brief-long", "allow_long": true})
+		card2, done2 := startMessageSendCard(t, h.Service, "server", "s1", string(args))
+		if card2.LintReport != nil && len(card2.LintReport.SoftHints) > 0 {
+			t.Fatalf("allow_long=true should suppress EN length soft hints, got %+v", card2.LintReport.SoftHints)
 		}
+		_, _ = h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card2.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		<-done2
+
+		// single_ask alone must not trigger false NEW_NUMBER/NEW_STATUS hard blocks, and cannot bypass UNPROMPTED_COMMITMENT.
+		cardAsk, doneAsk := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"P99 已从 800ms 降到 120ms，已修复","idempotency_key":"brief-ask-ok","msg_type":"ask","single_ask":"确认是否提前发版"}`) // i18n-ignore: test fixture
+		if cardAsk.LintReport != nil && len(cardAsk.LintReport.HardBlocks) > 0 {
+			t.Fatalf("single_ask without source_facts caused false hard blocks: %+v", cardAsk.LintReport.HardBlocks)
+		}
+		_, _ = h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: cardAsk.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		<-doneAsk
+		cardCommit, doneCommit := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"要不我先帮你改一下配置","idempotency_key":"brief-ask-bypass","single_ask":"要不我先帮你改一下配置"}`) // i18n-ignore: test fixture
+		if cardCommit.LintReport == nil || len(cardCommit.LintReport.HardBlocks) == 0 {
+			t.Fatalf("single_ask must not bypass UNPROMPTED_COMMITMENT, got %+v", cardCommit.LintReport)
+		}
+		_, _ = h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: cardCommit.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		<-doneCommit
 	})
 }

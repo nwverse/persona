@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Profile tools expose the same operations as settings, without copying credentials into model context.
@@ -71,12 +74,23 @@ func (s *Service) toolModelProfile(ctx context.Context, machine, self, name stri
 		return "", err
 	}
 	var result any = v
-	if name == "model_profile_get" {
+	switch name {
+	case "model_profiles_list":
+		if profiles := s.modelProfileToolViews(ctx, machine, v.Profiles); profiles != nil {
+			result = struct {
+				models.ModelProfilesView
+				Profiles []modelProfileToolView `json:"profiles"`
+			}{v, profiles}
+		}
+	case "model_profile_get":
 		i := slices.IndexFunc(v.Profiles, func(p models.ModelProfileView) bool { return p.ID == a.ID })
 		if i < 0 {
 			return "", models.ErrModelProfileNotFound
 		}
 		result = v.Profiles[i]
+		if profiles := s.modelProfileToolViews(ctx, machine, v.Profiles[i:i+1]); profiles != nil {
+			result = profiles[0]
+		}
 	}
 	raw, err := json.Marshal(result)
 	if execution != nil {
@@ -88,9 +102,55 @@ func (s *Service) toolModelProfile(ctx context.Context, machine, self, name stri
 	return string(raw), err
 }
 
+// Only the planning tools add warnings to the shared profile view.
+type modelProfileToolView struct {
+	models.ModelProfileView
+	QuotaWarnings map[string][]assistantwire.ProfileQuotaWarning `json:"quota_warnings,omitempty"`
+}
+
+func (s *Service) modelProfileToolViews(ctx context.Context, machine string, profiles []models.ModelProfileView) []modelProfileToolView {
+	if !slices.ContainsFunc(profiles, func(p models.ModelProfileView) bool { return len(p.Tiers) > 0 }) {
+		return nil
+	}
+	ctx = devices.WithCachedUsage(ctx)
+	m := s.models()
+	// An empty usage snapshot still leaves the in-memory gateway inventory and capacity available.
+	accounts := m.UsageAccounts(ctx)
+	ctx = withRequestDeviceMemo(ctx)
+	if machine == "" {
+		machine = s.settings(ctx).MachineID // also used by ModelProfileCandidates
+	}
+	now := time.Now().UTC()
+	// Keep the original JSON field order when there are no warnings.
+	var views []modelProfileToolView
+	for i, p := range profiles {
+		for name, tier := range p.Tiers {
+			policy := tier.Policy()
+			for _, candidate := range tier.List() {
+				h := m.CandidateHeadroomAtFor(ctx, accounts, machine, candidate.Launcher, candidate.Model, now, policy)
+				warning, ok := models.BuildProfileQuotaWarning(candidate.Launcher, candidate.Model, policy, h, now)
+				if !ok {
+					continue
+				}
+				if views == nil {
+					views = make([]modelProfileToolView, len(profiles))
+					for j, profile := range profiles {
+						views[j].ModelProfileView = profile
+					}
+				}
+				if views[i].QuotaWarnings == nil {
+					views[i].QuotaWarnings = make(map[string][]assistantwire.ProfileQuotaWarning)
+				}
+				views[i].QuotaWarnings[name] = append(views[i].QuotaWarnings[name], warning)
+			}
+		}
+	}
+	return views
+}
+
 // An exact batch grant and a standalone phone card both approve the same proposal.
 func (s *Service) toolModelProfileRemoval(ctx context.Context, call ToolCall, tool string, args json.RawMessage) (string, error) {
-	if err := decodeManagedProfileJSON(args, &struct{}{}); err != nil {
+	if err := models.DecodeManagedProfileJSON(args, &struct{}{}); err != nil {
 		return "", err
 	}
 	execution, err := s.consumeOwnerBuiltin(ctx, call.MachineID, call.SessionID, tool, args)
@@ -110,14 +170,36 @@ func (s *Service) toolModelProfileRemoval(ctx context.Context, call ToolCall, to
 			if err != nil {
 				return nil, err
 			}
-			return &ownChange{
+			applyFn := func(ctx context.Context) (string, error) {
+				return s.applyApprovedModelProfileRemoval(ctx, tool, proposal)
+			}
+			ch := &ownChange{
 				applyChecksProposal: true,
 				revision:            &proposal.Revision,
+				decisionClass:       proto.DecisionDirection,
 				cardText:            func(i18n.Lang) string { return proposal.Display },
-				apply: func(ctx context.Context) (string, error) {
-					return s.applyApprovedModelProfileRemoval(ctx, tool, proposal)
-				},
-			}, nil
+				apply:               applyFn,
+			}
+			if tool == "model_profile_clear" {
+				ch.decisionClass = proto.DecisionIrreversible
+			} else {
+				state, _ := s.models().ReadModelProfileState(ctx)
+				restoreTool, restoreArgs := "model_profile_deactivate", json.RawMessage(`{}`)
+				if state.Active != "" {
+					restoreTool = "model_profile_switch"
+					restoreArgs = reversibleSettingJSON(map[string]string{"id": state.Active})
+				}
+				ch.reversible = &reversibleSetting{
+					before:      reversibleSettingJSON(map[string]any{"revision": proposal.Revision, "active": state.Active}),
+					after:       reversibleSettingJSON(map[string]any{"revision": proposal.Revision, "active": ""}),
+					customSave:  applyFn,
+					toolName:    tool,
+					operation:   tool,
+					restoreTool: restoreTool,
+					restoreArgs: restoreArgs,
+				}
+			}
+			return ch, nil
 		},
 	}
 	return s.ownSettingActionExact(ctx, call, setting, "set", args, execution)
@@ -203,23 +285,6 @@ func (s *Service) applyApprovedModelProfileRemoval(ctx context.Context, tool str
 // modelProfileContext is the snapshot's model profile line: read outside the ordinary source cache so every turn
 // observes a switch, including a rollback to no profile, and a tier edited in the profile in use.
 func (s *Service) modelProfileContext(ctx context.Context) *prompts.SnapshotProfile {
-	s.models().LockModels() // the profiles and the state of one switch, not one from either side of it
-	p, active, err := s.models().ActiveModelProfile(ctx)
-	s.models().UnlockModels()
-	switch {
-	case err != nil:
-		return &prompts.SnapshotProfile{Unreadable: true}
-	case p == nil && active != "":
-		return &prompts.SnapshotProfile{ID: active, Gone: true}
-	case p == nil:
-		return nil
-	}
-	out := &prompts.SnapshotProfile{ID: p.ID, Name: p.Name}
-	for _, name := range slices.Sorted(maps.Keys(p.Tiers)) {
-		t := p.Tiers[name]
-		// The first candidate, with how many others follow it: the whole list would grow every turn's snapshot.
-		out.Tiers = append(out.Tiers, prompts.SnapshotTier{Name: name, Launcher: t.Launcher, Model: t.Model, Effort: t.Effort, Speed: t.Speed,
-			PermissionMode: t.PermissionMode, Description: t.Description, More: len(t.List()) - 1, Aliases: t.Aliases})
-	}
-	return out
+	p, active, err := s.models().ActiveModelProfileResolved(ctx)
+	return prompts.ModelProfileSnapshot(p, active, err)
 }

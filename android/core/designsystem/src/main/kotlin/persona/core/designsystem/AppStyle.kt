@@ -111,6 +111,15 @@ class AppStyleStore(context: Context) {
         preferences.edit().putBoolean(KEY_NATIVE_INBOX_CHATS, enabled).apply()
         currentNativeInboxChats.value = enabled
     }
+
+    /** Settings › Labs: the experimental terminal renderer, off by default on each device. */
+    private val currentTerminalNativeVt = MutableStateFlow(preferences.getBoolean(KEY_TERMINAL_NATIVE_VT, false))
+    val terminalNativeVt: StateFlow<Boolean> = currentTerminalNativeVt.asStateFlow()
+    fun setTerminalNativeVt(enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_TERMINAL_NATIVE_VT, enabled).apply()
+        currentTerminalNativeVt.value = enabled
+    }
+
     /** Settings › Connectors › Lark: the optional Messages place on this device, independent of the current hub. */
     private val currentLarkHomeMessages = MutableStateFlow(preferences.getBoolean(KEY_LARK_HOME_MESSAGES, false))
     val larkHomeMessages: StateFlow<Boolean> = currentLarkHomeMessages.asStateFlow()
@@ -147,6 +156,22 @@ class AppStyleStore(context: Context) {
 
     private fun readReturnKeySends(): Boolean = try {
         preferences.getBoolean(KEY_RETURN_KEY_SENDS, false)
+    } catch (_: ClassCastException) {
+        false
+    }
+
+    /** Settings › Appearance: show live and latest-turn token speed (TPS) in Assistant chats (#26174); off by default. */
+    private val currentAssistantTokenSpeed = MutableStateFlow(readAssistantTokenSpeed())
+    val assistantTokenSpeed: StateFlow<Boolean> = currentAssistantTokenSpeed.asStateFlow()
+    fun setAssistantTokenSpeed(enabled: Boolean) {
+        preferences.edit().apply {
+            if (enabled) putBoolean(KEY_ASSISTANT_TOKEN_SPEED, true) else remove(KEY_ASSISTANT_TOKEN_SPEED)
+        }.apply()
+        currentAssistantTokenSpeed.value = enabled
+    }
+
+    private fun readAssistantTokenSpeed(): Boolean = try {
+        preferences.getBoolean(KEY_ASSISTANT_TOKEN_SPEED, false)
     } catch (_: ClassCastException) {
         false
     }
@@ -189,6 +214,39 @@ class AppStyleStore(context: Context) {
         SidebarIconMode.fromKey(preferences.getString(KEY_SIDEBAR_ICON_MODE, null))
     } catch (_: ClassCastException) {
         SidebarIconMode.Default
+    }
+
+    /** Settings › Appearance: show conversation task trees on this device, off by default. */
+    private val currentSidebarConversationTree = MutableStateFlow(preferences.getBoolean(KEY_SIDEBAR_CONVERSATION_TREE, false))
+    val sidebarConversationTreeEnabled: StateFlow<Boolean> = currentSidebarConversationTree.asStateFlow()
+
+    fun setSidebarConversationTreeEnabled(enabled: Boolean) {
+        preferences.edit().apply {
+            if (enabled) putBoolean(KEY_SIDEBAR_CONVERSATION_TREE, true) else remove(KEY_SIDEBAR_CONVERSATION_TREE)
+        }.apply()
+        currentSidebarConversationTree.value = enabled
+    }
+
+    /**
+     * Settings › Appearance: maximum visible Directions in the sidebar before folding overflow on this device
+     * (`0` = no limit, default; key omitted from storage when at default).
+     */
+    private val currentDirectionsMaxVisible = MutableStateFlow(readDirectionsMaxVisible())
+    val directionsMaxVisible: StateFlow<Int> = currentDirectionsMaxVisible.asStateFlow()
+
+    fun setDirectionsMaxVisible(limit: Int) {
+        val normalized = normalizeDirectionsMaxVisible(limit)
+        preferences.edit().apply {
+            if (normalized == DIRECTIONS_MAX_VISIBLE_DEFAULT) remove(KEY_SIDEBAR_DIRECTIONS_MAX_VISIBLE)
+            else putInt(KEY_SIDEBAR_DIRECTIONS_MAX_VISIBLE, normalized)
+        }.apply()
+        currentDirectionsMaxVisible.value = normalized
+    }
+
+    private fun readDirectionsMaxVisible(): Int = try {
+        normalizeDirectionsMaxVisible(preferences.getInt(KEY_SIDEBAR_DIRECTIONS_MAX_VISIBLE, DIRECTIONS_MAX_VISIBLE_DEFAULT))
+    } catch (_: ClassCastException) {
+        DIRECTIONS_MAX_VISIBLE_DEFAULT
     }
 
     private val currentTheme = MutableStateFlow(preferences.getString(KEY_THEME, null))
@@ -334,14 +392,27 @@ class AppStyleStore(context: Context) {
         const val KEY_COLOR = "color"
         const val KEY_DENSITY = "layout-density"
         const val KEY_NATIVE_INBOX_CHATS = "native-inbox-chats"
+        const val KEY_TERMINAL_NATIVE_VT = "terminal-native-vt"
         const val KEY_LARK_HOME_MESSAGES = "integrations.lark.enabled"
         const val KEY_NEEDS_YOU_AUTO_OPEN = "needs_you_auto_open"
         const val KEY_RETURN_KEY_SENDS = "return_key_sends"
         const val KEY_AGENT_ICON_BACKDROP = "agent_icon_backdrop"
         const val KEY_AGENT_ENGINE_BADGE = "agent_engine_badge"
         const val KEY_SIDEBAR_ICON_MODE = "sidebar_icons"
+        const val KEY_SIDEBAR_CONVERSATION_TREE = "sidebar_conversation_tree"
+        const val KEY_SIDEBAR_DIRECTIONS_MAX_VISIBLE = "sidebar_directions_max_visible"
+        const val KEY_ASSISTANT_TOKEN_SPEED = "assistant_token_speed"
     }
 }
+
+/** Default maximum visible Directions in the sidebar (`0` = no limit, no automatic overflow folding). */
+const val DIRECTIONS_MAX_VISIBLE_DEFAULT = 0
+
+/** Standard presets for Settings › Appearance › Directions in the sidebar. */
+val DIRECTIONS_MAX_VISIBLE_PRESETS: List<Int> = listOf(0, 3, 5, 8, 10)
+
+/** Normalizes any non-positive limit to [DIRECTIONS_MAX_VISIBLE_DEFAULT] (`0` = no limit). */
+fun normalizeDirectionsMaxVisible(value: Int): Int = if (value > 0) value else DIRECTIONS_MAX_VISIBLE_DEFAULT
 
 val LocalAppStyleStore = staticCompositionLocalOf<AppStyleStore?> { null }
 

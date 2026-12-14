@@ -1,6 +1,8 @@
 package assistant
 
-import "time"
+import (
+	"time"
+)
 
 // Use the same two-minute window as the conversation relay. OwnerWork only records
 // verified direct input and names the node as well as the session.
@@ -36,7 +38,7 @@ func routineSupervisionSuppressed(t Todo, g superviseSignal, now time.Time) bool
 		key, _, waiting := ownerPresentTodoWait(t)
 		return waiting && g.Key == key && recentOwnerInput(t, now)
 	case sigIdle:
-		if g.Handoff || ownerWaitSignal(t, g) {
+		if g.Handoff || ownerWaitSignal(t, g) || t.DoneAt == nil && g.supervisorFollowUp() {
 			return false // deliver the decision or handoff itself
 		}
 	case sigOrphaned, sigEstimateDue, sigOverdue, sigStalled, sigForegroundStalled, sigNoProgress, sigUnjudged, sigInterrupted, sigOutageRecovery:
@@ -55,5 +57,11 @@ func routineSupervisionSuppressed(t Todo, g superviseSignal, now time.Time) bool
 
 func (s *Service) routineSignalSuppressed(g superviseSignal, now time.Time) bool {
 	t, ok := s.todoNow(g.Todo)
-	return ok && routineSupervisionSuppressed(t, g, now)
+	return ok && (routineSupervisionSuppressed(t, g, now) || s.ownerCardSuppressesIdle(t, g))
+}
+
+func (s *Service) ownerCardSuppressesIdle(t Todo, g superviseSignal) bool {
+	return g.Kind == sigIdle && !g.Handoff && !g.supervisorFollowUp() &&
+		t.Supervision != nil && (ownerWaitSignal(t, g) || t.Supervision.state(t) == reviewNeedsUser) &&
+		s.ownerCardAlreadyPending(t)
 }

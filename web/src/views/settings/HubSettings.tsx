@@ -5,7 +5,11 @@ import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from 
 import { ApiError, errorText } from "../../lib/api";
 import { ago } from "../../lib/format";
 import { formatDate, formatNumber, t } from "../../i18n";
-import { hubUpdate, mergeRedactedHubUpdate, setHubUpdateSettings, startHubUpdate, type HubUpdateBackup, type HubUpdateRecord, type HubUpdateStatus } from "../../lib/hub-update";
+import {
+  extractConflictUpdateStatus, hubUpdate, isAutoUpdatePausedForClients, isClientCompatWarning, isHardBlockedUpgrade,
+  mergeRedactedHubUpdate, setHubUpdateSettings, startHubUpdate,
+  type HubUpdateBackup, type HubUpdateRecord, type HubUpdateStatus,
+} from "../../lib/hub-update";
 import {
   applyHubUpdateBackup, canCheckHubUpdate, cancelHubUpdate, channelTitle, checkHubUpdate, dockerSteps, hubUpdateBackups, hubUpdateHistory,
   latestWarning, recordTitle, recordTone, runningChannelOf, shouldAutoCheckAfterSourceSwitch, startLatestHubUpdate, updateFinished,
@@ -23,8 +27,11 @@ import { PageBoundary } from "../PageBoundary";
 import { Group, Pill, Row, Switch, SettingsHint, settingsInputClass, SettingMetaBadge } from "./SettingsParts";
 import { SettingsChapter } from "./SettingsToc";
 import { RecoveryEntry } from "./RecoverySettings";
+import { SharingSiteSettings } from "./SharingSiteSettings";
 import { HubUpdatePipeline, observeHubUpdate } from "./HubUpdatePipeline";
-import { HubUpgradeStatusPanel, hubUpgradeGateReason, isRecoveryBlocked } from "./HubUpgradeStatus";
+import { ClientCompatConfirmDialog, HubUpgradeStatusPanel, hubUpgradeGateReason, isRecoveryBlocked } from "./HubUpgradeStatus";
+import { HubChangelogPreference, WhatsNewButton } from "./HubChangelogSettings";
+import { HUB_CHANGELOG_FEATURE } from "./hub-changelog";
 import type { HubBackupExplorerRequest } from "./HubBackupExplorer";
 
 const HubBackupExplorer = lazy(() => import("./HubBackupExplorer"));
@@ -53,6 +60,7 @@ export function HubSettings({ onOpenRecovery }: { onOpenRecovery?: () => void })
   return (
     <>
       <HubUpdates />
+      <SharingSiteSettings />
       <SettingsChapter id="hub-recovery-mirrors" title={t("settings-toc.hub_recovery_mirrors")}>
         <RecoveryEntry onOpen={onOpenRecovery} />
       </SettingsChapter>
@@ -61,6 +69,8 @@ export function HubSettings({ onOpenRecovery }: { onOpenRecovery?: () => void })
 }
 
 function HubUpdates() {
+  const showChangelog = useStore((s) => !s.readOnlySession && s.features.includes(HUB_CHANGELOG_FEATURE));
+  const runningVersion = useStore((s) => s.version);
   const [snapshot, setSnapshot] = useState<{ status: HubUpdateStatus; pipeline: ReturnType<typeof observeHubUpdate> } | null>(null);
   const status = snapshot?.status ?? null;
   const [history, setHistory] = useState<HubUpdateRecord[]>([]);
@@ -70,7 +80,13 @@ function HubUpdates() {
   const [starting, setStarting] = useState(false);
   const [savingSource, setSavingSource] = useState(false);
   const [savingAuto, setSavingAuto] = useState(false);
+  const [savingHideNotice, setSavingHideNotice] = useState(false);
   const [confirmNow, setConfirmNow] = useState(false);
+  const [compatConfirm, setCompatConfirm] = useState<{
+    now: boolean;
+    loadingDetails?: boolean;
+    notice?: string;
+  } | null>(null);
   const [backups, setBackups] = useState<HubUpdateBackup[]>([]);
   const [backupError, setBackupError] = useState("");
   const [loadingBackups, setLoadingBackups] = useState(false);
@@ -226,18 +242,72 @@ function HubUpdates() {
     await runCheck(false, status.source ?? "release");
   };
 
-  const update = async (now: boolean) => {
-    if ((!now && hubUpgradeGateReason(status?.upgrade)) || (now && isRecoveryBlocked(status?.upgrade))) return;
+  const refreshCompatDetails = useCallback(async () => {
+    setCompatConfirm((prev) => (prev ? { ...prev, loadingDetails: true } : prev));
+    const before = revision.current;
+    try {
+      const fresh = await hubUpdate({ dedupe: false });
+      applyFetched(fresh, before);
+      if (isHardBlockedUpgrade(fresh.upgrade)) {
+        setCompatConfirm(null);
+      } else {
+        setCompatConfirm((prev) => (prev ? { ...prev, loadingDetails: false } : prev));
+      }
+    } catch {
+      setCompatConfirm((prev) => (prev ? { ...prev, loadingDetails: false } : prev));
+    }
+  }, [applyFetched]);
+
+  const openCompatConfirm = useCallback((now: boolean, sourceStatus: HubUpdateStatus | null, notice?: string) => {
+    const needsDetails = !sourceStatus?.confirm_client_compat || !sourceStatus.upgrade?.affected_clients;
+    setConfirmNow(false);
+    setCompatConfirm({ now, loadingDetails: needsDetails, notice });
+    if (needsDetails) void refreshCompatDetails();
+  }, [refreshCompatDetails]);
+
+  const update = async (now: boolean, confirmToken?: string) => {
+    const gate = now ? (isHardBlockedUpgrade(status?.upgrade) ? hubUpgradeGateReason(status?.upgrade) : undefined) : hubUpgradeGateReason(status?.upgrade);
+    if (gate) return;
+    if (!confirmToken && !updateWorking(status ?? { state: "idle" }) && isClientCompatWarning(status?.upgrade)) {
+      openCompatConfirm(now, status);
+      return;
+    }
     checkSeq.current++;
     setChecking(false);
     setStarting(true);
     try {
       const before = revision.current;
-      const next = !now && status?.source === "web-dev" && status.supports_preview
-        ? await startLatestHubUpdate() : await startHubUpdate(now);
+      let next: HubUpdateStatus;
+      if (confirmToken) {
+        next = await startHubUpdate({ now, confirmClientCompat: confirmToken });
+      } else if (!now && status?.source === "web-dev" && status.supports_preview) {
+        next = await startLatestHubUpdate();
+      } else {
+        next = await startHubUpdate(now);
+      }
       if (revision.current === before) apply(next);
       setConfirmNow(false);
+      setCompatConfirm(null);
     } catch (e) {
+      const conflict = extractConflictUpdateStatus(e);
+      if (conflict) {
+        apply(conflict);
+        setConfirmNow(false);
+        if (isHardBlockedUpgrade(conflict.upgrade)) {
+          setCompatConfirm(null);
+          toast(t("settings-hubsettings.start_failed", { error: conflict.error || errorText(e) }), "error");
+        } else if (isClientCompatWarning(conflict.upgrade)) {
+          openCompatConfirm(
+            now,
+            conflict,
+            confirmToken ? t("settings-hubsettings.upgrade_confirm_changed") : undefined,
+          );
+        } else {
+          setCompatConfirm(null);
+          toast(t("settings-hubsettings.start_failed", { error: conflict.error || errorText(e) }), "error");
+        }
+        return;
+      }
       toast(t("settings-hubsettings.start_failed", { error: errorText(e) }), "error");
     } finally {
       setStarting(false);
@@ -263,7 +333,20 @@ function HubUpdates() {
     try {
       apply(await applyHubUpdateBackup(selectedVersion));
       setConfirmBackup(false);
-    } catch (e) { toast(t("settings-hubsettings.start_failed", { error: errorText(e) }), "error"); }
+    } catch (e) {
+      const conflict = extractConflictUpdateStatus(e);
+      if (conflict) {
+        apply(conflict);
+        setConfirmBackup(false);
+        if (isClientCompatWarning(conflict.upgrade)) {
+          openCompatConfirm(false, conflict);
+          return;
+        }
+        toast(t("settings-hubsettings.start_failed", { error: conflict.error || errorText(e) }), "error");
+        return;
+      }
+      toast(t("settings-hubsettings.start_failed", { error: errorText(e) }), "error");
+    }
     finally { setStarting(false); }
   };
 
@@ -274,6 +357,14 @@ function HubUpdates() {
     } catch (e) {
       toast(t("settings-hubsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setSavingAuto(false); }
+  };
+  const setHideUpdateNotice = async (hide: boolean) => {
+    setSavingHideNotice(true);
+    try {
+      apply(await setHubUpdateSettings({ hide_update_notice: hide }));
+    } catch (e) {
+      toast(t("settings-hubsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setSavingHideNotice(false); }
   };
   const setSource = async (nextSource: "release" | "beta" | "web-dev") => {
     const seq = ++checkSeq.current;
@@ -301,25 +392,33 @@ function HubUpdates() {
     explorerRef.current?.scrollIntoView?.({ behavior: scrollBehavior(), block: "nearest" });
   };
 
+  const changelogEntry = !status && showChangelog && (
+    <Group title={t("settings-hubsettings.version")} anchor="hub-version">
+      <HubVersionRow version={runningVersion} showChangelog />
+      <HubChangelogPreference />
+    </Group>
+  );
   if (unsupported) {
-    return (
+    return <>
+      {changelogEntry}
       <Group>
         <div className="space-y-2 px-4 py-3">
           <p className="text-[12.5px] leading-relaxed text-ink-3">{t("settings-hubsettings.unsupported")}</p>
           <Button icon="retry" onClick={() => void load()}>{t("settings-hubsettings.retry")}</Button>
         </div>
       </Group>
-    );
+    </>;
   }
   if (!status) {
-    return error ? (
-      <div className="flex items-center gap-3 px-1">
-        <p role="alert" className="min-w-0 flex-1 text-[13px] break-words text-red">{t("settings-hubsettings.version_error", { error })}</p>
-        <Button icon="retry" onClick={() => void load()}>{t("settings-hubsettings.retry")}</Button>
-      </div>
-    ) : (
-      <Loading />
-    );
+    return <>
+      {changelogEntry}
+      {error ? (
+        <div className="flex items-center gap-3 px-1">
+          <p role="alert" className="min-w-0 flex-1 text-[13px] break-words text-red">{t("settings-hubsettings.version_error", { error })}</p>
+          <Button icon="retry" onClick={() => void load()}>{t("settings-hubsettings.retry")}</Button>
+        </div>
+      ) : <Loading />}
+    </>;
   }
 
   const working = updateWorking(status);
@@ -342,11 +441,15 @@ function HubUpdates() {
   const upgradeGateReason = hubUpgradeGateReason(status.upgrade);
   const backupGateReason = hubUpgradeGateReason(status.upgrade, { backupRestore: true });
   const recoveryBlocked = isRecoveryBlocked(status.upgrade);
+  const checkUnavailable = !canCheck && !recoveryBlocked ? t("settings-hubsettings.check_unavailable") : undefined;
+  const hardBlocked = isHardBlockedUpgrade(status.upgrade);
+  const autoPausedForClients = isAutoUpdatePausedForClients(status) && !working;
+  const showWebDevCompatHint = source === "web-dev" && !selectedBackup && view.kind === "newer" && !working && !status.upgrade?.risk && !(status.upgrade?.checks?.length);
 
   return (
     <>
       <SettingsChapter id="hub-updates" title={t("settings-toc.hub_updates")}>
-      {status.auto_notice && (
+      {status.auto_notice && !status.hide_update_notice && (
         <div className="mb-6 flex items-center gap-3 rounded-card bg-accent-tint px-4 py-2.5 text-[12.5px] text-accent-ink">
           <Icon name="info" size={14} className="shrink-0" />
           <span className="min-w-0 flex-1">{t("settings-hubsettings.auto_notice")}</span>
@@ -358,9 +461,8 @@ function HubUpdates() {
       )}
 
       <Group title={t("settings-hubsettings.version")} anchor="hub-version">
-        <Row label={t("settings-hubsettings.version")} mono stackOnNarrow>
-          <span className="max-w-[320px] truncate" title={status.version}>{status.version}</span>
-        </Row>
+        <HubVersionRow version={status.version} showChangelog={showChangelog} />
+        {showChangelog && <HubChangelogPreference />}
         {showChannel && <Row label={t("settings-hubsettings.channel")} anchor="hub-channel">{channelTitle(runningChannel)}</Row>}
         {status.development && <>
           <Row label={t("settings-hubsettings.source")} anchor={showChannel ? undefined : "hub-channel"} stackOnNarrow>
@@ -387,13 +489,13 @@ function HubUpdates() {
         </>}
         {status.last_check && <Row label={t("settings-hubsettings.last_check")}>{ago(status.last_check)}</Row>}
         <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2 px-4 py-2.5">
-          {!canCheck && (
+          {checkUnavailable && (
             <span className="mr-auto min-w-0 text-submeta leading-snug text-ink-3">
-              {t("settings-hubsettings.check_unavailable")}
+              {checkUnavailable}
             </span>
           )}
           <Button icon="retry" busy={checking} disabled={!canCheck || checking || working || savingSource}
-            title={!canCheck ? t("settings-hubsettings.check_unavailable") : undefined}
+            title={checkUnavailable}
             onClick={() => void check()}>
             {checking ? t("settings-hubsettings.checking") : t("settings-hubsettings.check")}
           </Button>
@@ -453,7 +555,15 @@ function HubUpdates() {
             )}
           </div>
         )}
-        <HubUpgradeStatusPanel upgrade={status.upgrade} />
+        <HubUpgradeStatusPanel upgrade={status.upgrade} autoPaused={autoPausedForClients} />
+        {showWebDevCompatHint && (
+          <div data-webdev-compat-hint="" className="px-4 py-2">
+            <p className="flex items-start gap-1.5 text-submeta leading-snug text-ink-3">
+              <Icon name="info" size={13} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">{t("settings-hubsettings.webdev_compat_after_build")}</span>
+            </p>
+          </div>
+        )}
         {!selectedBackup && view.kind === "newer" && !working && (
           <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2 px-4 py-2.5">
             {upgradeGateReason && (
@@ -472,7 +582,7 @@ function HubUpdates() {
         )}
         {status.state === "resolving" && !run && <div role="status"><SettingsHint>{t("settings-hubsettings.resolving_latest")}</SettingsHint></div>}
         {run && view.kind !== "docker" && (
-          <HubUpdatePipeline s={status} run={run} onCancel={cancel} onNow={() => setConfirmNow(true)} />
+          <HubUpdatePipeline s={status} run={run} onCancel={cancel} nowDisabled={hardBlocked} onNow={() => setConfirmNow(true)} />
         )}
         {guidance && <UpdateGuidanceCallout guidance={guidance} />}
         {view.kind === "unchecked" && source !== "web-dev" && !status.error && (
@@ -500,6 +610,18 @@ function HubUpdates() {
             onChange={(on) => void setAuto(on, true)} />
         </Row>
       </Group>}
+      {status.hide_update_notice !== undefined && (
+        <Group footer={t("settings-hubsettings.hide_update_notice_footer")} anchor="hub-hide-update-notice">
+          <Row label={t("settings-hubsettings.hide_update_notice")}>
+            <Switch
+              on={status.hide_update_notice}
+              disabled={savingHideNotice || savingSource}
+              onChange={(on) => void setHideUpdateNotice(on)}
+              label={t("settings-hubsettings.hide_update_notice")}
+            />
+          </Row>
+        </Group>
+      )}
       </SettingsChapter>
 
       {status.source === "web-dev" && status.development && (
@@ -536,7 +658,7 @@ function HubUpdates() {
         footer={
           <>
             <Button tone="quiet" onClick={() => setConfirmNow(false)}>{t("common.cancel")}</Button>
-            <Button tone="danger" busy={starting} onClick={() => void update(true)}>{t("settings-hubsettings.update_now")}</Button>
+            <Button tone="danger" busy={starting} disabled={starting || hardBlocked} onClick={() => void update(true)}>{t("settings-hubsettings.update_now")}</Button>
           </>
         }
       >
@@ -544,7 +666,32 @@ function HubUpdates() {
           {t("settings-hubsettings.confirm_body")}
         </p>
       </Dialog>
+
+      <ClientCompatConfirmDialog
+        open={Boolean(compatConfirm) && !hardBlocked && !working}
+        upgrade={status.upgrade}
+        canConfirm={Boolean(status.confirm_client_compat)}
+        loadingDetails={Boolean(compatConfirm?.loadingDetails)}
+        starting={starting}
+        notice={compatConfirm?.notice}
+        onClose={() => setCompatConfirm(null)}
+        onRefresh={() => void refreshCompatDetails()}
+        onConfirm={() => {
+          const token = status.confirm_client_compat;
+          if (!token || !compatConfirm) return;
+          void update(compatConfirm.now, token);
+        }}
+      />
     </>
+  );
+}
+
+function HubVersionRow({ version, showChangelog }: { version: string; showChangelog: boolean }) {
+  return (
+    <Row label={t("settings-hubsettings.version")} mono stackOnNarrow>
+      <span className="min-w-0 max-w-[320px] truncate" title={version}>{version || t("settings-hubsettings.unknown")}</span>
+      {showChangelog && <WhatsNewButton />}
+    </Row>
   );
 }
 
@@ -820,7 +967,7 @@ function DockerRows({ s }: { s: HubUpdateStatus }) {
           <p className="text-[12.5px] leading-relaxed text-ink-3">{st.text}</p>
           <div className="mt-1 flex items-center gap-2 rounded-control bg-inset px-2.5 py-1.5 shadow-hairline">
             <code className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink select-all">{st.copy}</code>
-            <IconButton icon="copy" label={t("settings-hubsettings.copy")} size={24} iconSize={12} onClick={() => void copyText(st.copy).then(() => toast(t("settings-hubsettings.copied"), "ok"))} />
+            <IconButton icon="copy" label={t("settings-hubsettings.copy")} size={24} iconSize={12} onClick={() => void copyText(st.copy, { done: t("settings-hubsettings.copied") })} />
           </div>
         </div>
       ))}

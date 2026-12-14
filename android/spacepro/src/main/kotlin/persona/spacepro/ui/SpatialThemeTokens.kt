@@ -70,6 +70,7 @@ import com.pico.spatial.ui.platform.SpatialSoundEffect
 import persona.core.contracts.AgentState
 import persona.spacepro.R
 import persona.spacepro.i18n.SpatialLocale
+import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialAppearance
 
 /**
@@ -409,11 +410,13 @@ internal fun Modifier.spatialControlFocus(radius: Dp = SpatialTokens.ControlRadi
 internal fun SpatialSecondaryIconButton(
     onClick: () -> Unit,
     modifier: Modifier,
+    enabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
     IconButton(
         onClick = onClick,
+        enabled = enabled,
         modifier = modifier.spatialControlFocus(SpatialTokens.PillRadius),
         colors = IconButtonDefaults.iconButtonColors(
             containerColor = palette.controlFill,
@@ -692,6 +695,9 @@ internal fun coreOrHubErrorRes(lower: String): Int? = when (lower) {
     "hub_err_transport" -> R.string.spacepro_err_hub_transport
     "hub_err_sender_invalid" -> R.string.spacepro_err_sender_invalid
     "hub_err_edited_text_invalid" -> R.string.spacepro_err_edited_text_invalid
+    "hub_err_voice_lint_ack_required" -> R.string.spacepro_err_voice_lint_ack_required
+    "hub_err_approved_text_mismatch" -> R.string.spacepro_err_approved_text_mismatch
+    "hub_err_invalid_edit_reason" -> R.string.spacepro_err_invalid_edit_reason
     "hub_err_unknown" -> R.string.spacepro_err_hub_unknown
     "hub_err_computer_offline" -> R.string.spacepro_err_hub_computer_offline
     "hub_err_computer_reconnecting" -> R.string.spacepro_err_hub_computer_reconnecting
@@ -704,6 +710,7 @@ fun localizedPairingError(rawCode: String): String {
     coreOrHubErrorRes(lower)?.let { return stringResource(it) }
     return when {
         lower == "invalid_input" -> stringResource(R.string.spacepro_settings_pair_invalid)
+        lower == SpatialAppController.SSH_TUNNEL_FAILED -> stringResource(R.string.spacepro_pair_error_ssh_tunnel)
         lower == "invalid_https_address" -> stringResource(R.string.spacepro_pair_error_https_required)
         lower == "invalid_hub_endpoint" -> stringResource(R.string.spacepro_pair_error_invalid_endpoint)
         lower == "secure_storage_unavailable" -> stringResource(R.string.spacepro_pair_error_storage_unavailable)

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Each item pushed to the open conversation renders ChatView again (its transcript changed). The header and the composer
 // around it did not change, so they stay put: counted through a leaf each one draws (the header's "Session info" dialog,
-// the composer's context chips, the composer's permission picker).
+// the composer's input field, the composer's permission picker).
 import { openAgentMore } from "../../test/agent-menu";
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -12,8 +12,10 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 
-const renders = vi.hoisted(() => ({ info: 0, chips: 0, modes: 0 }));
-const live = vi.hoisted(() => ({ listeners: new Set<{ items?: (e: ItemsEvent) => void }>() }));
+type SessionListener = Parameters<typeof import("../../lib/store").listenSession>[2];
+
+const renders = vi.hoisted(() => ({ info: 0, field: 0, modes: 0 }));
+const live = vi.hoisted(() => ({ listeners: new Set<SessionListener>() }));
 vi.mock("./SessionDialogs", async (load) => {
   const real = await load<typeof import("./SessionDialogs")>();
   const { createElement } = await import("react");
@@ -28,15 +30,17 @@ vi.mock("./PermissionPicker", async (load) => {
   const { createElement } = await import("react");
   return { ...real, PermissionPicker: (p: Parameters<typeof real.PermissionPicker>[0]) => (renders.modes++, createElement(real.PermissionPicker, p)) };
 });
-vi.mock("../link/ContextChips", async (load) => {
-  const real = await load<typeof import("../link/ContextChips")>();
+// The field is drawn on each of the composer's renders; the context chips counted here before are drawn only while
+// something is staged above the input (#29870).
+vi.mock("./ComposerField", async (load) => {
+  const real = await load<typeof import("./ComposerField")>();
   const { createElement } = await import("react");
-  return { ...real, ContextChips: (p: Parameters<typeof real.ContextChips>[0]) => (renders.chips++, createElement(real.ContextChips, p)) };
+  return { ...real, ComposerField: (p: Parameters<typeof real.ComposerField>[0]) => (renders.field++, createElement(real.ComposerField, p)) };
 });
 vi.mock("../../lib/store", async (load) => ({
   ...(await load<typeof import("../../lib/store")>()),
   // the socket is not there: the test pushes to the chat's listeners itself
-  listenSession: (_mid: string, _sid: string, l: { items?: (e: ItemsEvent) => void }) => {
+  listenSession: (_mid: string, _sid: string, l: SessionListener) => {
     live.listeners.add(l);
     return () => live.listeners.delete(l);
   },
@@ -57,7 +61,7 @@ vi.mock("./chat-actions", async (load) => {
 vi.mock("../../lib/panel", async (load) => ({ ...(await load<typeof import("../../lib/panel")>()), usePanel: () => null }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
-import { applyCompleteSessions, applyMachine, getSession, getState, refreshTodos, reset, type ItemsEvent } from "../../lib/store";
+import { applyCompleteSessions, applyMachine, getSession, getState, refreshTodos, reset } from "../../lib/store";
 import { runtimeAgents, SESSIONS_LOOKUP_FEATURE } from "../../lib/runtime-list";
 import { whenComposer } from "../../lib/links";
 import { closePanel, getPanel, openPanel } from "../../lib/panel";
@@ -85,7 +89,7 @@ const push = (seq: number, x: Partial<Item> = {}) => act(async () => {
   // Measure the render after the normal transcript burst window has committed.
   await new Promise((resolve) => setTimeout(resolve, ITEM_COALESCE_MS));
 });
-const zero = () => Object.assign(renders, { info: 0, chips: 0, modes: 0 });
+const zero = () => Object.assign(renders, { info: 0, field: 0, modes: 0 });
 const updateNotice = () => host.querySelector<HTMLElement>("[data-assistant-update]");
 const waitForUpdateNotice = (label: string) => vi.waitFor(async () => {
   await act(async () => { await vi.dynamicImportSettled(); });
@@ -142,7 +146,7 @@ async function open(view: React.ReactElement<{ assistant?: boolean }>, session =
   await act(async () => { await vi.dynamicImportSettled(); });
   expect(live.listeners.size).toBeGreaterThan(0);
   expect(renders.info).toBeGreaterThan(0);
-  expect(renders.chips).toBeGreaterThan(0);
+  expect(renders.field).toBeGreaterThan(0);
   expect(renders.modes).toBeGreaterThan(0);
   zero();
 }
@@ -390,7 +394,7 @@ it("the ⋯ menu starts the Rename and Delete dialogs' chunk, so Rename… draws
   await settle();
   const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((i) => i.textContent?.includes(t("chat-chatview.rename")))!;
   act(() => item.click());
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t("chat-sessiondialogs.session_name"));
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t("chat-sessiondialogs.name"));
 });
 
 it("an agent's page: pushed items leave its header and composer alone, a session change still reaches them", async () => {
@@ -398,7 +402,7 @@ it("an agent's page: pushed items leave its header and composer alone, a session
   for (let seq = 1; seq <= 10; seq++) await push(seq);
   // Non-critical bursts share the transcript's coalescing window; the commits it makes still leave the chrome alone.
   await vi.waitFor(() => expect(host.textContent).toContain("row 10"));
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 
   act(() => applyCompleteSessions([row({ title: "Renamed" })]));
   await settle();
@@ -425,7 +429,7 @@ it("a pushed inline reference and its disclosure leave the header and composer a
   });
   act(() => token()!.click());
   expect(host.textContent).toContain("Look for edge cases.");
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 });
 
 // the first page: this many exchanges, a question and its reply each
@@ -523,12 +527,12 @@ it("the assistant: the header draws again only when what its face reads changes"
   for (let seq = 1; seq <= 10; seq++) await push(seq);
   // Non-critical bursts share the transcript's coalescing window; the commits it makes still leave the chrome alone.
   await vi.waitFor(() => expect(host.textContent).toContain("row 10"));
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 
   // a message of yours last: the face thinks again (lib/persona.ts personaState)
   await push(11, { role: "user" });
   expect(renders.info).toBe(1);
-  expect(renders.chips).toBe(0);
+  expect(renders.field).toBe(0);
 });
 
 it("follows the conversation owner's computer update and pending restart without drawing the chat chrome again", async () => {
@@ -549,7 +553,7 @@ it("follows the conversation owner's computer update and pending restart without
     setRoster(roster(false));
   });
   expect(updateNotice()).toBeNull();
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 
   for (const phase of ["waiting_idle", "transferring"] as const) {
     await update(phase);
@@ -575,7 +579,7 @@ it("follows the conversation owner's computer update and pending restart without
   expect(updateNotice()?.textContent).toContain(t("chat-assistantupdate.restart_when_idle"));
   act(() => setRoster(roster(false)));
   expect(updateNotice()).toBeNull();
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 });
 
 it("matches a legacy host by hostname and keeps the notice out of Agent sessions", async () => {
@@ -600,7 +604,7 @@ it("follows a conversation's own computer on a hub that predates the roster and 
   await waitForUpdateNotice(t("chat-assistantupdate.updating"));
   act(() => applyMachine({ ...node, deploying: false }));
   expect(updateNotice()).toBeNull();
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 });
 
 it("the main conversation's composer has the model pill, without an effort chip (#5032, #5033)", async () => {
@@ -609,6 +613,68 @@ it("the main conversation's composer has the model pill, without an effort chip 
   expect(host.querySelector("button[data-model-pill]")).not.toBeNull();
   expect(host.querySelector(`button[title="${t("chat-sessioninfo.effort")}"]`)).toBeNull(); // no effort chip
 });
+
+it.each(["already in the transcript", "only on the newest page", "pushed during the grace period"])(
+  "settles the main conversation without an empty delta when the saved answer is %s",
+  async (delivery) => {
+    const session = row({ assistant: true, agent: "agy", launcher: "agy" });
+    getState().assistant = { machine_id: "mac", launcher: "agy", main: "s1", conversations: [] };
+    await open(<ChatView mid="mac" sid="s1" assistant />, session);
+    const prompt = item(1, { role: "user", text: "Check the draft and give me a summary." });
+    const tool = item(2, { kind: "tool_use", tool_name: "Read", tool_use_id: "read-draft", text: undefined });
+    const result = item(3, { role: "user", kind: "tool_result", tool_use_id: "read-draft", text: "Draft read." });
+    const reply = item(4, { text: "The draft is ready. The checklist is complete." });
+    const sendItems = (rows: Item[], from: number) => live.listeners.forEach((l) => l.items?.({
+      machine_id: "mac", session_id: "s1", items: rows, from_seq: from, to_seq: rows.at(-1)!.seq,
+    }));
+    const saved = () => host.querySelector(`[data-answer="true"][data-items="${reply.id}"]`);
+    await act(async () => sendItems([prompt, tool, result], 0));
+    if (delivery === "already in the transcript") {
+      // A stale delta can replay after the saved answer, as when a watch is reattached.
+      await act(async () => sendItems([reply], 3));
+      await vi.waitFor(async () => {
+        await act(async () => { await vi.dynamicImportSettled(); });
+        expect(saved()?.textContent).toContain(reply.text);
+      });
+    }
+
+    const fallback = fetcher.getMockImplementation()!;
+    if (delivery === "only on the newest page") {
+      fetcher.mockImplementation((url, init) => String(url).includes("/items?")
+        ? Promise.resolve(Response.json({ items: [prompt, tool, result, reply], to_seq: 4 }))
+        : fallback(url, init));
+    }
+    const preview = () => host.querySelector('[data-answer="streaming"]');
+    const reads = () => fetcher.mock.calls.filter(([url]) => String(url).includes("/items?")).length;
+    const before = reads();
+    const streamed = delivery === "already in the transcript" ? "The draft is ready." : "Let me";
+    await act(async () => {
+      live.listeners.forEach((l) => l.delta?.(streamed));
+      await vi.dynamicImportSettled();
+    });
+    expect(preview()?.textContent).toContain(streamed);
+    expect(saved()).toBeNull();
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    await act(async () => applyCompleteSessions([{ ...session, state: "idle", status: "idle" }]));
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(preview()?.textContent).toContain(streamed);
+    expect(reads()).toBe(before);
+
+    if (delivery === "pushed during the grace period") {
+      await act(async () => sendItems([reply], 3));
+      expect(saved()?.textContent).toContain(reply.text);
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_500);
+      await vi.dynamicImportSettled();
+    });
+    expect(preview()).toBeNull();
+    expect(saved()?.textContent).toContain(reply.text);
+    expect(host.querySelector('[data-work-group="live"]')).toBeNull();
+    expect(reads() - before).toBe(delivery === "only on the newest page" ? 1 : 0);
+  },
+);
 
 it("a Persona conversation that is not the main one has the model pill too, as the hub keeps its pick (#9248)", async () => {
   getState().assistant = { machine_id: "mac", launcher: "claude", main: "other", conversations: [] };

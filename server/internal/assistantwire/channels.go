@@ -35,6 +35,8 @@ const (
 	// An assistant that does not know it answers "unknown method", so an older one never treats the payload
 	// as one of the owner's messages.
 	MethodFeishuHandoff = "feishu.handoff"
+	// MethodFeishuMenu: FeishuMenu → {}: the owner pressed an entry of the bot's menu (its event key).
+	MethodFeishuMenu = "feishu.menu"
 
 	// EventInteractionAnnounced: InteractionAnnounced, one way: a new card (not a quiet task's).
 	EventInteractionAnnounced = "interaction.announced"
@@ -214,6 +216,17 @@ type ChannelReceive struct {
 	Action string `json:"action,omitempty"`
 }
 
+type ChannelChatID string
+
+// ChannelAnchor identifies a delivered plugin-channel request in a conversation.
+type ChannelAnchor struct {
+	Contribution string         `json:"contribution"`
+	ReplyTo      string         `json:"reply_to"`
+	ChatID       ChannelChatID  `json:"chat_id,omitempty"`
+	TopicID      ChannelTopicID `json:"topic_id,omitempty"`
+	Sequence     int64          `json:"sequence"`
+}
+
 type ChannelStartID string
 
 type ChannelStartRequest struct {
@@ -247,6 +260,7 @@ type ChannelStartPayload struct {
 	Origin                  string                   `json:"origin,omitempty"`
 	OriginKnown             bool                     `json:"origin_known,omitempty"`
 	IsMain                  bool                     `json:"is_main,omitempty"`
+	IsLeader                bool                     `json:"is_leader,omitempty"`
 	MainCompactWindow       int                      `json:"main_compact_window,omitempty"`
 	FollowsSetting          bool                     `json:"follows_setting,omitempty"`
 	Public                  bool                     `json:"public,omitempty"`
@@ -382,6 +396,16 @@ type FeishuAction struct {
 	// VerifiedOwnerButton is set by the bot manager for an individual accept action after it checks
 	// the official connection, paired owner and allowed chat. The callback event cannot supply it.
 	VerifiedOwnerButton bool `json:"verified_owner_button,omitempty"`
+}
+
+// FeishuEventID is a Lark open-platform event id (header.event_id), shared across redeliveries of the same event.
+type FeishuEventID string
+
+// FeishuMenu is MethodFeishuMenu's params: the event key of the menu entry the owner pressed, and the event's id (the
+// same for a press Feishu delivers again, so it is answered once).
+type FeishuMenu struct {
+	Key     string        `json:"key"`
+	EventID FeishuEventID `json:"event_id,omitempty"`
 }
 
 // ClarificationProof is the bound question returned when a one-time proof is

@@ -133,12 +133,18 @@ describe("an assistant-owned approval question", () => {
     expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(`/interactions/${prepared.id}/resolve`))).toBe(false);
     expect(area()).toBeNull();
     expect(getState().interactions.some((i) => i.id === prepared.id)).toBe(true);
+    expect(button(t("chat-interactions.allow"))!.disabled).toBe(true);
+    act(() => {
+      const input = host.querySelector<HTMLInputElement>('input[type="password"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "synthetic-app-password");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
     act(() => button(t("chat-interactions.allow"))!.click());
     act(() => button(t("approval-impact.confirm"))!.click());
     await flush();
     const allows = fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/interactions/${prepared.id}/resolve`));
     expect(allows.length).toBe(1);
-    expect(JSON.parse(String((allows[0][1] as RequestInit).body))).toMatchObject({ allow: true });
+    expect(JSON.parse(String((allows[0][1] as RequestInit).body))).toMatchObject({ allow: true, values: { password: "synthetic-app-password" } });
   });
 
   it("preserves a failed draft and retries it under the same delivery ID", async () => {
@@ -148,6 +154,12 @@ describe("an assistant-owned approval question", () => {
     act(() => button(t("approval-question.send"))!.click());
     await flush();
     expect(area()?.value).toBe("  keep every surrounding character  ");
+    expect(button(t("chat-interactions.allow"))!.disabled).toBe(true);
+    act(() => {
+      const input = host.querySelector<HTMLInputElement>('input[type="password"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "synthetic-app-password");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
     expect(button(t("chat-interactions.allow"))!.disabled).toBe(false);
     act(() => button(t("approval-question.send"))!.click());
     await flush();
@@ -195,6 +207,8 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     upsertSession({ machine_id: "hub", session_id: "c1", title: "Persona", status: "done", state: "needs_you", assistant: true, agent: "claude" } as Session);
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
     await flush();
+    // SegmentView loads SourceMessage lazily, and SourceMessage loads some of its parts lazily too (#29142): wait for both.
+    for (let i = 0; i < 2; i++) await act(async () => vi.dynamicImportSettled());
 
     const source = host.querySelector('[data-message-source="conversation"]');
     const disclosure = source?.querySelector<HTMLButtonElement>("button[aria-expanded]");
@@ -364,11 +378,7 @@ describe("cards the chat's own turn waits on", () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
     await flush();
     act(() => above()!.querySelector<HTMLButtonElement>(`[aria-label="${t("assistant-tasks.next_decision")}"]`)!.click());
-    // a question keeps Skip in its ⋯ (#23278)
-    const more = card(skippableQuestion.id)?.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`);
-    expect(more?.disabled).toBe(false);
-    act(() => more!.click());
-    const skip = [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")]
+    const skip = [...(card(skippableQuestion.id)?.querySelectorAll<HTMLButtonElement>("[data-card-actions] button") ?? [])]
       .find((b) => b.textContent?.trim() === t("chat-interactions.decision_skip_label"));
     expect(skip).toBeDefined();
     expect(skip?.disabled).toBe(false);

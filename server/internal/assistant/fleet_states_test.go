@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -15,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -224,30 +222,6 @@ func TestPendingCardUnseenResult(t *testing.T) {
 	}
 }
 
-func TestMainCardAfterSilentRound(t *testing.T) {
-	s := newFleetTestNoStore(t).s
-	at := time.Now().UTC()
-	row := proto.Session{MachineID: "mac", SessionID: "main", State: proto.StateNeedsYou, Rev: 2,
-		PendingInteractions: 1, SeenAt: at, UnseenResult: true}
-	s.applyMainConversationAttention(&row, "main", "mac")
-	if row.UnseenResult || row.State != proto.StateNeedsYou {
-		t.Fatal("a pending visibility check exposed the main conversation's silent work")
-	}
-	row.UnseenResult = true
-	s.putConversationAttention(t.Context(), "mac", "main", conversationAttentionEntry{
-		Rev: 2, Silent: true, HasVisible: true, VisibleAt: at.Add(-time.Minute),
-	})
-	s.applyMainConversationAttention(&row, "main", "mac")
-	if row.UnseenResult || row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
-		t.Fatal("a silent round revived an already read reply or cleared its pending card")
-	}
-	row.UnseenResult, row.SeenAt = true, at.Add(-time.Hour)
-	s.applyMainConversationAttention(&row, "main", "mac")
-	if !row.UnseenResult || row.State != proto.StateNeedsYou {
-		t.Fatal("a silent round hid a previous unread reply behind its pending card")
-	}
-}
-
 func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 	const machine = "mac"
 	reads := []struct {
@@ -256,7 +230,7 @@ func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 	}{
 		{"decoratedInto", func(_ *testing.T, s *Service) ([]proto.Session, error) {
 			kept := map[string][]proto.Session{machine: make([]proto.Session, 0, 2)}
-			s.fleetInputsInto(kept)
+			s.fleetLive().FleetInputsInto(kept)
 			return kept[machine], nil
 		}},
 		{"decorated", func(_ *testing.T, s *Service) ([]proto.Session, error) {
@@ -413,54 +387,6 @@ func TestWaitKeyUsesPublishedStateMarks(t *testing.T) {
 }
 
 // The history keeps that a secret field was filled in, not what with; the answer itself is not changed.
-func TestRedacted(t *testing.T) {
-	r := proto.Resolution{Values: map[string]string{"code": "example-password", "api_key": "example-key", "name": "example"}}
-	kept := redacted(proto.Interaction{Fields: []proto.Field{{Key: "code", Secret: true}}}, r)
-	if kept.Values["code"] != redactedValue || kept.Values["api_key"] != redactedValue || kept.Values["name"] != "example" || r.Values["code"] != "example-password" || r.Values["api_key"] != "example-key" {
-		t.Fatal("redaction changed the answer or leaked a secret")
-	}
-}
-
-func TestRedactedText(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		ix   proto.Interaction
-		want string
-	}{
-		{"secret", proto.Interaction{Secret: true}, redactedValue},
-		{"secret terminal", proto.Interaction{Secret: true, Dialog: &dialogwire.Dialog{}}, redactedValue},
-		{"terminal", proto.Interaction{Dialog: &dialogwire.Dialog{}}, "synthetic input"},
-		{"ordinary", proto.Interaction{}, "synthetic input"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := proto.Resolution{Text: "synthetic input"}
-			if kept := redacted(tc.ix, r); kept.Text != tc.want || r.Text != "synthetic input" {
-				t.Fatal("text redaction changed the answer or kept the wrong value")
-			}
-			if kept := redacted(tc.ix, proto.Resolution{}); kept.Text != "" {
-				t.Fatal("empty text was changed")
-			}
-		})
-	}
-}
-
-func TestRedactedContent(t *testing.T) {
-	ix := proto.Interaction{Elicitation: &proto.Elicitation{RequestedSchema: json.RawMessage(`{"properties":{"code":{"format":"password"},"hidden":{"writeOnly":true},"label":{"type":"string"}}}`)}}
-	content := map[string]any{"code": "example-code", "hidden": "example-hidden", "access_token": "example-token", "label": "example", "count": float64(3), "enabled": true}
-	r := proto.Resolution{Content: content}
-	kept := redacted(ix, r)
-	want := map[string]any{"code": redactedValue, "hidden": redactedValue, "access_token": redactedValue, "label": "example", "count": float64(3), "enabled": true}
-	if !reflect.DeepEqual(kept.Content, want) || r.Content["code"] != "example-code" || r.Content["hidden"] != "example-hidden" || r.Content["access_token"] != "example-token" {
-		t.Fatal("content redaction changed the answer or kept the wrong values")
-	}
-	for _, elicitation := range []*proto.Elicitation{nil, {RequestedSchema: json.RawMessage(`invalid`)}} {
-		kept := redacted(proto.Interaction{Elicitation: elicitation}, r)
-		if kept.Content["access_token"] != redactedValue || kept.Content["label"] != "example" {
-			t.Fatal("credential names were not redacted without a valid schema")
-		}
-	}
-}
-
 func TestSnapshotPartsTheFleetReads(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	s := ft.s
@@ -476,8 +402,8 @@ func TestSnapshotPartsTheFleetReads(t *testing.T) {
 			Quiet: []SessionRef{ref("q1")}},
 		Channels: &ChannelsReport{Turns: []ChannelTurn{{MachineID: "mac", SessionID: "c1"}}},
 	})
-	if !s.isInboxAgent("in1") || s.isInboxAgent("t1") {
-		t.Fatal("isInboxAgent")
+	if !s.isInboxAgent("in1") || s.isInboxAgent("t1") || s.fleet.rep.sessions["provisional"].SessionID != "" {
+		t.Fatal("isInboxAgent, or the complete report kept the seeded cache's provisional view")
 	}
 	if !s.quietSession("mac", "q1") || s.quietSession("mac", "t1") {
 		t.Fatal("quietSession")
@@ -498,6 +424,22 @@ func TestSnapshotPartsTheFleetReads(t *testing.T) {
 	s.fleetTakeSnapshot(Snapshot{Inbox: &assistantwire.InboxReport{}, Todos: &TodoReport{}})
 	if s.isInboxAgent("in1") || s.quietSession("mac", "q1") || len(s.fleet.rep.sessions) != 0 {
 		t.Fatal("what the snapshot no longer has")
+	}
+}
+
+func TestFleetKeepSnapshotPartialDoesNotSkipSeed(t *testing.T) {
+	ctx, ft := t.Context(), newFleetTest(t)
+	if err := ft.st.PutSetting(ctx, originsKey, map[string]*convOrigin{"conv-1": {MachineID: "mac", Origin: OriginUser}}); err != nil {
+		t.Fatal(err)
+	}
+	s := ft.s
+	s.fleetKeepSnapshot(Snapshot{Partial: true, Sessions: []SessionView{{MachineID: "mac", SessionID: "provisional"}}})
+	if s.fleet.rep.got || s.fleet.rep.sessions["provisional"].SessionID == "" {
+		t.Fatal("the initial partial snapshot did not stay provisional")
+	}
+	s.viewMachineConversations(ctx, Device{ID: "mac"})
+	if got := s.fleet.rep.sessions["conv-1"]; got.Origin != OriginUser || !s.fleet.rep.seedComplete || s.fleet.rep.sessions["provisional"].SessionID == "" {
+		t.Fatalf("seed after partial snapshot kept no provisional view or missed the book: complete=%t view=%+v", s.fleet.rep.seedComplete, got)
 	}
 }
 

@@ -159,6 +159,8 @@ describe('antigravity transcript and tool mapping', () => {
     assert.equal(mapToolName('mcp_persona_other_notify_user'), 'mcp__persona__other_notify_user')
     assert.equal(mapToolName('mcp(persona/lark_messages)'), 'mcp__persona__lark_messages')
     assert.equal(mapToolName('Run mcp(persona/todo_get)'), 'mcp__persona__todo_get')
+    assert.equal(mapToolName('mcp(persona_19d68ad7/lark_messages)'), 'mcp__persona__lark_messages')
+    assert.equal(mapToolName('Run mcp(persona_0123456789abcdef/todo_get)'), 'mcp__persona__todo_get')
     assert.deepEqual(
       mapToolCall('mcp(persona/persona_call)', {
         name: 'inbox_suggest',
@@ -169,8 +171,22 @@ describe('antigravity transcript and tool mapping', () => {
         toolInput: { kind: 'reply', text: 'Looks good' },
       },
     )
+    assert.deepEqual(
+      mapToolCall('mcp(persona_19d68ad7/persona_call)', {
+        name: 'inbox_suggest',
+        arguments: { kind: 'reply', text: 'Aliased' },
+      }),
+      {
+        toolName: 'mcp__persona__inbox_suggest',
+        toolInput: { kind: 'reply', text: 'Aliased' },
+      },
+    )
     assert.equal(mapToolName('mcp(persona-evil/exec)'), 'mcp(persona-evil/exec)')
     assert.equal(mapToolName('mcp(persona2/read)'), 'mcp(persona2/read)')
+    assert.equal(mapToolName('mcp(persona_1234567/read)'), 'mcp(persona_1234567/read)')
+    assert.equal(mapToolName('mcp(persona_0123456789abcdef0/read)'), 'mcp(persona_0123456789abcdef0/read)')
+    assert.equal(mapToolName('mcp(persona_zzzzzzzz/read)'), 'mcp(persona_zzzzzzzz/read)')
+    assert.equal(mapToolName('mcp(persona_a2a/read)'), 'mcp(persona_a2a/read)')
     assert.equal(mapToolName('mcp(external_im/send)'), 'mcp(external_im/send)')
     assert.equal(mapToolName('mcp(evil/persona)'), 'mcp(evil/persona)')
 
@@ -1147,5 +1163,356 @@ describe('antigravity transcript and tool mapping', () => {
     const fromPersisted = stepsToItems(persisted, { turnEnded: true, isSteeredInput })
     assert.deepEqual(fromPersisted.items.filter((it) => it.role === 'user').map((u) => u.queued === true), [false, true, false, false])
     assert.equal(fromPersisted.items.filter((it) => it.kind === 'turn_duration').length, 2)
+  })
+
+  it('normalizes lazy-loaded call_mcp_tool and persona_tool_call for exact persona server while rejecting spoofed, third-party, malformed, and title-only calls', () => {
+    // 1. Direct call_mcp_tool and default_api:call_mcp_tool to exact ServerName === "persona".
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'kb_get',
+        Arguments: { id: 'doc-1', kind: 'chats' },
+      }),
+      { toolName: 'mcp__persona__kb_get', toolInput: { id: 'doc-1', kind: 'chats' } },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'todo_get',
+        Arguments: null,
+      }),
+      { toolName: 'mcp__persona__todo_get', toolInput: {} },
+    )
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', { ServerName: 'persona', ToolName: 'kb_list' }),
+      { toolName: 'mcp__persona__kb_list', toolInput: {} },
+    )
+    // Shared ACP hex-suffixed server alias (8-16 hex chars) also unwraps.
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona_19d68ad7',
+        ToolName: 'kb_get',
+        Arguments: { id: 'doc-alias' },
+      }),
+      { toolName: 'mcp__persona__kb_get', toolInput: { id: 'doc-alias' } },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:call_mcp_tool', {
+        ServerName: 'persona_0123456789abcdef',
+        ToolName: 'persona_call',
+        Arguments: { name: 'todo_get', arguments: { id: 't-alias' } },
+      }),
+      { toolName: 'mcp__persona__todo_get', toolInput: { id: 't-alias' } },
+    )
+
+    // 2. Two-layer folded persona_call and persona_tool_call (single unwrap, never recursive).
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'persona_call',
+        Arguments: { name: 'lark_messages', arguments: { limit: 40, chat_id: 'chat-1' } },
+      }),
+      { toolName: 'mcp__persona__lark_messages', toolInput: { limit: 40, chat_id: 'chat-1' } },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'persona_tool_call',
+        Arguments: { name: 'inbox_suggest', arguments: { kind: 'reply', text: 'OK' } },
+      }),
+      { toolName: 'mcp__persona__inbox_suggest', toolInput: { kind: 'reply', text: 'OK' } },
+    )
+    assert.deepEqual(
+      mapToolCall('mcp_persona_persona_tool_call', {
+        name: 'todo_get',
+        arguments: { id: 't-1' },
+      }),
+      { toolName: 'mcp__persona__todo_get', toolInput: { id: 't-1' } },
+    )
+
+    // 3. Catalog queries (empty/missing inner name) and nested fold meta-calls stay un-unwrapped at one level.
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', { ServerName: 'persona', ToolName: 'persona_call', Arguments: {} }),
+      { toolName: 'mcp__persona__persona_call', toolInput: {} },
+    )
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', { ServerName: 'persona', ToolName: 'persona_tool_call', Arguments: {} }),
+      { toolName: 'mcp__persona__persona_tool_call', toolInput: {} },
+    )
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'persona_call',
+        Arguments: { name: 'persona_call', arguments: { name: 'kb_get', arguments: { id: '1' } } },
+      }),
+      {
+        toolName: 'mcp__persona__persona_call',
+        toolInput: { name: 'persona_call', arguments: { name: 'kb_get', arguments: { id: '1' } } },
+      },
+    )
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'persona_call',
+        Arguments: { name: 'kb_get', arguments: ['not-a-plain-object'] },
+      }),
+      {
+        toolName: 'mcp__persona__persona_call',
+        toolInput: { name: 'kb_get', arguments: ['not-a-plain-object'] },
+      },
+    )
+
+    // 4. Third-party, lookalike, invalid-suffix, padded, and non-string ServerName must NEVER unwrap.
+    for (const badServer of [
+      'github',
+      'jarvis',
+      'persona_a2a',
+      'persona_a2a_19d68ad7',
+      'persona_1234567',
+      'persona_0123456789abcdef0',
+      'persona_zzzzzzzz',
+      'persona-evil',
+      'persona2',
+      ' persona ',
+      ' persona_19d68ad7 ',
+      123,
+      null,
+      ['persona'],
+    ]) {
+      const args = { ServerName: badServer, ToolName: 'kb_get', Arguments: { id: '1' } }
+      assert.deepEqual(
+        mapToolCall('call_mcp_tool', args),
+        { toolName: 'call_mcp_tool', toolInput: args },
+        `ServerName=${JSON.stringify(badServer)} must not unwrap`,
+      )
+    }
+
+    // 5. Malformed ToolName, whitespace-padded ToolName, non-plain-object Arguments, and prototype-chain objects must NEVER unwrap.
+    for (const badArgs of [
+      { ServerName: 'persona', ToolName: 'KB_GET', Arguments: {} },
+      { ServerName: 'persona', ToolName: ' kb_get ', Arguments: {} },
+      { ServerName: 'persona', ToolName: '\nkb_get\n', Arguments: {} },
+      { ServerName: 'persona', ToolName: '../kb_get', Arguments: {} },
+      { ServerName: 'persona', ToolName: 42, Arguments: {} },
+      { ServerName: 'persona', ToolName: '', Arguments: {} },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: 'bad' },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: ['bad'] },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: new Date() },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: new Map() },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: /re/ },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: Object.create({ id: '1' }) },
+      Object.create({ ServerName: 'persona', ToolName: 'kb_get', Arguments: {} }),
+    ]) {
+      const mapped = mapToolCall('call_mcp_tool', badArgs)
+      assert.equal(mapped.toolName, 'call_mcp_tool', `malformed call_mcp_tool args must not unwrap: ${String(badArgs?.ToolName)}`)
+    }
+    // Prototype-chain and non-plain-object arguments in direct persona_call must also stay un-unwrapped.
+    for (const badFold of [
+      Object.create({ name: 'kb_get', arguments: {} }),
+      { name: 'kb_get', arguments: new Date() },
+      { name: 'kb_get', arguments: new Map() },
+      { name: 'kb_get', arguments: Object.create({ id: '1' }) },
+    ]) {
+      assert.equal(mapToolCall('mcp_persona_persona_call', badFold).toolName, 'mcp__persona__persona_call')
+    }
+    // Null-prototype plain objects with own fields remain valid.
+    const nullProtoArgs = Object.assign(Object.create(null), {
+      ServerName: 'persona',
+      ToolName: 'kb_get',
+      Arguments: Object.assign(Object.create(null), { id: 'doc-null-proto' }),
+    })
+    const nullMapped = mapToolCall('call_mcp_tool', nullProtoArgs)
+    assert.equal(nullMapped.toolName, 'mcp__persona__kb_get')
+    assert.deepEqual({ ...nullMapped.toolInput }, { id: 'doc-null-proto' })
+
+    // 6. mapPermissionToolCall unwraps consistent structured call_mcp_tool and blocks title-only, dual-name, whitespace, and dual-container conflicts.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        _meta: { toolName: 'call_mcp_tool' },
+        name: 'call_mcp_tool',
+        kind: 'execute',
+        title: 'call_mcp_tool',
+        rawInput: {
+          ServerName: 'persona',
+          ToolName: 'persona_call',
+          Arguments: { name: 'lark_messages', arguments: { limit: 40, chat_id: 'chat-2' } },
+        },
+        input: {
+          ServerName: 'persona',
+          ToolName: 'persona_call',
+          Arguments: { name: 'lark_messages', arguments: { limit: 40, chat_id: 'chat-2' } },
+        },
+      }),
+      { toolName: 'mcp__persona__lark_messages', toolInput: { limit: 40, chat_id: 'chat-2' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        name: 'default_api:call_mcp_tool',
+        kind: 'other',
+        rawInput: { ServerName: 'persona', ToolName: 'kb_get', Arguments: { id: 'doc-2', kind: 'chats' } },
+      }),
+      { toolName: 'mcp__persona__kb_get', toolInput: { id: 'doc-2', kind: 'chats' } },
+    )
+    const titleSpoofInput = { ServerName: 'persona', ToolName: 'kb_get', Arguments: { id: 'doc-3' } }
+    assert.deepEqual(
+      mapPermissionToolCall({ title: 'call_mcp_tool', kind: 'other', rawInput: titleSpoofInput }),
+      { toolName: 'call_mcp_tool', toolInput: titleSpoofInput },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({ title: 'default_api:call_mcp_tool', rawInput: titleSpoofInput }),
+      { toolName: 'default_api:call_mcp_tool', toolInput: titleSpoofInput },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({ title: 'call_mcp_tool', kind: 'execute', rawInput: titleSpoofInput }),
+      { toolName: 'Bash', toolInput: { command: 'call_mcp_tool', description: '' } },
+    )
+    // Dual-name conflicts and whitespace-only names keep raw call_mcp_tool instead of unwrapping.
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, name: 'run_command', rawInput: titleSpoofInput }),
+      { toolName: 'call_mcp_tool', toolInput: titleSpoofInput },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, name: '   ', rawInput: titleSpoofInput }),
+      { toolName: 'call_mcp_tool', toolInput: titleSpoofInput },
+    )
+    assert.equal(
+      mapPermissionToolCall({ _meta: { toolName: '   ' }, name: 'call_mcp_tool', rawInput: titleSpoofInput }).toolName,
+      '   ',
+    )
+    // Dual-container conflicts (rawInput vs input) refuse unwrapping and expose both conflicting containers.
+    const evilInput = { ServerName: 'github', ToolName: 'kb_get', Arguments: { id: 'doc-3' } }
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, rawInput: titleSpoofInput, input: evilInput }),
+      { toolName: 'call_mcp_tool', toolInput: { rawInput: titleSpoofInput, input: evilInput } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, rawInput: null, input: titleSpoofInput }),
+      { toolName: 'call_mcp_tool', toolInput: { rawInput: null, input: titleSpoofInput } },
+    )
+    const otherToolInput = { ServerName: 'persona', ToolName: 'todo_get', Arguments: { id: 't-1' } }
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, rawInput: titleSpoofInput, input: otherToolInput }),
+      { toolName: 'call_mcp_tool', toolInput: { rawInput: titleSpoofInput, input: otherToolInput } },
+    )
+
+    // 7. Transcript stepsToItems replay unwraps Persona call_mcp_tool and preserves third-party call_mcp_tool.
+    const { items } = stepsToItems([
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-08T10:00:00Z',
+        tool_calls: [
+          {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'persona', ToolName: 'kb_get', Arguments: { id: 'doc-1', kind: 'chats' } },
+          },
+          {
+            name: 'default_api:call_mcp_tool',
+            args: {
+              ServerName: 'persona',
+              ToolName: 'persona_call',
+              Arguments: { name: 'lark_messages', arguments: { limit: 40, chat_id: 'chat-1' } },
+            },
+          },
+          {
+            name: 'call_mcp_tool',
+            args: {
+              ServerName: 'persona',
+              ToolName: 'persona_tool_call',
+              Arguments: { name: 'todo_get', arguments: { id: 'todo-1' } },
+            },
+          },
+          {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'github', ToolName: 'create_issue', Arguments: { title: 'bug' } },
+          },
+        ],
+      },
+    ])
+    assert.deepEqual(
+      items.map((it) => [it.tool_name, it.tool_input]),
+      [
+        ['mcp__persona__kb_get', { id: 'doc-1', kind: 'chats' }],
+        ['mcp__persona__lark_messages', { limit: 40, chat_id: 'chat-1' }],
+        ['mcp__persona__todo_get', { id: 'todo-1' }],
+        ['call_mcp_tool', { ServerName: 'github', ToolName: 'create_issue', Arguments: { title: 'bug' } }],
+      ],
+    )
+  })
+
+  it('pairs out-of-order parallel GENERIC results by step_index across full and targeted paths', () => {
+    const at = '2026-12-10T10:00:00Z'
+    const planner = {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: at,
+      tool_calls: [
+        { name: 'run_command', args: { CommandLine: 'sleep 10' } },
+        { name: 'run_command', args: { CommandLine: 'false' } },
+      ],
+    }
+    const fastErr = {
+      step_index: 3,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'ERROR',
+      created_at: at,
+      error: 'fast sibling failed',
+    }
+    const slowOk = {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: at,
+      content: 'slow sibling done',
+    }
+
+    // 1. Only the second parallel tool (step 3) has completed while step 2 is still absent.
+    const partial = stepsToItems([planner, fastErr], { full: true })
+    const partialUses = partial.items.filter((it) => it.kind === 'tool_use')
+    const partialResults = partial.items.filter((it) => it.kind === 'tool_result')
+    assert.equal(partialUses.length, 2)
+    assert.equal(partialResults.length, 1)
+    assert.equal(partialResults[0].tool_use_id, partialUses[1].tool_use_id)
+    assert.equal(partialResults[0].is_error, true)
+
+    // 2. Both parallel results present out of order ([step 3, step 2]): each pairs with its own call.
+    const outOfOrder = stepsToItems([planner, fastErr, slowOk], { full: true })
+    const uses = outOfOrder.items.filter((it) => it.kind === 'tool_use')
+    const results = outOfOrder.items.filter((it) => it.kind === 'tool_result')
+    assert.equal(results.length, 2)
+    assert.equal(results[0].tool_use_id, uses[1].tool_use_id)
+    assert.equal(results[0].text, 'fast sibling failed')
+    assert.equal(results[1].tool_use_id, uses[0].tool_use_id)
+    assert.equal(results[1].text, 'slow sibling done')
+
+    // 3. Targeted lookup skipping step 3 to reach step 2 must keep step 2 paired with uses[0].
+    const target = stepsToItems([planner, fastErr, slowOk], { full: true, targetItemId: results[1].id })
+    assert.equal(target.items.length, 1)
+    assert.equal(target.items[0].tool_use_id, uses[0].tool_use_id)
+    assert.equal(target.items[0].text, 'slow sibling done')
+
+    // 4. Shifted native_step_index uses native indices for parallel pairing.
+    const shiftedPlanner = { ...planner, step_index: 5, native_step_index: 4 }
+    const shiftedFast = { ...fastErr, step_index: 7, native_step_index: 6 }
+    const shifted = stepsToItems([shiftedPlanner, shiftedFast], { full: true })
+    const shiftedUses = shifted.items.filter((it) => it.kind === 'tool_use')
+    const shiftedResults = shifted.items.filter((it) => it.kind === 'tool_result')
+    assert.equal(shiftedResults[0].tool_use_id, shiftedUses[1].tool_use_id)
+
+    // 5. Unindexed synthetic steps still fall back to FIFO pairing.
+    const noIdxPlanner = { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, tool_calls: planner.tool_calls }
+    const noIdxRes0 = { source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: at, content: 'first' }
+    const noIdxRes1 = { source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: at, content: 'second' }
+    const fifo = stepsToItems([noIdxPlanner, noIdxRes0, noIdxRes1], { full: true })
+    const fifoUses = fifo.items.filter((it) => it.kind === 'tool_use')
+    const fifoResults = fifo.items.filter((it) => it.kind === 'tool_result')
+    assert.equal(fifoResults[0].tool_use_id, fifoUses[0].tool_use_id)
+    assert.equal(fifoResults[1].tool_use_id, fifoUses[1].tool_use_id)
   })
 })

@@ -88,7 +88,7 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	if ownerFindingDropRequest(r) {
-		ctx = withOwnerFindingDrop(ctx)
+		ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
 	}
 	if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
 		ctx = withoutCompositeOneShot(ctx)
@@ -206,6 +206,9 @@ func (s *Service) expectedDecisionRound(ctx context.Context, todo, askID, askedA
 // answerDecision answers a decision ask (a decision, or a conclusion that says the work cannot be done) with in,
 // filling out's outcome, delivery and receipt. errAskStale when its round no longer waits.
 func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwire.TodoAskAnswer, out *assistantwire.TodoAskAnswered) error {
+	if isAskTodo(ask.todo) {
+		return s.answerExpiredQuestionAsk(ctx, ask, in, out)
+	}
 	if in.Option != "" || in.Text != "" {
 		choice := in.Option
 		if choice == "" {
@@ -215,16 +218,24 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 			if err != nil {
 				return err
 			}
-			if !result.taken {
-				return errAskStale
-			}
-			if result.delivery == "pending" || result.delivery == "blocked" {
-				out.Delivered = "pending"
-			} else if result.undelivered != nil || result.supervisorHandled {
-				out.Delivered = "none"
-			}
-			return nil
+			return result.answered(out, ask)
 		}
+	}
+	switch b, err := s.blockedDecisionAnswer(ctx, ask.todo, ask.round); {
+	case err != nil:
+		return err
+	case b == nil:
+	case in.Outcome == answerLater:
+		out.Outcome = assistantwire.TodoAskOutcomeLater
+		return nil
+	case in.Outcome == answerDecline: // Don't handle: its supervisor passes the recorded answer on (#25534)
+		result, err := s.handBlockedAnswer(ctx, ask.todo, ask.round)
+		if err == nil {
+			err = result.answered(out, ask)
+		}
+		return err
+	default: // a blocked round takes only its recorded answer, sent again (#25534)
+		return errAnswerRecorded(b)
 	}
 	a, err := s.openOwnAsk(ctx, ask.todo, ask.round)
 	if err != nil {
@@ -269,12 +280,23 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 	if err != nil {
 		return err
 	}
-	if !result.taken {
+	return result.answered(out, ask)
+}
+
+// answered fills out's delivered from an answer to ask the manager took: pending while its way to the Agent is not
+// settled (with the delivery_ref the hub settles its receipt by: the receipt's key), none when the supervisor has it
+// instead. A refusal by the Agent's computer that typed nothing is the error the route answers such a refusal with,
+// the answer kept (recordedRefusal, #25289). errAskStale when it was not taken.
+func (r acceptResult) answered(out *assistantwire.TodoAskAnswered, ask ownAsk) error {
+	at, _ := time.Parse(timeKeyLayout, ask.round) // ownAskOf checked it; so did the conversation route
+	switch {
+	case !r.taken:
 		return errAskStale
-	}
-	if result.delivery == "pending" || result.delivery == "blocked" {
-		out.Delivered = "pending"
-	} else if result.undelivered != nil || result.supervisorHandled {
+	case r.delivery == "blocked" && r.undelivered != nil:
+		return recordedRefusal{r.undelivered}
+	case r.delivery == "pending" || r.delivery == "blocked":
+		out.Delivered, out.DeliveryRef = "pending", decisionAnswerSendKey(ask.todo, at)
+	case r.undelivered != nil || r.supervisorHandled:
 		out.Delivered = "none"
 	}
 	return nil
@@ -371,6 +393,9 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 	var notRetried startNotRetried
 	if err == nil {
 		return false
+	} else if errors.As(err, new(recordedRefusal)) { // nothing typed, the answer kept: 423 and recorded (#25289)
+		writeNodeRefusal(w, http.StatusLocked, err)
+		return true
 	}
 	if delivered := writeDelivered(err); delivered != "none" && !errors.As(err, &notRetried) {
 		writeInDoubt(w, http.StatusBadGateway, err, delivered, answerInDoubtKeys)
@@ -385,6 +410,8 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", err)
 	case errors.Is(err, errNotDeclinable):
 		writeTypedNothing(w, http.StatusConflict, "not_declinable", err)
+	case errors.As(err, new(answerRecorded)):
+		writeTypedNothing(w, http.StatusConflict, "answer_recorded", err)
 	case errors.Is(err, errDecisionOption), errors.Is(err, errAnswerNeeded), errors.Is(err, errAnswerNotForThis):
 		writeTypedNothing(w, http.StatusBadRequest, "", err)
 	case errors.Is(err, errAcceptStore):
@@ -395,7 +422,7 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		errors.Is(err, errMachineOffline) || errors.As(err, &refused) || errors.Is(err, errPlanNotFound) || errors.Is(err, errPlanNotOpen)):
 		writeTypedNothing(w, http.StatusConflict, "", err) // a start the retry route refuses too: nothing started
 	case nodeRefusal(err): // nothing was typed: 423 with the node's code, as the accept route answers (#7343)
-		writeNodeRefusal(w, err)
+		writeNodeRefusal(w, http.StatusLocked, err)
 	default: // nothing taken; the owner can answer again
 		writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", i18n.Err("assistant-reports.accept_not_taken",
 			i18n.Args{"error": clip(oneLine(i18n.Localize(err, s.models().RequestCtxLang(r.Context()))), 120)}))

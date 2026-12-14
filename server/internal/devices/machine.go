@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -53,6 +54,9 @@ type MachineConfig struct {
 	// RemoteBin is the personad path on the remote machine (default ~/.persona/bin/personad).
 	RemoteBin        string   `json:"remote_bin,omitempty"`
 	ClaudeConfigDirs []string `json:"claude_config_dirs,omitempty"`
+	// CodexHomes are the Codex home directories hub.json names for the machine (hub/config.go); the Codex directory
+	// list shows them (codexdirs.go).
+	CodexHomes       []string `json:"codex_homes,omitempty"`
 	Botmux           *bool    `json:"botmux,omitempty"`
 	HerdrAutostart   *bool    `json:"herdr_autostart,omitempty"`
 	HerdrAutoinstall bool     `json:"herdr_autoinstall,omitempty"`
@@ -74,10 +78,11 @@ type MachineConfig struct {
 // connector's stream (kind service), or a stream through a member hub (a derived machine).
 type Machine struct {
 	callCount atomic.Uint64 // calls that worked, for sampling their log lines (calllog.go)
-	// callLogMu guards offlineLogged (when an offline call was last logged) and offlineSkipped (how many since were not).
+	// callLogMu guards offlineLogged, offlineSkipped and refusalLog, which track log times and skipped counts.
 	callLogMu      sync.Mutex
 	offlineLogged  time.Time
 	offlineSkipped int
+	refusalLog     map[string]callRefusal
 	cfg            MachineConfig
 	// named is what the computer is called now: cfg.Name until the hub renames it, which changes nothing else of the
 	// running machine (startMachines); read through name().
@@ -155,6 +160,8 @@ type Machine struct {
 	flaps                      int
 	timings                    tailcatTimings
 	deployRetry                time.Duration // how long a node update waits before asking a busy node again (tests: shorter)
+	deployIdleCheckTimeout     time.Duration // per-probe sessions.list timeout while waiting for idle (deploy_idle.go; tests: shorter)
+	deployIdleLogEvery         time.Duration // how often at most the wait for idle logs a change of what holds it (deploy_idle.go)
 	reconnectGrace             time.Duration // shown as it was this long after its node disconnected (warm.go; tests: shorter)
 	reloadUntil                time.Time     // a resident announced exec; never extends display/reconnect grace
 	storeWait                  time.Duration // how long a node event waits on the store (nodeStoreWait; tests: shorter)
@@ -164,12 +171,21 @@ type Machine struct {
 	stateWriter     *nodeStateWriter
 	stateWriterMu   sync.Mutex // guards stateWriter for state.load, which reads it off the read loop
 	// eventQueueOnce/eventQueue move all non-stream node events off Peer.Serve's read loop onto one
-	// ordered worker goroutine per Machine (machine_event_queue.go, #18578 PR-3).
+	// ordered worker goroutine per Machine (machine_event_queue.go, #18578).
 	eventQueueOnce  sync.Once
 	eventQueue      *machineEventQueue
 	eventQueueMu    sync.Mutex // guards eventQueue for state.load's flush barrier
 	engineMu        sync.Mutex
+	configureMu     sync.Mutex // orders relayed node.configure calls with the hub's part of the handshake
 	personaFilterMu sync.Mutex // orders live node.configure updates with full handoffs
+	// personaFilterCounts is the node's latest sessions.list accounting of the Persona-only filter
+	// (total/shown/hidden). It is a lock-free atomic pointer so the filter GET never waits on the
+	// personaFilterMu RPC ordering lock; it is cleared when a connection ends or a new one starts.
+	personaFilterCounts atomic.Pointer[devicewire.PersonaFilterCounts]
+	// countsMu guards the stale-while-revalidate metadata below (separate from personaFilterMu).
+	countsMu             sync.Mutex
+	countsAt             time.Time // when personaFilterCounts was last populated
+	countRefreshInFlight bool      // one coalesced background sessions.list refresh per machine
 	// eventRetire admits an ordinary event callback or retires its connection; never lets a retired event follow the replacement.
 	eventRetire sync.Mutex
 	link        *mgrLink      // kind link: the link Persona Link keeps open, nil while there is none
@@ -243,7 +259,7 @@ type Machine struct {
 
 func newMachine(d *Devices, cfg MachineConfig) *Machine {
 	m := &Machine{cfg: cfg, d: d, watched: map[string]bool{}, lastSeq: map[string]int{}, kick: make(chan struct{}, 1),
-		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, reconnectGrace: reconnectGrace,
+		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, deployIdleLogEvery: deployIdleLogEvery, reconnectGrace: reconnectGrace,
 		linkUp: make(chan struct{}, 1), first: make(chan struct{}), attWake: make(chan struct{}, 1), storeWait: nodeStoreWait}
 	m.setName(cfg.Name)
 	if dial := d.opts.DialNode; dial != nil {
@@ -294,11 +310,12 @@ func (m *Machine) snapshot() proto.Machine {
 	linkSwitch := d.linkSwitchView(m, info, online, deploying)
 	// The build its platform resolves to (packages.go: the hub's own, or the newest release this manager drives), and
 	// why none can be sent; before m.mu, as they read the hub's handover.
-	version, noPackage := d.hubVersion(), error(nil)
+	version, pinned, noPackage := d.hubVersion(), false, error(nil)
 	// A local stdio process uses the manager's binary. Its resident relay,
 	// when present, can run a separate build and needs package lookup.
 	if m.cfg.Kind != "local" || info.NodeUpdate && nodeHas(info, nodeproto.NodeUpdate) {
-		version, noPackage = d.nodeTarget(info), d.packageBlocked(info)
+		version, pinned = d.nodeTargetInfo(info)
+		noPackage = d.packageBlocked(info)
 	}
 	clipboardOn := d.clipboardOn(m.cfg.ID)
 	fileTransferOn := d.fileTransferOn(m.cfg.ID)
@@ -361,8 +378,10 @@ func (m *Machine) snapshot() proto.Machine {
 		Hostname: m.info.Hostname, OS: m.info.OS, Arch: m.info.Arch, Home: m.info.Home,
 		HerdrVersion: m.info.HerdrVersion, ClaudeVersion: m.info.ClaudeVersion, LastSeen: m.lastSeen,
 		NodeVersion: m.info.Version, NodeMismatch: m.online && nodeMismatch(version, m.info),
+		NodePinned:   m.online && pinned,
 		NodeProtocol: m.info.Protocol, NodeIncompatible: incompatible,
-		Deploying: m.deploying, DeployError: deployErr,
+		SessionClear: proto.SessionClearSupportOf(m.online && m.peer != nil && incompatible == "" && nodeHas(m.info, nodeproto.SessionClear)),
+		Deploying:    m.deploying, DeployError: deployErr,
 		DeploySource: source, CanDeploy: &canDeploy, DeployReason: deployReason, DeployNoPackage: onlyPackage, DeployPhase: m.deployPhase,
 		UpdateManagedBy: updateManagedBy,
 		Transport:       m.via, TailcatPath: m.path, Tailcat: m.cfg.TailcatAddr != "",
@@ -404,7 +423,7 @@ func (m *Machine) reconnect() {
 	p := m.peer
 	m.mu.Unlock()
 	if p != nil {
-		p.Close(errors.New("reconnect requested"))
+		p.Close(errReconnect)
 	}
 	select {
 	case m.kick <- struct{}{}:
@@ -420,6 +439,9 @@ func (m *Machine) command(ctx context.Context) *exec.Cmd {
 		return m.nodeCmd(ctx)
 	}
 	if m.cfg.Kind == "local" {
+		if bin := m.d.opts.LocalNodeExecutable; bin != "" {
+			return exec.CommandContext(ctx, bin, "node", "--stdio")
+		}
 		self, _ := os.Executable()
 		return exec.CommandContext(ctx, m.localNode(ctx, self, nil), "node", "--stdio")
 	}
@@ -441,15 +463,16 @@ func (m *Machine) command(ctx context.Context) *exec.Cmd {
 		"--", host, bin+" node --stdio")
 }
 
-// localNode is the program the node of the hub's computer runs as (docs/server/server.md "Programs"): persona-node
-// beside self when it is self's build, else personad beside self when it is self's build (so the node and what it
-// writes into hooks stay off the manager's program), else self. update.SplitEnv 0 keeps self. version is
-// update.BuildOf when nil.
+// localNode prefers a matching persona-node beside self, then the host package published by the Hub, then a matching
+// personad beside self, else self. update.SplitEnv 0 keeps self. version is update.BuildOf when nil.
 func (m *Machine) localNode(ctx context.Context, self string, version func(context.Context, string) (string, error)) string {
 	if update.SplitOff() {
 		return self
 	}
 	p, note := update.SplitBeside(ctx, self, nodeproto.ProgramPersonaNode, version)
+	if p == "" {
+		p = m.localNodePackage(ctx, self, version)
+	}
 	name := strings.TrimSuffix(filepath.Base(self), filepath.Ext(self))
 	if p == "" && name != nodeproto.ProgramPersonad && name != compat.DaemonBinary {
 		var also string
@@ -473,6 +496,26 @@ func (m *Machine) localNode(ctx context.Context, self string, version func(conte
 		m.d.logf("[%s] %s: the node runs as %s", m.cfg.ID, note, filepath.Base(p))
 	}
 	return p
+}
+
+func (m *Machine) localNodePackage(ctx context.Context, self string, version func(context.Context, string) (string, error)) string {
+	name := nodeBinaryName(nodeproto.ProgramPersonaNode, runtime.GOOS+"-"+runtime.GOARCH)
+	pkg := update.PackagePath(nodeBinaryDir(), name)
+	if pkg == "" || checkPackagePlatform(pkg, runtime.GOOS, runtime.GOARCH, nodeproto.ProgramPersonaNode) != nil ||
+		checkPackageEdition(pkg, m.d.edition()) != nil {
+		return ""
+	}
+	if version == nil {
+		version = update.BuildOf
+	}
+	build, err := version(ctx, pkg)
+	if err != nil || build == "" {
+		return ""
+	}
+	if own, err := version(ctx, self); err != nil || own != build {
+		return ""
+	}
+	return pkg
 }
 
 // nodePipe is one way to a node: what it says, where to write, and why it failed (ssh's last stderr line). It is an
@@ -640,12 +683,9 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		// An older node ignores host and would start in its engine instead (#2576): refused, nothing started.
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_engine_hosts")}
 	}
-	if c := compatOf(info); c.Incompatible != "" && !usableWhileIncompatible(method) {
-		key := "hub-machine.node_protocol_old"
-		if c.Incompatible == incompatibleNodeNew {
-			key = "hub-machine.node_protocol_new"
-		}
-		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), key)}
+	incompatible := compatOf(info).Incompatible
+	if method != nodeproto.MethodSessionClear && incompatible != "" && !usableWhileIncompatible(method) {
+		return nodeProtocolError(ctx, incompatible)
 	}
 	if method == "sessions.history" && p != nil && ready != nil {
 		// A warm snapshot is already visible while the node is still receiving its policy.
@@ -826,9 +866,6 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		// An older node answers "unknown method", or would take it as another session call (the batch switch, #6008).
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_launcher_switch_now")}
 	}
-	if method == nodeproto.MethodSessionClear && !nodeHas(info, nodeproto.SessionClear) {
-		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated")}
-	}
 	if method == proto.MethodModelHTTP && !nodeHas(info, nodeproto.ModelHTTP) {
 		// An older node would answer "unknown method": an API connection that sends through it says to update it.
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_model_http")}
@@ -886,7 +923,18 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	if method == devicewire.ProjectionMethod && !slices.Contains(info.Capabilities, devicewire.ProjectionCapability) {
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "sharing.node_outdated")}
 	}
-	if method == "node.configure" {
+	if method == nodeproto.MethodSessionClear {
+		if incompatible == incompatibleNodeNew {
+			return nodeProtocolError(ctx, incompatible)
+		}
+		if incompatible == incompatibleNodeOld || !nodeHas(info, nodeproto.SessionClear) {
+			data, _ := json.Marshal(map[string]string{"reason": nodeproto.SessionClear, "machine_name": m.name()})
+			return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated"), Data: data}
+		}
+	}
+	if method == nodeproto.MethodConfigure {
+		m.configureMu.Lock()
+		defer m.configureMu.Unlock()
 		params = m.withClaudeDirs(ctx, params)
 	}
 	if snapshot != nil {
@@ -1269,6 +1317,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	case proto.EventModeRestart: // what became of a queued restart into a mode (mode_changes.go)
 		m.onModeRestart(params)
 		return // the manager's alone
+	case proto.EventModeObserved: // a runtime observed a mode different from the request (mode_changes.go)
+		m.onModeObserved(params)
+		return // the manager's alone
 	case "claude.dirs":
 		m.rememberClaudeDirs(params)
 	case proto.EventEnginesChanged: // what the node found of its engines changed since node.info (node/orcaengine.go)
@@ -1367,7 +1418,12 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		return answer, nil
 	case "usage.features": // what this manager keeps of the usage a node meters (usage_projects.go)
 		// temp_dirs: a temporary folder by its path, resolved like any directory (#16827), not only as :temp.
-		return map[string]any{"dirs": true, "temp_dirs": true}, nil
+		features := map[string]any{"dirs": true, "temp_dirs": true}
+		// The memory-only fallback keeps no membership data.
+		if _, ok := m.d.usageStore().(usageBatchStore); ok && m.d.opts.UsageOwners != nil {
+			features["sessions"] = true
+		}
+		return features, nil
 	case "usage.resplit.status": // the last week split by directory once (usage_resplit.go)
 		return m.d.usageResplitStatus(ctx, m.cfg.ID, params, time.Now())
 	case "usage.resplit":
@@ -1451,7 +1507,7 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 // others wrote into the computer's Agent sessions (assistantwire.MethodOwnerLines, #22405). A node sends it only to a
 // manager that asked for it; should one come all the same, it stops here.
 func managerOnly(method string) bool {
-	return method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait
+	return method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim
 }
 
 // machinePending: a question, plan or permission from this machine is waiting on the phone.

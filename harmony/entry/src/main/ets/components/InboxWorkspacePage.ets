@@ -1,3 +1,7 @@
+import { secondaryAction, secondaryActionKey, secondaryActions, secondaryPlacementLayout } from '../core/SecondaryPlacements';
+import type { SecondaryAction } from '../core/SecondaryPlacements';
+import type { NativePlacementActions, UIPlacementFormFactor } from '../core/UIPlacementProjection';
+import { SecondaryMore } from './SecondaryPlacementActions';
 import { IconActions } from '../design/IconActions';
 import { Symbols } from '../design/Symbols';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
@@ -19,7 +23,28 @@ import { fileIo, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { ComposeListItemV2, ContentItemV2, LengthMetrics } from '@kit.ArkUI';
 import { ClientModel, ClientViewLease } from '../models/ClientModel';
-import { InboxAttachmentDraft, InboxMailComposeSnapshot, InboxMailMessage, InboxMessage, InboxWorkspace, InboxListSection, InboxQuickFilter, inboxTier, inboxTierLabel, inboxLineKey, inboxRowSourceLabel } from '../models/InboxWorkspace';
+import {
+  InboxAttachmentDraft,
+  inboxDisplaySourceLabel,
+  InboxListSection,
+  InboxMailComposeSnapshot,
+  InboxMailMessage,
+  InboxMessage,
+  InboxQuickFilter,
+  inboxLineKey,
+  inboxRowSourceLabel,
+  inboxSourceLabelFilter,
+  inboxTier,
+  inboxTierLabel,
+  InboxWorkspace
+} from '../models/InboxWorkspace';
+import {
+  formatClockTimeIfMeaningful,
+  formatWhen,
+  formatWhenDate,
+  isMeaningfulTime,
+  parseTimeMs
+} from '../core/TimeRule';
 import { ResourceRow, Wire } from '../models/Wire';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { MarkdownText } from './MarkdownText';
@@ -33,7 +58,7 @@ import { Haptics } from '../platform/Haptics';
 import { workspaceGridColumns, workspaceGridGutter, workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 import { isHubPageHidden } from '../core/HubModules';
 import { InboxKBChatLink, parseInboxKBChat } from '../core/KBChatInbox';
-import type { InboxBulkActionKind, InboxDocChange, InboxDueKind, InboxItemTarget } from '../core/InboxActions';
+import type { InboxBulkActionKind, InboxBulkReply, InboxDocChange, InboxDueKind, InboxItemTarget } from '../core/InboxActions';
 import { canMergeCount, normalizeInboxBulkTier } from '../core/InboxActions';
 import type { InboxFolderTreeNode } from '../core/InboxFolders';
 import {
@@ -79,6 +104,8 @@ import {
 } from '../core/InboxHistoryTab';
 import { PersonaEmptyState } from './PersonaEmptyState';
 import { PersonaSkeleton } from './PersonaSkeleton';
+import { PersonaSheetHeader } from '../design/NormalizedPrimitives';
+import type { ExternalEntityDisplayInfo, InboxFallbackBanner, InboxSuggestionOutcome } from '../core/InboxSuggestionErrors';
 
 const MAX_IMAGE_PIXELS: number = 40000000;
 const MAX_IMAGE_EDGE: number = 8192;
@@ -298,6 +325,8 @@ class BoundInboxSection {
 @ComponentV2
 export struct InboxWorkspacePage {
   @Require @Param model: ClientModel;
+  @Param placementFormFactor: UIPlacementFormFactor = 'compact';
+  @Local private revealedListControls: string[] = [];
   @Param row: ResourceRow | undefined = undefined;
   @Param list: boolean = true;
   @Param phoneList: boolean = false;
@@ -331,6 +360,7 @@ export struct InboxWorkspacePage {
   @Local private shiftHeld: boolean = false;
   @Local private focusedRowIndex: number = -1;
   private searchInputFocused: boolean = false;
+  private suggestionInputFocused: boolean = false;
   @Local workspace: InboxWorkspace = new InboxWorkspace();
   @Local grouping: InboxGroupingPreference = inboxGrouping;
   @Local itemRowBindings: BoundRow<ResourceRow>[] = [];
@@ -364,6 +394,8 @@ export struct InboxWorkspacePage {
   @Local folderEnabledDraft: boolean = false;
   @Local folderRulesDraft: string = '';
   @Local folderSettingsDirty: boolean = false;
+  @Local suggestionInstructOpen: boolean = false;
+  @Local suggestionInstructText: string = '';
   @Local activeSheet: string = '';
   @Local handoffText: string = '';
   @Local pickerBusy: boolean = false;
@@ -400,8 +432,16 @@ export struct InboxWorkspacePage {
     else this.environment.leaveTextInput();
   }
 
+  private setSuggestionInputFocused(focused: boolean): void {
+    if (this.suggestionInputFocused === focused) return;
+    this.suggestionInputFocused = focused;
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
+
   aboutToDisappear(): void {
     this.setInboxSearchFocused(false);
+    this.setSuggestionInputFocused(false);
     this.shiftHeld = false;
     this.active = false; this.connectorThreadOpen = false; this.stopEvents?.(); this.stopEvents = undefined; this.workspace.close();
   }
@@ -674,10 +714,16 @@ export struct InboxWorkspacePage {
   private sourceIndex(): number { return Math.max(0, this.workspace.sourceOptions.indexOf(this.workspace.sourceFilter)); }
   private accountIndex(): number { return Math.max(0, this.workspace.accountOptions.indexOf(this.workspace.accountFilter)); }
   private mailAccountIndex(): number { return Math.max(0, this.workspace.mailAccounts.findIndex((item: Record<string, Object>) => Wire.text(item, 'id') === this.workspace.mailComposeAccount)); }
-  private sourceLabel(value: string): string { return tr(this.workspace.sourceName(value)); }
+  private sourceLabel(value: string): string {
+    const custom = inboxSourceLabelFilter(value);
+    if (custom) return this.workspace.labelDisplayName(custom) || tr('inbox_source_label_default');
+    return tr(this.workspace.sourceName(value));
+  }
   private doneLabel(row: ResourceRow): string { return this.workspace.isHandled(row) ? tr('done') : tr('inbox_open'); }
   private rowSource(row: ResourceRow): string {
     const data = row.data();
+    const customLabel = inboxDisplaySourceLabel(data);
+    if (customLabel) return customLabel;
     return inboxRowSourceLabel(data, this.sourceLabel(Wire.text(data, 'source')));
   }
   private openListHandoff(row: ResourceRow): void {
@@ -916,6 +962,65 @@ export struct InboxWorkspacePage {
     finally { this.mediaBusy = false; }
   }
 
+  @Computed get inboxListPlacement(): NativePlacementActions {
+    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'inboxList');
+  }
+
+  @Computed get inboxDetailPlacement(): NativePlacementActions {
+    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'inboxDetail');
+  }
+
+  @Monitor('inboxListPlacement')
+  inboxListPlacementChanged(): void {
+    if (this.list && this.inboxListPlacement.visibility.get('core/inbox.search') === 'hidden' && this.workspace.search) {
+      this.setInboxSearchFocused(false);
+      this.workspace.setSearch('');
+    }
+  }
+
+  private inboxListControlShown(id: string): boolean {
+    const position = this.inboxListPlacement.visibility.get(id);
+    return position === 'pinned' || position === 'more' && this.revealedListControls.includes(id);
+  }
+
+  private foldersAvailable(): boolean {
+    return this.workspace.foldersSupported || this.workspace.knownFolderPaths().length > 0;
+  }
+
+  @Computed get moreInboxListControls(): SecondaryAction[] {
+    const items: SecondaryAction[] = [];
+    if (this.activeTab === 'inbox') {
+      items.push(secondaryAction('core/inbox.history', tr('inbox_tab_history')));
+      items.push(secondaryAction('core/inbox.filters', tr('agent_filter_button'), true, '',
+        this.inboxListControlShown('core/inbox.filters')));
+      items.push(secondaryAction('core/inbox.search', tr('search'), true, '', this.inboxListControlShown('core/inbox.search')));
+      if (this.foldersAvailable()) items.push(secondaryAction('core/inbox.folders', tr('inbox_folder_settings_title'),
+        true, '', this.inboxListControlShown('core/inbox.folders')));
+      items.push(secondaryAction('core/inbox.source-scopes', tr('source'), true, '',
+        this.inboxListControlShown('core/inbox.source-scopes')));
+      items.push(secondaryAction('core/inbox.selection-actions', tr(this.workspace.selecting ? 'done' : 'batch_select_toggle')));
+    }
+    return secondaryActions(this.inboxListPlacement, 'more', items);
+  }
+
+  private toggleSelection(): void {
+    Haptics.selection();
+    this.workspace.toggleSelecting();
+    if (!this.workspace.selecting) this.batchAnchorId = '';
+  }
+
+  private runInboxListControl(item: SecondaryAction): void {
+    if (!this.moreInboxListControls.some((current: SecondaryAction) => current.id === item.id)) return;
+    if (item.id === 'core/inbox.history') this.selectWorkspaceTab('history');
+    else if (item.id === 'core/inbox.selection-actions') this.toggleSelection();
+    else {
+      const wasRevealed = this.revealedListControls.includes(item.id);
+      this.revealedListControls = wasRevealed ? this.revealedListControls.filter((id: string) => id !== item.id) :
+        this.revealedListControls.concat([item.id]);
+      if (wasRevealed && item.id === 'core/inbox.search') this.workspace.setSearch('');
+    }
+  }
+
   @Builder inboxSearch(weighted: boolean) {
     Search({ value: this.workspace.search, placeholder: tr('phone_inbox_search') })
       .textFont({ size: Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact()) })
@@ -936,24 +1041,25 @@ export struct InboxWorkspacePage {
   }
   @Builder inboxFilters() {
     Menu() {
-      MenuItemGroup({ header: tr('source') }) {
+      if (this.inboxListPlacement.visibility.get('core/inbox.source-scopes') !== 'hidden') MenuItemGroup({ header: tr('source') }) {
         ForEach(this.workspace.sourceOptions, (value: string) => {
           MenuItem({ content: this.sourceLabel(value) }).selected(this.workspace.sourceFilter === value).selectIcon(true)
-            .onClick(() => this.workspace.sourceFilter = value)
-        }, (value: string) => value)
+            .onClick(() => this.applySourceFilter(value))
+        }, (value: string) => value + ':' + this.sourceLabel(value) + ':' + String(this.workspace.sourceFilter === value))
       }
-      MenuItemGroup({ header: tr('account') }) {
+      if (this.inboxListPlacement.visibility.get('core/inbox.source-scopes') !== 'hidden') MenuItemGroup({ header: tr('account') }) {
         ForEach(this.workspace.accountOptions, (value: string) => {
           MenuItem({ content: value === 'all' ? tr('all') : this.workspace.accountName(value) }).selected(this.workspace.accountFilter === value).selectIcon(true)
             .onClick(() => this.workspace.accountFilter = value)
-        }, (value: string) => value)
+        }, (value: string) => value + ':' + (value === 'all' ? tr('all') : this.workspace.accountName(value)) +
+          ':' + String(this.workspace.accountFilter === value))
       }
-      MenuItem({ content: tr('inbox_select') })
+      if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') !== 'hidden') MenuItem({ content: tr('inbox_select') })
         .selected(this.workspace.selecting)
         .selectIcon(true)
         .onClick(() => { Haptics.tap(); this.workspace.toggleSelecting(); })
         .id('inbox.menu.select')
-      MenuItem({ content: tr('inbox_bulk_clear_tier') })
+      if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') !== 'hidden') MenuItem({ content: tr('inbox_bulk_clear_tier') })
         .enabled(this.canClearTierInView() && !this.workspace.actionBusy)
         .onClick(() => { void this.clearTierInView(); })
         .id('inbox.menu.clear_tier')
@@ -963,7 +1069,7 @@ export struct InboxWorkspacePage {
       MenuItem({ content: tr('inbox_mutes_title') })
         .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'mutes'; this.rulesSeedItem = null; this.rulesOpen = true; })
         .id('inbox.menu.mutes')
-      MenuItem({ content: tr('inbox_folder_settings_title') })
+      if (this.inboxListPlacement.visibility.get('core/inbox.folders') !== 'hidden') MenuItem({ content: tr('inbox_folder_settings_title') })
         .onClick(() => { this.openFolderSettings(); })
         .id('inbox.menu.folder_settings')
       if (!this.toolbarActions) {
@@ -1289,15 +1395,32 @@ export struct InboxWorkspacePage {
     return this.resolvedClearTier() !== null;
   }
 
+  private applySourceFilter(nextSource: string, nextAccount: string = this.workspace.accountFilter, forceReset: boolean = false): void {
+    this.workspace.setSourceFilter(nextSource, forceReset);
+    this.workspace.accountFilter = nextAccount;
+    if (this.workspace.statusFilter === 'done' && this.workspace.haveDoneDays &&
+      !this.workspace.doneItems.length && !this.workspace.historyEnded) {
+      void this.workspace.loadOlderDone();
+    }
+  }
+
   private async clearTierInView(): Promise<void> {
     const tier = this.resolvedClearTier();
     if (tier === null) return;
-    const res = await this.workspace.bulkAction('done', undefined, undefined, {
-      sources: 'all',
-      source: this.workspace.sourceFilter !== 'all' ? this.workspace.sourceFilter : undefined,
-      account: this.workspace.accountFilter !== 'all' ? this.workspace.accountFilter : undefined,
-      tier
-    }, this.workspace.listAsOf || new Date().toISOString());
+    const selectedLabel = inboxSourceLabelFilter(this.workspace.sourceFilter);
+    let res: InboxBulkReply | null = null;
+    if (selectedLabel) {
+      const targets = this.workspace.clearableTargetsForTier(tier);
+      if (!targets.length) return;
+      res = await this.workspace.bulkAction('done', targets);
+    } else {
+      res = await this.workspace.bulkAction('done', undefined, undefined, {
+        sources: 'all',
+        source: this.workspace.sourceFilter !== 'all' ? this.workspace.sourceFilter : undefined,
+        account: this.workspace.accountFilter !== 'all' ? this.workspace.accountFilter : undefined,
+        tier
+      }, this.workspace.listAsOf || new Date().toISOString());
+    }
     if (res) {
       Haptics.success();
       const undoIds = res.undoIds.length ? res.undoIds.slice() : res.ids.slice();
@@ -1317,7 +1440,7 @@ export struct InboxWorkspacePage {
         MenuItem({ content: tr('inbox_ai_draft_reply') })
           .onClick(() => { this.openDraftReplyFor(row); })
           .id('inbox.ctx.draft')
-        MenuItem({ content: tr('inbox_add_to_todos') })
+        if (this.inboxDetailPlacement.visibility.get('core/inbox.create-todo') !== 'hidden') MenuItem({ content: tr('inbox_add_to_todos') })
           .onClick(() => { this.openTodoDueFor([this.workspace.itemTargetFor(row)]); })
           .id('inbox.ctx.todo')
         MenuItem({ content: tr('inbox_same_matter') })
@@ -1335,7 +1458,7 @@ export struct InboxWorkspacePage {
         MenuItem({ content: tr(this.workspace.isHandled(row) ? 'inbox_bulk_reopen' : 'inbox_bulk_done') })
           .onClick(() => { void this.runDoneBatchForRow(row); })
           .id('inbox.ctx.done')
-        MenuItem({ content: tr('batch_select_row') })
+        if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') !== 'hidden') MenuItem({ content: tr('batch_select_row') })
           .onClick(() => {
             Haptics.tap();
             if (!this.workspace.selecting) this.workspace.toggleSelecting();
@@ -1348,7 +1471,7 @@ export struct InboxWorkspacePage {
 
   @Builder sourceFilterControl() {
     Select(this.optionList(this.workspace.sourceOptions.map((value: string) => this.sourceLabel(value)))).attributeModifier(SelectStyles.inline)
-      .selected(this.sourceIndex()).value(this.sourceLabel(this.workspace.sourceFilter)).onSelect((index: number) => this.workspace.sourceFilter = this.workspace.sourceOptions[index])
+      .selected(this.sourceIndex()).value(this.sourceLabel(this.workspace.sourceFilter)).onSelect((index: number) => this.applySourceFilter(this.workspace.sourceOptions[index]))
       .constraintSize({ minHeight: Tokens.touch }).width('100%')
   }
   @Builder accountFilterControl() {
@@ -1453,7 +1576,8 @@ export struct InboxWorkspacePage {
             .constraintSize({minWidth:PhoneStyle.sidebarMetric(44,this.environment.fontScale)}).padding(0).backgroundColor(Color.Transparent)
             .accessibilityText([tr(inboxTierLabel(choice.key)),choice.count ? String(choice.count) : ''].filter((v:string) => !!v).join(' · '))
             .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
-        },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count))
+        },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count) + '/' +
+          String(this.workspace.statusFilter === choice.key) + '/' + tr(inboxTierLabel(choice.key)))
       }.padding({left:4,right:0})
         .onAreaChange((_old: Area, area: Area) => {
           const w = Number(area.width);
@@ -1499,8 +1623,12 @@ export struct InboxWorkspacePage {
         Haptics.selection();
         const clear=this.chipSelected(value,account);
         Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => {
+          const prevSource = this.workspace.sourceFilter;
           this.workspace.sourceFilter=account || clear ? 'all' : value; this.workspace.accountFilter=account && !clear ? value : 'all';
           if (value==='all') this.workspace.kindFilter='';
+          if (this.workspace.sourceFilter !== prevSource) {
+            this.applySourceFilter(this.workspace.sourceFilter, this.workspace.accountFilter, true);
+          }
         });
       })
       .id('inbox.'+(account ? 'account.' : 'source.')+value)
@@ -1514,6 +1642,9 @@ export struct InboxWorkspacePage {
         ForEach(this.workspace.channelOptions,(value:string) => {
           this.sourceChip(value,false)
         },(value:string) => value)
+        ForEach(this.workspace.labelFilterOptions, (value: string) => {
+          this.sourceChip(value, false)
+        }, (value: string) => value)
         ForEach(this.workspace.sourceAccounts,(value:string) => {
           this.sourceChip(value,true)
         },(value:string) => value)
@@ -1531,12 +1662,24 @@ export struct InboxWorkspacePage {
     }
   }
 
-  private rowTime(row:ResourceRow):string {
-    const d=row.data();
-    const stamp=Date.parse(row.kind==='session' ? Wire.text(d,'inbox_asked_at') : Wire.text(d,'at') || Wire.text(d,'updated_at') || Wire.text(d,'created_at'));
-    if (!Number.isFinite(stamp)) return '';
-    const date=new Date(stamp);
-    return String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0');
+  private inboxLocale(): string {
+    return this.model.language === 'default' ? i18n.System.getSystemLanguage() : this.model.language;
+  }
+
+  private rowTime(row: ResourceRow): string {
+    const d = row.data();
+    const raw = row.kind === 'session'
+      ? Wire.text(d, 'inbox_asked_at')
+      : Wire.text(d, 'at') || Wire.text(d, 'updated_at') || Wire.text(d, 'created_at');
+    return formatWhen(raw, Date.now(), this.inboxLocale());
+  }
+
+  private chainStepTime(entry: Record<string, Object>): string {
+    const raw = Wire.text(entry, 'at');
+    if (!raw) return '';
+    const ms = parseTimeMs(raw);
+    if (!Number.isFinite(ms)) return raw;
+    return isMeaningfulTime(ms) ? formatClockTimeIfMeaningful(ms) : '';
   }
   private rowPreview(row:ResourceRow):string {
     const data=row.data();
@@ -1595,12 +1738,10 @@ export struct InboxWorkspacePage {
     const group=section.sourceGroup;
     if (group==='agents') return tr('phone_inbox_waiting_agents');
     if (group.startsWith('time:d:')) {
-      const date = new Date(group.slice(7) + 'T12:00:00');
-      const locale = this.model.language === 'default' ? i18n.System.getSystemLanguage() : this.model.language;
-      return date.toLocaleDateString(locale, {weekday:'short',month:'short',day:'numeric'});
+      return formatWhenDate(group.slice(7) + 'T12:00:00', undefined, this.inboxLocale());
     }
     if (group === 'time:today') return tr('machine_today');
-    if (group === 'time:yesterday') return tr('kb_yesterday');
+    if (group === 'time:yesterday') return formatWhenDate(Date.now() - 86_400_000, undefined, this.inboxLocale());
     if (group === 'time:week') return tr('phone_inbox_week_ago');
     if (group === 'time:month') return tr('phone_inbox_month_ago');
     if (group.startsWith('mail:')) return this.workspace.filterAccountName(group.slice(5)) || tr('mail');
@@ -1655,9 +1796,21 @@ export struct InboxWorkspacePage {
       .responseRegion(this.isSectionTappable(section) ? ButtonStyles.barTouchRegion(36) : {x:0,y:0,width:'100%',height:'100%'})
       .accessibilityGroup(true).onClick(() => this.toggleSection(section)).id('inbox.section.'+section.key)
   }
+  private pinnedInboxFilters(): SecondaryAction[] {
+    const items: SecondaryAction[] = [];
+    if (this.inboxListControlShown('core/inbox.source-scopes')) items.push(secondaryAction('core/inbox.source-scopes', tr('source')));
+    if (this.foldersAvailable() && this.inboxListControlShown('core/inbox.folders')) {
+      items.push(secondaryAction('core/inbox.folders', tr('inbox_folder_settings_title')));
+    }
+    // A revealed filter uses the same native bar it occupies when pinned.
+    const ordered = secondaryActions(this.inboxListPlacement, 'pinned', items);
+    return ordered.concat(secondaryActions(this.inboxListPlacement, 'more', items));
+  }
+
   @Builder inboxViewSwitch() {
     Row() {
-      ForEach(['inbox', 'history'] as InboxWorkspaceTab[], (tab: InboxWorkspaceTab) => {
+      ForEach(this.inboxListPlacement.visibility.get('core/inbox.history') === 'pinned' ?
+        ['inbox', 'history'] as InboxWorkspaceTab[] : ['inbox'] as InboxWorkspaceTab[], (tab: InboxWorkspaceTab) => {
         Button({ type: ButtonType.Capsule }) {
           Text(tr(tab === 'inbox' ? 'inbox_tab_inbox' : 'inbox_tab_history'))
             .fontSize(Tokens.typeSize('caption', this.listCompact()))
@@ -1678,7 +1831,8 @@ export struct InboxWorkspacePage {
         .accessibilitySelected(this.activeTab === tab)
         .onClick(() => { this.selectWorkspaceTab(tab); })
         .id('inbox.tab.' + tab)
-      }, (tab: InboxWorkspaceTab) => tab)
+      }, (tab: InboxWorkspaceTab) => tab + ':' + String(this.activeTab === tab) + ':' +
+        tr(tab === 'inbox' ? 'inbox_tab_inbox' : 'inbox_tab_history'))
     }
     .constraintSize({ minHeight: 31 })
     .padding(2)
@@ -1691,17 +1845,21 @@ export struct InboxWorkspacePage {
   @Builder inboxList() {
     Stack({ alignContent: Alignment.Bottom }) {
     Column({ space: Tokens.gap }) {
-      Row({ space: Tokens.spaceS }) {
-        this.inboxViewSwitch()
+      if (this.activeTab === 'history' || this.inboxListPlacement.visibility.get('core/inbox.history') === 'pinned' ||
+        this.moreInboxListControls.length > 0) {
+        Row({ space: Tokens.spaceS }) {
+          if (this.activeTab === 'history' || this.inboxListPlacement.visibility.get('core/inbox.history') === 'pinned') this.inboxViewSwitch()
+          SecondaryMore({ items: this.moreInboxListControls, run: (item: SecondaryAction) => this.runInboxListControl(item) })
+        }
+        .width('100%')
+        .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding(), top: Tokens.spaceSm, bottom: 0 })
+        .justifyContent(FlexAlign.Start)
       }
-      .width('100%')
-      .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding(), top: Tokens.spaceSm, bottom: 0 })
-      .justifyContent(FlexAlign.Start)
 
       if (shouldShowInboxSearchAndActions(this.activeTab)) {
       Row({ space: Tokens.spaceXs }) {
-        Column() { this.choiceBar() }.layoutWeight(1)
-        Button({ type: ButtonType.Capsule }) {
+        Column() { if (this.inboxListControlShown('core/inbox.filters')) this.choiceBar() }.layoutWeight(1)
+        if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') === 'pinned') Button({ type: ButtonType.Capsule }) {
           Text(tr(this.workspace.selecting ? 'done' : 'batch_select_toggle'))
             .fontSize(Tokens.typeSize('caption', this.listCompact()))
             .minFontScale(Tokens.typeMinScale('caption'))
@@ -1714,19 +1872,15 @@ export struct InboxWorkspacePage {
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .backgroundColor(this.workspace.selecting ? Colors.action : Colors.control)
         .accessibilityText(tr('batch_select_toggle'))
-        .onClick(() => {
-          Haptics.selection();
-          this.workspace.toggleSelecting();
-          if (!this.workspace.selecting) this.batchAnchorId = '';
-        })
+        .onClick(() => this.toggleSelection())
         .id('inbox.toolbar.select')
-        if (!['done','working'].includes(this.workspace.statusFilter)) this.groupingButton()
-        if (!this.toolbarActions) this.inboxActions()
+        if (this.inboxListControlShown('core/inbox.filters') && !['done','working'].includes(this.workspace.statusFilter)) this.groupingButton()
+        if (this.inboxListControlShown('core/inbox.filters') && !this.toolbarActions) this.inboxActions()
       }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:8}).alignItems(VerticalAlign.Center)
-      Column() { this.sourceBar() }.width('100%').margin({top:5})
-      if (this.workspace.foldersSupported || this.workspace.knownFolderPaths().length > 0) {
-        this.folderTreeBar()
-      }
+      ForEach(this.pinnedInboxFilters(), (item: SecondaryAction) => {
+        if (item.id === 'core/inbox.folders') this.folderTreeBar()
+        else Column() { this.sourceBar() }.width('100%').margin({top:5})
+      }, (item: SecondaryAction) => secondaryActionKey(item))
       if (this.workspace.triageStatus) {
         InboxTriageBannerCard({
           triage: this.workspace.triageStatus,
@@ -1888,11 +2042,12 @@ export struct InboxWorkspacePage {
         this.refreshing = true;
         this.refreshList().finally(() => { this.refreshing = false; });
       })
-      Row() { this.inboxSearch(true) }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:3,bottom:8})
+      if (this.inboxListControlShown('core/inbox.search')) Row() { this.inboxSearch(true) }
+        .width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:3,bottom:8})
       } else {
         AssistantNotificationsPage({
           model: this.model,
-          embedded: true,
+          embedded: true, placementFormFactor: this.placementFormFactor,
           visible: this.visible && this.activeTab === 'history',
           focusId: this.historyFocusId,
           focusSeq: this.tabRequestSeq,
@@ -2078,14 +2233,133 @@ export struct InboxWorkspacePage {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private translatedSuggestionText(raw: string): string {
+    const clean = (raw || '').trim();
+    if (!clean) return '';
+    return clean.startsWith('inbox_') ? tr(clean) : trError(clean);
+  }
+
+  private suggestionFallbackBanner(): InboxFallbackBanner | null {
+    return this.workspace.fallbackSuggestionBanner(
+      this.translatedSuggestionText(this.workspace.suggestionError),
+      this.translatedSuggestionText(this.workspace.suggestionNotice)
+    );
+  }
+
+  private async runConfirmSuggestion(): Promise<void> {
+    Haptics.tap();
+    const outcome: InboxSuggestionOutcome = await this.workspace.confirmSuggestion();
+    if (outcome.kind === 'done') {
+      Haptics.success();
+      this.acknowledged(true);
+    } else if (outcome.kind === 'failed') {
+      Haptics.error();
+    }
+  }
+
+  private async runInstructSuggestion(): Promise<void> {
+    const text = this.suggestionInstructText.trim();
+    if (!text) return;
+    Haptics.tap();
+    const outcome: InboxSuggestionOutcome = await this.workspace.instructSuggestion(text);
+    if (this.workspace.shouldCloseSuggestionSheetForOutcome(outcome)) {
+      this.suggestionInstructOpen = false;
+      this.suggestionInstructText = '';
+    }
+    if (outcome.kind === 'done') {
+      Haptics.success();
+      this.acknowledged(true);
+    } else if (outcome.kind === 'failed') {
+      Haptics.error();
+    }
+  }
+
+  private entitySymbolForKey(iconKey: string): Resource {
+    if (iconKey === 'mail') return Symbols.inbox;
+    if (iconKey === 'doc') return $r('sys.symbol.doc_plaintext');
+    if (iconKey === 'chat') return $r('sys.symbol.ellipsis_bubble');
+    return $r('sys.symbol.link');
+  }
+
+  @Builder detailExternalEntitiesCard(entities: ExternalEntityDisplayInfo[]) {
+    Column({ space: Tokens.spaceS }) {
+      Text(tr('inbox_entity_sources_title'))
+        .fontSize(Tokens.typeSize('sectionHeader', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .fontWeight(600)
+        .fontColor(Colors.secondary)
+        .width('100%')
+
+      ForEach(entities, (entity: ExternalEntityDisplayInfo, idx: number) => {
+        Column({ space: Tokens.spaceXxs }) {
+          Row({ space: Tokens.spaceS }) {
+            SymbolGlyph(this.entitySymbolForKey(entity.iconKey))
+              .fontSize('15vp')
+              .fontColor([Colors.link])
+              .accessibilityLevel('no')
+            Text(entity.name)
+              .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.ink)
+              .layoutWeight(1)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (entity.label) {
+              Text(entity.label)
+                .fontSize(Tokens.typeSize('badge', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('badge'))
+                .maxFontScale(Tokens.typeMaxScale('badge'))
+                .fontColor(Colors.secondary)
+                .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: 2, bottom: 2 })
+                .backgroundColor(Colors.control)
+                .borderRadius(Tokens.radiusCapsule)
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          if (entity.detail) {
+            Text(entity.detail)
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+              .padding({ left: 23 })
+          }
+          if (entity.isMailThread && entity.groupingHintKey) {
+            Text(tr(entity.groupingHintKey))
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.tertiary)
+              .width('100%')
+              .padding({ left: 23 })
+          }
+        }
+        .width('100%')
+        .padding({ top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+        .id('inbox.detail.entity.' + String(idx))
+      }, (entity: ExternalEntityDisplayInfo, idx: number) => String(idx) + '|' + entity.iconKey + '|' + entity.name + '|' + (entity.detail || ''))
+    }
+    .width('100%')
+    .padding(Tokens.spaceM)
+    .backgroundColor(Colors.surface)
+    .borderRadius(Tokens.radiusCard)
+    .id('inbox.detail.entities')
+  }
+
   @Builder trail() {
-    if (this.chain().length || Object.keys(this.handling()).length || Object.keys(this.suggestion()).length > 0 || Wire.rows(this.workspace.detail, 'handoffs').length) {
+    if (this.chain().length || Object.keys(this.handling()).length || Object.keys(this.suggestion()).length > 0 || Wire.rows(this.workspace.detail, 'handoffs').length || this.suggestionFallbackBanner() !== null) {
       Column({ space: Tokens.gap }) {
         Text(tr('inbox_processing')).fontSize(Tokens.typeSize('sectionHeader', this.listCompact()))
           .minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600)
         ForEach(this.chain(), (entry: Record<string, Object>) => {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: Wire.text(entry, 'text', Wire.text(entry, 'kind')),
-            secondaryText: [Wire.text(entry, 'detail'), Wire.text(entry, 'at')].filter((value: string) => !!value).join(' · ') || undefined }) })
+            secondaryText: [Wire.text(entry, 'detail'), this.chainStepTime(entry)].filter((value: string) => !!value).join(' · ') || undefined }) })
         }, (entry: Record<string, Object>) => Wire.text(entry, 'id'))
         if (Object.keys(this.handling()).length) {
           Column({ space: Tokens.spaceS }) {
@@ -2140,7 +2414,7 @@ export struct InboxWorkspacePage {
             .alignItems(VerticalAlign.Center)
 
             if (this.workspace.retryNotice) {
-              Text(trError(this.workspace.retryNotice))
+              Text(this.translatedSuggestionText(this.workspace.retryNotice))
                 .fontSize(Tokens.typeSize('caption', this.listCompact()))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -2149,7 +2423,7 @@ export struct InboxWorkspacePage {
                 .id('inbox.handling.retry_notice')
             }
             if (this.workspace.retryError) {
-              Text(trError(this.workspace.retryError))
+              Text(this.translatedSuggestionText(this.workspace.retryError))
                 .fontSize(Tokens.typeSize('caption', this.listCompact()))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -2163,10 +2437,97 @@ export struct InboxWorkspacePage {
           .backgroundColor(Colors.surface)
           .borderRadius(Tokens.radiusCard)
         }
-        if (Object.keys(this.suggestion()).length) {
-          ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('inbox_suggestion_' + Wire.text(this.suggestion(), 'kind')),
-            secondaryText: Wire.text(this.suggestion(), 'note') || undefined }) })
-          if (Wire.text(this.suggestion(), 'text')) MarkdownText({ text: Wire.text(this.suggestion(), 'text'), chatReply: true, onLink: (address: string) => this.onLink(address) })
+        if (!this.workspace.isHandled() && Object.keys(this.suggestion()).length) {
+          Column({ space: Tokens.spaceS }) {
+            Text(tr('inbox_suggestion_title'))
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(600)
+              .fontColor(Colors.secondary)
+              .width('100%')
+            ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('inbox_suggestion_' + Wire.text(this.suggestion(), 'kind')),
+              secondaryText: Wire.text(this.suggestion(), 'note') || undefined }) })
+            if (Wire.text(this.suggestion(), 'text')) {
+              MarkdownText({ text: Wire.text(this.suggestion(), 'text'), chatReply: true, onLink: (address: string) => this.onLink(address) })
+            }
+            if (this.workspace.suggestionNotice) {
+              Text(this.translatedSuggestionText(this.workspace.suggestionNotice))
+                .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.working)
+                .width('100%')
+                .id('inbox.suggestion.notice')
+            }
+            if (this.workspace.suggestionError) {
+              Text(this.translatedSuggestionText(this.workspace.suggestionError))
+                .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.danger)
+                .width('100%')
+                .id('inbox.suggestion.error')
+            }
+            if (this.workspace.canWrite()) {
+              Flex({
+                wrap: FlexWrap.Wrap,
+                alignItems: ItemAlign.Center,
+                alignContent: FlexAlign.Center,
+                space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+              }) {
+                Button(this.workspace.suggestionBusy ? tr('loading') : tr('inbox_suggestion_confirm'), { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                  .backgroundColor(Colors.action)
+                  .fontColor(Colors.onAction)
+                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .enabled(!this.workspace.suggestionBusy)
+                  .onClick(() => { void this.runConfirmSuggestion(); })
+                  .id('inbox.suggestion.confirm')
+                Button(tr('inbox_suggestion_edit_reply'), { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                  .backgroundColor(Colors.control)
+                  .fontColor(Colors.ink)
+                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .enabled(!this.workspace.suggestionBusy)
+                  .onClick(() => {
+                    this.suggestionInstructText = '';
+                    this.suggestionInstructOpen = true;
+                  })
+                  .id('inbox.suggestion.instruct')
+              }
+              .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(Tokens.spaceM)
+          .backgroundColor(Colors.surface)
+          .borderRadius(Tokens.radiusCard)
+          .id('inbox.suggestion.card')
+        } else if (this.suggestionFallbackBanner()) {
+          Row({ space: Tokens.spaceS }) {
+            SymbolGlyph(this.suggestionFallbackBanner()!.isError ? $r('sys.symbol.exclamationmark_circle') : $r('sys.symbol.info_circle'))
+              .fontSize('15vp')
+              .fontColor([this.suggestionFallbackBanner()!.isError ? Colors.danger : Colors.working])
+              .accessibilityLevel('no')
+            Text(this.suggestionFallbackBanner()!.text)
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(this.suggestionFallbackBanner()!.isError ? Colors.danger : Colors.working)
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .padding(Tokens.spaceM)
+          .backgroundColor(Colors.surface)
+          .borderRadius(Tokens.radiusCard)
+          .id(this.suggestionFallbackBanner()!.isError ? 'inbox.suggestion.error' : 'inbox.suggestion.notice')
         }
         ForEach(Wire.rows(this.workspace.detail, 'handoffs'), (entry: Record<string, Object>) => {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('inbox_handed_to'),
@@ -2221,7 +2582,21 @@ export struct InboxWorkspacePage {
             .fontFeature(Tokens.tabularNumerals)
         }.constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.openThread(message))
       }
-      if (!this.workspace.isThreadReference() && this.workspace.canReplyToMessage(message)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('reply')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('reply', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('reply')).bindTips(tr('reply')).onClick(() => this.workspace.setThreadTarget(message.id, false))
+      if (!this.workspace.isThreadReference() && this.workspace.canReplyToMessage(message)) {
+        if (this.inboxDetailPlacement.visibility.get('core/inbox.reply-quote') === 'pinned') Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(IconActions.symbol('reply')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('reply', false)])
+        }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('reply')).bindTips(tr('reply'))
+          .onClick(() => this.workspace.setThreadTarget(message.id, false))
+        if (this.inboxDetailPlacement.visibility.get('core/inbox.reply-quote') === 'more') {
+          SecondaryMore({
+            items: [secondaryAction('core/inbox.reply-quote', tr('reply'), true, this.workspace.selected.key())],
+            run: (item: SecondaryAction) => {
+              if (item.identity === this.workspace.selected.key() && this.inboxDetailPlacement.visibility.get(item.id) === 'more' &&
+                this.workspace.canReplyToMessage(message)) this.workspace.setThreadTarget(message.id, false);
+            }
+          })
+        }
+      }
       if (this.workspace.canReact(message) && this.workspace.quickReactions.length) {
         Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.fine), cross: LengthMetrics.vp(Tokens.fine) } }) {
           ForEach(this.workspace.quickReactions, (key: string) => {
@@ -2476,6 +2851,58 @@ export struct InboxWorkspacePage {
     }
   }
 
+  private inboxDetailActions(position: 'pinned' | 'more'): SecondaryAction[] {
+    if (this.workspace.isReference()) return [];
+    const identity = this.model.scope() + ':' + String(this.model.connectionGeneration()) + ':' + this.workspace.selected.key();
+    const items: SecondaryAction[] = [
+      secondaryAction('core/inbox.detail-status', tr(this.workspace.isHandled() ? 'reopen' : 'process'),
+        this.workspace.canWrite(), identity, this.workspace.isHandled()),
+      secondaryAction('core/inbox.hand-off', tr('handoff'), this.workspace.canWrite(), identity),
+    ];
+    if (this.workspace.selected.kind === 'inbox') items.push(
+      secondaryAction('core/inbox.create-todo', tr('inbox_add_to_todos'), !this.workspace.actionBusy, identity));
+    return secondaryActions(this.inboxDetailPlacement, position, items);
+  }
+
+  private leadingInboxDetailActions(): SecondaryAction[] {
+    const items = this.inboxDetailActions('pinned');
+    return items[items.length - 1]?.id === 'core/inbox.create-todo' ? items.slice(0, -1) : items;
+  }
+
+  private trailingInboxDetailActions(): SecondaryAction[] {
+    const items = this.inboxDetailActions('pinned');
+    return items[items.length - 1]?.id === 'core/inbox.create-todo' ? items.slice(-1) : [];
+  }
+
+  private runInboxDetailAction(item: SecondaryAction, position: 'pinned' | 'more'): void {
+    if (!this.visible || !this.inboxDetailActions(position).some((current: SecondaryAction) =>
+      current.enabled && secondaryActionKey(current) === secondaryActionKey(item))) return;
+    if (item.id === 'core/inbox.create-todo') this.openTodoDueFor([this.workspace.itemTargetFor(this.workspace.selected)]);
+    else if (item.id === 'core/inbox.hand-off') { Haptics.tap(); this.openHandoff(); }
+    else {
+      Haptics.tap();
+      this.workspace.processInbox().then((changed: boolean) => { if (changed) Haptics.success(); this.acknowledged(changed); });
+    }
+  }
+
+  @Builder inboxDetailButton(item: SecondaryAction) {
+    if (item.id === 'core/inbox.create-todo') {
+      Button(item.label).attributeModifier(ButtonStyles.secondary).enabled(item.enabled)
+        .onClick(() => this.runInboxDetailAction(item, 'pinned')).id('inbox.detail.todo')
+    } else if (item.id === 'core/inbox.hand-off') {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph(IconActions.symbol('handoff')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('handoff', true)])
+      }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(item.label).bindTips(item.label).enabled(item.enabled)
+        .onClick(() => this.runInboxDetailAction(item, 'pinned'))
+    } else {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph(IconActions.symbol(item.selected ? 'reopen' : 'process')).fontSize(Tokens.symbolFont)
+          .fontColor([IconActions.color(item.selected ? 'reopen' : 'process', false)])
+      }.attributeModifier(ButtonStyles.icon).accessibilityText(item.label).bindTips(item.label).enabled(item.enabled)
+        .onClick(() => this.runInboxDetailAction(item, 'pinned'))
+    }
+  }
+
   @Builder detailContent() {
     Column() {
       this.header()
@@ -2493,6 +2920,9 @@ export struct InboxWorkspacePage {
             this.conversation()
           } else {
             this.summary()
+            if (this.workspace.externalEntityDisplays().length > 0) {
+              this.detailExternalEntitiesCard(this.workspace.externalEntityDisplays())
+            }
             if (this.workspace.selected.kind === 'inbox') {
               InboxLinkedTasksCard({
                 workspace: this.workspace,
@@ -2533,22 +2963,22 @@ export struct InboxWorkspacePage {
         alignContent: FlexAlign.Center,
         space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.spaceXs) }
       }) {
-        Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.workspace.isHandled() ? 'reopen' : 'process')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(this.workspace.isHandled() ? 'reopen' : 'process')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.workspace.isHandled() ? 'reopen' : 'process', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(this.workspace.isHandled() ? 'reopen' : 'process')).bindTips(tr(this.workspace.isHandled() ? 'reopen' : 'process')).enabled(this.workspace.canWrite())
-          .onClick(() => { Haptics.tap(); this.workspace.processInbox().then((changed: boolean) => { if (changed) Haptics.success(); this.acknowledged(changed); }); })
-        Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('handoff')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('handoff', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('handoff')).bindTips(tr('handoff')).enabled(this.workspace.canWrite()).onClick(() => { Haptics.tap(); this.openHandoff(); })
+        ForEach(this.leadingInboxDetailActions(), (item: SecondaryAction) => {
+          this.inboxDetailButton(item)
+        }, (item: SecondaryAction) => secondaryActionKey(item))
         if (this.workspace.selected.kind === 'inbox') {
           Button(tr('inbox_ai_draft_reply')).attributeModifier(ButtonStyles.secondary)
             .enabled(this.workspace.canWrite())
             .onClick(() => { this.openDraftReplyFor(this.workspace.selected); })
             .id('inbox.detail.draft')
-          Button(tr('inbox_add_to_todos')).attributeModifier(ButtonStyles.secondary)
-            .enabled(!this.workspace.actionBusy)
-            .onClick(() => { this.openTodoDueFor([this.workspace.itemTargetFor(this.workspace.selected)]); })
-            .id('inbox.detail.todo')
+          ForEach(this.trailingInboxDetailActions(), (item: SecondaryAction) => {
+            this.inboxDetailButton(item)
+          }, (item: SecondaryAction) => secondaryActionKey(item))
           Button(tr('inbox_rules_title')).attributeModifier(ButtonStyles.quiet)
             .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'rules'; this.rulesSeedItem = this.workspace.detail; this.rulesOpen = true; })
             .id('inbox.detail.rules')
         }
+        SecondaryMore({ items: this.inboxDetailActions('more'), run: (item: SecondaryAction) => this.runInboxDetailAction(item, 'more') })
       }.width('100%').padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.footer })
       this.replyBox()
     }.width('100%').height('100%')
@@ -2751,7 +3181,8 @@ export struct InboxWorkspacePage {
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .onClick(() => { Haptics.selection(); this.workspace.setFolderFilter(node.path); })
             .id('inbox.folder.filter.' + node.path)
-        }, (node: InboxFolderTreeNode) => node.path + ':' + String(node.totalOpen) + ':' + String(node.totalCount))
+        }, (node: InboxFolderTreeNode) => node.path + ':' + node.name + ':' + String(node.depth) + ':' +
+          String(node.totalOpen) + ':' + String(node.totalCount) + ':' + String(this.workspace.folderFilter === node.path))
 
         Button(tr('inbox_folder_settings_title'), { type: ButtonType.Capsule })
           .constraintSize({ minHeight: Tokens.controlBar })
@@ -2989,6 +3420,64 @@ export struct InboxWorkspacePage {
     .id('inbox.folder.settings.sheet')
   }
 
+  @Builder suggestionInstructSheetBuilder() {
+    Column({ space: 0 }) {
+      PersonaSheetHeader({
+        title: tr('inbox_suggestion_instruct_title'),
+        closeIdentity: 'inbox.suggestion.instruct.close',
+        showDivider: true,
+        onClose: () => {
+          if (!this.workspace.suggestionBusy) {
+            this.setSuggestionInputFocused(false);
+            this.suggestionInstructOpen = false;
+          }
+        }
+      })
+      Column({ space: Tokens.spaceM }) {
+        TextArea({ text: this.suggestionInstructText, placeholder: tr('inbox_suggestion_instruct_placeholder') })
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.inputExpanded })
+          .fontSize(Tokens.typeSize('bodyReading', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('bodyReading'))
+          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+          .enabled(!this.workspace.suggestionBusy)
+          .onFocus(() => { this.setSuggestionInputFocused(true); })
+          .onBlur(() => { this.setSuggestionInputFocused(false); })
+          .onChange((v: string) => { this.suggestionInstructText = v; })
+          .id('inbox.suggestion.instruct.input')
+
+        if (this.workspace.suggestionError) {
+          Text(this.translatedSuggestionText(this.workspace.suggestionError))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .width('100%')
+            .id('inbox.suggestion.instruct.error')
+        }
+
+        Button(this.workspace.suggestionBusy ? tr('loading') : tr('inbox_suggestion_send_instruction'), { type: ButtonType.Capsule })
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .backgroundColor(Colors.action)
+          .fontColor(Colors.onAction)
+          .fontSize(Tokens.typeSize('buttonPrimary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .enabled(!this.workspace.suggestionBusy && !!this.suggestionInstructText.trim())
+          .onClick(() => { void this.runInstructSuggestion(); })
+          .id('inbox.suggestion.instruct.submit')
+      }
+      .padding(Tokens.page)
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.sheetBackground)
+    .id('inbox.suggestion.instruct.sheet')
+  }
+
   @Builder handoffComposer() {
     Column({ space: Tokens.gap }) {
       TextArea({ text: this.handoffText, placeholder: tr('inbox_handoff_instruction') })
@@ -3056,6 +3545,17 @@ export struct InboxWorkspacePage {
           showClose: false,
           dragBar: true,
           backgroundColor: Colors.sheetBackground
+        })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.suggestionInstructOpen, this.suggestionInstructSheetBuilder(), {
+          height: SheetSize.MEDIUM,
+          showClose: false,
+          dragBar: true,
+          backgroundColor: Colors.sheetBackground,
+          onDisappear: () => {
+            this.setSuggestionInputFocused(false);
+            this.suggestionInstructOpen = false;
+          }
         })
     }.width('100%').height('100%')
   }

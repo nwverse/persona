@@ -35,6 +35,8 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
 
 ## Processes and shells
 
+- **PowerShell 7 migration** (#23446): Windows launchers and terminals use native PowerShell scripts, profiles and quoting. Git Bash and MSYS advice below records older failures. Preserve POSIX quoting on non-Windows systems; use literal PowerShell values on Windows and verify actual argv, stdin, exit status and parent-shell survival. Classic Herdr applies its PowerShell 7 configuration before creating a pane.
+
 - **`bash` may be WSL**: In the system PATH inherited by the service, `C:\Windows\System32\bash.exe` precedes Git. It runs commands inside WSL (another “Linux” machine, with its own claude and `~/.zshrc`).
   On Windows, node must always run shell scripts with Git for Windows bash (`loginShellProgram`, like Claude Code itself, honoring `CLAUDE_CODE_GIT_BASH_PATH`). If it cannot be found, fail to start the command; do not fall back to bare `bash`.
   Use `interactiveShell()` wherever a launcher is started. The assistant, Codex assistant, and launcher-model listing each once hardcoded “bash if zsh is missing.” On Windows, the assistant's claude entered WSL
@@ -173,6 +175,7 @@ See [windows.md](../operations/windows.md) ("Codex") and [codex.md](../integrati
 - **npm installs `codex` as `codex.cmd`**: `exec.LookPath("codex")` finds the batch file, and running a batch file has `cmd.exe` parse the arguments again, the first message included (`"`, `&`, `%`, line breaks). Run the `codex.exe` the shim's `codex.js` would start.
 - **Codex's shared daemon does not start from npm's launcher on Windows**: `codex app-server daemon start` fails with "this Windows launcher prevents background processes from outliving it", so a plain `codex` 0.163 runs in its own process there.
 - **A Codex `unix://` endpoint with a drive path is no URL**: `url.Parse("unix://C:\…")` fails on a port after host `C`. Parse the path as a path.
+- **A launcher shell's job-control warnings hide the real error** (#22272): Git Bash with no controlling terminal prints `bash: cannot set terminal process group (-1): Inappropriate ioctl for device` and `bash: no job control in this shell` on every background run, failed or not. `textfmt.LauncherErrorSummary` keeps the last line with an error word, and "cannot" in the warning matches while bash's own `unexpected EOF while looking for matching` has none, so the failure read as the warning. Drop `isShellStartupNoise` lines before summarizing (`codexStderrText` in `server/internal/node/modelrun.go`); when nothing is left, the exit status is the message.
 - **`os.Symlink` needs Developer Mode or an administrator**: about ten node tests that make symlinks fail on a standard Windows account ("A required privilege is not held by the client"); they are not Codex failures.
 
 ## Machine monitoring (sysmon)
@@ -195,8 +198,8 @@ See [windows.md](../operations/windows.md) ("Codex") and [codex.md](../integrati
 - Orca terminals have `ORCA_PANE_KEY` / `ORCA_AGENT_PANE`, just like macOS, plus `ORCA_USER_DATA_PATH` (`%APPDATA%\orca`).
 - Paths in the `topologyRevisions` keys of `terminal.list` mix separators (`C:/Users/…` and `C:\Users\…` on the same computer). Do not compare them directly to `worktreePath` as strings.
 - **Orca's terminals run Windows PowerShell 5.1 unless the user changed Orca's `terminalWindowsShell`**. A POSIX line typed there (`cd -- '…' && …`, `'\''` quoting) leaves no error in any log: PowerShell rejects `&&`, or an odd count of quotes leaves it at its `>>` continuation prompt, and the node waits for an Agent that never starts (#9810).
-  Open the terminal in the shell you type for instead of translating the quoting: `terminal.create` takes `shell` (`git-bash`, `powershell.exe`, `pwsh.exe`, `cmd.exe`, `wsl.exe`), and only a runtime that advertises `terminal.create-shell-selection.v1` in `status.get` honours it; an older one ignores the field and starts its default.
-  The fake runtime (`orcarttest`) has no shell, so unit tests cannot show this: check a change to what the node types into Orca against the real Orca on Windows.
+  Open the terminal in the shell you type for instead of translating the quoting: `terminal.create` takes `shell` as a short enum name (`bash`, `bash.exe`, `cmd`, `cmd.exe`, `git-bash`, `powershell`, `powershell.exe`, `pwsh`, `pwsh.exe`, `wsl`, `wsl.exe` — never an executable path such as `osproc.PersonaPowerShell()`'s `C:\Program Files\PowerShell\7\pwsh.exe`, which Orca rejects with `invalid_argument`, enforced by `orcarttest`), and only a runtime that advertises `terminal.create-shell-selection.v1` in `status.get` honours it; an older one ignores the field and starts its default.
+  The fake runtime (`orcarttest`) validates the `shell` enum but runs no real shell process, so check any change to what the node types into Orca against the real Orca on Windows.
 - **What a Windows process says it is comes from its command line's first word, not its image** (#23170, 2026-12-04): codex-start runs npm's `codex.exe` but keeps the launcher's word as `argv[0]`, so with a launcher naming `codex.cmd` the scan's `agentOfCmd` read `codex.cmd`, the pane listed no agent, and a resume that worked waited out its 60 s and failed. Compare a program name with every Windows launcher suffix in mind (`.exe`, `.cmd`, `.bat`), or pass the resolved program as `argv[0]`.
 - **A node run inside a test sees no Codex in an Orca pane until its Codex discovery runs** (#23155): the resident node ties a pane to its thread from `runCodex`'s process scan (every 30 s) and home index (every 5 s). A live test that builds a `Node` itself runs those for its own home only; `ensureCodexHooks` and the app-server attaches write to homes and stay out.
 - **Give a test Codex its `CODEX_HOME` in the launcher's words, not the terminal's environment** (#23155): given through the start tab's environment (`startShellEnv`), it did not reach the Codex, which then ran in the user's `~/.codex` (where it stopped at the sign-in screen).
@@ -256,7 +259,7 @@ matching first line as cleanup authority. Adopted panes remain the user's, and c
 must finish before another start with the same directory and launcher. A deployed incident needs its own version
 and transport evidence; a source-level transport regression alone does not prove which installed boundary failed.
 
-A native acceptance later failed even with a mixed-chip matcher: a long visible prefix appeared without its line
+A native check later failed even with a mixed-chip matcher: a long visible prefix appeared without its line
 separators/non-BMP character, followed by two chips. Screen text cannot distinguish renderer loss from actual input
 loss. Codex 0.170.0's external editor exports `composer_text_with_pending`, including expanded paste elements; a
 disposable pane with a process-local read-only capture editor can measure that actual draft without submitting it.

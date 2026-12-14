@@ -283,10 +283,10 @@ value written back into state that changes the layout loops for ever and hangs t
 - Fixed before: the chat's programmatic jumps animated SwiftUI's `ScrollPosition` (`withAnimation { position.scrollTo(…) }`),
   a SwiftUI update every frame that put the content at a new fractional pixel offset and drew every text layer on screen
   again. With CoreGraphics' 1 MB glyph cache, a long Chinese answer had its glyphs rendered anew each frame (#5076,
-  docs/lessons/ios.md「Animated jumps redraw every text they pass」). Jumps to the newest end now move the
+  docs/lessons/ios.md "Animated jumps redraw every text they pass"). Jumps to the newest end now move the
   `UIScrollView` (`ChatJumpRun`); jumps to a line keep SwiftUI's (a far one measured a longer frame on the list).
 
-- Fixed before: the composer kept where its 「+」 is in the window in `@State`
+- Fixed before: the composer kept where its "+" is in the window in `@State`
   (`.onGeometryChange { $0.frame(in: .global) } action: { plusFrame = $0 }`), for the panel a tap opens. While the
   shell's strip slides, every window frame on both pages changes on every frame: the bar's body ran about 30 times a
   switch, each run building its menus and updating its text field again (`PlatformTextFieldCoordinator.update` →
@@ -358,10 +358,13 @@ a running `TimelineView(.animation)` relayouts the window every frame (`docs/les
 - `apple/PersonaWatch/PersonaWatchApp.swift:285-288`: an endless poll whose `try?` sleep swallows cancellation.
 - Fixed before: hidden chats kept their transcript subscription and read owner after a tab switch (`docs/lessons/ios.md`,
   "Retained chat visibility").
-- The other side of the same rule: `.tabActiveTask` restarts every time its page comes back, so what it does is paid on
-  every switch. `apple/Persona/Views/Chat/ChatView.swift` refetches the user-input index (`loadUserInputIndex`, #4912) each
-  time the chat is in front again, and writes it to `@State`, which redraws the chat. Work that only needs to happen when
-  its input changed is keyed by that input (`.tabActiveTask(id: revision)`) and skipped when the result is already held.
+- Fixed before: `.tabActiveTask` restarts every time its page comes back, so work in it is paid on every switch.
+  `apple/Persona/Views/Chat/ChatView.swift` used to refetch the user-input index each time the chat came back to the
+  front (#4912) and write it to `@State`, redrawing the chat; `ChatUserInputIndexLoader` (run by
+  `runUserInputIndexLoader`) now skips the request on a tab return while its settled index still covers the current
+  state (#21117, `ChatUserNavigationTests.loaderSkipsRedundantFetchOnTabReturnWhenAlreadySettled`). Work that only
+  needs to happen when its input changed is keyed by that input (`.tabActiveTask(id: revision)`) and skipped when the
+  result is already held; the loader is that example.
 
 **Do.** `.tabActiveTask { … }` for polling; `TimelineView(.animation(paused: !visible || reduceMotion))`; persistent
 animations on the Mac in Core Animation (`MacBreathingRing`).
@@ -514,6 +517,7 @@ Report the device or simulator, OS, build settings, data set, number of runs and
 | `scripts/test/isolation-lint.sh` | Isolation lint over Swift under `apple/` (tests excluded): Photos fetches, `SecItemCopyMatching`, `Data` / `String(contentsOf:)`, directory listings and `UIImage(data:)` / `(contentsOfFile:)` / `NSImage(data:)`, each with where it runs: on the main actor, off it, or unknown. Only the first and the last count; each file's counts (`scripts/test/apple_isolation_baseline.json`) may only go down, and no comment clears a call ("Isolation lint"). Runs in `scripts/ci/apple.sh`. | Implemented, #4262 |
 | `scripts/test/test_apple_state_initial_values.py` | P3 ratchet over Swift under `apple/`, including tests: class construction in `@State` with non-trivial `init` bodies or eager stored-property initial values. Each file/type count (`scripts/test/apple_state_initial_values_baseline.json`) may only go down; new entries start at zero. `--update` lowers the baseline; `--list` prints every counted site and its reason. Automatically discovered by `scripts/ci/python-tests.py` in the scripts lane. | Implemented, #4263 |
 | DEBUG main-thread watchdog | A background thread pings the main run loop and logs a `PerfTrace.event` plus a main-thread sample when it is blocked over 100 ms, so UI tests and runtime CLI scenarios catch blocks without Instruments | Implemented, #4264 |
+| Developing Persona hang recorder | In every build, TestFlight included, while Settings › About › Developing Persona is on: a main thread that does not answer for a second is sampled every half second while it hangs, and each sample's frames (binary, UUID, offset, symbol where the system gives one) go into the diagnostics bundle at once (`DevHangRecorder`, `docs/operations/developing-persona.md`). The stack capture is the watchdog's (`MainThreadStack`). Off, no thread runs | Implemented, #28858 |
 | MetricKit | Subscribe `MXMetricManager` in TestFlight builds; send hang (`MXHangDiagnostic`), launch and memory payloads into Copy Diagnostics | Proposed, #4265 |
 | Launch metric | `PerfLaunchTests` measures fresh-state and snapshot-restored process launches with `XCTApplicationLaunchMetric`; `scripts/app/perf-test.sh launch` uses the large mock and `perf_report.py` reports median, range and spread without a simulator device-budget gate | Implemented, #4266; run by hand |
 

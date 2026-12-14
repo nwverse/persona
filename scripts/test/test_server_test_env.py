@@ -429,14 +429,16 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                 "PGPASSFILE": str(profile / "passwords"), "PGOPTIONS": "synthetic", "PG_FUTURE_SETTING": "synthetic",
             }
             # The whole module runs through the staged go_test_partitioned.py: the other packages in one go test and
-            # internal/node in go_partitions.py's three -run partitions. A -run passes through unchanged.
+            # internal/node in go_partitions.py's -run partitions (as many as this machine's CPUs give, #26368). A -run
+            # passes through unchanged.
             flags = ["test", "-count=1", "-p", "1"]
             # A listing call's -list pattern is the runner's choice; compare it by its shape.
             is_listing = lambda call: call[:1] == ["list"] or call[:2] == ["test", "-list"]
             shape = lambda call: ["test", "-list", NODE] if call[:2] == ["test", "-list"] else call
             listing = [["list", RUNNER.WHOLE_MODULE], ["test", "-list", NODE]]
             whole = [[*flags, packages[0]]] + [[*flags, "-run", pattern, NODE]
-                                               for pattern in PARTITIONS.patterns(node_tests, PARTITIONS.PACKAGES[NODE])]
+                                               for pattern in PARTITIONS.patterns(
+                                                   node_tests, PARTITIONS.partition_count(NODE, len(node_tests)))]
             for index, (args, expected, expected_listing, extra) in enumerate((
                 ([], whole, listing, {}),
                 # the slow tests run unless the caller turns them off
@@ -738,7 +740,7 @@ class ServerTestEnvProcessGroupTests(unittest.TestCase):
                     wrapper.wait()
 
     def test_reap_child_group_kills_a_grandchild_that_outlives_the_direct_child(self):
-        # Finding 1 regression for the launcher's own reaper (fast in-process, short grace): the direct driver
+        # Regression for the launcher's own reaper (fast in-process, short grace): the direct driver
         # dies on SIGTERM while the grandchild ignores it; reap_child_group must escalate to SIGKILL the group.
         if os.name != "posix":
             self.skipTest("process-group reaping is POSIX-only")
@@ -770,7 +772,7 @@ class ServerTestEnvProcessGroupTests(unittest.TestCase):
                     ISOLATION.reap_child_group(process, process.pid, grace=0.5)
 
     def test_sigterm_to_launcher_with_term_ignoring_grandchild_reaps_group_and_removes_sandbox(self):
-        # End-to-end Finding 1 regression through the real CLI with the production 5s grace: the managed driver
+        # End-to-end regression through the real CLI with the production 5s grace: the managed driver
         # (`go` stand-in) dies on SIGTERM first while its compile stand-in ignores TERM. The launcher must still
         # SIGKILL the whole group, wait for it to empty, and only then leave the TemporaryDirectory context, so the
         # pst-* sandbox is deleted with no live descendant referencing it.

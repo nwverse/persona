@@ -16,30 +16,37 @@ import { onFoldAll } from "./sidebar-api";
 // A group mounting where it was not drawn a moment ago (under a folded group, in a long group's part coming into view)
 // takes the "Collapse / expand all" it missed meanwhile (lib/fold-all.ts, #7440).
 export const FoldScope = createContext<string | undefined>(undefined);
+/** Monotonic generation bumped on explicit "locate current conversation in sidebar" requests.
+ *  Folded groups whose `holds` is truthy reopen for that request without altering sibling groups or stored folds. */
+export const LocateGeneration = createContext(0);
 
-export function useFolded(key: string, initial = false, { follow = false, holds = false, all = true, scope }: { follow?: boolean; holds?: boolean | string; all?: boolean; scope?: string } = {}): [boolean, () => void] {
+/** Return the stored choice even when the browser cannot persist it. */
+export function saveFold(key: string, folded: boolean) {
+  const value = folded ? "1" : "0";
+  try { browserStorage()?.setItem(`fold:${key}`, value); } catch { /* storage blocked or full */ }
+  foldDecided(key);
+  return value;
+}
+
+export function loadFold(key: string, scope: string | undefined, since: number | null): string | null {
+  const missed = missedFoldAll(key, scope, since);
+  if (missed !== undefined) return saveFold(key, missed);
+  try { return browserStorage()?.getItem(`fold:${key}`) ?? null; } catch { return null; }
+}
+
+export function useFolded(key: string, initial = false, { follow = false, holds = false, all = true, scope, locateGen: explicitLocateGen }: { follow?: boolean; holds?: boolean | string; all?: boolean; scope?: string; locateGen?: number } = {}): [boolean, () => void] {
   const around = useContext(FoldScope);
   const within = scope ?? around;
   const region = useContext(FoldMissed);
-  const readStored = (k: string): string | null => {
-    try { return browserStorage()?.getItem(`fold:${k}`) ?? null; } catch { return null; }
-  };
-  const writeStored = (k: string, next: string) => {
-    try { browserStorage()?.setItem(`fold:${k}`, next); } catch { /* storage blocked or full */ }
-  };
-  // what is kept, or the fold-all this group missed while it was not drawn, kept from now on as if it had been here
-  const read = (k: string) => {
-    const missed = all ? missedFoldAll(k, within, region.since) : undefined;
-    if (missed === undefined) return readStored(k);
-    const next = missed ? "1" : "0";
-    writeStored(k, next);
-    return next;
-  };
+  const ctxLocateGen = useContext(LocateGeneration);
+  const locateGen = explicitLocateGen ?? ctxLocateGen;
+  const read = (k: string) => loadFold(k, within, all ? region.since : null);
   const [stored, setStored] = useState(() => read(key));
   const [first, setFirst] = useState(initial);
   const [opened, setOpened] = useState(Boolean(holds));
   const [held, setHeld] = useState(holds);
   const [seen, setSeen] = useState(key);
+  const [seenLocate, setSeenLocate] = useState(locateGen);
   if (seen !== key) {
     // a mounted row given another key (a re-grouping, a renamed space) starts over from that key's fold, as on mount
     setSeen(key);
@@ -47,27 +54,26 @@ export function useFolded(key: string, initial = false, { follow = false, holds 
     setFirst(initial);
     setOpened(Boolean(holds));
     setHeld(holds);
+    setSeenLocate(locateGen);
   } else if (held !== holds) {
     // adjusted while rendering, so the row is laid out (and scrolled to) in the same frame
     setHeld(holds);
+    setSeenLocate(locateGen);
+    if (holds) setOpened(true);
+  } else if (seenLocate !== locateGen) {
+    setSeenLocate(locateGen);
     if (holds) setOpened(true);
   }
   const folded = !opened && foldedNow(stored, follow ? initial : first);
   // "Collapse / expand all" (the keyboard shortcut, lib/sidebar-api.ts)
   useEffect(() => all ? onFoldAll((folded) => {
-    const next = folded ? "1" : "0";
-    writeStored(key, next);
-    foldDecided(key);
-    setStored(next);
+    setStored(saveFold(key, folded));
     setOpened(false);
   }, within) : undefined, [key, all, within]);
   return [
     folded,
     () => {
-      const next = folded ? "0" : "1";
-      writeStored(key, next);
-      foldDecided(key);
-      setStored(next);
+      setStored(saveFold(key, !folded));
       setOpened(false);
     },
   ];

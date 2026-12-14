@@ -3,6 +3,9 @@ package meetingbot
 import (
 	"context"
 	"errors"
+	"net"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,12 +18,16 @@ import (
 )
 
 const (
-	defaultPollInterval   = 3 * time.Second
-	defaultUploadInterval = 30 * time.Second
-	defaultEventsPageSize = 50
-	meetingCallTimeout    = 15 * time.Second
-	wrapUpTimeout         = 15 * time.Second
-	maxPagesPerPoll       = 20
+	defaultPollInterval       = 3 * time.Second
+	defaultStatusPollInterval = 20 * time.Second
+	defaultUploadInterval     = 30 * time.Second
+	defaultAloneTimeout       = 2 * time.Minute
+	defaultInactivityTimeout  = 15 * time.Minute
+	defaultMaxDuration        = 4 * time.Hour
+	defaultEventsPageSize     = 50
+	meetingCallTimeout        = 15 * time.Second
+	wrapUpTimeout             = 15 * time.Second
+	maxPagesPerPoll           = 20
 )
 
 // meetingClient matches botport.MeetingClient structurally so this module never imports botport.
@@ -33,6 +40,8 @@ type meetingClient = interface {
 	BotEvents(ctx context.Context, meetingID, pageToken string, pageSize int) (larkmeetingwire.EventsPage, error)
 	MeetingGet(ctx context.Context, meetingID string) (larkmeetingwire.MeetingInfo, error)
 	RealtimeEndpoint(ctx context.Context, meetingID string) (larkmeetingwire.RealtimeEndpoint, error)
+	ReadSharedDoc(ctx context.Context, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error)
+	Resource(ctx context.Context, messageID, key, kind string, limit int64) ([]byte, string, error)
 	Send(ctx context.Context, idType, id, msgType, content, uuid string) (string, error)
 	SendUser(ctx context.Context, openID, msgType, content, uuid string) (messageID, chatID string, err error)
 	UpdateCard(ctx context.Context, messageID, card string) error
@@ -43,6 +52,15 @@ type meetingClient = interface {
 type meetingAudioConn = interface {
 	Read(ctx context.Context) (isBinary bool, data []byte, err error)
 	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
+	Close() error
+}
+
+// meetingVoiceConn matches botport.MeetingVoiceConn structurally so this module never imports botport.
+type meetingVoiceConn = interface {
+	Read(ctx context.Context) (isBinary bool, data []byte, err error)
+	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
 	Close() error
 }
 
@@ -53,10 +71,14 @@ type Host interface {
 	Capture() recordingwire.Capture
 	HasMeetingAudio(kind string) bool
 	DialMeetingAudio(ctx context.Context, kind string) (meetingAudioConn, error)
+	DialVoice(ctx context.Context) (meetingVoiceConn, error)
 	MeetingPreferences(ctx context.Context) (transcription, attendance string)
 	RunContext() context.Context
 	Logf(format string, args ...any)
 	UserLang() i18n.Lang
+	UserLocation() *time.Location
+	WebBase() string
+	DecorateOwnerCard(ctx context.Context, cardJSON string) string
 	Audit(ctx context.Context, action string, detail map[string]any)
 	IsMember() bool
 }
@@ -65,16 +87,34 @@ type Host interface {
 type Service struct {
 	host Host
 
-	mu             sync.Mutex
-	runCtx         context.Context
-	byMeetingNo    map[string]*session
-	byMeetingID    map[string]*session
-	cachedBotID    string
-	pollInterval   time.Duration
-	uploadInterval time.Duration
-	eventsPageSize int
-	audioRetry     time.Duration
-	now            func() time.Time
+	mu                 sync.Mutex
+	runCtx             context.Context
+	byMeetingNo        map[string]*session
+	byMeetingID        map[string]*session
+	cards              map[string]*cardRecord
+	cachedBotID        string
+	cachedBotName      string
+	botNameFailedUntil time.Time
+	pollInterval       time.Duration
+	statusPollInterval time.Duration
+	statusPollCustom   bool
+	uploadInterval     time.Duration
+	aloneTimeout       time.Duration
+	inactivityTimeout  time.Duration
+	maxDuration        time.Duration
+	cardInterval       time.Duration
+	cardRetryDelays    []time.Duration
+	eventsPageSize     int
+	audioRetry         time.Duration
+	realtimeGrace      time.Duration
+	realtimeRefused    []time.Duration
+	voiceOutdated      []time.Duration
+	voiceRetry         time.Duration
+	voiceRoomPoll      time.Duration
+	now                func() time.Time
+
+	// owners: the meetings whose owner was asked to authorize realtime audio (owner_identity.go).
+	owners ownerAsked
 
 	startOnce sync.Once
 	wg        sync.WaitGroup
@@ -82,20 +122,104 @@ type Service struct {
 
 // NewService constructs a meeting session service bound to host. A nil host is safe and behaves as a no-op.
 func NewService(host Host) *Service {
-	return &Service{
-		host:           host,
-		byMeetingNo:    map[string]*session{},
-		byMeetingID:    map[string]*session{},
-		pollInterval:   defaultPollInterval,
-		uploadInterval: defaultUploadInterval,
-		eventsPageSize: defaultEventsPageSize,
-		audioRetry:     audioRetryBaseDelay,
-		now:            time.Now,
+	s := &Service{
+		host:               host,
+		byMeetingNo:        map[string]*session{},
+		byMeetingID:        map[string]*session{},
+		cards:              map[string]*cardRecord{},
+		pollInterval:       defaultPollInterval,
+		statusPollInterval: defaultStatusPollInterval,
+		uploadInterval:     defaultUploadInterval,
+		aloneTimeout:       defaultAloneTimeout,
+		inactivityTimeout:  defaultInactivityTimeout,
+		maxDuration:        defaultMaxDuration,
+		cardInterval:       defaultCardInterval,
+		eventsPageSize:     defaultEventsPageSize,
+		audioRetry:         audioRetryBaseDelay,
+		realtimeGrace:      defaultRealtimeJoinGrace,
+		realtimeRefused:    defaultRealtimeRefusedDelays,
+		voiceOutdated:      defaultVoiceOutdatedDelays,
+		now:                time.Now,
 	}
+	if host != nil {
+		s.ensureMinutesHandler(host.Capture())
+	}
+	return s
+}
+
+func (s *Service) ensureMinutesHandler(capPort recordingwire.Capture) {
+	if s == nil || capPort == nil {
+		return
+	}
+	capPort.RegisterMinutesHandler(recordingwire.CaptureKindLark, s.OnMinutesReady)
+	capPort.RegisterDocReader(recordingwire.CaptureKindLark, s.readDocForRoom)
+}
+
+type userSharedDocClient interface {
+	ReadSharedDocAsUser(ctx context.Context, userToken, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error)
+}
+
+// readSharedDocWithFallback reads a Feishu / Lark document with the bot's tenant token first.
+// When allowOwnerFallback is true (for documents or links captured in this meeting) and the bot
+// lacks access to a recognized document, it falls back once to the owner's read-only user access
+// token if already granted, reporting usedOwner=true so callers apply outward sensitivity filtering.
+// When allowOwnerFallback is false (arbitrary URLs), only the bot's own token is used.
+func (s *Service) readSharedDocWithFallback(ctx context.Context, client meetingClient, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken, allowOwnerFallback bool) (larkmeetingwire.SharedDoc, bool, error) {
+	doc, err := client.ReadSharedDoc(ctx, rawURL, objType, token)
+	if err == nil && (doc.Content != "" || doc.UnreadableReason == "" || (doc.ObjType == "" && doc.Token == "")) {
+		return doc, false, nil
+	}
+	if !allowOwnerFallback {
+		return doc, false, err
+	}
+	uc, hasUserClient := client.(userSharedDocClient)
+	gh, hasGrantHost := s.host.(ownerGrantHost)
+	if !hasUserClient || !hasGrantHost {
+		return doc, false, err
+	}
+	userTok, ok, tokErr := gh.OwnerMeetingToken(ctx, "")
+	if tokErr != nil || !ok || strings.TrimSpace(userTok) == "" {
+		return doc, false, err
+	}
+	userDoc, uErr := uc.ReadSharedDocAsUser(ctx, userTok, rawURL, doc.ObjType, doc.Token)
+	if uErr == nil && userDoc.Content != "" {
+		return userDoc, true, nil
+	}
+	return doc, false, err
+}
+
+// readDocForRoom implements recordingwire.CaptureDocReader so a live meeting room can open
+// Feishu / Lark cloud document or wiki URLs in read-only mode on demand.
+func (s *Service) readDocForRoom(ctx context.Context, rawURL string, allowOwnerFallback bool) (recordingwire.CaptureDoc, bool, error) {
+	if s == nil || s.host == nil {
+		return recordingwire.CaptureDoc{}, false, nil
+	}
+	client, _, _, _, ok := s.host.BotClient()
+	if !ok || client == nil {
+		return recordingwire.CaptureDoc{}, false, nil
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, materialFetchTimeout)
+	defer cancel()
+	doc, usedOwner, err := s.readSharedDocWithFallback(fetchCtx, client, rawURL, "", "", allowOwnerFallback)
+	if err != nil {
+		return recordingwire.CaptureDoc{URL: strings.TrimSpace(rawURL), UnreadableReason: classifyChatError("doc", err)}, true, nil
+	}
+	if doc.ObjType == "" && doc.Token == "" {
+		return recordingwire.CaptureDoc{}, false, nil
+	}
+	return recordingwire.CaptureDoc{
+		Title:            doc.Title,
+		URL:              doc.URL,
+		Content:          doc.Content,
+		UnreadableReason: doc.UnreadableReason,
+		UsedOwnerToken:   usedOwner,
+	}, true, nil
 }
 
 // SetIntervals overrides the event poll and device-text upload intervals (primarily for tests).
-// Zero or negative values keep the current interval.
+// Zero or negative values keep the current interval. When poll is shortened below the default
+// poll interval and no explicit status poll interval was set, the status poll interval shrinks
+// alongside it so existing tests that only tune SetIntervals observe status changes promptly.
 func (s *Service) SetIntervals(poll, upload time.Duration) {
 	if s == nil {
 		return
@@ -104,9 +228,43 @@ func (s *Service) SetIntervals(poll, upload time.Duration) {
 	defer s.mu.Unlock()
 	if poll > 0 {
 		s.pollInterval = poll
+		if !s.statusPollCustom && poll < defaultPollInterval && poll < s.statusPollInterval {
+			s.statusPollInterval = poll
+		}
 	}
 	if upload > 0 {
 		s.uploadInterval = upload
+	}
+}
+
+// SetStatusPollInterval overrides the periodic MeetingGet status poll interval (primarily for tests).
+// Zero or negative values keep the current interval.
+func (s *Service) SetStatusPollInterval(d time.Duration) {
+	if s == nil || d <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.statusPollInterval = d
+	s.statusPollCustom = true
+	s.mu.Unlock()
+}
+
+// SetAutoLeaveTimeouts overrides the alone, inactivity, and hard total-duration timeouts (for tests).
+// Zero keeps the current value; a negative duration disables that rule.
+func (s *Service) SetAutoLeaveTimeouts(alone, inactivity, maxDuration time.Duration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if alone != 0 {
+		s.aloneTimeout = max(alone, 0)
+	}
+	if inactivity != 0 {
+		s.inactivityTimeout = max(inactivity, 0)
+	}
+	if maxDuration != 0 {
+		s.maxDuration = max(maxDuration, 0)
 	}
 }
 
@@ -168,10 +326,73 @@ func (s *Service) audioRetryDelay() time.Duration {
 	return s.audioRetry
 }
 
-func (s *Service) intervals() (poll, upload time.Duration, pageSize int) {
+// SetRealtimeRefusal overrides, for tests, how long after the join a realtime-endpoint refusal is taken for the join
+// race (a negative grace: none) and the waits before probing a refused meeting again (the last repeats). Zero and
+// empty keep the current values.
+func (s *Service) SetRealtimeRefusal(grace time.Duration, delays ...time.Duration) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pollInterval, s.uploadInterval, s.eventsPageSize
+	if grace != 0 {
+		s.realtimeGrace = max(grace, 0)
+	}
+	if len(delays) > 0 {
+		s.realtimeRefused = slices.Clone(delays)
+	}
+}
+
+func (s *Service) realtimeJoinGrace() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.realtimeGrace
+}
+
+// realtimeRefusedDelay is the wait before the probe after n earlier refusals in a row (n from 0), capped at the last.
+func (s *Service) realtimeRefusedDelay(n int) time.Duration {
+	s.mu.Lock()
+	delays := s.realtimeRefused
+	s.mu.Unlock()
+	if len(delays) == 0 {
+		delays = defaultRealtimeRefusedDelays
+	}
+	return delays[min(max(n, 0), len(delays)-1)]
+}
+
+// SetVoiceOutdatedDelays overrides, for tests, the waits before asking an outdated voice extension again (the last
+// repeats). Empty keeps the current values.
+func (s *Service) SetVoiceOutdatedDelays(delays ...time.Duration) {
+	if s == nil || len(delays) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.voiceOutdated = slices.Clone(delays)
+}
+
+// voiceOutdatedDelay is the wait before the next voice call after n earlier answers in a row without continuous
+// meeting mode (n from 0), capped at the last.
+func (s *Service) voiceOutdatedDelay(n int) time.Duration {
+	s.mu.Lock()
+	delays := s.voiceOutdated
+	s.mu.Unlock()
+	if len(delays) == 0 {
+		delays = defaultVoiceOutdatedDelays
+	}
+	return delays[min(max(n, 0), len(delays)-1)]
+}
+
+func (s *Service) intervals() (poll, upload, status time.Duration, pageSize int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pollInterval, s.uploadInterval, s.statusPollInterval, s.eventsPageSize
+}
+
+func (s *Service) autoLeaveTimeouts() (alone, inactivity, maxDuration time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.aloneTimeout, s.inactivityTimeout, s.maxDuration
 }
 
 func (s *Service) logf(format string, args ...any) {
@@ -213,6 +434,7 @@ func (s *Service) Start(ctx context.Context) {
 		s.mu.Lock()
 		s.runCtx = ctx
 		s.mu.Unlock()
+		s.ensureMinutesHandler(s.host.Capture())
 		s.recoverActive(ctx)
 	})
 }
@@ -244,6 +466,7 @@ func (s *Service) OnInvite(ctx context.Context, inv larkmeetingwire.Invite) {
 		s.logf("meetingbot: ignoring invite because recording capture port is unavailable")
 		return
 	}
+	s.ensureMinutesHandler(capPort)
 
 	runCtx := s.baseContext(ctx)
 	if runCtx.Err() != nil {
@@ -400,12 +623,65 @@ func (s *Service) resolveBotOpenID(ctx context.Context, client meetingClient, ca
 		return ""
 	}
 	id := strings.TrimSpace(info.OpenID)
-	if id != "" {
+	name := strings.TrimSpace(info.Name)
+	if id != "" || name != "" {
 		s.mu.Lock()
-		s.cachedBotID = id
+		if id != "" {
+			s.cachedBotID = id
+		}
+		if name != "" {
+			s.cachedBotName = name
+		}
 		s.mu.Unlock()
 	}
 	return id
+}
+
+var (
+	botDisplayNameTimeout = 2 * time.Second
+	botDisplayNameNegTTL  = 5 * time.Minute
+)
+
+// resolveBotDisplayName returns the Feishu bot's configured display name from BotInfo, cached on Service
+// so continuous voice calls can recognize when participants address the bot by its Feishu display name.
+// Uses a short timeout and negative cache so slow or failing BotInfo calls never stall voice connects.
+func (s *Service) resolveBotDisplayName(ctx context.Context, client meetingClient) string {
+	now := s.clock()
+	s.mu.Lock()
+	cached := s.cachedBotName
+	negUntil := s.botNameFailedUntil
+	s.mu.Unlock()
+	if cached != "" || client == nil || (!negUntil.IsZero() && now.Before(negUntil)) {
+		return cached
+	}
+	infoCtx, cancel := context.WithTimeout(ctx, botDisplayNameTimeout)
+	defer cancel()
+	info, err := client.BotInfo(infoCtx)
+	if err != nil {
+		failedUntil := s.clock().Add(botDisplayNameNegTTL)
+		s.mu.Lock()
+		s.botNameFailedUntil = failedUntil
+		s.mu.Unlock()
+		return ""
+	}
+	id := strings.TrimSpace(info.OpenID)
+	name := strings.TrimSpace(info.Name)
+	var failedUntil time.Time
+	if name == "" {
+		failedUntil = s.clock().Add(botDisplayNameNegTTL)
+	}
+	s.mu.Lock()
+	if id != "" && s.cachedBotID == "" {
+		s.cachedBotID = id
+	}
+	if name != "" {
+		s.cachedBotName = name
+		s.botNameFailedUntil = time.Time{}
+	} else {
+		s.botNameFailedUntil = failedUntil
+	}
+	s.mu.Unlock()
+	return name
 }
 
 func (s *Service) resolveMeetingPreferences(ctx context.Context) (transcription, attendance string) {
@@ -445,6 +721,9 @@ func (s *Service) launchSession(
 
 	sess.mu.Lock()
 	sess.botOpenID = botOpenID
+	sess.sessionOpenedAt = now
+	sess.lastSpeechAt = now
+	sess.lastStatusCheck = now
 	if existing != nil {
 		sess.seedFromActiveLocked(*existing, botOpenID, transcription, attendance)
 	} else {
@@ -464,6 +743,11 @@ func (s *Service) launchSession(
 	metaCtx, cancelMeta := context.WithTimeout(runCtx, meetingCallTimeout)
 	if info, err := sess.client.MeetingGet(metaCtx, meetingID); err == nil {
 		sess.applyMeetingInfo(info)
+		if info.Status.IsEnded() {
+			sess.requestEnd("meeting_status_ended")
+		}
+	} else if isTerminalMeetingError(err) {
+		sess.requestEnd(terminalEndReason(err))
 	}
 	cancelMeta()
 
@@ -491,6 +775,33 @@ func (s *Service) launchSession(
 	effectiveAttendance := sess.attendance
 	recID := sess.recordingID
 	sess.mu.Unlock()
+
+	// Seed already-persisted artifacts and live log cursor on restart recovery / re-invite so
+	// replayed events do not duplicate or unnecessarily re-fetch shared documents or live lines.
+	if existing != nil {
+		artCtx, cancelArt := context.WithTimeout(runCtx, meetingCallTimeout)
+		if arts, err := sess.capture.Artifacts(artCtx, recID); err == nil && len(arts) > 0 {
+			sess.mu.Lock()
+			sess.seedArtifactsLocked(arts)
+			sess.mu.Unlock()
+		}
+		if snap, err := sess.capture.LiveSnapshot(artCtx, recID); err == nil {
+			sess.mu.Lock()
+			sess.liveNext = snap.LiveLinesCount
+			if sess.cardMessageID == "" && snap.CardMessageID != "" {
+				sess.cardMessageID = string(snap.CardMessageID)
+			}
+			if sess.cardChatID == "" && snap.CardChatID != "" {
+				sess.cardChatID = string(snap.CardChatID)
+			}
+			sess.mu.Unlock()
+		}
+		cancelArt()
+	}
+
+	// Send the owner's live meeting card on join (or refresh the persisted card on restart recovery).
+	// Best-effort: failures are logged and retried by the background card loop without blocking capture.
+	_, _ = sess.syncLiveCard(runCtx, larkmeetingwire.MeetingCardRecording)
 
 	if effectiveTranscription == recordingwire.TranscriptionHub {
 		if err := sess.openFeed(runCtx, recID, effectiveAttendance); err != nil {
@@ -567,6 +878,16 @@ func (s *Service) recoverOne(
 			s.finalizeRecoveredEnded(ctx, client, capPort, ac, info)
 			return
 		}
+	} else if isTerminalMeetingError(infoErr) {
+		s.finalizeRecoveredEnded(ctx, client, capPort, ac, info)
+		return
+	}
+
+	_, _, maxDur := s.autoLeaveTimeouts()
+	if maxDur > 0 && !ac.StartedAt.IsZero() && s.clock().UTC().Sub(ac.StartedAt) >= maxDur {
+		s.logf("meetingbot: finalizing recovered meeting_id=%s past max duration (%s)", meetingID, maxDur)
+		s.finalizeRecoveredEnded(ctx, client, capPort, ac, info)
+		return
 	}
 
 	if meetingNo == "" {
@@ -642,6 +963,7 @@ func (s *Service) finalizeRecoveredEnded(
 	}
 
 	cal := ac.Calendar
+	participants := slices.Clone(ac.Capture.Participants)
 	if info.Topic != "" || len(info.Participants) > 0 {
 		var cp recordingwire.RecordingCalendar
 		if cal != nil {
@@ -651,14 +973,30 @@ func (s *Service) finalizeRecoveredEnded(
 		if cp.Title == "" {
 			cp.Title = info.Topic
 		}
+		// A meeting room is a place, not an attendee; who joined are the participants (#28751). Names compare on one
+		// line, as the session stores them.
+		var rooms []string
+		bot := strings.TrimSpace(string(ac.Capture.BotOpenID))
 		for _, p := range info.Participants {
-			if p.UserName == "" || (ac.Capture.BotOpenID != "" && string(p.OpenID) == string(ac.Capture.BotOpenID)) {
+			name := strings.Join(strings.Fields(p.UserName), " ")
+			if name == "" || (bot != "" && strings.TrimSpace(string(p.OpenID)) == bot) {
 				continue
 			}
-			if !containsString(cp.Attendees, p.UserName) {
-				cp.Attendees = append(cp.Attendees, p.UserName)
+			if p.UserType == larkmeetingwire.ParticipantUserRoom {
+				rooms = append(rooms, name)
+				continue
+			}
+			if !containsString(cp.Attendees, name) {
+				cp.Attendees = append(cp.Attendees, name)
+			}
+			if joinedMeeting(p) && !containsString(participants, name) {
+				participants = append(participants, name)
 			}
 		}
+		isRoom := func(n string) bool { return containsString(rooms, strings.Join(strings.Fields(n), " ")) }
+		cp.Attendees = slices.DeleteFunc(cp.Attendees, isRoom)
+		participants = slices.DeleteFunc(participants, isRoom)
+		cal = nil // a calendar left with nothing but a room says nothing
 		if cp.Title != "" || len(cp.Attendees) > 0 {
 			cal = &cp
 		}
@@ -677,6 +1015,7 @@ func (s *Service) finalizeRecoveredEnded(
 		attendance = recordingwire.AttendanceListener
 	}
 	capCopy := ac.Capture
+	capCopy.Participants = participants
 	u := recordingwire.RecordingUpload{
 		Revision:      ac.Revision + 1,
 		StartedAt:     ac.StartedAt,
@@ -701,6 +1040,12 @@ func (s *Service) finalizeRecoveredEnded(
 			s.logf("meetingbot: finalize recovered recording %s retry failed: %v", ac.ID, err)
 		}
 	}
+	var attendees []string
+	if cal != nil {
+		attendees = cal.Attendees
+	}
+	hasSpeech := len(segs) > 0 || ac.Transcription == recordingwire.TranscriptionHub
+	s.updateRecoveredEndedCard(wrapCtx, capPort, ac, title, attendees, endedAt, duration, hasSpeech)
 	s.leaveBestEffort(wrapCtx, client, string(ac.Capture.MeetingID))
 }
 
@@ -716,20 +1061,91 @@ func (s *Service) leaveBestEffort(ctx context.Context, client meetingClient, mee
 }
 
 func isEndedJoinError(err error) bool {
+	return isTerminalMeetingError(err)
+}
+
+// isTerminalMeetingError reports whether an error from Feishu's meeting APIs (BotEvents, MeetingGet,
+// BotJoin) indicates the meeting has ended, no longer exists, or the bot is no longer in the meeting.
+// Network, timeout, cancellation, rate-limit, token, and permission errors always return false.
+func isTerminalMeetingError(err error) bool {
 	if err == nil {
 		return false
 	}
 	if errors.Is(err, larkmeetingwire.ErrMeetingEnded) {
 		return true
 	}
-	switch botcard.ErrorCode(err) {
-	case 121005, 131006, 20001:
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return false
+	}
+	rawMsg := err.Error()
+	var apiErr *botcard.APIError
+	if errors.As(err, &apiErr) {
+		rawMsg = apiErr.Msg
+	}
+	lower := strings.ToLower(rawMsg)
+	isAuthOrThrottleMsg := strings.Contains(lower, "permission") ||
+		strings.Contains(lower, "forbidden") ||
+		strings.Contains(lower, "scope") ||
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "too many requests")
+
+	if code := botcard.ErrorCode(err); code != 0 {
+		switch {
+		case botcard.TokenGone(code):
+			return false
+		case code == 99991672 || code == 99991676 || code == 99991679 || code == 99991401 || code == 99991400 || code == 230429:
+			return false
+		case code == 20001 || code == 121104:
+			return true
+		case code == 121005 || code == 131006:
+			return !isAuthOrThrottleMsg
+		}
+	}
+	if isAuthOrThrottleMsg {
+		return false
+	}
+	if larkmeetingwire.IsMeetingEndedMessage(rawMsg) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "meeting has ended") ||
-		strings.Contains(msg, "meeting not exist") ||
-		strings.Contains(msg, "meeting not found")
+	return strings.Contains(lower, "meeting ended") ||
+		strings.Contains(lower, "meeting is ended") ||
+		strings.Contains(lower, "meeting not exist") ||
+		strings.Contains(lower, "meeting does not exist") ||
+		strings.Contains(lower, "meeting not found") ||
+		strings.Contains(lower, "not in meeting") ||
+		strings.Contains(lower, "not in the meeting") ||
+		strings.Contains(lower, "not a participant") ||
+		strings.Contains(lower, "not participant") ||
+		strings.Contains(lower, "removed from meeting") ||
+		strings.Contains(lower, "removed from the meeting") ||
+		(strings.Contains(lower, "kicked") && (strings.Contains(lower, "meeting") || strings.Contains(lower, "bot"))) ||
+		strings.Contains(rawMsg, "会议不存在") || // i18n-ignore: third-party Feishu error text
+		strings.Contains(rawMsg, "不在会议中") || // i18n-ignore: third-party Feishu error text
+		strings.Contains(rawMsg, "已离会") || // i18n-ignore: third-party Feishu error text
+		strings.Contains(rawMsg, "被移出") // i18n-ignore: third-party Feishu error text
+}
+
+func terminalEndReason(err error) string {
+	switch botcard.ErrorCode(err) {
+	case 20001:
+		return "events_20001"
+	case 121104:
+		return "bot_not_in_meeting"
+	case 131006, 121005:
+		return "meeting_not_found"
+	}
+	if errors.Is(err, larkmeetingwire.ErrMeetingEnded) {
+		return "events_20001"
+	}
+	return "meeting_terminal_error"
 }
 
 func containsString(list []string, target string) bool {
@@ -739,4 +1155,61 @@ func containsString(list []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Service) sessionByRecordingID(recordingID string) *session {
+	id := strings.ToLower(strings.TrimSpace(recordingID))
+	if id == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sess := range s.byMeetingID {
+		if strings.EqualFold(sess.recordingID, id) {
+			return sess
+		}
+	}
+	return nil
+}
+
+// SetAttendance switches an active meeting session between participant and listener from a Feishu card button,
+// immediately updating the full-duplex voice session, recording timeline, meeting.json, and returning the updated card.
+func (s *Service) SetAttendance(ctx context.Context, recordingID, attendance string) (*botcard.CardResponse, error) {
+	if s == nil || s.host == nil || !s.host.MeetingsEnabled() || s.host.IsMember() {
+		return nil, nil
+	}
+	lang := s.userLang()
+	target := strings.ToLower(strings.TrimSpace(attendance))
+	if target != recordingwire.AttendanceParticipant && target != recordingwire.AttendanceListener {
+		return &botcard.CardResponse{
+			Toast: &botcard.Toast{Type: "error", Content: i18n.T(lang, "botcard-meeting.toast_unavailable")},
+		}, nil
+	}
+	sess := s.sessionByRecordingID(recordingID)
+	if sess == nil || !sess.SupportsSpeak() {
+		return &botcard.CardResponse{
+			Toast: &botcard.Toast{Type: "error", Content: i18n.T(lang, "botcard-meeting.toast_unavailable")},
+		}, nil
+	}
+	sess.setAttendance(target)
+	if sess.capture != nil {
+		if err := sess.capture.SetAttendance(ctx, sess.recordingID, target); err != nil {
+			s.logf("meetingbot: persist attendance recording=%s role=%s failed: %v", sess.recordingID, target, err)
+		}
+	}
+	data, _, _ := sess.buildLiveCardData(ctx, larkmeetingwire.MeetingCardRecording)
+	card := botcard.BuildMeetingCard(lang, data)
+	rec := s.cardRec(sess.recordingID)
+	rec.mu.Lock()
+	rec.lastJSON = card.JSON()
+	rec.mu.Unlock()
+
+	toastKey := "botcard-meeting.toast_listener"
+	if target == recordingwire.AttendanceParticipant {
+		toastKey = "botcard-meeting.toast_participant"
+	}
+	return &botcard.CardResponse{
+		Toast: &botcard.Toast{Type: "success", Content: i18n.T(lang, toastKey)},
+		Card:  card.Raw(),
+	}, nil
 }

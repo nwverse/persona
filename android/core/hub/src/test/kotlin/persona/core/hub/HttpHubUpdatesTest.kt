@@ -1,5 +1,6 @@
 package persona.core.hub
 
+import persona.core.contracts.api.HubUpdateActionUnsupportedException
 import persona.core.contracts.api.HubUpdatesUnsupported
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -68,7 +69,7 @@ class HttpHubUpdatesTest {
     }
 
     @Test fun checksStartsAndChangesTheSettings() = withHub { server, api ->
-        repeat(5) { server.enqueue(MockResponse().setBody(waiting)) }
+        repeat(6) { server.enqueue(MockResponse().setBody(waiting)) }
         api.check()
         server.takeRequest().let { assertEquals("POST /api/v1/hub/update/check {}", ("${it.method} ${it.path} ${it.body.readUtf8()}").zhAny()) }
         api.start(now = false)
@@ -79,6 +80,8 @@ class HttpHubUpdatesTest {
         server.takeRequest().let { assertEquals("""PUT /api/v1/hub/update/settings {"auto":false}""", ("${it.method} ${it.path} ${it.body.readUtf8()}").zhAny()) }
         api.settings(noticeSeen = true)
         server.takeRequest().let { assertEquals("""PUT /api/v1/hub/update/settings {"auto_notice_seen":true}""", ("${it.method} ${it.path} ${it.body.readUtf8()}").zhAny()) }
+        api.settings(hideUpdateNotice = true)
+        server.takeRequest().let { assertEquals("""PUT /api/v1/hub/update/settings {"hide_update_notice":true}""", ("${it.method} ${it.path} ${it.body.readUtf8()}").zhAny()) }
     }
 
     @Test fun aRefusalCarriesTheHubsWords() = withHub { server, api ->
@@ -86,6 +89,48 @@ class HttpHubUpdatesTest {
         val failure = assertThrows(HubFailure::class.java) { runBlocking { api.start(now = false) } }
         assertEquals(409, failure.status)
         assertEquals("正在更新", (failure.message).zhAny())
+    }
+
+    @Test fun startSendsConfirmClientCompatAndDecodesStructured409Conflicts() = withHub { server, api ->
+        val warning409 = """{
+            "version":"0.17.0","build":170,"channel":"release","can_update":true,"state":"available","auto":false,
+            "latest":{"version":"0.18.0","build":180,"newer":true},
+            "confirm_client_compat":"confirm-token-abc",
+            "upgrade":{
+                "epoch":"11111111111111111111111111111111","revision":2,
+                "candidate_id":"22222222222222222222222222222222",
+                "risk":"client_compat_warning",
+                "newly_incompatible_count":1,
+                "affected_clients":[{"name":"Pixel","platform":"android","version":"0.16.0","online":true,"previously_incompatible":false,"collapsed":false}]
+            }
+        }"""
+        server.enqueue(MockResponse().setResponseCode(409).setBody(warning409))
+        val conflict = assertThrows(persona.core.contracts.api.HubUpdateConflictException::class.java) {
+            runBlocking { api.start(now = false) }
+        }
+        assertTrue(conflict.status.isClientCompatWarning)
+        assertEquals("confirm-token-abc", conflict.status.confirmClientCompat)
+        assertEquals("Pixel", conflict.status.upgrade?.affectedClients?.single()?.name)
+        assertEquals("POST /api/v1/hub/update {}", server.takeRequest().let { "${it.method} ${it.path} ${it.body.readUtf8()}" })
+
+        server.enqueue(MockResponse().setBody(waiting))
+        api.start(now = true, confirmClientCompat = "confirm-token-abc")
+        assertEquals(
+            """POST /api/v1/hub/update {"now":true,"confirm_client_compat":"confirm-token-abc"}""",
+            server.takeRequest().let { "${it.method} ${it.path} ${it.body.readUtf8()}" },
+        )
+
+        val hardBlock409 = """{
+            "version":"0.17.0","build":170,"channel":"release","can_update":false,"state":"available",
+            "error":"Database migration check failed",
+            "upgrade":{"epoch":"11111111111111111111111111111111","revision":3,"risk":"hard_block"}
+        }"""
+        server.enqueue(MockResponse().setResponseCode(409).setBody(hardBlock409))
+        val blocked = assertThrows(persona.core.contracts.api.HubUpdateConflictException::class.java) {
+            runBlocking { api.start(now = false, confirmClientCompat = "confirm-token-abc") }
+        }
+        assertTrue(blocked.status.isHardBlocked)
+        assertNull(blocked.status.confirmClientCompat)
     }
 
     @Test fun readsTheHistory() = withHub { server, api ->
@@ -106,5 +151,113 @@ class HttpHubUpdatesTest {
         server.enqueue(MockResponse().setBody("<html>"))
         val failure = assertThrows(HubFailure::class.java) { runBlocking { api.status() } }
         assertEquals(HubError.Protocol, failure.kind)
+    }
+
+    @Test fun switchesUpdateSourcePreviewsAndCancelsInProgressUpdate() = withHub { server, api ->
+        server.enqueue(MockResponse().setBody("""{"version":"1.42.0","build":420,"channel":"release","source":"beta","can_update":true,"supports_preview":true,"state":"idle"}"""))
+        val switched = api.settings(source = "beta")
+        assertEquals(
+            """PUT /api/v1/hub/update/settings {"source":"beta"}""",
+            server.takeRequest().let { "${it.method} ${it.path} ${it.body.readUtf8()}" },
+        )
+        assertEquals("beta", switched.effectiveSource)
+        assertTrue(switched.supportsPreview)
+
+        server.enqueue(MockResponse().setBody("""{"version":"1.42.0","build":420,"channel":"release","source":"beta","can_update":true,"supports_preview":true,"state":"available"}"""))
+        api.check(preview = true)
+        assertEquals(
+            """POST /api/v1/hub/update/check {"preview":true}""",
+            server.takeRequest().let { "${it.method} ${it.path} ${it.body.readUtf8()}" },
+        )
+
+        server.enqueue(MockResponse().setBody("""{"version":"1.42.0","build":420,"channel":"release","source":"web-dev","can_update":true,"can_cancel":true,"cancelling":true,"state":"building"}"""))
+        val cancelled = api.cancel()
+        assertEquals(
+            "POST /api/v1/hub/update/cancel {}",
+            server.takeRequest().let { "${it.method} ${it.path} ${it.body.readUtf8()}" },
+        )
+        assertTrue(cancelled.canCancel)
+        assertTrue(cancelled.cancelling)
+    }
+
+    @Test fun olderHubUnsupportedStatusesMapToActionUnsupportedAnd409PassesThrough() = withHub { server, api ->
+        for (code in listOf(404, 405, 501)) {
+            server.enqueue(MockResponse().setResponseCode(code).setBody("unsupported"))
+            assertThrows("settings HTTP $code", HubUpdateActionUnsupportedException::class.java) {
+                runBlocking { api.settings(source = "beta") }
+            }
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setResponseCode(code).setBody("unsupported"))
+            assertThrows("cancel HTTP $code", HubUpdateActionUnsupportedException::class.java) {
+                runBlocking { api.cancel() }
+            }
+            server.takeRequest()
+        }
+
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"Cannot cancel right now"}"""))
+        val conflict = assertThrows(HubFailure::class.java) { runBlocking { api.cancel() } }
+        assertEquals(409, conflict.status)
+        assertEquals("Cannot cancel right now", conflict.message)
+    }
+
+    @Test fun readsChangelogAndSettingsAndUpdatesAutoPopupPreference() = withHub { server, api ->
+        server.enqueue(
+            MockResponse().setBody(
+                """{
+                    "head_sha":"abc123","since_sha":"old456","locale":"ja",
+                    "has_user_facing_changes":true,"summary_status":"cached",
+                    "summary_pending":false,"truncated":false,"auto_popup_enabled":true,
+                    "highlights":[{"title":"Faster sync","description":"Less battery use."}],
+                    "changes":[{"kind":"performance","title":"Trim polling","pr_number":42,"pr_url":"https://github.com/nwverse/persona/pull/42"}]
+                }""",
+            ),
+        )
+        val changelog = api.changelog(since = "old456", lang = "ja-JP")!!
+        val req = server.takeRequest()
+        assertEquals("GET", req.method)
+        assertEquals("/api/v1/hub/changelog?since=old456&lang=ja-JP", req.path)
+        assertEquals("abc123", changelog.headSha)
+        assertEquals(1, changelog.cachedHighlights.size)
+        assertEquals(42, changelog.changes.single().prNumber)
+
+        server.enqueue(MockResponse().setBody("""{"head_sha":"abc123","summary_status":"empty"}"""))
+        api.changelog(since = null, lang = "en")
+        assertEquals("/api/v1/hub/changelog?lang=en", server.takeRequest().path)
+
+        server.enqueue(MockResponse().setBody("""{"auto_popup_enabled":true}"""))
+        val pref = api.changelogSettings()!!
+        assertEquals("GET /api/v1/hub/changelog/settings", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertTrue(pref.autoPopupEnabled)
+
+        server.enqueue(MockResponse().setBody("""{"auto_popup_enabled":false}"""))
+        val saved = api.setChangelogAutoPopup(false)
+        assertEquals(
+            """PUT /api/v1/hub/changelog/settings {"auto_popup_enabled":false}""",
+            server.takeRequest().let { "${it.method} ${it.path} ${it.body.readUtf8()}" },
+        )
+        assertFalse(saved.autoPopupEnabled)
+    }
+
+    @Test fun changelogEndpointsDegradeGracefullyOnOlderHubsAndSurfaceServerErrors() = withHub { server, api ->
+        for (code in listOf(404, 405, 501)) {
+            server.enqueue(MockResponse().setResponseCode(code).setBody("unsupported"))
+            assertNull("changelog HTTP $code", api.changelog(lang = "en"))
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setResponseCode(code).setBody("unsupported"))
+            assertNull("changelogSettings HTTP $code", api.changelogSettings())
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setResponseCode(code).setBody("unsupported"))
+            assertThrows("setChangelogAutoPopup HTTP $code", HubUpdateActionUnsupportedException::class.java) {
+                runBlocking { api.setChangelogAutoPopup(false) }
+            }
+            server.takeRequest()
+        }
+
+        server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"hub settings unavailable"}"""))
+        val failure = assertThrows(HubFailure::class.java) { runBlocking { api.changelogSettings() } }
+        assertEquals(503, failure.status)
     }
 }

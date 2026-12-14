@@ -50,6 +50,12 @@ const (
 	MManifest = "manifest"
 )
 
+// EventBusy is the event a program sends with {"sessions": n} while it serves long-lived work the host cannot see (a
+// media session in another service, for example): until it reports zero, its run ends or the report expires
+// (host.BusyExpiry after the last one), the host counts it as in use, so automatic upgrades and idle stops wait
+// (docs/extensions/extensions.md "Process extension protocol (extension protocol 1)").
+const EventBusy = "host.busy"
+
 // Error codes (rpc.Error.Code), for callers that act on the kind of failure.
 const (
 	CodeNotInitialized   = "not_initialized"
@@ -162,11 +168,30 @@ const (
 	// HubToolViews: a connector's tools.call answer may carry out-of-band declarative views (views) rendered inline
 	// alongside assistant and agent turns without inflating model text. It is listed in HubCapabilities.
 	HubToolViews = "tool_views"
+	// HubMemoryApplicability accepts and independently validates the optional where/who/when memory-entry
+	// dimensions: an invalid dimension is ignored alone while the entry and its other dimensions survive.
+	HubMemoryApplicability = "memory_applicability"
+	// HubMemoryApplicabilityReincluded accepts where.reincluded and its deepest-cover precedence semantics.
+	HubMemoryApplicabilityReincluded = "memory_applicability_reincluded"
+	// HubAssistantSessionPlaces advertises the bounded assistant.session_places batch lookup of logical roots and
+	// conversation place coordinates for extensions with assistant.read.
+	HubAssistantSessionPlaces = "assistant_session_places"
+	// HubStyleCards answers style.resolve, style.current, style.propose and style.proposal (tone cards, scopes
+	// style.read and style.write; docs/extensions/extensions.md "Tone cards (style.*)").
+	HubStyleCards   = "style_cards"
+	HubAppointments = "appointments"
+	// HubModelCandidateEffort accepts an ordered candidates list whose entries may carry their own reasoning effort
+	// on model.complete and reports the effective effort in the result and failed attempts.
+	HubModelCandidateEffort = "model_candidate_effort"
+	HubAppointmentCalls     = "appointment_calls"
+	// HubModelCacheSystem accepts cache_system on model.complete.
+	HubModelCacheSystem = "model_cache_system"
 )
 
 // HubCapabilities are this hub's.
 func HubCapabilities() []string {
-	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews, HubReleaseEntities}
+	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews, HubReleaseEntities,
+		HubMemoryApplicability, HubMemoryApplicabilityReincluded, HubAssistantSessionPlaces, HubStyleCards, HubAppointments, HubModelCandidateEffort, HubAppointmentCalls, HubModelCacheSystem}
 }
 
 // ExtensionInfo is the plugin as the hub installed it.
@@ -174,6 +199,8 @@ type ExtensionInfo struct {
 	ID      string `json:"id"`
 	Version string `json:"version"`
 	Dir     string `json:"dir,omitempty"`
+	// DataDir is the extension's local data directory. See "Backup before an upgrade" in docs/extensions/extensions.md
+	// for how snapshots and rollbacks handle its top-level cache/ directory.
 	DataDir string `json:"data_dir,omitempty"`
 }
 

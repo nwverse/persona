@@ -59,9 +59,7 @@ func TestApprovalRelayMatchesLegacyAndMarkedTranscript(t *testing.T) {
 	marked.ApprovalResultMarker = prompts.ApprovalResultMarker("ix_test", "denied", "approval", "")
 	for _, pending := range []relayMsg{msg, marked} {
 		for _, recorded := range []relayMsg{msg, marked} {
-			f.mu.Lock()
-			f.items = []proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(recorded, quoteWords{})}}
-			f.mu.Unlock()
+			f.setItems([]proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(recorded, quoteWords{})}}...)
 			if arrived, err := s.relayArrived("server", "conv1", pending); !arrived || err != nil {
 				t.Fatalf("delivery not detected across marker versions: %v, %v", arrived, err)
 			}
@@ -216,7 +214,7 @@ func TestApprovalResultJournalRetainsUncertainOutcomeForDeletedConversation(t *t
 func TestDeletedUncertainResultRetriesFailedGrantRevocation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ft := newFleetTest(t)
-		st := &grantWriteFailStore{fleetMem: ft.st}
+		st, fail := settingWriteFail(ft.st, detachedGrantSetting, "synthetic grant revocation write failure")
 		ft.s.setStore(func() Store { return st })
 		entry := approvalJournalEntry{ID: "ix_deleted_revocation_retry", MachineID: "mac", SessionID: "deleted", Status: "failed",
 			Result: "Approval ix_deleted_revocation_retry left with an uncertain execution outcome and is no longer pending.", UpdatedAt: time.Now().UTC()}
@@ -227,7 +225,7 @@ func TestDeletedUncertainResultRetriesFailedGrantRevocation(t *testing.T) {
 		if err := ft.s.putDetachedGrant(context.Background(), detachedTestCard(entry.ID), proto.Resolution{}); err != nil {
 			t.Fatal(err)
 		}
-		st.fail.Store(true)
+		fail.Store(true)
 		putApprovalJournal(t, ft, entry)
 		ft.s.deliverApprovalResults()
 		ft.s.approvals.mu.Lock()
@@ -237,7 +235,7 @@ func TestDeletedUncertainResultRetriesFailedGrantRevocation(t *testing.T) {
 			t.Fatal("failed durable revocation did not schedule a retry for a deleted destination")
 		}
 
-		st.fail.Store(false)
+		fail.Store(false)
 		elapse(time.Minute)
 		var grants map[string]detachedGrant
 		if _, err := st.Setting(context.Background(), detachedGrantSetting, &grants); err != nil || len(grants) != 0 {

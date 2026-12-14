@@ -41,9 +41,11 @@ type Reader interface {
 	ReadMinutes(id ID) (*Minutes, error)
 	ReadRecap(id ID) (*DayRecap, error)
 	// PhotoWords is one photo's words as a line has them; PhotoBook recording id's photos as stored (photos.json;
-	// an empty book without one).
+	// an empty book without one). ArtifactWords and ArtifactBook are the same for shared online-meeting artifacts.
 	PhotoWords(p PhotoText, clipped bool) string
 	PhotoBook(id ID) (PhotoBook, error)
+	ArtifactWords(a ArtifactText, clipped bool) string
+	ArtifactBook(id ID) (ArtifactBook, error)
 	// Tombstoned: recording id was deleted (its tombstone is there). Deleted is every recording deleted on purpose
 	// (the phone is told of them and drops its copies).
 	Tombstoned(id ID) bool
@@ -96,6 +98,10 @@ type Writer interface {
 	// Locks().Files or its read side.
 	WriteFile(path string, data []byte) error
 	WriteDurable(path string, data []byte) error
+	// Day audio has a fixed deadline from the first upload. Zero means never staged.
+	// Hold the recording files lock and serialize uploads by recording.
+	DayAudioDeadlineLocked(id ID) (time.Time, error)
+	CloseDayAudioLocked(id ID) error
 	// CommitRecording writes upload r with its segments segs (meta.json, segments.json, transcript.md) under the undo
 	// journal, so that a reader sees the old upload or the new one and a crash between leaves either; the caller holds
 	// Locks().Recordings. It takes Locks().Files and Locks().Meta itself.
@@ -105,12 +111,15 @@ type Writer interface {
 	PutMeta(r *Recording) error
 	PutSummary(id ID, text string) error
 	// BumpPhotosRev moves recording id's photos revision; the caller holds Locks().Recordings.
+	// BumpArtifactsRev does the same for shared artifacts.
 	BumpPhotosRev(id ID, start time.Time) error
+	BumpArtifactsRev(id ID, start time.Time) error
 	// PutPhotoBook writes recording id's photos.json and photos.md from b (start and zone place the photos' clock
-	// times); PutPhotoText only makes photos.md what b lists, changed when it was not so. The caller holds
-	// Locks().Files and checked that the recording is there.
+	// times); PutPhotoText only makes photos.md what b lists, changed when it was not so. PutArtifactBook writes
+	// artifacts.json and artifacts.md from b. The caller holds Locks().Files and checked that the recording is there.
 	PutPhotoBook(id ID, b *PhotoBook, start time.Time, zone *time.Location) error
 	PutPhotoText(id ID, b *PhotoBook, start time.Time, zone *time.Location) (changed bool, err error)
+	PutArtifactBook(id ID, b *ArtifactBook, start time.Time, zone *time.Location) error
 	// UpdateMeetingLocked changes recording id's meeting.json with fn (given it and the stored upload) and writes
 	// the result unless fn fails or changed nothing; the parts whose revision moved. The caller holds
 	// Locks().Meeting and tells MeetingChanged of the parts once it let go.
@@ -209,6 +218,7 @@ type MeetingPart string
 // meeting.json may move.
 const (
 	MeetingPartPhotos        MeetingPart = PartPhotos
+	MeetingPartArtifacts     MeetingPart = PartArtifacts
 	MeetingPartRoom          MeetingPart = PartRoom
 	MeetingPartAsks          MeetingPart = PartAsks
 	MeetingPartPrivate       MeetingPart = PartPrivate
@@ -224,7 +234,7 @@ const (
 // Known: p is one of the parts above.
 func (p MeetingPart) Known() bool {
 	switch p {
-	case MeetingPartPhotos, MeetingPartRoom, MeetingPartAsks, MeetingPartPrivate, MeetingPartFollowup, MeetingPartLines,
+	case MeetingPartPhotos, MeetingPartArtifacts, MeetingPartRoom, MeetingPartAsks, MeetingPartPrivate, MeetingPartFollowup, MeetingPartLines,
 		MeetingPartTopics, MeetingPartHighlights, MeetingPartTranscription, MeetingPartInterim, MeetingPartSpeakers:
 		return true
 	}
@@ -251,12 +261,15 @@ type ProjectSlug string
 // ItemID is a calendar entry's id in the knowledge base.
 type ItemID string
 
-// CalendarItem is a calendar entry of the knowledge base as a recording is matched to it.
+// CalendarItem is a calendar entry of the knowledge base as a recording is matched to it. Folded: an imported meeting's
+// other join entry, which the knowledge base shows as a recording's row (#28748): matched as any other, left out where
+// the day's meetings are listed.
 type CalendarItem struct {
-	Kind  CalendarKind
-	ID    ItemID
-	Title string
-	At    time.Time
+	Kind   CalendarKind
+	ID     ItemID
+	Title  string
+	At     time.Time
+	Folded bool
 }
 
 // IndexEntry is a recording as the entry index lists it.

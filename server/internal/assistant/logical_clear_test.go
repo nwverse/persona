@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"net/http"
 	"strings"
 	"sync"
@@ -22,19 +23,18 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-type clearTestDevices struct {
-	*fleetDevs
-	announced bool
+func clearTestDevices(announced bool) *devsOver {
+	d := overDevs(newFleetDevs())
+	d.nodeAnnounced = func(machine, capability string) bool {
+		return announced && machine == "server" && capability == nodeproto.AssistantSegmentClear
+	}
+	return d
 }
 
-func (d clearTestDevices) NodeAnnounced(machine, capability string) bool {
-	return d.announced && machine == "server" && capability == nodeproto.AssistantSegmentClear
-}
-
-func clearTestFixture(t *testing.T, status string, announced bool) (*Service, *db.DB, clearTestDevices) {
+func clearTestFixture(t *testing.T, status string, announced bool) (*Service, *db.DB, *devsOver) {
 	t.Helper()
 	s, _, d, oldHistory := historyFixture(t)
-	devices := clearTestDevices{fleetDevs: newFleetDevs(), announced: announced}
+	devices := clearTestDevices(announced)
 	node := devices.add("server", "Fixture")
 	devices.setSessions("server", []proto.Session{
 		{SessionID: "lead-chat", Assistant: true, Cwd: "/home/u/.persona/assistant", Agent: "codex", Launcher: "codex", Model: "test-model", PermissionMode: "default", Status: status},
@@ -144,7 +144,7 @@ func TestDirectionClearHTTP(t *testing.T) {
 	})
 }
 
-func clearTestWrapNode(devices clearTestDevices, wrap func(func(string, json.RawMessage) (any, error), string, json.RawMessage) (any, error)) {
+func clearTestWrapNode(devices *devsOver, wrap func(func(string, json.RawMessage) (any, error), string, json.RawMessage) (any, error)) {
 	devices.mu.Lock()
 	defer devices.mu.Unlock()
 	node := devices.machines["server"]
@@ -392,6 +392,7 @@ func TestDirectionClearPreservesConversationRelay(t *testing.T) {
 }
 
 func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
+	testkit.Slow(t, "waits out the relay look gap (about 10 s)")
 	ctx := t.Context()
 	s, d, devices := clearTestFixture(t, proto.StatusIdle, true)
 	superviseTimed(t, s, superviseTimings{gather: 900 * time.Millisecond})

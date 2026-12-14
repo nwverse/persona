@@ -1,3 +1,4 @@
+import { i18n } from '@kit.LocalizationKit';
 import { parseExtensionComposeLink, parseExtensionOpenTarget } from '../core/ExtensionLinks';
 import { IconActions } from '../design/IconActions';
 import { Colors } from '../design/Colors';
@@ -12,7 +13,7 @@ import type { ExtensionPresentation } from '../core/ExtensionPresentation';
 import { ExtensionViewRecord } from '../core/ExtensionViewTree';
 import type { ExtensionChartRow, ExtensionDiffContextRange, ExtensionDiffDirection, ExtensionDiffExpandRequest } from '../core/ExtensionReviewPayload';
 import { boundedImageSize, chartRows, diffContextRanges, diffContextValues, diffExpandRequests, ExtensionImageBudget,
-  controlInputAllowed, ExtensionImageLease, ExtensionImageTicket, LatestControlValue, lineWindowOffset, multiChoiceValue,
+  controlInputAllowed, ExtensionImageLease, ExtensionImageTicket, formatCodeCommentTime, LatestControlValue, lineWindowOffset, multiChoiceValue,
   sliderShouldCommit, threadReplyValues, toggleMultiChoice } from '../core/ExtensionReviewPayload';
 import { Wire } from '../models/Wire';
 import { PersonaTypeRole, Tokens } from '../design/Tokens';
@@ -797,8 +798,8 @@ export struct ExtensionView {
         .backgroundColor(
           Wire.bool(Wire.object(item, 'action'), 'submit') ? Colors.v35Ink : Colors.v35ButtonBg
         )
-        .constraintSize({ minHeight: 36 })
-        .responseRegion(ButtonStyles.barTouchRegion(36))
+        .constraintSize({ minHeight: Tokens.touch })
+        .accessibilityText(Wire.text(item, 'title') || Wire.text(Wire.object(item, 'action'), 'id'))
         .padding({ left: 16, right: 16, top: 8, bottom: 8 })
         .enabled(this.actionEnabled(Wire.object(item, 'action')))
         .onClick((): void => {
@@ -873,7 +874,7 @@ export struct ExtensionView {
     else if (Wire.text(item, 'type') === 'row') this.rowView(item, key)
     else if (Wire.text(item, 'type') === 'button') {
       if (this.unified) this.v35InlineButton(item, key)
-      else this.actionButton(UIUtils.makeBinding((): NativeActionButton => ({ action: Wire.object(item, 'action'), key: key, title: Wire.text(item, 'title'), event: 'press', role: Wire.text(item, 'role'), summary: '', values: {} })))
+      else this.labeledActionButton(UIUtils.makeBinding((): NativeActionButton => ({ action: Wire.object(item, 'action'), key: key, title: Wire.text(item, 'title'), event: 'press', role: Wire.text(item, 'role'), summary: '', values: {} })))
     }
     else if (Wire.text(item, 'type') === 'link') this.linkView(item)
     else if (Wire.text(item, 'type') === 'field') this.fieldView(item, key)
@@ -1234,6 +1235,18 @@ export struct ExtensionView {
   @Builder private actionMenu(button: Binding<NativeActionButton>) {
     Menu() { this.actionMenuItem(button) }
   }
+  @Builder private labeledActionButton(button: Binding<NativeActionButton>) {
+    if (Wire.text(button.value.action, 'id')) {
+      Button(button.value.title || Wire.text(button.value.action, 'id'), { type: ButtonType.Capsule })
+        .attributeModifier(ButtonStyles.secondaryFor(this.isCompact()))
+        .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .constraintSize({ minHeight: Tokens.touch })
+        .accessibilityText(button.value.title || Wire.text(button.value.action, 'id'))
+        .enabled(this.actionEnabled(button.value.action)).bindMenu(this.actionMenu(button))
+    }
+  }
+
   @Builder private actionButton(button: Binding<NativeActionButton>) {
     if (Wire.text(button.value.action, 'id')) Button({ type: ButtonType.Circle }) {
       SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(Tokens.symbolFont)
@@ -2024,6 +2037,9 @@ export struct ExtensionView {
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
       .shadow(PhoneStyle.cardElevation(this.env.dark))
   }
+  private commentTime(comment: Record<string, Object>): string {
+    return formatCodeCommentTime(Wire.text(comment, 'at'), Date.now(), i18n.System.getSystemLanguage());
+  }
   @Builder private comments(threadsValue: Binding<Object | undefined>, key: string) {
     ForEach(records(threadsValue.value), (thread: Record<string, Object>, index: number) => {
       Column({ space: Tokens.gap }) {
@@ -2037,13 +2053,24 @@ export struct ExtensionView {
           .fontColor(Colors.ink)
         ForEach(this.choices(thread['comments']), (comment: Record<string, Object>, commentIndex: number) => {
           Column({ space: Tokens.fine }) {
-            Text(Wire.text(comment, 'author'))
-              .fontSize(Tokens.typeSize('secondary', this.isCompact()))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.ink)
+            Row({ space: Tokens.gap }) {
+              Text(Wire.text(comment, 'author'))
+                .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+                .layoutWeight(1)
+              if (this.commentTime(comment)) {
+                Text(this.commentTime(comment))
+                  .fontSize(Tokens.typeSize('caption', this.isCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary)
+              }
+            }.width('100%').alignItems(VerticalAlign.Center)
             MarkdownText({ text: Wire.text(comment, 'body'), onLink: (address: string) => this.link(address) })
           }.width('100%').padding(Tokens.gap).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
             .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusControl })
@@ -2127,13 +2154,24 @@ export struct ExtensionView {
         .width('100%')
       ForEach(this.choices(item['comments']), (comment: Record<string, Object>, index: number) => {
         Column({ space: Tokens.fine }) {
-          Text(Wire.text(comment, 'author'))
-            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.ink)
+          Row({ space: Tokens.gap }) {
+            Text(Wire.text(comment, 'author'))
+              .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.ink)
+              .layoutWeight(1)
+            if (this.commentTime(comment)) {
+              Text(this.commentTime(comment))
+                .fontSize(Tokens.typeSize('caption', this.isCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.secondary)
+            }
+          }.width('100%').alignItems(VerticalAlign.Center)
           if (Wire.text(comment, 'body')) MarkdownText({ text: Wire.text(comment, 'body'), onLink: (address: string) => this.link(address) })
           if (Wire.has(comment, 'badge')) this.badgeView(Wire.object(comment, 'badge'))
         }.width('100%').padding(Tokens.inset).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)

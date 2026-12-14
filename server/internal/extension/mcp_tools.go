@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/toolschema"
@@ -60,15 +61,44 @@ func checkMCPTool(t MCPToolItem) error {
 	if !slices.Contains(wire.MCPToolAccesses, t.Access) {
 		return fmt.Errorf("mcp_tools %s: access is read or write", id)
 	}
+	// sensitivity is optional and defaults to normal; an explicit value must be one of the closed classes so a
+	// typo cannot silently weaken the sensitive-tool baseline (#23568). The hub's exact built-in table still wins for
+	// built-in names and a declaration can only raise a tool's class.
+	if t.Sensitivity != "" && !slices.Contains(wire.MCPToolSensitivities, t.Sensitivity) {
+		return fmt.Errorf("mcp_tools %s: sensitivity must be normal, outward or high", id)
+	}
+	if t.Audience != "" && !slices.Contains(wire.VisibleWriteAudiences, t.Audience) {
+		return fmt.Errorf("mcp_tools %s: audience must be read_only, machine_or_admin, owner_internal or human_external", id)
+	}
+	if t.Access == wire.MCPToolAccessWrite && t.Audience == wire.VisibleWriteAudienceReadOnly {
+		return fmt.Errorf("mcp_tools %s: write tool cannot declare audience read_only", id)
+	}
+	if len(t.VisibleTextFields) > 0 {
+		if t.Audience == wire.VisibleWriteAudienceReadOnly {
+			return fmt.Errorf("mcp_tools %s: read_only tool cannot declare visible_text_fields", id)
+		}
+		if err := connectorwire.CheckVisibleTextFields("mcp_tools "+id, t.VisibleTextFields); err != nil {
+			return err
+		}
+	}
 	schemaRaw := json.RawMessage(t.InputSchema)
 	if len(schemaRaw) > mcpToolSchemaMost {
 		return fmt.Errorf("mcp_tools %s: input_schema larger than %d KB", id, mcpToolSchemaMost>>10)
 	}
 	var root struct {
-		Type json.RawMessage `json:"type"`
+		Type       json.RawMessage            `json:"type"`
+		Properties map[string]json.RawMessage `json:"properties"`
 	}
 	if err := json.Unmarshal(schemaRaw, &root); err != nil || !bytes.Equal(bytes.TrimSpace(root.Type), []byte(`"object"`)) {
 		return fmt.Errorf("mcp_tools %s: input_schema is a JSON Schema object with type object", id)
+	}
+	if len(t.VisibleTextFields) > 0 {
+		for _, fp := range t.VisibleTextFields {
+			prop := connectorwire.VisibleFieldRoot(fp)
+			if _, ok := root.Properties[prop]; !ok {
+				return fmt.Errorf("mcp_tools %s: visible_text_fields %q references property %q absent from input_schema.properties", id, fp, prop)
+			}
+		}
 	}
 	// Refused here rather than mended on the way out (toolschema.Portable): a Gemini session would otherwise get a
 	// schema other than the one the extension declared.

@@ -12,10 +12,13 @@ import (
 // inside the running manager, under the rounds' own lease, with a limit on the tasks it opens.
 
 // OwnerUtteranceWindow asks for a window run: the pending lines the owner has not corrected that arrived in
-// [Since, Until), sorted oldest first, opening at most MaxNew tasks (1 to OwnerUtteranceWindowMostNew).
+// [Since, Until), sorted oldest first, opening at most MaxNew tasks (1 to OwnerUtteranceWindowMostNew). DryRun asks
+// for a measurement instead (#28779): every line of the window, whatever its state, sorted with the triage's own
+// model, and nothing written (no verdict, link, task or lease).
 type OwnerUtteranceWindow struct {
 	Since, Until time.Time
 	MaxNew       int
+	DryRun       bool
 }
 
 // OwnerUtteranceWindowDefaultNew is the most tasks a window run opens when the caller names no limit;
@@ -70,16 +73,18 @@ type OwnerUtteranceWindowTask struct {
 
 // OwnerUtteranceWindowRow is what a window run made of one line, for a hand check: the line, when and where it
 // arrived and the rule that kept it, its words (masked as stored, on one line, cut to 300 characters), the verdict
-// (task, new_task, not_task or unsure) with its task, the task's title and project, and the reason.
+// (task, new_task, not_task or unsure) with its task, the task's title and project, and the reason; for a line that
+// is the owner's standing instruction for a direction, the direction's name and why (#29466; "" for none).
 type OwnerUtteranceWindowRow struct {
-	Line                   OwnerUtteranceID
-	At                     time.Time
-	Channel                OwnerUtteranceChannel
-	Rule                   OwnerUtteranceRule
-	Text                   string
-	Verdict                OwnerUtteranceVerdict
-	Task                   assistantwire.TaskID
-	Title, Project, Reason string
+	Line                     OwnerUtteranceID
+	At                       time.Time
+	Channel                  OwnerUtteranceChannel
+	Rule                     OwnerUtteranceRule
+	Text                     string
+	Verdict                  OwnerUtteranceVerdict
+	Task                     assistantwire.TaskID
+	Title, Project, Reason   string
+	Standing, StandingReason string
 }
 
 // What a window run answers when it cannot start.

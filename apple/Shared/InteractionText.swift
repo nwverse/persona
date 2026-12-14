@@ -32,6 +32,16 @@ nonisolated extension Interaction {
         guard isWebPublish else { return nil }
         return WebPublishing.ConfirmCardPayload(toolInput: toolInput)
     }
+
+    /// A web page to publish says it in one short line: the hub's summary ("Review and publish: Trip checklist"), else the
+    /// page's title. Never the card's question, which is the whole Markdown confirmation the card itself already shows
+    /// (#26825; the web's `interactionAsk`, #26812).
+    var webPublishAskLine: String? {
+        guard isWebPublish else { return nil }
+        if let short = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !short.isEmpty { return short }
+        if let title = webPublishPayload?.title.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty { return title }
+        return nil
+    }
 }
 
 /// The hand-off card (`secret_handoff`, docs/extensions/secret-providers.md "Who may approve a hand-off"): secret values
@@ -107,6 +117,7 @@ nonisolated extension Interaction {
     func askLine(includeToolName: Bool) -> String? {
         switch kind {
         case .question:
+            if isWebPublish, let line = webPublishAskLine { return line }
             return questions?.first?.question
         case .plan:
             return PlanText.title(plan ?? "")
@@ -182,6 +193,17 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
     case attach
     /// Its session's source doesn't let the app answer at all: only the computer can.
     case computer
+    case codexTerminal
+    case sourceUnavailable
+
+    var message: String {
+        switch self {
+        case .attach: String(localized: "Attach live to answer it here, or answer it on the computer.")
+        case .computer: String(localized: "This session can't be answered from here. Answer it on the computer.")
+        case .codexTerminal: String(localized: "Review the hooks in the original Codex terminal.")
+        case .sourceUnavailable: String(localized: "Waiting for the original Codex question to become available again.")
+        }
+    }
 }
 
 nonisolated extension Interaction {
@@ -189,19 +211,31 @@ nonisolated extension Interaction {
     /// session the node could tie it to (docs/integrations/script-cli.md「Attribution」).
     var isSessionless: Bool { sessionID.isEmpty }
 
-    /// Whether the app may answer it: a sessionless card always (no session source says no); else as its session's source
-    /// allows (`canApprove`; a read-only Codex history does not). A folded child's card is not blocked while its row
-    /// is still loading. Any other card whose session is unknown stays blocked.
-    func canAnswer(session: Session?) -> Bool {
-        if let session { return isSessionless || session.canApprove }
-        if requestHomeKey != sessionKey { return true }
-        return isSessionless
+    var codexSourceBlock: AnswerBlock? {
+        if questionSourceUnavailable == true { return .sourceUnavailable }
+        if terminalOnly == true { return kind == .screen ? .codexTerminal : .computer }
+        return nil
     }
 
-    /// Why the app can't answer it, for the line under its greyed card (#6868; Android `approvalBlockedReason`, the
-    /// watch's `blockedReason`): nil where it can (`canAnswer`), and on a manager work card whose local defer and dismiss
-    /// still work (#6839). An attachable session keeps its live-link line.
+    /// Native questions can use the owning desktop session's send route.
+    /// Other cards keep their existing approval and folded-session rules.
+    func canAnswer(session: Session?) -> Bool {
+        guard codexSourceBlock == nil else { return false }
+        if isSessionless { return true }
+        if kind == .question, agent == "codex", toolName == "request_user_input_async" {
+            guard let session, session.key == sessionKey, questions?.isEmpty == false,
+                  session.isSubagent != true, (session.parentThreadID ?? "").isEmpty,
+                  session.sourceKind != "identity_conflict" else { return false }
+            return session.canApprove || (session.canSend && session.capabilities?.answerQuestions == true)
+        }
+        if let session { return session.canApprove }
+        return requestHomeKey != sessionKey
+    }
+
+    /// Submitted questions already show their delivery status. Manager work cards keep their local defer and dismiss actions.
     func answerBlock(session: Session?) -> AnswerBlock? {
+        guard !answerLocked else { return nil }
+        if let codexSourceBlock { return codexSourceBlock }
         guard !canAnswer(session: session) else { return nil }
         if session?.canAttach == true { return .attach }
         return isManagerWork ? nil : .computer
@@ -209,6 +243,7 @@ nonisolated extension Interaction {
 
     /// The words a list row shows for this card: the question, else the summary, else the tool.
     var askPreview: String? {
+        if let line = webPublishAskLine { return line }
         if let question = questions?.first?.question.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty {
             return Fmt.plain(question)
         }

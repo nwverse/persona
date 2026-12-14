@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/reviewgate"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -82,7 +83,7 @@ func (s *Service) ownerResultRelayTurn(ctx context.Context, to string, msg relay
 }
 
 // checkOwnerResultBeforeAccept separates delivery of an investigation from requests for owner action.
-// The group Inbox and explicit owner gates still take precedence over visible replies.
+// Group Inbox links and existing owner gates take precedence over audience.
 func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string, t Todo, in conclusionInput) (*ownerResultDelivery, error) {
 	// A selected option in the current review is an owner action. An expired, superseded or previous
 	// decision does not establish that the owner settled the current result.
@@ -110,15 +111,21 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string,
 	if err != nil {
 		return nil, fmt.Errorf("read task assignment before accepting: %w", err)
 	}
-	if !p.Tasks[i].Readonly || !p.Tasks[i].UserRequested {
+	if !p.Tasks[i].Readonly || (!p.Tasks[i].UserRequested && t.Audience != db.AudienceHuman) {
 		return nil, nil
 	}
 	if state := t.Supervision.state(t); state == reviewUserCheck || state == reviewNeedsUser {
 		return nil, errOwnerResultNeedsReview
 	}
+	if t.Audience == db.AudienceAutonomous {
+		return nil, nil
+	}
+	if space, inSpace := s.selfSpace(ctx, self); reviewgate.CanCloseSpaceReadonlyResult(space, inSpace, self == t.Origin, p.Tasks[i].Readonly, in.Reason, in.Note) {
+		return nil, nil
+	}
 	delivery := s.ownerResultDelivery(ctx, self, t, in)
 	if delivery == nil {
-		return nil, fmt.Errorf("%w. A read-only result can also close after a visible reply to this task's latest result wake in the original conversation, or with the result in reason or note during supervision there", errOwnerResultNeedsReview)
+		return nil, fmt.Errorf("%w. A read-only result can also close after a visible reply following the latest result in the original conversation, or with the result in reason or note in an open owner or supervision turn there", errOwnerResultNeedsReview)
 	}
 	return delivery, nil
 }
@@ -691,10 +698,10 @@ func ownerResultPagePredates(items []proto.Item, after time.Time) bool {
 // ownerResultPageIntegrityOK verifies page-level coverage and freshness: real coverage gaps,
 // offline/fallback snapshots, and external partial responses stay fail-closed.
 func ownerResultPageIntegrityOK(page historyPage, meta *historyPageMeta) bool {
-	if !page.Partial {
-		return true
+	if page.Fallback {
+		return false
 	}
-	return !page.Fallback && meta != nil && meta.observed && !meta.coveragePartial && meta.payloadIncomplete
+	return !page.Partial || meta != nil && meta.observed && !meta.coveragePartial && meta.payloadIncomplete
 }
 
 // ownerResultItemsSafe verifies every incomplete item in items is a truncated payload that
@@ -720,18 +727,10 @@ func ownerResultItemsSafe(items []proto.Item, checkSupervisionTools bool) bool {
 	return true
 }
 
-// ownerResultPageUsable accepts a fresh, coverage-complete durable history page whose
-// Partial flag comes solely from truncated payloads that cannot affect reply, round, or
-// turn-boundary classification. Real coverage gaps, offline/fallback snapshots, external
-// partial responses, and truncated text/boundary/supervision-tool items stay fail-closed.
+// ownerResultPageUsable checks payload safety independently of page coverage: truncated
+// items can affect reply, round, or turn-boundary classification even when Partial is false.
 func ownerResultPageUsable(page historyPage, meta *historyPageMeta, checkSupervisionTools bool) bool {
-	if !page.Partial {
-		return true
-	}
-	if !ownerResultPageIntegrityOK(page, meta) {
-		return false
-	}
-	return ownerResultItemsSafe(page.Items, checkSupervisionTools)
+	return ownerResultPageIntegrityOK(page, meta) && ownerResultItemsSafe(page.Items, checkSupervisionTools)
 }
 
 func ownerResultIncompleteItemSafe(it proto.Item, uses map[string]proto.Item, checkSupervisionTools bool) bool {
@@ -744,12 +743,12 @@ func ownerResultIncompleteItemSafe(it proto.Item, uses map[string]proto.Item, ch
 			return true
 		}
 		use, ok := uses[it.ToolUseID]
-		return ok && !transcript.IsSupervisionToolName(use.ToolName)
+		return ok && !transcript.ToolUseMayAffectSupervision(use)
 	case proto.KindToolUse:
 		if !checkSupervisionTools {
 			return true
 		}
-		return !transcript.IsSupervisionToolName(it.ToolName)
+		return !transcript.ToolUseMayAffectSupervision(it)
 	case proto.KindThinking:
 		return true
 	case proto.KindImage, proto.KindVisualization:

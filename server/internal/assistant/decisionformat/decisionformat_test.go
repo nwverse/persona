@@ -171,3 +171,85 @@ func containsWholeToken(source, tok string) bool {
 	}
 	return tok == ""
 }
+
+// An owner's reply names an option only exactly: a letter in displayed order or a whole label, whitespace and
+// punctuation aside; prose, partial labels, other case and anything ambiguous name none.
+func TestMatchOption(t *testing.T) {
+	options := []string{"Small rollout", "Full rollout"}
+	for _, tc := range []struct {
+		name, text string
+		want       int
+	}{
+		{"first letter", "A", 0},
+		{"second letter", "B", 1},
+		{"lowercase letter", "b", 1},
+		{"letter punctuation", "「 B!」", 1},
+		{"full label", "Full rollout", 1},
+		{"label spacing", " Full \trollout! ", 1},
+		{"label punctuation", "Full-rollout", 1},
+		{"incomplete label", "Full", -1},
+		{"label case is exact", "full rollout", -1},
+		{"prose", "I choose B", -1},
+		{"two letters", "A/B", -1},
+		{"negation", "Not B, A", -1},
+		{"out of range", "C", -1},
+		{"number", "2", -1},
+		{"empty", " \t\n", -1},
+		{"punctuation only", "!?...", -1},
+	} {
+		if got := MatchOption(tc.text, options, true); got != tc.want {
+			t.Errorf("%s: MatchOption(%q) = %d, want %d", tc.name, tc.text, got, tc.want)
+		}
+	}
+	if got := MatchOption("D.", append(options, "Wait", "Cancel"), true); got != 3 {
+		t.Errorf("the fourth letter chose %d", got)
+	}
+	if got := MatchOption("B", options, false); got != -1 {
+		t.Errorf("a letter chose %d where letters are not allowed", got)
+	}
+	if got := MatchOption("Ship now", []string{"Ship now", "Ship-now"}, true); got != -1 {
+		t.Errorf("two labels alike chose %d", got)
+	}
+	if got := MatchOption("A", []string{"B", "A"}, true); got != -1 {
+		t.Errorf("a letter and a label naming different options chose %d", got)
+	}
+}
+
+// TestCleanRestoresEscapedNewlinesOutsideCode covers the literal \n and \r\n a double-escaped JSON argument leaves
+// in decision text: outside Markdown code they become real line breaks, inside a fence or an
+// inline code span they stay code, and a Windows path is never split at a backslash.
+func TestCleanRestoresEscapedNewlinesOutsideCode(t *testing.T) {
+	for _, tc := range []struct {
+		name, in, want string
+	}{
+		{"literal newline", `Steps:\n1. Check\n2. Ship`, "Steps:\n1. Check\n2. Ship"},
+		{"literal crlf", `line one\r\nline two`, "line one\nline two"},
+		{"heading and list", `Summary\n## Results\n- alpha\n- beta`, "Summary\n## Results\n- alpha\n- beta"},
+		{"Chinese prose", `结论如下\n新情况：canary 已连续两小时全绿`, "结论如下\n新情况：canary 已连续两小时全绿"},
+		{"inline code", "Use `\\n` literally", "Use `\\n` literally"},
+		{"longer inline code", "Use ``a\\nb`` here", "Use ``a\\nb`` here"},
+		{"fenced block", "Before\n```go\nfmt.Println(\"a\\nb\")\n```\nAfter", "Before\n```go\nfmt.Println(\"a\\nb\")\n```\nAfter"},
+		{"tilde fence", "~~~\nx\\ny\n~~~", "~~~\nx\\ny\n~~~"},
+		{"fence opened by a restored newline", "Before\\n```\nx\ny\n```", "Before\n```\nx\ny\n```"},
+		{"double escaped paragraph break", `Line 1\n\nLine 2`, "Line 1\n\nLine 2"},
+		{"space-free word lines", `alpha\nbeta\ngamma`, "alpha\nbeta\ngamma"},
+		{"space-free CJK lines", `甲\n乙\n丙`, "甲\n乙\n丙"},
+		{"space-free URL and text lines", `Read:\nhttps://x/a\nNext`, "Read:\nhttps://x/a\nNext"},
+		{"windows drive path", `Open C:\new\test now`, `Open C:\new\test now`},
+		{"windows drive path with a next segment", `Open C:\new\next now`, `Open C:\new\next now`},
+		{"relative path after a separator", `Open foo\bar\new now`, `Open foo\bar\new now`},
+		{"windows relative path", `Open foo\new\bar now`, `Open foo\new\bar now`},
+		{"windows path beside real escapes", `Note:\n- C:\new\test\n- done`, "Note:\n- C:\\new\\test\n- done"},
+		{"escaped backslash", `a \\n b`, `a \\n b`},
+		{"sentence continues after escape", `Done.\nNext step`, "Done.\nNext step"},
+		{"escape before a drive path", `Done.\nC:\notes`, "Done.\nC:\\notes"},
+		{"escape before a drive path with slashes", `Done.\nC:/notes`, "Done.\nC:/notes"},
+		{"escape before a URL", `Read:\nhttps://example.com/a`, "Read:\nhttps://example.com/a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Clean(tc.in); got != tc.want {
+				t.Errorf("Clean(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

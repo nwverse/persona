@@ -7842,7 +7842,7 @@
     },
     {
       "name": "phone_sidebar_directions",
-      "value": "Pinned"
+      "value": "Directions"
     },
     {
       "name": "phone_sidebar_show_scheduled",
@@ -7994,27 +7994,27 @@
     },
     {
       "name": "phone_chat_pin",
-      "value": "Pin"
+      "value": "Set as Direction…"
     },
     {
       "name": "phone_chat_unpin",
-      "value": "Unpin"
+      "value": "End Direction…"
     },
     {
       "name": "phone_chat_pin_title",
-      "value": "Pin this chat?"
+      "value": "Set as direction?"
     },
     {
       "name": "phone_chat_pin_message",
-      "value": "The chat moves to Pinned and no longer appears in Recent."
+      "value": "After setting as a direction, this chat follows up on its own tasks separately."
     },
     {
       "name": "phone_chat_unpin_title",
-      "value": "Unpin this chat?"
+      "value": "End this direction?"
     },
     {
       "name": "phone_chat_unpin_message",
-      "value": "“{name}” returns to Recent. Its open tasks go back to the main chat's supervision; nothing is closed or deleted."
+      "value": "Ending “{name}” keeps the chat and its history. In-progress tasks will be handed back to the main chat when possible."
     },
     {
       "name": "phone_chat_unpin_filing",
@@ -8022,11 +8022,11 @@
     },
     {
       "name": "phone_chat_pinned",
-      "value": "Pinned"
+      "value": "Set as direction"
     },
     {
       "name": "phone_chat_unpinned",
-      "value": "Unpinned"
+      "value": "Direction ended"
     },
     {
       "name": "phone_chat_archived",
@@ -8091,6 +8091,10 @@
     {
       "name": "phone_all_chats_empty_detail",
       "value": "Chats started by the Inbox's AI twin, scheduled tasks and Lark /agent are collected here by source."
+    },
+    {
+      "name": "phone_all_chats_total",
+      "value": "Unarchived chats · {count}"
     },
     {
       "name": "phone_all_chats_filter_count",
@@ -11509,6 +11513,174 @@
       "value": "Speech recognition is unavailable in local demo mode."
     },
     {
+      "name": "phone_look_conversation_layout",
+      "value": "Interface layout"
+    },
+    {
+      "name": "conversation_layout_sidebar",
+      "value": "Sidebar"
+    },
+    {
+      "name": "conversation_layout_chat",
+      "value": "Chat"
+    },
+    {
+      "name": "conversation_layout_other",
+      "value": "Other areas"
+    },
+    {
+      "name": "conversation_layout_attach_local",
+      "value": "Add photos or files"
+    },
+    {
+      "name": "conversation_layout_reference_file",
+      "value": "Reference a file"
+    },
+    {
+      "name": "conversation_layout_reference_session",
+      "value": "Reference a conversation"
+    },
+    {
+      "name": "conversation_layout_header",
+      "value": "Conversation header"
+    },
+    {
+      "name": "conversation_layout_messages",
+      "value": "Message actions"
+    },
+    {
+      "name": "conversation_layout_composer",
+      "value": "Composer tools"
+    },
+    {
+      "name": "conversation_layout_below_message",
+      "value": "Below the message"
+    },
+    {
+      "name": "conversation_layout_in_message_menu",
+      "value": "In the message menu"
+    },
+    {
+      "name": "conversation_layout_in_composer",
+      "value": "In the composer"
+    },
+    {
+      "name": "conversation_layout_in_tool_menu",
+      "value": "In the tool menu"
+    },
+    {
+      "name": "conversation_layout_sample_model",
+      "value": "Sample model"
+    },
+    {
+      "name": "conversation_layout_model_hint",
+      "value": "Preview the picker and choose where it appears. This won’t change your model."
+    },
+    {
+      "name": "conversation_layout_full_hint",
+      "value": "Shows the model name and effort level."
+    },
+    {
+      "name": "conversation_layout_compact_hint",
+      "value": "Shows only the Model label."
+    },
+    {
+      "name": "conversation_layout_restore_style",
+      "value": "Restore default style"
+    },
+    {
+      "name": "conversation_layout_model_style",
+      "value": "Model picker style"
+    },
+    {
+      "name": "conversation_layout_model_full",
+      "value": "Full"
+    },
+    {
+      "name": "conversation_layout_model_compact",
+      "value": "Compact"
+    },
+    {
+      "name": "conversation_layout_restore_section",
+      "value": "Restore section defaults"
+    },
+    {
+      "name": "conversation_layout_scope_compact",
+      "value": "Current window: compact. These layouts apply to compact HarmonyOS windows on this Hub."
+    },
+    {
+      "name": "conversation_layout_scope_regular",
+      "value": "Current window: wide. These layouts apply to wide HarmonyOS windows on this Hub."
+    },
+    {
+      "name": "conversation_layout_position_hint",
+      "value": "Choose where this item appears."
+    },
+    {
+      "name": "conversation_layout_in_title",
+      "value": "In the top bar"
+    },
+    {
+      "name": "conversation_layout_in_more",
+      "value": "In More"
+    },
+    {
+      "name": "conversation_layout_hidden",
+      "value": "Hidden"
+    },
+    {
+      "name": "conversation_layout_prompt_shortcuts",
+      "value": "Saved Prompt shortcuts"
+    },
+    {
+      "name": "conversation_layout_prompt_scope",
+      "value": "These shortcuts belong to the current assistant."
+    },
+    {
+      "name": "conversation_layout_no_prompts",
+      "value": "No Saved Prompts yet."
+    },
+    {
+      "name": "conversation_layout_above_draft",
+      "value": "Above the draft"
+    },
+    {
+      "name": "conversation_layout_in_quick_commands",
+      "value": "In Quick Commands"
+    },
+    {
+      "name": "conversation_layout_fill_prompt",
+      "value": "Insert {name} into draft"
+    },
+    {
+      "name": "conversation_layout_title_overflow",
+      "value": "When the top bar is full, extra actions appear in More."
+    },
+    {
+      "name": "conversation_layout_restore",
+      "value": "Restore default"
+    },
+    {
+      "name": "conversation_layout_checking",
+      "value": "Checking layout…"
+    },
+    {
+      "name": "conversation_layout_legacy",
+      "value": "This Hub version only lets you view the layout. Update your Hub to edit it."
+    },
+    {
+      "name": "conversation_layout_offline",
+      "value": "The layout is read-only until your Hub can load it."
+    },
+    {
+      "name": "conversation_layout_conflict",
+      "value": "The layout changed elsewhere. Review the current setting before editing again."
+    },
+    {
+      "name": "conversation_layout_unconfirmed",
+      "value": "We couldn’t confirm the change. Check the current setting before trying again."
+    },
+    {
       "name": "topics_title",
       "value": "What we talked about"
     },
@@ -13049,6 +13221,166 @@
       "value": "{n} tool calls"
     },
     {
+      "name": "activity_read_named",
+      "value": "Read {name}"
+    },
+    {
+      "name": "browser_script",
+      "value": "Ran page script"
+    },
+    {
+      "name": "browser_script_on",
+      "value": "Ran page script on {host}"
+    },
+    {
+      "name": "browser_capture",
+      "value": "Captured page"
+    },
+    {
+      "name": "browser_zoom",
+      "value": "Zoomed in"
+    },
+    {
+      "name": "browser_zoom_region",
+      "value": "Zoomed in on {x0}, {y0} to {x1}, {y1}"
+    },
+    {
+      "name": "browser_click",
+      "value": "Clicked"
+    },
+    {
+      "name": "browser_type",
+      "value": "Typed text"
+    },
+    {
+      "name": "browser_key",
+      "value": "Pressed a key"
+    },
+    {
+      "name": "browser_key_named",
+      "value": "Pressed {key}"
+    },
+    {
+      "name": "browser_scroll",
+      "value": "Scrolled"
+    },
+    {
+      "name": "browser_wait",
+      "value": "Waited"
+    },
+    {
+      "name": "browser_wait_seconds",
+      "value": "Waited {n}s"
+    },
+    {
+      "name": "browser_hover",
+      "value": "Hovered"
+    },
+    {
+      "name": "browser_drag",
+      "value": "Dragged"
+    },
+    {
+      "name": "browser_resize",
+      "value": "Resized browser"
+    },
+    {
+      "name": "browser_resize_to",
+      "value": "Resized browser to {w} x {h}"
+    },
+    {
+      "name": "browser_resize_reset",
+      "value": "Reset browser size"
+    },
+    {
+      "name": "browser_navigate",
+      "value": "Opened page"
+    },
+    {
+      "name": "browser_navigate_to",
+      "value": "Opened {host}"
+    },
+    {
+      "name": "browser_navigate_back",
+      "value": "Went back"
+    },
+    {
+      "name": "browser_navigate_forward",
+      "value": "Went forward"
+    },
+    {
+      "name": "browser_read_text",
+      "value": "Read page"
+    },
+    {
+      "name": "browser_read_page",
+      "value": "Read page structure"
+    },
+    {
+      "name": "browser_find",
+      "value": "Searched page"
+    },
+    {
+      "name": "browser_find_named",
+      "value": "Searched page for “{query}”"
+    },
+    {
+      "name": "browser_form",
+      "value": "Filled in a field"
+    },
+    {
+      "name": "browser_console",
+      "value": "Read console"
+    },
+    {
+      "name": "browser_network",
+      "value": "Read network requests"
+    },
+    {
+      "name": "browser_tabs",
+      "value": "Listed tabs"
+    },
+    {
+      "name": "browser_tab_open",
+      "value": "Opened a tab"
+    },
+    {
+      "name": "browser_tab_close",
+      "value": "Closed a tab"
+    },
+    {
+      "name": "browser_tab_switch",
+      "value": "Switched tab"
+    },
+    {
+      "name": "browser_preview_start",
+      "value": "Started preview"
+    },
+    {
+      "name": "browser_preview_stop",
+      "value": "Stopped preview"
+    },
+    {
+      "name": "browser_preview_list",
+      "value": "Listed previews"
+    },
+    {
+      "name": "browser_preview_logs",
+      "value": "Read preview logs"
+    },
+    {
+      "name": "browser_batch",
+      "value": "Ran browser steps"
+    },
+    {
+      "name": "browser_repeat",
+      "value": "{action} {n} times"
+    },
+    {
+      "name": "browser_more",
+      "value": "{n} more"
+    },
+    {
       "name": "work_update_summary",
       "value": "Update activity summary"
     },
@@ -13411,6 +13743,18 @@
     {
       "name": "agent_family_owner",
       "value": "{kind} from {parent}"
+    },
+    {
+      "name": "admin_hide_update_notice",
+      "value": "Hide server update notices"
+    },
+    {
+      "name": "admin_hub_hide_notice_policy_note",
+      "value": "Hides routine Persona server update banners across clients. Compatibility alerts, active updates, and rollback notices still appear."
+    },
+    {
+      "name": "personal_agent_image_load",
+      "value": "Load image from {host}"
     }
   ]
 }

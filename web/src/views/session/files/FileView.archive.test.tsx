@@ -3,8 +3,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../../i18n";
+import { setToken } from "../../../lib/api";
 import { getState } from "../../../lib/store";
+import { mockUrlSignResponse } from "../../../test/url-sign-fixture";
 import { FileView } from "./FileView";
+import { CODE_WRAP_KEY } from "./code-wrap";
 
 vi.hoisted(() => {
   window.matchMedia ??= ((media: string) => ({ matches: false, media, addEventListener() {}, removeEventListener() {} })) as typeof window.matchMedia;
@@ -21,6 +24,7 @@ let host: HTMLDivElement;
 
 beforeEach(async () => {
   localStorage.clear();
+  setToken("tok-archive");
   await initI18n("en");
   Object.assign(getState(), {
     features: ["file_stream", "file_download", "file_archive"],
@@ -61,8 +65,11 @@ function stubArchiveFetch(opts: {
   entryBodies?: Record<string, { body: string; contentType: string }>;
 } = {}) {
   const calls: string[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+  vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
     const url = new URL(input, "http://localhost");
+    if (url.pathname === "/api/v1/auth/url-sign") {
+      return Response.json(mockUrlSignResponse(init));
+    }
     calls.push(url.pathname + url.search);
     if (url.pathname.endsWith("/file")) {
       return Response.json({
@@ -130,7 +137,9 @@ describe("FileView archive preview", () => {
     // Per-file download button downloads just that entry.
     const entryDownloadBtn = host.querySelector<HTMLButtonElement>(`[data-archive-row="pkg/README.md"] button[aria-label="${t("session-files-archiveview.download_entry")}"]`)!;
     await act(async () => { entryDownloadBtn.click(); });
-    expect(downloads.at(-1)?.download).toBe("README.md");
+    await vi.waitFor(() => {
+      expect(downloads.at(-1)?.download).toBe("README.md");
+    });
     expect(downloads.at(-1)?.href).toContain("/file/archive/entry?");
     expect(downloads.at(-1)?.href).toContain("entry=pkg%2FREADME.md");
 
@@ -212,5 +221,44 @@ describe("FileView archive preview", () => {
       expect(host.textContent).not.toContain("archive_encrypted");
       expect(host.textContent).not.toContain("file.archive_list");
     }
+  });
+
+  it("shares the code word-wrap toggle and local preference when previewing code entries in an archive", async () => {
+    localStorage.setItem(CODE_WRAP_KEY, "1");
+    stubArchiveFetch({
+      archiveBody: {
+        ...SAMPLE_LISTING,
+        entries: [
+          { path: "pkg/model.py", name: "model.py", is_dir: false, size: 120, size_known: true, mtime: "2026-06-15T10:00:00Z", mime: "text/x-python" },
+        ],
+      },
+      entryBodies: {
+        "pkg/model.py": { body: `x = "${"long_token_".repeat(20)}"\n`, contentType: "text/x-python" },
+      },
+    });
+
+    await act(async () => {
+      root.render(<FileView mid="m1" path="/work/release.tar.gz" cwd="/work" onClose={() => {}} onOpenPath={() => {}} />);
+    });
+    await vi.waitFor(async () => {
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(host.querySelector('[data-archive-row="pkg/model.py"]')).toBeTruthy();
+    });
+
+    const pyBtn = host.querySelector<HTMLButtonElement>('[data-archive-row="pkg/model.py"] button')!;
+    await act(async () => { pyBtn.click(); });
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="archive-entry-code"]')).toBeTruthy();
+    });
+
+    const wrapBtn = host.querySelector<HTMLButtonElement>("[data-code-wrap]")!;
+    const code = host.querySelector<HTMLDivElement>('[data-testid="archive-entry-code"]')!;
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(code.getAttribute("data-wrap")).toBe("true");
+
+    await act(async () => { wrapBtn.click(); });
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(code.getAttribute("data-wrap")).toBeNull();
+    expect(localStorage.getItem(CODE_WRAP_KEY)).toBe("0");
   });
 });

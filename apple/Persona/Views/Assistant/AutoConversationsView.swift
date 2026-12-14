@@ -11,16 +11,19 @@ struct AutoConversationsRoute: Identifiable, Hashable {
 /// who opened them: All, Mine (the user's own), then each source of Auto Chats that has any. The sidebar's Auto Chats opens
 /// it on a source. A tap opens one; a swipe or a long press archives it, as in the sidebar. In the user's own order once
 /// there is one (#23285, `ConversationOrder`): a row pressed and held moves, as in Recent, and its menu moves it a step.
+/// Archived ends the filters while there are any (#25970, as the web's All Chats): it lists the archived ones, which a
+/// swipe or a long press brings back.
 struct AutoConversationsView: View {
     /// What the list shows: every conversation, the user's own, or one source's.
     enum Filter: Hashable {
-        case all, mine
+        case all, mine, archived
         case source(String)
 
         var id: String {
             switch self {
             case .all: "all"
             case .mine: "mine"
+            case .archived: "archived"
             case .source(let id): id
             }
         }
@@ -29,8 +32,8 @@ struct AutoConversationsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var filter: Filter
-    /// The chat whose Pin / Unpin confirmation is open (#6214): the menu asks before the hub call.
-    @State private var leaderConfirm: Session?
+    /// The chat whose direction / conversion confirmation is open (#6214, #31269): the menu asks before the hub call.
+    @State private var roleConfirm: ConversationRoleConfirm?
     @State private var deleting = ConversationDeleteController()
     private let taskChats = AssistantTaskChatsStore.shared
     var open: (SessionKey) -> Void
@@ -48,18 +51,25 @@ struct AutoConversationsView: View {
         let shown = ConversationOrder.sorted(AssistantSidebarGroups.newestFirst(Self.list(filter, all: everyone, mine: split.mine, groups: groups)),
                                              by: model.conversationOrder)
         let ids = shown.map(\.sessionID)
+        let archived = model.archivedConversations
         NavigationStack {
             List {
-                filters(groups, all: everyone.count, mine: split.mine.count)
+                filters(groups, all: everyone.count, mine: split.mine.count, archived: archived.count)
                     .themedRow()
                     .listRowSeparator(.hidden)
-                ForEach(shown) { s in row(s, among: ids).themedRow() }
-                    .onMove { model.moveConversation(in: ids, from: $0, to: $1) }
+                if filter == .archived {
+                    ForEach(archived) { s in ArchivedConversationRow(session: s, deleting: deleting, open: open).themedRow() }
+                } else {
+                    ForEach(shown) { s in row(s, among: ids).themedRow() }
+                        .onMove { model.moveConversation(in: ids, from: $0, to: $1) }
+                }
             }
             .listStyle(.plain)
             .themedPage()
             .overlay {
-                if shown.isEmpty {
+                if filter == .archived, archived.isEmpty {
+                    ArchivedConversationRow.empty
+                } else if filter != .archived, shown.isEmpty {
                     EmptyStateView(symbol: Theme.Icon.autoConversations, title: String(localized: "No Chats Here"),
                                    message: String(localized: "Chats started by the Inbox's AI twin, scheduled tasks and Lark /agent are collected here by source."))
                 }
@@ -76,6 +86,7 @@ struct AutoConversationsView: View {
                 }
             }
             .confirmPermanentDelete(deleting)
+            .conversationRoleConfirmation($roleConfirm)
         }
     }
 
@@ -98,16 +109,20 @@ struct AutoConversationsView: View {
         switch filter {
         case .all: all
         case .mine: mine
+        case .archived: [] // its own list, the archived conversations (`body`)
         case .source(let id): groups.first { $0.source.id == id }?.sessions ?? []
         }
     }
 
-    /// All, Mine and each source, the chosen one tinted.
-    private func filters(_ groups: [AutoConversations.Group], all: Int, mine: Int) -> some View {
+    /// All, Mine and each source, the chosen one tinted; then Archived while there are any, or while it is chosen.
+    private func filters(_ groups: [AutoConversations.Group], all: Int, mine: Int, archived: Int) -> some View {
         FlowLayoutRow {
             chip(String(localized: "All"), symbol: Theme.Icon.list, count: all, filter: .all)
             chip(String(localized: "Mine"), symbol: Theme.Icon.user, count: mine, filter: .mine)
             ForEach(groups, id: \.source) { g in chip(g.source.name, symbol: g.source.symbol, count: g.sessions.count, filter: .source(g.source.id)) }
+            if archived > 0 || filter == .archived {
+                chip(String(localized: "Archived"), symbol: Theme.Icon.archive, count: archived, filter: .archived)
+            }
         }
         .padding(.vertical, Theme.Space.xs)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -174,15 +189,7 @@ struct AutoConversationsView: View {
         .moveDisabled(builtIn) // the background supervisor keeps its place (#23285)
         .contextMenu {
             if !builtIn {
-                // A direction is the hub's, for every device (#4331): a long press makes a conversation one, or ends it.
-                // It asks a second time first (#6214).
-                let lead = model.assistantLeaders.contains(s.sessionID)
-                Button {
-                    leaderConfirm = s
-                } label: {
-                    lead ? Label("Unpin [Assistant Sidebar b7c40e]", systemImage: Theme.Icon.unpin)
-                        : Label("Pin [Assistant Sidebar 6d1f2a]", systemImage: Theme.Icon.pin)
-                }
+                ConversationRoleMenuItems(session: s, confirm: $roleConfirm)
                 // File it under a direction, or on its own (#11516): only where the hub files sessions.
                 MoveToMenu(key: s.key, title: title, state: s.state)
                 Button { Task { await model.archiveConversation(s.key, true) } } label: {
@@ -198,27 +205,6 @@ struct AutoConversationsView: View {
                     }
                     .accessibilityIdentifier("auto-conversation-delete")
                 }
-            }
-        }
-        .accessibleConfirmationDialog(
-            leaderConfirm.map { session in
-                model.assistantLeaders.contains(session.sessionID)
-                    ? String(localized: "Unpin Confirmation Title [Leader Actions 6214]")
-                    : String(localized: "Pin Confirmation Title [Leader Actions 6214]")
-            } ?? "",
-            isPresented: Binding(get: { leaderConfirm != nil }, set: { if !$0 { leaderConfirm = nil } }),
-            titleVisibility: .visible, hasCancel: true, presenting: leaderConfirm) { session in
-            let lead = model.assistantLeaders.contains(session.sessionID)
-            Button(lead ? String(localized: "Unpin [Assistant Sidebar b7c40e]")
-                       : String(localized: "Pin [Assistant Sidebar 6d1f2a]")) {
-                Task { await model.setDirectionLead(session.sessionID, !lead) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { session in
-            if model.assistantLeaders.contains(session.sessionID) {
-                Text(UnpinWords.message(String(localized: "Unpin Confirmation Message \(title) [Leader Actions 6214]"), model: model))
-            } else {
-                Text(String(localized: "Pin Confirmation Message [Leader Actions 6214]"))
             }
         }
     }

@@ -152,8 +152,8 @@ class PersonaModelPanelTest {
         val picked = chat.copy(modelPick = ModelPick("team"))
         val setup = PersonaModelPanel.setup(of(picked), info)
         val pill = PersonaModelPanel.pill(of(picked), setup, info, read("team"))
-        // no list names it: the model it is set up with, said briefly
-        assertEquals(PillSetup("claude", "Team API", "sonnet", "high"), pill.setup)
+        // no list names it: the model it is set up with, formatted friendly
+        assertEquals(PillSetup("claude", "Team API", "Sonnet", "high"), pill.setup)
         val main = PersonaModelPanel.pill(of(chat, main = true), PersonaModelPanel.setup(of(chat, main = true), info), info, read("claude"))
         assertEquals(PillSetup("claude", "Claude Code", "Opus 5.5", "high"), main.setup)
     }
@@ -225,6 +225,19 @@ class PersonaModelPanelTest {
         // Engine aliases ("claude-code", "codex-cli") normalize identically to their canonical engine IDs.
         val aliasedClaude = chat.copy(launcher = "claude", agent = "claude-code")
         assertFalse(PersonaModelPanel.switchNeeded(aliasedClaude, AgentLauncher("team", agentType = "claude", source = "zshrc"), "claude"))
+
+        // Cross-account AGY wrappers / managed launchers require explicit staging in both directions.
+        val agyBuiltin = chat.copy(launcher = "agy", agent = "agy", sourceKind = "runtime", sourceInstanceId = "agy")
+        val agyNameless = agyBuiltin.copy(launcher = null)
+        val agyWrapper = agyBuiltin.copy(launcher = "agy-acct-a")
+        val agyTarget = AgentLauncher("agy", agentType = "agy", source = "agy", assistant = true)
+        val wrapperA = AgentLauncher("agy-acct-a", agentType = "agy", source = "path", assistant = true)
+        val wrapperB = AgentLauncher("agy-acct-b", agentType = "agy", source = "path", assistant = true)
+        assertFalse(PersonaModelPanel.switchNeeded(agyNameless, agyTarget, "agy"))
+        assertFalse(PersonaModelPanel.switchNeeded(agyWrapper, wrapperA, "agy"))
+        assertTrue(PersonaModelPanel.switchNeeded(agyWrapper, wrapperB, "agy"))
+        assertTrue(PersonaModelPanel.switchNeeded(agyWrapper, agyTarget, "agy"))
+        assertTrue(PersonaModelPanel.switchNeeded(agyBuiltin, wrapperA, "agy"))
     }
 
     @Test fun switchingCapabilityEnablesOtherEnginesAndSupervisionFiltersIneligibleConnections() {

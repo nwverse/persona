@@ -42,6 +42,7 @@ internal data class SidebarPageEntry(
     val selected: Boolean = false,
     val group: SidebarPageGroup? = null,
     val usesNavItemStyle: Boolean = false,
+    val top: Boolean = false,
     val onClick: () -> Unit,
 )
 
@@ -65,6 +66,8 @@ internal fun buildSidebarPageEntries(
     onOverview: (() -> Unit)? = null,
     overviewCount: Int = 0,
     overviewDot: Boolean = false,
+    tasksSplit: SidebarTasksSplit? = null,
+    onHomeTerminal: (() -> Unit)? = null,
 ): List<SidebarPageEntry> = buildList {
     if (onOverview != null) {
         add(SidebarPageEntry(
@@ -87,7 +90,27 @@ internal fun buildSidebarPageEntries(
             onClick = onInbox,
         ))
     }
-    if (showTodos && onTodos != null) {
+    if (tasksSplit?.onCoreTasks != null) {
+        add(SidebarPageEntry(
+            navKey = "tasks",
+            label = stringResource(R.string.assistant_tasks),
+            icon = PersonaIcons.goal,
+            badge = todoCount,
+            selected = shadedPlace == AssistantSidebarShade.Tasks,
+            top = true,
+            onClick = tasksSplit.onCoreTasks,
+        ))
+        tasksSplit.onPersonalTodos?.let { openPersonal ->
+            add(SidebarPageEntry(
+                navKey = "todos",
+                label = stringResource(R.string.assistant_personal_todos),
+                icon = PersonaIcons.todo,
+                selected = shadedPlace == AssistantSidebarShade.PersonalTodos,
+                top = true,
+                onClick = openPersonal,
+            ))
+        }
+    } else if (showTodos && onTodos != null) {
         add(SidebarPageEntry(
             navKey = "todos",
             label = stringResource(R.string.assistant_todos),
@@ -122,6 +145,15 @@ internal fun buildSidebarPageEntries(
             icon = PersonaIcons.health,
             selected = shadedPlace == AssistantSidebarShade.Health,
             onClick = onHealth,
+        ))
+    }
+    if (onHomeTerminal != null) {
+        add(SidebarPageEntry(
+            navKey = "terminal",
+            label = stringResource(R.string.assistant_terminal),
+            icon = PersonaIcons.terminal,
+            selected = shadedPlace == AssistantSidebarShade.Terminal,
+            onClick = onHomeTerminal,
         ))
     }
     pages.forEach { page ->
@@ -165,13 +197,21 @@ internal fun LazyListScope.sidebarPageSections(
     merged: Boolean,
     moreExpanded: Boolean,
     iconMode: SidebarIconMode? = null,
+    sidebarOmitted: List<String> = emptyList(),
+    narrowDrawer: Boolean = false,
     onToggleMore: () -> Unit,
 ) {
+    if (narrowDrawer) {
+        sidebarNavGridSections(entries, prefs, moreExpanded, iconMode, sidebarOmitted, onToggleMore)
+        return
+    }
     val arranged = arrangeSidebarSections(
         pages = entries,
         prefs = prefs,
         keyOf = { it.navKey },
         groupOf = { it.group },
+        topOf = { it.top },
+        sidebarOmitted = sidebarOmitted,
     )
     val visibleSections = arranged.sections.filter { section ->
         section.pages.isNotEmpty() || (section.id == "" && arranged.more.isNotEmpty())

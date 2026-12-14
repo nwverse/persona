@@ -376,5 +376,169 @@ class LocalHubDeployTests(unittest.TestCase):
             )
 
 
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "Darwin build signing runs on macOS")
+    def test_local_hub_deploy_signs_staged_darwin_packages_and_hub_before_install(self):
+        signing = self.repo / "server/internal/update/macsign.py"
+        signing.write_text(
+            "from pathlib import Path\nimport sys\n"
+            "assert sys.argv[1] == 'binary'\n"
+            "target = Path(sys.argv[2])\n"
+            "if '--if-needed' in sys.argv and target.read_text(encoding='utf-8').endswith('# macsigned\\n'):\n"
+            "    sys.exit(0)\n"
+            "with target.open('a', encoding='utf-8') as f:\n"
+            "    f.write('# macsigned\\n')\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "--admin-access", "lan", "local-hub"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
+        for name in (
+            "personad",
+            "persona-hub",
+            "persona-manager",
+            "nodes/personad-darwin-arm64",
+            "nodes/personad-darwin-amd64",
+            "nodes/persona-node-darwin-arm64",
+            "nodes/persona-node-darwin-amd64",
+            "nodes/persona-manager-darwin-arm64",
+            "nodes/persona-link-darwin-arm64",
+        ):
+            content = (self.state / "bin" / name).read_text(encoding="utf-8")
+            self.assertEqual(content.count("# macsigned\n"), 1, f"{name}: {content!r}")
+        # Linux packages are never touched by macsign.py.
+        self.assertNotIn("# macsigned", (self.state / "bin/nodes/personad-linux-amd64").read_text(encoding="utf-8"))
+        # Installed native binary and published package share exact bytes.
+        self.assertEqual(
+            (self.state / "bin/personad").read_bytes(),
+            (self.state / "bin/nodes/personad-darwin-arm64").read_bytes(),
+        )
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "Darwin build signing runs on macOS")
+    def test_darwin_signing_failure_aborts_before_touching_live_binaries(self):
+        signing = self.repo / "server/internal/update/macsign.py"
+        signing.write_text(
+            "import sys\n"
+            "if sys.argv[5] == 'persona-hub':\n"
+            "    sys.exit('macsign: keychain locked for persona-hub')\n",
+            encoding="utf-8",
+        )
+        live_dir = self.state / "bin"
+        live_dir.mkdir(exist_ok=True)
+        old = live_dir / "personad"
+        old.write_bytes(b"previous-live-personad")
+        result = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "--admin-access", "lan", "local-hub"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("keychain locked for persona-hub", result.stderr)
+        self.assertEqual(old.read_bytes(), b"previous-live-personad")
+        self.assertEqual(list(live_dir.iterdir()), [old])
+        self.assertFalse((self.state / "web").exists())
+
+
+    def _init_real_git_repo(self):
+        real_git = shutil.which("git")
+        remote = self.base / "origin.git"
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+
+        def run_git(cwd, *args):
+            res = subprocess.run(
+                [real_git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", *args],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return res.stdout.strip()
+
+        run_git(self.base, "init", "-q", "--bare", "--initial-branch=main", str(remote))
+        run_git(self.base, "init", "-q", "--initial-branch=main", str(self.repo))
+        run_git(self.repo, "remote", "add", "origin", str(remote))
+        (self.repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+        run_git(self.repo, "add", "tracked.txt")
+        run_git(self.repo, "commit", "-q", "-m", "base")
+        base_sha = run_git(self.repo, "rev-parse", "HEAD")
+        run_git(self.repo, "checkout", "-q", "-b", "unmerged-live", base_sha)
+        (self.repo / "live.txt").write_text("live fix\n", encoding="utf-8")
+        run_git(self.repo, "add", "live.txt")
+        run_git(self.repo, "commit", "-q", "-m", "unmerged live fix")
+        live_sha = run_git(self.repo, "rev-parse", "HEAD")
+        run_git(self.repo, "checkout", "-q", "main")
+        (self.repo / "tracked.txt").write_text("main next\n", encoding="utf-8")
+        run_git(self.repo, "add", "tracked.txt")
+        run_git(self.repo, "commit", "-q", "-m", "main next")
+        run_git(self.repo, "push", "-q", "origin", "main")
+        (self.commands / "git").unlink()
+        self.env["GIT_CONFIG_NOSYSTEM"] = "1"
+        return base_sha, live_sha
+
+    def test_dirty_tracked_checkout_is_refused_unless_any_commit_set(self):
+        self._init_real_git_repo()
+        (self.repo / "tracked.txt").write_text("dirty edit\n", encoding="utf-8")
+        res = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "web"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(res.returncode, 2, res.stdout + "\n" + res.stderr)
+        self.assertIn("uncommitted changes to tracked files", res.stderr)
+        self.assertFalse((self.state / "web").exists())
+
+        env_override = dict(self.env, PERSONA_DEPLOY_ANY_COMMIT="1")
+        ok = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "web"],
+            env=env_override,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stdout + "\n" + ok.stderr)
+
+    def test_diverged_live_binary_aborts_before_install_until_sha_acknowledged(self):
+        _, live_sha = self._init_real_git_repo()
+        live_dir = self.state / "bin"
+        live_dir.mkdir(exist_ok=True)
+        live_bin = live_dir / "personad"
+        live_bin.write_text(f"#!/bin/sh\necho v0.1.0-1-g{live_sha[:10]}-202612090100\n", encoding="utf-8")
+        live_bin.chmod(0o755)
+        original = live_bin.read_text(encoding="utf-8")
+
+        refused = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "--admin-access", "lan", "local-hub"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(refused.returncode, 2, refused.stdout + "\n" + refused.stderr)
+        self.assertIn("unmerged live fix", refused.stderr)
+        self.assertIn(f"PERSONA_ALLOW_DROP_LIVE_COMMITS={live_sha[:12]}", refused.stderr)
+        self.assertEqual(live_bin.read_text(encoding="utf-8"), original)
+        self.assertFalse((self.state / "web").exists())
+
+        env_ack = dict(self.env, PERSONA_ALLOW_DROP_LIVE_COMMITS=live_sha[:10])
+        allowed = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "--admin-access", "lan", "local-hub"],
+            env=env_ack,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + "\n" + allowed.stderr)
+        self.assertIn("allowing overwrite of uncontained live commit", allowed.stderr)
+        self.assertNotEqual(live_bin.read_text(encoding="utf-8"), original)
+
 if __name__ == "__main__":
     unittest.main()

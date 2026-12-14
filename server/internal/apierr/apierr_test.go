@@ -235,23 +235,33 @@ func TestCallExplainsCodedRefusals(t *testing.T) {
 	}
 }
 
+// A new conversation's profile that is signed out (node/claudeauth.go): the sentence names the computer the hub knows
+// (#27898), else "this conversation's" profile; the node's words, with the profile's path, stay the detail.
 func TestCallExplainsPrivateProfileSignIn(t *testing.T) {
 	const raw = `the selected profile is not signed in; run CLAUDE_CONFIG_DIR='/example/profile' claude`
 	refusal := &rpc.Error{Code: proto.TurnErrorNotLoggedIn, Message: raw,
 		Data: json.RawMessage(`{"delivered":"none","retryable":false,"launcher":"claude"}`)}
 	for _, tc := range []struct {
-		lang i18n.Lang
-		want string
+		lang     i18n.Lang
+		on, here string
 	}{
-		{"", "这个对话的 Claude Code 配置还没有登录。请登录该配置，或者改用 API Key。"},
-		{i18n.En, "This conversation's Claude Code profile isn't signed in. Sign in to that profile, or use an API key."},
-		{i18n.Ja, "この会話の Claude Code プロファイルにログインしていません。ログインするか、API キーを使ってください。"},
+		{"", "server 上这个对话的 Claude Code 配置还没有登录。请在 server 上登录该配置，或者改用 API Key。",
+			"这个对话的 Claude Code 配置还没有登录。请登录该配置，或者改用 API Key。"},
+		{i18n.En, "This conversation's Claude Code profile on server isn't signed in. Sign in to that profile on server, or use an API key.",
+			"This conversation's Claude Code profile isn't signed in. Sign in to that profile, or use an API key."},
+		{i18n.Ja, "server のこの会話の Claude Code プロファイルにログインしていません。server でそのプロファイルにログインするか、API キーを使ってください。",
+			"この会話の Claude Code プロファイルにログインしていません。ログインするか、API キーを使ってください。"},
 	} {
-		rec := httptest.NewRecorder()
-		body := call(t, langWriter{rec, tc.lang}, rec, OnMachine(refusal, "server"))
-		if rec.Code != http.StatusConflict || body["code"] != proto.TurnErrorNotLoggedIn || body["error"] != tc.want ||
-			body["detail"] != raw || body["action"] != "connect_model" || body["delivered"] != "none" || body["retryable"] != false {
-			t.Errorf("%s: %d %v", tc.lang, rec.Code, body)
+		for _, c := range []struct {
+			err  error
+			want string
+		}{{OnMachine(refusal, "server"), tc.on}, {refusal, tc.here}} {
+			rec := httptest.NewRecorder()
+			body := call(t, langWriter{rec, tc.lang}, rec, c.err)
+			if rec.Code != http.StatusConflict || body["code"] != proto.TurnErrorNotLoggedIn || body["error"] != c.want ||
+				body["detail"] != raw || body["action"] != "connect_model" || body["delivered"] != "none" || body["retryable"] != false {
+				t.Errorf("%s: %d %v", tc.lang, rec.Code, body)
+			}
 		}
 	}
 }
@@ -457,6 +467,8 @@ func TestRPCFailureLocalePreservesOutcomeAndDiagnostics(t *testing.T) {
 		{"omp stopped", &rpc.Error{Code: "omp_stopped", Message: "node's own words"}, "rpc-errors.omp_stopped"},
 		// a read of an agent its engine let go, which only an open chat starts (Paseo, #8132)
 		{"not loaded", &rpc.Error{Code: proto.CodeNotLoaded, Message: "the runtime's own words"}, "rpc-errors.not_loaded"},
+		// an Antigravity send refused because agy could not reach Google to load the Persona tools (#31745)
+		{"agy google unreachable", &rpc.Error{Code: "agy_mcp_unavailable", Message: "the runtime's own words", Data: json.RawMessage(`{"delivered":"none","retryable":true,"reason":"google_unreachable"}`)}, "rpc-errors.agy_google_unreachable"},
 		// an owner's message to an Agent with older ones held for it (devices held.go, #10661)
 		{"held ahead", &rpc.Error{Code: "held_ahead", Message: "the manager's own words", Data: json.RawMessage(`{"delivered":"none"}`)}, "rpc-errors.held_ahead"},
 		{"held not kept", &rpc.Error{Code: "held_not_kept", Message: "the manager's own words", Data: json.RawMessage(`{"delivered":"none"}`)}, "rpc-errors.held_not_kept"},

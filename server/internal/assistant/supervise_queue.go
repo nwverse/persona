@@ -96,7 +96,7 @@ func (s *Service) moveOutsideDirectionDigests(ctx context.Context, from, main st
 func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prompts.SuperviseEntry, originalFresh ...bool) string {
 	here := s.settings(ctx)
 	background := to != here.Main && to == here.BackgroundSupervisor
-	leader := background || to != here.Main && s.isLeader(ctx, to)
+	leader := background || s.supervisionRoleOf(ctx, to).IsLeader()
 	fresh := background && !backgroundKeepsContext(here)
 	if len(originalFresh) > 0 {
 		fresh = originalFresh[0]
@@ -192,14 +192,20 @@ func (s *Service) queuedDigestTarget(ctx context.Context, cfg Settings, to strin
 // Recheck structured queue entries at the last delivery boundary. Unknown task state keeps the original queue.
 // Legacy text-only entries retain their behavior; their task facts cannot safely be reconstructed from prose.
 func (s *Service) recheckQueuedDigest(ctx context.Context, to string, msg relayMsg) (relayMsg, bool, bool) {
-	next, stale, keep, _ := s.recheckQueuedDigestAtDetailed(ctx, to, msg, false, nil)
+	next, stale, keep, _ := s.recheckQueuedDigestDetailed(ctx, to, msg)
 	return next, stale, keep
 }
 
 // recheckQueuedDigestDetailed is recheckQueuedDigest, additionally reporting triedMismatch when a tried/doubted
 // supervision relay cannot be rewritten because its rendered text or target set diverged from the original send.
 func (s *Service) recheckQueuedDigestDetailed(ctx context.Context, to string, msg relayMsg) (relayMsg, bool, bool, bool) {
-	return s.recheckQueuedDigestAtDetailed(ctx, to, msg, false, nil)
+	merged := false
+	next, stale, keep, mismatch := s.recheckQueuedDigestAtDetailed(ctx, to, msg, false, nil, &merged)
+	if keep && merged {
+		// An absorbed sibling can require a retry even when the selected head is ready.
+		return s.recheckQueuedDigestAtDetailed(ctx, to, msg, false, nil, nil)
+	}
+	return next, stale, keep, mismatch
 }
 
 // recheckQueuedDigestAt is recheckQueuedDigest, optionally for a queued message behind the head. The timeout sweep
@@ -207,7 +213,7 @@ func (s *Service) recheckQueuedDigestDetailed(ctx context.Context, to string, ms
 // change runs after the original signal's validity recheck, so an escalation cannot revive a resolved worker signal.
 func (s *Service) recheckQueuedDigestAt(ctx context.Context, to string, msg relayMsg, anywhere bool,
 	change func(superviseSignal) (superviseSignal, bool)) (relayMsg, bool, bool) {
-	next, stale, keep, _ := s.recheckQueuedDigestAtDetailed(ctx, to, msg, anywhere, change)
+	next, stale, keep, _ := s.recheckQueuedDigestAtDetailed(ctx, to, msg, anywhere, change, nil)
 	return next, stale, keep
 }
 
@@ -308,7 +314,7 @@ func (s *Service) supervisionAlreadyToldTarget(ctx context.Context, from, target
 }
 
 func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, msg relayMsg, anywhere bool,
-	change func(superviseSignal) (superviseSignal, bool)) (relayMsg, bool, bool, bool) {
+	change func(superviseSignal) (superviseSignal, bool), merged *bool) (relayMsg, bool, bool, bool) {
 	var signals []superviseSignal
 	if msg.Signals == "" {
 		if legacySuperviseEntryIDRe.MatchString(msg.Text) {
@@ -338,7 +344,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	var absorbed []relayMsg
 	var backlogMeta supervisequeue.BacklogMeta
 	var compactStats supervisequeue.Stats
-	if !anywhere && change == nil && !tried {
+	if merged != nil && !tried {
 		b := &s.relays
 		b.mu.Lock()
 		if q := b.st.Queue[to]; len(q) > 0 && sameRelayValue(q[0], msg) {
@@ -348,6 +354,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				relayMsgQueueMeta, superviseSignalMeta, mergeTwoSignals,
 			); len(compacted) > 0 {
 				signals, absorbed, backlogMeta, compactStats = compacted, abs, meta, stats
+				*merged = len(absorbed) > 0
 			}
 		}
 		b.mu.Unlock()
@@ -420,6 +427,16 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				}
 			}
 		}
+		if g.Kind == sigCoveredByDone {
+			// The look-back is valid as long as the covering task is terminal; the digest entry revalidates exact state.
+			if g.CoveredByDone != nil {
+				if target, ok := s.todoNow(g.CoveredByDone.TargetID); ok {
+					if !(target.DoneAt != nil || target.Cancelled() || target.StartError != "") {
+						continue
+					}
+				}
+			}
+		}
 		var e prompts.SuperviseEntry
 		var ok bool
 		if g.Kind == sigAdmissionWait {
@@ -444,6 +461,9 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				}
 			}
 			e, ok = s.digestEntryRecheck(ctx, g, web, tried)
+			if !ok && g.Kind == sigAsk && s.hasInFlightWakeAsk(g.Todo, g.To) {
+				return msg, false, true, false
+			}
 		}
 		if ok {
 			if g.Kind == sigAsk {

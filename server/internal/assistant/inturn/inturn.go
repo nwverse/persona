@@ -1,8 +1,8 @@
-// Package inturn keeps what a conversation is to see inside its running turn (the unified dispatch and supervision
-// design, sections 3.3.2 and 3.3.3, M3): a child agent's report and a card climbing its custody chain wait, per
-// conversation, for that conversation's next tool call, which carries them all at once after its own result. What a
-// conversation does not take within the book's limit is dropped here; the ordinary delivery after the turn still has
-// it.
+// Package inturn keeps what a conversation is to see inside its running turn: a child agent's report and a card
+// climbing its custody chain wait, per conversation, for that conversation's next tool call, which carries the
+// oldest entries that fit after its own result. Entries too large for the remaining inline budget stay for a later
+// small result, and what a conversation does not take within the book's age/count limit is dropped here; the
+// ordinary delivery after the turn still has it.
 //
 //persona:layer library
 package inturn
@@ -71,7 +71,56 @@ func (b *Book[T]) Take(to string, now time.Time) []T {
 	return out
 }
 
-// Merge is the texts as one block (M3: several events of one parent are seen together, not as a run of fragments):
+// TakeMatching is Take with a kind filter: entries whose value passes accept are taken and
+// returned oldest first; entries that do not pass stay in the book with their key and age.
+// Expired entries are dropped as in Take. A nil accept takes everything. This lets one
+// shared book serve the tool-result path (every kind) and a wake-merge path that consumes
+// only the report/card kinds and leaves conversation relays for the tool-result path.
+func (b *Book[T]) TakeMatching(to string, now time.Time, accept func(T) bool) []T {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	list := b.notes[to]
+	var taken []T
+	var rest []note[T]
+	for _, n := range list {
+		if now.Sub(n.at) > maxAge {
+			continue
+		}
+		if accept == nil || accept(n.v) {
+			taken = append(taken, n.v)
+		} else {
+			rest = append(rest, n)
+		}
+	}
+	if len(rest) == 0 {
+		delete(b.notes, to)
+	} else {
+		b.notes[to] = rest
+	}
+	b.mu.Unlock()
+	return taken
+}
+
+// HasMatching reports whether the book holds at least one entry for conversation to passing accept (nil accepts any).
+// It is a non-destructive peek used by the tool-result notice hook to avoid announcing a message that the same call's
+// in-turn block is about to show in full.
+func (b *Book[T]) HasMatching(to string, accept func(T) bool) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, n := range b.notes[to] {
+		if accept == nil || accept(n.v) {
+			return true
+		}
+	}
+	return false
+}
+
+// Merge is the texts as one block: several events of one parent are seen together, not as a run of fragments:
 // a single text as it is, more numbered under a line that says how many there are.
 func Merge(texts []string) string {
 	texts = slices.DeleteFunc(slices.Clone(texts), func(t string) bool { return strings.TrimSpace(t) == "" })

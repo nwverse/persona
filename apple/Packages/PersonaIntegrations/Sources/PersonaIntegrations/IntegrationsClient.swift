@@ -9,12 +9,19 @@ public actor IntegrationsClient {
     private static let builtInManager = IntegrationManagerID("assistant")
     private let baseURL: URL
     private let extensionRoot: String
+    private let language: @Sendable () -> String?
     private let transport: Transport
 
     /// Pass false when the hub hello does not advertise the renamed extension routes.
-    public init(baseURL: URL, usesExtensionRoutes: Bool, transport: @escaping Transport) {
+    public init(
+        baseURL: URL,
+        usesExtensionRoutes: Bool,
+        language: @escaping @Sendable () -> String? = { nil },
+        transport: @escaping Transport
+    ) {
         self.baseURL = baseURL
         self.extensionRoot = usesExtensionRoutes ? "extensions" : "plugins"
+        self.language = language
         self.transport = transport
     }
 
@@ -32,10 +39,15 @@ public actor IntegrationsClient {
     }
 
     public func catalog(for manager: IntegrationManagerID) async throws(IntegrationFailure) -> IntegrationCatalogSource {
-        guard Self.validManager(manager) else { throw .scopeMismatch }
+        guard Self.validManager(manager) else { throw .unknownManager }
         if let roster = try await roster() {
             guard let entry = roster.managers.first(where: { $0.id == manager }) else { throw .unknownManager }
             guard entry.online else { throw .offline }
+            if entry.capabilitiesCatalogV1 == true {
+                let catalog: CapabilityCatalog = try await get(["assistant", "capabilities"], query: langQuery(), manager: manager)
+                try validate(catalog, manager: manager)
+                return .capabilities(catalog)
+            }
             if entry.integrationsProjectionV1 == true {
                 let catalog: IntegrationCatalog = try await get(["assistant", "integrations"], manager: manager)
                 try validate(catalog.availability, manager: manager)
@@ -50,9 +62,52 @@ public actor IntegrationsClient {
         return .legacy(await legacyCatalog(for: manager))
     }
 
+    /// Reads one canonical capability detail from `GET /api/v1/assistant/capabilities/{kind}/{id}`.
+    /// Accepts any non-empty `kind` (including `builtin_module` and `.unknown(raw)`) for forward compatibility.
+    public func capabilityDetail(for ref: CapabilityRef) async throws(IntegrationFailure) -> CapabilityDetail {
+        let manager = IntegrationManagerID(ref.manager.rawValue)
+        guard Self.validManager(manager) else { throw .unknownManager }
+        guard !ref.id.rawValue.isEmpty, !ref.kind.rawValue.isEmpty else { throw .unsupportedResource }
+        let detail: CapabilityDetail = try await get(
+            ["assistant", "capabilities", ref.kind.rawValue, ref.id.rawValue],
+            query: langQuery(),
+            manager: manager
+        )
+        try validate(detail.item, manager: manager)
+        for section in detail.sections { try validate(section.ref, manager: manager) }
+        guard detail.item.ref == ref || detail.sections.contains(where: { $0.ref == ref }) else { throw .scopeMismatch }
+        return detail
+    }
+
+    /// Persists one built-in module switch on the target manager via `PUT /api/v1/assistant/modules`.
+    public func setModuleEnabled(
+        _ moduleID: CapabilityModuleID,
+        enabled: Bool,
+        for manager: IntegrationManagerID
+    ) async throws(IntegrationFailure) -> ModuleSwitchView {
+        guard Self.validManager(manager) else { throw .unknownManager }
+        guard !moduleID.rawValue.isEmpty else { throw .unsupportedResource }
+        let body: Data
+        do {
+            body = try JSONEncoder().encode(ModuleSwitchUpdate(module: moduleID.rawValue, state: enabled ? .enabled : .disabled))
+        } catch {
+            throw .invalidDraft
+        }
+        return try await request(["assistant", "modules"], method: "PUT", query: [], manager: manager, body: body)
+    }
+
+    /// Requests a hub-managed restart for the target manager via `POST /api/v1/managers/{id}/restart`.
+    public func restartManager(_ manager: IntegrationManagerID) async throws(IntegrationFailure) -> ManagerRestartReceipt {
+        guard Self.validManager(manager) else { throw .unknownManager }
+        let receipt: ManagerRestartReceipt = try await request(["managers", manager.rawValue, "restart"], method: "POST", query: [], manager: nil, body: nil)
+        if let owner = receipt.manager, !owner.isEmpty, owner != manager.rawValue {
+            throw .scopeMismatch
+        }
+        return receipt
+    }
+
     public func detail(for ref: IntegrationRef) async throws(IntegrationFailure) -> IntegrationDetail {
-        try validate(ref, manager: ref.manager)
-        guard IntegrationKind.all.contains(ref.kind) else { throw .unsupportedResource }
+        guard !ref.id.rawValue.isEmpty, IntegrationKind.all.contains(ref.kind) else { throw .unsupportedResource }
         let detail: IntegrationDetail = try await get(["assistant", "integrations", ref.kind.rawValue, ref.id.rawValue], manager: ref.manager)
         try validate(detail.item, manager: ref.manager)
         try validate(detail.availability, manager: ref.manager)
@@ -78,7 +133,7 @@ public actor IntegrationsClient {
         } catch {
             throw .invalidDraft
         }
-        let fields: [String: JSONValue] = try await request(route.path, query: route.query, manager: ref.manager, body: body)
+        let fields: [String: JSONValue] = try await request(route.path, method: "PUT", query: route.query, manager: ref.manager, body: body)
         let saved = try settings(fields, for: ref)
         guard base.revision == nil || saved.revision != nil else { throw .invalidResponse }
         return saved
@@ -97,6 +152,13 @@ public actor IntegrationsClient {
             }
             var collections: [LegacyIntegrationDomain: IntegrationLoad<[LegacyIntegrationRow]>] = [:]
             for await (domain, value) in group { collections[domain] = value }
+        if case .loaded(let extensions) = collections[.extensions],
+           case .loaded(let connectors) = collections[.connectors] {
+            let installed = Set(extensions.map(\.id.rawValue))
+            collections[.connectors] = .loaded(connectors.filter { row in
+                !installed.contains(ConnectorOwnership.hostingExtensionID(row.extensionID, connectorID: row.id.rawValue))
+            })
+        }
             return LegacyIntegrationsCatalog(manager: manager, collections: collections)
         }
     }
@@ -123,7 +185,7 @@ public actor IntegrationsClient {
     }
 
     private func settingsRoute(_ ref: IntegrationRef, writing: Bool) throws(IntegrationFailure) -> (path: [String], query: [URLQueryItem]) {
-        try validate(ref, manager: ref.manager)
+        guard !ref.id.rawValue.isEmpty else { throw .unsupportedResource }
         switch ref.kind {
         case .channel:
             return (["channels", ref.id.rawValue], [])
@@ -136,7 +198,8 @@ public actor IntegrationsClient {
 
     private func settings(_ fields: [String: JSONValue], for ref: IntegrationRef) throws(IntegrationFailure) -> IntegrationSettings {
         try validateOwner(fields, manager: ref.manager)
-        guard fields["id"] == .string(ref.id.rawValue) else { throw .scopeMismatch }
+        guard case .string(let id) = fields["id"], !id.isEmpty else { throw .invalidResponse }
+        guard id == ref.id.rawValue else { throw .scopeMismatch }
         let revision: String?
         switch fields["revision"] {
         case nil, .null: revision = nil
@@ -153,7 +216,33 @@ public actor IntegrationsClient {
     }
 
     private func validateOwner(_ fields: [String: JSONValue], manager: IntegrationManagerID) throws(IntegrationFailure) {
-        if let owner = fields["manager"], owner != .string(manager.rawValue) { throw .scopeMismatch }
+        guard let owner = fields["manager"] else { return }
+        guard case .string(let id) = owner, !id.isEmpty else { throw .invalidResponse }
+        guard id == manager.rawValue else { throw .scopeMismatch }
+    }
+
+    private func validate(_ catalog: CapabilityCatalog, manager: IntegrationManagerID) throws(IntegrationFailure) {
+        guard catalog.total >= 0 else { throw .invalidResponse }
+        for category in catalog.categories {
+            guard !category.id.rawValue.isEmpty, category.count >= 0 else { throw .invalidResponse }
+        }
+        for item in catalog.items {
+            try validate(item, manager: manager)
+        }
+    }
+
+    private func validate(_ item: CapabilityCatalogItem, manager: IntegrationManagerID) throws(IntegrationFailure) {
+        try validate(item.ref, manager: manager)
+    }
+
+    private func validate(_ ref: CapabilityRef, manager: IntegrationManagerID) throws(IntegrationFailure) {
+        guard !ref.id.rawValue.isEmpty, !ref.kind.rawValue.isEmpty else { throw .invalidResponse }
+        guard ref.manager.rawValue == manager.rawValue else { throw .scopeMismatch }
+    }
+
+    private func langQuery() -> [URLQueryItem] {
+        guard let raw = language()?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return [] }
+        return [URLQueryItem(name: "lang", value: raw)]
     }
 
     private func validate(_ availability: [IntegrationSourceAvailability], manager: IntegrationManagerID) throws(IntegrationFailure) {
@@ -168,7 +257,8 @@ public actor IntegrationsClient {
     }
 
     private func validate(_ ref: IntegrationRef, manager: IntegrationManagerID) throws(IntegrationFailure) {
-        guard ref.manager == manager, !ref.id.rawValue.isEmpty else { throw .scopeMismatch }
+        guard !ref.id.rawValue.isEmpty else { throw .invalidResponse }
+        guard ref.manager == manager else { throw .scopeMismatch }
     }
 
     private static func validManager(_ manager: IntegrationManagerID) -> Bool {
@@ -177,21 +267,34 @@ public actor IntegrationsClient {
         return bytes.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
     }
 
+    private static func urlsMatch(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let lhs = URLComponents(url: lhs, resolvingAgainstBaseURL: false),
+              let rhs = URLComponents(url: rhs, resolvingAgainstBaseURL: false),
+              let scheme = lhs.scheme?.lowercased(), scheme == rhs.scheme?.lowercased(),
+              let host = lhs.host?.lowercased(), host == rhs.host?.lowercased() else { return false }
+        let defaultPort = scheme == "https" ? 443 : 80
+        func normalizedPath(_ path: String) -> String { path.isEmpty ? "/" : path }
+        return (lhs.port ?? defaultPort) == (rhs.port ?? defaultPort)
+            && normalizedPath(lhs.percentEncodedPath) == normalizedPath(rhs.percentEncodedPath)
+            && lhs.percentEncodedQuery == rhs.percentEncodedQuery
+    }
+
     private func get<T: Decodable>(
         _ path: [String], query: [URLQueryItem] = [], manager: IntegrationManagerID?
     ) async throws(IntegrationFailure) -> T {
-        try await request(path, query: query, manager: manager, body: nil)
+        try await request(path, method: "GET", query: query, manager: manager, body: nil)
     }
 
     private func request<T: Decodable>(
-        _ path: [String], query: [URLQueryItem], manager: IntegrationManagerID?, body: Data?
+        _ path: [String], method: String, query: [URLQueryItem], manager: IntegrationManagerID?, body: Data?
     ) async throws(IntegrationFailure) -> T {
-        if let manager, !Self.validManager(manager) { throw .scopeMismatch }
+        if let manager, !Self.validManager(manager) { throw .unknownManager }
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
-              let scheme = components.scheme, ["http", "https"].contains(scheme), components.host != nil,
+              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme), components.host != nil,
               components.user == nil, components.password == nil, components.query == nil, components.fragment == nil else {
             throw .invalidHubURL
         }
+        components.scheme = scheme
         let prefix = components.percentEncodedPath
         let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_~")
         let segments = path.compactMap { $0.addingPercentEncoding(withAllowedCharacters: allowed) }
@@ -200,7 +303,7 @@ public actor IntegrationsClient {
         components.queryItems = query.isEmpty ? nil : query
         guard let url = components.url else { throw .invalidHubURL }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.httpMethod = body == nil ? "GET" : "PUT"
+        request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let manager { request.setValue(manager.rawValue, forHTTPHeaderField: Self.managerHeader) }
         if let body {
@@ -215,9 +318,10 @@ public actor IntegrationsClient {
         } catch {
             throw .transport
         }
-        guard response.url == url else { throw .scopeMismatch }
-        if let manager, let owner = response.value(forHTTPHeaderField: Self.managerHeader), owner != manager.rawValue {
-            throw .scopeMismatch
+        guard let responseURL = response.url, Self.urlsMatch(responseURL, url) else { throw .invalidResponse }
+        if let manager, let owner = response.value(forHTTPHeaderField: Self.managerHeader) {
+            guard !owner.isEmpty else { throw .invalidResponse }
+            guard owner == manager.rawValue else { throw .scopeMismatch }
         }
         let decoder = JSONDecoder()
         guard (200..<300).contains(response.statusCode) else {
@@ -229,6 +333,11 @@ public actor IntegrationsClient {
         } catch {
             throw .invalidResponse
         }
+    }
+
+    private struct ModuleSwitchUpdate: Encodable {
+        let module: String
+        let state: ModuleSwitchState
     }
 
     private struct Problem: Decodable {

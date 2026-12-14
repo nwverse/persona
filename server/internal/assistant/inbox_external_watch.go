@@ -8,21 +8,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/externalwatch"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type externalWatchStore interface {
-	CreateExternalWatch(context.Context, w.ExternalWatchID, w.ExternalWatchInput, time.Time) (w.ExternalWatch, error)
-	ExternalWatch(context.Context, w.ExternalWatchID) (w.ExternalWatch, bool, error)
-	ListExternalWatches(context.Context, string, w.ExternalWatchStatus) ([]w.ExternalWatch, error)
-	ListAllExternalWatches(context.Context, w.ExternalWatchStatus) ([]w.ExternalWatch, error)
-	SetExternalWatchStatus(context.Context, w.ExternalWatchID, w.ExternalWatchStatus, time.Time) (w.ExternalWatch, error)
-	DeleteExternalWatch(context.Context, w.ExternalWatchID) error
-}
 
 type externalWatchWakeMark struct {
 	machine     string
@@ -265,9 +257,9 @@ func externalWatchSourceLabel(l i18n.Lang, ref w.ExternalRef) string {
 func externalWatchSender(senders []string) string { return inboxview.WatchSender(senders) }
 
 func externalWatchNotifyTitle(watchTitle, eventTitle, fallback string) string {
-	return inboxview.WatchNotifyTitle(watchTitle, eventTitle, fallback, maxNotificationTitleRunes)
+	return inboxview.WatchNotifyTitle(watchTitle, eventTitle, fallback, notifylog.MaxTitleRunes)
 }
 
 func externalWatchNotifyBody(l i18n.Lang, sender, title, summary, link string) string {
-	return inboxview.WatchNotifyBody(l, sender, title, summary, link, maxNotificationBodyRunes)
+	return inboxview.WatchNotifyBody(l, sender, title, summary, link, notifylog.MaxBodyRunes)
 }

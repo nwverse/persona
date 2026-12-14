@@ -61,12 +61,12 @@ func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func()
 		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != pane {
 			return
 		}
-		m := startFileRE.FindStringSubmatch(str(c.Params["text"]))
-		if m == nil {
+		path := codexStartFilePath(str(c.Params["text"]))
+		if path == "" {
 			return
 		}
 		var file codexStartFile
-		if b, err := os.ReadFile(m[1]); err != nil || json.Unmarshal(b, &file) != nil {
+		if b, err := os.ReadFile(path); err != nil || json.Unmarshal(b, &file) != nil {
 			return
 		}
 		mu.Lock()
@@ -354,7 +354,7 @@ func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
 	if got := f.trace("tab.create", "workspace.create", "tab.close", "pane.close"); len(got) != 0 {
 		t.Errorf("a tab was opened or closed: %q", got)
 	}
-	if starts := typedStarts(f, "w1:p1"); len(starts) != 1 || !startFileRE.MatchString(starts[0]) {
+	if starts := typedStarts(f, "w1:p1"); len(starts) != 1 || codexStartFilePath(starts[0]) == "" {
 		t.Fatalf("typed %q", starts)
 	}
 	if got := promptsTo(f); len(got) != 0 {
@@ -506,7 +506,7 @@ func TestEngineSwitchFailureRollsBack(t *testing.T) {
 		t.Errorf("closed the terminal: %q", got)
 	}
 	starts := typedStarts(f, "w1:p1")
-	if len(starts) != 2 || !startFileRE.MatchString(starts[0]) || !strings.Contains(starts[1], "--resume "+sidA) {
+	if len(starts) != 2 || codexStartFilePath(starts[0]) == "" || !strings.Contains(starts[1], "--resume "+sidA) {
 		t.Fatalf("typed %q", starts)
 	}
 	if got := promptsTo(f); len(got) != 0 {
@@ -708,8 +708,8 @@ func codexReadsAndRuns(f *fakeHerdr) func() []codexStartFile {
 		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != "w1:p1" {
 			return
 		}
-		if m := startFileRE.FindStringSubmatch(str(c.Params["text"])); m != nil {
-			b, err := claimCodexStartFile(m[1])
+		if path := codexStartFilePath(str(c.Params["text"])); path != "" {
+			b, err := claimCodexStartFile(path)
 			var file codexStartFile
 			mu.Lock()
 			if err == nil && json.Unmarshal(b, &file) == nil {
@@ -763,7 +763,7 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 		t.Fatalf("answered %q %v (%v), want delivered unknown", code, data, err)
 	}
 	starts := typedStarts(f, "w1:p1")
-	if len(starts) != 1 || !startFileRE.MatchString(starts[0]) {
+	if len(starts) != 1 || codexStartFilePath(starts[0]) == "" {
 		t.Fatalf("typed %q", starts)
 	}
 	trace := strings.Join(f.trace("pane.send_keys", "pane.send_input"), "\n")
@@ -1235,8 +1235,8 @@ func TestEngineSwitchFallsBackWhenCodexStartFailedLate(t *testing.T) {
 		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != "w1:p1" {
 			return
 		}
-		if m := startFileRE.FindStringSubmatch(str(c.Params["text"])); m != nil {
-			_, _ = claimCodexStartFile(m[1]) // codex-start claimed it, then could not run the launcher
+		if path := codexStartFilePath(str(c.Params["text"])); path != "" {
+			_, _ = claimCodexStartFile(path) // codex-start claimed it, then could not run the launcher
 			f.setScreen("w1:p1", codexStartError+" codex not found in PATH\n% ")
 			mu.Lock()
 			failedAt = time.Now()
@@ -1362,5 +1362,51 @@ func TestEngineSwitchLooksAgainBeforeTheQuit(t *testing.T) {
 	}
 	if starts := typedStarts(f, "w1:p1"); len(starts) != 1 || !sessionIDArg.MatchString(starts[0]) {
 		t.Fatalf("typed %q", starts)
+	}
+}
+
+func TestEngineSwitchToCodexAcceptsMinimalAndUltraEffort(t *testing.T) {
+	for _, tc := range []struct {
+		to, effort string
+		wantErr    bool
+	}{
+		{"codex", "", false},
+		{"codex", effortAuto, false},
+		{"codex", "minimal", false},
+		{"codex", "ultra", false},
+		{"codex", "high", false},
+		{"codex", "bogus", true},
+		{"claude", "minimal", true},
+		{"claude", "ultra", true},
+		{"claude", "high", false},
+		{agyAgent, "minimal", true},
+		{agyAgent, "ultra", true},
+		{agyAgent, "high", false},
+	} {
+		err := validEngineEffort(tc.to, tc.effort)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("validEngineEffort(%q, %q) = %v, wantErr=%v", tc.to, tc.effort, err, tc.wantErr)
+		}
+	}
+
+	n, _, _, _, _ := switchNode(t, proto.StatusIdle, nil)
+	for _, level := range []string{"minimal", "ultra"} {
+		if err := pickFor(t, n, sidA, map[string]any{"launcher": "cx", "effort": level}); err != nil {
+			t.Fatalf("switch to Codex with effort %q: %v", level, err)
+		}
+		ps := n.pendingSwitch(sidA)
+		if ps == nil || ps.Agent != "codex" || ps.Launcher != "cx" || ps.Effort != level {
+			t.Fatalf("pending switch for effort %q = %+v", level, ps)
+		}
+	}
+	if err := pickFor(t, n, sidA, map[string]any{"launcher": "cx", "effort": "bogus"}); err == nil {
+		t.Fatal("switch to Codex accepted unknown effort level")
+	}
+
+	nc, _, _, _, _ := codexSwitchNode(t)
+	for _, level := range []string{"minimal", "ultra"} {
+		if err := pickFor(t, nc, sidB, map[string]any{"launcher": "claude", "from": "codex", "effort": level}); err == nil {
+			t.Fatalf("switch to Claude accepted Codex-only effort %q", level)
+		}
 	}
 }

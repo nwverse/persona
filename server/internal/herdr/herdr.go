@@ -36,8 +36,9 @@ type Client struct {
 	// Snapshot also logs once per streak of truncated session snapshots.
 	Log func(format string, args ...any)
 
-	seq   atomic.Int64
-	trips episode
+	seq     atomic.Int64
+	peerPID atomic.Int64
+	trips   episode
 	// noServer backs off the CLI while it, too, finds no server (call).
 	noServer cliBackoff
 	// lists keeps a `herdr session list` that found nothing running while that cannot have changed (sessionlist.go).
@@ -87,6 +88,34 @@ func (c *Client) note(method string, err error) {
 }
 
 func New() *Client { return &Client{Bin: "herdr", Socket: SocketPath(), Session: Session()} }
+
+// PeerPID returns the PID of the herdr server process as observed on the last unix socket RPC (in the caller's PID
+// namespace on Linux), or 0 when unavailable or on non-Linux platforms.
+func (c *Client) PeerPID() int {
+	if c == nil {
+		return 0
+	}
+	return int(c.peerPID.Load())
+}
+
+// ReloadConfig applies the existing config to this server without restarting it
+// or replacing any terminal. Use the supported CLI so older servers fail clearly.
+func (c *Client) ReloadConfig(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var result struct {
+		Type        string   `json:"type"`
+		Status      string   `json:"status"`
+		Diagnostics []string `json:"diagnostics"`
+	}
+	if err := c.call(ctx, "server.reload_config", struct{}{}, &result, "server", "reload-config"); err != nil {
+		return err
+	}
+	if result.Type != "config_reload" || result.Status != "applied" {
+		return fmt.Errorf("herdr config reload status %q; inspect Herdr's configuration diagnostics before opening a terminal", result.Status)
+	}
+	return nil
+}
 
 // SocketPath is where herdr listens: $HERDR_SOCKET_PATH, else herdr.sock in the directory of its session (Session; the
 // default server's is its config directory: $XDG_CONFIG_HOME/herdr, else the platform's: ~/.config/herdr,
@@ -277,6 +306,7 @@ func (c *Client) rpcOnce(ctx context.Context, method string, params any, out any
 		return fmt.Errorf("%w: %w", errNoSocket, err)
 	}
 	defer conn.Close()
+	c.recordPeerPID(conn)
 	return c.rpcConn(dctx, conn, method, params, out)
 }
 

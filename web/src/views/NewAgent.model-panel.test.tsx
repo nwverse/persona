@@ -18,11 +18,14 @@ vi.mock("../lib/current-assistant", async () => {
   const store = (await import("../lib/store")) as unknown as { useStore: <T>(select: (s: { machines: unknown[] }) => T) => T };
   return { useScopedMachines: () => store.useStore((s) => s.machines) };
 });
+// since #29558 NewAgent's Add computer entry loads ui-placements-client, which subscribes to these when it loads; no test sends one
 vi.mock("../lib/store", () => ({
   onHubEvent: () => () => {},
   getState: () => state,
   useStore: (selector: (value: typeof state) => unknown) => selector(state),
   hubHas: (features: string[], feature: string, unknown = false) => (features.length ? features.includes(feature) : unknown),
+  onUIPlacementMessage: () => () => {},
+  onAppSocket: () => () => {},
 }));
 vi.mock("react-dom", async (original) => ({ ...(await original<typeof import("react-dom")>()), createPortal: (children: React.ReactNode) => children }));
 const launched = vi.hoisted(() => [] as Record<string, unknown>[]);
@@ -636,9 +639,10 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     act(() => row("model:codex\ngpt-5.5").click());
     await flush();
     const levelButtons = [...document.body.querySelectorAll<HTMLButtonElement>("[data-panel-level]")];
-    expect(levelButtons.map((b) => b.dataset.panelLevel)).toEqual(["minimal", "low", "medium", "high", "xhigh"]);
-    // Unset: no level starts checked even though the catalog reports default_effort: "medium".
-    expect(levelButtons.some((b) => b.getAttribute("aria-pressed") === "true")).toBe(false);
+    // the model's own default first (#26534), then its levels
+    expect(levelButtons.map((b) => b.dataset.panelLevel)).toEqual(["", "minimal", "low", "medium", "high", "xhigh"]);
+    // Unset: no level starts checked even though the catalog reports default_effort: "medium"; the model's own default is (#26534)
+    expect(levelButtons.filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.panelLevel)).toEqual([""]);
     // Explicitly selecting "medium" sends effort: "medium" to override Codex's config.toml.
     act(() => levelButtons.find((b) => b.dataset.panelLevel === "medium")!.click());
     await flush();

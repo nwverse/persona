@@ -11,6 +11,10 @@
       "status": "web",
       "note": "Agent profiles."
     },
+    "artifact-sign-in": {
+      "status": "none",
+      "note": "A browser sign-in hop on the way to a published page (its owner session), never opened in the app."
+    },
     "authorize-browser": {
       "status": "none",
       "note": "Authorises a browser; the Mac app pairs with its own link."
@@ -21,6 +25,10 @@
     "extension": {
       "status": "web",
       "note": "Extension UIs are web content."
+    },
+    "file-open": {
+      "status": "web",
+      "note": "A tokenless hub file link (/file?…, #27877): the browser signs it with its own credential, so the Mac's token never goes into the address."
     },
     "history": {
       "status": "web"
@@ -84,6 +92,10 @@
     "request": {
       "status": "web",
       "note": "Request detail."
+    },
+    "review-center": {
+      "status": "web",
+      "note": "Review Center: shared snapshots and their reviewers' comments; no Mac screen."
     },
     "routines": {
       "status": "hybrid",

@@ -26,6 +26,8 @@ type sharingErrorMemStore struct {
 	unenrolledHsh string
 }
 
+var _ shareRoutingStore = (*sharingErrorMemStore)(nil)
+
 func (s *sharingErrorMemStore) TouchDeviceToken(context.Context, string) error { return nil }
 func (s *sharingErrorMemStore) DeviceTokenByHash(_ context.Context, hash string) (*db.DeviceToken, error) {
 	switch hash {
@@ -44,6 +46,14 @@ func (s *sharingErrorMemStore) ShareRouting(_ context.Context, issuer, machine, 
 		return db.ShareRoute{}, errors.New("no route")
 	}
 	return route, nil
+}
+func (s *sharingErrorMemStore) EnsureManagerShareHandle(_ context.Context, manager string) ([]byte, error) {
+	for _, route := range s.routes {
+		if route.Manager == manager {
+			return route.Handle, nil
+		}
+	}
+	return nil, errors.New("unknown manager")
 }
 func (s *sharingErrorMemStore) RetireShareMachine(context.Context, string, string) error { return nil }
 func (s *sharingErrorMemStore) ShareManagerByHandle(_ context.Context, handle []byte) (string, error) {
@@ -295,9 +305,9 @@ func TestHubSharingErrorClassificationAndLocalization(t *testing.T) {
 			code:       "mesh_machine_unsupported",
 			wantStatus: http.StatusConflict,
 			wantCode:   "mesh_machine_unsupported",
-			wantEn:     "connected through another hub",
-			wantZh:     "通过其他 hub 连接的电脑暂不支持分享",
-			wantJa:     "別のハブ経由で接続されたコンピューター",
+			wantEn:     "connected through another Persona server",
+			wantZh:     "通过其他 Persona 服务器连接的电脑暂不支持分享",
+			wantJa:     "別の Persona サーバー経由で接続されたコンピューター",
 		},
 		{
 			name:       "manager_unsupported",
@@ -353,9 +363,9 @@ func TestHubSharingErrorClassificationAndLocalization(t *testing.T) {
 		managerCalls = 0
 		mu.Unlock()
 		for _, langCase := range []struct{ lang, want string }{
-			{"en", "connected through another hub"},
-			{"zh-Hans", "通过其他 hub 连接的电脑暂不支持分享"},
-			{"ja", "別のハブ経由で接続されたコンピューター"},
+			{"en", "connected through another Persona server"},
+			{"zh-Hans", "通过其他 Persona 服务器连接的电脑暂不支持分享"},
+			{"ja", "別の Persona サーバー経由で接続されたコンピューター"},
 		} {
 			code, out, _ := adminCall(http.MethodGet, "/api/v1/admin/sessions/"+meshMid+"/"+sid+"/ownership-inspection", langCase.lang, "")
 			if code != http.StatusConflict || out["code"] != "mesh_machine_unsupported" {

@@ -133,6 +133,11 @@ nonisolated extension TodoSummary {
 
     /// Whether the server's view reports active (working or waiting) child steps for this to-do.
     var hasActiveStepView: Bool { activeStepTaskState != nil }
+
+    /// Whether the hub's view marks this failed start as superseded by another to-do (#21809).
+    var isSuperseded: Bool {
+        reason == .superseded || line?.key == TodoLineKey.superseded.rawValue
+    }
 }
 
 nonisolated extension TaskState {
@@ -658,18 +663,29 @@ nonisolated enum TodosLogic {
         return groups
     }
 
+    /// What is handed over, which names it in the context title: the old to-dos page's to-do, or a task from the Tasks page
+    /// (the same ledger entry and id; the web's `TodoContextKind`, #24893).
+    public enum TodoContextKind: Sendable {
+        case todo, task
+    }
+
     /**
      * Format of the context attached when a todo is handed to an Agent (the same as the inbox's)
-     * `<persona-context kind="context" title="…" url="">notes</persona-context>`, the title 「待办 · <title>」
+     * `<persona-context kind="context" title="…" url="">notes</persona-context>`, the title 「待办 · <title>」, or
+     * 「任务 · <title>」 for a task
      */
-    public static func formatTodoContext(title: String, notes: String?) -> String {
+    public static func formatTodoContext(title: String, notes: String?, kind: TodoContextKind = .todo) -> String {
         let t = title
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "\"", with: "&quot;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
         let body = ContextText.inBlock((notes ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
-        return "<persona-context kind=\"context\" title=\"待办 · \(t)\" url=\"\">\(body)</persona-context>" // i18n-ignore: context sent to the agent
+        let label = switch kind {
+        case .todo: "待办" // i18n-ignore: context sent to the agent
+        case .task: "任务" // i18n-ignore: context sent to the agent
+        }
+        return "<persona-context kind=\"context\" title=\"\(label) · \(t)\" url=\"\">\(body)</persona-context>" // i18n-ignore: context sent to the agent
     }
 }
 
@@ -684,6 +700,16 @@ extension APIClient {
 
     struct TodoResponse: Decodable, Sendable {
         var todo: TodoItem
+        /// What the closed to-do's Agent still runs (#25811); absent when nothing does, and from an older hub.
+        var stillRunning: StillRunningWork?
+
+        enum CodingKeys: String, CodingKey { case todo, stillRunning = "still_running" }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            todo = try c.decode(TodoItem.self, forKey: .todo)
+            stillRunning = (try? c.decodeIfPresent(StillRunningWork.self, forKey: .stillRunning)).flatMap { $0 }
+        }
     }
 
     func linkTodoSpace(todoID: String, machineID: String, space: String) async throws {
@@ -724,11 +750,18 @@ extension APIClient {
     }
 
     public func updateTodo(id: String, title: String? = nil, notes: String? = nil, done: Bool? = nil) async throws -> TodoItem {
+        try await updateTodoReply(id: id, title: title, notes: notes, done: done).todo
+    }
+
+    /// `updateTodo` with what a closed to-do's Agent still runs (#25811). A hub since #25875 closes it at once; an older one
+    /// may still wait for the owner's confirmation in the main chat, so the long wait stays.
+    func updateTodoReply(id: String, title: String? = nil, notes: String? = nil, done: Bool? = nil) async throws -> TodoWriteReply {
         let encId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         let body = UpdateTodoRequest(title: title, notes: notes, done: done)
         let timeout: TimeInterval = done == true ? Self.todoCloseConfirmWait : 30
         let data = try await request("PATCH", "/api/v1/todos/\(encId)", body: body, timeout: timeout)
-        return try JSON.decoder.decode(TodoResponse.self, from: data).todo
+        let answer = try JSON.decoder.decode(TodoResponse.self, from: data)
+        return TodoWriteReply(todo: answer.todo, stillRunning: answer.stillRunning)
     }
 
     /// A change to a todo's due date, reminder or priority (#1683): nil leaves a field as it is; `.none` / a nil

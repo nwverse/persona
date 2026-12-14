@@ -9,13 +9,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
 // ---- the nodes' events and requests ----
@@ -44,7 +48,8 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 	}
 	if event == "session.items" {
 		// Raw runtime items invalidate an existing review before followedItems filters them for other consumers.
-		s.conversationTopicsItems(machine, params)
+		s.topics().ItemsChanged(machine, params)
+		s.observeToolItems(machine, params, SessionItems{})
 	}
 	if !s.fleetOn() {
 		return true
@@ -275,8 +280,19 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 // NodeRequest answers a node's requests that are the manager's (devices.Options.Answer); no tombstone check of their ids.
 func (s *Service) nodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 	switch method {
+	case assistantwire.NodeTerminalReclaim:
+		var q assistantwire.TerminalReclaimQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return nil, true, err
+		}
+		return assistantwire.TerminalReclaimReply{
+			Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now()), IdleChecked: q.IdleSeconds != nil,
+		}, true, nil
 	case assistantwire.MethodOwnerLines: // its Agents' lines, for the owner's words (#25219)
-		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params)
+		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params, s.lineJudged)
 		return out, true, err
 	case assistantwire.NodeGoalWait:
 		var q assistantwire.GoalWaitQuery
@@ -287,7 +303,8 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return nil, true, err
 		}
 		t, ok := s.openTodoOfAgent(machine, q.SessionID.String())
-		return assistantwire.GoalWaitReply{Waiting: ok && t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil}, true, nil
+		waiting, _ := taskGoalWait(t)
+		return assistantwire.GoalWaitReply{Waiting: ok && waiting}, true, nil
 	case "direction.create":
 		if !s.fleetOn() {
 			return nil, false, nil
@@ -371,6 +388,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		var p struct {
 			Interaction proto.Interaction `json:"interaction"`
 			Origin      string            `json:"origin"`
+			CodexParent string            `json:"codex_parent_session_id"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
@@ -385,7 +403,20 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if p.Origin != "" {
 			ctx = withInteractionOrigin(ctx, p.Origin)
 		}
+		var native *nativeCodexCard
+		if p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID && p.Interaction.Agent == "codex" &&
+			p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-") {
+			native = &nativeCodexCard{parent: p.CodexParent}
+			ctx = context.WithValue(ctx, nativeCodexCardKey{}, native)
+		}
 		r, err := s.nodeInteraction(ctx, p.Interaction)
+		cardreceipt.StampDenyResolution(s.lang(ctx), p.Interaction.Kind, &r, err)
+		if native != nil && native.supervised.Load() {
+			return struct {
+				proto.Resolution
+				SupervisorDecision bool `json:"supervisor_decision"`
+			}{r, true}, true, err
+		}
 		return r, true, err
 	case assistantwire.MethodCloseoutCheck: // a turn that did work ends without a closeout (agents_closeout.go)
 		return models.HandleAssistantRequest(ctx, assistantwire.CloseoutCheckMethod, decode, func(ctx context.Context, p assistantwire.CloseoutCheckRequest) (assistantwire.CloseoutCheckResponse, error) {
@@ -408,7 +439,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if s.ext == nil {
 			return nil, true, errors.New("lark.sent: no extensions, there is no ledger")
 		}
-		out, err := s.ext.RecordNodeSent(ctx, machine, params)
+		out, err := s.ext.RecordNodeSent(nodeSentCtx(s, ctx, machine, params), machine, params)
 		return out, true, err
 	case proto.MethodGateRelay: // a relayed command gate's call, for the extension's socket here (#12904)
 		r, ok := s.ext.(interface {
@@ -463,16 +494,34 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return out, true, nil
 		}
 		out := s.sessionMCPToolsSince(ctx, machine, session, p.Assistant, p.Guest, p.Revision)
+		visibility, _ := out["tool_visibility"].(assistantwire.ToolVisibilityDecision)
 		out["op_id_dedup"] = true
 		if !p.WithVisibility {
 			delete(out, "tool_visibility")
 		}
-		// Legacy path defers only an assistant non-guest; with tool_folding on (ST1) toolfold decides per Scene (Agents too).
-		if tools, ok := out["tools"].([]proto.Tool); ok {
-			guest := p.Guest || s.isGuest(ctx, machine, session)
+		if p.CatalogOnly {
+			delete(out, "tools")
+			return out, true, nil
+		}
+		if p.ToolSet == assistantwire.ToolSetDesktop {
+			return out, true, nil
+		}
+		tools, full := out["tools"].([]proto.Tool)
+		guest := p.Guest || s.isGuest(ctx, machine, session)
+		folding := s.ToolFoldingOn(ctx)
+		compact := p.WithSOTASurface && p.Assistant && !guest && s.sotaToolSurfaceOn(ctx)
+		var scene toolfold.Scene
+		if compact || folding && full {
+			scene = s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
+		}
+		if compact && scene.SupportsSOTASurface() && p.WithSOTASurfaceScene {
+			s.fleet.telemetry.ApplySOTASurface(ctx, scene, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
+		} else if compact && scene == toolfold.SceneMain {
+			s.fleet.telemetry.ApplyMainSurface(ctx, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
+		} else if full {
+			// Legacy path defers only an assistant non-guest; with tool_folding on toolfold decides per Scene (Agents too).
 			deferring := p.Assistant && !guest
-			if s.ToolFoldingOn(ctx) {
-				scene := s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
+			if folding {
 				marked, folded := s.withToolFolding(ctx, session, scene, tools, deferring)
 				out["tools"] = marked
 				if folded {
@@ -494,6 +543,17 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = devicewire.WithSourcePermission(ctx, sp)
 		}
 		p = p.WithName(compat.MCPToolIdentity(p.Name()))
+		// Check the attested role before consulting receipts. A former main
+		// conversation cannot replay its board after the owner switches chats.
+		if assistantwire.IsResourceLaneTool(p.Name()) {
+			main := s.isMainOn(ctx, machine, p.SessionID())
+			if !p.VerifiedLaneCaller(main) || p.Origin() == OriginAside ||
+				main && !s.assistantCaller(ctx, machine, p.SessionID()) ||
+				!main && (!s.laneAgent(ctx, machine, p.SessionID()) || !s.a2aToolAllowed(ctx, s.a2aConfig(ctx), a2aRef{s.canonical(machine), p.SessionID()})) {
+				return proto.TextResult("lane tool requires a verified caller with the matching role", true), true, nil
+			}
+			ctx = context.WithValue(ctx, verifiedLaneCallerKey{}, p.SessionID())
+		}
 		if p.Name() == expandEventTool {
 			if !p.VerifiedEventCaller() || p.VisibilityUnattributed() || p.SessionID() == "" || p.Guest() {
 				return proto.TextResult("expand_event requires a verified conversation", true), true, nil
@@ -510,37 +570,61 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return nil, true, err
 			}
 		}
-		if err := s.toolVisibilityRefusal(ctx, visibilityMachine, visibilitySession, p.Name()); err != nil {
+		scene, err := s.toolVisibilityRefusal(ctx, visibilityMachine, visibilitySession, p.Name(), p.Assistant())
+		if err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true), true, nil
+		}
+		if p.CompactScheduleOnce() && p.Name() == "schedule_followup" && scene.SupportsSOTASurface() && !p.Guest() {
+			ctx = schedule.WithSOTAOnce(ctx)
 		}
 		ctx = s.mcpWaitContext(ctx, machine, p.CallIDString(), p.WaitUpdates())
 		defer s.endMCPWait(ctx)
 		if res, refused := s.guestRefuses(ctx, machine, p.SessionID(), p.Name(), p.Guest()); refused {
 			return res, true, nil
 		}
-		res, err := s.fleet.mcpOps.Do(ctx, mcpdedup.StoreOf(s.store()), machine, p, func(ctx context.Context) mcpdedup.Outcome {
+		ctx = p.WithSchema(ctx, machine, scene, s.sessionMCPToolsChecked, s.toolLanguage, s.logf)
+		executed := false
+		run := s.fleet.telemetry.ObserveMCP(scene, p, func(ctx context.Context) proto.ToolResult {
+			executed = true
 			if id, handoff, err := s.handoffOf(ctx, machine, p.SessionID()); err == nil && handoff {
-				return mcpdedup.ClassifyResult(s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args()))
+				return s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args())
 			}
 			if key, group, err := s.groupGuestOf(ctx, machine, p.SessionID()); err == nil && group {
 				lark := s.larkModule()
-				if res, own := lark.GuestToolCall(ctx, key, p.SessionID(), p.Name(), p.Args()); own {
-					return mcpdedup.ClassifyResult(res)
+				session := s.guestEffectiveSession(ctx, machine, p.SessionID())
+				if res, own := lark.GuestToolCall(ctx, key, session, p.Name(), p.Args()); own {
+					return res
 				}
 				done := lark.GuestToolStep(ctx, key, p.Name())
-				res := s.mcpCallWithOrigin(ctx, machine, p.SessionID(), p.Name(), p.Args(), false, p.Origin())
+				res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), false, p.Origin())
 				done(res.IsError)
-				return mcpdedup.ClassifyResult(res)
+				return res
 			}
 			if rec, room, err := s.roomOf(ctx, machine, p.SessionID()); err == nil && room {
-				return mcpdedup.ClassifyResult(s.roomToolCall(ctx, rec, p.Name(), p.Args()))
+				if meetingtools.IsAllowedWorkTool(p.Name()) {
+					return meetingtools.DispatchWorkTool(ctx, s.lang(ctx), p.Name(), p.Args(), withOutwardReader, s.toolKB, func(cctx context.Context, name string, args json.RawMessage) proto.ToolResult {
+						var res proto.ToolResult
+						params := map[string]any{"name": name, "args": args}
+						mcpWaitParams(cctx, params)
+						if err := s.appCall(cctx, assistantwire.AppPhone, assistantwire.PhoneCall, params, &res); err != nil {
+							return proto.TextResult(err.Error(), true)
+						}
+						return res
+					}, func(t string) string { return outwardText(true, t) })
+				}
+				return s.roomToolCall(ctx, rec, p.Name(), p.Args())
 			}
-			res := s.mcpCallWithOrigin(ctx, machine, p.SessionID(), p.Name(), p.Args(), p.Assistant(), p.Origin())
+			session := s.guestEffectiveSession(ctx, machine, p.SessionID())
+			res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), p.Assistant(), p.Origin())
 			if p.Assistant() {
-				res = s.a2aAttachInTurn(ctx, p.SessionID(), res)
+				res = s.a2aAttachInTurn(ctx, session, res)
 			}
-			return mcpdedup.ClassifyResult(res)
+			return res
 		})
+		res, err := s.fleet.mcpOps.Do(ctx, mcpdedup.StoreOf(s.store()), machine, p, run)
+		if !executed && err == nil && !res.IsError && p.Name() == assistantwire.ResourceLaneTool {
+			res = s.sharedResources().RecheckLane(ctx, s.canonical(machine), p.SessionID(), res)
+		}
 		return res, true, err
 	}
 	if reply, ok, err := s.kernel.Answer(ctx, method, params); ok { // module node methods (kb.cli_put_doc)
@@ -551,13 +635,21 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 
 // FleetUp: the hub connection is (again) up: it gets every pending interaction, session list and the fleet again.
 func (s *Service) FleetUp(ctx context.Context) {
+	s.fleetUpReset(ctx, true)
+}
+
+func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 	if !s.fleetOn() {
 		return
 	}
 	s.fleetStart(ctx)
 	defer s.boardFleetUp() // the pending cards are read: the board may have changed while the assistant was away
 	s.fleet.sentMu.Lock()
-	s.fleet.sent, s.fleet.archived = nil, nil
+	if resetSent {
+		s.fleet.sidebar.Reset()
+		s.fleet.sent.Reset()
+	}
+	s.fleet.archived = nil
 	s.fleet.sentMu.Unlock()
 	s.tellPendingInteractions(ctx)
 	// Reconnect reads only session reviews. Other phone cards still belong to their
@@ -566,15 +658,25 @@ func (s *Service) FleetUp(ctx context.Context) {
 	reviewInteractions, complete := s.sessionReviewInteractions(ctx)
 	s.reconcilePhoneAsks(reviewInteractions, func(id string) bool { return complete && s.sessionReviewPossible(id) })
 	s.pubMu.Unlock()
+	s.seedFleetSessionViews(ctx)
 	for _, m := range s.fleetMachines() {
 		s.publishSessions(m.ID)
 	}
-	s.liveChanged(true)
+	s.fleetLive().LiveChanged(true)
 }
 
 // FleetEvent takes the hub's fleet.* events.
 func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMessage) bool {
 	switch name {
+	case assistantwire.EventFleetSessionsResync:
+		var p assistantwire.FleetSessionsResync
+		if json.Unmarshal(params, &p) == nil && p.MachineID != "" {
+			machine := string(p.MachineID)
+			s.fleet.sentMu.Lock()
+			s.fleet.sent.Forget(machine)
+			s.fleet.sentMu.Unlock()
+			s.publishSessions(machine)
+		}
 	case assistantwire.EventClients:
 		var c assistantwire.Clients
 		if json.Unmarshal(params, &c) == nil {
@@ -592,7 +694,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			if c.AppOnline && !wasOnline {
 				go s.ownerAppeared(context.WithoutCancel(ctx), "app_online", "")
 			} else if !c.AppOnline && wasOnline {
-				go s.modules.OwnerWordsProgress().Presence(time.Now().UTC(), "app_offline") // ownerwords/progress
+				go s.moduleKernel(ctx).OwnerWordsProgress().Presence(time.Now().UTC(), "app_offline") // ownerwords/progress
 			}
 		}
 	case assistantwire.EventMutes:
@@ -604,7 +706,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		for _, m := range s.fleetMachines() {
 			s.publishSessions(m.ID)
 		}
-		s.liveChanged(false)
+		s.fleetLive().LiveChanged(false)
 	case assistantwire.EventPins:
 		var p assistantwire.FleetPins
 		if json.Unmarshal(params, &p) != nil || p.Pins == nil {
@@ -641,12 +743,10 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
 			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
-	case assistantwire.EventArtifactDraftSettled:
-		var ev assistantwire.ArtifactDraftSettledEvent
-		if json.Unmarshal(params, &ev) == nil {
-			if wp := s.modules.WebPublish(); wp != nil {
-				wp.OnDraftSettled(ev)
-			}
+	case assistantwire.EventArtifactDraftSettled, assistantwire.EventArtifactStateSettled:
+		// Settlement belongs to the manager's port, including work admitted before a live switch.
+		if wp := s.origins.publishing; wp != nil {
+			wp.OnHubEvent(name, params)
 		}
 	default:
 		return false

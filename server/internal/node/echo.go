@@ -332,7 +332,9 @@ func (l *echoLog) match(id, in string, items []proto.Item) []echoRecord {
 }
 
 // tag puts the client_msg_id of records found among items from in on their lines' items (a copy when anything
-// changes): on all of a line's items, or on the record's parts of a line several sends share.
+// changes): on all of a line's items, or on the record's parts of a line several sends share. The user's words of a
+// line it ties lose T3 Code's sender note (transcript/t3code.go), once, as the line is tied: the note says only that
+// a tool sent the message, and the send's record says which (#31309). The transcript keeps it.
 func (l *echoLog) tag(id, in string, items []proto.Item) []proto.Item {
 	l.mu.Lock()
 	type metadata struct {
@@ -372,13 +374,60 @@ func (l *echoLog) tag(id, in string, items []proto.Item) []proto.Item {
 		if it.Role == "user" && r.source != nil && (source == nil || *source != *r.source) {
 			source = r.source
 		}
-		if it.ClientMsgID == r.id && it.Source == source {
+		text := it.Text
+		if it.ClientMsgID != r.id && it.Role == "user" && it.Kind == proto.KindText {
+			text, _ = transcript.CutT3CodeNote(text)
+		}
+		if it.ClientMsgID == r.id && it.Source == source && it.Text == text {
 			continue
 		}
 		if out == nil {
 			out = slices.Clone(items)
 		}
-		out[i].ClientMsgID, out[i].Source = r.id, source
+		out[i].ClientMsgID, out[i].Source, out[i].Text = r.id, source, text
+	}
+	if out == nil {
+		return items
+	}
+	return out
+}
+
+// tagReadOnly applies already-bound echo metadata (identical to tag) and, for user items that
+// already carry an explicit ClientMsgID from the runtime, copies Source from the matching echo
+// record by exact ClientMsgID. It never runs fuzzy text matching, never mutates Line or scanned,
+// and never emits session.echo notifications, making it safe for sparse compact event slices.
+func (l *echoLog) tagReadOnly(id, in string, items []proto.Item) []proto.Item {
+	items = l.tag(id, in, items)
+	if len(items) == 0 {
+		return items
+	}
+	l.mu.Lock()
+	var byClientMsgID map[string]*proto.MessageSource
+	for _, r := range l.recs[id] {
+		if r.ClientMsgID != "" && r.Source != nil {
+			if byClientMsgID == nil {
+				byClientMsgID = make(map[string]*proto.MessageSource)
+			}
+			byClientMsgID[r.ClientMsgID] = r.Source
+		}
+	}
+	l.mu.Unlock()
+	if byClientMsgID == nil {
+		return items
+	}
+	var out []proto.Item
+	for i, it := range items {
+		if it.Role != "user" || it.ClientMsgID == "" {
+			continue
+		}
+		src := byClientMsgID[it.ClientMsgID]
+		if src == nil || (it.Source != nil && *it.Source == *src) {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(items)
+		}
+		out[i].Source = src
 	}
 	if out == nil {
 		return items
@@ -403,11 +452,16 @@ func echoLineKey(id string) string {
 }
 
 // echoLines groups items into the lines that can be a message's copy: ones with something the user wrote (not
-// another session's message, not a tool's result), or the notice a /compact became.
+// another session's message, not a tool's result), or the notice a /compact became. A line's words are read without
+// T3 Code's sender note: T3 Code writes it in front of every message the node sends a thread (transcript/t3code.go),
+// which the sent words never had.
 func echoLines(items []proto.Item) []echoLine {
 	var out []echoLine
 	at := map[string]int{}
 	for _, it := range items {
+		if it.Role == "user" && it.Kind == proto.KindText {
+			it.Text, _ = transcript.CutT3CodeNote(it.Text)
+		}
 		k := echoLineKey(it.ID)
 		i, ok := at[k]
 		if !ok {
@@ -453,22 +507,22 @@ func echoCap(s string) string {
 
 // echoClip is what a record keeps of a text: without the notes (a cut must not leave half of one), its start.
 func echoClip(s string) string {
-	s = transcript.StripSnapshot(transcript.StripInterject(s))
-	for _, re := range echoDropped {
-		s = re.ReplaceAllString(s, "")
-	}
-	return echoCap(strings.TrimSpace(s))
+	return echoCap(strings.TrimSpace(stripEchoNotes(s)))
 }
 
-// echoWords is the comparable form of a text: the notes Persona and the agents add removed, no whitespace, without
-// the line the page adds where it cut a long one.
-func stripEchoDecorations(s string) string {
+func stripEchoNotes(s string) string {
 	s = transcript.StripSnapshot(transcript.StripInterject(s))
-	if i := strings.LastIndex(s, "\n…（已截断"); i >= 0 {
-		s = s[:i]
-	}
 	for _, re := range echoDropped {
 		s = re.ReplaceAllString(s, "")
+	}
+	return transcript.StripAutomaticPromptContext(s)
+}
+
+// stripEchoDecorations also removes the line the page adds where it cut a long prompt.
+func stripEchoDecorations(s string) string {
+	s = stripEchoNotes(s)
+	if i := strings.LastIndex(s, "\n…（已截断"); i >= 0 {
+		s = s[:i]
 	}
 	return s
 }

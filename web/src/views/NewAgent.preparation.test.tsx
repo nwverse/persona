@@ -15,6 +15,7 @@ import { Toasts } from "../ui/atoms";
 import { t } from "../i18n";
 import { MAX_FILE } from "../lib/attachments";
 import { DEFAULT_IMAGE_LIMITS } from "../lib/image-limits";
+import { modelDisplayName } from "../lib/model-display";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const before = { ...getState() };
@@ -323,6 +324,31 @@ describe("New Agent preparation ownership", () => {
     expect(document.body.textContent).toContain("later.txt");
     expect(document.body.textContent).not.toContain("submitted.txt");
     expect(calls.filter((c) => c.url.includes("/files?"))).toHaveLength(1);
+  });
+
+  it("opens the tray's pictures full size, and Esc closes only the viewer", async () => {
+    await attach("first.png", true);
+    await attach("notes.txt");
+    await attach("second.png", true);
+    // the viewer measures its stage; jsdom has no ResizeObserver
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const opener =(name: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-viewableattachmenttray.open", { name })}"]`);
+    const viewer = () => document.querySelector<HTMLElement>("[role=dialog][data-viewer-backdrop]");
+    const preview = document.querySelector<HTMLImageElement>('img[alt="second.png"]')!.getAttribute("src");
+    expect(opener("notes.txt")).toBeNull();
+    await act(async () => opener("second.png")!.click());
+    await tick();
+    // the pictures only, from the one tapped
+    expect(viewer()?.getAttribute("aria-label")).toBe("second.png 2 / 2");
+    expect(viewer()!.querySelector(`img[src="${preview}"]`)).not.toBeNull();
+    expect(viewer()!.querySelector(`button[aria-label="${t("chat-imageviewer.open_in_new_tab")}"]`)).not.toBeNull();
+    await act(async () => void document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })));
+    expect(viewer()?.getAttribute("aria-label")).toBe("first.png 1 / 2");
+    await act(async () => void document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(viewer()).toBeNull();
+    expect(closes).toBe(0);
+    expect(textarea().value).toBe("Submitted task");
+    expect(document.querySelectorAll("[data-attachment-id]")).toHaveLength(3);
   });
 
   it("keeps admitted image content after removal and gives launch previews their own lifetime", async () => {
@@ -675,9 +701,9 @@ describe("New Agent with an omp launcher (#11964)", () => {
     const typed = row(`typed:${launcher}\n${model}`);
     expect(typed).toBeDefined();
     await act(async () => typed!.click());
-    expect(pill().title).toContain(model);
+    expect(pill().title).toContain(modelDisplayName(model)); // named for people (#26534)
     await click("Paseo"); await flush();
-    expect(pill().title).not.toContain(model);
+    expect(pill().title).not.toContain(modelDisplayName(model));
     await openPanel();
     await input(document.querySelector<HTMLInputElement>("[data-model-panel] input")!, model);
     expect(row(`typed:${launcher}\n${model}`)).toBeUndefined();
@@ -728,7 +754,7 @@ describe("New Agent with an omp launcher (#11964)", () => {
     expect(row(`typed:${launcher}\n${model}`)).toBeUndefined();
     await input(search, "");
     await act(async () => row("preset:Research")!.click());
-    expect(pill().title).not.toContain(model);
+    expect(pill().title).not.toContain(modelDisplayName(model));
     if (failClosed) {
       expect(document.body.querySelector('[data-testid="new-agent-preset-models-failed"]')).not.toBeNull();
       expect(button(t("newagent.start")).disabled).toBe(true);
@@ -750,12 +776,12 @@ describe("New Agent with an omp launcher (#11964)", () => {
     await openPanel();
     await input(document.querySelector<HTMLInputElement>("[data-model-panel] input")!, model);
     await act(async () => row(`typed:${launcher}\n${model}`)!.click());
-    expect(pill().title).toContain(model);
+    expect(pill().title).toContain(modelDisplayName(model)); // named for people (#26534)
     modelsStatus = 503;
     await openPanel();
     expect(row(`model:${launcher}\n${model}`)).toBeUndefined();
     await act(async () => pill().click());
-    expect(pill().title).not.toContain(model);
+    expect(pill().title).not.toContain(modelDisplayName(model));
     await click(t("newagent.start")); await tick();
     expect(starts()[0].body).not.toHaveProperty("model");
   });
@@ -767,15 +793,15 @@ describe("New Agent with an omp launcher (#11964)", () => {
     launcherModels[launcher] = { models: [], supports_start_model: true };
     resetModelListsForTests();
     await click("Reopen start"); await flush();
-    expect(pill().title).toContain("synthetic-model");
+    expect(pill().title).toContain("Synthetic Model");
     await openPanel();
     const local = row(`model:${launcher}\ndefault`)!;
     const follow = document.querySelector<HTMLElement>("[data-follow-row]")!;
-    expect(local.textContent).toContain("omp-local-default");
-    expect(local.textContent).not.toContain("synthetic-model");
-    expect(follow.textContent).toContain("synthetic-model");
+    expect(local.textContent).toContain("Omp Local Default");
+    expect(local.textContent).not.toContain("Synthetic Model");
+    expect(follow.textContent).toContain("Synthetic Model");
     await act(async () => (choice === "launcher default" ? local : follow).click());
-    expect(pill().title).toContain(choice === "launcher default" ? "omp-local-default" : "synthetic-model");
+    expect(pill().title).toContain(choice === "launcher default" ? "Omp Local Default" : "Synthetic Model");
     await click(t("newagent.start")); await tick();
     const body = starts()[0].body!;
     expect(body.launcher).toBe(choice === "launcher default" ? launcher : undefined);

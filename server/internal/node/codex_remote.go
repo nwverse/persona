@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -31,8 +32,6 @@ import (
 
 var errCodexNoOwner = errors.New("没有可共享的 app-server 运行入口")
 
-const codexWriterBusy = "codex_writer_busy"
-
 // An active-writer answer means this app-server did not accept the thread. Nothing was delivered, and trying another
 // server would only contend for the same writer lock; continue through the original owner or wait for it to disconnect.
 func codexWriterConflict(err error) error {
@@ -40,7 +39,7 @@ func codexWriterConflict(err error) error {
 	if !errors.As(err, &re) || re.Code != -32600 || !strings.Contains(strings.ToLower(re.Message), "already has an active writer") {
 		return nil
 	}
-	return refusal(codexWriterBusy, "这个 Codex 会话正由电脑上的另一个进程写入，这次没有发送：请在原 Codex 窗口或终端里继续；如果那边已退出，等它断开后刷新再试。",
+	return refusal(assistantwire.CodeCodexWriterBusy, "这个 Codex 会话正由电脑上的另一个进程写入，这次没有发送：请在原 Codex 窗口或终端里继续；如果那边已退出，等它断开后刷新再试。",
 		map[string]any{"detail": re.Error()})
 }
 
@@ -408,6 +407,7 @@ func (c *codexRemote) close() {
 			ids = append(ids, t.publicID)
 		}
 		c.mu.Unlock()
+		c.n.cx.forgetChildApprovals(c, "")
 		if wire != nil {
 			wire.mu.Lock()
 			wire.closed = true
@@ -611,6 +611,16 @@ type remoteThreadData struct {
 	Status remoteThreadStatus `json:"status"`
 }
 
+func (d remoteThreadData) parentThread() string {
+	if d.ParentThreadID != "" {
+		return d.ParentThreadID
+	}
+	if parent, _, sub := codexSourceObject(d.Source); sub {
+		return firstNonEmpty(parent, "parent-managed")
+	}
+	return ""
+}
+
 func (c *codexRemote) refresh() error {
 	snapshot := time.Now()
 	c.mu.Lock()
@@ -760,10 +770,7 @@ dispatch:
 		if d.Model != "" { // an app-server that reports a thread's settings (older ones do not: keep what join said)
 			t.model, t.effort = d.Model, d.Effort
 		}
-		t.parent = d.ParentThreadID
-		if t.parent == "" && strings.Contains(string(d.Source), "subAgent") {
-			t.parent = "parent-managed"
-		}
+		t.parent = d.parentThread()
 		if t.parent != "" && validID(t.parent) {
 			// Keep the raw thread ID: decorateCodexSession maps ancestry to public IDs once.
 			c.n.registerCodex(c.spec.Home, t.parent, "")
@@ -912,6 +919,12 @@ func (c *codexRemote) readOrder(reads []string) {
 		sa, sb := c.seen[a], c.seen[b]
 		return cmp.Or(sa.read.Compare(sb.read), sa.cut.Compare(sb.cut))
 	})
+}
+
+// ownerQueueControls are a thread's queue controls under its connected app-server owner: Edit and Delete withdraw a
+// queued submission through it for a top-level thread (#25130); Send now never goes through it.
+func ownerQueueControls(c *codexRemote, t remoteThread) (edit, sendNow *bool) {
+	return proto.Bool(c.wire != nil && t.parent == ""), proto.Bool(false)
 }
 
 func (n *Node) codexOwner(id string) (*codexRemote, remoteThread, error) {
@@ -1157,6 +1170,7 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 	t.revision++
 	c.threads[src.thread] = t
 	c.mu.Unlock()
+	c.n.cx.forgetChildApprovals(c, id)
 	closeReady()
 	c.n.codices.mu.Lock()
 	if c.n.codices.config.Joined == nil {
@@ -1245,6 +1259,9 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 		c.threads[t.id] = current
 	}
 	c.mu.Unlock()
+	if ok {
+		c.n.cx.forgetChildApprovals(c, id)
+	}
 	if remember && ok {
 		c.n.codices.mu.Lock()
 		c.n.codices.config.Joined[id] = c.spec.ID
@@ -1417,6 +1434,9 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 				if model == "" {
 					return errors.New("Codex did not report the plan's model")
 				}
+			}
+			if levels := c.efforts(model); len(levels) == 0 || (effort != "" && !slices.Contains(levels, effort)) {
+				effort = ""
 			}
 			settings := map[string]string{"model": model}
 			if effort != "" {
@@ -1638,13 +1658,15 @@ func (c *codexRemote) message(m codexMessage) {
 		return
 	}
 	if m.Method == "serverRequest/resolved" {
+		key := codexRequestKey(ev.RequestID)
 		c.mu.Lock()
-		c.finished[codexRequestKey(ev.RequestID)] = true
-		a := c.asks[codexRequestKey(ev.RequestID)]
+		c.finished[key] = true
+		a := c.asks[key]
 		if a != nil && a.thread == ev.ThreadID {
-			delete(c.asks, codexRequestKey(ev.RequestID))
+			delete(c.asks, key)
 		}
 		c.mu.Unlock()
+		c.n.cx.settleChildApproval(c, codexApprovalRequest{thread: ev.ThreadID, id: key})
 		if a != nil && a.thread == ev.ThreadID {
 			if c.n.peer != nil {
 				_ = c.n.peer.Notify("interaction.dismiss", map[string]any{"id": a.interaction})
@@ -1662,7 +1684,8 @@ func (c *codexRemote) message(m codexMessage) {
 	delta := ""
 	emit := false
 	refresh := false
-	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || ev.Item.Type == "userMessage" {
+	refreshQueue := false
+	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || m.Method == "thread/reverted" || ev.Item.Type == "userMessage" {
 		t.plan.stop()
 		t.plan = nil
 	}
@@ -1707,7 +1730,7 @@ func (c *codexRemote) message(m codexMessage) {
 		refresh = true
 	case "thread/queue/changed":
 		refresh = true
-		c.n.refreshCodexQueueFromWire(c, ev.ThreadID) // project the queue for Web rows (#21867)
+		refreshQueue = true // project the queue for Web rows (#21867)
 	case "turn/plan/updated":
 		refresh = true
 	case "thread/reverted":
@@ -1813,6 +1836,9 @@ func (c *codexRemote) message(m codexMessage) {
 	t.revision++
 	c.threads[ev.ThreadID] = t
 	c.mu.Unlock()
+	if refreshQueue {
+		c.n.refreshCodexQueueFromWire(c, ev.ThreadID)
+	}
 	if refresh {
 		c.refreshWG.Add(1)
 		go func() {

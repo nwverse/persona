@@ -134,6 +134,7 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 	devices.add("box", "Box")
 	devices.setSessions("server", []proto.Session{{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle}})
 	s, _ := newQuietServiceWithOpts(t, reopened, shortSuperviseTimings, Options{Devices: devices})
+	setSettings(t, s, func(v *Settings) { v.ToolFolding = ptr(false) }) // legacy expand_event fixture (#23568)
 	for _, tc := range []struct {
 		assistant bool
 		toolSet   string
@@ -351,5 +352,8 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 	text := params["text"].(string)
 	if !strings.HasSuffix(text, owner) || !strings.Contains(strings.TrimSuffix(text, owner), "expand_event") {
 		t.Fatal("carrying a quiet relay altered the owner's direct message")
+	}
+	if user, excerpts := titleMessageExcerpts(text, titleContextRunes); user != owner || len(excerpts) != 0 {
+		t.Errorf("title extraction kept %d excerpts from a budgeted quiet relay or changed the user's message", len(excerpts))
 	}
 }

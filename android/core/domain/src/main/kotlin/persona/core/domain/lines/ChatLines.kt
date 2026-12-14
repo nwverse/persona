@@ -13,6 +13,7 @@ import persona.core.contracts.canonicalMcpToolName
 import persona.core.contracts.generated.AgentPhase
 import persona.core.contracts.generated.ReasonHostUnknown
 import persona.core.contracts.stripToolResultTimestampHeaders
+import persona.core.domain.WithdrawnMessages
 import persona.core.domain.injectedOf
 import persona.core.domain.isOwnMessage
 import persona.core.domain.isPersonaTool
@@ -31,7 +32,7 @@ fun chatLines(items: List<LineItem>, options: LineOptions = LineOptions()): Chat
 /** The items [chatLines] draws, in reading order; a frozen window's up to the item it froze at. */
 internal fun lineSource(items: List<LineItem>, options: LineOptions): List<LineItem> {
     val frozen = options.frozen
-    return withoutViewFeedback(items).sortedWith(itemOrder).let { ordered ->
+    return withoutWithdrawnLines(withoutViewFeedback(items)).sortedWith(itemOrder).let { ordered ->
         if (frozen == null) ordered else ordered.takeWhile {
             positionCompare(it.seq, it.part, frozen.seq, frozen.part) <= 0
         }
@@ -58,7 +59,18 @@ internal fun chatSnapshot(
  * [chatLines]' turns alone, built by the same code: for callers that need where turns begin (the items cache keeps the
  * last two) and not the lines drawn from them, the task index or the folds.
  */
-fun chatTurns(items: List<LineItem>): List<ChatTurn> = lineBlocks(withoutViewFeedback(items).sortedWith(itemOrder)).turns()
+fun chatTurns(items: List<LineItem>): List<ChatTurn> = lineBlocks(withoutWithdrawnLines(withoutViewFeedback(items)).sortedWith(itemOrder)).turns()
+
+/**
+ * Drops messages Claude Code took back before answering (`Item.withdrawn`, #24231, #24370), including any user
+ * image items sharing the same `#` entry prefix. The items stay in the store for history/tracking, but never draw
+ * as sent bubbles or start a turn.
+ */
+internal fun withoutWithdrawnLines(items: List<LineItem>): List<LineItem> {
+    if (items.none { it.item.withdrawn }) return items
+    val hidden = WithdrawnMessages.hiddenItemIds(items.map { it.item })
+    return if (hidden.isEmpty()) items else items.filterNot { it.id in hidden }
+}
 
 private val viewFeedbackRe = Regex("""<persona-view-errors\b[^>]*>[\s\S]*?</persona-view-errors>\s*""")
 
@@ -312,6 +324,11 @@ internal fun buildBlocks(rows: List<ChatRow>): List<Block> {
                     current!!.trailing += row
                 } else if (row.isWake) {
                     wake(row)
+                } else if (row.isStandaloneCompaction || row.isCompactionCommand || item.item.modelSwitch != null) {
+                    // A standalone compaction or silent model switch closes the exchange before it so any
+                    // continuation starts its own exchange instead of swallowing the prior answer.
+                    close(row.item)
+                    blocks += Block.Row(row)
                 } else if (current == null) {
                     current = RawTurn(row.id).also { it.process += row; it.ordered += row }
                 } else if (item.task == null && isInterruptNoticeText(item.text)) {
@@ -351,6 +368,8 @@ private fun segments(ordered: List<ChatRow>): List<Segment> {
 }
 
 private val ChatRow.isCompaction get() = type == "notice" && item?.compaction != null
+private val ChatRow.isStandaloneCompaction get() = type == "notice" && item?.compaction?.isStandalone == true
+private val ChatRow.isCompactionCommand get() = type == "notice" && item?.isCompactionCommand() == true
 
 private fun ChatRow.hasItemAfter(stop: LineItem, nextOpening: LineItem?): Boolean {
     // Tool results stay attached to their call even when another turn has started.
@@ -504,7 +523,9 @@ internal class LineBuilder(val liveId: String?, val waitingId: String? = null, v
             val open = workOpen(id, options)
             val laterWork = open && last >= 0 && seg.rows.subList(last + 1, seg.rows.size).any {
                 when (it.type) {
-                    "tools" -> true
+                    "tools" -> !options.collaborationRoles || it.steps.any { step ->
+                        step !is WorkItem.Tool || !CollaborationCalls.standalone(step.call)
+                    }
                     "notice" -> !it.isCompaction
                     "thinking" -> !it.item?.text.isNullOrBlank()
                     else -> false
@@ -522,15 +543,44 @@ internal class LineBuilder(val liveId: String?, val waitingId: String? = null, v
                 seg.rows.indices.filter { it > last && seg.rows[it].isCompaction }.toSet()
             val rows = seg.rows.filterIndexed { i, _ -> i != tail && i !in after }
             val steps = workItems(rows)
-            if (!live && steps.isNotEmpty() && steps.all { it is WorkItem.Thought && it.item.compaction != null }) {
+            val roles = if (!options.collaborationRoles) emptyMap() else buildMap {
+                for (step in steps.filterIsInstance<WorkItem.Tool>()) {
+                    if (!CollaborationCalls.standalone(step.call)) continue
+                    val row = ChatLine.Collaboration(step.call, CollaborationCalls.role(step.call).orEmpty(), live, open = false)
+                    put(step.id, row.copy(open = workOpen(row.id, options)))
+                }
+            }
+            val ordinary = if (roles.isEmpty()) steps else steps.filterNot { it.id in roles }
+            val compactionsOnly = !live && ordinary.isNotEmpty() &&
+                ordinary.all { it is WorkItem.Thought && it.item.compaction != null }
+            if (compactionsOnly && roles.isEmpty()) {
                 // Only compactions: dividers across the chat, no work line to open.
                 addAll(rows.filter { it.isCompaction }.map { ChatLine.Row(it) })
-            } else if (steps.isNotEmpty() || live) {
-                add(ChatLine.Work(id, steps, live, seg.user?.start ?: (if (k == 0) wokeAt else null) ?:
-                    seg.rows.firstOrNull()?.start ?: turn.start, seg.rows.lastOrNull()?.end, open))
+            } else {
+                val work = if (ordinary.isNotEmpty() || (steps.isEmpty() && live)) {
+                    ChatLine.Work(id, ordinary, live, seg.user?.start ?: (if (k == 0) wokeAt else null) ?:
+                        seg.rows.firstOrNull()?.start ?: turn.start, seg.rows.lastOrNull()?.end, open)
+                } else null
+                if (roles.isEmpty()) {
+                    work?.let(::add)
+                } else {
+                    // Keep the role rows in order around the first ordinary step of the single work summary.
+                    var summary = work
+                    for (step in steps) {
+                        val role = roles[step.id]
+                        when {
+                            role != null -> add(role)
+                            compactionsOnly -> rows.firstOrNull { it.id == step.id }?.let { add(ChatLine.Row(it)) }
+                            else -> {
+                                summary?.let(::add)
+                                summary = null
+                            }
+                        }
+                    }
+                }
             }
             // Between the work and the answer: what the work looked at.
-            ViewedImages.of(steps).takeIf { it.isNotEmpty() }?.let { add(ChatLine.Viewed("vi-" + id.removePrefix("w-"), it)) }
+            ViewedImages.of(ordinary).takeIf { it.isNotEmpty() }?.let { add(ChatLine.Viewed("vi-" + id.removePrefix("w-"), it)) }
             // Final text and the collapsed preview share the same slot.
             seg.rows.getOrNull(tail)?.let { add(ChatLine.Row(it, contentKey = "$id/latest-text")) }
             // Then what it sent to Lark (a BotMux session), after the turn's last words (web SegmentView).
@@ -549,6 +599,7 @@ internal class LineBuilder(val liveId: String?, val waitingId: String? = null, v
                 !isLoopTick(userItem.item) &&
                 !isLocalCommandTurn(userItem.item, photos, steps) &&
                 botmux.isEmpty() &&
+                roles.isEmpty() &&
                 !hasNonTextAssistantOutput(seg.rows, steps, turn.ordered)
             ) {
                 add(ChatLine.EmptyResponse("empty-" + userItem.id, userItem))
@@ -567,7 +618,10 @@ class LineStore {
     fun merge(page: List<LineItem>) {
         val folds = page.filter { f -> f.kind == "fold" && items.none { it.id == f.id && it.fold == f.fold } }
         val retained = items.filterNot { it.isWork && folds.any { fold -> fold.covers(it) } }
-        items = (retained + page).distinctBy { it.id }.sortedWith(itemOrder)
+        val merged = LinkedHashMap<String, LineItem>(retained.size + page.size)
+        for (item in retained) merged[item.id] = item
+        for (item in page) merged[item.id] = item
+        items = merged.values.sortedWith(itemOrder)
     }
 
     fun replace(page: List<LineItem>) {
