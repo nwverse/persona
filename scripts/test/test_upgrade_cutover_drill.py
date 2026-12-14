@@ -33,6 +33,14 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             drill.parse_args(scenario + ["--to-bin", "candidate"])
 
+    def test_bridge_notes_give_both_languages_the_rehearsed_command(self):
+        notes = drill.bridge_notes("v1.2.3")
+        self.assertTrue(notes.startswith("Using a version older than v1.2.3?"))
+        self.assertIn("当前版本低于 v1.2.3", notes)  # i18n-ignore
+        self.assertTrue(notes.endswith("bridge=https://github.com/nwverse/persona/releases/download/v1.2.3 && "
+                                       + drill.INSTALL_COMMAND))
+        self.assertNotRegex(notes, r"(?i)generation|cutoff|preflight|postgres|schema|vX\.Y\.Z|<!--")
+
     def test_history_rejects_binary_substitution(self):
         args = ["--scenario", "history"]
         self.assertEqual(drill.parse_args(args).scenario, "history")

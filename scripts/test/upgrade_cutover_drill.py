@@ -236,7 +236,14 @@ def platform_name():
     return {"x86_64": "linux-amd64", "aarch64": "linux-arm64"}[platform.machine()]
 
 
-def release_manifest(root, run, role, build):
+def bridge_notes(version):
+    doc = (ROOT / "docs/operations/hub-update.md").read_text()
+    opening = doc.split("<!-- bridge-notes-start -->")[1].split("<!-- bridge-notes-end -->")[0]
+    return (opening.replace(" <!-- i18n-ignore -->", "").replace("**", "").replace("`", "")
+            .replace("vX.Y.Z", version).strip())
+
+
+def release_manifest(root, run, role, build, *, notes=""):
     directory = root / (role + "-release")
     directory.mkdir()
     archive = directory / f"personad-{platform_name()}.gz"
@@ -246,10 +253,11 @@ def release_manifest(root, run, role, build):
     manifest = directory / "latest.json"
     run("manifest-" + role, [binary, "release", "manifest", "--dir", directory, "--out", manifest,
                              "--version", build["version"], "--build", str(build["build"]),
-                             "--commit", build["commit"]], timeout=120)
+                             "--commit", build["commit"], "--notes", notes], timeout=120)
     run("verify-" + role, [binary, "release", "verify", "--dir", directory], timeout=120)
     declaration = json.loads(run("export-" + role, [binary, "hub", "preflight", "--export"], capture=True))
     published = read_json(manifest)
+    require(published.get("notes", "") == notes, "release preserved the bridge instructions")
     require(all(published.get(key) == declaration[key] for key in
                 ("protocol", "min_client_protocol", "min_app_build", "hub_preflight")), "release and candidate differ")
     (directory / "SHA256SUMS").write_text(f"{digest(archive)}  {archive.name}\n")
@@ -374,7 +382,7 @@ def prepare(root, args, scenarios):
                     extra = ["-overlay", policy_overlay]
                 build_binary(kind, build, extra=extra)
     if history:
-        bridge = release_manifest(root, run, "old", variants["old"])
+        bridge = release_manifest(root, run, "old", variants["old"], notes=bridge_notes(variants["old"]["version"]))
         check(bridge["hub_preflight"] == {"format": 1} and bridge["min_client_protocol"] == 0,
               "verified expand-only Bridge release")
     if client:
@@ -811,6 +819,9 @@ class Lab:
         response = self.api(UPDATE + "/check", {})
         latest = response.get("latest") or {}
         require(latest.get("build") == (build or self.new)["build"] and latest.get("newer"), "local release selected")
+        if self.scenario == "history" and not self.controlled:
+            notes = read_json(self.root / "old-release/latest.json")["notes"]
+            check(notes and latest.get("notes") == notes, "old Hub exposes the bilingual bridge instructions")
         findings = (response.get("upgrade") or {}).get("checks") or []
         if self.controlled:
             check([(item["category"], item["severity"]) for item in findings] == [("config", "warning")],
