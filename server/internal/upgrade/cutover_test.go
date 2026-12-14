@@ -203,7 +203,7 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 	}{
 		{name: "manager assertion after hub commit"},
 		{name: "second dump before commit permission", dumpFail: true},
-		{name: "completed backup with insufficient commit time", shortBudget: true},
+		{name: "insufficient commit time before backup", shortBudget: true},
 		{name: "candidate cannot write one target generation", badWindow: true},
 		{name: "Manager target generation missing a startup milestone", milestone: true},
 		{name: "unchanged Manager missing a startup milestone", milestone: true, hubOnly: true},
@@ -346,8 +346,8 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 				if !errors.Is(executeErr, context.DeadlineExceeded) || cutoverCtx.Err() != nil || status.Phase() != upgrade.Quiesced() {
 					t.Fatalf("short budget returned %v at phase %s, want pre-commit failure with time remaining", executeErr, status.Phase())
 				}
-				if backupBeforeCommit != nil || !slices.Contains(completedDumps, 100) {
-					t.Fatalf("short budget must stop between a completed backup and commit, progress %v", completedDumps)
+				if backupBeforeCommit != nil || len(completedDumps) != 0 {
+					t.Fatalf("short budget must stop before backup, progress %v", completedDumps)
 				}
 				restored := false
 				err := state.RollbackPrograms(id.String(), func() error { restored = true; return nil })
