@@ -16,6 +16,17 @@ import persona.core.contracts.generated.ExtensionPushPresentation
 // docs/extensions/extensions.md "UI slots" "Badges": the hub pushes a nav page's badge as an extension_ui event (plugin_ui before #1844,
 // both since); null clears it.
 class ExtensionUiContractTest {
+    @Test fun richPlacesKeepTheirFallbackAndRevocationsCarryOnlyTheGrantScope() {
+        val place = JsonCodec.decodeFromString<ExtensionUiPlace>("""{"id":"report","web_bundle":{"tier":"static","entry":"index.html"},"fallback_ui":"list"}""")
+        assertEquals("index.html", place.webBundle?.entry)
+        assertEquals("static", place.webBundle?.tier?.raw)
+        assertEquals("list", place.fallbackUi)
+        assertNull(JsonCodec.decodeFromString<ExtensionUiPlace>("{}").webBundle)
+        val revoked = """{"type":"extensions.web_bundle_grant_revoked","manager":"work","grant_id":"old"}"""
+        assertEquals(WebBundleGrantRevoked("work", "old"), ServerEvent.decode(revoked))
+        assertNull(ServerEvent.decode(revoked.replace("old", "")))
+    }
+
     @Test fun v18FieldsLocalActionsAndNavigationPreserveOptionalValues() {
         val view = JsonCodec.decodeFromString(ExtensionView.serializer(), """{"sections":[
             {"columns":2,"collapsible":true,"collapsed":false,"items":[
