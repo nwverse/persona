@@ -16,8 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// GET /api/v1/interactions/history (interaction_history.go): paged back by time with since / before / kind, and an
-// extension's token never shown a private card or one of the health space.
+// GET /api/v1/interactions/history (feed/interaction_history.go): paged back by time with since / before / kind,
+// and an extension's token never shown a private card or one of the health space.
 
 var historyDay = time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
 
