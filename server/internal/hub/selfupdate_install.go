@@ -358,7 +358,9 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		u.mu.Unlock()
 		if risk == proto.HubUpgradeRiskHardBlock {
 			err := errUpgradePreflight
-			if result.problem != "" {
+			if result.bridge != nil {
+				err = installupgrade.BridgeMessage(*result.bridge)
+			} else if result.problem != "" {
 				err = i18n.Err("hub-selfupdate." + result.problem)
 			}
 			fail(err)

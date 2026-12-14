@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,6 +28,43 @@ type candidateResponse struct {
 	Checks                []proto.HubUpgradeCheck `json:"checks"`
 	CheckedDatabaseWrites bool                    `json:"checked_database_writes,omitempty"`
 	CheckedChain          bool                    `json:"checked_chain,omitempty"`
+	BridgeVersion         string                  `json:"bridge_version,omitempty"`
+}
+
+// Set only after a stable bridge has been published and verified. Never
+// advertise a new field in the declaration decoded by legacy launchers.
+const recommendedBridgeVersion = ""
+
+var stableBridge = lazyre.New(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+
+type bridgeRequired struct{ version string }
+
+func (bridgeRequired) Error() string { return "candidate did not prove the required migration chain" }
+
+// BridgeRecommendation distinguishes an unsupported upgrade path from a
+// transient check failure. An empty recommendation calls for generic advice.
+func BridgeRecommendation(err error) *string {
+	var bridge bridgeRequired
+	if !errors.As(err, &bridge) {
+		return nil
+	}
+	return new(PublicBridgeVersion(bridge.version))
+}
+
+// PublicBridgeVersion allows only a short stable release number in status and replay.
+func PublicBridgeVersion(version string) string {
+	if len(version) <= 32 && stableBridge.MatchString(version) {
+		return version
+	}
+	return ""
+}
+
+// BridgeMessage keeps candidate diagnostics out of localized status and history.
+func BridgeMessage(version string) error {
+	if PublicBridgeVersion(version) == "" {
+		return i18n.Err("hub-selfupdate.upgrade_bridge")
+	}
+	return i18n.Err("hub-selfupdate.upgrade_bridge_version", i18n.Args{"version": version})
 }
 
 // A release declares the last predecessor. The ledger reports the live
@@ -55,7 +94,10 @@ func RunHubPreflight(ctx context.Context, binary string, policy HubPolicy, snaps
 	}
 	out, err := runCandidatePreflight(ctx, binary, request, args...)
 	var exit *exec.ExitError
-	if errors.As(err, &exit) && !request.RequireChain {
+	if errors.As(err, &exit) && exit.ExitCode() == 2 && len(args) != 0 {
+		if request.RequireChain {
+			return nil, bridgeRequired{recommendedBridgeVersion}
+		}
 		// The legacy command accepts only generations and rejects unknown JSON fields.
 		request.Snapshot.DatabaseLedgers = nil
 		out, err = runCandidatePreflight(ctx, binary, request)
@@ -70,11 +112,14 @@ func RunHubPreflight(ctx context.Context, binary string, policy HubPolicy, snaps
 	if err := decodePreflight(out, &response); err != nil || response.Format != preflightFormat || response.Checks == nil {
 		return nil, errors.New("candidate Hub preflight returned an invalid response")
 	}
+	if response.BridgeVersion != "" || request.RequireChain && !response.CheckedChain {
+		return nil, bridgeRequired{response.BridgeVersion}
+	}
 	if snapshot.data.DatabaseGenerations != nil && !response.CheckedDatabaseWrites {
 		return nil, errors.New("candidate Hub preflight did not check database writes")
 	}
-	if response.CheckedChain != request.RequireChain {
-		return nil, errors.New("candidate Hub preflight did not confirm the requested migration chain")
+	if !request.RequireChain && response.CheckedChain {
+		return nil, errors.New("candidate Hub preflight returned an unsolicited chain response")
 	}
 	for _, check := range response.Checks {
 		if !check.Category.Valid() || !check.Severity.Valid() || !check.Code.Valid() || !check.NextStep.Valid() {
@@ -219,7 +264,12 @@ func serveHubPreflight(in io.Reader, out io.Writer, binaryBuild int64, source []
 	if checks == nil {
 		checks = []proto.HubUpgradeCheck{}
 	}
-	return json.NewEncoder(out).Encode(candidateResponse{
-		Format: preflightFormat, Checks: checks, CheckedDatabaseWrites: generations != nil, CheckedChain: request.RequireChain && len(writes) == 0,
-	})
+	response := candidateResponse{Format: preflightFormat, Checks: checks, CheckedDatabaseWrites: generations != nil}
+	if request.RequireChain {
+		response.CheckedChain = len(writes) == 0
+		if !response.CheckedChain {
+			response.BridgeVersion = recommendedBridgeVersion
+		}
+	}
+	return json.NewEncoder(out).Encode(response)
 }

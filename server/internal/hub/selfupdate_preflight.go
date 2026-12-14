@@ -49,6 +49,7 @@ type preflightResult struct {
 	clients []proto.HubUpgradeClient
 	impact  map[clientImpact]struct{}
 	problem string
+	bridge  *string
 	plan    installupgrade.CutoverPlan
 }
 
@@ -94,7 +95,7 @@ func (u *updater) setPreflightLocked(r *update.Published, result preflightResult
 	} else {
 		r = nil
 	}
-	u.upgradeFor, u.upgradeProblem = r, result.problem
+	u.upgradeFor, u.upgradeProblem, u.upgradeBridge = r, result.problem, result.bridge
 	u.setUpgradeStatusLocked(id, result.checks, nil)
 	if u.upgradeStatus.Risk == proto.HubUpgradeRiskClientCompatWarning &&
 		(!same || u.clientConfirmation == nil || !maps.Equal(u.clientConfirmation.impact, result.impact)) {
@@ -246,6 +247,10 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 	}
 	if candidateCommand {
 		result.checks, err = installupgrade.RunHubPreflight(ctx, bin, policy, snapshot)
+		if bridge := installupgrade.BridgeRecommendation(err); bridge != nil {
+			result.bridge, result.checks = bridge, []proto.HubUpgradeCheck{topologyFinding("upgrade_controlled_runner")}
+			return result
+		}
 	} else {
 		// A release may raise a client floor without opting in to the command.
 		result.checks = policy.Evaluate(snapshot)
