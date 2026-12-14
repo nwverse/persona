@@ -40,7 +40,8 @@ func (p HistoryPlan) ChatCount() int         { return len(p.record.Chats) }
 
 func (p HistoryPlan) ApprovedAt() *time.Time {
 	if at := p.record.ApprovedAt; at != nil {
-		return new(*at)
+		approved := *at
+		return &approved
 	}
 	return nil
 }
