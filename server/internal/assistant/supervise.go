@@ -242,10 +242,11 @@ type TaskReview struct {
 }
 
 // OwnerWait is a judgment that a supervised task's stretch of work (begun at Work) stopped on a decision its agent
-// OwnerWait is a judgment that a supervised task's stretch of work (begun at Work) stopped on a decision its agent
 // says is the owner's: when it was judged and the judge's reason. It goes to the supervisor, never straight to the
-// owner (noteOwnerWait). PushPending and NotifiedAt are earlier versions' own push records, read and kept;
-// CardlessToldAt records this wait's own card-less hand-back. InteractionID binds an ask_user card that ends it.
+// owner (noteOwnerWait). PushPending and NotifiedAt are what earlier versions recorded of their own push to the owner;
+// they are read and kept, never set. CardlessToldAt records this wait's own card-less hand-back independently of the
+// pending_review round marker on Supervision. InteractionID names the exact pending ask_user card this wait is bound
+// to; the answer to that card ends the wait.
 type OwnerWait struct {
 	Work           time.Time  `json:"work"`
 	At             time.Time  `json:"at"`
@@ -425,22 +426,18 @@ func (t *Todo) resetReopenedUserCheck(resetAt time.Time) {
 	}
 }
 
-// activeTimeSince is the inactive duration with owner-wait intervals discounted. The classification lives in the
-// ownerwait component; this closure projects the root TaskReview ledger onto its primitive interval rule.
+// activeTimeSince discounts owner-wait intervals; the rule is ownerwait.Interval over the root ledger.
 func (v *Supervision) activeTimeSince(since, now time.Time) time.Duration {
 	return ownerwait.ActiveSince(since, now, len(v.Reviews), func(i int) (time.Time, time.Time) {
 		r := v.Reviews[i]
-		var nextAt time.Time
-		hasNext := i+1 < len(v.Reviews)
+		next, hasNext := time.Time{}, i+1 < len(v.Reviews)
 		if hasNext {
-			nextAt = v.Reviews[i+1].At
+			next = v.Reviews[i+1].At
 		}
-		return ownerwait.Interval(r.Verdict, r.UserCheck, r.At, r.ParkEndedAt, nextAt, hasNext, v.State, v.UpdatedAt, now)
+		return ownerwait.Interval(r.Verdict, r.UserCheck, r.At, r.ParkEndedAt, next, hasNext, v.State, v.UpdatedAt, now)
 	})
 }
 
-// registerAskUserOwnerWait records a validated task-bound ask_user card as the owner wait; stronger states/existing
-// waits win. The pure decision is ownerwait.BuildRegisteredWait.
 func (s *Service) registerAskUserOwnerWait(ctx context.Context, id, ixID, reason string) {
 	if id == "" || ixID == "" {
 		return
@@ -458,7 +455,6 @@ func (s *Service) registerAskUserOwnerWait(ctx context.Context, id, ixID, reason
 	}
 }
 
-// clearAskUserOwnerWait ends the wait only when the answered card is the exact bound one.
 func (s *Service) clearAskUserOwnerWait(ctx context.Context, ix proto.Interaction, r proto.Resolution) bool {
 	id := string(ix.TodoID)
 	if id == "" {
@@ -482,7 +478,6 @@ func (s *Service) clearAskUserOwnerWait(ctx context.Context, ix proto.Interactio
 	return cleared
 }
 
-// bindExplicitAskTodo validates the model-supplied todo_id for the reviewer/supervisor or an active task agent.
 func (s *Service) bindExplicitAskTodo(ctx context.Context, machine, session, explicit string) (string, bool) {
 	id := strings.TrimSpace(explicit)
 	if id == "" || s.ensureTodosLoaded(ctx) != nil {

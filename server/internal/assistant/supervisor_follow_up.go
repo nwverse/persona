@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,9 +25,8 @@ func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []
 		if c.Status != proto.StatusIdle && c.Status != proto.StatusDone && c.Status != proto.StatusBlocked && c.Status != proto.StatusInterrupted {
 			continue
 		}
-		// A live owner card (ask_user/approval) is the wait itself: the needs-you branch owns it, and the 15-minute
-		// follow-up must not re-nag the supervisor while the card is still pending.
-		if c.State == proto.StateNeedsYou || c.PendingInteractions > 0 {
+		// A live owner card is the wait itself: the needs-you branch owns it, so the follow-up must not re-nag.
+		if ownerwait.LiveCardAwaits(c) {
 			continue
 		}
 		assigned := taskRepositoryAgentLinkedAt(t, c.MachineID, c.SessionID)
