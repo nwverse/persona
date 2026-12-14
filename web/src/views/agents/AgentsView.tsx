@@ -490,7 +490,7 @@ function AttachmentBlock({ name, image, url }: { name: string; image: boolean; u
         />
       </a>
     );
-  const chipClass = "inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-control bg-inset px-2.5 py-1 text-[12px] text-ink-2 shadow-hairline";
+  const chipClass = "inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-control bg-inset px-2.5 py-1 text-label text-ink-2 shadow-hairline";
   const chip = (
     <>
       <Icon name={image ? "image" : "file"} size={12} />
