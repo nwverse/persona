@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/githubport"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -61,6 +62,12 @@ func (h *Manager) githubConnector() githubwire.Connector {
 func (h *Manager) ownGitHub() githubwire.Connector {
 	if c := h.githubConnector(); c != nil {
 		return c
+	}
+	if h.standardGitHub() && h.githubExtension() != nil {
+		if factory := githubport.Factory(h.modules()); factory != nil {
+			// Settings can still probe a computer. This adapter is never registered or started.
+			return h.newGitHubConnector(context.Background(), factory)
+		}
 	}
 	if v, ok := h.migrated.Load("github"); ok {
 		c, _ := v.(githubwire.Connector)
@@ -130,6 +137,9 @@ func (h *Manager) applyGitHubExtensionSource(ctx context.Context, c *proc.Conn, 
 // the inbox settings the hub's own had (hub.json's github.inbox) when the user never changed them.
 func (h *Manager) githubExtensionTaken(ctx context.Context, c *proc.Conn, cs connectorSettings) {
 	a, _ := h.githubChoice(ctx)
+	if a.Source == "" {
+		return
+	}
 	if _, err := h.applyGitHubExtensionSource(ctx, c, a); err != nil {
 		h.logf("github: the extension's sign-in source: %v", err)
 	}
@@ -300,7 +310,7 @@ const githubMigratedKey = "github.migrated_to_extension"
 // githubInstall names one install of an extension: its id and when it was installed, in Unix seconds as the database
 // keeps it. A built-in extension cannot be uninstalled: its id is enough.
 func githubInstall(p *extension.Extension) string {
-	if p.Record.Source == extension.SourceBuiltin || p.Record.InstalledAt.IsZero() {
+	if p.Record.Source == extension.SourceBuiltin || p.Record.VerifiedBuiltinPredecessor() || p.Record.InstalledAt.IsZero() {
 		return p.Record.ID
 	}
 	return fmt.Sprintf("%s@%d", p.Record.ID, p.Record.InstalledAt.Unix())
