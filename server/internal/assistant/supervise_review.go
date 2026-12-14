@@ -1503,6 +1503,12 @@ func (s *Service) reworkOwner(ctx context.Context, id, reason string) error {
 	return err
 }
 
+// reworkEscalationRoutes registers the manager-scoped JSON settings document; the handlers live in the component.
+func (s *Service) reworkEscalationRoutes() {
+	s.handle("GET "+reworkescalation.Route, reworkescalation.GetHandler(s.store()))
+	s.handle("PUT "+reworkescalation.Route, reworkescalation.PutHandler(s.store()))
+}
+
 // withdrawNeedsUserError refuses task_review withdraw_needs_user on task t from conversation self unless self
 // supervises t (its ledger names it, or it is the main conversation) and t still waits for the user (needs_user).
 func withdrawNeedsUserError(t Todo, self string, isMain bool) error {

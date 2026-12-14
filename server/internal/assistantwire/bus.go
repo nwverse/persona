@@ -507,6 +507,8 @@ var Routes = []string{
 	"POST /api/v1/assistant/directions/{id}/progress",
 	"GET /api/v1/assistant/dispatch-policy",
 	"PUT /api/v1/assistant/dispatch-policy",
+	"GET /api/v1/assistant/rework-escalation",
+	"PUT /api/v1/assistant/rework-escalation",
 	"GET /api/v1/assistant/dispatch-guard",
 	"PUT /api/v1/assistant/dispatch-guard",
 	"GET /api/v1/assistant/worker-presets",
