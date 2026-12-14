@@ -110,7 +110,8 @@ function crossing(table: HTMLTableElement, on: boolean) {
   act(() => io!.report([{ isIntersecting: on, target: table } as unknown as IntersectionObserverEntry], io as unknown as IntersectionObserver));
 }
 
-const bars = () => [...document.querySelectorAll<HTMLElement>("[data-table-scrollbar]")];
+/** The bars showing (between showings a chat's bar stays in it, hidden). */
+const bars = () => [...document.querySelectorAll<HTMLElement>("[data-table-scrollbar]")].filter((b) => !(b.parentElement as HTMLElement).hidden);
 
 describe("pinned table scrollbar", () => {
   it("adds nothing for a table that fits its column", () => {
@@ -163,7 +164,7 @@ describe("pinned table scrollbar", () => {
 
     crossing(table, false);
     expect(bars()).toHaveLength(0);
-    expect(chat.querySelector(".sticky")).toBeNull();
+    expect((bar.parentElement as HTMLElement).hidden).toBe(true);
   });
 
   it("shows nothing for a crossing shorter than the delay (a streaming table before the chat follows it)", () => {
@@ -233,6 +234,42 @@ describe("pinned table scrollbar", () => {
     crossing(first, true);
     act(() => vi.advanceTimersByTime(PIN_DELAY));
     expect(bars().map((b) => b.style.width)).toEqual(["600px"]);
+  });
+
+  it("puts its line in the chat once, as a table is first found wide, then only shows and hides it", () => {
+    // A child added to or taken from the chat's scroll box changes its last child, and the browser restyles every message
+    // under it: in a long chat a frame or more, each time the bar came or went mid-scroll (#30164).
+    const [first, second] = render(`${wideTable}\n\nbetween\n\n${wideTable}`);
+    size(first, 1200, 600);
+    size(second, 900, 500);
+    laidOut(first);
+    laidOut(second);
+    const lines = [...chat.children].filter((el) => el.querySelector("[data-table-scrollbar]"));
+    expect(lines).toHaveLength(1);
+    expect((lines[0] as HTMLElement).hidden).toBe(true);
+    const moves = new MutationObserver(() => {});
+    moves.observe(chat, { childList: true });
+
+    crossing(first, true);
+    act(() => vi.advanceTimersByTime(PIN_DELAY));
+    crossing(first, false);
+    crossing(second, true);
+    act(() => vi.advanceTimersByTime(PIN_DELAY));
+    // the first takes the bar over again: the second, leaving the edge after that, does not hide it
+    crossing(first, true);
+    act(() => vi.advanceTimersByTime(PIN_DELAY));
+    crossing(second, false);
+    const [bar] = bars();
+    expect(bar.style.width).toBe("600px");
+    // and the bar drives the first table only
+    bar.scrollLeft = 200;
+    bar.dispatchEvent(new Event("scroll"));
+    expect(first.scrollLeft).toBe(200);
+    expect(second.scrollLeft).toBe(0);
+    crossing(first, false);
+    expect(bars()).toHaveLength(0);
+    expect(moves.takeRecords()).toEqual([]);
+    moves.disconnect();
   });
 
   it("removes the bar when the table stops overflowing or goes away", () => {

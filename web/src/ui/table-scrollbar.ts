@@ -15,10 +15,14 @@
 // The bar is the browser's own scrollbar (drawn to show without a scroll first: table-scrollbar.css, which loads with
 // this file so the first screen does not carry it) on an empty box as wide as the table that scrolls as far, so a
 // drag, a click on the track and a sideways wheel work as on the table. It is for a mouse or a trackpad (a fine
-// pointer); a touch screen swipes the table itself. It is a pointer aid: hidden from screen readers, out of the tab order and never taking the focus (the composer keeps it); the table keeps
-// its keyboard scrolling. It sits in the chat's scroll box after the messages, on a sticky line of no height: a wheel or
-// a swipe over it still scrolls the chat, the floating pills stay over it, and a copy, a share image or an export of a
-// message never contains it.
+// pointer); a touch screen swipes the table itself. It is a pointer aid: hidden from screen readers, out of the tab
+// order and never taking the focus (the composer keeps it); the table keeps its keyboard scrolling. It sits in the
+// chat's scroll box after the messages, on a sticky line of no height: a wheel or a swipe over it still scrolls the
+// chat, the floating pills stay over it, and a copy, a share image or an export of a message never contains it.
+//
+// That line goes into the chat once, when a table there is first found wide, and is then only shown and hidden: a
+// child added to or taken from the chat's box changes its last child, and the browser restyles every message under it,
+// a frame or more in a long chat, which the bar coming or going mid-scroll cost each time.
 
 import "./table-scrollbar.css";
 
@@ -27,8 +31,39 @@ const SCROLL_BOXES = "[data-chat-scroll],[data-fold-scroll],[data-scroll-box]";
 /** How long a table crosses the chat's bottom edge before its bar shows, in ms. */
 export const PIN_DELAY = 120;
 
-/** The bar showing in each chat, by the function that removes it. */
-const shown = new WeakMap<Element, () => void>();
+/** A chat's bar, on its line, and the function that hides it for the table it shows for. */
+interface Rail {
+  line: HTMLDivElement;
+  bar: HTMLDivElement;
+  run: HTMLDivElement;
+  hide?: () => void;
+}
+
+const rails = new WeakMap<Element, Rail>();
+
+/** The chat's bar, put in after the messages the first time, hidden. */
+function rail(chat: Element): Rail {
+  const had = rails.get(chat);
+  if (had?.line.isConnected) return had;
+  const line = document.createElement("div");
+  line.className = "sticky bottom-0 h-0";
+  line.hidden = true;
+  const bar = document.createElement("div");
+  bar.dataset.tableScrollbar = "";
+  bar.className = "absolute bottom-0 h-3 overflow-x-auto";
+  bar.setAttribute("aria-hidden", "true");
+  bar.tabIndex = -1;
+  // a press keeps the focus where it is (the composer), as a press on the table's own scrollbar does
+  bar.addEventListener("mousedown", (e) => e.preventDefault());
+  const run = document.createElement("div");
+  run.className = "h-px";
+  bar.append(run);
+  line.append(bar);
+  chat.append(line);
+  const made = { line, bar, run };
+  rails.set(chat, made);
+  return made;
+}
 
 export interface TableScrollbarPin {
   /** The table's ResizeObserver report: whether it overflows now. A shown bar is placed again. */
@@ -53,57 +88,49 @@ export function pinTableScrollbar(table: HTMLTableElement): TableScrollbarPin | 
   if (!globalThis.matchMedia?.("(pointer: fine)").matches) return undefined;
   let watch: IntersectionObserver | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let line: HTMLDivElement | undefined;
-  let bar: HTMLDivElement | undefined;
+  /** The chat's bar while it shows for this table. */
+  let held: Rail | undefined;
   let resize: ResizeObserver | undefined;
 
   const follow = () => {
-    if (bar && Math.abs(bar.scrollLeft - table.scrollLeft) >= 1) bar.scrollLeft = table.scrollLeft;
+    if (held && Math.abs(held.bar.scrollLeft - table.scrollLeft) >= 1) held.bar.scrollLeft = table.scrollLeft;
   };
   const drive = () => {
-    if (bar && Math.abs(table.scrollLeft - bar.scrollLeft) >= 1) table.scrollLeft = bar.scrollLeft;
+    if (held && Math.abs(table.scrollLeft - held.bar.scrollLeft) >= 1) table.scrollLeft = held.bar.scrollLeft;
   };
   // Under the table's columns: from its left edge, as wide as its scrollport, scrolling as far as it does.
   const place = () => {
-    if (!line || !bar) return;
-    const left = table.getBoundingClientRect().left + table.clientLeft - line.getBoundingClientRect().left;
-    bar.style.left = `${left}px`;
-    bar.style.width = `${table.clientWidth}px`;
-    (bar.firstChild as HTMLElement).style.width = `${table.scrollWidth}px`;
+    if (!held) return;
+    const left = table.getBoundingClientRect().left + table.clientLeft - held.line.getBoundingClientRect().left;
+    held.bar.style.left = `${left}px`;
+    held.bar.style.width = `${table.clientWidth}px`;
+    held.run.style.width = `${table.scrollWidth}px`;
     follow();
   };
   const hide = () => {
     clearTimeout(timer);
-    if (!line) return;
+    if (!held) return;
     table.removeEventListener("scroll", follow);
+    held.bar.removeEventListener("scroll", drive);
     resize?.disconnect();
-    line.remove();
-    line = bar = resize = undefined;
-    if (shown.get(chat) === hide) shown.delete(chat);
+    if (held.hide === hide) {
+      held.line.hidden = true;
+      held.hide = undefined;
+    }
+    held = resize = undefined;
   };
   const show = () => {
-    if (line) return;
-    shown.get(chat)?.();
-    shown.set(chat, hide);
-    line = document.createElement("div");
-    line.className = "sticky bottom-0 h-0";
-    bar = document.createElement("div");
-    bar.dataset.tableScrollbar = "";
-    bar.className = "absolute bottom-0 h-3 overflow-x-auto";
-    bar.setAttribute("aria-hidden", "true");
-    bar.tabIndex = -1;
-    const run = document.createElement("div");
-    run.className = "h-px";
-    bar.append(run);
+    if (held) return;
+    const r = rail(chat);
+    r.hide?.();
+    r.hide = hide;
+    held = r;
     // the band under the thumb hides the cut-off row under it, in the color the chat sits on (a page, a panel, a dialog)
-    bar.style.backgroundColor = backdrop(chat);
-    line.append(bar);
-    chat.append(line);
+    r.bar.style.backgroundColor = backdrop(chat);
+    r.line.hidden = false;
     place();
     table.addEventListener("scroll", follow, { passive: true });
-    bar.addEventListener("scroll", drive, { passive: true });
-    // a press keeps the focus where it is (the composer), as a press on the table's own scrollbar does
-    bar.addEventListener("mousedown", (e) => e.preventDefault());
+    r.bar.addEventListener("scroll", drive, { passive: true });
     // the column is centered in the chat: a wider or narrower chat moves the table without resizing it
     if (typeof ResizeObserver !== "undefined") {
       resize = new ResizeObserver(place);
@@ -113,7 +140,7 @@ export function pinTableScrollbar(table: HTMLTableElement): TableScrollbarPin | 
   const cross: IntersectionObserverCallback = (entries) => {
     clearTimeout(timer);
     if (!entries[entries.length - 1]?.isIntersecting) hide();
-    else if (!line) timer = setTimeout(show, PIN_DELAY);
+    else if (!held) timer = setTimeout(show, PIN_DELAY);
   };
   const stop = () => {
     watch?.disconnect();
@@ -124,6 +151,7 @@ export function pinTableScrollbar(table: HTMLTableElement): TableScrollbarPin | 
     update(wide) {
       if (!wide) return stop();
       if (!watch) {
+        rail(chat);
         watch = new IntersectionObserver(cross, { root: chat, rootMargin: "-100% 0px 0px 0px" });
         watch.observe(table);
       }
