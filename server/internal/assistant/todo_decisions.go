@@ -295,15 +295,28 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 	if err := s.ledgerCardDecisions(ctx, ix, r, status); err != nil {
 		s.logf("entries: card answer could not be recorded: %v", err)
 	}
-	st := s.todoDB()
-	if st == nil {
-		return
+	s.recordCardTodoDecisions(ctx, ix, r)
+}
+
+// recordCardTodoDecisions writes the todo decision rows for an answered question card and ends its task-bound owner
+// wait. It is separate from the entries ledger so the Action path (which records the ledger strictly itself) does not
+// write the behavior entry twice.
+func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interaction, r proto.Resolution) {
+	// End the bound owner wait and wake the supervisor first: this must not depend on the decision-row eligibility
+	// (which also excludes assistant-answered or legacy resolutions) or on a configured decision store.
+	if todoID := string(ix.TodoID); todoID != "" && s.clearAskUserOwnerWait(ctx, ix, r) {
+		s.signal(superviseSignal{Todo: todoID, Kind: sigOwnerWords, Key: "ask-answer@" + ix.ID,
+			Detail: "The owner answered the task's ask_user card."})
 	}
-	todo, ok := askround.DecisionTodo(ix, r, status)
+	todo, ok := askround.DecisionTodo(ix, r, "resolved")
 	if !ok {
 		return
 	}
 	todoID := string(todo)
+	st := s.todoDB()
+	if st == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -320,9 +333,24 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 		}
 		// A microsecond apart, so they list in the card's order (the list orders by time, then by the random id).
 		at := at.Add(time.Duration(i) * time.Microsecond)
-		ok, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
+		row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
 			Question: q, Choice: c, Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID,
-			SourceMessage: ix.ID, CreatedAt: at})
+			SourceMessage: ix.ID, CreatedAt: at}
+		// An owner-selected option explicitly marked grants_execute records the grant and the same decision-round
+		// provenance the task_review needs_user path writes. Plain options keep the interaction id and never grant.
+		// The round stamp derives from card creation so the Action and InteractionResolved answer paths write the same
+		// source message and the unique index keeps one row. The strict cross-machine gate independently requires the
+		// row's machine/session to match the read-only predecessor agent (validContinuationDecision); a supervisor-issued
+		// card therefore still passes the same-machine time-based OwnerReadonlyApproval gate but not the strict one.
+		if _, ok := selectedGrantOption(ix, a.Question, a.Answer); ok {
+			roundAt := ix.CreatedAt.UTC()
+			if roundAt.IsZero() {
+				roundAt = at
+			}
+			row.GrantsExecute = true
+			row.SourceMessage = askDecisionPrefix + roundAt.Truncate(time.Microsecond).Format(time.RFC3339Nano)
+		}
+		ok, err := s.insertDecision(insertCtx, st, row)
 		if err != nil {
 			s.logf("decisions: todo %s, card %s: %v", todoID, ix.ID, err)
 			return
@@ -334,6 +362,26 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 	if wrote {
 		s.decisionsChanged(ctx, todoID, last)
 	}
+}
+
+// selectedGrantOption reports whether the owner's answer selected an option explicitly marked grants_execute. Free
+// text or a label that does not exactly match a grant option never grants, even if the text mentions execution.
+func selectedGrantOption(ix proto.Interaction, question, answer string) (proto.QuestionOption, bool) {
+	answer = strings.TrimSpace(answer)
+	if answer == "" {
+		return proto.QuestionOption{}, false
+	}
+	for _, q := range ix.Questions {
+		if q.Question != question {
+			continue
+		}
+		for _, o := range q.Options {
+			if o.GrantsExecute && strings.TrimSpace(o.Label) == answer {
+				return o, true
+			}
+		}
+	}
+	return proto.QuestionOption{}, false
 }
 
 // agentDecisionTool runs todo_decisions / todo_decision_add / todo_visual for agent machine/session (#5279, #23675).

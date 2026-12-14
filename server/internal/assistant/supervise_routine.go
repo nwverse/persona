@@ -49,7 +49,7 @@ func routineSupervisionSuppressed(t Todo, g superviseSignal, now time.Time) bool
 		return true
 	}
 	switch triageReviewState(t) {
-	case reviewUserCheck, reviewParked, reviewNeedsUser:
+	case reviewUserCheck, reviewPending, reviewParked, reviewNeedsUser:
 		return true
 	}
 	return t.Supervision != nil && t.Supervision.Waits != nil || recentOwnerInput(t, now)

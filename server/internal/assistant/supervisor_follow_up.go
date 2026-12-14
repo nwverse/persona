@@ -24,6 +24,11 @@ func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []
 		if c.Status != proto.StatusIdle && c.Status != proto.StatusDone && c.Status != proto.StatusBlocked && c.Status != proto.StatusInterrupted {
 			continue
 		}
+		// A live owner card (ask_user/approval) is the wait itself: the needs-you branch owns it, and the 15-minute
+		// follow-up must not re-nag the supervisor while the card is still pending.
+		if c.State == proto.StateNeedsYou || c.PendingInteractions > 0 {
+			continue
+		}
 		assigned := taskRepositoryAgentLinkedAt(t, c.MachineID, c.SessionID)
 		if w := v.ownerSessionWork(c.MachineID, c.SessionID); w != nil && w.AssignedAt.After(assigned) {
 			assigned = w.AssignedAt
@@ -46,8 +51,7 @@ func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []
 		// An explicit request for a decision need not literally say "wait" or set a native question flag.
 		decisionRequest := containsAny(text, []string{"请主管", "请主对话", "请上司", "please decide", "please approve", "please confirm"}) && containsAny(text, []string{"决定", "确认", "拍板", "批准", "decide", "approve", "confirm"})                                                                                                                                                                                                                                                                                                            // i18n-ignore: literal worker output, not UI copy.
 		waiting := c.AwaitsReply || (reportedWaitIntent(text) || decisionRequest) && (strings.Contains(text, "supervisor") || strings.Contains(text, "主管") || strings.Contains(text, "主对话") || strings.Contains(text, "上司") || strings.Contains(text, "your decision") || strings.Contains(text, "your reply") || strings.Contains(text, "your approval")) || strings.Contains(text, "等主管") || strings.Contains(text, "等你回复") || strings.Contains(text, "等您回复") || strings.Contains(text, "等你确认") || strings.Contains(text, "等你拍板") // i18n-ignore: literal worker output, not UI copy.
-		freshCheckWork := v.state(t) == reviewUserCheck || v.state(t) == reviewPending
-		if !waiting && !freshCheckWork {
+		if !waiting {
 			continue
 		}
 		since := assigned

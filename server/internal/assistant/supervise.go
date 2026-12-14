@@ -251,6 +251,10 @@ type OwnerWait struct {
 	PushPending    bool       `json:"push_pending,omitempty"`
 	NotifiedAt     *time.Time `json:"notified_at,omitempty"`
 	CardlessToldAt *time.Time `json:"cardless_told_at,omitempty"`
+	// InteractionID names the exact pending ask_user card this wait is bound to. It is empty for judge-owned waits
+	// without a card. The answer to that card ends the wait and wakes the asking conversation through the existing
+	// resolution channel.
+	InteractionID string `json:"interaction_id,omitempty"`
 }
 
 type ReviewCheck = assistantwire.ReviewCheck
@@ -422,20 +426,45 @@ func (t *Todo) resetReopenedUserCheck(resetAt time.Time) {
 	}
 }
 
+// reviewCountsAsOwnerWait reports whether a review interval is a wait on the owner rather than work the Agent owes:
+// a parked wait (external event/date/owner card), an explicit needs_user decision, or an accepted review handed to
+// the owner for personal verification (user_check). The stall clock must not count these intervals as Agent inactivity;
+// otherwise a task reopened by a late report keeps counting the whole owner wait (the observed 369→591 minutes).
+func reviewCountsAsOwnerWait(r TaskReview) bool {
+	if r.Verdict == reviewParked || r.Verdict == reviewNeedsUser {
+		return true
+	}
+	return r.Verdict == reviewAccepted && r.UserCheck
+}
+
 func (v *Supervision) activeTimeSince(since, now time.Time) time.Duration {
-	return taskapp.ActiveTimeOutsideParks(since, now, len(v.Reviews), func(i int) (time.Time, time.Time) {
+	n := len(v.Reviews)
+	return taskapp.ActiveTimeOutsideParks(since, now, n, func(i int) (time.Time, time.Time) {
 		r := v.Reviews[i]
-		if r.Verdict != reviewParked {
+		if !reviewCountsAsOwnerWait(r) {
 			return time.Time{}, time.Time{}
 		}
-		end := r.ParkEndedAt
-		if end.IsZero() {
-			end = v.UpdatedAt
-			if i+1 < len(v.Reviews) {
-				end = v.Reviews[i+1].At
+		if r.Verdict == reviewParked {
+			end := r.ParkEndedAt
+			if end.IsZero() {
+				end = v.UpdatedAt
+				if i+1 < n {
+					end = v.Reviews[i+1].At
+				}
 			}
+			return r.At, end
 		}
-		return r.At, end
+		// A needs_user decision or a user_check verification is still the current owner wait: discount it up to now.
+		// Once a later review exists it ended at that review; if the state was reopened without new work, the reopen
+		// write (UpdatedAt) bounds the discount so the post-reopen stretch is still measured.
+		if i+1 < n {
+			return r.At, v.Reviews[i+1].At
+		}
+		if (r.Verdict == reviewNeedsUser && v.State == reviewNeedsUser) ||
+			(r.Verdict == reviewAccepted && r.UserCheck && v.State == reviewUserCheck) {
+			return r.At, now
+		}
+		return r.At, v.UpdatedAt
 	})
 }
 

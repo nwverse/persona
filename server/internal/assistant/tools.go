@@ -54,6 +54,7 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/toolschema"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Tools only the assistant (the "Chat" tab's headless Claude) gets: asking on the phone (headless claude has no
@@ -1954,6 +1955,12 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		ToolName: "ask_user", ToolInput: args, ContextView: a.ContextView, DecisionClass: askUserDecisionClass(a.WhyOwner, a.OwnerAction),
 		CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
 	}
+	// An explicit, validated todo_id binds the card to that task even when the calling session is not its active agent.
+	// The normal bindInteractionTodo active-session binding still runs later for fleet cards, but an explicit owner
+	// review link must win so the answer is recorded on the named task and can carry an execute grant.
+	if todoID, ok := s.bindExplicitAskTodo(ctx, machine, sessionID, a.TodoID); ok {
+		ix.TodoID = wireids.TodoID(todoID)
+	}
 	if len(a.Questions) > 0 {
 		a.Questions[0].Body = decisionbrief.WithAskUserContext(s.lang(ctx), a.Questions[0].Body, args)
 	}
@@ -1969,6 +1976,12 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}
 	keepAskDecision(&ix, da, deadline)
 	markRecommended(s.lang(ctx), s.location(ctx), ix.Questions, deadline)
+	// A validated explicit task link on an owner-facing card makes it the task's owner wait: record it so the
+	// stall/idle clocks do not re-nag while the card is pending and the answer hook ends the wait. Internal execution
+	// questions are the supervisor's own decisions, not an owner wait.
+	if ix.TodoID != "" && a.DecisionScope != "internal" && len(a.Questions) > 0 {
+		s.registerAskUserOwnerWait(ctx, string(ix.TodoID), ix.ID, a.Questions[0].Question)
+	}
 	if questionOwnerSource(ix) != "" {
 		if err := s.promoteSupervision(sessionID); err != nil {
 			return "", err
@@ -2191,6 +2204,10 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	if err := s.ledgerCardDecisions(ctx, q.ix, r, "resolved"); err != nil {
 		return ActionResult{}, err
 	}
+	// Manager-owned ask_user cards answered through Action (the phone bridge and direct action calls) also record the
+	// task decision and clear/wake the task's owner wait; the entries ledger above is recorded strictly here, so only
+	// the todo-decision half runs. The fleet resolve path calls cardDecisions from InteractionResolved.
+	s.recordCardTodoDecisions(ctx, q.ix, r)
 	if !r.Cancel {
 		s.ownerHeard(q.ix.SessionID) // the owner's answer is their word in that conversation (ownerHeard)
 	}
@@ -3042,6 +3059,22 @@ func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da as
 	}
 	if a.DecisionScope == "internal" && (a.WhyOwner != "" || a.OwnerAction != "") {
 		return a, da, deadline, errors.New("an owner reason or personal action cannot be labelled internal")
+	}
+	// grants_execute only unlocks a read-only task's writable continuation. It must never launder a dedicated
+	// owner gate for money, outward writes, irreversible actions or identity/personal actions: those keep their
+	// own Start/approval path even when an option is labelled as granting execution.
+	for qi := range a.Questions {
+		for _, o := range a.Questions[qi].Options {
+			if !o.GrantsExecute {
+				continue
+			}
+			if a.OwnerAction != "" || a.WhyOwner == whyVisible || a.WhyOwner == whyIrreversible {
+				return a, da, deadline, errors.New("grants_execute cannot be combined with spending, a personal/unlock action, an outward write or an irreversible decision; use the owner Start/approval flow for those")
+			}
+			if a.DecisionScope == "internal" {
+				return a, da, deadline, errors.New("grants_execute on an option requires an owner-facing question, not decision_scope=internal")
+			}
+		}
 	}
 	if !deadline.At.IsZero() && deadline.Reversible && (a.OwnerAction != "" || a.WhyOwner == whyVisible || a.WhyOwner == whyIrreversible) {
 		return a, da, deadline, errors.New("personal actions, outward writes, spending and irreversible decisions cannot take a default")
