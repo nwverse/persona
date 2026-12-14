@@ -42,6 +42,7 @@ var PageIDPattern = lazyre.New(`^pg_[0-9a-f]{16}$`)
 // PageStore is the store's part the pages need (internal/db assistant_pages.go, assistant_page_actions.go).
 type PageStore interface {
 	AssistantPage(context.Context, string) (*db.AssistantPageRow, error)
+	AssistantPageSnapshot(context.Context, string) (*db.AssistantPageRow, []db.AssistantPageReadingRow, error)
 	AssistantPages(context.Context, db.AssistantPageQuery) ([]db.AssistantPageRow, error)
 	RecentlyRemovedAssistantPages(context.Context, time.Time) ([]db.AssistantPageRow, error)
 	PinAssistantPage(context.Context, string, bool, time.Time) (*db.AssistantPageRow, bool, error)

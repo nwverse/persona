@@ -181,6 +181,25 @@ func (d *DB) AssistantPageReadings(ctx context.Context, pageID string, limit int
 		FROM assistant_page_readings WHERE page_id = $1 ORDER BY at DESC, id DESC LIMIT $2`, pageID, limit))
 }
 
+func (database *DB) AssistantPageSnapshot(ctx context.Context, id string) (*AssistantPageRow, []AssistantPageReadingRow, error) {
+	var page *AssistantPageRow
+	var readings []AssistantPageReadingRow
+	err := ReadSnapshot(ctx, database, func(tx pgx.Tx) error {
+		snapshot := context.WithValue(ctx, pageSlotTxKey{}, tx)
+		var err error
+		page, err = database.AssistantPage(snapshot, id)
+		if err != nil || len(page.Watch) == 0 {
+			return err
+		}
+		readings, err = database.AssistantPageReadings(snapshot, id, 0)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return page, readings, nil
+}
+
 // AssistantPagesReadings returns up to limit latest readings (newest first) for each page in pageIDs in a single query.
 func (d *DB) AssistantPagesReadings(ctx context.Context, pageIDs []string, limit int) (map[string][]AssistantPageReadingRow, error) {
 	out := map[string][]AssistantPageReadingRow{}
