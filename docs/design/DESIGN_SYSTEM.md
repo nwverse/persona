@@ -312,6 +312,9 @@ A media stage has a radius proportional to its width, so its corners keep their 
 (`--radius-stage`, 8% of the side: about 6 px on the voice call's 72 px avatar tile in a short Picture-in-Picture strip;
 #29853).
 
+A square icon tile uses `rounded-tile` (`--radius-tile`, 25% of the side). The 28 px extension offer tile has a 7 px
+radius, consistent with the other logo tiles' 7/9/11 px radii. Role icons from 16–28 px have 4–7 px radii (#31728).
+
 ### 2.5 Sizes
 
 `Theme.Size` (`apple/Shared/Design/Theme.swift:457-570`) always goes through `scaledFrame`.
@@ -4500,6 +4503,19 @@ Native graph walkthroughs keep their step when opened full screen from a preview
 identify connections, and the active step emphasizes the relevant connections and nodes. Sortable table headers cycle
 through original, ascending, and descending order. Cell badges and semantic tones stay attached to their source rows.
 These display controls update immediately on the device.
+
+## Isolated extension pages on iPhone and iPad
+
+People opening a custom extension page use the same navigation entry as a standard page. Persona keeps a native
+source bar above the page. It distinguishes an official signature, a third-party signature and an unsigned page.
+The bar offers **Standard view** when the extension provides one. Switching closes the custom page for this visit.
+The page options menu lets the owner revoke access.
+
+When the Hub needs consent, the source bar and a native card appear before the page can run. The card lists
+what the page can read and do, including which actions will ask first. A static page explains its offline scope.
+For an action requiring confirmation, the system alert names the extension and action, offers Cancel and uses
+destructive styling when requested. Leaving the page dismisses any unanswered alert and cancels the request.
+The page follows the current appearance without losing its place. No new home destination or preference is needed.
 
 ## Extension entry lists
 

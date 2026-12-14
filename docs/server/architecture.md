@@ -1474,9 +1474,12 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the root reaches it through `s.models()` (`models_wire.go`, with its `Host`), which makes it for a `Service` a test
   builds as a literal too. It still registers its routes itself through `Host.Handle`, as they were before the move.
   The start routes joined it later (#7891): the Agent presets a computer can start
-  (`GET /api/v1/assistant/worker-presets`, `server/internal/assistant/models/start_preset_routes.go`), which the root's
-  Agent-to-Agent overviews also read through `MachinePresets`, and a launcher's start options
-  (`server/internal/assistant/models/session_start_options.go`); the root's `New` registers both through `s.models()`.
+  (`GET /api/v1/assistant/worker-presets`, `server/internal/assistant/models/start_preset_routes.go`), and a
+  launcher's start options (`server/internal/assistant/models/session_start_options.go`); the root's `New` registers
+  both through `s.models()`. So did the Agent presets Agents read before they start one
+  (`server/internal/assistant/models/agent_presets.go`): `dispatch_read`'s overview and `a2a_sessions`' computers,
+  read through `MachinePresets`, and where an `a2a_send` launch's card says it goes. The root keeps the forwarders
+  `dispatch.go` calls and passes `a2a_sessions` its own check of which computers Agent-to-Agent may reach.
   The root's integration tests of these clusters stay in the root while they need the root's own code or state; the
   hooks they seed and read its state through, and the two rediscovery waits the root's `TestMain` shortens, are its
   `hooks.go`. The 147 tests of those clusters that need no root production code are internal tests of the component,
@@ -2461,6 +2464,20 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   tool call with the package's `AsToolCall` itself. The root's tests of a silent node stay in the root (they run tool
   calls on a whole `Service` through a hub whose node never answers, and read the devices' resource samples); the
   bound, the tests' waits and the error's text are the package's own tests.
+- **The inline agent wait** is `assistant/agentwait` (#7891, #10224), a library with no `Host`: when `agent_send`,
+  `agent_start` or `task_plan` is asked to wait for a dispatched input's reply (`wait_seconds`), `Wait` reads the
+  agent's session, its recent exchanges and the pending questions through `platform.Base` until the reply to this
+  exact input, a question it raised, a failed dispatch, an agent it cannot read or the deadline settles the outcome it
+  appends to the receipt. The package already held the rules the loop applies (which exchange is this input's reply,
+  which question it raised, when the transcript is due to be read again). `agent_wait.go` moved with the codemod
+  (`server/scripts/assistant_extract/agentwait.map` has the replay command, which runs after the commit that took the
+  `Service` out of it, and the hand edits), and the root keeps no file for it. The root's side is in
+  `agent_send_wake.go`: `waitAgentReply` and `waitAgentReplyWithOutcome`, which `tools.go` and `tasks_plan.go` call,
+  hand `Wait` the `Service` as its `platform.Base`, the poll interval `agentWaitPoll` the root's tests shorten, and
+  `tools.go`'s `questionSummary` for a question's summary; `fixedWaitTarget` and the alias `agentWaitResult` keep their
+  names for `tools.go` and the root's tests. The root's agent wait tests stay in the root: they dispatch and wait
+  through a whole `Service` and its tools. Each way a wait ends, the calls it makes, its poll interval and when it reads
+  the transcript again are the package's own tests, on a `platformtest.FakeBase`.
 - **The usage-limit waits** are `assistant/limitwait` (#31033), application code with no `Host`: it completes what a
   session list says of a subscription's usage limit (`DecorateLimit`), says when the limit resets, whether the
   session waits it out or is taken up after it and when the manager continues its work, and reads the
@@ -2588,6 +2605,20 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the records' read after a restart, a book read with one pending archive and one call of the worker through
   `hooks.go`; the backoff, a refusal's clearing, the answers of the tool, a wish made during a call, the wait for the
   answer and the follow of Persona's own restore are the component's own tests, on a fake `Host`.
+- **The extension memory read** is `assistant/memoryread` (#7891, `docs/extensions/extensions.md` "Assistant memory"):
+  what an extension granted `assistant.memory.read` reads of the assistant's memory (`assistant.memory`), the memory
+  files of every space it may be shown, the main track's first, without the index, with their frontmatter read and,
+  when asked, their text within the bounds `assistantwire` sets. The read moved with the codemod
+  (`server/scripts/assistant_extract/memoryread.map` has the replay command, which runs after the commit that put the
+  read in a file of its own, and the hand edits). It is a library: it holds no domain concept, and its effects, the
+  memory call and the log, are its `Host`'s. It holds no state, so the root makes it at each use through
+  `s.memoryRead()` and the `Service` gains no field. The root keeps the file's name, `memory_rpc.go`, for its side: the
+  accessor, the `Host` adapter, the forwarder `extensionMemory` (which keeps `conversations_rpc.go` unchanged), and what
+  stays in the root: the spaces an extension may be shown (`memorySpaces`), the codes of a failed memory call
+  (`memoryCallError`) and `errMemoryMachineOffline`, which `profile.go` returns. Its `Host` embeds nothing: the spaces,
+  whether the reading extension is shown a space, one memory call, the codes of its failures and the log. The root's
+  extension memory tests run `assistant.memory` through a whole `Service`; the spaces read, a track's failure, the
+  main track's, the frontmatter and the bounds are the component's own tests, on a fake `Host`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

@@ -9,6 +9,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
 import persona.core.contracts.generated.MemoryDreamStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -287,6 +288,38 @@ class HttpAssistantManagement private constructor(
             }, compactHttp)
         }
     }
+    override suspend fun deliverQuietRelays(session: SessionKey): QuietRelayDeliveryResult {
+        require(session.sessionId.isNotBlank())
+        val answer = try {
+            assistant("POST", "conversations", session.sessionId, "relays", "deliver")
+        } catch (failure: HubFailure) {
+            return when {
+                failure.status == 403 ->
+                    QuietRelayDeliveryResult.Forbidden(code = failure.code, detail = failure.detail ?: failure.message)
+                failure.status == 409 ->
+                    QuietRelayDeliveryResult.AlreadyDelivering(code = failure.code, detail = failure.detail ?: failure.message)
+                failure.status == 405 || failure.status == 501 ||
+                    (failure.status == 404 && failure.code !in setOf("not_found", "conversation_not_found")) ||
+                    failure.code in setOf("unsupported", "unsupported_feature", "not_supported") ->
+                    QuietRelayDeliveryResult.Unsupported
+                else -> throw failure
+            }
+        } catch (error: SerializationException) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery payload", cause = error, retryable = false)
+        } catch (error: IllegalArgumentException) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery payload", cause = error, retryable = false)
+        }
+        val response = try {
+            JsonCodec.decodeFromJsonElement<QuietRelayDeliveryResponse>(answer)
+        } catch (error: SerializationException) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery payload", cause = error, retryable = false)
+        }
+        val count = response.queuedCount
+        if (count == null || count < 0) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery count", retryable = false)
+        }
+        return if (count == 0) QuietRelayDeliveryResult.NoneWaiting else QuietRelayDeliveryResult.Admitted(count)
+    }
     override suspend fun assistantLauncherList(machineId: String): AssistantLaunchers = assistantLauncherList(machineId, refresh = false)
     override suspend fun assistantLauncherList(machineId: String, refresh: Boolean): AssistantLaunchers {
         require(machineId.isNotBlank())
@@ -522,11 +555,21 @@ class HttpAssistantManagement private constructor(
         }
         throw failure
     }
-    override suspend fun tasks(): List<ScheduledTask> = assistant("GET", "tasks").list("tasks")
+    override suspend fun tasks(): List<ScheduledTask> = tasks(tag = null)
+    override suspend fun tasks(tag: String?): List<ScheduledTask> {
+        val trimmed = tag?.let(ScheduleTags::trim)?.takeIf(String::isNotEmpty)
+        return request(
+            "GET",
+            listOf("api", "v1", "assistant", "tasks"),
+            query = trimmed?.let { mapOf("tag" to it) }.orEmpty(),
+        ).list("tasks")
+    }
     private fun JsonObject.task(): ScheduledTask = JsonCodec.decodeFromJsonElement(getValue("task"))
     override suspend fun saveTask(task: ScheduledTask): ScheduledTask =
         if (task.id.isBlank()) assistant("POST", "tasks", body = task.editable()).task()
         else assistant("PUT", "tasks", taskId(task.id), body = task.editable()).task()
+    override suspend fun patchTask(id: String, patch: ScheduledTaskPatch): ScheduledTask =
+        assistant("PATCH", "tasks", taskId(id), body = patch.toJson()).task()
     private fun taskId(id: String): String {
         require(id.isNotBlank() && '/' !in id && '\\' !in id && id != "." && id != "..")
         return id

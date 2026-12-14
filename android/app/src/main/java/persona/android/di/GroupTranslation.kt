@@ -139,19 +139,32 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
             }
             resolve
         },
-        agentShares = agentShares?.let { provider -> AgentSharesProvider { session, manager ->
-            if (GroupKeys.namespaceOf(session.machineId) != names.namespace) throw AgentShareFailure("session_conflict")
-            val api = provider.forSession(names.raw(session), manager)
-            object : AgentShares by api {
-                override suspend fun create(request: ShareCreateRequest): ShareCreated {
-                    if (request.machine != session.machineId || request.sessionId != session.sessionId) throw AgentShareFailure("session_conflict")
-                    return api.create(request.copy(machine = names.rawMachine(request.machine)))
-                }
-            }
-        } },
+        agentShares = agentShares?.inGroup(names),
         review = review?.inGroup(names),
         skillCatalog = skillCatalog?.inGroup(names),
     )
+}
+
+internal fun AgentSharesProvider.inGroup(names: GroupNames): AgentSharesProvider {
+    if (names.plain) return this
+    val provider = this
+    return object : AgentSharesProvider {
+        override fun forSession(session: SessionKey, manager: String): AgentShares =
+            forSession(session, manager, ShareTargetKind.Agent)
+
+        override fun forSession(session: SessionKey, manager: String, kind: ShareTargetKind): AgentShares {
+            if (GroupKeys.namespaceOf(session.machineId) != names.namespace) throw AgentShareFailure("session_conflict")
+            val api = provider.forSession(names.raw(session), manager, kind)
+            return object : AgentShares by api {
+                override suspend fun create(request: ShareCreateRequest): ShareCreated {
+                    if (request.machine != session.machineId || request.sessionId != session.sessionId) {
+                        throw AgentShareFailure("session_conflict")
+                    }
+                    return api.create(request.copy(machine = names.rawMachine(request.machine)))
+                }
+            }
+        }
+    }
 }
 
 internal fun SkillCatalogApi.inGroup(names: GroupNames): SkillCatalogApi {
@@ -435,6 +448,7 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
             )
         override suspend fun endConversation(session: SessionKey) = source.endConversation(names.raw(session))
         override suspend fun compactConversation(session: SessionKey) = source.compactConversation(names.raw(session))
+        override suspend fun deliverQuietRelays(session: SessionKey) = source.deliverQuietRelays(names.raw(session))
         override suspend fun archiveConversation(session: SessionKey) = source.archiveConversation(names.raw(session))
         override suspend fun unarchiveConversation(session: SessionKey) = source.unarchiveConversation(names.raw(session))
         override suspend fun deleteConversation(session: SessionKey) = source.deleteConversation(names.raw(session))
@@ -463,9 +477,11 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
                 execution = execution?.local(),
                 runExecution = runExecution?.local())
         override suspend fun tasks() = source.tasks().map { it.local() }
+        override suspend fun tasks(tag: String?) = source.tasks(tag).map { it.local() }
         override suspend fun saveTask(task: ScheduledTask) = source.saveTask(
             task.copy(executionMachineId = task.executionMachineId?.let { id -> if (id.isEmpty()) "" else names.rawMachine(id) }),
         ).local()
+        override suspend fun patchTask(id: String, patch: ScheduledTaskPatch) = source.patchTask(id, patch).local()
         override suspend fun deleteTask(id: String) = source.deleteTask(id)
         override suspend fun runTask(id: String) = names.key(source.runTask(id))
         override suspend fun freshTask(id: String) = source.freshTask(id).local()
@@ -686,6 +702,7 @@ internal fun AgentsWiringState.inGroup(names: GroupNames, scope: CoroutineScope)
         },
         creation = creation?.inGroup(names),
         archives = archives?.inGroup(names),
+        agentShares = agentShares?.inGroup(names),
         drafts = drafts?.let { source -> AgentsDraftSource { key -> source.observe(names.raw(key)) } },
         mainSender = mainSender?.inGroup(names, scope),
     )

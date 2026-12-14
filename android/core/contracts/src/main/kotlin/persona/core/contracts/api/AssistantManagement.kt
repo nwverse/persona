@@ -96,6 +96,16 @@ interface AssistantManagement {
      */
     suspend fun compactConversation(session: SessionKey): Unit = throw UnsupportedOperationException("Compact context unavailable")
     /**
+     * Promotes kept quiet and deferred relayed messages onto the conversation's durable delivery queue
+     * (`POST /api/v1/assistant/conversations/{id}/relays/deliver`, `docs/assistant/quiet-relay-delivery.md`).
+     *
+     * Older hubs without the route (404 without a target-not-found code, 405, or 501) map to
+     * [QuietRelayDeliveryResult.Unsupported]; 403 maps to [QuietRelayDeliveryResult.Forbidden];
+     * 409 maps to [QuietRelayDeliveryResult.AlreadyDelivering]. Other transport or server errors throw.
+     */
+    suspend fun deliverQuietRelays(session: SessionKey): QuietRelayDeliveryResult =
+        QuietRelayDeliveryResult.Unsupported
+    /**
      * Archives an assistant conversation (POST /api/v1/assistant/conversations/{id}/archive): off the list, its data
      * kept; a new message to it brings it back. The hub refuses the main conversation.
      */
@@ -175,8 +185,14 @@ interface AssistantManagement {
         throw UnsupportedOperationException("Clear context unavailable")
     /** Scheduled tasks (GET /api/v1/assistant/tasks): one table of once / daily / interval tasks, docs/assistant/assistant.md "Scheduled tasks". */
     suspend fun tasks(): List<ScheduledTask>
+    /** Scheduled tasks optionally filtered by an exact [tag] (`GET /api/v1/assistant/tasks?tag=…`). */
+    suspend fun tasks(tag: String?): List<ScheduledTask> =
+        if (tag.isNullOrBlank()) tasks() else ScheduleTags.filterTasks(tasks(), tag)
     /** Creates [task] (no id yet, POST) or saves what the user edits on it (PUT); returns it as the hub has it. */
     suspend fun saveTask(task: ScheduledTask): ScheduledTask
+    /** Sparsely updates a scheduled task (`PATCH /api/v1/assistant/tasks/{id}`); only non-null fields are sent. */
+    suspend fun patchTask(id: String, patch: ScheduledTaskPatch): ScheduledTask =
+        throw UnsupportedOperationException("Patch task unavailable")
     suspend fun deleteTask(id: String)
     /** "Run now": the conversation the run went to. */
     suspend fun runTask(id: String): SessionKey
@@ -452,6 +468,27 @@ data class TaskStateNote(
 )
 
 /**
+ * Sparse partial update for `PATCH /api/v1/assistant/tasks/{id}` (`server/internal/assistant/schedule/schedule.go`).
+ *
+ * Every property defaults to `null` (omitted on the wire so unchanged hub fields stay untouched).
+ * Passing `tags = emptyList()` explicitly emits `"tags":[]` to clear all tags even under `encodeDefaults = false`.
+ */
+@Serializable
+data class ScheduledTaskPatch(
+    val title: String? = null,
+    val prompt: String? = null,
+    val enabled: Boolean? = null,
+    val tags: List<String>? = null,
+) {
+    fun toJson(): JsonObject = buildJsonObject {
+        title?.let { put("title", it) }
+        prompt?.let { put("prompt", it) }
+        enabled?.let { put("enabled", it) }
+        tags?.let { list -> put("tags", JsonArray(list.map(::JsonPrimitive))) }
+    }
+}
+
+/**
  * One scheduled task (docs/protocol/protocol.md `Task`). Read in full from the hub; [editable] is what the app writes back, so the
  * hub's own fields (last / next run, its own conversation, who made it) are never sent.
  */
@@ -460,6 +497,15 @@ data class ScheduledTask(
     val id: String = "",
     val title: String = "",
     val prompt: String = "",
+    /** Optional user-defined tags (`tags`); empty on older hubs or untagged tasks. */
+    val tags: List<String> = emptyList(),
+    /**
+     * Write-only sparse patch for [tags] when saving via [editable]:
+     * - `null`: omit `"tags"` on existing-task updates so unchanged hub tags are preserved.
+     * - `emptyList()`: explicitly emit `"tags":[]` to clear all tags on the hub.
+     * - non-empty list: explicitly emit `"tags":[...]`.
+     */
+    @kotlinx.serialization.Transient val tagsPatch: List<String>? = null,
     /** [ONCE] / [DAILY] / [INTERVAL] / [CRON]. */
     @SerialName("repeat") val repeats: String = ONCE,
     /** When true on a repeating task, every run starts a fresh conversation; null on older hubs or when unchanged. */
@@ -535,6 +581,9 @@ data class ScheduledTask(
 ) {
     val pushesOnlyAsked: Boolean get() = push == PUSH_ASKED
 
+    /** Normalized tags in first-seen order without duplicates or surrounding whitespace. */
+    val normalizedTags: List<String> get() = ScheduleTags.normalize(tags)
+
     /** Resolved execution phase of the latest run summary from the task view (`last_phase` / `last_status`). */
     val resolvedLastPhase: ScheduledRunPhase
         get() = ScheduledRunPhase.resolve(phase = lastPhase, status = lastStatus)
@@ -587,6 +636,8 @@ data class ScheduledTask(
         cwd?.let { put("cwd", it) }
         val hasExecutionPatch = executionMachineId != null || launcher != null || model != null || effort != null || cwd != null
         if (hasExecutionPatch) modelRevision?.let { put("model_revision", it) }
+        val tagsToWrite = tagsPatch ?: tags.takeIf { id.isBlank() && it.isNotEmpty() }
+        tagsToWrite?.let { list -> put("tags", JsonArray(list.map(::JsonPrimitive))) }
     }
 
     companion object {

@@ -77,7 +77,7 @@ object ChatWiringModule {
             }
             val host = AssistantHostBindings(active.scope.path, active.assistantManagement, active.drafts,
                 active.coroutineScope, available, machines, conversations, active.mainSender, hello = active.connection.currentHello,
-                connection = active.connection, chatContent = { key, options ->
+                connection = active.connection, agentShares = active.agentShares, chatContent = { key, options ->
                 ChatDestination(ChatRoute(key.machineId, key.sessionId,
                     kind = if (options.assistant) ConversationKind.Assistant else ConversationKind.Agent), navigator,
                     renderStyle = if (options.assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
@@ -185,6 +185,7 @@ private class RoutedAssistantManagement(
         api().submitConversationSwitch(session, request)
     override suspend fun endConversation(session: SessionKey) = api().endConversation(session)
     override suspend fun compactConversation(session: SessionKey) = api().compactConversation(session)
+    override suspend fun deliverQuietRelays(session: SessionKey) = api().deliverQuietRelays(session)
     override suspend fun archiveConversation(session: SessionKey) = api().archiveConversation(session)
     override suspend fun unarchiveConversation(session: SessionKey) = api().unarchiveConversation(session)
     override suspend fun deleteConversation(session: SessionKey) = api().deleteConversation(session)
@@ -201,7 +202,9 @@ private class RoutedAssistantManagement(
         api().newMainConversation(carrySummary, expect)
     override suspend fun clearMainConversation(expect: String?) = api().clearMainConversation(expect)
     override suspend fun tasks() = api().tasks()
+    override suspend fun tasks(tag: String?) = api().tasks(tag)
     override suspend fun saveTask(task: ScheduledTask) = api().saveTask(task)
+    override suspend fun patchTask(id: String, patch: ScheduledTaskPatch) = api().patchTask(id, patch)
     override suspend fun deleteTask(id: String) = api().deleteTask(id)
     override suspend fun runTask(id: String) = api().runTask(id)
     override suspend fun freshTask(id: String) = api().freshTask(id)

@@ -7,6 +7,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { standaloneOn } from "../core/module-host";
 import { t } from "../i18n";
+import type { AgentPhase } from "../lib/agent-view-wire";
 import { stateOf } from "../lib/format";
 import { taskChatAgents } from "../lib/handoff";
 import { executionMachineId } from "../lib/mesh";
@@ -29,7 +30,6 @@ const WorkspaceTabRow = lazy(() => loadRow().then((m) => ({ default: m.Workspace
 const SubjectPicker = lazy(() => loadRow().then((m) => ({ default: m.SubjectPicker })));
 
 type Fixed = Exclude<WorkspaceTab, "temp">;
-type AgentPhase = ReturnType<typeof stateOf>;
 
 // an Agent chat's overview first (#30419, D3): ⌥⌘3 is the terminal and ⌥⌘4 the screen in both kinds of chat
 const AGENT_TABS: readonly Fixed[] = ["overview", "files", "terminal", "screen"];
@@ -42,6 +42,7 @@ export function panelLabel(p: Panel) {
   if (p.kind === "usage") return t("sidepanel.usage");
   if (p.kind === "inbox-chat") return t("sidepanel.inbox_chat");
   if (p.kind === "extension-conversation") return t("sidepanel.inbox_chat");
+  if (p.kind === "extension") return t("extensions-extensionslots.extensions");
   if (p.kind === "card-details") return t("ui-disclosure.details");
   if (p.kind === "message") return t("chat-messagepins.panel_title");
   if (p.kind === "screen") return t("sidepanel.screen");
@@ -68,7 +69,7 @@ const TEMP_ICON: Partial<Record<Panel["kind"], IconName>> = {
   overview: "list",
   file: "file", link: "link", review: "git", changes: "git", git: "git", files: "folder", preview: "web", background: "history",
   subagent: "robot", task: "todo", agent: "robot", team: "users", sides: "sideSessions", message: "pin",
-  "conversation-tasks": "todo", "inbox-chat": "inbox", "extension-conversation": "chat", usage: "gauge", terminal: "terminal", screen: "monitor", "card-details": "info",
+  "conversation-tasks": "todo", "inbox-chat": "inbox", "extension-conversation": "chat", extension: "extension", usage: "gauge", terminal: "terminal", screen: "monitor", "card-details": "info",
 };
 
 /** The workspace for the panel shown: its tab row, given the controls for its end (⤢, ×); the Terminal and Screen tabs'
