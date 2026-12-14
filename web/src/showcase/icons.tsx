@@ -75,20 +75,20 @@ function Cell({ icon }: { icon: Meta }) {
         {SIZES.map((s) => (
           <span key={s} className="flex flex-col items-center gap-1">
             <Icon name={icon.name} size={s} />
-            <span className="text-[9px] leading-none text-ink-3 tabular-nums">{s}</span>
+            <span className="text-submeta leading-none text-ink-3 tabular-nums">{s}</span>
           </span>
         ))}
         {icon.filled !== "never" && (
           <span className="flex flex-col items-center gap-1 border-l border-line pl-3">
             <Icon name={icon.name} size={16} filled />
-            <span className="text-[9px] leading-none text-ink-3">{icon.filled === "always" ? "filled" : "on"}</span>
+            <span className="text-submeta leading-none text-ink-3">{icon.filled === "always" ? "filled" : "on"}</span>
           </span>
         )}
       </div>
-      <div className="mt-2 font-mono text-[11px] leading-4 text-ink">{icon.name}</div>
-      <div className="font-mono text-[10px] leading-4 text-ink-2">{icon.hugeicons ? `Hugeicons ${icon.hugeicons}` : "own drawing (svg/)"}</div>
-      <div className="min-h-4 font-mono text-[10px] leading-4 text-ink-3">{icon.aliases.length ? icon.aliases.join(" · ") : " "}</div>
-      <details className="mt-1 text-[10px] text-ink-3">
+      <div className="mt-2 font-mono text-submeta leading-4 text-ink">{icon.name}</div>
+      <div className="font-mono text-submeta leading-4 text-ink-2">{icon.hugeicons ? `Hugeicons ${icon.hugeicons}` : "own drawing (svg/)"}</div>
+      <div className="min-h-4 font-mono text-submeta leading-4 text-ink-3">{icon.aliases.length ? icon.aliases.join(" · ") : " "}</div>
+      <details className="mt-1 text-submeta text-ink-3">
         <summary className="cursor-pointer select-none">8× (16 px @1x)</summary>
         <Pixels name={icon.name} />
       </details>
@@ -99,12 +99,12 @@ function Cell({ icon }: { icon: Meta }) {
 function Column({ dark }: { dark: boolean }) {
   return (
     <section className={`${dark ? "dark " : ""}min-w-0 flex-1 bg-page p-6 text-ink`} data-column={dark ? "dark" : "light"}>
-      <h2 className="mb-4 text-[13px] font-semibold text-ink-2">{dark ? "Dark" : "Light"}</h2>
+      <h2 className="mb-4 text-meta font-semibold text-ink-2">{dark ? "Dark" : "Light"}</h2>
       {Object.entries(CATEGORIES).map(([cat, title]) => {
         const icons = ICONS.filter((i) => i.category === cat);
         return (
           <div key={cat} className="mb-8">
-            <h3 className="mb-3 text-[15px] font-semibold">
+            <h3 className="mb-3 text-card-title font-semibold">
               {cat} {title} <span className="font-normal text-ink-3">· {icons.length}</span>
             </h3>
             <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(176px, 1fr))" }}>
@@ -114,16 +114,16 @@ function Column({ dark }: { dark: boolean }) {
         );
       })}
       <div className="mb-8">
-        <h3 className="mb-1 text-[15px] font-semibold">Suggested merges · for the owner to choose</h3>
-        <p className="mb-3 text-[12px] text-ink-3">The inventory marks three pairs; both shapes are drawn, at the sizes they are used.</p>
+        <h3 className="mb-1 text-card-title font-semibold">Suggested merges · for the owner to choose</h3>
+        <p className="mb-3 text-label text-ink-3">The inventory marks three pairs; both shapes are drawn, at the sizes they are used.</p>
         <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))" }}>
           {MERGES.map(([a, b, what]) => (
             <div key={a} className="rounded-[10px] border border-line bg-surface p-3">
-              <div className="mb-2 text-[12px] text-ink-2">{what}</div>
+              <div className="mb-2 text-label text-ink-2">{what}</div>
               {[a, b].map((n) => (
                 <div key={n} className="flex items-center gap-3 py-1 text-ink">
                   {[12, 14, 16, 24].map((s) => <Icon key={s} name={n} size={s} />)}
-                  <span className="font-mono text-[11px]">{n}</span>
+                  <span className="font-mono text-submeta">{n}</span>
                 </div>
               ))}
             </div>
@@ -131,8 +131,8 @@ function Column({ dark }: { dark: boolean }) {
         </div>
       </div>
       <div>
-        <h3 className="mb-1 text-[15px] font-semibold">Weight · each icon between circle and square, 24 px</h3>
-        <p className="mb-3 text-[12px] text-ink-3">Squint, or blur the page: no icon should stand out lighter or heavier than its neighbours.</p>
+        <h3 className="mb-1 text-card-title font-semibold">Weight · each icon between circle and square, 24 px</h3>
+        <p className="mb-3 text-label text-ink-3">Squint, or blur the page: no icon should stand out lighter or heavier than its neighbours.</p>
         <div className="flex flex-wrap gap-x-4 gap-y-2 text-ink">
           {ICONS.map((i) => (
             <span key={i.name} className="flex items-center gap-1" title={i.name}>
@@ -153,8 +153,8 @@ function Overview() {
   return (
     <main className="min-h-screen bg-page text-ink" style={{ fontFamily: "var(--font-sans, system-ui)" }}>
       <header className="border-b border-line bg-surface px-6 py-5">
-        <h1 className="text-[20px] font-semibold">Persona icon library (Hugeicons) · {total} icons</h1>
-        <p className="mt-1 text-[12px] text-ink-3">
+        <h1 className="text-xl font-semibold">Persona icon library (Hugeicons) · {total} icons</h1>
+        <p className="mt-1 text-label text-ink-3">
           Hugeicons' free icons (MIT), converted at build time: one path per icon, coordinates to 1 decimal, stroke 2 with round caps and joins on the
           root at every size. {total} icons in {Object.keys(CATEGORIES).length} categories, {aliases} earlier names kept as aliases.
         </p>
