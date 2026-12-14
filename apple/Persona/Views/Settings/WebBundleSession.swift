@@ -218,7 +218,17 @@ nonisolated struct WebBundleMessage: Decodable, Sendable {
             let reason = String(localized: "Allow “\(name)” for \(client.route.owner)")
             switch policy {
             case .biometric, .biometricOrConfirm:
-                if try await verifyBiometrics(reason) == .verified { return .biometric }
+                if try await verifyBiometrics(reason) == .verified {
+                    // Face ID can finish while its system sheet still owns the foreground.
+                    // Keep the action and its one-use copy reference unissued until Persona is active.
+                    if UIApplication.shared.applicationState == .inactive {
+                        let activation = NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification)
+                        for await _ in activation.map({ _ in () }) { break }
+                    }
+                    try Task.checkCancellation()
+                    guard Foreground.isActive else { throw WebBundleError.denied }
+                    return .biometric
+                }
                 guard policy == .biometricOrConfirm else { throw WebBundleBiometricError.unavailable }
             case .unknown: throw WebBundleError.denied
             }
