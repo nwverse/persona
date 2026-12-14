@@ -543,7 +543,7 @@ func (c *Connector) reviewMessages(ctx context.Context, pulls, me string) ([]con
 			Mine: gh.Mine(cm.User.Login, me), Kind: "code", Text: cm.Body, Format: "markdown", Edited: edited(cm), URL: cm.HTMLURL,
 			Code: &connectorwire.ThreadCode{Path: cm.Path, Line: line}}
 		if q, ok := byID[cm.InReplyTo]; ok {
-			msg.ReplyTo = &connectorwire.ThreadQuote{ID: "rc" + strconv.FormatInt(q.ID, 10), From: q.User.Login, Text: firstLine(q.Body)}
+			msg.ReplyTo = &connectorwire.ThreadQuote{ID: "rc" + strconv.FormatInt(q.ID, 10), From: q.User.Login, Text: gh.FirstLine(q.Body)}
 		} else {
 			msg.Code.Hunk = lastLines(cm.DiffHunk, hunkLines) // the first of a conversation shows the code; answers do not repeat it
 		}
@@ -573,7 +573,7 @@ func (c *Connector) checkMessages(ctx context.Context, repo, sha string, opened 
 			at = *r.StartedAt
 		}
 		ck := &connectorwire.ThreadCheck{Name: r.Name, State: state, URL: r.HTMLURL}
-		if state == "failure" && r.App.Slug == "github-actions" && logs < failedLogs {
+		if state == "failure" && r.App.Slug == "github-actions" && logs < gh.FailedLogs {
 			logs++
 			ck.Log = c.checkLog(ctx, repo, r.ID)
 		}
@@ -601,7 +601,7 @@ func (c *Connector) checkLog(ctx context.Context, repo string, job int64) string
 	if err != nil {
 		return ""
 	}
-	log = tail(raw, checkLogTail)
+	log = gh.Tail(raw, checkLogTail)
 	e.mu.Lock()
 	if e.epoch != epoch {
 		e.mu.Unlock()

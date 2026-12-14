@@ -24,7 +24,7 @@ Discord (the user's own bot, extension, #917): the first step (D1) is the `disco
 | id | Name | How it runs | Knowledge base | Inbox | Assistant tools | Writes | Login |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `github` | GitHub | In the hub (`modules/github`) | `Archive` (`updated_at` cursor) | Yes, rule-based tiers + noise reduction (`rules.go`) | `github_search/read/diff/checks` | `github_comment`, `github_review` (gated) | Reads `gh` login from a computer (`credential.gh_token`) |
-| `imessage` | Messages | The compiled-in `modules/imessage` connector (RPC-forwarding adapter in the hub) or the official `imessage` package from the public marketplace (#16271), which takes the same id over and whose darwin node reader answers on nodes announcing `builtin_handoffs`; both read on the picked Mac's node over the unchanged connector protocol | `Archive` (ROWID) | Yes; its rows also as `inbox_things` in its subscription catalog (#6317) | `imessage_chats/read/search` | None | None (grant personad Full Disk Access on the Mac; the package reader runs as the node's child and inherits the grant) |
+| `imessage` | Messages | The same standard connector in `server/extensions/imessage` runs as a built-in or verified official package and reads one selected Mac. | `Archive` (ROWID) | Yes; its rows also as `inbox_things` in its subscription catalog (#6317) | `imessage_chats/read/search` | None | None (grant personad Full Disk Access on the Mac; the package reader runs as the node's child and inherits the grant) |
 | `telegram` | Telegram | Extension `telegram` in the `nwverse/persona-extensions` marketplace (#1704, #2057, code outside this repo), called by the hub over the process extension protocol (`connector/proc`) | `Archive` | Yes | Read-only tools; reads through the `tg` CLI (`Unlisted`) | `telegram_send/forward/react/mark_read` (`tg` CLI, `Unlisted`, gated) | Stepwise `Login` (phone number, code, two-step verification password), session encrypted in `connector_secrets` |
 | `x` | X | Extension `x` in the `nwverse/persona-extensions` marketplace (nwverse/persona-extensions#179, `docs/plans/plan-x.md`), called by the hub over the process extension protocol (`connector/proc`); two optional sources: the X API (the user's own developer app, pay-per-use) or the `grok` CLI on the hub machine (the user's subscription) | None: X's deletion rules keep posts in the extension's data directory with short retention (`docs/plans/plan-x.md` ("X's rules")) | Yes, `mention` (X API source only) | `x_digest/feed/following/post/search` (`x_search` runs a Grok search) | None (read-only) | Stepwise `Login` (one step: the four X API keys), keys encrypted in `connector_secrets`; the Grok source needs no sign-in here (`grok login` on the hub machine) |
 | `discord` | Discord | Extension `discord` in the `nwverse/persona-extensions` marketplace (nwverse/persona-extensions#181, `docs/plans/plan-discord.md`), called by the hub over the process extension protocol (`connector/proc`); reads Discord's REST API as the user's own bot, through the optional `proxy` secret when the hub machine can't reach Discord | `Archive` (the channels, threads and forum posts the bot can read: a first backfill, then what moved, every 5 minutes) | Not yet (D2) | `discord_channels/messages/search` | None (read-only) | Stepwise `Login` (one step: the bot token), token encrypted in `connector_secrets` |
@@ -84,6 +84,18 @@ the hub drops unknown tiers and leaves classification to the model.
 
 `Registry` (`registry.go`) owns all connectors: offers tools according to status (only `ok`), dispatches calls by prefix, enables/disables (`SetEnabled`), and starts `Run` / `Watch` (restarts with backoff after failure).
 
+**GitHub PR checks** (#31852). For people waiting for CI on a pull request, the manager reads
+`github_ci_snapshot_v1` through the active connector. An in-process connector handles this name with
+`ReadJSON`. An installed connector advertises the versioned read tool. Both return the same log-free
+snapshot for one repository, PR and head. Only complete pages with the same head before and after the
+read can produce a fingerprint. The four model tools keep their text and subscription JSON answers,
+including log excerpts for `github_checks`.
+
+The shared implementation in `server/extensions/github/` describes comments and reviews and sends an
+approved POST. The host keeps the approval decision, the original call context and the sent ledger.
+A known read-only grant removes both actions, including at approval time. A lost response leaves the
+outcome uncertain. Reapplying that approval cannot send another POST.
+
 ### Three execution models
 
 - **In the hub**: Go code implements the interfaces directly.
@@ -94,7 +106,8 @@ the hub drops unknown tiers and leaves classification to the model.
   (`serve.Manifest`, snake_case fields on the wire) is checked against it; mismatches are logged and the static one still wins. Marketplace extension programs are versioned independently of the hub; the protocol is versioned (v2, `docs/protocol/connector-protocol.md`).
 - **node relay**: data exists only on a Mac (`chat.db`). A `Reader` on the node reads local data; the hub reads through node RPC (`connector.list/chats/older/changes/search`,
   five methods hardcoded in `node/node.go`; new nodes also answer through `plugin.node.call {id: "imessage"}`, see `docs/extensions/extensions.md` ("Built-in node programs"));
-  the hub-side `imessage.Remote` is the connector. Choose the Mac in the built-in extension "Messages (iMessage)" (#1830 step 6); without a selection, use `imessage.machine` in the manager's manager.json.
+  the standard Manager program contributes the connector. Select one Mac in Messages settings. The built-in can use
+  the old `imessage.machine` selection until the host completes its one-time migration.
 
   Messages identifies an entry by its canonical conversation and physical message ROWID. Multiple SMS/iMessage chat
   associations for that conversation count once in message pages, search results and unread counts; an association to
@@ -395,8 +408,9 @@ Lark, mail and GitHub stay in the hub and only run conformance tests.
 
 **Agreed on hub-managed merge keys, sender kinds, tags and supersession; disagreed on declarative conditions for "automatically resolved".**
 
-Current state: all noise reduction lives in the GitHub connector (`modules/github/rules.go`): CI merges by "repository + branch" (`Thread` itself becomes `ci:<repo>@<branch>`),
-bot recognition (`isBot`), muted repositories and ignored branches (GitHub's own `Options`), and closure after a successful run / branch deletion / PR merge (`followUpCI` + `Settle`).
+The GitHub connector uses the standard extension's Inbox rules (`server/extensions/github/rules.go` and `server/extensions/github/inbox_ci.go`).
+It groups CI notifications by repository and branch (`ci:<repo>@<branch>`), recognizes bots, and applies muted repositories and ignored branches from the connector's options.
+`FollowUpCI` closes items after a successful run, branch deletion or PR merge. `Settle` closes items excluded by the current rules.
 A PR's or issue's thing names its move by the newest comment or submitted review (#7471), not by the notification: a push, an edit of the body or title or a label bumps the notification but adds no message, so the hub records nothing new and nothing downstream (supervisor signals, the task Agent's note) runs again. `Last` is opaque: it includes the message time and the distinct comment/review IDs at that time, so two messages in one second are distinct. Deleting a comment or dismissing a review cannot move the cursor back or replay an older message. The cursor is kept per account in the connector's existing sealed store across restarts, with the inbox's eight-day retention. Submitted inline-only reviews advance it even when the preview omits their empty body; pending reviews do not. A thread with no comment or review yet, and CI items, keep the notification's time.
 Telegram and Messages each repeat "groups are FYI" and "bots stay out of the Inbox". Every new source repeats this, and only GitHub can be muted in the App.
 
@@ -428,7 +442,7 @@ Size: **medium**. Hub Inbox, GitHub, Telegram, Messages; the App's mute menu is 
 **Agreed; v2 records but does not merge. Hints store only HMAC hashes, are hidden from models, and are used only to recognize people (decided).**
 
 Current state: knowledge-base people (`Person` in `kb/store.go`) have only one `Source` + `SourceID`; the same person has separate entries in Lark, mail, Messages and Telegram.
-To keep numbers off disk, Messages already uses a phone/email hash as the person id (`PersonKey` in `modules/imessage/persona.go`).
+To keep numbers off disk, Messages already uses a phone/email hash as the person id (`PersonKey` in `server/extensions/imessage/persona.go`).
 
 Proposal:
 

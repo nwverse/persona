@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -27,13 +26,12 @@ import (
 
 // Defined in the contract package githubwire (docs/architecture/core-and-modules.md "Provider seams"); the old names stay.
 type (
-	Config          = githubwire.Config
-	AuthConfig      = githubwire.AuthConfig
-	InboxOptions    = githubwire.InboxOptions
-	TokenSource     = githubwire.TokenSource
-	MachineLogin    = githubwire.MachineLogin
-	RequiredScope   = githubwire.RequiredScope
-	PRCheckSnapshot = githubwire.PRCheckSnapshot
+	Config        = githubwire.Config
+	AuthConfig    = githubwire.AuthConfig
+	InboxOptions  = githubwire.InboxOptions
+	TokenSource   = githubwire.TokenSource
+	MachineLogin  = githubwire.MachineLogin
+	RequiredScope = githubwire.RequiredScope
 )
 
 // Sources of the token.
@@ -111,7 +109,7 @@ type Connector struct {
 	// X-RateLimit-Reset) move too.
 	backoffUntil time.Time
 
-	inbox inboxState   // inbox.go
+	inbox gh.Inbox     // inbox.go
 	opts  InboxOptions // rules.go
 	etags etagCache    // thread.go: answers kept for If-None-Match, failed checks' logs, avatars
 
@@ -161,18 +159,6 @@ var (
 	pauseLongest = time.Hour
 )
 
-// rateLimited says whether a failed request ran into a rate limit rather than being refused for good: a 429, or a 403
-// that says "rate limit" (or an older GitHub Enterprise's "abuse detection"), names a Retry-After or has a quota used up
-// (X-RateLimit-Remaining 0). err is the request's error, h its answer's headers.
-func rateLimited(h http.Header, err error) bool {
-	if err == nil {
-		return false
-	}
-	message := strings.ToLower(err.Error())
-	return strings.Contains(message, " 429 ") || strings.Contains(message, " 403 ") &&
-		(strings.Contains(message, "rate limit") || strings.Contains(message, "abuse detection") || h.Get("Retry-After") != "" || h.Get("X-RateLimit-Remaining") == "0")
-}
-
 // notePause records the pause GitHub asks for with a rate limit (429, or 403 with "rate limit", Retry-After or
 // X-RateLimit-Remaining 0), as GitHub's docs say: until Retry-After (seconds or an HTTP date); else, with the hour's
 // core requests used up (X-RateLimit-Remaining 0), until X-RateLimit-Reset; else for pauseFirst, doubled while the
@@ -183,7 +169,7 @@ func rateLimited(h http.Header, err error) bool {
 // pause: noteRate keeps it apart. It only extends a pause, never shortens one; err is the request's error, h its
 // answer's headers.
 func (c *Connector) notePause(h http.Header, err error) {
-	if !rateLimited(h, err) {
+	if !gh.RateLimited(h, err) {
 		return
 	}
 	usedUp := h.Get("X-RateLimit-Remaining") == "0"
@@ -327,6 +313,7 @@ func (c *Connector) statusLocked(ctx context.Context) connectorwire.Status {
 		st.Via = "来自 " + c.machine + " 的 gh 登录"
 	}
 	now := time.Now()
+	st.RateLimitReset = c.limitedUntil(now)
 	if st.State == connectorwire.StateOK {
 		var until time.Time
 		var key string
@@ -472,6 +459,11 @@ func (c *Connector) request(ctx context.Context, method, path string, hdr http.H
 		if scoped && bound != current.Epoch() {
 			return 0, nil, errAccountChanged
 		}
+		if method == http.MethodPost {
+			if err := c.checkWrite(current); err != nil {
+				return 0, nil, err
+			}
+		}
 		code, h, err := c.roundTrip(ctx, method, path, hdr, body, out, current.Token())
 		if code != http.StatusUnauthorized {
 			return code, h, err
@@ -481,6 +473,11 @@ func (c *Connector) request(ctx context.Context, method, path string, hdr http.H
 			return code, h, err
 		}
 		c.kickCheck()
+		// An unbound action cannot follow a token refresh to another login.
+		// Inbox replies are bound to the original account epoch.
+		if method == http.MethodPost && !scoped {
+			return code, h, err
+		}
 	}
 }
 

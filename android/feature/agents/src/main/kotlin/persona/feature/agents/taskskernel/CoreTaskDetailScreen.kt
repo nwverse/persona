@@ -105,6 +105,7 @@ fun CoreTaskDetailScreen(
     sessions: List<Session> = emptyList(),
     loadLaunchers: (suspend (String) -> List<AgentLauncher>)? = null,
     standingAuthorizations: StandingAuthorizationsSource? = null,
+    onOpenTerminal: ((SessionKey) -> Unit)? = null,
 ) {
     val detailRead by controller.store.detail.collectAsStateWithLifecycle()
     val timelineRead by controller.store.timeline.collectAsStateWithLifecycle()
@@ -391,33 +392,22 @@ fun CoreTaskDetailScreen(
                 val reviewAt = CoreTaskDetailFormat.effectiveReviewAt(content.decisionReview, ask)
                 item(key = "core-detail-ask") {
                     Spacer(Modifier.height(Tokens.Space.m))
-                    CoreTaskAskCard(
+                    CoreTaskAskCardHost(
+                        address = address,
+                        controller = controller,
                         ask = ask,
+                        agents = content.agents,
+                        reviewAt = reviewAt,
+                        isDecisionAsk = isDecisionAsk,
                         canWrite = canWrite,
-                        canDismiss = isDecisionAsk && reviewAt != null,
                         busy = busy,
-                        onAccept = { input -> runAction(acceptedToast) { controller.accept(address, input) } },
-                        onAnswerAsk = { askId, input ->
-                            actionError = null
-                            scope.launch {
-                                controller.answerAsk(address, askId, input).onSuccess { reply ->
-                                    showAnsweredFeedback(reply, askId, reviewAt)
-                                }.onFailure { err ->
-                                    actionError = err.message?.takeIf(String::isNotBlank) ?: fallbackError
-                                }
-                            }
-                        },
-                        onAnswerAskText = { askId, text ->
-                            actionError = null
-                            val result = controller.answerAsk(address, askId, TodoAskAnswer(text = text))
-                            result.onSuccess { reply ->
-                                showAnsweredFeedback(reply, askId, reviewAt)
-                            }.onFailure { err ->
-                                actionError = err.message?.takeIf(String::isNotBlank) ?: fallbackError
-                            }
-                            result.isSuccess
-                        },
+                        overlays = overlays,
+                        acceptedToast = acceptedToast,
+                        fallbackError = fallbackError,
+                        onActionError = { actionError = it },
+                        onAnsweredFeedback = ::showAnsweredFeedback,
                         onDismissDecision = { reviewAt?.let(::runDismissDecision) },
+                        onOpenTerminal = onOpenTerminal,
                     )
                 }
             }

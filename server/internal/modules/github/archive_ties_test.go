@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	gh "github.com/nwverse/persona/server/extensions/github"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
@@ -64,8 +66,8 @@ func (f *archiveTieAPI) connector(t *testing.T) *Connector {
 	return c
 }
 
-func (f *archiveTieAPI) issue(n int) issue {
-	return issue{Number: n, Title: fmt.Sprintf("Synthetic issue %d", n), Body: "Synthetic body", User: user{Login: "example"},
+func (f *archiveTieAPI) issue(n int) gh.Issue {
+	return gh.Issue{Number: n, Title: fmt.Sprintf("Synthetic issue %d", n), Body: "Synthetic body", User: gh.User{Login: "example"},
 		RepoURL: "https://api.github.com/repos/example-org/example-repo", CreatedAt: f.at.Add(-time.Hour), UpdatedAt: f.issues[n]}
 }
 
@@ -172,7 +174,7 @@ func (f *archiveTieAPI) search(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid timestamp", http.StatusBadRequest)
 		return
 	}
-	var items []issue
+	var items []gh.Issue
 	for n, at := range f.issues {
 		if at.Before(lower) || exclusive && at.Equal(lower) || !upper.IsZero() && at.After(upper) {
 			continue
@@ -311,8 +313,8 @@ func TestChangesTiedSearchFailureRetry(t *testing.T) {
 	if err == nil || len(batches) != 6 {
 		t.Fatalf("failed thread: %d batches, %v", len(batches), err)
 	}
-	if cur := longCursor(t, failedNext); cur.Boundary["example-org/example-repo#7"] {
-		t.Fatalf("failed thread recorded as complete: %s", failedNext)
+	if failedNext != cursor {
+		t.Fatalf("cursor moved on failure: %s", failedNext)
 	}
 	f.mu.Lock()
 	f.failThread = 0
@@ -558,7 +560,7 @@ func prepareArchiveBoundary(t *testing.T) (*archiveTieAPI, *Connector, string, m
 		addArchiveBatches(t, seen, batches)
 		cursor = next
 		cur := longCursor(t, cursor)
-		if cur.Scan != nil && cur.Scan.Validated && archiveBoundaryDone(cur.Boundary, cur.Scan.Ready) {
+		if cur.Scan != nil && cur.Scan.Validated && maps.Equal(cur.Boundary, cur.Scan.Ready) {
 			if len(seen) != 121 {
 				t.Fatalf("validated %d bodies before processing the whole boundary", len(seen))
 			}
