@@ -1490,8 +1490,8 @@ describe("UI 10: the control room", () => {
     const fitted = transformOf(layer);
     expect(fitted[2]).toBeCloseTo(0.25, 6);
 
-    // a 300 px canvas draws the narrow node (#31932): 152 wide, 180 apart, so the gap to the children is 28
-    const gap = 28;
+    // a 300 px canvas draws the narrow node (#31932): 152 wide, 200 apart left to right, the usual 48 px gap
+    const gap = 48;
     const foldScaleRight = Number.parseFloat(layer.style.getPropertyValue("--graph-fold-scale"));
     expect(foldScaleRight).toBeCloseTo(graphFoldScale(0.25, gap), 6);
     expect(foldScaleRight).toBeLessThan(1.5); // never 4x at zoom=0.25

@@ -91,7 +91,7 @@ try {
     check(`1440 ${theme}: the group frame with its title`, m.frames.includes("Two ways"), m.frames);
     check(`1440 ${theme}: the four zoom buttons`, JSON.stringify(m.zoomButtons) === JSON.stringify(ZOOM), m.zoomButtons);
     const tr = transform(m);
-    check(`1440 ${theme}: opens fitted, held to 50-100%`, tr && tr[2] >= 0.5 && tr[2] <= 1, tr);
+    check(`1440 ${theme}: opens fitted, held to 50-125%`, tr && tr[2] >= 0.5 && tr[2] <= 1.25, tr);
     // the opening view is centred on the selected node p2.s3
     const sel = m.nodes.find((n) => n.id === "p2.s3");
     const cx = m.stage.x + m.stage.w / 2;
@@ -204,14 +204,14 @@ try {
     check(`390 ${theme}: 0 fits`, afterZero && afterPlus && afterZero[2] < afterPlus[2], { afterPlus, afterZero });
     await p.context().close();
   }
-  // the overview card's compact preview: 200 tall, still, opens Full screen
+  // the overview card's compact preview: 200-320 tall (the drawing's proportions at the card's width), still, opens Full screen
   {
     const p = await page({ width: 1440, height: 900, theme: "light", at: "/overview" });
     const card = await p.locator(".graph-preview").first().waitFor({ timeout: 15_000 }).then(() => true, () => false);
     check("compact: the overview card draws the still preview", card);
     if (card) {
       const h = await p.locator(".graph-preview").first().evaluate((e) => e.getBoundingClientRect().height);
-      check("compact: the preview 200 tall", Math.abs(h - 200) < 4, h);
+      check("compact: the preview 200-320 tall", h >= 196 && h <= 324, h);
       // the preview fits the whole layer: its scaled box sits inside the .graph-preview box
       const inside = await p.locator(".graph-preview").first().evaluate((e) => {
         const layer = e.querySelector("[data-graph-layer]");

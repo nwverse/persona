@@ -79,6 +79,9 @@ const ARROW = 6;
 // margin around the layer.
 const NARROW_NODE_W = 152;
 const NARROW_PITCH_X = 180;
+// Left to right the narrow node keeps the usual 48 px gap to its children: a fold control sits in that gap, and a
+// 28 px one would hold it under 24 px on screen below 100% (#31932).
+const NARROW_PITCH_RIGHT = 200;
 const NARROW_MARGIN = 16;
 // The lab draws a top-to-bottom graph's lines and labels through lib/graph-route.ts; a graph with edge labels gets this
 // much more row gap for them. LABEL_H is a label's box height (text-submeta on one line), before the text size.
@@ -532,7 +535,7 @@ export function GraphCanvas({ item, compact, readOnly, busy, onPress, canPress }
   const down = direction === "down";
   const hasLabels = item.edges?.some((edge) => edge.label);
   // Horizontal annotations need room in the node gap. Vertical annotations sit to the side of the edge.
-  const pitchX = ((narrowBox ? NARROW_PITCH_X : PITCH_X) + (hasLabels && !down ? baseW / 2 : 0)) * textScale;
+  const pitchX = ((narrowBox ? (down ? NARROW_PITCH_X : NARROW_PITCH_RIGHT) : PITCH_X) + (hasLabels && !down ? baseW / 2 : 0)) * textScale;
   // A `layered` graph whose nodes have groups is placed in bands (lib/graph-bands.ts); any other top-to-bottom graph
   // runs its lines and labels through lib/graph-route.ts; left to right, the usual curves.
   const banded = (item.layout ?? "tree") === "layered" && (item.nodes ?? []).some((n) => n.group);

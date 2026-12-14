@@ -5234,7 +5234,8 @@ node, never over it — inside the node's own list item, so Tab walks a node the
 they fold one themselves. The keyboard walks the nodes in reading order (arrows pan, +/- zoom, 0 fits) and a focused node is panned into view; nodes fade in only when they
 are new or their fields changed. A card draws the same graph as a still fitted preview, as tall as the drawing's proportions make it at the card's width (200–320 px) —
 fitted with no zoom floor, so a big graph fits too — with no buttons or presses, a chip with the walkthrough's step count when it has steps; pressing it opens Full screen, the
-same interactive canvas as the page's. Below a 600 px canvas the node is the narrow one (152 wide, 180 apart). The web's native stream still sends 7.
+same interactive canvas as the page's. Below a 600 px canvas the node is the narrow one (152 wide; 180 apart top to bottom, 200 left to
+right, so a fold control keeps its 24 px in the gap). The web's native stream still sends 7.
 
 **The web's non-still canvas** (#11234) is a control room; a page, Full screen and a card's Full screen all draw it (the card itself stays a
 still 200 px preview). A view with a `graph`, `scene`, or `map` takes the wide page width (`wideView`, up to 1680 px) like split, columns, code and diff views; on wide containers the collapsible outline (208 px → 260 px at `60rem` → 300 px at `80rem`) and timeline label column (148 px → 200 px at `60rem`) widen responsively so indented node titles have room. A collapsible outline of the visible nodes runs down the leading side: `j` / `k` and the arrow keys walk it,

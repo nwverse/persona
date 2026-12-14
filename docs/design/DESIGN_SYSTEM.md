@@ -1035,7 +1035,7 @@ An extension's graph (UI version 10's `graph`, #9727; `docs/extensions/extension
 On the web (#31932) edges end in a 6 px arrowhead in the edge's own stroke; top to bottom, an edge that skips rows runs in a lane
 outside the nodes with 6 px rounded corners instead of curving under them, and an edge label is one line beside its own edge,
 covering no node, fold control or line (cut with an ellipsis when it has to be); below a 600 px canvas the node is the narrow one
-(152 × 64, pitch 180). A `layered` graph with groups is drawn in bands: one frame per group across its layers, an edge that skips
+(152 × 64, pitch 180 top to bottom, 200 left to right so a fold control keeps its 24 px). A `layered` graph with groups is drawn in bands: one frame per group across its layers, an edge that skips
 layers in a channel of its own, labels on their own line. A walkthrough's current step has an accent border and a soft accent glow,
 its edges in the accent ink at 2.25 px, and the rest at 28% (edges 16%, frames without the step 55%); the inspector floats over a wide
 canvas as an overlay surface (`--shadow-overlay`, the card radius), and a phone's Full screen keeps its details in a bottom sheet.
