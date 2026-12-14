@@ -19,13 +19,12 @@ import (
 )
 
 const (
-	Method           = "plugins.larkx_dm_workspace"
-	MaxCalls         = 6
-	MaxResult        = 8 << 10
-	MaxTotal         = 24 << 10
-	ResearchDuration = 2 * time.Minute
-	// GuestDuration bounds a native guest research turn: the model may make several tool rounds, so it is longer
-	// than the one-shot worker's process timeout while still a hard ceiling for the request's revision reads.
+	Method    = "plugins.larkx_dm_workspace"
+	MaxCalls  = 6
+	MaxResult = 8 << 10
+	MaxTotal  = 24 << 10
+	// GuestDuration bounds a native guest research turn: the model may make several tool rounds, so it is a hard
+	// ceiling for the request's revision reads and tool budget.
 	GuestDuration = 5 * time.Minute
 )
 

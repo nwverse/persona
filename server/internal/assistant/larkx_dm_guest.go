@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/guestworkspace"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -31,17 +32,6 @@ const (
 	larkxDMSessionKeep     = 7 * 24 * time.Hour
 	larkxDMDecisionTimeout = 24 * time.Hour
 )
-
-// larkxWorkspaceBackend reports which research execution backend a turn uses. The worker path is the historical
-// extension-managed one-shot Codex; the guest path runs the standard isolated Persona guest session.
-func larkxWorkspaceBackend(turn assistantwire.LarkxDMGuestTurn) string {
-	switch turn.WorkspaceBackend {
-	case assistantwire.WorkspaceBackendGuest:
-		return assistantwire.WorkspaceBackendGuest
-	default:
-		return assistantwire.WorkspaceBackendWorker
-	}
-}
 
 // larkxDMRecord is one sender+chat conversation. Draft and question are stored only for a pending owner decision;
 // terminal records keep metadata and hashes, not the message body.
@@ -67,10 +57,14 @@ type larkxDMRecord struct {
 	At                time.Time `json:"at"`
 	ExpiresAt         time.Time `json:"expires_at,omitempty"`
 	WorkspaceRevision string    `json:"workspace_revision,omitempty"`
-	WorkspaceBackend  string    `json:"workspace_backend,omitempty"`
 	WorkspaceCalls    int       `json:"workspace_calls,omitempty"`
 	WorkspaceBytes    int       `json:"workspace_bytes,omitempty"`
 	WorkspaceReading  bool      `json:"-"`
+	// WorkspaceFailures counts consecutive refused/failed reads for the circuit breaker.
+	WorkspaceFailures int `json:"workspace_failures,omitempty"`
+	// WorkspaceStopPending records that revocation lost the session.stop RPC (node offline or hub restart).
+	// Reconciliation retries it when the node is reachable again; revision checks fail closed regardless.
+	WorkspaceStopPending bool `json:"workspace_stop_pending,omitempty"`
 }
 
 type larkxDMBook struct {
@@ -165,8 +159,14 @@ func (s *Service) larkxDMTools(ctx context.Context, key, session string) []proto
 	return append(s.larkxDMReplyTools(), guestworkspace.Tools()...)
 }
 
+// MaxConsecutiveWorkspaceFailures opens the circuit after this many failed reads in one request. The model then
+// cannot keep burning the per-request call budget on a broken provider or malformed repeated calls; it must answer
+// from gathered evidence or say the research is unavailable.
+const MaxConsecutiveWorkspaceFailures = 3
+
 func (s *Service) larkxWorkspaceRead(ctx context.Context, key, session, name string, args json.RawMessage) proto.ToolResult {
 	const unavailable = "workspace read is unavailable for this request"
+	const circuitOpen = "workspace read circuit is open after repeated failures; stop calling workspace tools and answer from the evidence you have or say the research is unavailable"
 	b := s.larkxDMBook()
 	b.mu.Lock()
 	if err := b.load(ctx, s); err != nil {
@@ -180,6 +180,10 @@ func (s *Service) larkxWorkspaceRead(ctx context.Context, key, session, name str
 		b.mu.Unlock()
 		return proto.TextResult(unavailable, true)
 	}
+	if rec.WorkspaceFailures >= MaxConsecutiveWorkspaceFailures {
+		b.mu.Unlock()
+		return proto.TextResult(circuitOpen, true)
+	}
 	binding, expires := rec.workspaceBinding(), rec.ExpiresAt
 	rec.WorkspaceCalls++
 	if err := b.save(ctx, s); err != nil {
@@ -188,9 +192,19 @@ func (s *Service) larkxWorkspaceRead(ctx context.Context, key, session, name str
 	}
 	rec.WorkspaceReading = true
 	b.mu.Unlock()
+	// Count every unsuccessful attempt against the circuit; a successful read resets the streak.
+	succeed := false
 	defer func() {
 		b.mu.Lock()
 		rec.WorkspaceReading = false
+		if rec != nil && rec.State == larkxDMStateAsked {
+			if succeed {
+				rec.WorkspaceFailures = 0
+			} else {
+				rec.WorkspaceFailures++
+			}
+			_ = b.save(context.WithoutCancel(ctx), s)
+		}
 		b.mu.Unlock()
 	}()
 	query, err := guestworkspace.Parse(name, args)
@@ -206,15 +220,18 @@ func (s *Service) larkxWorkspaceRead(ctx context.Context, key, session, name str
 		return proto.TextResult(unavailable, true)
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if readCtx.Err() != nil || rec != b.records[key] || rec.State != larkxDMStateAsked ||
 		rec.WorkspaceBytes+len(response.Text) > guestworkspace.MaxTotal {
+		b.mu.Unlock()
 		return proto.TextResult(unavailable, true)
 	}
 	rec.WorkspaceBytes += len(response.Text)
 	if err := b.save(ctx, s); err != nil {
+		b.mu.Unlock()
 		return proto.TextResult(unavailable, true)
 	}
+	b.mu.Unlock()
+	succeed = true
 	return proto.TextResult(response.Text, false)
 }
 
@@ -265,18 +282,11 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	rec.Started = false
 	rec.Review, rec.OnReviewError = turn.Review, turn.OnReviewError
 	rec.WorkspaceRevision = turn.WorkspaceRevision
-	rec.WorkspaceBackend = larkxWorkspaceBackend(turn)
-	nativeBackend := rec.WorkspaceRevision != "" && rec.WorkspaceBackend == assistantwire.WorkspaceBackendGuest
-	if rec.WorkspaceRevision != "" {
-		if !nativeBackend {
-			// The worker runs as a detached goroutine: mark accepted immediately so a repeated receipt is ignored.
-			rec.Started = true
-		}
-		if rec.Mode != "shadow" {
-			rec.Mode = "all_confirm"
-			if turn.WorkspaceAutoSend {
-				rec.Mode = "auto"
-			}
+	rec.WorkspaceFailures = 0
+	if rec.WorkspaceRevision != "" && rec.Mode != "shadow" {
+		rec.Mode = "all_confirm"
+		if turn.WorkspaceAutoSend {
+			rec.Mode = "auto"
 		}
 	}
 	rec.At, rec.ExpiresAt = time.Now().UTC(), turn.ExpiresAt
@@ -292,20 +302,15 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	if supersededRequest != "" {
 		s.supersedeLarkxDMDecision(ctx, supersededDecision, supersededRequest, turn, session)
 	}
-	if binding.Revision != "" && rec.WorkspaceBackend == assistantwire.WorkspaceBackendWorker {
-		go s.runLarkxWorkspaceResearch(context.WithoutCancel(ctx), turn, binding, key, session)
-		s.larkxDMAudit(ctx, "triggered", "workspace_worker", turn, session)
-		return nil
-	}
 
 	ref, err := s.loadLarkxDMReference(ctx, turn)
 	if err != nil {
 		s.larkxDMAudit(ctx, "context_refused", "selected_source_unavailable", turn, session)
 		return err
 	}
-	nativeWorkspace := binding.Revision != "" && rec.WorkspaceBackend == assistantwire.WorkspaceBackendGuest
+	workspaceResearch := binding.Revision != ""
 	workspaceTools := []string(nil)
-	if nativeWorkspace {
+	if workspaceResearch {
 		for _, name := range guestworkspace.Names() {
 			if slices.Contains(turn.WorkspaceTools, name) {
 				workspaceTools = append(workspaceTools, name)
@@ -314,12 +319,16 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	}
 	prompt := prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: s.owner(ctx), Language: answerLanguage(s.hello(ctx).Locale),
 		Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID, Question: turn.Question, Empty: larkxDMEmptyQuestion(turn.Question),
-		Workspace: nativeWorkspace, WorkspaceTools: workspaceTools,
+		Workspace: workspaceResearch, WorkspaceTools: workspaceTools,
 		Projects: ref.Projects, Memories: ref.Memories, Published: ref.Published, OwnerNote: turn.OwnerNote})
 	if isNew {
 		tools := []string{larkxDMReplyTool}
 		tools = append(tools, workspaceTools...)
-		err = s.startLarkxDMSession(ctx, machine, session, key, prompt, tools)
+		purpose := ""
+		if workspaceResearch {
+			purpose = models.PurposeLarkxGuest
+		}
+		err = s.startLarkxDMSession(ctx, machine, session, key, prompt, tools, purpose)
 	} else {
 		err = s.sendOnce(ctx, machine, map[string]any{"session_id": session, "text": prompt,
 			"client_msg_id": "larkxdm:" + requestID})
@@ -381,43 +390,89 @@ func (s *Service) RevokeLarkxWorkspace(ctx context.Context, revoke assistantwire
 		}
 		b.mu.Lock()
 		rec := b.records[t.key]
-		native := rec != nil && rec.WorkspaceBackend == assistantwire.WorkspaceBackendGuest
 		if rec != nil && rec.State == larkxDMStateAsked {
 			rec.State, rec.Reason = larkxDMStateDeclined, "workspace_revoked"
 			rec.Question, rec.Draft = "", ""
 			_ = b.save(ctx, s)
 		}
 		b.mu.Unlock()
-		if native && t.machine != "" && t.session != "" {
-			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			if err := s.call(stopCtx, t.machine, deviceSessionStop, map[string]any{"session_id": t.session}, nil); err != nil &&
-				!retirementPaneMissing(err) {
-				s.logf("larkx dm: stop revoked guest %s: %v", t.session, err)
-			}
-			cancel()
+		if !s.stopRevokedGuest(ctx, t.machine, t.session) {
+			s.markWorkspaceStopPending(t.key)
 		}
 	}
 	return nil
 }
 
-func (s *Service) runLarkxWorkspaceResearch(ctx context.Context, turn assistantwire.LarkxDMGuestTurn, binding assistantwire.LarkxWorkspaceBinding, key, session string) {
-	ctx, cancel := context.WithDeadline(ctx, turn.ExpiresAt)
-	defer cancel()
-	var result assistantwire.LarkxWorkspaceResponse
-	req := assistantwire.LarkxWorkspaceRequest{LarkxWorkspaceBinding: binding, Action: "research", Text: turn.Question}
-	if err := s.appCall(ctx, AppPlugins, guestworkspace.Method, req, &result); err != nil || ctx.Err() != nil {
-		s.larkxDMAudit(context.WithoutCancel(ctx), "workspace_failed", "research_unavailable", turn, session)
-		b := s.larkxDMBook()
-		b.mu.Lock()
-		if current := b.records[key]; current != nil && current.RequestID == string(binding.RequestID) && current.State == larkxDMStateAsked {
-			current.State, current.Reason, current.Question = larkxDMStateDeclined, "research_unavailable", ""
-			_ = b.save(ctx, s)
-		}
-		b.mu.Unlock()
+// markWorkspaceStopPending persists that a revoked guest process still needs a stop (node offline or the RPC
+// failed). The durable flag survives hub restarts and is retried by ReconcileWorkspaceStops on startup and when a
+// node reconnects. Every tool/reply revision check fails closed even before the stop lands.
+func (s *Service) markWorkspaceStopPending(key string) {
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.load(context.Background(), s); err != nil {
 		return
 	}
-	args, _ := json.Marshal(map[string]string{"request_id": string(binding.RequestID), "text": result.Text})
-	_ = s.larkxDMReplyCall(ctx, key, session, larkxDMReplyTool, args)
+	if rec := b.records[key]; rec != nil {
+		rec.WorkspaceStopPending = true
+		_ = b.save(context.Background(), s)
+	}
+}
+
+// stopRevokedGuest stops the guest node process on the machine that runs it. It returns false when the RPC did not
+// land (offline node, timeout); the caller persists WorkspaceStopPending for retry. A session that is already gone
+// counts as success.
+func (s *Service) stopRevokedGuest(ctx context.Context, machine, session string) bool {
+	if machine == "" || session == "" {
+		return true
+	}
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := s.call(stopCtx, machine, deviceSessionStop, map[string]any{"session_id": session}, nil); err != nil {
+		if retirementPaneMissing(err) {
+			return true
+		}
+		s.logf("larkx dm: stop revoked guest %s on %s failed (revision checks still fail closed): %v", session, machine, err)
+		return false
+	}
+	return true
+}
+
+// ReconcileWorkspaceStops retries durable revocation stops after a hub restart or a node reconnect. machine != ""
+// limits the retry to one node (used from the sessions-changed hook). It is safe to call repeatedly: a successful
+// stop clears the pending flag.
+func (s *Service) ReconcileWorkspaceStops(ctx context.Context, machine string) error {
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	if err := b.load(ctx, s); err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	type pendingStop struct {
+		key, machine, session string
+	}
+	var pendingStops []pendingStop
+	for key, rec := range b.records {
+		if rec == nil || !rec.WorkspaceStopPending || rec.MachineID == "" || rec.SessionID == "" {
+			continue
+		}
+		if machine != "" && rec.MachineID != machine {
+			continue
+		}
+		pendingStops = append(pendingStops, pendingStop{key, rec.MachineID, rec.SessionID})
+	}
+	b.mu.Unlock()
+	for _, p := range pendingStops {
+		if s.stopRevokedGuest(ctx, p.machine, p.session) {
+			b.mu.Lock()
+			if rec := b.records[p.key]; rec != nil {
+				rec.WorkspaceStopPending = false
+				_ = b.save(ctx, s)
+			}
+			b.mu.Unlock()
+		}
+	}
+	return nil
 }
 
 // supersedeLarkxDMDecision withdraws the owner card of a draft a newer question replaced. Best effort: a card the
@@ -443,9 +498,9 @@ func larkxDMEmptyQuestion(q string) bool {
 	return q == "" || larkxDMEmptyRequest.MatchString(q)
 }
 
-func (s *Service) startLarkxDMSession(ctx context.Context, machine, id, key, prompt string, tools []string) error {
+func (s *Service) startLarkxDMSession(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string) error {
 	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: tools,
-		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx"})
+		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
 	if err != nil {
 		_ = s.guestDrop(context.WithoutCancel(ctx), id)
 		return err

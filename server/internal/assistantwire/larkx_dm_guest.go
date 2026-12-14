@@ -19,17 +19,9 @@ type LarkxDMSenderID string
 const MethodLarkxDMGuest = "larkx.guest"
 
 // MethodLarkxWorkspaceRevoked is larkx.workspace_revoked: the extension manager tells the assistant that a
-// workspace grant or its read-only provider changed, so any native guest research session for the key must stop at
-// once. The worker backend cancels its app-call context in the manager; the native guest backend additionally has
-// to stop the node process running the multi-turn guest.
+// workspace grant or its read-only provider changed, so the guest research session for the key must stop at once.
+// The manager cancels in-flight read app-calls and the assistant stops the node process running the multi-turn guest.
 const MethodLarkxWorkspaceRevoked = "larkx.workspace_revoked"
-
-// WorkspaceBackendWorker runs the research in the private extension's own one-shot worker (the historical path).
-// WorkspaceBackendGuest runs it as the standard isolated Persona guest session with the whitelisted read tools.
-const (
-	WorkspaceBackendWorker = "worker"
-	WorkspaceBackendGuest  = "guest"
-)
 
 // LarkxWorkspaceRevoke identifies the visitor conversation whose workspace access was revoked.
 type LarkxWorkspaceRevoke struct {
@@ -94,8 +86,6 @@ type LarkxDMGuestTurn struct {
 	WorkspaceRevision string   `json:"workspace_revision,omitempty"`
 	WorkspaceTools    []string `json:"workspace_tools,omitempty"`
 	WorkspaceAutoSend bool     `json:"workspace_auto_send,omitempty"`
-	// WorkspaceBackend selects worker (extension one-shot Codex) or guest (standard native guest session).
-	WorkspaceBackend string `json:"workspace_backend,omitempty"`
 
 	ExpiresAt time.Time `json:"expires_at"`
 }

@@ -51,8 +51,6 @@ type larkxDMGuestConfig struct {
 	IdleHours        int
 	WorkspaceEnabled bool
 	WorkspaceGrants  []larkxWorkspaceGrant
-	// WorkspaceBackend is "guest" for the standard native guest session or ""/"worker" for the extension worker.
-	WorkspaceBackend string
 	Revision         string
 }
 
@@ -341,12 +339,8 @@ func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool
 		turn.WorkspaceRevision = workspaceRevision
 		turn.WorkspaceTools = workspaceTools
 		turn.WorkspaceAutoSend = workspaceAutoSend
-		turn.WorkspaceBackend = workspaceBackendForTurn(cfg)
-		researchWindow := guestworkspace.ResearchDuration + 20*time.Second
-		if turn.WorkspaceBackend == assistantwire.WorkspaceBackendGuest {
-			researchWindow = guestworkspace.GuestDuration + 20*time.Second
-		}
-		turn.ExpiresAt = now.Add(researchWindow)
+		// Research runs in the standard native guest session: allow the multi-turn tool loop a bounded window.
+		turn.ExpiresAt = now.Add(guestworkspace.GuestDuration + 20*time.Second)
 	}
 	h.audit(context.Background(), larkxDMChannel, "larkx_dm_triggered", "", map[string]any{
 		"chat_id": m.ChatID, "sender_id": m.Guest.SenderID, "request_id": m.ID, "mode": cfg.Mode,

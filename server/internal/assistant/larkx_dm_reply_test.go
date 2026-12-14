@@ -166,7 +166,7 @@ func TestStartLarkxDMGuestNativeBackendStartsIsolatedGuestWithWhitelist(t *testi
 	turn := assistantwire.LarkxDMGuestTurn{RequestID: "om_native", MessageID: "om_native", ChatID: "oc_dm", SenderID: "u_guest",
 		Question: "Read handler.go lines 26-37", Mode: "all_confirm", Review: "rules", MaxAnswer: 1000,
 		ExpiresAt: time.Now().Add(time.Hour), WorkspaceRevision: "rev-1",
-		WorkspaceTools: []string{guestworkspace.CodeRead, guestworkspace.LogRead}, WorkspaceBackend: assistantwire.WorkspaceBackendGuest}
+		WorkspaceTools: []string{guestworkspace.CodeRead, guestworkspace.LogRead}}
 	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
 		return assistantwire.LarkxWorkspaceResponse{}, nil // revision check stays current
 	})
@@ -176,9 +176,6 @@ func TestStartLarkxDMGuestNativeBackendStartsIsolatedGuestWithWhitelist(t *testi
 	rec := s.larkxDMBook().records["u_guest/oc_dm"]
 	if rec == nil || rec.State != larkxDMStateAsked || rec.Started != true {
 		t.Fatalf("native guest record wrong: %+v", rec)
-	}
-	if rec.WorkspaceBackend != assistantwire.WorkspaceBackendGuest {
-		t.Fatalf("backend not persisted: %q", rec.WorkspaceBackend)
 	}
 	got := sessionToolNames(t, s, "mac", rec.SessionID)
 	want := []string{larkxDMReplyTool, guestworkspace.CodeRead, guestworkspace.LogRead}
@@ -203,7 +200,6 @@ func TestStartLarkxDMGuestNativeBackendStartsIsolatedGuestWithWhitelist(t *testi
 func TestLarkxDMNativeRevokeStopsRunningGuestSession(t *testing.T) {
 	s, ft, rec := larkxDMTestService(t, "all_confirm")
 	rec.WorkspaceRevision = "rev-native"
-	rec.WorkspaceBackend = assistantwire.WorkspaceBackendGuest
 	s.larkxDMReview = func(context.Context, string, string) (larkxDMReview, error) {
 		return larkxDMReview{Action: "allow"}, nil
 	}
@@ -239,7 +235,6 @@ func TestLarkxDMNativeRevokeStopsRunningGuestSession(t *testing.T) {
 func TestLarkxDMNativeRevokeKeepsSessionWhenRevisionStillValid(t *testing.T) {
 	s, ft, rec := larkxDMTestService(t, "all_confirm")
 	rec.WorkspaceRevision = "rev-native"
-	rec.WorkspaceBackend = assistantwire.WorkspaceBackendGuest
 	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
 		return assistantwire.LarkxWorkspaceResponse{}, nil // check succeeds: revision still current
 	})
@@ -258,7 +253,6 @@ func TestLarkxDMNativeRevokeKeepsSessionWhenRevisionStillValid(t *testing.T) {
 func TestLarkxDMWorkspaceReadEnforcesCallBudgetAndExpiry(t *testing.T) {
 	s, ft, rec := larkxDMTestService(t, "all_confirm")
 	rec.WorkspaceRevision = "rev-budget"
-	rec.WorkspaceBackend = assistantwire.WorkspaceBackendGuest
 	if err := s.guestSetLarkxDM(t.Context(), "mac", rec.SessionID, rec.Key,
 		[]string{larkxDMReplyTool, guestworkspace.CodeRead}); err != nil {
 		t.Fatal(err)
@@ -298,6 +292,132 @@ func TestLarkxDMWorkspaceReadEnforcesCallBudgetAndExpiry(t *testing.T) {
 	}
 }
 
+func TestLarkxDMWorkspaceCircuitBreakerOpensAfterConsecutiveFailures(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	rec.WorkspaceRevision = "rev-circuit"
+	if err := s.guestSetLarkxDM(t.Context(), "mac", rec.SessionID, rec.Key,
+		[]string{larkxDMReplyTool, guestworkspace.CodeRead}); err != nil {
+		t.Fatal(err)
+	}
+	failures := 0
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		failures++
+		return assistantwire.LarkxWorkspaceResponse{}, errors.New("provider down")
+	})
+	args := json.RawMessage(`{"request_id":"om_1","resource":"api","path":"src/app.go","first_line":1,"last_line":2}`)
+	call := func() proto.ToolResult {
+		payload, _ := json.Marshal(map[string]any{"session_id": rec.SessionID, "name": guestworkspace.CodeRead, "args": args, "guest": true})
+		response, handled, err := s.NodeRequest(t.Context(), "mac", "mcp.call", payload)
+		if err != nil || !handled {
+			t.Fatalf("handled=%v err=%v", handled, err)
+		}
+		return response.(proto.ToolResult)
+	}
+	for i := 0; i < MaxConsecutiveWorkspaceFailures; i++ {
+		if out := call(); !out.IsError {
+			t.Fatalf("failing call %d should be an error", i+1)
+		}
+	}
+	if got := s.larkxDMBook().records[rec.Key].WorkspaceFailures; got != MaxConsecutiveWorkspaceFailures {
+		t.Fatalf("failures = %d, want %d", got, MaxConsecutiveWorkspaceFailures)
+	}
+	// The next attempt is rejected by the circuit without reaching the provider.
+	before := failures
+	out := call()
+	if !out.IsError || !strings.Contains(out.Content[0].Text, "circuit is open") {
+		t.Fatalf("expected circuit-open result, got %+v", out)
+	}
+	if failures != before {
+		t.Fatalf("open circuit still called the provider: %d additional calls", failures-before)
+	}
+}
+
+func TestLarkxDMWorkspaceSuccessfulReadResetsFailureStreak(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	rec.WorkspaceRevision = "rev-reset"
+	rec.WorkspaceFailures = MaxConsecutiveWorkspaceFailures - 1
+	if err := s.guestSetLarkxDM(t.Context(), "mac", rec.SessionID, rec.Key,
+		[]string{larkxDMReplyTool, guestworkspace.CodeRead}); err != nil {
+		t.Fatal(err)
+	}
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		return assistantwire.LarkxWorkspaceResponse{Text: "ok evidence"}, nil
+	})
+	args := json.RawMessage(`{"request_id":"om_1","resource":"api","path":"src/app.go","first_line":1,"last_line":2}`)
+	payload, _ := json.Marshal(map[string]any{"session_id": rec.SessionID, "name": guestworkspace.CodeRead, "args": args, "guest": true})
+	response, _, err := s.NodeRequest(t.Context(), "mac", "mcp.call", payload)
+	if err != nil || response.(proto.ToolResult).IsError {
+		t.Fatalf("recovery read failed: %v %+v", err, response)
+	}
+	if got := s.larkxDMBook().records[rec.Key].WorkspaceFailures; got != 0 {
+		t.Fatalf("success did not reset failure streak: %d", got)
+	}
+}
+
+func TestLarkxDMReconcileWorkspaceStopsRetriesPending(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	rec.WorkspaceRevision = "rev-pending"
+	rec.WorkspaceStopPending = true
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		return assistantwire.LarkxWorkspaceResponse{}, nil
+	})
+	before := len(retireCalls(ft.f))
+	if err := s.ReconcileWorkspaceStops(t.Context(), "mac"); err != nil {
+		t.Fatal(err)
+	}
+	if stops := retireCalls(ft.f); len(stops) != before+1 {
+		t.Fatalf("pending stop not retried: %v", stops)
+	}
+	if s.larkxDMBook().records[rec.Key].WorkspaceStopPending {
+		t.Fatal("successful retry did not clear the pending flag")
+	}
+}
+
+func TestLarkxDMReconcileWorkspaceStopsFiltersByMachine(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	rec.WorkspaceRevision = "rev-multi"
+	rec.WorkspaceStopPending = true
+	rec.MachineID = "mac"
+	// A session event from another machine must not stop this record's machine.
+	if err := s.ReconcileWorkspaceStops(t.Context(), "mac-a"); err != nil {
+		t.Fatal(err)
+	}
+	if stops := retireCalls(ft.f); len(stops) != 0 {
+		t.Fatalf("reconcile touched the wrong machine: %v", stops)
+	}
+	if err := s.ReconcileWorkspaceStops(t.Context(), "mac"); err != nil {
+		t.Fatal(err)
+	}
+	if stops := retireCalls(ft.f); len(stops) != 1 {
+		t.Fatalf("reconnecting machine should retry the pending stop: %v", stops)
+	}
+	if s.larkxDMBook().records[rec.Key].WorkspaceStopPending {
+		t.Fatal("pending flag not cleared after successful stop")
+	}
+}
+
+func TestLarkxDMStopPendingSurvivesBookReload(t *testing.T) {
+	s, _, rec := larkxDMTestService(t, "all_confirm")
+	rec.WorkspaceRevision = "rev-reload"
+	rec.WorkspaceStopPending = true
+	if err := s.larkxDMBook().save(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a hub restart: a fresh book on the same durable store reloads the flag.
+	b := &s.larkxDM
+	b.mu.Lock()
+	b.loaded = false
+	b.records = nil
+	b.mu.Unlock()
+	if err := b.load(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	got := b.records[rec.Key]
+	if got == nil || !got.WorkspaceStopPending {
+		t.Fatalf("stop-pending flag did not survive reload: %+v", got)
+	}
+}
+
 func TestLarkxDMWorkspaceReviewFailureBlocksAllConfirm(t *testing.T) {
 	s, ft, rec := larkxDMTestService(t, "all_confirm")
 	rec.WorkspaceRevision = "synthetic-revision"
@@ -321,61 +441,33 @@ func TestLarkxDMWorkspaceReviewFailureBlocksAllConfirm(t *testing.T) {
 	}
 }
 
-func TestLarkxDMResearchRequiresOwnerDecisionEvenInAutoMode(t *testing.T) {
+// A workspace request always starts the native guest session with the whitelisted tools; even in auto mode the
+// guest's reply goes through the same review/decision boundary as every other workspace answer. The worker research
+// action that used to produce the draft server-side no longer exists.
+func TestLarkxDMWorkspaceTurnStartsNativeGuestEvenInAutoMode(t *testing.T) {
 	s, ft, rec := larkxDMTestService(t, "auto")
-	if err := s.ensureTodosLoaded(t.Context()); err != nil {
-		t.Fatal(err)
-	}
 	b := s.larkxDMBook()
 	b.mu.Lock()
 	delete(b.records, rec.Key)
 	b.mu.Unlock()
-
-	s.larkxDMReview = func(context.Context, string, string) (larkxDMReview, error) {
-		return larkxDMReview{Action: "allow"}, nil
-	}
-	const answer = "The approved file defines an HTTP 401 response."
-	const question = "What happens without a login?"
-	sends := make(chan string, 2)
 	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
-		var req assistantwire.LarkxWorkspaceRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, err
-		}
-		if req.RequestID != "om_research" || req.Revision != "synthetic-revision" {
-			return nil, errors.New("unexpected research binding")
-		}
-		switch req.Action {
-		case "research":
-			if req.Text != question {
-				return nil, errors.New("unexpected research question")
-			}
-			return assistantwire.LarkxWorkspaceResponse{Text: answer}, nil
-		case "send":
-			sends <- req.Text
-		}
 		return assistantwire.LarkxWorkspaceResponse{}, nil
 	})
 	turn := assistantwire.LarkxDMGuestTurn{
-		RequestID: "om_research", SenderID: "u_guest", ChatID: "oc_dm", Question: question,
+		RequestID: "om_research", SenderID: "u_guest", ChatID: "oc_dm", Question: "What happens without a login?",
 		Mode: "auto", WorkspaceRevision: "synthetic-revision", WorkspaceTools: []string{guestworkspace.CodeRead},
 		ExpiresAt: time.Now().Add(time.Minute),
 	}
 	if err := s.StartLarkxDMGuest(t.Context(), turn); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the owner's decision", func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		got := b.records[rec.Key]
-		return got != nil && got.State == larkxDMStateReview && got.DecisionID != "" && got.Draft == answer
-	})
-	if len(sends) != 0 {
-		t.Fatal("research sent to the guest before owner approval")
+	got := s.larkxDMBook().records[rec.Key]
+	if got == nil || got.State != larkxDMStateAsked || got.RequestID != "om_research" {
+		t.Fatalf("workspace turn did not start an asked guest record: %+v", got)
 	}
-	s.larkxDMDecisionDecided(t.Context(), "larkx_dm:om_research", "send")
-	if len(sends) != 1 || <-sends != answer {
-		t.Fatal("owner approval did not send exactly the held draft to the test transport")
+	tools := sessionToolNames(t, s, "mac", got.SessionID)
+	if !slices.Contains(tools, guestworkspace.CodeRead) || !slices.Contains(tools, larkxDMReplyTool) {
+		t.Fatalf("native guest missing whitelisted tools: %v", tools)
 	}
 }
 

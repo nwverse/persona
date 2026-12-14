@@ -2,9 +2,10 @@ package extmgr
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/guestworkspace"
 )
 
@@ -43,15 +44,18 @@ func TestLarkxDMWorkspaceGrantIsDefaultOffAndRequiresExactPair(t *testing.T) {
 	}
 }
 
-func TestLarkxDMWorkspaceBackendDefaultsToWorker(t *testing.T) {
-	if got := workspaceBackendForTurn(larkxDMGuestConfig{}); got != assistantwire.WorkspaceBackendWorker {
-		t.Fatalf("empty backend = %q, want worker", got)
-	}
-	if got := workspaceBackendForTurn(larkxDMGuestConfig{WorkspaceBackend: assistantwire.WorkspaceBackendGuest}); got != assistantwire.WorkspaceBackendGuest {
-		t.Fatalf("guest backend = %q", got)
-	}
-	if got := workspaceBackendForTurn(larkxDMGuestConfig{WorkspaceBackend: "bogus"}); got != assistantwire.WorkspaceBackendWorker {
-		t.Fatalf("unknown backend must fall back to worker, got %q", got)
+// The legacy guest_dm_workspace_backend setting is removed but must decode without error so old saved configs
+// (which contain "worker"/"guest") keep loading; research always runs in the native guest session now.
+func TestLarkxDMWorkspaceIgnoresLegacyBackendSetting(t *testing.T) {
+	var cfg larkxDMGuestConfig
+	provider := offeredTool{ext: &extension.Extension{Record: extension.Record{Config: json.RawMessage(`{
+		"guest_dm_workspace_enabled": true,
+		"guest_dm_workspace_backend": "worker",
+		"guest_dm_workspace_grants": [{"sender_id":"u1","chat_id":"dm1","profile":"example","code_read":true}]
+	}`)}}}
+	applyLarkxWorkspaceConfig(&cfg, provider)
+	if !cfg.WorkspaceEnabled || len(cfg.WorkspaceGrants) != 1 {
+		t.Fatalf("legacy backend value broke config loading: %+v", cfg)
 	}
 }
 
