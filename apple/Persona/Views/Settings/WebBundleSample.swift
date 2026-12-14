@@ -43,8 +43,8 @@ struct WebBundleSample: View {
              "entry":"index.html","digest":"d","page_revision":"v","activation_id":"active","backend_artifact_digest":"backend",
              "state":"\(enabled ? "enabled" : "reviewed_pending_owner")",
              "grant":{"id":"sample","digest":"d","page_revision":"v","granted_at":"2026-01-01T00:00:00Z"},
-             "allowed_queries":["books"],"action_contract":{"allowed_actions":["save","remove"],
-             "confirm_actions":["save"],"destructive_actions":["remove"]},
+             "allowed_queries":["books"],"action_contract":{"allowed_actions":["save","remove","copy"],
+             "biometric_actions":["copy"],"biometric_or_confirm_actions":["save"],"confirm_actions":["save"],"destructive_actions":["remove"]},
              "files":[{"path":"index.html","bytes":\(html.utf8.count),"sha256":"\(hash)"}]}
             """.utf8)
         }

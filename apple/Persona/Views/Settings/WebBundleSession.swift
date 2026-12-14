@@ -36,6 +36,7 @@ nonisolated struct WebBundleMessage: Decodable, Sendable {
     private(set) var phase: Phase = .loading
     private(set) var status: WebBundleStatus?
     private(set) var confirmation: Confirmation?
+    private(set) var verificationError: WebBundleBiometricError?
     private(set) var web: WKWebView?
     var rendering = false
     @ObservationIgnored private var browser: WebBundleBrowser?
@@ -46,7 +47,12 @@ nonisolated struct WebBundleMessage: Decodable, Sendable {
     @ObservationIgnored private weak var socket: LiveConnection?
     @ObservationIgnored private var observer: UUID?
 
-    init(client: WebBundleClient, theme: HTMLThemeTokens, socket: LiveConnection? = nil) {
+    private let verifyBiometrics: WebBundleBiometricCheck
+    @ObservationIgnored private var prompting = false
+
+    init(client: WebBundleClient, theme: HTMLThemeTokens, socket: LiveConnection? = nil,
+         verifyBiometrics: @escaping WebBundleBiometricCheck = WebBundleBiometrics.verify) {
+        self.verifyBiometrics = verifyBiometrics
         self.client = client
         self.theme = theme
         self.socket = socket
@@ -124,6 +130,7 @@ nonisolated struct WebBundleMessage: Decodable, Sendable {
         browser = nil
         web = nil
         rendering = false
+        verificationError = nil
         status = nil
     }
 
@@ -150,6 +157,9 @@ nonisolated struct WebBundleMessage: Decodable, Sendable {
                 try Task.checkCancellation()
                 reply(result, nil)
             } catch {
+                if !Task.isCancelled, let failure = error as? WebBundleBiometricError {
+                    verificationError = failure
+                }
                 reply(nil, "denied")
                 if !Task.isCancelled, let error = error as? APIError, [403, 404, 409].contains(error.status),
                    error.code?.hasPrefix("web_bundle_") == true { fail() }
@@ -175,23 +185,39 @@ nonisolated struct WebBundleMessage: Decodable, Sendable {
             guard status.tier == .privileged, let name = request.name, status.allowedQueries?.contains(name) == true else {
                 throw WebBundleError.denied
             }
-            return try await client.send(.init(instance: instance, params: request.params, confirmed: nil), name: name)
+            return try await client.send(.init(instance: instance, params: request.params, approval: nil), name: name)
         case .action:
             guard message.gesture, let name = request.name else { throw WebBundleError.denied }
             let metadata = try status.action(name)
-            let needsApproval = metadata.confirm == true || metadata.destructive == true
-            if needsApproval {
-                guard confirmation == nil else { throw WebBundleError.denied }
-                let allowed = await withCheckedContinuation { continuation in
-                    decision = continuation
-                    confirmation = Confirmation(name: name, destructive: metadata.destructive == true)
-                }
-                guard allowed else { throw WebBundleError.denied }
-            }
+            let approval = try await approve(name, metadata: metadata)
             try Task.checkCancellation()
-            return try await client.send(.init(instance: instance, params: request.params, confirmed: needsApproval,
+            return try await client.send(.init(instance: instance, params: request.params, approval: approval,
                                                payload: request.payload), name: name)
         }
+    }
+
+    private func approve(_ name: String, metadata: ExtensionWebBundleActionMetadata) async throws -> WebBundleApproval {
+        verificationError = nil
+        guard metadata.verify != nil || metadata.confirm == true || metadata.destructive == true else { return .unconfirmed }
+        guard !prompting else { throw WebBundleError.denied }
+        prompting = true
+        defer { prompting = false }
+        if let policy = metadata.verify {
+            let reason = String(localized: "Allow “\(name)” for \(client.route.owner)")
+            switch policy {
+            case .biometric, .biometricOrConfirm:
+                if try await verifyBiometrics(reason) == .verified { return .biometric }
+                guard policy == .biometricOrConfirm else { throw WebBundleBiometricError.unavailable }
+            case .unknown: throw WebBundleError.denied
+            }
+        }
+        try Task.checkCancellation()
+        let allowed = await withCheckedContinuation { continuation in
+            decision = continuation
+            confirmation = Confirmation(name: name, destructive: metadata.destructive == true)
+        }
+        guard allowed else { throw WebBundleError.denied }
+        return metadata.verify == .biometricOrConfirm ? .ownerConfirm : .confirmed
     }
 }
 #endif

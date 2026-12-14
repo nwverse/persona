@@ -74,7 +74,7 @@ nonisolated struct WebBundleStatus: Decodable, Sendable {
     struct Identity: Decodable, Sendable { let extensionId, pageId, manager: String }
     struct Grant: Decodable, Sendable { let id, digest, pageRevision, grantedAt: String }
     struct Actions: Decodable, Sendable {
-        let allowed, confirm, destructive: [String]
+        let allowed, confirm, destructive, biometric, biometricOrConfirm: [String]
 
         init(from decoder: Decoder) throws {
             let value = try decoder.singleValueContainer()
@@ -82,12 +82,22 @@ nonisolated struct WebBundleStatus: Decodable, Sendable {
                 allowed = names
                 confirm = []
                 destructive = []
+                biometric = []
+                biometricOrConfirm = []
             } else {
                 let metadata = try value.decode([String: [String]].self)
                 allowed = metadata["allowed_actions"] ?? []
                 confirm = metadata["confirm_actions"] ?? []
                 destructive = metadata["destructive_actions"] ?? []
+                biometric = metadata["biometric_actions"] ?? []
+                biometricOrConfirm = metadata["biometric_or_confirm_actions"] ?? []
             }
+        }
+
+        func verification(for name: String) -> ExtensionWebBundleVerification? {
+            if biometric.contains(name) { return .biometric }
+            if biometricOrConfirm.contains(name) { return .biometricOrConfirm }
+            return nil
         }
     }
 
@@ -118,25 +128,35 @@ nonisolated struct WebBundleStatus: Decodable, Sendable {
         guard tier == .privileged, let actions = actionContract, actions.allowed.contains(name) else {
             throw WebBundleError.denied
         }
-        return .init(confirm: actions.confirm.contains(name), destructive: actions.destructive.contains(name))
+        return .init(confirm: actions.confirm.contains(name), destructive: actions.destructive.contains(name),
+                     verify: actions.verification(for: name))
     }
+}
+
+nonisolated enum WebBundleApproval: Sendable {
+    case unconfirmed, confirmed, biometric, ownerConfirm
 }
 
 nonisolated struct WebBundleCall: Encodable, Sendable {
     let instance: WebBundleInstance
     let params: ExtensionWebBundleValue?
     /// A query has neither gesture nor confirmation fields.
-    let confirmed: Bool?
+    let approval: WebBundleApproval?
     var payload: [String: String]?
 
-    enum CodingKeys: String, CodingKey { case params, confirmed, payload, userGesture = "user_gesture" }
+    enum CodingKeys: String, CodingKey { case params, confirmed, payload, userGesture = "user_gesture", verificationMethod = "verification_method" }
     func encode(to encoder: Encoder) throws {
         try instance.encode(to: encoder)
         var keys = encoder.container(keyedBy: CodingKeys.self)
         try keys.encodeIfPresent(params, forKey: .params)
-        if let confirmed {
+        if let approval {
             try keys.encode(true, forKey: .userGesture)
-            try keys.encode(confirmed, forKey: .confirmed)
+            try keys.encode(approval != .unconfirmed, forKey: .confirmed)
+            switch approval {
+            case .biometric: try keys.encode("biometric", forKey: .verificationMethod)
+            case .ownerConfirm: try keys.encode("owner_confirm", forKey: .verificationMethod)
+            case .unconfirmed, .confirmed: break
+            }
             try keys.encodeIfPresent(payload, forKey: .payload)
         }
     }
@@ -185,7 +205,7 @@ nonisolated struct WebBundleClient: Sendable {
     }
 
     @concurrent func send(_ call: WebBundleCall, name: String) async throws -> String {
-        let action = call.confirmed != nil
+        let action = call.approval != nil
         let path = runtimePath + (action ? "/actions/" : "/queries/") + name
         let limit = action ? WebBundleLimits.actionBytesMost : WebBundleLimits.queryRequestBytesMost
         guard try JSON.encoder.encode(call).count <= limit else { throw WebBundleError.tooLarge }
