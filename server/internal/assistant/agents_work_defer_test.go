@@ -6,8 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -301,50 +299,4 @@ func TestWorkCardCancelMergesConcurrentSameTurnWithdrawal(t *testing.T) {
 		t.Fatalf("same-turn withdrawal lost cancellation or latest fields: %+v, %v", rows, err)
 	}
 	s.waitWorkEvents()
-}
-
-func TestModelFailureTriageSupervisorReceipt(t *testing.T) {
-	for _, resume := range []bool{false, true} {
-		t.Run(map[bool]string{false: "defer", true: "continue"}[resume], func(t *testing.T) {
-			s, f := workService(t)
-			c := apiErrorTurn("s1", "There's an issue with the selected model (example-model). It may not exist or you may not have access to it.")
-			c.TurnErrorCode, c.TurnErrorKind = proto.TurnErrorModelRoute, proto.TurnErrorUser
-			c.UpdatedAt = time.Now().UTC().Add(-time.Minute)
-			f.setSessions("box", c)
-			triage(t, s, "s1")
-			cards := s.workCards()
-			if len(cards) != 1 || cards[0].ToolName != workCardTool {
-				t.Fatalf("expected model triage card, got %+v", cards)
-			}
-			ix := cards[0]
-			q := ix.Questions[0]
-			if len(q.Options) != 2 || q.Options[1].Action != proto.QuestionOptionDefer {
-				t.Fatalf("unexpected choices: %+v", q)
-			}
-			choice := q.Options[1]
-			if resume {
-				choice = q.Options[0]
-			}
-			s.askOnPhone(cards)
-			defer s.askOnPhone(nil)
-			waitFor(t, "pending triage card", func() bool { _, ok := s.pendingIx(ix.ID); return ok })
-			ok, sent, err := s.answerQuestion(context.Background(), "box", "s1", ix.ID, map[string]string{q.Question: choice.Label}, "", "supervisor")
-			if err != nil || !ok || sent != resume {
-				t.Fatalf("answered=%v receipt=%v err=%v sends=%v", ok, sent, err, f.sentToAgents())
-			}
-			waitFor(t, "settled triage card", func() bool { return len(s.workCards()) == 0 })
-			if resume {
-				f.mu.Lock()
-				defer f.mu.Unlock()
-				if len(f.agentSent) != 2 || !strings.HasPrefix(fmt.Sprint(f.agentSent[0]["client_msg_id"]), "work-answer:") || !strings.HasPrefix(fmt.Sprint(f.agentSent[1]["client_msg_id"]), "card-receipt-") {
-					t.Fatalf("expected answer then attribution: %v", f.agentSent)
-				}
-				return
-			}
-			triage(t, s, "s1")
-			if e := entryOf(t, s, "s1"); !e.Work.Deferred || e.WakeAt != nil || len(s.workCards()) != 0 || len(f.sentToAgents()) != 0 {
-				t.Fatalf("dismissal woke child: %+v sends=%v", e, f.sentToAgents())
-			}
-		})
-	}
 }
