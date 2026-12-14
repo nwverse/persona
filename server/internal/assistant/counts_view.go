@@ -126,9 +126,9 @@ func (s *Service) tellTrays(agents, quiet []fleetlive.Input, ixs []proto.Interac
 type countsTodos struct {
 	mu      sync.Mutex
 	counts  opt.Option[assistantwire.TodoCounts]
-	rows    []byte // the list's rows as GET /api/v1/todos sends them, for the conversations' trays (tellTrays)
-	gen     uint64 // the {"type":"todos"} gone out when the kept counts' to-dos were read (todoViewGen)
-	failing bool   // the last recount could not read the list: its failure is logged once, until a count is kept
+	rows    []assistantwire.TrayTodo // the tray fields of the list's rows, for the conversations' trays (tellTrays)
+	gen     uint64                   // the {"type":"todos"} gone out when the kept counts' to-dos were read (todoViewGen)
+	failing bool                     // the last recount could not read the list: its failure is logged once, until a count is kept
 
 	armed bool                            // a recount waits for todosCountSettle or reads the list: one at a time
 	timer *time.Timer                     // its real-clock timer, while it waits
@@ -153,7 +153,7 @@ func (t *countsTodos) kept() opt.Option[assistantwire.TodoCounts] {
 // change nothing.
 func (s *Service) todosCounted(gen uint64, p todoProjection, list []listedTodo) {
 	counts := p.counts()
-	rows, _ := json.Marshal(list) // none on a failure: the trays keep what they told
+	rows := trayTodoRows(list) // only the fields the tray reads, not the full list's notes and ledgers
 	t := &s.fleet.live.counts.todos
 	t.mu.Lock()
 	older := gen < t.gen

@@ -14,7 +14,7 @@ import (
 // round is what one live round hands the teller.
 type round struct {
 	gen      uint64
-	rows     []byte
+	rows     []assistantwire.TrayTodo
 	plans    func([]string) []byte
 	in       assistantwire.TrayInput
 	sessions []*proto.Session
@@ -47,10 +47,7 @@ func fixtureRound(t *testing.T, name string) (round, assistantwire.ConversationT
 		if c.Name != name {
 			continue
 		}
-		rows, err := json.Marshal(c.Input.Todos)
-		if err != nil {
-			t.Fatal(err)
-		}
+		rows := c.Input.Todos
 		sessions := make([]*proto.Session, len(c.Input.Sessions))
 		for i := range c.Input.Sessions {
 			sessions[i] = &c.Input.Sessions[i]
@@ -123,7 +120,7 @@ func TestAConversationWhoseTasksWentIsToldOnceEmpty(t *testing.T) {
 	if budget.Rev != 1 || budget.Entries.Running.N != 1 {
 		t.Fatalf("budget-chat first told %+v", budget)
 	}
-	r.gen, r.rows = 2, []byte(`[]`)
+	r.gen, r.rows = 2, []assistantwire.TrayTodo{}
 	gone := tl.run(r)
 	var emptied *assistantwire.ConversationTrayEvent
 	for i := range gone {
@@ -145,12 +142,9 @@ func TestAConversationWhoseTasksWentIsToldOnceEmpty(t *testing.T) {
 func TestPlansAreLoadedOncePerList(t *testing.T) {
 	var tl Teller
 	r, _ := fixtureRound(t, "steps_fold_under_their_parent")
-	var rows []assistantwire.TrayTodo
-	if err := json.Unmarshal(r.rows, &rows); err != nil {
-		t.Fatal(err)
-	}
+	rows := r.rows
 	rows[0].PlanID = "p-trip"
-	r.rows, _ = json.Marshal(rows)
+	r.rows = rows
 	loads := 0
 	r.plans = func(ids []string) []byte {
 		loads++
