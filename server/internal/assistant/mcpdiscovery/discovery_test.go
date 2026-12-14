@@ -27,7 +27,7 @@ type (
 )
 
 // fakeHost answers the discovery's Host from fixed lists (each answer in turn, the last one repeating) and records
-// every call with the context it got, as where describes it.
+// every call with its arguments (a visibility decision whole) and the context it got, as where describes it.
 type fakeHost struct {
 	mu        sync.Mutex
 	calls     []string
@@ -116,7 +116,7 @@ func (h *fakeHost) ToolLanguage(ctx context.Context) string {
 }
 
 func (h *fakeHost) VisibleTools(ctx context.Context, machine, session string, assistant, guest bool, visibility assistantwire.ToolVisibilityDecision, language string) ([]proto.Tool, error) {
-	i := h.record(fmt.Sprintf("VisibleTools %s/%s %v %v %s %s%s", machine, session, assistant, guest, visibility.Mode, language, where(ctx)))
+	i := h.record(fmt.Sprintf("VisibleTools %s/%s %v %v %+v %s%s", machine, session, assistant, guest, visibility, language, where(ctx)))
 	if h.toolsErr != nil {
 		return nil, h.toolsErr
 	}
@@ -184,21 +184,23 @@ func same(t *testing.T, what string, got, want any) {
 	}
 }
 
-// admissionCalls are a non-assistant discovery's calls before it lists: its admission's context and visibility.
-func admissionCalls(marks string) []string {
-	return []string{"DiscoveryContext mac/s1 false" + marks, "ToolVisibilityDecision mac/s1 true listing1" + marks}
+// admissionCalls are a non-assistant discovery's calls for mac's session before it lists: its admission's context and
+// visibility.
+func admissionCalls(session, marks string) []string {
+	return []string{"DiscoveryContext mac/" + session + " false" + marks, "ToolVisibilityDecision mac/" + session + " true listing1" + marks}
 }
 
-// listingCalls are one listing's calls (the n-th context) of mac/s1 by a non-assistant caller, on the change cursor.
-func listingCalls(n int, cursor, marks string) []string {
+// listingCalls are one listing's calls (the n-th context) of mac's session by a non-assistant caller, on the change
+// cursor, under the listing's visibility decision.
+func listingCalls(n int, session, cursor string, visibility assistantwire.ToolVisibilityDecision, marks string) []string {
 	return []string{
 		"ToolsSnapshot",
-		"DiscoveryContext mac/s1 false" + marks,
+		"DiscoveryContext mac/" + session + " false" + marks,
 		fmt.Sprintf("CaptureModules listing%d%s", n, marks),
-		fmt.Sprintf("ToolVisibilityDecision mac/s1 true listing%d captured%s", n, marks),
+		fmt.Sprintf("ToolVisibilityDecision mac/%s true listing%d captured%s", session, n, marks),
 		fmt.Sprintf("ToolLanguage listing%d captured%s", n, marks),
-		fmt.Sprintf("VisibleTools mac/s1 false false open en listing%d captured%s", n, marks),
-		fmt.Sprintf("GuardDiscoveryCursor mac/s1 false %s listing%d captured%s", cursor, n, marks),
+		fmt.Sprintf("VisibleTools mac/%s false false %+v en listing%d captured%s", session, visibility, n, marks),
+		fmt.Sprintf("GuardDiscoveryCursor mac/%s false %s listing%d captured%s", session, cursor, n, marks),
 	}
 }
 
@@ -239,7 +241,7 @@ func TestDiscoverListsTheToolsWithTheirRevision(t *testing.T) {
 		"CaptureModules listing2",
 		"ToolVisibilityDecision mac/ true listing2 captured",
 		"ToolLanguage listing2 captured",
-		"VisibleTools mac/ false true open en listing2 captured",
+		fmt.Sprintf("VisibleTools mac/ false true %+v en listing2 captured", open),
 		"GuardDiscoveryCursor mac/ false c1 listing2 captured",
 	})
 }
@@ -265,6 +267,7 @@ func TestDiscoverNamesTheVisibilityOfASessionOrAPolicy(t *testing.T) {
 				"tool_language":   "en",
 				"tool_visibility": tc.decision,
 			})
+			same(t, "calls", h.recorded(), join(admissionCalls(tc.session, ""), listingCalls(2, tc.session, "c1", tc.decision, "")))
 		})
 	}
 }
@@ -272,9 +275,14 @@ func TestDiscoverNamesTheVisibilityOfASessionOrAPolicy(t *testing.T) {
 func TestDiscoverForTheAssistantSamplesTheGuardAtAdmission(t *testing.T) {
 	h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, twoTools[:1])
 	out := New(h).Discover(t.Context(), "mac", "s1", true, false, "")
-	if out["revision"] != "c1:guard:catalog_digest="+digestOf(t, twoTools[:1]) {
-		t.Fatalf("answer: %#v", out)
-	}
+	digest := digestOf(t, twoTools[:1])
+	same(t, "answer", out, map[string]any{
+		"revision":        "c1:guard:catalog_digest=" + digest,
+		"catalog_digest":  digest,
+		"tools":           twoTools[:1],
+		"tool_language":   "en",
+		"tool_visibility": open,
+	})
 	same(t, "calls", h.recorded(), []string{
 		"DiscoveryContext mac/s1 true",
 		"ToolVisibilityDecision mac/s1 true listing1",
@@ -284,7 +292,7 @@ func TestDiscoverForTheAssistantSamplesTheGuardAtAdmission(t *testing.T) {
 		"CaptureModules listing2",
 		"ToolVisibilityDecision mac/s1 true listing2 captured",
 		"ToolLanguage listing2 captured",
-		"VisibleTools mac/s1 true false open en listing2 captured",
+		fmt.Sprintf("VisibleTools mac/s1 true false %+v en listing2 captured", open),
 		"GuardDiscoveryCursor mac/s1 true c1 listing2 captured",
 	})
 }
@@ -300,7 +308,7 @@ func TestDiscoverWithAnOldRevisionMarksEveryContextAndLists(t *testing.T) {
 		"tool_language":   "en",
 		"tool_visibility": open,
 	})
-	same(t, "calls", h.recorded(), join(admissionCalls(" revision"), listingCalls(2, "c2", " revision")))
+	same(t, "calls", h.recorded(), join(admissionCalls("s1", " revision"), listingCalls(2, "s1", "c2", open, " revision")))
 }
 
 func TestDiscoverFailsClosed(t *testing.T) {
@@ -347,21 +355,56 @@ func TestDiscoverAnswersAFailedListingWithItsError(t *testing.T) {
 	h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, twoTools)
 	h.toolsErr = errors.New("state unavailable")
 	same(t, "answer", New(h).Discover(t.Context(), "mac", "s1", false, false, ""), map[string]any{"error": "state unavailable"})
-	same(t, "calls", h.recorded(), join(admissionCalls(""), listingCalls(2, "c1", "")[:6]))
+	same(t, "calls", h.recorded(), join(admissionCalls("s1", ""), listingCalls(2, "s1", "c1", open, "")[:6]))
 }
 
 func TestDiscoverAnswersNoToolsAsAnEmptyList(t *testing.T) {
 	h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, nil)
 	out := New(h).Discover(t.Context(), "mac", "", false, false, "")
+	digest := digestOf(t, []proto.Tool{})
+	same(t, "answer", out, map[string]any{
+		"revision":       "c1:guard:catalog_digest=" + digest,
+		"catalog_digest": digest,
+		"tools":          []proto.Tool{},
+		"tool_language":  "en",
+	})
+	same(t, "calls", h.recorded(), join(admissionCalls("", ""), listingCalls(2, "", "c1", open, "")))
 	raw, err := json.Marshal(out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest := digestOf(t, []proto.Tool{})
 	want := `{"catalog_digest":"` + digest + `","revision":"c1:guard:catalog_digest=` + digest + `","tool_language":"en","tools":[]}`
 	if string(raw) != want {
 		t.Fatalf("answer:\n got %s\nwant %s", raw, want)
 	}
+}
+
+func TestDiscoverListsUnderTheListingsOwnDecision(t *testing.T) {
+	// The admission's decision only admits the discovery: the list, its revision and the answer's visibility follow
+	// the listing's own fresh decision, whether a policy appeared or went away in between.
+	tools := twoTools[:1]
+	digest := digestOf(t, tools)
+	t.Run("a policy set after admission", func(t *testing.T) {
+		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open, checked}, tools)
+		same(t, "answer", New(h).Discover(t.Context(), "mac", "", false, false, ""), map[string]any{
+			"revision":        "c1:guard:catalog_digest=" + digest + visibilityOf(t, checked),
+			"catalog_digest":  digest,
+			"tools":           tools,
+			"tool_language":   "en",
+			"tool_visibility": checked,
+		})
+		same(t, "calls", h.recorded(), join(admissionCalls("", ""), listingCalls(2, "", "c1", checked, "")))
+	})
+	t.Run("a policy lifted after admission", func(t *testing.T) {
+		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{checked, open}, tools)
+		same(t, "answer", New(h).Discover(t.Context(), "mac", "", false, false, ""), map[string]any{
+			"revision":       "c1:guard:catalog_digest=" + digest,
+			"catalog_digest": digest,
+			"tools":          tools,
+			"tool_language":  "en",
+		})
+		same(t, "calls", h.recorded(), join(admissionCalls("", ""), listingCalls(2, "", "c1", open, "")))
+	})
 }
 
 func TestDiscoverWaitsForAChangeAndListsAgain(t *testing.T) {
@@ -387,8 +430,8 @@ func TestDiscoverWaitsForAChangeAndListsAgain(t *testing.T) {
 		"tool_language":   "en",
 		"tool_visibility": open,
 	})
-	same(t, "calls", h.recorded(), join(admissionCalls(" revision"), listingCalls(2, "c1", " revision"),
-		[]string{"WatchEvent wait", "Heartbeat"}, listingCalls(3, "c2", " revision")))
+	same(t, "calls", h.recorded(), join(admissionCalls("s1", " revision"), listingCalls(2, "s1", "c1", open, " revision"),
+		[]string{"WatchEvent wait", "Heartbeat"}, listingCalls(3, "s1", "c2", open, " revision")))
 }
 
 func TestDiscoverAnswersUnchangedWhenTheListStaysTheSame(t *testing.T) {
@@ -400,22 +443,22 @@ func TestDiscoverAnswersUnchangedWhenTheListStaysTheSame(t *testing.T) {
 		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, tools)
 		h.heartbeat = time.Millisecond
 		same(t, "answer", discoverAsync(t, h, t.Context(), revision, nil), unchanged)
-		same(t, "calls", h.recorded(), join(admissionCalls(" revision"), listingCalls(2, "c1", " revision"),
-			[]string{"WatchEvent wait", "Heartbeat", "WatchEvent heartbeat"}, listingCalls(3, "c1", " revision")))
+		same(t, "calls", h.recorded(), join(admissionCalls("s1", " revision"), listingCalls(2, "s1", "c1", open, " revision"),
+			[]string{"WatchEvent wait", "Heartbeat", "WatchEvent heartbeat"}, listingCalls(3, "s1", "c1", open, " revision")))
 	})
 	t.Run("after a change that leaves it", func(t *testing.T) {
 		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, tools)
 		close(h.changed)
 		same(t, "answer", discoverAsync(t, h, t.Context(), revision, nil), unchanged)
-		same(t, "calls", h.recorded(), join(admissionCalls(" revision"), listingCalls(2, "c1", " revision"),
-			[]string{"WatchEvent wait", "Heartbeat"}, listingCalls(3, "c1", " revision")))
+		same(t, "calls", h.recorded(), join(admissionCalls("s1", " revision"), listingCalls(2, "s1", "c1", open, " revision"),
+			[]string{"WatchEvent wait", "Heartbeat"}, listingCalls(3, "s1", "c1", open, " revision")))
 	})
 	t.Run("when the caller leaves", func(t *testing.T) {
 		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, tools)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		same(t, "answer", discoverAsync(t, h, ctx, revision, nil), unchanged)
-		same(t, "calls", h.recorded(), join(admissionCalls(" revision"), listingCalls(2, "c1", " revision"),
+		same(t, "calls", h.recorded(), join(admissionCalls("s1", " revision"), listingCalls(2, "s1", "c1", open, " revision"),
 			[]string{"WatchEvent wait", "Heartbeat"}))
 	})
 }
