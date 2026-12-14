@@ -55,10 +55,22 @@ func applyLarkxWorkspaceConfig(cfg *larkxDMGuestConfig, provider offeredTool) {
 	var saved struct {
 		Enabled bool                  `json:"guest_dm_workspace_enabled"`
 		Grants  []larkxWorkspaceGrant `json:"guest_dm_workspace_grants"`
+		Backend string                `json:"guest_dm_workspace_backend"`
 	}
 	if json.Unmarshal(provider.ext.Record.Config, &saved) == nil {
 		cfg.WorkspaceEnabled, cfg.WorkspaceGrants = saved.Enabled, saved.Grants
+		if saved.Backend == assistantwire.WorkspaceBackendGuest || saved.Backend == assistantwire.WorkspaceBackendWorker {
+			cfg.WorkspaceBackend = saved.Backend
+		}
 	}
+}
+
+// workspaceBackendForTurn reports the backend selected by the provider config, defaulting to the worker path.
+func workspaceBackendForTurn(cfg larkxDMGuestConfig) string {
+	if cfg.WorkspaceBackend == assistantwire.WorkspaceBackendGuest {
+		return assistantwire.WorkspaceBackendGuest
+	}
+	return assistantwire.WorkspaceBackendWorker
 }
 
 func (s *larkxDMState) workspaceContext(ctx context.Context) (context.Context, func()) {
@@ -86,6 +98,16 @@ func (s *larkxDMState) cancelWorkspace(id string) {
 	for _, cancel := range s.workspace {
 		cancel()
 	}
+}
+
+// notifyLarkxWorkspaceRevoked asks the assistant to stop any native guest research session whose live revision no
+// longer checks out. It is best effort: every workspace tool call and reply rechecks the revision anyway, and the
+// manager's own app-call contexts were cancelled above. The call is made off the registry change path to avoid
+// re-entering the registry while its change lock is held.
+func (h *Manager) notifyLarkxWorkspaceRevoked() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = h.callAssistant(ctx, assistantwire.MethodLarkxWorkspaceRevoked, assistantwire.LarkxWorkspaceRevoke{}, nil)
 }
 
 func (cfg larkxDMGuestConfig) workspaceGrant(sender, chat string) (larkxWorkspaceGrant, bool) {

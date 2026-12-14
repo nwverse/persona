@@ -24,6 +24,9 @@ const (
 	MaxResult        = 8 << 10
 	MaxTotal         = 24 << 10
 	ResearchDuration = 2 * time.Minute
+	// GuestDuration bounds a native guest research turn: the model may make several tool rounds, so it is longer
+	// than the one-shot worker's process timeout while still a hard ceiling for the request's revision reads.
+	GuestDuration = 5 * time.Minute
 )
 
 const (

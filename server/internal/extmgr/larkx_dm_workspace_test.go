@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/guestworkspace"
 )
 
@@ -39,6 +40,18 @@ func TestLarkxDMWorkspaceGrantIsDefaultOffAndRequiresExactPair(t *testing.T) {
 	cfg.WorkspaceGrants[0].CodeRead = false
 	if _, ok := cfg.workspaceGrant("u1", "dm1"); ok {
 		t.Fatal("grant without an enabled tool was accepted")
+	}
+}
+
+func TestLarkxDMWorkspaceBackendDefaultsToWorker(t *testing.T) {
+	if got := workspaceBackendForTurn(larkxDMGuestConfig{}); got != assistantwire.WorkspaceBackendWorker {
+		t.Fatalf("empty backend = %q, want worker", got)
+	}
+	if got := workspaceBackendForTurn(larkxDMGuestConfig{WorkspaceBackend: assistantwire.WorkspaceBackendGuest}); got != assistantwire.WorkspaceBackendGuest {
+		t.Fatalf("guest backend = %q", got)
+	}
+	if got := workspaceBackendForTurn(larkxDMGuestConfig{WorkspaceBackend: "bogus"}); got != assistantwire.WorkspaceBackendWorker {
+		t.Fatalf("unknown backend must fall back to worker, got %q", got)
 	}
 }
 

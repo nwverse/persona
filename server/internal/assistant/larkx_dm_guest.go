@@ -32,6 +32,17 @@ const (
 	larkxDMDecisionTimeout = 24 * time.Hour
 )
 
+// larkxWorkspaceBackend reports which research execution backend a turn uses. The worker path is the historical
+// extension-managed one-shot Codex; the guest path runs the standard isolated Persona guest session.
+func larkxWorkspaceBackend(turn assistantwire.LarkxDMGuestTurn) string {
+	switch turn.WorkspaceBackend {
+	case assistantwire.WorkspaceBackendGuest:
+		return assistantwire.WorkspaceBackendGuest
+	default:
+		return assistantwire.WorkspaceBackendWorker
+	}
+}
+
 // larkxDMRecord is one sender+chat conversation. Draft and question are stored only for a pending owner decision;
 // terminal records keep metadata and hashes, not the message body.
 type larkxDMRecord struct {
@@ -56,6 +67,7 @@ type larkxDMRecord struct {
 	At                time.Time `json:"at"`
 	ExpiresAt         time.Time `json:"expires_at,omitempty"`
 	WorkspaceRevision string    `json:"workspace_revision,omitempty"`
+	WorkspaceBackend  string    `json:"workspace_backend,omitempty"`
 	WorkspaceCalls    int       `json:"workspace_calls,omitempty"`
 	WorkspaceBytes    int       `json:"workspace_bytes,omitempty"`
 	WorkspaceReading  bool      `json:"-"`
@@ -253,8 +265,13 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	rec.Started = false
 	rec.Review, rec.OnReviewError = turn.Review, turn.OnReviewError
 	rec.WorkspaceRevision = turn.WorkspaceRevision
+	rec.WorkspaceBackend = larkxWorkspaceBackend(turn)
+	nativeBackend := rec.WorkspaceRevision != "" && rec.WorkspaceBackend == assistantwire.WorkspaceBackendGuest
 	if rec.WorkspaceRevision != "" {
-		rec.Started = true
+		if !nativeBackend {
+			// The worker runs as a detached goroutine: mark accepted immediately so a repeated receipt is ignored.
+			rec.Started = true
+		}
 		if rec.Mode != "shadow" {
 			rec.Mode = "all_confirm"
 			if turn.WorkspaceAutoSend {
@@ -275,9 +292,9 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	if supersededRequest != "" {
 		s.supersedeLarkxDMDecision(ctx, supersededDecision, supersededRequest, turn, session)
 	}
-	if binding.Revision != "" {
+	if binding.Revision != "" && rec.WorkspaceBackend == assistantwire.WorkspaceBackendWorker {
 		go s.runLarkxWorkspaceResearch(context.WithoutCancel(ctx), turn, binding, key, session)
-		s.larkxDMAudit(ctx, "triggered", "workspace", turn, session)
+		s.larkxDMAudit(ctx, "triggered", "workspace_worker", turn, session)
 		return nil
 	}
 
@@ -286,16 +303,22 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 		s.larkxDMAudit(ctx, "context_refused", "selected_source_unavailable", turn, session)
 		return err
 	}
+	nativeWorkspace := binding.Revision != "" && rec.WorkspaceBackend == assistantwire.WorkspaceBackendGuest
+	workspaceTools := []string(nil)
+	if nativeWorkspace {
+		for _, name := range guestworkspace.Names() {
+			if slices.Contains(turn.WorkspaceTools, name) {
+				workspaceTools = append(workspaceTools, name)
+			}
+		}
+	}
 	prompt := prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: s.owner(ctx), Language: answerLanguage(s.hello(ctx).Locale),
 		Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID, Question: turn.Question, Empty: larkxDMEmptyQuestion(turn.Question),
+		Workspace: nativeWorkspace, WorkspaceTools: workspaceTools,
 		Projects: ref.Projects, Memories: ref.Memories, Published: ref.Published, OwnerNote: turn.OwnerNote})
 	if isNew {
 		tools := []string{larkxDMReplyTool}
-		for _, name := range guestworkspace.Names() {
-			if turn.WorkspaceRevision != "" && slices.Contains(turn.WorkspaceTools, name) {
-				tools = append(tools, name)
-			}
-		}
+		tools = append(tools, workspaceTools...)
 		err = s.startLarkxDMSession(ctx, machine, session, key, prompt, tools)
 	} else {
 		err = s.sendOnce(ctx, machine, map[string]any{"session_id": session, "text": prompt,
@@ -316,6 +339,64 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	}
 	b.mu.Unlock()
 	s.larkxDMAudit(ctx, "triggered", "", turn, session)
+	return nil
+}
+
+// RevokeLarkxWorkspace is the manager's notification that a workspace grant or the read-only provider changed.
+// The manager already cancels in-flight extension app calls; for the native guest backend the running Claude Code
+// process must also be stopped, otherwise it keeps executing multi-turn tool calls until its next revision check.
+// An empty sender/chat revokes every active workspace request whose live revision no longer checks out.
+func (s *Service) RevokeLarkxWorkspace(ctx context.Context, revoke assistantwire.LarkxWorkspaceRevoke) error {
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	if err := b.load(ctx, s); err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	type target struct {
+		key, machine, session string
+		binding               assistantwire.LarkxWorkspaceBinding
+	}
+	var targets []target
+	for key, rec := range b.records {
+		if rec == nil || rec.WorkspaceRevision == "" || rec.State != larkxDMStateAsked {
+			continue
+		}
+		if revoke.SenderID != "" || revoke.ChatID != "" {
+			if key != larkxDMKey(string(revoke.SenderID), string(revoke.ChatID)) {
+				continue
+			}
+		}
+		if revoke.Request != "" && rec.RequestID != string(revoke.Request) {
+			continue
+		}
+		targets = append(targets, target{key: key, machine: rec.MachineID, session: rec.SessionID, binding: rec.workspaceBinding()})
+	}
+	b.mu.Unlock()
+	for _, t := range targets {
+		// The live check is the race-safe authority: a notification that leaves this revision valid does not
+		// kill a healthy session. The manager answers check against the current grant/provider revision.
+		if s.larkxWorkspaceCheck(ctx, t.binding) {
+			continue
+		}
+		b.mu.Lock()
+		rec := b.records[t.key]
+		native := rec != nil && rec.WorkspaceBackend == assistantwire.WorkspaceBackendGuest
+		if rec != nil && rec.State == larkxDMStateAsked {
+			rec.State, rec.Reason = larkxDMStateDeclined, "workspace_revoked"
+			rec.Question, rec.Draft = "", ""
+			_ = b.save(ctx, s)
+		}
+		b.mu.Unlock()
+		if native && t.machine != "" && t.session != "" {
+			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if err := s.call(stopCtx, t.machine, deviceSessionStop, map[string]any{"session_id": t.session}, nil); err != nil &&
+				!retirementPaneMissing(err) {
+				s.logf("larkx dm: stop revoked guest %s: %v", t.session, err)
+			}
+			cancel()
+		}
+	}
 	return nil
 }
 

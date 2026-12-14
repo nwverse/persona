@@ -740,6 +740,11 @@ func (ps *extensions) changed(c extension.Change) {
 		if c.Old != nil && c.Old.Record.ID != c.ID {
 			ps.h.larkxDMLimits.cancelWorkspace(c.Old.Record.ID)
 		}
+		if c.ID == larkxDMChannel || c.ID == larkxWorkspaceProviderID ||
+			(c.Old != nil && (c.Old.Record.ID == larkxDMChannel || c.Old.Record.ID == larkxWorkspaceProviderID)) {
+			// Off the registry change path: the assistant rechecks revisions and stops native guest processes.
+			go ps.h.notifyLarkxWorkspaceRevoked()
+		}
 		prune := c.Old != nil && c.Old.Full != nil && len(c.Old.Full.WebBundleItems()) != 0
 		if c.Kind == "enabled" && !prune {
 			next := ps.reg.Snapshot(c.ID)
