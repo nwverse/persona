@@ -71,6 +71,10 @@ export interface ChoiceProps {
   onChange?: (next: boolean) => void;
 }
 
+// The terminal dialog's look: an option's name, and its description under it (with or without links).
+const DIALOG_NAME = "block text-[13px] transition-colors";
+const DIALOG_DESC = "block text-[12px] leading-snug text-ink-3";
+
 export function Choice({
   on,
   multi,
@@ -130,11 +134,11 @@ export function Choice({
           {hint !== undefined && (renderHint ? renderHint(hint) : <DigitHint n={hint} />)}
           <ChoiceMark on={on} multi={multi} />
           <span className="min-w-0">
-            <span className={cx("block text-[13px] [overflow-wrap:anywhere] transition-colors", on ? "text-ink" : "text-ink-2")}>
+            <span className={cx(DIALOG_NAME, "[overflow-wrap:anywhere]", on ? "text-ink" : "text-ink-2")}>
               {cardLinkWords(shown.text)}
               {tags}
             </span>
-            {desc && <span className="block text-[12px] leading-snug [overflow-wrap:anywhere] text-ink-3">{cardLinkWords(desc)}</span>}
+            {desc && <span className={cx(DIALOG_DESC, "[overflow-wrap:anywhere]")}>{cardLinkWords(desc)}</span>}
           </span>
         </span>
       </div>
@@ -168,11 +172,11 @@ export function Choice({
       {hint !== undefined && (renderHint ? renderHint(hint) : <DigitHint n={hint} />)}
       <ChoiceMark on={on} multi={multi} />
       <span className="min-w-0">
-        <span className={cx("block text-[13px] transition-colors", on ? "text-ink" : "text-ink-2")}>
+        <span className={cx(DIALOG_NAME, on ? "text-ink" : "text-ink-2")}>
           {shown.text}
           {tags}
         </span>
-        {desc && <span className="block text-[12px] leading-snug text-ink-3">{desc}</span>}
+        {desc && <span className={DIALOG_DESC}>{desc}</span>}
       </span>
     </button>
   );
