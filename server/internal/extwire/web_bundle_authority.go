@@ -78,7 +78,12 @@ const (
 	WebBundleRevoke    WebBundleOperation = "revoke"
 	WebBundleServe     WebBundleOperation = "serve"
 	WebBundleInvoke    WebBundleOperation = "invoke"
+	WebBundleDataQuery WebBundleOperation = "data_query"
 )
+
+func (op WebBundleOperation) Runtime() bool {
+	return op == WebBundleServe || op == WebBundleInvoke || op == WebBundleDataQuery
+}
 
 const webBundlePath = "/api/v1/extensions/{id}/-/web-bundles/{page}"
 
@@ -94,6 +99,8 @@ func WebBundleRoute(pattern string) WebBundleOperation {
 		return WebBundleServe
 	case "POST " + webBundleRuntimePath + "/actions/{action}":
 		return WebBundleInvoke
+	case "POST " + webBundleRuntimePath + "/queries/{query}":
+		return WebBundleDataQuery
 	default:
 		return ""
 	}

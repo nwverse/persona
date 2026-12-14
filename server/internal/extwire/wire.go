@@ -29,6 +29,7 @@ var Routes = []string{
 	"POST " + webBundlePath + "/revoke",
 	"GET " + webBundleRuntimePath + "/payload",
 	"POST " + webBundleRuntimePath + "/actions/{action}",
+	"POST " + webBundleRuntimePath + "/queries/{query}",
 	"/api/v1/extensions/-/web-shells",
 	RouteThemeTokens,
 	RouteWebSurfaces,

@@ -2115,12 +2115,17 @@ type ViewerDeviceID string
 // String returns the ID as it is on the wire.
 func (v ViewerDeviceID) String() string { return string(v) }
 
+// One JSON value whose shape belongs to the extension's named query or action.
+type WebBundleValue = json.RawMessage
+
 // UIParams: ui.render's and ui.action's parameters: what to draw, where, for whom.
 type UIParams struct {
 	Contribution string            `json:"contribution"`
 	State        string            `json:"state"`
 	Action       string            `json:"action,omitempty"`
 	Values       map[string]string `json:"values,omitempty"`
+	// Structured Web page action input, independent of the legacy string values.
+	Params WebBundleValue `json:"params,omitempty"`
 	// ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
 	// the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
 	OwnerUIToken string `json:"owner_ui_token,omitempty"`
@@ -2137,6 +2142,32 @@ type UIParams struct {
 	Machine                   *UIMachine              `json:"machine,omitempty"`
 	Launcher                  *UILauncher             `json:"launcher,omitempty"`
 	Item                      *UIInboxItem            `json:"item,omitempty"`
+}
+
+// UIBundleActionResult: A custom page's ui.action reply. Only toast, view.state and optional JSON data reach the
+// page.
+type UIBundleActionResult struct {
+	Toast string         `json:"toast,omitempty"`
+	View  *View          `json:"view,omitempty"`
+	Data  WebBundleValue `json:"data,omitempty"`
+}
+
+// UIQueryParams: A read-only ui.query from an authorized custom page. May run on load or after ui.invalidate, without
+// a user gesture.
+type UIQueryParams struct {
+	Contribution   string         `json:"contribution"`
+	Query          string         `json:"query"`
+	Params         WebBundleValue `json:"params,omitempty"`
+	Placement      string         `json:"placement"`
+	Size           string         `json:"size"`
+	UIVersion      int            `json:"ui_version"`
+	Platform       string         `json:"platform,omitempty"`
+	ViewerDeviceID ViewerDeviceID `json:"viewer_device_id,omitempty"`
+	Locale         string         `json:"locale,omitempty"`
+}
+
+type UIQueryResult struct {
+	Data WebBundleValue `json:"data"`
 }
 
 // UIImageParams: ui.image's parameters (UI version 6): the hub asks the extension for a picture it drew as a ref, for
@@ -14478,6 +14509,9 @@ var newDef = map[string]func() any{
 	"ExtensionInfo":                   func() any { return new(ExtensionInfo) },
 	"InitializeResult":                func() any { return new(InitializeResult) },
 	"UIParams":                        func() any { return new(UIParams) },
+	"UIBundleActionResult":            func() any { return new(UIBundleActionResult) },
+	"UIQueryParams":                   func() any { return new(UIQueryParams) },
+	"UIQueryResult":                   func() any { return new(UIQueryResult) },
 	"UIImageParams":                   func() any { return new(UIImageParams) },
 	"UIImage":                         func() any { return new(UIImage) },
 	"UIMachine":                       func() any { return new(UIMachine) },
@@ -15165,6 +15199,7 @@ type Call struct {
 // Calls are the calls and events the schemas describe, by name as on the wire.
 var Calls = map[string]Call{
 	"activity.read":                    {Name: "activity.read", From: "program", Params: "ActivityReadParams", Result: "ActivityReadResult"},
+	"ui.query":                         {Name: "ui.query", From: "hub", Params: "UIQueryParams", Result: "UIQueryResult"},
 	"connector.status":                 {Name: "connector.status", From: "hub", Params: "ConnectorParams", Result: "ConnectorStatus"},
 	"connector.manifest":               {Name: "connector.manifest", From: "hub", Params: "ConnectorParams", Result: "ConnectorManifest"},
 	"connector.catalog.list":           {Name: "connector.catalog.list", From: "hub", Params: "ConnectorParams", Result: "ConnectorCatalog"},

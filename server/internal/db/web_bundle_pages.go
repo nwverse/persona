@@ -267,7 +267,7 @@ func (d *DB) WebBundleOwnerCommand(ctx context.Context, caller devicewire.Caller
 		if err := lockWebBundleOwner(ctx, tx, caller, ref.Owner); err != nil {
 			return err
 		}
-		runtime := op == extwire.WebBundleServe || op == extwire.WebBundleInvoke
+		runtime := op.Runtime()
 		p, err := lockWebBundlePage(ctx, tx, ref, !runtime)
 		if runtime {
 			if err != nil {
