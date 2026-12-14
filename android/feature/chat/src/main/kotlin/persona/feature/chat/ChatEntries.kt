@@ -209,6 +209,8 @@ fun ChatDestination(
     /** A Health conversation identified by its host even while its live session row is still loading. */
     healthChat: Boolean = false,
     onLatestItemChanged: ((Item?) -> Unit)? = null,
+    archives: persona.core.contracts.api.AgentArchives? = null,
+    onArchivedRestored: ((SessionKey) -> Unit)? = null,
 ) {
     val context = LocalContext.current.applicationContext
     val services = remember(context) { EntryPointAccessors.fromApplication(context, ChatServices::class.java) }
@@ -222,7 +224,7 @@ fun ChatDestination(
     val routingState = wiring?.connection?.state?.collectAsStateWithLifecycle()?.value
     val features = wiring?.connection?.lastHello?.features.orEmpty()
     val home = rememberChildSessionHome(requested, metadata, wiring?.actions, features,
-        routingState == ConnectionState.Online, side = route.side)
+        routingState == ConnectionState.Online, side = route.side, archives = archives)
     // A link to a side session (#7944) opens its parent, then the side's own chat over it, once.
     val landedSide = remember(home, metadata, features) { home.shownSide(metadata, features)?.takeUnless { historyReadOnly } }
     var sideShown by androidx.compose.runtime.saveable.rememberSaveable(route.machineId, route.sessionId) { mutableStateOf(false) }
@@ -256,10 +258,14 @@ fun ChatDestination(
         )
     val style = renderStyle ?: if (route.kind == persona.core.navigation.ConversationKind.Assistant ||
         shownMetadata.any { it.key == session && it.assistant }) ChatRenderStyle.Assistant else ChatRenderStyle.Agent
-    val sharingManager = shownMetadata.firstOrNull { it.key == session }?.manager?.takeIf { it.isNotBlank() }
-    val sharing = remember(wiring?.agentShares, sharingManager, session) {
-        wiring?.agentShares?.let { provider -> sharingManager?.let { owner -> { provider.forSession(session, owner) } } }
-    }?.takeIf { style == ChatRenderStyle.Agent }
+    val sharingKind = if (style == ChatRenderStyle.Assistant) ShareTargetKind.Assistant else ShareTargetKind.Agent
+    val sharingManager = shownSession?.manager?.takeIf { it.isNotBlank() }
+        ?: managerId?.takeIf { it.isNotBlank() }
+    val sharing = remember(wiring?.agentShares, sharingManager, session, sharingKind) {
+        wiring?.agentShares?.let { provider ->
+            sharingManager?.let { owner -> { provider.forSession(session, owner, sharingKind) } }
+        }
+    }
     val editor = rememberChatDraftEditor(if (historyReadOnly) null else wiring, session)
     val composer by (editor?.composer ?: remember { MutableStateFlow<ChatComposerState?>(null) }).collectAsStateWithLifecycle()
     val error by (editor?.error ?: remember { MutableStateFlow<Int?>(null) }).collectAsStateWithLifecycle()
@@ -345,6 +351,8 @@ fun ChatDestination(
                     handoffTasks = wiring?.tasks,
                     handoffManager = managerId.orEmpty(),
                     assistantManagement = assistantManagement,
+                    archives = archives,
+                    onArchivedRestored = onArchivedRestored,
                     collaborationRolesEnabled = collaborationRoles,
                     execution = executionConfig,
                     mainConversation = assistantSnapshot.mainSession?.sessionId,
@@ -372,14 +380,26 @@ fun ChatDestination(
                 BackHandler { close() }
                 val targetMachine = openedFileMachine ?: session.machineId
                 val targetCwd = if (openedFileMachine != null && openedFileMachine != session.machineId) "" else cwd.ifBlank { "~" }
+                val targetMachineObj = machines.firstOrNull { it.id == targetMachine }
                 CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
-                    SessionFilesScreen(route.copy(machineId = targetMachine, sessionId = session.sessionId), targetCwd, requireNotNull(wiring?.files), ::close, { path ->
-                        composer?.let { state ->
-                            state.value = insertFilePath(state.value, path, insertionFocused)
-                            state.focusRequest++
-                        }
-                        close()
-                    }, initialPath = openedPath, initialLine = openedLine, connection = wiring?.connection?.state)
+                    SessionFilesScreen(
+                        session = route.copy(machineId = targetMachine, sessionId = session.sessionId),
+                        cwd = targetCwd,
+                        api = requireNotNull(wiring?.files),
+                        onBackToChat = ::close,
+                        onInsertPath = { path ->
+                            composer?.let { state ->
+                                state.value = insertFilePath(state.value, path, insertionFocused)
+                                state.focusRequest++
+                            }
+                            close()
+                        },
+                        initialPath = openedPath,
+                        initialLine = openedLine,
+                        connection = wiring?.connection?.state,
+                        home = targetMachineObj?.home,
+                        machineOs = targetMachineObj?.os,
+                    )
                 }
             }
         }

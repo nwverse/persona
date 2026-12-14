@@ -522,11 +522,21 @@ class HttpAssistantManagement private constructor(
         }
         throw failure
     }
-    override suspend fun tasks(): List<ScheduledTask> = assistant("GET", "tasks").list("tasks")
+    override suspend fun tasks(): List<ScheduledTask> = tasks(tag = null)
+    override suspend fun tasks(tag: String?): List<ScheduledTask> {
+        val trimmed = tag?.let(ScheduleTags::trim)?.takeIf(String::isNotEmpty)
+        return request(
+            "GET",
+            listOf("api", "v1", "assistant", "tasks"),
+            query = trimmed?.let { mapOf("tag" to it) }.orEmpty(),
+        ).list("tasks")
+    }
     private fun JsonObject.task(): ScheduledTask = JsonCodec.decodeFromJsonElement(getValue("task"))
     override suspend fun saveTask(task: ScheduledTask): ScheduledTask =
         if (task.id.isBlank()) assistant("POST", "tasks", body = task.editable()).task()
         else assistant("PUT", "tasks", taskId(task.id), body = task.editable()).task()
+    override suspend fun patchTask(id: String, patch: ScheduledTaskPatch): ScheduledTask =
+        assistant("PATCH", "tasks", taskId(id), body = patch.toJson()).task()
     private fun taskId(id: String): String {
         require(id.isNotBlank() && '/' !in id && '\\' !in id && id != "." && id != "..")
         return id
@@ -577,7 +587,8 @@ class HttpAssistantManagement private constructor(
             else -> throw failure
         }
     }
-    override suspend fun runs(): List<Run> = assistant("GET", "runs").list("runs")
+    override suspend fun runs(): List<Run> =
+        JsonCodec.decodeFromJsonElement<RunHistory>(assistant("GET", "runs")).effectiveRuns()
     override suspend fun notes(): AssistantNotes = JsonCodec.decodeFromJsonElement(assistant())
     override suspend fun setNotes(text: String) { assistant("PUT", body = buildJsonObject { put("notes", text) }) }
     override suspend fun memory(): List<MemoryFile> = assistant("GET", "memory").list("files")

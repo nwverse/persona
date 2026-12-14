@@ -1,5 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_bundle_official">Persona 公式署名</string>
+    <string name="settings_bundle_signed">署名者：%1$s</string>
+    <string name="settings_bundle_unsigned">発行元が未確認です</string>
+    <string name="settings_bundle_standard">標準表示</string>
+    <string name="settings_bundle_stop">停止して許可を取り消す</string>
+    <string name="settings_bundle_review">このページの利用を許可しますか？</string>
+    <string name="settings_bundle_stopped">許可を取り消しました</string>
+    <string name="settings_bundle_static">このページはオフラインで動作し、拡張機能のデータの読み取りや操作はできません。信頼できる提供元のページだけを開いてください。</string>
+    <string name="settings_bundle_risk">このページは拡張機能のデータを読み取り、タップしたときに操作を要求できます。信頼できる提供元の場合のみ許可してください。</string>
+    <string name="settings_bundle_queries">読み取れるデータ</string>
+    <string name="settings_bundle_actions">要求できる操作</string>
+    <string name="settings_bundle_files">ページのファイル</string>
+    <string name="settings_bundle_allow">許可して開く</string>
+    <string name="settings_bundle_confirm">この操作を許可しますか？</string>
+    <string name="settings_bundle_action">「%1$s」が「%2$s」の実行を求めています。</string>
+    <string name="settings_bundle_continue">今回のみ許可</string>
+    <string name="settings_bundle_failed">ページを安全に開けませんでした。</string>
+    <string name="settings_bundle_revoke_failed">この端末ではページを停止しましたが、ハブで許可を取り消せませんでした。もう一度お試しください。</string>
+    <string name="settings_ext_copy_failed">クリップボードにコピーできませんでした</string>
+    <string name="settings_ext_section">セクション</string>
     <string name="settings_ext_dep_ok">満たしています</string>
     <string name="settings_ext_dep_missing">未インストール</string>
     <string name="settings_ext_dep_disabled">先に有効化が必要</string>
@@ -449,4 +469,11 @@
     <string name="settings_ext_entry_remove_body">保存すると、この項目と保存済みのシークレットが削除されます。</string>
     <string name="settings_ext_entry_remove_confirm">項目を削除</string>
     <string name="settings_ext_model_title">使用するモデル</string>
+    <string name="settings_ext_client_ios">iPhone と iPad</string>
+    <string name="settings_ext_client_mac">Mac</string>
+    <string name="settings_ext_client_android">Android</string>
+    <string name="settings_ext_client_web">Web</string>
+    <string name="settings_ext_client_only">%1$s のみ</string>
+    <string name="settings_ext_client_unavailable">拡張機能のページは対応端末で開いてください。拡張機能の管理はここから行えます。</string>
+    <string name="settings_ext_view_unsupported_client">この端末では、この拡張機能の画面を開けません。</string>
 </resources>

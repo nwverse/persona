@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- A managed key can pass a write/read test and still fail after host key rotation (#31301). Preserve the same
+  authenticated installation, name and space when checking backups and resealing both active and retained rows.
+  Test an explicit restore after rotation, not just the live installation.
+
 - A retired Web page grant does not tell you whether the owner disabled the page (#31301). Package replacement
   retires grants too. Keep the decision outside the activation row, test pruning before reopening, and check an
   old confirmation against the new grant even when the same bytes return.
@@ -135,6 +139,14 @@
 
 ## Custom Web page authorization
 
+- A successful action can outlive its page lease (#31301). Keep pending clipboard values under the same lock
+  as revocation, erase them even when no request is active, and check the complete instance on consumption.
+  Do not fall back to a temporary text area if a protected clipboard write fails. Ordinary page action
+  decoders must reject process-only copy results rather than forward the original bytes.
+- A sandboxed frame can still navigate itself. Its own `connect-src` does not cover that navigation. On Web,
+  put the guest `srcdoc` inside a second opaque document with `frame-src 'none'` so the embedding policy blocks
+  the request. Verified Electron already blocks the navigation and refuses nested sandbox launches. Bind the
+  private bridge port to the actual guest window, not just the `null` origin shared by opaque frames.
 - Check the size of a page before encoding and the size of its response after encoding. Go's JSON encoder can turn
   a single `<` into six bytes. Relative imports and `url()` belong to the file that refers to them; resolve them
   against the seal before the stylesheet loses its directory in the sandbox. Never copy an arbitrary URL into the frame.
@@ -151,8 +163,8 @@
   off until explicitly enabled. Revocations imported from old grants have no consent digest or provenance. Treat
   a missing match as false and read the revocation separately: a SQL `NULL` cannot scan into a Go `bool` (#31301).
 - Keep a custom page's declarative alias on the declarative renderer and action route. Dispatch its privileged
-  actions only with the running instance's exact grant. A frame's browser-trusted click can authorize one
-  synchronous worker callback. Startup, hover, timers and promise continuations cannot borrow it.
+  actions only with the running instance's exact grant. A browser-trusted click can authorize one call during
+  event dispatch. Startup, hover and timers cannot borrow it.
 - Use the manager's full discovery list to resolve a pushed Web bundle by extension and page ID. The sidebar
   projection only has `nav_page` places. Handle the push in both Web renderers so a custom subpage opens with the
   same authorization gate.

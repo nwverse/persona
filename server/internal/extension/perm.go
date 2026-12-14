@@ -57,6 +57,7 @@ type Permissions struct {
 	AuthRelay bool `json:"auth_relay,omitempty"`
 	// Storage is installation-scoped logical data, separate from credentials.
 	Storage *StoragePermission `json:"storage,omitempty"`
+	Secrets *SecretsPermission `json:"secrets,omitempty"`
 }
 
 var hostPattern = lazyre.New(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -85,6 +86,9 @@ func (p Permissions) validate() error {
 	if err := p.Storage.validate(); err != nil {
 		errs = append(errs, err)
 	}
+	if err := p.Secrets.validate(); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 
@@ -97,6 +101,9 @@ func (p Permissions) normalized() Permissions {
 	out.Network = slices.Compact(slices.Sorted(slices.Values(p.Network)))
 	out.Hub = slices.Compact(slices.Sorted(slices.Values(p.Hub)))
 	out.Storage = p.Storage.normalized()
+	if p.Secrets != nil {
+		out.Secrets = &SecretsPermission{Keys: slices.Sorted(slices.Values(p.Secrets.Keys))}
+	}
 	return out
 }
 
@@ -122,7 +129,7 @@ func (p Permissions) Covers(q Permissions) bool {
 		q.UsageGateways && !p.UsageGateways || q.AgentRuntimes && !p.AgentRuntimes || q.ErrorReports && !p.ErrorReports ||
 		q.RoutineFacts && !p.RoutineFacts ||
 		q.MeetingAudio && !p.MeetingAudio ||
-		q.AuthRelay && !p.AuthRelay || !p.Storage.covers(q.Storage) || !p.browserCovers(q) {
+		q.AuthRelay && !p.AuthRelay || !p.Storage.covers(q.Storage) || len(q.Secrets.addedSince(p.Secrets)) != 0 || !p.browserCovers(q) {
 		return false
 	}
 	for _, s := range q.Hub {
@@ -350,10 +357,18 @@ func webBundlesLine(lang i18n.Lang, title string, pages []webBundleCapability) P
 		for _, action := range page.AllowedActions {
 			policy := page.ActionMetadata[action]
 			key := "web_bundle_action"
-			if policy.Destructive {
+			switch {
+			case policy.Verify == wire.WebBundleVerificationBiometric:
+				key = "web_bundle_biometric"
+			case policy.Verify == wire.WebBundleVerificationBiometricOrConfirm:
+				key = "web_bundle_biometric_or_confirm"
+			case policy.Destructive:
 				key = "web_bundle_destructive"
-			} else if policy.Confirm {
+			case policy.Confirm:
 				key = "web_bundle_confirm"
+			}
+			if policy.Destructive && policy.Verify != "" {
+				action = permissionText(lang, "web_bundle_destructive", i18n.Args{"action": action})
 			}
 			operations = append(operations, permissionText(lang, key, i18n.Args{"action": action}))
 		}
@@ -698,6 +713,9 @@ func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translatio
 	if grant := m.Permissions.Storage; grant != nil {
 		out = append(out, storageLine(l, grant))
 	}
+	if grant := m.Permissions.Secrets; grant != nil {
+		out = append(out, managedSecretsLine(l, grant.Keys))
+	}
 	if m.Permissions.AuthRelay {
 		out = append(out, permissionLine(l, "auth_relay"))
 	}
@@ -918,6 +936,9 @@ func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Transla
 	}
 	if !old.Permissions.Storage.covers(m.Permissions.Storage) {
 		out = append(out, storageLine(l, m.Permissions.Storage))
+	}
+	if added := m.Permissions.Secrets.addedSince(old.Permissions.Secrets); len(added) != 0 {
+		out = append(out, managedSecretsLine(l, added))
 	}
 	if m.Permissions.AuthRelay && !old.Permissions.AuthRelay {
 		out = append(out, permissionLine(l, "auth_relay"))

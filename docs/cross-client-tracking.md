@@ -19,7 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [scheduled-run-outcomes](#scheduled-run-outcomes) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [scheduled-run-outcomes](#scheduled-run-outcomes) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `experiment` | `gap` |
 | [scheduled-task-tags](#scheduled-task-tags) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `experiment` |
 | [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -37,8 +37,8 @@
 | [todos-v2](#todos-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `n/a` | `shipped` | `shipped` |
 | [integrations-v2](#integrations-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [counts-view](#counts-view) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
-| [question-reads-sync](#question-reads-sync) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
-| [archived-agent-deeplink-search](#archived-agent-deeplink-search) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
+| [question-reads-sync](#question-reads-sync) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
+| [archived-agent-deeplink-search](#archived-agent-deeplink-search) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [remote-file-conflict-edit-zip](#remote-file-conflict-edit-zip) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [agent-engine-switch](#agent-engine-switch) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [scheduled-cron-editor](#scheduled-cron-editor) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
@@ -64,13 +64,14 @@
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `n/a` |
 | [model-switch-all](#model-switch-all) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `n/a` |
 | [model-pick-pin](#model-pick-pin) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `n/a` |
-| [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `experiment` |
+| [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `experiment` |
 | [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `experiment` |
 | [question-option-previews](#question-option-previews) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `experiment` |
 | [published-pages-in-place-versions](#published-pages-in-place-versions) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `n/a` | `shipped` |
 | [published-pages-owner-device-enrollment](#published-pages-owner-device-enrollment) | `P2` | `sync-fix` | `shipped` | `shipped` | `gap` | `n/a` | `gap` |
 | [meeting-bot-attendance-switch](#meeting-bot-attendance-switch) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `experiment` |
 | [cursor-agent-acp-runtime](#cursor-agent-acp-runtime) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
+| [accept-landing-guards](#accept-landing-guards) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [collaboration-role-contract](#collaboration-role-contract) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [assistant-direction-mentions](#assistant-direction-mentions) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `experiment` |
 | [assistant-conversation-pins](#assistant-conversation-pins) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
@@ -91,12 +92,12 @@
    - **Server** (`experiment`): Emits phases, retains the watch across restarts and correlates a late end by the scheduled input.
    - **Web** (`experiment`): History, task editor and overview presentation are tracked separately in issue 30117.
    - **iOS** (`gap`): The profile, settings, history and Inbox need native phase handling and simulator verification.
-   - **Android** (`gap`): Check native history and unknown phase handling before rollout.
+   - **Android** (`experiment`): Decodes `run_states` with legacy `runs` fallback, closed-set `ScheduledRunPhase` with explicit unknown-phase handling, and `last_phase` / `last_phase_at`. Proactive overview, run history and task editor separate confirmed completion from receipt, running, unconfirmed and legacy states, and keep execution or labeled source chats openable in en, zh and ja; verified with MockWebServer, Compose/Robolectric tests and 360dp light/dark captures (pending live hub rollout).
    - **Harmony** (`gap`): Verify support for the additive history and summary fields.
 5. **Exit bar**: Verify receipt, delayed completion, failure, uncertainty and chat navigation with mixed client versions.
 6. **Evidence**:
-   - Issues: [#30116](https://github.com/nwverse/persona/issues/30116), [#30117](https://github.com/nwverse/persona/issues/30117)
-   - Paths: `server/internal/assistant/schedule/schedule_lifecycle.go`, `server/internal/assistant/schedule/schedule_lifecycle_test.go`, `server/internal/assistantwire/schedule_phase.go`, `docs/protocol/protocol.md`
+   - Issues: [#30116](https://github.com/nwverse/persona/issues/30116), [#30117](https://github.com/nwverse/persona/issues/30117), [#31559](https://github.com/nwverse/persona/issues/31559)
+   - Paths: `server/internal/assistant/schedule/schedule_lifecycle.go`, `server/internal/assistant/schedule/schedule_lifecycle_test.go`, `server/internal/assistantwire/schedule_phase.go`, `docs/protocol/protocol.md`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/AssistantManagement.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HttpAssistantManagement.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveModel.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveText.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveComponents.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/TaskEditor.kt`
 
 ### scheduled-task-tags
 
@@ -457,12 +458,12 @@
    - **Server** (`shipped`): Persists per-question read state and exposes manager `question-reads` HTTP/wire routes.
    - **Web** (`shipped`): Tracks and syncs per-question read receipts via `web/src/lib/question-reads.ts` and `useQuestionMarks`.
    - **iOS** (`shipped`): Chat loads Hub marks on a foreground opening and reports completed answers through the paired Hub client when sufficiently visible or selected in question navigation. Session `/seen` remains independent, and HTTP 404 or 405 keeps receipts local.
-   - **Android** (`gap`): Posts session and to-do `/seen` endpoints but does not integrate per-question `question-reads` sync.
+   - **Android** (`shipped`): Chat loads Hub marks on foreground opening via `GET`/`POST /api/v1/sessions/{mid}/{sid}/question-reads` through `HttpChatActions` (with multi-hub suffix stripping), marks completed answers read at >= 50% visibility (or >= 50% of viewport for tall answers) while active or on jump-to-answer, deduplicates locally, batches <= 200 with retry, isolates sessions, and degrades to local-only on HTTP 404 or 405.
    - **Harmony** (`shipped`): `QuestionReads.ts`, `ClientModel.ets`, and `Conversation.ets` read and advance per-question read state through the server `question-reads` API alongside session `/seen`.
 5. **Exit bar**: Viewing a question on iOS, Android, or Harmony updates `question-reads` on the hub and clears the matching unread marker on Web (and the reverse) across reconnects.
 6. **Evidence**:
-   - Issues: [#18592](https://github.com/nwverse/persona/issues/18592), [#23394](https://github.com/nwverse/persona/issues/23394)
-   - Paths: `server/internal/assistant/question_reads.go`, `server/internal/assistantwire/question_reads.go`, `web/src/lib/question-reads.ts`, `web/src/views/chat/useQuestionMarks.ts`, `apple/Persona/App/HubLinks.swift`, `apple/Persona/Views/Chat/ChatQuestionReads.swift`, `apple/Persona/Views/Chat/ChatView.swift`, `apple/PersonaTests/ChatQuestionReadsTests.swift`, `apple/PersonaTests/ChatQuestionReadLayoutTests.swift`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/TasksApi.kt`, `harmony/entry/src/main/ets/core/QuestionReads.ts`, `harmony/entry/src/main/ets/models/ClientModel.ets`, `harmony/entry/src/main/ets/components/Conversation.ets`
+   - Issues: [#18592](https://github.com/nwverse/persona/issues/18592), [#23394](https://github.com/nwverse/persona/issues/23394), [#31597](https://github.com/nwverse/persona/issues/31597)
+   - Paths: `server/internal/assistant/question_reads.go`, `server/internal/assistantwire/question_reads.go`, `web/src/lib/question-reads.ts`, `web/src/views/chat/useQuestionMarks.ts`, `apple/Persona/App/HubLinks.swift`, `apple/Persona/Views/Chat/ChatQuestionReads.swift`, `apple/Persona/Views/Chat/ChatView.swift`, `apple/PersonaTests/ChatQuestionReadsTests.swift`, `apple/PersonaTests/ChatQuestionReadLayoutTests.swift`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/ChatActions.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HttpChatActions.kt`, `android/app/src/main/java/persona/android/di/GroupTranslation.kt`, `android/app/src/main/java/persona/android/di/MergedServices.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/QuestionReads.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ChatQuestionReads.kt`, `android/feature/chat/src/test/kotlin/persona/feature/chat/QuestionReadsTest.kt`, `android/feature/chat/src/test/kotlin/persona/feature/chat/ChatScreenQuestionReadsUiTest.kt`, `harmony/entry/src/main/ets/core/QuestionReads.ts`, `harmony/entry/src/main/ets/models/ClientModel.ets`, `harmony/entry/src/main/ets/components/Conversation.ets`
 
 ### archived-agent-deeplink-search
 
@@ -478,12 +479,12 @@
    - **Server** (`shipped`): Supports `agent_session_archives`, archive origin metadata, and `include_archived=1` on exact session lookup and ranked search.
    - **Web** (`shipped`): Resolves cold-start archived deep links via `include_archived=1` (`runtime-session.ts`), renders archive views (`AgentArchives.tsx`), and includes archived rows in unified search (`runtime-search.ts`).
    - **iOS** (`shipped`): Resolves cold-start archive links, including short IDs, with archive-aware exact lookup and an older-hub `/info` fallback. Unified Agents search includes archived matches, and the archive list, transcript, and Session Overview show localized archive provenance.
-   - **Android** (`gap`): Provides `AgentArchivesScreen` browsing, but lacks `include_archived=1` cold-start deep-link resolution and unified archived search parity.
+   - **Android** (`shipped`): Resolves cold-start archived Agent deep links (including short IDs) via `include_archived=1` with an older-hub `/info` fallback, queries unified Agents search with `include_archived=1` across single- and multi-hub setups, and displays localized archive origin metadata with transcript Restore in `AgentArchivesScreen`, `ChatScreen`, and `SessionOverviewSheet`.
    - **Harmony** (`shipped`): `AssistantSearch.ts`, `ClientModel.ets`, `AgentWorkspace.ets`, and `Conversation.ets` resolve cold-start archived deep links via `include_archived=1` (with `/info` fallback), render archive origin metadata, and include archived matches in unified search.
 5. **Exit bar**: Cold-start deep links to archived Agents open directly with origin metadata, and unified search returns archived matches via `include_archived=1` on iOS, Android, and Harmony.
 6. **Evidence**:
-   - Issues: [#19902](https://github.com/nwverse/persona/issues/19902)
-   - Paths: `server/internal/hub/sessions_archived.go`, `server/internal/sessionlist/index.go`, `server/internal/sessionlist/params.go`, `web/src/lib/runtime-session.ts`, `web/src/lib/runtime-search.ts`, `web/src/views/agents/AgentArchives.tsx`, `apple/Persona/App/HubPageRouting.swift`, `apple/Persona/Views/Assistant/AssistantFullSearch.swift`, `apple/Persona/Views/Chats/ArchivedAgentsView.swift`, `android/feature/agents/src/main/kotlin/persona/feature/agents/AgentArchivesScreen.kt`, `harmony/entry/src/main/ets/core/AssistantSearch.ts`, `harmony/entry/src/main/ets/models/AgentWorkspace.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
+   - Issues: [#19902](https://github.com/nwverse/persona/issues/19902), [#31537](https://github.com/nwverse/persona/issues/31537)
+   - Paths: `server/internal/hub/sessions_archived.go`, `server/internal/sessionlist/index.go`, `server/internal/sessionlist/params.go`, `web/src/lib/runtime-session.ts`, `web/src/lib/runtime-search.ts`, `web/src/views/agents/AgentArchives.tsx`, `apple/Persona/App/HubPageRouting.swift`, `apple/Persona/Views/Assistant/AssistantFullSearch.swift`, `apple/Persona/Views/Chats/ArchivedAgentsView.swift`, `android/core/contracts/src/main/kotlin/persona/core/contracts/ArchiveSource.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HttpChatActions.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HubChatTransport.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ChildSessionCards.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/SessionOverviewSheet.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantFullSearch.kt`, `android/feature/agents/src/main/kotlin/persona/feature/agents/AgentArchivesScreen.kt`, `harmony/entry/src/main/ets/core/AssistantSearch.ts`, `harmony/entry/src/main/ets/models/AgentWorkspace.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
 
 ### remote-file-conflict-edit-zip
 
@@ -1022,7 +1023,7 @@
    - **Server** (`shipped`): First-share enrollment (`AutoEnrollFirstShareDevice`), the sharing site setting (`server/internal/hub/sharing_site.go`) and `show_tools` for Persona conversation shares (#26515).
    - **Web** (`shipped`): `web/src/sharing/SharingDialog.tsx`, `web/src/sharing/model.ts`, the menu layout (`web/src/views/agent-menu-layout.ts`), and Settings › Hub › Sharing links (#26515). Share defaults to the `⋯` menu (including old-hub/fallback headers, #30772) unless explicitly pinned in Interface Layout.
    - **iOS** (`shipped`): `AgentSharingSheet`, `AgentSharingModel`, `AssistantTopBar`, `ChatView`, `AgentActionMenu`, and Settings › Hub › Sharing links (`SharingSiteSettingsView`) (#26838, #26899). Neither Persona conversations (#29040, #31232) nor Agent sessions (#30772) render a standalone top-bar Share button; Persona opens Share as the title menu's first item (`assistant-share`), and Agent sessions open Share from the `⋯` menu (`agent-share`).
-   - **Android** (`gap`): `AgentShareSheet` still follows the earlier flow (#26554).
+   - **Android** (`shipped`): `AgentShareSheet`, `AgentShareModel`, `SharePreviewMarkdown`, `ChatChrome`, `AssistantMenu`, `AgentsScreen`, and Settings › Hub › Sharing links (`SharingSiteSettingsScreen`) (#26554, #31548). Share defaults to the Persona title menu's first item and the `⋯` / More menu (`core/conversation.share` default `more`) unless explicitly pinned in Interface Layout; developer items fold into one Developer submenu.
    - **Harmony** (`experiment`): One sheet checks links, catalog and sharing address on open. Settings and the sheet offer address setup. Both Persona conversations and Agent sessions default `core/conversation.share` to More (`⋯`) unless explicitly pinned (#30772, #31232). See #26769 for default and private sharing addresses.
 5. **Exit bar**: Every client opens one Share sheet from the conversation menu that lists missing prerequisites with their fixes, sets the sharing address, shows links with Stop sharing, and previews Markdown losslessly.
 6. **Evidence**:
@@ -1150,6 +1151,26 @@
 6. **Evidence**:
    - Issues: [#199](https://github.com/nwverse/persona/issues/199), [#20082](https://github.com/nwverse/persona/issues/20082)
    - Paths: `server/internal/node/cursoracp_bridge.go`, `server/internal/node/cursoracp_protocol.go`, `server/internal/node/cursoracp_route.go`, `android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt`, `apple/Shared/Models.swift`
+
+### accept-landing-guards
+
+**Title:** Deterministic goal-vs-delivery and structured-handoff acceptance guards · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Expose three independent default-off switches (`assistant.accept_goal_landing_check`, `assistant.accept_unlanded_followup_required`, `assistant.handoff_requires_structure`) through `persona_settings` and the sparse Assistant settings API.
+   - Show the three reversible automation switches on Web (v2 Automation and legacy AssistantSettings) with en/zh-Hans/ja copy; add native Apple/Android/Harmony rows later if owners want parity.
+2. **Impact**: Prevents accepting a task against `done_when` while its merge/release/deploy goal is unmet, and makes cross-conversation closeout a structural to-do/transfer instead of a chat sentence.
+3. **Rollout**: All three are opt-in and off when omitted, so existing hubs keep the exact acceptance behavior; each switch rolls back independently. The shared server rule and `persona_settings` key already work from every client; native settings rows are follow-up work.
+4. **Client status**:
+   - **Server** (`experiment`): Leaf package `internal/assistant/acceptlanding` with deterministic multilingual keyword/mode/delivery-state rules; wired once in the `task_review` accepted block; targeted rule and wiring tests pass. Draft PR pending review/merge; local hub deployment and enablement pending.
+   - **Web** (`experiment`): Three Switch rows in Settings v2 Automation and legacy AssistantSettings, three-locale strings, search index and compat routes; tsc and 90 targeted vitest cases pass. Light/dark visual review remains.
+   - **iOS** (`gap`): No native switch yet; the shared server setting and `persona_settings` remain available, and unknown settings are ignored by existing clients.
+   - **Android** (`gap`): No native switch yet; same shared-server availability as iOS.
+   - **Harmony** (`gap`): No native switch yet; same shared-server availability.
+5. **Exit bar**: Merge the server+Web PR, deploy the hub, enable the switches, then add native Apple/Android/Harmony rows or record a product decision for shared-settings-only delivery.
+6. **Evidence**:
+   - Issues: [#30002](https://github.com/nwverse/persona/issues/30002)
+   - Paths: `server/internal/assistant/acceptlanding/guard.go`, `server/internal/assistant/profile.go`, `server/internal/assistant/settings_tool.go`, `server/internal/assistant/settings/catalog.go`, `server/internal/assistant/supervise_review.go`, `web/src/views/settings-v2/AutomationPage.tsx`, `web/src/views/settings/AssistantSettings.tsx`, `docs/operations/config.md`
 
 ### collaboration-role-contract
 

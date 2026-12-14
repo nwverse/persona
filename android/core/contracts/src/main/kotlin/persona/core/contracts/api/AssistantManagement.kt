@@ -175,8 +175,14 @@ interface AssistantManagement {
         throw UnsupportedOperationException("Clear context unavailable")
     /** Scheduled tasks (GET /api/v1/assistant/tasks): one table of once / daily / interval tasks, docs/assistant/assistant.md "Scheduled tasks". */
     suspend fun tasks(): List<ScheduledTask>
+    /** Scheduled tasks optionally filtered by an exact [tag] (`GET /api/v1/assistant/tasks?tag=…`). */
+    suspend fun tasks(tag: String?): List<ScheduledTask> =
+        if (tag.isNullOrBlank()) tasks() else ScheduleTags.filterTasks(tasks(), tag)
     /** Creates [task] (no id yet, POST) or saves what the user edits on it (PUT); returns it as the hub has it. */
     suspend fun saveTask(task: ScheduledTask): ScheduledTask
+    /** Sparsely updates a scheduled task (`PATCH /api/v1/assistant/tasks/{id}`); only non-null fields are sent. */
+    suspend fun patchTask(id: String, patch: ScheduledTaskPatch): ScheduledTask =
+        throw UnsupportedOperationException("Patch task unavailable")
     suspend fun deleteTask(id: String)
     /** "Run now": the conversation the run went to. */
     suspend fun runTask(id: String): SessionKey
@@ -452,6 +458,27 @@ data class TaskStateNote(
 )
 
 /**
+ * Sparse partial update for `PATCH /api/v1/assistant/tasks/{id}` (`server/internal/assistant/schedule/schedule.go`).
+ *
+ * Every property defaults to `null` (omitted on the wire so unchanged hub fields stay untouched).
+ * Passing `tags = emptyList()` explicitly emits `"tags":[]` to clear all tags even under `encodeDefaults = false`.
+ */
+@Serializable
+data class ScheduledTaskPatch(
+    val title: String? = null,
+    val prompt: String? = null,
+    val enabled: Boolean? = null,
+    val tags: List<String>? = null,
+) {
+    fun toJson(): JsonObject = buildJsonObject {
+        title?.let { put("title", it) }
+        prompt?.let { put("prompt", it) }
+        enabled?.let { put("enabled", it) }
+        tags?.let { list -> put("tags", JsonArray(list.map(::JsonPrimitive))) }
+    }
+}
+
+/**
  * One scheduled task (docs/protocol/protocol.md `Task`). Read in full from the hub; [editable] is what the app writes back, so the
  * hub's own fields (last / next run, its own conversation, who made it) are never sent.
  */
@@ -460,6 +487,15 @@ data class ScheduledTask(
     val id: String = "",
     val title: String = "",
     val prompt: String = "",
+    /** Optional user-defined tags (`tags`); empty on older hubs or untagged tasks. */
+    val tags: List<String> = emptyList(),
+    /**
+     * Write-only sparse patch for [tags] when saving via [editable]:
+     * - `null`: omit `"tags"` on existing-task updates so unchanged hub tags are preserved.
+     * - `emptyList()`: explicitly emit `"tags":[]` to clear all tags on the hub.
+     * - non-empty list: explicitly emit `"tags":[...]`.
+     */
+    @kotlinx.serialization.Transient val tagsPatch: List<String>? = null,
     /** [ONCE] / [DAILY] / [INTERVAL] / [CRON]. */
     @SerialName("repeat") val repeats: String = ONCE,
     /** When true on a repeating task, every run starts a fresh conversation; null on older hubs or when unchanged. */
@@ -528,8 +564,19 @@ data class ScheduledTask(
     @SerialName("cron_text") val cronText: String? = null,
     /** Read-only pre-authorized start-grant kinds; revoked via `DELETE …/tasks/{id}/start-grant`, never written back in [editable]. */
     @SerialName("start_grant") val startGrant: StartGrant? = null,
+    /** Read-only execution phase of the latest run (`accepted`, `running`, `unconfirmed`, `succeeded`, `failed`, `skipped`); null on older hubs. */
+    @SerialName("last_phase") val lastPhase: String? = null,
+    /** Read-only timestamp of [lastPhase] during an unresolved run; preferred over [lastRun] when present. */
+    @SerialName("last_phase_at") val lastPhaseAt: String? = null,
 ) {
     val pushesOnlyAsked: Boolean get() = push == PUSH_ASKED
+
+    /** Normalized tags in first-seen order without duplicates or surrounding whitespace. */
+    val normalizedTags: List<String> get() = ScheduleTags.normalize(tags)
+
+    /** Resolved execution phase of the latest run summary from the task view (`last_phase` / `last_status`). */
+    val resolvedLastPhase: ScheduledRunPhase
+        get() = ScheduledRunPhase.resolve(phase = lastPhase, status = lastStatus)
 
     /** True when a repeating task starts a fresh conversation on every run. */
     val startsFreshEachRun: Boolean get() = repeats != ONCE && freshEachRun == true
@@ -579,6 +626,8 @@ data class ScheduledTask(
         cwd?.let { put("cwd", it) }
         val hasExecutionPatch = executionMachineId != null || launcher != null || model != null || effort != null || cwd != null
         if (hasExecutionPatch) modelRevision?.let { put("model_revision", it) }
+        val tagsToWrite = tagsPatch ?: tags.takeIf { id.isBlank() && it.isNotEmpty() }
+        tagsToWrite?.let { list -> put("tags", JsonArray(list.map(::JsonPrimitive))) }
     }
 
     companion object {
@@ -603,6 +652,93 @@ data class ScheduledTask(
     }
 }
 
+/**
+ * Closed-set execution phase of a scheduled run (`server/internal/assistantwire/schedule_phase.go`).
+ *
+ * Unknown future wire strings decode to [Unknown] rather than crashing or being misclassified as [Succeeded].
+ */
+sealed interface ScheduledRunPhase {
+    data object Accepted : ScheduledRunPhase
+    data object Running : ScheduledRunPhase
+    data object Unconfirmed : ScheduledRunPhase
+    data object Succeeded : ScheduledRunPhase
+    data object Failed : ScheduledRunPhase
+    data object Skipped : ScheduledRunPhase
+    /** Legacy hub `status: "ok"` record without a phase (receipt and completion were indistinguishable). */
+    data object LegacyRan : ScheduledRunPhase
+    /** Future phase string not yet understood by this client; always treated as unresolved/unconfirmed, never success. */
+    data class Unknown(val wire: String) : ScheduledRunPhase
+
+    /** True only when the server confirmed execution completed. */
+    val isConfirmedSuccess: Boolean get() = this == Succeeded
+
+    /** True only when execution definitely failed (never true for unconfirmed or unknown phases). */
+    val isDefiniteFailure: Boolean get() = this == Failed
+
+    /** True when execution is acknowledged, underway, or its outcome has not been confirmed. */
+    val isUnresolved: Boolean
+        get() = this == Accepted || this == Running || this == Unconfirmed || this is Unknown
+
+    companion object {
+        const val WIRE_ACCEPTED = "accepted"
+        const val WIRE_RUNNING = "running"
+        const val WIRE_UNCONFIRMED = "unconfirmed"
+        const val WIRE_SUCCEEDED = "succeeded"
+        const val WIRE_FAILED = "failed"
+        const val WIRE_SKIPPED = "skipped"
+
+        /**
+         * Classifies a scheduled run or task summary from wire fields, matching `web/src/lib/routines.ts` (`runPhase`):
+         * - `delivery_unknown == true` is always [Unconfirmed], even if legacy `status` is `"failed"` or `"ok"`.
+         * - Known `phase` wire values map 1:1.
+         * - Unknown non-blank `phase` strings map to [Unknown] (unresolved, never [Succeeded]).
+         * - Absent/blank `phase` falls back to legacy `status`: `"failed"` -> [Failed], `"skipped"` -> [Skipped],
+         *   `"ok"` -> [Succeeded] if `quiet == true` else [LegacyRan], anything else -> [Unconfirmed].
+         */
+        fun resolve(
+            phase: String?,
+            status: String?,
+            deliveryUnknown: Boolean = false,
+            quiet: Boolean = false,
+        ): ScheduledRunPhase {
+            if (deliveryUnknown) return Unconfirmed
+            val normalized = phase?.trim()?.takeIf { it.isNotEmpty() }
+            if (normalized != null) {
+                return when (normalized) {
+                    WIRE_ACCEPTED -> Accepted
+                    WIRE_RUNNING -> Running
+                    WIRE_UNCONFIRMED -> Unconfirmed
+                    WIRE_SUCCEEDED -> Succeeded
+                    WIRE_FAILED -> Failed
+                    WIRE_SKIPPED -> Skipped
+                    else -> Unknown(normalized)
+                }
+            }
+            return when (status?.trim()) {
+                "failed" -> Failed
+                "skipped" -> Skipped
+                "ok" -> if (quiet) Succeeded else LegacyRan
+                else -> Unconfirmed
+            }
+        }
+    }
+}
+
+/**
+ * Response envelope for `GET /api/v1/assistant/runs` (`docs/protocol/protocol.md`).
+ *
+ * Newer hubs emit [runStates] whenever any record is unresolved or has `delivery_unknown`, while keeping [runs]
+ * restricted to legacy terminal records so older clients never misrender receipts as success.
+ */
+@Serializable
+data class RunHistory(
+    val runs: List<Run> = emptyList(),
+    @SerialName("run_states") val runStates: List<Run>? = null,
+) {
+    /** Complete run list (newest first): prefers [runStates] when present, else falls back to legacy [runs]. */
+    fun effectiveRuns(): List<Run> = runStates ?: runs
+}
+
 @Serializable
 data class Run(
     val id: String = "",
@@ -618,7 +754,38 @@ data class Run(
     @SerialName("ref_id") val refId: String = "",
     /** When it was meant to run; [at] after this is how late it ran. */
     val due: String? = null,
-)
+    /** Execution evidence phase (`accepted`, `running`, `unconfirmed`, `succeeded`, `failed`, `skipped`); null on older hubs. */
+    val phase: String? = null,
+    /** True when delivery could not be confirmed (lost receipt); suppresses resend and renders as unconfirmed. */
+    @SerialName("delivery_unknown") val deliveryUnknown: Boolean = false,
+    /** Source conversation's machine ID when execution chat is not recorded. */
+    @SerialName("origin_machine_id") val originMachineId: String? = null,
+    /** Source conversation's session ID when execution chat is not recorded. */
+    @SerialName("origin_session_id") val originSessionId: String? = null,
+    /** True when the owner explicitly skipped this occurrence. */
+    @SerialName("owner_skipped") val ownerSkipped: Boolean = false,
+    /** True when the run ended cleanly with nothing to report (#20495); [summary] holds its one-line note. */
+    val quiet: Boolean = false,
+    /** Optional one-line summary for a quiet completion or outcome note. */
+    val summary: String? = null,
+    /** Optional fallback marker (`"legacy_task_execution"`). */
+    @SerialName("compatibility_fallback") val compatibilityFallback: String? = null,
+    /** Optional conversation routing mode (`"source"`, `"resumed"`, `"new"`). */
+    val conversation: String? = null,
+    /** Optional reason when a different conversation was selected. */
+    @SerialName("conversation_reason") val conversationReason: String? = null,
+    /** Optional resolved execution context snapshot for this run. */
+    val execution: TaskExecution? = null,
+) {
+    /** Resolved execution phase; unknown future wire phases decode to [ScheduledRunPhase.Unknown], never [ScheduledRunPhase.Succeeded]. */
+    val resolvedPhase: ScheduledRunPhase
+        get() = ScheduledRunPhase.resolve(
+            phase = phase,
+            status = status,
+            deliveryUnknown = deliveryUnknown,
+            quiet = quiet,
+        )
+}
 
 @Serializable
 data class AssistantNotes(

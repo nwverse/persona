@@ -8,10 +8,65 @@ import org.junit.Test
 import persona.core.contracts.api.ExtensionCatalog
 import persona.core.contracts.api.ExtensionMarket
 import persona.core.contracts.api.ExtensionUiPlace
+import persona.core.contracts.api.ExtensionView
+import persona.core.contracts.api.WebBundleActions
+import persona.core.contracts.api.WebBundleStatus
+import persona.core.contracts.generated.ExtensionComponentSpan
+import persona.core.contracts.generated.ExtensionCopyAction
+import persona.core.contracts.generated.ExtensionPushPresentation
 
 // docs/extensions/extensions.md "UI slots" "Badges": the hub pushes a nav page's badge as an extension_ui event (plugin_ui before #1844,
 // both since); null clears it.
 class ExtensionUiContractTest {
+    @Test fun plainAndAnnotatedActionContractsStayBoundToTheReviewedRevision() {
+        fun status(actions: String) = JsonCodec.decodeFromString<WebBundleStatus>("""{
+            "identity":{"extension_id":"notes","page_id":"report","manager":"work","install_id":"one"},
+            "digest":"hash","page_revision":"rev","activation_id":"active","entry":"index.html","publisher":"Sample",
+            "tier":"privileged","state":"enabled","files":[],"backend_artifact_digest":"backend",
+            "grant":{"id":"grant","digest":"hash","page_revision":"rev","granted_at":"now"},"action_contract":$actions}""")
+        assertEquals(WebBundleActions(), status("null").actions)
+        assertEquals(WebBundleActions(listOf("save")), status("""["save"]""").actions)
+        val current = status("""{"allowed_actions":["delete"],"destructive_actions":["delete"]}""")
+        assertEquals(listOf("delete"), current.actions.destructive)
+        assertEquals("grant", current.binding().grantId)
+        for (stale in listOf(current.copy(revoked = true), current.copy(revision = "other"), current.copy(grant = null))) {
+            assertFalse(stale.enabled)
+            assertThrows(IllegalArgumentException::class.java) { stale.binding() }
+        }
+    }
+
+    @Test fun richPlacesKeepTheirFallbackAndRevocationsCarryOnlyTheGrantScope() {
+        val place = JsonCodec.decodeFromString<ExtensionUiPlace>("""{"id":"report","web_bundle":{"tier":"static","entry":"index.html"},"fallback_ui":"list"}""")
+        assertEquals("index.html", place.webBundle?.entry)
+        assertEquals("static", place.webBundle?.tier?.raw)
+        assertEquals("list", place.fallbackUi)
+        assertNull(JsonCodec.decodeFromString<ExtensionUiPlace>("{}").webBundle)
+        val revoked = """{"type":"extensions.web_bundle_grant_revoked","manager":"work","grant_id":"old"}"""
+        assertEquals(WebBundleGrantRevoked("work", "old"), ServerEvent.decode(revoked))
+        assertNull(ServerEvent.decode(revoked.replace("old", "")))
+    }
+
+    @Test fun v18FieldsLocalActionsAndNavigationPreserveOptionalValues() {
+        val view = JsonCodec.decodeFromString(ExtensionView.serializer(), """{"sections":[
+            {"columns":2,"collapsible":true,"collapsed":false,"items":[
+              {"type":"field","name":"title","bind":"preview","kind":"text","span":"auto"},
+              {"type":"row","span":"full","actions":[{"title":"Copy","action":{"id":"local","copy":{
+                "text":"sample","sensitive":true,"clear_after_seconds":10,"label":"Code","toast":"Done"}}}]},
+              {"type":"button","action":{"id":"open","push":{"presentation":"sheet"}}}]},
+            {"items":[{"type":"field","name":"other","kind":"text"}]}]}""")
+        val section = view.sections.first()
+        assertEquals(true, section.collapsible)
+        assertEquals(false, section.collapsed)
+        val (field, row, button) = section.items
+        assertEquals("preview", field.bind)
+        assertEquals(ExtensionComponentSpan.Auto, field.span)
+        assertEquals(ExtensionComponentSpan.Full, row.span)
+        assertEquals(ExtensionCopyAction("sample", true, 10, "Code", "Done"), row.actions!!.single().action.copy)
+        assertEquals(ExtensionPushPresentation.Sheet, button.action!!.push!!.presentation)
+        assertNull(view.sections.last().collapsed)
+        assertNull(view.sections.last().items.single().bind)
+    }
+
     @Test fun aBadgeEventDecodes() {
         val event = ServerEvent.decode("""{"type":"extension_ui","extension":"example-gateway","id":"usage","badge":{"text":"3","tone":"danger"}}""")
         assertEquals(ExtensionUiEvent("example-gateway", "usage", persona.core.contracts.api.ExtensionViewBadge("3", "danger")), event)
@@ -150,7 +205,7 @@ class ExtensionUiContractTest {
 
     // UI version 17: chart reference lines and bands, per-series kind/axis, right_unit, missing points and unknown values.
     @Test fun theSchemasVersionSeventeenChartExampleReadsAndPreservesUnknownValues() {
-        assertEquals(17, persona.core.contracts.api.ExtensionUi.SupportedVersion)
+        assertTrue(persona.core.contracts.api.ExtensionUi.SupportedVersion >= 17)
         val strict = Json { ignoreUnknownKeys = false }
         val file = java.io.File(System.getProperty("persona.repo.root"), "schema/extension/examples/View.v17-chart-annotations.json")
         val raw = JsonCodec.parseToJsonElement(file.readText())

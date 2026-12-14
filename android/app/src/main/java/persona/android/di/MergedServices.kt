@@ -118,6 +118,32 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
             counts.copy(machine = counts.machine.mapKeys { (id, _) -> stack.names.machineId(id) })
         }
     }
+    override suspend fun searchAgentSessions(
+        query: String,
+        limit: Int,
+        includeArchived: Boolean,
+    ): AgentSearchResult? = coroutineScope {
+        val list = stacks.stacks.value
+        if (list.isEmpty()) return@coroutineScope null
+        val results = list.map { stack ->
+            async {
+                try {
+                    val answer = stack.repositories.sessions.searchAgentSessions(query, limit, includeArchived)
+                        ?: return@async null
+                    stack.names.namespace to answer.sessions.map(stack.names::session)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }.awaitAll().filterNotNull()
+        if (results.isEmpty()) null
+        else AgentSearchResult(
+            sessions = results.flatMap { it.second }.take(limit),
+            coveredNamespaces = results.mapTo(mutableSetOf()) { it.first },
+        )
+    }
     override suspend fun refresh() = stacks.forEach { it.repositories.sessions.refresh() }
     override suspend fun refreshMachine(machineId: String) = refreshOwnedSessions(machineId) { namespace, raw ->
         // Unlike the all-hubs refresh, this read proves this machine's own hub answered (#10671).
@@ -308,6 +334,13 @@ internal fun mergedMachineManagement(
     override suspend fun browser(machineId: String) = routes.on(machineId) { it.browser(machineId) }
     override suspend fun setBrowser(machineId: String, enabled: Boolean) = routes.on(machineId) { it.setBrowser(machineId, enabled) }
     override suspend fun browserJob(machineId: String, action: String) = routes.on(machineId) { it.browserJob(machineId, action) }
+    override suspend fun computer(machineId: String) = routes.on(machineId) { it.computer(machineId) }
+    override suspend fun setComputer(machineId: String, enabled: Boolean) = routes.on(machineId) { it.setComputer(machineId, enabled) }
+    override suspend fun computerJob(machineId: String, action: String) = routes.on(machineId) { it.computerJob(machineId, action) }
+    override suspend fun computerApps(machineId: String, expectedManager: String?) =
+        routes.on(machineId) { it.computerApps(machineId, expectedManager) }
+    override suspend fun revokeComputerApp(machineId: String, bundleId: String, expectedManager: String?) =
+        routes.on(machineId) { it.revokeComputerApp(machineId, bundleId, expectedManager) }
     override suspend fun usageWindows() = groups.read(usage?.invoke().orEmpty())
     override suspend fun usageWindows(machineId: String) = routes.on(machineId) { it.usageWindows() }
     override suspend fun moveToManager(machineId: String, manager: String) = routes.on(machineId) { it.moveToManager(machineId, manager) }
@@ -379,6 +412,9 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
         opensNewSpaces = { machineId ->
             HttpTerminalPanes.offersNewSpace(stacks.of(machineId)?.connection?.serverFeatures?.value.orEmpty())
         },
+        opensInFolder = { machineId ->
+            HttpTerminalPanes.PANE_CWD in stacks.of(machineId)?.connection?.serverFeatures?.value.orEmpty()
+        },
         canWrite = { machineId ->
             stacks.of(machineId)?.connection?.currentHello?.value?.hello?.readOnly != true
         },
@@ -393,37 +429,10 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
     val files: SessionFiles = routedFiles { stacks.of(it)?.files }
     val skillCatalog: SkillCatalogApi = routedSkillCatalog { stacks.of(it)?.skillCatalog }
 
-    val actions: ChatActions = object : ChatActions {
-        private fun of(session: Session) = stacks.of(session.machineId)?.actions ?: throw HubFailure(HubError.NoNetwork)
-        override suspend fun isMuted(session: Session) = of(session).isMuted(session)
-        override suspend fun execute(session: Session, action: ChatAction) = of(session).execute(session, action)
-        override suspend fun verify(session: Session, action: ChatAction) = of(session).verify(session, action)
-        override suspend fun continueStart(session: Session, choice: String) = of(session).continueStart(session, choice)
-        override suspend fun editQueue(session: Session, keep: List<Int>) = of(session).editQueue(session, keep)
-        override suspend fun sendQueuedNow(session: Session) = of(session).sendQueuedNow(session)
-        override suspend fun retryUndelivered(session: Session, messageId: String) = of(session).retryUndelivered(session, messageId)
-        override suspend fun deleteUndelivered(session: Session, messageId: String) = of(session).deleteUndelivered(session, messageId)
-        override suspend fun info(session: Session) = of(session).info(session)
-        override suspend fun completeRow(session: Session) = of(session).completeRow(session)
-        override suspend fun childRows(session: Session) = of(session).childRows(session)
-        override suspend fun childPage(session: Session, since: String?) = of(session).childPage(session, since)
-        override suspend fun interactionHistory(session: Session) = of(session).interactionHistory(session)
-        override suspend fun restoreModel(session: Session) = of(session).restoreModel(session)
-        override suspend fun catalogPrices(ids: List<String>): Map<String, ModelPrice?> {
-            val stack = stacks.selected.value ?: stacks.stacks.value.firstOrNull() ?: throw HubFailure(HubError.NoNetwork)
-            return stack.actions.catalogPrices(ids)
-        }
-        override suspend fun fork(session: Session, atItemId: String) = of(session).fork(session, atItemId)
-        override suspend fun rewind(session: Session, target: RewindTarget, restore: RewindRestore) = of(session).rewind(session, target, restore)
-        override suspend fun sendEditedMessage(
-            session: Session,
-            text: String,
-            clientMessageId: String,
-            editGroupId: String?,
-            reuseImagesFromItemId: String?,
-            clearDraft: String?,
-        ) = of(session).sendEditedMessage(session, text, clientMessageId, editGroupId, reuseImagesFromItemId, clearDraft)
-    }
+    val actions: ChatActions = routedChatActions(
+        lookup = { machineId -> stacks.of(machineId)?.actions },
+        catalogTarget = { (stacks.selected.value ?: stacks.stacks.value.firstOrNull())?.actions },
+    )
 
     /** Every group's dashboard in one; [plain] builds the API of one group's connection (null while it has no route). */
     fun metrics(plain: (GroupStack) -> MachineMetricsApi?): MachineMetricsApi = object : MachineMetricsApi {
@@ -448,6 +457,7 @@ internal fun routedTerminalPanes(
     available: Flow<Boolean>,
     lists: (String) -> Boolean = { true },
     opensNewSpaces: (String) -> Boolean = { true },
+    opensInFolder: (String) -> Boolean = { false },
     canWrite: (String) -> Boolean = { true },
     onPanesRead: (machineId: String, PanesResponse) -> Unit = { _, _ -> },
     use: suspend (namespace: String?, block: suspend (TerminalPanes) -> Any?) -> Any?,
@@ -459,6 +469,7 @@ internal fun routedTerminalPanes(
     override val available: Flow<Boolean> = available
     override fun lists(machineId: String): Boolean = lists(machineId)
     override fun opensNewSpaces(machineId: String): Boolean = opensNewSpaces(machineId)
+    override fun opensInFolder(machineId: String): Boolean = opensInFolder(machineId)
     override fun canWrite(machineId: String): Boolean = canWrite(machineId)
 
     override suspend fun panes(machineId: String): PanesResponse =
@@ -467,6 +478,9 @@ internal fun routedTerminalPanes(
 
     override suspend fun newTab(machineId: String, workspaceId: String, kind: String?, cwd: String?): NewPaneTab =
         call(machineId) { target, raw -> target.newTab(raw, workspaceId, kind, cwd) }
+
+    override suspend fun openInFolder(machineId: String, cwd: String, workspaceId: String?): NewPaneTab =
+        call(machineId) { target, raw -> target.openInFolder(raw, cwd, workspaceId) }
 
     override suspend fun close(machineId: String, pane: String) {
         call(machineId) { target, raw -> target.close(raw, pane) }
@@ -507,6 +521,51 @@ internal fun routedTerminalPanes(
  * [MergedShellServices.skillCatalog]: routes every [SkillCatalogApi] call to the hub group owning [machineId]
  * with its un-namespaced machine id (`GroupKeys.raw`). No open group fails as offline so calls never cross hubs.
  */
+internal fun routedChatActions(
+    lookup: (machineId: String) -> ChatActions?,
+    catalogTarget: () -> ChatActions? = { lookup("") },
+): ChatActions = object : ChatActions {
+    private fun of(machineId: String) = lookup(machineId) ?: throw HubFailure(HubError.NoNetwork)
+    override suspend fun isMuted(session: Session) = of(session.machineId).isMuted(session)
+    override suspend fun execute(session: Session, action: ChatAction) = of(session.machineId).execute(session, action)
+    override suspend fun verify(session: Session, action: ChatAction) = of(session.machineId).verify(session, action)
+    override suspend fun continueStart(session: Session, choice: String) = of(session.machineId).continueStart(session, choice)
+    override suspend fun editQueue(session: Session, keep: List<Int>) = of(session.machineId).editQueue(session, keep)
+    override suspend fun sendQueuedNow(session: Session) = of(session.machineId).sendQueuedNow(session)
+    override suspend fun retryUndelivered(session: Session, messageId: String) = of(session.machineId).retryUndelivered(session, messageId)
+    override suspend fun deleteUndelivered(session: Session, messageId: String) = of(session.machineId).deleteUndelivered(session, messageId)
+    override suspend fun info(session: Session) = of(session.machineId).info(session)
+    override suspend fun completeRow(session: Session) = of(session.machineId).completeRow(session)
+    override suspend fun completeRow(session: Session, includeArchived: Boolean) =
+        of(session.machineId).completeRow(session, includeArchived)
+    override suspend fun childRows(session: Session) = of(session.machineId).childRows(session)
+    override suspend fun childPage(session: Session, since: String?) = of(session.machineId).childPage(session, since)
+    override suspend fun interactionHistory(session: Session) = of(session.machineId).interactionHistory(session)
+    override suspend fun restoreModel(session: Session) = of(session.machineId).restoreModel(session)
+    override suspend fun catalogPrices(ids: List<String>): Map<String, ModelPrice?> =
+        (catalogTarget() ?: throw HubFailure(HubError.NoNetwork)).catalogPrices(ids)
+    override suspend fun fork(session: Session, atItemId: String) = of(session.machineId).fork(session, atItemId)
+    override suspend fun rewind(session: Session, target: RewindTarget, restore: RewindRestore) = of(session.machineId).rewind(session, target, restore)
+    override suspend fun sendEditedMessage(
+        session: Session,
+        text: String,
+        clientMessageId: String,
+        editGroupId: String?,
+        reuseImagesFromItemId: String?,
+        clearDraft: String?,
+    ) = of(session.machineId).sendEditedMessage(session, text, clientMessageId, editGroupId, reuseImagesFromItemId, clearDraft)
+    override suspend fun codexTakeoverInfo(session: Session) = of(session.machineId).codexTakeoverInfo(session)
+    override suspend fun codexTakeover(session: Session, token: String, confirmStop: Boolean) =
+        of(session.machineId).codexTakeover(session, token, confirmStop)
+    override suspend fun startCodexContinuation(session: Session, info: CodexTakeoverInfo, operationId: String) =
+        of(session.machineId).startCodexContinuation(session, info, operationId)
+    override suspend fun codexContinuationOperation(session: Session, operationId: String) =
+        of(session.machineId).codexContinuationOperation(session, operationId)
+    override suspend fun questionReads(session: SessionKey) = of(session.machineId).questionReads(session)
+    override suspend fun markQuestionsRead(session: SessionKey, ids: List<String>) =
+        of(session.machineId).markQuestionsRead(session, ids)
+}
+
 internal fun routedSkillCatalog(lookup: (machineId: String) -> SkillCatalogApi?): SkillCatalogApi = object : SkillCatalogApi {
     private fun of(machineId: String) = lookup(machineId) ?: throw HubFailure(HubError.NoNetwork)
     override suspend fun sessionSkills(machineId: String, sessionId: String): SkillCatalogResponse? =
@@ -534,6 +593,11 @@ internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionF
     override suspend fun show(machineId: String, cwd: String, hash: String) = of(machineId).show(machineId, cwd, hash)
     override suspend fun pull(machineId: String, cwd: String) = of(machineId).pull(machineId, cwd)
     override suspend fun stat(machineId: String, cwd: String, paths: List<String>) = of(machineId).stat(machineId, cwd, paths)
+    override fun readsFileInfo(machineId: String) = lookup(machineId)?.readsFileInfo(machineId) == true
+    override suspend fun fileInfo(machineId: String, cwd: String, path: String) = of(machineId).fileInfo(machineId, cwd, path)
+    override fun changesPermissions(machineId: String) = lookup(machineId)?.changesPermissions(machineId) == true
+    override suspend fun chmod(machineId: String, cwd: String, path: String, mode: Int) = of(machineId).chmod(machineId, cwd, path, mode)
+    override suspend fun findFiles(machineId: String, directory: String, limit: Int?) = of(machineId).findFiles(machineId, directory, limit)
     override suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File) =
         of(machineId).download(machineId, cwd, path, into)
     override suspend fun download(
@@ -584,6 +648,17 @@ internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionF
     override suspend fun fileOperation(machineId: String, operationId: String) =
         of(machineId).fileOperation(machineId, operationId)
     override fun createsFolders(machineId: String) = lookup(machineId)?.createsFolders(machineId) == true
+    override fun uploadsFiles(machineId: String) = lookup(machineId)?.uploadsFiles(machineId) == true
+    override suspend fun upload(
+        machineId: String,
+        cwd: String,
+        directory: String,
+        name: String,
+        contentLength: Long,
+        openInput: () -> java.io.InputStream,
+        conflict: SessionMoveConflictPolicy?,
+        onProgress: (uploaded: Long, total: Long) -> Unit,
+    ) = of(machineId).upload(machineId, cwd, directory, name, contentLength, openInput, conflict, onProgress)
     override suspend fun makeFolder(machineId: String, cwd: String, directory: String, name: String) =
         of(machineId).makeFolder(machineId, cwd, directory, name)
     override fun writesTextFiles(machineId: String) = lookup(machineId)?.writesTextFiles(machineId) == true
@@ -725,6 +800,15 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
             (creation(of(machine)).worktrees ?: throw HubFailure(HubError.NoNetwork)) to machine
         }
     }
+    val agentShares = if (states.none { it.agentShares != null }) null else object : AgentSharesProvider {
+        override fun forSession(session: SessionKey, manager: String): AgentShares =
+            forSession(session, manager, ShareTargetKind.Agent)
+
+        override fun forSession(session: SessionKey, manager: String, kind: ShareTargetKind): AgentShares {
+            val provider = stateFor(session.machineId)?.agentShares ?: throw AgentShareFailure("authority_changed")
+            return provider.forSession(session, manager, kind)
+        }
+    }
     return AgentsWiringState(
         scope = scope,
         operations = assistant?.let { conversations ->
@@ -735,5 +819,6 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
         mainSender = states[chosen].mainSender,
         creationPreferences = states.firstNotNullOfOrNull { it.creationPreferences },
         archives = mergedAgentArchives(list, states.map { it.archives }),
+        agentShares = agentShares,
     )
 }

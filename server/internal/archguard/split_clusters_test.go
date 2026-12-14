@@ -377,9 +377,17 @@ var movedClusters = []struct {
 	// keep their file's name.
 	{"assistant", "assistant/models", []string{"orca_chat_default"}, nil},
 	// The start routes (#7891): GET /api/v1/assistant/worker-presets (the Agent presets a computer can start, which
-	// the root's agent_presets.go reads through MachinePresets) and a launcher's start options, in the models component
+	// agent_presets.go reads through MachinePresets) and a launcher's start options, in the models component
 	// beside the launchers and tiers they read. Nothing of them stays in the root but the two registrations in New.
 	{"assistant", "assistant/models", []string{"start_preset_routes", "session_start_options"}, nil},
+	// The Agent presets Agents read before they start one (#7891, #14672): dispatch_read's overview of the presets each
+	// computer can start, a2a_sessions' computers and where an a2a_send launch's card says it goes, in the models
+	// component beside MachinePresets and the launch catalog they read. agent_presets.go moved whole (dispatchRetry,
+	// the a2a store's read, went to a2a.go first); the root's agent_presets_test.go and agent_presets_rows_test.go keep
+	// their names (the check does not read tests). The row lists the top-level names that left without a forwarder or
+	// an alias: models_wire.go keeps writePresets as a forwarder and a2aComputer as an alias, and presetsOn,
+	// a2aComputers and a2aLaunchWhere were Service methods, which the check does not read.
+	{"assistant", "assistant/models", []string{"agent_presets"}, []string{"presetsWait", "computerPresets"}},
 	// The shared web font choices (#7891, #14476): GET and PUT /api/v1/settings/web-fonts with the two settings they
 	// keep and the check of a choice, a leaf with no Host that New binds on s.handle and the store. The row lists the
 	// root's old names rather than none: the root declares Routes and Store (its aliases of assistantwire.Routes and
@@ -475,6 +483,16 @@ var movedClusters = []struct {
 	// Service methods, which the check does not read, or names the root keeps as forwarders.
 	{"assistant", "assistant/toolnodewait", nil, []string{"toolCallKey", "asToolCall", "isToolCall", "toolNodeWait",
 		"toolNodeContext", "roundAge"}},
+	// The inline agent wait (#7891, #10224): the loop agent_send, agent_start and task_plan run after a dispatch, which
+	// reads the agent until its reply, a question the input raised, a failure or the deadline settles the outcome. A
+	// library with no Host, beside the rules it already held. agent_wait.go moved whole and the root keeps no file of
+	// that name (the Service's side is in agent_send_wake.go), so the prefix is the file's full name, which the root's
+	// agent_wait_test.go does not change (the check does not read tests). The row lists the root's top-level names that
+	// left: agentWaitTarget is the package's Target, and agentWaitInput and agentWaitObservation, the root's wrappers of
+	// FindInput and Observe, are gone. agentWaitResult stays as an alias, agentWaitPoll and fixedWaitTarget stay, and
+	// the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/agentwait", []string{"agent_wait.go"}, []string{"agentWaitTarget", "agentWaitInput",
+		"agentWaitObservation"}},
 	// The attachments (#7891, #2437): which paths the assistant may hand an agent as the user's attachments, and the
 	// hand-off itself, a component on platform.Base whose accessor, Host adapter and forwarders are in
 	// file_transfer.go. The root's attachments_*test.go files keep their names (the check does not read tests). The row
@@ -550,6 +568,36 @@ var movedClusters = []struct {
 	// the check does not read.
 	{"assistant", "assistant/attentionmode", nil, []string{"attentionSettingsKey", "attentionCacheTTL", "attentionIdle",
 		"attentionFieldMax", "newAttention", "questionInFocus", "errAttentionStore", "attentionErr", "writeAttention"}},
+	// The native archive (#7891, #88): the tool's own archive of a session that follows Persona's, its records, retries
+	// and refusals, a component whose Host names what it uses. The root keeps the file's name, agent_archive_native.go,
+	// for its side (agentNativeBook, the Service field's type, now an alias of the component's Book; the node's methods
+	// and the states under their old names; the accessor; the Host adapter; and the forwarders), so the row has no
+	// prefix: agent_archives.go, agent_archive_*.go and their tests are other things. It lists the set's own top-level
+	// names that left, which the package keeps unexported; the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/nativearchive", nil, []string{"agentNativeArchivesKey", "nativeArchiveIdentityConflict",
+		"nativeArchiveCallTimeout", "nativeArchiveAwait", "nativeArchiveRetry", "nativeArchiveRetryMost", "agentNativeArchive",
+		"nativeArchiveRefusal", "nativeArchiveBackoff"}},
+	// The weekly setup block's tier line (#7891, #5805): the tier below the background supervisor's model, what its
+	// provider calls a model, what the supervisor's purpose runs on and the count of its settled and reopened
+	// acceptances joined the availability component (scripts/assistant_extract/setuptier.map). The root keeps the
+	// file's name, setup_suggest_tier.go, for its side (the line's number and the two thresholds as aliases), so the
+	// row has no prefix. It lists the root's top-level names that left; setupTierOf was a Service method, which the
+	// check does not read.
+	{"assistant", "assistant/availability", nil, []string{"tierBelow", "tierModelName", "supervisorTier", "setupTierCount"}},
+	// The extension memory read (#7891): what an extension granted assistant.memory.read reads of the assistant's
+	// memory, a component that holds no state. The root keeps the file's name, memory_rpc.go, for its side (the
+	// accessor, the Host adapter, the forwarder extensionMemory, and memorySpaces, memoryCallError and
+	// errMemoryMachineOffline, which stay), so the row has no prefix: memory_*.go are other things. It lists the set's
+	// own top-level names that left, which the package keeps unexported; the rest were Service methods, which the check
+	// does not read.
+	{"assistant", "assistant/memoryread", nil, []string{"memoryIndexFile", "memoryFileWire", "cutUTF8",
+		"memoryFrontmatter", "unquoteYAML"}},
+	// The fleet's memo of what sessions ask (#7891): what closeout.AskOf found in each session's last words while they
+	// stay the same, by machine, and the reader of one decorated list with its rounds (fleetstate.Asks, AsksReader).
+	// The root keeps fleet_asks.go for its side (asksMemo, the fleet field's type, and askReader, under their names),
+	// so the row has no prefix. It lists the top-level names that left; the rest were methods, which the check does not
+	// read.
+	{"assistant", "assistant/fleetstate", nil, []string{"askBook", "askRow"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

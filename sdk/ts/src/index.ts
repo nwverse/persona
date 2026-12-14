@@ -2,6 +2,7 @@ import { extensionEnv, hubEnv } from './compat.js';
 import { ExactJSON } from './exact-json.ts';
 export { ExactJSON, JSONIntegerError } from './exact-json.ts';
 export { ExtensionStorage, storageBytes, storageValue } from './storage.ts';
+export { Secrets } from './secrets.ts';
 // Persona extension SDK for TypeScript (docs/extensions/extensions.md "Writing extensions: SDK, templates and command line"): an extension program's side of
 // the process protocol, for Bun. Build the program with `bun build --compile` into one executable per platform:
 // the package holds only that, and the hub needs no runtime.
@@ -616,7 +617,7 @@ export function connect(prog: Program, write: Write) {
     }
     const res = await page.action?.(req);
     // UI version 5: lines, or components in place (an empty items: done, nothing to draw again), as the Go SDK.
-    if (res && (res.data !== undefined || res.view || res.toast || res.open_url || res.push || res.pop || res.conversation || res.lines || res.items)) {
+    if (res && (res.protected_copy || res.data !== undefined || res.view || res.toast || res.open_url || res.push || res.pop || res.conversation || res.lines || res.items)) {
       if (res.conversation && (res.open_url !== undefined || res.push !== undefined || res.pop !== undefined)) {
         throw new ExtError("A conversation cannot accompany other navigation", "invalid");
       }

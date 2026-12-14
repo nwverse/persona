@@ -505,6 +505,7 @@ Following Chrome: declared explicitly, shown in full at install time, and an upg
 | `hub_api` (legacy form) | `true` | Gets the hub's address and full token (`PERSONA_HUB_URL`, `PERSONA_HUB_TOKEN`) and can do everything the hub's owner can | Without acceptance these two variables are not given; the install page labels it "Full access (legacy form)" and shows a warning. If `hub` is also written, `hub` wins |
 | `browser.sites` | `{"browser":{"sites":["https://claude.ai","https://github.com"]}}`, with `browser.run` in `permissions.hub` | The exact HTTPS origins `browser.run` may open in the extension's isolated browser task space | The node checks every main-frame navigation and top-level document load against the declared origins. It refuses another origin with `browser_site_denied` and the refused origin. Subresource requests remain the page's own business. See "Browser sites" below |
 | `storage` | `{keys: [...], patterns: [...], queues?: true, blobs?: true}` | Keep bounded, installation-owned business data in the manager's Postgres database | Default-deny stdio callbacks check declared logical keys, actual grants, installation epoch and the host-created process attempt; no files, SQL, credentials, hub scopes or extra network authority. See "Installation-owned business storage" below |
+| `secrets` | `{"keys":["vault_key"]}` | Let this installation store and retrieve its own encrypted keys | Exact names only. Adding a name requires consent. Neither `storage` nor hub access grants this permission. |
 | `launcher_keys` | `true` | Uses a launcher's key to reach its gateway (required for `quota` contributions and `ui` with `launcher_section`) | The extension never sees the key: the hub or that computer sends the request for it, and only to the launcher's own gateway; without acceptance, it isn't asked |
 | `gh_login` | `true` | Reads the GitHub token from gh's sign-in on the computer you pick (#2830, used for moving the GitHub connector out of the hub) | The hub gives it only to extensions that asked for it and were approved at install (`connector.credentials.gh_token`); the token lives only in the extension's memory |
 | `usage_gateways` | `true` | Reads the account list of the gateways among the usage sources (no keys) (#4576): which accounts, status and quota the account-pool gateways connected under hub admin › usage sources have | Given only to extensions that asked for it and were approved at install (`usage.gateway_accounts`, "Quota" below); returns what the manager last read, with no admin key and no gateway address |
@@ -566,6 +567,51 @@ declared sites. The next release will deny undeclared navigation for those exten
 **Not in this slice:** path-scoped sensitive-site confirmation (`confirmed_request_id`) and the read-only
 `repositories.read` host call remain follow-ups. Extensions still stop at GitHub's sudo, 2FA, passkey or sign-in
 prompts and hand the direct link to the user; they never type passwords or read cookies through this permission.
+
+### Installation-owned managed secrets
+
+An extension that encrypts a private profile can generate its own key without asking the user to copy 64 hex digits.
+Declare `{"permissions":{"secrets":{"keys":["vault_key"]}}}`. Use 1–32 distinct, case-sensitive logical names
+with the same syntax as storage keys, **never patterns**. Without a grant, every call is denied. This is separate
+from top-level `secrets` (credentials the user supplies) and from providing secrets to other programs.
+
+Only the installed program's authenticated stdio session can call these methods. There is no HTTP endpoint for key
+access. The manager checks the current installation, process and approved names on every call. The host seals each
+value with its own key and authenticates the installation, storage space and logical name. The encrypted rows stay
+out of business storage and its exports. The authorized program receives plaintext: never put it in logs, page
+state, tool results or business storage. A missing host key or failed authentication returns `secrets_unavailable`;
+do not treat that error as a missing entry or generate a replacement.
+
+| Callback | Result |
+| --- | --- |
+| `secrets.get` with `key` | `exists`; only a present entry includes `value` and `updated_at` |
+| `secrets.put` with `key`, `value` (1–16,384 UTF-8 bytes) and optional `if_absent` | `created` and `updated_at`. By default replaces an existing value. With `if_absent: true`, a conflict leaves both value and timestamp unchanged. |
+| `secrets.delete` with `key` | `deleted`, false if already absent |
+| `secrets.list` with `{}` | `keys`, containing only `key` and `updated_at` for currently granted entries |
+
+Use `hub.Secrets()` in Go (`Get`, `Put`, `PutIfAbsent`, `Delete`, `List`) or `new Secrets(hub)` in TypeScript.
+For first use, let the database select one winner even if two requests arrive together:
+
+```ts
+import { Secrets, type Hub } from "@persona/extension";
+
+async function vaultKey(hub: Hub): Promise<string> {
+  const secrets = new Secrets(hub);
+  const current = await secrets.get("vault_key");
+  if (current.exists && current.value) return current.value;
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const candidate = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  if ((await secrets.putIfAbsent("vault_key", candidate)).created) return candidate;
+  const winner = await secrets.get("vault_key");
+  if (!winner.value) throw new Error("The profile key is unavailable");
+  return winner.value;
+}
+```
+
+Disabling stops access but keeps the encrypted keys. Uninstalling with `keep_data=true` detaches them with the
+retained storage space. Reinstalling starts empty: the owner must explicitly restore a compatible space **before**
+initializing new keys. Restore refuses to overwrite existing data or keys. Purging (`keep_data=false`) removes
+the installation's active and retained keys. Losing the only copy of a key makes data encrypted with it unreadable.
 
 ### Installation-owned business storage (#1187)
 
@@ -4190,17 +4236,48 @@ out actions that require confirmation or can change or delete data. Opening or e
 require a configured model, an Agent or a connected computer.
 
 The trusted Web host gets the entry HTML and local resources from
-`GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. It passes the HTML, linked classic scripts,
-modules, JSON imports and styles from the seal to QuickJS as data. The display sanitizer resolves local images
-and fonts from the same snapshot. The worker and its display frame have no network access. The sandbox shows the extension's identity,
+`GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. On Web and Desktop the page runs in a real
+DOM with an opaque origin and only `allow-scripts`. Linked styles, images, fonts, scripts and JSON imports
+resolve from the sealed files, with no network fallback. Use literal paths for module imports. The browser
+enforces a restrictive content security policy; an outer frame on Web or the verified Electron guard on
+Desktop blocks navigation away from the page. A signature never relaxes these restrictions. Persona shows the extension's identity,
 publisher, standard view when available, and revoke control in Persona's own chrome. The WebSocket revocation event
-closes the affected sandbox and pending confirmation immediately.
+closes the affected sandbox and pending confirmation immediately and aborts outstanding requests.
+
+On iPhone and iPad, the same entry opens an isolated, nonpersistent WKWebView. A private URL scheme serves the
+verified snapshot from memory. The host blocks external loads, file selection, child frames, popups and subsequent
+navigation. Only a trusted click can spend a gesture, once, in a separate WebKit content world. The native source
+bar, consent and confirmations are outside the document. Closing the page, changing to its standard view, losing
+the connection, revoking its grant or uninstalling the extension tears down this instance. Other Apple platforms
+keep negotiating the declarative fallback until their isolation checks pass.
+
+The frozen `window.persona` API belongs to this page. It has no Assistant card or MCP methods. Read
+`persona.theme.dark` and `persona.theme.vars` or use the 25 `--p-*` variables in CSS. A theme change updates
+the variables in place before calling `persona.theme.subscribe(callback)` listeners with `{dark, vars}`.
+`persona.events.subscribe("ui.invalidate", callback)` signals that this page should refresh, without passing
+the Hub event through. Both subscriptions return an unsubscribe function.
+
+`persona.clipboard.copy(text, {clearAfterSeconds: 30})` uses the same single-click gesture as actions. Text
+is limited to 4,096 characters. The delay is optional (5–300 seconds). Clearing is best effort: the host must
+be able to read the clipboard and find the original text still there. The extension cannot read the clipboard.
+
+The iOS bridge also exposes `persona.ui.query`, `persona.ui.action` and `persona.copy` as aliases for
+`persona.data.query`, `persona.actions.invoke` and `persona.clipboard.copy`. Clipboard writes stay on the device.
+A requested expiry is attached to that item, so it cannot clear a later copy.
 
 Static pages run offline. Privileged pages may call `persona.invokeAction(name, payload)` synchronously in a
 trusted click handler, including a button activated with the keyboard. The payload is an object of string values.
 One click authorizes at most one request. The extension declares named actions in `allowed_actions` and can mark
 an allowed action with `action_metadata`, keyed by name. `confirm: true` opens a Persona confirmation.
 `destructive: true` opens the destructive variant. The host displays confirmation outside the frame.
+
+For sensitive actions set `action_metadata` on the exact action, for example
+`{"unlock":{"verify":"biometric"},"copy":{"verify":"biometric_or_confirm"}}`. The host, not guest JavaScript,
+collects fresh approval. Both policies require `confirmed: true` and a host-supplied `verification_method`.
+The first accepts only `biometric`; Web refuses it without opening a confirmation or invoking the backend.
+The second also permits `owner_confirm` after an explicit host prompt. A method is a trusted client's assertion,
+not hardware attestation. Older hosts which omit the method cannot run these actions. Weakening verification
+requires new consent, even when a destructive confirmation remains.
 
 The host posts to `/api/v1/extensions/{id}/web-bundles/{page}/actions/{action}` with the grant, activation, page
 revision, page digest and backend artifact digest from the running instance, plus `user_gesture`, `confirmed`
@@ -4212,13 +4289,25 @@ from the guest payload. The guest promise resolves with the optional
 `toast` and `state` strings from the result, or `false` on refusal. A change to the verified backend retires
 the dependent privileged grants. With unchanged consent, the next open gets a fresh grant for the new artifact.
 
-The v2 host contract also accepts an optional JSON `params` value on an action. If both inputs are present,
+Use `persona.actions.invoke(name, params?)` for structured actions. It rejects on refusal. The HTTP contract
+also accepts an optional JSON `params` value on an action. If both inputs are present,
 `payload` still becomes `values` and `params` travels separately, without merging. The reply can include JSON
 `data` alongside `toast` and `state`. The same 16 KiB limit covers each entire encoded request or reply.
 Go extensions can use `Page.BundleAction` instead of `Page.Action` to return a `wire.UIBundleActionResult`;
 TypeScript pages return `data` from `action`. Neither input format skips the gesture or confirmation checks.
 
-For reads, declare exact `allowed_queries` names on a privileged page and implement `Page.Query` (Go) or
+To copy a private value, the program returns `protected_copy` **instead of** page output. Use `ext.ProtectedCopy`
+in Go or `{ protected_copy: { value, clear_after_seconds: 30, label: "Code" } }` in TypeScript. Use only public
+text for `label` and `toast`. The value is 1–4096 UTF-8 bytes; the clear delay is 5–300 seconds (default 30).
+The manager drops sibling output and keeps at most 256 values in memory. Only the host receives a random
+reference. Within 30 seconds it posts the same instance to
+`/api/v1/extensions/{id}/web-bundles/{page}/copy-refs/{ref}/consume`. The manager rechecks the owner and live
+grant, then consumes the reference once. Revocation and replacement erase outstanding values. The host writes
+directly to the clipboard. Only a successful write yields a `protectedCopyApplied` receipt, never the value or
+reference. Web can only attempt to clear an unchanged clipboard while the app is open and has permission to read it.
+
+For reads, `await persona.data.query(name, params?)` returns the JSON value in `data` or rejects on failure.
+Declare exact `allowed_queries` names on a privileged page and implement `Page.Query` (Go) or
 `query` (TypeScript). Adding a name requires upgrade consent. The host can post the same instance fields and
 optional JSON `params` to `/api/v1/extensions/{id}/web-bundles/{page}/queries/{query}` on load or after the
 existing `ui.invalidate` event. There is no gesture, action token or confirmation. The extension must keep

@@ -325,6 +325,7 @@ type Permissions struct {
 	// names, machine names or IP addresses). Needed by contributes.error_reports.
 	ErrorReports bool               `json:"error_reports,omitempty"`
 	Storage      *StoragePermission `json:"storage,omitempty"`
+	Secrets      *SecretsPermission `json:"secrets,omitempty"`
 	// It is handed the authorization links the user's Agents stop at (only links its contributes.auth_relay names,
 	// printed by the Agent's own command) to complete them with the account it is signed in with. Needed by
 	// contributes.auth_relay.
@@ -336,6 +337,12 @@ type Permissions struct {
 // the default port 443. This does not grant network access to the extension's own program.
 type BrowserPermission struct {
 	Sites []string `json:"sites"`
+}
+
+// SecretsPermission: read, write and delete only these exact installation-owned secret names. No wildcards,
+// user-supplied credentials or business storage access.
+type SecretsPermission struct {
+	Keys []string `json:"keys"`
 }
 
 // StoragePermission: default-deny installation-scoped business data, separate from credentials. Only declared logical
@@ -1540,7 +1547,30 @@ type WebBundleActionMetadata struct {
 	// Persona asks the user for confirmation before invoking the action.
 	Confirm bool `json:"confirm,omitempty"`
 	// Persona asks for destructive confirmation before invoking the action.
-	Destructive bool `json:"destructive,omitempty"`
+	Destructive bool                  `json:"destructive,omitempty"`
+	Verify      WebBundleVerification `json:"verify,omitempty"`
+}
+
+// WebBundleVerification: the host must verify this action. Only biometric_or_confirm permits owner confirmation
+// without biometrics.
+// A value this side does not know keeps its raw string and is not Valid.
+type WebBundleVerification string
+
+const (
+	WebBundleVerificationBiometric          WebBundleVerification = "biometric"
+	WebBundleVerificationBiometricOrConfirm WebBundleVerification = "biometric_or_confirm"
+)
+
+// WebBundleVerifications are the values of WebBundleVerification, in order.
+var WebBundleVerifications = []WebBundleVerification{WebBundleVerificationBiometric, WebBundleVerificationBiometricOrConfirm}
+
+// Valid reports whether v is one of WebBundleVerifications.
+func (v WebBundleVerification) Valid() bool {
+	switch v {
+	case WebBundleVerificationBiometric, WebBundleVerificationBiometricOrConfirm:
+		return true
+	}
+	return false
 }
 
 type WebBundleFile struct {
@@ -2144,12 +2174,22 @@ type UIParams struct {
 	Item                      *UIInboxItem            `json:"item,omitempty"`
 }
 
+// ProtectedCopy: A privileged Web bundle action's host-only clipboard result. Value is limited to 4096 UTF-8 bytes.
+// Label and toast must be public.
+type ProtectedCopy struct {
+	Value             string `json:"value"`
+	ClearAfterSeconds int    `json:"clear_after_seconds,omitempty"`
+	Label             string `json:"label,omitempty"`
+	Toast             string `json:"toast,omitempty"`
+}
+
 // UIBundleActionResult: A custom page's ui.action reply. Only toast, view.state and optional JSON data reach the
 // page.
 type UIBundleActionResult struct {
-	Toast string         `json:"toast,omitempty"`
-	View  *View          `json:"view,omitempty"`
-	Data  WebBundleValue `json:"data,omitempty"`
+	Toast         string         `json:"toast,omitempty"`
+	View          *View          `json:"view,omitempty"`
+	Data          WebBundleValue `json:"data,omitempty"`
+	ProtectedCopy *ProtectedCopy `json:"protected_copy,omitempty"`
 }
 
 // UIQueryParams: A read-only ui.query from an authorized custom page. May run on load or after ui.invalidate, without
@@ -4588,10 +4628,11 @@ func (v Stat) MarshalJSON() ([]byte, error) {
 // ActionResult: what ui.action answers: a view, a short message, navigation, a scoped conversation intent or nothing
 // (draw again).
 type ActionResult struct {
-	View         *View               `json:"view,omitempty"`
-	Toast        string              `json:"toast,omitempty"`
-	Conversation *ConversationIntent `json:"conversation,omitempty"`
-	OpenURL      string              `json:"open_url,omitempty"`
+	View          *View               `json:"view,omitempty"`
+	Toast         string              `json:"toast,omitempty"`
+	ProtectedCopy *ProtectedCopy      `json:"protected_copy,omitempty"`
+	Conversation  *ConversationIntent `json:"conversation,omitempty"`
+	OpenURL       string              `json:"open_url,omitempty"`
 	// Then open this page on top (after a submit: list, detail, edit).
 	Push *Push `json:"push,omitempty"`
 	// Then go back a page; the page below is drawn again.
@@ -5802,6 +5843,46 @@ type WorkspaceApplyResult struct {
 	Revision  int64               `json:"revision"`
 	Changed   []WorkspaceEntryID  `json:"changed"`
 	Summary   WorkspaceSummary    `json:"summary"`
+}
+
+type SecretsKeyParams struct {
+	Key string `json:"key"`
+}
+
+// SecretsGetResult: an absent key has neither a value nor a timestamp.
+type SecretsGetResult struct {
+	Exists    bool      `json:"exists"`
+	Value     string    `json:"value,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
+}
+
+// SecretsPutParams: store 1 to 16384 UTF-8 bytes. With if_absent, a conflict leaves the existing value and timestamp
+// unchanged.
+type SecretsPutParams struct {
+	Key      string `json:"key"`
+	Value    string `json:"value"`
+	IfAbsent bool   `json:"if_absent,omitempty"`
+}
+
+type SecretsPutResult struct {
+	Created   bool      `json:"created"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type SecretsDeleteResult struct {
+	Deleted bool `json:"deleted"`
+}
+
+type SecretsListParams struct {
+}
+
+type SecretsKeyInfo struct {
+	Key       string    `json:"key"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type SecretsListResult struct {
+	Keys []SecretsKeyInfo `json:"keys"`
 }
 
 // ConnectorCatalog: catalog.list: subscribable sources. An empty catalog is an empty sources list.
@@ -14414,6 +14495,7 @@ var newDef = map[string]func() any{
 	"SetupGuideStep":                  func() any { return new(SetupGuideStep) },
 	"Permissions":                     func() any { return new(Permissions) },
 	"BrowserPermission":               func() any { return new(BrowserPermission) },
+	"SecretsPermission":               func() any { return new(SecretsPermission) },
 	"StoragePermission":               func() any { return new(StoragePermission) },
 	"Contributes":                     func() any { return new(Contributes) },
 	"SkillItem":                       func() any { return new(SkillItem) },
@@ -14509,6 +14591,7 @@ var newDef = map[string]func() any{
 	"ExtensionInfo":                   func() any { return new(ExtensionInfo) },
 	"InitializeResult":                func() any { return new(InitializeResult) },
 	"UIParams":                        func() any { return new(UIParams) },
+	"ProtectedCopy":                   func() any { return new(ProtectedCopy) },
 	"UIBundleActionResult":            func() any { return new(UIBundleActionResult) },
 	"UIQueryParams":                   func() any { return new(UIQueryParams) },
 	"UIQueryResult":                   func() any { return new(UIQueryResult) },
@@ -14708,6 +14791,14 @@ var newDef = map[string]func() any{
 	"WorkspaceChange":                 func() any { return new(WorkspaceChange) },
 	"WorkspaceApplyRequest":           func() any { return new(WorkspaceApplyRequest) },
 	"WorkspaceApplyResult":            func() any { return new(WorkspaceApplyResult) },
+	"SecretsKeyParams":                func() any { return new(SecretsKeyParams) },
+	"SecretsGetResult":                func() any { return new(SecretsGetResult) },
+	"SecretsPutParams":                func() any { return new(SecretsPutParams) },
+	"SecretsPutResult":                func() any { return new(SecretsPutResult) },
+	"SecretsDeleteResult":             func() any { return new(SecretsDeleteResult) },
+	"SecretsListParams":               func() any { return new(SecretsListParams) },
+	"SecretsKeyInfo":                  func() any { return new(SecretsKeyInfo) },
+	"SecretsListResult":               func() any { return new(SecretsListResult) },
 	"ConnectorCatalog":                func() any { return new(ConnectorCatalog) },
 	"ConnectorCatalogSource":          func() any { return new(ConnectorCatalogSource) },
 	"ConnectorCatalogTool":            func() any { return new(ConnectorCatalogTool) },
@@ -15200,6 +15291,10 @@ type Call struct {
 var Calls = map[string]Call{
 	"activity.read":                    {Name: "activity.read", From: "program", Params: "ActivityReadParams", Result: "ActivityReadResult"},
 	"ui.query":                         {Name: "ui.query", From: "hub", Params: "UIQueryParams", Result: "UIQueryResult"},
+	"secrets.get":                      {Name: "secrets.get", From: "program", Params: "SecretsKeyParams", Result: "SecretsGetResult"},
+	"secrets.put":                      {Name: "secrets.put", From: "program", Params: "SecretsPutParams", Result: "SecretsPutResult"},
+	"secrets.delete":                   {Name: "secrets.delete", From: "program", Params: "SecretsKeyParams", Result: "SecretsDeleteResult"},
+	"secrets.list":                     {Name: "secrets.list", From: "program", Params: "SecretsListParams", Result: "SecretsListResult"},
 	"connector.status":                 {Name: "connector.status", From: "hub", Params: "ConnectorParams", Result: "ConnectorStatus"},
 	"connector.manifest":               {Name: "connector.manifest", From: "hub", Params: "ConnectorParams", Result: "ConnectorManifest"},
 	"connector.catalog.list":           {Name: "connector.catalog.list", From: "hub", Params: "ConnectorParams", Result: "ConnectorCatalog"},

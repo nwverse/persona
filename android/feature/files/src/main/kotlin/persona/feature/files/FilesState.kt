@@ -2,12 +2,14 @@ package persona.feature.files
 
 import persona.core.contracts.api.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,7 +18,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import persona.core.hub.HubFailure
+import java.io.File
+import java.io.InputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 
 enum class FilesPane { Files, Git }
 
@@ -111,6 +117,13 @@ data class FilesState(
     /** Open archive tree state when the active [FileSelection.File] is inspected via `file_archive`. */
     val archive: ArchiveBrowserState? = null,
     val previewError: String? = null,
+    /** Folder browser back/forward history (#5827). */
+    val backStack: List<String> = emptyList(),
+    val forwardStack: List<String> = emptyList(),
+    /** Entry name temporarily highlighted after Show in Files or Go to real location. */
+    val highlightedName: String? = null,
+    /** Active Find-by-name state under [here]. */
+    val findState: FileFindState = FileFindState.Idle,
 ) {
     val selection: FileSelection? get() = stack.lastOrNull()
     /** The browser is in a folder below its top: back goes up a level before it leaves. */
@@ -118,6 +131,8 @@ data class FilesState(
     val crumbs: List<Pair<String, String>> get() = FilesPaths.crumbs(root, here)
     /** The folder above the browser's, if any: the ⋯ menu's "Parent folder", which may go above the session's folder. */
     val parent: String? get() = FilesPaths.parent(here)
+    val canGoBack: Boolean get() = backStack.isNotEmpty()
+    val canGoForward: Boolean get() = forwardStack.isNotEmpty()
 }
 
 /** Owned by the session pane; leaving it cancels its coroutine scope. */
@@ -134,8 +149,14 @@ class FilesController(
     private val connection: StateFlow<ConnectionState>? = null,
     /** Background dispatcher for building and filtering large archive trees off the main thread. */
     private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    /** IO dispatcher for spooling unknown-length upload streams off the main thread. */
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     /** Polling interval for `GET …/files/operations/{oid}` during long remote copy/zip calls. */
     private val operationPollIntervalMs: Long = 250L,
+    /** Debounce before scoring a Find-by-name query. */
+    private val findDebounceMs: Long = 120L,
+    /** Message shown when an older node lacks `GET …/fs/find`. */
+    private val findUnsupported: () -> String = { "find unsupported" },
 ) {
     private val mutable = MutableStateFlow(FilesState(root = cwd, here = cwd))
     val state = mutable.asStateFlow()
@@ -143,12 +164,17 @@ class FilesController(
     private var gitJob: Job? = null
     private var previewJob: Job? = null
     private var archiveFilterJob: Job? = null
+    private var findJob: Job? = null
+    private var highlightJob: Job? = null
     private var moreJob: Job? = null
     private var watcher: Job? = null
     private var directoryGeneration = 0
     private var gitGeneration = 0
     private var previewGeneration = 0
     private var archiveFilterGeneration = 0
+    private var findGeneration = 0
+    private data class CachedFindIndex(val entries: List<FileFindHit>, val truncated: Boolean, val cachedAtMs: Long)
+    private val findIndexes = LinkedHashMap<String, CachedFindIndex>()
     /** Folders already listed: going back up shows them at once while they refresh. */
     private val listings = LinkedHashMap<String, SessionDirectory>()
     /** Files shown lately: back to a page under the one on top (a README under the file it links) shows it at once. */
@@ -236,7 +262,85 @@ class FilesController(
     }
 
     /** Into a folder: below the top it extends the breadcrumb; anywhere else it becomes the top. */
-    fun open(path: String) = browse(path, top = !FilesPaths.isWithin(path, state.value.root))
+    fun open(path: String) = navigateTo(path)
+
+    /** Navigates to [path], recording the previous folder on the browser back stack and clearing forward history. */
+    fun navigateTo(path: String) {
+        val target = path.trim()
+        if (target.isEmpty()) return
+        val current = state.value.here
+        val same = current.isNotEmpty() && FilesPaths.normalize(current) == FilesPaths.normalize(target)
+        if (!same && current.isNotEmpty()) {
+            mutable.update {
+                val updatedBack = (it.backStack + current).takeLast(FilesNavPaths.HISTORY_LIMIT)
+                it.copy(backStack = updatedBack, forwardStack = emptyList(), findState = FileFindState.Idle)
+            }
+        } else {
+            mutable.update { it.copy(findState = FileFindState.Idle) }
+        }
+        findJob?.cancel()
+        browse(target, top = !FilesPaths.isWithin(target, state.value.root))
+    }
+
+    /** Browser Back across visited folders (#5827). */
+    fun goBack() {
+        val now = state.value
+        val previous = now.backStack.lastOrNull() ?: return
+        findJob?.cancel()
+        mutable.update {
+            it.copy(
+                backStack = it.backStack.dropLast(1),
+                forwardStack = (it.forwardStack + it.here).takeLast(FilesNavPaths.HISTORY_LIMIT),
+                findState = FileFindState.Idle,
+            )
+        }
+        browse(previous, top = !FilesPaths.isWithin(previous, now.root))
+    }
+
+    /** Browser Forward across visited folders (#5827). */
+    fun goForward() {
+        val now = state.value
+        val next = now.forwardStack.lastOrNull() ?: return
+        findJob?.cancel()
+        mutable.update {
+            it.copy(
+                backStack = (it.backStack + it.here).takeLast(FilesNavPaths.HISTORY_LIMIT),
+                forwardStack = it.forwardStack.dropLast(1),
+                findState = FileFindState.Idle,
+            )
+        }
+        browse(next, top = !FilesPaths.isWithin(next, now.root))
+    }
+
+    /** Jumps to [home] (or `~` when unknown) in the browser history. */
+    fun goHome(home: String?) {
+        val target = home?.trim()?.takeIf { it.isNotEmpty() } ?: "~"
+        navigateTo(target)
+    }
+
+    /**
+     * Reveals [targetPath] in the file browser (#5826, #5827): closes any open preview, opens a folder directly or
+     * opens a file's parent folder and temporarily highlights its row.
+     */
+    fun showInFiles(targetPath: String, isDir: Boolean = false) {
+        val clean = targetPath.trim()
+        if (clean.isEmpty()) return
+        if (isDir) {
+            highlightJob?.cancel()
+            mutable.update { it.copy(highlightedName = null) }
+            navigateTo(clean)
+            return
+        }
+        val folder = FilesPaths.parent(clean) ?: "/"
+        val entryName = FilesPaths.name(clean)
+        highlightJob?.cancel()
+        navigateTo(folder)
+        mutable.update { it.copy(highlightedName = entryName) }
+        highlightJob = scope.launch {
+            delay(2_500L)
+            mutable.update { if (it.highlightedName == entryName) it.copy(highlightedName = null) else it }
+        }
+    }
 
     private fun browse(path: String, top: Boolean) {
         mutable.update {
@@ -248,11 +352,11 @@ class FilesController(
         directory(path)
     }
 
-    /** One level up: the breadcrumb's top moves up too when the browser is already there (as far as the root). */
+    /** One level up: records current folder in back history and moves the breadcrumb's top up as needed. */
     fun up() {
         val now = state.value
         val parent = now.parent ?: return
-        if (now.belowRoot) directory(parent) else browse(parent, top = true)
+        navigateTo(parent)
     }
 
     fun refreshGit() {
@@ -602,6 +706,9 @@ class FilesController(
     /** Whether this machine's hub offers folder creation (`file_mkdir`). */
     val createsFolders: Boolean get() = api.createsFolders(machineId)
 
+    /** Whether this machine's hub offers directory file uploads (`upload_dir`). */
+    val uploadsFiles: Boolean get() = api.uploadsFiles(machineId)
+
     /** Whether this machine's hub offers text file creation and inline writes (`file_write`). */
     val writesTextFiles: Boolean get() = api.writesTextFiles(machineId)
 
@@ -610,6 +717,86 @@ class FilesController(
 
     /** Whether this machine's hub offers ZIP compression and multi-item/folder ZIP download (`file_zip`). */
     val zipsFiles: Boolean get() = api.zipsFiles(machineId)
+
+    /** Whether this machine's hub supports `stat?detail=1` (`file_info`). */
+    val readsFileInfo: Boolean get() = api.readsFileInfo(machineId)
+
+    /** Whether this machine's hub supports `files/chmod` (`file_chmod`). */
+    val changesPermissions: Boolean get() = api.changesPermissions(machineId)
+
+    /** Reads detailed metadata (`GET …/stat?detail=1`) for [path]. */
+    suspend fun fileInfo(path: String): SessionPathStat = api.fileInfo(machineId, cwd, path)
+
+    /** Updates Unix permission bits (`POST …/files/chmod`) for [path] and refreshes the folder listing. */
+    suspend fun chmod(path: String, mode: Int): SessionFileChmodResult {
+        val updated = api.chmod(machineId, cwd, path, mode)
+        listings.clear()
+        directory()
+        return updated
+    }
+
+    /** Clears active Find-by-name search state and cancels any in-flight search job. */
+    fun clearFind() {
+        findJob?.cancel()
+        findJob = null
+        findGeneration++
+        mutable.update { it.copy(findState = FileFindState.Idle) }
+    }
+
+    /**
+     * Searches by name under the shown folder via `GET …/fs/find`, caching the folder's index for 60 s
+     * and debouncing rapid typing while cancelling any superseded search.
+     */
+    fun find(query: String, forceRefresh: Boolean = false) {
+        findJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            findGeneration++
+            mutable.update { it.copy(findState = FileFindState.Idle) }
+            return
+        }
+        val rootDir = state.value.directory?.path?.ifBlank { state.value.here } ?: state.value.here
+        val generation = ++findGeneration
+        findJob = scope.launch {
+            val nowMs = System.currentTimeMillis()
+            var cached = if (forceRefresh) null else findIndexes[rootDir]?.takeIf { nowMs - it.cachedAtMs <= FIND_CACHE_TTL_MS }
+            if (cached == null) {
+                if (state.value.findState !is FileFindState.Ready) {
+                    mutable.update { it.copy(findState = FileFindState.Loading) }
+                }
+                val fetched = try {
+                    api.findFiles(machineId, rootDir)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (generation == findGeneration) {
+                        val message = if (isFindUnsupported(error)) findUnsupported() else describe(error)
+                        mutable.update { it.copy(findState = FileFindState.Failed(message)) }
+                    }
+                    return@launch
+                }
+                val indexed = withContext(computeDispatcher) { FileFindEngine.entries(fetched.files) }
+                if (generation != findGeneration) return@launch
+                cached = CachedFindIndex(indexed, fetched.truncated, System.currentTimeMillis())
+                findIndexes[rootDir] = cached
+                if (findIndexes.size > FIND_CACHE_MAX_DIRS) {
+                    findIndexes.keys.firstOrNull { it != rootDir }?.let(findIndexes::remove)
+                }
+            }
+            if (findDebounceMs > 0L) delay(findDebounceMs)
+            if (generation != findGeneration) return@launch
+            val hits = withContext(computeDispatcher) { FileFindEngine.search(cached.entries, trimmed) }
+            if (generation != findGeneration) return@launch
+            mutable.update { it.copy(findState = FileFindState.Ready(rootDir, hits, cached.truncated)) }
+        }
+    }
+
+    private fun isFindUnsupported(error: Throwable): Boolean {
+        if (error is UnsupportedOperationException) return true
+        val failure = (error as? HubFailure) ?: generateSequence(error) { it.cause }.take(8).filterIsInstance<HubFailure>().firstOrNull()
+        val status = failure?.status
+        return status == 404 || status == 405 || failure?.message?.contains("unknown method", ignoreCase = true) == true
+    }
 
     /** Creates a temporary node ZIP archive for download (`POST …/files/zip` without `dir`). */
     suspend fun createDownloadZip(paths: List<String>, name: String, operationId: String): SessionZippedFile =
@@ -700,8 +887,17 @@ class FilesController(
     private val mutableCopyConflict = MutableStateFlow<CopyConflictState?>(null)
     internal val copyConflict = mutableCopyConflict.asStateFlow()
 
+    private val mutableUploadProgress = MutableStateFlow<FileUploadProgress?>(null)
+    internal val uploadProgress = mutableUploadProgress.asStateFlow()
+
+    private val mutableUploadConflict = MutableStateFlow<UploadConflictState?>(null)
+    internal val uploadConflict = mutableUploadConflict.asStateFlow()
+
     private var remoteOperationJob: Job? = null
     private var remotePollJob: Job? = null
+    private var uploadJob: Job? = null
+    private var uploadConflictAnswer: CompletableDeferred<UploadConflictAnswer>? = null
+    private val uploadSeq = AtomicLong(0L)
 
     /** The picker browses on the same machine without changing the folder behind it. */
     internal fun destinationBrowser(scope: CoroutineScope) = FilesController(api, machineId, cwd, scope, describe)
@@ -978,6 +1174,285 @@ class FilesController(
         }
     }
 
+    /**
+     * Streams [sources] sequentially into [directory] (`POST …/files?dest=dir`), updating [uploadProgress]
+     * and prompting via [uploadConflict] on `409 exists` with optional apply-to-remaining batch memory.
+     */
+    internal fun uploadFiles(
+        directory: String,
+        sources: List<LocalUploadSource>,
+        cacheDir: File? = null,
+        report: (FileEdit) -> Unit,
+    ) {
+        if (!uploadsFiles || sources.isEmpty() || mutableUploadProgress.value != null ||
+            mutableRemoteOperation.value != null || mutableMove.value != null
+        ) return
+        val mine = uploadSeq.incrementAndGet()
+        uploadJob?.cancel()
+        uploadConflictAnswer?.cancel()
+        uploadConflictAnswer = null
+        mutableUploadConflict.value = null
+        val totalFiles = sources.size
+        val first = sources.first()
+        mutableUploadProgress.value = FileUploadProgress(
+            directory = directory,
+            fileName = first.name,
+            uploadedBytes = 0L,
+            totalBytes = first.size.coerceAtLeast(0L),
+            currentIndex = 1,
+            totalFiles = totalFiles,
+        )
+        val job = scope.launch {
+            var uploadedCount = 0
+            var lastUploadedName = ""
+            var skippedCount = 0
+            var failedCount = 0
+            var firstFailure: EditRefusal? = null
+            var rememberedChoice: UploadConflictChoice? = null
+            var batchCancelled = false
+            try {
+                for ((index, source) in sources.withIndex()) {
+                    coroutineContext.ensureActive()
+                    if (uploadSeq.get() != mine) throw CancellationException("Upload superseded")
+                    val itemIndex = index + 1
+                    val remainingAfter = totalFiles - itemIndex
+                    if (uploadSeq.get() == mine) {
+                        mutableUploadProgress.value = FileUploadProgress(
+                            directory = directory,
+                            fileName = source.name,
+                            uploadedBytes = 0L,
+                            totalBytes = source.size.coerceAtLeast(0L),
+                            currentIndex = itemIndex,
+                            totalFiles = totalFiles,
+                        )
+                    }
+                    var spooledTemp: File? = null
+                    try {
+                        val effectiveSize: Long
+                        val effectiveOpen: () -> InputStream
+                        if (source.size >= 0L) {
+                            if (source.size > MAX_DIR_UPLOAD_BYTES) {
+                                failedCount++
+                                if (firstFailure == null) firstFailure = EditRefusal.UploadTooLarge(source.name)
+                                continue
+                            }
+                            effectiveSize = source.size
+                            effectiveOpen = source.openInput
+                        } else {
+                            val temp = withContext(ioDispatcher) { spoolUploadSource(source, cacheDir) }
+                            spooledTemp = temp
+                            effectiveSize = temp.length()
+                            effectiveOpen = { temp.inputStream() }
+                            if (uploadSeq.get() == mine) {
+                                mutableUploadProgress.update { current ->
+                                    if (current != null && current.currentIndex == itemIndex) {
+                                        current.copy(totalBytes = effectiveSize)
+                                    } else current
+                                }
+                            }
+                        }
+
+                        var policy: SessionMoveConflictPolicy? = when (rememberedChoice) {
+                            UploadConflictChoice.Replace -> SessionMoveConflictPolicy.Replace
+                            UploadConflictChoice.KeepBoth -> SessionMoveConflictPolicy.KeepBoth
+                            else -> null
+                        }
+                        var finishedItem = false
+                        while (!finishedItem) {
+                            coroutineContext.ensureActive()
+                            if (uploadSeq.get() != mine) throw CancellationException("Upload superseded")
+                            try {
+                                val uploaded = api.upload(
+                                    machineId = machineId,
+                                    cwd = cwd,
+                                    directory = directory,
+                                    name = source.name,
+                                    contentLength = effectiveSize,
+                                    openInput = effectiveOpen,
+                                    conflict = policy,
+                                    onProgress = { sent, total ->
+                                        if (uploadSeq.get() == mine) {
+                                            mutableUploadProgress.update { current ->
+                                                if (uploadSeq.get() == mine && current != null && current.currentIndex == itemIndex) {
+                                                    current.copy(
+                                                        uploadedBytes = sent.coerceAtLeast(0L),
+                                                        totalBytes = if (total > 0L) total else current.totalBytes,
+                                                        waitingConflict = false,
+                                                    )
+                                                } else current
+                                            }
+                                        }
+                                    },
+                                )
+                                uploadedCount++
+                                lastUploadedName = uploaded.name.ifBlank { FilesPaths.name(uploaded.path).ifBlank { source.name } }
+                                finishedItem = true
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                val refusal = editRefusal(error, source.name)
+                                val isExists = error is SessionFileExistsException ||
+                                    (HubFailure.from(error).status == 409 && refusal is EditRefusal.Exists)
+                                if (policy == null && isExists && refusal is EditRefusal.Exists) {
+                                    if (rememberedChoice == UploadConflictChoice.Skip) {
+                                        skippedCount++
+                                        finishedItem = true
+                                    } else {
+                                        val conflictName = refusal.name.ifBlank { source.name }
+                                        if (uploadSeq.get() == mine) {
+                                            mutableUploadProgress.update { current -> current?.copy(waitingConflict = true) }
+                                        }
+                                        val answer = awaitUploadConflict(
+                                            mine = mine,
+                                            conflict = UploadConflictState(
+                                                fileName = conflictName,
+                                                directory = directory,
+                                                remainingCount = remainingAfter,
+                                            ),
+                                        )
+                                        when (answer.choice) {
+                                            UploadConflictChoice.Replace -> {
+                                                if (answer.applyToRemaining) rememberedChoice = UploadConflictChoice.Replace
+                                                policy = SessionMoveConflictPolicy.Replace
+                                                if (uploadSeq.get() == mine) {
+                                                    mutableUploadProgress.update { current ->
+                                                        current?.copy(uploadedBytes = 0L, waitingConflict = false)
+                                                    }
+                                                }
+                                            }
+                                            UploadConflictChoice.KeepBoth -> {
+                                                if (answer.applyToRemaining) rememberedChoice = UploadConflictChoice.KeepBoth
+                                                policy = SessionMoveConflictPolicy.KeepBoth
+                                                if (uploadSeq.get() == mine) {
+                                                    mutableUploadProgress.update { current ->
+                                                        current?.copy(uploadedBytes = 0L, waitingConflict = false)
+                                                    }
+                                                }
+                                            }
+                                            UploadConflictChoice.Skip -> {
+                                                if (answer.applyToRemaining) rememberedChoice = UploadConflictChoice.Skip
+                                                skippedCount++
+                                                finishedItem = true
+                                            }
+                                            UploadConflictChoice.Cancel -> {
+                                                batchCancelled = true
+                                                finishedItem = true
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    failedCount++
+                                    if (firstFailure == null) {
+                                        firstFailure = if (refusal == EditRefusal.TooLarge) EditRefusal.UploadTooLarge(source.name) else refusal
+                                    }
+                                    finishedItem = true
+                                }
+                            }
+                        }
+                        if (batchCancelled) break
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: UploadSourceTooLargeException) {
+                        failedCount++
+                        if (firstFailure == null) firstFailure = EditRefusal.UploadTooLarge(source.name)
+                    } catch (error: Exception) {
+                        failedCount++
+                        if (firstFailure == null) firstFailure = editRefusal(error, source.name)
+                    } finally {
+                        val _ = spooledTemp?.delete()
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                if (uploadedCount > 0) {
+                    listings.remove(directory)
+                    listings.remove(state.value.here)
+                    directory()
+                    refreshGit()
+                }
+                throw cancelled
+            } finally {
+                if (uploadSeq.get() == mine) {
+                    uploadConflictAnswer?.cancel()
+                    uploadConflictAnswer = null
+                    mutableUploadConflict.value = null
+                    mutableUploadProgress.value = null
+                    uploadJob = null
+                }
+            }
+            if (uploadedCount > 0) {
+                listings.remove(directory)
+                listings.remove(state.value.here)
+                directory()
+                refreshGit()
+            }
+            if (uploadSeq.get() != mine) return@launch
+            when {
+                batchCancelled -> report(FileEdit.UploadCancelled)
+                failedCount == 0 && uploadedCount > 0 -> report(
+                    FileEdit.Uploaded(
+                        name = lastUploadedName,
+                        count = uploadedCount,
+                        skipped = skippedCount,
+                    ),
+                )
+                failedCount == 0 && skippedCount > 0 -> report(FileEdit.UploadSkippedAll)
+                uploadedCount > 0 && firstFailure != null -> report(
+                    FileEdit.UploadPartialFailure(
+                        uploaded = uploadedCount,
+                        total = totalFiles,
+                        refusal = firstFailure,
+                    ),
+                )
+                firstFailure != null -> report(FileEdit.Failed(firstFailure))
+            }
+        }
+        if (uploadSeq.get() == mine && job.isActive) {
+            uploadJob = job
+        }
+    }
+
+    private suspend fun awaitUploadConflict(mine: Long, conflict: UploadConflictState): UploadConflictAnswer {
+        if (uploadSeq.get() != mine) throw CancellationException("Upload superseded")
+        val deferred = CompletableDeferred<UploadConflictAnswer>()
+        uploadConflictAnswer = deferred
+        mutableUploadConflict.value = conflict
+        return try {
+            deferred.await()
+        } finally {
+            if (uploadSeq.get() == mine) {
+                if (uploadConflictAnswer === deferred) uploadConflictAnswer = null
+                if (mutableUploadConflict.value === conflict) mutableUploadConflict.value = null
+            }
+        }
+    }
+
+    /** Resolves an active upload `409 exists` collision prompt. */
+    internal fun answerUploadConflict(
+        conflict: UploadConflictState,
+        choice: UploadConflictChoice,
+        applyToRemaining: Boolean,
+    ) {
+        if (mutableUploadConflict.value !== conflict) return
+        mutableUploadConflict.value = null
+        uploadConflictAnswer?.complete(UploadConflictAnswer(choice, applyToRemaining))
+        uploadConflictAnswer = null
+    }
+
+    /** Cancels the active upload, aborts its in-flight HTTP stream, and clears all remaining queued items. */
+    internal fun cancelUpload(report: ((FileEdit) -> Unit)? = null) {
+        val hadActive = uploadJob != null || mutableUploadProgress.value != null || mutableUploadConflict.value != null
+        val _ = uploadSeq.incrementAndGet()
+        uploadConflictAnswer?.cancel()
+        uploadConflictAnswer = null
+        mutableUploadConflict.value = null
+        mutableUploadProgress.value = null
+        uploadJob?.cancel()
+        uploadJob = null
+        if (hadActive) {
+            report?.invoke(FileEdit.UploadCancelled)
+        }
+    }
+
     private fun <T> launchRemoteOperation(
         operationId: String,
         kind: RemoteFileOperationKind,
@@ -1086,6 +1561,11 @@ class FilesController(
 
     private suspend fun commit(root: String, hash: String): SessionGitShow =
         synchronized(shows) { shows[hash] } ?: api.show(machineId, root, hash).also { synchronized(shows) { shows[hash] = it } }
+
+    companion object {
+        private const val FIND_CACHE_TTL_MS = 60_000L
+        private const val FIND_CACHE_MAX_DIRS = 12
+    }
 }
 
 fun gitMark(status: SessionGitStatus?, path: String, directory: Boolean): String? = gitChange(status, path, directory)?.letter
