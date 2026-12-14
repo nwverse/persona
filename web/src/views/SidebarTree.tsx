@@ -7,7 +7,7 @@ import { isSpaceMuted } from "../lib/agent-filter";
 import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-groups";
 import { engineName } from "../lib/engine-names";
 import { activityOf, baseName, sessionTitle } from "../lib/format";
-import { filedSessionRoute } from "../lib/direction-sessions";
+import { filedSessionRoute } from "../lib/filed-session-route";
 import { holdSidebarScroll } from "../lib/sidebar-api";
 import { sidebarKeepPlace } from "../lib/labs";
 import { openNewAgent } from "../lib/new-agent";
