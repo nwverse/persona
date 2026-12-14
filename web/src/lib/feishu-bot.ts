@@ -73,6 +73,11 @@ export interface FeishuBotStatus {
   source_report_delay_minutes?: number;
   source_report_full_reply?: boolean;
   larkcli?: LarkCLIStatus;
+  /** The app can get its tokens (a stored App Secret, or an extension that supplies them): the hub's own "set up" judgement. A hub
+   * from before leaves it out; has_secret then says the same. */
+  configured?: boolean;
+  /** An App Secret is actually kept for the app; false while an extension supplies the tokens. A hub from before leaves it out. */
+  secret_stored?: boolean;
   /** Where the app's access tokens come from: its App Secret, or an installed extension (docs/extensions/bots.md). A hub from before leaves it out: the secret. */
   token_source?: TokenSource;
   /** Extension mode: the provider in use, "<extension>/<contribution>". */
@@ -141,12 +146,17 @@ export function tokenSourceOf(st: FeishuBotStatus | null | undefined): TokenSour
   return { source, provider, providerName, providers, status, configSecretIgnored: raw.config_secret_ignored === true };
 }
 
-/** The app can get tokens: a saved App Secret, or extension mode with a provider. What gates pairing, tests and the chat features. */
+/** The app can get tokens, as the hub judges it (configured; has_secret from a hub before). What gates pairing, tests and the chat
+ * features. */
 export function botConfigured(st: FeishuBotStatus | null | undefined): boolean {
   if (!st) return false;
-  if (st.has_secret) return true;
-  const ts = tokenSourceOf(st);
-  return ts.source === "extension" && ts.provider !== "" && Boolean(st.app_id);
+  return typeof st.configured === "boolean" ? st.configured : st.has_secret;
+}
+
+/** An App Secret is actually kept for the app (secret_stored; has_secret from a hub before, which only had secrets). */
+export function secretStored(st: FeishuBotStatus | null | undefined): boolean {
+  if (!st) return false;
+  return typeof st.secret_stored === "boolean" ? st.secret_stored : st.has_secret;
 }
 
 export interface LarkCLIProfile {
@@ -229,6 +239,11 @@ export interface TokenSourceSwitch {
 
 export const switchTokenSource = (body: TokenSourceSwitch, client?: ScopedAssistantClient) =>
   (client?.request ?? api)<FeishuBotStatus>("/bots/feishu/token-source", { method: "POST", json: body });
+
+/** "Test again" in extension mode: the hub tries the saved provider (a fresh token and the bot's info) and changes nothing else, not
+ * the app, the pairing or the connection. It answers the status with the result; a failure throws with the hub's words. */
+export const testTokenSource = (client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<FeishuBotStatus>("/bots/feishu/token-source/test", { method: "POST", json: {} });
 
 /** The body for "Test and switch" from the form: the provider, plus the App ID and platform being edited. */
 export function tokenSourceSwitch(provider: string, c: BotCredentials): TokenSourceSwitch {

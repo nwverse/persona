@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import {
-  switchTokenSource, tokenSourceSwitch,
+  switchTokenSource, testTokenSource, tokenSourceSwitch,
   type BotCredentials, type FeishuBotStatus, type TokenSource, type TokenSourceView,
 } from "../../../lib/feishu-bot";
 import { ago } from "../../../lib/format";
@@ -43,11 +43,16 @@ export function TokenSourceChoiceRow({ choice, onChoice, view, disabled }: {
 }
 
 /** The extension mode's rows: the provider picker, "Test and switch" (or "Test again"), the status and its hints. */
-export function TokenProviderRows({ view, form, client, disabled, run, reloadAll }: {
+export function TokenProviderRows({ view, form, client, disabled, run, reloadAll, savedAppID, paired, larkcli }: {
   view: TokenSourceView;
   form: BotCredentials;
   client: ScopedAssistantClient;
   disabled?: boolean;
+  /** The App ID the hub has now, and whether the bot is paired: switching to another app ends the pairing. */
+  savedAppID: string;
+  paired: boolean;
+  /** lark-cli reads as the owner here: switching removes the profile Persona made for it, which held the App Secret. */
+  larkcli: boolean;
   run: (what: string, call: () => Promise<FeishuBotStatus>, done?: string, replace?: boolean) => Promise<boolean>;
   reloadAll: () => Promise<void>;
 }) {
@@ -74,7 +79,8 @@ export function TokenProviderRows({ view, form, client, disabled, run, reloadAll
       t("settings-feishubot.token_test_failed"),
       async () => {
         try {
-          return await switchTokenSource(tokenSourceSwitch(picked, form), client);
+          // "Test again" only tests (the saved app and provider); switching sends the form's app.
+          return await (again ? testTokenSource(client) : switchTokenSource(tokenSourceSwitch(picked, form), client));
         } catch (e) {
           words = errorText(e);
           throw e;
@@ -90,6 +96,7 @@ export function TokenProviderRows({ view, form, client, disabled, run, reloadAll
     setTesting(false);
   };
 
+  const otherApp = !again && paired && Boolean(savedAppID) && form.appID.trim() !== "" && form.appID.trim() !== savedAppID;
   const st = view.status;
   const when = st ? ago(new Date(st.at * 1000).toISOString()) : "";
   return (
@@ -118,6 +125,7 @@ export function TokenProviderRows({ view, form, client, disabled, run, reloadAll
           </span>
         </Row>
       )}
+      {otherApp && <SettingsHint caution>{t("settings-feishubot.token_switch_unpairs")}</SettingsHint>}
       {failure && <SettingsHint alert>{t("settings-feishubot.error_with", { what: t("settings-feishubot.token_test_failed"), error: failure })}</SettingsHint>}
       <div className="flex justify-end px-4 py-2.5">
         <Button
@@ -130,6 +138,7 @@ export function TokenProviderRows({ view, form, client, disabled, run, reloadAll
         </Button>
       </div>
       {!active && <p className="px-4 py-2 text-submeta leading-relaxed text-ink-3">{t("settings-feishubot.token_extension_note")}</p>}
+      {larkcli && <p className="px-4 py-2 text-submeta leading-relaxed text-ink-3">{t("settings-feishubot.token_larkcli_note")}</p>}
       {view.configSecretIgnored && <SettingsHint caution>{t("settings-feishubot.token_config_secret_ignored")}</SettingsHint>}
     </>
   );

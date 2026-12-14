@@ -2,7 +2,9 @@
 // configured app, and the "Test and switch" call.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
-import { botConfigured, botStateText, switchTokenSource, tokenSourceOf, tokenSourceSwitch, type FeishuBotStatus } from "./feishu-bot";
+import {
+  botConfigured, botStateText, secretStored, switchTokenSource, testTokenSource, tokenSourceOf, tokenSourceSwitch, type FeishuBotStatus,
+} from "./feishu-bot";
 
 const base = (over: Partial<FeishuBotStatus> = {}): FeishuBotStatus => ({
   enabled: true,
@@ -16,7 +18,9 @@ const base = (over: Partial<FeishuBotStatus> = {}): FeishuBotStatus => ({
 });
 
 const extension = (over: Partial<FeishuBotStatus> = {}): FeishuBotStatus => base({
-  has_secret: false,
+  has_secret: true,
+  configured: true,
+  secret_stored: false,
   token_source: "extension",
   token_provider: "example-tokens/lark",
   token_provider_name: "Example tokens",
@@ -77,13 +81,20 @@ describe("tokenSourceOf", () => {
 });
 
 describe("botConfigured", () => {
-  it("is a saved secret, or extension mode with a provider and an app", () => {
+  it("is the hub's own judgement, or has_secret from a hub before", () => {
     expect(botConfigured(base())).toBe(true);
     expect(botConfigured(base({ has_secret: false }))).toBe(false);
     expect(botConfigured(extension())).toBe(true);
-    expect(botConfigured(extension({ token_provider: undefined }))).toBe(false);
-    expect(botConfigured(extension({ app_id: "" }))).toBe(false);
+    expect(botConfigured(extension({ configured: false, has_secret: false }))).toBe(false);
+    expect(botConfigured(base({ configured: false }))).toBe(false); // the hub's word wins over has_secret
     expect(botConfigured(null)).toBe(false);
+  });
+
+  it("tells a stored secret apart from tokens from an extension", () => {
+    expect(secretStored(base())).toBe(true);
+    expect(secretStored(base({ has_secret: false }))).toBe(false);
+    expect(secretStored(extension())).toBe(false);
+    expect(secretStored(null)).toBe(false);
   });
 
   it("drives the status line: extension mode is not 'no credentials'", () => {
@@ -108,6 +119,17 @@ describe("switchTokenSource", () => {
     expect(String(url)).toContain("/api/v1/bots/feishu/token-source");
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({ provider: "example-tokens/lark", app_id: "cli_example" });
+  });
+
+  it("tests the saved provider without switching: no app, no provider in the body", async () => {
+    const answer = extension();
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify(answer), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(testTokenSource()).resolves.toEqual(answer);
+    const [url, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    expect(String(url)).toContain("/api/v1/bots/feishu/token-source/test");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({});
   });
 
   it("throws with the hub's words when the test fails", async () => {

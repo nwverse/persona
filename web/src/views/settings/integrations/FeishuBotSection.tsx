@@ -20,7 +20,7 @@ import {
   type ConnectorTone, type HubConnector,
 } from "../../../lib/connectors";
 import {
-  botConfigured, botStateText, botStatus, botTone, configureBotMeeting, credentialsChanged, credentialsOf, credentialsUpdate,
+  botConfigured, botStateText, botStatus, botTone, configureBotMeeting, credentialsChanged, credentialsOf, credentialsUpdate, secretStored,
   DEFAULT_FEATURES, DEFAULT_NUDGE_AFTER, featureEdit, livePairing, nudgeChoices,
   nudgeLabel, pairBot, pairingLeft, testBot, tokenSourceOf, unpairBot, updateBot,
   type BotCredentials, type BotFeatures, type FeishuBotStatus, type MeetingConfigureResult, type TokenSource,
@@ -544,6 +544,9 @@ export function FeishuBotDetail({
   // Where the app's tokens come from (FeishuBotTokenSource.tsx): the choice follows the hub's until the user picks the other.
   const tokenView = useMemo(() => tokenSourceOf(status), [status]);
   const [sourceChoice, setSourceChoice] = useState<TokenSource>(tokenView.source);
+  // While an extension supplies the tokens, the app and its platform stay as they are: another app is chosen by switching back
+  // to its App Secret (a test then never moves the bot to another app or ends its pairing).
+  const appLocked = tokenView.source === "extension" && sourceChoice === "extension";
   useEffect(() => setSourceChoice(tokenView.source), [tokenView.source]);
 
   const runMeetingConfigure = async () => {
@@ -1113,7 +1116,7 @@ export function FeishuBotDetail({
         <Row label="App ID">
           <input
             value={form.appID}
-            disabled={credentialsReadOnly}
+            disabled={credentialsReadOnly || appLocked}
             onChange={(e) => edit({ ...form, appID: e.target.value })}
             placeholder={t("settings-feishubot.required")}
             aria-label="App ID"
@@ -1134,7 +1137,7 @@ export function FeishuBotDetail({
             value={form.appSecret}
             disabled={credentialsReadOnly}
             onChange={(e) => edit({ ...form, appSecret: e.target.value })}
-            placeholder={status?.has_secret ? t("settings-feishubot.secret_saved") : t("settings-feishubot.required")}
+            placeholder={secretStored(status) ? t("settings-feishubot.secret_saved") : t("settings-feishubot.required")}
             aria-label="App Secret"
             autoComplete="new-password"
             className={cx(settingsInputClass, "max-w-[240px]")}
@@ -1146,7 +1149,7 @@ export function FeishuBotDetail({
         <Row label={t("settings-feishubot.platform")}>
           <select
             value={form.domain}
-            disabled={credentialsReadOnly}
+            disabled={credentialsReadOnly || appLocked}
             onChange={(e) => edit({ ...form, domain: e.target.value })}
             aria-label={t("settings-feishubot.platform")}
             className={cx(settingsInputClass, "max-w-[240px]")}
@@ -1156,11 +1159,15 @@ export function FeishuBotDetail({
             {form.domain !== "feishu" && form.domain !== "lark" && <option value={form.domain}>{form.domain}</option>}
           </select>
         </Row>
+        {appLocked && <SettingsHint>{t("settings-feishubot.token_app_locked")}</SettingsHint>}
         {sourceChoice === "extension" && (
           <TokenProviderRows
             view={tokenView}
             form={form}
             client={client}
+            savedAppID={status?.app_id ?? ""}
+            paired={Boolean(status?.owner)}
+            larkcli={Boolean(larkcli)}
             disabled={credentialsReadOnly || saving}
             run={feishuCtl.run}
             reloadAll={() => feishuCtl.reloadAll()}
@@ -1193,11 +1200,12 @@ export function FeishuBotDetail({
           </Button>
         </div>}
         <p className="px-4 py-2 text-submeta leading-relaxed text-ink-3">
-          {t(credentialsReadOnly
-            ? "settings-feishubot.credentials_managed"
+          {/* With manager.json still holding a secret, "no App Secret is stored" would be wrong: the caution above says so instead. */}
+          {credentialsReadOnly
+            ? t("settings-feishubot.credentials_managed")
             : sourceChoice === "extension"
-              ? "settings-feishubot.token_extension_secret_note"
-              : "settings-feishubot.credentials_secret_note")}
+              ? (tokenView.configSecretIgnored ? "" : t("settings-feishubot.token_extension_secret_note"))
+              : t("settings-feishubot.credentials_secret_note")}
           {larkcli && (
             <>
               <br />

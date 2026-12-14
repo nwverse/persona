@@ -13,6 +13,7 @@ const calls = vi.hoisted(() => ({
   status: [] as Pending[],
   update: [] as (Pending & { body: unknown })[],
   switch: [] as (Pending & { body: TokenSourceSwitch })[],
+  test: [] as Pending[],
 }));
 const toastSpy = vi.hoisted(() => vi.fn());
 vi.mock("../../../lib/channels", async (original) => ({
@@ -29,6 +30,7 @@ vi.mock("../../../lib/feishu-bot", async (original) => ({
   botStatus: () => new Promise<FeishuBotStatus>((resolve, reject) => calls.status.push({ resolve, reject })),
   updateBot: (body: unknown) => new Promise<FeishuBotStatus>((resolve, reject) => calls.update.push({ resolve, reject, body })),
   switchTokenSource: (body: TokenSourceSwitch) => new Promise<FeishuBotStatus>((resolve, reject) => calls.switch.push({ resolve, reject, body })),
+  testTokenSource: () => new Promise<FeishuBotStatus>((resolve, reject) => calls.test.push({ resolve, reject })),
   pairBot: () => new Promise<FeishuBotStatus>(() => {}),
 }));
 vi.mock("../../../ui/atoms", async (original) => ({
@@ -56,7 +58,9 @@ const saved = (over: Partial<FeishuBotStatus> = {}): FeishuBotStatus => ({
 });
 
 const extensionMode = (over: Partial<FeishuBotStatus> = {}): FeishuBotStatus => saved({
-  has_secret: false,
+  has_secret: true,
+  configured: true,
+  secret_stored: false,
   token_source: "extension",
   token_provider: PROVIDER.id,
   token_provider_name: PROVIDER.name,
@@ -100,6 +104,7 @@ beforeEach(() => {
   calls.status.length = 0;
   calls.update.length = 0;
   calls.switch.length = 0;
+  calls.test.length = 0;
   toastSpy.mockReset();
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ bindings: [] }))));
   host = document.createElement("div");
@@ -181,13 +186,22 @@ describe("Lark bot token source", () => {
     // Pairing, tests and the chat features count the app as configured.
     expect(host.textContent).not.toContain(t("lib-feishu-bot.state_no_credentials"));
 
+    // The app and its platform stay as they are while the extension supplies the tokens.
+    expect(input("App ID")!.disabled).toBe(true);
+    expect(select(t("settings-feishubot.platform"))!.disabled).toBe(true);
+    expect(host.textContent).toContain(t("settings-feishubot.token_app_locked"));
+
+    // "Test again" only tests: no switch, no app in the request.
     await act(async () => button(t("settings-feishubot.token_test_again"))!.click());
-    expect(calls.switch[0].body).toEqual({ provider: PROVIDER.id, app_id: "cli_saved", domain: "feishu" });
-    await act(async () => calls.switch[0].resolve(extensionMode()));
+    expect(calls.test).toHaveLength(1);
+    expect(calls.switch).toHaveLength(0);
+    await act(async () => calls.test[0].resolve(extensionMode()));
     expect(toastSpy).toHaveBeenCalledWith(t("settings-feishubot.token_test_ok"), "ok");
 
     await choose(t("settings-feishubot.token_source"), "secret");
+    expect(input("App ID")!.disabled).toBe(false);
     expect(input("App Secret")).not.toBeNull();
+    expect(input("App Secret")!.placeholder).toBe(t("settings-feishubot.required")); // no secret is stored to keep
     expect(host.textContent).toContain(t("settings-feishubot.token_back_to_secret"));
     const save = () => button(t("settings-feishubot.verify_save"))!;
     expect(save().disabled).toBe(true);
@@ -200,6 +214,16 @@ describe("Lark bot token source", () => {
   it("says when the server's configuration still holds an App Secret that extension mode ignores", async () => {
     await open(extensionMode({ config_secret_ignored: true }));
     expect(host.textContent).toContain(t("settings-feishubot.token_config_secret_ignored"));
+    expect(host.textContent).not.toContain(t("settings-feishubot.token_extension_secret_note"));
+  });
+
+  it("warns that switching to another App ID ends the pairing", async () => {
+    await open(saved({ token_source: "secret", token_providers: [PROVIDER] }));
+    await type("App ID", "cli_other");
+    await choose(t("settings-feishubot.token_source"), "extension");
+    expect(host.textContent).toContain(t("settings-feishubot.token_switch_unpairs"));
+    await type("App ID", "cli_saved");
+    expect(host.textContent).not.toContain(t("settings-feishubot.token_switch_unpairs"));
   });
 
   it("keeps extension mode selectable when its provider was uninstalled, so the status still shows", async () => {

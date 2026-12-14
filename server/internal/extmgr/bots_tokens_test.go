@@ -6,12 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/lark"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
@@ -151,7 +155,9 @@ func TestBotSwitchesToTokensFromAnExtension(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("switch: %d %v", code, out)
 	}
-	if out["token_source"] != "extension" || out["token_provider"] != testTokenProvider || out["has_secret"] != false {
+	// has_secret keeps meaning "the credentials are ready" for older clients; secret_stored says no secret is kept.
+	if out["token_source"] != "extension" || out["token_provider"] != testTokenProvider || out["has_secret"] != true ||
+		out["configured"] != true || out["secret_stored"] != false {
 		t.Fatalf("view after the switch: %v", out)
 	}
 	// The status is the provider's last answer: the switch's test, or already the reconnected bot's first call (its
@@ -254,6 +260,10 @@ func TestBotTokensNeverFallBackToASecret(t *testing.T) {
 	if status == nil || status["ok"] != false || !strings.Contains(fmt.Sprint(status["error"]), "provider unavailable") {
 		t.Fatalf("status: %v", view["token_status"])
 	}
+	// The settings chose the extension and manager.json still holds a secret: the page says it is ignored.
+	if view["config_secret_ignored"] != true {
+		t.Fatalf("no hint about manager.json's secret: %v", view)
+	}
 	noSentinel(t, "the log", logs.all())
 }
 
@@ -295,7 +305,7 @@ func TestBotTokensSettingsRules(t *testing.T) {
 	if code, out := w.do(t, "POST", "/api/v1/bots/feishu/token-source", `{"provider":"`+testTokenProvider+`"}`); code != 200 {
 		t.Fatalf("switch: %d %v", code, out)
 	}
-	same := fmt.Sprintf(`{"app_id":"cli_test","domain":%q}`, w.api.srv.URL)
+	same := fmt.Sprintf(`{"app_id":"cli_test","domain":%q}`, w.api.srv.URL+"/") // the same cloud, written another way
 	if code, out := w.do(t, "PUT", "/api/v1/bots/feishu", same); code != 200 || w.settings().TokenSource != botTokenSourceExtension {
 		t.Fatalf("same app: %d %v %+v", code, out, w.settings())
 	}
@@ -341,10 +351,199 @@ func TestBotTokensFromHubJSONIgnoreItsSecret(t *testing.T) {
 		t.Fatalf("credentials: %q %q %v %v; provider %q %v", id, secret, fromConfig, err, provider, ok)
 	}
 	v := h.botView(t.Context())
-	if v.TokenSource != "extension" || !v.ConfigSecretIgnored || v.HasSecret {
+	if v.TokenSource != "extension" || !v.ConfigSecretIgnored || !v.HasSecret || !v.Configured || v.SecretStored {
 		t.Fatalf("view: %+v", v.botTokenFields)
 	}
 	if strings.Contains(asJSON(v), "cfg-s3cret") {
 		t.Fatal("the view carries hub.json's secret")
+	}
+}
+
+// hub.json's token_source is read in any case; another value is said and gets the app no tokens, never its secret.
+func TestBotTokenSourceConfigIsChecked(t *testing.T) {
+	for _, tc := range []struct{ in, want, provider string }{
+		{"", "", testTokenProvider}, {"secret", "secret", testTokenProvider}, {" Extension ", "extension", testTokenProvider},
+		{"extensions", "extension", ""},
+	} {
+		var warnings []string
+		c := FeishuBotConfig{AppID: "cli_cfg", AppSecret: "cfg-s3cret", TokenSource: tc.in, TokenProvider: testTokenProvider}
+		c.checkTokenSource(&warnings)
+		if c.TokenSource != tc.want || c.TokenProvider != tc.provider || (len(warnings) > 0) != (tc.provider == "") {
+			t.Fatalf("%q: %+v, warnings %q", tc.in, c, warnings)
+		}
+		if strings.Contains(strings.Join(warnings, " "), "cfg-s3cret") {
+			t.Fatal("the warning carries the secret")
+		}
+	}
+}
+
+// With tokens from an extension the bot is set up: a paired, connected bot's channel is connected, and binding the
+// channel goes on to done (or pairing), never back to the credentials step.
+func TestBotTokensKeepTheChannelConfigured(t *testing.T) {
+	w, _, _ := newTokenBotWorld(t)
+	if code, out := w.do(t, "POST", "/api/v1/bots/feishu/token-source", `{"provider":"`+testTokenProvider+`"}`); code != 200 {
+		t.Fatalf("switch: %d %v", code, out)
+	}
+	p, err := w.h.bindFeishuStep(t.Context(), "", nil, false)
+	if err != nil || p.Step == "credentials" || p.Done {
+		t.Fatalf("unpaired bind step: %+v %v", p, err)
+	}
+	w.h.bots.mu.Lock()
+	w.h.bots.set.Owner = &BotOwner{OpenID: "ou_owner", ChatID: "oc_owner", Name: "owner"}
+	w.h.bots.mu.Unlock()
+	v := w.h.botView(t.Context())
+	if !v.Configured || !v.HasSecret || v.SecretStored {
+		t.Fatalf("view: configured %v has_secret %v secret_stored %v", v.Configured, v.HasSecret, v.SecretStored)
+	}
+	v.Error, v.Connected = "", true // a live connection: this world has none
+	if ch := w.h.feishuChannelFromBotView(t.Context(), v); ch.State != channel.StateConnected || ch.Error != "" {
+		t.Fatalf("channel: %s %q", ch.State, ch.Error)
+	}
+	p, err = w.h.bindFeishuStep(t.Context(), "", nil, false)
+	if err != nil || !p.Done {
+		t.Fatalf("paired bind step: %+v %v", p, err)
+	}
+	askedCredentials := false
+	credentials := func(string) connector.Prompt { askedCredentials = true; return connector.Prompt{Step: "credentials"} }
+	if p, err := w.h.pollFeishuRegistration(t.Context(), credentials); err != nil || askedCredentials || p.Step == "credentials" {
+		t.Fatalf("registration poll: %+v %v", p, err)
+	}
+}
+
+// Testing the extension in use changes nothing: no save, no reconnect, no credentials record, the pairing kept; only
+// the status says how it went. With the App Secret there is nothing to test.
+func TestBotTokenSourceTestChangesNothing(t *testing.T) {
+	w, fake, logs := newTokenBotWorld(t)
+	if code, _ := w.do(t, "POST", "/api/v1/bots/feishu/token-source/test", `{}`); code != http.StatusConflict {
+		t.Fatalf("a test in secret mode: %d", code)
+	}
+	if code, out := w.do(t, "POST", "/api/v1/bots/feishu/token-source", `{"provider":"`+testTokenProvider+`"}`); code != 200 {
+		t.Fatalf("switch: %d %v", code, out)
+	}
+	w.botStarted(t)
+	w.h.bots.mu.Lock()
+	w.h.bots.set.Owner = &BotOwner{OpenID: "ou_owner", ChatID: "oc_owner"}
+	api := w.h.bots.api
+	w.h.bots.mu.Unlock()
+	before, audits := storedBotSettings(w), auditRows(w)
+	tenant, _, _ := fake.counts()
+
+	code, out := w.do(t, "POST", "/api/v1/bots/feishu/token-source/test", `{"app_id":"cli_edited"}`)
+	status, _ := out["token_status"].(map[string]any)
+	if code != 200 || status == nil || status["call"] != botTokenCallTest || status["ok"] != true {
+		t.Fatalf("test: %d %v", code, out)
+	}
+	if n, _, _ := fake.counts(); n != tenant+1 {
+		t.Fatalf("the test asked for %d tenant tokens, want a fresh one", n-tenant)
+	}
+	w.h.bots.mu.Lock()
+	same, owner, app := w.h.bots.api == api, w.h.bots.set.Owner, w.h.bots.set.AppID
+	w.h.bots.mu.Unlock()
+	if !same || owner == nil || app != "cli_test" {
+		t.Fatalf("the test changed the bot: reconnected %v owner %v app %s", !same, owner, app)
+	}
+	if storedBotSettings(w) != before || auditRows(w) != audits {
+		t.Fatal("the test saved the settings or recorded a credentials change")
+	}
+	fake.fail(errors.New("the provider refused this app"))
+	if code, out := w.do(t, "POST", "/api/v1/bots/feishu/token-source/test", `{}`); code != http.StatusBadGateway ||
+		!strings.Contains(fmt.Sprint(out["error"]), "the provider refused this app") {
+		t.Fatalf("failing test: %d %v", code, out)
+	}
+	if storedBotSettings(w) != before {
+		t.Fatal("a failed test changed the settings")
+	}
+	noSentinel(t, "the log", logs.all())
+}
+
+func auditRows(w *botWorld) string {
+	w.st.mu.Lock()
+	defer w.st.mu.Unlock()
+	return asJSON(w.st.audit)
+}
+
+// Switching removes lark-cli's managed profile when it holds this app's secret, and no other profile.
+func TestBotTokensRemoveTheManagedLarkCLIProfile(t *testing.T) {
+	for _, tc := range []struct {
+		name, profileApp string
+		removed          bool
+	}{{"the bot's app", "cli_test", true}, {"another app", "cli_unrelated", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _, _ := newTokenBotWorld(t)
+			args := filepath.Join(t.TempDir(), "args")
+			bin, _ := fakeLarkCLI(t, "printf '%s\\n' \"$*\" >> '"+args+"'\n"+
+				"case \"$*\" in *'profile list'*) printf '[{\"name\":\"persona\",\"appId\":\""+tc.profileApp+"\"},{\"name\":\"mine\",\"appId\":\"cli_mine\"}]\\n' ;;\n"+
+				"*) printf '{}\\n' ;; esac")
+			w.h.cfg.Lark.CLI = &lark.CLIConfig{Bin: bin}
+			t.Cleanup(func() { w.h.cfg.Lark.CLI = nil })
+			if code, out := w.do(t, "POST", "/api/v1/bots/feishu/token-source", `{"provider":"`+testTokenProvider+`"}`); code != 200 {
+				t.Fatalf("switch: %d %v", code, out)
+			}
+			raw, _ := os.ReadFile(args)
+			if got := strings.Contains(string(raw), "profile remove persona"); got != tc.removed {
+				t.Fatalf("removed %v, want %v; lark-cli ran:\n%s", got, tc.removed, raw)
+			}
+			if strings.Contains(string(raw), "profile remove mine") {
+				t.Fatal("another profile was removed")
+			}
+		})
+	}
+}
+
+// End to end through an installed provider program (no faked calls): the switch asks it over the protocol with the
+// app, the contribution and the app's domain, and the bot then runs on it.
+func TestBotTokenSourceThroughAnInstalledProvider(t *testing.T) {
+	needsLarkModule(t)
+	h, _ := extensionTestHub(t)
+	mux := h.routes()
+	master := h.cfg.Token
+	out := filepath.Join(t.TempDir(), "calls.jsonl")
+	_, pv := call(t, mux, "POST", "/api/v1/plugins/-/preview", master, `{"source": "dir:`+larkTokenProviderPackage(t, out, "feishu")+`"}`)
+	if c, body := call(t, mux, "POST", "/api/v1/plugins/-/install", master, fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"])); c != 200 {
+		t.Fatalf("install: %d %v", c, body)
+	}
+	const provider = "example-tokens/tokens"
+	waitLong(t, "the provider running", func() bool {
+		_, hp, err := h.extensions.larkTokenProvider(provider, "feishu")
+		return err == nil && hp != nil
+	})
+	withAssistant(h)
+	api := newFakeOpenAPI(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h.startBots(ctx)
+	bots := http.NewServeMux()
+	h.botRoutes(bots)
+	w := &botWorld{h: h, api: api, mux: bots, ctx: ctx}
+	// Not switched on: no long connection is opened in this test, only the switch's own calls are made.
+	if code, out := w.do(t, "PUT", "/api/v1/bots/feishu", fmt.Sprintf(`{"app_id":"cli_e2e","app_secret":"s3cret","domain":%q}`, api.srv.URL)); code != 200 {
+		t.Fatalf("credentials: %d %v", code, out)
+	}
+	code, view := w.do(t, "POST", "/api/v1/bots/feishu/token-source", `{"provider":"`+provider+`"}`)
+	if code != 200 || view["token_source"] != "extension" || view["token_provider"] != provider || view["token_provider_name"] != "Example Tokens" {
+		t.Fatalf("switch: %d %v", code, view)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var c struct {
+			Method string                     `json:"method"`
+			Params wire.LarkTenantTokenParams `json:"params"`
+		}
+		if json.Unmarshal([]byte(line), &c) == nil && c.Method == "tenant" {
+			got = append(got, fmt.Sprintf("%s %s %s", c.Params.Contribution, c.Params.AppID, c.Params.Domain))
+		}
+	}
+	if want := "tokens cli_e2e " + api.srv.URL; len(got) != 1 || got[0] != want {
+		t.Fatalf("tenant calls %q, want one %q", got, want)
+	}
+	if n := api.count("/open-apis/bot/v3/info"); n < 2 {
+		t.Fatalf("bot info called %d times, want the secret's check and the switch's", n)
+	}
+	if n := api.count("tenant_access_token"); n != 1 {
+		t.Fatalf("the secret was exchanged %d times, want only for the secret's own check", n)
 	}
 }

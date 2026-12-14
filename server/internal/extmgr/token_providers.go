@@ -70,6 +70,17 @@ func (e *larkTokenError) Error() string {
 
 func (e *larkTokenError) Unwrap() error { return e.err }
 
+// FinalToken says asking the provider again in a moment cannot change the answer: none is set up or on for the app,
+// it refused, its answer was unusable, or the hub's own rate limit stopped the call. The bot's client then stops
+// instead of retrying (feishubot finalTokenError); a timeout, an unavailable provider or a failure may pass.
+func (e *larkTokenError) FinalToken() bool {
+	switch e.Code {
+	case "no_provider", "wrong_kind", "refused", "invalid_grant", "too_long", "bad_answer", "rate_limited":
+		return true
+	}
+	return false
+}
+
 // Text is the error in l.
 func (e *larkTokenError) Text(l i18n.Lang) string {
 	if e.err == nil {

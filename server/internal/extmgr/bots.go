@@ -525,7 +525,7 @@ type feishuBotView struct {
 	Enabled     bool          `json:"enabled"`
 	AppID       string        `json:"app_id"`
 	Domain      string        `json:"domain"`
-	HasSecret   bool          `json:"has_secret"`
+	HasSecret   bool          `json:"has_secret"`  // the credentials are ready: Configured, under its old name (bots_tokens.go)
 	FromConfig  bool          `json:"from_config"` // the credentials are manager.json's
 	Features    BotFeatures   `json:"features"`
 	Connected   bool          `json:"connected"`
@@ -566,10 +566,14 @@ func (h *Manager) botView(ctx context.Context) feishuBotView {
 	s := b.set
 	appID, _, domain, fromConfig, _ := h.botCredentialsLocked()
 	provider, fromExtension := h.botTokenProviderLocked()
-	v := feishuBotView{Enabled: s.Enabled, AppID: appID, Domain: botcard.ResolveDomain(domain), HasSecret: appID != "" && !fromExtension,
+	// botCredentialsLocked names an app only with a secret or with tokens from an extension.
+	secretStored := appID != "" && !fromExtension
+	configured := botConfigured(appID, secretStored, fromExtension)
+	v := feishuBotView{Enabled: s.Enabled, AppID: appID, Domain: botcard.ResolveDomain(domain), HasSecret: configured,
 		FromConfig: fromConfig, Features: s.Features, BotName: b.info.Name, NudgeAfter: s.nudgeAfter(),
 		SourceReportDelayMinutes: s.sourceReportDelayMinutes(), SourceReportFullReply: s.SourceReportFullReply,
 		Handoff: s.handoffView()}
+	v.Configured, v.SecretStored = configured, secretStored
 	if loadErr != nil {
 		v.Error = i18n.Localize(loadErr, h.botLang(ctx))
 	} else if b.conn != nil {
@@ -591,7 +595,8 @@ func (h *Manager) botView(ctx context.Context) feishuBotView {
 		v.TopicChats = append(v.TopicChats, botChatView{ChatID: c.ChatID, Name: c.Name, AddedAt: c.At.Unix(), Home: c.ChatID == s.homeChat(), RequireOwnerMention: c.RequireOwnerMention, TodoMode: c.TodoMode.Effective(), Space: c.Space})
 	}
 	botAppID := appID
-	configSecret := h.cfg.Bots.Feishu.AppSecret != "" && h.cfg.Bots.Feishu.TokenSource == botTokenSourceExtension && fromConfig
+	// manager.json still holds an app secret the extension mode ignores, whichever of the two chose the extension.
+	configSecret := fromExtension && h.cfg.Bots.Feishu.AppSecret != ""
 	b.mu.Unlock()
 	h.botTokenView(ctx, &v, provider, fromExtension, domain, configSecret)
 	v.LarkCLI = h.larkCLIView(ctx, botAppID)
@@ -949,7 +954,7 @@ func (h *Manager) applyBotUpdateWithReceipt(ctx context.Context, enabled *bool, 
 		if next.TokenSource == botTokenSourceExtension && !newSecret && id != "" {
 			// An extension supplies the tokens: only an app secret switches back (bots_tokens.go). Saving the same app
 			// leaves it as it is; another app or domain needs the token source chosen again for it.
-			if id != next.AppID || dom != next.Domain {
+			if id != next.AppID || botcard.ResolveDomain(dom) != botcard.ResolveDomain(next.Domain) {
 				return botConfigureReceipt{}, i18n.Err("hub-bots.token_source_choose_again")
 			}
 			appID, secret, domain = nil, nil, nil

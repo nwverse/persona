@@ -197,7 +197,7 @@ func (h *Manager) pollFeishuRegistration(ctx context.Context, credentials func(s
 	now := b.clock()
 	b.mu.Unlock()
 	if !live {
-		if v := h.botView(ctx); v.HasSecret {
+		if v := h.botView(ctx); v.Configured {
 			return h.bindFeishuStep(ctx, "", nil, false)
 		}
 		return credentials(""), nil

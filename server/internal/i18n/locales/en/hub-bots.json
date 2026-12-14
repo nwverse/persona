@@ -41,5 +41,7 @@
   "token_provider_needed": "Choose the extension that supplies the tokens",
   "token_source_needs_app": "Enter the app's App ID first",
   "token_source_failed": "The extension couldn't get a working token for this app, so nothing was changed: {error}",
-  "token_source_no_register": "An extension supplies this bot's tokens, so a new app can't be created here. Switch the bot back to its App Secret first."
+  "token_source_no_register": "An extension supplies this bot's tokens, so a new app can't be created here. Switch the bot back to its App Secret first.",
+  "token_source_not_extension": "This bot uses its App Secret: there is no extension to test.",
+  "token_source_test_failed": "The extension couldn't get a working token for this app: {error}"
 }

@@ -1308,10 +1308,10 @@
 2. **Impact**: An organization that does not hand out app secrets can still run the Lark bot, the daily sync and meeting audio through an extension that supplies the tokens.
 3. **Rollout**: Additive bot view fields and one route; App Secret stays the default and existing configurations are unchanged. An older hub omits the fields and clients show the secret form as before. Not deployed.
 4. **Client status**:
-   - **Server** (`experiment`): The lark_token_providers extension point, the token source of the bot's app with no fallback to a secret, and POST /api/v1/bots/feishu/token-source (#31910).
+   - **Server** (`experiment`): The lark_token_providers extension point, the token source of the bot's app with no fallback to a secret, configured / secret_stored in the bot view, and POST /api/v1/bots/feishu/token-source and …/test (#31910).
    - **Web** (`experiment`): Token source choice, provider picker, test-and-switch and status in the bot's credentials; en, zh-Hans and ja strings (#31910).
-   - **iOS** (`gap`): The Lark bot settings read has_secret only and offer no token source choice.
-   - **Android** (`gap`): The Lark bot settings offer no token source choice (#31924).
+   - **iOS** (`gap`): No token source choice; has_secret stays true in extension mode, so the bot still shows as set up.
+   - **Android** (`gap`): No token source choice; has_secret stays true in extension mode, so the bot still shows as set up (#31924).
    - **Harmony** (`gap`): No Lark bot credentials page and no token source choice (#31925).
 5. **Exit bar**: Every client shows and switches the token source, and a bot on an extension counts as set up everywhere.
 6. **Evidence**:

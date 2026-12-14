@@ -2527,16 +2527,16 @@ items:
     clients:
       server:
         status: experiment
-        note: "The lark_token_providers extension point, the token source of the bot's app with no fallback to a secret, and POST /api/v1/bots/feishu/token-source (#31910)."
+        note: "The lark_token_providers extension point, the token source of the bot's app with no fallback to a secret, configured / secret_stored in the bot view, and POST /api/v1/bots/feishu/token-source and …/test (#31910)."
       web:
         status: experiment
         note: "Token source choice, provider picker, test-and-switch and status in the bot's credentials; en, zh-Hans and ja strings (#31910)."
       ios:
         status: gap
-        note: "The Lark bot settings read has_secret only and offer no token source choice."
+        note: "No token source choice; has_secret stays true in extension mode, so the bot still shows as set up."
       android:
         status: gap
-        note: "The Lark bot settings offer no token source choice (#31924)."
+        note: "No token source choice; has_secret stays true in extension mode, so the bot still shows as set up (#31924)."
       harmony:
         status: gap
         note: "No Lark bot credentials page and no token source choice (#31925)."

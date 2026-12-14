@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +14,8 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/cliport"
+	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
@@ -43,6 +47,26 @@ const (
 
 // botTokenTestTimeout bounds a switch's try: one provider call for a tenant token and one bot info call.
 var botTokenTestTimeout = 40 * time.Second
+
+// checkTokenSource holds hub.json's token_source to its two values, any case. Another value is said once and read as
+// an extension with none chosen: its calls fail until it is fixed, rather than using a secret the owner may have meant
+// to give up.
+func (c *FeishuBotConfig) checkTokenSource(warnings *[]string) {
+	switch ts := strings.ToLower(strings.TrimSpace(c.TokenSource)); ts {
+	case "", botTokenSourceSecret, botTokenSourceExtension:
+		c.TokenSource = ts
+	default:
+		*warnings = append(*warnings, fmt.Sprintf("bots.feishu.token_source %q is neither %q nor %q: the bot's app gets no tokens "+
+			"and its app_secret is not used until it is fixed (docs/extensions/bots.md \"Token source\")", c.TokenSource,
+			botTokenSourceSecret, botTokenSourceExtension))
+		c.TokenSource, c.TokenProvider = botTokenSourceExtension, ""
+	}
+}
+
+// botConfigured: the app can get its tokens, an App ID with a stored secret or with tokens from an extension.
+func botConfigured(appID string, secretStored, fromExtension bool) bool {
+	return appID != "" && (secretStored || fromExtension)
+}
 
 // botTokenProviderLocked is the provider of the bot app's tokens and true when an extension supplies them, read from
 // where botCredentialsLocked reads the app (the app's settings, else hub.json). The provider may be "" (a hub.json that
@@ -193,6 +217,13 @@ func (h *Manager) noteBotTokens(call string, err error) {
 
 // botTokenFields are the bot view's token source fields (GET /api/v1/bots/feishu).
 type botTokenFields struct {
+	// Configured: the app can get its tokens, an App ID with a stored secret or with tokens from an extension
+	// (botConfigured). Every "is the bot set up" check reads it, the hub's own included; has_secret says the same for
+	// clients from before the token source, so it stays true when an extension supplies the tokens.
+	Configured bool `json:"configured"`
+	// SecretStored: an App Secret is actually kept for the app (the settings' or manager.json's); false with tokens from
+	// an extension.
+	SecretStored      bool                   `json:"secret_stored"`
 	TokenSource       string                 `json:"token_source"`
 	TokenProvider     string                 `json:"token_provider,omitempty"`
 	TokenProviderName string                 `json:"token_provider_name,omitempty"`
@@ -287,6 +318,81 @@ func (h *Manager) botTokenRoutes(api *http.ServeMux) {
 		}
 		writeJSON(w, h.botView(r.Context()))
 	})
+	// Testing the token source in use, changing nothing (testBotTokenSource).
+	api.HandleFunc("POST /api/v1/bots/feishu/token-source/test", func(w http.ResponseWriter, r *http.Request) {
+		if err := h.loadBotSettings(r.Context()); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		if status, err := h.testBotTokenSource(r.Context()); err != nil {
+			writeErr(w, status, err)
+			return
+		}
+		writeJSON(w, h.botView(r.Context()))
+	})
+}
+
+// removeManagedLarkCLIProfile removes lark-cli's managed profile when it holds the secret of the app that now gets
+// its tokens from an extension (or of the app it had before): the secret must not stay behind in lark-cli's own store.
+// lark-cli then uses its own default profile. Only the managed profile is touched, and only when lark-cli follows the
+// bot's app (no profile fixed in manager.json or chosen in the app); a failure (lark-cli refuses to remove its only
+// profile) is logged, without any value.
+func (h *Manager) removeManagedLarkCLIProfile(ctx context.Context, appIDs ...string) {
+	if h == nil || h.cfg == nil || h.cfg.Lark.CLI == nil || h.configuredLarkCLIProfile() != "" || h.larkCLIProfileChoice(ctx) != "" {
+		return
+	}
+	r := cliport.NewRunner(cliwire.Config{Bin: h.cfg.Lark.CLI.Bin, Timeout: 15 * time.Second})
+	if r == nil {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	profiles, err := r.Profiles(pctx)
+	if err != nil {
+		h.logf("larkcli: list profiles before removing the managed one: %v", err)
+		return
+	}
+	for _, p := range profiles {
+		if p.Name != managedLarkCLIProfile || p.AppID == "" || !slices.Contains(appIDs, p.AppID) {
+			continue
+		}
+		if err := r.RemoveProfile(pctx, managedLarkCLIProfile); err != nil {
+			h.logf("larkcli: remove the managed profile %s of app %s: %v", managedLarkCLIProfile, p.AppID, err)
+			return
+		}
+		h.logf("larkcli: removed the managed profile %s of app %s (its tokens come from an extension now)", managedLarkCLIProfile, p.AppID)
+		return
+	}
+}
+
+// testBotTokenSource tries the extension the bot's app gets its tokens from as it is saved: a new tenant token through
+// it (on a client of its own, so the running bot's token is untouched) and the bot's info with that token. Only the
+// status records it: nothing is saved, the bot is not reconnected and no credentials change is audited.
+func (h *Manager) testBotTokenSource(ctx context.Context) (int, error) {
+	b := &h.bots
+	b.mu.Lock()
+	if err := h.loadBotsLocked(ctx); err != nil {
+		b.mu.Unlock()
+		return http.StatusServiceUnavailable, err
+	}
+	provider, fromExtension := h.botTokenProviderLocked()
+	id, _, dom, _, _ := h.botCredentialsLocked()
+	b.mu.Unlock()
+	if !fromExtension {
+		return http.StatusConflict, i18n.Err("hub-bots.token_source_not_extension")
+	}
+	if !botport.Available(h.modules()) {
+		return http.StatusServiceUnavailable, botport.ErrUnavailable
+	}
+	l := h.botLang(ctx)
+	vctx, cancel := context.WithTimeout(ctx, botTokenTestTimeout)
+	_, err := botport.NewWithTokens(id, h.botTokenSource(provider, id, dom), dom, nil).BotInfo(vctx)
+	cancel()
+	h.noteBotTokens(botTokenCallTest, err)
+	if err != nil {
+		return http.StatusBadGateway, errors.New(i18n.T(l, "hub-bots.token_source_test_failed", i18n.Args{"error": botTokenErrorText(err, l)}))
+	}
+	return http.StatusOK, nil
 }
 
 // switchBotTokenSource makes provider the source of the bot app's tokens (appID and domain, when given, replace the
@@ -367,6 +473,7 @@ func (h *Manager) switchBotTokenSource(ctx context.Context, provider string, app
 	if syncCtx == nil {
 		syncCtx = context.Background()
 	}
+	h.removeManagedLarkCLIProfile(syncCtx, previous.AppID, id)
 	h.refreshLarkCLIConnector(syncCtx)
 	h.sendReport()
 	return http.StatusOK, nil

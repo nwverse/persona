@@ -189,5 +189,8 @@
   "token_config_secret_ignored": "Persona 服务器的配置里还留着这个应用的 App Secret。令牌由扩展提供时不会用到它，可以删掉。",
   "token_summary": "令牌来自 {provider}",
   "token_back_to_secret": "填写 App Secret 即可切换回来，之后不再向扩展要令牌。",
-  "token_extension_secret_note": "令牌由扩展提供，Persona 服务器上不保存 App Secret。"
+  "token_extension_secret_note": "令牌由扩展提供，Persona 服务器上不保存 App Secret。",
+  "token_app_locked": "令牌由扩展提供期间，App ID 和平台保持不变。要换成别的应用，请先切回它的 App Secret。",
+  "token_switch_unpairs": "这和机器人现在用的不是同一个应用。切换后机器人会改用它，当前的配对也会解除。",
+  "token_larkcli_note": "如果 lark-cli 配置跟随这个机器人的应用，Persona 会删除为它建的那个配置，因为里面存着 App Secret。之后 lark-cli 使用它自己的默认配置。"
 }

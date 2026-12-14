@@ -189,5 +189,8 @@
   "token_config_secret_ignored": "The Persona server's configuration still holds an App Secret for this app. It isn't used while tokens come from an extension, so you can remove it.",
   "token_summary": "Tokens from {provider}",
   "token_back_to_secret": "Enter the App Secret to switch back. The extension will no longer be asked for tokens.",
-  "token_extension_secret_note": "Tokens come from the extension, so no App Secret is stored on the Persona server."
+  "token_extension_secret_note": "Tokens come from the extension, so no App Secret is stored on the Persona server.",
+  "token_app_locked": "While tokens come from an extension, the App ID and platform stay as they are. To use another app, switch back to its App Secret first.",
+  "token_switch_unpairs": "This is a different app from the one the bot uses now. Switching moves the bot to it and ends the current pairing.",
+  "token_larkcli_note": "If the lark-cli profile follows this bot's app, Persona removes the profile it made for it, because that profile holds the App Secret. lark-cli then uses its own default profile."
 }

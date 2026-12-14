@@ -102,6 +102,10 @@ func (c *Client) tenantToken(ctx context.Context, fresh bool) (string, error) {
 	}
 }
 
+// finalTokenError is a token failure the token source says asking again soon cannot fix (an extension that is missing,
+// refused, answered something unusable or is over its rate): a call stops at it instead of retrying with backoff.
+type finalTokenError interface{ FinalToken() bool }
+
 // fetchTenantToken performs HTTP outside the cache lock using the refreshing caller's context.
 func (c *Client) fetchTenantToken(ctx context.Context) (string, time.Time, error) {
 	if c.tokens != nil {
@@ -249,6 +253,10 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 	for attempt := 0; attempt < callMaxAttempts; attempt++ {
 		tok, err := token(ctx, forcedFresh)
 		if err != nil {
+			var final finalTokenError
+			if errors.As(err, &final) && final.FinalToken() {
+				return err // asking the token source again in a moment cannot change its answer
+			}
 			// Idempotent endpoint and unsent body: keep forcedFresh on failure so a forced fetch retries, never replays the stale token.
 			lastErr = err
 			if !c.waitRetry(ctx, attempt, waits, 0) {

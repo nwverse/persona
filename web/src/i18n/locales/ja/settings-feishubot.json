@@ -189,5 +189,8 @@
   "token_config_secret_ignored": "Persona サーバーの設定にこのアプリの App Secret が残っています。拡張機能からトークンを取得している間は使われないので、削除してかまいません。",
   "token_summary": "トークンの取得元: {provider}",
   "token_back_to_secret": "App Secret を入力すると元に戻せます。以後、拡張機能にトークンは要求しません。",
-  "token_extension_secret_note": "トークンは拡張機能から取得するため、Persona サーバーに App Secret は保存されません。"
+  "token_extension_secret_note": "トークンは拡張機能から取得するため、Persona サーバーに App Secret は保存されません。",
+  "token_app_locked": "拡張機能からトークンを取得している間は、App ID とプラットフォームは変更できません。別のアプリを使うには、先にその App Secret に戻してください。",
+  "token_switch_unpairs": "ボットが今使っているアプリとは別のアプリです。切り替えるとボットはそのアプリに移り、現在のペアリングは解除されます。",
+  "token_larkcli_note": "lark-cli のプロファイルがこのボットのアプリに従っている場合、Persona はそのために作ったプロファイルを削除します。App Secret が保存されているためです。その後 lark-cli は自身の既定のプロファイルを使います。"
 }

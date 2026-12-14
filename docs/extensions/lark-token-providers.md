@@ -39,7 +39,7 @@ answer: `https://open.feishu.cn`, `https://open.larksuite.com`, or a private dep
 
 | Method | Parameters → answer | Notes |
 | --- | --- | --- |
-| `lark_tokens.tenant` | `{contribution, app_id, domain}` → `{access_token, expires_in}` | The app's tenant access token and its lifetime in seconds (at least 1). The hub keeps it and asks again 5 minutes before it runs out (or when the platform refuses it), as it does with a token it got itself. |
+| `lark_tokens.tenant` | `{contribution, app_id, domain}` → `{access_token, expires_in}` | The app's tenant access token and its lifetime in seconds (at least 1). The hub keeps it and asks again 5 minutes before it runs out, when the platform refused it, or for a test: **every call must answer a newly obtained token**, never one the provider kept, since the hub asks only when the one it holds will not do. |
 | `lark_tokens.user` | `{contribution, app_id, domain, grant_type, code?, redirect_uri?, code_verifier?, refresh_token?}` → `{access_token, expires_in, refresh_token?, refresh_token_expires_in?, scope?, token_type?}` | `grant_type` is `authorization_code` (with the `code` the authorization page redirected with, the `redirect_uri` it was opened with and the PKCE `code_verifier` when there is one) or `refresh_token` (with the `refresh_token`). The answer is what the platform's token endpoint answers: a `refresh_token` absent keeps the old one, `refresh_token_expires_in` absent or 0 is unknown, `scope` is space-separated. The platform rotates refresh tokens, so the hub calls this once per code or refresh token and never retries it; the provider must not either, after the platform answered. |
 | `lark_tokens.endpoint` | `{contribution, app_id, domain}` → `{url, client_config?}` | The event long connection's address (`wss://…`) and the client settings that came with it, `{reconnect_count?, reconnect_interval?, reconnect_nonce?, ping_interval?}` in seconds, as the platform's endpoint call answers them. Asked at start and on every reconnect. |
 
@@ -52,7 +52,9 @@ Errors a provider answers with a code (`RPCError.code`):
 | `refused` | The platform or the provider refused (the app is not set up for the provider's credential, for example) | Fails the call; the provider's words are shown |
 | `unavailable` | It cannot supply tokens right now (its own credential is not ready, its service is down) | Fails the call; tried again at the next use |
 
-Anything else is a failure with its words. An older provider that does not know a method (`unknown_method`,
+Anything else is a failure with its words. The bot's calls stop at once on a failure asking again cannot change (`no_provider`,
+`wrong_kind`, `refused`, `invalid_grant`, `too_long`, `bad_answer`, and the hub's own `rate_limited`); a timeout, `unavailable` or
+another failure is retried with backoff, as a failed exchange with the secret is. An older provider that does not know a method (`unknown_method`,
 `no_contribution`) is a failure that says so. A provider's `message` is for people: it never holds a token, a code, a
 refresh token or a credential of its own.
 
@@ -65,7 +67,7 @@ Code: `server/internal/extmgr/token_providers.go` (`Manager.larkTenantToken`, `M
 - **No fallback.** An app whose token source is an extension never has its secret read or sent, by the hub or by the
   manager, whatever `hub.json` or the settings still hold. A provider that is missing, off, slow or refusing fails the
   call; nothing is retried another way.
-- **Bounds**: 15 seconds per call (`larkTokenCallTimeout`); at most 120 calls per provider a minute, the rest refused as
+- **Bounds**: 15 seconds per call (`larkTokenCallTimeout`); at most 120 calls per extension a minute (all its contributions together), the rest refused as
   `rate_limited` before they reach it. An answer is held to the schema: an access token of 1 to 16384 characters
   without spaces or control characters, `expires_in` at least 1, a refresh token of at most 16384 characters, `scope`
   at most 8192 characters, an endpoint address of at most 4096 characters that is a `wss://` URL (`ws://` only for an app
@@ -90,6 +92,7 @@ Code: `server/internal/extmgr/token_providers.go` (`Manager.larkTenantToken`, `M
 - Keep no token longer than the platform's lifetime, and keep authorization codes and refresh tokens only as long as the
   call needs them: the hub persists the user's token pair itself.
 - For the long connection, the platform's endpoint call (`POST <domain>/callback/ws/endpoint`) returns `{code, msg,
-  data: {URL, ClientConfig}}`; answer `url` and `client_config` from it.
+  data: {URL, ClientConfig}}`; answer `url` and `client_config` from it. The hub treats the address as the official endpoint's only
+  when its host is on the app's own cloud (`feishu.cn` or Lark's domain, or a name under it).
 - Test with a fake: the manager's tests (`server/internal/extmgr/token_providers_test.go`) run a made-up provider
   with synthetic values and never reach a real token endpoint.

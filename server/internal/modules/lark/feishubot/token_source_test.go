@@ -130,23 +130,34 @@ func TestTenantTokenFromTokenSourceFailureIsFinal(t *testing.T) {
 }
 
 // The long connection's address comes from the extension on every connect, with its ping interval; callbacks count
-// as official only on the two clouds.
+// as official only on the two clouds, and only from a host of the app's own cloud.
 func TestEndpointFromTokenSource(t *testing.T) {
-	src := &fakeTokens{url: "wss://events.example.invalid/ws?service_id=7", ping: 90 * time.Second}
+	src := &fakeTokens{ping: 90 * time.Second}
+	larkHost := "wss://msg-frontier.larksuite" + ".com/ws?service_id=7"
 	for _, tc := range []struct {
-		domain   string
-		official bool
-	}{{DomainFeishu, true}, {DomainLark, true}, {"https://open.example.invalid", false}} {
+		domain, url string
+		official    bool
+	}{
+		{DomainFeishu, "wss://msg-frontier.feishu.cn/ws?service_id=7", true},
+		{DomainFeishu, "wss://FEISHU.CN/ws", true},
+		{DomainLark, larkHost, true},
+		{DomainFeishu, larkHost, false},                                          // another cloud's host
+		{DomainFeishu, "wss://events.example.invalid/ws", false},                 // not the cloud's
+		{DomainFeishu, "wss://feishu.cn.example.invalid/ws", false},              // a look-alike
+		{DomainFeishu, "wss://notfeishu.cn/ws", false},                           // a look-alike
+		{"https://open.example.invalid", "wss://open.example.invalid/ws", false}, // a private deployment
+	} {
+		src.url = tc.url
 		conn := NewConn(NewWithTokens("cli_test", src, tc.domain), nil, nil)
 		raw, cfg, official, err := conn.endpoint(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if raw != src.url || cfg == nil || cfg.PingInterval != 90 || official != tc.official {
-			t.Fatalf("%s: endpoint = %q %+v %v", tc.domain, raw, cfg, official)
+		if raw != tc.url || cfg == nil || cfg.PingInterval != 90 || official != tc.official {
+			t.Fatalf("%s %s: endpoint = %q %+v official %v", tc.domain, tc.url, raw, cfg, official)
 		}
 	}
-	if n := src.endpoints.Load(); n != 3 {
+	if n := src.endpoints.Load(); n != 8 {
 		t.Fatalf("asked %d times, want once per connect", n)
 	}
 	failing := NewConn(NewWithTokens("cli_test", &fakeTokens{err: errors.New("down")}, DomainFeishu), nil, nil)
@@ -156,5 +167,34 @@ func TestEndpointFromTokenSource(t *testing.T) {
 	noAddress := NewConn(NewWithTokens("cli_test", &fakeTokens{}, DomainFeishu), nil, nil)
 	if _, _, _, err := noAddress.endpoint(t.Context()); err == nil {
 		t.Fatal("an empty address was accepted")
+	}
+}
+
+// finalForTest is a token source's failure that asking again cannot fix.
+type finalForTest struct{}
+
+func (finalForTest) Error() string    { return "no provider for this app" }
+func (finalForTest) FinalToken() bool { return true }
+
+// A final failure of the token source stops the call at once; any other is retried as a token failure always was.
+func TestTokenSourceFinalFailureIsNotRetried(t *testing.T) {
+	srv := platformWithoutSecrets(t)
+	prev := callSleep
+	callSleep = func(context.Context, time.Duration) error { return nil }
+	t.Cleanup(func() { callSleep = prev })
+
+	final := &fakeTokens{err: finalForTest{}}
+	if _, err := NewWithTokens("cli_test", final, srv.URL).BotInfo(t.Context()); !errors.Is(err, finalForTest{}) {
+		t.Fatalf("err = %v", err)
+	}
+	if n := final.tenants.Load(); n != 1 {
+		t.Fatalf("a final failure was asked %d times, want 1", n)
+	}
+	passing := &fakeTokens{err: errors.New("provider timed out")}
+	if _, err := NewWithTokens("cli_test", passing, srv.URL).BotInfo(t.Context()); err == nil {
+		t.Fatal("a failing source gave a token")
+	}
+	if n := passing.tenants.Load(); n != callMaxAttempts {
+		t.Fatalf("a passing failure was asked %d times, want %d", n, callMaxAttempts)
 	}
 }
