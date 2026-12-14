@@ -896,6 +896,26 @@ class CommandCase(RepositoryCase):
         return code, out.getvalue(), err.getvalue()
 
 
+class StaticPRTests(CommandCase):
+    def test_advisories_skip_ui_but_cannot_hide_a_baseline_raise(self):
+        self.on_main(lambda: self.write(everyday_copy_ratchet.BASELINE_REL, everyday_copy_ratchet.render({})))
+        self.git("merge", "-q", "main")
+        self.write(WEB, "export const Demo = () => <p>herdr</p>;\n")
+        self.write("server/internal/demo/demo_review8_test.go", go(0))
+        self.commit("copy and naming heuristics")
+        with mock.patch.object(changed_ratchets, "ui_governance_failures", side_effect=AssertionError("UI")):
+            code, _, error = self.run_main("--pr-static", "--head", "change")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(error.count("::warning::"), 2, error)
+        self.assertEqual(self.run_main("--head", "change")[0], 1)
+        self.write(everyday_copy_ratchet.BASELINE_REL, everyday_copy_ratchet.render({WEB: 1}))
+        self.commit("raise the copy baseline")
+        code, _, error = self.run_main("--pr-static", "--head", "change")
+        self.assertEqual(code, 1)
+        self.assertIn("Violated:", error)
+        self.assertIn("--pr-static --base origin/main --head HEAD", error)
+
+
 class CoreUIGovernanceTests(CommandCase):
     def ui(self):
         return self.run_main("--head", "change", "--ui-only")
