@@ -172,6 +172,9 @@ type Registry struct {
 	build      int64
 	platform   string
 
+	// VerifyContribution checks a fresh package against the host's alias
+	// contract and signed market. Called outside mu, like CanEnable.
+	VerifyContribution func(context.Context, *Extension) VerifiedProvenance
 	// OnChange is called after each change, outside the registry's lock.
 	OnChange func(Change)
 	// Logf is the hub's log (what Load did about an interrupted uninstall); nil: nothing is logged.
@@ -390,7 +393,7 @@ func (r *Registry) Load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r.recoverUninstalls(rows) // before the rows are read: a package put back is found where its row says
+	r.recoverUninstalls(ctx, rows) // before the rows are read: a package put back is found where its row says
 	r.mu.Lock()
 	r.dropStalePreviews()
 	clear(r.dormant)

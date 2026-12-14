@@ -154,6 +154,12 @@ func newFakeHost(t *testing.T) *fakeHost {
 	}
 }
 
+func NewInstalledTestRunner(t *testing.T, resolve Resolve) *Runner {
+	runner := newRunner(newFakeHost(t))
+	runner.resolve = resolve
+	return runner
+}
+
 func newRunner(host *fakeHost) *Runner {
 	if host == nil {
 		return &Runner{logf: func(string, ...any) {}, resolve: testResolve}
@@ -387,10 +393,12 @@ func TestPostMirrorPreservesPagesAndCompletion(t *testing.T) {
 	first, second := &assistantwire.BotCard{}, &assistantwire.BotCard{}
 	to := assistantwire.LarkMirror{SessionRef: assistantwire.SessionRef{MachineID: "m1", SessionID: "s1"}}
 	sent := false
+	var evidence string
+	r.logf = func(format string, args ...any) { evidence = fmt.Sprintf(format, args...) }
 	r.PostMirror(context.Background(), to, "en", []modapi.BriefCardPage{
 		{Card: first, Fallback: "first"},
 		{Card: second, Fallback: "second"},
-	}, "brief-key", func() { sent = true })
+	}, "brief-key", "sent:mirror:occurrence", func() { sent = true })
 	if len(h.delivery.mirrors) != 1 {
 		t.Fatalf("mirror posts = %d, want 1", len(h.delivery.mirrors))
 	}
@@ -404,12 +412,12 @@ func TestPostMirrorPreservesPagesAndCompletion(t *testing.T) {
 	if !slices.Equal(got.fallbacks, []string{"first", "second"}) {
 		t.Fatalf("mirror fallbacks = %v", got.fallbacks)
 	}
-	if sent {
+	if sent || evidence != "" {
 		t.Fatal("completion ran before the delivery port confirmed the send")
 	}
 	got.sent()
-	if !sent {
-		t.Fatal("completion callback was not preserved")
+	if !sent || !strings.Contains(evidence, "sent:mirror:occurrence") || !strings.Contains(evidence, "delivery=confirmed scope=first_card") {
+		t.Fatalf("missing mirror confirmation: %q", evidence)
 	}
 }
 
@@ -774,4 +782,14 @@ func TestFollowingMidnightDST(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (r *Runner) Claim(session, asked, turn string, cut bool) (*modapi.BriefRun, bool) {
+	run, _, claimed := r.ClaimMirror(session, asked, turn, cut)
+	return run, claimed
+}
+
+func (r *Runner) Push(session, lang string, report bool) string {
+	text, _, _ := r.ClaimPush(session, lang, report)
+	return text
 }

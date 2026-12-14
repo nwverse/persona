@@ -1,11 +1,13 @@
 package extmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/githubwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -23,10 +26,10 @@ import (
 
 const githubAuthKey = "github_auth"
 
-// githubAuth is the user's choice.
+// The manager keeps the source choice even in builds without the GitHub module.
 type githubAuth struct {
-	Source  string `json:"source"`            // githubwire.SourceMachine | githubwire.SourceDevice
-	Machine string `json:"machine,omitempty"` // the machine's id, for SourceMachine
+	Source  string `json:"source"`
+	Machine string `json:"machine,omitempty"`
 }
 
 // githubMachine is a computer GitHub's token can come from, with its gh login as GitHub sees it.
@@ -78,12 +81,16 @@ func (h *Manager) githubChoice(ctx context.Context) (githubAuth, bool) {
 	if h.store != nil {
 		readCtx, cancel := context.WithTimeout(ctx, botSettingsReadTimeout)
 		defer cancel()
-		if ok, err := h.store.Setting(readCtx, githubAuthKey, &a); err == nil && ok {
+		ok, err := h.store.Setting(readCtx, githubAuthKey, &a)
+		if err != nil {
+			return githubAuth{}, false // a failed read does not authorize the default computer
+		}
+		if ok {
 			return a, true
 		}
 	}
-	if h.cfg.GitHub != nil && h.cfg.GitHub.Configured() {
-		return githubAuth{Source: githubwire.SourceMachine, Machine: h.cfg.GitHub.Auth.FromMachine}, false
+	if cfg := h.cfg.GitHub; cfg.Configured() {
+		return githubAuth{Source: githubwire.SourceMachine, Machine: cfg.Auth.FromMachine}, false
 	}
 	return githubAuth{Source: githubwire.SourceDevice}, false
 }
@@ -192,8 +199,10 @@ func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 	// one leaves the other (the device flow's token is forgotten when a computer is chosen).
 	api.HandleFunc("PUT /api/v1/connectors/github/auth", func(w http.ResponseWriter, r *http.Request) {
 		var a githubAuth
-		if err := decodeJSONBody(w, r, &a, 4<<10); err != nil {
-			writeBodyErr(w, err, err)
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&a); err != nil {
+			writeBodyErr(w, err, i18n.Err("configuration.bad_request"))
 			return
 		}
 		switch {
@@ -201,7 +210,7 @@ func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 			a.Machine = ""
 		case a.Source == githubwire.SourceMachine && h.localMachine(a.Machine) != nil:
 		default:
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("source %q / machine %q", a.Source, a.Machine))
+			writeErr(w, http.StatusBadRequest, i18n.Err("configuration.bad_request"))
 			return
 		}
 		ch := h.connectorChange(githubwire.ID)
@@ -241,15 +250,33 @@ func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 	})
 }
 
+func githubAuthHost(host string) string {
+	return strings.ToLower(cmp.Or(host, "github.com"))
+}
+
 // ghTokenFor answers an extension's credentials.gh_token (one granted gh_login, the GitHub connector that took the
 // hub's place): the token of machine's gh login, as the hub's own connector reads it. The token goes to that program
 // only, never to a log; why there is none goes as the connector protocol's codes.
 func (h *Manager) ghTokenFor(ctx context.Context, machine, host string) (string, error) {
-	if host == "" {
-		host = "github.com"
+	host = githubAuthHost(host)
+	allowed := func() bool {
+		a, _ := h.githubChoice(ctx)
+		if a.Source != githubwire.SourceMachine || machine == "" || a.Machine != machine {
+			return false
+		}
+		configured, _ := h.githubExtensionSettings(h.connectors.Get(githubwire.ID))
+		return githubAuthHost(configured) == host
+	}
+	denied := &rpc.Error{Code: serve.CodeNotPermitted, Message: i18n.T(i18n.From(ctx), "http-status.forbidden")}
+	if !allowed() {
+		return "", denied
 	}
 	tok, err := h.ghToken(machine)(ctx, host)
 	if err == nil {
+		// A computer can answer after its owner switched sources.
+		if !allowed() {
+			return "", denied
+		}
 		return tok, nil
 	}
 	for _, c := range []struct {

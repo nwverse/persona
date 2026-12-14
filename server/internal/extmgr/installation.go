@@ -28,11 +28,32 @@ func (manager *Manager) BuiltinInstallation(ctx context.Context, id string) (Ins
 	if !manager.ready(ctx) || manager.extensions == nil {
 		return Installation{}, storage.ErrUnavailable
 	}
-	provider, epoch := manager.extensions.reg.SnapshotExactWithSettingsEpoch(id)
-	if epoch%2 != 0 || provider == nil || !provider.Record.TrustedBuiltin() || provider.Problem != "" {
+	slot, reason := manager.snapshotBuiltinInstallation(ctx, id)
+	if reason != "" {
 		return Installation{}, extension.ErrIdentity
 	}
-	return Installation{host: manager, provider: provider, epoch: epoch}, nil
+	return slot, nil
+}
+
+// The caller checks manager availability. Keep the reason tied to the same
+// snapshot as the switch, without exposing a raw bootstrap error to clients.
+func (manager *Manager) snapshotBuiltinInstallation(ctx context.Context, id string) (Installation, assistantwire.CapabilityReasonCode) {
+	provider, epoch := manager.extensions.reg.SnapshotExactWithSettingsEpoch(id)
+	switch {
+	case epoch%2 != 0 || provider == nil:
+		return Installation{}, assistantwire.CapabilityReasonCodeReadFailed
+	case provider.Problem != "":
+		return Installation{}, assistantwire.CapabilityReasonCodeModuleLoadFailed
+	case !manager.extensions.reg.ContributionProvider(ctx, provider):
+		return Installation{}, assistantwire.CapabilityReasonCodeOwnerUnverified
+	}
+	return Installation{host: manager, provider: provider, epoch: epoch}, ""
+}
+
+// FreshOfficial distinguishes a verified independent package from the
+// built-in or its verified successor. The zero Installation is neither.
+func (slot Installation) FreshOfficial() bool {
+	return slot.provider != nil && slot.provider.Record.Source == extension.SourceInstalled && !slot.provider.Record.BuiltinPredecessor
 }
 
 func (slot Installation) Enabled() bool { return slot.provider.Record.Enabled }
@@ -48,15 +69,39 @@ func (manager *Manager) SwitchModuleAlias(ctx context.Context, change assistantw
 	return slot.SetEnabled(ctx, change.State == assistantwire.ModuleSwitchStateEnabled, actor)
 }
 
+func (manager *Manager) ReplaceModuleAliases(ctx context.Context, approved extension.BuiltinSwitches, changes map[string]bool, actor string, commit extension.BuiltinSwitchCommit) error {
+	if !manager.Available() || manager.extensions == nil || manager.extensions.loadFailed.Load() {
+		return errAssistantOffline
+	}
+	for id := range changes {
+		if !slices.Contains(manager.opts.BuiltinModuleAliases, id) {
+			return extension.ErrIdentity
+		}
+	}
+	if err := manager.extensions.reg.ReplaceBuiltinSwitches(ctx, approved, changes, actor, commit); err != nil {
+		return err
+	}
+	for _, id := range manager.opts.BuiltinModuleAliases {
+		if changes[id] {
+			manager.aliasEnabled(ctx, id)
+		}
+	}
+	return nil
+}
+
 func (slot Installation) SetEnabled(ctx context.Context, enabled bool, actor string) error {
 	programs := slot.host.extensions
 	if err := programs.reg.SetBuiltinEnabled(ctx, slot.provider.Record, enabled, actor); err != nil || !enabled {
 		return err
 	}
-	if slot.host.waitForAlias(ctx, slot.provider.Record.ID) && slot.host.opts.ModuleAliasesChanged != nil {
-		slot.host.opts.ModuleAliasesChanged()
-	}
+	slot.host.aliasEnabled(ctx, slot.provider.Record.ID)
 	return nil
+}
+
+func (manager *Manager) aliasEnabled(ctx context.Context, id string) {
+	if manager.waitForAlias(ctx, id) && manager.opts.ModuleAliasesChanged != nil {
+		manager.opts.ModuleAliasesChanged()
+	}
 }
 
 func (manager *Manager) waitForAlias(ctx context.Context, id string) bool {
@@ -74,7 +119,7 @@ func (slot Installation) Archive(ctx context.Context, key string, reference func
 	backend, ok := slot.host.store.(interface {
 		DormantBuiltinStorage(context.Context, extension.Record) (json.RawMessage, error)
 	})
-	if !ok || row.Enabled || !row.Granted.Storage.Allows(key) || slot.host.extensions.reg.SettingsMoved(row.ID, slot.epoch) {
+	if !ok || !row.TrustedBuiltin() || row.Enabled || !row.Granted.Storage.Allows(key) || slot.host.extensions.reg.SettingsMoved(row.ID, slot.epoch) {
 		return nil, storage.ErrDenied
 	}
 	raw, err := backend.DormantBuiltinStorage(ctx, row)

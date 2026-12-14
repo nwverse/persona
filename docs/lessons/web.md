@@ -237,6 +237,13 @@ reading `isOrchestratorModelId` through `lib/orchestrator-models.ts`'s re-export
 with it: `lib/extension-ui.ts`, on the first screen only for `KNOWN_ITEMS`, would move `lib/extension-ui-v6.ts` into the
 idle tier through the idle chart and view pages, over `IDLE_TIER_BUDGET`.
 
+Such a split also moves the idle line when no idle code changes (#31983). The idle pages import first-screen code by
+its minified export names, and the build counts their gzip without fixing names, so a change in what `app-first` exports
+renames those imports and the locals that follow them. Six splits that left every idle chunk's modules as they were
+moved the idle count by −12 to +34 B a step and +49 B in all; in the +34 B step no idle chunk's raw size changed by
+more than 3 B. Before chasing such a change, check that the idle chunks hold the same modules (source maps) and compare
+their raw sizes.
+
 ## Split a click-only overlay without moving its owner state
 
 A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
@@ -258,6 +265,22 @@ chunks (not the generated catalog chunks) with the same key-literal scan as `sta
 they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`, and `lib-workflows.agent` keeps
 `agents_progress` and `agent_failed`. Pin the exact eager set in a test, then let the production build prove no cold
 chunk needs a deferred key.
+
+## Compact path data can read as an IP address to the privacy scan (#31830)
+
+Writing SVG path numbers as short as they go drops the separator before a number that starts with its decimal point, so
+10.2, .7 and .4 come out run together, which `scripts/privacy_check.py` reads as a private IPv4 address and refuses at
+commit. The icon library's path writer (`web/src/ui/icon-library/path-data.mjs`) puts a space before every third number
+of such a run. A generator that compacts numbers needs the same guard, or the commit hook stops it on the first icon
+that happens to spell an address.
+
+## The first screen's icon list comes from what it draws, not from what its code names (#31830)
+
+A static scan of the first screen's modules finds about twice the icon names the first screen draws: extension
+vocabularies and route names spell icon names too. Measured by tracing the icons drawn on the mock hub's first screens,
+58 of 200 icons are enough (an icon only a lazily loaded page draws loads beside that page); `web/src/ui/icon-library/
+first-screen-icons.json` lists them, and its test keeps the other names the code writes in a "later" list that only
+shrinks. An icon not on the list is an empty frame until `nodes-rest.ts` loads, right after the first screen.
 
 ## Idle app ownership still needs takeover confirmation (#17419)
 
@@ -333,6 +356,19 @@ Test the rendered anchor and its click behavior at both the root and a nested ba
 The browser's repeat read and the computer's forced discovery are separate. Use the opening read for fast results
 and send `refresh=1` for an explicit refresh or Retry. Keep the previous list visible while the request runs, and
 verify that a changed catalog replaces its rows in the same opening.
+
+## A state set by a ref callback re-renders right after mount: keep a fade through it (#31932)
+
+The graph canvas measures its box through a callback ref that sets state, so every mount renders twice. The node fade
+was computed against the last committed signatures, so the second render saw nothing new and dropped the `fade-in`
+style a few milliseconds after the first commit put it there: the very first open never faded. Keep the set of fading
+nodes in a `useMemo` keyed on the signatures, so a render that changes nothing they read keeps the same set.
+
+## A label box sized from an estimate has no room for a border (#31932)
+
+`graph-route.ts` sizes an edge label from per-character widths, exact for CJK. A 1 px border on the pill (with
+`box-sizing: border-box`) took 2 px from the text, and every Chinese label ended in an ellipsis. Draw the pill's edge
+with a box shadow (`shadow-hairline`) and give the estimate a few pixels of slack for glyph rounding.
 
 ## A text shimmer needs an opaque source color (#15367)
 
@@ -2195,6 +2231,16 @@ and the face fell back to the dumpling until the page reloaded. A hook that hand
 it has shown, and a component that falls back on a load error signs the file again (`signURL(url, { fresh: true })`)
 and tries once more first. The mock signs like the hub with `MOCK_URL_SIGN=1` (and `MOCK_URL_SIGN_TTL=<seconds>` for
 short lives in a shot run); without it, the web takes the blob path and never meets this.
+
+## Scan what the card shows, not the addresses the app made (#31897)
+
+The share studio clones the staged card and its redaction removes any attribute whose text matches a detector. The
+face's `src` always matched: a signed server URL carries its own `sig`, and the in-memory `blob:` URL that replaced it
+(#31681) holds the page's own origin, an IP when the page was opened by one. Chromium draws a cloned `<img>` whose `src`
+was removed as a broken image (an `<img alt="">` that never had one draws nothing), and the PNG copies the preview. A
+scan that guards shared text leaves out the parts of an attribute the app produced itself (`scannedText` in
+`lib/share-redact.ts`). Reproduce such a case against the mock at `127.0.0.1` and at `localhost`, because a `blob:` URL's
+text depends on the origin.
 
 ## A verdict on the session row reaches only the latest turn (#27007)
 
