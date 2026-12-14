@@ -9,6 +9,7 @@ import persona.core.contracts.api.NavigationWire
 import persona.core.contracts.api.SidebarPrefs
 import persona.core.contracts.stream.NativeStreamSchema
 import persona.core.contracts.generated.CountsView
+import persona.core.contracts.generated.ExtensionMessagingChanged
 import persona.core.contracts.generated.ExtensionNotification
 import persona.core.contracts.generated.ExtensionUIStreamServerEnvelope
 import kotlinx.serialization.KSerializer
@@ -372,6 +373,16 @@ data class AssistantWatchesEvent(val manager: String? = null) : ServerEvent
 data class ModelProfileChangedEvent(val manager: String? = null) : ServerEvent
 
 /**
+ * Broadcast when a computer's (or legacy manager-wide) Persona-only session filter or its hidden-session accounting
+ * changes (`proto.PersonaSessionFilterEventType`, #26244 / #26746). An absent [machineId] applies to the whole [manager].
+ */
+@Serializable
+data class PersonaSessionFilterEvent(
+    @SerialName("machine_id") val machineId: String? = null,
+    val manager: String? = null,
+) : ServerEvent
+
+/**
  * The hub's navigation record changed (`PUT /api/v1/navigation`, docs/protocol/protocol.md "Navigation"):
  * carries the changed fields so every device updates at once.
  */
@@ -530,6 +541,14 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "hook_event" -> input.json.decodeFromJsonElement<HookEvent>(obj)
             "lark" -> input.json.decodeFromJsonElement<LarkEvent>(obj)
             "inbox" -> input.json.decodeFromJsonElement<InboxEvent>(obj)
+            "messaging" -> {
+                val manager = obj["manager"]?.let {
+                    (it as? JsonPrimitive)?.takeIf { id -> id.isString && id.content.isNotBlank() }?.content
+                        ?: return UnknownEvent
+                }
+                val change = input.json.decodeFromJsonElement<ExtensionMessagingChanged>(obj)
+                if (change.source.isBlank()) UnknownEvent else MessagingEvent(change, manager)
+            }
             "todos" -> input.json.decodeFromJsonElement<TodosEvent>(obj)
             "assistant_feed" -> input.json.decodeFromJsonElement<AssistantFeedEvent>(obj)
             "assistant_saved_prompts" -> input.json.decodeFromJsonElement<SavedPromptsEvent>(obj)
@@ -544,6 +563,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
             )
             "model_profile" -> input.json.decodeFromJsonElement<ModelProfileChangedEvent>(obj)
+            "persona_session_filter" -> PersonaSessionFilterEvent(
+                machineId = (obj["machine_id"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+                manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+            )
             "navigation" -> NavigationEvent(NavigationWire.decode(JsonObject(obj - "type")))
             "workspace_board" -> decodeWorkspaceBoardEvent(obj)
             "workspace_board_settings" -> decodeWorkspaceBoardSettingsEvent(obj)
@@ -614,6 +637,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is HookEvent -> "hook_event" to output.json.encodeToJsonElement(value)
             is LarkEvent -> "lark" to output.json.encodeToJsonElement(value)
             is InboxEvent -> "inbox" to output.json.encodeToJsonElement(value)
+            is MessagingEvent -> "messaging" to buildJsonObject {
+                output.json.encodeToJsonElement(value.change).jsonObject.forEach { (name, field) -> put(name, field) }
+                value.manager?.let { put("manager", it) }
+            }
             is TodosEvent -> "todos" to output.json.encodeToJsonElement(value)
             is AssistantFeedEvent -> "assistant_feed" to output.json.encodeToJsonElement(value)
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
@@ -629,6 +656,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
             }
             is ModelProfileChangedEvent -> "model_profile" to output.json.encodeToJsonElement(value)
+            is PersonaSessionFilterEvent -> "persona_session_filter" to buildJsonObject {
+                value.machineId?.takeIf(String::isNotBlank)?.let { put("machine_id", it) }
+                value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
+            }
             is TaskPlanEvent -> "task_plan" to output.json.encodeToJsonElement(value)
             is AssistantViewEvent -> "assistant_view" to output.json.encodeToJsonElement(value)
             is AssistantViewActionEvent -> "assistant_view_action" to output.json.encodeToJsonElement(value)

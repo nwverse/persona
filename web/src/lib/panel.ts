@@ -2,7 +2,8 @@
 // Agent or task opened from a conversation (lib/agent-open.ts), or the terminal opened from one of those panels.
 // One panel at a time: opening from outside replaces it and clears the back stack; drilling in from inside the active
 // side panel pushes the previous panel onto a bounded back stack. Session panels close when the page moves to another
-// conversation; a link, a task and an Agent stay until closed (they are not tied to the conversation they came from).
+// conversation; a link, a task, an Agent and an extension's side panel stay until closed (they are not tied to the
+// conversation they came from).
 import { createContext, useContext, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import type { DiffScope, MarkdownAnchor } from "./comments";
 import type { MessagePinRole } from "./message-pins";
@@ -107,6 +108,9 @@ export type Panel =
    *  included: its chat. */
   | { kind: "agent"; mid: string; sid: string }
   | { kind: "terminal"; mid: string; sid: string }
+  /** An Agent chat's session overview as the first tab of the right-hand workspace (#30419, the owner's D3, Settings › Labs):
+   *  the chat draws its overview into the panel (views/SidePanel.tsx OverviewSlot), not beside itself. */
+  | { kind: "overview"; mid: string; sid: string }
   /** A lead's Team (#5180, lib/team.ts): its workers' strip and the conversation of `worker` (else the one lib/team.ts
    *  shownWorker picks). `sid` is the lead's: the panel stays while the page shows the lead. */
   | { kind: "team"; mid: string; sid: string; worker?: string; at?: string }
@@ -126,6 +130,10 @@ export type Panel =
   /** The session's dev server in a headless browser on its computer (docs/web/preview.md); `port` / `path`: the one to
    *  show (a localhost link of a reply), else the one shown last or the first running one. */
   | { kind: "preview"; mid: string; sid: string; cwd: string; port?: number; path?: string }
+  /** An extension's side panel page (placement side_panel, docs/extensions/extensions.md "Side panel pages"): drawn
+   *  beside whatever page is open and, like a link, it stays open across navigation, so the page keeps its state while
+   *  the user moves between pages. `manager`: whose extension (none: the default's). */
+  | { kind: "extension"; extension: string; ui: string; manager?: string }
   /** Subscription quota limits and unconnected providers (#19348): stays open across navigation like a link panel. */
   | { kind: "usage" }
   /** A computer's live screen beside a chat (the owner, 2026-12-04: as the phone opens it from a chat, without leaving
@@ -210,6 +218,7 @@ function panelTargetKey(p: Panel): string {
     case "changes":
     case "agent":
     case "terminal":
+    case "overview":
     case "team":
     case "sides":
     case "background":
@@ -232,6 +241,8 @@ function panelTargetKey(p: Panel): string {
       return `card-details:${p.key}`;
     case "screen":
       return `screen:${p.mid}`;
+    case "extension":
+      return `extension:${p.manager ?? ""}:${p.extension}/${p.ui}`;
   }
 }
 
@@ -334,6 +345,7 @@ export function togglePanel(p: Panel) {
   const c = current;
   const sameKind = c && c.kind === p.kind && (
     c.kind === "usage"
+    || (c.kind === "extension" && panelTargetKey(c) === panelTargetKey(p))
     || (
       "mid" in c && "mid" in p && c.mid === p.mid
       && ("sid" in c && "sid" in p ? c.sid === p.sid : true)
@@ -341,6 +353,17 @@ export function togglePanel(p: Panel) {
     )
   );
   openPanel(sameKind ? null : p, { push: false });
+}
+
+/** Opens (or, when it is the one open, closes) an extension's side panel page beside the current page
+ *  (docs/extensions/extensions.md "Side panel pages"). */
+export function toggleExtensionPanel(extension: string, ui: string, manager?: string) {
+  togglePanel({ kind: "extension", extension, ui, ...(manager ? { manager } : {}) });
+}
+
+/** Whether the panel open now is extension `extension`'s side panel page `ui`. */
+export function isExtensionPanel(p: Panel | null, extension: string, ui: string): boolean {
+  return p?.kind === "extension" && p.extension === extension && p.ui === ui;
 }
 
 export function usePanel(): Panel | null {
