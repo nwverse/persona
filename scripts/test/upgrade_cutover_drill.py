@@ -50,6 +50,7 @@ POLICY = {"format": 1, "hub_from_generation": 3, "manager_from_generation": 3,
 UPDATE = "/api/v1/hub/update"
 READ_SETTINGS = "/api/v1/read-settings"
 PREVIOUS = "v0.16.0"
+INSTALL_COMMAND = 'curl -fsSL "$bridge/install.sh" | PERSONA_DL="$bridge" sh -s -- --hub'
 HISTORY = (PREVIOUS, "v0.17.0", "v0.18.0")
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -325,6 +326,14 @@ def prepare(root, args, scenarios):
         variants["development"] = build_metadata(f"web-dev-{commit[:12]}-{number}", number, commit)
         shutil.copyfile(ROOT / WEBDEV_HELPER, root / "webdev.py")
     if history:
+        awk = Path(shutil.which("awk") or "").resolve(strict=True)
+        require(awk.is_file() and awk.is_relative_to("/usr"), "install awk under /usr")
+        manager = ROOT / "server/internal/db/migrations/manager"
+        latest = max(int(path.name.split("_")[0]) for path in manager.glob("*.sql"))
+        write_json(root / "installer.json", {"awk": str(awk), "manager_version": latest})
+        run("installer", [sys.executable, ROOT / "scripts/persona_identity.py", "--render-installer",
+                          ROOT / "scripts/deploy/install.sh", root / "install.sh",
+                          "https://github.com/nwverse/persona/releases/latest/download"])
         variants = {}
         for i, tag in enumerate(HISTORY):
             revision = run("tag", ["git", "-C", ROOT, "rev-parse", "refs/tags/" + tag + "^{commit}"],
@@ -742,6 +751,8 @@ class Lab:
         if self.scenario == "client-compat" or (self.scenario == "history" and role == "old"):
             staged = self.root / (role + "-release")
             version.mkdir()
+            if self.scenario == "history":
+                os.link(self.root / "install.sh", version / "install.sh")
             for artifact in staged.iterdir():
                 os.link(artifact, version / ("manifest.json" if artifact.name == "latest.json" else artifact.name))
                 os.link(artifact, directory / "next")
@@ -1392,6 +1403,47 @@ class Lab:
                 (self.directory / reference.name).write_text(schema)
                 check(schema == reference.read_text(), "full fresh schema matches upgraded " + database)
 
+    def install_bridge(self):
+        self.seed_last_rows()
+        key = digest(self.home / "secret.key")
+        fixture = read_json(self.root / "installer.json")
+        current = "SELECT max(version) FROM schema_migrations WHERE part='manager'"
+        before = int(self.sql("hub_manager", current))
+        # Debian resolves awk through /etc/alternatives, outside the sandbox.
+        (self.directory / "tools/awk").symlink_to(fixture["awk"])
+        # The namespace has no systemd. Honor the setup restart request
+        # below, then let setup perform its authenticated health check.
+        systemctl = self.directory / "tools/systemctl"
+        systemctl.write_text("""#!/bin/sh
+case "$*" in
+  *"is-active --quiet personad.socket") exit 3 ;;
+  *"restart personad") touch "$HOME/restart"
+      while [ -e "$HOME/restart" ]; do sleep 0.1; done ;;
+esac
+""")
+        systemctl.chmod(0o700)
+        env = dict(self.env, bridge=self.source + "/" + self.new["version"],
+                   PERSONA_SKIP_HERDR="1", PERSONA_HUB_SOCKET="0")
+        install = self.spawn("installer", ["sh", "-ec", INSTALL_COMMAND], env)
+        marker = self.home / "restart"
+        wait("installer restart request", lambda: marker.exists() or install.poll() is not None)
+        require(marker.exists() and digest(self.hub_bin) == digest(self.root / "old"),
+                "setup requested a restart with the verified Bridge")
+        stop_process(self.hub_process)
+        self.start_hub()
+        marker.unlink()
+        require(finish_command(install, 90) == 0, "install.sh --hub completed")
+        wait("installed Bridge", lambda: self.hub_ready(self.new))
+        wait("installed built-in Manager", lambda: self.manager_ready("assistant", self.new))
+        for database in ("hub", "hub_manager"):
+            self.verify_data(database, migrated=False)
+        self.no_backup()
+        check(before < int(self.sql("hub_manager", current)) == fixture["manager_version"],
+              "setup applied the remaining ordinary Manager migrations")
+        check(digest(self.home / "secret.key") == key and
+              read_json(self.home / "hub.json")["database_url"] == self.dsn("hub"),
+              "official installer retained the original database, credentials and data")
+
     def history(self, releases):
         refresh = self.hot_upgrade()
         # Load the installed Bridge on the old Edge and replace the durable
@@ -1752,7 +1804,7 @@ def run_case(root, scenario, variant):
                 lab.env["PERSONA_HUB_EDGE"] = "0"
         fresh = scenario == "fresh-install" or variant == "fresh"
         if scenario == "history" and not fresh:
-            lab.previous, lab.candidate, lab.controlled = variant, "old", False
+            lab.previous, lab.candidate, lab.controlled = variant.removeprefix("install-"), "old", False
         with timing("start_fleet", **labels):
             lab.boot(fresh=fresh)
             if not fresh and scenario not in ("dev-confirm-restart", "client-compat") or variant == "watchdog":
@@ -1779,6 +1831,8 @@ def run_case(root, scenario, variant):
                 if scenario == "history":
                     lab.compare_fresh(fresh=True)
                     lab.history_checks()
+            elif variant.startswith("install-"):
+                lab.install_bridge()
             elif scenario == "history":
                 refresh = lab.history(releases)
             elif scenario in ("controlled", "plain-packages"):
@@ -1830,7 +1884,7 @@ def sandbox_main():
     os.umask(0o077)
     root, scenario = Path(sys.argv[1]), sys.argv[2]
     try:
-        variants = {"history": ("fresh", *HISTORY),
+        variants = {"history": ("fresh", *HISTORY, "install-v0.17.0", "install-v0.18.0"),
                     "post-commit-restore": ("hub", "external"),
                     "legacy-backup": ("generation-1", "generation-4"),
                     "client-compat": ("cutover", "watchdog")}
