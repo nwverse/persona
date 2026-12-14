@@ -33,7 +33,7 @@ const (
 // when there are none. The rules it keeps go into dedup, the turn's, under the keys the root's memory sections check:
 // normalizeMemoryLine is the root's (memory_entity.go), which they key their lines with. ownersPersonal is the root's
 // too: whether session on machine is the owner's own conversation, which reads the rulebooks' personal rules; it is
-// asked only when there is a rulebook to read.
+// asked once session leads and at least one rulebook is set up, before any rulebook's audience is matched.
 func (c *Component) LeaderSection(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup,
 	ownersPersonal func(ctx context.Context, machine, session string) bool, normalizeMemoryLine func(string) string) string {
 	if !c.host.IsLeader(ctx, session) {

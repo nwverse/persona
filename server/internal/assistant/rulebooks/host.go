@@ -48,7 +48,8 @@ type Host interface {
 	// OwnerReader says whether a tool call from conversation session on machine is the owner's own: not a guest's
 	// conversation (Service.guestOf), nor one that writes to other people (isOutwardReader) (1 uses).
 	OwnerReader(ctx context.Context, machine string, session string) bool
-	// IsLeader is Service.isLeader (2 uses).
+	// IsLeader says whether conversation id is a direction's leader: Service.supervisionRoleOf(ctx, id).IsLeader(), its
+	// supervision role, not the settings' leaders list Service.isLeader reads (2 uses).
 	IsLeader(ctx context.Context, id string) bool
 	// DirectionProject is the project of the direction conversation id leads (Service.directionSnapshot), and whether
 	// that direction is open (it has not ended); "", false when there is none (2 uses).
