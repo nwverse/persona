@@ -105,7 +105,7 @@ export function webBundlePublisherLabel({ provenance, publisher }: WebBundlePage
 }
 
 export function isWebBundleEnabled(status: WebBundlePageStatus): boolean {
-  return status.state === "enabled" && Boolean(status.grant_id && status.authorized_at);
+  return status.state === "enabled" && !status.revoked && Boolean(status.grant_id && status.authorized_at);
 }
 
 /** Summarizes per-file upgrade diff counts and total byte size. */
