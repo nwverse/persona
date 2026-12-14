@@ -68,7 +68,9 @@ func setTables(t *testing.T, part string) []string {
 //
 // A call through a selector (d.x(), edit.x()) is a method, of whichever type; a call of a bare name is a function, or
 // a callback the function was handed. The two are followed apart: pushGradingWrite's write(tx) is its parameter, not
-// todoStateEdit.write, which reaches the to-do tables.
+// todoStateEdit.write, which reaches the to-do tables. A call through a variable that only ever holds another package's
+// composite literal (holderPool, a sync.Pool) is that package's method, not followed: holderPool.Get() is not
+// (*ManagedSecrets).Get (#31596). A name declared or used any other way anywhere in internal/db is followed as before.
 type dbFunc struct {
 	strs    []string
 	calls   []string // bare names called
@@ -76,11 +78,36 @@ type dbFunc struct {
 	names   []string
 }
 
-func dbFuncs(t *testing.T) map[string]dbFunc {
+func dbFuncs(t *testing.T) map[string]dbFunc { return dbFuncsIn(t, filepath.Join("..", "db")) }
+
+func dbFuncsIn(t *testing.T, dir string) map[string]dbFunc {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join("..", "db", "*.go"))
-	if err != nil {
-		t.Fatal(err)
+	fset, files, held := token.NewFileSet(), []*ast.File{}, map[string]int{} // held: 1 = such a variable, else a receiver
+	for _, name := range goSources(t, dir) {
+		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.ValueSpec: // a variable given another package's composite literal, such as sync.Pool{...}
+				for i := range min(len(n.Names), len(n.Values)) {
+					if lit, ok := n.Values[i].(*ast.CompositeLit); ok {
+						if _, other := lit.Type.(*ast.SelectorExpr); other {
+							held[n.Names[i].Name] += 2 // its own ident counts -1 below
+						}
+					}
+				}
+			case *ast.SelectorExpr:
+				if x, ok := n.X.(*ast.Ident); ok {
+					held[x.Name]++
+				}
+			case *ast.Ident:
+				held[n.Name]--
+			}
+			return true
+		})
 	}
 	scan := func(node ast.Node) dbFunc {
 		var fn dbFunc
@@ -99,7 +126,9 @@ func dbFuncs(t *testing.T) map[string]dbFunc {
 				case *ast.Ident:
 					fn.calls = append(fn.calls, c.Name)
 				case *ast.SelectorExpr:
-					fn.methods = append(fn.methods, c.Sel.Name)
+					if x, ok := c.X.(*ast.Ident); !ok || held[x.Name] != 1 {
+						fn.methods = append(fn.methods, c.Sel.Name)
+					}
 				}
 			}
 			return true
@@ -107,15 +136,7 @@ func dbFuncs(t *testing.T) map[string]dbFunc {
 		return fn
 	}
 	out := map[string]dbFunc{}
-	fset := token.NewFileSet()
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, f := range files {
 		for _, decl := range f.Decls {
 			switch decl := decl.(type) {
 			case *ast.FuncDecl:
@@ -336,6 +357,22 @@ func TestTablesTouchedTellsACallbackFromAMethod(t *testing.T) {
 	}
 	if touched := tablesTouched(funcs, "ManagerCallsTheMethod", all); !slices.Equal(touched, all) {
 		t.Fatalf("ManagerCallsTheMethod touched %v, want %v", touched, all)
+	}
+}
+
+// A call through a variable that only ever holds another package's value (holderPool.Get(), #31596) is not a db
+// method of that name; once any function uses the name another way, as a local here, calls through it are followed.
+func TestTablesTouchedSkipsAnotherPackagesValue(t *testing.T) {
+	src := "package db\nimport \"sync\"\nvar pool = sync.Pool{}\ntype edit struct{}\n" +
+		"func (e *edit) Get() any { return \"SELECT state FROM a2a_tasks\" }\nfunc (d *DB) HubTakes() { pool.Get() }\n"
+	for _, tc := range []struct{ src, want string }{{src, ""}, {src + "func f() { pool := edit{}; pool.Get() }\n", "a2a_tasks"}} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "planted.go"), []byte(tc.src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(tablesTouched(dbFuncsIn(t, dir), "HubTakes", []string{"a2a_tasks"}), ","); got != tc.want {
+			t.Errorf("HubTakes touched %q, want %q, in:\n%s", got, tc.want, tc.src)
+		}
 	}
 }
 
