@@ -25,6 +25,8 @@ const (
 	testClosed     = "closed"
 	testNotRunning = "not_running"
 	testFailed     = "failed"
+	// testListTimeout is the list read's bound the tests hand New.
+	testListTimeout = time.Second
 )
 
 // refusal is the fake's archive refusal, read by ArchiveRefusal as the root reads its agentArchiveError.
@@ -70,6 +72,10 @@ type fakeHost struct {
 	sets       map[string]error
 	node       map[string]func(params map[string]any) (any, error)
 	onClose    func() // runs, under the fake's lock, at each ArchiveAndClose
+	// gate, when set, holds each ArchiveAndClose until four are in flight (or two seconds pass); most is the most that
+	// were in flight at once.
+	gate           chan struct{}
+	inFlight, most int
 
 	reads     []string // the machine of each ArchivedInventory
 	calls     []nodeCall
@@ -116,9 +122,13 @@ func (h *fakeHost) MachineID(id string) (string, bool) {
 	return m, ok
 }
 
-func (h *fakeHost) ArchivedInventory(_ context.Context, machine string) ([]proto.Session, bool, error) {
+func (h *fakeHost) ArchivedInventory(ctx context.Context, machine string) ([]proto.Session, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// A read the list's timeout does not bound is recorded as such.
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > testListTimeout {
+		machine += " (unbounded)"
+	}
 	h.reads = append(h.reads, machine)
 	if h.listErr != nil {
 		return nil, false, h.listErr
@@ -140,7 +150,23 @@ func sourceOf(ctx context.Context) proto.ArchiveSource {
 
 func (h *fakeHost) ArchiveAndClose(ctx context.Context, machine, id string) (string, string, string, error) {
 	h.mu.Lock()
+	h.inFlight++
+	h.most = max(h.most, h.inFlight)
+	gate := h.gate
+	if gate != nil && h.inFlight == 4 {
+		close(gate)
+		h.gate = nil
+	}
+	h.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.inFlight--
 	h.ops = append(h.ops, archiveOp{op: "archive_close", machine: machine, id: id, archived: true, source: sourceOf(ctx)})
 	if h.onClose != nil {
 		h.onClose()
@@ -195,7 +221,7 @@ func (h *fakeHost) EnsureArchiveSource(ctx context.Context, kind proto.ArchiveSo
 
 func newTestClose(h *fakeHost) (*Component, *Book) {
 	b := &Book{}
-	return New(h, b, time.Second, testClosed, testNotRunning, testFailed), b
+	return New(h, b, testListTimeout, testClosed, testNotRunning, testFailed), b
 }
 
 // row is a listed Agent of herdr workspace w1 on mac: running unless offline says otherwise.
@@ -230,6 +256,19 @@ func TestSpaceCloseTokensExpire(t *testing.T) {
 	undo, _ := b.undo(spaceCloseUndo{machine: "mac", sessions: []string{"a1"}, expires: now.Add(spaceCloseTTL)}, now)
 	if _, err := b.takeUndo(undo, "mac", now.Add(spaceCloseTTL-time.Second)); err != nil {
 		t.Fatalf("undo inside its ten minutes: %v", err)
+	}
+}
+
+// An undo token past its ten minutes is dropped at the book's next use, and so is a preview's.
+func TestExpiredTokensAreSwept(t *testing.T) {
+	var b Book
+	now := time.Now().UTC()
+	b.plan(spaceClosePlan{machine: "mac", expires: now.Add(time.Minute)}, now)
+	b.undo(spaceCloseUndo{machine: "mac", expires: now.Add(time.Minute)}, now)
+	kept, _ := b.undo(spaceCloseUndo{machine: "mac", expires: now.Add(2 * time.Minute)}, now)
+	b.sweepLocked(now.Add(time.Minute))
+	if len(b.plans) != 0 || len(b.undos) != 1 || b.undos[kept].machine != "mac" {
+		t.Fatalf("plans %v undos %v", b.plans, b.undos)
 	}
 }
 
@@ -321,6 +360,16 @@ func TestPreviewReadsTheWorkspace(t *testing.T) {
 	out, err = c.previewSpaceClose(context.Background(), en, "mac", spaceCloseRequest{Sessions: []string{"a1"}, WorkspaceID: "w1", Kind: "herdr"}, time.Now())
 	if err != nil || out.Workspace.Path != "code/app" || out.Workspace.Action != WorkspaceClose || h.calls != nil {
 		t.Fatalf("relative path %+v %+v %v", out.Workspace, h.calls, err)
+	}
+	// Another workspace's Agent gives the workspace neither its path nor its kind.
+	other := row("x", func(r *proto.Session) {
+		r.Cwd, r.WorkspaceID, r.SpaceID, r.SpaceKind = "/elsewhere", "w2", "w2", "orca"
+	})
+	h.lists = [][]proto.Session{{other, row("a1", func(r *proto.Session) { r.Cwd, r.SpaceKind = "", "" })}}
+	out, err = c.previewSpaceClose(context.Background(), en, "mac", spaceCloseRequest{Sessions: []string{"a1"}, WorkspaceID: "w1"}, time.Now())
+	ws = &spaceCloseWorkspace{WorkspaceID: "w1", Action: WorkspaceKeep, Reason: i18n.T(en, "hub-space_close.workspace_engine")}
+	if err != nil || !reflect.DeepEqual(out.Workspace, ws) || h.calls != nil {
+		t.Fatalf("another workspace's row %+v %+v %v", out.Workspace, h.calls, err)
 	}
 }
 
@@ -451,7 +500,8 @@ func TestConfirmRefusesWhatChangedSinceThePreview(t *testing.T) {
 	now := time.Now().UTC()
 	plan := spaceClosePlan{machine: "mac", sessions: []string{"a1", "a2"}, workspace: "w1", expires: now.Add(spaceCloseTTL)}
 	token, _ := b.plan(plan, now)
-	if _, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now); !isRefusal(err, http.StatusConflict, "agent_busy") {
+	if _, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now); !isRefusal(err, http.StatusConflict, "agent_busy") ||
+		err.Error() != i18n.Err("hub-space_close.busy").Error() {
 		t.Fatalf("busy since the preview: %v", err)
 	}
 	delete(h.closeBsy, "a2")
@@ -464,6 +514,12 @@ func TestConfirmRefusesWhatChangedSinceThePreview(t *testing.T) {
 	if _, err := c.confirmSpaceClose(context.Background(), en, "pc", token, now); !isRefusal(err, http.StatusGone, "preview_expired") {
 		t.Fatalf("another machine's token: %v", err)
 	}
+	// A list that cannot be read is the archive's error.
+	h.listErr = errors.New("no list")
+	token, _ = b.plan(plan, now)
+	if _, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now); err != h.listErr {
+		t.Fatalf("list failure: %v", err)
+	}
 	if h.ops != nil || h.calls != nil || h.published != nil || len(b.undos) != 0 {
 		t.Fatalf("a refused confirmation changed something: %v %v %v", h.ops, h.calls, h.published)
 	}
@@ -474,19 +530,45 @@ func isRefusal(err error, status int, code string) bool {
 	return errors.As(err, &r) && r.status == status && r.code == code
 }
 
-// closeAll confirms a plan for a1 and a2 in workspace w1, both of which close, with the list then as after.
+// closeAll confirms a plan for a1, a2 and a3 in workspace w1, with the list then as after. None stays open: a1 closes,
+// a2 was not running and a3 is gone.
 func closeAll(t *testing.T, h *fakeHost, after []proto.Session) *spaceCloseWorkspace {
 	t.Helper()
 	h.lists = [][]proto.Session{{row("a1", nil), row("a2", nil)}, after}
-	h.closes = map[string]closeAnswer{"a1": {outcome: testClosed}, "a2": {outcome: testClosed}}
+	h.closes = map[string]closeAnswer{"a1": {outcome: testClosed}, "a2": {outcome: testNotRunning},
+		"a3": {err: &refusal{status: http.StatusNotFound}}}
 	c, b := newTestClose(h)
 	now := time.Now().UTC()
-	token, _ := b.plan(spaceClosePlan{machine: "mac", sessions: []string{"a1", "a2"}, workspace: "w1", expires: now.Add(spaceCloseTTL)}, now)
+	token, _ := b.plan(spaceClosePlan{machine: "mac", sessions: []string{"a1", "a2", "a3"}, workspace: "w1", expires: now.Add(spaceCloseTTL)}, now)
 	out, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return out.Workspace
+}
+
+// The confirmation closes four Agents at once, no more: each close waits for its node.
+func TestConfirmClosesFourAgentsAtOnce(t *testing.T) {
+	h := newFakeHost()
+	ids := []string{"a1", "a2", "a3", "a4", "a5", "a6"}
+	var rows []proto.Session
+	h.closes = map[string]closeAnswer{}
+	for _, id := range ids {
+		rows = append(rows, row(id, nil))
+		h.closes[id] = closeAnswer{outcome: testClosed}
+	}
+	h.lists = [][]proto.Session{rows}
+	h.gate = make(chan struct{})
+	c, b := newTestClose(h)
+	now := time.Now().UTC()
+	token, _ := b.plan(spaceClosePlan{machine: "mac", sessions: ids, expires: now.Add(spaceCloseTTL)}, now)
+	out, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now)
+	if err != nil || len(out.Agents) != len(ids) || len(h.ops) != len(ids) {
+		t.Fatalf("confirm %+v %v", out, err)
+	}
+	if h.most != 4 {
+		t.Fatalf("%d closes at once, want 4", h.most)
+	}
 }
 
 func TestConfirmClosesTheWorkspaceLast(t *testing.T) {
@@ -528,8 +610,8 @@ func TestConfirmKeepsTheWorkspaceWhenItCannotCloseIt(t *testing.T) {
 		want   *spaceCloseWorkspace
 		calls  int
 	}{
-		{"an Agent started since", []proto.Session{row("a3", nil)}, true, nil, keep(i18n.T(en, "hub-space_close.workspace_busy"), ""), 0},
-		{"a live Agent of the space", []proto.Session{row("a3", func(r *proto.Session) { r.WorkspaceID = "" })}, true, nil,
+		{"an Agent started since", []proto.Session{row("new", nil)}, true, nil, keep(i18n.T(en, "hub-space_close.workspace_busy"), ""), 0},
+		{"a live Agent of the space", []proto.Session{row("new", func(r *proto.Session) { r.WorkspaceID = "" })}, true, nil,
 			keep(i18n.T(en, "hub-space_close.workspace_busy"), ""), 0},
 		{"the list cannot be read", nil, false, nil, keep(failed, ""), 0},
 		{"the node's words", nil, true, func(map[string]any) (any, error) {
@@ -539,6 +621,12 @@ func TestConfirmKeepsTheWorkspaceWhenItCannotCloseIt(t *testing.T) {
 			return nil, &rpc.Error{Code: "busy", Message: " "}
 		}, keep(failed, (&rpc.Error{Code: "busy", Message: " "}).Error()), 1},
 		{"a plain failure", nil, true, func(map[string]any) (any, error) { return nil, errors.New("timeout") }, keep(failed, "timeout"), 1},
+		{"the close fails", nil, true, func(p map[string]any) (any, error) {
+			if p["preview"] == true {
+				return proto.WorktreeDeletePreview{PreviewToken: "node-token"}, nil
+			}
+			return nil, errors.New("pane busy")
+		}, keep(failed, "pane busy"), 2},
 		{"not removed", nil, true, func(p map[string]any) (any, error) {
 			if p["preview"] == true {
 				return proto.WorktreeDeletePreview{PreviewToken: "node-token"}, nil
