@@ -49,9 +49,10 @@ func (c *Component) terminalCooldownDuration(ctx context.Context) time.Duration 
 	return d
 }
 
-// TerminalCooldownRoutes exposes the configurable terminal model-unavailable cooldown term. The term is also set
-// through the hub setting key directly and the PERSONA_MODEL_TERMINAL_COOLDOWN operator override.
-func (c *Component) TerminalCooldownRoutes() {
+// registerTerminalCooldownRoutes exposes the configurable terminal model-unavailable cooldown term alongside the
+// other /api/v1/model-config routes. The term is also set through the hub setting key directly and the
+// PERSONA_MODEL_TERMINAL_COOLDOWN operator override.
+func (c *Component) registerTerminalCooldownRoutes() {
 	c.host.Handle("GET /api/v1/model-config/terminal-cooldown", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))

@@ -12,8 +12,7 @@ import (
 // The terminal cooldown term is readable and configurable through the model-config route, bounded to [1m, 2h].
 func TestTerminalCooldownRouteGetPutValidation(t *testing.T) {
 	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, newMemStoreL3())
-	s.TerminalCooldownRoutes()
+	s := newServiceOn(t, f, newMemStoreL3()) // ModelConfigRoutes registers the cooldown routes too
 
 	rec := httptest.NewRecorder()
 	s.host.(*serviceHost).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/model-config/terminal-cooldown", nil))

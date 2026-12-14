@@ -741,7 +741,12 @@ var ErrPurposeCircuitOpen = errors.New("purpose circuit breaker is open")
 // identifies the skip for background loops.
 var ErrTerminalModelCooldown = errors.New("model is in terminal-failure cooldown")
 
-// terminalCooldownError pairs the skip sentinel with the typed model-unavailable kind.
+// terminalCooldownError pairs the skip sentinel with the typed model-unavailable kind. It deliberately does not wrap
+// ai.PausedError: a cooldown skip is a terminal model fact, not a connection hold, and coding it as model_paused
+// would mislabel it to extension callers (ModelCallError prefers the paused branch). Background loops that only know
+// a failed model call take their established failure backoff (inbox triage's failed -> rule tier + ruled exponential
+// retry); loops that must preserve a per-conversation streak branch on IsTerminalModelCooldown in their own component
+// (infotag). The call was never sent, so the ai connection gate is untouched.
 type terminalCooldownError struct {
 	until time.Time
 }
@@ -750,8 +755,8 @@ func (e *terminalCooldownError) Error() string {
 	return fmt.Sprintf("%s until %s", ErrTerminalModelCooldown.Error(), e.until.Format(time.RFC3339))
 }
 
-// Unwrap exposes both the skip sentinel (for background-loop branching) and the typed model-unavailable kind
-// (for user-facing classification). Go walks []error via errors.Is/As.
+// Unwrap exposes both the skip sentinel (for cooldown branching) and the typed model-unavailable kind
+// (for user-facing/outage classification). Go walks []error via errors.Is/As.
 func (e *terminalCooldownError) Unwrap() []error {
 	return []error{ErrTerminalModelCooldown, ai.ModelUnavailableError()}
 }

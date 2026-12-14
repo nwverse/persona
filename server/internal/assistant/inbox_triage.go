@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -324,12 +323,6 @@ func (s *Service) triageModelIn(ctx context.Context, input, rules string, timeou
 	slow := errors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	cancel()
 	paused, quota := modelPaused(err)
-	// A deterministic model-unavailable answer is in the shared (provider, model) cooldown: the call was not sent.
-	// Treat it like a held connection for this pass: keep the item untriaged/on its rule tier and let the next pass
-	// retry (the cooldown's half-open probe decides recovery), instead of counting a model failure per item.
-	if models.IsTerminalModelCooldown(err) {
-		paused, quota = true, false
-	}
 	v.state, v.why, v.tier, v.summary, v.reason, v.urgent = inboxcontext.TriageOutcome(s.lang(ctx), paused, quota, modelUnconfigured(err), slow, out.Tier, out.Summary, out.Reason, out.Urgent, func(s string, n int) string { return clip(oneLine(s), n) })
 	if v.tier == TierAction {
 		v.responseTier = inboxautoagent.NormalizeResponseTier(out.ResponseTier)

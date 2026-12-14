@@ -167,7 +167,6 @@ type fakeHub struct {
 	// infoTag answers the information tagging (info_tag.go): {"categories":[]} when empty; infoTagFails fails it.
 	infoTag                   string
 	infoTagFails              bool
-	infoTagFailBody           string // optional JSON error body for the failure (defaults to "no model")
 	infoTagModelDelay         time.Duration
 	outboundPrivacyModelDelay time.Duration
 	infoTagAsked              []modelCall
@@ -1770,7 +1769,6 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		}
 		f.mu.Lock()
 		reply, fail, down, delay, stop := "", false, false, time.Duration(0), "end_turn"
-		failBody := ""
 		var judgeBy func(string) string
 		var judgeFails bool
 		var tabModelGate <-chan struct{}
@@ -1783,7 +1781,6 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.HasPrefix(in.System, "You tag a piece of text"): // information tagging (info_tag.go)
 			f.infoTagAsked = append(f.infoTagAsked, modelCall{in.System, user})
 			reply, fail = cmp.Or(f.infoTag, `{"categories":[]}`), f.infoTagFails
-			failBody = f.infoTagFailBody
 			delay = f.infoTagModelDelay
 			if strings.Contains(in.System, "proposed for delivery outside Persona") {
 				delay = f.outboundPrivacyModelDelay
@@ -1851,12 +1848,6 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 			}
 		}
 		if fail {
-			if failBody != "" {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(failBody))
-				return
-			}
 			http.Error(w, `{"error":{"message":"no model"}}`, http.StatusBadRequest)
 			return
 		}
