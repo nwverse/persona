@@ -1,5 +1,9 @@
 package reworkescalation
 
+// ReworkEscalatedEvent is the work-event kind recorded whenever the ladder moves a rework to another candidate or
+// effort (session_work_events, retained 30 days).
+const ReworkEscalatedEvent = "rework_escalated"
+
 // EventDetail builds the work-event detail for a rework_escalated row the executor emits when the ladder changes
 // how the task is continued. It is a pure map so the root records it through its existing WorkEvent sink; keeping the
 // keys here ties the statistics read (rework_stats.go) to one vocabulary.
