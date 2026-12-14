@@ -260,7 +260,15 @@ enum StandingAuthorizationText {
     }
 
     /// nil until the first read answers.
-    private(set) var grants: [StandingAuthorization]?
+    private(set) var grants: [StandingAuthorization]? {
+        didSet {
+            communicationGrants = (grants ?? []).filter(\.isCommunicationGrant)
+            otherGrants = (grants ?? []).filter { !$0.isCommunicationGrant }
+        }
+    }
+    /// Pre-partitioned views of `grants` so `StandingAuthorizationsView.body` stays pure layout (P4).
+    private(set) var communicationGrants: [StandingAuthorization] = []
+    private(set) var otherGrants: [StandingAuthorization] = []
     /// Why there is no list; with one on screen a failed refresh says so in a toast instead.
     private(set) var failure: Failure?
     /// Revocations sent and not answered yet: a read meanwhile leaves them out, so a row doesn't come back while it goes.
@@ -333,15 +341,18 @@ enum StandingAuthorizationText {
 }
 
 
-/// Assistant Profile › Standing Authorizations: each grant in plain words; a swipe, its menu or its page revokes it,
-/// always after a confirmation.
+/// Assistant Profile › Standing Authorizations: default-off Agent communication switch, scoped Agent communication
+/// grants, and each standing authorization in plain words; always revocable after owner confirmation.
 struct StandingAuthorizationsView: View {
     @State private var page = StandingAuthorizationsModel()
+    @State private var commSwitch = AgentCommunicationSwitchModel()
     /// The grant whose revoke is being confirmed from the list.
     @State private var confirming: StandingAuthorization?
 
     var body: some View {
         List {
+            AgentCommunicationSwitchSection(model: commSwitch)
+
             if let grants = page.grants {
                 if grants.isEmpty {
                     EmptyStateView(symbol: Theme.Icon.standingAuthorization, title: String(localized: "None yet"),
@@ -349,28 +360,58 @@ struct StandingAuthorizationsView: View {
                         .listRowBackground(Color.clear)
                         .accessibilityIdentifier("standing.empty")
                 } else {
-                    Section {
-                        ForEach(grants) { grant in
-                            NavigationLink {
-                                StandingAuthorizationDetail(grant: grant) { revoked in Task { await page.revoke(revoked) } }
-                            } label: {
-                                StandingAuthorizationRow(grant: grant)
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button { confirming = grant } label: {
-                                    Label(String(localized: "Revoke [Standing Authorizations]"), systemImage: Theme.Icon.revoke)
+                    if !page.communicationGrants.isEmpty {
+                        Section {
+                            ForEach(page.communicationGrants) { grant in
+                                AgentCommunicationGrantCard(
+                                    grant: grant,
+                                    revoking: page.revoking.contains(grant.id)
+                                ) {
+                                    confirming = grant
                                 }
-                                .tint(Theme.danger)
-                            }
-                            .contextMenu {
-                                Button(role: .destructive) { confirming = grant } label: {
-                                    Label(String(localized: "Revoke… [Standing Authorizations]"), systemImage: Theme.Icon.revoke)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button { confirming = grant } label: {
+                                        Label(String(localized: "Revoke [Standing Authorizations]"), systemImage: Theme.Icon.revoke)
+                                    }
+                                    .tint(Theme.danger)
+                                }
+                                .contextMenu {
+                                    Button(role: .destructive) { confirming = grant } label: {
+                                        Label(String(localized: "Revoke… [Standing Authorizations]"), systemImage: Theme.Icon.revoke)
+                                    }
                                 }
                             }
-                            .accessibilityIdentifier("standing.\(grant.id)")
+                        } header: {
+                            Text("Active Agent communication grants [Agent Communication]")
+                        } footer: {
+                            Text("Communication scopes authorized in the main chat. Revoke a scope here to stop future use. [Agent Communication]")
                         }
-                    } footer: {
-                        Text("Persona does these without asking you first, until you revoke them. Swipe left on one to revoke it.")
+                    }
+
+                    if !page.otherGrants.isEmpty {
+                        Section {
+                            ForEach(page.otherGrants) { grant in
+                                NavigationLink {
+                                    StandingAuthorizationDetail(grant: grant) { revoked in Task { await page.revoke(revoked) } }
+                                } label: {
+                                    StandingAuthorizationRow(grant: grant)
+                                }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button { confirming = grant } label: {
+                                        Label(String(localized: "Revoke [Standing Authorizations]"), systemImage: Theme.Icon.revoke)
+                                    }
+                                    .tint(Theme.danger)
+                                }
+                                .contextMenu {
+                                    Button(role: .destructive) { confirming = grant } label: {
+                                        Label(String(localized: "Revoke… [Standing Authorizations]"), systemImage: Theme.Icon.revoke)
+                                    }
+                                }
+                                .accessibilityIdentifier("standing.\(grant.id)")
+                            }
+                        } footer: {
+                            Text("Persona does these without asking you first, until you revoke them. Swipe left on one to revoke it.")
+                        }
                     }
                 }
             } else if let failure = page.failure {
@@ -383,7 +424,7 @@ struct StandingAuthorizationsView: View {
                 case .unavailable(let text):
                     // A button, not only pull to refresh: the Mac's list has no pull.
                     EmptyStateView(symbol: Theme.Icon.error, title: String(localized: "Couldn't load standing authorizations"), message: text,
-                                   action: (title: String(localized: "Retry [Components b8784c]"), run: { Task { await page.load() } }))
+                                   action: (title: String(localized: "Retry [Components b8784c]"), run: { Task { await reloadAll() } }))
                         .listRowBackground(Color.clear)
                         .accessibilityIdentifier("standing.failed")
                 }
@@ -394,9 +435,19 @@ struct StandingAuthorizationsView: View {
         .animation(Theme.Motion.layout, value: page.grants)
         .themedPage()
         .pageTitle(String(localized: "Standing Authorizations"))
-        .task { await page.load() }
-        .refreshable { await page.load() }
+        .task {
+            commSwitch.onApproved = { Task { await page.load() } }
+            await reloadAll()
+        }
+        .refreshable { await reloadAll() }
+        .onDisappear { commSwitch.stopPolling() }
         .standingRevokeConfirmation($confirming) { grant in Task { await page.revoke(grant) } }
+    }
+
+    private func reloadAll() async {
+        async let grantsLoad: Void = page.load()
+        async let switchLoad: Void = commSwitch.load()
+        _ = await (grantsLoad, switchLoad)
     }
 }
 
@@ -436,15 +487,70 @@ private struct StandingAuthorizationDetail: View {
             } header: {
                 Text("Persona may do this without asking")
             }
-            Section {
-                LabeledContent(String(localized: "Computer [Standing Authorization]"), value: TaskPlace.machineName(grant.machineID))
-                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                    Text("Folder [Standing Authorization]")
-                    Text(grant.directory).font(Theme.Font.code).foregroundStyle(.secondary).textSelection(.enabled)
+            if let messages = grant.messages {
+                Section {
+                    if !messages.channel.isEmpty {
+                        LabeledContent(String(localized: "Channel [Agent Communication]"), value: StandingAuthorizationText.channel(messages.channel))
+                    }
+                    if !messages.scenario.isEmpty {
+                        LabeledContent(String(localized: "Scenario [Agent Communication]"), value: StandingAuthorizationText.scenario(messages.scenario))
+                    }
+                    LabeledContent(String(localized: "Authorized sender [Agent Communication]"), value: StandingAuthorizationText.senderIdentity(messages.identity))
+                    if let scope = messages.delegation {
+                        if !scope.topic.isEmpty {
+                            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                                Text("Topic [Agent Communication]")
+                                Text(scope.topic).font(Theme.Font.secondary).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                        if !scope.recipients.isEmpty {
+                            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                                Text("Recipients [Agent Communication]")
+                                Text(scope.recipients.joined(separator: ", ")).font(Theme.Font.code).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                        if let expiresAt = scope.expiresAt {
+                            LabeledContent(String(localized: "Expires [Agent Communication]"), value: expiresAt.formatted(date: .abbreviated, time: .shortened))
+                        }
+                        if !scope.machineID.isEmpty {
+                            LabeledContent(String(localized: "Computer [Standing Authorization]"), value: TaskPlace.machineName(scope.machineID))
+                        }
+                        if !scope.sessionID.isEmpty {
+                            LabeledContent(String(localized: "Agent session [Agent Communication]"), value: scope.sessionID)
+                        }
+                        if !scope.todoID.isEmpty {
+                            LabeledContent(String(localized: "Task [Agent Communication]"), value: scope.todoID)
+                        }
+                        LabeledContent(
+                            String(localized: "Group messages allowed [Agent Communication]"),
+                            value: scope.allowGroups ? String(localized: "Yes [Standing Authorization]") : String(localized: "No [Standing Authorization]")
+                        )
+                        LabeledContent(
+                            String(localized: "Everyone mentions allowed [Agent Communication]"),
+                            value: scope.allowEveryone ? String(localized: "Yes [Standing Authorization]") : String(localized: "No [Standing Authorization]")
+                        )
+                    } else {
+                        LabeledContent(
+                            String(localized: "Target [Agent Communication]"),
+                            value: messages.target.isEmpty ? String(localized: "All chats in this channel [Agent Communication]") : messages.target
+                        )
+                    }
+                } header: {
+                    Text("Where [Standing Authorization]")
                 }
-                .accessibilityElement(children: .combine)
-            } header: {
-                Text("Where [Standing Authorization]")
+            } else {
+                Section {
+                    LabeledContent(String(localized: "Computer [Standing Authorization]"), value: TaskPlace.machineName(grant.machineID))
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text("Folder [Standing Authorization]")
+                        Text(grant.directory).font(Theme.Font.code).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                    .accessibilityElement(children: .combine)
+                } header: {
+                    Text("Where [Standing Authorization]")
+                }
             }
             Section {
                 if grant.conditions.isEmpty {

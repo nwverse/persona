@@ -3954,22 +3954,60 @@ RULE_SUGGESTIONS_ANSWERED = set()  # answered with Always or Not now
 # MOCK_STANDING_AUTHORIZATIONS=1: two synthetic standing authorizations to list and revoke (#7002); =forbidden: this
 # device has no full access (403); =fail: every revoke fails (503), so the apps put the row back.
 STANDING_MODE = os.environ.get("MOCK_STANDING_AUTHORIZATIONS", "")
+# MOCK_AGENT_COMMUNICATION=1: default-off outbound communication switch + scoped Agent communication grant (#31885).
+AGENT_COMM_MOCK = os.environ.get("MOCK_AGENT_COMMUNICATION", "") == "1"
+
+
+def agent_communication_seed():
+    if not AGENT_COMM_MOCK:
+        return []
+    return [
+        {"id": "sa_mock_agent_comm", "machine_id": "", "directory": "",
+         "actions": ["send"], "conditions": [],
+         "quote": "Allow this Agent to coordinate release verification updates with the release group for six hours.",
+         "source": "Main conversation", "granted_at": ago(minutes=15), "reversible": True,
+         "messages": {
+             "channel": "larkcli", "target": "agent_communication", "scenario": "assistant_message", "identity": "user",
+             "delegation": {
+                 "machine_id": "macbook", "session_id": "s1", "todo_id": "todo_review",
+                 "recipients": ["oc_example_dm", "oc_release_team"],
+                 "topic": "Coordinate release verification updates",
+                 "expires_at": ago(hours=-6),
+                 "allow_groups": True, "allow_everyone": False,
+             },
+         }},
+    ]
+
+
+def outbound_comm_seed():
+    return {
+        "identity": "bot",
+        "agent_communication": False,
+        "approval_id": "",
+        "pending_target": None,
+        "approvals": {},
+        "seq": 0,
+    }
+
+
+OUTBOUND_COMM_STATE = outbound_comm_seed()
 
 
 def standing_seed():
     """The standing authorizations a fresh mock hub has: none, or MOCK_STANDING_AUTHORIZATIONS' two."""
-    if STANDING_MODE not in ("1", "fail"):
-        return []
-    return [
-        {"id": "sa_mock_weather", "machine_id": "macbook", "directory": "/Users/me/code/weather",
-         "actions": ["merge", "deploy-test"], "conditions": ["ci_green", "no_conflicts"],
-         "quote": "Merge the weather app and put it on the test site when the checks pass. No need to ask me.",
-         "source": "Main conversation", "granted_at": ago(days=3), "reversible": True},
-        {"id": "sa_mock_blog", "machine_id": "server", "directory": "/home/me/projects/blog",
-         "actions": ["push"], "conditions": ["Only the branch I reviewed"],
-         "quote": "Push the blog changes yourself once I've looked at them.",
-         "source": "Main conversation", "granted_at": ago(days=12), "reversible": False},
-    ]
+    base = []
+    if STANDING_MODE in ("1", "fail"):
+        base = [
+            {"id": "sa_mock_weather", "machine_id": "macbook", "directory": "/Users/me/code/weather",
+             "actions": ["merge", "deploy-test"], "conditions": ["ci_green", "no_conflicts"],
+             "quote": "Merge the weather app and put it on the test site when the checks pass. No need to ask me.",
+             "source": "Main conversation", "granted_at": ago(days=3), "reversible": True},
+            {"id": "sa_mock_blog", "machine_id": "server", "directory": "/home/me/projects/blog",
+             "actions": ["push"], "conditions": ["Only the branch I reviewed"],
+             "quote": "Push the blog changes yourself once I've looked at them.",
+             "source": "Main conversation", "granted_at": ago(days=12), "reversible": False},
+        ]
+    return base + agent_communication_seed()
 
 
 RULE_GRANTS = standing_seed()  # the standing authorizations, as GET /api/v1/assistant/standing-authorizations lists them; Always adds one
@@ -4009,7 +4047,45 @@ def suggested_plan(plan):
 def rule_suggestions_area(h, method, p):
     """POST /api/v1/assistant/rule-suggestions/{id}/always | not-now (MOCK_RULE_SUGGESTIONS=1), and the standing
     authorizations Always granted: GET /api/v1/assistant/standing-authorizations lists them, DELETE …/{id} revokes one."""
-    standing = RULE_SUGGESTIONS or STANDING_MODE
+    standing = RULE_SUGGESTIONS or STANDING_MODE or AGENT_COMM_MOCK
+    if AGENT_COMM_MOCK and p == "/api/v1/assistant/outbound-messages":
+        if STANDING_MODE == "forbidden":
+            h.send_json({"error": "Full access is required.", "code": "forbidden"}, 403)
+            return True
+        if method == "GET":
+            q = parse_qs(urlparse(h.path).query)
+            approval = q.get("approval", [""])[0]
+            if approval:
+                status = OUTBOUND_COMM_STATE["approvals"].get(approval)
+                if not status:
+                    h.send_json({"error": "Approval not pending."}, 404)
+                    return True
+                h.send_json({"status": status})
+                return True
+            payload = {
+                "identity": OUTBOUND_COMM_STATE["identity"],
+                "agent_communication": OUTBOUND_COMM_STATE["agent_communication"],
+            }
+            if OUTBOUND_COMM_STATE["approval_id"]:
+                payload["approval_id"] = OUTBOUND_COMM_STATE["approval_id"]
+            h.send_json(payload)
+            return True
+        if method == "POST":
+            body = json.loads(h.last_body.decode() or "{}") if getattr(h, "last_body", None) else {}
+            if "agent_communication" not in body or not isinstance(body["agent_communication"], bool):
+                h.send_json({"error": "agent_communication must be true or false"}, 400)
+                return True
+            wanted = body["agent_communication"]
+            if wanted == OUTBOUND_COMM_STATE["agent_communication"]:
+                h.send_json({"status": "unchanged"})
+                return True
+            OUTBOUND_COMM_STATE["seq"] += 1
+            aid = "ix_outbound_settings_mock_%d" % OUTBOUND_COMM_STATE["seq"]
+            OUTBOUND_COMM_STATE["approval_id"] = aid
+            OUTBOUND_COMM_STATE["pending_target"] = wanted
+            OUTBOUND_COMM_STATE["approvals"][aid] = "pending"
+            h.send_json({"approval_id": aid, "status": "pending"}, 202)
+            return True
     if standing and p.startswith("/api/v1/assistant/standing-authorizations") and STANDING_MODE == "forbidden":
         h.send_json({"error": "Full access is required.", "code": "forbidden"}, 403)  # as the hub, for a device without the full role
         return True
@@ -28111,7 +28187,19 @@ class H(BaseHTTPRequestHandler):
         if p == "/mock/agent_archives":  # ?close=refuse|offline|: how the next "Archive and close" ends (web_agent_archives_e2e.py)
             ARCHIVE_CLOSE["mode"] = q.get("close", [""])[0]
             return self.send_json({"close": ARCHIVE_CLOSE["mode"], "archived": [x["session_id"] for x in ARCHIVED_AGENTS]})
+        if p == "/mock/outbound-approval":
+            status = q.get("status", ["approved"])[0]
+            aid = OUTBOUND_COMM_STATE["approval_id"]
+            if aid:
+                OUTBOUND_COMM_STATE["approvals"][aid] = status
+                if status == "approved" and OUTBOUND_COMM_STATE["pending_target"] is not None:
+                    OUTBOUND_COMM_STATE["agent_communication"] = OUTBOUND_COMM_STATE["pending_target"]
+                OUTBOUND_COMM_STATE["approval_id"] = ""
+                OUTBOUND_COMM_STATE["pending_target"] = None
+            return self.send_json({"ok": True, "agent_communication": OUTBOUND_COMM_STATE["agent_communication"]})
         if p == "/mock/reset":  # MachinePagesTests: each test starts from the same machines
+            OUTBOUND_COMM_STATE.clear()
+            OUTBOUND_COMM_STATE.update(outbound_comm_seed())
             BOTMUX_ON.clear()
             TAB_NAMES.clear()  # TerminalsRenameUITests: the tabs' own names again
             machine_alerts.reset()  # cleaned caches and launcher checks (#8037)
