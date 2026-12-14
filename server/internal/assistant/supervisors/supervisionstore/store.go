@@ -75,12 +75,12 @@ func (d Directory) Spaces(ctx context.Context) ([]supervisorsadapt.Record, error
 }
 
 func conversation(raw string) s.ConversationID {
-	id, _ := outcome.Unpack(s.ParseConversationID(raw))
+	id, _ := outcome.Unpack(supervisorsadapt.Conversation(raw))
 	return id
 }
 func (d Directory) role(id string, v supervisorsadapt.Record) s.Role {
 	var active opt.Option[s.Seat]
-	if seat, f := outcome.Unpack(supervisorsadapt.Restore(supervisorsadapt.Record{ID: v.ID, Scope: v.Scope})); f == nil {
+	if seat, f := outcome.Unpack(supervisorsadapt.Restore(v)); f == nil {
 		active = opt.Some(seat)
 	}
 	return s.RoleOf(conversation(id), conversation(d.main), conversation(d.background), active)
@@ -123,8 +123,8 @@ func (d Directory) CanGovern(ctx context.Context, id string, t Target) bool {
 		return false
 	}
 	v, _ := d.ActiveSupervisor(ctx, id)
-	home, f := outcome.Unpack(s.ParseSpace(v.Space))
-	space, g := outcome.Unpack(s.ParseSpace(t.space))
+	home, f := outcome.Unpack(supervisorsadapt.Jurisdiction(v.Space))
+	space, g := outcome.Unpack(supervisorsadapt.Jurisdiction(t.space))
 	return f == nil && g == nil && d.role(id, v).CanGovern(conversation(id), home, s.NewTarget(space, conversation(t.origin), conversation(t.supervisor)))
 }
 
@@ -141,9 +141,8 @@ func (d Directory) validate(ctx context.Context, slug, id string) error {
 	if err != nil {
 		return err
 	}
-	seat, f := outcome.Unpack(supervisorsadapt.Restore(supervisorsadapt.Record{ID: id, Scope: "space"}))
-	requested, g := outcome.Unpack(s.ParseSpace(slug))
-	if f != nil || g != nil {
+	seat, f := outcome.Unpack(supervisorsadapt.Restore(supervisorsadapt.Record{ID: id, Scope: "space", Space: slug}))
+	if f != nil {
 		return ErrAssignment
 	}
 	found := false
@@ -151,8 +150,8 @@ func (d Directory) validate(ctx context.Context, slug, id string) error {
 		if r.SessionID != id {
 			continue
 		}
-		home, h := outcome.Unpack(s.ParseSpace(r.Space))
-		if r.Deleted || r.Archived || h != nil || !s.ValidateAssign(seat, d.role(id, supervisorsadapt.Record{}), home, requested).IsOk() {
+		home, h := outcome.Unpack(supervisorsadapt.Jurisdiction(r.Space))
+		if r.Deleted || r.Archived || h != nil || !s.ValidateAssign(seat, d.role(id, supervisorsadapt.Record{}), home).IsOk() {
 			return ErrAssignment
 		}
 		found = true
@@ -166,13 +165,15 @@ func (d Directory) validate(ctx context.Context, slug, id string) error {
 // SetSpaceSupervisor applies an optional legacy track edit in the same transaction.
 // The row lock serializes replacements and the unique index arbitrates competing spaces.
 func (d Directory) SetSpaceSupervisor(ctx context.Context, slug, id string, edit *db.Track) error {
-	return d.change(ctx, slug, id, edit, false)
+	return d.change(ctx, slug, id, edit, false, nil)
 }
-func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, migrate bool) error {
+func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, migrate bool, invalid error) error {
 	if d.repo == nil {
 		return i18n.Err("http-status.unavailable")
 	}
-	invalid := d.validate(ctx, slug, id)
+	if invalid == nil {
+		invalid = d.validate(ctx, slug, id)
+	}
 	if invalid != nil && (!migrate || !errors.Is(invalid, ErrAssignment)) {
 		return invalid
 	}

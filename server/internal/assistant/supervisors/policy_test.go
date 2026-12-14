@@ -16,7 +16,7 @@ func TestSupervisorPolicy(t *testing.T) {
 	main, lead, side, bg := id("main-1"), id("lead-space-1"), id("side-1"), id("background-1")
 	alpha := outcome.Must("test", s.ParseSpace("space-alpha"))
 	beta := outcome.Must("test", s.ParseSpace("space-beta"))
-	seat := outcome.Must("test", s.NewSeat(lead, s.ScopeSpace()))
+	seat := outcome.Must("test", s.NewSeat(lead, s.ScopeSpace(), alpha))
 	for _, tc := range []struct {
 		self  s.ConversationID
 		role  s.Role
@@ -34,11 +34,11 @@ func TestSupervisorPolicy(t *testing.T) {
 		if role != tc.role || !slices.Equal(got, tc.want) || role.CanGovern(tc.self, alpha, s.NewTarget(alpha, main, main)) != tc.other {
 			t.Fatalf("%v: %v", tc.self, got)
 		}
-		if s.ValidateAssign(seat, role, alpha, alpha).IsOk() != (role == s.RoleSide()) {
+		if s.ValidateAssign(seat, role, alpha).IsOk() != (role == s.RoleSide()) {
 			t.Fatal("reserved or occupied role")
 		}
 	}
-	if s.ValidateAssign(seat, s.RoleSide(), beta, alpha).IsOk() || s.RoleLeader().CanGovern(lead, alpha, s.NewTarget(beta, lead, lead)) {
+	if s.ValidateAssign(seat, s.RoleSide(), beta).IsOk() || s.RoleLeader().CanGovern(lead, alpha, s.NewTarget(beta, lead, lead)) {
 		t.Fatal("cross-space authority")
 	}
 	var home s.Space

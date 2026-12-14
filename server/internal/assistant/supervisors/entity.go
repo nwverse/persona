@@ -11,11 +11,12 @@ import (
 type Seat struct {
 	id    ConversationID
 	scope Scope
+	space Space
 }
 
 // NewSeat is a new seat; it refuses a part that is no value, and reports every one, in order.
-func NewSeat(id ConversationID, scope Scope) (out outcome.Of[Seat, Fail]) {
-	x := Seat{id: id, scope: scope}
+func NewSeat(id ConversationID, scope Scope, space Space) (out outcome.Of[Seat, Fail]) {
+	x := Seat{id: id, scope: scope, space: space}
 	if parts := x.wrongParts(); len(parts) > 0 {
 		return out.Err(invalidParts(parts))
 	}
@@ -23,8 +24,8 @@ func NewSeat(id ConversationID, scope Scope) (out outcome.Of[Seat, Fail]) {
 }
 
 // RestoreSeat is a stored seat, from its parts: only adapters call it, and it refuses what NewSeat refuses.
-func RestoreSeat(id ConversationID, scope Scope) (out outcome.Of[Seat, Fail]) {
-	x := Seat{id: id, scope: scope}
+func RestoreSeat(id ConversationID, scope Scope, space Space) (out outcome.Of[Seat, Fail]) {
+	x := Seat{id: id, scope: scope, space: space}
 	if parts := x.wrongParts(); len(parts) > 0 {
 		return out.Err(invalidParts(parts))
 	}
@@ -38,6 +39,7 @@ func (x Seat) wrongParts() []fail.Invalid {
 	var parts []fail.Invalid
 	parts = wrong(parts, x.id != noConversationID, "supervisors.seat.no_id", "id")
 	parts = wrong(parts, x.scope != noScope, "supervisors.seat.no_scope", "scope")
+	parts = wrong(parts, x.scope == noScope || (x.scope == ScopeSpace()) == (x.space != Space{}), "supervisors.seat.jurisdiction", "space")
 	return parts
 }
 
@@ -66,6 +68,7 @@ func (x Seat) IsSame(other Seat) bool {
 type SeatVisitor interface {
 	VisitConversationID(id ConversationID)
 	VisitScope(scope Scope)
+	VisitSpace(space Space)
 }
 
 // Accept tells v the seat's identity and parts.
@@ -73,4 +76,5 @@ func (x Seat) Accept(v SeatVisitor) {
 	x.known("supervisors.Seat.Accept")
 	v.VisitConversationID(x.id)
 	v.VisitScope(x.scope)
+	v.VisitSpace(x.space)
 }

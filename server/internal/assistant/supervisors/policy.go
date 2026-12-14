@@ -16,6 +16,17 @@ func ParseSpace(raw string) (out outcome.Of[Space, Fail]) {
 	return out.Ok(Space{space: raw})
 }
 
+// ParsePlacement refuses any machine or external binding for a space seat.
+func ParsePlacement(slug, machine string, external bool) (out outcome.Of[Space, Fail]) {
+	if slug != "" && (machine != "" || external) {
+		return out.Err(invalidParts(wrong(nil, false, "supervisors.space.bound", "space")))
+	}
+	return ParseSpace(slug)
+}
+
+// Wire is the slug stored by the adapter.
+func (s Space) Wire() string { return s.space }
+
 // Role is a participant's authority. The zero Role is unauthorized.
 type Role struct{ role uint8 }
 
@@ -42,9 +53,9 @@ func RoleOf(self, main, background ConversationID, active opt.Option[Seat]) Role
 
 // ValidateAssign requires a free, eligible conversation in the requested jurisdiction.
 // Callers pass only conflicts, excluding an idempotent renewal of this seat.
-func ValidateAssign(candidate Seat, role Role, home, requested Space) (out outcome.Of[Seat, Fail]) {
+func ValidateAssign(candidate Seat, role Role, home Space) (out outcome.Of[Seat, Fail]) {
 	candidate.known("supervisors.ValidateAssign")
-	valid := role == RoleSide() && home == requested && (candidate.scope == ScopeSpace()) == (requested != Space{})
+	valid := role == RoleSide() && home == candidate.space
 	if !valid {
 		return out.Err(invalidParts(wrong(nil, false, "supervisors.assignment.conflict", "candidate")))
 	}

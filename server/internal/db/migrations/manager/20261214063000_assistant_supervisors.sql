@@ -57,7 +57,7 @@ BEGIN
 
     WITH details AS (
         SELECT key AS id,value AS d,
-            CASE WHEN o.direction_id IS NOT NULL THEN jsonb_build_object('machine_id',o.machine_id,'session_id',o.session_id) END AS binding
+            CASE WHEN o.direction_id IS NULL THEN nullif(value->'outside','null'::jsonb) ELSE jsonb_build_object('machine_id',o.machine_id,'session_id',o.session_id) END AS binding
         FROM jsonb_each(book) LEFT JOIN assistant_outside_directions o ON o.direction_id=key
     )
     UPDATE assistant_supervisors s SET name=coalesce(d->>'name',''), name_by=coalesce(d->>'name_by',''),
@@ -75,6 +75,7 @@ END $$;
 
 CREATE OR REPLACE FUNCTION assistant_direction_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    IF pg_trigger_depth()>1 THEN RETURN NEW; END IF;
     IF TG_TABLE_NAME='settings' THEN
         IF TG_OP='UPDATE' AND NEW.key='assistant' AND NEW.value->'leaders' IS NOT DISTINCT FROM OLD.value->'leaders'
             AND NEW.value->'main' IS NOT DISTINCT FROM OLD.value->'main' THEN RETURN NEW; END IF;
@@ -92,3 +93,22 @@ CREATE TRIGGER assistant_binding_change AFTER INSERT ON assistant_outside_direct
     FOR EACH ROW EXECUTE FUNCTION assistant_direction_change();
 SELECT assistant_sync_directions((SELECT value FROM settings WHERE key='assistant'),
                                  (SELECT value FROM settings WHERE key='assistant.directions'));
+
+-- New direction writers project just the live ordered IDs into the legacy
+-- profile. Nested writes are already applying a profile command.
+CREATE OR REPLACE FUNCTION assistant_project_leaders() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE ids jsonb;
+BEGIN
+    IF (TG_OP='INSERT' AND NEW.scope='space') OR
+       (TG_OP='DELETE' AND OLD.scope='space') OR
+       (TG_OP='UPDATE' AND OLD.scope='space' AND NEW.scope='space') THEN RETURN NULL; END IF;
+    SELECT coalesce(jsonb_agg(conversation_id ORDER BY sort_order,seat_id),'[]')
+    INTO ids FROM assistant_supervisors WHERE scope='direction' AND ended_at IS NULL;
+    INSERT INTO settings(key,value) VALUES ('assistant',jsonb_build_object('leaders',ids))
+    ON CONFLICT (key) DO UPDATE SET value=jsonb_set(settings.value,'{leaders}',ids),updated_at=now()
+    WHERE settings.value->'leaders' IS DISTINCT FROM ids;
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS assistant_project_leaders ON assistant_supervisors;
+CREATE TRIGGER assistant_project_leaders AFTER INSERT OR UPDATE OR DELETE ON assistant_supervisors
+    FOR EACH ROW WHEN (pg_trigger_depth()=0) EXECUTE FUNCTION assistant_project_leaders();

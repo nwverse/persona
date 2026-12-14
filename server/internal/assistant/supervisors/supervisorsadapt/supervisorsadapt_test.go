@@ -11,6 +11,7 @@ import (
 // fixtures are stored records as the store writes them; each replays through Restore and Store unchanged. Add the
 // records a real store holds, written as json.Marshal writes them.
 var fixtures = []string{
+	`{"id":"lead-space-1","scope":"space","space_slug":"space-alpha"}`,
 	`{"id":"conversation 1","scope":"direction"}`,
 }
 
@@ -36,5 +37,18 @@ func TestRestoreRefusesWhatTheStoreCannotHold(t *testing.T) {
 	got := domaintest.Fails(t, supervisorsadapt.Restore(r))
 	if want := "invalid supervisors.seat.no_scope scope"; got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestSupervisorBindings(t *testing.T) {
+	for _, r := range []supervisorsadapt.Record{
+		{ID: "side-1", Scope: "space"},
+		{ID: "side-1", Scope: "space", Space: "space-alpha", MachineID: "node-a"},
+		{ID: "side-1", Scope: "space", Space: "space-alpha", Outside: json.RawMessage(`{}`)},
+		{ID: "side-1", Scope: "direction", Space: "space-alpha"},
+	} {
+		if supervisorsadapt.Restore(r).IsOk() {
+			t.Fatalf("accepted %+v", r)
+		}
 	}
 }

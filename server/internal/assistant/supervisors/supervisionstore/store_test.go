@@ -129,4 +129,38 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 			t.Fatal(tracks)
 		}
 	}
+
+	// Direct writes also drive the rollback profile without leaking space assignments.
+	check(st.Transaction(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE assistant_supervisors SET ended_at=now() WHERE conversation_id='lead-dir-2' AND ended_at IS NULL`)
+		return err
+	}))
+	_, err = st.Setting(ctx, "assistant", &profile)
+	check(err)
+	if !slices.Equal(profile.Leaders, []string{"lead-dir-1"}) {
+		t.Fatalf("rollback projection: %+v", profile)
+	}
+	// A stale edit cannot change authority. Fresh edits preserve unrelated overrides.
+	clean, id, err := a.SplitOverride(json.RawMessage(`{"supervisor":"side-1","keep":true}`))
+	check(err)
+	edit := rows[0]
+	edit.ConfigOverride = clean
+	edit.Title = "Updated"
+	edit.Revision--
+	if !errors.Is(d.SetSpaceSupervisor(ctx, edit.Slug, *id, &edit), db.ErrTrackRevision) {
+		t.Fatal("stale update accepted")
+	}
+	if v, _ := d.SpaceSupervisorOf(ctx, edit.Slug); v.ID != "lead-space-1" {
+		t.Fatal("stale supervisor")
+	}
+	edit.Revision++
+	check(d.SetSpaceSupervisor(ctx, edit.Slug, *id, &edit))
+	rows, err = st.Tracks(ctx)
+	check(err)
+	if rows[0].Title != "Updated" || strings.Contains(string(rows[0].ConfigOverride), "supervisor") {
+		t.Fatal(rows[0])
+	}
+	if v, _ := d.SpaceSupervisorOf(ctx, edit.Slug); v.ID != "side-1" {
+		t.Fatal("legacy edit dropped")
+	}
 }

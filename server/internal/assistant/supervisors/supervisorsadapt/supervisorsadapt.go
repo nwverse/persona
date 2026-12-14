@@ -28,7 +28,11 @@ func Restore(r Record) (out outcome.Of[supervisors.Seat, fail.Fail]) {
 	if f != nil {
 		return out.Err(f)
 	}
-	return outcome.Widen(supervisors.RestoreSeat(id, storedScope(r.Scope)))
+	space, invalid := outcome.Unpack(supervisors.ParsePlacement(r.Space, r.MachineID, len(r.Outside) > 0))
+	if invalid != nil {
+		return out.Err(invalid)
+	}
+	return outcome.Widen(supervisors.RestoreSeat(id, storedScope(r.Scope), space))
 }
 
 // Store is x as stored.
@@ -47,6 +51,7 @@ type recorder struct {
 
 func (r *recorder) VisitConversationID(id supervisors.ConversationID) { r.record.ID = id.Wire() }
 
+func (r *recorder) VisitSpace(space supervisors.Space) { r.record.Space = space.Wire() }
 func (r *recorder) VisitScope(x supervisors.Scope) {
 	x.Accept(&r.scope)
 	r.record.Scope = r.scope.word
@@ -85,4 +90,14 @@ func StoreChain(chain supervisors.Chain) []Record {
 	var h hops
 	chain.Accept(&h)
 	return h
+}
+
+// Conversation parses the session reference at the storage boundary.
+func Conversation(raw string) outcome.Of[supervisors.ConversationID, supervisors.Fail] {
+	return supervisors.ParseConversationID(raw)
+}
+
+// Jurisdiction accepts the empty slug for the main space.
+func Jurisdiction(raw string) outcome.Of[supervisors.Space, supervisors.Fail] {
+	return supervisors.ParseSpace(raw)
 }
