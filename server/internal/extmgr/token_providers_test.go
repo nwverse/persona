@@ -51,7 +51,7 @@ func serveLarkTokenProviderExtensionForTest() {
 	}
 	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{ID: "example-tokens", Version: "1.0.0",
 		Namespaces: map[string]pserve.Handler{
-			"lark_tokens": func(_ context.Context, method string, params json.RawMessage) (any, error) {
+			"lark_tokens": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 				note(method, params)
 				var p wire.LarkUserTokenParams
 				_ = json.Unmarshal(params, &p)
@@ -64,8 +64,9 @@ func serveLarkTokenProviderExtensionForTest() {
 					return nil, &rpc.Error{Code: "rate_limited", Message: "slow down", Data: json.RawMessage(`{"retry_after": 30}`)}
 				case "cli_unavailable":
 					return nil, &rpc.Error{Code: "unavailable", Message: "its own credential is not ready"}
-				case "cli_slow":
-					time.Sleep(2 * time.Second)
+				case "cli_slow": // never answers: the hub's timeout ends the call; the program's end releases this one
+					<-ctx.Done()
+					return nil, ctx.Err()
 				case "cli_boom":
 					return nil, errors.New("the provider fell over")
 				}
