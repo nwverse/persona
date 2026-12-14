@@ -9,6 +9,7 @@ struct WebBundlePage<Standard: View>: View {
     let socket: LiveConnection?
     let title: String
     @ViewBuilder let standard: (String) -> Standard
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorScheme) private var scheme
     @Environment(AppModel.self) private var app
     @State private var session: WebBundleSession?
@@ -55,30 +56,37 @@ struct WebBundlePage<Standard: View>: View {
     }
 
     private func header(_ page: WebBundleSession) -> some View {
-        HStack(spacing: Theme.Space.s) {
-            if let status = page.status {
-                WebBundleSource(status: status)
-            } else {
-                Text(verbatim: client.route.owner).font(Theme.Font.labelStrong).lineLimit(1)
-            }
-            Spacer(minLength: Theme.Space.xs)
-            if client.route.fallback != nil {
-                Button { page.standardView() } label: {
-                    Text("Standard view").lineLimit(1).minimumScaleFactor(0.75)
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.s))
+            : AnyLayout(HStackLayout(spacing: Theme.Space.s))
+        return layout {
+            Group {
+                if let status = page.status {
+                    WebBundleSource(status: status)
+                } else {
+                    Text(verbatim: client.route.owner).font(Theme.Font.labelStrong).lineLimit(1)
                 }
-                .themedButton()
-                .accessibilityIdentifier("web-bundle-standard")
             }
-            if page.phase == .running {
-                Menu {
-                    Button("Revoke access", role: .destructive) { revoking = true }
-                } label: {
-                    ThemedIcon(Theme.Icon.moreMenu)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: Theme.Space.s) {
+                if client.route.fallback != nil {
+                    Button { page.standardView() } label: {
+                        Text("Standard view").lineLimit(2).minimumScaleFactor(0.75)
+                    }
+                    .themedButton()
+                    .accessibilityIdentifier("web-bundle-standard")
                 }
-                .accessibilityLabel("Page options")
-                .alert("Revoke access to this page?", isPresented: $revoking) {
-                    Button("Revoke access", role: .destructive) { page.open(.revoke) }
-                    Button("Cancel", role: .cancel) {}
+                if page.phase == .running {
+                    Menu {
+                        Button("Revoke access", role: .destructive) { revoking = true }
+                    } label: {
+                        ThemedIcon(Theme.Icon.moreMenu).tapTargetFrame(alignment: .trailing)
+                    }
+                    .accessibilityLabel("Page options")
+                    .alert("Revoke access to this page?", isPresented: $revoking) {
+                        Button("Revoke access", role: .destructive) { page.open(.revoke) }
+                        Button("Cancel", role: .cancel) {}
+                    }
                 }
             }
         }
@@ -139,7 +147,8 @@ private struct WebBundleSource: View {
                 Text(verbatim: status.provenance == .unsigned ? status.identity.extensionId : status.publisher)
                     .font(Theme.Font.caption).foregroundStyle(.secondary)
             }
-            .lineLimit(1)
+            .lineLimit(2)
+            .minimumScaleFactor(0.8)
         }
         .accessibilityElement(children: .combine)
     }
