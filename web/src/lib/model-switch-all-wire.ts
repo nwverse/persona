@@ -5,6 +5,42 @@ import type { MachineID, SessionID } from "./ids-wire";
 import type { ModelOverrideUndoReceipt } from "./model-inheritance-wire";
 
 /**
+ * An ID: ModelSwitchModelID.
+ */
+export type ModelSwitchModelID = string & { readonly __brand: "ModelSwitchModelID" };
+/** A ModelSwitchModelID from its raw string. */
+export function modelSwitchModelID(raw: string): ModelSwitchModelID {
+  return raw as ModelSwitchModelID;
+}
+
+/**
+ * An ID: ModelSwitchTargetID.
+ */
+export type ModelSwitchTargetID = string & { readonly __brand: "ModelSwitchTargetID" };
+/** A ModelSwitchTargetID from its raw string. */
+export function modelSwitchTargetID(raw: string): ModelSwitchTargetID {
+  return raw as ModelSwitchTargetID;
+}
+
+/**
+ * An ID: ModelRoutineID.
+ */
+export type ModelRoutineID = string & { readonly __brand: "ModelRoutineID" };
+/** A ModelRoutineID from its raw string. */
+export function modelRoutineID(raw: string): ModelRoutineID {
+  return raw as ModelRoutineID;
+}
+
+/**
+ * An ID: ModelSwitchProfileID.
+ */
+export type ModelSwitchProfileID = string & { readonly __brand: "ModelSwitchProfileID" };
+/** A ModelSwitchProfileID from its raw string. */
+export function modelSwitchProfileID(raw: string): ModelSwitchProfileID {
+  return raw as ModelSwitchProfileID;
+}
+
+/**
  * Where a source runs: a launcher on one of your computers, a managed channel, or a direct API or extension
  * connection.
  */
@@ -48,7 +84,7 @@ export function parseModelSwitchSourceHealth(raw: string): ModelSwitchSourceHeal
 }
 
 export interface ModelSwitchSourceModel {
-  id: string;
+  id: ModelSwitchModelID;
   name?: string;
   /** The thinking levels the model takes, weakest first. Empty when the model takes none or they are not known. */
   efforts?: string[];
@@ -140,6 +176,10 @@ export interface ModelSwitchAllRequest {
   include_overrides?: boolean;
   /** Also switch the active model profile's Agent presets. */
   include_tiers?: boolean;
+  /** Switch only Agent presets. Leave defaults, overrides and conversation picks unchanged. */
+  tiers_only?: boolean;
+  /** Limit balanced pools to these preset names. An empty list selects all presets. */
+  balanced_tiers?: string[];
   tiers_mode?: ModelSwitchTiersMode;
   /**
    * Make every current conversation with a model of its own follow the defaults from its next turn. Off by default;
@@ -186,7 +226,7 @@ export function parseModelSwitchTargetKind(raw: string): ModelSwitchTargetKind |
 export interface ModelSwitchChange {
   kind: ModelSwitchTargetKind;
   /** The purpose id, or the preset's name. */
-  id: string;
+  id: ModelSwitchTargetID;
   name: string;
   before: ModelSwitchBinding;
   after: ModelSwitchBinding;
@@ -216,7 +256,7 @@ export function parseModelSwitchSkipCode(raw: string): ModelSwitchSkipCode | Unk
 
 export interface ModelSwitchSkipped {
   kind: ModelSwitchTargetKind;
-  id: string;
+  id: ModelSwitchTargetID;
   name: string;
   code: ModelSwitchSkipCode;
   /** Localized in the request language. */
@@ -291,7 +331,7 @@ export interface ModelConversationPick {
 }
 
 export interface ModelRoutinePick {
-  task_id: string;
+  task_id: ModelRoutineID;
   title: string;
   current: ModelSwitchBinding;
 }
@@ -310,7 +350,7 @@ export interface ModelSwitchAllResult {
   target: ModelSwitchBinding;
   /** The resolved sources of a balanced switch, in order. Absent for a single-source switch. */
   sources?: ModelSwitchBinding[];
-  active_profile_id?: string;
+  active_profile_id?: ModelSwitchProfileID;
   active_profile_name?: string;
   /** True when no model profile is active and a balanced switch creates and activates one. */
   will_create_profile?: boolean;

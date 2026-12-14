@@ -146,7 +146,7 @@ func (s *Service) cardAnswerActor(ctx context.Context, ix proto.Interaction, sel
 // dispatchedAgent says whether a party (a conversation or another agent) started the agent machine/session, so a
 // custody record names it; an agent the owner started by hand has none.
 func (s *Service) dispatchedAgent(ctx context.Context, machine, session string) bool {
-	if session == "" || s.settings(ctx).supervisorConversation(session) {
+	if session == "" || s.supervisorConversation(ctx, session) {
 		return false
 	}
 	return len(s.custodyRows(ctx, s.canonical(machine), session)) > 0
@@ -164,10 +164,7 @@ func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string
 // dispatchForCard reports the recorded dispatch and whether the Node requires an owner answer.
 func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (dispatch string, ownerOnly bool) {
 	machine, session := s.canonical(ix.MachineID), ix.SessionID
-	if s.dispatchedAgent(ctx, machine, session) {
-		return session, false
-	}
-	if session == "" || s.settings(ctx).supervisorConversation(session) {
+	if session == "" || s.supervisorConversation(ctx, session) {
 		return "", false
 	}
 	parent := s.nativeCodexParent(ctx, ix)
@@ -175,7 +172,10 @@ func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (di
 	unverifiedObserver := parent == "" && ix.Agent == "codex" && (strings.HasPrefix(ix.ID, "codex-") ||
 		ix.Kind == proto.IxPlan && ix.ToolName == "ExitPlanMode" && strings.HasPrefix(ix.ID, "ix_"))
 	if unverifiedObserver && ix.Kind == proto.IxPermission {
-		return "", false // Preserve the observer permission boundary for Nodes that omit the parent.
+		return "", true // Even a direct dispatch cannot deliver a supervisor decision without a native parent.
+	}
+	if s.dispatchedAgent(ctx, machine, session) {
+		return session, false
 	}
 	dispatch = cardpolicy.CodexDispatchAncestor(session, parent, custodyDepth, func(id string) (proto.Session, bool) {
 		return s.nodeSession(machine, id)
@@ -192,8 +192,7 @@ func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (di
 
 type nativeCodexCardKey struct{}
 
-// nativeCodexCard binds the node's native parent to the original request and records whether the pending card
-// was claimed by interaction_answer. This provenance stays outside the app and history Resolution contract.
+// nativeCodexCard binds the parent and supervisor decision to one node request, outside the public Resolution.
 type nativeCodexCard struct {
 	parent     string
 	supervised atomic.Bool
@@ -829,10 +828,11 @@ func (s *Service) escalateChainAskLocked(ctx context.Context, p *pending, self s
 // A chain card is relayed as any rung of its chain is (relayChainCard), a to-do's card signalled (signalAsk).
 func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []string, d proto.Delegate) (string, error) {
 	cfg := s.settings(ctx)
-	up := []string{cmp.Or(s.spaceLeadAbove(ctx, self), cfg.Main)}
-	if up[0] != cfg.Main && cfg.Main != "" {
-		up = append(up, cfg.Main)
+	chain := s.supervisionChainAbove(ctx, self)
+	if len(chain) < 2 {
+		return "", errDirectionUnavailable
 	}
+	up := chain[1:]
 	upMachines, now := s.askLadderMachines(ctx, up, cfg.MachineID), time.Now()
 	type climbed struct {
 		ix      proto.Interaction

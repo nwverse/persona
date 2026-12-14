@@ -190,7 +190,8 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 		d.NodeMachines = m.Node.Machines
 		d.Form = nodeConfirmForm(l, form, m, d.Name)
 	}
-	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "", extwire.UIPlatform(principalOf(ctx).Client))) {
+	caller := principalOf(ctx)
+	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "", extwire.UIPlatform(caller.Client), caller.UICapabilities)) {
 		if u.Extension == p.Record.ID && extension.FullPage(u.Placement) {
 			d.UI = append(d.UI, u)
 		}
@@ -247,7 +248,6 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 			}
 		}
 		d.SecretUsers = ps.secretUsers(ctx, p, l)
-		ps.h.volcDetail(ctx, p, &d) // its meetings switch is the assistant's choice (volc_extension.go)
 	}
 	if p.Full != nil && len(p.Full.SecretProviders()) > 0 { // a read-only provider's rules apply all the same
 		d.HandoffRules = ps.h.handoffRulesOf(ctx, p.Record.ID)
@@ -311,7 +311,6 @@ func (ps *extensions) writeConfigConflict(w http.ResponseWriter, r *http.Request
 	if p := ps.reg.Snapshot(id); p != nil && !p.ReadOnly() && p.Record.Source != extension.SourceDev {
 		var d ExtensionDetail
 		d.Config, d.Revision = ps.reg.ConfigSnapshot(p)
-		ps.h.volcDetail(r.Context(), p, &d)
 		current = &configState{Config: d.Config, Revision: d.Revision}
 	}
 	message := extension.ErrSettingsMoved.Error()
@@ -369,6 +368,7 @@ func (h *Manager) installConsent(w http.ResponseWriter, r *http.Request, preview
 func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	h.extensionUIRoutes(api)
 	h.extensionImageRoutes(api)
+	h.extensionUploadRoutes(api)
 	h.extensionLogoRoutes(api)
 	h.extensionSystemRoutes(api)
 	h.marketRoutes(api)
@@ -513,11 +513,6 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			return
 		}
 		in.Config = kept
-		var meetings *bool
-		if isVolc(h.modules(), p) { // its meetings switch sets the assistant's choice and is not saved with it (volc_extension.go)
-			// Defer the separate choice until the config save is accepted.
-			in.Config, meetings = volcConfigDraft(in.Config)
-		}
 		// Only an opted-in full editor may change entry lists (entry_lists=1) or plain object lists (object_lists=1).
 		// An immediate save can explicitly preserve both while still receiving the opted-in detail; older full-config
 		// drafts always preserve the hub's current arrays.
@@ -558,10 +553,6 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 				}
 			}
 			writeCode(w, status, code, summary, extra)
-			return
-		}
-		if err := h.setVolcMeetings(r.Context(), p, meetings); err != nil {
-			writeExtensionResponseError(w, r, http.StatusServiceUnavailable, "assistant_offline", err)
 			return
 		}
 		p = ps().reg.Snapshot(p.Record.ID)

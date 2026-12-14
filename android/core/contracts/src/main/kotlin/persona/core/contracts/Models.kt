@@ -277,7 +277,7 @@ data class MachineJob(
 /**
  * The hub's `proto.Computer`: whether the user turned operating this Mac on, and what its node found when last asked
  * (only for an enabled one). [accessibility] and [screenRecording] are granted | missing | unknown; [desktop] is
- * active | locked | away; [note] says in words what is missing.
+ * active | locked | away; [backend] is `cua` or `lcu` (null/empty from older hubs); [note] says in words what is missing.
  */
 @Serializable
 data class MachineComputer(
@@ -291,6 +291,31 @@ data class MachineComputer(
     @SerialName("screen_sharing") val screenSharing: Boolean = false,
     val ready: Boolean = false,
     val note: String? = null,
+    val backend: String? = null,
+    val chatgpt: Boolean = false,
+    @SerialName("no_auto_lock") val noAutoLock: Boolean = false,
+    @SerialName("screen_x264") val screenX264: Boolean = false,
+    val checked: String? = null,
+    val job: MachineJob? = null,
+)
+
+/** One app always allowed for the assistant on a Mac (`GET /api/v1/machines/{id}/computer/apps`). */
+@Serializable
+data class ComputerApp(
+    @SerialName("bundle_id") val bundleId: String,
+    val name: String,
+    val at: String? = null,
+)
+
+/**
+ * `GET /api/v1/machines/{id}/computer/apps` and `DELETE .../computer/apps/revoke/{bundle}`: the saved approvals,
+ * the manager that owns them, and whether the hub confirmed the expected manager (`X-Persona-Computer-Apps-Owner`)
+ * so revoking is safe against delayed handovers.
+ */
+data class ComputerAppsAnswer(
+    val apps: List<ComputerApp> = emptyList(),
+    val manager: String? = null,
+    val ownerVerified: Boolean = true,
 )
 
 /**
@@ -708,8 +733,12 @@ data class Session(
     @SerialName("assistant") val assistant: Boolean = false,
     /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
     @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
-    /** An assistant conversation put away (POST /api/v1/assistant/conversations/{id}/archive): kept, not listed. */
+    /** A conversation put away in the archive (kept, not listed in active history). */
     @SerialName("archived") val archived: Boolean = false,
+    /** When archive state last changed; absent on older hubs. */
+    @WireTime @SerialName("archive_changed_at") val archiveChangedAt: String? = null,
+    /** Who or what last archived or restored this Agent session; absent on older hubs. */
+    @SerialName("archive_source") val archiveSource: ArchiveSource? = null,
     /** Permanent manager tombstone (`DELETE /api/v1/assistant/conversations/{id}`): hidden from lists and read-only tombstones. */
     @SerialName("deleted") val deleted: Boolean = false,
     /** Guest assistant room (never rewindable; degrades edit to Edit as new, #18238). */
@@ -927,8 +956,12 @@ data class Session(
     @SerialName("service_tier") val serviceTier: String? = null,
     /** Advertised live speed choices for this running session; empty on an older hub or when speed switching is unsupported. */
     @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
+    /** Current computer after a logical chat moves. Routing and identity still use [machineId]. */
+    @SerialName("execution_machine_id") val executionMachineId: String? = null,
 ) {
     val key: SessionKey get() = SessionKey(machineId, sessionId)
+    /** True for an archived non-assistant Agent session kept outside the active list. */
+    val isArchivedAgent: Boolean get() = !assistant && archived
     /** True when the session was introduced by an agent or Persona manager rather than opened directly by the user. */
     val isAgentIntroduced: Boolean get() = agentIntroduced || isSubagent
     /** The listed ancestor's key (`folded_under_machine_id` when cross-machine, else `machine_id`); null when not folded. */
@@ -1183,6 +1216,13 @@ data class Item(
     /** The client message id of the message sent from a phone that this item came from (#968): its text, images,
      *  queued copy, or the notice it became. Older hubs never send it. */
     @SerialName("client_msg_id") val clientMsgId: String? = null,
+    /**
+     * Claude Code took this message back before answering it (Esc, or Interrupt from an app, before any reply):
+     * set by the node on every item of the message (its words and its pictures); absent on older hubs and ordinary
+     * items (defaults to false). Kept in the store, never drawn as a sent message or allowed to start a turn
+     * (docs/protocol/protocol.md "Withdrawn messages", #24231, #24370).
+     */
+    @SerialName("withdrawn") val withdrawn: Boolean = false,
     /** On a notice: the context was compacted here (Claude Code's compact_boundary); the chat draws it as a divider. */
     val compact: CompactBoundary? = null,
     /** A message Persona typed in for the model (a task's notice, a scheduled run…), not by the user; the hub marks it
@@ -1199,6 +1239,12 @@ data class Item(
     val model: String? = null,
     /** What the model requests this item stands for used (#5426). Older hubs omit it. */
     val usage: List<TokenUsage> = emptyList(),
+    /**
+     * The language the assistant text reply is written in ("zh", "ja", or "en"), read off its words by the node and
+     * forwarded by the hub (`server/internal/textlang`, `docs/protocol/protocol.md` "text_lang", #21695, #21713).
+     * Absent when the hub cannot tell, on non-assistant items, and from older hubs/nodes.
+     */
+    @SerialName("text_lang") val textLang: String? = null,
     val narration: Boolean? = null,
     @SerialName("codex_heartbeat_quiet") val codexHeartbeatQuiet: Boolean? = null,
     @SerialName("source_fingerprint") val sourceFingerprint: String? = null,
@@ -1450,6 +1496,8 @@ data class QuestionOption(
     @SerialName("description") val description: String? = null,
     /** A manager-local answer (`defer`); absent from older hubs and from choices that message the Agent. */
     @SerialName("action") val action: String? = null,
+    /** What the option would look like (a mockup, snippet or config; Claude Code AskUserQuestion `preview`). */
+    @SerialName("preview") val preview: String? = null,
 )
 
 @KeepGeneratedSerializer

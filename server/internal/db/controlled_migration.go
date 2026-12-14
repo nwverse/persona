@@ -12,7 +12,9 @@ import (
 
 // MigrationSQL is the SQL connection inside a controlled migration transaction. Callbacks use it for local SQL
 // and leave transaction boundaries and the migration ledger to the runner.
-type MigrationSQL struct{ tx pgx.Tx }
+type MigrationSQL struct {
+	tx pgx.Tx
+}
 
 func (s MigrationSQL) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	return s.tx.Exec(ctx, query, args...)
@@ -32,6 +34,7 @@ type ControlledMigration struct {
 	Track              MigrationTrack
 	ID                 string
 	FromGeneration     int64
+	CutoffVersion      int64 // Last ordinary SQL version in this catalog step's prerequisite prefix.
 	RequiredMigrations []string
 	Transform          func(context.Context, MigrationSQL) error
 	Assert             func(context.Context, MigrationSQL) error
@@ -71,7 +74,7 @@ func ApplyControlledMigration(ctx context.Context, d *DB, m ControlledMigration)
 	if err := m.Validate(); err != nil {
 		return MigrationReceipt{}, err
 	}
-	receipt := MigrationReceipt{m.Track, m.ID, m.FromGeneration + 1}
+	receipt := m.receipt()
 	// Use a fresh statement snapshot after waiting for a concurrent migration to commit.
 	err := d.pool.txFunc(WithAcquireWait(ctx, 0), pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(ctx context.Context, tx pgx.Tx) error {
 		if err := lockMigrationTx(ctx, tx); err != nil {
@@ -94,20 +97,10 @@ func ApplyControlledMigration(ctx context.Context, d *DB, m ControlledMigration)
 			}
 			return nil
 		}
-		l.normalizeRenumbered()
-		if !m.Matches(l) {
+		if !m.Matches(l.normalizedCopy()) {
 			return ErrMigrationPrerequisite
 		}
-		return applyMigration(ctx, tx, layout.relation(), upgradePrefix+m.Track.part, migrationFile{upgradePrefix + m.ID, -receipt.Generation}, func() error {
-			sql := MigrationSQL{tx}
-			if err := m.Transform(ctx, sql); err != nil {
-				return fmt.Errorf("transform: %w", err)
-			}
-			if err := m.Assert(ctx, sql); err != nil {
-				return fmt.Errorf("assert: %w", err)
-			}
-			return nil
-		})
+		return applyStepTx(ctx, tx, layout, &l, m)
 	})
 	if err != nil {
 		return MigrationReceipt{}, fmt.Errorf("controlled migration %s/%s: %w", m.Track, m.ID, err)

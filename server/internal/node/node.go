@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"io"
 	"log"
 	"os"
@@ -31,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
+	"github.com/nwverse/persona/server/internal/node/hookreceipt"
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/machdiag"
 	"github.com/nwverse/persona/server/internal/node/screenport"
@@ -99,6 +101,7 @@ type Node struct {
 	decided decisions
 	// questions: AskUserQuestion calls shared by the terminal and the phone (questioncalls.go).
 	questions questionCalls
+	receipts  hookreceipt.Queue
 	// closeoutBriefs: what the manager said to tell each starting session of the closeout's form (closeout_start.go).
 	closeoutBriefs closeoutBriefs
 	// desktopSeen: when someone was found attending a session in Claude's desktop app (claudedesktop_unread.go).
@@ -334,7 +337,7 @@ type Node struct {
 	toolViews           toolViewTracker
 	// foldGrants is the process-memory "session × original tool name" grant table
 	// for folded meta-tool cards (#23568); see fold_grants.go.
-	foldGrants foldGrantTable
+	foldGrants nodekit.FoldGrantTable
 	// profileSeedMu orders a new/empty assistant profile's hook seed across concurrent starts of one launcher.
 	profileSeedMu  sync.Mutex
 	hooks          *hookTurns  // per-session turn counters from Persona's hooks (hookturn.go)
@@ -553,6 +556,21 @@ type Node struct {
 	larkCfg      proto.AssistantLark
 	larkCfgAt    time.Time
 	larkCfgTryAt time.Time // the last attempt to refresh it, kept even when that failed
+
+	// writeLaunchKept: the write boundary a conversation's process was started with, kept for its replacement while
+	// the node has no policy to go by (keptWriteLaunchPolicy, launchWritePolicy).
+	writeLaunchKept map[string]proto.AssistantWriteBoundary
+
+	// writeSeed is the recorded boundary this Node took at start, until a fetch replaces it (write_boundary_seed.go).
+	writeSeed writeSeedState
+
+	// writeRecordSeq is writeRecordSequence's number for this Node's last committed fetch (recordWriteBoundary).
+	writeRecordSeq int64
+
+	// larkCfgFetched says what larkCfg holds came from a fetch, this connection's or one handed over to it: only then
+	// is there anything for an invalidation to make unusable.
+	larkCfgFetched bool
+
 	// Explicit invalidation and transport replacement discard old allow rules. A pull commits only at the generation it started at.
 	larkCfgGen                uint64
 	larkWriteGeneration       int64
@@ -688,6 +706,10 @@ func New(version string) (*Node, error) {
 	// process replacement's startup mcp.json write keeps the confirmed namespace
 	// policy instead of briefly rewriting the dual legacy registration.
 	n.seedHubPersonaContracts()
+	// The write boundary last recorded on this computer, until a fetch succeeds (write_boundary_seed.go): a main
+	// conversation started before the manager answers does not start without it.
+	n.seedWriteBoundaryPolicy()
+	n.loadWriteBoundaryStarts() // and the conversations it started protected (write_boundary_starts.go)
 	if n.external, err = loadExternalAdapterRegistry(); err != nil {
 		n.logger.Printf("external adapter: configuration unavailable")
 	}
@@ -1076,17 +1098,31 @@ func (n *Node) recoverAssistantTasksAfterConfig(ctx context.Context, send func(i
 func (n *Node) recoverAssistantSend(ctx context.Context, id, text string) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
+	launcher, execution, err := n.recoveryExecution(ctx, id)
+	if err != nil {
+		return err
+	}
+	_, err = n.assistantSend(ctx, id, "", launcher, text, nil, "", "", execution)
+	return err
+}
+
+// recoveryExecution is how lost-task recovery starts conversation id: the manager's decision, or without one, the
+// stored origin and, whether it is the main conversation, startsAsMain's answer (the stored mark or the boundary kept
+// for it), so a protected main conversation is not recovered without its write boundary.
+func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelExecution, error) {
 	launcher, execution, answered := n.assistantModelDecision(ctx, id)
 	if !answered || !execution.OriginKnown {
 		st, ok := n.state.get(id)
 		if !ok || !st.OriginKnown {
-			return errors.New("manager origin attestation unavailable; lost tasks kept for retry")
+			return "", modelExecution{}, errors.New("manager origin attestation unavailable; lost tasks kept for retry")
 		}
+		execution.IsMain = n.startsAsMain(id, st.IsMain, execution, answered)
 		execution.Origin, execution.OriginKnown = st.Origin, true
+	} else if !execution.IsMain {
+		n.forgetWriteLaunchKept(id) // the manager's word that it is not the main conversation
 	}
 	execution.OriginDecisionRequired = true
-	_, err := n.assistantSend(ctx, id, "", launcher, text, nil, "", "", execution)
-	return err
+	return launcher, execution, nil
 }
 
 // writeClaudeConfig writes the files the sessions Persona starts load (hooks, MCP, skills; generatedFiles).
@@ -2050,6 +2086,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if managerID != nil {
 			n.assistantManagerID.Store(managerID)
+			n.confirmWriteBoundarySeed(*managerID) // a recorded boundary of another manager is not gone by
+			n.recordHeldWriteBoundary()
 		}
 		if c.PrivateNetwork != nil && *c.PrivateNetwork {
 			stopTailcat()

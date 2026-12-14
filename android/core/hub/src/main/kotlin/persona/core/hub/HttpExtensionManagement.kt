@@ -7,6 +7,7 @@ import persona.core.contracts.api.SubscriptionSummaryLine
 import persona.core.contracts.api.HubExtension
 import persona.core.contracts.api.ExtensionCatalog
 import persona.core.contracts.api.ExtensionConfigRejected
+import persona.core.contracts.api.ExtensionSettingsMoved
 import persona.core.contracts.api.ExtensionDependent
 import persona.core.contracts.api.ExtensionHasDependents
 import persona.core.contracts.api.ExtensionFailedMember
@@ -73,6 +74,8 @@ class HttpExtensionManagement internal constructor(
     private val legacy: Boolean = false,
     private val streamConnection: OkHttpHubConnection? = null,
     private val iconBase: () -> String? = { streamConnection?.route?.value?.endpoint?.url },
+    private val webBundleCapable: Boolean = false,
+    private val discover: (suspend (String, Map<String, String>) -> Response)? = null,
 ) : ExtensionManagement {
     internal constructor(
         request: suspend (String, String, RequestBody?) -> Response,
@@ -86,9 +89,16 @@ class HttpExtensionManagement internal constructor(
     override val nativeStream = streamConnection?.let { connection ->
         extensionStreamBindings(connection) { "paired" to "primary" }
     } ?: flowOf(null)
-    constructor(connection: OkHttpHubConnection, available: Flow<Boolean>, legacy: Boolean = false) : this({ path, method, body, timeout ->
+    override val webBundles: Flow<persona.core.contracts.api.ExtensionWebBundleApi?> = if (webBundleCapable && !legacy && streamConnection != null) {
+        streamConnection.state.map { state ->
+            if (state == persona.core.contracts.api.ConnectionState.Online) HttpExtensionWebBundleApi(streamConnection) else null
+        }
+    } else flowOf(null)
+
+    constructor(connection: OkHttpHubConnection, available: Flow<Boolean>, legacy: Boolean = false, webBundleCapable: Boolean = false) : this({ path, method, body, timeout ->
         connection.request(path, method, body, buffered = !persona.core.contracts.api.ExtensionIconPath.matches(path), readTimeoutSeconds = timeout)
-    }, available, legacy = legacy, streamConnection = connection)
+    }, available, legacy = legacy, streamConnection = connection, webBundleCapable = webBundleCapable,
+        discover = { path, headers -> connection.request(path, headers = headers) })
 
     private val base = if (legacy) "api/v1/plugins" else "api/v1/extensions"
 
@@ -130,11 +140,21 @@ class HttpExtensionManagement internal constructor(
         if (failure.status == 404) emptyList() else throw failure
     }
 
-    override suspend fun setConfig(id: String, config: JsonObject) =
-        detail(call(withEntryLists(path(id, "-", "config")), "PUT", buildJsonObject { put("config", config) }))
+    override suspend fun setConfig(id: String, config: JsonObject) = setConfig(id, config, expectedRevision = null)
+
+    override suspend fun setConfig(id: String, config: JsonObject, expectedRevision: String?) =
+        detail(call(withEntryLists(path(id, "-", "config")), "PUT", configPutBody(config, expectedRevision)))
 
     override suspend fun setConfigPreservingEntries(id: String, config: JsonObject) =
-        detail(call("${withEntryLists(path(id, "-", "config"))}&preserve_entries=1", "PUT", buildJsonObject { put("config", config) }))
+        setConfigPreservingEntries(id, config, expectedRevision = null)
+
+    override suspend fun setConfigPreservingEntries(id: String, config: JsonObject, expectedRevision: String?) =
+        detail(call("${withEntryLists(path(id, "-", "config"))}&preserve_entries=1", "PUT", configPutBody(config, expectedRevision)))
+
+    private fun configPutBody(config: JsonObject, expectedRevision: String?): JsonObject = buildJsonObject {
+        put("config", config)
+        expectedRevision?.trim()?.takeIf { it.isNotEmpty() }?.let { put("expected_revision", it) }
+    }
 
     override suspend fun setSecret(id: String, name: String, value: String) =
         detail(call(withEntryLists(path(id, "-", "secrets", secret(name))), "PUT", buildJsonObject { put("value", value) }))
@@ -157,7 +177,16 @@ class HttpExtensionManagement internal constructor(
             launcher?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("launcher", it) }
             machine?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("machine", it) }
         }.build()
-        val list = (parse(call(url.encodedPath + (url.encodedQuery?.let { "?$it" } ?: ""), "GET")) as? JsonObject)?.get("ui") as? JsonArray
+        val path = url.encodedPath + (url.encodedQuery?.let { "?$it" } ?: "")
+        val headers = buildMap {
+            put("X-Persona-UI-Platform", "android")
+            if (webBundleCapable && !legacy) put("X-Persona-UI-Capabilities", "web_bundle")
+        }
+        val raw = discover?.invoke(path, headers)?.use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            response.body?.string() ?: throw HubFailure(HubError.Protocol)
+        } ?: call(path, "GET")
+        val list = (parse(raw) as? JsonObject)?.get("ui") as? JsonArray
             ?: throw HubFailure(HubError.Protocol)
         return decode { JsonCodec.decodeFromJsonElement(ListSerializer(ExtensionUiPlace.serializer()), list) }
     }
@@ -266,9 +295,11 @@ class HttpExtensionManagement internal constructor(
     }
 
     /**
-     * An extension that says the launcher's gateway is not its own answers 404 `unsupported`: the section is hidden. 404
-     * `not_found` is a machine (or extension) the hub does not know: [ExtensionUiNotFound]. 403 is a device that may only read
-     * and answer: [ExtensionUiForbidden].
+     * An extension that says the launcher's gateway is not its own answers 404 `unsupported`: the section is hidden.
+     * 404 `unsupported_client` means the view does not support this client platform: [ExtensionUiUnsupported] carries
+     * [ExtensionUiUnsupported.clientMessage] so direct pages show the hub's notice while embedded slots still hide.
+     * 404 `not_found` is a machine (or extension) the hub does not know: [ExtensionUiNotFound]. 403 is a device that
+     * may only read and answer: [ExtensionUiForbidden].
      */
     private suspend fun uiCall(extension: String, ui: String, body: JsonObject): String = try {
         // the source subscription pages (#2041) are the manager's own, drawn and pressed as an extension's page
@@ -276,6 +307,10 @@ class HttpExtensionManagement internal constructor(
             readTimeoutSeconds = UI_READ_TIMEOUT_SECONDS)
     } catch (failure: HubFailure) {
         if (failure.status == 404 && failure.code == "unsupported") throw ExtensionUiUnsupported()
+        if (failure.status == 404 && failure.code == "unsupported_client") {
+            val clientMessage = failure.message.takeUnless { it.isBlank() || it == "HTTP ${failure.status}" }.orEmpty()
+            throw ExtensionUiUnsupported(message = clientMessage.ifEmpty { "unsupported_client" }, clientMessage = clientMessage)
+        }
         if (failure.status == 404 && failure.code == "not_found") throw ExtensionUiNotFound(failure.message)
         if (failure.status == 403) throw ExtensionUiForbidden(failure.message)
         throw failure
@@ -507,6 +542,14 @@ class HttpExtensionManagement internal constructor(
     private fun rejected(failure: HubFailure): Exception? = when {
         failure.status == 400 && failure.code == "invalid_config" ->
             ExtensionConfigRejected(failure.field.orEmpty(), failure.detail?.takeIf { it.isNotBlank() } ?: failure.message)
+        failure.status == 409 && (failure.code == "settings_moved" || failure.code == "configuration_conflict") -> {
+            val current = runCatching {
+                (JsonCodec.parseToJsonElement(failure.body.orEmpty()) as? JsonObject)?.get("current") as? JsonObject
+            }.getOrNull()
+            val revision = (current?.get("revision") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val config = current?.get("config") as? JsonObject
+            ExtensionSettingsMoved(failure.message, currentRevision = revision, currentConfig = config)
+        }
         failure.status == 409 && failure.code == "has_dependents" -> {
             val list = runCatching { (JsonCodec.parseToJsonElement(failure.body.orEmpty()) as? JsonObject)?.get("dependents") as? JsonArray }.getOrNull()
             ExtensionHasDependents(list?.let { runCatching { JsonCodec.decodeFromJsonElement(ListSerializer(ExtensionDependent.serializer()), it) }.getOrNull() }.orEmpty(),
@@ -563,7 +606,8 @@ class HttpExtensionManagement internal constructor(
          * link and rows side by side (#9158); 9 gauge rings on grid and carousel tiles (#9337); 10 native graph canvases
          * (#9727); 11 native scenes (#12544); 12 interactive maps; 13 code go-to-definition; 14 reactive DataModel,
          * $expr bindings, Action.set, cell_strip, matrix_grid, diagram, formula, control_bar, and stream protocol 2;
-         * 15 visibility, graph steps and sortable tables; 16 optional header thumbnails.
+         * 15 visibility, graph steps and sortable tables; 16 optional header thumbnails; 17 chart reference lines and
+         * bands, per-series kind and axis, right_unit, and missing points.
          */
         const val UI_VERSION = ExtensionUi.SupportedVersion
         /** Exceeds the hub's 20 s uiTimeout (server/internal/extmgr/extension_ui.go) and matches iOS APIClient / ExtensionUIStreamController (30 s). */

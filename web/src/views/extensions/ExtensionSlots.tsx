@@ -8,6 +8,7 @@ import type { UIPush } from "../../lib/extension-ui";
 import { useExtensionPlaceLookup, useExtensionSlot } from "../../lib/extension-slots";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { navigate, routeAt, stripExtensionState, type Route } from "../../lib/router";
+import { isExtensionPanel, toggleExtensionPanel, usePanel } from "../../lib/panel";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
 import { t } from "../../i18n";
 import { Button, cx, IconButton, Loading } from "../../ui/atoms";
@@ -49,6 +50,10 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
   const slotManager = picked ?? undefined;
   const findPlace = useExtensionPlaceLookup(slotManager);
   const navPages = useExtensionSlot("nav_page", slotManager);
+  // the extension's side panel page (side_panel): this page offers to open it beside whatever page comes next
+  const sidePanel = useExtensionSlot("side_panel", slotManager).find((p) => p.extension === extension && p.id !== ui);
+  const panel = usePanel();
+  const panelOpen = !!sidePanel && isExtensionPanel(panel, extension, sidePanel.id);
   const place = findPlace(extension, ui);
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, () => "offline");
   const [n, setN] = useState(0);
@@ -100,11 +105,13 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
   const name = owned ? undefined : nameBesideTitle(place?.extension_name, title);
   // one heading, under which a Dashboards page adds its ownership line
   const heading = <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{title}</h1>;
-  // Custom bundles and links to a Dashboards page use the full page route.
+  // Custom bundles and full-page links to a Dashboards page use the full page route; sheets stay in-place overlays.
   const openPage = useCallback(
     (p: UIPush) => {
       if (!p.ui || p.ui === ui) return false;
-      if (pages ? p.state : !findPlace(extension, p.ui)?.web_bundle) return false;
+      const isBundle = Boolean(findPlace(extension, p.ui)?.web_bundle);
+      if (p.presentation === "sheet" && !isBundle) return false;
+      if (pages ? p.state : !isBundle) return false;
       navigate(pageRoute(extension, p.ui, p.state));
       return true;
     },
@@ -158,6 +165,14 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
         )}
         {name && <span className="hidden min-w-0 truncate text-[12px] text-ink-3 sm:inline">{name}</span>}
         <span className="flex-1" />
+        {sidePanel && (
+          <IconButton
+            icon="sidebar"
+            label={t(panelOpen ? "extensions-extensionslots.side_panel_close" : "extensions-extensionslots.side_panel_open")}
+            pressed={panelOpen}
+            onClick={() => toggleExtensionPanel(extension, sidePanel.id, slotManager)}
+          />
+        )}
         <IconButton icon="retry" label={t("extensions-extensionslots.redraw")} onClick={() => setN((x) => x + 1)} />
       </header>
       <div

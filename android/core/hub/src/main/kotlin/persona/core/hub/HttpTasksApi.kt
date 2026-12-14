@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -813,8 +814,59 @@ class HttpTasksApi internal constructor(
             put("choice", choice)
         }, slow = true)["todo"] ?: error("no todo in the answer")))
 
+    override suspend fun checkTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "check", parkAt)
+    }
+
+    override suspend fun stopTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "stop", parkAt)
+    }
+
+    private suspend fun controlTaskWatch(todoId: String, action: String, parkAt: String) {
+        try {
+            call(path("todos", todoId, "watch", action), "POST", buildJsonObject {
+                put("park_at", parkAt)
+            })
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+                throw persona.core.contracts.api.TaskWatchUnsupportedException()
+            }
+            throw failure
+        }
+    }
+
     override suspend fun acceptTask(todoId: String, askedAt: String) {
         call(path("todos", todoId, "accept"), "POST", buildJsonObject { put("asked_at", askedAt) })
+    }
+
+    override suspend fun acceptVerifications(
+        conversation: String,
+        items: List<persona.core.contracts.api.AcceptVerificationItem>,
+    ): persona.core.contracts.api.AcceptVerificationsResponse {
+        val normalized = items.map { item ->
+            persona.core.contracts.api.AcceptVerificationItem(
+                todoId = item.todoId.trim(),
+                askedAt = item.askedAt?.trim()?.takeIf(String::isNotEmpty),
+            )
+        }
+        val body = JsonCodec.encodeToJsonElement(
+            persona.core.contracts.api.AcceptVerificationsRequest.serializer(),
+            persona.core.contracts.api.AcceptVerificationsRequest(
+                conversation = conversation.trim(),
+                items = normalized,
+            ),
+        )
+        return try {
+            JsonCodec.decodeFromJsonElement(
+                persona.core.contracts.api.AcceptVerificationsResponse.serializer(),
+                call(path("todos", "accept-verifications"), "POST", body, slow = true),
+            )
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+                throw persona.core.contracts.api.AcceptVerificationsUnsupportedException()
+            }
+            throw failure
+        }
     }
 
     override suspend fun answerTask(todoId: String, askedAt: String, answer: persona.core.contracts.api.AskAnswer) {
@@ -878,19 +930,23 @@ class HttpTasksApi internal constructor(
             JsonCodec.encodeToJsonElement(ExtensionAssistantHTMLActionInput.serializer(), input))
 
     /**
-     * A card's action: the recorded answer, an HTML page's checked link, or one of the two 409s with what their body
-     * carries (the recorded answer; the card's current version and view, `ViewChangedError`).
+     * A card's action: the recorded answer, an accepted non-locking response (`{"ok": true}`), an HTML page's checked
+     * link, or one of the two card-state 409s (`already_answered`, `view_changed`) with what their body carries.
+     * Any other refusal (e.g. `409 task_started`, `503 hand_off_failed`) is thrown as [HubFailure].
      */
     private suspend fun cardCall(path: String, body: JsonElement): AssistantViewAnswer {
         val o = try { call(path, "POST", body) } catch (failure: HubFailure) {
             if (failure.status != 409) throw failure
             val error = failure.body?.let { runCatching { JsonCodec.parseToJsonElement(it) as? JsonObject }.getOrNull() }
-            return if (failure.code == "already_answered") AssistantViewAnswer.AlreadyAnswered(
-                error?.get("action")?.let { runCatching { JsonCodec.decodeFromJsonElement(ExtensionViewAction.serializer(), it) }.getOrNull() })
-            else {
+            return when (failure.code) {
+                "already_answered" -> AssistantViewAnswer.AlreadyAnswered(
+                    error?.get("action")?.let { runCatching { JsonCodec.decodeFromJsonElement(ExtensionViewAction.serializer(), it) }.getOrNull() })
                 // view_changed, or an older hub's plain conflict for the same version check.
-                val changed = error?.let { runCatching { JsonCodec.decodeFromJsonElement(ExtensionViewChangedError.serializer(), it) }.getOrNull() }
-                AssistantViewAnswer.ViewChanged(changed?.version?.takeIf { it > 0 }, changed?.view)
+                "view_changed", "conflict", null -> {
+                    val changed = error?.let { runCatching { JsonCodec.decodeFromJsonElement(ExtensionViewChangedError.serializer(), it) }.getOrNull() }
+                    AssistantViewAnswer.ViewChanged(changed?.version?.takeIf { it > 0 }, changed?.view)
+                }
+                else -> throw failure
             }
         }
         if (o["open"] != null) {
@@ -898,8 +954,11 @@ class HttpTasksApi internal constructor(
             if (open.open.isEmpty() || open.version <= 0) error("no checked link in the answer")
             return AssistantViewAnswer.Open(open.open, open.version)
         }
-        return AssistantViewAnswer.Recorded(JsonCodec.decodeFromJsonElement(ExtensionViewAction.serializer(),
-            o["action"] ?: error("no action in the answer")))
+        o["action"]?.let { action ->
+            return AssistantViewAnswer.Recorded(JsonCodec.decodeFromJsonElement(ExtensionViewAction.serializer(), action))
+        }
+        if ((o["ok"] as? JsonPrimitive)?.booleanOrNull == true) return AssistantViewAnswer.Handled
+        error("no action in the answer")
     }
 
     private fun plan(o: JsonObject): TaskPlan = JsonCodec.decodeFromJsonElement(o["plan"] ?: error("no plan in the answer"))

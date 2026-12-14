@@ -103,6 +103,9 @@ type assistantProc struct {
 	categories sessionCategoriesState
 	// guest: started as a guest conversation (no Bash, no gateEnv / PERSONA_CATEGORIES).
 	guest bool
+	// direct: started with the direct prompt profile's launch (directRole in a direct directory, assistant_start.go);
+	// fixed for the process. directSession reads it for the command gate.
+	direct bool
 	// guestLaunchDone: the one-shot pre-start launcher.env bootstrap for a local Claude guest has completed.
 	guestLaunchDone atomic.Bool
 	// origin is set before the process can make its first model tool call, including while Codex still has a proc-* id.
@@ -333,6 +336,7 @@ func (n *Node) detachReaped(p *assistantProc, id, key string, ownsRecovery func(
 			owner.keeper.mu.Unlock()
 		}
 		delete(owner.procs, id)
+		owner.writeLaunchKept = keptWriteLaunchPolicy(owner.writeLaunchKept, p) // a crash keeps it too (launchWritePolicy)
 		if ownsRecovery == nil || ownsRecovery() {
 			recovery = owner.recoveries[id]
 		}
@@ -1461,7 +1465,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if proto.IsExternalLauncher(launcher) && p != nil && p.alive() && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.needsRestartFor(want) && !instructionsStale && !categoriesStale {
 		execution = pinExternalExecution(p, launcher, execution)
 	}
-	writePolicyStale := p != nil && (p.agent == "claude" || p.agent == "codex") && !p.writeLaunchPolicy.Equal(n.assistantWriteLaunchPolicy(ctx, execution))
+	writePolicyStale := false
+	if p != nil && (p.agent == "claude" || p.agent == "codex") {
+		launchPolicy, policyKnown, policyCurrent := n.assistantWriteLaunchPolicyCurrent(ctx, execution)
+		if !policyKnown && launchPolicy.IsZero() || !policyCurrent && sandboxKeptWhileUnverified(p.writeLaunchPolicy, launchPolicy) {
+			// No policy to go by (none fetched, or invalidated), or one that cannot be verified and would drop its OS
+			// sandbox: the process keeps the boundary it was started with, never restarted without it (a replacement
+			// started for another reason gets it through launchWritePolicy).
+			launchPolicy = p.writeLaunchPolicy
+		}
+		writePolicyStale = !p.writeLaunchPolicy.Equal(launchPolicy)
+	}
 	if p != nil && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.needsRestartFor(want) && !instructionsStale && !categoriesStale && !writePolicyStale && !n.toolSearchStale(p) {
 		n.liveSwitch(ctx, p, launcher, execution) // L0: only the model or effort changed, into the running process
 	}

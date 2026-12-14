@@ -325,6 +325,7 @@ type Permissions struct {
 	// names, machine names or IP addresses). Needed by contributes.error_reports.
 	ErrorReports bool               `json:"error_reports,omitempty"`
 	Storage      *StoragePermission `json:"storage,omitempty"`
+	Secrets      *SecretsPermission `json:"secrets,omitempty"`
 	// It is handed the authorization links the user's Agents stop at (only links its contributes.auth_relay names,
 	// printed by the Agent's own command) to complete them with the account it is signed in with. Needed by
 	// contributes.auth_relay.
@@ -336,6 +337,12 @@ type Permissions struct {
 // the default port 443. This does not grant network access to the extension's own program.
 type BrowserPermission struct {
 	Sites []string `json:"sites"`
+}
+
+// SecretsPermission: read, write and delete only these exact installation-owned secret names. No wildcards,
+// user-supplied credentials or business storage access.
+type SecretsPermission struct {
+	Keys []string `json:"keys"`
 }
 
 // StoragePermission: default-deny installation-scoped business data, separate from credentials. Only declared logical
@@ -1497,9 +1504,22 @@ type UIItem struct {
 	Group *UIGroup `json:"group,omitempty"`
 	// An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime.
 	WebBundle *WebBundle `json:"web_bundle,omitempty"`
+	// Full pages and side panels only: the files a button of this page (action.upload) may take from the user.
+	Upload *UIUpload `json:"upload,omitempty"`
 }
 
-// WebBundleTier: static pages have no action bridge. Privileged pages may declare named extension actions.
+// UIUpload: the files a page takes from the user (docs "Files from the user"): the hub refuses any other type, a
+// larger file and more files at once, and hands the rest to ui.action as files.
+type UIUpload struct {
+	// File name extensions, lowercase with the dot (".epub").
+	Accept []string `json:"accept"`
+	// The most one file may be, in bytes (at most 1 GiB).
+	MaxBytes int `json:"max_bytes"`
+	// The most files one press takes (1 when not said).
+	MaxFiles int `json:"max_files,omitempty"`
+}
+
+// WebBundleTier: static pages have no data or action bridge. Privileged pages may declare named queries and actions.
 // A value this side does not know keeps its raw string and is not Valid.
 type WebBundleTier string
 
@@ -1525,10 +1545,13 @@ type WebBundle struct {
 	Tier WebBundleTier `json:"tier"`
 	// A listed .html or .htm entry relative to the page directory.
 	Entry string `json:"entry"`
-	// Every file in the page directory, in ascending path order with each path listed once.
+	// Every sealed HTML, script, stylesheet, image, font or JSON file, in ascending path order with each path listed
+	// once.
 	Files []WebBundleFile `json:"files"`
 	// Privileged only. Exact extension action names that the page may request.
 	AllowedActions []string `json:"allowed_actions,omitempty"`
+	// Privileged only. Exact read-only queries the page may run without a user gesture.
+	AllowedQueries []string `json:"allowed_queries,omitempty"`
 	// Privileged only. Optional confirmation requirements keyed by allowed action name.
 	ActionMetadata map[string]WebBundleActionMetadata `json:"action_metadata,omitempty"`
 }
@@ -1537,7 +1560,30 @@ type WebBundleActionMetadata struct {
 	// Persona asks the user for confirmation before invoking the action.
 	Confirm bool `json:"confirm,omitempty"`
 	// Persona asks for destructive confirmation before invoking the action.
-	Destructive bool `json:"destructive,omitempty"`
+	Destructive bool                  `json:"destructive,omitempty"`
+	Verify      WebBundleVerification `json:"verify,omitempty"`
+}
+
+// WebBundleVerification: the host must verify this action. Only biometric_or_confirm permits owner confirmation
+// without biometrics.
+// A value this side does not know keeps its raw string and is not Valid.
+type WebBundleVerification string
+
+const (
+	WebBundleVerificationBiometric          WebBundleVerification = "biometric"
+	WebBundleVerificationBiometricOrConfirm WebBundleVerification = "biometric_or_confirm"
+)
+
+// WebBundleVerifications are the values of WebBundleVerification, in order.
+var WebBundleVerifications = []WebBundleVerification{WebBundleVerificationBiometric, WebBundleVerificationBiometricOrConfirm}
+
+// Valid reports whether v is one of WebBundleVerifications.
+func (v WebBundleVerification) Valid() bool {
+	switch v {
+	case WebBundleVerificationBiometric, WebBundleVerificationBiometricOrConfirm:
+		return true
+	}
+	return false
 }
 
 type WebBundleFile struct {
@@ -2039,10 +2085,11 @@ const (
 	HubCapabilityAppointments                  = "appointments"
 	HubCapabilityModelCandidateEffort          = "model_candidate_effort"
 	HubCapabilityAppointmentCalls              = "appointment_calls"
+	HubCapabilityModelCacheSystem              = "model_cache_system"
 )
 
 // HubCapabilities are the values of HubCapability, in order.
-var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls"}
+var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system"}
 
 // InitializeParams: what the hub sends first. The extension is under extension; hubs before the rename (#1844) send
 // it as plugin, newer hubs send both.
@@ -2111,12 +2158,17 @@ type ViewerDeviceID string
 // String returns the ID as it is on the wire.
 func (v ViewerDeviceID) String() string { return string(v) }
 
+// One JSON value whose shape belongs to the extension's named query or action.
+type WebBundleValue = json.RawMessage
+
 // UIParams: ui.render's and ui.action's parameters: what to draw, where, for whom.
 type UIParams struct {
 	Contribution string            `json:"contribution"`
 	State        string            `json:"state"`
 	Action       string            `json:"action,omitempty"`
 	Values       map[string]string `json:"values,omitempty"`
+	// Structured Web page action input, independent of the legacy string values.
+	Params WebBundleValue `json:"params,omitempty"`
 	// ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
 	// the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
 	OwnerUIToken string `json:"owner_ui_token,omitempty"`
@@ -2133,6 +2185,53 @@ type UIParams struct {
 	Machine                   *UIMachine              `json:"machine,omitempty"`
 	Launcher                  *UILauncher             `json:"launcher,omitempty"`
 	Item                      *UIInboxItem            `json:"item,omitempty"`
+	// ui.action only, for an action with upload: the files the user picked, in the order picked.
+	Files []UIFile `json:"files,omitempty"`
+}
+
+// UIFile: A file the user uploaded for an action (docs "Files from the user"): its name as the user's file was called
+// (no directories), its size in bytes, and where it is now, inside the extension's own data directory. The hub
+// deletes it when ui.action returns: move or copy it to keep it.
+type UIFile struct {
+	Name string `json:"name"`
+	Size int    `json:"size"`
+	Path string `json:"path"`
+}
+
+// ProtectedCopy: A privileged Web bundle action's host-only clipboard result. Value is limited to 4096 UTF-8 bytes.
+// Label and toast must be public.
+type ProtectedCopy struct {
+	Value             string `json:"value"`
+	ClearAfterSeconds int    `json:"clear_after_seconds,omitempty"`
+	Label             string `json:"label,omitempty"`
+	Toast             string `json:"toast,omitempty"`
+}
+
+// UIBundleActionResult: A custom page's ui.action reply. Only toast, view.state and optional JSON data reach the
+// page.
+type UIBundleActionResult struct {
+	Toast         string         `json:"toast,omitempty"`
+	View          *View          `json:"view,omitempty"`
+	Data          WebBundleValue `json:"data,omitempty"`
+	ProtectedCopy *ProtectedCopy `json:"protected_copy,omitempty"`
+}
+
+// UIQueryParams: A read-only ui.query from an authorized custom page. May run on load or after ui.invalidate, without
+// a user gesture.
+type UIQueryParams struct {
+	Contribution   string         `json:"contribution"`
+	Query          string         `json:"query"`
+	Params         WebBundleValue `json:"params,omitempty"`
+	Placement      string         `json:"placement"`
+	Size           string         `json:"size"`
+	UIVersion      int            `json:"ui_version"`
+	Platform       string         `json:"platform,omitempty"`
+	ViewerDeviceID ViewerDeviceID `json:"viewer_device_id,omitempty"`
+	Locale         string         `json:"locale,omitempty"`
+}
+
+type UIQueryResult struct {
+	Data WebBundleValue `json:"data"`
 }
 
 // UIImageParams: ui.image's parameters (UI version 6): the hub asks the extension for a picture it drew as a ref, for
@@ -2864,6 +2963,7 @@ var ButtonRoles = []string{"normal", "destructive"}
 
 // Placement: A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI
 // version 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page.
+// side_panel is a page the Web opens in the right-hand panel beside any page; clients that do not know it ignore it.
 const (
 	PlacementPluginPage      = "plugin_page"
 	PlacementLauncherSection = "launcher_section"
@@ -2874,10 +2974,11 @@ const (
 	PlacementExtensionPage   = "extension_page"
 	PlacementWidget          = "widget"
 	PlacementCapsuleCard     = "capsule_card"
+	PlacementSidePanel       = "side_panel"
 )
 
 // Placements are the values of Placement, in order.
-var Placements = []string{"plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card"}
+var Placements = []string{"plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel"}
 
 // Size: how much room a view has: compact (a card), full (a page, a section), or for a widget the family it is drawn
 // for (WidgetFamily).
@@ -3008,6 +3109,8 @@ type View struct {
 	Sections []Section `json:"sections"`
 	// The extension's own, sent back with the next render or action; at most 16 KB.
 	State string `json:"state,omitempty"`
+	// Sensitive content: clients must not persist this view or its page state in a local cache.
+	NoCache bool `json:"no_cache,omitempty"`
 	// Draw again after this many seconds while on screen (30 at least; 0 never).
 	RefreshAfter int     `json:"refresh_after,omitempty"`
 	Search       *Search `json:"search,omitempty"`
@@ -3057,9 +3160,93 @@ type Section struct {
 	Icon      string       `json:"icon,omitempty"`
 	IconColor string       `json:"icon_color,omitempty"`
 	Link      *SectionLink `json:"link,omitempty"`
-	// How many rows sit side by side in the section on a wide screen (UI version 8), in reading order; one on a narrow
-	// screen and when absent. Other components keep the whole width.
+	// How many rows (UI version 8) or fields (UI version 18) sit side by side in reading order on wide screens. One on
+	// narrow screens or when absent. Other components keep the whole width unless they opt in with span.
 	Columns int `json:"columns,omitempty"`
+	// Let the user expand or collapse this section locally.
+	Collapsible SectionFoldFlag `json:"collapsible,omitzero"`
+	// Initially collapsed. Requires collapsible: true; otherwise sections start expanded.
+	Collapsed SectionFoldFlag `json:"collapsed,omitzero"`
+}
+
+// SectionFoldFlag: A section folding option. Native stream updates distinguish an explicit false from an absent
+// property.
+// It has three values: SectionFoldFlagDefault (absent from the JSON), SectionFoldFlagTrue and SectionFoldFlagFalse.
+type SectionFoldFlag uint8
+
+const (
+	// SectionFoldFlagDefault: absent.
+	SectionFoldFlagDefault SectionFoldFlag = iota
+	// SectionFoldFlagTrue: true.
+	SectionFoldFlagTrue
+	// SectionFoldFlagFalse: false.
+	SectionFoldFlagFalse
+)
+
+// IsZero reports SectionFoldFlagDefault, which omitzero leaves out of the JSON.
+func (v SectionFoldFlag) IsZero() bool { return v == SectionFoldFlagDefault }
+
+// Or is the boolean v says, or absent when v is the default.
+func (v SectionFoldFlag) Or(absent bool) bool {
+	switch v {
+	case SectionFoldFlagTrue:
+		return true
+	case SectionFoldFlagFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; SectionFoldFlagDefault is null (a field tagged omitzero leaves it out instead).
+func (v SectionFoldFlag) MarshalJSON() ([]byte, error) {
+	switch v {
+	case SectionFoldFlagDefault:
+		return []byte("null"), nil
+	case SectionFoldFlagTrue:
+		return []byte("true"), nil
+	case SectionFoldFlagFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("SectionFoldFlag: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as absent; anything else fails.
+func (v *SectionFoldFlag) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = SectionFoldFlagDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = SectionFoldFlagFalse
+	if b {
+		*v = SectionFoldFlagTrue
+	}
+	return nil
+}
+
+// ComponentSpan: space in a section's columns (UI version 18): auto takes one column, full starts a new row and spans
+// it.
+// A value this side does not know keeps its raw string and is not Valid.
+type ComponentSpan string
+
+const (
+	ComponentSpanAuto ComponentSpan = "auto"
+	ComponentSpanFull ComponentSpan = "full"
+)
+
+// ComponentSpans are the values of ComponentSpan, in order.
+var ComponentSpans = []ComponentSpan{ComponentSpanAuto, ComponentSpanFull}
+
+// Valid reports whether v is one of ComponentSpans.
+func (v ComponentSpan) Valid() bool {
+	switch v {
+	case ComponentSpanAuto, ComponentSpanFull:
+		return true
+	}
+	return false
 }
 
 // Component: one component of a view, told apart by type. A type an app does not know is skipped and the rest drawn.
@@ -3068,6 +3255,7 @@ type Component struct {
 	Type string `json:"type"`
 	// Whether to show this item. Defaults to true. A binding can read the local view model.
 	Visible   *BindableBoolean `json:"visible,omitempty"`
+	Span      ComponentSpan    `json:"span,omitempty"`
 	Key       string           `json:"key,omitempty"`
 	Text      string           `json:"text,omitempty"`
 	Style     string           `json:"style,omitempty"`
@@ -3089,13 +3277,15 @@ type Component struct {
 	Control *RowControl `json:"control,omitempty"`
 	// Extra actions in the row's menu and under a swipe: shortcuts only, the same must be possible on the page the row
 	// opens.
-	Actions     []RowAction `json:"actions,omitempty"`
-	Role        string      `json:"role,omitempty"`
-	URL         string      `json:"url,omitempty"`
-	Name        string      `json:"name,omitempty"`
-	Kind        string      `json:"kind,omitempty"`
-	Choices     []Choice    `json:"choices,omitempty"`
-	Placeholder string      `json:"placeholder,omitempty"`
+	Actions []RowAction `json:"actions,omitempty"`
+	Role    string      `json:"role,omitempty"`
+	URL     string      `json:"url,omitempty"`
+	Name    string      `json:"name,omitempty"`
+	Kind    string      `json:"kind,omitempty"`
+	// Mirror edits to this local View.model key without an RPC. Never on a secret field. Submission still uses name.
+	Bind        string   `json:"bind,omitempty"`
+	Choices     []Choice `json:"choices,omitempty"`
+	Placeholder string   `json:"placeholder,omitempty"`
 	// date, time, datetime: the first one allowed, written like value.
 	Earliest string `json:"earliest,omitempty"`
 	// date, time, datetime: the last one allowed.
@@ -3217,7 +3407,6 @@ type Component struct {
 	ViewBox       []float64          `json:"view_box,omitempty"`
 	DiagramNodes  []DiagramNode      `json:"-"`
 	Terms         []FormulaTerm      `json:"terms,omitempty"`
-	Bind          string             `json:"bind,omitempty"`
 	Options       []ControlBarOption `json:"options,omitempty"`
 	Min           *float64           `json:"min,omitempty"`
 	Max           *float64           `json:"max,omitempty"`
@@ -4043,8 +4232,18 @@ type ViewChangedError struct {
 	View *AssistantView `json:"view,omitempty"`
 }
 
-// Action: what a row, a button or a segmented does: ui.action with its id. An object, so later kinds of action (push
-// or pop a page) are fields added here.
+// CopyAction: copy text on the device after a user gesture (UI version 18). A sensitive copy must not be persisted.
+// Only clear the clipboard if it still contains this copy.
+type CopyAction struct {
+	Text              string `json:"text"`
+	Sensitive         bool   `json:"sensitive,omitempty"`
+	ClearAfterSeconds *int   `json:"clear_after_seconds,omitempty"`
+	Label             string `json:"label,omitempty"`
+	Toast             string `json:"toast,omitempty"`
+}
+
+// Action: A row, button or control calls ui.action with its id unless it declares another behavior such as
+// navigation, set or copy.
 type Action struct {
 	ID string `json:"id"`
 	// Ask the user first, in these words.
@@ -4065,6 +4264,13 @@ type Action struct {
 	// Local DataModel mutation map (UI version 14). Mutually exclusive with reply/open/push/pop; cannot combine with
 	// confirm or submit; never consumes persistent reply.
 	Set *SetActionTarget `json:"set,omitempty"`
+	// Ask the user for files first: the app offers the files the page's ui contribution declares in upload (manifest),
+	// uploads them to the hub, and sends this action with them; the extension gets them as files. An app that does not
+	// know it sends the action without files.
+	Upload bool `json:"upload,omitempty"`
+	// Local clipboard action only. The id identifies the action, never an RPC. Do not combine with other actions,
+	// confirm, submit or values.
+	Copy *CopyAction `json:"copy,omitempty"`
 	// Values the action carries (UI version 4; BindableString entries in UI version 14): sent with the page's and the
 	// component's values, these winning on a name they share. An older app sends none.
 	Values map[string]string `json:"values,omitempty"`
@@ -4150,10 +4356,32 @@ func (v Action) MarshalJSON() ([]byte, error) {
 	return json.Marshal(fields)
 }
 
+// PushPresentation: how to present the destination (UI version 18): a page by default, or a sheet.
+// A value this side does not know keeps its raw string and is not Valid.
+type PushPresentation string
+
+const (
+	PushPresentationPage  PushPresentation = "page"
+	PushPresentationSheet PushPresentation = "sheet"
+)
+
+// PushPresentations are the values of PushPresentation, in order.
+var PushPresentations = []PushPresentation{PushPresentationPage, PushPresentationSheet}
+
+// Valid reports whether v is one of PushPresentations.
+func (v PushPresentation) Valid() bool {
+	switch v {
+	case PushPresentationPage, PushPresentationSheet:
+		return true
+	}
+	return false
+}
+
 // Push: A page pushed on the navigation stack: ui.render of the extension's ui (this one when empty; a full page:
 // extension_page, plugin_page or nav_page) with state. title is shown until the view comes.
 type Push struct {
-	UI string `json:"ui,omitempty"`
+	UI           string           `json:"ui,omitempty"`
+	Presentation PushPresentation `json:"presentation,omitempty"`
 	// Assistant only: a page in the root View.pages. Never combined with ui or state.
 	Page  string `json:"page,omitempty"`
 	State string `json:"state,omitempty"`
@@ -4430,10 +4658,11 @@ func (v Stat) MarshalJSON() ([]byte, error) {
 // ActionResult: what ui.action answers: a view, a short message, navigation, a scoped conversation intent or nothing
 // (draw again).
 type ActionResult struct {
-	View         *View               `json:"view,omitempty"`
-	Toast        string              `json:"toast,omitempty"`
-	Conversation *ConversationIntent `json:"conversation,omitempty"`
-	OpenURL      string              `json:"open_url,omitempty"`
+	View          *View               `json:"view,omitempty"`
+	Toast         string              `json:"toast,omitempty"`
+	ProtectedCopy *ProtectedCopy      `json:"protected_copy,omitempty"`
+	Conversation  *ConversationIntent `json:"conversation,omitempty"`
+	OpenURL       string              `json:"open_url,omitempty"`
 	// Then open this page on top (after a submit: list, detail, edit).
 	Push *Push `json:"push,omitempty"`
 	// Then go back a page; the page below is drawn again.
@@ -5644,6 +5873,46 @@ type WorkspaceApplyResult struct {
 	Revision  int64               `json:"revision"`
 	Changed   []WorkspaceEntryID  `json:"changed"`
 	Summary   WorkspaceSummary    `json:"summary"`
+}
+
+type SecretsKeyParams struct {
+	Key string `json:"key"`
+}
+
+// SecretsGetResult: an absent key has neither a value nor a timestamp.
+type SecretsGetResult struct {
+	Exists    bool      `json:"exists"`
+	Value     string    `json:"value,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
+}
+
+// SecretsPutParams: store 1 to 16384 UTF-8 bytes. With if_absent, a conflict leaves the existing value and timestamp
+// unchanged.
+type SecretsPutParams struct {
+	Key      string `json:"key"`
+	Value    string `json:"value"`
+	IfAbsent bool   `json:"if_absent,omitempty"`
+}
+
+type SecretsPutResult struct {
+	Created   bool      `json:"created"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type SecretsDeleteResult struct {
+	Deleted bool `json:"deleted"`
+}
+
+type SecretsListParams struct {
+}
+
+type SecretsKeyInfo struct {
+	Key       string    `json:"key"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type SecretsListResult struct {
+	Keys []SecretsKeyInfo `json:"keys"`
 }
 
 // ConnectorCatalog: catalog.list: subscribable sources. An empty catalog is an empty sources list.
@@ -7588,6 +7857,12 @@ type ConnectorChangedEvent struct {
 	Scope        string `json:"scope"`
 }
 
+// ChannelMachineID is an ID.
+type ChannelMachineID string
+
+// String returns the ID as it is on the wire.
+func (v ChannelMachineID) String() string { return string(v) }
+
 // ChannelErrorCode: error.code a program answers besides the base ErrorCode: cannot_send, nowhere to send to yet
 // (before the owner's first message). Another failure of channel.send is tried again after 1, 2 and 4 seconds with
 // the same ref.
@@ -7687,7 +7962,7 @@ type ChannelMessage struct {
 	Tier string `json:"tier,omitempty"`
 	// Preferred online computer for a newly opened non-main conversation. If unavailable, the hub tries
 	// candidate_machines before the normal default computer.
-	MachineID string `json:"machine_id,omitempty"`
+	MachineID ChannelMachineID `json:"machine_id,omitempty"`
 	// Candidate computers for a newly opened non-main conversation. The hub prefers the eligible online computer with
 	// the most headroom, and uses the normal default computer if no candidate can be used.
 	CandidateMachines []string `json:"candidate_machines,omitempty"`
@@ -8985,6 +9260,9 @@ type ModelCandidate struct {
 // ModelCompleteParams: model.complete (models): one answer to a conversation that starts and ends with the user's
 // turn, the turns alternating.
 type ModelCompleteParams struct {
+	// With hub capability model_cache_system, request an ephemeral cache breakpoint on the full nonempty system prompt
+	// including any rendered JSON schema. Only applies to Messages providers. Defaults to false.
+	CacheSystem bool `json:"cache_system,omitempty"`
 	// The system prompt.
 	System   string         `json:"system,omitempty"`
 	Messages []ModelMessage `json:"messages"`
@@ -10933,9 +11211,10 @@ type UIStreamActionResult struct {
 // UIStreamPush: extension-owned native Push only: no assistant page or arbitrary target. State is additionally
 // bounded to 16 KiB UTF-8. Not authority to invoke an action.
 type UIStreamPush struct {
-	UI    string `json:"ui,omitempty"`
-	State string `json:"state,omitempty"`
-	Title string `json:"title,omitempty"`
+	UI           string           `json:"ui,omitempty"`
+	Presentation PushPresentation `json:"presentation,omitempty"`
+	State        string           `json:"state,omitempty"`
+	Title        string           `json:"title,omitempty"`
 }
 
 // UIStreamFileLines: native FileLines presentation response correlated to the saved event, not filesystem access or
@@ -11151,6 +11430,27 @@ type SurfaceStreamEnvelope struct {
 	// True while streaming or aborted; becomes false only on a Hub-verified surface_commit with registered: true.
 	Readonly bool                `json:"readonly"`
 	Frame    *SurfaceStreamFrame `json:"frame,omitempty"`
+}
+
+// SpeechProvider: configuration.x-speech-provider: the installation's own fixed secret name, never its value.
+// Optionally bind the host's meeting switch to one declared transcription id.
+type SpeechProvider struct {
+	Credential           string `json:"credential"`
+	MeetingTranscription string `json:"meeting_transcription,omitempty"`
+}
+
+// SpeechInfo: GET /speech/{id}/info. A nonempty setup reason means the provider cannot speak yet.
+type SpeechInfo struct {
+	Protocol int    `json:"protocol"`
+	Rate     int    `json:"rate"`
+	Setup    string `json:"setup,omitempty"`
+}
+
+// SpeechSpeakParams: POST /speech/{id}/speak. The response streams mono PCM16 little-endian audio.
+type SpeechSpeakParams struct {
+	Text  string `json:"text"`
+	Voice string `json:"voice,omitempty"`
+	Lang  string `json:"lang,omitempty"`
 }
 
 // TranscriptionErrorCode: error.code of the transcription calls besides permission_denied (data {scope:
@@ -12712,6 +13012,89 @@ type InboxScopeChannelsResult struct {
 	Channels []InboxScopeChannel `json:"channels,omitempty"`
 }
 
+// ReviewTicket: single-use authority for the source of this live read-tool invocation. Never store or forward it.
+type ReviewTicket string
+
+// String returns the ID as it is on the wire.
+func (v ReviewTicket) String() string { return string(v) }
+
+// ReviewPlanID is an ID.
+type ReviewPlanID string
+
+// String returns the ID as it is on the wire.
+func (v ReviewPlanID) String() string { return string(v) }
+
+// ReviewTodoID is an ID.
+type ReviewTodoID string
+
+// String returns the ID as it is on the wire.
+func (v ReviewTodoID) String() string { return string(v) }
+
+// ReviewSource: the host takes exactly one target and optional tracked paths from the original tool arguments, never
+// from review.run. Other tool arguments are private to the program.
+type ReviewSource struct {
+	PlanID       ReviewPlanID `json:"plan_id,omitempty"`
+	TodoID       ReviewTodoID `json:"todo_id,omitempty"`
+	ContextFiles []string     `json:"context_files,omitempty"`
+}
+
+// ReviewRunParams: requires review.run by name. One isolated, tool-free call on a host snapshot. Instructions are at
+// most 8192 UTF-8 bytes. No user messages, model choice, session, paths or quota overrides.
+type ReviewRunParams struct {
+	Ticket          ReviewTicket `json:"ticket"`
+	Instructions    string       `json:"instructions"`
+	MaxOutputTokens int          `json:"max_output_tokens"`
+}
+
+// ReviewSourceKind is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type ReviewSourceKind string
+
+const (
+	ReviewSourceKindPlan     ReviewSourceKind = "plan"
+	ReviewSourceKindDecision ReviewSourceKind = "decision"
+)
+
+// ReviewSourceKinds are the values of ReviewSourceKind, in order.
+var ReviewSourceKinds = []ReviewSourceKind{ReviewSourceKindPlan, ReviewSourceKindDecision}
+
+// Valid reports whether v is one of ReviewSourceKinds.
+func (v ReviewSourceKind) Valid() bool {
+	switch v {
+	case ReviewSourceKindPlan, ReviewSourceKindDecision:
+		return true
+	}
+	return false
+}
+
+type ReviewFileReceipt struct {
+	Path      string `json:"path"`
+	Sha256    string `json:"sha256"`
+	BytesRead int    `json:"bytes_read"`
+	Truncated bool   `json:"truncated"`
+}
+
+// ReviewSnapshot: receipt for the reviewed target and the exact bytes sent. The raw document and file contents stay
+// with the host and its configured reviewer.
+type ReviewSnapshot struct {
+	Kind        ReviewSourceKind    `json:"kind"`
+	ContentHash string              `json:"content_hash"`
+	Files       []ReviewFileReceipt `json:"files"`
+}
+
+// ReviewRunResult: advisory text for this invocation only. Usage is persisted before dispatch and resets at the
+// owner's next local midnight.
+type ReviewRunResult struct {
+	Snapshot  ReviewSnapshot `json:"snapshot"`
+	Text      string         `json:"text"`
+	Truncated bool           `json:"truncated"`
+	Provider  string         `json:"provider"`
+	Model     string         `json:"model"`
+	Used      int            `json:"used"`
+	Limit     int            `json:"limit"`
+	ResetsAt  time.Time      `json:"resets_at"`
+}
+
 // MCPToolArguments: the model's arguments for one tool call: a JSON object the tool's input_schema describes. The hub
 // forwards the bytes unread; the program decodes them against the schema it declared.
 // It stays opaque: The model's arguments, an object the tool's input_schema describes; the hub forwards them unread.
@@ -12737,6 +13120,7 @@ func (v MCPToolRequestID) String() string { return string(v) }
 type MCPToolCallParams struct {
 	Contribution MCPToolName      `json:"contribution"`
 	Args         MCPToolArguments `json:"args,omitempty"`
+	ReviewTicket ReviewTicket     `json:"review_ticket,omitempty"`
 	// The calling conversation's information categories (health, finance, relationships, emotion, legal_id); empty is
 	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
 	// confirms a write stays the hub's decision.
@@ -13992,11 +14376,12 @@ func (v requiredJSONComponent) MarshalJSON() ([]byte, error) {
 		return json.Marshal(struct {
 			plain
 			Kind   string                   `json:"kind"`
-			Shapes []requiredJSONSceneShape `json:"shapes,omitempty"`
 			Bind   string                   `json:"bind"`
+			Shapes []requiredJSONSceneShape `json:"shapes,omitempty"`
 		}{
 			plain: plain(v),
 			Kind:  v.Kind,
+			Bind:  v.Bind,
 			Shapes: func() []requiredJSONSceneShape {
 				if v.Shapes == nil {
 					return nil
@@ -14007,7 +14392,6 @@ func (v requiredJSONComponent) MarshalJSON() ([]byte, error) {
 				}
 				return out
 			}(),
-			Bind: v.Bind,
 		})
 	default:
 		return json.Marshal(plain(v))
@@ -14147,6 +14531,7 @@ var newDef = map[string]func() any{
 	"SetupGuideStep":                  func() any { return new(SetupGuideStep) },
 	"Permissions":                     func() any { return new(Permissions) },
 	"BrowserPermission":               func() any { return new(BrowserPermission) },
+	"SecretsPermission":               func() any { return new(SecretsPermission) },
 	"StoragePermission":               func() any { return new(StoragePermission) },
 	"Contributes":                     func() any { return new(Contributes) },
 	"SkillItem":                       func() any { return new(SkillItem) },
@@ -14209,6 +14594,7 @@ var newDef = map[string]func() any{
 	"MCPToolItem":                     func() any { return new(MCPToolItem) },
 	"PromptSectionItem":               func() any { return new(PromptSectionItem) },
 	"UIItem":                          func() any { return new(UIItem) },
+	"UIUpload":                        func() any { return new(UIUpload) },
 	"WebBundle":                       func() any { return new(WebBundle) },
 	"WebBundleActionMetadata":         func() any { return new(WebBundleActionMetadata) },
 	"WebBundleFile":                   func() any { return new(WebBundleFile) },
@@ -14242,6 +14628,11 @@ var newDef = map[string]func() any{
 	"ExtensionInfo":                   func() any { return new(ExtensionInfo) },
 	"InitializeResult":                func() any { return new(InitializeResult) },
 	"UIParams":                        func() any { return new(UIParams) },
+	"UIFile":                          func() any { return new(UIFile) },
+	"ProtectedCopy":                   func() any { return new(ProtectedCopy) },
+	"UIBundleActionResult":            func() any { return new(UIBundleActionResult) },
+	"UIQueryParams":                   func() any { return new(UIQueryParams) },
+	"UIQueryResult":                   func() any { return new(UIQueryResult) },
 	"UIImageParams":                   func() any { return new(UIImageParams) },
 	"UIImage":                         func() any { return new(UIImage) },
 	"UIMachine":                       func() any { return new(UIMachine) },
@@ -14337,6 +14728,7 @@ var newDef = map[string]func() any{
 	"AssistantHTMLActionInput":        func() any { return new(AssistantHTMLActionInput) },
 	"AssistantHTMLOpenResult":         func() any { return new(AssistantHTMLOpenResult) },
 	"ViewChangedError":                func() any { return new(ViewChangedError) },
+	"CopyAction":                      func() any { return new(CopyAction) },
 	"Action":                          func() any { return new(Action) },
 	"Push":                            func() any { return new(Push) },
 	"Search":                          func() any { return new(Search) },
@@ -14437,6 +14829,14 @@ var newDef = map[string]func() any{
 	"WorkspaceChange":                 func() any { return new(WorkspaceChange) },
 	"WorkspaceApplyRequest":           func() any { return new(WorkspaceApplyRequest) },
 	"WorkspaceApplyResult":            func() any { return new(WorkspaceApplyResult) },
+	"SecretsKeyParams":                func() any { return new(SecretsKeyParams) },
+	"SecretsGetResult":                func() any { return new(SecretsGetResult) },
+	"SecretsPutParams":                func() any { return new(SecretsPutParams) },
+	"SecretsPutResult":                func() any { return new(SecretsPutResult) },
+	"SecretsDeleteResult":             func() any { return new(SecretsDeleteResult) },
+	"SecretsListParams":               func() any { return new(SecretsListParams) },
+	"SecretsKeyInfo":                  func() any { return new(SecretsKeyInfo) },
+	"SecretsListResult":               func() any { return new(SecretsListResult) },
 	"ConnectorCatalog":                func() any { return new(ConnectorCatalog) },
 	"ConnectorCatalogSource":          func() any { return new(ConnectorCatalogSource) },
 	"ConnectorCatalogTool":            func() any { return new(ConnectorCatalogTool) },
@@ -14783,6 +15183,9 @@ var newDef = map[string]func() any{
 	"UIPageSnapshot":                  func() any { return new(UIPageSnapshot) },
 	"SurfaceStreamFrame":              func() any { return new(SurfaceStreamFrame) },
 	"SurfaceStreamEnvelope":           func() any { return new(SurfaceStreamEnvelope) },
+	"SpeechProvider":                  func() any { return new(SpeechProvider) },
+	"SpeechInfo":                      func() any { return new(SpeechInfo) },
+	"SpeechSpeakParams":               func() any { return new(SpeechSpeakParams) },
 	"TranscriptionStartParams":        func() any { return new(TranscriptionStartParams) },
 	"TranscriptionStartResult":        func() any { return new(TranscriptionStartResult) },
 	"TranscriptionAudioParams":        func() any { return new(TranscriptionAudioParams) },
@@ -14880,6 +15283,11 @@ var newDef = map[string]func() any{
 	"InboxScopeChannelsParams":        func() any { return new(InboxScopeChannelsParams) },
 	"InboxScopeChannel":               func() any { return new(InboxScopeChannel) },
 	"InboxScopeChannelsResult":        func() any { return new(InboxScopeChannelsResult) },
+	"ReviewSource":                    func() any { return new(ReviewSource) },
+	"ReviewRunParams":                 func() any { return new(ReviewRunParams) },
+	"ReviewFileReceipt":               func() any { return new(ReviewFileReceipt) },
+	"ReviewSnapshot":                  func() any { return new(ReviewSnapshot) },
+	"ReviewRunResult":                 func() any { return new(ReviewRunResult) },
 	"MCPToolCallParams":               func() any { return new(MCPToolCallParams) },
 	"MCPToolDoParams":                 func() any { return new(MCPToolDoParams) },
 	"MCPToolCallResult":               func() any { return new(MCPToolCallResult) },
@@ -14920,6 +15328,11 @@ type Call struct {
 // Calls are the calls and events the schemas describe, by name as on the wire.
 var Calls = map[string]Call{
 	"activity.read":                    {Name: "activity.read", From: "program", Params: "ActivityReadParams", Result: "ActivityReadResult"},
+	"ui.query":                         {Name: "ui.query", From: "hub", Params: "UIQueryParams", Result: "UIQueryResult"},
+	"secrets.get":                      {Name: "secrets.get", From: "program", Params: "SecretsKeyParams", Result: "SecretsGetResult"},
+	"secrets.put":                      {Name: "secrets.put", From: "program", Params: "SecretsPutParams", Result: "SecretsPutResult"},
+	"secrets.delete":                   {Name: "secrets.delete", From: "program", Params: "SecretsKeyParams", Result: "SecretsDeleteResult"},
+	"secrets.list":                     {Name: "secrets.list", From: "program", Params: "SecretsListParams", Result: "SecretsListResult"},
 	"connector.status":                 {Name: "connector.status", From: "hub", Params: "ConnectorParams", Result: "ConnectorStatus"},
 	"connector.manifest":               {Name: "connector.manifest", From: "hub", Params: "ConnectorParams", Result: "ConnectorManifest"},
 	"connector.catalog.list":           {Name: "connector.catalog.list", From: "hub", Params: "ConnectorParams", Result: "ConnectorCatalog"},
@@ -15062,6 +15475,7 @@ var Calls = map[string]Call{
 	"schedule.run":                     {Name: "schedule.run", From: "hub", Params: "ScheduleRunParams", Result: "ScheduleRunResult"},
 	"inbox_scope.list":                 {Name: "inbox_scope.list", From: "hub", Params: "InboxScopeListParams", Result: "InboxScopeListResult"},
 	"inbox_scope.channels":             {Name: "inbox_scope.channels", From: "hub", Params: "InboxScopeChannelsParams", Result: "InboxScopeChannelsResult"},
+	"review.run":                       {Name: "review.run", From: "program", Params: "ReviewRunParams", Result: "ReviewRunResult"},
 	"mcp_tools.call":                   {Name: "mcp_tools.call", From: "hub", Params: "MCPToolCallParams", Result: "MCPToolCallResult"},
 	"mcp_tools.describe":               {Name: "mcp_tools.describe", From: "hub", Params: "MCPToolCallParams", Result: "MCPToolDescribeResult"},
 	"mcp_tools.do":                     {Name: "mcp_tools.do", From: "hub", Params: "MCPToolDoParams", Result: "MCPToolCallResult"},
@@ -15076,3 +15490,13 @@ var Calls = map[string]Call{
 	"appointments.ring":                {Name: "appointments.ring", From: "program", Params: "AppointmentRingParams", Result: "AppointmentRingResult"},
 	"appointments.status":              {Name: "appointments.status", From: "program", Params: "AppointmentStatusParams", Result: "AppointmentCallStatus"},
 }
+
+const (
+	WebBundleFileBytesMost          = 2097152
+	WebBundleFilesMost              = 256
+	WebBundlePageBytesMost          = 2097152
+	WebBundlePayloadBytesMost       = 13631488
+	WebBundleActionBytesMost        = 16384
+	WebBundleQueryRequestBytesMost  = 65536
+	WebBundleQueryResponseBytesMost = 524288
+)

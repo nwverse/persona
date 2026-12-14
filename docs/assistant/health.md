@@ -204,7 +204,7 @@ A track is of a kind (#13472): a config whose every field picks one of the optio
 
 ## Quick capture
 
-What the user jots down in passing (the share sheet, the watch, Siri, the web; #13502) goes into a list of its own, never into a conversation: taking one in gives the main chat no turn and no tokens. The server part is in `server/internal/assistant/captures.go`, `capture_sort.go` and `capture_brief.go`; the apps' entry points come with the clients.
+What the user jots down in passing (the share sheet, the watch, Siri, the web; #13502) goes into a list of its own, never into a conversation: taking one in gives the main chat no turn and no tokens. The server part is in `server/internal/assistant/captures/`; the apps' entry points come with the clients.
 
 - **Taking one in**: `POST /api/v1/assistant/captures` with `{client_id, source, kind, text?, url?, space_hint?}` is one insert into the manager table `assistant_captures`, answered at once (202 `{id, status}`); the target is under 300 ms at p95, so nothing else runs before the answer. `source` is `share_ios`, `share_android`, `watch`, `siri`, `web`, `feishu` or `shortcut`; `kind` is `text`, `url` or `voice` (transcribed on the device); images and files come later. `client_id` is the device's own id for the capture, sent again with every retry: the same id is one capture (200 with `duplicate: true`), so an offline watch's queue delivers it once. `space_hint` names a track the user chose; it must take captures.
 - **Which tracks take captures**: a track with a directory of its own (template `space`, not archived, not the health space) whose effective config has `capture_target` (the `space` kind's default; a track may turn it off).
@@ -406,6 +406,22 @@ saves, changes or removes the link on the exercise page or in Manage exercises. 
 while keeping their own IDs, weight rules, settings and history. Linked exercises use the standard muscle groups in the
 reference and statistics. Other exercises use their personal muscle labels. The catalog and MuscleMap geometry are local.
 View version 14 and later can draw the map, while earlier clients retain the muscle text and history.
+
+With the trial on, the overview offers an optional **Offline exercise library**. A download requests one pinned
+[Free Exercise DB archive](https://github.com/yuhonas/free-exercise-db/tree/583f22e9361376e76762d4bb95129254717a6cb5)
+(99,776,481 bytes). The default Manager checks the archive hash and installs the exercise index and JPEGs under
+`health-assets/catalog/` in its own data directory. The original [Unlicense text](https://github.com/yuhonas/free-exercise-db/blob/583f22e9361376e76762d4bb95129254717a6cb5/LICENSE.md)
+is saved as `UNLICENSE` alongside each version. The trusted release and reviewed exercise matches are listed in
+`server/internal/modules/health/offline_catalog_archive.go`. To update the release, verify the archive hash, entry count,
+unpacked size, license and reviewed matches together. Deep links, page reads and training messages never start a download.
+
+A matched exercise can show two static demonstration frames and the source's English instructions below personal
+settings. View version 15 supports a local frame switch and collapsible steps. Older clients have a server action
+to show the text steps. Viewing details and photos works through the paired Hub after the Manager loses public
+internet access. The Hub relays the reserved image path only to the current default Manager for a full device,
+and every read also checks Health, Labs and the current short-lived reference. If the images are missing or damaged,
+the existing muscle information and training history remain available. A cancelled or failed update leaves the previous
+version available. Uninstalling removes the public files only. Turning off Labs keeps them for later use.
 
 `health_strength` broadcasts contain no health data and make open pages refresh. Removing the item retains its data
 and pages and permits existing cards to settle; new tool writes ask to add the item again. Workout reports fall back

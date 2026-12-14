@@ -16,6 +16,27 @@ import (
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 )
 
+func TestMigrationLedgerReceipts(t *testing.T) {
+	hub, manager := HubMigrationTrack(), ManagerMigrationTrack()
+	first := MigrationReceipt{hub, freshInstallReceiptID, 3}
+	next := MigrationReceipt{hub, "next", 4}
+	ledger := MigrationLedger{receipts: map[MigrationTrack][]MigrationReceipt{
+		hub:     {next, first},
+		manager: {{manager, "other", 2}},
+	}}
+	got := ledger.Receipts(hub)
+	if !slices.Equal(got, []MigrationReceipt{first, next}) || !got[0].IsFreshInstallReceipt() || got[1].IsFreshInstallReceipt() {
+		t.Fatalf("Hub receipts = %+v", got)
+	}
+	got[0].UnitID = "changed"
+	if !slices.Equal(ledger.receipts[hub], []MigrationReceipt{next, first}) {
+		t.Fatalf("reading or editing the copy changed the ledger: %+v", ledger.receipts[hub])
+	}
+	if len((MigrationLedger{}).Receipts(hub)) != 0 {
+		t.Fatal("empty ledger returned receipts")
+	}
+}
+
 func TestOpenUsesLedgerInSecondSearchPathSchema(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -115,7 +136,8 @@ func TestOpenBootstrapsFreshDatabaseAtHighGeneration(t *testing.T) {
 			}
 		})
 	}
-	d, err := Open(ctx, rawURL, HubSet, WithMigrationCompatibility(CurrentCompatibility(track)))
+	previous := CompatibilityPolicy{Track: track, Read: GenerationRange{1, 1}, Write: GenerationRange{1, 1}}
+	d, err := Open(ctx, rawURL, HubSet, WithMigrationCompatibility(previous))
 	if err == nil {
 		d.Close()
 	}
@@ -164,7 +186,7 @@ func TestStartupCompatibilityRefusesBeforeSchemaWrites(t *testing.T) {
 	}{
 		{"untracked", `CREATE TABLE legacy_items (id int)`, current},
 		{"too_new", `CREATE TABLE schema_migrations (version integer PRIMARY KEY, name text, part text);
-			INSERT INTO schema_migrations VALUES (-2, 'upgrade:split-example', 'upgrade:hub')`, current},
+			INSERT INTO schema_migrations VALUES (-3, 'upgrade:split-example', 'upgrade:hub')`, current},
 		{"too_old", `CREATE TABLE legacy_items (id int);
 			CREATE TABLE schema_migrations (version integer PRIMARY KEY, name text);
 			INSERT INTO schema_migrations VALUES (419, '0419_managers.sql')`, next},

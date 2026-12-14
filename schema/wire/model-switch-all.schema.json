@@ -15,6 +15,22 @@
     "rust"
   ],
   "$defs": {
+    "ModelSwitchModelID": {
+      "type": "string",
+      "x-id": "ModelSwitchModelID"
+    },
+    "ModelSwitchTargetID": {
+      "type": "string",
+      "x-id": "ModelSwitchTargetID"
+    },
+    "ModelRoutineID": {
+      "type": "string",
+      "x-id": "ModelRoutineID"
+    },
+    "ModelSwitchProfileID": {
+      "type": "string",
+      "x-id": "ModelSwitchProfileID"
+    },
     "ModelSwitchSourceGroup": {
       "type": "string",
       "x-enum": "closed",
@@ -43,7 +59,7 @@
       ],
       "properties": {
         "id": {
-          "type": "string"
+          "$ref": "#/$defs/ModelSwitchModelID"
         },
         "name": {
           "type": "string"
@@ -196,6 +212,17 @@
           "type": "boolean",
           "description": "Also switch the active model profile's Agent presets."
         },
+        "tiers_only": {
+          "type": "boolean",
+          "description": "Switch only Agent presets. Leave defaults, overrides and conversation picks unchanged."
+        },
+        "balanced_tiers": {
+          "type": "array",
+          "description": "Limit balanced pools to these preset names. An empty list selects all presets.",
+          "items": {
+            "type": "string"
+          }
+        },
         "tiers_mode": {
           "$ref": "#/$defs/ModelSwitchTiersMode"
         },
@@ -260,7 +287,7 @@
           "$ref": "#/$defs/ModelSwitchTargetKind"
         },
         "id": {
-          "type": "string",
+          "$ref": "#/$defs/ModelSwitchTargetID",
           "description": "The purpose id, or the preset's name."
         },
         "name": {
@@ -316,7 +343,7 @@
           "$ref": "#/$defs/ModelSwitchTargetKind"
         },
         "id": {
-          "type": "string"
+          "$ref": "#/$defs/ModelSwitchTargetID"
         },
         "name": {
           "type": "string"
@@ -410,7 +437,7 @@
       ],
       "properties": {
         "task_id": {
-          "type": "string"
+          "$ref": "#/$defs/ModelRoutineID"
         },
         "title": {
           "type": "string"
@@ -475,7 +502,7 @@
           }
         },
         "active_profile_id": {
-          "type": "string"
+          "$ref": "#/$defs/ModelSwitchProfileID"
         },
         "active_profile_name": {
           "type": "string"

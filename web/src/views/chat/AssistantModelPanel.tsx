@@ -56,7 +56,7 @@ export type AssistantModelNotice = (text: string, tone?: AssistantModelNoticeTon
 /** PUT …/model {launcher, model?, effort?, machine_id}: kept for the conversation. Drawn at once; put back, with the hub's
  *  words (out of the computer's scope, gone, another engine than the chat runs, can't run assistant chats…), if it says
  *  no. */
-async function keepPick(s: Session, pick: ModelPick, notify: AssistantModelNotice): Promise<boolean> {
+async function keepPick(s: Session, pick: ModelPick, notify: AssistantModelNotice, canSwitch: boolean): Promise<boolean | "handoff"> {
   const before = s.model_pick;
   // a pinned pick stays pinned when another model is picked (the hub keeps the pin; docs/assistant/model-config.md
   // "Pinning a conversation's model")
@@ -66,6 +66,7 @@ async function keepPick(s: Session, pick: ModelPick, notify: AssistantModelNotic
     return true;
   } catch (e) {
     upsertSession({ ...(getSession(s.machine_id, s.session_id) ?? s), model_pick: before });
+    if (canSwitch && e instanceof ApiError && e.body.reason === "explicit_switch_required" && e.body.delivered === "none") return "handoff";
     notify(t("chat-sessiondialogs.change_failed", { error: errorText(e) }), "error");
     return false;
   }
@@ -92,7 +93,7 @@ export async function keepPin(s: Session, pinned: boolean): Promise<boolean> {
 /** The pin row under the strip, while the conversation keeps a pick of its own on the hub. */
 export function PinRow({ pinned, busy, onChange }: { pinned: boolean; busy: boolean; onChange: (pinned: boolean) => void }) {
   return (
-    <label data-testid="panel-pin" className="flex min-w-0 cursor-pointer items-start gap-2 border-b border-line px-3.5 py-2 text-[12px] leading-[1.45] text-ink-2">
+    <label data-testid="panel-pin" className="flex min-w-0 cursor-pointer items-start gap-2 border-b border-line px-3.5 py-2 text-label leading-[1.45] text-ink-2">
       <input type="checkbox" className="mt-0.5 shrink-0" data-testid="panel-pin-toggle" checked={pinned} disabled={busy}
         onChange={(e) => onChange(e.target.checked)} />
       <span className="min-w-0">
@@ -136,7 +137,7 @@ export function PickStrip({ chat, setup, named, onBack }: PickStripProps) {
   // the main chat and the new one go back to the default; another chat's pick is undone (it then keeps what it runs)
   const back = chat.session && !(chat.followsDefault ?? chat.isMain) ? t("chat-modelpill.undo_pick") : t("chat-modelpill.follow_default");
   return (
-    <div data-pick-strip={setup.source} className="flex min-w-0 items-baseline gap-2 border-b border-line px-3.5 py-2 text-[12px] leading-[1.45] text-ink-2">
+    <div data-pick-strip={setup.source} className="flex min-w-0 items-baseline gap-2 border-b border-line px-3.5 py-2 text-label leading-[1.45] text-ink-2">
       <span className="min-w-0 flex-1 break-words">{text}</span>
       {setup.source === "pick" && onBack && (
         <button type="button" onClick={onBack} className="shrink-0 font-medium whitespace-nowrap text-accent-ink hover:underline">
@@ -602,7 +603,11 @@ function AssistantModelPanelView({
       );
       return false;
     }
-    if (s && chat.kept && canSwitch && assistantSpecSwitchNeeded(s, pick, target, targetEngine)) {
+    if (s && chat.kept) {
+      if (!canSwitch || !assistantSpecSwitchNeeded(s, pick, target, targetEngine)) {
+        const result = onKeepPick ? await onKeepPick(s, pick) : await keepPick(s, pick, notify, canSwitch);
+        if (result !== "handoff") return result;
+      }
       const switchTarget: ModelPick = !pick.launcher && target ? { ...pick, launcher: target.name } : pick;
       const launcherName =
         provider?.name ||
@@ -626,7 +631,6 @@ function AssistantModelPanelView({
       setSwitchUncertain(false);
       return false; // Confirmation, not a model pick, owns the explicit operation.
     }
-    if (s && chat.kept) return onKeepPick ? Boolean(await onKeepPick(s, pick)) : keepPick(s, pick, notify);
     keepHere(pick);
     // an older hub keeps the effort on the session (what the effort chip did)
     if (s && pick.effort && pick.effort !== s.effort) return onSetEffort ? Boolean(await onSetEffort(s, pick.effort)) : setEffort(s, pick.effort, notify);

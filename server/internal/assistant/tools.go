@@ -24,6 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -33,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -86,6 +89,16 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 		cfg = s.settings(ctx)
 	}
 	tools := prompts.WireTools(toolNames, cfg.collaborationRolesOn())
+	if coveredByTaskOn(cfg) {
+		// The default-off covered_by_task switch adds covered_by_todo_id to task_review's schema (#31238).
+		for i := range tools {
+			if tools[i].Name == "task_review" {
+				tr := prompts.TaskReviewTool(s.toolLanguage(ctx), true)
+				tools[i].Description, tools[i].InputSchema = tr.Description, tr.InputSchema
+				break
+			}
+		}
+	}
 	// The knowledge-history module's four kb_history_* tools are declared in its module.json mcp_tools and listed
 	// through its provider seam (knowledgeuihost.Tools, knowledge/knowledge_ui.go): static per build and switch, so
 	// discovery before the layer is built lists them exactly as the switch says.
@@ -154,6 +167,12 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 		return s.resourceTool(ctx, call.MachineID, call.SessionID, call.Name, args)
 	case "persona_settings":
 		return s.toolPersonaSettings(ctx, call, args) // settings_tool.go
+	case exttools.DiscoverTool:
+		if !s.extensionDiscoveryCaller(ctx, call.MachineID, call.SessionID) || s.callerRestrictions(ctx, s.canonical(call.MachineID), call.SessionID) != (callerRestrictions{}) {
+			return exttools.NotOfferedResult(call.Name)
+		}
+		reader, _ := s.ext.(exttools.TaskOfferReader)
+		return exttools.Discover(i18n.With(ctx, s.lang(ctx)), reader, args)
 	case externalSourcesReadTool, externalSourcesWriteTool:
 		return s.externalSources().RunSourceTool(ctx, call, args)
 	case watchSourceTool:
@@ -377,7 +396,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// its copies alike.
 		space, spaceKnown := s.selfSpace(ctx, self)
 		if !spaceKnown && self != "" {
-			spaceKnown = s.isMain(ctx, self) || s.isLeader(ctx, self) // the assistant's own, even before its machine lists it
+			seat, _ := s.activeSupervisor(ctx, self)
+			spaceKnown = s.isMain(ctx, self) || seat.IsDirection()
 		}
 		if s.exitPolicy(ctx, a.Title+"\n"+a.Body, self, space).Redact {
 			a.Title, a.Body = s.redactedNotice(ctx, s.lang(ctx), space)
@@ -1295,10 +1315,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			// What an engine that runs only its own launchers ran in place of what was asked (#8140).
 			Instead *proto.StartInstead `json:"instead"`
 		}
-		// The node builds the session and starts the agent before answering; a machine waking from sleep or a
-		// launcher cold start can take minutes. Like agent_send's resume branch, this wait is detached from the
-		// conversation's turn and given agentStartTimeout instead of the old 100s.
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
+		// Cold starts can outlive the calling turn. Bound each phase independently of the approval card.
+		startContext := func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
+		}
+		sctx, cancel := startContext()
 		defer cancel()
 		// Start with a local placeholder; the model names the returned session in the background.
 		title := localTabName(a.Prompt)
@@ -1370,23 +1391,20 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// returns (#30249); its own hint is read right before the start.
 		todoTitle, _ := s.taskTitle(ctx, "", a.Prompt)
 		defer s.tasks.starting.Add(self, duphints.NewTask(am.ID, a.Cwd, todoTitle, a.Prompt, nil), time.Now(), len(a.SecretEnv) > 0)()
-		// Secrets for this run (secret_handoff.go): checked, then asked on the card, for the computer and launcher it
-		// starts with; resolved and staged right before the start.
 		var hand *secretHandoff
-		approvedBy := ""
+		var approvedBy, answer string
 		if len(a.SecretEnv) > 0 {
+			cancel() // Preparation is complete. The card has its own deadline on the caller's context.
 			if hand, err = s.handoffPrepare(ctx, am.ID, am.Name, params, a.SecretEnv); err != nil {
 				return "", fmt.Errorf("%w; no agent was started", err)
 			}
 			tab, _ := params["tab_name"].(string)
-			by, answer, err := s.handoffApprove(ctx, machine, self, hand, tab, a.Cwd, a.Prompt)
-			if err != nil {
-				return "", err
+			approvedBy, answer, err = s.handoffApprove(ctx, machine, self, hand, tab, a.Cwd, a.Prompt)
+			if err != nil || approvedBy == "" {
+				return answer, err
 			}
-			if by == "" {
-				return answer, nil
-			}
-			approvedBy = by
+			sctx, cancel = startContext()
+			defer cancel()
 		}
 		if runs != "" {
 			note = " Preset " + tier + ": runs on " + runs + "." + note
@@ -1449,7 +1467,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// (#30248). They are staged right before the start, below, and zeroed on every way out.
 		var values *handoffValues
 		if hand != nil {
-			var answer string
 			if values, answer = s.handoffResolve(sctx, hand, approvedBy); values == nil {
 				return answer, nil
 			}
@@ -2243,6 +2260,9 @@ func (s *Service) machineIDs(ctx context.Context) string {
 // agentCallerSpace uses the calling conversation on its own machine. Calls without
 // a snapshot use only the node-attested launch directory, if available.
 func (s *Service) agentCallerSpace(ctx context.Context, machine, self string) string {
+	if seat, _ := s.activeSupervisor(ctx, self); seat.IsSpace() {
+		return seat.Space
+	}
 	if self != "" && machine != "" {
 		if c, ok := s.callerSpaceSession(ctx, machine, self); ok {
 			return runSpace(c) // a space's subdirectories count for the tools' access boundary
@@ -2371,6 +2391,19 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 	return s.describeAgentsPage(ctx, callerMachine, self, state, machine, query, scopeArg, 0, 0, 0, spaces...)
 }
 
+const userNeedsYou = "user_needs_you"
+
+func countedAgentRows(sessions []proto.Session, cards []proto.Interaction) map[[2]string]bool {
+	fleetcountadapt.AttachViews(sessions, func(*proto.Session) bool { return false }, cards)
+	counted := make(map[[2]string]bool)
+	for _, session := range sessions {
+		if view := session.View(); view != nil && view.Counted {
+			counted[[2]string{session.MachineID, session.SessionID}] = true
+		}
+	}
+	return counted
+}
+
 func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, state, machine, query, scopeArg string, limit, offset, maxBytes int, spaces ...string) string {
 	explicitSpace := len(spaces) > 0
 	callerSpace := ""
@@ -2381,10 +2414,11 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	}
 	scope := strings.ToLower(strings.TrimSpace(scopeArg))
 	if scope == "" {
+		seat, _ := s.spaceSupervisorOf(ctx, callerSpace)
 		switch {
 		case self == "" || s.isMain(ctx, self):
 			scope = "all"
-		case callerSpace != "" && s.isLeader(ctx, self):
+		case callerSpace != "" && seat.ID == self:
 			scope = "space"
 		case callerSpace != "":
 			scope = "default_space"
@@ -2409,12 +2443,19 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	pendingOwn := map[[2]string][]pendingCard{}
 	pendingFolded := map[[2]string][]pendingCard{}
 	folded := map[[2]string]bool{}
+	var badgeCards []proto.Interaction
 	for _, ix := range res.Interactions {
 		if orcaOwnerItemCard(ix) {
 			continue // the owner answers this in Orca; listing its id invites an answer that cannot be delivered
 		}
 		if sp := identity.SpaceAt(ix.Cwd); sp != "" && sp != callerSpace && s.trackPolicy(ctx, sp).DenyMainRead {
 			continue
+		}
+		if state == userNeedsYou {
+			badgeCards = append(badgeCards, ix)
+			if ix.Delegating || ix.MirrorOf != "" || !ix.NeedsAnswer() {
+				continue
+			}
 		}
 		what := ix.Summary
 		if ix.Kind == proto.IxQuestion && len(ix.Questions) > 0 {
@@ -2450,13 +2491,14 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 		c proto.Session
 	}
 	var rows []row
+	var legacySessions []proto.Session
 	listedSet := map[[2]string]bool{}
 	var offline, unresponsive []string
 	want, wanted := Device{}, false
 	if machine != "" {
 		want, wanted = s.machineByName(ctx, machine)
 	}
-	callerIsLead := self != "" && s.isLeader(ctx, self)
+	callerIsLead := callerSpace != "" && self != "" && !s.isMain(ctx, self) && s.canGovern(ctx, self, supervisionstore.NewTarget(callerSpace, "", ""))
 	for _, m := range s.devices(ctx) {
 		if machine != "" && (!wanted || want.ID != m.ID) {
 			continue
@@ -2480,6 +2522,10 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 				continue
 			}
 			source := [2]string{m.ID, c.SessionID}
+			if state == userNeedsYou && (c.View() == nil || c.FoldedUnder() != "") {
+				c.MachineID = m.ID
+				legacySessions = append(legacySessions, c)
+			}
 			if c.FoldedUnder() != "" && (!explicitSpace || targetSpace == callerSpace) {
 				if _, tracked := folded[source]; tracked {
 					folded[source] = true
@@ -2532,6 +2578,13 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 			// Archived ones are out of the apps' lists: only "archived" lists them, and "all" with them marked.
 			switch state {
 			case "all":
+			case userNeedsYou:
+				if c.Quiet || muted[c.SessionID] || c.FoldedUnder() != "" || c.IsSubagent {
+					continue
+				}
+				if view := c.View(); view != nil && !view.Counted {
+					continue
+				}
 			case "archived":
 				if !c.Archived {
 					continue
@@ -2591,10 +2644,20 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 				if source := [2]string{childMid, c.SessionID}; c.FoldedUnder() != "" {
 					if _, tracked := folded[source]; tracked {
 						folded[source] = true
+						if state == userNeedsYou {
+							c.MachineID = childMid
+							legacySessions = append(legacySessions, c)
+						}
 					}
 				}
 			}
 		}
+	}
+	if state == userNeedsYou {
+		counted := countedAgentRows(legacySessions, badgeCards)
+		rows = slices.DeleteFunc(rows, func(candidate row) bool {
+			return candidate.c.View() == nil && !counted[[2]string{candidate.m.ID, candidate.c.SessionID}]
+		})
 	}
 	order := map[string]int{proto.StateNeedsYou: 0, proto.StateWorking: 1, proto.StateUnread: 2, proto.StateIdle: 3}
 	sort.SliceStable(rows, func(i, j int) bool {

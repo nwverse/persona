@@ -225,6 +225,7 @@ class OkHttpHubConnection(
     private var heldSince: Long? = null
     private val pingIds = AtomicLong()
     private val timeoutClients = ConcurrentHashMap<Long, OkHttpClient>()
+    private val readWriteTimeoutClients = ConcurrentHashMap<Pair<Long?, Long>, OkHttpClient>()
     private val policy = config.reconnectPolicy
     @Volatile override var lastHello: Hello? = null
         private set
@@ -693,8 +694,10 @@ class OkHttpHubConnection(
         readTimeoutSeconds: Long? = null,
         sharingFence: HubSharingFence? = null,
         allowNotModified: Boolean = false,
+        /** Longer write timeout for large streaming uploads (e.g. Feishu files up to 100 MiB). */
+        writeTimeoutSeconds: Long? = null,
     ): Response {
-        val (call, owner) = prepareRequest(path, method, body, headers, expectedRoute, readTimeoutSeconds, sharingFence)
+        val (call, owner) = prepareRequest(path, method, body, headers, expectedRoute, readTimeoutSeconds, sharingFence, writeTimeoutSeconds)
         return checkedResponse(call.awaitResponse(buffered), owner, sharingFence, allowNotModified)
     }
 
@@ -728,6 +731,7 @@ class OkHttpHubConnection(
     private suspend fun prepareRequest(
         path: String, method: String, body: RequestBody?, headers: Map<String, String>,
         expectedRoute: HubRoute?, readTimeoutSeconds: Long?, sharingFence: HubSharingFence?,
+        writeTimeoutSeconds: Long? = null,
     ): Pair<Call, Owner> {
         sharingFence?.requireCurrent()
         val selected = awaitRoute()
@@ -738,25 +742,37 @@ class OkHttpHubConnection(
         }
         require(path.startsWith("/api/") && !path.contains('#')) { "Expected an API path" }
         val base = selected.endpoint.baseUrl()
-        val url = base.hubUrl(path).withRequestManager()
+        val isHubSharingSite = path == "/api/v1/sharing/site"
+        val url = if (isHubSharingSite) base.hubUrl(path) else base.hubUrl(path).withRequestManager()
         if (sharingFence != null) {
             sharingFence.requireCurrent()
-            val manager = headers.entries.singleOrNull { it.key.equals(ManagerHeader, true) }?.value
-            val selectors = url.queryParameterValues(ManagerQuery)
-            if (manager.isNullOrBlank() || selectors.any { it != manager } || selectors.size > 1)
-                throw persona.core.contracts.api.AgentShareFailure("manager_selector_conflict", 400)
+            if (!isHubSharingSite) {
+                val manager = headers.entries.singleOrNull { it.key.equals(ManagerHeader, true) }?.value
+                val selectors = url.queryParameterValues(ManagerQuery)
+                if (manager.isNullOrBlank() || selectors.any { it != manager } || selectors.size > 1)
+                    throw persona.core.contracts.api.AgentShareFailure("manager_selector_conflict", 400)
+            }
         }
         require(base.hubPath(url)?.startsWith("/api/") == true) { "Expected an API path" }
         val request = Request.Builder().url(url).apply {
             headers.forEach { (name, value) -> header(name, value) }
         }.header("Authorization", "Bearer ${owner.token}").method(method, compatibleRequestBody(path, body)).build()
-        return clientForReadTimeout(readTimeoutSeconds).newCall(request) to owner
+        return clientForTimeout(readTimeoutSeconds, writeTimeoutSeconds).newCall(request) to owner
     }
 
     internal fun clientForReadTimeout(readTimeoutSeconds: Long?): OkHttpClient =
         if (readTimeoutSeconds == null) http.client
         else timeoutClients.computeIfAbsent(readTimeoutSeconds) { seconds ->
             http.client.newBuilder().readTimeout(seconds, java.util.concurrent.TimeUnit.SECONDS).build()
+        }
+
+    internal fun clientForTimeout(readTimeoutSeconds: Long?, writeTimeoutSeconds: Long?): OkHttpClient =
+        if (writeTimeoutSeconds == null) clientForReadTimeout(readTimeoutSeconds)
+        else readWriteTimeoutClients.computeIfAbsent(readTimeoutSeconds to writeTimeoutSeconds) { (read, write) ->
+            http.client.newBuilder().apply {
+                read?.let { readTimeout(it, java.util.concurrent.TimeUnit.SECONDS) }
+                writeTimeout(write, java.util.concurrent.TimeUnit.SECONDS)
+            }.build()
         }
 
     private fun checkedResponse(

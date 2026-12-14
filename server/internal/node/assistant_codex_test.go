@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -432,6 +433,9 @@ type fakeHub struct {
 	pushedSessions map[string]proto.Session
 	// onApproval observes a Codex parent hint and can supply an extended resolution.
 	onApproval func(proto.Interaction, string) any
+
+	// larkErr, when set, is assistant.lark's error: a manager that cannot answer it.
+	larkErr error
 }
 
 // pushRow is a row's status in one sessions.changed push, and when it came.
@@ -473,6 +477,12 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 	hub.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		switch method {
 		case "assistant.lark":
+			fh.mu.Lock()
+			err := fh.larkErr
+			fh.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
 			return proto.AssistantLark{}, nil
 		case "state.load":
 			fh.mu.Lock()
@@ -674,7 +684,7 @@ func TestCodexStartAndTurns(t *testing.T) {
 	b, _ := json.Marshal(f.sent("thread/start")[0])
 	_ = json.Unmarshal(b, &start)
 	// No mode selected: keep the launcher's policy until the app makes an explicit choice below.
-	if start.Params.ApprovalPolicy != "" || start.Params.Sandbox != "" || !strings.HasPrefix(start.Params.DeveloperInstructions, "# 记忆") ||
+	if start.Params.ApprovalPolicy != "" || start.Params.Sandbox != "" || !strings.HasPrefix(start.Params.DeveloperInstructions, "# Memory") ||
 		strings.Contains(start.Params.DeveloperInstructions, "snapshot") { // the snapshot goes with each message, not here
 		t.Fatalf("thread/start params %+v", start.Params)
 	}
@@ -879,12 +889,9 @@ func TestUnwrapShell(t *testing.T) {
 }
 
 func TestCodexArgsAndShell(t *testing.T) {
-	args := strings.Join(codexArgs("/home/me/.persona/bin/personad", "proc-ab"), " ")
-	for _, want := range []string{`mcp_servers.persona.command="/home/me/.persona/bin/personad"`, `PERSONA_SESSION_ID="proc-ab"`,
-		"tool_timeout_sec=86400", "ignore_default_excludes=true"} {
-		if !strings.Contains(args, want) {
-			t.Errorf("args lack %s: %s", want, args)
-		}
+	args := codexTestNode(t).codexAssistantArgs("proc-ab", false)
+	if slices.Contains(args, "-c") || slices.Contains(args, "--config") {
+		t.Fatalf("unexpected process overrides: %q", args)
 	}
 	if sh := codexShell("cx_gpt"); !strings.Contains(sh, `codex "$@" app-server "${__persona_args[@]}"`) || !strings.HasSuffix(sh, "cx_gpt") {
 		t.Errorf("shell: %s", sh)
@@ -952,7 +959,7 @@ func TestCodexSharesTheAssistantMemory(t *testing.T) {
 	if got := codexMemoryPrompt(mem); !strings.Contains(got, "- [邮箱](mail.md) — 收信在 hub 上") || !strings.Contains(got, mem) {
 		t.Fatalf("memory prompt lacks the index or the directory:\n%s", got)
 	}
-	if got := codexMemoryPrompt(t.TempDir()); !strings.Contains(got, "还没有记忆") {
+	if got := codexMemoryPrompt(t.TempDir()); !strings.Contains(got, "no memories yet") {
 		t.Fatalf("empty memory: %s", got)
 	}
 	if p := codexSandboxPolicy("default", mem); p["writableRoots"].([]string)[0] != mem {
@@ -992,36 +999,27 @@ func TestCodexSharesTheAssistantMemory(t *testing.T) {
 	if change(4, "fc4", filepath.Join(mem, "y.md")); len(fh.interactions()) != 3 {
 		t.Fatalf("plan mode writes nothing unasked: asked %d", len(fh.interactions()))
 	}
-	if !strings.Contains(strings.Join(codexArgs("/bin/personad", "k"), " "), "features.memories=false") {
-		t.Fatal("Codex's own memories not turned off")
+}
+
+func checkAssistantCodexFeatures(t *testing.T, args []string, want map[string]string) {
+	t.Helper()
+	got := make(map[string]string)
+	for index, arg := range args {
+		if strings.HasPrefix(arg, "features.") {
+			t.Errorf("legacy feature override: %q", arg)
+		}
+		if arg == "--enable" || arg == "--disable" {
+			got[args[index+1]] = arg
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("feature flags = %v, want %v", got, want)
 	}
 }
 
 func TestCodexAssistantInheritsAppsPolicy(t *testing.T) {
 	n := codexTestNode(t)
-	for _, tc := range []struct {
-		name    string
-		persona bool
-		window  int
-	}{
-		{name: "legacy MCP"},
-		{name: "Persona MCP with compaction limit", persona: true, window: 400000},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			n.hubPersonaContracts.Store(tc.persona)
-			args, _ := n.codexAssistantArgs("proc-test", n.dir, "", tc.window)
-			for _, arg := range args {
-				if strings.HasPrefix(arg, "features.apps=") {
-					t.Errorf("Assistant overrides Codex Apps with %q", arg)
-				}
-			}
-			for _, want := range []string{`mcp_servers.persona.args=["mcp"]`, "features.memories=false"} {
-				if !slices.Contains(args, want) {
-					t.Errorf("Assistant args lack %q: %q", want, args)
-				}
-			}
-		})
-	}
+	checkAssistantCodexFeatures(t, n.codexAssistantArgs("proc-test", false), map[string]string{"memories": "--disable", "mcp_tool_list_changed": "--enable"})
 }
 
 func TestReadsOnlyMemory(t *testing.T) {

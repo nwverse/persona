@@ -28,8 +28,19 @@ func (d *historyDriver) gate(ctx context.Context) error {
 	if !cfg.On() {
 		return halt(false, "disabled")
 	}
-	if _, ok := cfg.Source(d.source); !ok {
+	src, ok := cfg.Source(d.source)
+	if !ok {
 		return halt(false, "not_listed")
+	}
+	// Refresh only the thresholds. Keep the active profile, rest, watch window and samples.
+	if pc := d.remotePacer; pc != nil {
+		defaults := historyProfile(pc.pace.Profile)
+		pc.pace.SlowFloor = historyThreshold(src.SlowFloorMS, defaults.SlowFloor)
+		pc.pace.VerySlow = historyThreshold(src.VerySlowMS, defaults.VerySlow)
+	}
+	if pc := d.localPacer; pc != nil {
+		local := localPaceFor(src)
+		pc.pace.SlowFloor, pc.pace.VerySlow = local.SlowFloor, local.VerySlow
 	}
 	e, err := d.eng(ctx)
 	if err != nil {
@@ -354,7 +365,7 @@ func (d *historyDriver) call(ctx context.Context, pc *historyPacer, method, fili
 		pc.nextCall = time.Time{}
 		out.pacer = pc
 	}
-	v := pc.observe(method, took, d.now())
+	v := pc.observe(method, result, took, d.now())
 	out.rest = v.rest
 	if v.stop.Code != "" {
 		out.stop = HaltWhy(true, v.stop)
@@ -362,8 +373,18 @@ func (d *historyDriver) call(ctx context.Context, pc *historyPacer, method, fili
 	d.setStatus(d.source, func(st *SourceStatus) {
 		st.LastCall = &line
 		st.Calls++
-		if v.note.Code != "" {
-			st.LastSlow = &Event{At: d.now().UTC(), historyReason: v.note}
+		slow := v.note
+		if v.stop.Code != "" {
+			slow = v.stop // The second very slow request stops the import without another backoff.
+		}
+		if slow.Code != "" {
+			st.LastSlow = &Event{At: d.now().UTC(), historyReason: slow}
+			// Use the pacer charged by observe, including a local read redirected to remote.
+			if pc == d.localPacer {
+				st.LocalLastSlow = st.LastSlow
+			} else {
+				st.RemoteLastSlow = st.LastSlow
+			}
 		}
 		d.savePaceStates(st)
 	})

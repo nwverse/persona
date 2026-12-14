@@ -45,7 +45,6 @@ import (
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 	"github.com/nwverse/persona/server/internal/update"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Host is the bus connection to the hub (the manager's).
@@ -101,9 +100,7 @@ type Options struct {
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
 	WorkspaceTurns func() WorkspaceTurns
-	// The owner's isolated reviewers and one-shot selection on this manager.
-	WebBundleReviewOptions func(context.Context) []extwire.WebBundleReviewOption
-	WebBundleReviewer      func(context.Context, *extwire.WebBundleReviewerSelection) (wireids.MachineID, func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult, error)
+	ScopedReview   scopedReviewer
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
@@ -267,6 +264,7 @@ type Manager struct {
 	legacyCalls      legacyCalls
 	lastLeaseRenewAt atomic.Int64 // unix nanos of last extensionLeaseLoop round (#18578)
 	uiPages          pageSessions
+	uploads          uploads // files on their way to an extension's page (extension_uploads.go)
 	uiDelivery       pageDelivery
 	agents           *agents.Service
 	// orcaBots are the Orca bots found on the computers (orcabots.go, #16891), each an Agents → Bots source.
@@ -291,6 +289,9 @@ type Manager struct {
 	// the lease round's clock (nil: time.Now; tests move it). extension_nodes.go.
 	leaseGrants       leaseGrants
 	extensionLeaseNow func() time.Time
+
+	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
+	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
 
 	// kbPostsMu drains admitted connector posts before disabling ingestion and deleting saved content.
 	kbPostsMu sync.RWMutex
@@ -707,7 +708,6 @@ func (h *Manager) SyncModules(modules moduleswitch.Set) {
 	defer h.moduleUpdates.Unlock()
 	h.moduleSwitch.Store(&modules)
 	if h.startedNow() {
-		h.syncCacheMonitor()
 		if h.syncGitHubConnector() && h.opts.MCPToolsChanged != nil {
 			h.opts.MCPToolsChanged()
 		}

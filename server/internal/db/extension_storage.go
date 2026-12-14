@@ -46,6 +46,10 @@ func checkStorageBudget(ctx context.Context, tx pgx.Tx) error {
 }
 
 func (database *DB) BootstrapBuiltin(ctx context.Context, row extension.Record, marker string, build func(pgx.Tx) (bool, json.RawMessage, error), retire func(context.Context, pgx.Tx) error) error {
+	return database.bootstrapBuiltin(ctx, row, marker, build, retire, nil)
+}
+
+func (database *DB) bootstrapBuiltin(ctx context.Context, row extension.Record, marker string, build func(pgx.Tx) (bool, json.RawMessage, error), retire func(context.Context, pgx.Tx) error, adopt func(pgx.Tx) error) error {
 	lease := database.WriterLease()
 	if lease == nil || database.sets == HubSet {
 		return ErrWriterLeaseLost
@@ -75,6 +79,11 @@ func (database *DB) BootstrapBuiltin(ctx context.Context, row extension.Record, 
 		if err == nil {
 			if owner.ID != row.ID || !owner.TrustedBuiltin() {
 				return nameTaken
+			}
+			if first.RowsAffected() != 0 && owner.Source == extension.SourceBuiltin && adopt != nil {
+				if err := adopt(tx); err != nil {
+					return err
+				}
 			}
 			return finish(tx)
 		}
@@ -170,8 +179,14 @@ func storageOwner(ctx context.Context, tx pgx.Tx, scope extension.StorageScope) 
 		return extension.ErrStorageScope
 	}
 	var permission extension.Permissions
-	if json.Unmarshal(granted, &permission) != nil || permission.Storage == nil || scope.Granted == nil {
+	if json.Unmarshal(granted, &permission) != nil || scope.Granted == nil && scope.Secrets == nil {
 		return extension.ErrStorageDenied
+	}
+	if scope.Secrets != nil && (permission.Secrets == nil || !slices.Equal(permission.Secrets.Keys, scope.Secrets.Keys)) {
+		return extension.ErrStorageScope
+	}
+	if scope.Granted == nil {
+		return nil
 	}
 	want, _ := json.Marshal(scope.Granted)
 	have, _ := json.Marshal(permission.Storage)
@@ -185,7 +200,7 @@ func storageOwner(ctx context.Context, tx pgx.Tx, scope extension.StorageScope) 
 // New installations create empty private spaces; retained same-ID spaces are not
 // discovered or rebound by this method. It never falls back to in-memory state.
 func (d *DB) ExtensionStorage(ctx context.Context, scope extension.StorageScope, initial json.RawMessage, update StorageUpdate) (any, error) {
-	if scope.Plugin == "" || scope.PublicID == "" || scope.Run == "" || scope.InstalledAt.IsZero() || scope.Granted == nil || !json.Valid(initial) {
+	if scope.Plugin == "" || scope.PublicID == "" || scope.Run == "" || scope.InstalledAt.IsZero() || scope.Granted == nil && !scope.Start || !json.Valid(initial) {
 		return nil, extension.ErrStorageDenied
 	}
 	tx, err := d.pool.Begin(ctx)
@@ -337,10 +352,13 @@ func (d *DB) RestoreExtensionStorage(ctx context.Context, scope extension.Storag
 		return extension.ErrStorageScope
 	}
 	var occupied, pristine bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1), NOT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1 AND state <> $2::jsonb)`, scope.Plugin, []byte(initial)).Scan(&occupied, &pristine); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1),
+		NOT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1 AND state <> $2::jsonb)
+		AND NOT EXISTS(SELECT 1 FROM extension_secrets WHERE plugin=$1)
+		AND NOT EXISTS(SELECT 1 FROM extension_retained_secrets WHERE space_id=$3 AND plugin<>$1)`, scope.Plugin, []byte(initial), source).Scan(&occupied, &pristine); err != nil {
 		return err
 	}
-	if occupied && !pristine {
+	if !pristine {
 		return extension.ErrStorageScope
 	}
 	if occupied {
@@ -357,6 +375,11 @@ func (d *DB) RestoreExtensionStorage(ctx context.Context, scope extension.Storag
 	}
 	_, err = tx.Exec(ctx, `UPDATE extension_storage_spaces SET plugin=$1,installed_at=$2,retained=false,retired_at=NULL,runtime=$3,state=$4,restore_request=$5,restore_fingerprint=$6,revision=revision+1 WHERE id=$7`, scope.Plugin, scope.InstalledAt, "", []byte(next), requestID, fingerprint, source)
 	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `WITH restored AS (
+		DELETE FROM extension_retained_secrets WHERE space_id=$1 RETURNING plugin,key_name,space_id,sealed,updated_at
+	) INSERT INTO extension_secrets(plugin,key_name,space_id,sealed,updated_at) SELECT * FROM restored`, source); err != nil {
 		return err
 	}
 	if err = checkStorageBudget(ctx, tx); err != nil {
@@ -488,6 +511,10 @@ func (d *DB) uninstallExtension(ctx context.Context, row extension.Record, keepD
 			return err
 		}
 		if _, err = tx.Exec(ctx, `UPDATE extension_storage_spaces SET plugin=NULL,installed_at=NULL,retained=true,retired_at=now(),runtime='',extension_key=$3,retained_provider=$4,retained_version=$5 WHERE plugin=$1 AND installed_at=$2`, row.StorageKey(), row.InstalledAt, row.ID, provider, row.Version); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO extension_retained_secrets(plugin,key_name,space_id,sealed,updated_at)
+			SELECT plugin,key_name,space_id,sealed,updated_at FROM extension_secrets WHERE plugin=$1`, row.StorageKey()); err != nil {
 			return err
 		}
 	} else {

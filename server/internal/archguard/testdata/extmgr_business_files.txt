@@ -1,5 +1,4 @@
 # Legacy business-prefixed production files in the extmgr root. Remove retired files.
-cache_monitor_ui.go
 github_auth.go
 github_checks.go
 github_checks_extension.go
@@ -24,4 +23,3 @@ larksync_host.go
 mail_connector.go
 voice_extension.go
 voice_standin.go
-volc_extension.go

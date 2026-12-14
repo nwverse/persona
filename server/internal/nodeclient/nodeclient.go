@@ -116,6 +116,9 @@ type Request struct {
 	// Attempt is the hook process's own id, the same on each reconnect; Resume marks those reconnects.
 	Attempt string `json:"attempt,omitempty"`
 	Resume  bool   `json:"resume,omitempty"`
+	// WriteBoundary: a PreToolUse hook of a conversation started with the main conversation's write boundary
+	// (PERSONA_MAIN_WRITE_BOUNDARY): a node that cannot check one of its writes refuses it. Older nodes ignore it.
+	WriteBoundary bool `json:"write_boundary,omitempty"`
 	// CreatedAt identifies the resumable hook occurrence across node reconnects.
 	// Older nodes ignore it and retain their legacy reconstruction behavior.
 	CreatedAt *time.Time `json:"created_at,omitempty"`
@@ -123,7 +126,8 @@ type Request struct {
 	AgentPID   int    `json:"agent_pid,omitempty"`
 	AgentStart string `json:"agent_start,omitempty"`
 	// ReportOnly: the hook is one of the global report-only entries (node/globalhooks.go), which never ask the phone.
-	ReportOnly bool `json:"report_only,omitempty"`
+	ReportOnly    bool `json:"report_only,omitempty"`
+	ResultContext bool `json:"result_context,omitempty"`
 	// AwayOK: the client takes {"away":true} (a resident node in standby) for no node. An older `personad mcp` does
 	// not, so standby gives one without it the answer of a node that cannot reach its manager.
 	AwayOK bool `json:"away_ok,omitempty"`

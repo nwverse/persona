@@ -52,6 +52,8 @@ type Host interface {
 	Settings() settingsStore
 	IntakeStore() healthIntakeStore
 	StrengthAtlasEnabled(context.Context) bool
+	CatalogDirectory() string
+	RunCtx() context.Context
 	StrengthStore() strengthStore
 	CardShown(context.Context, assistantwire.StrengthCard)
 	CardChanged(context.Context, assistantwire.StrengthCard)
@@ -76,17 +78,27 @@ type Service struct {
 	// intakeMu serializes health items, intake settings, reminder state and local intake mutations.
 	intakeMu   sync.Mutex
 	strengthMu sync.Mutex
+	catalog    *offlineCatalog
 	// archiveMu serializes the Health archive's switch.
 	archiveMu sync.Mutex
 }
 
-// New makes the module's layer on h.
-func New(h Host) *Service { return &Service{h: h} }
+// New makes the module's layer on h. freeBytes reads the space left on the filesystem holding a directory, false when
+// it cannot (the composition root hands it sysmon.AvailableBytes); the offline library checks it before a download.
+func New(h Host, freeBytes func(dir string) (int64, bool)) *Service {
+	s := &Service{h: h}
+	if dir := h.CatalogDirectory(); dir != "" {
+		s.catalog = newOfflineCatalog(dir)
+		s.catalog.freeBytes = freeBytes
+	}
+	return s
+}
 
 // Routes registers the module's HTTP routes through handle.
 func (s *Service) Routes(handle func(pattern string, fn http.HandlerFunc)) {
 	s.intakeRoutes(handle)
 	s.archiveRoutes(handle)
+	handle(assistantwire.RouteHealthCatalogMedia, s.healthCatalogMedia)
 	handle("GET /api/v1/assistant/health/items", s.getHealthItems)
 	handle("PUT /api/v1/assistant/health/items", s.putHealthItems)
 }

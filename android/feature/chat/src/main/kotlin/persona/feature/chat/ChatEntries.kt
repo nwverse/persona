@@ -83,6 +83,12 @@ data class ChatAppBindings(
     val execution: ExecutionConfig? = null,
     val review: ReviewApi? = null,
     val uiPlacements: persona.core.contracts.UIPlacementEditor? = null,
+    /** Reply translation transport scoped to this hub group's connection; null when unavailable. */
+    val translation: TranslationTransport? = null,
+    /** Phone-local translation preferences (reply display mode); null when unavailable. */
+    val translationSettings: TranslationSettings? = null,
+    /** Skill catalog queries scoped to this hub group's connection; null when unavailable. */
+    val skillCatalog: SkillCatalogApi? = null,
 )
 
 interface ChatWiringSource {
@@ -157,8 +163,8 @@ class ChatDraftEditor(
                 val previous = saved ?: repository.read(key)
                 // Text-only stores keep uploaded attachments as message tags; structured stores keep them as fields.
                 val attachments = if (repository.structured) draft.storedAttachments() else emptyList()
-                val text = if (repository.structured) draft.text
-                    else ChatComposerState(draft).let { if (it.ready) it.message() else draft.text }
+                val text = if (repository.structured) persona.core.domain.skillDraft(draft.skills, draft.text)
+                    else ChatComposerState(draft).let { if (it.ready) it.message() else persona.core.domain.skillDraft(draft.skills, draft.text) }
                 val version = draft.sessionVersion.takeIf { repository.structured && (text.isNotEmpty() || attachments.isNotEmpty()) }
                 val picked = repository.structured && draft.hasPickedSavedPrompt
                 if (text != previous.text || attachments != previous.attachments || version != previous.sessionVersion ||
@@ -203,6 +209,8 @@ fun ChatDestination(
     /** A Health conversation identified by its host even while its live session row is still loading. */
     healthChat: Boolean = false,
     onLatestItemChanged: ((Item?) -> Unit)? = null,
+    archives: persona.core.contracts.api.AgentArchives? = null,
+    onArchivedRestored: ((SessionKey) -> Unit)? = null,
 ) {
     val context = LocalContext.current.applicationContext
     val services = remember(context) { EntryPointAccessors.fromApplication(context, ChatServices::class.java) }
@@ -216,7 +224,7 @@ fun ChatDestination(
     val routingState = wiring?.connection?.state?.collectAsStateWithLifecycle()?.value
     val features = wiring?.connection?.lastHello?.features.orEmpty()
     val home = rememberChildSessionHome(requested, metadata, wiring?.actions, features,
-        routingState == ConnectionState.Online, side = route.side)
+        routingState == ConnectionState.Online, side = route.side, archives = archives)
     // A link to a side session (#7944) opens its parent, then the side's own chat over it, once.
     val landedSide = remember(home, metadata, features) { home.shownSide(metadata, features)?.takeUnless { historyReadOnly } }
     var sideShown by androidx.compose.runtime.saveable.rememberSaveable(route.machineId, route.sessionId) { mutableStateOf(false) }
@@ -244,16 +252,39 @@ fun ChatDestination(
     val selectedWiring by source.current.collectAsStateWithLifecycle()
     val machines by services.sessions().machines.collectAsStateWithLifecycle()
     val roleSession = shownSession ?: historySession?.takeIf { it.key == session }
-    val collaborationRoles = wiring?.scope?.let { it == selectedWiring?.scope && it.hubId == managerChoice.hubId } == true &&
+    val sameAssistantHub = wiring?.scope?.let { it == selectedWiring?.scope && it.hubId == managerChoice.hubId } == true
+    val collaborationRoles = sameAssistantHub &&
         assistantSnapshot.collaborationRolesForChat(
             session, roleSession?.manager, machines.firstOrNull { it.id == session.machineId }?.manager, managerId,
         )
     val style = renderStyle ?: if (route.kind == persona.core.navigation.ConversationKind.Assistant ||
         shownMetadata.any { it.key == session && it.assistant }) ChatRenderStyle.Assistant else ChatRenderStyle.Agent
-    val sharingManager = shownMetadata.firstOrNull { it.key == session }?.manager?.takeIf { it.isNotBlank() }
-    val sharing = remember(wiring?.agentShares, sharingManager, session) {
-        wiring?.agentShares?.let { provider -> sharingManager?.let { owner -> { provider.forSession(session, owner) } } }
-    }?.takeIf { style == ChatRenderStyle.Agent }
+    val untitledDirection = stringResource(R.string.chat_mention_direction_untitled)
+    val directionMentions = remember(
+        historyReadOnly, style, sameAssistantHub, assistantSnapshot, session, roleSession?.manager, roleSession?.space,
+        machines, managerId, shownMetadata, untitledDirection,
+    ) {
+        if (historyReadOnly || style != ChatRenderStyle.Assistant || !sameAssistantHub || !roleSession?.space.isNullOrBlank()) {
+            emptyList()
+        } else {
+            assistantSnapshot.directionMentionsForChat(
+                chat = session,
+                sessionManager = roleSession?.manager,
+                machineManager = machines.firstOrNull { it.id == session.machineId }?.manager,
+                requestManager = managerId,
+                liveSessions = shownMetadata,
+                untitled = untitledDirection,
+            )
+        }
+    }
+    val sharingKind = if (style == ChatRenderStyle.Assistant) ShareTargetKind.Assistant else ShareTargetKind.Agent
+    val sharingManager = shownSession?.manager?.takeIf { it.isNotBlank() }
+        ?: managerId?.takeIf { it.isNotBlank() }
+    val sharing = remember(wiring?.agentShares, sharingManager, session, sharingKind) {
+        wiring?.agentShares?.let { provider ->
+            sharingManager?.let { owner -> { provider.forSession(session, owner, sharingKind) } }
+        }
+    }
     val editor = rememberChatDraftEditor(if (historyReadOnly) null else wiring, session)
     val composer by (editor?.composer ?: remember { MutableStateFlow<ChatComposerState?>(null) }).collectAsStateWithLifecycle()
     val error by (editor?.error ?: remember { MutableStateFlow<Int?>(null) }).collectAsStateWithLifecycle()
@@ -285,6 +316,8 @@ fun ChatDestination(
     // The next card another chat waits on you with, after answering here (Persona's conversation in the Assistant tab).
     val elsewhere = LocalWaitingElsewhere.current.takeUnless { historyReadOnly }
     val activeReview = resolveChatReviewApi(wiring?.review, LocalReviewApi.current, historyReadOnly)
+    val translationSettings = wiring?.translationSettings
+    val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
     androidx.compose.runtime.CompositionLocalProvider(
         LocalUsageRead provides wiring?.usage,
         LocalReviewApi provides activeReview,
@@ -337,6 +370,8 @@ fun ChatDestination(
                     handoffTasks = wiring?.tasks,
                     handoffManager = managerId.orEmpty(),
                     assistantManagement = assistantManagement,
+                    archives = archives,
+                    onArchivedRestored = onArchivedRestored,
                     collaborationRolesEnabled = collaborationRoles,
                     execution = executionConfig,
                     mainConversation = assistantSnapshot.mainSession?.sessionId,
@@ -344,7 +379,14 @@ fun ChatDestination(
                     agentShares = sharing,
                     inboxTrays = services.inboxTrays(), inboxScope = wiring?.scope?.path,
                     waiting = elsewhere?.waiting.orEmpty(), onOpenRequest = elsewhere?.open,
-                    review = wiring?.review.takeUnless { historyReadOnly }),
+                    review = wiring?.review.takeUnless { historyReadOnly },
+                    translation = wiring?.translation,
+                    skillCatalog = wiring?.skillCatalog.takeUnless { historyReadOnly },
+                    directionMentions = directionMentions,
+                    replyTranslationMode = translationPrefs?.replyMode ?: ReplyTranslationMode.Bilingual,
+                    onReplyTranslationModeChange = translationSettings?.let { settings ->
+                        { mode -> settings.update { it.copy(replyMode = mode) } }
+                    }),
                 renderStyle = style,
                 embedded = embedded, showTopBar = showTopBar,
                 historyReadOnly = historyReadOnly, historyFooter = historyFooter, historySession = historySession,
@@ -358,14 +400,26 @@ fun ChatDestination(
                 BackHandler { close() }
                 val targetMachine = openedFileMachine ?: session.machineId
                 val targetCwd = if (openedFileMachine != null && openedFileMachine != session.machineId) "" else cwd.ifBlank { "~" }
+                val targetMachineObj = machines.firstOrNull { it.id == targetMachine }
                 CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
-                    SessionFilesScreen(route.copy(machineId = targetMachine, sessionId = session.sessionId), targetCwd, requireNotNull(wiring?.files), ::close, { path ->
-                        composer?.let { state ->
-                            state.value = insertFilePath(state.value, path, insertionFocused)
-                            state.focusRequest++
-                        }
-                        close()
-                    }, initialPath = openedPath, initialLine = openedLine, connection = wiring?.connection?.state)
+                    SessionFilesScreen(
+                        session = route.copy(machineId = targetMachine, sessionId = session.sessionId),
+                        cwd = targetCwd,
+                        api = requireNotNull(wiring?.files),
+                        onBackToChat = ::close,
+                        onInsertPath = { path ->
+                            composer?.let { state ->
+                                state.value = insertFilePath(state.value, path, insertionFocused)
+                                state.focusRequest++
+                            }
+                            close()
+                        },
+                        initialPath = openedPath,
+                        initialLine = openedLine,
+                        connection = wiring?.connection?.state,
+                        home = targetMachineObj?.home,
+                        machineOs = targetMachineObj?.os,
+                    )
                 }
             }
         }
