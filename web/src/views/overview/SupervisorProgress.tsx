@@ -36,9 +36,9 @@ function ProgressRow({ row, space }: { row: Direction; space?: SpaceSupervisor }
   const to: Route = space ? { name: "track", slug: space.space_slug, fresh: true } : row.external && row.machine_id && row.session_id ? { name: "session", mid: row.machine_id, sid: row.session_id } : { name: "persona", sid: row.id };
   const progress = privateSpace ? undefined : space?.progress;
   return (
-    <article className="border-b border-line py-3" data-space-progress={space?.space_slug}>
+    <article className="border-b border-line py-3" data-space-progress={privateSpace ? undefined : space?.space_slug}>
       <div className="flex flex-wrap items-center gap-2">
-        <a href={href(to)} onClick={(e) => onLinkClick(e, to)} className="min-w-0 truncate text-meta font-medium text-ink hover:text-accent-ink">{title}</a>
+        {privateSpace ? <span className="min-w-0 truncate text-meta font-medium text-ink">{title}</span> : <a href={href(to)} onClick={(e) => onLinkClick(e, to)} className="min-w-0 truncate text-meta font-medium text-ink hover:text-accent-ink">{title}</a>}
         {space && !privateSpace && <span className="text-submeta text-ink-3">{space.space_slug}</span>}
         <span className="text-label text-ink-3">{row.running ? stateName("working") : t("supervisor-progress.idle")}</span>
       </div>

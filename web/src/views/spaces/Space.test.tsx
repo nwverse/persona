@@ -11,6 +11,7 @@ const hub = vi.hoisted(() => ({
   supervisor: "",
   supervisorFail: false,
   trackReadFail: false,
+  treeReadFail: false,
   holdSupervisor: null as Promise<void> | null,
   mdWrite: "ok" as "ok" | "stale",
   kinds: [] as { slug: string; title: string; disabled?: string }[],
@@ -36,7 +37,7 @@ vi.mock("../../lib/api", async (orig) => {
           return { conversation_id: hub.supervisor };
         });
       }
-      if (path.startsWith("/assistant/directions/tree")) return Promise.resolve({ directions: [] });
+      if (path.startsWith("/assistant/directions/tree")) return hub.treeReadFail ? Promise.reject(new real.ApiError(503, "Tree unavailable", {})) : Promise.resolve({ directions: [] });
       if (/^\/assistant\/conversations\/[^/]+\/categories$/.test(path)) return Promise.resolve({ categories: [], floor: [], removed: [] });
       if (path === "/assistant/tracks" && method === "POST") return Promise.resolve(track((init!.json as { slug: string }).slug, "Family"));
       if (path === "/assistant/track-kinds") return Promise.resolve({ kinds: hub.kinds });
@@ -95,6 +96,7 @@ beforeEach(() => {
   hub.supervisor = "";
   hub.supervisorFail = false;
   hub.trackReadFail = false;
+  hub.treeReadFail = false;
   hub.holdSupervisor = null;
   resetDirectionTree();
   hub.kinds = [];
@@ -264,8 +266,32 @@ describe("space supervisor controls", () => {
     act(() => root.render(<Space slug="money" sid="c1" onToggleSidebar={() => {}} />));
     await flush();
     const entry = host.querySelector("[data-space-supervisor-entry]");
-    expect(entry?.textContent).toBe(t("spaces.supervisor_open", { name: "Money supervisor" }));
+    expect(entry?.textContent).toBe(t("spaces.supervisor_open", { name: "Tax questions" }));
+    expect(entry?.textContent).not.toContain("Money supervisor");
     expect(entry?.tagName).toBe("SPAN");
+  });
+
+  it("falls back to the wire supervisor name when its conversation is unavailable", async () => {
+    hub.supervisor = "missing-conversation";
+    act(() => root.render(<Space slug="money" sid="c1" onToggleSidebar={() => {}} />));
+    await flush();
+    expect(host.querySelector("[data-space-supervisor-entry]")?.textContent).toBe(t("spaces.supervisor_open", { name: "Money supervisor" }));
+  });
+
+  it("reports a swallowed progress-tree refresh failure and retries reads without repeating the write", async () => {
+    await draw();
+    await choose("c1");
+    hub.treeReadFail = true;
+    await act(async () => button(t("spaces.supervisor_assign")).click());
+    await flush();
+    expect(section().querySelector('[role="alert"]')?.textContent).toBe(t("spaces.supervisor_refresh_failed"));
+    expect(writes()).toHaveLength(1);
+    hub.treeReadFail = false;
+    await act(async () => [...section().querySelectorAll("button")].find((b) => b.textContent === t("sidebar.retry"))!.click());
+    await flush();
+    expect(section().querySelector('[role="alert"]')).toBeNull();
+    expect(writes()).toHaveLength(1);
+    expect(section().querySelector("a")?.textContent).toBe("Tax questions");
   });
 
   it("assigns once, shows busy immediately and refreshes the current assignment", async () => {

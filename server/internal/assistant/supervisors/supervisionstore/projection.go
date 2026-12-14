@@ -63,7 +63,7 @@ func SpaceLeader(item Record, private bool) wire.ScopedSupervisorProjection {
 		out.At = *item.CreatedAt
 	}
 	if private {
-		out.Name, out.Title = "", ""
+		out.ID, out.SpaceSlug, out.Name, out.Title = "", "", "", ""
 	}
 	return out
 }

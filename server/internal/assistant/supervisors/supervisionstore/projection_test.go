@@ -3,6 +3,7 @@ package supervisionstore_test
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -40,7 +41,7 @@ func TestLeadersScopeCompatibilityAndPrivacy(t *testing.T) {
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Leaders) != want {
 			t.Fatal(w.Code, w.Body)
 		}
-		if strings.Contains(w.Body.String(), "Private title") || strings.Contains(w.Body.String(), "past-1") {
+		if strings.Contains(w.Body.String(), "Private title") || strings.Contains(w.Body.String(), "past-1") || strings.Contains(w.Body.String(), "lead-space-1") || strings.Contains(w.Body.String(), "space-alpha") {
 			t.Fatal(w.Body)
 		}
 		for _, row := range body.Leaders {
@@ -82,5 +83,41 @@ func TestSpaceTreePrivacyAndCounts(t *testing.T) {
 	}
 	if groups[0].Name != "Secret title" || len(groups[0].Tasks) != 1 {
 		t.Fatal("original tree was mutated")
+	}
+}
+
+func TestLeadersSpaceScopeAuthorization(t *testing.T) {
+	d := a.Open(nil, "main-1", "", nil).Shared(new(a.Cache), []string{"lead-dir-1"}, func(_ context.Context, add func(string, string, string)) { add("space-alpha", "lead-space-1", "Alpha") }, nil)
+	directions := func(context.Context) ([]map[string]any, error) {
+		return []map[string]any{{"id": "lead-dir-1", "name": "Direction"}}, nil
+	}
+	for _, scope := range []string{"", "direction", "space", "all"} {
+		for _, test := range []struct {
+			role, extension, grants string
+			allowed                 bool
+		}{
+			{"extension", "example-extension", extwire.ScopeLeadersRead, false},
+			{"extension", "example-extension", extwire.ScopeLeadersRead + "," + extwire.ScopeSpaces, true},
+			{"extension", "", extwire.ScopeSpaces, false},
+			{"full", "example-extension", "", false},
+			{"answer", "", "", false}, {"full", "", "", true}, {"", "", "", true},
+		} {
+			req := httptest.NewRequest("GET", "/leaders?scope="+scope, nil)
+			req.Header.Set(extwire.HeaderRole, test.role)
+			req.Header.Set(extwire.HeaderExtension, test.extension)
+			req.Header.Set(extwire.HeaderScopes, test.grants)
+			w := httptest.NewRecorder()
+			a.Leaders(d, w, req, directions)
+			want := 200
+			if (scope == "space" || scope == "all") && !test.allowed {
+				want = 403
+			}
+			if w.Code != want {
+				t.Fatalf("scope=%q role=%q grants=%q: %d %s", scope, test.role, test.grants, w.Code, w.Body)
+			}
+			if want == 403 && strings.Contains(w.Body.String(), "space-alpha") {
+				t.Fatal(w.Body)
+			}
+		}
 	}
 }

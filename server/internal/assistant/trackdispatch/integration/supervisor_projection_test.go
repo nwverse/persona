@@ -84,16 +84,39 @@ func TestSupervisorWireTreeAndScope(t *testing.T) {
 	}
 	// Both public and private recent progress are present in the durable report book.
 	check(st.PutSetting(ctx, "assistant.leader_reports", map[string]any{"since": time.Now().UTC(), "space_progress": map[string]any{"space-alpha/lead-space-1": map[string]any{"doing": "Reviewing the draft", "at": time.Now().UTC()}, "space-beta/lead-space-2": map[string]any{"doing": "Private progress", "at": time.Now().UTC()}}}))
+	// Real private work must disappear from every home, including the legacy secretary fold.
+	check(st.NoteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: "private-chat-1", Space: "space-beta"}, {MachineID: "server", SessionID: "private-agent-1", Space: "space-beta"}}))
+	hub.sessions = append(hub.sessions, proto.Session{MachineID: "server", SessionID: "private-chat-1", Title: "Private conversation payload", Space: "space-beta", Assistant: true, Status: proto.StatusIdle}, proto.Session{MachineID: "server", SessionID: "private-agent-1", Title: "Private agent payload", Space: "space-beta", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking})
 	// Add work after the first cached read; restart only the fixture Service to load the new task.
 	now := time.Now().UTC()
 	check(st.CreateTodo(ctx, db.TodoRow{ID: "todo-space-1", Title: "Check the draft", Origin: "side-1", CreatedAt: now, UpdatedAt: now}))
 	check(st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "todo-space-1", Supervisor: "lead-space-1", SupervisorSource: "plan", DoneWhen: []string{"Draft checked"}, UpdatedAt: now}))
+	check(st.CreateTodo(ctx, db.TodoRow{ID: "private-todo-1", Title: "Private task payload", Origin: "private-chat-1", CreatedAt: now, UpdatedAt: now}))
+	check(st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "private-todo-1", Supervisor: "lead-space-2", SupervisorSource: "plan", DoneWhen: []string{"Private criteria"}, UpdatedAt: now}))
+	_, err = st.LinkTodoAgentWithSource(ctx, "private-todo-1", "server", "private-agent-1", "Private agent payload", "/example", "claude", "", "manual", "", now)
+	check(err)
 	s = assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: t.Logf})
 	check(json.Unmarshal(read("GET", treePath, ""), &after))
 	found := false
 	for _, row := range after.SpaceSupervisors {
 		if row.SpaceSlug == "space-alpha" {
 			found = len(row.Tasks) == 1 && row.Tasks[0].Title == "Check the draft" && row.Counts.Planned+row.Counts.Working+row.Counts.Stuck+row.Counts.Waiting+row.Counts.Review+row.Counts.NeedsYou == 1 && row.Progress != nil && row.Progress.Doing == "Reviewing the draft"
+		}
+	}
+	for _, path := range []string{treePath, treePath + "?conversation_homes=1"} {
+		body := string(read("GET", path, ""))
+		for _, secret := range []string{"private-todo-1", "Private task payload", "private-chat-1", "Private conversation payload", "private-agent-1", "Private agent payload", "Private progress"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("private data %q in %s: %s", secret, path, body)
+			}
+		}
+	}
+	for _, query := range []string{"space", "all"} {
+		body := string(read("GET", "/api/v1/assistant/leaders?scope="+query, ""))
+		for _, secret := range []string{"lead-space-2", "space-beta", "Private name"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("private leader identity %q: %s", secret, body)
+			}
 		}
 	}
 	if !found {

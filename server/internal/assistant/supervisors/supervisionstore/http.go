@@ -8,11 +8,14 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -97,6 +100,15 @@ func Leaders[T any](d Directory, w http.ResponseWriter, r *http.Request, directi
 	if scope != "" && scope != "direction" && scope != "space" && scope != "all" {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-supervisors.scope"))
 		return
+	}
+	if scope == "space" || scope == "all" {
+		owner := requestrole.Full(r) && r.Header.Get(extwire.HeaderExtension) == ""
+		granted := r.Header.Get(extwire.HeaderRole) == "extension" && r.Header.Get(extwire.HeaderExtension) != "" &&
+			slices.Contains(strings.Split(r.Header.Get(extwire.HeaderScopes), ","), extwire.ScopeSpaces)
+		if !owner && !granted {
+			apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
+			return
+		}
 	}
 	out := []any{}
 	if scope != "space" {

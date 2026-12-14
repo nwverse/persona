@@ -60,7 +60,9 @@ describe("global supervisor progress", () => {
     for (const text of ["Travel planning", "travel-space", "Book train", "Compare tickets", "Check timetable", "Dates agreed", "Finding routes", "Choose departure", "https://example.com/itinerary"]) expect(group.textContent).not.toContain(text);
     expect(group.querySelector("ul")).toBeNull();
     expect(group.querySelector("dl")).toBeNull();
-    expect(group.querySelectorAll("a")).toHaveLength(1);
-    expect(group.querySelector("a")?.getAttribute("href")).toBe("/tracks/travel-space/new");
+    expect(group.querySelectorAll("a")).toHaveLength(0);
+    expect(group.querySelector("[data-space-progress]")).toBeNull();
+    expect(group.innerHTML).not.toContain("travel-space");
+    expect(group.innerHTML).not.toContain("lead-space-1");
   });
 });

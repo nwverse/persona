@@ -485,8 +485,8 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 		d.setSessions(groups[d.ID])
 	}
 	out.Conversations = slices.DeleteFunc(out.Conversations, func(d treeDirection) bool { return len(d.Tasks) == 0 && len(d.Sessions) == 0 })
+	seats, readErr := s.supervisors(ctx).Spaces(ctx)
 	if !scoped {
-		seats, readErr := s.supervisors(ctx).Spaces(ctx)
 		if len(seats) > 0 {
 			projected := *tb
 			projected.leads, projected.effectiveDirs = nil, map[string]string{}
@@ -516,6 +516,66 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 		}
 		tb.result.partial = tb.result.partial || readErr != nil || err != nil
 	}
+	// Filter all legacy homes together; legacyProjection only sees this sanitized tree.
+	hiddenSessions, hiddenTasks := map[string]bool{}, map[string]bool{}
+	for _, seat := range seats {
+		if s.privateSupervisor(ctx, seat.Space) {
+			hiddenSessions[seat.ID] = true
+		}
+	}
+	var privacyIDs []string
+	for _, task := range tb.todos {
+		privacyIDs = append(privacyIDs, task.Origin, task.ConversationID)
+	}
+	for key := range tb.sessions {
+		privacyIDs = append(privacyIDs, key[1])
+	}
+	for _, rows := range [][]treeDirection{out.Directions, out.Conversations} {
+		for _, row := range rows {
+			privacyIDs = append(privacyIDs, row.ID)
+			for _, session := range row.Sessions {
+				privacyIDs = append(privacyIDs, session.SessionID)
+			}
+		}
+	}
+	spaces := s.conversationSpaces(ctx, privacyIDs)
+	for id, task := range tb.todos {
+		space := spaces[cmp.Or(task.ConversationID, task.Origin)].space
+		if hiddenSessions[tb.taskOwner(task.Todo)] || s.privateSupervisor(ctx, space) {
+			hiddenTasks[id] = true
+			for _, agent := range task.Agents {
+				hiddenSessions[agent.SessionID] = true
+			}
+		}
+	}
+	hidden := func(id string) bool {
+		if hiddenSessions[id] {
+			return true
+		}
+		space, exists := spaces[id]
+		if !exists {
+			space = s.conversationSpaces(ctx, []string{id})[id]
+			spaces[id] = space
+		}
+		return s.privateSupervisor(ctx, space.space)
+	}
+	userCheck := func(id string) bool { return isUserCheck(tb.todos[id]) }
+	out.Directions, err = supervisionstore.RedactLegacyGroups(out.Directions, hiddenTasks, hidden, userCheck)
+	if err == nil {
+		out.Conversations, err = supervisionstore.RedactLegacyGroups(out.Conversations, hiddenTasks, hidden, userCheck)
+	}
+	if err != nil || readErr != nil {
+		out.Directions, out.Conversations = []treeDirection{}, nil
+		tb.result.partial = true
+	}
+	for _, rows := range [][]treeDirection{out.Directions, out.Conversations} {
+		for i := range rows {
+			for j := range rows[i].Tasks {
+				rows[i].Tasks[j].last = tb.placed[rows[i].Tasks[j].ID].Last
+			}
+		}
+	}
+	out.Conversations = slices.DeleteFunc(out.Conversations, func(d treeDirection) bool { return len(d.Tasks) == 0 && len(d.Sessions) == 0 })
 	tb.result.computers = look.computer
 	tb.result.partial = tb.result.partial || look.Partial()
 	tb.noteTreeDeadline(look.wake(tb.now))

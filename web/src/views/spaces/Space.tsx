@@ -202,10 +202,11 @@ function SpaceConversation({ slug, sid, track, readOnly, at, onToggleSidebar }: 
     );
   }
   if (!mid) return <Centered />;
+  const supervisorConversation = list?.find((conversation) => conversation.session_id === track?.supervisor?.conversation_id);
   const history = <>
     {!readOnly && track && !track.builtin && (
       <span data-space-supervisor-entry title={t("spaces.supervisor")} className="max-w-28 truncate rounded-control bg-field px-2 py-1 text-label text-ink-2 sm:max-w-40">
-        {track.supervisor ? t("spaces.supervisor_open", { name: track.supervisor.name || t("spaces.supervisor_assigned") }) : t("spaces.supervisor_unset")}
+        {track.supervisor ? t("spaces.supervisor_open", { name: supervisorConversation ? conversationTitle(supervisorConversation) : track.supervisor.name || t("spaces.supervisor_assigned") }) : t("spaces.supervisor_unset")}
       </span>
     )}
     <SpaceChatActions slug={slug} sid={sid} list={list} readOnly={readOnly} />
