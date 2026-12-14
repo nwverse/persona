@@ -61,6 +61,9 @@ func (f *fakeLarkTokens) larkEndpoint(context.Context, string, string, string) (
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.endpoint++
+	if f.err != nil {
+		return wire.LarkEndpointResult{}, f.err
+	}
 	return wire.LarkEndpointResult{}, errors.New("no long connection in tests")
 }
 
@@ -151,8 +154,10 @@ func TestBotSwitchesToTokensFromAnExtension(t *testing.T) {
 	if out["token_source"] != "extension" || out["token_provider"] != testTokenProvider || out["has_secret"] != false {
 		t.Fatalf("view after the switch: %v", out)
 	}
+	// The status is the provider's last answer: the switch's test, or already the reconnected bot's first call (its
+	// long connection fails in this world).
 	status, _ := out["token_status"].(map[string]any)
-	if status == nil || status["ok"] != true || status["at"] == nil {
+	if status == nil || status["at"] == nil || (status["ok"] != true && status["call"] != botTokenCallEndpoint) {
 		t.Fatalf("status after the switch: %v", out["token_status"])
 	}
 	set := w.settings()
