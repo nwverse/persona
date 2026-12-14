@@ -276,11 +276,14 @@ try {
       if (width > 500) {
         const outline = await p.locator("[data-graph-outline]").first().waitFor({ timeout: 15_000 }).then(() => true, () => false);
         check(`control ${width} ${theme}: the outline is visible`, outline);
-        // the inspector beside the canvas, with the selected node's facts, detail and links
+        // the inspector with the selected node's facts, detail and links: floating over the canvas's trailing side
+        // when the room is at least 48rem wide (#31932), else stacked under it
         const box = async (sel) => p.locator(sel).first().evaluate((e) => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; }).catch(() => null);
         const inspector = await box("[data-graph-inspector]");
         check(`control ${width} ${theme}: the inspector is visible`, await p.locator("[data-graph-inspector]").isVisible());
-        check(`control ${width} ${theme}: the inspector in place beside the canvas`, inspector && inspector.w > 0 && inspector.y < stage.y + stage.h && inspector.y + inspector.h > stage.y && (inspector.x >= stage.x + stage.w - 2 || inspector.x + inspector.w <= stage.x + 2), { inspector, stage });
+        const floats = inspector && inspector.x + inspector.w <= stage.x + stage.w + 2 && inspector.x >= stage.x + stage.w / 2 && inspector.y >= stage.y - 2 && inspector.y + inspector.h <= stage.y + stage.h + 2;
+        const stacked = inspector && inspector.y >= stage.y + stage.h - 2;
+        check(`control ${width} ${theme}: the inspector over the canvas's trailing side (or under a narrow one)`, inspector && inspector.w > 0 && (width >= 768 ? floats : floats || stacked), { inspector, stage });
         const inspectorText = await p.locator("[data-graph-inspector]").first().evaluate((e) => e.textContent ?? "").catch(() => "");
         check(`control ${width} ${theme}: the inspector shows the verifier's feedback`, /retry storm/i.test(inspectorText) && /wait/i.test(inspectorText), inspectorText.slice(0, 120));
         const links = await p.locator("[data-graph-inspector-link]").count();
