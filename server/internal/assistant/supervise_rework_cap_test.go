@@ -131,7 +131,7 @@ func TestTaskReviewExternalInputAndSubstantiveNewReset(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		waitsForReview(t, s, f, todo.ID, "addressed external review")
 		res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkExternalInput, "note": "new PR comment"})
-		if !strings.Contains(res, reworkExternalInput) || !strings.Contains(res, "stalled/low-ROI 1 of 2") {
+		if !strings.Contains(res, reworkExternalInput) { // exact wording is pinned in reworkescalation/reply_test.go
 			t.Fatalf("external_input #%d: unexpected reply %q", i, res)
 		}
 		v := todoNow(s, todo.ID).Supervision
@@ -145,12 +145,9 @@ func TestTaskReviewExternalInputAndSubstantiveNewReset(t *testing.T) {
 		t.Fatalf("expected agent prompt to show 4 of 10, got %q", last)
 	}
 
-	// 2nd stalled rework (low_roi_edge) -> round=5, stalled=2.
+	// 2nd stalled rework (low_roi_edge) -> round=5, stalled=2. The reply count wording is pinned in reply_test.go.
 	waitsForReview(t, s, f, todo.ID, "done")
-	res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkLowROIEdge, "note": "minor edge case"})
-	if !strings.Contains(res, "stalled/low-ROI 2 of 2") {
-		t.Fatalf("2nd stalled rework reply: %q", res)
-	}
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkLowROIEdge, "note": "minor edge case"})
 	if v := todoNow(s, todo.ID).Supervision; v.Round != 5 || v.stalledReworkRounds() != 2 {
 		t.Fatalf("after 2nd stalled rework: %+v", v)
 	}
@@ -164,7 +161,7 @@ func TestTaskReviewExternalInputAndSubstantiveNewReset(t *testing.T) {
 
 	// But external_input is STILL allowed even when stalled==2 (keeps stalled at 2). The exact reply wording is
 	// pinned by reworkescalation/reply_test.go; here the ledger effect is what matters.
-	res = reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkExternalInput, "note": "upstream merge conflict"})
+	res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkExternalInput, "note": "upstream merge conflict"})
 	if !strings.Contains(res, reworkExternalInput) {
 		t.Fatalf("external_input at stalled=2 reply: %q", res)
 	}
