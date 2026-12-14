@@ -30,7 +30,7 @@ CREATE TRIGGER assistant_lock_projection BEFORE INSERT OR UPDATE OR DELETE ON as
 -- reads them without taking a second set of tuple locks.
 CREATE OR REPLACE FUNCTION assistant_guard_candidate() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisors'));
+    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisor_candidate:' || NEW.key));
     RETURN NULL;
 END $$;
 DROP TRIGGER IF EXISTS assistant_guard_candidate ON settings;
@@ -132,6 +132,15 @@ BEGIN
                                      (SELECT value FROM settings WHERE key='assistant.directions'));
     RETURN NULL;
 END $$;
+-- A profile CAS can still need the direction book or a companion row.
+-- Do not hold the projection lock while acquiring those rows. WHEN is
+-- evaluated when queued, so reverse projection cannot enqueue another sync.
+DROP TRIGGER IF EXISTS assistant_direction_change ON settings;
+CREATE CONSTRAINT TRIGGER assistant_direction_change AFTER INSERT OR UPDATE ON settings
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (pg_trigger_depth()=0 AND NEW.key IN ('assistant','assistant.directions'))
+    EXECUTE FUNCTION assistant_direction_change();
+
 DROP TRIGGER IF EXISTS assistant_binding_change ON assistant_outside_directions;
 CREATE TRIGGER assistant_binding_change AFTER INSERT OR UPDATE OR DELETE ON assistant_outside_directions
     FOR EACH ROW EXECUTE FUNCTION assistant_direction_change();

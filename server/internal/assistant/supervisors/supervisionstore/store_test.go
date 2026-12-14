@@ -179,6 +179,7 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 		t.Fatal("legacy edit dropped")
 	}
 	t.Run("ArchiveEligibilityAndProjection", func(t *testing.T) { checkProjection(t, st, d, rows[0]) })
+	t.Run("CompanionLockOrder", func(t *testing.T) { checkCompanionLocks(t, st, url) })
 }
 
 func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
@@ -311,5 +312,52 @@ func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
 	check(st.PutSetting(ctx, "assistant.directions", json.RawMessage(`{"new-a":{"ended_at":"2020-01-01T00:00:00Z"}}`)))
 	if scalar(`SELECT count(*) FROM assistant_supervisors WHERE conversation_id='new-a' AND ended_at>='2024-01-01'`) != 2 {
 		t.Fatal("stale end")
+	}
+}
+
+// Hold a real profile edit open between its first and second settings writes.
+// A single-key writer must be able to finish in that gap. Otherwise it holds
+// the companion row while waiting on the first writer's projection lock.
+func checkCompanionLocks(t *testing.T, st *db.DB, url string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	other, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close(context.Background())
+	if _, err := other.Exec(ctx, `SET lock_timeout='2s'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"assistant.archived", db.ConversationDeletionsKey, "assistant.guests", "assistant.origins", "assistant.directions"} {
+		t.Run(key, func(t *testing.T) {
+			err := st.Transaction(ctx, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, `UPDATE settings SET value=jsonb_set(value,'{main}',to_jsonb($1::text)) WHERE key='assistant'`, "profile-"+key); err != nil {
+					return err
+				}
+				if _, err := other.Exec(ctx, `INSERT INTO settings(key,value) VALUES($1,'{}') ON CONFLICT(key) DO UPDATE SET value=settings.value`, key); err != nil {
+					return err
+				}
+				if key == db.ConversationDeletionsKey {
+					_, err := tx.Exec(ctx, `SELECT revision FROM settings WHERE key=$1 FOR SHARE`, key)
+					return err
+				}
+				_, err := tx.Exec(ctx, `UPDATE settings SET value=value WHERE key=$1`, key)
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	// Candidate guards must conflict with validation but not projection.
+	if err := st.Transaction(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT assistant_lock_supervisors()`); err != nil {
+			return err
+		}
+		_, err := other.Exec(ctx, `UPDATE settings SET value=value WHERE key='assistant.archived'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

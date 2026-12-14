@@ -109,6 +109,17 @@ func lockProjection(ctx context.Context, tx pgx.Tx) error {
 	return err
 }
 
+// Lock in the same key order as settings CAS. Use a separate statement
+// from validation so READ COMMITTED sees writers that finished during the wait.
+func lockCandidates(ctx context.Context, tx pgx.Tx) error {
+	for _, key := range []string{"assistant.archived", db.ConversationDeletionsKey, "assistant.guests", "assistant.origins"} {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('assistant_supervisor_candidate:' || $1::text))`, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (d Directory) validate(ctx context.Context, tx pgx.Tx, slug, id string) error {
 	if id == "" {
 		return nil
@@ -216,6 +227,11 @@ func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, 
 	err := d.repo.Transaction(ctx, func(tx pgx.Tx) error {
 		if err := lockProjection(ctx, tx); err != nil {
 			return err
+		}
+		if id != "" && invalid == nil {
+			if err := lockCandidates(ctx, tx); err != nil {
+				return err
+			}
 		}
 		var archived bool
 		var rev int64
