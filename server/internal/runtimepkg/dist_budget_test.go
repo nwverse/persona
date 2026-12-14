@@ -550,7 +550,15 @@ func TestDistBudget(t *testing.T) {
 	// Lowering a read tool's max_bytes above the Antigravity MCP proxy's result cap before forwarding, and starting the
 	// result with a note saying so (`mcp-proxy.mjs`, #31561), adds 329 B packed (476,162 B on main 5046a376b8 to
 	// 476,491 B, measured with Go 1.27.1).
-	const budget = 476_491
+	// Supporting unprivileged Windows directory junctions in `installCurrent` and `currentHash`
+	// (`integrations/runtime-sdk/lib/package.js`, #31702) adds 154 B packed (477,004 B on main 8b8bb55c07 to
+	// 477,158 B, measured with Go 1.27.1).
+	// #31689 had grown the packages 513 B past the 476,491 B budget (476,491 B on bf9033d9f5 to 477,004 B on
+	// 079e00e077), and the 477,158 B above counted those 513 B in. Building `integrations/antigravity/lib/provider.js`
+	// minified from `src/provider.js` (#31729) takes the packages to 476,276 B, so the budget comes back to 476,491 B
+	// plus the 154 B of the Windows junction change above (#31711), without #31689's 513 B: 476,645 B, 369 B above the
+	// measured size (Go 1.27.3).
+	const budget = 476_645
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
