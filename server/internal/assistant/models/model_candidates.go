@@ -358,34 +358,61 @@ func (s *Component) runCandidates(ctx context.Context, purpose, who string, c Ch
 			}
 			candModel := cmp.Or(cand.config.Model, cand.model)
 			candKey := PurposeHealthKey{Purpose: purpose, Provider: cand.id, Model: candModel}
-			decision, probeToken := s.purposeHealth.Acquire(candKey)
-			if decision == PurposeRouteProbe {
+			termKey := terminalCooldownKey{Provider: cand.id, Model: candModel}
+			s.terminalCooldownDuration(ctx)
+			termDecision, termToken := s.terminalCooldown.Acquire(termKey)
+			if termDecision == PurposeRouteProbe {
 				if pause := ai.Held(cand.config); pause != nil {
-					s.purposeHealth.deferProbeUntil(candKey, probeToken, pause.Until)
-					decision, probeToken = purposeRouteFallback, 0
+					s.terminalCooldown.DeferProbeUntil(termKey, termToken, pause.Until)
+					termDecision = purposeRouteFallback
 				} else if s.viaMachineUnavailable(ctx, cand.config.ViaMachine) {
-					s.purposeHealth.deferProbeUntil(candKey, probeToken, time.Time{})
-					decision, probeToken = purposeRouteFallback, 0
+					s.terminalCooldown.DeferProbeUntil(termKey, termToken, time.Time{})
+					termDecision = purposeRouteFallback
 				}
 			}
-			if decision == purposeRouteFallback && s.hasRunnableCandidateAfter(purpose, chain[i+1:], c.hasImages) {
-				if skippedPrimary.Provider == "" {
-					skippedPrimary = candKey
+			if termDecision == PurposeRouteProbe {
+				client := s.countedClientWithHealth(purpose, "", cand.id, cand.config, candKey, false, 0, false, true, termToken)
+				out, outcome, err = s.attemptModel(callCtx, client, c, cand.request(&effort), min(c.Timeout, left), &usage)
+				if err == nil && c.schema == nil && strings.TrimSpace(out.Text) == "" {
+					outcome = "empty"
+					err = &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "model.complete: the reply was empty"}
 				}
-				outcome = "circuit_open"
-				err = &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: "model.complete: " + cand.model + ": circuit open"}
-				break
-			}
-			isProbe := decision == PurposeRouteProbe
-			degraded := decision == purposeRouteFallback
-			if degraded {
-				s.purposeHealth.clearActiveFallback(candKey)
-			}
-			client := s.countedClientWithHealth(purpose, "", cand.id, cand.config, candKey, isProbe, probeToken, degraded)
-			out, outcome, err = s.attemptModel(callCtx, client, c, cand.request(&effort), min(c.Timeout, left), &usage)
-			if err == nil && c.schema == nil && strings.TrimSpace(out.Text) == "" {
-				outcome = "empty"
-				err = &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "model.complete: the reply was empty"}
+			} else if termDecision == purposeRouteFallback {
+				outcome = "terminal_cooldown"
+				err = s.terminalCooldown.CooldownError(termKey)
+				if err == nil {
+					err = ai.ModelUnavailableError()
+				}
+			} else {
+				decision, probeToken := s.purposeHealth.Acquire(candKey)
+				if decision == PurposeRouteProbe {
+					if pause := ai.Held(cand.config); pause != nil {
+						s.purposeHealth.deferProbeUntil(candKey, probeToken, pause.Until)
+						decision, probeToken = purposeRouteFallback, 0
+					} else if s.viaMachineUnavailable(ctx, cand.config.ViaMachine) {
+						s.purposeHealth.deferProbeUntil(candKey, probeToken, time.Time{})
+						decision, probeToken = purposeRouteFallback, 0
+					}
+				}
+				if decision == purposeRouteFallback && s.hasRunnableCandidateAfter(purpose, chain[i+1:], c.hasImages) {
+					if skippedPrimary.Provider == "" {
+						skippedPrimary = candKey
+					}
+					outcome = "circuit_open"
+					err = &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: "model.complete: " + cand.model + ": circuit open"}
+					break
+				}
+				isProbe := decision == PurposeRouteProbe
+				degraded := decision == purposeRouteFallback
+				if degraded {
+					s.purposeHealth.clearActiveFallback(candKey)
+				}
+				client := s.countedClientWithHealth(purpose, "", cand.id, cand.config, candKey, isProbe, probeToken, degraded, false, 0)
+				out, outcome, err = s.attemptModel(callCtx, client, c, cand.request(&effort), min(c.Timeout, left), &usage)
+				if err == nil && c.schema == nil && strings.TrimSpace(out.Text) == "" {
+					outcome = "empty"
+					err = &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "model.complete: the reply was empty"}
+				}
 			}
 		}
 		s.host.Logf("assistant: %s model call%s candidate %d/%d %s via %s: %s in %s, %d request(s), %d input + %d output tokens",

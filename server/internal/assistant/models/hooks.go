@@ -14,6 +14,9 @@ func (c *Component) HealthState() *healthBook { return &c.health }
 // PurposeHealthState is the API purposes' circuit breaker (purpose_circuit.go).
 func (c *Component) PurposeHealthState() *PurposeHealthBook { return &c.purposeHealth }
 
+// TerminalCooldownState is the cross-purpose (provider, model) terminal-failure cooldown book (terminal_cooldown.go).
+func (c *Component) TerminalCooldownState() *terminalCooldownBook { return &c.terminalCooldown }
+
 // ModelPickState is the conversations' model picks (model_pick.go).
 func (c *Component) ModelPickState() *ModelPickBook { return &c.modelPicks }
 

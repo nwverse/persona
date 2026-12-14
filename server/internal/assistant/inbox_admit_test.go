@@ -72,6 +72,10 @@ func newTriageModel(t *testing.T, mode, reply string) (*triageModelStub, *ai.Cli
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":{"type":"not_found_error","message":"model: m"}}`))
 			return
+		case "unsupported":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"type":"invalid_request_error","error":{"type":"invalid_request_error","message":"Codex: The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."}}`))
+			return
 		case "slow":
 			time.Sleep(m.delay)
 		}
