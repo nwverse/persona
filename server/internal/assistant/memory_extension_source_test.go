@@ -571,7 +571,7 @@ func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
 
 // A leader's rulebooks (the rulebooks component's LeaderSection) key the turn's dedup as the memory sections check it
 // (normalizeMemoryLine), read the personal rules only on the owner's computer (ownersPersonal) and take the project of
-// the leader's direction while it is open.
+// the leader's direction while it is open. Outside a turn's dedup (leaderRulebooksSection) it is the same text.
 func TestLeaderRulebooksKeyTheTurnAsTheMemorySections(t *testing.T) {
 	ctx := context.Background()
 	s, f, st, _ := memoryAssembleService(t)
@@ -602,6 +602,9 @@ func TestLeaderRulebooksKeyTheTurnAsTheMemorySections(t *testing.T) {
 		s.directions.mu.Unlock()
 		dedup := memrecall.NewTurnDedup()
 		text := s.leaderRulebooksSectionWith(ctx, c.machine, "qa-lead", dedup)
+		if plain := s.leaderRulebooksSection(ctx, c.machine, "qa-lead"); plain != text {
+			t.Errorf("%s, direction ended %v: the section without a turn's dedup is\n%s\nwant\n%s", c.machine, c.endedAt != nil, plain, text)
+		}
 		for key, want := range map[[2]string]bool{
 			{"qa-review", ""}: true, {"", normalizeMemoryLine(review.Text)}: true, {"", normalizeMemoryLine(review.Rule.CompactText)}: true,
 			{"qa-own", ""}: c.personal, {"", normalizeMemoryLine(own.Text)}: c.personal,
