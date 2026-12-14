@@ -100,14 +100,13 @@ func modelRunLauncherSupported(l proto.Launcher) bool {
 	return modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion || l.ModelRun) && !l.RemoteAgent
 }
 
-type modelRunViewStatus uint8
+// modelRunViewStatus is a private comparable outcome, with no mutable package state.
+type modelRunViewStatus struct{ code uint8 }
 
-const (
-	modelRunViewRefused modelRunViewStatus = iota
-	modelRunViewSupported
-	modelRunViewUnavailable
-	modelRunViewUnlisted
-)
+func modelRunViewRefused() modelRunViewStatus     { return modelRunViewStatus{} }
+func modelRunViewSupported() modelRunViewStatus   { return modelRunViewStatus{code: 1} }
+func modelRunViewUnavailable() modelRunViewStatus { return modelRunViewStatus{code: 2} }
+func modelRunViewUnlisted() modelRunViewStatus    { return modelRunViewStatus{code: 3} }
 
 // modelRunView reports whether the target can run the launcher or needs a fresh launcher list.
 func (c *Component) modelRunView(ctx context.Context, name, machine string) modelRunViewStatus {
@@ -119,27 +118,27 @@ func (c *Component) modelRunView(ctx context.Context, name, machine string) mode
 		}
 		if v.Source == "persona" {
 			if modelRunAgentSupported(viewAgent(v)) {
-				return modelRunViewSupported
+				return modelRunViewSupported()
 			}
-			return modelRunViewRefused
+			return modelRunViewRefused()
 		}
 		if v.ModelRunMachines == nil {
 			if modelRunSourceSupported(v.Source, viewAgent(v), v.builtinCompanion) {
-				return modelRunViewSupported
+				return modelRunViewSupported()
 			}
-			return modelRunViewRefused
+			return modelRunViewRefused()
 		}
 		if machine == "" {
 			if len(v.ModelRunMachines) > 0 {
-				return modelRunViewSupported
+				return modelRunViewSupported()
 			}
-			return modelRunViewRefused
+			return modelRunViewRefused()
 		}
 		if slices.Contains(v.ModelRunMachines, machine) {
-			return modelRunViewSupported
+			return modelRunViewSupported()
 		}
 		if slices.Contains(v.Machines, machine) {
-			return modelRunViewRefused // the target listed it without model.run support
+			return modelRunViewRefused() // the target listed it without model.run support
 		}
 		break
 	}
@@ -149,11 +148,11 @@ func (c *Component) modelRunView(ctx context.Context, name, machine string) mode
 			continue
 		}
 		if listedRCLauncher(l) && modelRunLauncherSupported(l) && c.IsDiscoveredAllowed(ctx, machine, l) {
-			return modelRunViewUnavailable
+			return modelRunViewUnavailable()
 		}
-		return modelRunViewRefused
+		return modelRunViewRefused()
 	}
-	return modelRunViewUnlisted
+	return modelRunViewUnlisted()
 }
 
 // NoAPIStatus is the catalog key for an unconfigured API use, on the settings row and on a done judge's task alike.
@@ -312,10 +311,10 @@ func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding,
 			viaMachine := s.host.Settings(ctx).machineID
 			if connect && name != "claude" {
 				status := s.modelRunView(ctx, name, viaMachine)
-				if status != modelRunViewSupported {
-					if viaMachine != "" && (status == modelRunViewUnavailable || status == modelRunViewUnlisted) {
+				if status != modelRunViewSupported() {
+					if viaMachine != "" && (status == modelRunViewUnavailable() || status == modelRunViewUnlisted()) {
 						s.refreshModelRunLauncher(ctx, viaMachine, name, false)
-						if status == modelRunViewUnavailable {
+						if status == modelRunViewUnavailable() {
 							return c, modelRunUnavailable(name)
 						}
 					}
