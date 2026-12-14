@@ -50,7 +50,10 @@ export function SpaceSupervisor({ track, conversations, loadError, onReload }: {
   return (
     <section className="mb-5" aria-label={t("spaces.supervisor")} data-space-supervisor aria-busy={busy}>
       <SectionTitle center>{t("spaces.supervisor")}</SectionTitle>
-      <div className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-card">
+      <form className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-card" onSubmit={(event) => {
+        event.preventDefault();
+        if (selected && candidates.some((s) => s.session_id === selected) && failure?.stage !== "refresh") void change(selected);
+      }}>
         <p className="text-meta text-ink-2" role="status">
           {busy ? t("spaces.supervisor_saving") : route ? (
             <a className="font-medium text-accent-ink hover:underline" href={href(route)} onClick={(e) => onLinkClick(e, route)}>
@@ -68,20 +71,18 @@ export function SpaceSupervisor({ track, conversations, loadError, onReload }: {
                 {candidates.map((s) => <option key={s.session_id} value={s.session_id}>{conversationTitle(s)}</option>)}
               </select>
             </label>
-            {/* ui-placement-ok: required inline editor submit for the space's supervisor assignment */}
-            <Button size="sm" busy={busy} disabled={!selected || !candidates.some((s) => s.session_id === selected) || failure?.stage === "refresh"} onClick={() => void change(selected)}>
+            <Button type="submit" size="sm" busy={busy} disabled={!selected || !candidates.some((s) => s.session_id === selected) || failure?.stage === "refresh"}>
               {t(supervisor ? "spaces.supervisor_replace" : "spaces.supervisor_assign")}
             </Button>
           </div>
         )}
         {supervisor && (
           <div>
-            {/* ui-placement-ok: clears the assignment shown by this inline editor */}
             <Button tone="quiet" size="sm" disabled={busy || failure?.stage === "refresh"} onClick={() => void change("")}>{t("spaces.supervisor_remove")}</Button>
           </div>
         )}
         {failure && <ListError text={t(failure.stage === "refresh" ? "spaces.supervisor_refresh_failed" : "spaces.supervisor_failed")} original={failure.original} onRetry={() => void change(failure.id, failure.stage === "refresh")} />}
-      </div>
+      </form>
     </section>
   );
 }
