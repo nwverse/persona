@@ -25,7 +25,7 @@ func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []
 		if c.Status != proto.StatusIdle && c.Status != proto.StatusDone && c.Status != proto.StatusBlocked && c.Status != proto.StatusInterrupted {
 			continue
 		}
-		// A live owner card is the wait itself: the needs-you branch owns it, so the follow-up must not re-nag.
+		// A live owner card is the wait itself; the needs-you branch owns it, so do not re-nag.
 		if ownerwait.LiveCardAwaits(c) {
 			continue
 		}

@@ -1949,9 +1949,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		ToolName: "ask_user", ToolInput: args, ContextView: a.ContextView, DecisionClass: askUserDecisionClass(a.WhyOwner, a.OwnerAction),
 		CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
 	}
-	// An explicit, validated todo_id binds the card to that task even when the calling session is not its active agent.
-	// The normal bindInteractionTodo active-session binding still runs later for fleet cards, but an explicit owner
-	// review link must win so the answer is recorded on the named task and can carry an execute grant.
+	// A validated explicit todo_id wins over the active-session default so the answer lands on the named task.
 	if todoID, ok := s.bindExplicitAskTodo(ctx, machine, sessionID, a.TodoID); ok {
 		ix.TodoID = wireids.TodoID(todoID)
 	}
@@ -1970,9 +1968,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}
 	keepAskDecision(&ix, da, deadline)
 	markRecommended(s.lang(ctx), s.location(ctx), ix.Questions, deadline)
-	// A validated explicit task link on an owner-facing card makes it the task's owner wait: record it so the
-	// stall/idle clocks do not re-nag while the card is pending and the answer hook ends the wait. Internal execution
-	// questions are the supervisor's own decisions, not an owner wait.
+	// An owner-facing linked card is the task's owner wait; internal execution questions are the supervisor's own.
 	if ix.TodoID != "" && a.DecisionScope != "internal" && len(a.Questions) > 0 {
 		s.registerAskUserOwnerWait(ctx, string(ix.TodoID), ix.ID, a.Questions[0].Question)
 	}
