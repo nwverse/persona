@@ -8,7 +8,6 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -213,15 +212,8 @@ func serveHubPreflight(in io.Reader, out io.Writer, binaryBuild int64, source []
 		if err != nil {
 			return err
 		}
-		if len(violations) == 0 {
-			continue
-		}
-		already := slices.ContainsFunc(checks, func(c proto.HubUpgradeCheck) bool {
-			return c.Code == proto.HubUpgradeCodeDatabaseIncompatible && slices.Contains(c.Affected, spec.affected)
-		})
-		if !already {
-			checks = append(checks, finding(DBCategory(), false, proto.HubUpgradeCodeDatabaseIncompatible,
-				spec.affected, proto.HubUpgradeNextStepReviewUpdate))
+		if len(violations) != 0 {
+			checks = appendDatabaseBlock(checks, spec.affected)
 		}
 	}
 	if checks == nil {

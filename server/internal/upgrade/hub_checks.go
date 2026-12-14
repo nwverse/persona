@@ -85,6 +85,36 @@ func (s *HubSnapshot) RequireDatabaseStartup(track db.MigrationTrack, generation
 	}
 }
 
+// MigrationContractFindings checks the local SQL contract for an undeclared
+// release. Expose each affected database once and keep SQL details local.
+func MigrationContractFindings(check func(db.Sets) ([]db.MigrationContractViolation, error)) ([]proto.HubUpgradeCheck, error) {
+	if check == nil {
+		check = db.CheckEmbeddedMigrations
+	}
+	violations, err := check(db.AllSets)
+	if err != nil {
+		return nil, err
+	}
+	var checks []proto.HubUpgradeCheck
+	for _, v := range violations {
+		affected := proto.HubUpgradeAffectedHubDatabase
+		if v.Part == "manager" {
+			affected = proto.HubUpgradeAffectedManagerDatabase
+		}
+		checks = appendDatabaseBlock(checks, affected)
+	}
+	return checks, nil
+}
+
+func appendDatabaseBlock(checks []proto.HubUpgradeCheck, affected proto.HubUpgradeAffected) []proto.HubUpgradeCheck {
+	for _, c := range checks {
+		if c.Code == proto.HubUpgradeCodeDatabaseIncompatible && slices.Contains(c.Affected, affected) {
+			return checks
+		}
+	}
+	return append(checks, finding(DBCategory(), false, proto.HubUpgradeCodeDatabaseIncompatible, affected, proto.HubUpgradeNextStepReviewUpdate))
+}
+
 // BaselineDatabaseWriteChecks evaluates an artifact that has no candidate-side preflight declaration.
 func (s HubSnapshot) BaselineDatabaseWriteChecks() []proto.HubUpgradeCheck {
 	return s.data.DatabaseGenerations.checkWrites(func(_ db.MigrationTrack, generation int64) bool {
