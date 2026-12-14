@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- An official package can leave a disabled built-in in its slot after uninstall (#31852). A retained space can
+  also keep its ID through restore and a second retirement. Match the retirement generation in the deletion
+  transaction and check the retained settings row before moving files. A compatible reinstall consumes that
+  row and adopts the directories even while the old business space remains detached.
+
 - A computer acknowledges a lease renewal even when the program has already stopped (#31852). Drop the
   expiry notification and the next status reply in tests. Check that a later round recovers the program
   and that a reply delayed across a withdrawal cannot restore the grant. Older computers report revision
