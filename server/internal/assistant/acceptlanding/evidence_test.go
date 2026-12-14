@@ -19,7 +19,7 @@ func gapReport(field, value string) string {
 	return "The analysis is ready.\n\n### Persona 工作报告\n\n- Status: done\n- Merged: n/a\n- Deployed: n/a\n- " + field + ": " + value + "\n\n---" // i18n-ignore: real report headings
 }
 
-func TesthasLandingEvidence(t *testing.T) {
+func TestHasLandingEvidence(t *testing.T) {
 	checks := []assistantwire.ReviewCheck{{Criterion: "c", Met: true}}
 	in := func(mod func(*landingEvidence)) landingEvidence {
 		x := landingEvidence{checks: checks, prURLPattern: func(s string) bool { return strings.Contains(s, "/pull/") }, otherReview: func(s string) bool { return false }}
