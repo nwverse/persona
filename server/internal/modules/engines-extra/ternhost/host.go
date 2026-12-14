@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modules/engines-extra/terncli"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -293,7 +292,7 @@ loop:
 			v.layout.Agents = append(v.layout.Agents, a)
 		}
 	}
-	nodekit.FillSpaceDirectories(v.layout.Spaces, v.layout.Panes)
+	host.FillSpaceDirectories(v.layout.Spaces, v.layout.Panes)
 	return v, nil
 }
 
@@ -305,7 +304,7 @@ func ternAgent(s terncli.Session, t terncli.Tab, b terncli.Block, p *terncli.Pro
 	a := host.Agent{
 		Cwd: b.Cwd(), PaneID: host.PaneRef{Kind: host.Tern, ID: b.ID()}.String(),
 		WorkspaceID: s.ID(), TabID: t.ID(),
-		Title: nodekit.StripSpinner(b.Title()), RawTitle: b.Title(),
+		Title: host.StripSpinner(b.Title()), RawTitle: b.Title(),
 	}
 	if p == nil || p.Foreground() == nil {
 		return a
@@ -315,7 +314,7 @@ func ternAgent(s terncli.Session, t terncli.Tab, b terncli.Block, p *terncli.Pro
 	if ternShellOrHerdr(fg) {
 		return a
 	}
-	if k := nodekit.AgentOfCmd(fg.Argv()); k != "" {
+	if k := host.AgentOfCmd(fg.Argv()); k != "" {
 		a.Agent, a.AgentStatus = k, proto.StatusUnknown
 	}
 	return a
@@ -327,7 +326,7 @@ func ternShellOrHerdr(fg *terncli.Proc) bool {
 	if argv := fg.Argv(); len(argv) > 0 {
 		argv0 = argv[0]
 	}
-	return nodekit.ShellProgram(fg.Name()) || nodekit.ShellProgram(argv0) || fg.Name() == "herdr" || filepath.Base(argv0) == "herdr"
+	return host.ShellProgram(fg.Name()) || host.ShellProgram(argv0) || fg.Name() == "herdr" || filepath.Base(argv0) == "herdr"
 }
 
 func (h *Host) Snapshot(ctx context.Context) (*host.Layout, error) {
@@ -524,7 +523,7 @@ func (h *Host) front(ctx context.Context, pane host.PaneRef) (string, error) {
 	if err != nil {
 		return "", ternInputErr(err)
 	}
-	if p.Foreground() == nil || ternShellOrHerdr(p.Foreground()) || nodekit.AgentOfCmd(p.Foreground().Argv()) == "" {
+	if p.Foreground() == nil || ternShellOrHerdr(p.Foreground()) || host.AgentOfCmd(p.Foreground().Argv()) == "" {
 		return "", host.Mark(fmt.Errorf("tern: no agent runs in front of block %s", pane.ID), host.ErrNotDelivered)
 	}
 	return w, nil
@@ -539,7 +538,7 @@ func (h *Host) Prompt(ctx context.Context, pane host.PaneRef, text string) error
 		return err
 	}
 	id := pane.ID
-	if err := h.c.Paste(ctx, w, id, strings.ReplaceAll(text, "\x1b", nodekit.InertEscape)); err != nil {
+	if err := h.c.Paste(ctx, w, id, strings.ReplaceAll(text, "\x1b", host.InertEscape)); err != nil {
 		return ternInputErr(err)
 	}
 	afterPaste := func(err error) error {
@@ -548,7 +547,7 @@ func (h *Host) Prompt(ctx context.Context, pane host.PaneRef, text string) error
 	select {
 	case <-ctx.Done():
 		return afterPaste(ctx.Err())
-	case <-time.After(nodekit.PasteGap(text, nodekit.DefaultSubmitGap)):
+	case <-time.After(host.PasteGap(text, host.DefaultSubmitGap)):
 	}
 	w, err = h.front(ctx, pane)
 	if err != nil {
