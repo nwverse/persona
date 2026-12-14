@@ -37,7 +37,7 @@ class ExtensionUIStreamControllerTest {
         session.visibility(true,true)
         val open = connection.sent.single().getValue("request").jsonObject
         assertEquals(JsonPrimitive(""),open["state"])
-        assertEquals(JsonPrimitive(15), open.getValue("context").jsonObject["ui_version"])
+        assertEquals(JsonPrimitive(18), open.getValue("context").jsonObject["ui_version"])
         assertNull(open.getValue("context").jsonObject["conversation_presentations"])
         assertEquals(JsonPrimitive("manager-a"),connection.sent.single()["manager"])
         connection.frame("""{"type":"extension_ui_stream","kind":"snapshot","manager":"manager-a","request_id":${open.getValue("request_id")},"snapshot":$snapshot}""")
@@ -207,7 +207,7 @@ class ExtensionUIStreamControllerTest {
         controller.close()
     }
 
-    @Test fun v15AdvertisementRetainsTheNativeStreamV1TableProfile() = runTest {
+    @Test fun v18AdvertisementRetainsTheNativeStreamV1TableProfile() = runTest {
         val connection = Connection()
         val controller = controller(connection)
         val payload = """
@@ -230,7 +230,7 @@ class ExtensionUIStreamControllerTest {
         val firstSection = modelessView.getValue("sections").jsonArray.single().jsonObject
         val firstTable = firstSection.getValue("items").jsonArray.single().jsonObject
         for ((key, value) in listOf(
-            "visible" to JsonPrimitive(false), "sortable" to JsonPrimitive(true), "cell_styles" to JsonArray(emptyList())
+            "sortable" to JsonPrimitive(true), "cell_styles" to JsonArray(emptyList())
         )) {
             val extendedTable = JsonObject(firstTable + (key to value))
             val extendedSection = JsonObject(firstSection + ("items" to JsonArray(listOf(extendedTable))))
@@ -240,16 +240,15 @@ class ExtensionUIStreamControllerTest {
         controller.close()
     }
 
-    @Test fun v17PageAdvertisementKeepsNativeStreamV1At15AndRejectsV16AndV17Fields() = runTest {
-        assertEquals(17, ExtensionUi.SupportedVersion)
-        assertEquals(17, persona.core.hub.HttpExtensionManagement.UI_VERSION)
-        assertEquals(15, NativeStreamUiVersion)
+    @Test fun v18PageAndNativeStreamShareVersionButKeepStreamComponentRestrictions() = runTest {
+        assertEquals(18, ExtensionUi.SupportedVersion)
+        assertEquals(18, persona.core.hub.HttpExtensionManagement.UI_VERSION)
         val connection = Connection()
         val controller = controller(connection)
         runCurrent()
         controller.adapter.session.visibility(true, true)
         val open = connection.sent.single().getValue("request").jsonObject
-        assertEquals(JsonPrimitive(15), open.getValue("context").jsonObject["ui_version"])
+        assertEquals(JsonPrimitive(18), open.getValue("context").jsonObject["ui_version"])
         val headerWithThumbnail = JsonCodec.parseToJsonElement(
             """{"sections":[{"key":"albums","items":[{"type":"header","key":"album","title":"Field recordings","thumbnail":{"ref":"coast-cover","aspect":"wide"}}]}]}"""
         ).jsonObject
