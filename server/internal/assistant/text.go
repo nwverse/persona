@@ -45,20 +45,10 @@ type transcriptReadOptions struct {
 	IncludeTools bool   `json:"include_tools"`
 	MaxBytes     int    `json:"max_bytes"`
 	Mode         string `json:"mode"`
-	// Offset is the byte of the rendered transcript a page starts at; absent, the read keeps the newest bytes.
-	Offset *int `json:"offset"`
+	Offset       *int   `json:"offset"` // the byte a page starts at; absent, the read keeps the newest bytes
 }
 
-// offset is the read's start for textfmt.FormatTranscriptRead: textfmt.TranscriptTail unless a page was asked for.
-func (o transcriptReadOptions) offset() int {
-	if o.Offset == nil {
-		return textfmt.TranscriptTail
-	}
-	return *o.Offset
-}
-
-// readTranscriptText keeps session metadata and the newest transcript bytes, including the tail of long replies, or
-// the page opts.Offset asks for. The byte budget includes the header and the notice that says what was left out.
+// readTranscriptText is textfmt.FormatTranscriptRead with links to the items and the outward reader's redaction.
 func readTranscriptText(ctx context.Context, head, link string, items []proto.Item, opts transcriptReadOptions) string {
 	var linkFn func(string) string
 	if link != "" {
@@ -68,7 +58,7 @@ func readTranscriptText(ctx context.Context, head, link string, items []proto.It
 	if isOutwardReader(ctx) {
 		redact = func(s string) string { return outwardText(true, s) }
 	}
-	return textfmt.FormatTranscriptRead(head, items, opts.IncludeTools, opts.MaxBytes, opts.offset(), opts.Mode, linkFn, redact)
+	return textfmt.FormatTranscriptRead(head, items, opts.IncludeTools, opts.MaxBytes, textfmt.TranscriptOffset(opts.Offset), opts.Mode, linkFn, redact)
 }
 
 // transcriptText keeps per-message clips and detailed tool lines for dispatch reads.

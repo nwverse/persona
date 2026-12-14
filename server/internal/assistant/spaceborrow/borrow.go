@@ -151,11 +151,7 @@ func (b Borrow) Read(ctx context.Context, self string, args json.RawMessage) (te
 		return "", true, errors.New("that space's conversation could not be read: nothing was read")
 	}
 	head := conversationTitle(c) + " " + c.SessionID
-	offset := textfmt.TranscriptTail
-	if a.Offset != nil {
-		offset = *a.Offset
-	}
-	body := textfmt.FormatTranscriptRead(head, res.Items, a.IncludeTools, a.MaxBytes, offset, a.Mode, nil, nil)
+	body := textfmt.FormatTranscriptRead(head, res.Items, a.IncludeTools, a.MaxBytes, textfmt.TranscriptOffset(a.Offset), a.Mode, nil, nil)
 	ref := newID()
 	book.add(record{id: ref, session: self, machine: machine, space: space, start: start.Seq, at: b.now()})
 	return Envelope(ref, space, turns, body), true, nil

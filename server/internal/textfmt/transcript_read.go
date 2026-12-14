@@ -39,6 +39,15 @@ func NormalizeTranscriptMode(raw string) (string, error) {
 // TranscriptTail is the offset of a read that keeps the newest part of a transcript (FormatTranscriptRead).
 const TranscriptTail = -1
 
+// TranscriptOffset is a read tool's optional offset argument as FormatTranscriptRead takes it: TranscriptTail when
+// the call has none.
+func TranscriptOffset(offset *int) int {
+	if offset == nil {
+		return TranscriptTail
+	}
+	return *offset
+}
+
 // FormatTranscriptRead renders a transcript under mode and fits it, session metadata included, in maxBytes (clamped to
 // [MinTranscriptBytes, MaxTranscriptBytes]). With offset TranscriptTail (any negative offset) it keeps the newest
 // bytes; with offset >= 0 it returns the page of the rendered transcript that starts at that byte, so a caller can read
