@@ -255,6 +255,49 @@ func TestLarkxDMNativeRevokeKeepsSessionWhenRevisionStillValid(t *testing.T) {
 	}
 }
 
+func TestLarkxDMWorkspaceReadEnforcesCallBudgetAndExpiry(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	rec.WorkspaceRevision = "rev-budget"
+	rec.WorkspaceBackend = assistantwire.WorkspaceBackendGuest
+	if err := s.guestSetLarkxDM(t.Context(), "mac", rec.SessionID, rec.Key,
+		[]string{larkxDMReplyTool, guestworkspace.CodeRead}); err != nil {
+		t.Fatal(err)
+	}
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		var req assistantwire.LarkxWorkspaceRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatal(err)
+		}
+		return assistantwire.LarkxWorkspaceResponse{Text: "evidence line"}, nil
+	})
+	args := json.RawMessage(`{"request_id":"om_1","resource":"api","path":"src/app.go","first_line":1,"last_line":2}`)
+	call := func() proto.ToolResult {
+		payload, _ := json.Marshal(map[string]any{"session_id": rec.SessionID, "name": guestworkspace.CodeRead, "args": args, "guest": true})
+		response, handled, err := s.NodeRequest(t.Context(), "mac", "mcp.call", payload)
+		if err != nil || !handled {
+			t.Fatalf("handled=%v err=%v", handled, err)
+		}
+		return response.(proto.ToolResult)
+	}
+	for i := 0; i < guestworkspace.MaxCalls; i++ {
+		if out := call(); out.IsError {
+			t.Fatalf("call %d rejected before budget: %+v", i+1, out)
+		}
+	}
+	if out := call(); !out.IsError {
+		t.Fatalf("call %d exceeded the per-request budget", guestworkspace.MaxCalls+1)
+	}
+	if got := s.larkxDMBook().records[rec.Key].WorkspaceCalls; got != guestworkspace.MaxCalls {
+		t.Fatalf("WorkspaceCalls = %d, want %d", got, guestworkspace.MaxCalls)
+	}
+	// An expired request fails closed even with budget left.
+	rec.WorkspaceCalls = 0
+	rec.ExpiresAt = time.Now().Add(-time.Minute)
+	if out := call(); !out.IsError {
+		t.Fatal("expired workspace request still returned evidence")
+	}
+}
+
 func TestLarkxDMWorkspaceReviewFailureBlocksAllConfirm(t *testing.T) {
 	s, ft, rec := larkxDMTestService(t, "all_confirm")
 	rec.WorkspaceRevision = "synthetic-revision"
