@@ -4,7 +4,7 @@
   "biometric_required": "この操作には生体認証が必要です。対応する iPhone、Mac、Android 端末で Persona をお使いください。",
   "reauthorize_title": "重要な操作の再確認",
   "reauthorize_body": "ここでは生体認証を利用できません。今回だけ {extension} に「{action}」の実行を許可しますか？",
-  "protected_copied": "コピーしました。内容が変わっていなければ、{seconds} 秒後にクリップボードの消去を試みます。",
+  "protected_copied": "コピーしました。内容が変わっていなければ、Persona が {seconds} 秒後にクリップボードの消去を試みます。",
   "protected_copy_failed": "コピーできませんでした。クリップボードへのアクセスを許可して、もう一度お試しください。",
   "action_confirm_body": "{extension} に「{action}」の実行を許可しますか？",
   "action_confirm_button": "操作を許可",

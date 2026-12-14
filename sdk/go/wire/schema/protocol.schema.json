@@ -230,7 +230,7 @@
       "required": ["value"],
       "properties": {
         "value": {"type": "string", "minLength": 1, "maxLength": 4096},
-        "clear_after_seconds": {"type": "integer", "minimum": 5, "maximum": 300, "default": 30},
+        "clear_after_seconds": {"type": "integer", "minimum": 5, "maximum": 300},
         "label": {"type": "string"},
         "toast": {"type": "string"}
       }
