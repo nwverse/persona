@@ -24,19 +24,43 @@ func TestWorkspacePortContracts(t *testing.T) {
 	const httpMethods = "CheckTarget WriteError"
 	api, module, info := workspaceTypes(t)
 	for _, port := range []struct {
-		name, used, other string
+		name, selected, declaredOnly string
 	}{
-		// All three workspace ports also satisfy the shared HTTP helper.
-		{"workspaceHTTPPort", httpMethods, ""},
-		{"WorkspaceConfigPort", `Manager Directions Direction CreateDirection RenameDirection EditDirectionNotes EndDirection
-			Profile EditProfile AttentionPrefs SaveAttentionPrefs ProposeDirectionNotes ProposeProfile ProposeAttentionPrefs`, httpMethods},
-		{"WorkspaceOrchestrationPort", "Hierarchy SetParent SplitTask MergeTasks WriteConflicts MergeTrain", httpMethods},
-		{"WorkspaceGovernancePort", "DecisionGroups AnswerDecision Reorganize Retitle TaskTimeline ConfirmWrite", httpMethods},
-		{"OwnerUtterancePort", "RunOwnerUtteranceTriage TriageOwnerUtteranceWindow LatestOwnerUtteranceWindow CorrectOwnerUtterance OwnerWordsProgress",
-			"OwnerUtterances SortOwnerUtterance TriageOwnerUtterances TaskOwnerUtterances SeeOwnerWordsTask"},
-		{"OwnerWordsProgressPort", "Run Start Read Write Finish SortItems SortApply SortDone", "Presence Apply"},
-		{"TodoPort", `InventoryLoaded WorkspaceBoard WorkspaceHistory WorkspaceConfig WorkspaceOrchestration
-			WorkspaceGovernance TodoTitle`, "Personal"},
+		// Production selects CheckTarget and WriteError through workspaceHTTPPort,
+		// so both are declaredOnly on the three modapi workspace interfaces.
+		{name: "workspaceHTTPPort", selected: httpMethods},
+		{
+			name: "WorkspaceConfigPort",
+			selected: `Manager Directions Direction CreateDirection RenameDirection EditDirectionNotes EndDirection
+				Profile EditProfile AttentionPrefs SaveAttentionPrefs ProposeDirectionNotes ProposeProfile ProposeAttentionPrefs`,
+			declaredOnly: httpMethods,
+		},
+		{
+			name:         "WorkspaceOrchestrationPort",
+			selected:     "Hierarchy SetParent SplitTask MergeTasks WriteConflicts MergeTrain",
+			declaredOnly: httpMethods,
+		},
+		{
+			name:         "WorkspaceGovernancePort",
+			selected:     "DecisionGroups AnswerDecision Reorganize Retitle TaskTimeline ConfirmWrite",
+			declaredOnly: httpMethods,
+		},
+		{
+			name:         "OwnerUtterancePort",
+			selected:     "RunOwnerUtteranceTriage TriageOwnerUtteranceWindow LatestOwnerUtteranceWindow CorrectOwnerUtterance OwnerWordsProgress",
+			declaredOnly: "OwnerUtterances SortOwnerUtterance TriageOwnerUtterances TaskOwnerUtterances SeeOwnerWordsTask",
+		},
+		{
+			name:         "OwnerWordsProgressPort",
+			selected:     "Run Start Read Write Finish SortItems SortApply SortDone",
+			declaredOnly: "Presence Apply",
+		},
+		{
+			name: "TodoPort",
+			selected: `InventoryLoaded WorkspaceBoard WorkspaceHistory WorkspaceConfig WorkspaceOrchestration
+				WorkspaceGovernance TodoTitle`,
+			declaredOnly: "Personal",
+		},
 	} {
 		t.Run(port.name, func(t *testing.T) {
 			pkg := api
@@ -70,8 +94,8 @@ func TestWorkspacePortContracts(t *testing.T) {
 					t.Errorf("%s methods = %v, want %v", label, got, want)
 				}
 			}
-			check("declared", declared, port.used+" "+port.other)
-			check("selected", slices.Collect(maps.Keys(used)), port.used)
+			check("declared", declared, port.selected+" "+port.declaredOnly)
+			check("selected", slices.Collect(maps.Keys(used)), port.selected)
 		})
 	}
 }
