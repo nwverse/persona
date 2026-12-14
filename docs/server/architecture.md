@@ -2759,8 +2759,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   themselves. The root's tests of the policy run it through a whole `Service`; each role's choice, the params a send
   and a start carry and the tone card's view of a conversation are the component's own tests, on a fake `Host`.
   handed over, which a receipt's files carry, is the root's `taskFile`, moved under its own name and named `File`, an
-  alias, for the root, so the wire types ratchet counts its `Error` field once, as before the move; the root names it
-  `taskFile`, a type over `File`. The root keeps the file's name, `task_files.go`, for its side: the alias,
+  alias over an unexported struct, for the root: in the contract package `assistantwire` its `Error` field would be a
+  new weak name for the wire types ratchet, and an exported struct in the package would be a new exported-field record
+  for `TestDomainLayers`, which does not count an alias; the root names it `taskFile`, a type over `File`. The root
+  keeps the file's name, `task_files.go`, for its side: the alias,
   `taskFile`, the accessor, `taskFilesTask` (the id, origin, supervisor and quiet switch the component reads of a
   to-do), the `Host` adapter, and one-line forwarders under the old names, which keep the to-do and supervise files that
   call them unchanged. Its `Host` embeds nothing: it names the `platform.Base` methods it uses (`Call`, `Logf`), whether

@@ -78,10 +78,10 @@ func Paths(reply string) []string {
 // that hears of the task (Local "" when there was nothing to copy: the same computer, or a copy that failed, with Error
 // saying why). A task's receipt lists the files of its turn (files); clients that do not know them ignore them.
 //
-// File is the root's taskFile, moved under its own name, under a name the root package can write. The type keeps its
-// name so that the wire types ratchet (scripts/ci/wire_types_ratchet.py) counts its Error field once, as before the
-// move: in a contract package such as assistantwire it would be a new weak name, and an exported struct here would be
-// a new exported-field record for TestDomainLayers.
+// File is the root's taskFile, moved under its own name, under a name the root package can write. The record stays out
+// of the contract package assistantwire, where its Error field would be a new weak name for the wire types ratchet
+// (scripts/ci/wire_types_ratchet.py). It is an alias over an unexported struct because an exported struct here would be
+// a new exported-field record for archguard's TestDomainLayers, which does not count an alias.
 type File = taskFile
 
 type taskFile struct {
