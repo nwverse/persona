@@ -56,6 +56,7 @@ module web-publishing
 # Module roots and independently packaged standard extensions.
 go server/extensions/briefing briefing
 go server/extensions/cache-monitor cache-monitor
+go server/extensions/imessage/... imessage
 go server/extensions/office/... office
 go server/extensions/second-opinion second-opinion
 go server/extensions/volc/... volc
@@ -179,6 +180,7 @@ go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/convinturn core
 go server/internal/assistant/convpins core
 go server/internal/assistant/convpins/integration core
+go server/internal/assistant/convproject core
 go server/internal/assistant/convswitch core
 go server/internal/assistant/convswitch/integration core
 go server/internal/assistant/convtags core
@@ -292,6 +294,7 @@ go server/internal/assistant/managedworkspace core
 go server/internal/assistant/managerhost core
 go server/internal/assistant/managerhost/integration core
 go server/internal/assistant/mcpdedup core
+go server/internal/assistant/mcpdiscovery core
 go server/internal/assistant/mcpwaitreport core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
@@ -379,6 +382,7 @@ go server/internal/assistant/schedulewatch core
 go server/internal/assistant/screencard core
 go server/internal/assistant/searchindex core
 go server/internal/assistant/secondopinionadapt core
+go server/internal/assistant/secretfill core
 go server/internal/assistant/secrets core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/selfcheck core
@@ -902,6 +906,8 @@ web web/src/ui core
 web web/src/ui/brands core
 web web/src/ui/engines core
 web web/src/ui/font-assets core
+web web/src/ui/icon-library core
+web web/src/ui/icon-library/svg core
 web web/src/ui/model-panel core
 web web/src/ui/stream core
 web web/src/views core

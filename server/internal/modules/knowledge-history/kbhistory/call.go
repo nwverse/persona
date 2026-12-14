@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -21,7 +22,11 @@ func (d *historyDriver) gate(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, stopped := ReadStop(d.data); stopped {
+	e, err := d.assets(ctx)
+	if err != nil || e.ReadOnly() {
+		return halt(false, "kb_unavailable")
+	}
+	if _, stopped := ReadStop(e); stopped {
 		return halt(false, "stop_file")
 	}
 	cfg := d.cfg(ctx)
@@ -42,20 +47,19 @@ func (d *historyDriver) gate(ctx context.Context) error {
 		local := localPaceFor(src)
 		pc.pace.SlowFloor, pc.pace.VerySlow = local.SlowFloor, local.VerySlow
 	}
-	e, err := d.eng(ctx)
-	if err != nil {
-		return halt(false, "kb_unavailable")
-	}
-	if p, ok, err := LoadPlan(d.data, d.source); err != nil || !ok || p.ApprovedAt == nil {
+	p, ok, err := e.LoadPlan(d.source)
+	if err != nil || !ok {
 		return halt(false, "not_approved")
 	}
-	sel, ret := Selection(e)
-	if sel.Stopgap() { // the document does not read now: the approval is kept, and the next round tries again
+	n, err := p.RevokeIfWidened()
+	switch {
+	case errors.Is(err, kbwire.ErrHistoryNotApproved):
+		return halt(false, "not_approved")
+	case errors.Is(err, kbwire.ErrHistorySelectionUnavailable):
 		return halt(false, "selection_unavailable")
-	}
-	if n, err := d.revokeWidened(d.source, sel, ret); err != nil {
+	case err != nil:
 		return failed(ctx, "plan_save_failed", err)
-	} else if n > 0 {
+	case n > 0:
 		return halt(false, "plan_changed", "count", strconv.Itoa(n))
 	}
 	return d.beat(false)
