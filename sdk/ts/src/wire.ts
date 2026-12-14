@@ -1550,6 +1550,21 @@ export interface UIItem {
   group?: UIGroup;
   /** An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime. */
   web_bundle?: WebBundle;
+  /** Full pages and side panels only: the files a button of this page (action.upload) may take from the user. */
+  upload?: UIUpload;
+}
+
+/**
+ * The files a page takes from the user (docs "Files from the user"): the hub refuses any other type, a larger file
+ * and more files at once, and hands the rest to ui.action as files.
+ */
+export interface UIUpload {
+  /** File name extensions, lowercase with the dot (".epub"). */
+  accept: string[];
+  /** The most one file may be, in bytes (at most 1 GiB). */
+  max_bytes: number;
+  /** The most files one press takes (1 when not said). */
+  max_files?: number;
 }
 
 /**
@@ -2142,6 +2157,19 @@ export interface UIParams {
   machine?: UIMachine;
   launcher?: UILauncher;
   item?: UIInboxItem;
+  /** ui.action only, for an action with upload: the files the user picked, in the order picked. */
+  files?: UIFile[];
+}
+
+/**
+ * A file the user uploaded for an action (docs "Files from the user"): its name as the user's file was called (no
+ * directories), its size in bytes, and where it is now, inside the extension's own data directory. The hub deletes it
+ * when ui.action returns: move or copy it to keep it.
+ */
+export interface UIFile {
+  name: string;
+  size: number;
+  path: string;
 }
 
 /**
@@ -4397,6 +4425,12 @@ export interface Action {
    * confirm or submit; never consumes persistent reply.
    */
   set?: SetActionTarget;
+  /**
+   * Ask the user for files first: the app offers the files the page's ui contribution declares in upload (manifest),
+   * uploads them to the hub, and sends this action with them; the extension gets them as files. An app that does not
+   * know it sends the action without files.
+   */
+  upload?: boolean;
   /**
    * Local clipboard action only. The id identifies the action, never an RPC. Do not combine with other actions,
    * confirm, submit or values.
@@ -8082,6 +8116,15 @@ export interface ConnectorChangedEvent {
 }
 
 /**
+ * An ID: ChannelMachineID.
+ */
+export type ChannelMachineID = string & { readonly __brand: "ChannelMachineID" };
+/** A ChannelMachineID from its raw string. */
+export function channelMachineID(raw: string): ChannelMachineID {
+  return raw as ChannelMachineID;
+}
+
+/**
  * error.code a program answers besides the base ErrorCode: cannot_send, nowhere to send to yet (before the owner's
  * first message). Another failure of channel.send is tried again after 1, 2 and 4 seconds with the same ref.
  */
@@ -8182,7 +8225,7 @@ export interface ChannelMessage {
    * Preferred online computer for a newly opened non-main conversation. If unavailable, the hub tries
    * candidate_machines before the normal default computer.
    */
-  machine_id?: string;
+  machine_id?: ChannelMachineID;
   /**
    * Candidate computers for a newly opened non-main conversation. The hub prefers the eligible online computer with
    * the most headroom, and uses the normal default computer if no candidate can be used.

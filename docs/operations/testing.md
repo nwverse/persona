@@ -18,10 +18,28 @@ n=0 failed=""; for f in $(find scripts -name 'test_*.py' -not -path '*/node_modu
 
 ## Hosted CI
 
+**PR Fast Guards** gives contributors and coding Agents early feedback on the synthetic merge. It compares against
+`HEAD^1` and checks that `HEAD^2` is the PR head. The first parent supplies the guard scripts and Core path rules.
+The static job checks the privacy diff, changed ratchets, changed Go files, affected migrations and Agent guides.
+Copy, review-round names and enum-like column guesses give warnings. Raising a baseline still fails. A Core change
+needs the `core-change` label and a reason under `## Why this must change the core`. Adding a label or editing the PR
+reruns the checks. Local merge checks retain their own rules.
+
+Changes under `server/` or `schema/` also run archguard without Postgres. A passing run needs no second checkout.
+On failure, only failing tests run in a temporary checkout of the first parent. A failing test already present there
+gives a warning. A new failing test, an extra reported violation in the same test or an incomplete comparison fails.
+Run these from a checkout of the merge to reproduce the two delta checks.
+
+```sh
+python3 scripts/ci/changed_ratchets.py --pr-static --base origin/main --head HEAD
+python3 scripts/ci/archguard_delta.py --base origin/main
+```
+
 **Core UI Governance** runs on every PR, independently of full CI. Maintainers can also dispatch
 `.github/workflows/ui-governance.yml` with an open PR number. A depth-two checkout contains the synthetic merge and its
-parents. The job verifies both parents against the PR event. With `blob:none` and non-cone sparse checkout of
-`/scripts/ci/`, it archives the base parent's guards and reads the merge as Git objects. No client or Go build runs.
+parents. The job requires exactly two parents. On PR events the second must match the PR head. The first is the
+base used for the merge, which can be newer than the event's base. With `blob:none` and non-cone sparse checkout
+of `/scripts/ci/`, the job archives the first parent's guards and reads the merge as Git objects. No client or Go build runs.
 The merge hook runs the same gate as part of the full changed ratchets; `pr_watch_verify.py` uses `--ui-only` in
 `semantic_only`. From a trusted checkout containing both commits, reproduce it with:
 

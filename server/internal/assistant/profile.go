@@ -693,6 +693,9 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	if collided {
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
 	}
+	if !slices.Equal(previous.Leaders, v.Leaders) || previous.Main != v.Main || previous.BackgroundSupervisor != v.BackgroundSupervisor {
+		s.directions.seats.ProfileChanged(v.Main, v.BackgroundSupervisor, v.Leaders)
+	}
 	gateChanged = floor != deliveryGateOf(v)
 	notify = !slices.Equal(previous.ordinaryPins(), v.PinnedConversations)
 	if len(previous.Leaders) != len(v.Leaders) || slices.ContainsFunc(previous.Leaders, func(id string) bool { return !slices.Contains(v.Leaders, id) }) {
@@ -1221,7 +1224,8 @@ func keptSessions(v Settings, tasks []TaskView, links []TodoLink, leads, convs, 
 // its direction record names, else the assistant's (a leader not recorded yet, or the records unreadable). An ended
 // direction is no longer in assistant.leaders, so its conversation leaves the set.
 func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
-	if len(v.Leaders) == 0 {
+	spaces, _ := s.supervisors(ctx).Spaces(ctx)
+	if len(v.Leaders)+len(spaces) == 0 {
 		return nil
 	}
 	b := &s.directions
@@ -1249,6 +1253,10 @@ func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
 		out = append(out, SessionRef{MachineID: machine, SessionID: id})
 	}
 	b.mu.Unlock()
+	for _, seat := range spaces {
+		resolveIdx = append(resolveIdx, len(out))
+		out = append(out, SessionRef{SessionID: seat.ID})
+	}
 	for _, idx := range resolveIdx {
 		out[idx].MachineID = cmp.Or(s.conversationMachine(ctx, out[idx].SessionID, ""), v.MachineID)
 	}
