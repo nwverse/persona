@@ -56,9 +56,6 @@ type assistantCompaction struct {
 	// session state is read.
 	origin      string
 	originKnown bool
-	// autoMemoryOff: the manager turned the assistant's memory off and cwd is its own directory (Node.autoMemoryOff),
-	// so the start disables auto memory as an Inbox one does.
-	autoMemoryOff bool
 }
 
 // codexLimit is the model_auto_compact_token_limit a Codex start passes: a managed launcher's declared window (capped
@@ -167,7 +164,6 @@ func (n *Node) assistantCompactionPolicy(launcher, cwd, settings string, executi
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	c.autoMemoryOff = n.autoMemoryOff(ctx, cwd)
 	agent, agentErr := n.assistantAgent(ctx, launcher)
 	isCodex := agentErr == nil && agent == "codex"
 	configDir, codexHome := os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME")
@@ -529,8 +525,7 @@ func (n *Node) assistantCompactionSettings(id, cwd, settings string, c assistant
 	n.assistantUserSetup(s, cwd, c.profile) // a private profile: ~/.claude's instructions out, the user's skill switches in
 	// Inbox AI-twin conversations never use shared auto-memory (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, no
 	// autoMemoryDirectory) so untrusted external messages cannot pollute memory or trigger approval cards (#21454).
-	// Neither does any conversation in the assistant's directory once the manager turned its memory off (#31570).
-	if c.autoMemoryOff || c.origin == originInbox || (!c.originKnown && n.assistantOrigin(id) == originInbox) {
+	if c.origin == originInbox || (!c.originKnown && n.assistantOrigin(id) == originInbox) || (oneMemory(cwd) && n.assistantLark(context.Background()).AutoMemoryOff) {
 		delete(s, "autoMemoryDirectory")
 		env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
 		s["env"] = env

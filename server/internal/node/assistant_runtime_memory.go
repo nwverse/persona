@@ -51,11 +51,7 @@ func (n *Node) sessionAllowsMemoryTools(session string) (string, bool) {
 		return "", false
 	}
 	cwd := n.recordedRuntimeSessionCwd(session)
-	if cwd == "" || !identity.IsAssistantDir(filepath.Clean(cwd)) {
-		return "", false
-	}
-	// Turned off by the manager (assistant.auto_memory: false, #31570): no memory tools, as for an Inbox conversation.
-	if n.autoMemoryOff(context.Background(), cwd) {
+	if cwd == "" || !identity.IsAssistantDir(filepath.Clean(cwd)) || (oneMemory(cwd) && n.assistantLark(context.Background()).AutoMemoryOff) {
 		return "", false
 	}
 	return cwd, true
