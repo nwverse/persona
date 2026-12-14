@@ -40,12 +40,12 @@ type Teller struct {
 }
 
 // Round sorts this round's trays and answers those whose entries changed, each a rev up, as the messages that tell
-// them. gen is the to-do list the rows were read from, rows their tray fields (nil before the manager first read its
-// list: the round sorts nothing); plans loads the plans the to-dos name, by id, as JSON, and is called only for a new
-// list. in carries the round's main conversation, background supervisor, cards and moment (its conversation, to-dos
-// and plans are the teller's); sessions are the round's agents, pointers into its own lists, only read; zone is the
-// owner's.
-func (t *Teller) Round(gen uint64, rows []assistantwire.TrayTodo, plans func([]string) []byte, in assistantwire.TrayInput, sessions []*proto.Session, zone *time.Location) []assistantwire.ConversationTrayEvent {
+// them. gen is the to-do list the rows were read from, rows lazily encodes the complete list rows (nil before the
+// manager first read its list: the round sorts nothing); rows is called only for a new generation. plans loads the
+// plans the to-dos name, by id, as JSON, and is called only for a new list. in carries the round's main conversation,
+// background supervisor, cards and moment (its conversation, to-dos and plans are the teller's); sessions are the
+// round's agents, pointers into its own lists, only read; zone is the owner's.
+func (t *Teller) Round(gen uint64, rows func() []byte, plans func([]string) []byte, in assistantwire.TrayInput, sessions []*proto.Session, zone *time.Location) []assistantwire.ConversationTrayEvent {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if rows == nil {
@@ -55,7 +55,11 @@ func (t *Teller) Round(gen uint64, rows []assistantwire.TrayTodo, plans func([]s
 		t.epoch, t.trays = assistantwire.ConversationTrayEpoch(rand.Text()), map[wireids.ConversationID]*kept{}
 	}
 	if !t.known || gen != t.gen {
-		t.todos, t.gen, t.plans = rows, gen, t.loadPlans(rows, plans)
+		var todos []assistantwire.TrayTodo
+		if err := json.Unmarshal(rows(), &todos); err != nil {
+			return nil // a list this build cannot read: keep the trays told
+		}
+		t.todos, t.gen, t.plans = todos, gen, t.loadPlans(todos, plans)
 	}
 	t.known = true
 	in.SideFold, in.Todos, in.Plans = true, t.todos, t.plans
