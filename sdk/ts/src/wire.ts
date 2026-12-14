@@ -9897,6 +9897,140 @@ export interface LeaderReportEvent {
 }
 
 /**
+ * Opaque supervisor, task or session identity in the progress projection.
+ */
+export type SupervisorProjectionID = string & { readonly __brand: "SupervisorProjectionID" };
+/** A SupervisorProjectionID from its raw string. */
+export function supervisorProjectionID(raw: string): SupervisorProjectionID {
+  return raw as SupervisorProjectionID;
+}
+
+export type SupervisorProjectionScope = "direction" | "space";
+export const SUPERVISOR_PROJECTION_SCOPES: readonly SupervisorProjectionScope[] = ["direction", "space"];
+
+/** A SupervisorProjectionScope this app does not know, kept as it came. */
+export interface UnknownSupervisorProjectionScope {
+  unknown: string;
+}
+
+/** A raw SupervisorProjectionScope: one this app knows, or UnknownSupervisorProjectionScope with the raw value. */
+export function parseSupervisorProjectionScope(raw: string): SupervisorProjectionScope | UnknownSupervisorProjectionScope {
+  const known = SUPERVISOR_PROJECTION_SCOPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSupervisorProjectionScope = { unknown: raw };
+  return unknown;
+}
+
+export type SupervisorProjectionState = "needs_you" | "review" | "stuck" | "working" | "waiting" | "planned";
+export const SUPERVISOR_PROJECTION_STATES: readonly SupervisorProjectionState[] = ["needs_you", "review", "stuck", "working", "waiting", "planned"];
+
+/** A SupervisorProjectionState this app does not know, kept as it came. */
+export interface UnknownSupervisorProjectionState {
+  unknown: string;
+}
+
+/** A raw SupervisorProjectionState: one this app knows, or UnknownSupervisorProjectionState with the raw value. */
+export function parseSupervisorProjectionState(raw: string): SupervisorProjectionState | UnknownSupervisorProjectionState {
+  const known = SUPERVISOR_PROJECTION_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSupervisorProjectionState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Session state supplied by the connected runtime; empty when unavailable. Free text, not a closed set.
+ */
+export type SupervisorProjectionAgentState = string;
+
+export interface SupervisorProjectionCounts {
+  working: number;
+  needs_you: number;
+  stuck: number;
+  review: number;
+  user_check?: number;
+  waiting?: number;
+  planned: number;
+}
+
+export interface SupervisorProjectionAgent {
+  machine_id: SupervisorProjectionID;
+  session_id: SupervisorProjectionID;
+  title: string;
+  agent: string;
+  state: SupervisorProjectionAgentState;
+  children?: SupervisorProjectionAgent[];
+}
+
+export interface SupervisorProjectionTask {
+  id: SupervisorProjectionID;
+  title: string;
+  state: SupervisorProjectionState;
+  reason?: string;
+  wait_kind?: SupervisorProjectionWaitKind;
+  agents: SupervisorProjectionAgent[];
+}
+
+export interface SupervisorProjectionProgress {
+  reached?: string;
+  doing?: string;
+  needs_you?: string;
+  links?: string[];
+  at: string;
+}
+
+/**
+ * Optional directions/tree space_supervisors row. Privacy hides name, task details and progress; opaque identity and
+ * aggregate state remain. Missing array means no space supervisor projection on older hubs.
+ */
+export interface SpaceSupervisorProjection {
+  id: SupervisorProjectionID;
+  name: string;
+  scope: SupervisorProjectionScope;
+  space_slug: string;
+  private?: boolean;
+  counts: SupervisorProjectionCounts;
+  running: boolean;
+  tasks: SupervisorProjectionTask[];
+  progress?: SupervisorProjectionProgress;
+}
+
+export interface ScopedSupervisorProjection {
+  id: SupervisorProjectionID;
+  name: string;
+  title: string;
+  scope: SupervisorProjectionScope;
+  space_slug: string;
+  private?: boolean;
+  by: string;
+  at: string;
+}
+
+/**
+ * The task display wait kind in this HTTP projection; future values decode as unknown.
+ */
+export type SupervisorProjectionWaitKind = "person_reply" | "merge_review" | "pr_merge" | "external_event" | "date" | "todo_handoff" | "agent" | "usage_limit" | "parked";
+export const SUPERVISOR_PROJECTION_WAIT_KINDS: readonly SupervisorProjectionWaitKind[] = ["person_reply", "merge_review", "pr_merge", "external_event", "date", "todo_handoff", "agent", "usage_limit", "parked"];
+
+/** A SupervisorProjectionWaitKind this app does not know, kept as it came. */
+export interface UnknownSupervisorProjectionWaitKind {
+  unknown: string;
+}
+
+/** A raw SupervisorProjectionWaitKind: one this app knows, or UnknownSupervisorProjectionWaitKind with the raw value. */
+export function parseSupervisorProjectionWaitKind(raw: string): SupervisorProjectionWaitKind | UnknownSupervisorProjectionWaitKind {
+  const known = SUPERVISOR_PROJECTION_WAIT_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSupervisorProjectionWaitKind = { unknown: raw };
+  return unknown;
+}
+
+/**
  * error.code of model.complete besides permission_denied (data {scope: "models"}): invalid_params; assistant_offline
  * (the manager is away: try again); model_unavailable (nothing to call for this extension: the user picks a model for
  * it in Settings › Model configuration); model_paused (the connection is held for quota or load, nothing was sent;

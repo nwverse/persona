@@ -9492,6 +9492,152 @@ type LeaderReportEvent struct {
 	Level string `json:"level,omitempty"`
 }
 
+// SupervisorProjectionID: opaque supervisor, task or session identity in the progress projection.
+type SupervisorProjectionID string
+
+// String returns the ID as it is on the wire.
+func (v SupervisorProjectionID) String() string { return string(v) }
+
+// SupervisorProjectionScope is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type SupervisorProjectionScope string
+
+const (
+	SupervisorProjectionScopeDirection SupervisorProjectionScope = "direction"
+	SupervisorProjectionScopeSpace     SupervisorProjectionScope = "space"
+)
+
+// SupervisorProjectionScopes are the values of SupervisorProjectionScope, in order.
+var SupervisorProjectionScopes = []SupervisorProjectionScope{SupervisorProjectionScopeDirection, SupervisorProjectionScopeSpace}
+
+// Valid reports whether v is one of SupervisorProjectionScopes.
+func (v SupervisorProjectionScope) Valid() bool {
+	switch v {
+	case SupervisorProjectionScopeDirection, SupervisorProjectionScopeSpace:
+		return true
+	}
+	return false
+}
+
+// SupervisorProjectionState is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type SupervisorProjectionState string
+
+const (
+	SupervisorProjectionStateNeedsYou SupervisorProjectionState = "needs_you"
+	SupervisorProjectionStateReview   SupervisorProjectionState = "review"
+	SupervisorProjectionStateStuck    SupervisorProjectionState = "stuck"
+	SupervisorProjectionStateWorking  SupervisorProjectionState = "working"
+	SupervisorProjectionStateWaiting  SupervisorProjectionState = "waiting"
+	SupervisorProjectionStatePlanned  SupervisorProjectionState = "planned"
+)
+
+// SupervisorProjectionStates are the values of SupervisorProjectionState, in order.
+var SupervisorProjectionStates = []SupervisorProjectionState{SupervisorProjectionStateNeedsYou, SupervisorProjectionStateReview, SupervisorProjectionStateStuck, SupervisorProjectionStateWorking, SupervisorProjectionStateWaiting, SupervisorProjectionStatePlanned}
+
+// Valid reports whether v is one of SupervisorProjectionStates.
+func (v SupervisorProjectionState) Valid() bool {
+	switch v {
+	case SupervisorProjectionStateNeedsYou, SupervisorProjectionStateReview, SupervisorProjectionStateStuck, SupervisorProjectionStateWorking, SupervisorProjectionStateWaiting, SupervisorProjectionStatePlanned:
+		return true
+	}
+	return false
+}
+
+// SupervisorProjectionAgentState: session state supplied by the connected runtime; empty when unavailable.
+// It is free text, not a closed set of values.
+type SupervisorProjectionAgentState string
+
+type SupervisorProjectionCounts struct {
+	Working   int `json:"working"`
+	NeedsYou  int `json:"needs_you"`
+	Stuck     int `json:"stuck"`
+	Review    int `json:"review"`
+	UserCheck int `json:"user_check,omitempty"`
+	Waiting   int `json:"waiting,omitempty"`
+	Planned   int `json:"planned"`
+}
+
+type SupervisorProjectionAgent struct {
+	MachineID SupervisorProjectionID         `json:"machine_id"`
+	SessionID SupervisorProjectionID         `json:"session_id"`
+	Title     string                         `json:"title"`
+	Agent     string                         `json:"agent"`
+	State     SupervisorProjectionAgentState `json:"state"`
+	Children  []SupervisorProjectionAgent    `json:"children,omitempty"`
+}
+
+type SupervisorProjectionTask struct {
+	ID       SupervisorProjectionID       `json:"id"`
+	Title    string                       `json:"title"`
+	State    SupervisorProjectionState    `json:"state"`
+	Reason   string                       `json:"reason,omitempty"`
+	WaitKind SupervisorProjectionWaitKind `json:"wait_kind,omitempty"`
+	Agents   []SupervisorProjectionAgent  `json:"agents"`
+}
+
+type SupervisorProjectionProgress struct {
+	Reached  string    `json:"reached,omitempty"`
+	Doing    string    `json:"doing,omitempty"`
+	NeedsYou string    `json:"needs_you,omitempty"`
+	Links    []string  `json:"links,omitempty"`
+	At       time.Time `json:"at"`
+}
+
+// SpaceSupervisorProjection: optional directions/tree space_supervisors row. Privacy hides name, task details and
+// progress; opaque identity and aggregate state remain. Missing array means no space supervisor projection on older
+// hubs.
+type SpaceSupervisorProjection struct {
+	ID        SupervisorProjectionID        `json:"id"`
+	Name      string                        `json:"name"`
+	Scope     SupervisorProjectionScope     `json:"scope"`
+	SpaceSlug string                        `json:"space_slug"`
+	Private   bool                          `json:"private,omitempty"`
+	Counts    SupervisorProjectionCounts    `json:"counts"`
+	Running   bool                          `json:"running"`
+	Tasks     []SupervisorProjectionTask    `json:"tasks"`
+	Progress  *SupervisorProjectionProgress `json:"progress,omitempty"`
+}
+
+type ScopedSupervisorProjection struct {
+	ID        SupervisorProjectionID    `json:"id"`
+	Name      string                    `json:"name"`
+	Title     string                    `json:"title"`
+	Scope     SupervisorProjectionScope `json:"scope"`
+	SpaceSlug string                    `json:"space_slug"`
+	Private   bool                      `json:"private,omitempty"`
+	By        string                    `json:"by"`
+	At        time.Time                 `json:"at"`
+}
+
+// SupervisorProjectionWaitKind: the task display wait kind in this HTTP projection; future values decode as unknown.
+// A value this side does not know keeps its raw string and is not Valid.
+type SupervisorProjectionWaitKind string
+
+const (
+	SupervisorProjectionWaitKindPersonReply   SupervisorProjectionWaitKind = "person_reply"
+	SupervisorProjectionWaitKindMergeReview   SupervisorProjectionWaitKind = "merge_review"
+	SupervisorProjectionWaitKindPrMerge       SupervisorProjectionWaitKind = "pr_merge"
+	SupervisorProjectionWaitKindExternalEvent SupervisorProjectionWaitKind = "external_event"
+	SupervisorProjectionWaitKindDate          SupervisorProjectionWaitKind = "date"
+	SupervisorProjectionWaitKindTodoHandoff   SupervisorProjectionWaitKind = "todo_handoff"
+	SupervisorProjectionWaitKindAgent         SupervisorProjectionWaitKind = "agent"
+	SupervisorProjectionWaitKindUsageLimit    SupervisorProjectionWaitKind = "usage_limit"
+	SupervisorProjectionWaitKindParked        SupervisorProjectionWaitKind = "parked"
+)
+
+// SupervisorProjectionWaitKinds are the values of SupervisorProjectionWaitKind, in order.
+var SupervisorProjectionWaitKinds = []SupervisorProjectionWaitKind{SupervisorProjectionWaitKindPersonReply, SupervisorProjectionWaitKindMergeReview, SupervisorProjectionWaitKindPrMerge, SupervisorProjectionWaitKindExternalEvent, SupervisorProjectionWaitKindDate, SupervisorProjectionWaitKindTodoHandoff, SupervisorProjectionWaitKindAgent, SupervisorProjectionWaitKindUsageLimit, SupervisorProjectionWaitKindParked}
+
+// Valid reports whether v is one of SupervisorProjectionWaitKinds.
+func (v SupervisorProjectionWaitKind) Valid() bool {
+	switch v {
+	case SupervisorProjectionWaitKindPersonReply, SupervisorProjectionWaitKindMergeReview, SupervisorProjectionWaitKindPrMerge, SupervisorProjectionWaitKindExternalEvent, SupervisorProjectionWaitKindDate, SupervisorProjectionWaitKindTodoHandoff, SupervisorProjectionWaitKindAgent, SupervisorProjectionWaitKindUsageLimit, SupervisorProjectionWaitKindParked:
+		return true
+	}
+	return false
+}
+
 // ModelErrorCode: error.code of model.complete besides permission_denied (data {scope: "models"}): invalid_params;
 // assistant_offline (the manager is away: try again); model_unavailable (nothing to call for this extension: the user
 // picks a model for it in Settings › Model configuration); model_paused (the connection is held for quota or load,
@@ -15404,6 +15550,12 @@ var newDef = map[string]func() any{
 	"TodoDecisionEvent":               func() any { return new(TodoDecisionEvent) },
 	"LeaderChangedEvent":              func() any { return new(LeaderChangedEvent) },
 	"LeaderReportEvent":               func() any { return new(LeaderReportEvent) },
+	"SupervisorProjectionCounts":      func() any { return new(SupervisorProjectionCounts) },
+	"SupervisorProjectionAgent":       func() any { return new(SupervisorProjectionAgent) },
+	"SupervisorProjectionTask":        func() any { return new(SupervisorProjectionTask) },
+	"SupervisorProjectionProgress":    func() any { return new(SupervisorProjectionProgress) },
+	"SpaceSupervisorProjection":       func() any { return new(SpaceSupervisorProjection) },
+	"ScopedSupervisorProjection":      func() any { return new(ScopedSupervisorProjection) },
 	"ModelContentPart":                func() any { return new(ModelContentPart) },
 	"ModelMessage":                    func() any { return new(ModelMessage) },
 	"ModelCandidate":                  func() any { return new(ModelCandidate) },

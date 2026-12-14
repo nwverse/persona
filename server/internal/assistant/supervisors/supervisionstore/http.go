@@ -91,7 +91,7 @@ func WriteError(w http.ResponseWriter, err error) {
 	}
 }
 
-func Leaders[T any](d Directory, w http.ResponseWriter, r *http.Request, directions func(context.Context) ([]T, error)) {
+func Leaders[T any](d Directory, w http.ResponseWriter, r *http.Request, directions func(context.Context) ([]T, error), privacy ...func(context.Context, string) bool) {
 	scope := r.URL.Query().Get("scope")
 	if scope != "" && scope != "direction" && scope != "space" && scope != "all" {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-supervisors.scope"))
@@ -104,7 +104,11 @@ func Leaders[T any](d Directory, w http.ResponseWriter, r *http.Request, directi
 			WriteError(w, err)
 			return
 		}
-		if scope == "" {
+		if scope == "" || scope == "direction" {
+			if _, err := json.Marshal(list); err != nil {
+				WriteError(w, err)
+				return
+			}
 			apierr.WriteJSON(w, map[string]any{"leaders": list})
 			return
 		}
@@ -115,13 +119,13 @@ func Leaders[T any](d Directory, w http.ResponseWriter, r *http.Request, directi
 				WriteError(w, i18n.Err("http-status.unavailable"))
 				return
 			}
+			if string(record["ended"]) == "true" {
+				continue
+			}
 			record["scope"] = json.RawMessage(`"direction"`)
+			record["space_slug"] = json.RawMessage(`""`)
 			out = append(out, record)
 		}
-	}
-	if scope == "direction" {
-		apierr.WriteJSON(w, map[string]any{"leaders": out})
-		return
 	}
 	spaces, err := d.Spaces(r.Context())
 	if err != nil {
@@ -129,7 +133,8 @@ func Leaders[T any](d Directory, w http.ResponseWriter, r *http.Request, directi
 		return
 	}
 	for _, item := range spaces {
-		out = append(out, map[string]any{"id": item.ID, "scope": item.Scope, "space_slug": item.Space, "name": item.Name, "title": item.Name, "by": "", "at": item.CreatedAt, "notes_at": nil})
+		hidden := len(privacy) > 0 && privacy[0](r.Context(), item.Space)
+		out = append(out, SpaceLeader(item, hidden))
 	}
 	apierr.WriteJSON(w, map[string]any{"leaders": out})
 }
