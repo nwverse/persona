@@ -32,6 +32,12 @@ struct WebBundleSample: View {
                                                 "digest": .string("d"), "revision": .string("v"),
                                                 "assets": .object([:])] as [String: JSONValue])
             }
+            if request.path.hasSuffix("/actions/save") {
+                return Data(#"{"protected_copy":{"ref":"sampleRef","clear_after_seconds":30},"state":"ignored"}"#.utf8)
+            }
+            if request.path.hasSuffix("/copy-refs/sampleRef/consume") {
+                return Data(#"{"sensitive":true,"text":"sample excerpt","clear_after_seconds":30,"label":"Excerpt","toast":"Copied"}"#.utf8)
+            }
             if request.path.hasSuffix("/actions/remove") {
                 return Data(#"{"data":"Removed"}"#.utf8)
             }
@@ -60,7 +66,9 @@ struct WebBundleSample: View {
       padding:10px 16px;border-radius:var(--p-radius-control)}
     </style>
     <h1>Up next</h1><article><small>ESSAYS</small><h2>Notes from the coast</h2>
-    <button onclick="persona.ui.action('remove',{book:1}).then(r=>this.textContent=r.data).catch(()=>{})">Remove</button></article>
+    <button onclick="persona.ui.action('remove',{book:1}).then(r=>this.textContent=r.data).catch(()=>{})">Remove</button>
+    <button onclick="persona.ui.action('save').then(r=>this.textContent=Object.keys(r).sort().map(k=>k+'='+r[k]).join(' '))">Save excerpt</button>
+    <button onclick="persona.ui.action('copy').catch(()=>{})">Private excerpt</button></article>
     """
 }
 #endif
