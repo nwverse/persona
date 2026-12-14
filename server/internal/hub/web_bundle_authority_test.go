@@ -230,8 +230,17 @@ func TestWebBundleOwnerAPIRequiresAuthenticDeviceNotReview(t *testing.T) {
 			t.Fatalf("expected owner rejection without package details: %d %s", code, body)
 		}
 	}
+	// Straight to the manager, as the hub relays a full device that brought no owner proof. Since #32077 a request
+	// with no role carries no authority, so it is refused before the owner check and still shows no package details.
+	noRole := httptest.NewRecorder()
+	manager.ServeHTTP(noRole, httptest.NewRequest(http.MethodGet, root, nil))
+	if body := noRole.Body.String(); noRole.Code != http.StatusForbidden || strings.Contains(body, `"package_dir"`) || strings.Contains(body, dir) {
+		t.Fatalf("expected a request without a role refused without package details: %d %s", noRole.Code, body)
+	}
 	noProof := httptest.NewRecorder()
-	manager.ServeHTTP(noProof, httptest.NewRequest(http.MethodGet, root, nil))
+	fullDevice := httptest.NewRequest(http.MethodGet, root, nil)
+	fullDevice.Header.Set(extwire.HeaderRole, roleFull)
+	manager.ServeHTTP(noProof, fullDevice)
 	assertOwnerRequired(noProof.Code, noProof.Body.String())
 	for _, token := range []string{h.cfg.Token, fullToken} {
 		assertOwnerRequired(request(http.MethodGet, "", token, assistantwire.AssistantID, nil))

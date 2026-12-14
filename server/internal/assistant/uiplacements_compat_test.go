@@ -199,6 +199,7 @@ func TestUIPlacementsLegacyFeedsFilterAtExport(t *testing.T) {
 	defer timeout()
 	for _, path := range []string{"/api/v1/extensions/-/ui", "/api/v1/plugins/-/ui"} {
 		r := httptest.NewRequest(http.MethodGet, path+"?pages_overview=1", nil).WithContext(ctx)
+		r.Header.Set(assistantwire.RoleHeader, "full") // as the hub relays a full device: no role carries no authority (#32077)
 		w := httptest.NewRecorder()
 		ext.ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
