@@ -2641,7 +2641,7 @@ ASSISTANT += [] if os.environ.get("MOCK_HEALTH_EMPTY") else [
     health_sess("hlth0003-0000-4000-8000-000000000003", "步数目标", 60 * 70, "最近 7 天平均 7,860 步，离每天 8,000 步差一点。"),
     health_sess("hlth0004-0000-4000-8000-000000000004", "今天吃了什么", 15, "今天吃了 1,830 kcal，还能吃 420 kcal。"),
 ]
-# The health space's reports/ (docs/assistant/health.md"Health reports"): originals with their records, an original not summarized yet,
+# The health space's reports/ (docs/assistant/health.md"Checkup reports"): originals with their records, an original not summarized yet,
 # a record alone (a photo sent in a conversation).
 HEALTH_REPORT_RECORD = "报告日期：2026-10-28\n机构：示例体检中心\n类型：年度体检\n\n| 项目 | 结果 | 单位 | 参考范围 | 异常 |\n| --- | --- | --- | --- | --- |\n| 总胆固醇 | 5.8 | mmol/L | < 5.2 | 偏高 |\n| 低密度脂蛋白 | 3.6 | mmol/L | < 3.4 | 偏高 |\n| 空腹血糖 | 5.1 | mmol/L | 3.9–6.1 | |\n\n结论：血脂略高，建议三个月后复查。\n"
 
@@ -14258,7 +14258,7 @@ for _i in range(int(os.environ.get("MOCK_INBOX_EXTRA", "0"))):
                   "started_at": ago(hours=3, minutes=_i), "updated_at": ago(hours=3, minutes=_i), "tier": "fyi", "read": False,
                   "mail": {"account_id": "acc1", "mailbox": "INBOX", "uids": [900 + _i], "from": {"name": "示例商城", "email": "shop@example.com"}}})
 
-# MOCK_INBOX_EVENTS=1: inbox events (docs/assistant/inbox.md"Events, handling chains, and suggestions"): the list is scripts/mock/inbox_events.json, one
+# MOCK_INBOX_EVENTS=1: inbox events (docs/assistant/inbox.md"Events and handling chain"): the list is scripts/mock/inbox_events.json, one
 # item per state (a reply suggestion, Urgent preparing, waiting, an Agent working, an agent suggestion, failed, a
 # conclusion in FYI, noise, done by a self-reply and by the manager), its times shifted so `as_of` is now. POST /api/v1/inbox/{id}/suggestion acts as
 # the hub does (409 suggestion_stale on another version); GET /mock/inbox_events/bump?id=<item> puts a new suggestion
@@ -29808,8 +29808,11 @@ class H(BaseHTTPRequestHandler):
             mid = body.get("machine_id") or ASSISTANT_CONFIG["machine_id"]
             home = next((m.get("home") for m in MACHINES if m["id"] == mid), None)
             session.update(machine_id=mid, **({"cwd": home + "/.persona/assistant"} if home and mid != "server" else {}))
-            session.update(status="working", state="working", updated_at=now, launcher=body.get("launcher") or "claude",
-                           permission_mode=body.get("permission_mode") or "", effort=body.get("effort") or "")
+            # An empty prompt with no images opens it with no first message (a call from the new-conversation page,
+            # docs/assistant/voice.md 6.14): idle, and no first line.
+            empty = not prompt.strip() and not body.get("images")
+            session.update(status="idle" if empty else "working", state="idle" if empty else "working", updated_at=now,
+                           launcher=body.get("launcher") or "claude", permission_mode=body.get("permission_mode") or "", effort=body.get("effort") or "")
             listed = next((m for m in LAUNCHER_MODELS.get(session["launcher"], {}).get("models", [])
                            if m.get("id") == (body.get("model") or engine_default_model(session["launcher"]))), {})
             tiers = listed.get("service_tiers") or []
@@ -29835,7 +29838,10 @@ class H(BaseHTTPRequestHandler):
                     if sid in subscribed:
                         try: send({"type": "items", "machine_id": mid, "session_id": sid, "items": first, **span(first, 0)})
                         except Exception: pass
-            threading.Timer(float(os.environ.get("MOCK_ASSISTANT_TRANSCRIPT_SECONDS", "1")), written).start()
+            if empty:
+                ITEMS[sid] = []
+            else:
+                threading.Timer(float(os.environ.get("MOCK_ASSISTANT_TRANSCRIPT_SECONDS", "1")), written).start()
             return self.send_json({"session": session})
         if p.endswith("/messages") and not os.environ.get("MOCK_SEND_REFUSE"):  # sent messages, once per client_msg_id
             body = json.loads(self.last_body or b"{}")

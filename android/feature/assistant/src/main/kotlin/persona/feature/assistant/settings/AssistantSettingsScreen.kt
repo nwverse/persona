@@ -41,6 +41,7 @@ import persona.feature.assistant.R
 import persona.feature.assistant.assistantAttempt
 import persona.feature.assistant.conversationTime
 import persona.feature.assistant.proactive.AssistantProactiveScreen
+import persona.feature.assistant.watches.AssistantWatchesScreen
 import kotlinx.coroutines.launch
 
 /** Debug builds open one part of the page directly for captures (`debug.assistantSettings`); release never sets it. */
@@ -51,8 +52,8 @@ object AssistantSettingsPreview {
 internal enum class AssistantSettingsStart { Home, Repositories, Skills }
 
 private enum class SettingsPart {
-    Home, Notes, Memory, MemoryFile, MemoryDreamHistory, MemoryDreamRun, Places, PlaceEditor, Proactive, Skills, Prompts,
-    TaskTrust, DirectionNotes, DirectionNotesEditor, Repositories, RepositoryEditor,
+    Home, Notes, Memory, MemoryFile, MemoryDreamHistory, MemoryDreamRun, Places, PlaceEditor, Proactive, Watches, Skills, Prompts,
+    TaskTrust, DirectionNotes, DirectionNotesEditor, Repositories, RepositoryEditor, AutoCompact,
 }
 private enum class SettingsSheet { Machine, Zone }
 
@@ -125,11 +126,13 @@ private fun AssistantSettingsDetails(
         "places", "places-empty", "places-delete", "place" -> SettingsPart.Places
         "new-place" -> SettingsPart.PlaceEditor
         "proactive" -> SettingsPart.Proactive
+        "watches" -> SettingsPart.Watches
         "skills" -> SettingsPart.Skills
         "prompts" -> SettingsPart.Prompts
         "task-trust" -> SettingsPart.TaskTrust
         "direction-notes" -> SettingsPart.DirectionNotes
         "repositories" -> SettingsPart.Repositories
+        "auto-compact" -> SettingsPart.AutoCompact
         else -> rootPart
     }) }
     var memoryName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -333,7 +336,9 @@ private fun AssistantSettingsDetails(
             onRefresh = { scope.launch { controller.loadSkills() } })
         // Keeps its own sub-pages and back; back on its first page returns here (the handler above).
         SettingsPart.Proactive -> AssistantProactiveScreen(onBack = { part = SettingsPart.Home }, onOpenConversation = onOpenConversation,
-            onModelConfiguration = onModelConfiguration?.let { open -> { purpose -> open(purpose, owner) } }, management = management, machines = machines)
+            onModelConfiguration = onModelConfiguration?.let { open -> { purpose -> open(purpose, owner) } }, management = management, machines = machines,
+            owner = owner)
+        SettingsPart.Watches -> AssistantWatchesScreen(onBack = { part = SettingsPart.Home }, management = management, owner = owner)
         SettingsPart.TaskTrust -> TaskTrustPart(
             state = shown,
             machines = machines,
@@ -376,6 +381,12 @@ private fun AssistantSettingsDetails(
             onPreview = { url, prov -> controller.previewRepository(url, prov) },
             onSave = { id, input -> controller.saveRepository(id, input) },
             onDelete = { repo -> controller.deleteRepository(repo) },
+        )
+        SettingsPart.AutoCompact -> AutoCompactPart(
+            config = shown.config,
+            owner = owner,
+            onBack = { part = SettingsPart.Home },
+            onSave = { patch -> controller.saveAutoCompact(patch, owner) },
         )
     }
     when (sheet) {
@@ -531,7 +542,7 @@ private fun SettingsHome(
                 { JRow(stringResource(R.string.assistant_settings_machine), value = machineName, subtitle = machineState(machine), leadingIcon = machineIcon(machine),
                     enabled = ready, onClick = { sheet(SettingsSheet.Machine) }) },
                 { JRow(stringResource(R.string.assistant_settings_cwd), value = homeRelative(config.cwd, machine?.home).ifBlank { "~/.persona/assistant" },
-                    leadingIcon = PhIcons.FolderSimple) },
+                    leadingIcon = PhIcons.FolderSimple, titleLines = 2) },
                 { JRow(stringResource(R.string.assistant_settings_skills), subtitle = stringResource(R.string.assistant_settings_skills_subtitle),
                     leadingIcon = PhIcons.PuzzlePiece, onClick = { open(SettingsPart.Skills) }) },
             ))
@@ -546,23 +557,33 @@ private fun SettingsHome(
             item("proactive") { JSectionHeader(stringResource(R.string.assistant_settings_proactive_header)) }
             val proactive: @Composable () -> Unit = {
                 JRow(stringResource(R.string.assistant_settings_proactive), subtitle = stringResource(R.string.assistant_settings_proactive_subtitle),
-                    leadingIcon = PhIcons.Clock, onClick = { open(SettingsPart.Proactive) })
+                    leadingIcon = PhIcons.Clock, titleLines = 2, onClick = { open(SettingsPart.Proactive) })
             }
             val standing: (@Composable () -> Unit)? = onStandingAuthorizations?.let { open ->
                 val row: @Composable () -> Unit = {
                     JRow(stringResource(R.string.assistant_standing_title), value = standingCount.takeIf { it > 0 }?.toString(),
-                        leadingIcon = PersonaIcons.privacy, onClick = open)
+                        leadingIcon = PersonaIcons.privacy, titleLines = 2, onClick = open)
                 }
                 row
             }
-            rows("proactive", if (standing == null) listOf(proactive) else listOf(proactive, standing))
+            val watches: @Composable () -> Unit = {
+                JRow(
+                    title = stringResource(R.string.assistant_watches_title),
+                    subtitle = stringResource(R.string.assistant_watches_settings_hint),
+                    leadingIcon = PersonaIcons.view,
+                    titleLines = 2,
+                    modifier = Modifier.testTag("assistant-settings-watches"),
+                    onClick = { open(SettingsPart.Watches) },
+                )
+            }
+            rows("proactive", listOfNotNull(proactive, standing, watches))
             item("proactive-caption") { Caption(stringResource(R.string.assistant_settings_proactive_caption)) }
 
             item("data") { JSectionHeader(stringResource(R.string.assistant_settings_data_header)) }
             rows("data", listOf(
-                { JRow(stringResource(R.string.assistant_settings_data_conversations), value = machineName, leadingIcon = PhIcons.ChatCircle) },
-                { JRow(stringResource(R.string.assistant_settings_data_hub), value = stringResource(R.string.assistant_settings_hub), leadingIcon = PhIcons.SlidersHorizontal) },
-                { JRow(stringResource(R.string.assistant_settings_data_knowledge), value = stringResource(R.string.assistant_settings_hub_machine), leadingIcon = PhIcons.BookOpen) },
+                { JRow(stringResource(R.string.assistant_settings_data_conversations), value = machineName, leadingIcon = PhIcons.ChatCircle, titleLines = 2) },
+                { JRow(stringResource(R.string.assistant_settings_data_hub), value = stringResource(R.string.assistant_settings_hub), leadingIcon = PhIcons.SlidersHorizontal, titleLines = 2) },
+                { JRow(stringResource(R.string.assistant_settings_data_knowledge), value = stringResource(R.string.assistant_settings_hub_machine), leadingIcon = PhIcons.BookOpen, titleLines = 2) },
             ))
             item("data-caption") { Caption(stringResource(R.string.assistant_settings_data_caption)) }
 
@@ -704,7 +725,7 @@ private fun SettingsHome(
                 if (config.mainSupervisesOwnTasks != null && supervisorModel != null) {
                     superviseRows += {
                         JRow(stringResource(R.string.assistant_settings_supervise_model),
-                            leadingIcon = PersonaIcons.model, enabled = ready, onClick = supervisorModel)
+                            leadingIcon = PersonaIcons.model, enabled = ready, titleLines = 2, onClick = supervisorModel)
                     }
                 }
                 if (policy != null && superviseRows.isNotEmpty()) {
@@ -753,6 +774,10 @@ private fun SettingsHome(
                 busy = state.busy,
                 onToggle = parkWatchAutoApprove,
             )
+            autoCompactEntrySection(
+                config = config,
+                onOpen = { open(SettingsPart.AutoCompact) },
+            )
 
             item("zone") { JSectionHeader(stringResource(R.string.assistant_settings_zone)) }
             val hubZone = config.timezone?.takeIf { it.isNotBlank() }
@@ -774,7 +799,7 @@ private fun SettingsHome(
 
             item("reach") { JSectionHeader(stringResource(R.string.assistant_settings_reach_header)) }
             rows("reach", listOf(
-                { JRow(stringResource(R.string.assistant_settings_reach_agents), subtitle = stringResource(R.string.assistant_settings_reach_agents_subtitle), leadingIcon = PhIcons.Desktop) },
+                { JRow(stringResource(R.string.assistant_settings_reach_agents), subtitle = stringResource(R.string.assistant_settings_reach_agents_subtitle), leadingIcon = PhIcons.Desktop, titleLines = 2) },
                 { JRow(stringResource(R.string.assistant_settings_reach_lark), subtitle = stringResource(R.string.assistant_settings_reach_lark_subtitle), leadingIcon = PhIcons.ChatCircle) },
                 { JRow(stringResource(R.string.assistant_settings_reach_mail), subtitle = stringResource(R.string.assistant_settings_reach_mail_subtitle), leadingIcon = PhIcons.EnvelopeSimple) },
                 { JRow(stringResource(R.string.assistant_settings_reach_phone), subtitle = stringResource(R.string.assistant_settings_reach_phone_subtitle), leadingIcon = PhIcons.DeviceMobile) },

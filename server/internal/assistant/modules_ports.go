@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
 	"github.com/nwverse/persona/server/internal/assistant/isolatedreview"
@@ -18,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
-	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -36,19 +36,18 @@ import (
 // modulePorts wires the narrow core ports (modapi.Ports) this Service serves to loaded modules.
 func (s *Service) modulePorts() modapi.Ports {
 	return modapi.Ports{
-		Tasks: briefTaskPort{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() }),
-			BriefingPort: topicprogress.NewBriefingPort(s.schedule().TaskSpace, s.store, s.logf, conversationTopicJourneyReader(s), s.id)},
-		Todos:    briefTodoPort{s: s},
-		Inbox:    briefInboxPort{s: s},
-		Later:    briefLaterPort{s: s},
-		Schedule: s.schedule(),
-		Feed:     briefFeedPort{s: s},
-		Delivery: briefDeliveryPort{s: s},
-		DayRecap: s.knowledge, Prompts: briefPromptPort{},
+		Tasks:           briefTaskPort{s: s},
+		Todos:           briefTodoPort{s: s},
+		Prompts:         briefPromptPort{},
 		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s, s}, ownerWordsHost{s, s}), // with its triage, which the Task Workspace runs
-		WebPublish:      webpublishadapt.NewPort(webPublishHost{viewsHost: viewsHost{s, s, s, s}}),
-		ReviewShares:    reviews.NewPort(s.appCall),
 	}
+}
+
+func (s *Service) newBriefing(resolve briefingadapt.Resolve) *briefingadapt.Runner {
+	tasks := briefTaskPort{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() }),
+		BriefingPort: topicprogress.NewBriefingPort(s.schedule().TaskSpace, s.store, s.logf, conversationTopicJourneyReader(s), s.id)}
+	return briefingadapt.New(resolve, s.logf, tasks, briefTodoPort{s}, briefInboxPort{s}, briefLaterPort{s}, s.knowledge,
+		s.schedule(), briefFeedPort{s}, briefDeliveryPort{s}, briefPromptPort{})
 }
 
 func toBriefBoardRows(rows []boardRow) []modapi.BriefBoardRow {
@@ -167,7 +166,7 @@ func (p briefTaskPort) Directions(ctx context.Context, now time.Time, lang, web 
 	return p.s.briefDirections(ctx, now, i18n.Lang(lang), web)
 }
 func (p briefTaskPort) Captures(ctx context.Context, lang string, since time.Time) []string {
-	return p.s.captureBriefLines(ctx, i18n.Lang(lang), since)
+	return p.s.quickCaptures().BriefLines(ctx, i18n.Lang(lang), since)
 }
 func (p briefTaskPort) TaskBriefDigest(ctx context.Context, now time.Time, loc *time.Location, markTold bool) (open, done []modapi.BriefTask) {
 	open, done = p.s.briefDigest(ctx, now, p.s.briefDigestSince(ctx, now), loc)
@@ -290,7 +289,7 @@ func (p briefTodoPort) StalePRFollowups(ctx context.Context, at time.Time, lang 
 	return out
 }
 
-// ---- InboxPort ----
+// ---- Briefing inbox signals ----
 
 type briefInboxPort struct{ s *Service }
 
@@ -322,7 +321,7 @@ func toBriefInboxSignals(items []InboxItem) []modapi.BriefInboxSignal {
 	return out
 }
 
-// ---- LaterPort ----
+// ---- Briefing deferred questions ----
 
 type briefLaterPort struct{ s *Service }
 
@@ -487,22 +486,28 @@ func (s *Service) recordSecondOpinionDecisionOutcome(ctx context.Context, todoID
 	}
 }
 
-// ---- FeedPort ----
+// ---- Briefing feed writes ----
 
 type briefFeedPort struct{ s *Service }
 
-func (p briefFeedPort) Append(ctx context.Context, session, kind, ref string, body any) error {
-	_, err := p.s.appendFeed(ctx, session, kind, ref, body)
-	return err
-}
 func (p briefFeedPort) AppendOnce(ctx context.Context, id, session, kind, ref string, body any) error {
 	_, err := p.s.appendFeedOnce(ctx, id, session, kind, ref, body)
 	return err
 }
 
-// ---- DeliveryPort ----
+// ---- Briefing delivery ----
 
 type briefDeliveryPort struct{ s *Service }
+
+func (p briefDeliveryPort) ResolveFallbackTarget(ctx context.Context, task modapi.BriefTaskInfo, run modapi.BriefScheduleRun) (string, modapi.BriefDevice, bool) {
+	session := cmp.Or(run.SessionID, task.SessionID, task.RunSessionID, p.s.settings(ctx).Main)
+	machine := cmp.Or(run.MachineID, task.MachineID, p.s.settingsMachineID(ctx))
+	device, ok := p.s.device(ctx, machine)
+	if !ok {
+		return "", modapi.BriefDevice{}, false
+	}
+	return session, modapi.BriefDevice{ID: device.ID, Name: device.Name}, true
+}
 
 func (p briefDeliveryPort) PostMirror(ctx context.Context, to assistantwire.LarkMirror, lang string, cards []*assistantwire.BotCard, fallbacks []string, key string, sent func()) {
 	drawings := make([]*botcard.Card, len(cards))
@@ -603,8 +608,6 @@ func (briefPromptPort) Translate(lang, key string, args map[string]any) string {
 	}
 	return i18n.T(i18n.Lang(lang), key, i18n.Args(args))
 }
-
-// ---- WebPublishPort ----
 
 type webPublishHost struct{ viewsHost }
 
