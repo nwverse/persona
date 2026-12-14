@@ -3,13 +3,13 @@ package supervisionstore
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisorsadapt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	s "github.com/nwverse/persona/server/internal/assistant/supervisors"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisorsadapt"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -28,6 +28,8 @@ type Directory struct {
 	restricted       func(context.Context, string) bool
 }
 
+func Persistent(store any) bool { _, ok := store.(repository); return ok }
+
 func Open(store any, main, background string, restricted func(context.Context, string) bool) Directory {
 	repo, _ := store.(repository)
 	return Directory{repo, main, background, restricted}
@@ -44,12 +46,15 @@ func (d Directory) lookup(ctx context.Context, where, arg string) (supervisorsad
 	})
 	return v, err == nil
 }
+
 func (d Directory) ActiveSupervisor(ctx context.Context, id string) (supervisorsadapt.Record, bool) {
 	return d.lookup(ctx, "conversation_id=$1", id)
 }
+
 func (d Directory) SpaceSupervisorOf(ctx context.Context, slug string) (supervisorsadapt.Record, bool) {
 	return d.lookup(ctx, "scope='space' AND space_slug=$1", slug)
 }
+
 func (d Directory) Spaces(ctx context.Context) ([]supervisorsadapt.Record, error) {
 	out := []supervisorsadapt.Record{}
 	if d.repo == nil {
@@ -78,6 +83,7 @@ func conversation(raw string) s.ConversationID {
 	id, _ := outcome.Unpack(supervisorsadapt.Conversation(raw))
 	return id
 }
+
 func (d Directory) role(id string, v supervisorsadapt.Record) s.Role {
 	var active opt.Option[s.Seat]
 	if seat, f := outcome.Unpack(supervisorsadapt.Restore(v)); f == nil {
@@ -85,6 +91,7 @@ func (d Directory) role(id string, v supervisorsadapt.Record) s.Role {
 	}
 	return s.RoleOf(conversation(id), conversation(d.main), conversation(d.background), active)
 }
+
 func (d Directory) SupervisionRoleOf(ctx context.Context, id string) supervisionrole.Role {
 	v, _ := d.ActiveSupervisor(ctx, id)
 	switch d.role(id, v) {
@@ -118,6 +125,7 @@ type Target struct {
 func NewTarget(space, origin, supervisor string, privacyBlocked bool) Target {
 	return Target{space, origin, supervisor, privacyBlocked}
 }
+
 func (d Directory) CanGovern(ctx context.Context, id string, t Target) bool {
 	if t.privacyBlocked {
 		return false
@@ -167,6 +175,7 @@ func (d Directory) validate(ctx context.Context, slug, id string) error {
 func (d Directory) SetSpaceSupervisor(ctx context.Context, slug, id string, edit *db.Track) error {
 	return d.change(ctx, slug, id, edit, false, nil)
 }
+
 func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, migrate bool, invalid error) error {
 	if d.repo == nil {
 		return i18n.Err("http-status.unavailable")
@@ -244,4 +253,42 @@ func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, 
 		return err
 	}
 	return invalid
+}
+
+// Directions returns one term per conversation for the legacy leader list.
+// Historical terms remain in storage even after a conversation returns to office.
+// A nil map identifies a store without a supervisor table.
+func (d Directory) Directions(ctx context.Context, legacy []string) (map[string]supervisorsadapt.Record, map[string]int, error) {
+	rank := make(map[string]int)
+	if d.repo == nil {
+		for _, id := range legacy {
+			if _, ok := rank[id]; !ok && id != "" && id != d.main {
+				rank[id] = len(rank)
+			}
+		}
+		return nil, rank, nil
+	}
+	terms := make(map[string]supervisorsadapt.Record)
+	err := d.repo.Transaction(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT conversation_id,name,notes,machine_id,created_at,ended_at
+ FROM (SELECT DISTINCT ON (conversation_id) conversation_id,name,notes,machine_id,created_at,ended_at,sort_order,seat_id
+ FROM assistant_supervisors WHERE scope='direction'
+ ORDER BY conversation_id,(ended_at IS NULL) DESC,seat_id DESC) latest ORDER BY sort_order,seat_id`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var v supervisorsadapt.Record
+			if err := rows.Scan(&v.ID, &v.Name, &v.Notes, &v.MachineID, &v.CreatedAt, &v.EndedAt); err != nil {
+				return err
+			}
+			terms[v.ID] = v
+			if v.EndedAt == nil {
+				rank[v.ID] = len(rank)
+			}
+		}
+		return rows.Err()
+	})
+	return terms, rank, err
 }

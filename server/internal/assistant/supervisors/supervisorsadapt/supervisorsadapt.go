@@ -2,10 +2,11 @@ package supervisorsadapt
 
 import (
 	"encoding/json"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/supervisors"
 	"github.com/nwverse/persona/server/internal/domainkit/fail"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
-	"time"
 )
 
 // Record is the stored seat: plain and tagged, owned by this adapter.
@@ -18,6 +19,7 @@ type Record struct {
 	Outside   json.RawMessage `json:"outside,omitempty"`
 	Projects  json.RawMessage `json:"projects,omitempty"`
 	Notes     string          `json:"notes,omitempty"`
+	EndedAt   *time.Time      `json:"ended_at,omitempty"`
 	CreatedAt *time.Time      `json:"at,omitempty"`
 }
 

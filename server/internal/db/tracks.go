@@ -13,6 +13,8 @@ import (
 
 // Track is one row of assistant_tracks.
 type Track struct {
+	// Supervisor is a read-only projection of the current space seat.
+	Supervisor  string
 	Slug        string
 	Kind        string
 	Title       string
@@ -36,7 +38,8 @@ type Track struct {
 // Tracks are every registered track, archived ones included, by slug.
 func (d *DB) Tracks(ctx context.Context) ([]Track, error) {
 	rows, err := d.pool.Query(ctx, `SELECT slug, kind, title, icon, description, default_categories, template, config_override, dir_name, machine_id,
-		default_launcher, default_model, builtin, created_at, archived_at, revision
+		default_launcher, default_model, builtin, created_at, archived_at, revision,
+ coalesce((SELECT conversation_id FROM assistant_supervisors WHERE scope='space' AND space_slug=assistant_tracks.slug AND ended_at IS NULL),'')
 		FROM assistant_tracks ORDER BY slug`)
 	if err != nil {
 		return nil, err
@@ -46,7 +49,7 @@ func (d *DB) Tracks(ctx context.Context) ([]Track, error) {
 	for rows.Next() {
 		var s Track
 		if err := rows.Scan(&s.Slug, &s.Kind, &s.Title, &s.Icon, &s.Description, &s.DefaultCategories, &s.Template, &s.ConfigOverride, &s.DirName, &s.MachineID,
-			&s.DefaultLauncher, &s.DefaultModel, &s.Builtin, &s.CreatedAt, &s.ArchivedAt, &s.Revision); err != nil {
+			&s.DefaultLauncher, &s.DefaultModel, &s.Builtin, &s.CreatedAt, &s.ArchivedAt, &s.Revision, &s.Supervisor); err != nil {
 			return nil, err
 		}
 		out = append(out, s)

@@ -12,7 +12,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	a "github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 )
@@ -104,6 +103,11 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 	if !slices.Equal(profile.Leaders, leaders) {
 		t.Fatal(profile)
 	}
+	terms, rank, err := d.Directions(ctx, nil)
+	check(err)
+	if len(terms) != 3 || terms["past-1"].EndedAt == nil || rank["lead-dir-1"] != 1 {
+		t.Fatalf("directions: %v %v", terms, rank)
+	}
 	for scope, want := range map[string]int{"": 1, "direction": 1, "space": 1, "all": 2} {
 		w := httptest.NewRecorder()
 		a.Leaders(d, w, httptest.NewRequest("GET", "/leaders?scope="+scope, nil), func(context.Context) ([]map[string]string, error) {
@@ -123,8 +127,8 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatal(w.Code, w.Body.String())
 		}
-		tracks := []assistantwire.Track{{Slug: "space-alpha"}}
-		check(d.Project(ctx, tracks))
+		tracks, err := st.Tracks(ctx)
+		check(err)
 		if tracks[0].Supervisor != id {
 			t.Fatal(tracks)
 		}

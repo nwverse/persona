@@ -1,16 +1,17 @@
 package supervisors_test
 
 import (
+	"slices"
+	"testing"
+
 	s "github.com/nwverse/persona/server/internal/assistant/supervisors"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
-	"slices"
-	"testing"
 )
 
-type hops []string
+type hops []s.ConversationID
 
-func (h *hops) VisitConversationID(id s.ConversationID) { *h = append(*h, id.Wire()) }
+func (h *hops) VisitConversationID(id s.ConversationID) { *h = append(*h, id) }
 func TestSupervisorPolicy(t *testing.T) {
 	id := func(raw string) s.ConversationID { return outcome.Must("test", s.ParseConversationID(raw)) }
 	main, lead, side, bg := id("main-1"), id("lead-space-1"), id("side-1"), id("background-1")
@@ -20,13 +21,13 @@ func TestSupervisorPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		self  s.ConversationID
 		role  s.Role
-		want  []string
+		want  []s.ConversationID
 		other bool
 	}{
-		{main, s.RoleMain(), []string{"main-1"}, true},
-		{lead, s.RoleLeader(), []string{"lead-space-1", "main-1"}, true},
-		{bg, s.RoleBackground(), []string{"background-1", "main-1"}, false},
-		{side, s.RoleSide(), []string{"side-1", "lead-space-1", "main-1"}, false},
+		{main, s.RoleMain(), hops{main}, true},
+		{lead, s.RoleLeader(), hops{lead, main}, true},
+		{bg, s.RoleBackground(), hops{bg, main}, false},
+		{side, s.RoleSide(), hops{side, lead, main}, false},
 	} {
 		role := s.RoleOf(tc.self, main, bg, opt.Some(seat))
 		var got hops
@@ -49,7 +50,7 @@ func TestSupervisorPolicy(t *testing.T) {
 	}
 	var got hops
 	s.EscalationChain(s.RoleSide(), side, absent, main).Accept(&got)
-	if !slices.Equal(got, []string{"side-1", "main-1"}) {
+	if !slices.Equal(got, hops{side, main}) {
 		t.Fatal(got)
 	}
 }

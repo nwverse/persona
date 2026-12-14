@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"net/http"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -41,7 +41,13 @@ const (
 func (s *Service) trackRoutes() {
 	s.handle("PUT /api/v1/assistant/spaces/{slug}/supervisor", func(w http.ResponseWriter, r *http.Request) {
 		if spacesWriter(w, r) {
+			e, ok := s.trackEntryOf(r.Context(), r.PathValue("slug"))
+			if !ok || e.Archived || e.Builtin {
+				apierr.Write(w, http.StatusNotFound, db.ErrTrackNotFound)
+				return
+			}
 			s.supervisors(r.Context()).Put(w, r)
+			s.tracksChanged()
 		}
 	})
 	s.handle("GET /api/v1/assistant/tracks", s.trackList)
@@ -61,7 +67,7 @@ func wireTrack(e trackEntry) assistantwire.Track {
 	if cats == nil {
 		cats = []string{}
 	}
-	return assistantwire.Track{Slug: e.Slug, Kind: e.Kind, Title: e.Title, Icon: e.Icon, Description: e.Description,
+	return assistantwire.Track{Supervisor: e.Supervisor, Slug: e.Slug, Kind: e.Kind, Title: e.Title, Icon: e.Icon, Description: e.Description,
 		DefaultCategories: cats, Template: e.Template, Config: e.Config, Builtin: e.Builtin, Archived: e.Archived, Revision: e.Revision,
 		DispatchEditable: trackdispatch.Editable(e.Slug, e.Builtin, e.Archived)}
 }
@@ -113,10 +119,6 @@ func (s *Service) trackList(w http.ResponseWriter, r *http.Request) {
 	out := assistantwire.Tracks{Tracks: []assistantwire.Track{}}
 	for _, e := range s.tracks(r.Context()) {
 		out.Tracks = append(out.Tracks, wireTrack(e))
-	}
-	if err := s.supervisors(r.Context()).Project(r.Context(), out.Tracks); err != nil {
-		supervisionstore.WriteError(w, err)
-		return
 	}
 	apierr.WriteJSON(w, out)
 }
@@ -277,10 +279,7 @@ func (s *Service) answerTrack(ctx context.Context, w http.ResponseWriter, slug s
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	out := wireTrack(e)
-	v, _ := s.spaceSupervisorOf(ctx, slug)
-	out.Supervisor = v.ID
-	_ = json.NewEncoder(w).Encode(out)
+	_ = json.NewEncoder(w).Encode(wireTrack(e))
 }
 
 func (s *Service) trackKindList(w http.ResponseWriter, r *http.Request) {

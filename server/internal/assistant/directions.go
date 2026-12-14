@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"maps"
 	"net/http"
 	"slices"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -601,14 +601,9 @@ func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
 	titles, ok := s.conversationTitles()
 	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx)...)
 	cfg := s.settings(ctx)
-	rank := make(map[string]int, len(cfg.Leaders))
-	for _, id := range cfg.Leaders {
-		if id == "" || id == cfg.Main {
-			continue
-		}
-		if _, exists := rank[id]; !exists {
-			rank[id] = len(rank)
-		}
+	terms, rank, err := s.supervisors(ctx).Directions(ctx, cfg.Leaders)
+	if err != nil {
+		return nil, err
 	}
 	b := &s.directions
 	b.mu.Lock()
@@ -617,8 +612,19 @@ func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
 		return nil, errors.New("the leaders could not be read")
 	}
 	list := make([]leaderView, 0, len(b.m))
-	for id, d := range b.m {
-		list = append(list, directionLeaderView(id, d, titles[id].title, pnames, pok))
+	if terms == nil {
+		for id, d := range b.m {
+			list = append(list, directionLeaderView(id, d, titles[id].title, pnames, pok))
+		}
+	} else {
+		for id, term := range terms {
+			d := direction{Name: term.Name, Notes: term.Notes, MachineID: term.MachineID, At: *term.CreatedAt}
+			if detail := b.m[id]; detail != nil {
+				d = *detail
+			}
+			d.EndedAt = term.EndedAt
+			list = append(list, directionLeaderView(id, &d, titles[id].title, pnames, pok))
+		}
 	}
 	b.mu.Unlock()
 	slices.SortFunc(list, func(a, b leaderView) int {

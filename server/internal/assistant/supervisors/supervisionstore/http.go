@@ -8,7 +8,6 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -83,21 +82,6 @@ func WriteError(w http.ResponseWriter, err error) {
 	default:
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 	}
-}
-
-func (d Directory) Project(ctx context.Context, tracks []assistantwire.Track) error {
-	spaces, err := d.Spaces(ctx)
-	if err != nil {
-		return err
-	}
-	bySlug := make(map[string]string, len(spaces))
-	for _, v := range spaces {
-		bySlug[v.Space] = v.ID
-	}
-	for i := range tracks {
-		tracks[i].Supervisor = bySlug[tracks[i].Slug]
-	}
-	return nil
 }
 
 func Leaders[T any](d Directory, w http.ResponseWriter, r *http.Request, directions func(context.Context) ([]T, error)) {

@@ -1,9 +1,10 @@
 package supervisors
 
 import (
+	"strings"
+
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
-	"strings"
 )
 
 // Space names a jurisdiction. The zero Space is the main space.
@@ -105,6 +106,7 @@ func EscalationChain(role Role, self, lead, main ConversationID) Chain {
 	}
 	return Chain{self: self, lead: lead, main: main}
 }
+
 func (c Chain) Accept(v ChainVisitor) {
 	for _, id := range []ConversationID{c.self, c.lead, c.main} {
 		if id != (ConversationID{}) {
