@@ -448,6 +448,9 @@ func TestAnswerReadsAClippedReplyAgain(t *testing.T) {
 		{"no session", items, "", nil, nil, "page", nil},
 		{"a last reply the node did not cut", append(items[:2:2], proto.Item{ID: "a9", Role: "assistant",
 			Kind: proto.KindText, Text: "whole"}), "s1", nil, nil, "page", nil},
+		{"the user's text after the reply", append(items[:3:3], proto.Item{ID: "u2", Role: "user",
+			Kind: proto.KindText, Text: "And then?"}), "s1",
+			map[string]proto.Item{"s1/a2": {ID: "a2", Text: "The whole text"}}, nil, "The whole text", []op{reread}},
 		{"no reply", items[:1], "s1", nil, nil, "page", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
