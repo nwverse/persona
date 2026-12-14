@@ -1,14 +1,21 @@
 package persona.core.hub
 
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.OutboundApprovalResult
+import persona.core.contracts.OutboundApprovalStatus
+import persona.core.contracts.OutboundMessagesState
+import persona.core.contracts.OutboundMessagesUnsupportedException
 import persona.core.contracts.decodeExternalWatchEnvelope
 import persona.core.contracts.decodeExternalWatchList
+import persona.core.contracts.decodeOutboundApprovalResult
+import persona.core.contracts.decodeOutboundMessagesState
 import persona.core.contracts.decodeStandingAuthorizations
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
 import persona.core.contracts.generated.MemoryDreamStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -94,6 +101,40 @@ class HttpAssistantManagement private constructor(
         require(id.isNotBlank())
         // One path segment, so a slash or a question mark in an id cannot change the route.
         assistant("DELETE", "standing-authorizations", id)
+    }
+
+    override suspend fun outboundMessages(): OutboundMessagesState = try {
+        decodeOutboundMessagesState(assistant("GET", "outbound-messages"))
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+            throw OutboundMessagesUnsupportedException(failure.message)
+        }
+        throw failure
+    }
+
+    override suspend fun setAgentCommunication(enabled: Boolean): OutboundApprovalResult = try {
+        decodeOutboundApprovalResult(
+            assistant("POST", "outbound-messages", body = buildJsonObject { put("agent_communication", enabled) }),
+        )
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+            throw OutboundMessagesUnsupportedException(failure.message)
+        }
+        throw failure
+    }
+
+    override suspend fun outboundApprovalStatus(approvalId: String): OutboundApprovalStatus {
+        require(approvalId.isNotBlank())
+        return try {
+            decodeOutboundApprovalResult(
+                request("GET", listOf("api", "v1", "assistant", "outbound-messages"), query = mapOf("approval" to approvalId)),
+            ).status
+        } catch (failure: HubFailure) {
+            if (failure.status == 405 || failure.status == 501) {
+                throw OutboundMessagesUnsupportedException(failure.message)
+            }
+            throw failure
+        }
     }
 
     override suspend fun watches(): persona.core.contracts.ExternalWatchList = try {
@@ -286,6 +327,38 @@ class HttpAssistantManagement private constructor(
                 if (session.machineId.isNotBlank()) put("machine_id", session.machineId)
             }, compactHttp)
         }
+    }
+    override suspend fun deliverQuietRelays(session: SessionKey): QuietRelayDeliveryResult {
+        require(session.sessionId.isNotBlank())
+        val answer = try {
+            assistant("POST", "conversations", session.sessionId, "relays", "deliver")
+        } catch (failure: HubFailure) {
+            return when {
+                failure.status == 403 ->
+                    QuietRelayDeliveryResult.Forbidden(code = failure.code, detail = failure.detail ?: failure.message)
+                failure.status == 409 ->
+                    QuietRelayDeliveryResult.AlreadyDelivering(code = failure.code, detail = failure.detail ?: failure.message)
+                failure.status == 405 || failure.status == 501 ||
+                    (failure.status == 404 && failure.code !in setOf("not_found", "conversation_not_found")) ||
+                    failure.code in setOf("unsupported", "unsupported_feature", "not_supported") ->
+                    QuietRelayDeliveryResult.Unsupported
+                else -> throw failure
+            }
+        } catch (error: SerializationException) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery payload", cause = error, retryable = false)
+        } catch (error: IllegalArgumentException) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery payload", cause = error, retryable = false)
+        }
+        val response = try {
+            JsonCodec.decodeFromJsonElement<QuietRelayDeliveryResponse>(answer)
+        } catch (error: SerializationException) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery payload", cause = error, retryable = false)
+        }
+        val count = response.queuedCount
+        if (count == null || count < 0) {
+            throw HubFailure(HubError.Protocol, "invalid relay delivery count", retryable = false)
+        }
+        return if (count == 0) QuietRelayDeliveryResult.NoneWaiting else QuietRelayDeliveryResult.Admitted(count)
     }
     override suspend fun assistantLauncherList(machineId: String): AssistantLaunchers = assistantLauncherList(machineId, refresh = false)
     override suspend fun assistantLauncherList(machineId: String, refresh: Boolean): AssistantLaunchers {

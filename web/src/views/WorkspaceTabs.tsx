@@ -1,9 +1,10 @@
 // The right-hand workspace's tab row (#30419; Settings › Labs "Right-hand workspace"): the side panel's top is a row of
-// ui/Tabs with ⤢ and × at its end. Beside an Agent chat: Files, Terminal, Screen, each while the Agent has it. Beside a
-// Persona chat (D12): Tasks, then Chat, Terminal and Screen of the Agent the workspace follows, whose name and computer
-// are a picker in the slim bar of each of those panels (lib/workspace.ts chooseSubject). Both have one temporary tab with
-// × for what was opened from a message. lib/workspace.ts files each panel under its tab and keeps every tab's back stack;
-// ⌥⌘1–9 (Ctrl+Alt elsewhere) choose the row's tabs while it is shown.
+// ui/Tabs with ⤢ and × at its end, a segmented control where the panel covers the page. Beside an Agent chat: Overview,
+// Files, Terminal, Screen, each while the Agent has it. Beside a Persona chat (D12): Tasks, then Chat, Terminal and
+// Screen of the Agent the workspace follows, whose name and computer are a picker in the slim bar of each of those
+// panels (lib/workspace.ts chooseSubject). Both have one temporary tab with × for what was opened from a message.
+// lib/workspace.ts files each panel under its tab and keeps every tab's back stack; ⌥⌘1–9 (Ctrl+Alt elsewhere) choose
+// the row's tabs while it is shown.
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { standaloneOn } from "../core/module-host";
 import { t } from "../i18n";
@@ -31,7 +32,8 @@ const SubjectPicker = lazy(() => loadRow().then((m) => ({ default: m.SubjectPick
 
 type Fixed = Exclude<WorkspaceTab, "temp">;
 
-const AGENT_TABS: readonly Fixed[] = ["files", "terminal", "screen"];
+// an Agent chat's overview first (#30419, D3): ⌥⌘3 is the terminal and ⌥⌘4 the screen in both kinds of chat
+const AGENT_TABS: readonly Fixed[] = ["overview", "files", "terminal", "screen"];
 const PERSONA_TABS: readonly Fixed[] = ["tasks", "chat", "terminal", "screen"];
 
 /** What a panel is called (the side panel's label, the temporary tab's fallback words). */
@@ -41,10 +43,12 @@ export function panelLabel(p: Panel) {
   if (p.kind === "usage") return t("sidepanel.usage");
   if (p.kind === "inbox-chat") return t("sidepanel.inbox_chat");
   if (p.kind === "extension-conversation") return t("sidepanel.inbox_chat");
+  if (p.kind === "extension") return t("extensions-extensionslots.extensions");
   if (p.kind === "card-details") return t("ui-disclosure.details");
   if (p.kind === "message") return t("chat-messagepins.panel_title");
   if (p.kind === "screen") return t("sidepanel.screen");
   if (p.kind === "terminal") return t("session-terminalpanel.title");
+  if (p.kind === "overview") return t("chat-chatview.session_overview");
   return p.kind === "files" ? t("sidepanel.files") : p.kind === "git" ? "Git" : p.kind === "review" ? t("sidepanel.review") : p.kind === "changes" ? t("sidepanel.changes") : p.kind === "file" ? t("sidepanel.files") : p.kind === "preview" ? t("sidepanel.preview") : p.kind === "team" ? t("sidepanel.team") : p.kind === "sides" ? t("sidepanel.sides") : p.kind === "background" ? t("sidepanel.background") : p.kind === "task" ? t("sidepanel.task") : p.kind === "agent" ? t("sidepanel.agent") : t("sidepanel.link");
 }
 
@@ -63,9 +67,10 @@ function tempLabel(p: Panel): string {
 }
 
 const TEMP_ICON: Partial<Record<Panel["kind"], IconName>> = {
+  overview: "list",
   file: "file", link: "link", review: "git", changes: "git", git: "git", files: "folder", preview: "web", background: "history",
   subagent: "robot", task: "todo", agent: "robot", team: "users", sides: "sideSessions", message: "pin",
-  "conversation-tasks": "todo", "inbox-chat": "inbox", "extension-conversation": "chat", usage: "gauge", terminal: "terminal", screen: "monitor", "card-details": "info",
+  "conversation-tasks": "todo", "inbox-chat": "inbox", "extension-conversation": "chat", extension: "extension", usage: "gauge", terminal: "terminal", screen: "monitor", "card-details": "info",
 };
 
 /** The workspace for the panel shown: its tab row, given the controls for its end (⤢, ×); the Terminal and Screen tabs'
@@ -135,7 +140,8 @@ function NeedsDot({ label, testId }: { label: string; testId?: string }) {
   );
 }
 
-export function useWorkspaceRow(panel: Panel | null): WorkspaceView | undefined {
+/** `narrow`: the panel covers the page (below lg), where the row is a segmented control (views/WorkspaceRow.tsx). */
+export function useWorkspaceRow(panel: Panel | null, narrow = false): WorkspaceView | undefined {
   const on = useWorkspaceLab();
   const route = useRoute();
   const page = on ? pageOfRoute(route) : null;
@@ -195,6 +201,7 @@ export function useWorkspaceRow(panel: Panel | null): WorkspaceView | undefined 
   if (shown && persona) {
     own = { tasks: { kind: "conversation-tasks", mid: assistant?.machine_id ?? "", sid: chatSid, manager: chatManager }, ...subjectPanels(subject, session, screenOffered) };
   } else if (shown && session) {
+    own.overview = { kind: "overview", mid: session.machine_id, sid: session.session_id };
     if (session.cwd) own.files = { kind: "files", mid: session.machine_id, sid: session.session_id, cwd: session.cwd };
     if (canShowTerminal(session)) own.terminal = { kind: "terminal", mid: session.machine_id, sid: session.session_id };
     if (screenOffered) own.screen = { kind: "screen", mid: screenMid };
@@ -203,6 +210,7 @@ export function useWorkspaceRow(panel: Panel | null): WorkspaceView | undefined 
   const words: Record<Fixed, [string, IconName]> = {
     tasks: [t("sidepanel.tab_tasks"), "todo"],
     chat: [t("chat-chatview.chat"), "chat"],
+    overview: [t("sidepanel.tab_overview"), "list"],
     files: [t("sidepanel.files"), "folder"],
     terminal: [t("session-terminalpanel.title"), "terminal"],
     screen: [t("chat-chatview.screen"), "monitor"],
@@ -246,7 +254,7 @@ export function useWorkspaceRow(panel: Panel | null): WorkspaceView | undefined 
   if (!live || !page) return undefined;
   const row = (end: ReactNode) => (
     <Suspense fallback={null}>
-      <WorkspaceTabRow items={items} value={value} onChange={choose} onClose={() => closeTempTab(page, (id) => own[id])} end={end} />
+      <WorkspaceTabRow items={items} value={value} onChange={choose} onClose={() => closeTempTab(page, (id) => own[id])} end={end} narrow={narrow} />
     </Suspense>
   );
   const pick = (a: ChatAgent) => {

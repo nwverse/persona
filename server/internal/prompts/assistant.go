@@ -76,6 +76,9 @@ type AssistantClaudeMD struct {
 
 	// WriteBoundary adds the delegation rule for a protected main conversation.
 	WriteBoundary bool
+	// AutoMemoryOff: manager.json's assistant.auto_memory is false. The memory line tells the assistant not to write
+	// memory and to propose the user's own collaboration rules for lasting preferences instead.
+	AutoMemoryOff bool
 
 	// LarkCLI: hub.json configures lark-cli (docs/plans/plan-lark-cli.md), on the assistant's PATH.
 	LarkCLI bool
@@ -984,7 +987,7 @@ type SuperviseEntry struct {
 	ExternalInfo *NeedsUserExternalInfo
 	// ParentCloseout: localized closeout guidance when all part_of children of an open parent to-do are done (#13100).
 	ParentCloseout string
-	// CoveredByDone: localized look-back guidance when the task covering this one reached a terminal state (#31238).
+	// CoveredByDone: look-back guidance when the task covering this one reached a terminal state (#31238).
 	CoveredByDone string
 	// OutageRecovery: localized coalesced recovery summary after a provider-wide outage held interrupted/unjudged signals (#13158).
 	OutageRecovery string

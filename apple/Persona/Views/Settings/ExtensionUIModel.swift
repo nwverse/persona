@@ -44,13 +44,13 @@ nonisolated extension ExtensionUIContext {
     /// (`ExtensionTiles.swift`), 10's native graph canvas (`ExtensionGraph.swift`, #9727), 11's 3D scene
     /// (`ExtensionScene.swift`, #12544), 12's interactive map (`ExtensionMap.swift`), 13's code navigate,
     /// 14's native reactive engine (`cell_strip`, `matrix_grid`, `diagram`, `formula`, `control_bar`, `$expr`),
-    /// 15's visibility, graph steps and sortable tables, and 16's optional header thumbnails.
-    static let pageVersion = 16
+    /// 15's visibility, graph steps and sortable tables, 16's header thumbnails and 17's annotated, mixed dual-axis charts.
+    static let pageVersion = 17
 
     /// The UI version the app's cards and sections draw: the same components, with code components read-only and a
     /// graph, 3D scene or map as a still preview which opens full screen. Widgets, the watch and the system extensions
     /// keep `version` (Shared, 3): they draw none of it.
-    static let cardVersion = 16
+    static let cardVersion = 17
     #else
     /// Other older surfaces keep the version they can actually draw.
     static let pageVersion = 8
@@ -196,13 +196,23 @@ nonisolated enum ReservedExtensionUI {
 }
 
 extension APIClient {
+    var extensionUIHeaders: [String: String] {
+        extensionsAPI && ExtensionSlotCatalog.supported ? ["X-Persona-UI-Capabilities": "web_bundle"] : [:]
+    }
+
     /// What enabled extensions draw at a placement (a launcher's section: only the extensions whose gateway it is).
     /// No placement: every slot's but launchers' sections (docs/extensions/extensions.md「UI slots」). Placements this app does not
     /// draw are left out.
     func pluginUI(placement: String?, launcher: String? = nil, machine: String? = nil) async throws -> [ExtensionUIPlace] {
+        try await extensionCatalog(placement: placement, launcher: launcher, machine: machine).map(\.place)
+    }
+
+    @concurrent func extensionCatalog(placement: String? = nil, launcher: String? = nil,
+                                      machine: String? = nil) async throws -> [ExtensionSlotCatalog.Page] {
         let query = ["placement": placement, "launcher": launcher, "machine": machine].compactMapValues { $0?.isEmpty == false ? $0 : nil }
-        let list: ExtensionUIPlaces = try await get(extensionPath("/-/ui"), query: query)
-        return list.ui.filter { $0.placement.isEmpty || ExtensionUIPlace.slots.contains($0.placement) }
+        let data = try await request("GET", extensionPath("/-/ui"), query: query, extraHeaders: extensionUIHeaders)
+        let list = try JSON.decoder.decode(ExtensionSlotCatalog.self, from: data)
+        return list.ui.filter { $0.place.placement.isEmpty || ExtensionUIPlace.slots.contains($0.place.placement) }
     }
 
     /// Draws (no action) or uses a control (an action, with the fields' values it sends).

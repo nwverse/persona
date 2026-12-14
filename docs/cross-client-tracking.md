@@ -19,6 +19,8 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [extension-page-uploads](#extension-page-uploads) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [extension-side-panel](#extension-side-panel) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [scheduled-run-outcomes](#scheduled-run-outcomes) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `experiment` | `gap` |
 | [scheduled-task-tags](#scheduled-task-tags) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `experiment` |
@@ -30,7 +32,7 @@
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
-| [assistant-view-v17-charts](#assistant-view-v17-charts) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
+| [assistant-view-v17-charts](#assistant-view-v17-charts) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `gap` |
 | [labeled-task-deliverables](#labeled-task-deliverables) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [settings-v2](#settings-v2) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [tasks-kernel](#tasks-kernel) | `P1` | `api-migration` | `shipped` | `shipped` | `experiment` | `shipped` | `experiment` |
@@ -45,7 +47,7 @@
 | [sidebar-navigation-sync](#sidebar-navigation-sync) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [inbox-folders](#inbox-folders) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [rust-core-continuity](#rust-core-continuity) | `P2` | `arch-migration` | `n/a` | `n/a` | `gap` | `gap` | `shipped` |
-| [extension-client-platforms](#extension-client-platforms) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `n/a` |
+| [extension-client-platforms](#extension-client-platforms) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `n/a` |
 | [extension-compose-handoff](#extension-compose-handoff) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [new-agent-pin-default-model](#new-agent-pin-default-model) | `P2` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [reply-language-translate-button](#reply-language-translate-button) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
@@ -64,7 +66,7 @@
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `n/a` |
 | [model-switch-all](#model-switch-all) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `n/a` |
 | [model-pick-pin](#model-pick-pin) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `n/a` |
-| [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `experiment` |
+| [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `experiment` |
 | [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `experiment` |
 | [question-option-previews](#question-option-previews) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `experiment` |
 | [published-pages-in-place-versions](#published-pages-in-place-versions) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `n/a` | `shipped` |
@@ -78,6 +80,46 @@
 | [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
+
+### extension-page-uploads
+
+**Title:** Files from the user on extension pages · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Open the file picker for an action with upload and check the files against the page declaration.
+   - Upload them in the manager's chunks with progress, then send the action with the uploads.
+2. **Impact**: People hand files such as books or exports to an extension page instead of copying them onto the server.
+3. **Rollout**: Additive manifest field, action flag and routes; older clients send the action without files. Not deployed.
+4. **Client status**:
+   - **Server** (`experiment`): Declaration, consent, chunked upload routes with limits and expiry, hand-off to ui.action.
+   - **Web** (`experiment`): Picker, client checks, chunked upload and progress on pages drawn over HTTP; en, zh-Hans and ja strings.
+   - **iOS** (`gap`): Sends the action without files; no document picker yet.
+   - **Android** (`gap`): Sends the action without files; no document picker yet.
+   - **Harmony** (`gap`): Sends the action without files; no document picker yet.
+5. **Exit bar**: Verify and ship server and Web; add the native document pickers and the native stream path.
+6. **Evidence**:
+   - Issues: [#29546](https://github.com/nwverse/persona/issues/29546)
+   - Paths: `server/internal/extmgr/extension_uploads.go`, `web/src/lib/extension-upload.ts`, `docs/extensions/extensions.md`
+
+### extension-side-panel
+
+**Title:** Extension side panel pages · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Draw a side_panel contribution in the right-hand side panel beside any page and keep it open across pages.
+   - Open it from the extension page header and from the command palette.
+2. **Impact**: People keep an extension page such as a book or a checklist beside their work without losing its state.
+3. **Rollout**: Additive placement; clients that do not know it filter it out of the UI list. Not deployed.
+4. **Client status**:
+   - **Server** (`experiment`): Slot, consent, push and stream rules for side_panel.
+   - **Web** (`experiment`): Panel kind extension, header toggle, command palette entry, en, zh-Hans and ja strings.
+   - **iOS** (`gap`): Ignores the placement; no side panel host for extension pages yet.
+   - **Android** (`gap`): Ignores the placement; no side panel host for extension pages yet.
+   - **Harmony** (`gap`): Ignores the placement; no side panel host for extension pages yet.
+5. **Exit bar**: Verify and ship server and Web; decide the iPad and Android tablet presentation.
+6. **Evidence**:
+   - Issues: [#29519](https://github.com/nwverse/persona/issues/29519)
+   - Paths: `server/internal/extension/ui.go`, `web/src/views/extensions/ExtensionSidePanel.tsx`, `docs/extensions/extensions.md`
 
 ### scheduled-run-outcomes
 
@@ -314,7 +356,7 @@
 4. **Client status**:
    - **Server** (`shipped`): Validates the v17 chart fields, fills the value of a missing point, and fits extension views for older clients.
    - **Web** (`shipped`): Advertises UI v17 and renders reference lines and bands, mixed series kinds, independent left and right axes and units, and missing-point gaps with dash readouts. Legacy single-axis charts keep their existing renderer and right-side tick layout.
-   - **iOS** (`gap`): Receives fitted charts until the renderer advertises UI v17.
+   - **iOS** (`shipped`): iPhone and iPad pages and cards advertise v17 and draw mixed series, independent axes and units, reference lines and bands, and gaps with accessible touch readouts. Legacy charts keep their renderer.
    - **Android** (`shipped`): Advertises UI v17 and renders reference lines and bands, mixed bar/line/area series, independent left and right axes and units, and missing-point gaps with dash readouts and touch inspection. Legacy single-axis charts keep JChart unchanged.
    - **Harmony** (`gap`): Receives fitted charts until the renderer advertises UI v17.
 5. **Exit bar**: Each renderer draws the optional chart fields and verifies the fallback with older hubs before advertising UI v17.
@@ -619,13 +661,13 @@
    - **Server** (`shipped`): The manager negotiates discovery and page routing, and projects the selected release's client platforms.
    - **Web** (`shipped`): The marketplace and installed details show supported clients, and direct links display the hub's unsupported-device notice.
    - **iOS** (`shipped`): `ExtensionClientSupport.swift`, `ExtensionMarketModel.swift`, `ExtensionMarketViews.swift`, `ExtensionsModel.swift`, and `ExtensionsViews.swift` decode declared `clients` in canonical `ExtensionPlatform` order, render localized platform badges in marketplace and installed rows/details/previews, and display the unsupported-device notice while preserving all install and management actions.
-   - **Android** (`gap`): Existing Android request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
+   - **Android** (`shipped`): `ExtensionClientSupport.kt`, `ExtensionMarketScreen.kt`, `ExtensionsScreen.kt`, `ExtensionUiState.kt`, `ExtensionUiScreen.kt`, and `HttpExtensionManagement.kt` decode declared `clients` in canonical `ExtensionPlatform.ALL` order, render localized platform badges and unsupported-device notices across marketplace/preview/installed views, and display the hub's `404 unsupported_client` notice on direct extension pages while preserving all install and management actions.
    - **Harmony** (`n/a`): The extension platform contract does not declare Harmony as a separate renderer.
    - **Desktop**: The desktop shell uses the Web platform. The contract accepts mac for native Mac renderer requests.
 5. **Exit bar**: Native clients display platform support while preserving their existing install and management actions.
 6. **Evidence**:
-   - Issues: [#22675](https://github.com/nwverse/persona/issues/22675), [#23620](https://github.com/nwverse/persona/issues/23620)
-   - Paths: `schema/extension/manifest.schema.json`, `server/internal/extmgr/extension_ui.go`, `server/internal/extmgr/extension_market_catalog.go`, `web/src/views/settings/ExtensionClientSupport.tsx`, `apple/Persona/Views/Settings/ExtensionClientSupport.swift`, `apple/Persona/Views/Settings/ExtensionMarketModel.swift`, `apple/Persona/Views/Settings/ExtensionMarketViews.swift`, `apple/Persona/Views/Settings/ExtensionsModel.swift`, `apple/Persona/Views/Settings/ExtensionsViews.swift`, `apple/PersonaTests/ExtensionClientSupportTests.swift`, `docs/extensions/extensions.md`
+   - Issues: [#22675](https://github.com/nwverse/persona/issues/22675), [#23620](https://github.com/nwverse/persona/issues/23620), [#31671](https://github.com/nwverse/persona/issues/31671), [#31701](https://github.com/nwverse/persona/issues/31701)
+   - Paths: `schema/extension/manifest.schema.json`, `server/internal/extmgr/extension_ui.go`, `server/internal/extmgr/extension_market_catalog.go`, `web/src/views/settings/ExtensionClientSupport.tsx`, `apple/Persona/Views/Settings/ExtensionClientSupport.swift`, `apple/Persona/Views/Settings/ExtensionMarketModel.swift`, `apple/Persona/Views/Settings/ExtensionMarketViews.swift`, `apple/Persona/Views/Settings/ExtensionsModel.swift`, `apple/Persona/Views/Settings/ExtensionsViews.swift`, `apple/PersonaTests/ExtensionClientSupportTests.swift`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/ExtensionMarkets.kt`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/HubExtension.kt`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/ExtensionUi.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HttpExtensionManagement.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionClientSupport.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionMarketScreen.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionsScreen.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiState.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiScreen.kt`, `android/feature/settings/src/test/kotlin/persona/feature/settings/ExtensionClientSupportTest.kt`, `docs/extensions/extensions.md`
 
 ### extension-compose-handoff
 
@@ -1023,7 +1065,7 @@
    - **Server** (`shipped`): First-share enrollment (`AutoEnrollFirstShareDevice`), the sharing site setting (`server/internal/hub/sharing_site.go`) and `show_tools` for Persona conversation shares (#26515).
    - **Web** (`shipped`): `web/src/sharing/SharingDialog.tsx`, `web/src/sharing/model.ts`, the menu layout (`web/src/views/agent-menu-layout.ts`), and Settings › Hub › Sharing links (#26515). Share defaults to the `⋯` menu (including old-hub/fallback headers, #30772) unless explicitly pinned in Interface Layout.
    - **iOS** (`shipped`): `AgentSharingSheet`, `AgentSharingModel`, `AssistantTopBar`, `ChatView`, `AgentActionMenu`, and Settings › Hub › Sharing links (`SharingSiteSettingsView`) (#26838, #26899). Neither Persona conversations (#29040, #31232) nor Agent sessions (#30772) render a standalone top-bar Share button; Persona opens Share as the title menu's first item (`assistant-share`), and Agent sessions open Share from the `⋯` menu (`agent-share`).
-   - **Android** (`gap`): `AgentShareSheet` still follows the earlier flow (#26554).
+   - **Android** (`shipped`): `AgentShareSheet`, `AgentShareModel`, `SharePreviewMarkdown`, `ChatChrome`, `AssistantMenu`, `AgentsScreen`, and Settings › Hub › Sharing links (`SharingSiteSettingsScreen`) (#26554, #31548). Share defaults to the Persona title menu's first item and the `⋯` / More menu (`core/conversation.share` default `more`) unless explicitly pinned in Interface Layout; developer items fold into one Developer submenu.
    - **Harmony** (`experiment`): One sheet checks links, catalog and sharing address on open. Settings and the sheet offer address setup. Both Persona conversations and Agent sessions default `core/conversation.share` to More (`⋯`) unless explicitly pinned (#30772, #31232). See #26769 for default and private sharing addresses.
 5. **Exit bar**: Every client opens one Share sheet from the conversation menu that lists missing prerequisites with their fixes, sets the sharing address, shows links with Stop sharing, and previews Markdown losslessly.
 6. **Evidence**:

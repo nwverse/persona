@@ -50,6 +50,8 @@ internal fun MachinesScreen(
     canAdd: Boolean = false,
     /** Invoked after a computer is removed so app-level machine filters can clear a stale selection. */
     onMachineRemoved: (String) -> Unit = {},
+    /** One-step entry into this computer's home terminal space (My terminals) when its hub supports `pane_home_space`. */
+    onHomeTerminal: (() -> Unit)? = null,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val roster = LocalManagerRoster.current
@@ -79,6 +81,8 @@ internal fun MachinesScreen(
     }
     // "Also show botmux sessions": read once per machine page; an older hub leaves it unanswered and the page draws no switch.
     if (actions != null && machineId != null) LaunchedEffect(actions, machineId) { actions.loadBotmux(machineId) }
+    MachinePersonaFilterEffects(actions, machineId, machine?.manager)
+    val personaFilter = acting.personaSessionFilter?.takeIf { acting.personaSessionFilterMachineId == machineId }
     val deployLine: @Composable (Machine?) -> Unit = { info ->
         if (info != null && showsDeploy(info)) MachineDeployLine(info, info.id in acting.deployStarting, actions?.let { { it.deploy(info.id) } })
     }
@@ -228,7 +232,10 @@ internal fun MachinesScreen(
         state = listState,
         actions = {
             if (machineId == null && adds && canAdd) JIconButton(PhIcons.Plus, stringResource(ReadinessActionId.AddComputer.label), addComputer)
-            JIconButton(PhIcons.ArrowClockwise, stringResource(R.string.machines_refresh), model::refresh)
+            JIconButton(PhIcons.ArrowClockwise, stringResource(R.string.machines_refresh), onClick = {
+                model.refresh()
+                if (machineId != null) actions?.loadPersonaSessionFilter(machineId, machine?.manager)
+            })
         },
     ) {
         if (state.loading) item("loading") { JLinearProgress(null, Modifier.fillMaxWidth()) }
@@ -285,7 +292,9 @@ internal fun MachinesScreen(
             if (machine != null && actions != null) machineControls(machine, acting.reconnecting,
                 // Reconnect goes through its manager: not while that one is offline
                 canReconnect = offlineManagerOf(roster, machine, managerGroup) == null && !linkSwitchBusy,
-                onEngine = { navigator.navigate(EngineRoute(machine.id)) }, onReconnect = { actions.reconnect(machine.id) },
+                onEngine = { navigator.navigate(EngineRoute(machine.id)) },
+                onHomeTerminal = onHomeTerminal?.takeIf { machine.online },
+                onReconnect = { actions.reconnect(machine.id) },
                 botmux = acting.botmux, botmuxSaving = acting.botmuxSaving, onBotmux = { actions.setBotmux(machine.id, it) },
                 move = owner?.let { id -> MachineMoveRow(roster?.manager(id)?.shownName ?: id, acting.moving) { choosingManager = true } },
                 rename = MachineRenameRow(acting.renaming) { renaming = true }.takeIf { renames && machine.kind != "hub" },
@@ -296,6 +305,14 @@ internal fun MachinesScreen(
                     canRemoveMachine(machine, hubFeatures, model.sessions.supportsFeature(machine.id, MachineRemoveFeature))
                 })
             item("sessions-title") { JSectionHeader(stringResource(R.string.machines_sessions_title), count = agents.size) }
+            if (personaFilter?.on == true && actions != null) item("persona-session-filter") {
+                MachinePersonaFilterChip(
+                    filter = personaFilter,
+                    saving = acting.personaSessionFilterSaving,
+                    onDismiss = { actions.turnOffPersonaSessionFilter(machineId, machine?.manager) },
+                    modifier = Modifier.padding(bottom = Tokens.Space.m),
+                )
+            }
             if (agents.isEmpty()) item("no-sessions") { JNotice(stringResource(R.string.machines_no_sessions)) }
             val shownAgents = visibleMachineAgents(agents, allAgents)
             items(shownAgents, key = { "session-${it.sessionId}" }, contentType = { "session" }) { session ->

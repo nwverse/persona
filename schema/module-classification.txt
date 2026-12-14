@@ -82,6 +82,7 @@ go server/cmd/persona-node core
 go server/cmd/persona-projects core
 go server/cmd/personad core
 go server/cmd/second-opinion second-opinion
+go server/cmd/voicelint core
 go server/cmd/volc volc
 go server/cmd/web-publishing web-publishing
 go server/cmd/weekly-review weekly-review
@@ -408,6 +409,9 @@ go server/internal/assistant/supervisequeue core
 go server/internal/assistant/supervisequeue/integration core
 go server/internal/assistant/supervisionrole core
 go server/internal/assistant/supervisionrole/supervisionroleadapt core
+go server/internal/assistant/supervisors core
+go server/internal/assistant/supervisors/supervisionstore core
+go server/internal/assistant/supervisors/supervisorsadapt core
 go server/internal/assistant/task core
 go server/internal/assistant/task/events core
 go server/internal/assistant/task/events/eventsadapt core
@@ -535,6 +539,7 @@ go server/internal/domainkit/instant core
 go server/internal/domainkit/opt core
 go server/internal/domainkit/outcome core
 go server/internal/domainkit/slot core
+go server/internal/entityref core
 go server/internal/errreport core
 go server/internal/exportfile core
 go server/internal/execpoolhost core
@@ -568,6 +573,7 @@ go server/internal/hub/httpauth core
 go server/internal/hub/publicshare core
 go server/internal/hub/reviewshares core
 go server/internal/hub/reviewshares/reviewtest core
+go server/internal/hub/storeguard core
 go server/internal/hub/transcripttext core
 go server/internal/hubcli core
 go server/internal/hubclient core
@@ -629,6 +635,7 @@ go server/internal/node/nodekit core
 go server/internal/node/readonlyguard core
 go server/internal/node/runtimeextras core
 go server/internal/node/screenport core
+go server/internal/node/sessionsearch core
 go server/internal/node/transcripttail core
 go server/internal/nodeclient core
 go server/internal/nodecmd core

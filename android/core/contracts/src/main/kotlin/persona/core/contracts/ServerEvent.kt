@@ -9,6 +9,7 @@ import persona.core.contracts.api.NavigationWire
 import persona.core.contracts.api.SidebarPrefs
 import persona.core.contracts.stream.NativeStreamSchema
 import persona.core.contracts.generated.CountsView
+import persona.core.contracts.generated.ExtensionMessagingChanged
 import persona.core.contracts.generated.ExtensionNotification
 import persona.core.contracts.generated.ExtensionUIStreamServerEnvelope
 import kotlinx.serialization.KSerializer
@@ -281,6 +282,9 @@ data class ExtensionUiEvent(
     val manager: String? = null,
 ) : ServerEvent
 
+@Serializable
+data class WebBundleGrantRevoked(val manager: String, @SerialName("grant_id") val grantId: String) : ServerEvent
+
 /**
  * A source subscription was saved, ran or was deleted (#2041, docs/extensions/subscriptions.md "API"): the subscription pages on
  * screen are drawn again.
@@ -355,8 +359,13 @@ data object DirectionsEvent : ServerEvent
  */
 data object AssistantPagesEvent : ServerEvent
 
-@Serializable
-data class AssistantSettingsChangedEvent(val manager: String? = null) : ServerEvent
+data class AssistantSettingsChangedEvent(
+    val manager: String? = null,
+    /** Server-authoritative unarchived Persona chat total carried on `sidebar.unarchived_chat_count` (#26180). */
+    val sidebarUnarchivedChatCount: Int? = null,
+    /** True when the event carried a `sidebar` payload (live total push, no full settings reload needed). */
+    val isSidebarUpdate: Boolean = sidebarUnarchivedChatCount != null,
+) : ServerEvent
 
 /**
  * Broadcast when an external watch rule is created, paused, resumed, deleted, or matched (`assistant_watches`, #21594).
@@ -367,6 +376,16 @@ data class AssistantWatchesEvent(val manager: String? = null) : ServerEvent
 
 @Serializable
 data class ModelProfileChangedEvent(val manager: String? = null) : ServerEvent
+
+/**
+ * Broadcast when a computer's (or legacy manager-wide) Persona-only session filter or its hidden-session accounting
+ * changes (`proto.PersonaSessionFilterEventType`, #26244 / #26746). An absent [machineId] applies to the whole [manager].
+ */
+@Serializable
+data class PersonaSessionFilterEvent(
+    @SerialName("machine_id") val machineId: String? = null,
+    val manager: String? = null,
+) : ServerEvent
 
 /**
  * The hub's navigation record changed (`PUT /api/v1/navigation`, docs/protocol/protocol.md "Navigation"):
@@ -499,6 +518,9 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "extension_ui", "plugin_ui" -> input.json.decodeFromJsonElement<ExtensionUiEvent>(obj).also {
                 require(it.invalidate || !it.id.isNullOrEmpty()) { "A badge names its UI" }
             }
+            "extensions.web_bundle_grant_revoked" -> input.json.decodeFromJsonElement<WebBundleGrantRevoked>(obj).also {
+                require(it.grantId.isNotBlank())
+            }
             "extension_ui_stream" -> ExtensionUiStreamEvent(NativeStreamSchema.parse(obj.toString(), "UIStreamServerEnvelope"))
             "hub_update" -> input.json.decodeFromJsonElement<HubUpdateEvent>(obj)
             "kb_selection" -> input.json.decodeFromJsonElement<KnowledgeSelectionEvent>(obj)
@@ -524,6 +546,14 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "hook_event" -> input.json.decodeFromJsonElement<HookEvent>(obj)
             "lark" -> input.json.decodeFromJsonElement<LarkEvent>(obj)
             "inbox" -> input.json.decodeFromJsonElement<InboxEvent>(obj)
+            "messaging" -> {
+                val manager = obj["manager"]?.let {
+                    (it as? JsonPrimitive)?.takeIf { id -> id.isString && id.content.isNotBlank() }?.content
+                        ?: return UnknownEvent
+                }
+                val change = input.json.decodeFromJsonElement<ExtensionMessagingChanged>(obj)
+                if (change.source.isBlank()) UnknownEvent else MessagingEvent(change, manager)
+            }
             "todos" -> input.json.decodeFromJsonElement<TodosEvent>(obj)
             "assistant_feed" -> input.json.decodeFromJsonElement<AssistantFeedEvent>(obj)
             "assistant_saved_prompts" -> input.json.decodeFromJsonElement<SavedPromptsEvent>(obj)
@@ -533,11 +563,15 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             }
             "directions" -> DirectionsEvent
             "assistant_pages" -> AssistantPagesEvent
-            "assistant_settings" -> input.json.decodeFromJsonElement<AssistantSettingsChangedEvent>(obj)
+            "assistant_settings" -> decodeAssistantSettingsEvent(obj)
             "assistant_watches" -> AssistantWatchesEvent(
                 manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
             )
             "model_profile" -> input.json.decodeFromJsonElement<ModelProfileChangedEvent>(obj)
+            "persona_session_filter" -> PersonaSessionFilterEvent(
+                machineId = (obj["machine_id"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+                manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+            )
             "navigation" -> NavigationEvent(NavigationWire.decode(JsonObject(obj - "type")))
             "workspace_board" -> decodeWorkspaceBoardEvent(obj)
             "workspace_board_settings" -> decodeWorkspaceBoardSettingsEvent(obj)
@@ -588,6 +622,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is NotifyEvent -> "notify" to output.json.encodeToJsonElement(value)
             is ExtensionUiStreamEvent -> "extension_ui_stream" to value.raw
             is ExtensionUiEvent -> "extension_ui" to output.json.encodeToJsonElement(value)
+            is WebBundleGrantRevoked -> "extensions.web_bundle_grant_revoked" to output.json.encodeToJsonElement(value)
             is HubUpdateEvent -> "hub_update" to output.json.encodeToJsonElement(value)
             is KnowledgeSelectionEvent -> "kb_selection" to output.json.encodeToJsonElement(value)
             is MeetingLiveEvent -> "meeting_live" to output.json.encodeToJsonElement(value)
@@ -607,6 +642,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is HookEvent -> "hook_event" to output.json.encodeToJsonElement(value)
             is LarkEvent -> "lark" to output.json.encodeToJsonElement(value)
             is InboxEvent -> "inbox" to output.json.encodeToJsonElement(value)
+            is MessagingEvent -> "messaging" to buildJsonObject {
+                output.json.encodeToJsonElement(value.change).jsonObject.forEach { (name, field) -> put(name, field) }
+                value.manager?.let { put("manager", it) }
+            }
             is TodosEvent -> "todos" to output.json.encodeToJsonElement(value)
             is AssistantFeedEvent -> "assistant_feed" to output.json.encodeToJsonElement(value)
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
@@ -617,11 +656,22 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is WorkspaceBoardSettingsEvent -> "workspace_board_settings" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())
             AssistantPagesEvent -> "assistant_pages" to JsonObject(emptyMap())
-            is AssistantSettingsChangedEvent -> "assistant_settings" to output.json.encodeToJsonElement(value)
+            is AssistantSettingsChangedEvent -> "assistant_settings" to buildJsonObject {
+                value.manager?.let { put("manager", it) }
+                if (value.isSidebarUpdate) {
+                    put("sidebar", buildJsonObject {
+                        value.sidebarUnarchivedChatCount?.let { put("unarchived_chat_count", it) }
+                    })
+                }
+            }
             is AssistantWatchesEvent -> "assistant_watches" to buildJsonObject {
                 value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
             }
             is ModelProfileChangedEvent -> "model_profile" to output.json.encodeToJsonElement(value)
+            is PersonaSessionFilterEvent -> "persona_session_filter" to buildJsonObject {
+                value.machineId?.takeIf(String::isNotBlank)?.let { put("machine_id", it) }
+                value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
+            }
             is TaskPlanEvent -> "task_plan" to output.json.encodeToJsonElement(value)
             is AssistantViewEvent -> "assistant_view" to output.json.encodeToJsonElement(value)
             is AssistantViewActionEvent -> "assistant_view_action" to output.json.encodeToJsonElement(value)
@@ -646,6 +696,32 @@ private fun decodeCountsEvent(obj: JsonObject): ServerEvent {
     if (rawView is JsonNull) return CountsEvent(manager = manager, view = null)
     val parsed = parseCountsView(rawView) ?: return UnknownEvent
     return CountsEvent(manager = manager, view = parsed)
+}
+
+/**
+ * Parses `sidebar.unarchived_chat_count` strictly as a non-negative integer (`>= 0`, #26180).
+ * Explicit `0` is preserved; returns `null` when `sidebar` or `unarchived_chat_count` is omitted,
+ * null, negative, fractional, overflowing `Int`, boolean, or a JSON string.
+ */
+fun parseSidebarUnarchivedChatCount(container: JsonObject): Int? {
+    val sidebar = container["sidebar"] as? JsonObject ?: return null
+    val primitive = sidebar["unarchived_chat_count"] as? JsonPrimitive ?: return null
+    if (primitive.isString) return null
+    val raw = primitive.content
+    if (raw.isEmpty() || raw.any { it !in '0'..'9' }) return null
+    val value = raw.toLongOrNull() ?: return null
+    return if (value in 0L..Int.MAX_VALUE.toLong()) value.toInt() else null
+}
+
+private fun decodeAssistantSettingsEvent(obj: JsonObject): AssistantSettingsChangedEvent {
+    val manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    val hasSidebar = "sidebar" in obj
+    val count = if (hasSidebar) parseSidebarUnarchivedChatCount(obj) else null
+    return AssistantSettingsChangedEvent(
+        manager = manager,
+        sidebarUnarchivedChatCount = count,
+        isSidebarUpdate = hasSidebar,
+    )
 }
 
 object CountsEventSerializer : WireSerializer<CountsEvent>(CountsEvent.generatedSerializer())

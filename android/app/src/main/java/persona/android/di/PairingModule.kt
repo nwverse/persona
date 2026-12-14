@@ -57,6 +57,7 @@ object PairingModule {
         desktops = (application as PersonaApp).desktops, clearCacheFiles = { files -> persona.core.data.CacheClearing.delete(files) },
         assistantManagement = SelectedGroupAssistantSettings(stacks),
         capabilitiesCatalog = SelectedGroupCapabilitiesCatalog(stacks),
+        integrationsProjection = SelectedGroupIntegrationsProjection(stacks),
         assistantModules = SelectedGroupAssistantModules(stacks),
         readSettings = preferences)
 }
@@ -83,6 +84,7 @@ private class SelectedGroupAssistantSettings(
     override suspend fun launcherModels(machineId: String, launcher: String) = api().launcherModels(machineId, launcher)
     override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) = api().launcherModels(machineId, launcher, refresh)
     override suspend fun endConversation(session: SessionKey) = api().endConversation(session)
+    override suspend fun deliverQuietRelays(session: SessionKey) = api().deliverQuietRelays(session)
     override suspend fun makeDirection(session: SessionKey) = api().makeDirection(session)
     override suspend fun endDirection(session: SessionKey) = api().endDirection(session)
     override suspend fun pinConversation(session: SessionKey) = api().pinConversation(session)
@@ -107,6 +109,11 @@ private class SelectedGroupAssistantSettings(
     override suspend fun pauseWatch(id: String) = api().pauseWatch(id)
     override suspend fun resumeWatch(id: String) = api().resumeWatch(id)
     override suspend fun deleteWatch(id: String) = api().deleteWatch(id)
+    override suspend fun standingAuthorizations() = api().standingAuthorizations()
+    override suspend fun revokeStandingAuthorization(id: String) = api().revokeStandingAuthorization(id)
+    override suspend fun outboundMessages() = api().outboundMessages()
+    override suspend fun setAgentCommunication(enabled: Boolean) = api().setAgentCommunication(enabled)
+    override suspend fun outboundApprovalStatus(approvalId: String) = api().outboundApprovalStatus(approvalId)
 }
 
 /** Selected-group fallback [CapabilitiesCatalogApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */
@@ -119,6 +126,21 @@ private class SelectedGroupCapabilitiesCatalog(private val stacks: GroupStacks) 
 
     override suspend fun detail(manager: persona.core.contracts.generated.TaskManagerID, kind: String, id: String, lang: String) =
         api().detail(manager, kind, id, lang)
+}
+
+/** Selected-group fallback [IntegrationsProjectionApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */
+private class SelectedGroupIntegrationsProjection(private val stacks: GroupStacks) : IntegrationsProjectionApi {
+    private fun api(): IntegrationsProjectionApi =
+        stacks.selected.value?.integrationsProjectionApi ?: throw HubFailure(HubError.NoNetwork)
+
+    override suspend fun catalog(manager: persona.core.contracts.generated.TaskManagerID) =
+        api().catalog(manager)
+
+    override suspend fun detail(
+        manager: persona.core.contracts.generated.TaskManagerID,
+        kind: persona.core.contracts.generated.IntegrationKind,
+        id: String,
+    ) = api().detail(manager, kind, id)
 }
 
 /** Selected-group fallback [AssistantModulesApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */

@@ -2,7 +2,7 @@
 """Fail when a SQL migration introduces destructive / contract DDL that breaks N-1 compatibility.
 
 Blue-green cutover and rolling upgrades run the previous release (N-1) alongside the new schema until
-traffic switches cleanly. Every migration under server/internal/db/migrations/{hub,manager} must therefore
+traffic switches cleanly. Every ordinary migration directly under server/internal/db/migrations/{hub,manager} must therefore
 be expand-only:
 
 - No DROP TABLE (except temporary tables created in the same migration)
@@ -736,13 +736,13 @@ def base_tip(root, base=None):
 
 
 def migration_keys_at(root, commit):
-    """part/name for every migration file in commit's tree."""
+    """part/name for ordinary SQL only. Controlled payloads are frozen separately."""
     raw = migration_freeze._git(root, ["ls-tree", "-r", "-z", "--name-only", commit, "--",
                                        *("{0}/{1}".format(MIGRATIONS, part) for part in SETS)]).stdout
     keys = set()
     prefix = MIGRATIONS + "/"
     for path in raw.decode("utf-8", "surrogateescape").split("\0"):
-        if path.startswith(prefix) and path.endswith(".sql") and VERSION.match(path.rsplit("/", 1)[1]):
+        if migration_freeze.MIGRATION_PATH.match(path) and VERSION.match(path.rsplit("/", 1)[1]):
             keys.add(path[len(prefix):])
     return keys
 
@@ -791,7 +791,10 @@ def main(argv=None):
         print(error, file=sys.stderr)
         return 2
     if violations:
-        print("\n".join(violations), file=sys.stderr)
+        print("Violated: " + "\n  ".join(violations), file=sys.stderr)
+        print("Fix: Restore shipped files. Use a new expand-only migration compatible with N-1. "
+              "Never edit committed SQL.", file=sys.stderr)
+        print("Verify: python3 scripts/ci/migration_contract_check.py --base origin/main", file=sys.stderr)
         return 1
     total = sum(len(migration_files(args.root, part)) for part in SETS)
     print("migration contract: {0} migration(s) verified expand-only (grandfathered: {1})".format(

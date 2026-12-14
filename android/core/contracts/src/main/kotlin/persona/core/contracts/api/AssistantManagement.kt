@@ -96,6 +96,16 @@ interface AssistantManagement {
      */
     suspend fun compactConversation(session: SessionKey): Unit = throw UnsupportedOperationException("Compact context unavailable")
     /**
+     * Promotes kept quiet and deferred relayed messages onto the conversation's durable delivery queue
+     * (`POST /api/v1/assistant/conversations/{id}/relays/deliver`, `docs/assistant/quiet-relay-delivery.md`).
+     *
+     * Older hubs without the route (404 without a target-not-found code, 405, or 501) map to
+     * [QuietRelayDeliveryResult.Unsupported]; 403 maps to [QuietRelayDeliveryResult.Forbidden];
+     * 409 maps to [QuietRelayDeliveryResult.AlreadyDelivering]. Other transport or server errors throw.
+     */
+    suspend fun deliverQuietRelays(session: SessionKey): QuietRelayDeliveryResult =
+        QuietRelayDeliveryResult.Unsupported
+    /**
      * Archives an assistant conversation (POST /api/v1/assistant/conversations/{id}/archive): off the list, its data
      * kept; a new message to it brings it back. The hub refuses the main conversation.
      */
@@ -249,6 +259,27 @@ interface AssistantManagement {
      */
     suspend fun revokeStandingAuthorization(id: String): Unit =
         throw UnsupportedOperationException("Standing authorizations unavailable")
+
+    /**
+     * Current outward-message settings (`GET /api/v1/assistant/outbound-messages`, #22499), including the
+     * off-by-default `agent_communication` toggle and any pending approval card id.
+     * Throws [persona.core.contracts.OutboundMessagesUnsupportedException] on older hubs (404/405/501).
+     */
+    suspend fun outboundMessages(): persona.core.contracts.OutboundMessagesState =
+        throw persona.core.contracts.OutboundMessagesUnsupportedException()
+
+    /**
+     * Requests an owner-confirmed toggle of `assistant.agent_communication` (`POST /api/v1/assistant/outbound-messages`).
+     * Returns `Pending` with `approvalId` while awaiting the owner's permission card, or `Unchanged`.
+     */
+    suspend fun setAgentCommunication(enabled: Boolean): persona.core.contracts.OutboundApprovalResult =
+        throw persona.core.contracts.OutboundMessagesUnsupportedException()
+
+    /**
+     * Polls the outcome of an outward-message settings approval card (`GET /api/v1/assistant/outbound-messages?approval={id}`).
+     */
+    suspend fun outboundApprovalStatus(approvalId: String): persona.core.contracts.OutboundApprovalStatus =
+        throw persona.core.contracts.OutboundMessagesUnsupportedException()
 
     /**
      * Plain-language external watches for the selected assistant (`GET /api/v1/assistant/watches`, #21594).

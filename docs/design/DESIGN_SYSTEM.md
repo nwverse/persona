@@ -312,6 +312,9 @@ A media stage has a radius proportional to its width, so its corners keep their 
 (`--radius-stage`, 8% of the side: about 6 px on the voice call's 72 px avatar tile in a short Picture-in-Picture strip;
 #29853).
 
+A square icon tile uses `rounded-tile` (`--radius-tile`, 25% of the side). The 28 px extension offer tile has a 7 px
+radius, consistent with the other logo tiles' 7/9/11 px radii. Role icons from 16–28 px have 4–7 px radii (#31728).
+
 ### 2.5 Sizes
 
 `Theme.Size` (`apple/Shared/Design/Theme.swift:457-570`) always goes through `scaledFrame`.
@@ -617,7 +620,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   card, as wide and as round (`rounded-card`, 14 px; #24437 replaced the tab on its top edge). List: at most 196 px,
   then it scrolls; padding 6 px on every side, the composer card's inset, so a row's 8 px corners are concentric with
   the card's 14 px ones (#25229). The header (**Queued, not sent yet**) puts its clock in the rows' 20 px handle
-  column, so its words start where every row's do. Row: 8 px radius, 4 px vertical padding in a 1 px clear border, 6 px gap, one
+  column, so its words start where every row's do. When an earlier message may already have been delivered (#31800),
+  use the short **Queued** heading. Mark that row **Delivery unconfirmed**, keep Edit and Delete visible for review
+  and show the Send now pill beside the first message still waiting to be sent. Row: 8 px radius, 4 px vertical padding in a 1 px clear border, 6 px gap, one
   line of 13 px / 1.25 text, `ink-2` at rest and `ink` with the `hover` fill while hovered or focused; no visible
   number (labels carry the index). Left, a 20 px drag handle (`grip` icon, 12 px, `ink-3`) shown with the row's actions;
   right, 20 px round buttons with a `line` ring on `surface` (↑ Send now 12 px, pencil and trash 11 px), shown on hover
@@ -707,6 +712,14 @@ The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical paddi
   from the status line's count instead, `web/src/lib/token-rate.ts`). New mark: `activity` (Lucide's activity, as cindy's).
 
 ### 3.2 Message bubbles
+
+- **Collaboration groups on Android** (#27518). People working with Agents across computers use a secondary Inbox
+  page. In compact and regular windows, the Inbox entry, New group and Mention members start hidden. People can
+  show each action in Interface layout. These preferences are independent of the manager's shared group switch.
+  Keep the computer visible in the seat picker and the speaker visible beside each reply. Use the shared
+  composer with removable mention chips. When the text addresses more members, show those names before sending.
+  Acknowledge message storage separately from a member's response. System events and late replies keep distinct
+  labels. Keep End discussion accessible during the feedback window, including when nobody holds the turn.
 
 - User bubble: trailing, radius 20, padding 16 x 12, `ChatBox.user` fill in the unified layout, otherwise the theme's bubble gradient (`apple/Persona/DesignSystem/QuoteViews.swift:295-345`, `apple/Persona/Views/Chat/MessageViews.swift:151`).
 - Assistant text: unboxed in Agents chats; boxed in `ChatBox.persona` in Assistant chats. Streaming text re-parses only the tail.
@@ -4500,6 +4513,19 @@ Native graph walkthroughs keep their step when opened full screen from a preview
 identify connections, and the active step emphasizes the relevant connections and nodes. Sortable table headers cycle
 through original, ascending, and descending order. Cell badges and semantic tones stay attached to their source rows.
 These display controls update immediately on the device.
+
+## Isolated extension pages on iPhone and iPad
+
+People opening a custom extension page use the same navigation entry as a standard page. Persona keeps a native
+source bar above the page. It distinguishes an official signature, a third-party signature and an unsigned page.
+The bar offers **Standard view** when the extension provides one. Switching closes the custom page for this visit.
+The page options menu lets the owner revoke access.
+
+When the Hub needs consent, the source bar and a native card appear before the page can run. The card lists
+what the page can read and do, including which actions will ask first. A static page explains its offline scope.
+For an action requiring confirmation, the system alert names the extension and action, offers Cancel and uses
+destructive styling when requested. Leaving the page dismisses any unanswered alert and cancels the request.
+The page follows the current appearance without losing its place. No new home destination or preference is needed.
 
 ## Extension entry lists
 

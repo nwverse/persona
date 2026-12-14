@@ -58,7 +58,7 @@ func (s *Service) supervisionInstructionsWithRole(ctx context.Context, machine, 
 		if machine != cfg.mainRouteMachine() {
 			return "", assistantwire.SupervisionRoleNone, nil
 		}
-	} else if machine != cfg.MachineID {
+	} else if machine != cfg.MachineID && !(s.supervisionRoleOf(ctx, id).IsLeader() && s.sameMachine(machine, s.directionMachine(ctx, cfg, id))) {
 		return "", assistantwire.SupervisionRoleNone, nil
 	}
 	c, known := s.session(ctx, machine, id)
@@ -66,7 +66,7 @@ func (s *Service) supervisionInstructionsWithRole(ctx context.Context, machine, 
 		return "", assistantwire.SupervisionRoleNone, nil
 	}
 	background := (id == cfg.BackgroundSupervisor && cfg.BackgroundSupervisorMachineID == machine) || s.isBackgroundCallerOn(ctx, machine, id)
-	leader := s.isLeader(ctx, id)
+	leader := s.supervisionRoleOf(ctx, id).IsLeader()
 	if !main && !background && !leader {
 		// Side chats genuinely supervise their own open tasks (#4669). Sharing the
 		// directory, a scheduled purpose, or the ability to plan is not a role.
@@ -193,7 +193,7 @@ func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p ma
 		}
 		_, guest, gerr := s.guestOf(ctx, machine, id) // unreadable origins or guests: unknown, the node keeps its card
 		v = v.Known(known && c.Assistant && oerr == nil && gerr == nil).Origin(origin, ref, ext).Guest(guest).
-			Main(id == cfg.Main && machine == cfg.mainRouteMachine() || machine == cfg.MachineID && s.isLeader(ctx, id)).
+			Main(id == cfg.Main && machine == cfg.mainRouteMachine() || s.supervisionRoleOf(ctx, id).IsLeader() && s.sameMachine(machine, s.directionMachine(ctx, cfg, id))).
 			Background(s.isBackgroundSession(ctx, id) || s.isBackgroundCallerOn(ctx, machine, id)).
 			Scheduled(origin == OriginTask && s.runsScheduledTask(ctx, id))
 		if place, first, known, busy := s.twinPlace(id, origin == OriginInbox); busy {
