@@ -18,6 +18,7 @@ import {
   ChatWidthRows,
   ConversationTopicsBarRow,
   DirectionsCountRow,
+  DirectionsOrderRow,
   FontRows,
   NavRailSideRow,
   PhoneNavRow,
@@ -25,6 +26,7 @@ import {
   ReplyHighlightRow,
   SidebarConversationTreeRow,
   SidebarIconsRow,
+  SidebarTimeSortRows,
   SidebarUsageRow,
   SurfaceStyleRow,
   TextSizeRow,
@@ -103,7 +105,9 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
         <AgentIconStyleRows />
         <SidebarIconsRow />
         <DirectionsCountRow />
+        <DirectionsOrderRow />
         <RecentChatsRow />
+        <SidebarTimeSortRows />
         <SidebarConversationTreeRow />
         <SidebarUsageRow />
         <UsageSettingsRow />
