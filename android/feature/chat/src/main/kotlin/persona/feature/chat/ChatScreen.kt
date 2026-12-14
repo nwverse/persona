@@ -1757,6 +1757,9 @@ private fun ChatPageActiveFooter(
             session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
             imageLimits = ctx.imageLimits,
             onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) },
+            assistantManagement = chrome.assistantManagement,
+            readOnly = ctx.readOnly || ctx.rewindEdit.branchView.viewingHistory,
+            online = (ctx.connection == null || ctx.connection == ConnectionState.Online) && !ctx.pageSession.managerOffline,
         )
     }
     if (!ctx.canSend && session != null) ChatSourceNote(session)
@@ -1869,6 +1872,9 @@ private fun ChatPageActiveFooter(
             session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
             imageLimits = ctx.imageLimits,
             onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) },
+            assistantManagement = chrome.assistantManagement,
+            readOnly = ctx.readOnly || ctx.rewindEdit.branchView.viewingHistory,
+            online = (ctx.connection == null || ctx.connection == ConnectionState.Online) && !ctx.pageSession.managerOffline,
         )
     }
     if (renderStyle == ChatRenderStyle.Assistant || session?.assistant == true) ChatDeliveryBanner(
@@ -1980,7 +1986,7 @@ private fun ChatPageActiveFooter(
         agentName = session?.agentLabel ?: "Claude",
         canInterrupt = session?.canInterrupt ?: true,
         mentions = ctx.pageLinks.mentions,
-        onMention = { ref -> linkContexts = linkContexts + ref },
+        onMention = { ref -> linkContexts = withMention(linkContexts, ref) },
         onMentionTask = { id -> ctx.pageRequests.tasks?.setRoute(ctx.key.sessionId, id) },
         onModel = if (claudeCommands && session.canChangeModes) ({ flags.openModes.value = true }) else null,
         onPermissions = if (SessionModes.offersPermissions(session)) ({ flags.openPermissions.value = true }) else null,
@@ -2229,7 +2235,10 @@ internal fun ComposerContextCards(contexts: List<ChatLinkContext>, compact: Bool
         val scaled = composerContextMaxHeight * LocalDensity.current.fontScale.coerceIn(1f, 2f)
         scaled.coerceAtMost((androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp / 3).coerceAtLeast(composerContextMaxHeight))
     } else composerContextMaxHeight
-    Column(Modifier.heightIn(max = maxHeight).verticalScroll(rememberScrollState())) {
+    Column(
+        Modifier.heightIn(max = maxHeight).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+    ) {
         ForwardComposerCards(contexts, compact, onRemove = onRemove)
     }
 }
