@@ -138,7 +138,13 @@ func (b *inboxBook) mailAnswered(it *InboxItem, list, unseen []assistantwire.Inb
 // empty once they are gone says nothing about which mails go together: those are grouped by who sent them too, so a
 // subject-less mail from one person is not folded under another's (#4852).
 func mailThread(subject string, from ...string) string {
-	return mailwire.ThreadKey(subject, from...)
+	// The upgrade looks up the old subjectless item without a sender.
+	// New messages supply an address so each sender gets a separate thread.
+	var sender string
+	if len(from) > 0 {
+		sender = from[0]
+	}
+	return mailwire.ThreadKey(subject, sender)
 }
 
 // applyMail turns one account's latest pages into items: unseen messages grouped by folder and thread, and mail that

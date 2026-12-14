@@ -29,10 +29,10 @@ func StripSubjectPrefix(subject string) string {
 
 // ThreadKey is the persisted Inbox key. Group subjectless mail by sender
 // when known and preserve the original empty-subject hash otherwise.
-func ThreadKey(subject string, from ...string) string {
+func ThreadKey(subject, from string) string {
 	s := strings.ToLower(strings.Join(strings.Fields(StripSubjectPrefix(subject)), " "))
-	if s == "" && len(from) > 0 && strings.TrimSpace(from[0]) != "" {
-		s = "\x00from:" + strings.ToLower(strings.TrimSpace(from[0]))
+	if sender := strings.TrimSpace(from); s == "" && sender != "" {
+		s = "\x00from:" + strings.ToLower(sender)
 	}
 	sum := sha1.Sum([]byte(s))
 	return hex.EncodeToString(sum[:6])
