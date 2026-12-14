@@ -162,7 +162,7 @@ nonisolated struct WebBundleMessage: Decodable, Sendable {
                 }
                 reply(nil, "denied")
                 if !Task.isCancelled, let error = error as? APIError, [403, 404, 409].contains(error.status),
-                   error.code?.hasPrefix("web_bundle_") == true { fail() }
+                   error.code != "web_bundle_copy_ref_gone", error.code?.hasPrefix("web_bundle_") == true { fail() }
             }
         }
     }
@@ -185,14 +185,26 @@ nonisolated struct WebBundleMessage: Decodable, Sendable {
             guard status.tier == .privileged, let name = request.name, status.allowedQueries?.contains(name) == true else {
                 throw WebBundleError.denied
             }
-            return try await client.send(.init(instance: instance, params: request.params, approval: nil), name: name)
+            return try await client.query(name, params: request.params, instance: instance)
         case .action:
             guard message.gesture, let name = request.name else { throw WebBundleError.denied }
             let metadata = try status.action(name)
             let approval = try await approve(name, metadata: metadata)
             try Task.checkCancellation()
-            return try await client.send(.init(instance: instance, params: request.params, approval: approval,
-                                               payload: request.payload), name: name)
+            switch try await client.invoke(name, params: request.params, payload: request.payload,
+                                           approval: approval, instance: instance) {
+            case .guest(let result): return result
+            case .copy(let delivery):
+                try Task.checkCancellation()
+                guard Foreground.isActive else { throw WebBundleError.denied }
+                let board = UIPasteboard.general
+                let before = board.changeCount
+                board.setItems([["public.utf8-plain-text": delivery.text]], options: [
+                    .localOnly: true, .expirationDate: Date().addingTimeInterval(TimeInterval(delivery.clearAfterSeconds))
+                ])
+                guard board.changeCount != before, board.hasStrings else { throw WebBundleError.denied }
+                return delivery.receipt
+            }
         }
     }
 

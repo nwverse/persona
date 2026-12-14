@@ -162,6 +162,36 @@ nonisolated struct WebBundleCall: Encodable, Sendable {
     }
 }
 
+/// Only the receipt is encodable for the guest. The text stays in the native delivery.
+nonisolated struct WebBundleCopyDelivery: Sendable {
+    let text: String
+    let clearAfterSeconds: Int
+    let receipt: String
+
+    init(data: Data, ref: String) throws {
+        struct Delivery: Decodable {
+            let sensitive: Bool
+            let text: String
+            let clear_after_seconds: Int
+            let label, toast: String?
+        }
+        struct Receipt: Encodable {
+            let copied = true
+            let protectedCopyApplied = true
+            let label, toast: String?
+        }
+        let value = try JSON.decoder.decode(Delivery.self, from: data)
+        guard value.sensitive, (1...4096).contains(value.text.utf8.count),
+              (5...300).contains(value.clear_after_seconds) else { throw WebBundleError.invalid }
+        for field in [value.label, value.toast].compactMap({ $0 }) {
+            guard field.range(of: value.text) == nil, field.range(of: ref) == nil else { throw WebBundleError.invalid }
+        }
+        text = value.text
+        clearAfterSeconds = value.clear_after_seconds
+        receipt = String(decoding: try JSON.encoder.encode(Receipt(label: value.label, toast: value.toast)), as: UTF8.self)
+    }
+}
+
 nonisolated struct WebBundleClient: Sendable {
     let api: APIClient
     let route: WebBundleRoute
@@ -172,12 +202,13 @@ nonisolated struct WebBundleClient: Sendable {
     private var runtimePath: String { api.extensionPath("/\(route.owner)/web-bundles/\(route.page)") }
 
     private func request(_ path: String, query: [String: String] = [:], body: (any Encodable & Sendable)? = nil,
-                         limit: Int) async throws -> Data {
+                         limit: Int, boundedStream: Bool = false) async throws -> Data {
         try Task.checkCancellation()
         var transport = api
         transport.session = APIClient.uncachedSession
         let bytes = try await transport.request(body == nil ? "GET" : "POST", path, query: query, body: body,
-                                                extraHeaders: ["Cache-Control": "no-store"], followRedirects: false)
+                                                extraHeaders: ["Cache-Control": "no-store"], followRedirects: false,
+                                                maxResponseBytes: boundedStream ? limit : nil)
         try Task.checkCancellation()
         guard bytes.count <= limit else { throw WebBundleError.tooLarge }
         return bytes
@@ -204,20 +235,43 @@ nonisolated struct WebBundleClient: Sendable {
         return try WebBundleFiles(data: data, status: status)
     }
 
-    @concurrent func send(_ call: WebBundleCall, name: String) async throws -> String {
+    private func send(_ call: WebBundleCall, name: String) async throws -> Data {
         let action = call.approval != nil
         let path = runtimePath + (action ? "/actions/" : "/queries/") + name
         let limit = action ? WebBundleLimits.actionBytesMost : WebBundleLimits.queryRequestBytesMost
         guard try JSON.encoder.encode(call).count <= limit else { throw WebBundleError.tooLarge }
-        let data = try await request(path, body: call,
-                                     limit: action ? WebBundleLimits.actionBytesMost : WebBundleLimits.queryResponseBytesMost)
-        if !action {
-            let result = try JSON.decoder.decode(ExtensionUIQueryResult.self, from: data)
-            return String(decoding: try JSON.encoder.encode(result.data), as: UTF8.self)
+        return try await request(path, body: call,
+                                 limit: action ? WebBundleLimits.actionBytesMost : WebBundleLimits.queryResponseBytesMost)
+    }
+
+    @concurrent func query(_ name: String, params: ExtensionWebBundleValue?, instance: WebBundleInstance) async throws -> String {
+        let data = try await send(.init(instance: instance, params: params, approval: nil), name: name)
+        let result = try JSON.decoder.decode(ExtensionUIQueryResult.self, from: data)
+        return String(decoding: try JSON.encoder.encode(result.data), as: UTF8.self)
+    }
+
+    enum ActionResult: Sendable { case guest(String), copy(WebBundleCopyDelivery) }
+
+    @concurrent func invoke(_ name: String, params: ExtensionWebBundleValue?, payload: [String: String]?,
+                            approval: WebBundleApproval, instance: WebBundleInstance) async throws -> ActionResult {
+        struct CopyRef: Decodable { let ref: String }
+        struct Envelope: Decodable { let protected_copy: CopyRef? }
+        let data = try await send(.init(instance: instance, params: params, approval: approval, payload: payload), name: name)
+        if let copy = try JSON.decoder.decode(Envelope.self, from: data).protected_copy {
+            return .copy(try await consumeCopyRef(copy.ref, instance: instance))
         }
         struct Reply: Codable { let toast, state: String?; let data: ExtensionWebBundleValue? }
         let result = try JSON.decoder.decode(Reply.self, from: data)
-        return String(decoding: try JSON.encoder.encode(result), as: UTF8.self)
+        return .guest(String(decoding: try JSON.encoder.encode(result), as: UTF8.self))
+    }
+
+    @concurrent func consumeCopyRef(_ ref: String, instance: WebBundleInstance) async throws -> WebBundleCopyDelivery {
+        guard !ref.isEmpty, ref != ".", ref != "..",
+              let segment = ref.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              try JSON.encoder.encode(instance).count <= 4096 else { throw WebBundleError.invalid }
+        let bytes = try await request(runtimePath + "/copy-refs/" + segment + "/consume", body: instance,
+                                      limit: WebBundleLimits.actionBytesMost + 6 * 4096, boundedStream: true)
+        return try WebBundleCopyDelivery(data: bytes, ref: ref)
     }
 }
 
