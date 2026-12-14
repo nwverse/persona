@@ -146,7 +146,8 @@ type BriefCriterion struct{ Criterion, State, Change string }
 
 // BriefLeader is one direction in the briefing's facts.
 type BriefLeader struct {
-	ID, SpaceSlug            string
+	ID                       wireids.ConversationID
+	SpaceSlug                string
 	Name                     string
 	Open, Waiting, Stuck     int
 	Reached, Doing, NeedsYou string

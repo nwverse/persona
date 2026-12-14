@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A direction's name and its leader's own progress (#3679; docs/assistant/unified-entry.md "Names and progress").
@@ -362,7 +363,7 @@ func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spaces
 	names := s.leaderNames(ctx, ids)
 	for _, id := range ids {
 		seat, _ := s.activeSupervisor(ctx, id)
-		bl := prompts.BriefLeader{ID: id, SpaceSlug: seat.Space, Name: names[id]}
+		bl := prompts.BriefLeader{ID: wireids.ConversationID(id), SpaceSlug: seat.Space, Name: names[id]}
 		var stuckOldest, parkOldest time.Time
 		for _, t := range todos[id] {
 			bl.Open++
