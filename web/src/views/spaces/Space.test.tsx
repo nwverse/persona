@@ -37,6 +37,7 @@ vi.mock("../../lib/api", async (orig) => {
         });
       }
       if (path.startsWith("/assistant/directions/tree")) return Promise.resolve({ directions: [] });
+      if (/^\/assistant\/conversations\/[^/]+\/categories$/.test(path)) return Promise.resolve({ categories: [], floor: [], removed: [] });
       if (path === "/assistant/tracks" && method === "POST") return Promise.resolve(track((init!.json as { slug: string }).slug, "Family"));
       if (path === "/assistant/track-kinds") return Promise.resolve({ kinds: hub.kinds });
       if (path.startsWith("/assistant?space=money")) return Promise.resolve({ machine_id: "mac", conversations: [{ machine_id: "mac", session_id: "c1", title: "Tax questions", space: "money", updated_at: "2026-11-20T08:00:00Z" }, { machine_id: "mac", session_id: "c2", title: "Budget planning", space: "money" }] });

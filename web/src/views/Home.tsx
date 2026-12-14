@@ -38,7 +38,7 @@ import { FollowUps, Today, Yesterday } from "./overview/MorningStory";
 import { AttentionCard } from "./overview/attention/AttentionCard.lazy";
 import { OverviewDigest } from "./overview/digest/OverviewDigest";
 
-const SupervisorProgress = lazyPage(() => import("./overview/SupervisorProgress"));
+const SupervisorProgress = lazyPage(() => import("./overview/SupervisorProgress").then((m) => m.default));
 
 const OverviewNeedsYouDecisions = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.default));
 const DecisionRevalidationGroup = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.DecisionRevalidationGroup));
