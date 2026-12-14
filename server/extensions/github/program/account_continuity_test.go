@@ -3,6 +3,7 @@ package program
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -94,6 +95,12 @@ func TestRestartKeepsTheEpochAndWhatIsUnsettled(t *testing.T) {
 	if got := things(t, c2)[thread7]; got.Last != b.Last {
 		t.Errorf("%s's move changed over the restart: %q, was %q", loginB, got.Last, b.Last)
 	}
+	kept.saveErr = errors.New("checkpoint unavailable")
+	if over := settled(c2, ctx, []string{a.Thread, thread7}); len(over) != 0 {
+		t.Fatalf("closed items before saving the new account checkpoint: %v", over)
+	}
+	refused(t, f, c2, a)
+	kept.saveErr = nil
 	if over := settled(c2, ctx, []string{a.Thread, thread7}); over[a.Thread] == "" || over[thread7] != "" {
 		t.Errorf("after the restart: over %v, want only %s's item", over, loginA)
 	}

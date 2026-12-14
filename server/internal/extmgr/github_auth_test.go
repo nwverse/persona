@@ -3,6 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -134,9 +135,15 @@ func TestGitHubProbe(t *testing.T) {
 	if m := h.probeGitHubLogin(ctx, "", "", tok("stale", nil)); m.State != "not_signed_in" {
 		t.Errorf("stale: %+v", m)
 	}
-	for err, want := range map[error]string{githubwire.ErrOffline: "offline", githubwire.ErrNoGh: "no_gh", githubwire.ErrNodeTooOld: "too_old", githubwire.ErrNotSignedIn: "not_signed_in"} {
+	for err, want := range map[error]string{githubwire.ErrOffline: "offline", githubwire.ErrNoMachine: "offline", githubwire.ErrNoGh: "no_gh", githubwire.ErrNodeTooOld: "too_old", githubwire.ErrNotSignedIn: "not_signed_in"} {
 		if m := h.probeGitHubLogin(ctx, "", "", tok("", err)); m.State != want {
 			t.Errorf("%v: %+v", err, m)
+		}
+	}
+	for _, token := range []string{"gho_exampleaccounta00000000000000000000001", "ghp_abcdefghijklmnopqrstuvwxyz", "github_pat_11ABCDEFG0123456789_abcdef"} {
+		m := h.probeGitHubLogin(ctx, "", "", tok("", errors.New("upstream echoed "+token)))
+		if m.State != "error" || m.Error != "upstream echoed [token]" {
+			t.Error("the computer login error was not redacted")
 		}
 	}
 }
