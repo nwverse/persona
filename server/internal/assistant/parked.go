@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
+	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -152,11 +153,8 @@ func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.
 			strings.Join(missing, "; "), parkElse)
 	}
 	p.Until, p.Evidence = at, e
-	if e != nil && e.Watch != nil && e.Watch.MaxWaitS > 0 {
-		if maxWait := time.Duration(e.Watch.MaxWaitS) * time.Second; maxWait >= at.Sub(now) {
-			return Parked{}, fmt.Errorf("watch max_wait_s (%d seconds) must be shorter than the park until (%s); the until deadline owns the final wake",
-				e.Watch.MaxWaitS, at.Format(time.RFC3339))
-		}
+	if e != nil && e.Watch != nil && !watchstall.MaxWaitBeforeUntil(e.Watch.MaxWaitS, at.Sub(now)) {
+		return Parked{}, fmt.Errorf("%s", watchstall.MaxWaitOverUntilMessage(e.Watch.MaxWaitS, at.Format(time.RFC3339)))
 	}
 	return p, nil
 }

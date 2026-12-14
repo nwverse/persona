@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
+	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/webfonts"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -546,17 +547,17 @@ func (s *Service) allOwnSettings() []ownSetting {
 			set: s.setParkWatchAutoApprove},
 		{Setting: settings.ManagerEntry("assistant.watch_stall_guard", getSet),
 			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(watchStallGuardOn(s.settings(ctx))), nil
+				return fmt.Sprint(watchstall.GuardOn(watchStallConfig(s.settings(ctx)))), nil
 			},
 			set: s.setWatchStallGuard},
 		{Setting: settings.ManagerEntry("assistant.watch_max_wait_minutes", getSet),
 			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(watchMaxWaitMinutesOf(s.settings(ctx))), nil
+				return fmt.Sprint(watchstall.MaxWaitMinutes(watchStallConfig(s.settings(ctx)))), nil
 			},
 			set: s.setWatchMaxWaitMinutes},
 		{Setting: settings.ManagerEntry("assistant.watch_stall_after_minutes", getSet),
 			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(watchStallAfterMinutesOf(s.settings(ctx))), nil
+				return fmt.Sprint(watchstall.StallAfterMinutes(watchStallConfig(s.settings(ctx)))), nil
 			},
 			set: s.setWatchStallAfterMinutes},
 		{Setting: settings.ManagerEntry("assistant.watch_stall_escalate_minutes", getSet),
