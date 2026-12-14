@@ -73,8 +73,8 @@ export function ReworkEscalationSettings({
     <div className="flex flex-col gap-4" data-rework-escalation="">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-[13.5px] font-medium text-ink">{t("settings-assistantsettings.rework_escalation")}</div>
-          <p className="mt-1 text-[12.5px] leading-relaxed text-ink-3">
+          <div className="text-sm font-medium text-ink">{t("settings-assistantsettings.rework_escalation")}</div>
+          <p className="mt-1 text-xs leading-relaxed text-ink-3">
             {t("settings-assistantsettings.rework_escalation_hint")}
           </p>
         </div>
@@ -88,7 +88,7 @@ export function ReworkEscalationSettings({
 
       {cfg.enabled ? (
         <>
-          <div className="flex items-center gap-2 text-[12.5px] text-ink">
+          <div className="flex items-center gap-2 text-xs text-ink">
             <Switch
               on={cfg.idle_failure}
               disabled={disabled || saving}
@@ -99,10 +99,10 @@ export function ReworkEscalationSettings({
           </div>
 
           <fieldset className="flex flex-col gap-2">
-            <legend className="text-[12.5px] font-medium text-ink-2">
+            <legend className="text-xs font-medium text-ink-2">
               {t("settings-assistantsettings.rework_escalation_top")}
             </legend>
-            <label className="flex items-center gap-2 text-[12.5px] text-ink">
+            <label className="flex items-center gap-2 text-xs text-ink">
               <input
                 type="radio"
                 name="rework-top"
@@ -112,7 +112,7 @@ export function ReworkEscalationSettings({
               />
               {t("settings-assistantsettings.rework_escalation_top_retry")}
             </label>
-            <label className="flex items-center gap-2 text-[12.5px] text-ink">
+            <label className="flex items-center gap-2 text-xs text-ink">
               <input
                 type="radio"
                 name="rework-top"
@@ -125,24 +125,24 @@ export function ReworkEscalationSettings({
           </fieldset>
 
           <fieldset className="flex flex-col gap-1.5">
-            <legend className="text-[12.5px] font-medium text-ink-2">
+            <legend className="text-xs font-medium text-ink-2">
               {t("settings-assistantsettings.rework_escalation_excluded")}
             </legend>
             {REWORK_KINDS.map((kind) => (
-              <label key={kind} className="flex items-center gap-2 text-[12.5px] text-ink">
+              <label key={kind} className="flex items-center gap-2 text-xs text-ink">
                 <input
                   type="checkbox"
                   checked={cfg.excluded_kinds.includes(kind)}
                   disabled={disabled || saving}
                   onChange={(e) => toggleKind(kind, e.target.checked)}
                 />
-                <code className="text-[11.5px]">{kind}</code>
+                <code className="text-xs">{kind}</code>
               </label>
             ))}
           </fieldset>
 
           <fieldset className="flex flex-col gap-3">
-            <legend className="text-[12.5px] font-medium text-ink-2">
+            <legend className="text-xs font-medium text-ink-2">
               {t("settings-assistantsettings.rework_escalation_ladder")}
             </legend>
             {LADDER_TIERS.map((tier) => {
@@ -151,10 +151,10 @@ export function ReworkEscalationSettings({
               return (
                 <div key={tier} className="rounded-control border border-line p-2.5">
                   <div className="mb-2 flex items-center justify-between gap-2">
-                    <code className="text-[12px] font-medium text-ink">{tier}</code>
+                    <code className="text-xs font-medium text-ink">{tier}</code>
                     <div className="flex items-center gap-2">
                       {isDefault ? (
-                        <span className="text-[11px] text-ink-3">default</span>
+                        <span className="text-xs text-ink-3">default</span>
                       ) : (
                         <Button
                           size="sm"
@@ -174,7 +174,7 @@ export function ReworkEscalationSettings({
                     {ladder.map((action, i) => (
                       <div key={i} className="flex items-center gap-1">
                         <select
-                          className="h-7 rounded-control border border-line bg-field px-1 text-[11.5px] text-ink"
+                          className="h-7 rounded-control border border-line bg-field px-1 text-xs text-ink"
                           value={action}
                           disabled={disabled || saving}
                           aria-label={`${tier} step ${i + 1}`}
@@ -219,7 +219,7 @@ export function ReworkEscalationSettings({
             >
               {t("common.save")}
             </Button>
-            {savedTick > 0 && !dirty && <span className="text-[12px] text-ok">✓</span>}
+            {savedTick > 0 && !dirty && <span className="text-xs text-ok">✓</span>}
           </div>
         </>
       ) : null}
