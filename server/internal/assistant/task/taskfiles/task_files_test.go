@@ -7,6 +7,7 @@ import (
 	"math"
 	"path"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -41,6 +42,7 @@ type fakeHost struct {
 	homes     map[string]string       // computer id -> home directory
 	files     map[string][]byte       // "machine:path" -> the file's bytes
 	uploadErr map[string]error        // upload destination -> its error
+	nameErr   map[string]error        // a file's name -> its upload's error, at any destination
 	turns     map[string][]proto.Item // "machine/session" -> the latest turn's items
 	full      map[string]proto.Item   // "session/item" -> what session.item answers
 	callErr   error                   // what every node call fails with
@@ -76,6 +78,9 @@ func (h *fakeHost) Call(ctx context.Context, device, method string, params, out 
 	h.record(op{Kind: "call", Machine: device, Args: []string{method}, Params: params, Live: live, Bound: bound})
 	if h.callErr != nil {
 		return h.callErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	p, _ := params.(map[string]any)
 	full, ok := h.full[fmt.Sprint(p["session_id"])+"/"+fmt.Sprint(p["item_id"])]
@@ -131,6 +136,9 @@ func (h *fakeHost) UploadFile(ctx context.Context, machine, name string, data []
 	live, bound := bounded(ctx)
 	h.record(op{Kind: "upload", Machine: machine, Args: []string{name, dest}, Data: data, Live: live, Bound: bound})
 	if err := h.uploadErr[dest]; err != nil {
+		return "", err
+	}
+	if err := h.nameErr[name]; err != nil {
 		return "", err
 	}
 	return "/up/" + dest + "/" + name, nil
@@ -255,6 +263,33 @@ func TestBookKeepsWhatEachTaskHandedOver(t *testing.T) {
 	b.Now("t")[1].Name = "changed"
 	same(t, "after the answers changed", b.Now("t"), want)
 	same(t, "another task", b.Now("u"), []assistantwire.TaskFile(nil))
+}
+
+// The one book is kept and read by every task's turn that ends, each on its own goroutine. A keep or a read without the
+// book's lock fails here under -race, and in most runs without it too, when Go notices a map written while it is read.
+func TestBookIsSharedByTurnsThatEndAtOnce(t *testing.T) {
+	var b Book
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Go(func() {
+			p := fmt.Sprintf("/f%02d", i)
+			for range 200 {
+				b.Keep(fmt.Sprintf("t%d", i%2), []assistantwire.TaskFile{{Name: p, Path: p}})
+				b.Now(fmt.Sprintf("t%d", i%2))
+			}
+		})
+	}
+	wg.Wait()
+	for task := range 2 {
+		var want []assistantwire.TaskFile
+		for i := task; i < 16; i += 2 {
+			p := fmt.Sprintf("/f%02d", i)
+			want = append(want, assistantwire.TaskFile{Name: p, Path: p})
+		}
+		got := b.Now(fmt.Sprintf("t%d", task))
+		slices.SortFunc(got, func(x, y assistantwire.TaskFile) int { return strings.Compare(x.Path, y.Path) })
+		same(t, fmt.Sprintf("files of t%d", task), got, want)
+	}
 }
 
 func TestReceiverIsWhoHearsOfTheTask(t *testing.T) {
@@ -415,6 +450,24 @@ func TestDeliverKeepsToTheSizeLimits(t *testing.T) {
 	ops = append(ops, copied("box", "/two", "server", most, "/up/file/n-two")...)
 	ops = append(ops, op{Kind: "read", Machine: "box", Args: []string{"/three"}, Live: true, Bound: 90 * time.Second})
 	same(t, "host calls", h.take(), ops)
+
+	// A file whose upload failed still counts toward the turn's limit: the rest fits only without it.
+	rest := make([]byte, taskFilesMostBytes-taskFileMostBytes)
+	h = &fakeHost{files: map[string][]byte{"box:/one": most, "box:/two": most, "box:/rest": rest},
+		nameErr: map[string]error{"n-one": errors.New("disk full")}}
+	got = New(h, &Book{}).Deliver(t.Context(), NewTask("todo_1", "conv1", "", false), "box", "server",
+		"file: /one\nfile: /two\nfile: /rest\n")
+	same(t, "files after a failed upload", got, []assistantwire.TaskFile{
+		{Name: "one", Path: "/one", Error: "disk full"},
+		{Name: "n-two", Path: "/two", Local: "/up/file/n-two", Size: taskFileMostBytes},
+		{Name: "rest", Path: "/rest", Error: over},
+	})
+	ops = []op{{Kind: "same", Args: []string{"box", "server"}}, {Kind: "home", Machine: "box"},
+		{Kind: "read", Machine: "box", Args: []string{"/one"}, Live: true, Bound: 90 * time.Second},
+		{Kind: "upload", Machine: "server", Args: []string{"n-one", proto.UploadDestFile}, Data: most, Live: true, Bound: 90 * time.Second}}
+	ops = append(ops, copied("box", "/two", "server", most, "/up/file/n-two")...)
+	ops = append(ops, op{Kind: "read", Machine: "box", Args: []string{"/rest"}, Live: true, Bound: 90 * time.Second})
+	same(t, "host calls after a failed upload", h.take(), ops)
 }
 
 func TestAnswerReadsAClippedReplyAgain(t *testing.T) {
@@ -459,6 +512,15 @@ func TestAnswerReadsAClippedReplyAgain(t *testing.T) {
 			same(t, "host calls", h.take(), tc.ops)
 		})
 	}
+
+	// A caller that has ended ends the second read too, and the page's text is the answer.
+	h := &fakeHost{full: map[string]proto.Item{"s1/a2": {ID: "a2", Text: "The whole text"}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	same(t, "answer for an ended caller", New(h, &Book{}).Answer(ctx, "box", "s1", items, "page"), "page")
+	ended := reread
+	ended.Live = false
+	same(t, "host calls for an ended caller", h.take(), []op{ended})
 }
 
 func TestLastTurnAnswer(t *testing.T) {
