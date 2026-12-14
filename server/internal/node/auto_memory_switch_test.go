@@ -17,6 +17,7 @@ func TestAutoMemoryOffStartsAssistantConversationsWithoutTheMemory(t *testing.T)
 	ctx := context.Background()
 	writeNote(t, n.shared, "owner-pref.md", "Owner prefers concise summaries.\n", time.Time{})
 	n.state.put("ordinary-claude", sessionState{Launcher: "claude", Cwd: n.cwd, Origin: "user", OriginKnown: true})
+	n.state.put("ordinary-runtime", sessionState{Launcher: "agy", Cwd: n.cwd, Origin: "user", OriginKnown: true})
 
 	n.larkCfg, n.larkCfgAt = proto.AssistantLark{}, time.Now().Add(time.Hour)
 	if n.autoMemoryOff(ctx, n.cwd) {
@@ -24,6 +25,9 @@ func TestAutoMemoryOffStartsAssistantConversationsWithoutTheMemory(t *testing.T)
 	}
 	if inst := n.runtimeInstructions(n.cwd, n.memoryForUse(n.cwd)); inst == "" {
 		t.Fatal("the default runtime instructions lost the memory section")
+	}
+	if _, ok := n.sessionAllowsMemoryTools("ordinary-runtime"); !ok {
+		t.Fatal("a remote runtime lost its memory tools by default")
 	}
 
 	n.larkCfg = proto.AssistantLark{AutoMemoryOff: true}
@@ -56,7 +60,11 @@ func TestAutoMemoryOffStartsAssistantConversationsWithoutTheMemory(t *testing.T)
 		t.Errorf("settings env CLAUDE_CODE_DISABLE_AUTO_MEMORY = %v, want \"1\"", env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"])
 	}
 
-	// The other runtimes get no memory section when the start passes no directory, as an Inbox one does.
+	// A remote runtime gets no memory tools, and the others no memory section when the start passes no directory, as
+	// an Inbox one does.
+	if _, ok := n.sessionAllowsMemoryTools("ordinary-runtime"); ok {
+		t.Fatal("a remote runtime kept its memory tools with auto memory off")
+	}
 	if inst := n.runtimeInstructions(n.cwd, ""); inst != "" {
 		t.Fatalf("runtime instructions without a memory directory = %q, want none", inst)
 	}

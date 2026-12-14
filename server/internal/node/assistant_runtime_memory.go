@@ -54,6 +54,10 @@ func (n *Node) sessionAllowsMemoryTools(session string) (string, bool) {
 	if cwd == "" || !identity.IsAssistantDir(filepath.Clean(cwd)) {
 		return "", false
 	}
+	// Turned off by the manager (assistant.auto_memory: false, #31570): no memory tools, as for an Inbox conversation.
+	if n.autoMemoryOff(context.Background(), cwd) {
+		return "", false
+	}
 	return cwd, true
 }
 

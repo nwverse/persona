@@ -3382,7 +3382,7 @@ link. If the note changed while the form was open, saving keeps the newer copy a
 - **Turned off** (`manager.json` `assistant.auto_memory: false`, #31570): conversations in the assistant's own
   directory start as an Inbox one does (`node/memory_merge.go` `autoMemoryOff`, carried to the node in
   `proto.AssistantLark`): Claude Code without `autoMemoryDirectory` and with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, Codex
-  without the memory section, the other runtimes without the Memory section and `memory_dir`. The memory line of the
+  without the memory section, the other runtimes without the Memory section, `memory_dir` and the memory tools. The memory line of the
   instructions (`assistant/claude_md.md`) tells the assistant not to write memory and to propose lasting preferences and
   corrections for the user's own collaboration rules instead. The directory, its notes and the Memory page stay as they are.
 - **The copies other profiles hold** (`node/memory_merge.go`) are merged before the directory is handed to a
