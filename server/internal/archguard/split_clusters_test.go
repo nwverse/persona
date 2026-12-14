@@ -672,9 +672,10 @@ var movedClusters = []struct {
 	// own top-level names that left, which the package keeps unexported.
 	{"assistant", "assistant/rulebooks", nil, []string{"rulebookSnapshotMaxBytes", "rulebookHardPriority",
 		"rulebookForLeader", "fitRulebookSnapshot", "fitRulebookSnapshotEntries"}},
-	// A track's push_cap joined the notify decision gate (#7891, #13472; the row above). The push levels' rules are
-	// trackdispatch's; the root's track_attention.go keeps the forwarders other root files call (cappedLevel, cardPush)
-	// and gave up the two only the moved code read, which the row lists.
+	// A track's push_cap joined the notify decision gate (#7891, #13472; the notify gate's row, above). The push levels'
+	// rules are trackdispatch's; the root's track_attention.go keeps the forwarders other root files call (cappedLevel,
+	// cardPush) and gave up pushLevelRank, which only the moved code read, and impliedLevel, which nothing called; the
+	// row lists both.
 	{"assistant", "assistant/trackdispatch", nil, []string{"pushLevelRank", "impliedLevel"}},
 }
 
