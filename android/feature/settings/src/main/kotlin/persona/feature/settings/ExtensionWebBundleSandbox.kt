@@ -39,7 +39,7 @@ internal class WebBundleSandbox(context: Context) : FrameLayout(context) {
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     @Suppress("DEPRECATION")
     fun open(document: ExtensionWebBundleDocument, bridge: WebBundleBridge, failed: () -> Unit) {
-        check(guest == null && extensionWebBundleSupported())
+        check(guest == null)
         val view = WebView(context)
         guest = view
         session = bridge
@@ -117,12 +117,14 @@ internal class WebBundleSandbox(context: Context) : FrameLayout(context) {
             }
             false
         }
-        WebViewCompat.addWebMessageListener(view, Transport, setOf("*")) { sender, message, origin, mainFrame, reply ->
-            if (sender !== guest || !mainFrame || origin.toString() != "null" || message.type != WebMessageCompat.TYPE_STRING) return@addWebMessageListener
-            bridge.receive(message.data ?: return@addWebMessageListener, mainFrame, SystemClock.uptimeMillis()) { data ->
-                if (guest === sender) reply.postMessage(data)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(view, Transport, setOf("*")) { sender, message, origin, mainFrame, reply ->
+                if (sender !== guest || !mainFrame || origin.toString() != "null" || message.type != WebMessageCompat.TYPE_STRING) return@addWebMessageListener
+                bridge.receive(message.data ?: return@addWebMessageListener, mainFrame, SystemClock.uptimeMillis()) { data ->
+                    if (guest === sender) reply.postMessage(data)
+                }
             }
-        }
+        } else error("Web message listener unavailable")
         addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         view.loadData(encoded, "text/html", "base64")
     }
@@ -134,7 +136,7 @@ internal class WebBundleSandbox(context: Context) : FrameLayout(context) {
         guest = null
         removeView(view)
         if (!rendererGone) {
-            if (extensionWebBundleSupported()) WebViewCompat.removeWebMessageListener(view, Transport)
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) WebViewCompat.removeWebMessageListener(view, Transport)
             view.stopLoading()
         }
         view.destroy()

@@ -9,6 +9,8 @@ import persona.core.contracts.api.ExtensionCatalog
 import persona.core.contracts.api.ExtensionMarket
 import persona.core.contracts.api.ExtensionUiPlace
 import persona.core.contracts.api.ExtensionView
+import persona.core.contracts.api.WebBundleActions
+import persona.core.contracts.api.WebBundleStatus
 import persona.core.contracts.generated.ExtensionComponentSpan
 import persona.core.contracts.generated.ExtensionCopyAction
 import persona.core.contracts.generated.ExtensionPushPresentation
@@ -16,6 +18,23 @@ import persona.core.contracts.generated.ExtensionPushPresentation
 // docs/extensions/extensions.md "UI slots" "Badges": the hub pushes a nav page's badge as an extension_ui event (plugin_ui before #1844,
 // both since); null clears it.
 class ExtensionUiContractTest {
+    @Test fun plainAndAnnotatedActionContractsStayBoundToTheReviewedRevision() {
+        fun status(actions: String) = JsonCodec.decodeFromString<WebBundleStatus>("""{
+            "identity":{"extension_id":"notes","page_id":"report","manager":"work","install_id":"one"},
+            "digest":"hash","page_revision":"rev","activation_id":"active","entry":"index.html","publisher":"Sample",
+            "tier":"privileged","state":"enabled","files":[],"backend_artifact_digest":"backend",
+            "grant":{"id":"grant","digest":"hash","page_revision":"rev","granted_at":"now"},"action_contract":$actions}""")
+        assertEquals(WebBundleActions(), status("null").actions)
+        assertEquals(WebBundleActions(listOf("save")), status("""["save"]""").actions)
+        val current = status("""{"allowed_actions":["delete"],"destructive_actions":["delete"]}""")
+        assertEquals(listOf("delete"), current.actions.destructive)
+        assertEquals("grant", current.binding().grantId)
+        for (stale in listOf(current.copy(revoked = true), current.copy(revision = "other"), current.copy(grant = null))) {
+            assertFalse(stale.enabled)
+            assertThrows(IllegalArgumentException::class.java) { stale.binding() }
+        }
+    }
+
     @Test fun richPlacesKeepTheirFallbackAndRevocationsCarryOnlyTheGrantScope() {
         val place = JsonCodec.decodeFromString<ExtensionUiPlace>("""{"id":"report","web_bundle":{"tier":"static","entry":"index.html"},"fallback_ui":"list"}""")
         assertEquals("index.html", place.webBundle?.entry)

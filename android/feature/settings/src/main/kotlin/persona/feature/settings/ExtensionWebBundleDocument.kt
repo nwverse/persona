@@ -123,7 +123,7 @@ internal class WebBundleAssembler(private val payload: WebBundlePayload) {
         val entry = payload.entry
         val document = Jsoup.parse(payload.html)
         document.outputSettings().prettyPrint(false)
-        document.select("base,meta[http-equiv],iframe,frame,frameset,object,embed,script[type=importmap],noscript,template").remove()
+        document.select("base,meta[http-equiv],meta[charset],iframe,frame,frameset,object,embed,script[type=importmap],noscript,template").remove()
         val scriptNonce = UUID.randomUUID().toString()
         for (node in document.allElements.toList()) {
             for (name in listOf("ping", "srcset", "action", "formaction", "poster", "background", "srcdoc", "target", "nonce")) node.removeAttr(name)
@@ -164,7 +164,7 @@ internal class WebBundleAssembler(private val payload: WebBundlePayload) {
         val policy = "default-src 'none'; script-src 'nonce-$scriptNonce' blob:; style-src 'unsafe-inline'; " +
             "img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; " +
             "object-src 'none'; media-src 'none'; base-uri 'none'; form-action 'none'"
-        document.head().prepend("""<meta http-equiv="Content-Security-Policy" content="$policy"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.toCssStyleBlock()}<script nonce="$scriptNonce">$bootstrap($config);</script>""")
+        document.head().prepend("""<meta http-equiv="Content-Security-Policy" content="$policy"><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.toCssStyleBlock()}<script nonce="$scriptNonce">$bootstrap($config);</script>""")
         val html = document.outerHtml()
         require(html.encodeToByteArray().size <= WebBundleLimits.PAYLOAD_BYTES_MOST)
         return ExtensionWebBundleDocument(html, payload.assets.values.filterNot { it.startsWith("data:application/json;") }.toSet(), nonce)

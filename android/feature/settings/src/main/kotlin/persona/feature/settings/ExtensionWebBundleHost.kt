@@ -23,7 +23,23 @@ import kotlinx.coroutines.withContext
 import persona.core.contracts.api.*
 import persona.core.contracts.generated.ExtensionWebBundleTier
 import persona.core.designsystem.*
-import persona.core.designsystem.icons.PhIcons
+import persona.core.designsystem.icons.PersonaIcons
+
+@Composable
+internal fun ExtensionWebBundleEntry(
+    extensions: ExtensionManagement, destination: WebBundleDestination, title: String, onBack: (() -> Unit)?, onStandard: (String) -> Unit,
+) {
+    val (manager, place, api) = destination
+    val fallback = place?.fallbackUi?.takeIf { it.isNotBlank() }?.let { id -> { onStandard(id) } }
+    if (place == null || api == null) {
+        JListPage(title = title, onBack = onBack, actions = { ExtensionSheetClose() }) {
+            item {
+                if (place == null) JLoading() else JNotice(stringResource(R.string.settings_ext_unavailable),
+                    actionLabel = fallback?.let { stringResource(R.string.settings_bundle_standard) }, onAction = fallback)
+            }
+        }
+    } else ExtensionWebBundleHost(extensions, api, place, manager, title, onBack, fallback)
+}
 
 @Composable
 internal fun ExtensionWebBundleHost(
@@ -93,11 +109,14 @@ internal fun ExtensionWebBundleHost(
             }
         }
     }
-    page.confirmation?.let { prompt ->
-        JDialog(onDismiss = { prompt.answer.complete(false) }, title = stringResource(R.string.settings_bundle_confirm),
-            text = stringResource(R.string.settings_bundle_action, title, prompt.name), destructive = prompt.destructive,
-            confirm = stringResource(R.string.settings_bundle_continue) to { val _ = prompt.answer.complete(true) })
-    }
+    page.confirmation?.let { WebBundleConfirmation(title, it) }
+}
+
+@Composable
+internal fun WebBundleConfirmation(title: String, prompt: WebBundlePage.Confirmation) {
+    JDialog(onDismiss = { prompt.answer.complete(false) }, title = stringResource(R.string.settings_bundle_confirm),
+        text = stringResource(R.string.settings_bundle_action, title, prompt.name), destructive = prompt.destructive,
+        confirm = stringResource(R.string.settings_bundle_continue) to { val _ = prompt.answer.complete(true) })
 }
 
 @Composable
@@ -111,14 +130,14 @@ internal fun WebBundleControls(status: WebBundleStatus?, busy: Boolean, fallback
                     style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
                 WebBundleSource.ThirdParty -> JTag(stringResource(R.string.settings_bundle_signed, status.publisher), Tone.Caution)
                 else -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                    JIcon(PhIcons.ShieldWarning, null, tint = PersonaTheme.palette.danger.dot, decorative = true)
+                    JIcon(PersonaIcons.allowEverything, null, tint = PersonaTheme.palette.danger.dot, decorative = true)
                     Text(stringResource(R.string.settings_bundle_unsigned), color = PersonaTheme.palette.danger.text,
                         style = PersonaTheme.type.callout, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
-        if (fallback != null) JButton(stringResource(R.string.settings_bundle_standard), fallback, kind = JButtonKind.Quiet, size = JButtonSize.Medium)
-        if (status?.enabled == true) JIconButton(PhIcons.Stop, stringResource(R.string.settings_bundle_stop), revoke,
+        if (fallback != null) JButton(stringResource(R.string.settings_bundle_standard), fallback, enabled = !busy, kind = JButtonKind.Quiet, size = JButtonSize.Medium)
+        if (status?.enabled == true) JIconButton(PersonaIcons.interrupt, stringResource(R.string.settings_bundle_stop), revoke,
             enabled = !busy, tint = PersonaTheme.palette.danger.text)
     }
 }

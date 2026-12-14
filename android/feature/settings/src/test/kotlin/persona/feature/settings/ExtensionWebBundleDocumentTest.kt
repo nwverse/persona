@@ -42,6 +42,7 @@ class ExtensionWebBundleDocumentTest {
         assertNotEquals(assembled.nonce, assemble().nonce)
         val doc = Jsoup.parse(assembled.html)
         val policy = doc.head().child(0).attr("content")
+        assertEquals("utf-8", doc.select("meta[charset]").single().attr("charset"))
         for (directive in listOf("default-src", "frame-src", "connect-src", "worker-src", "base-uri", "form-action")) {
             assertTrue(policy.contains("$directive 'none'"))
         }

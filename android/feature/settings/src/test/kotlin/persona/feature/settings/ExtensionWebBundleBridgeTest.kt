@@ -111,6 +111,21 @@ class ExtensionWebBundleBridgeTest {
         assertTrue(sent.takeLast(2).all { it["ok"] == JsonPrimitive(false) })
     }
 
+    @Test fun stoppingDuringPayloadLoadCannotMountALateDocument() = runTest {
+        val cancelled = CompletableDeferred<Unit>()
+        val page = WebBundlePage(backgroundScope, BundleApi(), place, "work", {
+            try { awaitCancellation() } finally { cancelled.complete(Unit) }
+        }, copied::add)
+        page.refresh()
+        runCurrent()
+        assertTrue(page.status!!.enabled)
+        page.decide(false)
+        runCurrent()
+        assertTrue(cancelled.isCompleted)
+        assertTrue(page.status!!.revoked)
+        assertNull(page.run)
+    }
+
     @Test fun revocationCancelsInFlightWorkAndDismissesNativeConfirmation() = runTest {
         val cancelled = CompletableDeferred<Unit>()
         val api = object : BundleApi() {

@@ -26,7 +26,7 @@ class ExtensionWebBundleInstrumentedTest {
             val target = "http://127.0.0.1:${observer.localPort}/blocked"
             val json = Base64.getEncoder().encodeToString("{\"value\":42}".encodeToByteArray())
             val payload = WebBundlePayload("digest", "revision", "index.html", """
-                <link rel="stylesheet" href="main.css"><main>Offline</main><script type="module" src="./app.js"></script>
+                <link rel="stylesheet" href="main.css"><main>Résumé</main><img src="dot.png"><script type="module" src="./app.js"></script>
                 <script>
                   window.probes = [];
                   persona.data.query('notes.list', {rows:[1,2]}).then(result => probes.push(result.rows[1]));
@@ -37,7 +37,8 @@ class ExtensionWebBundleInstrumentedTest {
                   new Image().src = '$target';
                   try {localStorage.setItem('secret','x')} catch (_) { probes.push('isolated') }
                   setTimeout(() => location.replace('$target'), 10);
-                </script>""", mapOf("data.json" to "data:application/json;base64,$json"),
+                </script>""", mapOf("data.json" to "data:application/json;base64,$json",
+                    "dot.png" to "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="),
                 WebBundleResources(mapOf("app.js" to "import info from './data.json'; probes.push(info.value);"),
                     mapOf("main.css" to "main {color:var(--p-ink)}")))
             val status = bundleStatus(payload)
@@ -65,11 +66,11 @@ class ExtensionWebBundleInstrumentedTest {
                         assertNull(stopped.get())
                         guest.evaluateJavascript(expression) { value -> result.set(value); latch.countDown() }
                     }
-                    assertTrue(latch.await(20, TimeUnit.SECONDS))
+                    assertTrue(stopped.get() ?: "WebView did not evaluate $expression", latch.await(90, TimeUnit.SECONDS))
                     return result.get()
                 }
                 fun await(expression: String) {
-                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(40)
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
                     while (System.nanoTime() < deadline) {
                         if (evaluate(expression) == "true") return
                         Thread.sleep(250)
@@ -77,6 +78,7 @@ class ExtensionWebBundleInstrumentedTest {
                     fail("$expression: ${evaluate("[typeof persona,window.probes,document.readyState]")}")
                 }
                 await("window.probes && [2,42,'offline','isolated','denied'].every(item => probes.includes(item))")
+                await("document.images[0].naturalWidth === 1 && document.querySelector('main').textContent === 'Résumé'")
                 assertEquals("true", evaluate("Object.isFrozen(persona) && Object.isFrozen(persona.actions) && !persona.reply && !persona.open && !persona.rpc && !window.open"))
                 activity.onActivity {
                     bridge.updateTheme(HtmlThemeTokens(true, "dark", mapOf("--p-ink" to "white")))

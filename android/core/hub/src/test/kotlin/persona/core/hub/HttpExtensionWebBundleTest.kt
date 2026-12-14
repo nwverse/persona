@@ -1,11 +1,15 @@
 package persona.core.hub
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.*
 import org.junit.Test
 import persona.core.contracts.api.*
@@ -87,6 +91,18 @@ class HttpExtensionWebBundleTest {
             assertEquals(JsonPrimitive(true), sent["user_gesture"])
             assertEquals(JsonPrimitive(true), sent["confirmed"])
             assertEquals(JsonPrimitive("value"), sent["payload"]?.jsonObject?.get("key"))
+        }
+    }
+
+    @Test fun cancellingAPendingPayloadClosesTheUnderlyingCall() = runBlocking {
+        ProtocolCompatibilityMockServer().use { server ->
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val api = api(server)
+            val payload = launch(start = CoroutineStart.UNDISPATCHED) { api.loadWebBundlePayload("notes", "report", "hash") }
+            assertEquals("/api/v1/extensions/notes/web-bundles/report/payload?digest=hash", server.takeRequest().path)
+            val call = http.dispatcher.runningCalls().single()
+            payload.cancelAndJoin()
+            assertTrue(call.isCanceled())
         }
     }
 
