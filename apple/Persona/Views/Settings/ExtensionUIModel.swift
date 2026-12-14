@@ -218,18 +218,20 @@ extension APIClient {
     /// Draws (no action) or uses a control (an action, with the fields' values it sends).
     func pluginUI(_ ext: String, _ ui: String, context: ExtensionUIContext, state: String?, action: String? = nil,
                   values: [String: String]? = nil, manager: String? = nil, assistant: String? = nil) async throws -> ExtensionActionResult {
+        var pageClient = self
+        if pageClient.session === URLSession.shared { pageClient.session = Self.uncachedSession }
         let body = ExtensionUIRequest(context: context, state: state, action: action, values: values)
         let query = manager.map { ["manager": $0] } ?? [:]
         if let path = ReservedExtensionUI.paths[ext] {
             // Health belongs to the default manager even when the client explicitly names another one.
-            let client = ext == HealthIntakeUI.id ? self.manager(nil) : self
+            let client = ext == HealthIntakeUI.id ? pageClient.manager(nil) : pageClient
             let scope = ext == HealthIntakeUI.id ? ["space": Session.healthSpace] : query
             // Only subscriptions receive the assistant's name and their app-owned link capabilities.
             let sent: any Encodable = ext == SubscriptionsUI.id ? SubscriptionsUI.Request(request: body, assistant: assistant) : body
             return try JSON.decoder.decode(ExtensionPageActionResult.self, from: try await client.request("POST", path, query: scope, body: sent)).result
         }
         let path = extensionPath("/\(ext)/-/ui/\(ui)")
-        return try JSON.decoder.decode(ExtensionPageActionResult.self, from: try await request("POST", path, query: query, body: body)).result
+        return try JSON.decoder.decode(ExtensionPageActionResult.self, from: try await pageClient.request("POST", path, query: query, body: body)).result
     }
 }
 
@@ -315,7 +317,7 @@ extension APIClient {
     @ObservationIgnored private var confirmReply: CheckedContinuation<Outcome, Never>?
     var managesConfirmation: Bool { stream?.supported == true }
     var fieldsEnabled: Bool { true } // Local drafts remain editable during snapshot recovery.
-    func isEnabled(_ action: ExtensionAction) -> Bool { running == nil && (stream == nil || stream?.supported == false || stream?.ready == true) }
+    func isEnabled(_ action: ExtensionAction) -> Bool { action.copy != nil || running == nil && (stream == nil || stream?.supported == false || stream?.ready == true) }
 
     private func revokeConversationAccess() {
         mountedAccess = nil
@@ -418,7 +420,29 @@ extension APIClient {
     @ObservationIgnored private var tabSelectionGeneration = 0
     /// The fields' and segmented's values by name (a toggle "true" / "false"); a secret starts empty, whatever the
     /// extension sends.
+    private(set) var keepsComponentState = false
     var values: [String: String] = [:]
+    @ObservationIgnored private var editedFields: Set<String> = []
+
+    func fieldValue(_ field: ExtensionFieldComponent) -> String {
+        field.displayedValue(values[field.name], model: v14Runtime?.model ?? [:])
+    }
+
+    func edit(_ field: ExtensionFieldComponent, to value: String) {
+        values[field.name] = value
+        editedFields.insert(field.name)
+        guard let bind = field.localBinding else { return }
+        for case .field(let peer) in components where peer.localBinding == bind && peer.name != field.name {
+            values[peer.name] = value
+            editedFields.insert(peer.name)
+        }
+        updateBinding(field, value)
+    }
+
+    private func updateBinding(_ field: ExtensionFieldComponent, _ value: String) {
+        guard let bind = field.localBinding else { return }
+        v14Runtime?.setValue(field.boundValue(value, snapshot: view?.model?.additionalProperties[bind]), forKey: bind)
+    }
     /// What is typed in the page's search field.
     var query = ""
     /// The search the extension last answered or was last asked (the View's `search.value`): what is typed and not yet
@@ -559,6 +583,12 @@ extension APIClient {
     /// Capture on the native control's tap, before scheduling a Task or showing confirmation.
     func prepared(_ action: ExtensionAction, with chosen: [String: String] = [:],
                   displayed: ExtensionDisplayedRevision? = nil) -> @MainActor () async -> Outcome {
+        if let copy = action.copy {
+            return {
+                guard displayed == nil || displayed == self.stream?.displayedRevision else { return Outcome(cancelled: true) }
+                return ExtensionLocalCopy.write(copy)
+            }
+        }
         guard let stream, stream.supported != false else {
             let access = conversationAccess
             let captured = generation
@@ -611,6 +641,7 @@ extension APIClient {
 
     /// Keep the public controller protocol entry point unchanged; only native navigation can supersede an HTTP action.
     private func perform(_ action: ExtensionAction, with chosen: [String: String], navigation: Bool) async -> Outcome {
+        if let copy = action.copy { return ExtensionLocalCopy.write(copy) }
         if let set = action.set {
             guard action.confirm?.isEmpty != false, action.submit != true,
                   action.reply == nil, action.open == nil, action.push == nil, action.pop != true,
@@ -653,9 +684,10 @@ extension APIClient {
             // action's own (UI version 4): the later wins (docs/extensions/extensions.md「UI version 4: code hosting」).
             let sent = (action.submit == true ? submitted : [:]).merging(chosen) { _, c in c }
                 .merging(action.values ?? [:]) { _, own in own }
+            let before = values
             let r = try await call(action.id, values: sent.isEmpty ? nil : sent)
             guard generation == requestGeneration, !Task.isCancelled else { return Outcome(cancelled: true) }
-            return await take(r, generation: requestGeneration) { running = nil }
+            return await take(r, generation: requestGeneration, newerEdits: values.filter { before[$0.key] != $0.value }) { running = nil }
         } catch let e as APIError where Self.isUnsupported(e) {
             guard generation == requestGeneration else { return Outcome(cancelled: true) }
             unsupported = true
@@ -671,14 +703,14 @@ extension APIClient {
     /// `done`: ends the control's busy state (`running`, `loadingMore`) just before the answer is drawn. A view drawn while
     /// it is still busy keeps its new controls disabled after the state clears (#1937); an answer with nothing in it is
     /// drawn again first, still busy, so nothing else starts meanwhile.
-    private func take(_ r: ExtensionActionResult, searched: Bool = false, generation requestGeneration: Int? = nil, done: () -> Void = {}) async -> Outcome {
+    private func take(_ r: ExtensionActionResult, searched: Bool = false, generation requestGeneration: Int? = nil, newerEdits: [String: String] = [:], done: () -> Void = {}) async -> Outcome {
         // UI version 5: `items` replace the components with their keys, and nothing else is drawn again.
         let items = r.view == nil ? (r.items ?? []) : []
         let again = r.view == nil && items.isEmpty && r.toast == nil && r.conversation == nil && r.openUrl == nil && r.push == nil && r.pop != true
             ? try? await call(nil, values: nil) : nil
         if let requestGeneration, generation != requestGeneration || Task.isCancelled { return Outcome(cancelled: true) }
         done()
-        if let v = r.view { show(v, keeping: r.conversation == nil ? [:] : values, searched: searched) } else if let v = again?.view { show(v, keeping: values) }
+        if let v = r.view { show(v, keeping: r.conversation == nil ? newerEdits : values, searched: searched) } else if let v = again?.view { show(v, keeping: values) }
         if !items.isEmpty { replace(items) }
         if let p = r.push, depth < Self.maxDepth { pushed = p }
         if r.pop == true { popped = true }
@@ -741,7 +773,7 @@ extension APIClient {
     /// The page's search: its action with `{q}` (and the filter's value), once the typing pauses (the page waits). A
     /// newer search makes an older one's answer moot: only the last one's is shown.
     func search() async -> Outcome {
-        guard let s = view?.search else { return Outcome() }
+        guard let s = view?.search, s.action.copy == nil else { return Outcome() }
         if stream?.supported == true {
             searchedQuery = query
             var sent = ["q": query]
@@ -783,6 +815,7 @@ extension APIClient {
     /// A section's `more` (scrolled to its end, or tapped): asked once until it answers; the extension answers with the
     /// whole new view.
     func more(_ m: ExtensionMore) async -> Outcome {
+        if let copy = m.action.copy { return ExtensionLocalCopy.write(copy) }
         guard loadingMore == nil, running == nil else { return Outcome() }
         if stream?.supported == true {
             var sent: [String: String] = [:]
@@ -828,6 +861,7 @@ extension APIClient {
     /// answer's view or `items` say what the control is now, an answer with neither draws the page again; a failure
     /// puts back the extension's last value and says why. A redraw meanwhile keeps the user's value.
     func change(_ control: ExtensionRowControl, to value: String) async -> Outcome {
+        if let copy = control.action.copy { return ExtensionLocalCopy.write(copy) }
         let name = control.name
         guard !name.isEmpty, !control.action.id.isEmpty, control.disabled != true else { return Outcome() }
         controlValues[name] = value
@@ -894,7 +928,7 @@ extension APIClient {
         for i in v.sections.indices {
             v.sections[i].items = v.sections[i].items.map { c in c.key.flatMap { byKey[$0] } ?? c }
         }
-        redraw(v)
+        show(v, keeping: values)
     }
 
     // MARK: Pictures (UI version 6)
@@ -948,6 +982,7 @@ extension APIClient {
     /// it, its answer's `items` or view are drawn, an answer with neither draws nothing, its `lines` come back for the
     /// page, and only a failure is told (the page puts back what it showed at once).
     func quiet(_ action: ExtensionAction, with chosen: [String: String]) async -> Outcome {
+        if action.copy != nil { return Outcome(cancelled: true) }
         let sent = chosen.merging(action.values ?? [:]) { _, own in own }
         if let stream, stream.supported != false {
             do {
@@ -969,7 +1004,7 @@ extension APIClient {
     var submitted: [String: String] {
         var out: [String: String] = [:]
         for item in components {
-            if case .field(let f) = item, !f.name.isEmpty { out[f.name] = values[f.name] ?? "" }
+            if case .field(let f) = item, !f.name.isEmpty { out[f.name] = fieldValue(f) }
             if case .composer(let c) = item, !c.name.isEmpty { out[c.name] = values[c.name] ?? "" }
         }
         if let review = view?.review, !review.name.isEmpty { out[review.name] = values[review.name] ?? "" }
@@ -1009,7 +1044,9 @@ extension APIClient {
 
     private func redraw(_ next: ExtensionView) {
         ExtensionMotion.redraw(from: view, to: next) {
-            if next.model == nil {
+            if next.model == nil && !next.sections.contains(where: { section in
+                section.items.contains { if case .field(let field) = $0 { return field.kind != "secret" && field.bind != nil }; return false }
+            }) {
                 v14Runtime = nil
             } else if let v14Runtime {
                 v14Runtime.mergeStreamModel(from: view?.model, to: next.model)
@@ -1023,6 +1060,16 @@ extension APIClient {
 
     private func show(_ v: ExtensionView?, keeping typed: [String: String] = [:], searched: Bool = false) {
         guard let v = v.map(keepingLoaded) else { return }
+        keepsComponentState = v.keepsComponentState
+        var drafts = typed
+        var previous: [String: ExtensionFieldComponent] = [:]
+        for case .field(let field) in components {
+            previous[field.name] = field
+            drafts[field.name] = nil
+        }
+        var retained = Set<String>()
+        var bindingEdits: [String: String] = [:]
+        var boundFields: [ExtensionFieldComponent] = []
         redraw(v)
         fileLines = fileLines.filter { key, lines in v.sections.flatMap(\.items).contains { item in
             guard item.key == key else { return false }
@@ -1035,17 +1082,38 @@ extension APIClient {
         for item in v.sections.flatMap(\.items) {
             switch item {
             case .field(let f) where !f.name.isEmpty:
-                next[f.name] = typed[f.name] ?? (f.kind == "secret" ? "" : (f.value ?? (f.kind == "toggle" ? "false" : "")))
+                if f.localBinding != nil { boundFields.append(f) }
+                if let old = previous[f.name], old.kind == f.kind, old.key == f.key, old.bind == f.bind,
+                   let draft = typed[f.name], editedFields.contains(f.name) || draft != old.initialValue {
+                    next[f.name] = draft
+                    retained.insert(f.name)
+                    if let bind = f.localBinding { bindingEdits[bind] = draft }
+                } else {
+                    next[f.name] = f.initialValue
+                }
             // What the extension says is picked (its answer to a pick, or its own state).
             case .segmented(let s) where !s.name.isEmpty: next[s.name] = s.value
             // A composer keeps what is being typed in it; what the extension puts there, otherwise.
-            case .composer(let c) where !c.name.isEmpty: next[c.name] = typed[c.name] ?? c.value ?? ""
+            case .composer(let c) where !c.name.isEmpty: next[c.name] = drafts[c.name] ?? c.value ?? ""
             default: break
             }
         }
-        if let review = v.review, !review.name.isEmpty { next[review.name] = typed[review.name] ?? "" }
+        if let review = v.review, !review.name.isEmpty { next[review.name] = drafts[review.name] ?? "" }
         if let f = v.filter, !f.name.isEmpty { next[f.name] = f.value }
         if let t = v.tabs, !t.name.isEmpty { next[t.name] = t.value }
+        // Start binding keys from the new server snapshot, then overlay compatible local edits.
+        v14Runtime?.resetFieldBindings(previous.values.compactMap(\.localBinding), to: v.model)
+        for field in boundFields {
+            guard let bind = field.localBinding else { continue }
+            if let draft = bindingEdits[bind] {
+                next[field.name] = draft
+                retained.insert(field.name)
+                updateBinding(field, draft)
+            } else if v14Runtime?.model[bind] == nil {
+                updateBinding(field, field.initialValue)
+            }
+        }
+        editedFields = retained
         values = next
         // The search field says what the View was drawn for (none: nothing), unless something else is being typed in it
         // or this is the search's own answer.

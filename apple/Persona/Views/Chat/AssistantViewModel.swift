@@ -42,6 +42,7 @@ final class AssistantViewModel: ExtensionViewControlling {
     private let rootRuntime: ExtensionV14Runtime
     private var pageRuntimes: [String: ExtensionV14Runtime] = [:]
     var v14Runtime: ExtensionV14Runtime { page.flatMap { pageRuntimes[$0] } ?? rootRuntime }
+    private(set) var keepsComponentState: Bool
     private(set) var root: ExtensionView
     private(set) var version: Int64
     private(set) var path: [String] = []
@@ -57,9 +58,14 @@ final class AssistantViewModel: ExtensionViewControlling {
     init(key: String, scope: AssistantViewScope, view: ExtensionView, version: Int64 = 1,
          complete: Bool = true, registered: Bool = true, store: AssistantViewsStore = .shared, deps: Deps) {
         self.key = key; self.scope = scope; root = view; self.version = version
+        keepsComponentState = Self.keepsComponentState(view)
         self.rootRuntime = ExtensionV14Runtime(view: view)
         self.complete = complete; self.registered = registered; self.store = store; self.deps = deps
         rebuildDrafts(view, previous: nil)
+    }
+    private static func keepsComponentState(_ root: ExtensionView) -> Bool {
+        if root.keepsComponentState { return true }
+        return root.pages?.values.contains(where: \.keepsComponentState) == true && root.allowsPersistentCache
     }
     static let maxDepth = 4
     var page: String? { path.last }
@@ -78,6 +84,19 @@ final class AssistantViewModel: ExtensionViewControlling {
         }
         set { if fieldsEnabled { drafts[page ?? ""] = newValue } }
     }
+    func fieldValue(_ field: ExtensionFieldComponent) -> String {
+        field.displayedValue(values[field.name], model: v14Runtime.model)
+    }
+
+    func edit(_ field: ExtensionFieldComponent, to value: String) {
+        guard fieldsEnabled else { return }
+        values[field.name] = value
+        guard let bind = field.localBinding else { return }
+        for case .field(let peer) in view.sections.flatMap(\.items) where peer.localBinding == bind {
+            drafts[page ?? "", default: [:]][peer.name] = value
+        }
+        v14Runtime.setValue(field.boundValue(value, snapshot: view.model?.additionalProperties[bind]), forKey: bind)
+    }
     func selected(_ action: String) -> Bool { record?.kind != "html" && record?.action == action }
     func isEnabled(_ action: ExtensionAction) -> Bool {
         let methods = [
@@ -86,6 +105,7 @@ final class AssistantViewModel: ExtensionViewControlling {
             action.push?.page != nil,
             action.pop == true,
             action.set != nil,
+            action.copy != nil,
         ].filter { $0 }.count
         guard !action.id.isEmpty, methods == 1, action.submit != true || action.reply != nil else { return false }
         // UI v14 Action.set mutates local View.model with zero Hub roundtrip, never combines with confirm/submit,
@@ -117,12 +137,14 @@ final class AssistantViewModel: ExtensionViewControlling {
                 runtime.reconcile(with: pageView, bindings: rootRuntime.bindings, resetModel: pageView.model != root.pages?[key]?.model)
             }
         }
+        keepsComponentState = Self.keepsComponentState(next)
         root = next; self.version = version; self.complete = complete
         path = Array(path.prefix { next.pages?[$0] != nil })
     }
 
     func perform(_ action: ExtensionAction, with chosen: [String: String] = [:]) async -> ExtensionViewModel.Outcome {
         guard isEnabled(action), Self.actions(view).contains(action) else { return .init() }
+        if let copy = action.copy { return ExtensionLocalCopy.write(copy) }
         // Zero-roundtrip local DataModel mutation for UI v14 Action.set.
         if let setTarget = action.set {
             _ = v14Runtime.applySet(setTarget)
@@ -293,7 +315,7 @@ final class AssistantViewModel: ExtensionViewControlling {
     private var submitted: [String: String] {
         var result: [String: String] = [:]
         for item in view.sections.flatMap(\.items) {
-            if case .field(let field) = item, field.kind != "secret" { result[field.name] = values[field.name] ?? "" }
+            if case .field(let field) = item, field.kind != "secret" { result[field.name] = fieldValue(field) }
         }
         return result
     }

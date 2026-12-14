@@ -68,6 +68,12 @@ final class ExtensionV14Runtime {
         for (key, value) in after where before[key] != value { model[key] = value }
     }
 
+    func resetFieldBindings(_ keys: [String], to snapshot: ExtensionDataModel?) {
+        for key in keys where model[key] != snapshot?.additionalProperties[key] {
+            model[key] = snapshot?.additionalProperties[key]
+        }
+    }
+
     /// Updates a single key in `View.model` locally (used by `control_bar`). Rejects prototype keys and budget overflows.
     @discardableResult
     func setValue(_ value: JSONValue, forKey key: String) -> Bool {
