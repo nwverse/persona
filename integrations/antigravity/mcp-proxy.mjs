@@ -42,11 +42,8 @@ const RESULT_GUARD_SKIP = new Set([FOLD_SEARCH, WORK_SEARCH]);
 // Tools whose max_bytes is the budget of their own text result: Persona fits the result in it and starts a cut one with
 // what it left out and how to page on. A budget above this proxy's result cap would be cut a second time by the guard
 // below, which keeps head + tail with its marker in the middle, so the caller sees a fraction of what it asked for
-// and the notice no longer describes it (#31561). Such a budget is lowered before the call goes out, with room for
-// the lines the MCP server may append, and the result says so first.
+// and the notice no longer describes it (#31561). lowerResultBudget lowers such a budget before the call goes out.
 const RESULT_BUDGET_TOOLS = new Set(["conversation_read", "agent_read", "a2a_read", "agents_list", "kb_get"]);
-const RESULT_BUDGET_RESERVE = 600;
-const MIN_RESULT_BUDGET = 256;
 
 function configuredResultMaxBytes() {
   const raw = Number.parseInt(process.env.PERSONA_MCP_RESULT_MAX_BYTES || "", 10);
@@ -54,27 +51,19 @@ function configuredResultMaxBytes() {
   return DEFAULT_TOOL_RESULT_MAX_BYTES;
 }
 
-// The arguments object of a tools/call to a RESULT_BUDGET_TOOLS tool, called directly or through persona_call /
-// persona_tool_call; null for any other call.
-function resultBudgetArgs(msg) {
-  const callName = msg.params?.name;
-  const outer = isObject(msg.params?.arguments) ? msg.params.arguments : null;
-  if (!outer) return null;
-  if (callName === FOLD_CALL || callName === DISPATCH) {
-    const inner = typeof outer.name === "string" ? outer.name.trim() : "";
-    return RESULT_BUDGET_TOOLS.has(inner) && isObject(outer.arguments) ? outer.arguments : null;
-  }
-  return RESULT_BUDGET_TOOLS.has(callName) ? outer : null;
-}
-
-// Lowers a max_bytes the result guard would cut again, in place; returns what was asked for and what is sent, or null.
-function lowerResultBudget(msg) {
-  const args = resultBudgetArgs(msg);
-  const requested = args?.max_bytes;
-  const cap = Math.max(MIN_RESULT_BUDGET, configuredResultMaxBytes() - RESULT_BUDGET_RESERVE);
-  if (typeof requested !== "number" || !Number.isFinite(requested) || requested <= cap) return null;
-  args.max_bytes = cap;
-  return { requested, lowered: cap };
+// Lowers, in place, a max_bytes on a RESULT_BUDGET_TOOLS call (direct or through persona_call / persona_tool_call)
+// that the guard would cut again, leaving 600 bytes for lines the MCP server may append. Returns the note the result
+// then starts with, or "".
+function lowerResultBudget(params) {
+  const folded = params?.name === FOLD_CALL || params?.name === DISPATCH;
+  const name = folded ? params.arguments?.name : params?.name;
+  const args = folded ? params.arguments?.arguments : params?.arguments;
+  const max = configuredResultMaxBytes();
+  const lowered = Math.max(256, max - 600);
+  if (!RESULT_BUDGET_TOOLS.has(typeof name === "string" ? name.trim() : name) || !isObject(args) || !(args.max_bytes > lowered)) return "";
+  const note = `[max_bytes ${args.max_bytes} lowered to ${lowered}: this runtime keeps at most ${max} bytes of a tool result.]\n`;
+  args.max_bytes = lowered;
+  return note;
 }
 
 function countTextLines(text) {
@@ -260,7 +249,7 @@ let listing = 0, listed = 0, latestList;
 const pendingDispatch = new Map();
 const pendingSearch = new Map();
 const pendingCallNames = new Map();
-const pendingBudgets = new Map();
+const pendingNotes = new Map();
 
 function parameterHint(schema) {
   const required = Array.isArray(schema?.required) ? schema.required.filter((name) => typeof name === "string") : [];
@@ -526,14 +515,14 @@ createInterface({ input: process.stdin, crlfDelay: 1 / 0 }).on("line", (line) =>
     pendingDispatch.delete(msg.id);
     pendingSearch.delete(msg.id);
     pendingCallNames.delete(msg.id);
-    pendingBudgets.delete(msg.id);
+    pendingNotes.delete(msg.id);
   }
   if (msg?.method === "tools/call") {
     const callName = msg.params?.name;
-    const budget = lowerResultBudget(msg);
-    if (budget) {
+    const note = lowerResultBudget(msg.params);
+    if (note) {
       line = JSON.stringify(msg);
-      if (Object.hasOwn(msg, "id")) pendingBudgets.set(msg.id, budget);
+      if (Object.hasOwn(msg, "id")) pendingNotes.set(msg.id, note);
     }
     if (Object.hasOwn(msg, "id") && typeof callName === "string") {
       let effectiveName = callName;
@@ -619,13 +608,13 @@ createInterface({ input: child.stdout, crlfDelay: 1 / 0 }).on("line", (line) => 
       }
     }
   }
-  if (response && pendingBudgets.has(msg.id)) {
-    const { requested, lowered } = pendingBudgets.get(msg.id);
-    pendingBudgets.delete(msg.id);
+  if (response && pendingNotes.has(msg.id)) {
+    const note = pendingNotes.get(msg.id);
+    pendingNotes.delete(msg.id);
     const block = !msg.error && !msg.result?.isError && Array.isArray(msg.result?.content) &&
       msg.result.content.find((item) => item?.type === "text" && typeof item.text === "string");
     if (block) {
-      block.text = `[max_bytes ${requested} lowered to ${lowered}: this runtime keeps at most ${configuredResultMaxBytes()} bytes of a tool result.]\n` + block.text;
+      block.text = note + block.text;
       line = JSON.stringify(msg);
     }
   }
