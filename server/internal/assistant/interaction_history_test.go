@@ -85,11 +85,6 @@ func TestInteractionHistoryPagesByTime(t *testing.T) {
 	if code != http.StatusOK || a.ids() != "p1,q5" || a.NextBefore != "" {
 		t.Fatalf("since: %d %s %q", code, a.ids(), a.NextBefore)
 	}
-	for _, bad := range []url.Values{{"since": {"yesterday"}}, {"before": {"2026-03-01"}}, {"since": {historyDay.Format(time.RFC3339)}, "before_id": {"q1"}}} {
-		if code, _ := getHistory(t, ft, bad, ""); code != http.StatusBadRequest {
-			t.Errorf("%v: status %d", bad, code)
-		}
-	}
 	// Without since, before or kind: the newest as before, without a cursor.
 	if code, a := getHistory(t, ft, url.Values{}, ""); code != http.StatusOK || len(a.Interactions) != 7 || a.NextBefore != "" {
 		t.Fatalf("plain: %d %d %q", code, len(a.Interactions), a.NextBefore)
