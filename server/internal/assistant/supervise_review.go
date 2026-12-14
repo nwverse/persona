@@ -1414,85 +1414,93 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, sent, a.ReworkKind, stalled, modelLed), nil
 }
 
-// reworkEscalate runs the opt-in ladder before the historical same-session send; true only when the ladder itself
-// started a replacement/owner hand-off. Off/corrupt/unavailable falls back to the old path (#31963).
+// reworkEscalate runs the opt-in ladder before the historical same-session send; true only when the ladder started a
+// replacement/owner hand-off. Off/corrupt/unavailable falls back to the old path (#31963).
 func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) bool {
 	cfg, err := reworkescalation.Load(ctx, s.store())
 	if err != nil || !cfg.Enabled() {
 		return false
 	}
-	st, ok := s.store().(models.ModelRoutingLatest)
-	if !ok {
+	row := s.reworkRouting(ctx, t.ID)
+	if row == nil {
 		return false
 	}
-	row, err := st.LatestModelRouting(ctx, t.ID)
-	if err != nil || row == nil {
-		return false
-	}
-	vs, ks := v.reworkHistory()
+	vs, ks := reworkHistoryOf(v.Reviews)
 	in := reworkescalation.PlanInput(row.Tier, kind, false, vs, ks, row.Effort, s.reworkLevels(ctx, row), row.Candidate, row.Of)
-	_, done, err := reworkescalation.Execute(ctx, s.rewHost(), cfg, in, t.ID, "", text)
+	_, done, err := reworkescalation.Execute(ctx, reworkescalation.NewFuncHost(
+		s.reworkDispatch, s.reworkContinue, s.reworkEmit, s.reworkOwner), cfg, in, t.ID, "", text)
 	if err != nil {
 		s.logf("task %s: rework escalation fell back to ordinary send: %v", t.ID, err)
 	}
 	return done
 }
 
-func (v Supervision) reworkHistory() ([]string, []string) {
-	vs, ks := make([]string, 0, len(v.Reviews)), make([]string, 0, len(v.Reviews))
-	for _, r := range v.Reviews {
-		vs, ks = append(vs, r.Verdict), append(ks, r.ReworkKind)
+// reworkHistoryOf projects the ledger to the verdict/kind slices the pure planner counts (oldest first).
+func reworkHistoryOf(rs []TaskReview) ([]string, []string) {
+	vs, ks := make([]string, len(rs)), make([]string, len(rs))
+	for i, r := range rs {
+		vs[i], ks[i] = r.Verdict, r.ReworkKind
 	}
 	return vs, ks
 }
 
-func (s *Service) reworkLevels(ctx context.Context, row *db.ModelRoutingRow) []string {
-	prof, err := s.models().ActiveTiers(ctx)
-	if err != nil || prof == nil {
+func (s *Service) reworkRouting(ctx context.Context, id string) *db.ModelRoutingRow {
+	st, ok := s.store().(models.ModelRoutingLatest)
+	if !ok {
 		return nil
 	}
-	return reworkescalation.EffortLevelsOf(reworkescalation.TierList(prof, row.Tier), row.Launcher, row.Model)
+	r, err := st.LatestModelRouting(ctx, id)
+	if err != nil {
+		s.logf("task %s: latest routing for escalation: %v", id, err)
+	}
+	return r
 }
 
-func (s *Service) rewHost() reworkescalation.Host {
-	dispatch := func(ctx context.Context, id string) (string, string, string, string, int, int, []string, bool) {
-		st, ok := s.store().(models.ModelRoutingLatest)
-		if !ok {
-			return "", "", "", "", 0, 0, nil, false
-		}
-		row, err := st.LatestModelRouting(ctx, id)
-		if err != nil || row == nil {
-			return "", "", "", "", 0, 0, nil, false
-		}
-		return row.Tier, row.Launcher, row.Model, row.Effort, row.Candidate, row.Of, s.reworkLevels(ctx, row), true
+func (s *Service) reworkLevels(ctx context.Context, r *db.ModelRoutingRow) []string {
+	p, err := s.models().ActiveTiers(ctx)
+	if err != nil || p == nil {
+		return nil
 	}
-	continueFn := func(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, idx, _ int) error {
-		req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt}
-		if idx >= 0 { // strict ordered position: never let the pace scorer pick another candidate
-			if prof, err := s.models().ActiveTiers(ctx); err == nil && prof != nil {
-				if l, m, e, ok := reworkescalation.CandidateAt(reworkescalation.TierList(prof, tier), idx); ok {
-					req.Launcher, req.Model, req.Effort = l, m, e
-				}
+	return reworkescalation.EffortLevelsOf(reworkescalation.TierList(p, r.Tier), r.Launcher, r.Model)
+}
+
+func (s *Service) reworkDispatch(ctx context.Context, id string) (string, string, string, string, int, int, []string, bool) {
+	r := s.reworkRouting(ctx, id)
+	if r == nil {
+		return "", "", "", "", 0, 0, nil, false
+	}
+	return r.Tier, r.Launcher, r.Model, r.Effort, r.Candidate, r.Of, s.reworkLevels(ctx, r), true
+}
+
+func (s *Service) reworkContinue(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, idx, _ int) error {
+	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt}
+	if idx >= 0 { // strict ordered position: never let the pace scorer pick another candidate
+		if p, err := s.models().ActiveTiers(ctx); err == nil && p != nil {
+			if l, m, e, ok := reworkescalation.CandidateAt(reworkescalation.TierList(p, tier), idx); ok {
+				req.Launcher, req.Model, req.Effort = l, m, e
 			}
 		}
-		_, _, _, err := s.executeOwnerTodoHandoff(ctx, id, req)
-		return err
 	}
-	emit := func(ctx context.Context, d map[string]any) { s.workEvent("", "", reworkescalation.ReworkEscalatedEvent, d) }
-	toOwner := func(ctx context.Context, id, reason string) error {
-		_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-			if v.State == reviewNeedsUser {
-				return false
-			}
-			v.State, v.Waits = reviewNeedsUser, nil
-			return true
-		})
-		if err == nil {
-			s.push(ctx, Notification{Title: "Task needs you", Body: reason}) // i18n-ignore: ladder owner exit
+	_, _, _, err := s.executeOwnerTodoHandoff(ctx, id, req)
+	return err
+}
+
+func (s *Service) reworkEmit(ctx context.Context, d map[string]any) {
+	s.workEvent("", "", reworkescalation.ReworkEscalatedEvent, d)
+}
+
+func (s *Service) reworkOwner(ctx context.Context, id, reason string) error {
+	_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		if v.State == reviewNeedsUser {
+			return false
 		}
-		return err
+		v.State, v.Waits = reviewNeedsUser, nil
+		return true
+	})
+	if err == nil {
+		s.push(ctx, Notification{Title: "Task needs you", Body: reason}) // i18n-ignore: ladder owner exit
 	}
-	return reworkescalation.NewFuncHost(dispatch, continueFn, emit, toOwner)
+	return err
 }
 
 // withdrawNeedsUserError refuses task_review withdraw_needs_user on task t from conversation self unless self
