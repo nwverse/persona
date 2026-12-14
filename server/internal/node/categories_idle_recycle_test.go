@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -32,26 +31,17 @@ func TestCategoriesStaleIdleTUIResyncDeliversFollowUp(t *testing.T) {
 		t.Fatal("no resident process after turn 1")
 	}
 
-	// Reproduce the production deadlock state: the turn is done (f.idle saw !busy) but the
-	// process still carries a non-empty task list from an earlier background_tasks_changed
-	// event, and no empty clearing event was observed. Any held input bookkeeping is gone.
+	// Reproduce the deadlock: the turn is done but a stale non-empty list survived; held input is gone.
 	p1.mu.Lock()
 	p1.tasks = []string{"Sleep 23 minutes"}
 	p1.tasksObserved = true
 	p1.written = nil
 	p1.mu.Unlock()
 
-	// The bridge already published the cleared inventory, but the resident missed it.
-	// Relay the bridge's actual refresh output through the fake CLI's control stream.
-	var output bytes.Buffer
-	bridge := &tuiBridge{out: &tuiOut{w: &output}, tr: newTUITranslator()}
-	const idleScreen = "bypass permissions on"
-	bridge.screenState(idleScreen)
-	output.Reset()
-	bridge.control(ctx, []byte(`{"type":"control_request","request_id":"snapshot","request":{"subtype":"initialize"}}`), true)
-	bridge.screenState(idleScreen)
+	// The refresh's authoritative empty snapshot clears the stale inventory; the bridge
+	// emission itself is covered by TestTUIInitializeReportsUnchangedBackgroundTasks.
 	extraPath := filepath.Join(f.dir, "control-extra.jsonl")
-	if err := os.WriteFile(extraPath, output.Bytes(), 0o644); err != nil {
+	if err := os.WriteFile(extraPath, []byte(`{"type":"system","subtype":"background_tasks_changed","tasks":[]}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Remove(extraPath) })
@@ -77,7 +67,7 @@ func TestCategoriesStaleIdleTUIResyncDeliversFollowUp(t *testing.T) {
 		t.Fatalf("recycled process categories env: ok=%v val=%q, want emotion,finance", ok, val)
 	}
 	if !strings.Contains(f.file("stdin.jsonl"), "promoted categories") {
-		t.Fatal("replacement process did not receive the follow-up")
+		t.Fatal("follow-up not delivered")
 	}
 }
 

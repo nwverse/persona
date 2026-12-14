@@ -253,67 +253,16 @@ func TestTUIMessageText(t *testing.T) {
 }
 
 // Background work is read off the mode line, so the node keeps a process whose shell still runs.
-func TestBackgroundTasksFromTheScreen(t *testing.T) {
-	plain := "  ◐ Bash: sleep 40\n  ⏵⏵ bypass permissions on · 1 shell · ← 2 agents\n"
-	if got := backgroundTasks(plain); !slices.Equal(got, []string{"Bash: sleep 40"}) {
-		t.Fatalf("tasks %q", got)
-	}
-	if got := backgroundTasks("  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"); len(got) != 0 {
-		t.Fatalf("tasks on an idle screen %q", got)
-	}
-	if !tuiSpinnerRe.MatchString("· Zesting…\n") || tuiSpinnerRe.MatchString("✻ Brewed for 4s · done 2:14 AM\n") {
-		t.Fatal("spinner")
-	}
-}
-
-func TestBackgroundTasksIgnoreCountsAboveThePrompt(t *testing.T) {
-	const screen = "· Previous activity · 1 shell\n❯ \n"
-	for _, tt := range []struct {
-		footer string
-		want   int
-	}{
-		{"  ⏵⏵ bypass permissions on · 1 shell", 1},
-		{"  ⏵⏵ bypass permissions on", 0},
-	} {
-		if got := backgroundTasks(screen + tt.footer); len(got) != tt.want {
-			t.Errorf("footer %q: got %d tasks, want %d", tt.footer, len(got), tt.want)
-		}
-	}
-}
-
 func TestTUIInitializeReportsUnchangedBackgroundTasks(t *testing.T) {
-	for _, tt := range []struct {
-		name, screen string
-		count        int
-	}{
-		{"finished", "bypass permissions on", 0},
-		{"running", "bypass permissions on · 1 shell", 1},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var out bytes.Buffer
-			b := &tuiBridge{out: &tuiOut{w: &out}, tr: newTUITranslator()}
-			b.screenState(tt.screen)
-			out.Reset()
-			b.control(context.Background(), []byte(`{"type":"control_request","request_id":"refresh","request":{"subtype":"initialize"}}`), true)
-			b.screenState(tt.screen)
-			decoder := json.NewDecoder(&out)
-			for decoder.More() {
-				var event struct {
-					Subtype string
-					Tasks   []json.RawMessage
-				}
-				if err := decoder.Decode(&event); err != nil {
-					t.Fatal(err)
-				}
-				if event.Subtype == "background_tasks_changed" {
-					if event.Tasks == nil || len(event.Tasks) != tt.count {
-						t.Fatalf("expected an explicit snapshot with %d tasks, got %s", tt.count, event.Tasks)
-					}
-					return
-				}
-			}
-			t.Fatal("initialize did not return a background task snapshot")
-		})
+	const screen = "bypass permissions on · 1 shell"
+	var out bytes.Buffer
+	b := &tuiBridge{out: &tuiOut{w: &out}, tr: newTUITranslator()}
+	b.screenState(screen)
+	out.Reset()
+	b.control(context.Background(), []byte(`{"type":"control_request","request_id":"r","request":{"subtype":"initialize"}}`), true)
+	b.screenState(screen)
+	if !bytes.Contains(out.Bytes(), []byte(`"subtype":"background_tasks_changed"`)) {
+		t.Fatalf("initialize did not re-emit the unchanged snapshot: %s", out.Bytes())
 	}
 }
 

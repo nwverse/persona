@@ -93,7 +93,7 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 		if started {
 			// The node uses initialize to refresh its inventory even when the screen has not changed.
 			b.mu.Lock()
-			b.tasksSent = false
+			b.taskInventory.Reset()
 			b.mu.Unlock()
 		}
 	case "interrupt": // the stream-json request; the apps' Stop ends the process, as for claude -p (assistantInterrupt)
