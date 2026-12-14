@@ -57,11 +57,14 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
         return
     }
     val sessions by session.sessions.sessions.collectAsStateWithLifecycle()
+    val agentsWiringState by session.agentsWiring.state.collectAsStateWithLifecycle()
+    val archives = agentsWiringState.archives
     val routingConnection = wiring?.connection ?: session.connection
     val routingState by routingConnection.state.collectAsStateWithLifecycle()
     val routingFeatures = routingConnection.lastHello?.features.orEmpty()
     val home = rememberChildSessionHome(SessionKey(route.machineId, route.sessionId), sessions, actions,
-        routingFeatures, routingState == ConnectionState.Online, side = route.side, directSubagent = route.subagentDetail)
+        routingFeatures, routingState == ConnectionState.Online, side = route.side, directSubagent = route.subagentDetail,
+        archives = archives)
     // A link to a side session (#7944: a notification, Needs you, a search hit) opens its parent, then the side over it,
     // once: Back from the side comes to the parent.
     val landedSide = remember(home, sessions, routingFeatures) { home.shownSide(sessions, routingFeatures) }
@@ -143,6 +146,8 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     fun closeFiles() { pane = null; openedFileMachine = null; openedPath = null; openedLine = null }
     if (editor != null && storedComposer == null) return
     val hostAbilities by session.hostAbilities.collectAsStateWithLifecycle()
+    val translationSettings = wiring?.translationSettings
+    val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
     // ultracode's quota line (#582) reads this chat's hub
     androidx.compose.runtime.CompositionLocalProvider(
         persona.feature.chat.LocalUsageRead provides wiring?.usage,
@@ -215,7 +220,14 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                                 SettingsPageRoute(SettingsPage.StandingAuthorizations)
                         })
                     },
-                    preferHerdrTabName = preferHerdrTabName),
+                    preferHerdrTabName = preferHerdrTabName,
+                    translation = wiring?.translation,
+                    skillCatalog = wiring?.skillCatalog,
+                    replyTranslationMode = translationPrefs?.replyMode ?: ReplyTranslationMode.Bilingual,
+                    onReplyTranslationModeChange = translationSettings?.let { settings ->
+                        { mode -> settings.update { it.copy(replyMode = mode) } }
+                    },
+                    archives = archives),
                 renderStyle = if (assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
                 composerState = composer, composerService = wiring?.composer,
                 onDraftChanged = editor?.let { it::changed },
@@ -225,13 +237,34 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                 BackHandler { closeFiles() }
                 val targetMachine = openedFileMachine ?: key.machineId
                 val targetCwd = if (openedFileMachine != null && openedFileMachine != key.machineId) "" else cwd.ifBlank { "~" }
+                val targetMachineObj = machines.firstOrNull { it.id == targetMachine }
+                val targetWorkspaceId = if (targetMachine == key.machineId) metadata?.workspaceId?.takeIf(String::isNotBlank) else null
+                val openTerminalHere = openTerminalHereAction(
+                    panes = session.panes,
+                    machineId = targetMachine,
+                    machine = targetMachineObj,
+                    workspaceId = targetWorkspaceId,
+                    onNavigate = { terminalRoute -> navigator.navigate(terminalRoute) },
+                )
                 CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
-                    SessionFilesScreen(route.copy(machineId = targetMachine, sessionId = key.sessionId), targetCwd, requireNotNull(session.files), ::closeFiles, { path ->
-                        composer.value = insertFilePath(composer.value, path, insertionFocused)
-                        closeFiles()
-                        composer.focusRequest++
-                    }, initialPane = pane!!, initialPath = openedPath, initialLine = openedLine,
-                        connection = connectionState)
+                    SessionFilesScreen(
+                        session = route.copy(machineId = targetMachine, sessionId = key.sessionId),
+                        cwd = targetCwd,
+                        api = requireNotNull(session.files),
+                        onBackToChat = ::closeFiles,
+                        onInsertPath = { path ->
+                            composer.value = insertFilePath(composer.value, path, insertionFocused)
+                            closeFiles()
+                            composer.focusRequest++
+                        },
+                        initialPane = pane!!,
+                        initialPath = openedPath,
+                        initialLine = openedLine,
+                        connection = connectionState,
+                        home = targetMachineObj?.home,
+                        machineOs = targetMachineObj?.os,
+                        onOpenTerminalHere = openTerminalHere,
+                    )
                 }
             }
             if (terminal != null && !assistant) CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
@@ -239,6 +272,32 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                     key, terminalOpen, { terminalOpen = false; resumeOnOpen = false }, terminal, resumer, resumeOnOpen = resumeOnOpen)
             }
         }
+    }
+}
+
+/**
+ * Builds the Open Terminal Here launcher for [machineId] (#5832), returning null when the hub lacks `pane_cwd`,
+ * the device is read-only, or the computer is offline / has no terminal engine enabled. Preserves any multi-hub
+ * namespace suffix on [machineId] when opening [TerminalRoute].
+ */
+internal fun openTerminalHereAction(
+    panes: TerminalPanes?,
+    machineId: String,
+    machine: persona.core.contracts.Machine?,
+    workspaceId: String?,
+    onNavigate: (TerminalRoute) -> Unit,
+): (suspend (folder: String) -> Unit)? {
+    if (panes == null || machineId.isBlank()) return null
+    if (!panes.opensInFolder(machineId) || !panes.canWrite(machineId)) return null
+    if (machine != null && (!machine.online || machine.engineHosts?.isEmpty() == true)) return null
+    return { folder ->
+        val opened = panes.openInFolder(machineId, folder, workspaceId)
+        val terminal = opened.terminal.trim()
+        if (terminal.isEmpty()) {
+            throw persona.core.hub.HubFailure(persona.core.hub.HubError.Protocol, retryable = false)
+        }
+        val termKey = TerminalAddress.key(machineId, terminal)
+        onNavigate(TerminalRoute(termKey.machineId, termKey.sessionId))
     }
 }
 

@@ -16,6 +16,7 @@ const (
 	larkxDMContextFileMax  = 8192
 	larkxDMContextTotalMax = 24576
 	larkxDMMainSummaryMax  = 12000
+	larkxDMMemoryIndexFile = "MEMORY.md"
 )
 
 // larkxDMContext reads only exact summary paths selected by the owner. It never searches the KB or opens chat logs.
@@ -91,19 +92,25 @@ func clipLarkxDMText(text string, fileMax, remaining int) (string, int) {
 	return text, len(text)
 }
 
+// larkxDMMemoryFile decodes only the name and text from the node's scoped memory list.
+type larkxDMMemoryFile struct {
+	Name    string `json:"name"`
+	Content string `json:"content"`
+}
+
 // readLarkxDMMemory uses the node's list result but returns only explicitly named entries. MEMORY.md is never eligible.
-func readLarkxDMMemory(files []memoryFileWire, names []string) []prompts.LarkxDMGuestSource {
+func readLarkxDMMemory(files []larkxDMMemoryFile, names []string) []prompts.LarkxDMGuestSource {
 	allowed := map[string]bool{}
 	for _, name := range names {
 		name = strings.TrimSpace(name)
-		if name != "" && name != memoryIndexFile && validLarkxDMMemoryName(name) {
+		if name != "" && name != larkxDMMemoryIndexFile && validLarkxDMMemoryName(name) {
 			allowed[name] = true
 		}
 	}
 	var out []prompts.LarkxDMGuestSource
 	total := 0
 	for _, f := range files {
-		if !allowed[f.Name] || f.Name == memoryIndexFile {
+		if !allowed[f.Name] || f.Name == larkxDMMemoryIndexFile {
 			continue
 		}
 		text, n := clipLarkxDMText(f.Content, larkxDMContextFileMax, total)
@@ -163,7 +170,7 @@ func (s *Service) loadLarkxDMReference(ctx context.Context, turn assistantwire.L
 	bundle := larkxDMReferenceBundle{Projects: append(projects, topics...), Published: larkxDMMainSummaries(turn.MainSummaries)}
 	if len(turn.MemoryFiles) > 0 {
 		var res struct {
-			Files []memoryFileWire `json:"files"`
+			Files []larkxDMMemoryFile `json:"files"`
 		}
 		if err := s.memory(ctx, map[string]any{"op": "list", "names": turn.MemoryFiles}, &res); err != nil {
 			return larkxDMReferenceBundle{}, err

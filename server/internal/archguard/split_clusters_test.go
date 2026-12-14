@@ -458,6 +458,122 @@ var movedClusters = []struct {
 	{"assistant", "assistant/authrelay", []string{"agents_auth_relay"}, []string{"authRelayer", "authRelayWait",
 		"relayNotOwnMachine", "relayUnknownSession", "relayNotInSession", "memberKind", "commandPrinted", "commandTool",
 		"containsWhole", "relayWhy"}},
+	// Built-in GitLab (#7891, #11584): the code host of a task's merge request on gitlab.com and on the instances
+	// manager.json names, and the reader of manager.json's repository sections, a leaf with no Host. The root keeps
+	// code_host.go (which "code_host_gitlab" does not match) and its tests, which the check does not read. The row
+	// lists the file's top-level names as it left (readRepositoryConfig and gitlabHostFor were Service methods until
+	// the move's preparation), but errGitLabTokenUnreadable, which the root keeps as a forwarder.
+	{"assistant", "assistant/gitlabhost", []string{"code_host_gitlab"}, []string{"repositoryManagerConfig",
+		"gitlabInstance", "errRepositoryConfig", "gitlabReviewFunc", "readRepositoryConfig", "gitlabHostFor", "gitlabHost"}},
+	// The tool node bounds (#7891, #13196): a model's tool call is marked on its context, and the node calls it makes
+	// are bounded per method unless its own code chose a deadline; a call that ran out of its bound ends in an error
+	// that names the computer and its node's last report. A library with no Host. The root keeps the file's name,
+	// tool_node_wait.go, for its side (the tests' own waits, the computer's name and its resource sample, and the
+	// forwarders errNodeSilent and nodeSilentError under the old names), so the row has no prefix. It lists the root's
+	// top-level names that left: toolCallKey, isToolCall, toolNodeWait and roundAge keep their names in the package,
+	// asToolCall is its AsToolCall, and toolNodeContext, a function only a test called, is its Bound. The rest were
+	// Service methods, which the check does not read, or names the root keeps as forwarders.
+	{"assistant", "assistant/toolnodewait", nil, []string{"toolCallKey", "asToolCall", "isToolCall", "toolNodeWait",
+		"toolNodeContext", "roundAge"}},
+	// The attachments (#7891, #2437): which paths the assistant may hand an agent as the user's attachments, and the
+	// hand-off itself, a component on platform.Base whose accessor, Host adapter and forwarders are in
+	// file_transfer.go. The root's attachments_*test.go files keep their names (the check does not read tests). The row
+	// lists the set's own top-level names that left, which the package keeps unexported (it exports Handed, which the
+	// root does not declare, and the root's handedAttachments, cleanAttachments, withAttachments and
+	// sanitizeAttachmentName are forwarders); the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/attachments", []string{"attachments"}, []string{"attachmentsMost", "attachmentMostBytes",
+		"appUploadName", "textPath", "isHomeAttachmentPath", "hasUnsafeAttachmentPath", "attachmentRules",
+		"attachmentPathSlashes", "isPathLeftBoundary", "isPathRightDelim", "isPathRightBoundary", "saidContainsPath",
+		"replaceAttachmentPaths", "isPicturePath"}},
+	// The skill import (#7891): a skill ZIP previewed, installed, cancelled, undone or looked up on the assistant's
+	// computer, from POST /api/v1/skills/import and the MCP tool skill_import, a component on platform.Base whose
+	// accessor, Host adapter and two forwarders are in skillimport_wire.go (which neither prefix matches). The root's
+	// skills_import*_test.go and skill_import_tool_test.go keep their names (the check does not read tests). The row
+	// lists the set's own top-level names that left, which the package keeps unexported (hooks.go gives the root's tool
+	// test the arguments and the answer under other names); the rest were Service methods, which the check does not
+	// read.
+	{"assistant", "assistant/skillimport", []string{"skills_import", "skill_import_tool"}, []string{"skillImportInput",
+		"skillImportOutput", "skillImportTarget", "validSkillImport", "cleanSkillImportError", "writeSkillImportError",
+		"skillImportArguments", "skillImportToolError"}},
+	// The machine handoff (#7891): POST /api/v1/assistant/machine-handoffs and the loop that moves the owner's agents to
+	// another computer, a component whose accessor, Host adapter and forwarders are in machinehandoff_wire.go, beside
+	// the to-do book's read (machineHandoffOwnsAgent) and the main conversation's reservation (handoffMain), which stay.
+	// The prefix is the moved file's full name, so the root's machine_*.go files stay out of it. The row lists the set's
+	// own top-level names that left, which the package keeps unexported (it exports Store, which the root declares as
+	// its alias of platform.Store, and machineHandoffStore is the root's alias of it); the rest were Service methods,
+	// which the check does not read.
+	{"assistant", "assistant/machinehandoff", []string{"machine_handoff.go"}, []string{"machineHandoffMaxAgents",
+		"machineHandoffWait", "machineHandoffAttempt", "machineHandoffRequestIDPattern", "validMachineHandoff",
+		"sameMachineHandoff", "countMachineHandoff", "finishMachineHandoffItem"}},
+	// The usage-limit waits (#31033): when a subscription's usage limit resets, whether a session waits it out or is
+	// taken up after it, when the manager continues, and a failed scheduled run's provider recovery time. usage_limit.go
+	// moved whole; the root reads the names it calls through aliases under their old names (fleet.go), so the row lists
+	// only the two names that left without one.
+	{"assistant", "assistant/limitwait", []string{"usage_limit"}, []string{"usageLimitTurnText", "maxScheduledRecoveryHorizon"}},
+	// The Integrations v2 settings compatibility (#31033): integrations_compat.go moved whole and its three callers name
+	// the package; the root's route test integrations_compat_test.go stays.
+	{"assistant", "assistant/integrationscompat", []string{"integrations_compat"}, []string{"integrationsV2CompatibilityValue",
+		"acceptIntegrationsV2Write", "channelExpectedRevision"}},
+	// The computers' repository adapters (#7891): the cache of each computer's adapter inventory, the providers it lists
+	// and the routing of an adapter call to a computer, a leaf with no Host. The root keeps node_repo_adapters.go for the
+	// Service's side (the field type nodeRepoInventoryCache as an alias, the struct the registry holds and its
+	// forwarders, the task's computer on the context), so the row has no prefix. It lists the root's top-level names
+	// that left under their names; the rest were methods, which the check does not read.
+	{"assistant", "assistant/nodeadapters", nil, []string{"nodeRepoInventory", "nodeRepoRegistration", "nodeRepoInventoryTTL",
+		"nodeRepoInventoryTimeout"}},
+	// The answered record's rules (#7891): a card's items and their limits, and the whole body (cardanswer.FeedBody).
+	// The root keeps answered.go (taskAnswered appends the body), so the row has no file prefix; its answeredBody and
+	// answeredItem are aliases of assistantwire's FeedAnsweredBody and FeedAnsweredItem, so the row lists only the names
+	// that left without one.
+	{"assistant", "assistant/cardanswer", nil, []string{"answeredItems", "questionAnswers", "countAnswered", "fitAnswered",
+		"answeredTextMax", "answeredTotalMax", "answeredItemsMax"}},
+	// Quick capture (#7891, #13502): taking a capture in and the list, the loop that sorts, tags and files the
+	// captures, its push and the briefing's lines, a component whose accessor, Host adapter and forwarders are in the
+	// root's capture_sort.go, which stays as its side. So the prefixes are the two files that left whole, by their full
+	// names, which neither capture_sort.go nor the root's captures_test.go matches (the check does not read tests). The
+	// row lists the top-level names that left the root, all three files' (the package keeps them unexported); the root
+	// keeps captureWork as an alias of the package's Work, and the rest were Service methods, which the check does not
+	// read.
+	{"assistant", "assistant/captures", []string{"captures.go", "capture_brief.go"}, []string{"captureStore",
+		"captureTextMax", "captureURLMax", "captureBodyMax", "captureListMax", "captureClientID", "captureSources",
+		"captureKinds", "captureStatuses", "captureStrings", "captureCats", "wireCapture", "captureNoteMax",
+		"captureSortTimeout", "captureFileTimeout", "captureAutoFile", "captureMaxAttempts", "captureWorkers",
+		"captureBatch", "capturePoll", "captureTitleMax", "captureActions", "captureSortInput", "captureSpace",
+		"captureSortAnswer", "captureNote", "sortCaptureWith", "captureSortOf", "errNoTrackInbox", "captureFileName",
+		"captureFileContent", "captureLine", "captureBriefRows"}},
+	// The attention mode (#7891, #13503): the mode the user sets for a while, its cache and end, the mode the profile
+	// reports, whether immersive mode lets a task's question wait, and its routes, a component whose Host embeds
+	// platform.Routes. The root keeps the file's name, attention.go, for its side (attentionClock, the Service field's
+	// type, now an alias of the component's Clock; the accessor; the Host adapter; and the forwarders under the old
+	// names), so the row has no prefix: attention_preferences.go and attentionmetrics are other things. It lists the
+	// set's own top-level names that left, which the package keeps unexported; the rest were Service methods, which
+	// the check does not read.
+	{"assistant", "assistant/attentionmode", nil, []string{"attentionSettingsKey", "attentionCacheTTL", "attentionIdle",
+		"attentionFieldMax", "newAttention", "questionInFocus", "errAttentionStore", "attentionErr", "writeAttention"}},
+	// The native archive (#7891, #88): the tool's own archive of a session that follows Persona's, its records, retries
+	// and refusals, a component whose Host names what it uses. The root keeps the file's name, agent_archive_native.go,
+	// for its side (agentNativeBook, the Service field's type, now an alias of the component's Book; the node's methods
+	// and the states under their old names; the accessor; the Host adapter; and the forwarders), so the row has no
+	// prefix: agent_archives.go, agent_archive_*.go and their tests are other things. It lists the set's own top-level
+	// names that left, which the package keeps unexported; the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/nativearchive", nil, []string{"agentNativeArchivesKey", "nativeArchiveIdentityConflict",
+		"nativeArchiveCallTimeout", "nativeArchiveAwait", "nativeArchiveRetry", "nativeArchiveRetryMost", "agentNativeArchive",
+		"nativeArchiveRefusal", "nativeArchiveBackoff"}},
+	// The weekly setup block's tier line (#7891, #5805): the tier below the background supervisor's model, what its
+	// provider calls a model, what the supervisor's purpose runs on and the count of its settled and reopened
+	// acceptances joined the availability component (scripts/assistant_extract/setuptier.map). The root keeps the
+	// file's name, setup_suggest_tier.go, for its side (the line's number and the two thresholds as aliases), so the
+	// row has no prefix. It lists the root's top-level names that left; setupTierOf was a Service method, which the
+	// check does not read.
+	{"assistant", "assistant/availability", nil, []string{"tierBelow", "tierModelName", "supervisorTier", "setupTierCount"}},
+	// The extension memory read (#7891): what an extension granted assistant.memory.read reads of the assistant's
+	// memory, a component that holds no state. The root keeps the file's name, memory_rpc.go, for its side (the
+	// accessor, the Host adapter, the forwarder extensionMemory, and memorySpaces, memoryCallError and
+	// errMemoryMachineOffline, which stay), so the row has no prefix: memory_*.go are other things. It lists the set's
+	// own top-level names that left, which the package keeps unexported; the rest were Service methods, which the check
+	// does not read.
+	{"assistant", "assistant/memoryread", nil, []string{"memoryIndexFile", "memoryFileWire", "cutUTF8",
+		"memoryFrontmatter", "unquoteYAML"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

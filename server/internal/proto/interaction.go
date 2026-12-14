@@ -61,6 +61,18 @@ const DismissedCleared = "cleared"
 // one ask_user card that is Resumable (a waiting one lives in the manager's memory and is not).
 func (ix Interaction) AskedWithoutWaiting() bool { return ix.ToolName == "ask_user" && ix.Resumable }
 
+// UnwaitedAcrossRestart reports whether no live turn is held by ix and restart recovery restores the pending card
+// without changing its decision. It includes AskedWithoutWaiting and persistent exact owner-action batch/item
+// proposals. NoExpiry is manager-owned and valid only on those proposals, and ApprovalBatchID excludes other
+// owner-only cards. Non-persistent proposals, ordinary and detachable approvals, and waiting questions stay false.
+// Callers that also protect an executing turn must check the session's working/blocked state separately.
+func (ix Interaction) UnwaitedAcrossRestart() bool {
+	if ix.AskedWithoutWaiting() {
+		return true
+	}
+	return ix.Kind == IxPermission && ix.OwnerProposal && ix.ApprovalBatchID != "" && ix.Resumable && ix.NoExpiry
+}
+
 // OneTapQuestion is the question ix asks when one tap may answer it without opening the app (a notification's
 // options, a to-do's row): a question card with exactly one question, options to choose from and no fields or context,
 // not raised in a Just me turn (whose push says nothing of what it asks), and whose asker did not say going ahead
@@ -208,6 +220,8 @@ type GatedCommandSummary struct {
 }
 
 type Interaction struct {
+	// CanAttachReceipt advertises a tool-result hook for this specific card.
+	CanAttachReceipt          bool            `json:"can_attach_receipt,omitempty"`
 	TerminalOnly              bool            `json:"terminal_only,omitempty"`
 	NodeQuestionID            CodexQuestionID `json:"node_question_id,omitempty"` // hub-assigned original id when two machines report the same native card
 	NativeQuestionIndices     []int           `json:"native_question_indices,omitempty"`
@@ -515,6 +529,8 @@ const ReasonDetachedApproved = "detached_approved"
 type ApprovalID string
 
 type Resolution struct {
+	// AttachReceipt confirms the manager left delivery to the advertised result hook.
+	AttachReceipt bool `json:"attach_receipt,omitempty"`
 	// ModeActor is manager-authenticated display provenance for a plan mode change; callers cannot set it.
 	ModeActor *ModeActor `json:"mode_actor,omitempty"`
 	// Cancel discards only this question, without supplying answers or interrupting the task.
@@ -527,10 +543,8 @@ type Resolution struct {
 	Feedback string            `json:"feedback,omitempty"`
 	Allow    *bool             `json:"allow,omitempty"`
 	// ReceiptMessage is the complete, localized, actor-attributed receipt for a card outcome. On a plan or
-	// permission denial the node hook feeds it to the child Agent as the tool-error text. On an allow, plan
-	// approval or question answer it records the same attribution that the manager sends to the session as a
-	// steering message, because a native successful response has no free-text model field. The manager renders it
-	// through assistant/cardreceipt; a node uses the denial form verbatim instead of composing its own prefix.
+	// permission denial the node hook feeds it to the child Agent as the tool-error text. Successful answers use the
+	// negotiated tool-result hook or a separate manager notice.
 	// Absent on resolutions from older managers; newer nodes fall back to their legacy composition.
 	ReceiptMessage string `json:"receipt_message,omitempty"`
 	Always         bool   `json:"always,omitempty"`

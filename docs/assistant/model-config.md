@@ -279,12 +279,11 @@ only the prompt and the answer travel.
   - **Claude Code (`claude -p`)**: `-p --output-format json --max-turns 1 --no-session-persistence --tools '' --strict-mcp-config`,
     `--system-prompt-file` for the system prompt, `--settings` with `{"disableAllHooks":true}`, and prompt on stdin.
     Any residual Claude project entry for the temp directory is removed on exit.
-  - **Codex (`codex exec`)**: `exec --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -s read-only --color never --json`
-    with `-c approval_policy="never"`, `-c mcp_servers={}`, `-c web_search="disabled"`, `-c agents.max_depth=0`,
-    `-c include_apply_patch_tool=false`, and `--disable` for `shell_tool`, `unified_exec`, `apps`, `plugins`, `hooks`,
-    `multi_agent_v2`, `multi_agent`, `sleep_tool`, `view_image`, `goals`, `code_mode_host`, `browser_use`, `computer_use`,
-    `image_generation`, and `memories`. System prompt goes via `-c model_instructions_file=...`, effort via
-    `-c model_reasoning_effort=...`, and the user prompt via stdin (`-`).
+  - **Codex (`codex exec`)**: `exec --ephemeral --ignore-rules --skip-git-repo-check -s read-only --color never --json`
+    runs with an isolated `CODEX_HOME`. The node preserves the launcher login and
+    provider, derives a tool-free catalog from `codex debug models --bundled`, and writes the catalog path, disabled
+    tools, approval policy, optional system instructions file and effort to the isolated `config.toml`. Native
+    `--disable` flags turn off execution, connectors, hooks and memory. The user prompt goes through stdin (`-`).
   - **Antigravity (`agy -p`)**: runs with a workspace-scoped custom agent (`.agents/agents/persona-model-run/agent.md`)
     declaring `tools: []`, `commandExecutionPolicy: off`, `mcpServers: []`, `skills: []`, `plugins: []`, `subagent: false`
     (with the system prompt as its Markdown body), paired with defense-in-depth `--settings` (`agentMode: ""`,
@@ -460,14 +459,17 @@ samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/mo
   Both also say each source's health (`health_note`) and remaining quota (`quota_left_percent`) where it is chosen,
   offer a Single source / Balanced pool mode switch when `switch-sources` advertises `balanced: true` (picking 2–3
   sources with at least two launchers or managed sources, showing the auto-created profile notice and balanced pool
-  candidates in the preview), fold out the preview's `conversations` with their role, model, pick `source` and
+  candidates in the preview), offer an off-by-default "Also replace balanced pools" sub-option (`tiers_mode: "all"`,
+  otherwise `keep_balanced`) under "Also switch the active profile's Agent presets" in single-source mode (enabled
+  only when Agent presets are checked, omitted in Balanced pool mode, and noted in the preview when preset changes
+  will replace balanced pools), fold out the preview's `conversations` with their role, model, pick `source` and
   `picked_at` ("Source · Time", falling back to time-only for older picks) and next turn ("New launcher next turn"
   for `launcher_change`, "Hands off next message" for `other_engine`; a pinned conversation stays under the pinned
   skips only), and offer `assistant.follow_defaults_across_agents` as a switch under the options. That switch is a
   setting of its own, saved at once with `PUT /api/v1/assistant` rather than sent with the switch, and drops the
   preview; when `GET /api/v1/assistant/segments` says conversation segments are off, a note says it cannot take
   effect yet ("Handing off to another kind of agent" below). A server without the setting shows no switch
-  (`web/e2e/switch-all-gaps.mjs`, `web/e2e/switch-all-balance.mjs`).
+  (`web/e2e/switch-all-gaps.mjs`, `web/e2e/switch-all-balance.mjs`, `web/e2e/switch-all-tiers-mode.mjs`).
 
 ### Direction pins
 

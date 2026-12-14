@@ -252,7 +252,7 @@ func TestMissingVerifierAndTimeoutAreUnverified(t *testing.T) {
 		err  error
 		want string
 	}{
-		"not configured": {errors.New("no delivery gate verifier is configured for this repository"), "verifier_not_configured"},
+		"not configured": {errors.New("no delivery gate verifier is configured for this repository"), repository.PRFollowupReasonHostNotConnected},
 		"timeout":        {errors.New("delivery gate verifier timed out"), "node_timeout"},
 		"offline":        {errors.New("machine_offline: node is not connected"), "node_offline"},
 	} {
@@ -279,6 +279,29 @@ func TestPRReadFailureIsUnverifiedAndNeverMerged(t *testing.T) {
 	pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
 	if pr.Status != assistantwire.DeliveryUnverified || pr.Reason != "pr_read_failed" || pr.PRState != "" {
 		t.Fatalf("PR = %+v", pr)
+	}
+}
+
+func TestCommitComparisonDistinguishesUnsupportedHostAndTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, prReason, commitReason string
+		err                          error
+	}{
+		{name: "unsupported", err: repository.ErrReviewUnsupported,
+			prReason: repository.PRFollowupReasonHostNotConnected, commitReason: repository.PRFollowupReasonHostNotConnected},
+		{name: "timeout", err: context.DeadlineExceeded, prReason: "pr_read_failed", commitReason: "commit_pr_read_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &nodeAnswer{commit: repositorywire.DeliveryCommitExistsResult{Exists: true, FullSHA: headSHA}}
+			closeout := strings.ReplaceAll(closeoutWith("yes", headSHA), prURL, "https://git.example.test/team/app/merge_requests/3")
+			report := runCheck(t, closeout, repository.ReviewStatus{}, tc.err, node)
+			pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
+			commit := checkOf(t, report, assistantwire.DeliveryCheckCommit)
+			if pr.Status != assistantwire.DeliveryUnverified || pr.Reason != tc.prReason ||
+				commit.Status != assistantwire.DeliveryUnverified || commit.Reason != tc.commitReason {
+				t.Fatalf("PR = %+v, commit = %+v", pr, commit)
+			}
+		})
 	}
 }
 
@@ -334,6 +357,22 @@ func TestMergeOnlyPRDoesNotTurnAnExistingHeadIntoMismatch(t *testing.T) {
 	}
 }
 
+func TestReplyCitationsAreNotDeliveryTargets(t *testing.T) {
+	current := []string{"Related work: https://github.com/o/r/pull/9 and https://github.com/o/r/pull/10"}
+	if deliveryverify.HasTargetSources("", nil, current, nil) {
+		t.Fatal("a citation alone triggered delivery verification")
+	}
+	var reads []string
+	host := func(_ context.Context, url string) (deliveryverify.PRHost, string) {
+		reads = append(reads, url)
+		return fakeHost{status: repository.ReviewStatus{State: repository.ReviewMerged}}, "GitHub"
+	}
+	deliveryverify.CheckSources(context.Background(), nil, host, prURL, nil, current, nil, nil, time.Now())
+	if len(reads) != 1 || reads[0] != prURL {
+		t.Fatalf("read %v, want only the bound delivery %s", reads, prURL)
+	}
+}
+
 func TestNonPRLinksDoNotBecomeTargetsAndCustomPRURLsKeepNumber(t *testing.T) {
 	prose := "Tracked in https://github.com/example/project/issues/42, see https://docs.example.com/guide/setup and https://ci.example.com/runs/123."
 	if deliveryverify.HasTarget("", nil, prose) {
@@ -381,7 +420,7 @@ func TestNonPRLinksDoNotBecomeTargetsAndCustomPRURLsKeepNumber(t *testing.T) {
 				return fakeHost{status: repository.ReviewStatus{State: repository.ReviewMerged, HeadSHA: headSHA}}, "CustomHost"
 			}
 			now, _ := time.Parse(time.RFC3339, checkedAt)
-			report := deliveryverify.Check(context.Background(), nil, host, "", nil, "opened "+tc.raw, agent(), now)
+			report := deliveryverify.Check(context.Background(), nil, host, tc.raw, nil, "", agent(), now)
 			pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
 			if gotURL != tc.wantURL || pr.URL != tc.wantURL || pr.Repository != tc.wantRepo || pr.Status != assistantwire.DeliveryVerified {
 				t.Fatalf("gotURL=%q pr=%+v, want url=%q repo=%q", gotURL, pr, tc.wantURL, tc.wantRepo)

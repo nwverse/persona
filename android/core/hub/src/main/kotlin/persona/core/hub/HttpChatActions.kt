@@ -8,6 +8,7 @@ import persona.core.domain.sort.ownQueued
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl
@@ -25,11 +26,13 @@ class HttpChatActions internal constructor(
     private val crossMachineHierarchy: () -> Boolean = { false },
     /** Normal lane with custom headers (e.g. `X-Persona-Op-Id` on idempotent edit sends); falls back to [request]. */
     private val requestWithHeaders: (suspend (String, String, RequestBody?, Map<String, String>) -> Response)? = null,
+    private val sessionsLookup: () -> Boolean = { true },
+    private val agentSessionArchives: () -> Boolean = { false },
 ) : ChatActions {
     internal constructor(
         slowRequest: (suspend (String, String, RequestBody?) -> Response)? = null,
         request: suspend (String, String, RequestBody?) -> Response,
-    ) : this(slowRequest, request, null, { false }, null)
+    ) : this(slowRequest, request, null, { false }, null, { true }, { false })
 
     constructor(connection: OkHttpHubConnection) : this(
         slowRequest = { path, method, body -> connection.request(path, method, body, readTimeoutSeconds = REWIND_READ_TIMEOUT_SECONDS) },
@@ -41,6 +44,8 @@ class HttpChatActions internal constructor(
         requestWithHeaders = { path, method, body, headers ->
             connection.request(path, method, body, headers = headers)
         },
+        sessionsLookup = { "sessions_lookup" in connection.serverFeatures.value },
+        agentSessionArchives = { AgentArchives.FEATURE in connection.serverFeatures.value },
     )
 
     private val slow get() = slowRequest ?: request
@@ -314,21 +319,137 @@ class HttpChatActions internal constructor(
         return CodexContinuationReceipt.receiptOutcome(receipt, session.machineId)
     }
 
+    override suspend fun questionReads(session: SessionKey): QuestionReadsResult<QuestionReadsSnapshot> {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
+        val path = api("sessions", session.machineId, session.sessionId, "question-reads")
+        return try {
+            request(path, "GET", null).use { response ->
+                if (response.code == 404 || response.code == 405) return QuestionReadsResult.Unsupported
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                val body = response.body?.string().orEmpty()
+                val obj = try {
+                    JsonCodec.parseToJsonElement(body) as? JsonObject
+                } catch (error: SerializationException) {
+                    throw HubFailure(HubError.Protocol, "invalid question-reads payload", cause = error, retryable = true)
+                } ?: throw HubFailure(HubError.Protocol, "invalid question-reads payload", retryable = true)
+                val since = (obj["since"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.takeIf(String::isNotBlank)
+                val rawIds = obj["ids"]
+                val ids = when (rawIds) {
+                    null, is JsonNull -> emptyList()
+                    is JsonArray -> rawIds.mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull }
+                    else -> throw HubFailure(HubError.Protocol, "invalid question-reads ids", retryable = true)
+                }
+                QuestionReadsResult.Ok(QuestionReadsSnapshot(since = since, ids = ids))
+            }
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405) QuestionReadsResult.Unsupported
+            else throw failure
+        }
+    }
+
+    override suspend fun markQuestionsRead(session: SessionKey, ids: List<String>): QuestionReadsResult<Unit> {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
+        if (ids.isEmpty()) return QuestionReadsResult.Ok(Unit)
+        require(ids.size <= QUESTION_READS_MAX_BATCH) { "question-reads batch exceeds $QUESTION_READS_MAX_BATCH" }
+        ids.forEach { id ->
+            require(id.isNotEmpty() && id.toByteArray(Charsets.UTF_8).size <= QUESTION_READS_MAX_ID_BYTES) {
+                "invalid question-read id"
+            }
+        }
+        val path = api("sessions", session.machineId, session.sessionId, "question-reads")
+        val body = buildJsonObject {
+            put("ids", JsonArray(ids.map(::JsonPrimitive)))
+        }.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        return try {
+            request(path, "POST", body).use { response ->
+                if (response.code == 404 || response.code == 405) return QuestionReadsResult.Unsupported
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                val raw = response.body?.string().orEmpty()
+                val obj = try {
+                    JsonCodec.parseToJsonElement(raw) as? JsonObject
+                } catch (error: SerializationException) {
+                    throw HubFailure(HubError.Protocol, "invalid question-reads acknowledgement", cause = error, retryable = true)
+                }
+                if (obj?.get("ok")?.let { it as? JsonPrimitive }?.booleanOrNull != true) {
+                    throw HubFailure(HubError.Protocol, "question-reads missing acknowledgement", retryable = true)
+                }
+                QuestionReadsResult.Ok(Unit)
+            }
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405) QuestionReadsResult.Unsupported
+            else throw failure
+        }
+    }
+
     override suspend fun info(session: Session): SessionInfo =
         request(api("sessions", session.machineId, session.sessionId, "info"), "GET", null).use {
             if (!it.isSuccessful) throw HubFailure.from(it)
             JsonCodec.decodeFromString<SessionInfo>(it.body!!.string())
         }
 
-    override suspend fun completeRow(session: Session): Session? {
-        val url = HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/sessions")
-            .addQueryParameter("summary", "0").addQueryParameter("limit", "1")
-            .addQueryParameter("machine_id", session.machineId).addQueryParameter("session_id", session.sessionId).build()
-        return request(url.encodedPath + "?" + url.encodedQuery, "GET", null).use {
-            if (!it.isSuccessful) throw HubFailure.from(it)
-            JsonCodec.decodeFromString<SessionsResponse>(it.body!!.string()).sessions
-                .firstOrNull { row -> row.sessionId == session.sessionId }?.copy(machineId = session.machineId)
+    override suspend fun completeRow(session: Session): Session? = completeRow(session, includeArchived = false)
+
+    override suspend fun completeRow(session: Session, includeArchived: Boolean): Session? {
+        if (sessionsLookup()) {
+            val url = HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/sessions")
+                .addQueryParameter("summary", "0").addQueryParameter("limit", "1")
+                .addQueryParameter("machine_id", session.machineId).addQueryParameter("session_id", session.sessionId)
+                .apply {
+                    if (includeArchived && agentSessionArchives()) addQueryParameter("include_archived", "1")
+                }.build()
+            val row = try {
+                request(url.encodedPath + "?" + url.encodedQuery, "GET", null).use {
+                    if (!it.isSuccessful) throw HubFailure.from(it)
+                    JsonCodec.decodeFromString<SessionsResponse>(it.body!!.string()).sessions
+                        .firstOrNull { candidate ->
+                            candidate.sessionId == session.sessionId &&
+                                (candidate.machineId.isEmpty() || candidate.machineId == session.machineId)
+                        }?.copy(machineId = session.machineId)
+                }
+            } catch (failure: HubFailure) {
+                if (!includeArchived || !isLookupUnsupported(failure)) throw failure
+                null
+            }
+            if (row != null) return row
         }
+        if (!includeArchived) return null
+        return archivedSessionInfo(session)
+    }
+
+    private fun isLookupUnsupported(failure: HubFailure): Boolean =
+        failure.status in setOf(404, 405, 501) ||
+            failure.code in setOf("unsupported", "unsupported_feature", "not_supported")
+
+    private suspend fun archivedSessionInfo(session: Session): Session? = try {
+        request(api("sessions", session.machineId, session.sessionId, "info"), "GET", null).use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            decodeArchivedSessionInfo(response.body!!.string(), session)
+        }
+    } catch (failure: HubFailure) {
+        if (failure.status in setOf(404, 405, 501)) null else throw failure
+    }
+
+    private fun decodeArchivedSessionInfo(body: String, session: Session): Session? = try {
+        val obj = JsonCodec.parseToJsonElement(body) as? JsonObject ?: return null
+        if (obj["archived"]?.jsonPrimitive?.booleanOrNull != true) return null
+        val normalized = if (obj["session_id"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+            JsonObject(obj + ("session_id" to JsonPrimitive(session.sessionId)))
+        } else {
+            obj
+        }
+        val row = JsonCodec.decodeFromJsonElement<Session>(normalized)
+        if (row.isArchivedAgent &&
+            (row.sessionId.isEmpty() || row.sessionId == session.sessionId) &&
+            (row.machineId.isEmpty() || row.machineId == session.machineId)
+        ) {
+            row.copy(machineId = session.machineId, sessionId = session.sessionId)
+        } else {
+            null
+        }
+    } catch (_: SerializationException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
     }
 
     override suspend fun childRows(session: Session): List<Session> = childPage(session).sessions

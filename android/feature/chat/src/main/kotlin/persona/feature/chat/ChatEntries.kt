@@ -83,6 +83,12 @@ data class ChatAppBindings(
     val execution: ExecutionConfig? = null,
     val review: ReviewApi? = null,
     val uiPlacements: persona.core.contracts.UIPlacementEditor? = null,
+    /** Reply translation transport scoped to this hub group's connection; null when unavailable. */
+    val translation: TranslationTransport? = null,
+    /** Phone-local translation preferences (reply display mode); null when unavailable. */
+    val translationSettings: TranslationSettings? = null,
+    /** Skill catalog queries scoped to this hub group's connection; null when unavailable. */
+    val skillCatalog: SkillCatalogApi? = null,
 )
 
 interface ChatWiringSource {
@@ -157,8 +163,8 @@ class ChatDraftEditor(
                 val previous = saved ?: repository.read(key)
                 // Text-only stores keep uploaded attachments as message tags; structured stores keep them as fields.
                 val attachments = if (repository.structured) draft.storedAttachments() else emptyList()
-                val text = if (repository.structured) draft.text
-                    else ChatComposerState(draft).let { if (it.ready) it.message() else draft.text }
+                val text = if (repository.structured) persona.core.domain.skillDraft(draft.skills, draft.text)
+                    else ChatComposerState(draft).let { if (it.ready) it.message() else persona.core.domain.skillDraft(draft.skills, draft.text) }
                 val version = draft.sessionVersion.takeIf { repository.structured && (text.isNotEmpty() || attachments.isNotEmpty()) }
                 val picked = repository.structured && draft.hasPickedSavedPrompt
                 if (text != previous.text || attachments != previous.attachments || version != previous.sessionVersion ||
@@ -203,6 +209,8 @@ fun ChatDestination(
     /** A Health conversation identified by its host even while its live session row is still loading. */
     healthChat: Boolean = false,
     onLatestItemChanged: ((Item?) -> Unit)? = null,
+    archives: persona.core.contracts.api.AgentArchives? = null,
+    onArchivedRestored: ((SessionKey) -> Unit)? = null,
 ) {
     val context = LocalContext.current.applicationContext
     val services = remember(context) { EntryPointAccessors.fromApplication(context, ChatServices::class.java) }
@@ -216,7 +224,7 @@ fun ChatDestination(
     val routingState = wiring?.connection?.state?.collectAsStateWithLifecycle()?.value
     val features = wiring?.connection?.lastHello?.features.orEmpty()
     val home = rememberChildSessionHome(requested, metadata, wiring?.actions, features,
-        routingState == ConnectionState.Online, side = route.side)
+        routingState == ConnectionState.Online, side = route.side, archives = archives)
     // A link to a side session (#7944) opens its parent, then the side's own chat over it, once.
     val landedSide = remember(home, metadata, features) { home.shownSide(metadata, features)?.takeUnless { historyReadOnly } }
     var sideShown by androidx.compose.runtime.saveable.rememberSaveable(route.machineId, route.sessionId) { mutableStateOf(false) }
@@ -285,6 +293,8 @@ fun ChatDestination(
     // The next card another chat waits on you with, after answering here (Persona's conversation in the Assistant tab).
     val elsewhere = LocalWaitingElsewhere.current.takeUnless { historyReadOnly }
     val activeReview = resolveChatReviewApi(wiring?.review, LocalReviewApi.current, historyReadOnly)
+    val translationSettings = wiring?.translationSettings
+    val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
     androidx.compose.runtime.CompositionLocalProvider(
         LocalUsageRead provides wiring?.usage,
         LocalReviewApi provides activeReview,
@@ -337,6 +347,8 @@ fun ChatDestination(
                     handoffTasks = wiring?.tasks,
                     handoffManager = managerId.orEmpty(),
                     assistantManagement = assistantManagement,
+                    archives = archives,
+                    onArchivedRestored = onArchivedRestored,
                     collaborationRolesEnabled = collaborationRoles,
                     execution = executionConfig,
                     mainConversation = assistantSnapshot.mainSession?.sessionId,
@@ -344,7 +356,13 @@ fun ChatDestination(
                     agentShares = sharing,
                     inboxTrays = services.inboxTrays(), inboxScope = wiring?.scope?.path,
                     waiting = elsewhere?.waiting.orEmpty(), onOpenRequest = elsewhere?.open,
-                    review = wiring?.review.takeUnless { historyReadOnly }),
+                    review = wiring?.review.takeUnless { historyReadOnly },
+                    translation = wiring?.translation,
+                    skillCatalog = wiring?.skillCatalog.takeUnless { historyReadOnly },
+                    replyTranslationMode = translationPrefs?.replyMode ?: ReplyTranslationMode.Bilingual,
+                    onReplyTranslationModeChange = translationSettings?.let { settings ->
+                        { mode -> settings.update { it.copy(replyMode = mode) } }
+                    }),
                 renderStyle = style,
                 embedded = embedded, showTopBar = showTopBar,
                 historyReadOnly = historyReadOnly, historyFooter = historyFooter, historySession = historySession,
@@ -358,14 +376,26 @@ fun ChatDestination(
                 BackHandler { close() }
                 val targetMachine = openedFileMachine ?: session.machineId
                 val targetCwd = if (openedFileMachine != null && openedFileMachine != session.machineId) "" else cwd.ifBlank { "~" }
+                val targetMachineObj = machines.firstOrNull { it.id == targetMachine }
                 CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
-                    SessionFilesScreen(route.copy(machineId = targetMachine, sessionId = session.sessionId), targetCwd, requireNotNull(wiring?.files), ::close, { path ->
-                        composer?.let { state ->
-                            state.value = insertFilePath(state.value, path, insertionFocused)
-                            state.focusRequest++
-                        }
-                        close()
-                    }, initialPath = openedPath, initialLine = openedLine, connection = wiring?.connection?.state)
+                    SessionFilesScreen(
+                        session = route.copy(machineId = targetMachine, sessionId = session.sessionId),
+                        cwd = targetCwd,
+                        api = requireNotNull(wiring?.files),
+                        onBackToChat = ::close,
+                        onInsertPath = { path ->
+                            composer?.let { state ->
+                                state.value = insertFilePath(state.value, path, insertionFocused)
+                                state.focusRequest++
+                            }
+                            close()
+                        },
+                        initialPath = openedPath,
+                        initialLine = openedLine,
+                        connection = wiring?.connection?.state,
+                        home = targetMachineObj?.home,
+                        machineOs = targetMachineObj?.os,
+                    )
                 }
             }
         }

@@ -480,4 +480,198 @@ describe("Switch all models on the Everyday models card (#30020)", () => {
     // Legacy pick without source falls back to "Model set <time>" without error.
     expect(q("switch-all-conversation-s-legacy")?.textContent).toContain("Model set ");
   });
+
+  // Audit A4: "Also replace balanced pools" (tiers_mode) sits under Agent presets, off by default, enabled only when
+  // Agent presets are checked in single-source mode, hidden in balanced-pool mode, and surfaced in the preview.
+  it("controls tiers_mode under Agent presets, hides it in balanced mode, and surfaces replacing balanced pools in preview", async () => {
+    const calls: { url: string; body?: unknown; method?: string; headers?: Headers }[] = [];
+    const presetChange = {
+      kind: "preset",
+      id: "economy",
+      name: "economy",
+      before: { provider: "launcher.codex", provider_name: "Codex", model: "codex-model", effort: "low" },
+      after: { provider: "launcher.claude", provider_name: "Claude Code", model: "claude-default", effort: "low" },
+    };
+    const baseResult = structuredClone(switchAll.ModelSwitchAllResult[0]) as {
+      changes: Record<string, unknown>[];
+      skipped: Record<string, unknown>[];
+    };
+    await render(catalog(true), calls, {
+      switchAll: (sent) => {
+        const req = sent as { dry_run: boolean; tiers_mode?: string };
+        const result = structuredClone(baseResult);
+        if (req.tiers_mode === "all") {
+          result.changes = [result.changes[0], presetChange];
+          result.skipped = result.skipped.filter((s) => s.code !== "balanced_kept");
+        } else {
+          result.changes = [result.changes[0]];
+        }
+        return json({ ...result, dry_run: req.dry_run, applied: !req.dry_run, undo_receipt: req.dry_run ? undefined : "receipt-tiers" });
+      },
+    });
+    await click("switch-all-open");
+    const sub = () => q<HTMLInputElement>("switch-all-replaceBalancedTiers");
+    // Off and disabled until Agent presets are checked.
+    expect(sub()?.checked).toBe(false);
+    expect(sub()?.disabled).toBe(true);
+
+    // Without include_tiers, tiers_mode is omitted.
+    await pick("switch-all-source", "launcher.claude");
+    await click("switch-all-preview");
+    expect((calls.filter((c) => c.url.includes("/switch-all")).at(-1)?.body as Record<string, unknown>).tiers_mode).toBeUndefined();
+
+    // Checking include_tiers enables the sub-option, still off by default -> tiers_mode: "keep_balanced".
+    await click("switch-all-includeTiers");
+    expect(sub()?.disabled).toBe(false);
+    expect(sub()?.checked).toBe(false);
+    await click("switch-all-preview");
+    const keepCall = calls.filter((c) => c.url.includes("/switch-all")).at(-1)!;
+    expect(keepCall.headers?.get(MANAGER_HEADER)).toBe("assistant");
+    expect(keepCall.body).toMatchObject({ include_tiers: true, tiers_mode: "keep_balanced", dry_run: true });
+    expect(q("switch-all-replace-balanced-notice")).toBeNull();
+
+    // Turning on "Also replace balanced pools" sends tiers_mode: "all" and shows the preview notice.
+    await click("switch-all-replaceBalancedTiers");
+    expect(sub()?.checked).toBe(true);
+    await click("switch-all-preview");
+    const allCall = calls.filter((c) => c.url.includes("/switch-all")).at(-1)!;
+    expect(allCall.headers?.get(MANAGER_HEADER)).toBe("assistant");
+    expect(allCall.body).toMatchObject({ include_tiers: true, tiers_mode: "all", dry_run: true });
+    expect(q("switch-all-replace-balanced-notice")?.textContent).toContain("Replacing balanced pools");
+    expect(q("switch-all-preview-list")?.textContent).toContain("economy");
+
+    // Switching to Balanced pool mode hides the sub-option and omits tiers_mode on preview.
+    await click("switch-all-mode-balanced");
+    expect(sub()).toBeNull();
+    await click("switch-all-balanced-source-launcher.claude");
+    await click("switch-all-balanced-source-launcher.channel");
+    await click("switch-all-preview");
+    const balCall = calls.filter((c) => c.url.includes("/switch-all")).at(-1)!;
+    expect(balCall.headers?.get(MANAGER_HEADER)).toBe("assistant");
+    expect((balCall.body as Record<string, unknown>).tiers_mode).toBeUndefined();
+    expect(q("switch-all-replace-balanced-notice")).toBeNull();
+
+    // Switching back to Single source restores the sub-option; unchecking Agent presets clears and disables it.
+    await click("switch-all-mode-single");
+    expect(sub()?.checked).toBe(true);
+    await click("switch-all-includeTiers");
+    expect(sub()?.checked).toBe(false);
+    expect(sub()?.disabled).toBe(true);
+  });
+
+  it("shows each direction lead's title and falls back to the short session id when unnamed", async () => {
+    const namedId = "agy-11112222-3333-4444-5555-666677778888";
+    const unnamedId = "agy-a1b2c3d4-0000-4000-8000-000000000001";
+    const listed = {
+      pins: [{ direction_id: unnamedId, provider: "launcher.claude", model: "claude-default" }],
+      leads: [
+        { direction_id: namedId, title: "Platform supervisor", pinned: false },
+        { direction_id: unnamedId, title: "   ", pinned: true },
+      ],
+    };
+    await render(catalog(true), [], {
+      other: (url, method) => {
+        if (url.endsWith("/model-config/direction-pins")) return json(listed);
+        if (url.includes("/model-config/direction-pins/") && method === "DELETE") {
+          listed.pins = [];
+          return json({ removed: true });
+        }
+        return undefined;
+      },
+    });
+    await click("switch-all-open");
+    expect(q(`direction-pin-title-${namedId}`)?.textContent).toBe("Platform supervisor");
+    expect(q(`direction-pin-title-${unnamedId}`)?.textContent).toBe("agy-a1b2");
+    await click(`direction-unpin-${unnamedId}`);
+    expect(toasts).toContain("“agy-a1b2” now follows the global defaults");
+  });
+
+  it("omits (0) from the Apply button before preview and whenever changes is empty", async () => {
+    let mode: "with-changes" | "conversations-only" | "profile-only" | "empty" = "with-changes";
+    const base = structuredClone(switchAll.ModelSwitchAllResult[0]) as {
+      changes: Record<string, unknown>[];
+      conversations: Record<string, unknown>[];
+      skipped: Record<string, unknown>[];
+    };
+    await render(catalog(true), [], {
+      switchAll: () => {
+        if (mode === "with-changes") {
+          return json({ ...base, changes: [base.changes[0]], conversations: [], will_create_profile: false, dry_run: true, applied: false, undo_receipt: undefined });
+        }
+        if (mode === "conversations-only") {
+          return json({ ...base, changes: [], conversations: [base.conversations[0]], will_create_profile: false, dry_run: true, applied: false, undo_receipt: undefined });
+        }
+        if (mode === "profile-only") {
+          return json({ ...base, changes: [], conversations: [], will_create_profile: true, active_profile_id: "balanced", active_profile_name: "Balanced", dry_run: true, applied: false, undo_receipt: undefined });
+        }
+        return json({ ...base, changes: [], conversations: [], will_create_profile: false, dry_run: true, applied: false, undo_receipt: undefined });
+      },
+    });
+    await click("switch-all-open");
+    // Before preview: disabled and no "(0)".
+    expect(q("switch-all-apply")).toHaveProperty("disabled", true);
+    expect(q("switch-all-apply")?.textContent).toBe("Apply");
+
+    // Preview with changes > 0 shows count.
+    await pick("switch-all-source", "launcher.claude");
+    await click("switch-all-preview");
+    expect(q("switch-all-apply")).toHaveProperty("disabled", false);
+    expect(q("switch-all-apply")?.textContent).toBe("Apply (1)");
+
+    // Changing an option clears preview and reverts to plain "Apply".
+    await click("switch-all-followDefaults");
+    expect(q("switch-all-apply")).toHaveProperty("disabled", true);
+    expect(q("switch-all-apply")?.textContent).toBe("Apply");
+
+    // Preview with changes == 0 but conversations > 0 is enabled without "(0)".
+    mode = "conversations-only";
+    await click("switch-all-preview");
+    expect(q("switch-all-apply")).toHaveProperty("disabled", false);
+    expect(q("switch-all-apply")?.textContent).toBe("Apply");
+
+    // Preview with changes == 0 and will_create_profile is enabled without "(0)".
+    mode = "profile-only";
+    await click("switch-all-preview");
+    expect(q("switch-all-apply")).toHaveProperty("disabled", false);
+    expect(q("switch-all-apply")?.textContent).toBe("Apply");
+
+    // Preview with nothing to apply stays disabled without "(0)".
+    mode = "empty";
+    await click("switch-all-preview");
+    expect(q("switch-all-apply")).toHaveProperty("disabled", true);
+    expect(q("switch-all-apply")?.textContent).toBe("Apply");
+  });
+
+  it("labels routine reset changes as following defaults so identical bindings do not read A -> A", async () => {
+    const base = structuredClone(switchAll.ModelSwitchAllResult[0]) as Record<string, unknown>;
+    base.changes = [
+      {
+        kind: "routine",
+        id: "task.daily-digest",
+        name: "Daily digest",
+        before: { provider: "launcher.claude", provider_name: "Claude Code" },
+        after: { provider: "launcher.claude", provider_name: "Claude Code" },
+      },
+      {
+        kind: "routine",
+        id: "task.weekly-sync",
+        name: "Weekly sync",
+        before: { provider: "launcher.claude", provider_name: "Claude Code", model: "claude-old" },
+        after: { provider: "launcher.codex", provider_name: "Codex" },
+      },
+    ];
+    await render(catalog(true), [], {
+      switchAll: () => json({ ...base, dry_run: true, applied: false, undo_receipt: undefined }),
+    });
+    await click("switch-all-open");
+    await pick("switch-all-source", "launcher.claude");
+    await click("switch-all-clearRoutines");
+    await click("switch-all-preview");
+    expect(q("switch-all-change-task.daily-digest")?.textContent).toContain(
+      "Claude Code · Source's default model → Follows defaults · Claude Code · Source's default model",
+    );
+    expect(q("switch-all-change-task.weekly-sync")?.textContent).toContain(
+      "Claude Code · claude-old → Follows defaults · Codex · Source's default model",
+    );
+  });
 });

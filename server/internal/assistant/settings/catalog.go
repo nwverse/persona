@@ -468,7 +468,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Main supervises its own tasks; explicit agent_transfer assignments persist across manager restarts",
 			Value: "the whole list of leader conversation ids (conversations_list), [] for none",
 		},
-		"assistant.briefing_waits": {
+		BriefingWaitsKey: {
 			Title: "Briefing wait rows",
 			About: "thresholds for the deterministic per-direction wait rows in morning/evening facts. Defaults come from the existing " +
 				"supervision floors: stalled_minutes=20 (superviseStallMin), silent_minutes=120 (superviseSilentMin), " +
@@ -476,7 +476,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"rows per direction, and every owner-wait row is kept. These values do not change supervision notifications",
 			Value: "the whole object {stalled_minutes, silent_minutes, orphan_minutes, card_minutes, max_rows}; minutes 1–10080, max_rows 1–100; null restores the defaults",
 		},
-		"assistant.weekly_review": {
+		WeeklyReviewKey: {
 			Title: "Weekly review",
 			About: "whether Persona prepares a review of the owner's last seven days on its own each week, on which weekday and at " +
 				"what local time, and which sources it may read; a review asked for by hand is prepared either way",
@@ -578,6 +578,31 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"and every new Agent of that project gets the most repeated ones before its first prompt. A smooth task makes no " +
 				"model call. The user sees, edits and deletes the lessons on the project's page in Knowledge; a deleted one is not " +
 				"learned again. Applies from the next acceptance and the next new Agent",
+			Value: "true or false",
+		},
+		"assistant.accept_goal_landing_check": {
+			Title: "Check accepted work against its landing goal",
+			About: "off (the default): task_review accepted closes a task on its criteria and the delivery gate as before. " +
+				"on: when the brief goal or completion mode asks for a merge, pull request, release or deployment and the delivery " +
+				"has no PR, merge or deploy evidence (only a local branch/commit or report), bare accepted is refused with the remedy " +
+				"(linked landing follow-up, rework, or needs_user). Deterministic keyword and delivery-state rules only; no model call. " +
+				"Applies from the next task review",
+			Value: "true or false",
+		},
+		"assistant.accept_unlanded_followup_required": {
+			Title: "Require a follow-up for unlanded deliveries",
+			About: "off (the default): a task whose delivery is only a local commit, draft, proposal or report can be accepted without " +
+				"another to-do. on: such a delivery must carry an open linked follow_up_todo_id with deferred_scope before accepted " +
+				"closes the task, unless landing evidence (PR, merge or deploy) exists. Pure research/report goals are exempt. " +
+				"Applies from the next task review",
+			Value: "true or false",
+		},
+		"assistant.handoff_requires_structure": {
+			Title: "Require structured cross-conversation handoffs",
+			About: "off (the default): a chat sentence saying another conversation handles the remaining PR/CI/release work is enough " +
+				"for acceptance as before. on: when the review or final report delegates closeout to the main or another conversation, " +
+				"accepted is refused unless the handoff is structural: a linked follow-up, a successful agent_transfer or todo_update " +
+				"transfer_supervision, or an agent_send handoff. Applies from the next task review",
 			Value: "true or false",
 		},
 		"assistant.memory_dreaming": {
@@ -861,7 +886,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"model_profiles.bindings": {
 			Title: "Model profile purpose and launcher bindings",
 			About: "one model profile's purpose bindings and managed-launcher model fields; set atomically patches the named profile at the revision read for its approval card, without applying current settings or changing tiers",
-			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id: {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null}}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; omitted launcher fields stay unchanged, null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
+			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id (assistant, agent.new, kb, inbox.triage, agent.delegate, translate): {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null}}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; omitted launcher fields stay unchanged, null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
 		},
 		"model_profiles.tiers": {
 			Title: "Collaboration roles",
@@ -1060,7 +1085,7 @@ var CardTitleKeys = map[string]string{
 	DoneNeedsDeliveryKey:                            "title_done_needs_delivery",
 	"assistant.review_sample_percent":               "title_review_sample_percent",
 	"assistant.leaders":                             "title_leaders",
-	"assistant.briefing_waits":                      "title_briefing_waits",
+	BriefingWaitsKey:                                "title_briefing_waits",
 	"assistant.background_supervisor_keeps_context": "title_background_supervisor_keeps_context",
 	"assistant.main_handoff_skips_background":       "title_main_handoff_skips_background",
 	"assistant.chat_reply_relay":                    "title_chat_reply_relay",
@@ -1072,6 +1097,9 @@ var CardTitleKeys = map[string]string{
 	"assistant.wait_until":                          "title_wait_until",
 	"assistant.space_local_review_enabled":          "title_space_local_review",
 	"assistant.task_lessons":                        "title_task_lessons",
+	"assistant.accept_goal_landing_check":           "title_accept_goal_landing_check",
+	"assistant.accept_unlanded_followup_required":   "title_accept_unlanded_followup_required",
+	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
