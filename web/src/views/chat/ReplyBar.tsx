@@ -210,8 +210,9 @@ export function rewindActions(
   const canCode = rewind.code !== false && !rewind.assistant;
   const checkpoint = canCode ? rewind.checkpoint : undefined;
   const codeChoice = checkpoint
-    ? {
-        key: "rewind-checkpoint",
+    ? // ui-placement-ok: restores files and conversation from the checkpoint submenu
+      {
+        key: "rewind-code",
         label: t("rewind.code_checkpoint_and_conversation"),
         detail: checkpoint.changed
           ? t("rewind.checkpoint_detail", { turn: checkpoint.turn, files: checkpoint.changed })
@@ -224,7 +225,8 @@ export function rewindActions(
           return rewind.run(messageId, text, "code_and_conversation");
         },
       }
-    : { key: "rewind-code", label: t("rewind.code_and_conversation"), danger: true, confirm: t("rewind.confirm_code"), inline: true, onSelect: go("code_and_conversation") };
+    : // ui-placement-ok: restores files and conversation from the rewind submenu
+      { key: "rewind-code", label: t("rewind.code_and_conversation"), danger: true, confirm: t("rewind.confirm_code"), inline: true, onSelect: go("code_and_conversation") };
   return [
     // ui-placement-ok: rewind submenu for the current message
     {
@@ -243,10 +245,6 @@ export function rewindActions(
           inline: true,
           onSelect: go("conversation"),
         },
-        ...(canCode ? [
-          // ui-placement-ok: restores files and conversation from the rewind submenu
-          { key: "rewind-code", label: t("rewind.code_and_conversation"), danger: true, confirm: t("rewind.confirm_code"), inline: true, onSelect: go("code_and_conversation") },
-        ] : []),
         ...(canCode ? [codeChoice] : []),
       ],
     },
