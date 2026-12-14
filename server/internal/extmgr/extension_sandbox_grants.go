@@ -6,6 +6,13 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 )
 
+// extensionSandboxGrant is one extension's entry in `extension_sandbox_grants`: the folders or files its macOS
+// sandbox may read and the helper programs it may run, as absolute paths (sandbox.ResolveGrant checks them).
+type extensionSandboxGrant struct {
+	Read []string `json:"read,omitempty"`
+	Exec []string `json:"exec,omitempty"`
+}
+
 // sandboxGrants is what the owner granted one extension's macOS sandbox in the machine config
 // (`extension_sandbox_grants`, #31778), checked against this home directory: none when nothing is granted, or the
 // refusal that keeps the extension from starting. The storage key, naming one installed copy, is looked up before the
@@ -20,7 +27,7 @@ func (ps *extensions) sandboxGrants(id, storageKey string) ([]sandbox.GrantedPat
 // sandboxHome is the home directory grants are checked against (tests replace it).
 var sandboxHome = os.UserHomeDir
 
-func resolveSandboxGrants(all map[string]sandbox.Grant, id, storageKey string, home func() (string, error)) ([]sandbox.GrantedPath, error) {
+func resolveSandboxGrants(all map[string]extensionSandboxGrant, id, storageKey string, home func() (string, error)) ([]sandbox.GrantedPath, error) {
 	g, ok := all[storageKey]
 	if !ok || storageKey == "" {
 		g, ok = all[id]
@@ -32,5 +39,5 @@ func resolveSandboxGrants(all map[string]sandbox.Grant, id, storageKey string, h
 	if err != nil {
 		dir = ""
 	}
-	return sandbox.ResolveGrant(dir, g)
+	return sandbox.ResolveGrant(dir, g.Read, g.Exec)
 }

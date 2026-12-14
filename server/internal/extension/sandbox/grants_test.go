@@ -37,17 +37,17 @@ func grantHome(t *testing.T) (home, project, helper string) {
 
 func TestResolveGrantAcceptsExactPaths(t *testing.T) {
 	home, project, helper := grantHome(t)
-	got, err := ResolveGrant(home, Grant{Read: []string{project, project}, Exec: []string{helper}})
+	got, err := ResolveGrant(home, []string{project, project}, []string{helper})
 	if err != nil {
 		t.Fatal(err)
 	}
 	realProject, _ := filepath.EvalSymlinks(project)
 	realHelper, _ := filepath.EvalSymlinks(helper)
-	if len(got) != 2 || got[0] != (GrantedPath{Path: project, Real: realProject}) ||
-		got[1] != (GrantedPath{Path: helper, Real: realHelper, Exec: true}) {
+	if len(got) != 2 || got[0] != (GrantedPath{path: project, real: realProject}) ||
+		got[1] != (GrantedPath{path: helper, real: realHelper, exec: true}) {
 		t.Fatalf("%+v", got)
 	}
-	if got, err := ResolveGrant(home, Grant{}); err != nil || got != nil {
+	if got, err := ResolveGrant(home, nil, nil); err != nil || got != nil {
 		t.Fatalf("an empty grant must change nothing: %v %v", got, err)
 	}
 }
@@ -84,46 +84,46 @@ func TestResolveGrantRefuses(t *testing.T) {
 	}
 	cases := []struct {
 		name string
-		g    Grant
+		g    grant
 		want string
 	}{
-		{"empty", Grant{Read: []string{""}}, "is empty"},
-		{"relative", Grant{Read: []string{"Projects/site"}}, "not an absolute path"},
-		{"tilde", Grant{Read: []string{"~/Projects"}}, "not an absolute path"},
-		{"traversal", Grant{Read: []string{project + "/../../.ssh"}}, "not clean"},
-		{"trailing slash", Grant{Read: []string{project + "/"}}, "not clean"},
-		{"double slash", Grant{Read: []string{home + "//Projects"}}, "not clean"},
-		{"glob", Grant{Read: []string{home + "/*"}}, "glob characters"},
-		{"brace glob", Grant{Read: []string{home + "/{a,b}"}}, "glob characters"},
-		{"control", Grant{Read: []string{project + "\n(allow default)"}}, "control characters"},
-		{"root", Grant{Read: []string{"/"}}, "root folder"},
-		{"home", Grant{Read: []string{home}}, "home directory or a folder above it"},
-		{"above home", Grant{Read: []string{filepath.Dir(home)}}, "home directory or a folder above it"},
-		{"ssh", Grant{Read: []string{filepath.Join(home, ".ssh")}}, "credential or Persona state folder"},
-		{"ssh by case", Grant{Read: []string{filepath.Join(home, ".SSH")}}, "credential or Persona state folder"},
-		{"persona state", Grant{Read: []string{filepath.Join(home, ".persona")}}, "credential or Persona state folder"},
-		{"library holds keychains", Grant{Read: []string{filepath.Join(home, "Library")}}, "credential or Persona state folder"},
-		{"credential file", Grant{Read: []string{filepath.Join(home, ".netrc")}}, "credential file"},
-		{"folder holding a credential file", Grant{Read: []string{filepath.Join(home, ".claude")}}, "credential file"},
-		{"missing", Grant{Read: []string{filepath.Join(home, "nope")}}, "does not exist"},
-		{"link to home", Grant{Read: []string{filepath.Join(home, "Projects", "all")}}, "leads to"},
-		{"link to ssh", Grant{Read: []string{filepath.Join(home, "Projects", "keys")}}, "leads to"},
-		{"exec a folder", Grant{Exec: []string{project}}, "not an executable regular file"},
-		{"exec not executable", Grant{Exec: []string{plain}}, "not an executable regular file"},
-		{"exec world-writable", Grant{Exec: []string{loose}}, "writable by group or others"},
-		{"exec in a shared folder", Grant{Exec: []string{inShared}}, "folder writable by group or others"},
-		{"one bad path refuses all", Grant{Read: []string{project}, Exec: []string{helper, home}}, "home directory"},
-		{"too many", Grant{Read: make([]string, maxGrantRead+1)}, "at most"},
+		{"empty", grant{Read: []string{""}}, "is empty"},
+		{"relative", grant{Read: []string{"Projects/site"}}, "not an absolute path"},
+		{"tilde", grant{Read: []string{"~/Projects"}}, "not an absolute path"},
+		{"traversal", grant{Read: []string{project + "/../../.ssh"}}, "not clean"},
+		{"trailing slash", grant{Read: []string{project + "/"}}, "not clean"},
+		{"double slash", grant{Read: []string{home + "//Projects"}}, "not clean"},
+		{"glob", grant{Read: []string{home + "/*"}}, "glob characters"},
+		{"brace glob", grant{Read: []string{home + "/{a,b}"}}, "glob characters"},
+		{"control", grant{Read: []string{project + "\n(allow default)"}}, "control characters"},
+		{"root", grant{Read: []string{"/"}}, "root folder"},
+		{"home", grant{Read: []string{home}}, "home directory or a folder above it"},
+		{"above home", grant{Read: []string{filepath.Dir(home)}}, "home directory or a folder above it"},
+		{"ssh", grant{Read: []string{filepath.Join(home, ".ssh")}}, "credential or Persona state folder"},
+		{"ssh by case", grant{Read: []string{filepath.Join(home, ".SSH")}}, "credential or Persona state folder"},
+		{"persona state", grant{Read: []string{filepath.Join(home, ".persona")}}, "credential or Persona state folder"},
+		{"library holds keychains", grant{Read: []string{filepath.Join(home, "Library")}}, "credential or Persona state folder"},
+		{"credential file", grant{Read: []string{filepath.Join(home, ".netrc")}}, "credential file"},
+		{"folder holding a credential file", grant{Read: []string{filepath.Join(home, ".claude")}}, "credential file"},
+		{"missing", grant{Read: []string{filepath.Join(home, "nope")}}, "does not exist"},
+		{"link to home", grant{Read: []string{filepath.Join(home, "Projects", "all")}}, "leads to"},
+		{"link to ssh", grant{Read: []string{filepath.Join(home, "Projects", "keys")}}, "leads to"},
+		{"exec a folder", grant{Exec: []string{project}}, "not an executable regular file"},
+		{"exec not executable", grant{Exec: []string{plain}}, "not an executable regular file"},
+		{"exec world-writable", grant{Exec: []string{loose}}, "writable by group or others"},
+		{"exec in a shared folder", grant{Exec: []string{inShared}}, "folder writable by group or others"},
+		{"one bad path refuses all", grant{Read: []string{project}, Exec: []string{helper, home}}, "home directory"},
+		{"too many", grant{Read: make([]string, maxGrantRead+1)}, "at most"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := ResolveGrant(home, c.g)
+			got, err := ResolveGrant(home, c.g.Read, c.g.Exec)
 			if !errors.Is(err, ErrGrant) || !strings.Contains(err.Error(), c.want) || got != nil {
 				t.Fatalf("got %v, %v; want a refusal with %q", got, err, c.want)
 			}
 		})
 	}
-	if _, err := ResolveGrant("", Grant{Read: []string{project}}); !errors.Is(err, ErrGrant) {
+	if _, err := ResolveGrant("", []string{project}, nil); !errors.Is(err, ErrGrant) {
 		t.Fatalf("no home: %v", err)
 	}
 }
@@ -139,7 +139,7 @@ func TestDarwinProfileGrants(t *testing.T) {
 	if _, again, _ := Darwin(plan); again[1] != base[1] {
 		t.Fatal("profile without grants changed")
 	}
-	grants, err := ResolveGrant(home, Grant{Read: []string{project}, Exec: []string{helper}})
+	grants, err := ResolveGrant(home, []string{project}, []string{helper})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,9 +151,9 @@ func TestDarwinProfileGrants(t *testing.T) {
 	}
 	added := strings.TrimPrefix(profile, base[1])
 	for _, want := range []string{
-		`(allow file-read* (subpath ` + quoteSB(grants[0].Real) + `))`,
-		`(allow file-read* (literal ` + quoteSB(grants[1].Real) + `))`,
-		`(allow process-exec (literal ` + quoteSB(grants[1].Real) + `))`,
+		`(allow file-read* (subpath ` + quoteSB(grants[0].real) + `))`,
+		`(allow file-read* (literal ` + quoteSB(grants[1].real) + `))`,
+		`(allow process-exec (literal ` + quoteSB(grants[1].real) + `))`,
 	} {
 		if !strings.Contains(added, want) {
 			t.Errorf("no %s in\n%s", want, added)
@@ -194,7 +194,7 @@ func TestDarwinGrantForReal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	grants, err := ResolveGrant(home, Grant{Read: []string{project}})
+	grants, err := ResolveGrant(home, []string{project}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,3 +215,6 @@ func TestDarwinGrantForReal(t *testing.T) {
 		t.Error("write into a read grant went through")
 	}
 }
+
+// grant is one table case's paths: what the owner would write under read and exec.
+type grant struct{ Read, Exec []string }

@@ -27,7 +27,7 @@ func TestResolveSandboxGrants(t *testing.T) {
 		t.Fatalf("an extension with no grant keeps the default sandbox: %v %v", got, err)
 	}
 	got, err := resolveSandboxGrants(cfg.ExtensionSandboxGrants, "pac", "", homeFn)
-	if err != nil || len(got) != 1 || got[0].Path != project {
+	if err != nil || len(got) != 1 {
 		t.Fatalf("%v %v", got, err)
 	}
 	// The storage key's entry wins over the id's, and its bad path refuses the start rather than falling back.

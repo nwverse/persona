@@ -494,7 +494,7 @@ func Darwin(plan Plan) (string, []string, []string) {
 	var links []string
 	paths := []string{plan.Pkg, plan.Data, plan.Run, tmp, plan.Command, plan.Tools}
 	for _, g := range plan.Grants {
-		paths = append(paths, g.Path)
+		paths = append(paths, g.path)
 	}
 	for _, p := range paths {
 		if p == "" {

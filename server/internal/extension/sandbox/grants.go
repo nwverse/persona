@@ -8,20 +8,13 @@ import (
 	"strings"
 )
 
-// Grant is what the owner lets one extension's macOS sandbox read beyond its own directories (#31778): folders or
-// files it may read (Read) and helper programs it may run (Exec). It comes only from the manager's machine config
-// (`extension_sandbox_grants`), never from an extension's manifest or settings, and it never adds write access or
-// network reach. An empty Grant changes nothing: the default profile stays exactly as it was.
-type Grant struct {
-	Read []string `json:"read,omitempty"`
-	Exec []string `json:"exec,omitempty"`
-}
-
-// GrantedPath is one checked grant: the path as the owner wrote it (its symlinks are allowed on their own, as the
-// extension's own directories' are) and the real path the profile names.
+// GrantedPath is one checked grant (#31778): the path as the owner wrote it in the manager's machine config
+// (`extension_sandbox_grants`; its symlinks are allowed on their own, as the extension's own directories' are), the real
+// path the profile names, and whether it is a helper program. Only ResolveGrant makes one; it never adds write access
+// or network reach, and no grant leaves the default profile exactly as it was.
 type GrantedPath struct {
-	Path, Real string
-	Exec       bool
+	path, real string
+	exec       bool
 }
 
 // Limits on one extension's grant: a few helpers and folders, not a way to re-open the home directory piece by piece.
@@ -47,17 +40,17 @@ var grantSecretFiles = []string{
 // ErrGrant is every refused grant; the wrapped message names the path and the rule.
 var ErrGrant = errors.New("extension sandbox grant refused")
 
-// ResolveGrant checks every path in g against home and returns them resolved, or the first refusal. It fails closed:
+// ResolveGrant checks every read path and helper program the owner granted one extension against home and returns them resolved, or the first refusal. It fails closed:
 // one bad path refuses the whole grant (the caller does not start the extension), so a typo never turns into a
 // silently smaller or larger sandbox. A path must be absolute and already clean (no "..", ".", "//" or trailing "/"),
 // carry no glob or control characters, exist, and neither it nor its real path may be "/", the home directory, a
 // folder above it, or a credential folder or file (inside, equal or containing). A helper must be a regular file with
 // an execute bit that neither it nor its folder lets group or others write.
-func ResolveGrant(home string, g Grant) ([]GrantedPath, error) {
-	if len(g.Read) == 0 && len(g.Exec) == 0 {
+func ResolveGrant(home string, read, exec []string) ([]GrantedPath, error) {
+	if len(read) == 0 && len(exec) == 0 {
 		return nil, nil
 	}
-	if len(g.Read) > maxGrantRead || len(g.Exec) > maxGrantExec {
+	if len(read) > maxGrantRead || len(exec) > maxGrantExec {
 		return nil, fmt.Errorf("%w: at most %d read paths and %d programs", ErrGrant, maxGrantRead, maxGrantExec)
 	}
 	if home == "" || !filepath.IsAbs(home) {
@@ -69,23 +62,23 @@ func ResolveGrant(home string, g Grant) ([]GrantedPath, error) {
 	}
 	var out []GrantedPath
 	seen := map[string]bool{}
-	add := func(p string, exec bool) error {
-		real, err := checkGrantPath(homes, p, exec)
+	add := func(p string, program bool) error {
+		real, err := checkGrantPath(homes, p, program)
 		if err != nil {
 			return err
 		}
-		if key := fold(real) + map[bool]string{true: "\x00x"}[exec]; !seen[key] {
+		if key := fold(real) + map[bool]string{true: "\x00x"}[program]; !seen[key] {
 			seen[key] = true
-			out = append(out, GrantedPath{Path: p, Real: real, Exec: exec})
+			out = append(out, GrantedPath{path: p, real: real, exec: program})
 		}
 		return nil
 	}
-	for _, p := range g.Read {
+	for _, p := range read {
 		if err := add(p, false); err != nil {
 			return nil, err
 		}
 	}
-	for _, p := range g.Exec {
+	for _, p := range exec {
 		if err := add(p, true); err != nil {
 			return nil, err
 		}
@@ -175,12 +168,12 @@ func grantRules(grants []GrantedPath) []string {
 	q := func(s string) string { return fmt.Sprintf("%q", s) }
 	var rules []string
 	for _, g := range grants {
-		match := "(literal " + q(g.Real) + ")"
-		if fi, err := os.Stat(g.Real); err == nil && fi.IsDir() && !g.Exec {
-			match = "(subpath " + q(g.Real) + ")"
+		match := "(literal " + q(g.real) + ")"
+		if fi, err := os.Stat(g.real); err == nil && fi.IsDir() && !g.exec {
+			match = "(subpath " + q(g.real) + ")"
 		}
 		rules = append(rules, "(allow file-read* "+match+")")
-		if g.Exec {
+		if g.exec {
 			rules = append(rules, "(allow process-exec "+match+")")
 		}
 	}
