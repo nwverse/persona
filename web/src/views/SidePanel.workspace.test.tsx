@@ -196,3 +196,30 @@ it("beside a Persona chat: Tasks, then the followed Agent's Chat and Terminal, i
     Object.assign(getState(), { assistant: null, todos: [] });
   }
 });
+
+it("keeps the Screen tab's screen connected for 30 seconds after another tab is chosen, then lets it go", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+    Object.assign(getState(), { machines: [{ id: "m1", name: "Mac", online: true, computer: { enabled: true, screen_sharing: true } }] });
+    act(() => openPanel({ kind: "screen", mid: "m1" }));
+    await render();
+    const screen = host.querySelector('[data-kind="screen"]');
+    expect(screen).not.toBeNull();
+    act(() => tabs().find((b) => b.dataset.tab === "files")!.click());
+    expect(host.querySelector('[data-kept-panel="screen"]')!.getAttribute("data-workspace-kept")).toBe("kept");
+    act(() => vi.advanceTimersByTime(29_000));
+    act(() => tabs().find((b) => b.dataset.tab === "screen")!.click());
+    // back within 30 seconds: the same screen, never connected again
+    expect(host.querySelector('[data-kind="screen"]')).toBe(screen);
+    act(() => tabs().find((b) => b.dataset.tab === "files")!.click());
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(host.querySelector('[data-kind="screen"]')).toBeNull();
+    // chosen again: a new one
+    act(() => tabs().find((b) => b.dataset.tab === "screen")!.click());
+    expect(host.querySelector('[data-kind="screen"]')).not.toBeNull();
+    expect(host.querySelector('[data-kind="screen"]')).not.toBe(screen);
+  } finally {
+    vi.useRealTimers();
+  }
+});
