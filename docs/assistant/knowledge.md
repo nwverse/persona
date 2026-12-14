@@ -501,7 +501,7 @@ The manager hands the document to the engine (`Engine.Selection`); an engine wit
   a larger context. The positional search path cannot see `sender_type` on `history.anchors` hits; after an around
   page returns the full messages, a mention-class search anchor proved to be a filtered bot/agent sender is dropped
   before its window is built (no `NearMention`, no standalone write). When an unreadable chat falls back to the
-  search hits' thin anchor messages (`keepAnchorHits`), those anchors carry no sender class, so the same fail-open
+  search hits' thin anchor messages (`refreshAnchorHits`), those anchors carry no sender class, so the same fail-open
   behavior applies: a bot hit the search returned without a full message is kept and re-judged by `WriteHistory` with
   an empty sender type.
 
@@ -661,7 +661,7 @@ assistant's `kb_history_*` tools control it. It is **off by default**.
 
 #### When it runs
 
-The driver runs in its own goroutine (`kbHistoryLoop`, never inside the knowledge base's loop), looks every minute (at once after `kb_history_resume`) and reads a source only when
+The driver runs in its own goroutine (`knowledge.Component.historyLoop` in `assistant/knowledge/kbhistory_service.go`, never inside the knowledge base's loop), looks every minute (at once after `kb_history_resume`) and reads a source only when
 **all** of these hold:
 
 1. the knowledge base is on, open and writable (not `read_only`), and the manager is connected and not a mesh member's standby;
@@ -776,7 +776,7 @@ Three generic profiles:
 
 `local` is for an explicitly local-only history page read that does not call a remote rate-limited API. Remote-profile interval, rest and quiet overrides stay on the remote track, while `page_limit` (capped at `connectorwire.HistoryMost`), `switch_chat_pages` and `slow_factor` still apply safely to the local track; an explicit `profile: "local"` applies all of its overrides to both tracks. STOP, `pace.stop`, source `retry_after` pauses, slowness backoff and the source's disk gate keep their highest priority in every profile. Every value can be overridden per source (`kb.history` in `docs/operations/config.md`). Images are each a call of their own (`connectors.archive_media`) on the remote track; a source that hands an image over in chunks paces those itself (the hub returns the whole image). Set `media: false` on a source to skip history attachment fetches entirely; omitted or `true` keeps downloading them when the connector offers media.
 
-**Slowness**: each track measures its own method baselines — the median of a day's first 20 calls (images apart from pages), recomputed daily — and applies its profile's slow-response parameters. On remote profiles (`careful` and `standard`), a call is slow above max(3 × baseline, 2 s), and a page, list or anchor search is very slow above 5 s whatever its baseline (well under the 8 s a source's main-queue timeout trips at, so a source that is slow from the start of the day still trips it); an image, whose baseline is higher by nature, is very slow above max(3 × baseline, 5 s). One slow call doubles the interval (never past the profile's interval cap — 60 s on remote profiles, 5 s on `local` — unless the profile's own drawn base interval is longer); three among the last 20 rest for the profile's repeated-slow rest (10–20 minutes on remote profiles, 10–30 s on `local`) and then go at the slowest pace; every 50 normal calls in a row bring the interval ×0.8 back towards the profile's. A very slow call rests for the profile's very-slow rest (30 minutes on remote profiles; 30 s on `local` above 15 s, with a 3 s slow floor). On remote profiles, another very slow call within 30 minutes after that rest stops the import (`very_slow_twice`; the watch starts after the rest, or the rest itself would use it up); on `local`, the watch is disabled (`0`) so transient local I/O jitter backs off briefly without writing `STOP`. `kb_history_resume` with
+**Slowness**: each track measures its own method baselines — the median of a day's first 20 `ok` calls (images apart from pages), recomputed daily — and applies its profile's slow-response parameters. Deferred pages still count toward batches and trigger the same safety checks. A call is slow above max(3 × baseline, slow floor). Set `kb.history.sources.<source>.slow_floor_ms` to 1–60000 ms to change the floor on the next call. It cannot exceed an explicitly positive `very_slow_ms`. Zero or omission keeps the profile default. On remote profiles (`careful` and `standard`), the floor defaults to 2 s, and a page, list or anchor search is very slow above the source threshold (`very_slow_ms`, default 5000 ms) whatever its baseline (well under the 8 s a source's main-queue timeout trips at, so a source that is slow from the start of the day still trips it); an image, whose baseline is higher by nature, is very slow above max(3 × baseline, source threshold). One slow call doubles the interval (never past the profile's interval cap — 60 s on remote profiles, 2 s on `local` — unless the profile's own drawn base interval is longer); three among the last 20 rest for the profile's repeated-slow rest (10–20 minutes on remote profiles, 10–30 s on `local`) and then go at the slowest pace; every 25 consecutive normal calls reduce the remote multiplier by 20% (every 10 halve it locally). Restoring after at least two hours without calls applies one recovery step, respecting the slow-start floor. Older snapshots without a call time retain their multiplier. A very slow call rests for the profile's very-slow rest (30 minutes on remote profiles; 30 s on `local` above 15 s, with a 5 s slow floor). On remote profiles, another very slow call within 30 minutes after that rest stops the import (`very_slow_twice`; the watch starts after the rest, or the rest itself would use it up); on `local`, the watch is disabled (`0`) so transient local I/O jitter backs off briefly without writing `STOP`. `kb_history_resume` with
 `slow` holds the slowest pace for two hours from the first call after it on both tracks (not from the approval: a quiet period or a rest may come first). After a stop the import itself
 caused, doubling every interval and rest is `slow_factor: 2` on the source (`docs/operations/config.md`).
 
@@ -821,7 +821,12 @@ configuration" is `kb.history.enabled: false`: it stops the run before its next 
 - `history/status.json`: per source, the state (`running`, `resting`, `quiet`, `paused`, `stopped`, `deferred`, `done`, `idle`, `unavailable`), when a rest ends, the last call (with
   its chat hash), the last slowdown, pause and stop with their reasons, the slow start (`slow_pending`, then `slow_until`), the last reported `history_fill`, source totals
   (`read`, `written`, `deferred`, `deferred_chats`) and a `chats` map keyed by the same 12-hex HMAC chat reference as the call log (never the raw source chat id) with each conversation's state, `read`, `written`, `deferred` count and
-  deferral reason, and the remote and optional local pacer states (`pace`, `local_pace`). `kb_history_status` reads it with the plans and chat states and prints the same totals; by default it names the deferred
+  deferral reason, and the remote and optional local pacer states (`pace`, `local_pace`).
+  For operators, `kb_history_status` pairs `pace.mult` with `remote_last_slow` and `local_pace.mult` with `local_last_slow`.
+  A multiplier of 1 means the interval has returned to its base value. The last slow request remains visible after recovery.
+  A slow list refresh can precede the first remote interval. Unused tracks are omitted. The source-wide `last_slow` stays
+  available to older readers. If it is the only event recorded, the tool shows it without guessing the track.
+  `kb_history_status` reads it with the plans and chat states and prints the same totals; by default it names the deferred
   conversations with their counts, and `chats: true` lists every conversation.
 
 #### Backups
@@ -903,7 +908,7 @@ Files record clock times, not timezones, so each file declares its timezone and 
   - Write first to `messages.rezone/`, then swap with `messages/`, so each chat is entirely new or entirely old.
   - Interrupted work resumes next time: before the swap, original files remain untouched; after it, only `messages.old/` needs deletion. The same data is never converted twice.
 - **Timelines:** `log.md`'s heading includes the timezone (`# 时间线 · Asia/Shanghai`, "Timeline"; bare `# 时间线` means the hub's timezone). Rewrite the whole file once.
-- **When to move:** call `Rezone` when the manager opens the knowledge base (`kbOpenLocked` in `assistant/knowledge/kb.go`) and before each archive round (`kbRound`); do not move if the user timezone cannot be read. Once all data is moved, the same timezone does not trigger another traversal.
+- **When to move:** call `Rezone` when the manager opens the knowledge base (`kbOpenLocked` in `assistant/knowledge/kb.go`) and before each archive round (`kbArchiveLane`); do not move if the user timezone cannot be read. Once all data is moved, the same timezone does not trigger another traversal.
   If the phone changes timezone (travel), the next round moves everything to it.
 - **Reads and writes use the same timezone:**
   - Before reading or writing a chat, ensure it is in the current timezone;
@@ -1150,14 +1155,12 @@ If `kb.ai` is omitted, use `inbox.triage_ai`, then `ai`. `attachment_days_by_sou
 `kb.history` turns on the history import (off when missing; `docs/operations/config.md`). `kb.lark_minutes` turns on the Lark minutes and document-title import ("Lark minutes and documents" above; off when missing).
 `enabled: false` disables everything. Only the manager reads this section ("Who owns what" above; the hub neither reads it nor hands it over), and its model configuration takes `kb.ai` as the default for the `kb.*` purposes.
 
-<a id="扩展整理知识库1908"></a>
-
 ## Extensions organizing the knowledge base (#1908)
 
 Extensions can call `kb.list`, `kb.recent`, `kb.get`, `kb.day`, `kb.search`, `kb.update`, `kb.owner` directly over RPC without a full hub token.
 The hub checks the extension's actually granted `kb.read` / `kb.write`, then forwards to the manager owning the knowledge base, including when it runs on another machine.
 `kb.write` does not include read permission. Legacy `hub_api` HTTP and RPC remain available, but internal calls such as `kb.forget` and `kb.posts_*` are not exposed to extensions.
-For parameters, pagination, errors and event subscriptions, see [Extensions](../extensions/extensions.md#知识库-rpc1908).
+For parameters, pagination, errors and event subscriptions, see [Extensions](../extensions/extensions.md#knowledge-base-rpc-1908).
 
 ### Corrections, locks and unlinking
 

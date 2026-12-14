@@ -1,0 +1,225 @@
+// @vitest-environment jsdom
+// The right-hand workspace on the side panel (#30419, Settings › Labs "Right-hand workspace"): beside an Agent chat, a
+// row of tabs over the panel, ⤢ and × at its end and the panel's header a slim bar; off, one panel as before.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+const waits = vi.hoisted(() => ({ on: false }));
+vi.mock("../lib/session-view", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/session-view")>()),
+  canShowTerminal: () => true,
+  terminalWaits: () => waits.on,
+}));
+
+vi.mock("../core/module-host", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../core/module-host")>()),
+  standaloneOn: () => true,
+}));
+
+import { t } from "../i18n";
+import { closePanel, getPanel, openPanel, type Panel } from "../lib/panel";
+import { currentPlatform } from "../lib/platform";
+import { getState } from "../lib/store";
+import type { Session } from "../lib/types";
+import { resetWorkspace, WORKSPACE_LAB_KEY } from "../lib/workspace";
+import { PanelHeader } from "../ui/PanelHeader";
+import { SidePanel } from "./SidePanel";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const files: Panel = { kind: "files", mid: "m1", sid: "s1", cwd: "/code" };
+const terminal: Panel = { kind: "terminal", mid: "m1", sid: "s1" };
+let host: HTMLDivElement;
+let root: Root;
+
+const render = () => act(async () => {
+  root.render(
+    <SidePanel deps={{ renderPanel: (p, { onClose }) => <div data-kind={p.kind}><PanelHeader icon="folder" title={p.kind} onClose={onClose} /></div> }} />,
+  );
+  // the tab row loads apart from the panel (views/WorkspaceRow.tsx)
+  await import("./WorkspaceRow");
+});
+const tabs = () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+
+beforeEach(() => {
+  history.replaceState(null, "", "/s/m1/s1");
+  Object.assign(getState(), { sessions: { m1: [{ machine_id: "m1", session_id: "s1", cwd: "/code" } as Session] }, machines: [] });
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  waits.on = false;
+  act(() => root.unmount());
+  host.remove();
+  act(() => closePanel());
+  localStorage.removeItem(WORKSPACE_LAB_KEY);
+  resetWorkspace();
+  history.replaceState(null, "", "/");
+});
+
+it("draws one panel as before while the trial is off", async () => {
+  act(() => openPanel(files));
+  await render();
+  expect(host.querySelector('[role="tablist"]')).toBeNull();
+  expect(host.querySelector("[data-panel-header]")).toBeNull();
+  expect(host.querySelectorAll(`button[aria-label="${t("sidepanel.close")}"]`)).toHaveLength(1);
+});
+
+it("puts the panel under a row of tabs beside an Agent chat", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  act(() => openPanel(files));
+  await render();
+  expect(tabs().map((b) => b.dataset.tab)).toEqual(["files", "terminal"]);
+  expect(tabs()[0]!.getAttribute("aria-selected")).toBe("true");
+  expect(host.querySelector('[data-panel-header="compact"]')).not.toBeNull();
+  // ⤢ and × sit once, at the row's end
+  expect(host.querySelectorAll(`button[aria-label="${t("sidepanel.close")}"]`)).toHaveLength(1);
+  expect(host.querySelector("[data-workspace-tabs]")!.contains(host.querySelector(`button[aria-label="${t("sidepanel.close")}"]`))).toBe(true);
+  act(() => tabs()[1]!.click());
+  expect(getPanel()).toEqual(terminal);
+  expect(tabs()[1]!.getAttribute("aria-selected")).toBe("true");
+  // ⌥⌘1 (Ctrl+Alt+1 off a Mac) chooses the first tab again
+  const mac = currentPlatform() === "mac";
+  act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { code: "Digit1", key: "1", altKey: true, metaKey: mac, ctrlKey: !mac, bubbles: true })); });
+  expect(getPanel()).toEqual(files);
+});
+
+it("shows no tabs beside a page that is not an Agent chat", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  act(() => openPanel(files));
+  await render();
+  expect(host.querySelector('[role="tablist"]')).toBeNull();
+});
+
+it("keeps the Terminal tab's terminal mounted, out of sight and reach, while another tab is shown", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  act(() => openPanel(files));
+  await render();
+  act(() => tabs()[1]!.click());
+  const term = host.querySelector('[data-kind="terminal"]');
+  expect(term).not.toBeNull();
+  expect(host.querySelector('[data-kept-panel="terminal"]')!.getAttribute("data-workspace-kept")).toBe("shown");
+  act(() => tabs()[0]!.click());
+  const layer = host.querySelector('[data-kept-panel="terminal"]')!;
+  expect(layer.getAttribute("data-workspace-kept")).toBe("kept");
+  expect(layer.hasAttribute("inert")).toBe(true);
+  expect(layer.getAttribute("aria-hidden")).toBe("true");
+  expect(host.querySelector('[data-kind="files"]')).not.toBeNull();
+  // the same terminal, never mounted again
+  expect(host.querySelector('[data-kind="terminal"]')).toBe(term);
+  act(() => tabs()[1]!.click());
+  expect(host.querySelector('[data-kind="terminal"]')).toBe(term);
+  expect(host.querySelectorAll('[data-kind="terminal"]')).toHaveLength(1);
+  // closing the panel lets it go
+  act(() => closePanel());
+  expect(host.querySelector('[data-kind="terminal"]')).toBeNull();
+});
+
+it("marks the Terminal tab while the terminal waits on a dialog, until it is chosen", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  waits.on = true;
+  act(() => openPanel(files));
+  await render();
+  expect(tabs()[1]!.querySelector('[data-needs-dot="terminal"]')).not.toBeNull();
+  expect(tabs()[0]!.querySelector('[data-needs-dot="terminal"]')).toBeNull();
+  act(() => tabs()[1]!.click());
+  expect(tabs()[1]!.querySelector('[data-needs-dot="terminal"]')).toBeNull();
+});
+
+it("keeps the Screen tab's screen connected for 30 seconds after another tab is chosen, then lets it go", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+    Object.assign(getState(), { machines: [{ id: "m1", name: "Mac", online: true, computer: { enabled: true, screen_sharing: true } }] });
+    act(() => openPanel({ kind: "screen", mid: "m1" }));
+    await render();
+    const screen = host.querySelector('[data-kind="screen"]');
+    expect(screen).not.toBeNull();
+    act(() => tabs().find((b) => b.dataset.tab === "files")!.click());
+    expect(host.querySelector('[data-kept-panel="screen"]')!.getAttribute("data-workspace-kept")).toBe("kept");
+    act(() => vi.advanceTimersByTime(29_000));
+    act(() => tabs().find((b) => b.dataset.tab === "screen")!.click());
+    // back within 30 seconds: the same screen, never connected again
+    expect(host.querySelector('[data-kind="screen"]')).toBe(screen);
+    act(() => tabs().find((b) => b.dataset.tab === "files")!.click());
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(host.querySelector('[data-kind="screen"]')).toBeNull();
+    // chosen again: a new one
+    act(() => tabs().find((b) => b.dataset.tab === "screen")!.click());
+    expect(host.querySelector('[data-kind="screen"]')).not.toBeNull();
+    expect(host.querySelector('[data-kind="screen"]')).not.toBe(screen);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("beside a Persona chat: Tasks, then the followed Agent's Chat and Terminal, its picker changing the Agent in place", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const todo = (id: string, title: string, agent: string, at: string) => ({
+    id, title, origin: "main", manager: "home", created_at: at, updated_at: at, agents: [{ machine_id: "m2", session_id: agent, title }],
+  });
+  const agent = (sid: string, state: string) => ({ machine_id: "m2", session_id: sid, title: sid, cwd: "/trip", status: state === "needs_you" ? "blocked" : "working", state } as Session);
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [todo("t1", "Kyoto plan", "a1", "2026-12-12T10:00:00Z"), todo("t2", "Hotel prices", "a2", "2026-12-12T11:00:00Z")],
+      sessions: { m2: [agent("a1", "working"), agent("a2", "needs_you")] },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "t1", manager: "home", agent: { mid: "m2", sid: "a1" } }));
+    await render();
+    expect(tabs().map((b) => b.dataset.tab)).toEqual(["tasks", "chat", "terminal"]);
+    expect(tabs()[1]!.getAttribute("aria-selected")).toBe("true");
+    // the other Agent waits for you: the Tasks tab says so
+    expect(tabs()[0]!.querySelector('[data-needs-dot="tasks"]')).not.toBeNull();
+    const picker = () => host.querySelector<HTMLButtonElement>("[data-workspace-subject]")!;
+    expect(picker().dataset.workspaceSubject).toBe("m2/a1");
+    expect(picker().textContent).toContain("Kyoto plan");
+    expect(picker().textContent).toContain("Studio");
+    act(() => tabs()[2]!.click());
+    expect(getPanel()).toEqual({ kind: "terminal", mid: "m2", sid: "a1" });
+    act(() => picker().click());
+    const hotel = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((x) => x.textContent?.includes("Hotel prices"));
+    act(() => hotel!.click());
+    // the same tab, the other Agent's terminal
+    expect(getPanel()).toEqual({ kind: "terminal", mid: "m2", sid: "a2" });
+    expect(tabs()[2]!.getAttribute("aria-selected")).toBe("true");
+    expect(picker().dataset.workspaceSubject).toBe("m2/a2");
+    act(() => tabs()[0]!.click());
+    expect(getPanel()).toEqual({ kind: "conversation-tasks", mid: "hub", sid: "main", manager: "home" });
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("keeps the Screen tab's screen connected for 30 seconds after another tab is chosen, then lets it go", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+    Object.assign(getState(), { machines: [{ id: "m1", name: "Mac", online: true, computer: { enabled: true, screen_sharing: true } }] });
+    act(() => openPanel({ kind: "screen", mid: "m1" }));
+    await render();
+    const screen = host.querySelector('[data-kind="screen"]');
+    expect(screen).not.toBeNull();
+    act(() => tabs().find((b) => b.dataset.tab === "files")!.click());
+    expect(host.querySelector('[data-kept-panel="screen"]')!.getAttribute("data-workspace-kept")).toBe("kept");
+    act(() => vi.advanceTimersByTime(29_000));
+    act(() => tabs().find((b) => b.dataset.tab === "screen")!.click());
+    // back within 30 seconds: the same screen, never connected again
+    expect(host.querySelector('[data-kind="screen"]')).toBe(screen);
+    act(() => tabs().find((b) => b.dataset.tab === "files")!.click());
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(host.querySelector('[data-kind="screen"]')).toBeNull();
+    // chosen again: a new one
+    act(() => tabs().find((b) => b.dataset.tab === "screen")!.click());
+    expect(host.querySelector('[data-kind="screen"]')).not.toBeNull();
+    expect(host.querySelector('[data-kind="screen"]')).not.toBe(screen);
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -4,14 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func checkReservedWebBundleSessions(ids ...string) error {
+	if slices.ContainsFunc(ids, extwire.IsWebBundleReviewSession) {
+		return i18n.Err("web-bundle.restricted_session")
+	}
+	return nil
+}
 
 type logicalAuthenticatedKey struct{}
 
@@ -41,7 +50,7 @@ func (s *Service) Tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	if extwire.IsWebBundleReviewSession(call.SessionID) {
 		return proto.TextResult(i18n.T(s.lang(ctx), "web-bundle.restricted_session"), true)
 	}
-	ctx = asToolCall(s.moduleRuntime.Capture(ctx)) // a model waits on it: its node calls are bounded (tool_node_wait.go)
+	ctx = toolnodewait.AsToolCall(s.moduleRuntime.Capture(ctx)) // a model waits on it: its node calls are bounded
 	if caller, ok := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated); ok && caller.Machine == call.MachineID && caller.Session == call.SessionID {
 		if caller.current() {
 			return s.tool(ctx, call)

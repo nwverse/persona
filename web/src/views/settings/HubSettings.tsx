@@ -80,6 +80,7 @@ function HubUpdates() {
   const [starting, setStarting] = useState(false);
   const [savingSource, setSavingSource] = useState(false);
   const [savingAuto, setSavingAuto] = useState(false);
+  const [savingHideNotice, setSavingHideNotice] = useState(false);
   const [confirmNow, setConfirmNow] = useState(false);
   const [compatConfirm, setCompatConfirm] = useState<{
     now: boolean;
@@ -357,6 +358,14 @@ function HubUpdates() {
       toast(t("settings-hubsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setSavingAuto(false); }
   };
+  const setHideUpdateNotice = async (hide: boolean) => {
+    setSavingHideNotice(true);
+    try {
+      apply(await setHubUpdateSettings({ hide_update_notice: hide }));
+    } catch (e) {
+      toast(t("settings-hubsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setSavingHideNotice(false); }
+  };
   const setSource = async (nextSource: "release" | "beta" | "web-dev") => {
     const seq = ++checkSeq.current;
     setChecking(false);
@@ -432,6 +441,7 @@ function HubUpdates() {
   const upgradeGateReason = hubUpgradeGateReason(status.upgrade);
   const backupGateReason = hubUpgradeGateReason(status.upgrade, { backupRestore: true });
   const recoveryBlocked = isRecoveryBlocked(status.upgrade);
+  const checkUnavailable = !canCheck && !recoveryBlocked ? t("settings-hubsettings.check_unavailable") : undefined;
   const hardBlocked = isHardBlockedUpgrade(status.upgrade);
   const autoPausedForClients = isAutoUpdatePausedForClients(status) && !working;
   const showWebDevCompatHint = source === "web-dev" && !selectedBackup && view.kind === "newer" && !working && !status.upgrade?.risk && !(status.upgrade?.checks?.length);
@@ -439,7 +449,7 @@ function HubUpdates() {
   return (
     <>
       <SettingsChapter id="hub-updates" title={t("settings-toc.hub_updates")}>
-      {status.auto_notice && (
+      {status.auto_notice && !status.hide_update_notice && (
         <div className="mb-6 flex items-center gap-3 rounded-card bg-accent-tint px-4 py-2.5 text-[12.5px] text-accent-ink">
           <Icon name="info" size={14} className="shrink-0" />
           <span className="min-w-0 flex-1">{t("settings-hubsettings.auto_notice")}</span>
@@ -479,13 +489,13 @@ function HubUpdates() {
         </>}
         {status.last_check && <Row label={t("settings-hubsettings.last_check")}>{ago(status.last_check)}</Row>}
         <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2 px-4 py-2.5">
-          {!canCheck && (
+          {checkUnavailable && (
             <span className="mr-auto min-w-0 text-submeta leading-snug text-ink-3">
-              {t("settings-hubsettings.check_unavailable")}
+              {checkUnavailable}
             </span>
           )}
           <Button icon="retry" busy={checking} disabled={!canCheck || checking || working || savingSource}
-            title={!canCheck ? t("settings-hubsettings.check_unavailable") : undefined}
+            title={checkUnavailable}
             onClick={() => void check()}>
             {checking ? t("settings-hubsettings.checking") : t("settings-hubsettings.check")}
           </Button>
@@ -600,6 +610,18 @@ function HubUpdates() {
             onChange={(on) => void setAuto(on, true)} />
         </Row>
       </Group>}
+      {status.hide_update_notice !== undefined && (
+        <Group footer={t("settings-hubsettings.hide_update_notice_footer")} anchor="hub-hide-update-notice">
+          <Row label={t("settings-hubsettings.hide_update_notice")}>
+            <Switch
+              on={status.hide_update_notice}
+              disabled={savingHideNotice || savingSource}
+              onChange={(on) => void setHideUpdateNotice(on)}
+              label={t("settings-hubsettings.hide_update_notice")}
+            />
+          </Row>
+        </Group>
+      )}
       </SettingsChapter>
 
       {status.source === "web-dev" && status.development && (

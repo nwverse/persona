@@ -1,8 +1,10 @@
 // Coordinates the live talking-head avatar for a browser voice call (docs/assistant/voice.md 5.13).
-// Manages negotiation state, persisted Show avatar toggle, visibility-gated `/avatar/ws` socket + `avatar_view`,
+// Manages negotiation state, the display mode kept on the device (Voice only turns the video off), the picture's size
+// (said ahead in `video`, then the decoded frame's), visibility-gated `/avatar/ws` socket + `avatar_view`,
 // WebCodecs H.264 decoding, audio-clock scheduling, 300 ms clear->idle bound, > 1 s stall fallback, PCM fallback,
 // canvas rendering (aspect-fit), prompt VideoFrame/decoder release, and numeric-only telemetry logs.
 import { avatarViewFrame } from "./frames";
+import { readAvatarMode, writeAvatarMode, type AvatarDisplayMode, type AvatarVideoSize } from "./avatar-layout";
 import { AvatarPosterLoader, edgeColor, type AvatarPosterDeps, type AvatarPosterSnapshot } from "./avatar-poster";
 import { AvatarSchedule } from "./avatar-schedule";
 import { AvatarVideoDecoder, type AvatarPicture, type AvatarVideoDecoding } from "./avatar-video";
@@ -12,7 +14,7 @@ import {
 } from "./avatar-wire";
 import type { VoiceReady } from "./wire";
 
-export const AVATAR_ENABLED_KEY = "persona.voice.avatar";
+export { AVATAR_ENABLED_KEY, AVATAR_MODE_KEY } from "./avatar-layout";
 /** Fall back to the orb when no new decoded video frame arrives for more than 1 s. */
 export const AVATAR_STALL_MS = 1000;
 /** Guarantee return to the idle look within 300 ms after a clear. */
@@ -25,6 +27,10 @@ export const AVATAR_FADE_MS = 240;
 export const AVATAR_BACKDROP_EVERY_MS = 2000;
 /** Reconnect backoff for `/avatar/ws` while the avatar view is wanted. */
 export const AVATAR_RETRY_DELAYS_MS = [1000, 2000, 4000] as const;
+/** How long a call's first `avatar_view` waits for the page when only the page keeps it `off`: the stage says whether
+ *  it shows the video once it is drawn, which comes after `ready`. A shown call so says `on` first, never `off` then
+ *  `on`, which would end the avatar's first session and start another (docs/assistant/voice.md 5.13 "Shown or not"). */
+export const AVATAR_VIEW_WAIT_MS = 1000;
 
 export type AvatarSurfaceKind = "main" | "pip";
 
@@ -42,6 +48,12 @@ export interface VoiceAvatarSnapshot extends AvatarPosterSnapshot {
   avatarState: VoiceAvatarState;
   avatarShowing: boolean;
   avatarEnabled: boolean;
+  /** The display mode chosen on this device (null: the window's default, docs/design/DESIGN_SYSTEM.md). */
+  avatarMode: AvatarDisplayMode | null;
+  /** The picture's size as `ready.avatar.video` / `avatar.video` said to expect it; null when none said. */
+  avatarVideoSize: AvatarVideoSize | null;
+  /** The decoded frame's real size, once one was drawn in this call. */
+  avatarFrameSize: AvatarVideoSize | null;
   /** The avatar's flat backdrop colour (`rgb(r, g, b)`): the video's edge, else the poster's; null when unknown. The
    *  tile takes it behind the picture. */
   avatarBackdrop: string | null;
@@ -59,8 +71,9 @@ export interface VoiceAvatarDeps {
   setTimer(fn: () => void, ms: number): unknown;
   clearTimer(id: unknown): void;
   reducedMotion?(): boolean;
-  readEnabled?(): boolean;
-  writeEnabled?(on: boolean): void;
+  /** The display mode kept on the device (default: localStorage, avatar-layout.ts). */
+  readMode?(): AvatarDisplayMode | null;
+  writeMode?(mode: AvatarDisplayMode): void;
   log?(line: string): void;
   onChange(): void;
   /** The avatar's poster (docs/assistant/voice.md 5.13 "Poster"); without it there is no poster. */
@@ -75,22 +88,8 @@ interface SurfaceEntry {
   win: Window | null;
 }
 
-export function readAvatarEnabled(): boolean {
-  try {
-    if (typeof localStorage === "undefined") return true;
-    return localStorage.getItem(AVATAR_ENABLED_KEY) !== "false";
-  } catch {
-    return true;
-  }
-}
-
-export function writeAvatarEnabled(on: boolean): void {
-  try {
-    if (typeof localStorage === "undefined") return;
-    localStorage.setItem(AVATAR_ENABLED_KEY, on ? "true" : "false");
-  } catch {
-    // storage unavailable
-  }
+function sameSize(a: AvatarVideoSize | null, b: AvatarVideoSize | null): boolean {
+  return a === b || (a !== null && b !== null && a.width === b.width && a.height === b.height);
 }
 
 function browserReducedMotion(): boolean {
@@ -156,9 +155,17 @@ export class VoiceAvatarController {
   private connected = false;
   private state: VoiceAvatarState = "starting";
   private showing = false;
-  private enabled: boolean;
+  private mode: AvatarDisplayMode | null;
+  /** The size said ahead (`video`), and the decoded frame's. */
+  private announced: AvatarVideoSize | null = null;
+  private decoded: AvatarVideoSize | null = null;
   private token: string | null = null;
+  /** What the last `avatar_view` said (null: none on this connection yet). */
   private viewSent: boolean | null = null;
+  /** The first `avatar_view` waits for the page (AVATAR_VIEW_WAIT_MS); `viewWaited`: that wait is over on this
+   *  connection. */
+  private viewWait: unknown = undefined;
+  private viewWaited = false;
   private socket: AvatarSocketLike | null = null;
   private socketEpoch = 0;
   private socketOpened = false;
@@ -192,7 +199,7 @@ export class VoiceAvatarController {
   private fadeTimer: unknown = undefined;
 
   constructor(private readonly deps: VoiceAvatarDeps) {
-    this.enabled = deps.readEnabled ? deps.readEnabled() : readAvatarEnabled();
+    this.mode = deps.readMode ? deps.readMode() : readAvatarMode();
     this.poster = new AvatarPosterLoader({
       fetchPoster: deps.fetchPoster,
       cacheKey: deps.posterCacheKey,
@@ -208,6 +215,9 @@ export class VoiceAvatarController {
       avatarState: this.state,
       avatarShowing: this.showing,
       avatarEnabled: this.enabled,
+      avatarMode: this.mode,
+      avatarVideoSize: this.announced,
+      avatarFrameSize: this.decoded,
       ...poster,
       avatarBackdrop: this.videoBackdrop ?? poster.avatarPosterBackdrop,
     };
@@ -227,9 +237,17 @@ export class VoiceAvatarController {
     return this.socket !== null;
   }
 
+  /** Voice only turns the video off; Full screen and Side by side show it. */
+  private get enabled(): boolean {
+    return this.mode !== "voice";
+  }
+
+  private get reducedMotion(): boolean {
+    return this.deps.reducedMotion ? this.deps.reducedMotion() : browserReducedMotion();
+  }
+
   private get seen(): boolean {
-    const reduced = this.deps.reducedMotion ? this.deps.reducedMotion() : browserReducedMotion();
-    if (reduced) return false;
+    if (this.reducedMotion) return false;
     return this.surfaces.main.visible || this.surfaces.pip.visible;
   }
 
@@ -242,10 +260,13 @@ export class VoiceAvatarController {
   onReady(ready: VoiceReady): void {
     this.connected = true;
     this.viewSent = null;
+    this.stopViewWait();
     const has = ready.features.includes(AVATAR_FEATURE);
     const prevNegotiated = this.negotiated;
     this.negotiated = has;
     this.token = has ? (ready.avatar?.token ?? null) : null;
+    this.announced = has ? (ready.avatar?.video ?? null) : null;
+    this.decoded = null;
     this.voiceAsPCM = false;
     this.pcmReplyEnded = false;
     this.loggedReplyGen = null;
@@ -268,7 +289,12 @@ export class VoiceAvatarController {
   onStatus(status: VoiceAvatarStatus): void {
     if (!this.negotiated) return;
     this.poster.want(status.poster); // every avatar frame names the poster as it is now (absent: none)
-    if (status.state === this.state && status.reason === this.reason) return; // only the poster changed
+    if (status.video && !sameSize(status.video, this.announced)) {
+      // a size said ahead: kept until another is said (a frame without one changes nothing)
+      this.announced = status.video;
+      this.deps.onChange();
+    }
+    if (status.state === this.state && status.reason === this.reason) return; // only the poster (or the size) changed
     this.reason = status.reason;
     this.log(`[voice] avatar state=${status.state}${status.reason ? ` reason=${status.reason}` : ""}`);
     if (status.state === "starting" && this.state !== "starting") {
@@ -339,6 +365,7 @@ export class VoiceAvatarController {
   onDisconnected(): void {
     this.connected = false;
     this.viewSent = null;
+    this.stopViewWait();
     this.voiceAsPCM = false;
     this.pcmReplyEnded = false;
     this.closeSocket("call disconnected");
@@ -357,14 +384,19 @@ export class VoiceAvatarController {
 
   // ── UI controls & surfaces ──
 
-  setEnabled(on: boolean): void {
-    if (this.enabled === on) return;
-    this.enabled = on;
-    if (this.deps.writeEnabled) this.deps.writeEnabled(on);
-    else writeAvatarEnabled(on);
-    this.log(`[voice] avatar toggle=${on ? "on" : "off"}`);
-    if (!on) this.setShowing(false);
-    this.syncSocket();
+  /** Chooses the display mode on this device: Voice only turns the video off (`avatar_view{on:false}`), the others
+   *  show it. */
+  setMode(mode: AvatarDisplayMode): void {
+    if (this.mode === mode) return;
+    const was = this.enabled;
+    this.mode = mode;
+    if (this.deps.writeMode) this.deps.writeMode(mode);
+    else writeAvatarMode(mode);
+    this.log(`[voice] avatar mode=${mode}`);
+    if (was !== this.enabled) {
+      if (!this.enabled) this.setShowing(false);
+      this.syncSocket();
+    }
     this.deps.onChange();
   }
 
@@ -442,6 +474,7 @@ export class VoiceAvatarController {
             this.log(`[voice] avatar clear->idle ${ms}ms`);
           }
           this.readBackdrop(picture, now);
+          this.noteFrameSize(picture);
           this.paintVisibleCanvases(picture);
           this.setShowing(true);
         }
@@ -472,9 +505,17 @@ export class VoiceAvatarController {
 
   private syncSocket(): void {
     const want = this.wanted;
+    // Said as soon as it is known after `ready`, `off` too: the extension routes the replies by it (5.13 "Shown or
+    // not"). The display mode, reduced motion and the avatar's state are known now; whether the page shows the video
+    // is not until the stage first reports, so a first `off` that only the page explains waits for it a moment.
     if (this.connected && this.negotiated && this.viewSent !== want) {
-      this.deps.sendControl(avatarViewFrame(want));
-      this.viewSent = want;
+      if (this.viewSent === null && !want && this.enabled && !this.reducedMotion && this.state !== "off" && !this.viewWaited) {
+        this.waitForView();
+      } else {
+        this.stopViewWait();
+        this.deps.sendControl(avatarViewFrame(want));
+        this.viewSent = want;
+      }
     }
     if (want) {
       if (!this.socket && this.retryTimer === undefined) this.openSocket();
@@ -592,6 +633,14 @@ export class VoiceAvatarController {
     }
   }
 
+  /** The decoded frame's real size: the page lays the picture out by it once known (a keyframe may change it). */
+  private noteFrameSize(picture: AvatarPicture): void {
+    const size = { width: picture.displayWidth, height: picture.displayHeight };
+    if (!(size.width > 0 && size.height > 0) || sameSize(size, this.decoded)) return;
+    this.decoded = size;
+    this.deps.onChange();
+  }
+
   /** Reads the video's edge colour at a run's first picture and then every AVATAR_BACKDROP_EVERY_MS (a tiny readback). */
   private readBackdrop(picture: AvatarPicture, now: number): void {
     if (this.backdropAt !== null && now - this.backdropAt < AVATAR_BACKDROP_EVERY_MS) return;
@@ -621,6 +670,24 @@ export class VoiceAvatarController {
       this.cancelStallTimer();
     }
     this.deps.onChange();
+  }
+
+  private waitForView(): void {
+    if (this.viewWait !== undefined) return;
+    this.viewWait = this.deps.setTimer(() => {
+      this.viewWait = undefined;
+      this.viewWaited = true;
+      this.syncSocket();
+    }, AVATAR_VIEW_WAIT_MS);
+  }
+
+  /** Something was said, or a connection came or went: its wait for the page goes with it. */
+  private stopViewWait(): void {
+    if (this.viewWait !== undefined) {
+      this.deps.clearTimer(this.viewWait);
+      this.viewWait = undefined;
+    }
+    this.viewWaited = false;
   }
 
   private scheduleRetry(): void {

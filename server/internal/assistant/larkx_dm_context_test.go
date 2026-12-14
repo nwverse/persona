@@ -64,7 +64,7 @@ func TestReadLarkxDMProjectSummaryRejectsSymlinkEscape(t *testing.T) {
 }
 
 func TestReadLarkxDMMemoryRejectsIndexAndUnselectedFiles(t *testing.T) {
-	files := []memoryFileWire{
+	files := []larkxDMMemoryFile{
 		{Name: "MEMORY.md", Content: "PRIVATE INDEX"},
 		{Name: "shared.md", Content: "PUBLIC FACT"},
 		{Name: "private.md", Content: "PRIVATE MEMORY"},

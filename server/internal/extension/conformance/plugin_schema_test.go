@@ -38,6 +38,9 @@ const schemaDir = "../../../../schema/extension"
 var goTypes = map[string]any{
 	"Empty": struct{}{},
 
+	"UIQueryParams": wire.UIQueryParams{},
+	"UIQueryResult": wire.UIQueryResult{},
+
 	"ConnectorParams":                extension.Target{},
 	"ConnectorStatus":                connector.Status{},
 	"ConnectorManifest":              serve.Manifest{},
@@ -300,6 +303,13 @@ var goTypes = map[string]any{
 	"MachinesPairLinkResult": wire.MachinesPairLinkResult{},
 	"MachinesStatusParams":   wire.MachinesStatusParams{},
 	"MachinesStatusResult":   wire.MachinesStatusResult{},
+	"MachineUsageParams":     wire.MachineUsageParams{},
+	"MachineUsageSnapshot":   wire.MachineUsageSnapshot{},
+	"ReviewRunParams":        wire.ReviewRunParams{},
+	"ReviewRunResult":        wire.ReviewRunResult{},
+	"SpeechProvider":         wire.SpeechProvider{},
+	"SpeechInfo":             wire.SpeechInfo{},
+	"SpeechSpeakParams":      wire.SpeechSpeakParams{},
 
 	// The manager decodes an extension's browser calls into the generated wire types and answers with them
 	// (extmgr/extension_browser.go).
@@ -316,6 +326,14 @@ var goTypes = map[string]any{
 	"DeviceRelayCallResult":    wire.DeviceRelayCallResult{},
 	"DeviceRelayCancelParams":  wire.DeviceRelayCancelParams{},
 	"DeviceRelayCancelResult":  wire.DeviceRelayCancelResult{},
+
+	"SecretsKeyParams":    wire.SecretsKeyParams{},
+	"SecretsGetResult":    wire.SecretsGetResult{},
+	"SecretsPutParams":    wire.SecretsPutParams{},
+	"SecretsPutResult":    wire.SecretsPutResult{},
+	"SecretsDeleteResult": wire.SecretsDeleteResult{},
+	"SecretsListParams":   wire.SecretsListParams{},
+	"SecretsListResult":   wire.SecretsListResult{},
 
 	// Storage params are the actual manager-engine decoder types. Dynamic result
 	// objects are validated against these wire DTOs before committing/acknowledging.
@@ -502,6 +520,9 @@ func TestPluginSchemasFollowTheGoTypes(t *testing.T) {
 		}
 	}
 	defs["ConnectorInitParams"] = true
+	defs["SpeechProvider"] = true
+	defs["SpeechInfo"] = true
+	defs["SpeechSpeakParams"] = true
 	names := make([]string, 0, len(defs))
 	for d := range defs {
 		names = append(names, d)

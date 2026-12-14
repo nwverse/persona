@@ -17,11 +17,13 @@ const (
 	MethodSecretsResolve    = "secrets.resolve"
 	MethodSecretsStore      = "secrets.store"
 	MethodUIAction          = "ui.action"
+	MethodUIQuery           = "ui.query"
 	MethodUIImage           = "ui.image"
 	MethodSettingsCheck     = "settings.check"
 	MethodShortcutRun       = "shortcut.run"
 	MethodOffloadCancel     = "offload.cancel"
 	MethodMemoryEntries     = "memory.entries"
+	EventMemoryChanged      = "memory.changed"
 	MethodAuthStatus        = "auth.status"
 	MethodAuthStep          = "auth.step"
 	MethodAuthLogout        = "auth.logout"
@@ -51,6 +53,7 @@ var (
 	SecretsResolveMethod    = buswire.Method[wire.SecretsResolveParams, wire.SecretsResolveResult]{Name: MethodSecretsResolve}
 	SecretStoreMethod       = buswire.Method[wire.SecretStoreParams, wire.SecretStoreResult]{Name: MethodSecretsStore}
 	UIImageMethod           = buswire.Method[wire.UIImageParams, wire.UIImage]{Name: MethodUIImage}
+	UIQueryMethod           = buswire.Method[wire.UIQueryParams, wire.UIQueryResult]{Name: MethodUIQuery}
 	SettingsCheckMethod     = buswire.Method[wire.SettingsCheckParams, wire.SettingsCheckResult]{Name: MethodSettingsCheck}
 	ShortcutRunMethod       = buswire.Method[wire.ShortcutRunParams, wire.ShortcutResult]{Name: MethodShortcutRun}
 	OffloadCancelMethod     = buswire.Method[wire.OffloadJobParams, buswire.None]{Name: MethodOffloadCancel}
