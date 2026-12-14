@@ -1475,8 +1475,8 @@ func (s *Service) reworkDispatch(ctx context.Context, id string) (string, string
 func (s *Service) reworkContinue(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, idx, _ int) error {
 	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt}
 	if idx >= 0 { // strict ordered position: never let the pace scorer pick another candidate
-		if p, err := s.models().ActiveTiers(ctx); err == nil && p != nil {
-			if l, m, e, ok := reworkescalation.CandidateAt(reworkescalation.TierList(p, tier), idx); ok {
+		if p, err := s.models().ActiveTiers(ctx); err == nil {
+			if l, m, e, ok := reworkescalation.ResolveCandidate(p, tier, idx); ok {
 				req.Launcher, req.Model, req.Effort = l, m, e
 			}
 		}

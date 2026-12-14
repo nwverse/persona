@@ -354,26 +354,25 @@ func TestTaskLeaderReworkKindTwoTrackCap(t *testing.T) {
 	}
 }
 
-// TestTaskReviewEscalatesToNextCandidate wires the opt-in ladder: two counted reworks on an ordered tier start a
-// replacement on strict candidate 1; the off path is covered by the default-off cap tests and reworkescalation unit
-// tests (#31963).
+// TestTaskReviewEscalatesToNextCandidate: two counted reworks on an ordered tier move the rework to strict candidate
+// 1 (#31963). Off behaviour is covered by the default-off cap tests and reworkescalation unit tests.
 func TestTaskReviewEscalatesToNextCandidate(t *testing.T) {
 	st := restartHistoryStore{&profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
 	setCollaborationRoles(t, s, true)
 	f.zshrc = map[string][]proto.Launcher{"box": {{Name: "first"}, {Name: "second"}}}
 	saveTier(t, s, "deep", models.ModelTier{CandidatePolicy: models.CandidatePolicyOrdered, Candidates: []models.TierCandidate{
-		{Launcher: "first", Model: "m1", Effort: "high"}, {Launcher: "second", Model: "m2", Effort: "low"}}})
-	raw, _ := json.Marshal(map[string]any{"enabled": true, "ladders": map[string][]string{"deep": {"retry", "next", "stay"}}})
+		{Launcher: "first", Model: "m1"}, {Launcher: "second", Model: "m2", Effort: "low"}}})
+	raw, _ := json.Marshal(map[string]any{"enabled": true, "ladders": map[string][]string{"deep": {"retry", "next"}}})
 	if err := st.PutSetting(context.Background(), reworkescalation.SettingKey, json.RawMessage(raw)); err != nil {
 		t.Fatal(err)
 	}
-	st.SetModelRoutings([]db.ModelRoutingRow{{TodoID: todo.ID, Active: true, Tier: "deep", Candidate: 0, Of: 2, Launcher: "first", Model: "m1", Effort: "high"}})
+	st.SetModelRoutings([]db.ModelRoutingRow{{TodoID: todo.ID, Active: true, Tier: "deep", Candidate: 0, Of: 2, Launcher: "first", Model: "m1"}})
 	waitsForReview(t, s, f, todo.ID, "one")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkRepeatedError, "note": "x"})
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkRepeatedError, "note": "same failure"})
 	waitsForReview(t, s, f, todo.ID, "two")
 	before := len(startsOf(f))
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkLowROIEdge, "note": "y"})
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkLowROIEdge, "note": "still wrong"})
 	waitFor(t, "candidate-2 start", func() bool { return len(startsOf(f)) > before })
 	if got := launchOf(startsOf(f)[before]); got != [3]string{"second", "m2", "low"} {
 		t.Fatalf("start %v, want [second m2 low]", got)

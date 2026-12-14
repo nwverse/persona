@@ -39,3 +39,9 @@ func TierList(prof *models.ModelProfile, tier string) []models.TierCandidate {
 	}
 	return t.List()
 }
+
+// ResolveCandidate maps a strict ordered index in tier to launch fields in one call, so the root continuation
+// adapter stays a few lines.
+func ResolveCandidate(prof *models.ModelProfile, tier string, idx int) (launcher, model, effort string, ok bool) {
+	return CandidateAt(TierList(prof, tier), idx)
+}
