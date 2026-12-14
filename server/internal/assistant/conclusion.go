@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -340,6 +341,12 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	case hasFollowUpSection:
 		detailsTitle = i18n.T(l, "assistant-reports.decision_details_with_send_title")
 	}
+	if evidenceDetail != "" {
+		detailSections = append(detailSections, closeOpenMarkdown(botcard.CardMarkdown(closeOpenMarkdown(evidenceDetail))))
+	}
+	if clippedRecommend != "" {
+		detailSections = append(detailSections, botcard.EscapeMarkdown(clippedRecommend))
+	}
 	if optionsNeedDetail && len(a.Options) > 0 {
 		optLines := make([]string, 0, len(a.Options))
 		for i, o := range a.Options {
@@ -354,12 +361,6 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		}
 		detailSections = append(detailSections,
 			i18n.T(l, "assistant-reports.decision_detail_options_heading")+"\n"+strings.Join(optLines, "\n"))
-	}
-	if evidenceDetail != "" {
-		detailSections = append(detailSections, closeOpenMarkdown(botcard.CardMarkdown(closeOpenMarkdown(evidenceDetail))))
-	}
-	if clippedRecommend != "" {
-		detailSections = append(detailSections, botcard.EscapeMarkdown(clippedRecommend))
 	}
 	if fullCost := fullCostOfWaiting(&a); fullCost != "" && (!costShownInMeta || a.CostOfWaitingFull != "") {
 		detailSections = append(detailSections, botcard.EscapeMarkdown(
@@ -398,30 +399,11 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		return c
 	}
 
-	var bs []botcard.Button
-	var menu []botcard.MenuItem
 	hint := "assistant-reports.verdict_decide_hint_none"
 	if a.Recommend != "" {
-		bs = append(bs, botcard.Btn(i18n.T(l, "assistant-reports.verdict_take"), botcard.Primary, map[string]any{"a": "accept", "id": t.ID}))
 		hint = "assistant-reports.verdict_decide_hint"
 	}
-	for i, o := range a.Options {
-		if i == 0 && a.Recommend != "" && o.Label == a.Recommend {
-			continue
-		}
-		// The numbered text wraps in the card. Keep actions short and identify
-		// the same option there, even when the menu also clips its captions.
-		label := i18n.T(l, "assistant-reports.decision_pick_option", i18n.Args{"n": i + 1})
-		if len(bs) < 3 {
-			bs = append(bs, botcard.Btn(label, botcard.Default, map[string]any{"a": "accept", "id": t.ID, "opt": o.Label}))
-			continue
-		}
-		menu = append(menu, botcard.MenuItem{Label: label, Value: map[string]any{"opt": o.Label}})
-	}
-	for _, r := range ownerResponses {
-		menu = append(menu, botcard.MenuItem{Label: i18n.T(l, "assistant-reports.decision_response_"+r), Value: map[string]any{"resp": r}})
-	}
-	c.Buttons(append(bs, botcard.Overflow(map[string]any{"a": "accept", "id": t.ID}, menu...))...)
+	c.Buttons(decisionformat.CardActions(l, t.ID, a.Recommend, a.Options, ownerResponses)...)
 	if followUpNotice != "" {
 		c.Note(followUpNotice)
 	}
