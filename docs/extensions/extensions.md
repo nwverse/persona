@@ -686,8 +686,13 @@ Uninstall defaults to `keep_data=1` and atomically detaches business data before
 
 A new same-ID installation gets an empty namespace. It cannot list or read retained data on its own. Only the authenticated owner principal, not a full/paired/answer-only device role, a forged owner header or an extension token, may call:
 
-- `GET /api/v1/extensions/{id}/-/storage/retained`: opaque IDs, retirement times and encoded byte counts only.
+- `GET /api/v1/extensions/{id}/-/storage/retained` lists opaque IDs, generations, retirement times and encoded byte counts even after uninstall. A settings-only item has ID `settings` and no retirement time. It cannot be restored as business storage.
+- `POST /api/v1/extensions/{id}/-/storage/purge` takes `{source, generation}` copied from one listed item's `id` and `generation`. The owner can permanently remove that retirement offline without reinstalling the package or enabling a built-in. Removal includes the space, its sealed keys, matching import backups and any still-retained settings and files. A compatible reinstall takes ownership of its settings and file directories. Purging an older space leaves those and any active storage alone.
 - `POST /api/v1/extensions/{id}/-/storage/restore` with `{source, request_id}`: explicitly bind that exact retained space to the new installation. A changed request or another extension/installation is refused. Actual new data is never overwritten; an untouched empty namespace may be replaced. A lost restore response can be replayed with the same identity and payload.
+
+A restored space can be retired again under the same ID. Pass the generation back unchanged. An active space or a mismatched generation returns a conflict. A repeat after removal returns `purged: false`. A failed transaction puts back staged files. If removal fails after commit, `cleanup_failed` identifies files left for manual cleanup.
+
+Older managers discarded the original installation time on detached spaces. Those spaces use their retirement timestamp as the generation. Unlinked settings and their directories have their own entry so the owner can remove them separately. Clients must never fall back to uninstalling by public ID if the manager lacks this endpoint.
 
 Spaces retained before the hub recorded providers and versions remain recoverable only through this explicit owner request. They are never attached automatically. New uninstalls record provenance; an unknown or incompatible provider cannot use the legacy restore path.
 
@@ -845,7 +850,7 @@ so the extension does not need to read the hub's or the manager's data directory
 | `kb.get` | `{kind,id,recent_chars?}` | `{detail}` | `kb.read` |
 | `kb.day` | `{id,day}`, day is `YYYY-MM-DD` | `{day,messages,prev,next,sent_origin}`; `messages[].n` is the 1-based line number in the source file | `kb.read`; `sent.read` adds origin marks |
 | `kb.search` | `{query,messages?,limit?}` | `{hits}` | `kb.read` |
-| `kb.update` | `{kind,id,...fields to update,evidence?,unlock?}` | `{id,before?,ignored?}` | `kb.write` |
+| `kb.update` | `{kind,id,...fields to update,evidence?,unlock?}`; a topic's organizing edits instead: `{kind:"topics",id,expected_fingerprint,parent?,move_points?,rename_path?,fold_path?,dry_run?,pending?,batch?}`, `{kind:"topics",id,expected_fingerprint,merge_into,dry_run?}` (a proposal only), `{kind:"topics",id,new_group:{name,note?},parent?,why?,dry_run?,pending?,batch?}` (makes the topic `id` as a group: no fingerprint, the topic is not there yet) or `{kind:"topics",id,undo_batch}` (docs/assistant/knowledge.md "Organizing topics") | `{id,before?,ignored?,organize?}` | `kb.write` |
 | `kb.owner` | `{}` | `{name,aliases,handles:[{kind,value}]}` | `kb.read` |
 | `kb.put_recording` | `{id,started_at,title?,ended_at?,language?,minutes?,transcript?,projects?,meeting?}` | `{id,revision,created?,unchanged?,minutes_version?}`: the extension's own recording ("Writing recordings and minutes" below) | `kb.write` |
 | `kb.put_doc` | `{id,title,body,summary?,category?,tags?,sensitive?,at?,projects?,expected_revision?}` | `{id,revision,created?,unchanged?,sensitive?,category?,modified_at?}`: the extension's own controlled document under `docs/` | `kb.write` |

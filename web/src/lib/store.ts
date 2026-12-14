@@ -50,7 +50,7 @@ import { NO_LINK, RESTARTING_MS, type ConnLink } from "./connection";
 import { unreachable } from "./shell";
 import { setOfflineProbe } from "./feedback";
 import { isExternalDirection, readDirectionTree } from "./direction-names";
-import { unlistedConversations } from "./conversation-origins";
+import { heldChatCount, unlistedConversations } from "./conversation-origins";
 import { directionTreeAwaitsHello } from "./direction-tree";
 import { configureMessageFeedback, resetMessageFeedback } from "./message-send";
 import { afterEvent, afterHello, graceUntil, isResumed, NO_CURSOR, refusedDelay, RESTART_FAST_MS, retryDelay, shownConn, wsQuery, type Drop, type EventCursor } from "./reconnect";
@@ -1464,7 +1464,10 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
         if (typeof msg.manager === "string" && msg.manager && typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
           const sidebar = { unarchived_chat_count: count };
           sidebarUpdates.set(msg.manager, { revision: ++sidebarRevision, sidebar });
-          if (fromShownManager(msg) && state.assistant) set({ assistant: { ...state.assistant, sidebar } });
+          if (fromShownManager(msg) && state.assistant) {
+            set({ assistant: { ...state.assistant, sidebar } });
+            readMissingConversations(count);
+          }
         }
         break;
       }
@@ -1857,6 +1860,7 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
       merged.workflows = s.workflows;
       if (s.queued === undefined) delete merged.queued;
       else merged.queued = s.queued;
+      if (s.queued_unconfirmed === undefined) delete merged.queued_unconfirmed;
       if (s.queued_relayed === undefined) delete merged.queued_relayed;
       else merged.queued_relayed = s.queued_relayed;
     } else {
@@ -1964,6 +1968,7 @@ function syncAssistant(mid: string, list: Session[]): Partial<State> {
     if (typeof s.waiting !== "boolean") {
       if (s.queued === undefined) delete next.queued;
       else next.queued = s.queued;
+      if (s.queued_unconfirmed === undefined) delete next.queued_unconfirmed;
       if (s.queued_relayed === undefined) delete next.queued_relayed;
       else next.queued_relayed = s.queued_relayed;
     }
@@ -2226,7 +2231,28 @@ const keptAssistants = new Map<string, KeptAssistant>();
 let shownAssistantRead: KeptAssistant | undefined;
 let sidebarRevision = 0;
 const sidebarUpdates = new Map<string, { revision: number; sidebar: NonNullable<AssistantInfo["sidebar"]> }>();
+// The pushed total a read was last sent for because the held answer fell short of it (#31841).
+let missingReadFor: number | undefined;
+
+/** The hub's sidebar total counts a conversation the held answer does not list: one the assistant opened with
+ *  conversation_new, whose list rows never brought it in (#31841; their way in, askAboutUnlisted, stops after three
+ *  reads and takes only the assistant's own computer's rows). Read the answer again, once for each new total: the hub
+ *  counts it from the same view GET /assistant answers with, so the read brings it. A total the held chats cover, as
+ *  every ordinary push's is, reads nothing (#29131). */
+function readMissingConversations(total: number) {
+  const a = state.assistant;
+  if (!a) return;
+  if (total <= heldChatCount(a)) {
+    missingReadFor = undefined;
+    return;
+  }
+  if (missingReadFor === total) return;
+  missingReadFor = total;
+  void refreshAssistant().catch(() => {});
+}
+
 function clearAssistantReads() {
+  missingReadFor = undefined;
   keptAssistants.clear();
   sidebarUpdates.clear();
   shownAssistantRead = undefined;
