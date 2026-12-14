@@ -459,6 +459,11 @@ func (c *Connector) request(ctx context.Context, method, path string, hdr http.H
 		if scoped && bound != current.Epoch() {
 			return 0, nil, errAccountChanged
 		}
+		if method == http.MethodPost {
+			if err := c.checkWrite(current); err != nil {
+				return 0, nil, err
+			}
+		}
 		code, h, err := c.roundTrip(ctx, method, path, hdr, body, out, current.Token())
 		if code != http.StatusUnauthorized {
 			return code, h, err
@@ -468,6 +473,11 @@ func (c *Connector) request(ctx context.Context, method, path string, hdr http.H
 			return code, h, err
 		}
 		c.kickCheck()
+		// An unbound action cannot follow a token refresh to another login.
+		// Inbox replies are bound to the original account epoch.
+		if method == http.MethodPost && !scoped {
+			return code, h, err
+		}
 	}
 }
 
