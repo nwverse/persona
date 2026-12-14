@@ -58,3 +58,22 @@ func TestKindConfigKeepsValidationAndNormalization(t *testing.T) {
 		t.Fatal(effective, err)
 	}
 }
+
+// Push caps (#13472): a push that is no card is held to its track's cap; "" stays for the hub to derive when what it
+// implies is already quiet enough; a cap of P0 changes nothing.
+func TestCappedLevel(t *testing.T) {
+	for _, c := range []struct{ kind, level, limit, want string }{
+		{assistantwire.NotifyPush, "", assistantwire.LevelP0, ""},
+		{assistantwire.NotifyPush, assistantwire.LevelP0, "", assistantwire.LevelP0},
+		{assistantwire.NotifyPush, assistantwire.LevelP0, assistantwire.LevelP1, assistantwire.LevelP1},
+		{assistantwire.NotifyPush, "", assistantwire.LevelP1, ""},
+		{assistantwire.NotifyPush, "", assistantwire.LevelP2, assistantwire.LevelP2},
+		{assistantwire.NotifyPush, assistantwire.LevelP2, assistantwire.LevelP1, assistantwire.LevelP2},
+		{assistantwire.NotifyDone, "", assistantwire.LevelP2, ""},
+		{assistantwire.NotifyDone, assistantwire.LevelP0, assistantwire.LevelP2, assistantwire.LevelP2},
+	} {
+		if got := trackdispatch.CappedLevel(c.kind, c.level, c.limit); got != c.want {
+			t.Errorf("%s %q capped at %q = %q, want %q", c.kind, c.level, c.limit, got, c.want)
+		}
+	}
+}
