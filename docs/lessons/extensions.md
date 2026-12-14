@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- A computer acknowledges a lease renewal even when the program has already stopped (#31852). Drop the
+  expiry notification and the next status reply in tests. Check that a later round recovers the program
+  and that a reply delayed across a withdrawal cannot restore the grant. Older computers report revision
+  zero even after the owner removes a computer or deletes a required secret.
+
 - During built-in migration, a disabled module ID can be a fence for an old producer (#31852). Capture prior
   manager settings with the first migration receipt, before another program writes a fence or removes an opt-in.
   Test each order and restart between commits. Sorting alone can make the wrong default reproducible.
