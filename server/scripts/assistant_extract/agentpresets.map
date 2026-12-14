@@ -19,9 +19,10 @@
 #   named s beside its row c). The codemod exports only what the rest of the package names, so the export line
 #   below for a2aComputer changes nothing, and its rename is a hand edit: a2aComputer is A2AComputer, the type of
 #   A2AComputers' rows. computerPresets stays unexported: PresetsOn answers and WritePresets takes the new Presets,
-#   a map of them by device id, so the root's forwarders can name it. c.host.A2aMachineAllowed is the parameter
-#   allowed, which the root passes as s.a2aMachineAllowed, so the Host does not widen. LaunchWhere takes the user's
-#   language, the folder, the tier and the resolved launch instead of the root's a2aLaunch, and no component.
+#   a map of them by device id, so the root's forwarders can name it, and its comment names PresetsOn instead of
+#   presetsOn. c.host.A2aMachineAllowed is the parameter allowed, which the root passes as s.a2aMachineAllowed, so
+#   the Host does not widen. LaunchWhere takes the user's language, the folder, the tier and the resolved launch
+#   instead of the root's a2aLaunch, and no component.
 # - The generated zzagentpresets_wire.go goes (models_wire.go's modelsHost already answers every other Host method
 #   the set uses), and the codemod's s.zzagentpresets.X becomes s.models().X in a2a_tools.go, which calls
 #   A2AComputers with s.a2aMachineAllowed and models.LaunchWhere with s.lang(ctx) and the launch's CWD, Tier and
