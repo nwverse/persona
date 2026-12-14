@@ -161,7 +161,7 @@ export function ReplyHighlightRow() {
         />
       </Row>
       <ReplyHighlightPreview selected={value === "auto" && !extension} />
-      {extension && <p className="px-4 pb-2 text-[11.5px] leading-relaxed text-ink-3">{t("ui-look.reply_highlight_extension_over", { name: extension.name })}</p>}
+      {extension && <p className="px-4 pb-2 text-submeta leading-relaxed text-ink-3">{t("ui-look.reply_highlight_extension_over", { name: extension.name })}</p>}
     </div>
   );
 }
