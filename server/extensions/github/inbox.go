@@ -272,14 +272,14 @@ func (c *Poller) ApplyNotifications(ctx context.Context, ns []Notification, comp
 	for _, n := range ns {
 		kind, label := classify(n)
 		thread, run, parsed := NotificationThread(n.Subject.URL, string(n.ID)), CIRun{}, false
-		if kind == "ci_failed" {
+		if kind == wire.InboxCIFailed {
 			if run, parsed = ParseCI(n.Subject.Title); parsed {
 				thread = CIThread(n.Repository.FullName, run.Branch())
 			}
 		}
 		// Unread on GitHub, whatever the inbox makes of it below (a reason it leaves out, a muted repository).
 		unread[thread] = true
-		if kind == "" || o.Muted(n.Repository.FullName) || kind == "ci_failed" && (!parsed || o.BranchExclusion(run.Branch()) != Included) {
+		if kind == "" || o.Muted(n.Repository.FullName) || kind == wire.InboxCIFailed && (!parsed || o.BranchExclusion(run.Branch()) != Included) {
 			continue
 		}
 		stamp := n.UpdatedAt.UTC().Format(time.RFC3339)
@@ -317,7 +317,7 @@ func (c *Poller) ApplyNotifications(ctx context.Context, ns []Notification, comp
 		var thing wire.InboxThing
 		var err error
 		switch {
-		case kind == "ci_failed" && !run.Failed():
+		case kind == wire.InboxCIFailed && !run.Failed():
 			// A run of the branch that did not fail (succeeded, cancelled): after a success the follow-up checks in
 			// this poll whether the branch's item is over (FollowUpCI: every workflow's newest run).
 			seen[n.ID] = stamp
@@ -325,7 +325,7 @@ func (c *Poller) ApplyNotifications(ctx context.Context, ns []Notification, comp
 				recheckCI[thread] = true
 			}
 			continue
-		case kind == "ci_failed":
+		case kind == wire.InboxCIFailed:
 			var meta *ciMeta
 			thing, meta, err = c.describeCI(ctx, n, run, me)
 			if err == nil {

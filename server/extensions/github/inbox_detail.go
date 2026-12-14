@@ -14,10 +14,10 @@ import (
 
 // tagsOf is what a notification's thing is about: its repository, who made the newest move (a person's PR / issue
 // move; CI has nobody), a CI failure's branch.
-func tagsOf(n Notification, run CIRun, kind, sender string) []wire.Tag {
+func tagsOf(n Notification, run CIRun, kind wire.InboxKind, sender string) []wire.Tag {
 	repo := n.Repository.FullName
 	tags := []wire.Tag{{Key: "repo", Value: strings.ToLower(repo), Name: repo}}
-	if kind == "ci_failed" {
+	if kind == wire.InboxCIFailed {
 		return append(tags, wire.Tag{Key: "branch", Value: run.Branch(), Name: run.Branch()})
 	}
 	if sender != "" {
@@ -28,26 +28,26 @@ func tagsOf(n Notification, run CIRun, kind, sender string) []wire.Tag {
 
 // classify says whether a notification is for the inbox: its kind and its tag. The tier is the rules' (describe,
 // describeCI).
-func classify(n Notification) (kind, label string) {
+func classify(n Notification) (kind wire.InboxKind, label string) {
 	switch n.Reason {
 	case "review_requested":
-		return "review_requested", "请你 review"
+		return wire.InboxReviewRequested, "请你 review"
 	case "mention":
-		return "mention", "@我"
+		return wire.InboxMention, "@我"
 	case "team_mention":
-		return "team_mention", "@了你的团队"
+		return wire.InboxTeamMention, "@了你的团队"
 	case "assign":
-		return "assign", "分配给你"
+		return wire.InboxAssign, "分配给你"
 	case "author":
-		if n.Subject.Type == "PullRequest" {
-			return "author", "你的 PR 有新动静"
+		if n.Subject.Type == wire.SubjectPullRequest {
+			return wire.InboxAuthor, "你的 PR 有新动静"
 		}
-		if n.Subject.Type == "Issue" {
-			return "author", "你的 issue 有新动静"
+		if n.Subject.Type == wire.SubjectIssue {
+			return wire.InboxAuthor, "你的 issue 有新动静"
 		}
 	case "ci_activity":
-		if n.Subject.Type == "CheckSuite" || n.Subject.URL == "" {
-			return "ci_failed", "CI 失败"
+		if n.Subject.Type == wire.SubjectCheckSuite || n.Subject.URL == "" {
+			return wire.InboxCIFailed, "CI 失败"
 		}
 	}
 	return "", ""
@@ -75,8 +75,8 @@ func (c *Poller) describe(ctx context.Context, n Notification, me, previousLast 
 		return t, nil
 	}
 	var it struct {
-		Title string `json:"title"`
-		State string `json:"state"`
+		Title string           `json:"title"`
+		State wire.ThreadState `json:"state"`
 		Head  struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
@@ -92,7 +92,7 @@ func (c *Poller) describe(ctx context.Context, n Notification, me, previousLast 
 			Slug string `json:"slug"`
 		} `json:"requested_teams"`
 	}
-	pr := n.Subject.Type == "PullRequest"
+	pr := n.Subject.Type == wire.SubjectPullRequest
 	path := fmt.Sprintf("/repos/%s/issues/%s", repo, number)
 	if pr {
 		path = fmt.Sprintf("/repos/%s/pulls/%s", repo, number)
@@ -200,7 +200,7 @@ func (c *Poller) describe(ctx context.Context, n Notification, me, previousLast 
 	}
 
 	switch {
-	case it.Merged || it.State == "closed":
+	case it.Merged || it.State == wire.ThreadClosed:
 		t.Done = "read"
 	case len(moves) > 0 && SameAccount(strings.TrimSuffix(last.who, " (bot)"), me):
 		t.Done = "replied"
@@ -220,12 +220,11 @@ func (c *Poller) describe(ctx context.Context, n Notification, me, previousLast 
 	t.Tier, t.Why = tierOfMove(n.Reason, it.User, latest)
 
 	var b strings.Builder
-	state := it.State
+	t.ThreadState = it.State
 	if it.Merged {
-		state = "merged"
+		t.ThreadState = wire.ThreadMerged
 	}
-	t.ThreadState = state
-	fmt.Fprintf(&b, "GitHub %s %s：%s\n状态：%s · 作者 %s", what, ref, it.Title, state, it.User)
+	fmt.Fprintf(&b, "GitHub %s %s：%s\n状态：%s · 作者 %s", what, ref, it.Title, t.ThreadState, it.User)
 	if len(it.Reviewers) > 0 {
 		names := make([]string, len(it.Reviewers))
 		for i, reviewer := range it.Reviewers {

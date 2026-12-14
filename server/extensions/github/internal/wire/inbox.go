@@ -23,14 +23,18 @@ type NotificationID string
 
 // InboxThing contains the GitHub fields used by both direct and subscription reads.
 type InboxThing struct {
-	Thread, Kind, Label, Title, Sender, Preview, Context string
-	At                                                   time.Time
-	HeadOID                                              CommitOID
-	Last, URL, ThreadState, ReplyTo                      string
-	CanReply                                             bool
-	Avatar, Tier, Why, Done                              string
-	Read                                                 bool
-	Tags                                                 []Tag
+	Thread                                 string
+	Kind                                   InboxKind
+	Label, Title, Sender, Preview, Context string
+	At                                     time.Time
+	HeadOID                                CommitOID
+	Last, URL                              string
+	ThreadState                            ThreadState
+	ReplyTo                                string
+	CanReply                               bool
+	Avatar, Tier, Why, Done                string
+	Read                                   bool
+	Tags                                   []Tag
 }
 
 type Tag struct {
@@ -42,9 +46,9 @@ type Notification struct {
 	Reason    string         `json:"reason"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	Subject   struct {
-		Title string `json:"title"`
-		URL   string `json:"url"`
-		Type  string `json:"type"` // PullRequest | Issue | CheckSuite | Release | Discussion…
+		Title string      `json:"title"`
+		URL   string      `json:"url"`
+		Type  SubjectType `json:"type"`
 	} `json:"subject"`
 	Repository struct {
 		FullName string `json:"full_name"`

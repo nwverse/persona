@@ -60,9 +60,9 @@ func (c *Connector) Collect(context.Context) ([]connectorwire.InboxThing, error)
 	out := make([]connectorwire.InboxThing, len(things))
 	for i, t := range things {
 		out[i] = connectorwire.InboxThing{
-			Thread: t.Thread, Kind: t.Kind, Label: t.Label, Title: t.Title, Sender: t.Sender,
+			Thread: t.Thread, Kind: string(t.Kind), Label: t.Label, Title: t.Title, Sender: t.Sender,
 			Preview: t.Preview, Context: t.Context, At: t.At, Last: t.Last, URL: t.URL,
-			ThreadState: t.ThreadState, HeadOID: connectorwire.ConnectorCommitOID(t.HeadOID),
+			ThreadState: string(t.ThreadState), HeadOID: connectorwire.ConnectorCommitOID(t.HeadOID),
 			ReplyTo: t.ReplyTo, CanReply: t.CanReply, Avatar: t.Avatar, Tier: connectorwire.Tier(t.Tier),
 			Why: t.Why, Done: t.Done, Read: t.Read,
 		}

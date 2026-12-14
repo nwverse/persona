@@ -13,17 +13,22 @@ type ArchiveMessageID string
 type SenderID string
 
 type ArchiveChat struct {
-	ID                           ChatID
-	Name, Kind, State, SourceURL string
-	UpdatedAt, StateAt           time.Time
+	ID                 ChatID
+	Name               string
+	Kind               ArchiveChatKind
+	State              ThreadState
+	SourceURL          string
+	UpdatedAt, StateAt time.Time
 }
 
 type ArchiveMessage struct {
-	ID                     ArchiveMessageID
-	SenderID               SenderID
-	SenderName, Type, Text string
-	Mine                   bool
-	At                     time.Time
+	ID         ArchiveMessageID
+	SenderID   SenderID
+	SenderName string
+	Type       ArchiveMessageType
+	Text       string
+	Mine       bool
+	At         time.Time
 }
 
 // ArchiveCursor is the connector's cursor: the updated_at reached, and per thread the time its messages are archived up to.
@@ -36,9 +41,9 @@ type ArchiveCursor struct {
 	// States: per thread that ended, the state the chat was last sent with (archive_state.go; none: open), forgotten
 	// with Threads. Rechecked: the threads a cursor from before states knew were queued once in Recheck, for one read
 	// each.
-	States    map[string]string `json:"states,omitempty"`
-	Rechecked bool              `json:"rechecked,omitempty"`
-	Recheck   []string          `json:"recheck,omitempty"`
+	States    map[string]ThreadState `json:"states,omitempty"`
+	Rechecked bool                   `json:"rechecked,omitempty"`
+	Recheck   []string               `json:"recheck,omitempty"`
 }
 
 type ArchivePartial struct {

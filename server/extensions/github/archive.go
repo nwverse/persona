@@ -354,7 +354,7 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 			text = string(r[:archiveText]) + "…"
 		}
 		out = append(out, wire.ArchiveMessage{ID: wire.ArchiveMessageID(id), SenderID: wire.SenderID(u.Login), SenderName: u.DisplayName(), Mine: Mine(u.Login, me),
-			Type: "TEXT", Text: text, At: at})
+			Type: wire.ArchiveText, Text: text, At: at})
 	}
 	var cut time.Time // the earliest end of a list read in part, among those past after
 	end := func(last time.Time) {

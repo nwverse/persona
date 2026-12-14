@@ -95,7 +95,7 @@ func (c *Poller) myOpenPR(ctx context.Context, repo, branch, me string) (int, er
 // is excluded by the inbox options.
 func (c *Poller) describeCI(ctx context.Context, n Notification, run CIRun, me string) (wire.InboxThing, *ciMeta, error) {
 	repo, branch := n.Repository.FullName, run.Branch()
-	t := wire.InboxThing{Kind: "ci_failed", Label: "CI 失败", Sender: "GitHub Actions", Preview: n.Subject.Title, At: n.UpdatedAt,
+	t := wire.InboxThing{Kind: wire.InboxCIFailed, Label: "CI 失败", Sender: "GitHub Actions", Preview: n.Subject.Title, At: n.UpdatedAt,
 		Title: ciItemTitle(repo, branch), URL: ActionsURL(n.Repository.HTMLURL, branch),
 		Avatar: c.ownerAvatar(ctx, n)}
 	def, err := c.defaultBranch(ctx, repo)

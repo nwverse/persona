@@ -21,49 +21,49 @@ import (
 
 // archiveState is a thread's state as the knowledge base records it (open, merged, closed) and
 // since when (zero: unknown, an open thread never closed).
-func archiveState(it Issue) (string, time.Time) {
+func archiveState(it Issue) (wire.ThreadState, time.Time) {
 	switch {
 	case it.PullRequest != nil && it.PullRequest.MergedAt != nil:
-		return "merged", it.PullRequest.MergedAt.UTC()
+		return wire.ThreadMerged, it.PullRequest.MergedAt.UTC()
 	case it.State == "closed":
 		if it.ClosedAt != nil {
-			return "closed", it.ClosedAt.UTC()
+			return wire.ThreadClosed, it.ClosedAt.UTC()
 		}
-		return "closed", it.UpdatedAt.UTC()
+		return wire.ThreadClosed, it.UpdatedAt.UTC()
 	}
-	return "open", time.Time{}
+	return wire.ThreadOpen, time.Time{}
 }
 
 // archiveStateLine is the line a change of state from prev ("" open, or never seen ended) adds, if any: a thread merged
 // or closed, or reopened after it had ended, at the state's time (for a reopen, the thread's update). Its ID is the
 // state and that time, so a replay or a cursor that starts over sends the same line, which the knowledge base keeps
 // once.
-func archiveStateLine(it Issue, prev string) (wire.ArchiveMessage, bool) {
+func archiveStateLine(it Issue, prev wire.ThreadState) (wire.ArchiveMessage, bool) {
 	state, at := archiveState(it)
 	if state == prev {
 		return wire.ArchiveMessage{}, false
 	}
 	var text string
 	switch state {
-	case "merged":
+	case wire.ThreadMerged:
 		text = "（状态）已合并" // i18n-ignore: archive data, as the review lines
-	case "closed":
+	case wire.ThreadClosed:
 		text = "（状态）已关闭" // i18n-ignore: archive data
 	default:
-		if prev != "merged" && prev != "closed" {
+		if prev != wire.ThreadMerged && prev != wire.ThreadClosed {
 			return wire.ArchiveMessage{}, false // open, and never seen ended: nothing happened
 		}
 		at = it.UpdatedAt.UTC()
 		text = "（状态）重新打开" // i18n-ignore: archive data
 	}
-	return wire.ArchiveMessage{ID: wire.ArchiveMessageID(fmt.Sprintf("state-%s-%d", state, at.Unix())), SenderName: "GitHub", Type: "SYSTEM", Text: text, At: at}, true
+	return wire.ArchiveMessage{ID: wire.ArchiveMessageID(fmt.Sprintf("state-%s-%d", state, at.Unix())), SenderName: "GitHub", Type: wire.ArchiveSystem, Text: text, At: at}, true
 }
 
 // archiveChat is the knowledge-base chat of thread it, with its state.
 func archiveChat(it Issue) wire.ArchiveChat {
-	kind := "issue"
+	kind := wire.ArchiveIssue
 	if it.PullRequest != nil {
-		kind = "pr"
+		kind = wire.ArchivePullRequest
 	}
 	owner, name, _ := strings.Cut(it.Repo(), "/")
 	state, at := archiveState(it)
@@ -126,12 +126,12 @@ func archiveRecheckQueue(cur *ArchiveCursor) {
 // "" reads as open, or never seen ended.
 func noteArchiveState(cur *ArchiveCursor, thread string, it Issue) {
 	state, _ := archiveState(it)
-	if state == "open" {
+	if state == wire.ThreadOpen {
 		delete(cur.States, thread)
 		return
 	}
 	if cur.States == nil {
-		cur.States = map[string]string{}
+		cur.States = map[string]wire.ThreadState{}
 	}
 	cur.States[thread] = state
 }
