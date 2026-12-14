@@ -3251,6 +3251,26 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 		return n.rewind(ctx, p.SessionID, o)
+	case "checkpoint.list": // the session's turn checkpoints, for the rewind menu (checkpoint.go)
+		if p.SessionID == "" {
+			return nil, errors.New("checkpoint.list needs session_id")
+		}
+		points, err := n.listCheckpoints(ctx, p.SessionID, p.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"checkpoints": points}, nil
+	case "checkpoint.restore": // one turn's working tree back, after its conversation was rewound (checkpoint.go)
+		var a struct {
+			Turn int64 `json:"turn"`
+		}
+		if err := json.Unmarshal(params, &a); err != nil {
+			return nil, fmt.Errorf("bad params: %w", err)
+		}
+		if p.SessionID == "" || a.Turn <= 0 {
+			return nil, errors.New("checkpoint.restore needs session_id and a positive turn")
+		}
+		return n.restoreCheckpoint(ctx, p.SessionID, a.Turn, p.Cwd)
 	case "session.branches": // read-only Claude JSONL abandoned branch summaries (#18238)
 		branches, err := n.sessionBranches(p.SessionID)
 		if err != nil {
@@ -4030,7 +4050,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// processes get as PERSONA_CATEGORIES (categories_env.go); nil from a manager that does not say them.
 			Categories *[]string `json:"categories"`
 			// PromptProfile is "direct" for the manager's direct prompt profile (direct_prompt.go); "" is standard.
-			// SupervisionReference is the main conversation's complete supervision policy under it.
+			// SupervisionReference carries the complete policy for direct and slim guided main conversations.
 			PromptProfile        string `json:"prompt_profile"`
 			SupervisionReference string `json:"supervision_reference"`
 		}
@@ -4087,10 +4107,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if n.assistantPrepared == nil {
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
+		var guidedReference string
+		if a.Space == nil && a.PromptProfile == "" {
+			guidedReference = a.SupervisionReference
+		}
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
-			settingsSkill: a.SettingsV2 == nil || *a.SettingsV2,
-			trackKind:     trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
-			direct: a.Space == nil && a.PromptProfile == promptProfileDirect}
+			guidedReference: guidedReference,
+			settingsSkill:   a.SettingsV2 == nil || *a.SettingsV2,
+			trackKind:       trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
+			direct: a.Space == nil && a.PromptProfile == nodekit.PromptProfileDirect}
 		n.mu.Unlock()
 		var need []string
 		if a.PluginSkills != nil {
@@ -4155,8 +4180,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := writeIfChanged(filepath.Join(dir, assistantInstructionMode), []byte(mode)); err != nil {
 			return nil, err
 		}
-		if err := writeSupervisionReference(dir, a.PromptProfile, a.SupervisionReference); err != nil {
-			return nil, err
+		if err := nodekit.WriteSupervisionReference(dir, a.PromptProfile, a.SupervisionReference, writeIfChanged); err != nil {
+			if guidedReference == "" {
+				return nil, err
+			}
+			n.logf("assistant: guided supervision reference unavailable, keeping inline instructions: %v", err)
 		}
 		if err := writeAssistantInstructionFiles(dir, a.ClaudeMD, nonClaudeMD); err != nil {
 			return nil, err

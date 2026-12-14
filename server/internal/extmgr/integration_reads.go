@@ -20,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/mailport"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 )
@@ -138,7 +137,7 @@ func (h *Manager) SnapshotModuleAliases(ctx context.Context, view *assistantwire
 			}
 			return values
 		}
-		slot, reason := h.snapshotBuiltinInstallation(id)
+		slot, reason := h.snapshotBuiltinInstallation(ctx, id)
 		if reason != "" {
 			if approved != nil {
 				return extension.ErrIdentity
@@ -169,7 +168,7 @@ func (h *Manager) SnapshotModuleAliases(ctx context.Context, view *assistantwire
 
 func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Extension) assistantwire.IntegrationModuleProvider {
 	row := p.Record
-	if slices.Contains(h.opts.BuiltinModuleAliases, row.ID) && row.TrustedBuiltin() && p.Full != nil && p.Problem == "" {
+	if slices.Contains(h.opts.BuiltinModuleAliases, row.ID) && h.extensions.reg.ContributionProvider(ctx, p) {
 		return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(row.ID), Official: true, Loaded: h.aliasRuntime(row) != nil, HotAlias: true}
 	}
 	switch row.Source {
@@ -275,16 +274,6 @@ func (h *Manager) integrationConnectors(ctx context.Context, catalog bool) ([]as
 				manifest.Has(connector.CapArchive) || manifest.Has(connector.CapInbox) || manifest.InboxSwitch}
 		if owner := h.extensions.ownerOf(c); owner != nil {
 			v.OwnerExtension, v.Builtin = assistantwire.IntegrationResourceID(owner.id), false
-		} else if c.ID() == imessagewire.ID && h.extensions != nil {
-			// applyIMessage registers the host adapter for the built-in settings extension; the approved official
-			// package's connector is the same id and its row owns the integration too (its proc.Conn normally reaches
-			// the owner branch above).
-			if _, ok := c.(imessagewire.Remote); ok {
-				if p := h.extensions.reg.Snapshot(imessageExtensionID); p != nil &&
-					(p.Record.Source == extension.SourceBuiltin || approvedIMessageProvider(p.Record, h.marketSpec)) {
-					v.OwnerExtension = assistantwire.IntegrationResourceID(p.Record.ID)
-				}
-			}
 		}
 		if catalog {
 			identifyIntegrationConnector(c, &v)

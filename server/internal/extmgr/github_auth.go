@@ -1,11 +1,13 @@
 package extmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,7 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/githubport"
 	"github.com/nwverse/persona/server/internal/githubwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -23,10 +27,10 @@ import (
 
 const githubAuthKey = "github_auth"
 
-// githubAuth is the user's choice.
+// The manager keeps the source choice even in builds without the GitHub module.
 type githubAuth struct {
-	Source  string `json:"source"`            // githubwire.SourceMachine | githubwire.SourceDevice
-	Machine string `json:"machine,omitempty"` // the machine's id, for SourceMachine
+	Source  string `json:"source"`
+	Machine string `json:"machine,omitempty"`
 }
 
 // githubMachine is a computer GitHub's token can come from, with its gh login as GitHub sees it.
@@ -59,6 +63,12 @@ func (h *Manager) ownGitHub() githubwire.Connector {
 	if c := h.githubConnector(); c != nil {
 		return c
 	}
+	if h.standardGitHub() && h.githubExtension() != nil {
+		if factory := githubport.Factory(h.modules()); factory != nil {
+			// Settings can still probe a computer. This adapter is never registered or started.
+			return h.newGitHubConnector(context.Background(), factory)
+		}
+	}
 	if v, ok := h.migrated.Load("github"); ok {
 		c, _ := v.(githubwire.Connector)
 		return c
@@ -78,12 +88,16 @@ func (h *Manager) githubChoice(ctx context.Context) (githubAuth, bool) {
 	if h.store != nil {
 		readCtx, cancel := context.WithTimeout(ctx, botSettingsReadTimeout)
 		defer cancel()
-		if ok, err := h.store.Setting(readCtx, githubAuthKey, &a); err == nil && ok {
+		ok, err := h.store.Setting(readCtx, githubAuthKey, &a)
+		if err != nil {
+			return githubAuth{}, false // a failed read does not authorize the default computer
+		}
+		if ok {
 			return a, true
 		}
 	}
-	if h.cfg.GitHub != nil && h.cfg.GitHub.Configured() {
-		return githubAuth{Source: githubwire.SourceMachine, Machine: h.cfg.GitHub.Auth.FromMachine}, false
+	if cfg := h.cfg.GitHub; cfg.Configured() {
+		return githubAuth{Source: githubwire.SourceMachine, Machine: cfg.Auth.FromMachine}, false
 	}
 	return githubAuth{Source: githubwire.SourceDevice}, false
 }
@@ -123,6 +137,9 @@ func (h *Manager) applyGitHubExtensionSource(ctx context.Context, c *proc.Conn, 
 // the inbox settings the hub's own had (hub.json's github.inbox) when the user never changed them.
 func (h *Manager) githubExtensionTaken(ctx context.Context, c *proc.Conn, cs connectorSettings) {
 	a, _ := h.githubChoice(ctx)
+	if a.Source == "" {
+		return
+	}
 	if _, err := h.applyGitHubExtensionSource(ctx, c, a); err != nil {
 		h.logf("github: the extension's sign-in source: %v", err)
 	}
@@ -192,8 +209,10 @@ func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 	// one leaves the other (the device flow's token is forgotten when a computer is chosen).
 	api.HandleFunc("PUT /api/v1/connectors/github/auth", func(w http.ResponseWriter, r *http.Request) {
 		var a githubAuth
-		if err := decodeJSONBody(w, r, &a, 4<<10); err != nil {
-			writeBodyErr(w, err, err)
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&a); err != nil {
+			writeBodyErr(w, err, i18n.Err("configuration.bad_request"))
 			return
 		}
 		switch {
@@ -201,7 +220,7 @@ func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 			a.Machine = ""
 		case a.Source == githubwire.SourceMachine && h.localMachine(a.Machine) != nil:
 		default:
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("source %q / machine %q", a.Source, a.Machine))
+			writeErr(w, http.StatusBadRequest, i18n.Err("configuration.bad_request"))
 			return
 		}
 		ch := h.connectorChange(githubwire.ID)
@@ -241,15 +260,33 @@ func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 	})
 }
 
+func githubAuthHost(host string) string {
+	return strings.ToLower(cmp.Or(host, "github.com"))
+}
+
 // ghTokenFor answers an extension's credentials.gh_token (one granted gh_login, the GitHub connector that took the
 // hub's place): the token of machine's gh login, as the hub's own connector reads it. The token goes to that program
 // only, never to a log; why there is none goes as the connector protocol's codes.
 func (h *Manager) ghTokenFor(ctx context.Context, machine, host string) (string, error) {
-	if host == "" {
-		host = "github.com"
+	host = githubAuthHost(host)
+	allowed := func() bool {
+		a, _ := h.githubChoice(ctx)
+		if a.Source != githubwire.SourceMachine || machine == "" || a.Machine != machine {
+			return false
+		}
+		configured, _ := h.githubExtensionSettings(h.connectors.Get(githubwire.ID))
+		return githubAuthHost(configured) == host
+	}
+	denied := &rpc.Error{Code: serve.CodeNotPermitted, Message: i18n.T(i18n.From(ctx), "http-status.forbidden")}
+	if !allowed() {
+		return "", denied
 	}
 	tok, err := h.ghToken(machine)(ctx, host)
 	if err == nil {
+		// A computer can answer after its owner switched sources.
+		if !allowed() {
+			return "", denied
+		}
 		return tok, nil
 	}
 	for _, c := range []struct {
@@ -273,7 +310,7 @@ const githubMigratedKey = "github.migrated_to_extension"
 // githubInstall names one install of an extension: its id and when it was installed, in Unix seconds as the database
 // keeps it. A built-in extension cannot be uninstalled: its id is enough.
 func githubInstall(p *extension.Extension) string {
-	if p.Record.Source == extension.SourceBuiltin || p.Record.InstalledAt.IsZero() {
+	if p.Record.Source == extension.SourceBuiltin || p.Record.VerifiedBuiltinPredecessor() || p.Record.InstalledAt.IsZero() {
 		return p.Record.ID
 	}
 	return fmt.Sprintf("%s@%d", p.Record.ID, p.Record.InstalledAt.Unix())
@@ -282,16 +319,16 @@ func githubInstall(p *extension.Extension) string {
 // migrateGitHubConfig moves manager.json's github.proxy and github.auth.host into the settings of the extension whose
 // connector took the hub's place, once per install of it (githubMigratedKey), for keys the user has not set there: its
 // GitHub traffic goes the way the hub's own did. The extension restarts with them (a config change). A failure is
-// logged and tried at the next start.
-func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
+// logged and tried at the next start. It reports a settings write so a live caller can avoid a second start.
+func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) bool {
 	gh := h.cfg.GitHub
 	if gh == nil || (gh.Proxy == "" && gh.Auth.Host == "") || h.store == nil || h.extensions == nil || h.extensions.reg == nil {
-		return
+		return false
 	}
 	reg := h.extensions.reg
 	p := reg.Snapshot(extensionID)
 	if p == nil {
-		return
+		return false
 	}
 	saved, revision := reg.ConfigSnapshot(p)
 	cfg := map[string]any{}
@@ -315,12 +352,12 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
 		switch d := done.(type) {
 		case string:
 			if d == githubInstall(p) {
-				return
+				return false
 			}
 		case bool: // written before installs were told apart
 			for key := range moves {
 				if d && held(key) {
-					return
+					return false
 				}
 			}
 		}
@@ -336,7 +373,7 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
 		raw, _ := json.Marshal(cfg)
 		if _, err := reg.SaveConfig(ctx, extensionID, raw, "hub", true, revision); err != nil {
 			h.logf("github: moving manager.json's github.proxy / auth.host into the extension's settings: %v", err)
-			return
+			return false
 		}
 		h.logf("github: manager.json's github.proxy / auth.host moved into 设置 › 扩展 › %s", p.Full.Name)
 	}
@@ -346,4 +383,5 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
 	if err := h.store.PutSetting(ctx, githubMigratedKey, githubInstall(p)); err != nil {
 		h.logf("github: marking the move done: %v", err)
 	}
+	return moved
 }

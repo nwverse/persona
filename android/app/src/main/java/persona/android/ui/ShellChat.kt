@@ -39,7 +39,7 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
         object : ChatActions by delegate {
             private fun confirmed(session: persona.core.contracts.Session, action: ChatAction, result: ChatActionResult): ChatActionResult {
                 // Closed or deleted: the chat and its routes go (AppNavigator.sessionClosed).
-                if ((action == ChatAction.Close || action == ChatAction.Delete) && result == ChatActionResult.Done) {
+                if ((action == ChatAction.Close || action == ChatAction.Delete) && result.isDone) {
                     closed = true
                     onClosed(session.key)
                 }
@@ -247,7 +247,11 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                     onReplyTranslationModeChange = translationSettings?.let { settings ->
                         { mode -> settings.update { it.copy(replyMode = mode) } }
                     },
-                    archives = archives),
+                    archives = archives,
+                    terminalPanes = session.panes.takeIf { session.demo == null },
+                    onOpenHomeTerminal = if (session.demo == null) ({ mid, tid ->
+                        navigator.navigate(HomeTerminalRoute(machineId = mid, terminal = tid))
+                    }) else null),
                 renderStyle = if (assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
                 composerState = composer, composerService = wiring?.composer,
                 onDraftChanged = editor?.let { it::changed },

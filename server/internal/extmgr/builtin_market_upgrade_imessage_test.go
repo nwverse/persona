@@ -15,19 +15,14 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// The node fragment is not an installable Manager. Combine it with the
-// existing connector fixture to check the host's real admission policy.
+// Validate the packaged Manager and Node together against the host policy.
 func TestIMessageDarwinNodeManifest(t *testing.T) {
-	raw, err := os.ReadFile("../../extensions/imessage/node.json")
+	raw, err := os.ReadFile("../../extensions/imessage/manifest.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := imessageLike(imessageTestVersion)
-	m.Node, m.Configuration = nil, nil
-	if err := json.Unmarshal(raw, m); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Validate(); err != nil {
+	m, err := extension.Parse(raw)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !archivedReaderHandoff(m, json.RawMessage(`{"machines":["mac"]}`)) ||
@@ -92,6 +87,7 @@ func TestBuiltinMarketUpgradeIMessageReaderContract(t *testing.T) {
 		{"wrong picker OS", func(manifest *extension.Manifest) {
 			manifest.Configuration = bytes.Replace(manifest.Configuration, []byte(`"darwin"`), []byte(`"linux"`), 1)
 		}},
+		{"unleased reader", func(manifest *extension.Manifest) { manifest.Node.KeepRunning = "always" }},
 		{"hub HTTP", func(manifest *extension.Manifest) { manifest.Runtime.HTTP = true }},
 		{"full hub", func(manifest *extension.Manifest) { manifest.Permissions = extension.Permissions{HubAPI: true} }},
 		{"more scopes", func(manifest *extension.Manifest) {
@@ -264,10 +260,13 @@ func TestIMessageArchiveFollowsSelectedReader(t *testing.T) {
 			if err := archiveReservation(t, h, assistantwire.ConnectorsArchiveBegin, before, admitted); err != nil {
 				t.Fatal(err)
 			}
-			selectMac(next)
-			if err := archiveReservation(t, h, assistantwire.ConnectorsArchiveEnd, before, admitted); err != nil {
-				t.Fatalf("lost a previously admitted commit: %v", err)
+			config := json.RawMessage(`{"machines":[]}`)
+			if next != "" {
+				config = mustIMessageMachinesJSON(t, next)
 			}
+			switchWithIMessageCommit(t, h, before, admitted, func() error {
+				return h.extensions.reg.SetConfig(ctx, imessagewire.ID, config, "test")
+			})
 			reject := func(generation string) {
 				t.Helper()
 				token := randomHex(16)

@@ -63,13 +63,8 @@ import (
 // interaction queue and inbox call those apps' data methods (tools_apps.go); one that is still an app's to run goes to
 // that app (AppTool).
 
-// toolNames are the tools only assistant conversations get; their descriptions and schemas are in prompts/mcp
-// (docs/assistant/prompts.md). The literal takes no new name: the archguard central list assistant_tool_names freezes
-// it (server/internal/archguard/central_lists_assistant_test.go, testdata/central_lists/assistant_tool_names.txt). A
-// new assistant tool goes to its module's mcp_tools (declared in the module's module.json and served with
-// modapi.Host.AddMCPTool, or listed through the module's provider seam as knowledgeuihost.Tools does for the
-// knowledge-history module's kb_history_* tools) or to an extension's contributes.mcp_tools
-// (docs/architecture/core-and-modules.md "Slots").
+// archguard freezes toolNames. New tools belong in a module's mcp_tools
+// or an extension's contributes.mcp_tools (docs/architecture/core-and-modules.md "Slots").
 var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "notify_user", "supervision_finish", "schedule_followup", "schedule_routine", "schedule_state_set", "schedule_run_quiet", "delete_routine", "list_followups",
 	"cancel_followup", "list_places", "save_place", "machines_list", "machine_redeploy", "agents_list", "agent_read", "agent_send", "agent_modes", "agent_switch", "agents_switch", "agent_interrupt", "agent_start", "agent_supervise", "agent_transfer", "agent_archive", "agent_unarchive", "agent_autoname", "agent_autoname_receipt", "interaction_answer", "ask_escalate", "inbox_suggest", "inbox_draft",
 	"inbox_folders", "inbox_move", "inbox_post", "inbox_replay", "message_send", "kb_search", "kb_list", "kb_get", "kb_update", "persona_settings", "secret_run", "skill_import",
@@ -99,10 +94,10 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 			}
 		}
 	}
-	// The knowledge-history module's four kb_history_* tools are declared in its module.json mcp_tools and listed
-	// through its provider seam (knowledgeuihost.Tools, knowledge/knowledge_ui.go): static per build and switch, so
-	// discovery before the layer is built lists them exactly as the switch says.
-	tools = append(tools, toolsNamed(knowledgeuihost.Tools(s.moduleSwitch))...)
+	// Preserve the original names and schemas only while the importer is available.
+	if s.ext == nil || s.knowledge.HistoryAvailable(ctx) {
+		tools = append(tools, toolsNamed(knowledgeuihost.Tools(s.moduleSwitch))...)
+	}
 	// A bare Service has no settings store and is used by registry tests. With no
 	// store the opt-in is false; do not call the nil store function just to hide it.
 	if ownerReplyApprovalOn(cfg) {
@@ -243,11 +238,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", errors.New("this space doesn't write the knowledge base: what is said here stays in its conversations and memory")
 		}
 	}
-	// The knowledge-history module's four tools are declared in its module.json mcp_tools and routed through its
-	// provider seam (knowledge/knowledge_ui.go); the NoKBWrite guard above still refuses the three writes first. When
-	// the module is built out or switched off, Tools is empty and the name falls through to the unknown-tool error.
+	// The NoKBWrite guard above still refuses the three writes first.
 	if slices.Contains(knowledgeuihost.Tools(s.moduleSwitch), name) {
-		return s.knowledge.HistoryTool(ctx, name, args) // the knowledge-history module (knowledge/knowledge_ui.go)
+		return s.knowledge.HistoryTool(ctx, name, args)
 	}
 	switch name {
 	case "decision_record", "decisions_query":
@@ -1121,6 +1114,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			// SecretEnv: environment variables the Agent gets from secret providers, by reference, after the user
 			// approves on the phone (secret_handoff.go).
 			SecretEnv map[string]string `json:"secret_env"`
+			// RolePipeline: start this Agent as the first stage of a collaboration-role pipeline. The Agent's first
+			// prompt is that stage's prompt; the durable document is written once the Agent is linked.
+			RolePipeline *assistantwire.RolePipelinePlanSpec `json:"role_pipeline"`
 		}
 		if err := checkSecretEnvArg(args); err != nil {
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1146,6 +1142,18 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("%w; no agent was started", models.CheckStartHostName(a.Host))
 		}
 		a.Pool = strings.TrimSpace(a.Pool)
+		var rolePipeline *assistantwire.RolePipelineStartRequest
+		if a.RolePipeline != nil && a.RolePipeline.Enabled && s.rolePipelineOn(ctx) {
+			in, enabled := rolePipelineStartRequest(a.RolePipeline, s.collaborationRoles(ctx))
+			if enabled {
+				preview, err := normalizeRolePipeline("agent-start", a.Prompt, in, maxReworkRoundsOf(s.settings(ctx)), time.Now(), s.collaborationRoles(ctx))
+				if err != nil {
+					return "", fmt.Errorf("the role pipeline is not valid; no agent was started: %w", err)
+				}
+				a.Prompt = preview.Stages[0].Prompt
+				rolePipeline = &in
+			}
+		}
 		origin := s.callerOrigin(ctx, self)
 		intent := PlanTask{Prompt: a.Prompt, DistinctFrom: a.DistinctFrom}
 		if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -1614,6 +1622,17 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), startRun)
 		warning := agentStartTaskWarning(closedDuringStart, linkErr)
 		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, resolved.LegacyMode)
+		if rolePipeline != nil && linkErr == nil {
+			// The Agent already runs on the first stage's prompt (a.Prompt above), so write the document without
+			// sending it again and bind this session to Stage 0. Every later receipt advances the same production
+			// dispatch path.
+			if saved, perr := s.createRolePipelineDocument(ctx, task, *rolePipeline, time.Now()); perr != nil {
+				warning += " The role pipeline was not recorded: " + clip(oneLine(perr.Error()), 160) + "."
+			} else if saved != nil && len(saved.Stages) > 0 {
+				st := saved.Stages[0]
+				s.bindRoleStageSession(ctx, task.ID, 0, am.ID, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), st.Model, a.Cwd, st.ReadOnly, st.Worktree, time.Now())
+			}
+		}
 		return finish(fmt.Sprintf("Started on %s in %s: session %s, a task of this conversation (its card is in the conversation; "+
 			"%s).%s", am.Name, a.Cwd, res.Session.SessionID, told, note) + warning + dups), nil
 	}

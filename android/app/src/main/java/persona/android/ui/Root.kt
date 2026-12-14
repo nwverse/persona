@@ -497,8 +497,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         if (!hadInboxOrigin && openAssistant(route.key, true)) return AppTab.Persona
         if (openPlace(route.key)) {
             // A widget, a quick action or a link to the Inbox enters it: on Needs you, also when a list of it sat under
-            // other pages with another choice (#9053).
-            if (route.key == InboxRoute) inboxLandings.getValue(AppTab.Persona).enter()
+            // other pages with another choice (#9053). A link to History opens the History tab at its focused record.
+            if (route.inboxHistory) inboxLandings.getValue(AppTab.Persona).openHistory(route.inboxHistoryFocus)
+            else if (route.key == InboxRoute) inboxLandings.getValue(AppTab.Persona).enter()
             return AppTab.Persona
         }
         val tab = route.open(stacks)
@@ -508,7 +509,8 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             }
             keepMergedAgentTarget(agentsStack, route.key)
         }
-        if (route.key == InboxRoute) inboxLandings.getValue(tab).enter()
+        if (route.inboxHistory) inboxLandings.getValue(tab).openHistory(route.inboxHistoryFocus)
+        else if (route.key == InboxRoute) inboxLandings.getValue(tab).enter()
         return tab
     }
     /** Opens [route]; a card outside any session (#4808) also has Agents open its sheet, as its notification does. */
@@ -528,6 +530,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                 if (!openPlace(route.key)) {
                     val tab = route.open(stacks)
                     if (tab == AppTab.Agents && currentMerged.value) keepMergedAgentTarget(agentsStack, route.key)
+                    if (route.inboxHistory) inboxLandings.getValue(tab).openHistory(route.inboxHistoryFocus)
+                } else if (route.inboxHistory) {
+                    inboxLandings.getValue(AppTab.Persona).openHistory(route.inboxHistoryFocus)
                 }
             }
             route.pairingLink?.let { MainActivity.pendingPairLink.value = it }
@@ -767,7 +772,10 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         persona.feature.assistant.needsYouFromLines(shellNeedsYou)
     }
     // The modules on for this hub (Modules.kt): carried by the build, and offered by the hub when they need a feature.
-    val modules = remember(hubFeatures) { persona.android.Modules.carried.active(hubFeatures) }
+    // pageModules also keeps modules with keepsHistory so retained history links stay readable when switched off.
+    val (modules, pageModules) = remember(hubFeatures) {
+        persona.android.Modules.carried.active(hubFeatures) to persona.android.Modules.carried.pageModules(hubFeatures)
+    }
     // The modules' items in the assistant's title menu, asked each time the Persona tab shows while connected.
     val moduleUi = { id: String -> persona.core.moduleapi.ModuleUiContext(navigator, session.modules[id],
         active = selected == AppTab.Persona && connection == ConnectionState.Online) }
@@ -803,7 +811,12 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         persona.core.moduleapi.LocalModulePlaces provides modulePlaces,
         LocalWindowLayout provides windowLayout,
         persona.core.moduleapi.LocalUIPlacementState provides services.uiPlacements?.state) {
-    ShellLinkHost(session, navigator, shell.feedback) {
+    ShellLinkHost(
+        session = session,
+        navigator = navigator,
+        feedback = shell.feedback,
+        onOpenInboxHistory = { focus -> inboxLandings.getValue(selected).openHistory(focus) },
+    ) {
         val uriHandler = LocalUriHandler.current
         // Each page shows the connection state in its own title, so the shell adds no banner above it.
         val style = PersonaTheme.style
@@ -1297,25 +1310,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                 entry<MachineDetailRoute> { UnavailablePage(stringResource(R.string.app_demo_no_machines), navigator) }
             }
             settingsDetailEntries(navigator, services, askSubscriptions, composeExtensions, conversationPage)
-            // Each module's pages (Modules.kt); in demo mode a module has no services and says why its pages cannot work.
-            // What a module's pages use of the core (the knowledge base, the assistant, sending, sessions); none in demo mode.
-            val moduleShell = session.knowledge?.let { knowledge ->
-                object : persona.core.moduleapi.ModuleShell {
-                    override val knowledge = knowledge
-                    override val knowledgeNamespace = session.knowledgeNamespace
-                    override val assistant = session.assistant
-                    override val sender = session.sender
-                    override val sessions = session.sessions
-                    override fun openLink(url: String) = uriHandler.openUri(url)
-                    override fun mainConversationSender() = dagger.hilt.android.EntryPointAccessors.fromApplication(
-                        appContext, persona.feature.assistant.AssistantEntryPoint::class.java).mainConversationSender()
-                }
-            }
-            moduleEntries(modules) { module ->
-                persona.core.moduleapi.ModuleNavContext(navigator, session.modules[module.id],
-                    unavailable = { message -> UnavailablePage(message, navigator) }, audioFocus = shell.audioFocus.forModule(module),
-                    shell = moduleShell)
-            }
+            registerModuleEntries(pageModules, session, navigator, shell, appContext, uriHandler)
             tools?.run { register(navigator) }
         }
         val panes: (NavKey, Boolean) -> NavEntry<NavKey> = { key, singleRightStack ->
@@ -1588,7 +1583,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
               }
               JSettingsSheet(onDismiss = { settingsOpened = false }) {
                 CompositionLocalProvider(LocalAssistantWaiting provides waiting) {
-                  val settingsEntries = entryProvider<NavKey> {
+                  val settingsEntries = entryProvider<NavKey>(fallback = { key -> shellFallbackEntry(key, settingsNavigator) }) {
                       entry<SettingsRoute> { ShellSettings(services.withSidebarOrganizerPages(organizerPages), settingsNavigator, shell, onClose = { settingsOpened = false }) }
                       entry<SettingsPageRoute> { route ->
                           if (route.page == SettingsPage.PhoneData && session.phone != null) PhoneToolsScreen(session.phone, settingsNavigator)
@@ -1599,6 +1594,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                           ?: UnavailablePage(stringResource(R.string.app_unavailable_phone_tools), settingsNavigator) }
                       assistantEntries(settingsNavigator)
                       settingsDetailEntries(settingsNavigator, services, askSubscriptions, composeExtensions, conversationPage)
+                      registerModuleEntries(pageModules, session, settingsNavigator, shell, appContext, uriHandler)
                   }
                   // In a regular window the list of settings stays beside the page it opens, as on an open iPhone Duo
                   // (its divider is not kept: the sheet starts from the usual split each time). Elsewhere one page.
@@ -1864,6 +1860,38 @@ internal fun androidx.navigation3.runtime.EntryProviderScope<NavKey>.moduleEntri
     modules: List<persona.core.moduleapi.PersonaModule>,
     context: (persona.core.moduleapi.PersonaModule) -> persona.core.moduleapi.ModuleNavContext,
 ) = modules.forEach { it.navEntries(this, context(it)) }
+
+/** Registers active [modules] with their shared [persona.core.moduleapi.ModuleShell] and [navigator]. */
+private fun androidx.navigation3.runtime.EntryProviderScope<NavKey>.registerModuleEntries(
+    modules: List<persona.core.moduleapi.PersonaModule>,
+    session: ShellSession,
+    navigator: Navigator,
+    shell: ShellHost,
+    appContext: android.content.Context,
+    uriHandler: androidx.compose.ui.platform.UriHandler,
+) {
+    val moduleShell = session.knowledge?.let { knowledge ->
+        object : persona.core.moduleapi.ModuleShell {
+            override val knowledge = knowledge
+            override val knowledgeNamespace = session.knowledgeNamespace
+            override val assistant = session.assistant
+            override val sender = session.sender
+            override val sessions = session.sessions
+            override fun openLink(url: String) = uriHandler.openUri(url)
+            override fun mainConversationSender() = dagger.hilt.android.EntryPointAccessors.fromApplication(
+                appContext, persona.feature.assistant.AssistantEntryPoint::class.java).mainConversationSender()
+        }
+    }
+    moduleEntries(modules) { module ->
+        persona.core.moduleapi.ModuleNavContext(
+            navigator,
+            session.modules[module.id],
+            unavailable = { message -> UnavailablePage(message, navigator) },
+            audioFocus = shell.audioFocus.forModule(module),
+            shell = moduleShell,
+        )
+    }
+}
 
 /** A saved route this build could not restore (rememberRestorableNavBackStack): said in the log, then left out. */
 internal fun droppedRoute(className: String) {
