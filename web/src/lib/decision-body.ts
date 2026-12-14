@@ -263,13 +263,28 @@ export function parseDecisionBody(text: string): DecisionBody {
   const restored = restoreDecisionNewlines(text ?? "");
   const found: { key: "changed" | "prior"; content: string[] }[] = [];
   const evidence: string[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
   for (const line of restored.split("\n")) {
     let matched: { key: "changed" | "prior"; rest: string } | undefined;
-    for (const label of LABELS) {
-      const match = label.pattern.exec(line);
-      if (match) {
-        matched = { key: label.key, rest: line.slice(match[0].length) };
-        break;
+    if (fenceChar) {
+      if (fenceCloseAt(line, 0, fenceChar, fenceLen) > 0) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    } else {
+      const open = fenceOpenAt(line, 0);
+      if (open) {
+        fenceChar = open.char;
+        fenceLen = open.length;
+      } else {
+        for (const label of LABELS) {
+          const match = label.pattern.exec(line);
+          if (match) {
+            matched = { key: label.key, rest: line.slice(match[0].length) };
+            break;
+          }
+        }
       }
     }
     if (matched) found.push({ key: matched.key, content: [matched.rest] });

@@ -87,4 +87,10 @@ describe("parseDecisionBody", () => {
     expect(body.newContext).toBe("now");
     expect(body.evidence).toContain("# not a title");
   });
+
+  it("does not lift a context label out of a fenced code block", () => {
+    const body = parseDecisionBody("## Review\n```\nWhat changed: not a label\n```\n- alpha\n- beta\n- gamma\n\n新情况：real");
+    expect(body.newContext).toBe("real");
+    expect(body.evidence).toContain("What changed: not a label");
+  });
 });
