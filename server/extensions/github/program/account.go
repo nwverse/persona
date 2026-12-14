@@ -52,12 +52,12 @@ type connector struct {
 	pauseStep                                         time.Duration
 }
 
-func (c *connector) initialize(ctx context.Context, in *ext.Init, h *ext.Hub) error {
+func (c *connector) initialize(ctx context.Context, in *ext.Init) error {
 	var cfg struct{ Host, Proxy string }
 	if err := in.Config(&cfg); err != nil {
 		return err
 	}
-	c.life, c.hub, c.granted = ctx, h, in.Granted.GhLogin
+	c.life, c.granted = ctx, in.Granted.GhLogin
 	c.messages = translations[in.Hub.Locale]
 	if c.messages == nil {
 		c.messages = translations["zh-Hans"]
@@ -309,8 +309,12 @@ func (c *connector) loginError(err error, key string) (wire.ConnectorPrompt, err
 func (c *connector) logout(ctx context.Context, _ wire.ConnectorParams) (wire.Empty, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.acct.Source() != gh.SourceDevice {
+	if c.acct.Source() == gh.SourceMachine {
 		return wire.Empty{}, nil
+	}
+	// A sign-out while the connector is off starts a process for just this call.
+	if err := c.loadLocked(ctx); err != nil {
+		return wire.Empty{}, err
 	}
 	c.pending = nil
 	c.acct.Replace("")

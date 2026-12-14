@@ -51,15 +51,16 @@ func New() ext.Program {
 			if in.Info().ID != id {
 				return nil, ext.NoContribution(in.Info().ID)
 			}
+			c.hub = hub
 			if in.On("connectors", id) {
-				if err := c.initialize(ctx, in, hub); err != nil {
+				if err := c.initialize(ctx, in); err != nil {
 					return nil, err
 				}
 			}
 			return map[string]any{"connectors": manifest.Contributes.Connectors}, nil
 		},
 		Namespaces: map[string]ext.Handler{ext.ConnectorNamespace: func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-			if c.life == nil {
+			if c.life == nil && method != "logout" {
 				return nil, ext.NoContribution(id)
 			}
 			return handle(ctx, method, raw)

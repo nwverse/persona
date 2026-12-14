@@ -455,3 +455,35 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		t.Fatal("credential in settings")
 	}
 }
+
+// A first startup with the module off has no active installation to migrate.
+// A live enable must adopt the configured host before it releases the worker.
+func TestGitHubFirstEnableAfterDormantStartupPostgres(t *testing.T) {
+	ctx := t.Context()
+	h := newTestManagerWithModules(t, moduleswitch.Off(githubwire.ID))
+	store := isolatedExtensionStore(t)
+	h.ctx, h.store, h.opts.Store = ctx, store, store
+	h.cfg.GitHub = &githubwire.Config{Auth: githubwire.AuthConfig{Host: "git.example.org"}}
+	if err := store.PutSetting(ctx, connectorSettingsKey, connectorSettings{Switch: map[string]bool{githubwire.ID: false}}); err != nil {
+		t.Fatal(err)
+	}
+	h.connectors = h.newConnectors(nil)
+	h.extensions = newExtensionsWith(h.cfg.dir, nil, h.logf, h)
+	h.startConnectors(ctx)
+	t.Cleanup(h.connectors.Stop)
+	if h.githubExtension() != nil {
+		t.Fatal("dormant module started")
+	}
+	h.SyncModules(moduleswitch.Set{})
+	c := h.githubExtension()
+	if c == nil || h.connectors.Enabled(githubwire.ID) {
+		t.Fatal("saved connector switch was lost")
+	}
+	if host, _ := h.githubExtensionSettings(c); host != "git.example.org" {
+		t.Fatalf("first enable uses host %q", host)
+	}
+	h.SyncModules(moduleswitch.Off(githubwire.ID))
+	if h.connectors.Get(githubwire.ID) != nil {
+		t.Fatal("module switch left a worker behind")
+	}
+}

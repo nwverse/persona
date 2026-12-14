@@ -319,16 +319,16 @@ func githubInstall(p *extension.Extension) string {
 // migrateGitHubConfig moves manager.json's github.proxy and github.auth.host into the settings of the extension whose
 // connector took the hub's place, once per install of it (githubMigratedKey), for keys the user has not set there: its
 // GitHub traffic goes the way the hub's own did. The extension restarts with them (a config change). A failure is
-// logged and tried at the next start.
-func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
+// logged and tried at the next start. It reports a settings write so a live caller can avoid a second start.
+func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) bool {
 	gh := h.cfg.GitHub
 	if gh == nil || (gh.Proxy == "" && gh.Auth.Host == "") || h.store == nil || h.extensions == nil || h.extensions.reg == nil {
-		return
+		return false
 	}
 	reg := h.extensions.reg
 	p := reg.Snapshot(extensionID)
 	if p == nil {
-		return
+		return false
 	}
 	saved, revision := reg.ConfigSnapshot(p)
 	cfg := map[string]any{}
@@ -352,12 +352,12 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
 		switch d := done.(type) {
 		case string:
 			if d == githubInstall(p) {
-				return
+				return false
 			}
 		case bool: // written before installs were told apart
 			for key := range moves {
 				if d && held(key) {
-					return
+					return false
 				}
 			}
 		}
@@ -373,7 +373,7 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
 		raw, _ := json.Marshal(cfg)
 		if _, err := reg.SaveConfig(ctx, extensionID, raw, "hub", true, revision); err != nil {
 			h.logf("github: moving manager.json's github.proxy / auth.host into the extension's settings: %v", err)
-			return
+			return false
 		}
 		h.logf("github: manager.json's github.proxy / auth.host moved into 设置 › 扩展 › %s", p.Full.Name)
 	}
@@ -383,4 +383,5 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
 	if err := h.store.PutSetting(ctx, githubMigratedKey, githubInstall(p)); err != nil {
 		h.logf("github: marking the move done: %v", err)
 	}
+	return moved
 }

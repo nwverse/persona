@@ -2,6 +2,7 @@ package program
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -85,5 +86,25 @@ func TestGrantAndCheckpoint(t *testing.T) {
 	c.inbox.Reset(2, false)
 	if _, err := c.reply(t.Context(), wire.ConnectorInboxReply{Thread: "example/repo#12", Last: "stale#1"}); !errors.Is(err, gh.ErrAccountChanged) {
 		t.Fatal(err)
+	}
+}
+
+// A disabled connector can be started solely for logout. It receives no
+// startup replay and must not start a watcher or discard its history.
+func TestLogoutBeforeAuthReplay(t *testing.T) {
+	p := New()
+	h := exttest.StartWith(t, p.Manifest, exttest.Serve(t, p), func(init *wire.InitializeParams) {
+		init.Active = map[string][]string{"connectors": {}}
+	})
+	h.Answer("connector.secrets.load", func(json.RawMessage) (any, error) {
+		raw := []byte(`{"token":"synthetic-device","account":{"login":"example","epoch":7},"inbox_messages":{"example/repo#12":{"last":"old#7"}}}`)
+		return wire.ConnectorSecret{Data: base64.StdEncoding.EncodeToString(raw)}, nil
+	})
+	if err := h.Call("connector.logout", wire.ConnectorParams{Contribution: id}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got login
+	if err := json.Unmarshal(h.Secret(id), &got); err != nil || got.Token != "" || got.Account == nil || got.Account.Epoch != 7 || got.InboxMessages["example/repo#12"].Last != "old#7" {
+		t.Fatalf("logout failed to retain the checkpoint: %v", err)
 	}
 }

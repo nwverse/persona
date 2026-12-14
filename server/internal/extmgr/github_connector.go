@@ -29,6 +29,13 @@ func (h *Manager) syncGitHubConnector() bool {
 			return false
 		}
 		reg.HoldModule(githubwire.ID, off)
+		if !off {
+			// A config write invokes the registry's runtime callback synchronously.
+			p := reg.SnapshotExact(githubwire.ID)
+			if p != nil && h.trustedGitHub(p.Record, p.Full) && h.migrateGitHubConfig(h.ctx, githubwire.ID) {
+				return true
+			}
+		}
 		h.extensions.apply(h.ctx, githubwire.ID)
 		return true
 	}
