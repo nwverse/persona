@@ -61,6 +61,22 @@ type agentSendWaitTarget struct {
 	outcome           string
 }
 
+// agentWaitPoll is how often the inline wait of agent_send, agent_start and task_plan reads the agent; tests shorten it.
+var agentWaitPoll = time.Second
+
+func fixedWaitTarget(machine, session string) agentWaitTarget {
+	return func(context.Context) (string, string, error) { return machine, session, nil }
+}
+
+func (s *Service) waitAgentReply(ctx context.Context, receipt, inputID string, wait time.Duration, target agentWaitTarget) string {
+	text, _ := s.waitAgentReplyWithOutcome(ctx, receipt, inputID, wait, target)
+	return text
+}
+
+func (s *Service) waitAgentReplyWithOutcome(ctx context.Context, receipt, inputID string, wait time.Duration, target agentWaitTarget) (string, *agentWaitResult) {
+	return agentWaitLoop(ctx, s, receipt, inputID, wait, agentWaitPoll, target, questionSummary)
+}
+
 func shouldTrackAgentSendWake(text string, attachments int, obs *agentWaitResult) bool {
 	if attachments == 0 && exitText(text) {
 		return false
