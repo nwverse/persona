@@ -285,27 +285,39 @@ internal class AndroidScreenController(
         fun allowed(risk: ActionRiskContext) = actionContext.isActive && textTarget === target &&
             target.fresh(SystemClock.elapsedRealtime()) &&
             serviceProvider() === a11y && PhoneControlGateState.isMasterEnabled() && authorize(risk)
-        fun freshScreen(): CollectedScreen? {
+        fun freshScreen(requireUiHash: Boolean = true): CollectedScreen? {
             val windows = a11y.windowsOnDisplay(targetDisplay)
             if (windows.textWindow(target.owner) != target.windowId) return null
             val w = if (onVirtual && vd != null) vd.currentWidth else context.resources.displayMetrics.widthPixels
             val h = if (onVirtual && vd != null) vd.currentHeight else context.resources.displayMetrics.heightPixels
-            return ScreenTreeCollector.collect(windows, w, h, context.packageName)
-                .takeIf { it.topPackage == target.owner && it.uiHash == target.uiHash }
+            val collected = ScreenTreeCollector.collect(windows, w, h, context.packageName)
+                .takeIf { it.topPackage == target.owner } ?: return null
+            // The full-tree hash includes unrelated moving content (recommendation feeds, animated
+            // placeholders, focus flags and keyboard-driven resize). Requiring it to be identical
+            // between observe and write rejected legitimate search fields (e.g. Xianyu) while the
+            // named target stayed the same. The strict hash gate stays for the editor-identity path;
+            // a named-ref write re-validates the node itself below.
+            return collected.takeIf { !requireUiHash || it.uiHash == target.uiHash }
         }
+        fun fail(reason: String): ActionOutcome = ActionOutcome.Failed(reason)
         try {
             val node = if (ref != null) {
                 editableTarget(nodes, ref, { it.acceptsDirectText() }, ::findEditableDescendant)
-                    ?: return@withContext failed
+                    ?: return@withContext fail("input target ref not found or not editable")
             } else {
                 nodes.singleOrNull { it.element.editable && it.element.focused }?.node
             }
             val outcome = if (node != null) {
-                val screen = freshScreen() ?: return@withContext failed
+                // A named target is re-validated node-by-node below; the whole-tree hash also covers
+                // unrelated animated content and IME-driven resize, so do not gate this path on it.
+                val screen = freshScreen(requireUiHash = false)
+                    ?: return@withContext fail("input target window or package changed")
                 val wasFocused = node.isFocused
-                if (!node.refresh() || wasFocused != node.isFocused ||
-                    (!wasFocused && screen.nodes.any { it.element.focused && it.element.editable })
-                ) return@withContext failed
+                if (!node.refresh()) return@withContext fail("input target node expired")
+                if (wasFocused != node.isFocused) return@withContext fail("input target focus changed")
+                if (!wasFocused && screen.nodes.any { it.element.focused && it.element.editable }) {
+                    return@withContext fail("another editable field took focus")
+                }
                 fun valid(): Boolean {
                     if (!node.refresh() || node.windowId != target.windowId || node.packageName?.toString() != target.owner ||
                         !node.isEnabled || !node.isVisibleToUser || !node.acceptsDirectText() || node.isSensitiveField() ||
@@ -317,22 +329,42 @@ internal class AndroidScreenController(
                 }
                 // ACTION_SET_TEXT already replaces the entire value. Do not clear separately:
                 // a failed second action would leave the original field empty.
-                if (!valid() || wasFocused != node.isFocused) return@withContext failed
+                if (!valid() || !node.isFocused) return@withContext fail("input target not writable or not focused")
                 val setOk = a11y.setNodeText(node, text, clearFirst = false) { valid() && node.isFocused }
                 if (!setOk) {
-                    val shell = if (onVirtual) shellProvider() else null
-                    val injected = shell != null &&
-                        node.text.isNullOrEmpty() &&
-                        PhoneControlShellService.isValidInjectText(text) &&
-                        valid() &&
-                        node.isFocused &&
-                        runCatching { shell.injectText(targetDisplay, text) }.getOrDefault(false)
-                    if (!injected) return@withContext failed
+                    when {
+                        // Virtual display: the privileged shell can inject ASCII text. CJK is rejected
+                        // by isValidInjectText, so fall through to the IME connection below.
+                        onVirtual -> {
+                            val shell = shellProvider()
+                            val injected = shell != null &&
+                                node.text.isNullOrEmpty() &&
+                                PhoneControlShellService.isValidInjectText(text) &&
+                                valid() &&
+                                node.isFocused &&
+                                runCatching { shell.injectText(targetDisplay, text) }.getOrDefault(false)
+                            if (!injected &&
+                                !(Build.VERSION.SDK_INT >= 33 &&
+                                    a11y.commitFocusedText(target.owner, target.windowId, targetDisplay, text, ::allowed) {
+                                        freshScreen(requireUiHash = false)
+                                    })
+                            ) return@withContext fail("ACTION_SET_TEXT rejected and fallback entry unverified")
+                        }
+                        // Foreground custom search views often skip ACTION_SET_TEXT but still accept
+                        // commitText on the live IME connection (CJK included); verify by readback.
+                        Build.VERSION.SDK_INT >= 33 -> {
+                            val imeOk = a11y.commitFocusedText(target.owner, target.windowId, targetDisplay, text, ::allowed) {
+                                freshScreen(requireUiHash = false)
+                            }
+                            if (!imeOk) return@withContext fail("ACTION_SET_TEXT rejected and IME commit unverified")
+                        }
+                        else -> return@withContext fail("ACTION_SET_TEXT rejected by target field")
+                    }
                 }
                 ActionOutcome.Ok("Entered text")
             } else {
                 if (onVirtual || Build.VERSION.SDK_INT < 33 || ref != null || nodes.any { it.element.editable } ||
-                    !a11y.commitSearch(target, text, ::allowed, ::freshScreen)
+                    !a11y.commitSearch(target, text, ::allowed) { freshScreen() }
                 ) return@withContext failed
                 ActionOutcome.Ok("Text entry verified")
             }

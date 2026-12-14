@@ -54,11 +54,14 @@ internal fun safeTextTarget(type: Int, label: String): Boolean {
 }
 
 internal fun List<AccessibilityWindowInfo>.textWindow(owner: String): Int? {
-    val focused = singleOrNull { it.isFocused } ?: return null
-    return focused.id.takeIf {
-        it >= 0 && focused.type == AccessibilityWindowInfo.TYPE_APPLICATION && focused.isActive &&
-            focused.root?.packageName?.toString() == owner
+    // Only application windows can own the editor. The IME window can also report isFocused while the
+    // keyboard is up, and some launchers/system overlays expose more than one focused window; requiring
+    // a single globally-focused window made text entry fail whenever the keyboard was visible.
+    val ownerWindows = filter {
+        it.id >= 0 && it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive &&
+            it.root?.packageName?.toString() == owner
     }
+    return ownerWindows.firstOrNull { it.isFocused }?.id
 }
 
 internal suspend fun PhoneControlAccessibilityService.activeEditor(): EditorInfo? {
@@ -132,6 +135,78 @@ internal suspend fun PhoneControlAccessibilityService.commitSearch(
             }
         },
     )
+}
+
+/**
+ * Generic whole-text entry through the currently focused editor's InputConnection, used as the
+ * fallback when a named node rejects ACTION_SET_TEXT (some custom search views expose a node but do
+ * not implement setText; their IME connection still accepts commitText, including CJK). The caller
+ * has already re-validated the named node is focused and belongs to [owner] in [windowId], so this
+ * resolves the live editor instead of requiring the observation-time editor identity. It commits
+ * once and reads text and cursor back on the same connection; an unverified write is never success.
+ */
+@TargetApi(33)
+internal suspend fun PhoneControlAccessibilityService.commitFocusedText(
+    owner: String,
+    windowId: Int,
+    displayId: Int,
+    text: String,
+    authorize: (ActionRiskContext) -> Boolean,
+    freshScreen: () -> CollectedScreen?,
+): Boolean {
+    val editor = activeEditor() ?: return false
+    if (editor.packageName != owner) return false
+    if (editor.privateImeOptions != null || editor.actionLabel != null) return false
+    val label = listOfNotNull(editor.hintText, editor.label, editor.fieldName).joinToString(" ")
+    if (!safeTextTarget(editor.inputType, label) || sensitive.containsMatchIn(label)) return false
+    val screen = freshScreen()?.takeIf { !it.hasPasswordField } ?: return false
+    val risk = ActionRiskContext("input_text", label, editor.fieldName.orEmpty(), owner, screen.visibleTexts)
+    if (!authorize(risk)) return false
+    fun editorStillCurrent(active: EditorInfo?): Boolean =
+        active != null && active === editor && active.packageName == owner &&
+            active.privateImeOptions == null && active.actionLabel == null &&
+            safeTextTarget(active.inputType, label)
+    val connection = withContext(Dispatchers.Main.immediate) {
+        inputMethod?.takeIf { it.currentInputStarted && it.currentInputEditorInfo === editor }?.currentInputConnection
+    } ?: return false
+
+    suspend fun readbackMatches(expected: String): Boolean {
+        if (!editorStillCurrent(activeEditor()) || !authorize(risk)) return false
+        val around = connection.getSurroundingText(expected.length + 1, 1, 0) ?: return false
+        // Replacing the whole field leaves the cursor at the end and no surrounding text.
+        val exact = around.selectionStart == expected.length && around.selectionEnd == expected.length &&
+            expected.contentEquals(around.text)
+        return exact && windowsOnDisplay(displayId).textWindow(owner) == windowId && authorize(risk)
+    }
+
+    // Already showing the requested value (e.g. a previous attempt landed): verify, do not write again.
+    if (readbackMatches(text)) return true
+
+    // Replace the whole field even when it carries prefilled text: select all, then commit once so the
+    // selection is replaced rather than appended. Verify on the same connection; never retry a mismatch.
+    val dispatched = withContext(Dispatchers.Main.immediate) {
+        val ime = inputMethod ?: return@withContext false
+        val current = ime.currentInputEditorInfo
+        if (!authorize(risk) || !PhoneControlGateState.isMasterEnabled() ||
+            PhoneControlAccessibilityService.instance.value !== this@commitFocusedText ||
+            !ime.currentInputStarted || !editorStillCurrent(current) ||
+            windowsOnDisplay(displayId).textWindow(owner) != windowId ||
+            freshScreen()?.hasPasswordField == true
+        ) return@withContext false
+        currentCoroutineContext().ensureActive()
+        val existing = runCatching {
+            connection.getSurroundingText(4096, 4096, 0)?.text?.toString().orEmpty()
+        }.getOrDefault("")
+        // Select the existing value so commitText replaces it rather than appending. The return value
+        // is not trusted (stub/device variance); the readback below proves the final field contents.
+        if (existing.isNotEmpty()) {
+            runCatching { connection.setSelection(0, existing.length) }
+                .onFailure { /* selection is best-effort; readback verifies the result */ }
+        }
+        connection.commitText(text, 1, null)
+        true
+    }
+    return dispatched && readbackMatches(text)
 }
 
 // commitText returns void. Verify on the same connection, never retry on a mismatch.
