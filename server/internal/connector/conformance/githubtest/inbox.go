@@ -1,7 +1,6 @@
 package githubtest
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/githubwire"
 )
 
 // Inbox is the real connector as exercised by the subscription tests.
@@ -21,7 +19,7 @@ type Inbox interface {
 }
 
 // OpenInbox primes the Inbox through the first Watch update with the same notifications as the module tests.
-func OpenInbox(t *testing.T, factory githubwire.Factory) Inbox {
+func OpenInbox(t *testing.T) Inbox {
 	t.Helper()
 	list, prs, comments := Notifications(Yesterday())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,20 +44,7 @@ func OpenInbox(t *testing.T, factory githubwire.Factory) Inbox {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	c := Open(t, factory, srv.URL).(Inbox)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	if err := c.Watch(ctx, func(scope connectorwire.Scope) {
-		if scope == connectorwire.ScopeInbox {
-			cancel()
-		}
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if ctx.Err() != context.Canceled {
-		t.Fatalf("waiting for the first Inbox update: %v", ctx.Err())
-	}
-	return c
+	return open(t, srv.URL, true)
 }
 
 // Note is a notification about a single thread.

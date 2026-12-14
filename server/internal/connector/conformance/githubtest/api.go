@@ -4,39 +4,13 @@
 package githubtest
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/githubwire"
 )
-
-// Open runs the real connector through its first machine sign-in against the test server.
-func Open(t *testing.T, factory githubwire.Factory, apiRoot string) githubwire.Connector {
-	t.Helper()
-	cfg := githubwire.Config{Auth: githubwire.AuthConfig{FromMachine: "mac"}, APIRoot: apiRoot}
-	c := factory(cfg, "Mac", func(context.Context, string) (string, error) { return "example-token", nil })
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	var run sync.WaitGroup
-	run.Go(func() { c.Run(ctx) })
-	defer run.Wait()
-	defer cancel()
-	tick := time.NewTicker(time.Millisecond)
-	defer tick.Stop()
-	for c.Status(ctx).State != connectorwire.StateOK {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("GitHub sign-in: %+v", c.Status(ctx))
-		case <-tick.C:
-		}
-	}
-	return c
-}
 
 // Yesterday keeps the fixture inside the connector's rolling Inbox and archive windows.
 func Yesterday() time.Time { return time.Now().UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour) }
@@ -71,7 +45,9 @@ func ArchiveServer(t *testing.T, day time.Time) (string, func() []string) {
 			return
 		}
 		mu.Lock()
-		seen = append(seen, r.URL.RequestURI())
+		if r.URL.Path != "/user" {
+			seen = append(seen, r.URL.RequestURI())
+		}
 		mu.Unlock()
 		if b, ok := routes[r.URL.Path]; ok {
 			_, _ = w.Write([]byte(b))
