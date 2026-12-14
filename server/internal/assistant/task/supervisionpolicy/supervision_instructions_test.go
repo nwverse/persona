@@ -363,6 +363,11 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 			"GuestOf home/bg", "LeadIdle  false", "RecordSupervisionRole home/bg background",
 			`LeaderPolicy bg "policy background #1" idle=true background #1`},
 	}, {
+		name: "the background supervisor's id on a computer the settings do not name for it", machine: home, id: bg,
+		set: func(f *fake) { f.settings.backgroundMachine = away },
+		calls: []string{"Settings #1", "Session home/bg", "IsBackgroundCallerOn home/bg", "SupervisionRoleOf bg",
+			"OwnsOpenSupervision bg"},
+	}, {
 		name: "the background supervisor's caller", machine: home, id: "round",
 		set:  func(f *fake) { f.bgCallers = map[string]bool{"home/round": true} },
 		want: role{text: "led: policy background #1", role: "background"},
