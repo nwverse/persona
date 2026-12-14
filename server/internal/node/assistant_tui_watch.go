@@ -151,19 +151,23 @@ func (b *tuiBridge) watch(ctx context.Context) int {
 // screenState reports background work as it changes, and ends a turn the screen shows over that no line ended.
 func (b *tuiBridge) screenState(plain string) {
 	b.mu.Lock()
-	tasks, emit := b.taskInventory.Update(plain)
+	tasks, emitTasks := b.taskInventory.Update(plain)
+	// The translator is also touched by readTranscript and the undelivered path, so its idle
+	// predicate and state transition must stay under b.mu; only the emits happen outside it.
+	var idleEvents []map[string]any
+	if b.tr.busy && time.Since(b.rowAt) > tuiIdleQuiet && inputBoxVisible(plain) && !screen.Choosing(plain) &&
+		!screen.ClaudeSpinnerRunning.MatchString(plain) {
+		idleEvents = b.tr.idle()
+	}
 	b.mu.Unlock()
-	if emit {
+	if emitTasks {
 		list := make([]map[string]any, len(tasks))
 		for i, t := range tasks {
 			list[i] = map[string]any{"description": t}
 		}
 		b.out.emit(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": list})
 	}
-	if b.tr.busy && time.Since(b.rowAt) > tuiIdleQuiet && inputBoxVisible(plain) && !screen.Choosing(plain) &&
-		!screen.ClaudeSpinnerRunning.MatchString(plain) {
-		for _, ev := range b.tr.idle() {
-			b.out.emit(ev)
-		}
+	for _, ev := range idleEvents {
+		b.out.emit(ev)
 	}
 }
