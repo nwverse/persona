@@ -410,6 +410,7 @@ func TestApproveRefusesWhatNoVouchedDeviceApproved(t *testing.T) {
 	}{
 		{"expired", proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}, time.Hour, expired},
 		{"dismissed at its deadline", proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn}, 0, expired},
+		{"dismissed in its last second", proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn}, 500 * time.Millisecond, expired},
 		{"withdrawn before its deadline", proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn}, time.Hour, declined},
 		{"approved, not through the hub", proto.Resolution{Allow: ptr(true), Always: true}, time.Hour, elsewise},
 		{"declined", proto.Resolution{Allow: ptr(false)}, time.Hour, declined},
