@@ -352,7 +352,7 @@ func TestTaskLeaderReworkKindTwoTrackCap(t *testing.T) {
 	}
 }
 
-func TestTaskReviewEscalatesToNextCandidate(t *testing.T) { // root wiring; matrix in reworkescalation/scenario_test.go
+func TestTaskReviewEscalatesToNextCandidate(t *testing.T) {
 	st := restartHistoryStore{&profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
 	setCollaborationRoles(t, s, true)
