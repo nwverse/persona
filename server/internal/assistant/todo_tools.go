@@ -635,6 +635,9 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if !ok {
 		return "", fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
+	if seat, _ := s.activeSupervisor(ctx, self); seat.IsSpace() && supervisorOf(t) != "" && supervisorOf(t) != self && !s.governsSpaceTask(ctx, self, t) {
+		return "", errors.New("the task is supervised by another conversation")
+	}
 	now, loc := time.Now(), s.location(ctx)
 	var outward outboundReply
 	if a.OutwardReply != nil {

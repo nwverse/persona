@@ -106,7 +106,7 @@ func MarkAskedBy(asked []prompts.SnapshotAsked, machine, self string) []prompts.
 // Visible applies the current privacy policy to a shared snapshot before either
 // prompt profile selects rows. A policy change can outlive the source read.
 func Visible(s prompts.Snapshot, hidden map[string]bool, privateSpace func(string) bool) prompts.Snapshot {
-	if len(hidden) == 0 {
+	if len(hidden) == 0 && privateSpace == nil {
 		return s
 	}
 	visible := func(o prompts.SnapshotOwner) bool { return !hidden[o.Origin] && !hidden[o.Supervisor] }

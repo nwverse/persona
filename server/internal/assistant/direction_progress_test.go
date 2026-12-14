@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -186,7 +187,24 @@ func TestUSM07SpaceProgress(t *testing.T) {
 		}
 	}
 	s.trackReg.mu.Unlock()
+	if got := s.directionClearSnapshot(ctx, "server", "lead-space"); !strings.Contains(got, "sample internal title") {
+		t.Fatal(got)
+	}
+	if got := s.contextSnapshot(ctx, "lead-space", false, nil); strings.Contains(got, "sample internal title") {
+		t.Fatal("anonymous read exposed a private title")
+	}
+	if got, _ := s.contextSnapshotRev(ctx, "lead-space", false, false, false, false, "server", "lead-space", nil); !strings.Contains(got, "sample internal title") {
+		t.Fatal(got)
+	}
 	if got := snapshot(); strings.Contains(got, "review sample") || strings.Contains(got, "sample internal title") || !strings.Contains(got, "scope=space") || !strings.Contains(got, "open=1") {
 		t.Fatal(got)
+	}
+}
+
+func TestPrivatePlanBeyondTitleLimit(t *testing.T) {
+	row := planSnapshotRow(&TaskPlan{Tasks: []PlanTask{{Title: "A"}, {Title: "B"}, {Title: "C"}, {Title: "D"}, {Title: "E", Supervisor: "private"}}}, time.UTC)
+	got := livesnapshot.Visible(prompts.Snapshot{Plans: []prompts.SnapshotPlan{row}}, map[string]bool{"private": true}, nil)
+	if !slices.Equal(row.Titles, []string{"A", "B", "C"}) || len(got.Plans) != 0 {
+		t.Fatal(row, got.Plans)
 	}
 }

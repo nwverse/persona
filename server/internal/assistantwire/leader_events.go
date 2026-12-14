@@ -64,3 +64,19 @@ type LeaderReportEvent struct {
 
 // LeaderReportTextMost is how long a report's text may be, in characters.
 const LeaderReportTextMost = 300
+
+// LeaderProgressSnapshot is a leader's summary of its direction.
+type LeaderProgressSnapshot struct {
+	Reached  string    `json:"reached,omitempty"`
+	Doing    string    `json:"doing,omitempty"`
+	NeedsYou string    `json:"needs_you,omitempty"`
+	Links    []string  `json:"links,omitempty"`
+	At       time.Time `json:"at"`
+}
+
+type LeaderProgressInput struct {
+	Reached  string   `json:"reached"`
+	Doing    string   `json:"doing"`
+	NeedsYou string   `json:"needs_you"`
+	Links    []string `json:"links"`
+}

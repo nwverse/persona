@@ -86,3 +86,11 @@ func TestVisibleRechecksPrivateSpaceWithoutChangingCache(t *testing.T) {
 		t.Fatal("privacy filter changed cached rows")
 	}
 }
+
+func TestVisiblePrivateAgentWithoutSupervisor(t *testing.T) {
+	cached := prompts.Snapshot{Needs: []prompts.SnapshotAgent{{Space: "private"}, {Space: "public"}}, Working: []prompts.SnapshotAgent{{Space: "private"}}}
+	got := Visible(cached, nil, func(slug string) bool { return slug == "private" })
+	if len(got.Needs) != 1 || got.Needs[0].Space != "public" || len(got.Working) != 0 || len(cached.Needs) != 2 {
+		t.Fatal(got)
+	}
+}

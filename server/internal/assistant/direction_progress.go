@@ -30,7 +30,7 @@ import (
 
 const directionNameMost = 40
 
-type leaderProgress = supervisequeue.Progress
+type leaderProgress = assistantwire.LeaderProgressSnapshot
 
 var errNoDirection = errors.New("no such direction: GET /api/v1/assistant/leaders lists them")
 
@@ -174,7 +174,7 @@ func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leade
 	if !s.todoEventsOn() {
 		return false, nil
 	}
-	ev := p.Event(s.lang(ctx), lead, seat.Space, s.leaderReportLevel(ctx, assistantwire.LeaderProgress), s.privateSupervisor(ctx, seat.Space))
+	ev := supervisequeue.ProgressEvent(p, s.lang(ctx), lead, seat.Space, s.leaderReportLevel(ctx, assistantwire.LeaderProgress), s.privateSupervisor(ctx, seat.Space))
 	s.todoQueue(todoNotice{assistantwire.EventLeaderReport, ev})
 	return true, nil
 }
@@ -396,7 +396,7 @@ func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spaces
 			p = *d.Progress
 		}
 		private := s.privateSupervisor(ctx, seat.Space)
-		p.Brief(&bl, now, loc, private)
+		supervisequeue.BriefProgress(p, &bl, now, loc, private)
 		if private {
 			bl.ID, bl.SpaceSlug = "", ""
 		}
@@ -417,7 +417,7 @@ func (s *Service) privateSpaceName(ctx context.Context) string {
 	return i18n.T(s.lang(ctx), "assistant-supervisors.private")
 }
 
-func (s *Service) privateSeats(ctx context.Context) map[string]bool {
+func (s *Service) privateSeats(ctx context.Context, viewer string) map[string]bool {
 	seats, _ := s.supervisors(ctx).Spaces(ctx)
 	hidden := map[string]bool{}
 	for _, seat := range seats {
@@ -425,5 +425,6 @@ func (s *Service) privateSeats(ctx context.Context) map[string]bool {
 			hidden[seat.ID] = true
 		}
 	}
+	delete(hidden, viewer)
 	return hidden
 }

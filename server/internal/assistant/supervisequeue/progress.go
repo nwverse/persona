@@ -28,25 +28,9 @@ const (
 	BriefLeaderParkLong = 24 * time.Hour
 )
 
-// Progress is a leader's summary of its direction.
-type Progress struct {
-	Reached  string    `json:"reached,omitempty"`
-	Doing    string    `json:"doing,omitempty"`
-	NeedsYou string    `json:"needs_you,omitempty"`
-	Links    []string  `json:"links,omitempty"`
-	At       time.Time `json:"at"`
-}
-
-type ProgressInput struct {
-	Reached  string   `json:"reached"`
-	Doing    string   `json:"doing"`
-	NeedsYou string   `json:"needs_you"`
-	Links    []string `json:"links"`
-}
-
 // NormalizeProgress applies the same normalization to MCP, HTTP and node CLI reports.
-func NormalizeProgress(a ProgressInput, at time.Time) (Progress, error) {
-	p := Progress{Reached: textfmt.Clip(textfmt.OneLine(a.Reached), progressPartMost), Doing: textfmt.Clip(textfmt.OneLine(a.Doing), progressPartMost),
+func NormalizeProgress(a assistantwire.LeaderProgressInput, at time.Time) (assistantwire.LeaderProgressSnapshot, error) {
+	p := assistantwire.LeaderProgressSnapshot{Reached: textfmt.Clip(textfmt.OneLine(a.Reached), progressPartMost), Doing: textfmt.Clip(textfmt.OneLine(a.Doing), progressPartMost),
 		NeedsYou: textfmt.Clip(textfmt.OneLine(a.NeedsYou), progressPartMost), At: at}
 	for _, l := range a.Links {
 		if l = strings.TrimSpace(l); l != "" && !slices.Contains(p.Links, l) && len(p.Links) < progressLinksMost {
@@ -54,12 +38,12 @@ func NormalizeProgress(a ProgressInput, at time.Time) (Progress, error) {
 		}
 	}
 	if p.Reached == "" && p.Doing == "" && p.NeedsYou == "" {
-		return Progress{}, errors.New("say at least one of reached, doing and needs_you")
+		return assistantwire.LeaderProgressSnapshot{}, errors.New("say at least one of reached, doing and needs_you")
 	}
 	return p, nil
 }
 
-func (p Progress) Event(l i18n.Lang, lead, slug, level string, private bool) assistantwire.LeaderReportEvent {
+func ProgressEvent(p assistantwire.LeaderProgressSnapshot, l i18n.Lang, lead, slug, level string, private bool) assistantwire.LeaderReportEvent {
 	var parts []string
 	for _, x := range []struct{ key, text string }{{"progress_reached", p.Reached}, {"progress_doing", p.Doing}, {"progress_needs_you", p.NeedsYou}} {
 		if x.text != "" {
@@ -82,7 +66,7 @@ func (p Progress) Event(l i18n.Lang, lead, slug, level string, private bool) ass
 	}
 	return ev
 }
-func (p Progress) Brief(bl *prompts.BriefLeader, now time.Time, loc *time.Location, private bool) {
+func BriefProgress(p assistantwire.LeaderProgressSnapshot, bl *prompts.BriefLeader, now time.Time, loc *time.Location, private bool) {
 	if !p.At.IsZero() && !private {
 		bl.UpdatedAt = p.At.In(loc).Format("01-02 15:04")
 		if now.Sub(p.At) < briefLeaderProgressFresh {

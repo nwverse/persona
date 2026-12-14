@@ -487,8 +487,13 @@ func (s *Service) governsSpaceTask(ctx context.Context, self string, t Todo) boo
 	if !seat.IsSpace() || t.Origin == "" {
 		return false
 	}
+	// A transfer to an authoritative supervisor ends the dispatching space's claim.
+	sup := supervisorOf(t)
+	if sup != "" && sup != self && (s.supervises(ctx, sup) || s.isBackground(ctx, sup)) {
+		return false
+	}
 	space, _ := s.conversationSpace(ctx, t.Origin)
-	return s.canGovern(ctx, self, supervisionstore.NewTarget(space, t.Origin, supervisorOf(t)))
+	return s.canGovern(ctx, self, supervisionstore.NewTarget(space, t.Origin, sup))
 }
 
 // sideOwnsAgent reports whether side conversation self owns agent machineID/sessionID: it currently supervises its open
@@ -554,7 +559,10 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 	defer s.adoptMu.Unlock()
 	doneWhen, expect = cleanDoneWhen(doneWhen), max(0, min(expect, 24*60))
 	if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
-		take := opts.govern && supervisorOf(t) != self && s.governsSpaceTask(ctx, self, t)
+		take := opts.govern && supervisorOf(t) != self
+		if take && !s.governsSpaceTask(ctx, self, t) {
+			return Todo{}, false, errors.New("the task is outside this supervisor's authority")
+		}
 		if err := othersTask(c, t, self); err != nil && !take {
 			return Todo{}, false, err
 		}

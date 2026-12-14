@@ -13,7 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -32,7 +32,7 @@ type directionCreateInput struct {
 	SessionID string `json:"session_id,omitempty"`
 }
 
-type directionProgressInput = supervisequeue.ProgressInput
+type directionProgressInput = assistantwire.LeaderProgressInput
 
 func directionInvalidf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errDirectionInvalid, fmt.Sprintf(format, args...))

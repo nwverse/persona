@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,13 +43,13 @@ func TestUSM04LogicalInventory(t *testing.T) {
 
 func TestUSM07PrivateProgress(t *testing.T) {
 	now := time.Now()
-	p := Progress{At: now, Doing: "sample work", Reached: "first step", NeedsYou: "choose", Links: []string{"https://example.com"}}
-	ev := p.Event(i18n.Lang("en"), "lead-space", "space-alpha", "", true)
+	p := assistantwire.LeaderProgressSnapshot{At: now, Doing: "sample work", Reached: "first step", NeedsYou: "choose", Links: []string{"https://example.com"}}
+	ev := ProgressEvent(p, i18n.Lang("en"), "lead-space", "space-alpha", "", true)
 	if ev.Doing != "" || ev.Reached != "" || ev.NeedsYou != "" || ev.Link != "" || len(ev.Links) != 0 || ev.Text != ev.Kind || ev.Scope != "space" {
 		t.Fatal(ev)
 	}
 	b := prompts.BriefLeader{Open: 2}
-	p.Brief(&b, now, time.UTC, true)
+	BriefProgress(p, &b, now, time.UTC, true)
 	if b.Open != 2 || b.Doing != "" || b.Reached != "" || b.NeedsYou != "" {
 		t.Fatal(b)
 	}
