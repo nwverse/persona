@@ -30,7 +30,7 @@ var movedClusters = []struct {
 	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
 	{"assistant", "../extensions/knowledge-history", []string{"kb_history"}, nil}, // moved on into the portable driver (#31852)
-	{"modules/knowledge-history/kbhistory", "../extensions/knowledge-history", []string{"pace", "retry", "media_staging", "status", "tools", "call", "source", "anchor", "run"}, nil},
+	{"knowledgeuihost/historyadapt", "../extensions/knowledge-history", []string{"pace", "retry", "media_staging", "status", "tools", "call", "source", "anchor", "run"}, nil},
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
 	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module, now knowledge-history (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
@@ -526,6 +526,18 @@ var movedClusters = []struct {
 	{"assistant", "assistant/machinehandoff", []string{"machine_handoff.go"}, []string{"machineHandoffMaxAgents",
 		"machineHandoffWait", "machineHandoffAttempt", "machineHandoffRequestIDPattern", "validMachineHandoff",
 		"sameMachineHandoff", "countMachineHandoff", "finishMachineHandoffItem"}},
+	// The agents switch (#7891, #5973, #6008): agent_switch and agents_switch, which move Claude Code agents to another
+	// launcher, and the queue of the busy ones, a component whose Host names what it uses. agents_switch.go moved whole;
+	// the root keeps the name agent_switch.go, which the cross-client tracking spec cites, for its side (switchQueue, the
+	// Service field's type, now an alias of the component's Queue; the accessor; the Host adapter; the forwarders; and
+	// switchStopped, which root files outside the switch read), so the prefix is the moved file's full name and the
+	// root's agents_switch_test.go stays. The row lists the set's own top-level names that left, which the package keeps
+	// unexported; the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/agentswitch", []string{"agents_switch.go"}, []string{"switchQueueKey", "switchQueueMaxAge",
+		"switchRetryAfter", "switchParallel", "switchContinued", "switchDone", "switchOnResume", "switchQueued",
+		"switchRefused", "agentsSwitchArgs", "switchItem", "limitStopped", "switchWaits", "switchBusy", "switchReport",
+		"queuedSwitch", "switchKey", "agentSwitchWait", "agentSwitchArgs", "switchTarget", "errOnLauncherAlready",
+		"switchUnsupported"}},
 	// The usage-limit waits (#31033): when a subscription's usage limit resets, whether a session waits it out or is
 	// taken up after it, when the manager continues, and a failed scheduled run's provider recovery time. usage_limit.go
 	// moved whole; the root reads the names it calls through aliases under their old names (fleet.go), so the row lists
@@ -621,6 +633,18 @@ var movedClusters = []struct {
 	// root gave up (revisionDiscoveryKey stays as an alias; the rest were Service methods, which the check does not
 	// read), so the row lists none, and the root may not declare a name the package exports.
 	{"assistant", "assistant/mcpdiscovery", nil, nil},
+	// The space close (#7891, #19120): a space's preview, confirmation and undo, a component on the Service's
+	// spaceCloses book whose Host names what it uses. The root keeps the file's name, space_close.go, for its side
+	// (spaceCloseBook, the Service field's type, now an alias of the component's Book; the outcomes the root's tests
+	// compare under their old names; the forwarder spaceCloseRoutes; and the Host adapter), so the row has no prefix:
+	// space_close_test.go and the other space_*.go files are other things. It lists the set's own top-level names that
+	// left, which the package keeps unexported; the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/spaceclose", nil, []string{"spaceCloseTTL", "spaceCloseMaxAgents", "spaceCloseParallel",
+		"spaceCloseStatusWait", "spaceCloseWorkspaceMax", "spaceCloseHerdr", "spaceCloseGone", "spaceCloseRequest",
+		"spaceCloseAgent", "spaceCloseWorkspace", "spaceClosePreview", "spaceCloseDone", "spaceCloseUndone",
+		"spaceClosePlan", "spaceCloseUndo", "spaceCloseError", "spaceCloseRefusal", "spaceCloseListed", "spaceCloseRunning",
+		"inSpaceWorkspace", "spaceCloseBusyKey", "workspaceOutsiders", "compactSessionIDs", "spaceCloseWorkspaceFailed",
+		"newSpaceCloseToken"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
