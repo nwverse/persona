@@ -19,10 +19,13 @@ import (
 // is not its smallest. It is the block's in everything else: computed from the task_reviewed and todo_reopened rows of
 // availability_supervision.go with no model call, named at most once in the root's setupQuietFor, and never acted on
 // (the binding is the owner's to change in Model Settings). This file reads the tier and counts the reviews; the
-// root's setup_suggest_tier.go asks it while the background supervisor is on, and its setup_suggest.go judges the
+// root's setup_suggest_tier.go tells it whether the background supervisor is on, and its setup_suggest.go judges the
 // numbers and words the line.
 //
 // Only down: nothing here suggests a stronger tier, whatever the numbers.
+//
+// The line's two thresholds sit beside the count they apply to, but nothing in this package reads them: the root's
+// suggests judges SetupTierCount's numbers with them, under its names setupTierMin and setupTierReopenedIn.
 const (
 	// SetupTierMin is how many settled acceptances (the Settled of SummarizeSupervision's ByModel) the background
 	// supervisor must have made on its current model within the block's lookback (the root's setupLookback) before its

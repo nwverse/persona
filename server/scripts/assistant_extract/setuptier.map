@@ -18,7 +18,7 @@
 #   supervisorTier type goes (its lower id was never read). setupTierCount becomes SetupTierCount and answers the
 #   settled and reopened counts, not the root's setupNumber. setupTier goes back to the root (below). The comments
 #   name the root's setupQuietFor and setupLookback as the root's, and the file's opening comment says which side
-#   does what.
+#   does what and that only the root's suggests reads the two thresholds.
 # - availability/host.go: the package doc names the tier line, and Models' count of uses.
 # - setup_suggest_tier.go (the root's, which keeps its name: docs/assistant/assistant.md cites it): the codemod moved
 #   the file whole, so the root writes its side anew in place of zzsetuptier_wire.go. It holds setupTierMin and
