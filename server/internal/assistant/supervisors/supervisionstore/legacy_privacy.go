@@ -123,7 +123,7 @@ func visibleAgents(agents []wire.SupervisorProjectionAgent, hidden func(string) 
 	out := make([]wire.SupervisorProjectionAgent, 0, len(agents))
 	changed := false
 	for _, agent := range agents {
-		if hidden(agent.SessionID) {
+		if hidden(string(agent.SessionID)) {
 			changed = true
 			continue
 		}
