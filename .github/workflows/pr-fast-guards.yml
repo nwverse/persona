@@ -45,7 +45,6 @@ jobs:
             /CLAUDE.md
             /docs/lessons/common.md
             *go.mod
-            *.go
       - name: Select checks from the synthetic merge
         id: paths
         env:
@@ -68,9 +67,14 @@ jobs:
           echo "BASE=$base" >> "$GITHUB_ENV"
           echo "base=$base" >> "$GITHUB_OUTPUT"
           git -C "$GITHUB_WORKSPACE" diff --no-renames --name-only -z "$base" HEAD -- > "$RUNNER_TEMP/paths"
-          git -C "$GITHUB_WORKSPACE" archive "$base" scripts/ci scripts/privacy_check.py config.example.json \
-            scripts/hooks/core-change-check.py scripts/test/core_paths.py scripts/test/module_classification.py \
-            schema/core-paths.txt schema/module-classification.txt android/settings.gradle.kts | tar -x -C "$RUNNER_TEMP"
+          # Archiving the repository root fetches every blob even with path filters.
+          git -C "$GITHUB_WORKSPACE" archive --prefix=scripts/ci/ "$base:scripts/ci" | tar -x -C "$RUNNER_TEMP"
+          for path in scripts/privacy_check.py config.example.json scripts/hooks/core-change-check.py \
+                      scripts/test/core_paths.py scripts/test/module_classification.py \
+                      schema/core-paths.txt schema/module-classification.txt android/settings.gradle.kts; do
+            mkdir -p "$RUNNER_TEMP/$(dirname "$path")"
+            git -C "$GITHUB_WORKSPACE" show "$base:$path" > "$RUNNER_TEMP/$path"
+          done
           python3 -I -B - "$RUNNER_TEMP" >> "$GITHUB_OUTPUT" <<'PY'
           from pathlib import Path
           import sys
@@ -98,8 +102,13 @@ jobs:
       - name: Check formatting of changed Go files
         shell: bash
         run: |
-          git -C "$GITHUB_WORKSPACE" diff --no-renames --diff-filter=AMT --name-only -z "$BASE" HEAD -- '*.go' |
-            sed -z 's|^|./|' | xargs -0 -r python3 -I -B "$RUNNER_TEMP/scripts/ci/gofmt.py"
+          files="$RUNNER_TEMP/changed-go"
+          git -C "$GITHUB_WORKSPACE" diff --no-renames --diff-filter=AMT --name-only -z "$BASE" HEAD -- '*.go' > "$files"
+          if [[ -s "$files" ]]; then
+            git -C "$GITHUB_WORKSPACE" --literal-pathspecs restore --ignore-skip-worktree-bits \
+              --pathspec-from-file="$files" --pathspec-file-nul
+            sed -z 's|^|./|' "$files" | xargs -0 python3 -I -B "$RUNNER_TEMP/scripts/ci/gofmt.py"
+          fi
       - name: Check migration history and compatibility
         if: steps.paths.outputs.migrations == 'true'
         shell: bash
@@ -145,6 +154,13 @@ jobs:
           fetch-depth: 2
           filter: blob:none
           persist-credentials: false
+          sparse-checkout: |
+            server
+            sdk/go
+            schema
+            scripts/ci
+            scripts/test
+            docs/server
       - uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
