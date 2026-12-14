@@ -283,6 +283,9 @@ internal fun ChatActions.inGroup(names: GroupNames): ChatActions {
                 is AgentStartResult.Created -> AgentStartResult.Created(names.session(r.session))
                 else -> r
             }
+        override suspend fun questionReads(session: SessionKey) = source.questionReads(names.raw(session))
+        override suspend fun markQuestionsRead(session: SessionKey, ids: List<String>) =
+            source.markQuestionsRead(names.raw(session), ids)
     }
 }
 
@@ -460,9 +463,11 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
                 execution = execution?.local(),
                 runExecution = runExecution?.local())
         override suspend fun tasks() = source.tasks().map { it.local() }
+        override suspend fun tasks(tag: String?) = source.tasks(tag).map { it.local() }
         override suspend fun saveTask(task: ScheduledTask) = source.saveTask(
             task.copy(executionMachineId = task.executionMachineId?.let { id -> if (id.isEmpty()) "" else names.rawMachine(id) }),
         ).local()
+        override suspend fun patchTask(id: String, patch: ScheduledTaskPatch) = source.patchTask(id, patch).local()
         override suspend fun deleteTask(id: String) = source.deleteTask(id)
         override suspend fun runTask(id: String) = names.key(source.runTask(id))
         override suspend fun freshTask(id: String) = source.freshTask(id).local()

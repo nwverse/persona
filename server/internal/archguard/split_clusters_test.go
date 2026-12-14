@@ -550,6 +550,22 @@ var movedClusters = []struct {
 	// the check does not read.
 	{"assistant", "assistant/attentionmode", nil, []string{"attentionSettingsKey", "attentionCacheTTL", "attentionIdle",
 		"attentionFieldMax", "newAttention", "questionInFocus", "errAttentionStore", "attentionErr", "writeAttention"}},
+	// The native archive (#7891, #88): the tool's own archive of a session that follows Persona's, its records, retries
+	// and refusals, a component whose Host names what it uses. The root keeps the file's name, agent_archive_native.go,
+	// for its side (agentNativeBook, the Service field's type, now an alias of the component's Book; the node's methods
+	// and the states under their old names; the accessor; the Host adapter; and the forwarders), so the row has no
+	// prefix: agent_archives.go, agent_archive_*.go and their tests are other things. It lists the set's own top-level
+	// names that left, which the package keeps unexported; the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/nativearchive", nil, []string{"agentNativeArchivesKey", "nativeArchiveIdentityConflict",
+		"nativeArchiveCallTimeout", "nativeArchiveAwait", "nativeArchiveRetry", "nativeArchiveRetryMost", "agentNativeArchive",
+		"nativeArchiveRefusal", "nativeArchiveBackoff"}},
+	// The weekly setup block's tier line (#7891, #5805): the tier below the background supervisor's model, what its
+	// provider calls a model, what the supervisor's purpose runs on and the count of its settled and reopened
+	// acceptances joined the availability component (scripts/assistant_extract/setuptier.map). The root keeps the
+	// file's name, setup_suggest_tier.go, for its side (the line's number and the two thresholds as aliases), so the
+	// row has no prefix. It lists the root's top-level names that left; setupTierOf was a Service method, which the
+	// check does not read.
+	{"assistant", "assistant/availability", nil, []string{"tierBelow", "tierModelName", "supervisorTier", "setupTierCount"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

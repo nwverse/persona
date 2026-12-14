@@ -1548,7 +1548,13 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   them go once those files can name the component, and with them the two comments there that still give the old paths
   (`supervise_background.go`, `supervise_review.go`). The root's integration tests of the metrics stay in the root
   while they build a `Service`, reading the waits through its `hooks.go`; the two tests that need no root production
-  code (the availability and the supervision read over a window of work events) are the component's own.
+  code (the availability and the supervision read over a window of work events) are the component's own. The weekly
+  setup block's tier line joined it later (`server/scripts/assistant_extract/setuptier.map`): the tier below the
+  background supervisor's model and the count of its settled and reopened acceptances
+  (`server/internal/assistant/availability/setup_suggest_tier.go`), read through the `Models()` its `Host` already
+  had. The root's `setup_suggest_tier.go` keeps the line's number (`setupTier`), which reads from the settings whether
+  the background supervisor is on, and the line's two thresholds under their old names, which `setup_suggest.go`
+  judges with; the tests of the tier ladder and the count are the component's.
 - **The outbound text checks** are the library `assistant/outboundtext`: the @mention parsing and validation of a
   `message_send` (the wire text, the owner's editable text and the bindings between them), the sanitizing of remote
   metadata and owner notes before a card shows them, and the message size limits, moved with the same codemod
@@ -2564,6 +2570,24 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   feed, and the to-do handoff's run and record. The root's machine handoff tests move agents through a whole
   `Service` and reach the component through `hooks.go`; the request's checks, the route, the job, the loop's passes
   and a handoff's outcome are the component's own tests, on a `platformtest.FakeBase`.
+- **The native archive** is `assistant/nativearchive` (#7891, #88, `docs/integrations/codex.md`): an archive or
+  restore the user makes in Persona is asked of the tool that owns the session too (`session.archive` /
+  `session.unarchive` on its node), what the tool answered is kept per session under the `sessions.archived.native`
+  setting, a pending one is tried again with a backoff when its computer's session list comes in, a refusal is asked
+  again when the node lists new evidence about the session, and a restore Persona makes by itself on new activity is
+  followed, unless the archive was Persona's alone. `agent_archive_native.go`'s body moved with the codemod
+  (`server/scripts/assistant_extract/nativearchive.map` has the replay command and the hand edits). Its state is the
+  `Service`'s `agentNative` field, whose type `agentNativeBook` is an alias of the component's `Book`, so the `Service`
+  gains no field: the root makes the component at each use on that field through `s.nativeArchives()`. The root keeps
+  `agent_archive_native.go` for its side: the alias, the node's methods and the states under their old names, the
+  accessor, the `Host` adapter, and one-line forwarders that keep `agent_archives.go`, `agent_archive_close.go`,
+  `agent_archive_idle.go`, `agent_archive_tools.go` and `service.go` unchanged. Its `Host` names the store, the log,
+  the node call, the node's own listing of a session (the root reads the physical devices), the read receipt, and
+  Persona's own archive records, which the adapter hands over as one loaded snapshot per session list, so no root
+  type is in the `Host`. The root's native archive tests run it through a whole `Service` and reach the records' key,
+  the records' read after a restart, a book read with one pending archive and one call of the worker through
+  `hooks.go`; the backoff, a refusal's clearing, the answers of the tool, a wish made during a call, the wait for the
+  answer and the follow of Persona's own restore are the component's own tests, on a fake `Host`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
