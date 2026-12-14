@@ -263,7 +263,7 @@ func TestUSM06Transfers(t *testing.T) {
 		}
 		from = to
 	}
-	for _, to := range []string{"side0001", "lead0001"} {
+	for _, to := range []string{"side0001", "lead0001", "side0001", "conv1"} {
 		if _, err := s.reorganizeTodos(ctx, todoReorganizeRequest{IDs: []string{task.ID}, DirectionID: &to, TransferSupervision: true}); err != nil {
 			t.Fatal(err)
 		}

@@ -637,7 +637,7 @@ func MissingSupervisors(ctx context.Context, primary string, machines, ids []str
 	}
 	listed := map[string]bool{}
 	for _, row := range list {
-		listed[row.SessionID] = true
+		listed[row.SessionID] = row.Status != proto.StatusOffline
 	}
 	homes := map[string][2]string{}
 	for _, id := range ids {
@@ -646,6 +646,7 @@ func MissingSupervisors(ctx context.Context, primary string, machines, ids []str
 		}
 		home, execution := resolve(id)
 		homes[id] = [2]string{canonical(home), canonical(execution)}
+		machines = append(machines, home)
 		if home != execution {
 			machines = append(machines, execution)
 		}
@@ -660,11 +661,11 @@ func MissingSupervisors(ctx context.Context, primary string, machines, ids []str
 		seen[key] = true
 		rows, err := sessions(ctx, mid)
 		if err != nil {
-			unknown[key] = true
+			unknown[key] = !errors.Is(err, apierr.ErrOffline)
 			continue
 		}
 		for _, row := range rows {
-			listed[row.SessionID] = true
+			listed[row.SessionID] = listed[row.SessionID] || row.Status != proto.StatusOffline
 		}
 	}
 	missing := map[string]bool{}

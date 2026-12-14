@@ -8,7 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
+
 	"reflect"
 	"slices"
 	"strings"
@@ -267,14 +267,7 @@ func TestOrganizationSnapshotTreeFixture(t *testing.T) {
 }
 
 func TestOrganizationSnapshotStateMappingFixtures(t *testing.T) {
-	raw, err := os.ReadFile("../../../spec/fixtures/organization-snapshot/state-mapping.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fixture testkit.OrgStateFixture
-	if err := json.Unmarshal(raw, &fixture); err != nil || fixture.Version != 1 || len(fixture.Cases) == 0 {
-		t.Fatalf("invalid state fixture: %v", err)
-	}
+	fixture := testkit.ReadOrgStateFixture(t)
 	for _, testCase := range fixture.Cases {
 		t.Run(testCase.Name, func(t *testing.T) {
 			input := testCase.Input

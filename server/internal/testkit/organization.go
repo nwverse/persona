@@ -138,3 +138,16 @@ func ReadOrgTreeFixture(t *testing.T) OrgTreeFixture {
 	}
 	return fixture
 }
+
+func ReadOrgStateFixture(t *testing.T) OrgStateFixture {
+	t.Helper()
+	raw, err := os.ReadFile("../../../spec/fixtures/organization-snapshot/state-mapping.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture OrgStateFixture
+	if err := json.Unmarshal(raw, &fixture); err != nil || fixture.Version != 1 || len(fixture.Cases) == 0 {
+		t.Fatalf("invalid state fixture: %v", err)
+	}
+	return fixture
+}

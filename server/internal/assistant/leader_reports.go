@@ -313,6 +313,9 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		return
 	}
 	for _, r := range out {
+		if !s.todoEventsOn() {
+			break
+		}
 		if slug := spaces[r.Leader]; slug != "" {
 			r.Scope, r.SpaceSlug = "space", slug
 			if s.privateSupervisor(ctx, slug) {

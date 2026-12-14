@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -77,6 +78,7 @@ func TestLeaderReportsStuckOncePerDay(t *testing.T) {
 			e := directionEnv(t, &memStore{})
 			if space {
 				spaceSupervised(e.s, "space-alpha", "conv_lead_a")
+				e.s.noteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: e.s.settings(t.Context()).MachineID, SessionID: "conv_lead_a", Space: "space-alpha"}})
 			} else {
 				e.leaders("conv_lead_a")
 			}

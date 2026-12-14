@@ -668,7 +668,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		{"direction_id", a.DirectionID, func(v string) error {
 			dir := strings.TrimSpace(v)
 			e.DirectionID = &dir
-			if seat, _ := s.activeSupervisor(ctx, dir); a.TransferSupervision && seat.IsSpace() {
+			if seat, _ := s.activeSupervisor(ctx, dir); a.TransferSupervision && (seat.IsSpace() || s.isMain(ctx, dir)) {
 				return nil
 			}
 			return s.checkTodoDirectionLabel(ctx, dir)
@@ -726,7 +726,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		}
 	}
 	if e.DirectionID != nil {
-		if seat, _ := s.activeSupervisor(ctx, *e.DirectionID); seat.IsSpace() {
+		if seat, _ := s.activeSupervisor(ctx, *e.DirectionID); seat.IsSpace() || s.isMain(ctx, *e.DirectionID) {
 			*e.DirectionID = ""
 		}
 	}
@@ -782,7 +782,7 @@ func (s *Service) checkTodoDirectionLabel(ctx context.Context, dir string) error
 
 func (s *Service) planTodoSupervisionMove(ctx context.Context, self string, t Todo, label *string) (tododir.MovePlan, error) {
 	cfg := s.settings(ctx)
-	return tododir.PlanSupervisionMove(self, cfg.Main, todoDirRef(t), label,
+	return tododir.PlanSupervisionMove(self, cfg.Main, todoDirRef(t).WithinScope(s.governsSpaceTask(ctx, self, t)), label,
 		func(id string) bool { return s.isMain(ctx, id) },
 		func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
 		func(id string) string { return s.conversationPhrase(ctx, id) },

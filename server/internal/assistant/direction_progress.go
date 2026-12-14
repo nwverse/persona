@@ -101,7 +101,7 @@ func (s *Service) toolLeaderProgress(ctx context.Context, self string, args json
 		return "", fmt.Errorf("arguments: %v", err)
 	}
 	if !s.supervisionRoleOf(ctx, self).IsLeader() {
-		return "", errors.New("only a leader conversation (assistant.leaders) reports its direction's progress: tell the user in your reply instead")
+		return "", errors.New("only a leader conversation reports progress: tell the user in your reply instead")
 	}
 	p, err := normalizeLeaderProgress(a, time.Now().UTC())
 	if err != nil {
@@ -332,11 +332,12 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 		maps.Copy(progress, b.told.Progress)
 	}
 	b.mu.Unlock()
-	var todos []Todo // every supervised task, as the leaders' reports read them (leader_reports.go)
+	todos := make(map[string][]Todo, len(ids))
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
 		if t.Supervision != nil && t.DoneAt == nil {
-			todos = append(todos, copyTodoLocked(t))
+			id := t.Supervision.Supervisor
+			todos[id] = append(todos[id], copyTodoLocked(t))
 		}
 	}
 	s.todos.mu.RUnlock()
@@ -345,10 +346,7 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 		seat, _ := s.activeSupervisor(ctx, id)
 		bl := prompts.BriefLeader{ID: id, SpaceSlug: seat.Space, Name: names[id]}
 		var stuckOldest, parkOldest time.Time
-		for _, t := range todos {
-			if t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor != id {
-				continue
-			}
+		for _, t := range todos[id] {
 			bl.Open++
 			switch at, ok := stuck[t.ID]; {
 			case t.Supervision.state(t) == reviewNeedsUser:

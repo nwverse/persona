@@ -252,7 +252,7 @@ func (s *Service) transferRefused(ctx context.Context, c proto.Session, t Todo, 
 func (s *Service) toolAgentTransfer(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	main := s.isMain(ctx, self)
 	if !main && !s.supervisionRoleOf(ctx, self).IsLeader() {
-		return "", errors.New("only the main conversation or a direction's lead transfers tasks between supervisors")
+		return "", errors.New("only the main conversation or a supervisor transfers tasks between supervisors")
 	}
 	var a struct {
 		Machine    string `json:"machine"`
@@ -264,7 +264,7 @@ func (s *Service) toolAgentTransfer(ctx context.Context, self string, args json.
 	}
 	lead := strings.TrimSpace(a.Supervisor)
 	if lead == "" {
-		return "", errors.New("supervisor is required: use a current direction or the main conversation id from conversations_list")
+		return "", errors.New("supervisor is required: use a current supervisor or the main conversation id from conversations_list")
 	}
 	am, c, err := s.findAgent(ctx, a.Machine, a.SessionID)
 	if err != nil {
