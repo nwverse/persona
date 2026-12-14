@@ -25,7 +25,7 @@ type Directory struct {
 	repo             repository
 	cache            *Cache
 	leaders          []string
-	tracks           func(func(string, string, string))
+	tracks           func(context.Context, func(string, string, string))
 	changed          func(context.Context, []string, []string)
 	main, background string
 	restricted       func(context.Context, string) bool
@@ -112,7 +112,7 @@ func lockProjection(ctx context.Context, tx pgx.Tx) error {
 // Lock in the same key order as settings CAS. Use a separate statement
 // from validation so READ COMMITTED sees writers that finished during the wait.
 func lockCandidates(ctx context.Context, tx pgx.Tx) error {
-	for _, key := range []string{"assistant.archived", db.ConversationDeletionsKey, "assistant.guests", "assistant.origins"} {
+	for _, key := range []string{"assistant.archived", db.ConversationDeletionsKey, "assistant.external_agent_origins", "assistant.guests", "assistant.origins"} {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('assistant_supervisor_candidate:' || $1::text))`, key); err != nil {
 			return err
 		}
@@ -137,6 +137,8 @@ func (d Directory) validate(ctx context.Context, tx pgx.Tx, slug, id string) err
  coalesce((SELECT value->($1::text)->>'origin' FROM settings WHERE key='assistant.origins'),''),
  EXISTS(SELECT FROM profile WHERE value->>'main'=$1 OR value->>'background_supervisor'=$1)
  OR EXISTS(SELECT FROM settings WHERE key IN ('assistant.archived','assistant.guests') AND nullif(value->($1::text),'null'::jsonb) IS NOT NULL)
+ OR EXISTS(SELECT FROM settings s CROSS JOIN LATERAL jsonb_each(s.value) e
+           WHERE s.key='assistant.external_agent_origins' AND (e.value->>'session_id'=$1 OR e.key=$1))
  OR EXISTS(SELECT FROM todo_agents a JOIN todos t ON t.id=a.todo_id WHERE a.session_id=$1 AND a.released_at IS NULL AND t.done_at IS NULL)
  OR EXISTS(SELECT FROM settings CROSS JOIN LATERAL jsonb_each(settings.value) e WHERE settings.key=$2 AND e.value->>'session_id'=$1)`, id, db.ConversationDeletionsKey).Scan(&space, &origin, &blocked)
 	if err != nil {

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -66,7 +67,7 @@ func wireTrack(e trackEntry) assistantwire.Track {
 	if cats == nil {
 		cats = []string{}
 	}
-	return assistantwire.Track{Supervisor: assistantwire.ActiveTrackSupervisor(e.Supervisor, e.Title), Slug: e.Slug, Kind: e.Kind, Title: e.Title, Icon: e.Icon, Description: e.Description,
+	return assistantwire.Track{Supervisor: assistantwire.ActiveTrackSupervisor(e.Supervisor, cmp.Or(e.Title, e.Slug)), Slug: e.Slug, Kind: e.Kind, Title: e.Title, Icon: e.Icon, Description: e.Description,
 		DefaultCategories: cats, Template: e.Template, Config: e.Config, Builtin: e.Builtin, Archived: e.Archived, Revision: e.Revision,
 		DispatchEditable: trackdispatch.Editable(e.Slug, e.Builtin, e.Archived)}
 }

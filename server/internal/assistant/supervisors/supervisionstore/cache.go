@@ -21,13 +21,15 @@ type Record struct {
 func (r Record) IsDirection() bool { return r.kind == supervisors.ScopeDirection() }
 func (r Record) IsSpace() bool     { return r.kind == supervisors.ScopeSpace() }
 
-// Cache belongs to one service. Published maps are immutable. Serializing
-// misses with invalidation keeps an older read from overtaking a commit.
+// Cache belongs to one service. Published maps are immutable.
+// Only refreshers wait for I/O. A commit advances generation under mu.
 type Cache struct {
-	mu    sync.Mutex
-	last  *snapshot
-	until time.Time
-	err   error
+	mu         sync.Mutex
+	refresh    sync.Mutex
+	generation uint64
+	last       *snapshot
+	until      time.Time
+	err        error
 }
 type snapshot struct {
 	byID, bySpace map[string]Record
@@ -40,6 +42,7 @@ func (c *Cache) Invalidate() { c.Forget() }
 func (c *Cache) ProfileChanged(main, background string, leaders []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.generation++
 	c.until = time.Time{}
 	if c.last == nil {
 		return
@@ -56,7 +59,7 @@ func (c *Cache) ProfileChanged(main, background string, leaders []string) {
 		}
 	}
 	for _, v := range c.last.all {
-		if v.IsSpace() {
+		if v.IsSpace() && v.ID != main && v.ID != background {
 			next.add(v.Record)
 		}
 	}
@@ -64,7 +67,7 @@ func (c *Cache) ProfileChanged(main, background string, leaders []string) {
 }
 
 // Shared connects short-lived directories to a service-owned cache.
-func (d Directory) Shared(c *Cache, leaders []string, tracks func(func(string, string, string)), changed func(context.Context, []string, []string)) Directory {
+func (d Directory) Shared(c *Cache, leaders []string, tracks func(context.Context, func(string, string, string)), changed func(context.Context, []string, []string)) Directory {
 	d.cache = c
 	d.leaders, d.tracks, d.changed = leaders, tracks, changed
 	return d
@@ -101,7 +104,7 @@ func (d Directory) load(ctx context.Context, s *snapshot) error {
 			}
 		}
 		if d.tracks != nil {
-			d.tracks(func(slug, id, name string) {
+			d.tracks(ctx, func(slug, id, name string) {
 				if slug != "" && id != d.main && id != d.background {
 					if name == "" {
 						name = slug
@@ -141,20 +144,48 @@ func newSnapshot() *snapshot {
 func (d Directory) read(ctx context.Context) (*snapshot, error) {
 	c := d.cache
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if time.Now().Before(c.until) {
+		defer c.mu.Unlock()
 		return c.last, c.err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	c.mu.Unlock()
+
+	c.refresh.Lock()
+	defer c.refresh.Unlock()
+	c.mu.Lock()
+	if time.Now().Before(c.until) {
+		defer c.mu.Unlock()
+		return c.last, c.err
+	}
+	mark := c.generation
+	fallback := c.last == nil || c.err != nil
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	fresh := newSnapshot()
-	if err := d.load(ctx, fresh); err != nil {
+	err := d.load(ctx, fresh)
+	if err != nil {
 		log.Printf("refresh active supervisors: %v", err)
-		if c.last == nil || c.err != nil {
+		if fallback {
 			fresh = newSnapshot()
 			memory := d
 			memory.repo = nil
 			_ = memory.load(ctx, fresh)
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if mark != c.generation {
+		// Never publish a read that crossed a commit.
+		if c.last != nil {
+			return c.last, c.err
+		}
+		return fresh, err
+	}
+	if err != nil {
+		if fallback {
 			c.last, c.err = fresh, err
 		}
 		c.until = time.Now().Add(200 * time.Millisecond)
@@ -224,6 +255,7 @@ func (d Directory) Place(ctx context.Context, ids []string, home func(string) (s
 func (c *Cache) Forget(ids ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.generation++
 	c.until = time.Time{}
 	if c.last == nil || len(ids) == 0 {
 		return

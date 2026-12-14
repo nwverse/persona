@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
@@ -18,7 +19,7 @@ import (
 func TestMemorySupervisorPrimitives(t *testing.T) {
 	ctx := context.Background()
 	loads := 0
-	d := a.Open(nil, "main", "background", nil).Shared(new(a.Cache), []string{"direction", "main", "background"}, func(add func(string, string, string)) {
+	d := a.Open(nil, "main", "background", nil).Shared(new(a.Cache), []string{"direction", "main", "background"}, func(ctx context.Context, add func(string, string, string)) {
 		loads++
 		add("alpha", "lead", "Alpha")
 	}, nil)
@@ -91,12 +92,53 @@ func checkLastGood(t *testing.T, st *db.DB) {
 	if d.SupervisionRoleOf(ctx, "lead-dir-1") != supervisionrole.RoleLeader() || repo.reads != 2 {
 		t.Fatal("lost cached authority")
 	}
-	cache.ProfileChanged("main-1", "background-1", []string{"next"})
+	cache.ProfileChanged("main-1", "lead-space-1", []string{"next"})
+	if _, ok := d.SpaceSupervisorOf(ctx, "space-alpha"); ok {
+		t.Fatal("background retained space seat")
+	}
 	if d.SupervisionRoleOf(ctx, "lead-dir-1").IsLeader() || !d.SupervisionRoleOf(ctx, "next").IsLeader() {
 		t.Fatal("stale profile after commit")
 	}
 	cache.Forget("next")
 	if d.SupervisionRoleOf(ctx, "next").IsLeader() {
 		t.Fatal("revoked seat restored during outage")
+	}
+}
+
+// A cancelled caller must not cancel the shared read, and a blocked read
+// must not hold the publication mutex or overwrite a later invalidation.
+func TestSharedRefreshCancellationAndInvalidation(t *testing.T) {
+	c := new(a.Cache)
+	started, release := make(chan struct{}), make(chan struct{})
+	loads := 0
+	d := a.Open(nil, "main", "background", nil).Shared(c, nil, func(ctx context.Context, add func(string, string, string)) {
+		loads++
+		if loads == 1 {
+			if ctx.Err() != nil {
+				t.Error("shared refresh inherited request cancellation")
+			}
+			close(started)
+			<-release
+			add("alpha", "old", "Alpha")
+		} else {
+			add("alpha", "new", "Alpha")
+		}
+	}, nil)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); d.ActiveSupervisors(cancelled) }()
+	<-started
+	invalidated := make(chan struct{})
+	go func() { c.Invalidate(); c.ProfileChanged("main", "background", nil); close(invalidated) }()
+	select {
+	case <-invalidated:
+	case <-time.After(time.Second):
+		t.Error("cache mutation blocked on refresh")
+	}
+	close(release)
+	<-done
+	if got, ok := d.SpaceSupervisorOf(t.Context(), "alpha"); !ok || got.ID != "new" || loads != 2 {
+		t.Fatal(got, loads)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -75,6 +76,11 @@ func TestSupervisorRoutes(t *testing.T) {
 		t.Fatal("legacy key persisted")
 	}
 	request("PUT", path, assign, 200)
+	assertSupervisor(findTrack(t, service, "space-alpha"), "side-1")
+	// A second writer records the external origin after the service cached its origin book.
+	var origins webpublishadapt.ExternalAgentOriginStore
+	check(origins.Record(ctx, store, t.Logf, "node-a", assistantwire.AgentExternalOriginParams{MachineID: "node-a", SessionID: "lead-space-1", Role: assistantwire.AgentExternalRoleScoped}))
+	request("PUT", path, `{"conversation_id":"lead-space-1"}`, 409)
 	assertSupervisor(findTrack(t, service, "space-alpha"), "side-1")
 	const leaders = "/api/v1/assistant/leaders"
 	for query, want := range map[string]int{"": 1, "?scope=direction": 1, "?scope=space": 1, "?scope=all": 2} {

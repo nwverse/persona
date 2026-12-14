@@ -35,7 +35,7 @@ BEGIN
 END $$;
 DROP TRIGGER IF EXISTS assistant_guard_candidate ON settings;
 CREATE TRIGGER assistant_guard_candidate AFTER INSERT OR UPDATE ON settings
-    FOR EACH ROW WHEN (NEW.key IN ('assistant.archived','assistant.deleted_conversations','assistant.origins','assistant.guests'))
+    FOR EACH ROW WHEN (NEW.key IN ('assistant.archived','assistant.deleted_conversations','assistant.external_agent_origins','assistant.guests','assistant.origins'))
     EXECUTE FUNCTION assistant_guard_candidate();
 
 ALTER TABLE assistant_supervisors ADD COLUMN IF NOT EXISTS end_reason text NOT NULL DEFAULT '';
@@ -72,7 +72,7 @@ BEGIN
     INSERT INTO assistant_supervisors(conversation_id,scope,ended_at)
     SELECT key,'direction',CASE WHEN pg_input_is_valid(value->>'ended_at','timestamptz')
         THEN (value->>'ended_at')::timestamptz ELSE now() END FROM jsonb_each(book)
-    WHERE btrim(key)<>'' AND key IS DISTINCT FROM profile->>'main'
+    WHERE key<>'' AND key !~ '[[:space:]]' AND key IS DISTINCT FROM profile->>'main'
       AND key IS DISTINCT FROM profile->>'background_supervisor'
       AND NOT EXISTS (SELECT FROM assistant_supervisors WHERE scope='direction' AND conversation_id=key);
 

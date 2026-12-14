@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"slices"
@@ -180,6 +181,7 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 	}
 	t.Run("ArchiveEligibilityAndProjection", func(t *testing.T) { checkProjection(t, st, d, rows[0]) })
 	t.Run("CompanionLockOrder", func(t *testing.T) { checkCompanionLocks(t, st, url) })
+	t.Run("ConcurrentWriters", func(t *testing.T) { checkConcurrentWriters(t, st, d) })
 }
 
 func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
@@ -251,9 +253,12 @@ func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
 		}
 	}
 	check(st.PutSetting(ctx, "assistant", map[string]any{"leaders": []string{"lead-dir-1"}}))
-	check(st.PutSetting(ctx, "assistant.directions", json.RawMessage(`{"lead-dir-1":{"projects":null,"at":"2024-01-01T00:00:00Z"},"old":{"ended_at":"bad"}}`)))
+	check(st.PutSetting(ctx, "assistant.directions", json.RawMessage(`{"lead-dir-1":{"projects":null,"at":"2024-01-01T00:00:00Z"},"old":{"ended_at":"bad"},"bad id":{}}`)))
 	if scalar(`SELECT count(*) FROM assistant_supervisors WHERE (conversation_id='old' AND ended_at IS NOT NULL) OR (conversation_id='lead-dir-1' AND projects_json='[]' AND created_at='2024-01-01T00:00:00Z')`) != 2 {
 		t.Fatal("history")
+	}
+	if scalar(`SELECT count(*) FROM assistant_supervisors WHERE conversation_id='bad id'`) != 0 {
+		t.Fatal("invalid historical id")
 	}
 	const revision = `SELECT revision FROM settings WHERE key='assistant'`
 	rev := scalar(revision)
@@ -329,7 +334,7 @@ func checkCompanionLocks(t *testing.T, st *db.DB, url string) {
 	if _, err := other.Exec(ctx, `SET lock_timeout='2s'`); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"assistant.archived", db.ConversationDeletionsKey, "assistant.guests", "assistant.origins", "assistant.directions"} {
+	for _, key := range []string{"assistant.archived", db.ConversationDeletionsKey, "assistant.external_agent_origins", "assistant.guests", "assistant.origins", "assistant.directions"} {
 		t.Run(key, func(t *testing.T) {
 			err := st.Transaction(ctx, func(tx pgx.Tx) error {
 				if _, err := tx.Exec(ctx, `UPDATE settings SET value=jsonb_set(value,'{main}',to_jsonb($1::text)) WHERE key='assistant'`, "profile-"+key); err != nil {
@@ -360,4 +365,83 @@ func checkCompanionLocks(t *testing.T, st *db.DB, url string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Exercise production writers as well as the fixed interleaving above.
+// Only an optimistic revision mismatch may retry. Any SQL error fails.
+func checkConcurrentWriters(t *testing.T, st *db.DB, d a.Directory) {
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	const rounds = 32
+	parallel := func(t *testing.T, work ...func(int) error) {
+		t.Helper()
+		start := make(chan struct{})
+		done := make(chan error, len(work))
+		for _, run := range work {
+			go func() {
+				<-start
+				for i := range rounds {
+					if err := run(i); err != nil {
+						done <- err
+						return
+					}
+				}
+				done <- nil
+			}()
+		}
+		close(start)
+		for range work {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	empty := map[string]any{}
+	keys := []string{"assistant.archived", db.ConversationDeletionsKey}
+	for _, key := range keys {
+		if err := st.PutSetting(ctx, key, empty); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("CompareSettingsAndAssignments", func(t *testing.T) {
+		parallel(t, func(i int) error {
+			for {
+				expected := map[string]int64{}
+				for _, key := range []string{"assistant", keys[0], keys[1]} {
+					var raw json.RawMessage
+					rev, ok, err := st.SettingWithRevision(ctx, key, &raw)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						return errors.New("missing companion")
+					}
+					expected[key] = rev
+				}
+				profile := map[string]any{"main": fmt.Sprintf("main-%d", i), "leaders": []string{"lead-dir-1"}}
+				_, saved, err := st.CompareSettingsRevisions(ctx, expected, map[string]any{"assistant": profile})
+				if err != nil || saved {
+					return err
+				}
+			}
+		}, func(int) error { return st.PutSetting(ctx, db.ConversationDeletionsKey, empty) },
+			func(int) error { return st.PutSetting(ctx, "assistant.archived", empty) },
+			func(i int) error {
+				return d.SetSpaceSupervisor(ctx, "space-alpha", []string{"side-1", "lead-space-1"}[i%2], nil)
+			})
+	})
+	t.Run("OutsideDirectionAndBook", func(t *testing.T) {
+		parallel(t, func(i int) error {
+			id := fmt.Sprintf("direction-%d", i)
+			return st.CreateOutsideDirection(ctx, id, db.OutsideDirection{}, map[string]any{
+				"assistant":            map[string]any{"leaders": []string{id}},
+				"assistant.directions": map[string]any{id: map[string]string{"name": "Review"}},
+			})
+		}, func(int) error { return st.PutSetting(ctx, "assistant.directions", empty) })
+		terms, rank, err := d.Directions(ctx, nil)
+		id := fmt.Sprintf("direction-%d", rounds-1)
+		if _, ok := rank[id]; err != nil || !ok || len(rank) != 1 || terms[id].Binding == nil {
+			t.Fatalf("final assignment: %v %v", rank, err)
+		}
+	})
 }
