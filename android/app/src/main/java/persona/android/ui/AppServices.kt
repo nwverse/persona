@@ -23,6 +23,7 @@ import persona.feature.agents.AgentsDependencies
 import persona.feature.agents.AgentsPreferences
 import persona.platform.notify.HubService
 import persona.platform.phonetools.PhoneToolsRuntime
+import persona.platform.phonetools.control.shell.PrivilegedShellController
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.io.File
@@ -82,6 +83,8 @@ class ShellSession(
     val personalTodosApi: PersonalTodosApi? = null,
     val assistantModulesApi: AssistantModulesApi? = null,
     val capabilitiesCatalogApi: CapabilitiesCatalogApi? = null,
+    /** Terminal panes across every hub group (Open Terminal Here, #5832); null in demo mode. */
+    val panes: TerminalPanes? = null,
 ) {
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
@@ -121,6 +124,7 @@ class AppServices @Inject constructor(
     private val hubGroups: HubGroups,
     private val hubUpdates: persona.core.contracts.api.HubUpdates,
     private val computers: ComputerPairing,
+    private val privilegedShell: PrivilegedShellController,
 ) {
     private val app = application as PersonaApp
     /** Terminal, files, chat actions and machine metrics of every hub group (docs/android/android.md "Multiple hubs"). */
@@ -175,6 +179,7 @@ class AppServices @Inject constructor(
                     PhoneToolsRuntime(app, data.scope, requireNotNull(data.credentials.deviceId), socket, it, data.coroutineScope,
                         simulator = android.os.Build.FINGERPRINT.contains("generic"), automation = automation,
                         relayTransport = deviceRelayTransport,
+                        privilegedShell = privilegedShell,
                         onControlKeepAliveChanged = { active ->
                             if (active) {
                                 if (!HubService.runningState.value) controlStartedHubService = HubService.start(app)
@@ -226,7 +231,7 @@ class AppServices @Inject constructor(
                     countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement,
                     review = stack.bindings.review, coreTasksApi = stack.coreTasksApi,
                     personalTodosApi = stack.personalTodosApi, assistantModulesApi = stack.assistantModulesApi,
-                    capabilitiesCatalogApi = stack.capabilitiesCatalogApi)
+                    capabilitiesCatalogApi = stack.capabilitiesCatalogApi, panes = shell.panes)
                 try {
                     coroutineScope {
                         launch {

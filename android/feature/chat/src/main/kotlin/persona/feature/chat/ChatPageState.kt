@@ -179,7 +179,8 @@ internal fun rememberChatPageLinks(key: SessionKey, chrome: ChatChromeBindings, 
     scope: kotlinx.coroutines.CoroutineScope, snapshot: persona.core.contracts.api.ChatSnapshot, sessionList: List<Session>,
     machines: List<Machine>, readOnly: Boolean, session: Session?, canSend: Boolean, machine: Machine?,
     tasks: persona.core.domain.tasks.TasksStore?, taskTodos: List<persona.core.contracts.Todo>,
-    taskAgentSessions: Map<SessionKey, Session>, glass: Boolean, taskHost: AssistantTaskHost?): ChatPageLinks {
+    taskAgentSessions: Map<SessionKey, Session>, glass: Boolean, taskHost: AssistantTaskHost?,
+    conversationLauncher: String? = null): ChatPageLinks {
     val portPresence = remember(chrome.ports, key.machineId) {
         chrome.ports?.let { opener -> PortPresence(scope, { port -> opener.probe(key.machineId, port).let { it.listening to it.title } }) }
     }
@@ -209,8 +210,43 @@ internal fun rememberChatPageLinks(key: SessionKey, chrome: ChatChromeBindings, 
     val mentionRoles = remember(roleApi) {
         roleApi?.let { api -> MentionRoles { api.modelRoles().roles } }
     }
+    val skillApi = chrome.skillCatalog?.takeIf { key.machineId.isNotBlank() }
+    val skillAssistant = renderStyle == ChatRenderStyle.Assistant || session?.assistant == true
+    val skillManager = session?.manager?.takeIf(String::isNotBlank) ?: chrome.handoffManager.takeIf(String::isNotBlank)
+    val skillLauncher = resolveSkillLauncher(conversationLauncher, session?.launcher)
+    val skillAgent = session?.agent?.takeIf(String::isNotBlank)
+    val skillCwd = session?.cwd.orEmpty()
+    val skillEnvKey = skillCatalogEnvironmentKey(
+        hubScope = chrome.hubScope,
+        machineId = key.machineId,
+        cwd = skillCwd,
+        manager = skillManager,
+        sessionId = key.sessionId,
+        launcher = skillLauncher,
+        agent = skillAgent,
+        assistant = skillAssistant,
+    )
+    val mentionSkills = remember(skillApi, skillEnvKey) {
+        skillApi?.let { api ->
+            MentionSkills(environmentKey = skillEnvKey) {
+                if (skillAssistant) {
+                    api.assistantSkills(
+                        machineId = key.machineId,
+                        sessionId = key.sessionId,
+                        launcher = skillLauncher,
+                        manager = skillManager,
+                    )
+                } else {
+                    api.sessionSkills(
+                        machineId = key.machineId,
+                        sessionId = key.sessionId,
+                    )
+                }
+            }
+        }
+    }
     val mentions = if (readOnly || !canSend) null
-        else ComposerMentions(mentionFiles, session?.cwd.orEmpty(), sessionList, key, taskMentions, mentionFolders, mentionRoles)
+        else ComposerMentions(mentionFiles, skillCwd, sessionList, key, taskMentions, mentionFolders, mentionRoles, mentionSkills)
     // An assistant conversation's cards answer through its hub's store (docs/assistant/assistant-views.md); elsewhere they only draw.
     val cardsHost = remember(tasks, key.sessionId, readOnly, canSend, chrome.onOpenMachineFile) {
         tasks?.let {
@@ -537,6 +573,7 @@ internal fun rememberChatPageReader(key: SessionKey, repository: ChatRepository,
     val newestVisibleItemState = remember {
         derivedStateOf {
             list.layoutInfo.visibleItemsInfo.mapNotNull { visible ->
+                if (visible.offset + visible.size <= 0) return@mapNotNull null
                 currentLinesByKey[transcriptLineKey(visible.key)]?.lastItem()
             }.maxWithOrNull(chatItemOrder)
         }
@@ -617,11 +654,13 @@ internal fun rememberChatPageAwait(snapshot: persona.core.contracts.api.ChatSnap
     val projectionVersionState = remember { mutableIntStateOf(0) }
     val timeline = remember { ChatTimeline() }
     // Sent, the hub not saying working yet (#3909): the turn counts as started for a minute after the message.
+    // A withdrawn tail (#24231, #24370) ends the turn immediately even before the hub's idle status push arrives.
     var awaitNow by remember { mutableStateOf(java.time.Instant.now()) }
+    val withdrawnTail = remember(snapshot.items) { persona.core.domain.WithdrawnMessages.isWithdrawnTail(snapshot.items) }
     val awaited = remember(snapshot.items) { awaitedMessage(snapshot.items) }
     val startFailed = !session?.startError.isNullOrBlank()
-    val awaiting = !readOnly && sendReceipts.none { it.processing } && awaitingTurn(awaited, session?.status, startFailed, awaitNow)
-    val awaitingStatus = awaiting || (!readOnly && awaitingDelivered(messages, session?.status, startFailed))
+    val awaiting = !readOnly && !withdrawnTail && sendReceipts.none { it.processing } && awaitingTurn(awaited, session?.status, startFailed, awaitNow)
+    val awaitingStatus = awaiting || (!readOnly && !withdrawnTail && awaitingDelivered(messages, session?.status, startFailed))
     LaunchedEffect(awaited?.id, awaited?.ts, session?.status) {
         // Draw again when the wait runs out, so a message nobody picks up stops looking worked on.
         awaitNow = java.time.Instant.now()
@@ -631,8 +670,8 @@ internal fun rememberChatPageAwait(snapshot: persona.core.contracts.api.ChatSnap
         delay(left + 10)
         awaitNow = java.time.Instant.now()
     }
-    val live = isLiveStatus(session?.status) || session?.agentState == AgentState.Working || session?.view?.phase == AgentPhase.Working || awaiting
-    return ChatPageAwait(timelineVersionState, projectionVersionState, timeline, awaiting, awaitingStatus, live)
+    val live = !withdrawnTail && (isLiveStatus(session?.status) || session?.agentState == AgentState.Working || session?.view?.phase == AgentPhase.Working || awaiting)
+    return ChatPageAwait(timelineVersionState, projectionVersionState, timeline, awaiting, awaitingStatus, live, withdrawnTail)
 }
 
 /** What [rememberChatPageAwait] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -643,6 +682,7 @@ internal class ChatPageAwait(
     val awaiting: Boolean,
     val awaitingStatus: Boolean,
     val live: Boolean,
+    val withdrawnTail: Boolean = false,
 )
 
 /** ChatPage's session: the row, its detail and closeout, and what the page may do with it (moved as is). */
@@ -699,11 +739,13 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
     val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
     val needsSummaryDetail = !readOnly && row?.waiting != null
     val needsOptimisticReconcile = !readOnly && exact && optimisticUndelivered.isNotEmpty() && listed == null
+    val needsArchivedDetail = row?.isArchivedAgent == true || details.completeRow?.isArchivedAgent == true
     val refreshDetail: suspend () -> Unit = {
         val actions = chrome.actions
-        if (actions != null && row != null && exact &&
-            (trackSwitch || needsSummaryDetail || needsOptimisticReconcile)) {
-            details.read(row, actions, trackSwitch, sessions)
+        val target = row ?: details.completeRow ?: historySession?.takeIf { it.key == key }
+        if (actions != null && target != null &&
+            ((exact && (trackSwitch || needsSummaryDetail || needsOptimisticReconcile)) || needsArchivedDetail)) {
+            details.read(target, actions, trackSwitch, sessions)
         }
     }
     val refreshLatest by rememberUpdatedState(refreshDetail)
@@ -767,10 +809,12 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
         }
     }
     val switch = details.switch.takeIf { trackSwitch }
+    val restoredComplete = details.completeRow?.takeIf { it.key == key && !it.isArchivedAgent }
     val liveSession = row?.let { listedRow ->
-        val merged = sessionWithDetail(listedRow, lastSession, detailInfo, details.completeRow)
+        val authoritative = if (listed == null && listedRow.isArchivedAgent && restoredComplete != null) restoredComplete else listedRow
+        val merged = sessionWithDetail(authoritative, lastSession, detailInfo, details.completeRow)
         switch?.over(merged) ?: merged
-    } ?: child?.let {
+    } ?: details.completeRow?.takeIf { it.key == key } ?: child?.let {
         parent?.copy(sessionId = it.sessionId, title = it.description?.takeIf(String::isNotBlank) ?: it.type,
             status = if (it.running) "working" else "done", state = if (it.running) "working" else "unread", subagents = emptyList(),
             queued = null, loop = null, background = null, pendingInteractions = 0)

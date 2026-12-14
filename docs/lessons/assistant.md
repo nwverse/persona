@@ -1,5 +1,10 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Check both `hooks/list` views before moving a Codex hook (#31306). On 0.177.4 and 0.178.0-alpha.5 a thread-only
+  declaration also reports `sessionFlags` **after** start, but the directory lookup before start cannot see it to
+  attest its hash. Keep the declaration at startup and add `hooks.state` to the thread config without replacing it.
+  For the frozen field check, use `codex features list` too: 0.177.4's `app-server` alone accepts unknown overrides.
+
 - Keep pending worker reports across reconnects without changing the worker’s permissions (#30130). A missing reply
   can follow a successful write. Reuse the same report identity for the entry and the retry, and describe a queued
   report as pending until it has confirmation.
@@ -259,6 +264,12 @@
 - When adding a second compact Assistant scene (#30172), forward the MCP peer's scene capability through the node and
   preserve Main as the fallback for older replies. Use the same selector for discovery, usage and inspection. The
   direction-wide usage projection uses reference limits because several direction chats can negotiate different budgets.
+
+- Text outside a `{{if .Sota}}…{{else}}…{{end}}` split lands on the compact surface too (#31524). #30368 rewrote
+  `agents_list`'s `state` description as one shared string: Main's compact startup grew 215 B, past
+  `toolfold.MainSOTABudget`, and `list_followups` dropped off it. The hub goldens, `mcp_legacy.json` and the size ratchet
+  hold only the full render, so they cannot see this. When changing a core tool's schema text, keep a short compact branch
+  and run `foldadapt` `TestSOTASurfaceBudgetAndSchemas` and `mcpserver` `TestSOTAThroughAntigravityProxy` too.
 
 - Include the node build in the assistant prepare cache (#24286). An independent node upgrade can change embedded
   skills while the hub's rendered instructions stay byte-for-byte the same. Reuse the refresh sweep's inventory
@@ -790,8 +801,10 @@ would otherwise refresh the list at a time nobody can predict. `inbox_suggest`, 
 conversations must call every round, is deferred too (it had few calls on the measured install), so each such
 conversation spends one ToolSearch call before its first suggestion. It cannot stay up front for those conversations only: a process lists its
 tools when it starts (a spare before it has a conversation), before the manager notes where the conversation came from
-(`originSet`, which `assistant/start.go` calls once the node has answered). Add it to `coreTools` if the AI twin's
-conversations show failed or extra calls.
+(`originSet`, which `assistant/start.go` calls once the node has answered). If the AI twin's conversations show
+failed or extra calls, add it to their scene's core (`sceneCores` in `server/internal/toolfold/core.go`, held to
+the pinned scene byte budgets in `toolfold/scene.go`); `toolfold.LegacyCoreTools` only decides with
+`assistant.tool_folding` off.
 
 Tool watches wake on changes to the effective discovery preferences (#24881). At the MCP boundary, sort each
 advertised catalog by name before sending it and keep active sessions quiet when only descriptions change in the

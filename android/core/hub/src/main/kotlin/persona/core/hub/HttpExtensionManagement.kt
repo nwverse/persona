@@ -163,14 +163,14 @@ class HttpExtensionManagement internal constructor(
     }
 
     override suspend fun renderUi(extension: String, ui: String, context: ExtensionUiContext?, state: String?): ExtensionView {
-        val body = parse(uiCall(extension, ui, uiBody(context, state, null, null))) as? JsonObject ?: throw HubFailure(HubError.Protocol)
+        val body = parse(uiCall(extension, ui, uiBody(extension, ui, context, state, null, null))) as? JsonObject ?: throw HubFailure(HubError.Protocol)
         val view = body["view"] as? JsonObject ?: throw HubFailure(HubError.Protocol)
         return decode { JsonCodec.decodeFromJsonElement(ExtensionView.serializer(), view) }
     }
 
     override suspend fun uiAction(
         extension: String, ui: String, action: String, context: ExtensionUiContext?, state: String?, values: Map<String, String>?,
-    ): ExtensionUiResult = read(uiCall(extension, ui, uiBody(context, state, action, values)), ExtensionUiResult.serializer())
+    ): ExtensionUiResult = read(uiCall(extension, ui, uiBody(extension, ui, context, state, action, values)), ExtensionUiResult.serializer())
 
     /** Resolve only an exact icon route on the current connection, retaining its raw path for validation. */
     override fun iconPath(value: String): String? {
@@ -240,7 +240,7 @@ class HttpExtensionManagement internal constructor(
      * inbox item and size, and this app's time zone, language, platform and UI version ([UI_VERSION]). An older hub
      * ignores what it does not know, and takes the lower of its version and the app's.
      */
-    private fun uiBody(context: ExtensionUiContext?, state: String?, action: String?, values: Map<String, String>?) = buildJsonObject {
+    private fun uiBody(extension: String, ui: String, context: ExtensionUiContext?, state: String?, action: String?, values: Map<String, String>?) = buildJsonObject {
         val app = device()
         putJsonObject("context") {
             context?.launcher?.takeIf { it.isNotEmpty() }?.let { put("launcher", it) }
@@ -251,6 +251,9 @@ class HttpExtensionManagement internal constructor(
             (context?.locale ?: app.locale)?.takeIf { it.isNotEmpty() }?.let { put("locale", it) }
             (context?.platform ?: app.platform)?.takeIf { it.isNotEmpty() }?.let { put("platform", it) }
             (context?.uiVersion ?: app.uiVersion)?.let { put("ui_version", it) }
+            context?.conversation?.presentations(extension, ui)?.let { names ->
+                put("conversation_presentations", JsonArray(names.map { JsonPrimitive(it) }))
+            }
             val unsupported = (app.unsupported.orEmpty() + context?.unsupported.orEmpty()).distinct()
             if (unsupported.isNotEmpty()) put("unsupported", JsonArray(unsupported.map { JsonPrimitive(it) }))
             // Inbox Sources (#5278, #5661): the key itself, even "", says this app opens Set Up with ….
@@ -560,7 +563,8 @@ class HttpExtensionManagement internal constructor(
          * link and rows side by side (#9158); 9 gauge rings on grid and carousel tiles (#9337); 10 native graph canvases
          * (#9727); 11 native scenes (#12544); 12 interactive maps; 13 code go-to-definition; 14 reactive DataModel,
          * $expr bindings, Action.set, cell_strip, matrix_grid, diagram, formula, control_bar, and stream protocol 2;
-         * 15 visibility, graph steps and sortable tables; 16 optional header thumbnails.
+         * 15 visibility, graph steps and sortable tables; 16 optional header thumbnails; 17 chart reference lines and
+         * bands, per-series kind and axis, right_unit, and missing points.
          */
         const val UI_VERSION = ExtensionUi.SupportedVersion
         /** Exceeds the hub's 20 s uiTimeout (server/internal/extmgr/extension_ui.go) and matches iOS APIClient / ExtensionUIStreamController (30 s). */

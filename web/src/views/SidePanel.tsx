@@ -2,6 +2,7 @@
 // Wide screens (lg+) get a resizable column that pushes the page; narrower ones an overlay over the page.
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { closePanel, directoryPanelKey, openPanel, panelOpener, popPanel, SidePanelHeaderContext, usePanel, usePanelCanGoBack, type Panel } from "../lib/panel";
+import { SidesPanel } from "./side-panel-chunks";
 import { ComposerSurfaceContext } from "../lib/composer-collapse";
 import { activeComposer } from "../lib/links";
 import { returnFocus } from "../ui/overlay";
@@ -15,6 +16,7 @@ import { useCloseOnBack } from "../lib/back-close";
 import { mediaMatches, NARROW, PHONE, useMedia } from "../lib/viewport";
 import { t } from "../i18n";
 import { PageBoundary } from "./PageBoundary";
+import { panelLabel, useWorkspaceRow, type WorkspaceView } from "./WorkspaceTabs";
 import "./SidePanel.css";
 
 // Files, Git, the file viewer and a link load when one is first opened (#2673): with their viewers (sheets, Office,
@@ -34,8 +36,6 @@ const AgentPanel = lazy(() => import("./assistant/TaskPanel").then((m) => ({ def
 const TerminalPanel = lazy(() => import("./session/TerminalPanel").then((m) => ({ default: m.TerminalPanel })));
 // a lead's Team (#5180): only on a lead's page, outside the first screen
 const TeamPanel = lazy(() => import("./chat/TeamPanel").then((m) => ({ default: m.TeamPanel })));
-// a session's Side sessions (#7944): the Team panel's layout, in the same chunk
-const SidesPanel = lazy(() => import("./chat/SideQuestionPanel").then((m) => ({ default: m.SidesPanel })));
 // an Agent's Background tasks (#5421): opened by hand, outside the first screen
 const BackgroundPanel = lazy(() => import("./chat/BackgroundPanel").then((m) => ({ default: m.BackgroundPanel })));
 // a subagent's full conversation (#14323): shares SessionOverview's lazy chunk so overview -> detail needs no extra load
@@ -86,6 +86,9 @@ export interface SidePanelViewProps {
   floating?: boolean;
   /** It is closing: drawn as it goes, nothing in it takes the focus or a click. */
   leaving?: boolean;
+  /** The workspace (#30419, views/WorkspaceTabs.tsx): its tab row, given ⤢ and × for its end, drawn over the panel (whose
+   *  own header is then a slim bar without them), and the Terminal tab's terminal, kept mounted under another tab. */
+  workspace?: WorkspaceView;
 }
 
 /** A wide screen's panel over the page while it moves: where its place beside the page is (the shell's padding and
@@ -333,6 +336,7 @@ export function SidePanelView({
   fallback,
   floating,
   leaving,
+  workspace,
 }: SidePanelViewProps) {
   if (!panel) return null;
   const back = canGoBack ? onBack : undefined;
@@ -345,6 +349,22 @@ export function SidePanelView({
       pressed={expanded}
       onClick={onToggleExpanded}
     />
+  );
+  const closeButton = (
+    // ui-placement-ok: host-protected side-panel close control
+    <IconButton icon="x" label={t("sidepanel.close")} onClick={onClose} />
+  );
+  const row = workspace?.row(<>{expandButton}{closeButton}</>);
+  // the Terminal and Screen tabs' own panels stay mounted while another tab is shown (#30419, KeptPanel)
+  const kept = row ? [workspace?.terminal, workspace?.screen].filter((p): p is NonNullable<typeof p> => Boolean(p)) : [];
+  const keptShown = kept.some((p) => keptKey(p) === keptKey(panel));
+  const loading = fallback ?? <div data-panel-loading className="flex flex-1 items-center justify-center"><Loading /></div>;
+  const content = (
+    <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
+      <Suspense fallback={loading}>
+        {keptShown ? null : renderPanel ? renderPanel(panel, { onClose, onBack: back }) : body(panel, onClose)}
+      </Suspense>
+    </PageBoundary>
   );
   return (
     <aside
@@ -381,6 +401,7 @@ export function SidePanelView({
         className="hidden lg:flex"
       />}
       <div className="flex min-h-0 flex-1 flex-col">
+        {row}
         {/* a chunk gone after a hub redeploy reloads once, else shows a retry; never a blank panel */}
         <ComposerSurfaceContext.Provider value="side-panel">
           <SidePanelHeaderContext.Provider value={{
@@ -389,22 +410,66 @@ export function SidePanelView({
               // ui-placement-ok: host-protected side-panel stack back navigation
               <IconButton icon="arrowLeft" label={t("sidepanel.back")} onClick={back} />
             ),
-            expandButton,
-            closeButton: (
-              // ui-placement-ok: host-protected side-panel close control
-              <IconButton icon="x" label={t("sidepanel.close")} onClick={onClose} />
-            ),
+            expandButton: row ? undefined : expandButton,
+            closeButton: row ? undefined : closeButton,
+            compact: row ? true : undefined,
             openTerminal: onOpenTerminal,
           }}>
-            <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
-              <Suspense fallback={fallback ?? <div data-panel-loading className="flex flex-1 items-center justify-center"><Loading /></div>}>
-                {renderPanel ? renderPanel(panel, { onClose, onBack: back }) : body(panel, onClose)}
-              </Suspense>
-            </PageBoundary>
+            {row ? (
+              <div className="relative flex min-h-0 flex-1 flex-col">
+                {content}
+                {kept.map((p) => (
+                  <KeptPanel key={keptKey(p)} kind={p.kind} shown={keptKey(p) === keptKey(panel)} releaseAfter={p.kind === "screen" ? SCREEN_KEPT_MS : undefined}>
+                    <PageBoundary page={keptKey(p)}>
+                      <Suspense fallback={loading}>
+                        {renderPanel ? renderPanel(p, { onClose, onBack: back }) : body(p, onClose)}
+                      </Suspense>
+                    </PageBoundary>
+                  </KeptPanel>
+                ))}
+              </div>
+            ) : content}
           </SidePanelHeaderContext.Provider>
         </ComposerSurfaceContext.Provider>
       </div>
     </aside>
+  );
+}
+
+/** How long the Screen tab's screen stays connected once another tab is chosen (#30419, the owner's D5): its stream costs
+ *  the computer and the network far more than a terminal's text. */
+const SCREEN_KEPT_MS = 30_000;
+
+/** A workspace tab's own panel's identity: the Terminal tab's terminal, the Screen tab's screen; "" for any other. */
+function keptKey(p: Panel): string {
+  return p.kind === "terminal" ? `terminal:${p.mid}/${p.sid}` : p.kind === "screen" ? `screen:${p.mid}` : "";
+}
+
+/**
+ * A workspace tab's own panel kept mounted while another tab is shown (#30419), so its stream and picture are there the
+ * moment it is chosen again: in one place whether shown or not (moving it would mount it again), at the size it is shown
+ * at, invisible and out of reach (not display:none: xterm measures 100px in a hidden box and would resize the pane).
+ * `releaseAfter`: let go that long after it was hidden (the screen); without it, kept until the panel closes.
+ */
+function KeptPanel({ kind, shown, releaseAfter, children }: { kind: string; shown: boolean; releaseAfter?: number; children: ReactNode }) {
+  const [alive, setAlive] = useState(shown);
+  if (shown && !alive) setAlive(true);
+  useEffect(() => {
+    if (shown || releaseAfter === undefined) return;
+    const timer = setTimeout(() => setAlive(false), releaseAfter);
+    return () => clearTimeout(timer);
+  }, [shown, releaseAfter]);
+  if (!alive) return null;
+  return (
+    <div
+      data-kept-panel={kind}
+      data-workspace-kept={shown ? "shown" : "kept"}
+      inert={!shown || undefined}
+      aria-hidden={!shown || undefined}
+      className={shown ? "flex min-h-0 flex-1 flex-col" : "pointer-events-none invisible absolute inset-0 flex flex-col"}
+    >
+      {children}
+    </div>
   );
 }
 
@@ -733,6 +798,8 @@ function SidePanelBody({
     }
   };
 
+  // the workspace's tabs (#30419): only for the store's panel (not a controlled one), while the Labs trial is on
+  const workspace = useWorkspaceRow(deps?.panel !== undefined ? null : drawn);
   const target = drawn?.kind === "extension-conversation" ? drawn.conversation.key : drawn;
   const pageKey = target ? (hasScope ? JSON.stringify([scopeEpoch, target]) : JSON.stringify(target)) : undefined;
   const viewProps: SidePanelViewProps = {
@@ -758,6 +825,7 @@ function SidePanelBody({
     onResetWidth: handleResetWidth,
     renderPanel: deps?.renderPanel,
     fallback: deps?.renderFallback?.(),
+    workspace,
   };
   if (deps?.renderView) return <>{deps.renderView(viewProps)}</>;
   return <SidePanelView {...viewProps} />;
@@ -824,18 +892,6 @@ export function SidePanel({ deps }: SidePanelProps = {}) {
   return renderWithCanGoBack(controlledPanel ?? null);
 }
 
-function panelLabel(p: Panel) {
-  if (p.kind === "conversation-tasks") return t("sidepanel.conversation_tasks");
-  if (p.kind === "subagent") return t("sidepanel.subagent");
-  if (p.kind === "usage") return t("sidepanel.usage");
-  if (p.kind === "inbox-chat") return t("sidepanel.inbox_chat");
-  if (p.kind === "extension-conversation") return t("sidepanel.inbox_chat");
-  if (p.kind === "card-details") return t("ui-disclosure.details");
-  if (p.kind === "message") return t("chat-messagepins.panel_title");
-  if (p.kind === "screen") return t("sidepanel.screen");
-  if (p.kind === "terminal") return t("session-terminalpanel.title");
-  return p.kind === "files" ? t("sidepanel.files") : p.kind === "git" ? "Git" : p.kind === "review" ? t("sidepanel.review") : p.kind === "changes" ? t("sidepanel.changes") : p.kind === "file" ? t("sidepanel.files") : p.kind === "preview" ? t("sidepanel.preview") : p.kind === "team" ? t("sidepanel.team") : p.kind === "sides" ? t("sidepanel.sides") : p.kind === "background" ? t("sidepanel.background") : p.kind === "task" ? t("sidepanel.task") : p.kind === "agent" ? t("sidepanel.agent") : t("sidepanel.link");
-}
 
 function body(p: Panel, onClose: () => void) {
   switch (p.kind) {
