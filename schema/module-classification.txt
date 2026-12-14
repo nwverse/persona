@@ -59,7 +59,7 @@ go server/extensions/cache-monitor cache-monitor
 go server/extensions/engines-extra/... engines-extra
 go server/extensions/github/... github
 go server/extensions/imessage/... imessage
-go server/extensions/knowledge-history knowledge-history
+go server/extensions/knowledge-history/... knowledge-history
 go server/extensions/office/... office
 go server/extensions/second-opinion second-opinion
 go server/extensions/volc/... volc
@@ -600,6 +600,7 @@ go server/internal/kb/historyconsent/historyconsentadapt core
 go server/internal/kbcli core
 go server/internal/kbwire core
 go server/internal/knowledgeuihost core
+go server/internal/knowledgeuihost/historyadapt knowledge-history
 go server/internal/larkhost core
 go server/internal/larkmeetingwire core
 go server/internal/larksyncwire core
@@ -644,6 +645,8 @@ go server/internal/node/machdiag core
 go server/internal/node/managedworkspace core
 go server/internal/node/mcpcatalog core
 go server/internal/node/nodekit core
+go server/internal/node/orcahost core
+go server/internal/node/orcahost/orcaisotest core
 go server/internal/node/readonlyguard core
 go server/internal/node/runtimeextras core
 go server/internal/node/screenport core
@@ -662,6 +665,8 @@ go server/internal/nodeupdate core
 go server/internal/operations/backup core
 go server/internal/operations/profileexport core
 go server/internal/operations/recovery core
+go server/internal/orcart core
+go server/internal/orcart/orcarttest core
 go server/internal/osproc core
 go server/internal/osproc/osproctest core
 go server/internal/outboxcli core
@@ -762,8 +767,6 @@ go server/scripts/transcribelive voice
 go server/internal/lark lark
 go server/internal/screen core
 go server/internal/protectedapps computer-use
-go server/internal/node/orcahost/... engines-extra
-go server/internal/orcart/... engines-extra
 
 # --- Apple ------------------------------------------------------------------------------------------------------
 apple apple/AboutVersionAccessibilityHost core
