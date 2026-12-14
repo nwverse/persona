@@ -620,7 +620,7 @@ func newAskRig(t *testing.T) *askRig {
 	t.Helper()
 	r := newNudgeRig(t)
 	mem := newFleetMem()
-	s := withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return mem }, Logf: testLogf(t), Devices: hookDevs{r.d, r}}))
+	s := withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return mem }, Logf: testLogf(t), Devices: hookDevs(r.d, r)}))
 	s.fleet.interactions = map[string]*pending{}
 	s.setLarkNow(func() time.Time { return r.now })
 	var mu sync.Mutex

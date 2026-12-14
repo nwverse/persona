@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// followDevs is fleetDevs whose Follow a test answers (follow nil: nil) and counts.
+// followDevs is the computers' Follow, which a test answers (follow nil: nil) and counts.
 type followDevs struct {
 	mu     sync.Mutex
 	follow func(ctx context.Context, on bool) error
