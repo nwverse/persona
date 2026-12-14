@@ -227,7 +227,10 @@ Because a missing flag means off, every flag a client gates on has to be announc
   client-only and extension-supplied modules.
   `PUT /api/v1/assistant/modules` takes `{"module":"<id>","state":"enabled"}` and returns the
   same view. `state` accepts `enabled` or `disabled`. The request sets one override atomically and preserves the other
-  switches.
+  switches. When the manager cannot verify an installation, the HTTP view and the settings tool include
+  an optional `unavailable` map from module ID to capability reason code. The ID is absent from the switch,
+  opt-in, loaded and hot-reload lists. Its saved choice stays untouched. Other switches still work. A full
+  replacement requires every installation on the approval card to be readable through commit.
   Name the target explicitly with `X-Persona-Manager` for a write. Reads can also use the roster default.
 - On the web, **Settings › Integrations** shows each assistant's built-in capabilities and their settings. The catalog
   chooses the real resource for a built-in module that shares its address with a service, extension or connector.
@@ -424,7 +427,12 @@ The built-in module reads Messages through `server/extensions/imessage/reader`. 
 contact matching, typedstream decoding and cursors. It has no server-internal dependencies. The manager still
 decodes the page and status shapes in `imessagewire`. `TestReaderPagesMatchHostContract` checks the reader's
 output against those shapes on synthetic data.
-The node reaches the module's handler of the hub's `connector.*` RPCs (`imessage.ServeLocal`) through the port
+For owners reading Messages on one selected Mac, the Darwin program in `server/extensions/imessage/cmd/imessage-node`
+and the built-in fallback share one dispatcher. The program uses the extension SDK over stdio. Its `node.json`
+fragment declares only the single-Mac picker and the leased reader. The manager still verifies the official
+source and selection before starting a package. A computer without the handoff capability keeps its built-in
+reader and reports the upgrade requirement. There is no separate local command that bypasses the host.
+The node reaches the fallback for the hub's `connector.*` RPCs (`imessage.ServeLocal`) through the port
 `server/internal/node/imessageport`, which the node's composition root `server/internal/modules/all/node` fills;
 `server/internal/nodecmd` links that root (it is listed in `testdata/module_roots.txt`, and a root may import either
 list), so `personad node`, persona-node and the manager's local node all have it, and persona-node still links no part
@@ -495,9 +503,9 @@ needs in its own terms:
 - the built-in program `iphone` (phone control): `server/internal/node/iphoneport` (`Provide`, `Get`, the `Bridge`
   interface of its methods over `proto` types). Without it `node.info` lists no `iphone` program, so the hub offers no
   phone control on that computer, and the program's methods are unknown.
-- optional terminal engines (Tern, Rex): `server/internal/node/engineport` (`Provide`, `Get`, the `Provider`
-  interface). The `engines-extra` module (`server/internal/modules/engines-extra`) supplies `ternhost`/`terncli` and
-  `rexhost`/`rexcli` through `server/internal/modules/all/node/enginesextra.go`; without it or when switched off,
+- optional terminal engines (Tern, Rex) use [in-process drivers](../integrations/engines.md#optional-terminal-drivers).
+  The composition root in `server/internal/modules/all/node/enginesextra.go` binds each factory and probe with
+  `engineport.NewDriver` and provides both through `server/internal/node/engineport`. With `engines-extra` absent or off,
   `node.info` reports Tern and Rex as unavailable without calling external binaries, selecting Tern or Rex returns an
   error, and core engines keep working.
 
