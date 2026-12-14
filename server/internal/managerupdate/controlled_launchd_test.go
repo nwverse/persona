@@ -202,7 +202,7 @@ func TestLaunchdManagerCutoverRollbackVerdict(t *testing.T) {
 				if err := <-confirmed; err != nil {
 					t.Fatal(err)
 				}
-				checkManagerChain(t, state, url)
+				assertManagerChain(t, state, url)
 			} else if phase == "unacknowledged" || phase == "quiesced" || phase == "old_writer" {
 				if phase == "old_writer" && !strings.Contains(r.Error, "bridge release") {
 					t.Fatalf("missing bridge advice: %+v", r)
@@ -445,7 +445,7 @@ func dropManagerDestination(t *testing.T, state upgrade.InstallState) {
 	}
 }
 
-func checkManagerChain(t *testing.T, state upgrade.InstallState, url string) {
+func assertManagerChain(t *testing.T, state upgrade.InstallState, url string) {
 	t.Helper()
 	if status, err := state.Inspect(); err != nil || status.Phase() != upgrade.NoAttempt() {
 		t.Fatalf("unconfirmed: %v, %v", status.Phase(), err)
@@ -503,7 +503,30 @@ func TestManagerCandidateRejectsBeforeCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build := developmentBuild(&DevelopmentImage{Target: referenceManagerTarget(true)})
+	launcher := update.Build{Version: "previous", Number: 1}
+	staged := stageReferenceManager(t, dir, exe, true)
+	dbHandle, err := db.Attach(ctx, raw, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged.FromGeneration = 2
+	staged.ActiveDatabase, err = dbHandle.Identity(ctx)
+	dbHandle.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, checked := range []bool{false, true} {
+		staged.CheckedChain = checked
+		s := developmentState{Launcher: launcherIdentity(launcher)}
+		if checked {
+			s.Launcher = "different/1/"
+		}
+		cutover, err := prepareDevelopmentCutover(ctx, dir, launcher, &s, staged)
+		if cutover.active() || !errors.Is(err, errManagerBridge) {
+			t.Fatalf("unsafe launcher handoff: %v", err)
+		}
+	}
+	build := developmentBuild(staged)
 	id, err := beginManagerCutover(dir, plan, build, "previous", exe, sum, update.Swapped{Target: exe, Prev: exe})
 	if err != nil {
 		t.Fatal(err)

@@ -40,6 +40,13 @@ func referenceManagerTarget(candidate bool) devicewire.DevelopmentTarget {
 
 func init() {
 	scenario := os.Getenv(managerDrill)
+	if scenario == "chain" && len(os.Args) == 6 && os.Args[2] == "update" {
+		configureReferenceManager(scenario, true)
+		if err := Main(context.Background(), update.Build{}, os.Args[3:], os.Stdout); err != nil {
+			panic(err)
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) != 5 || os.Args[1] != "manager" || os.Args[2] != "run" || os.Args[3] != "--dir" || scenario == "" {
 		return
 	}
@@ -278,7 +285,7 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 	if err := errors.Join(err, f.Close()); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"complete", "precommit_backup_failure", "external_writer", "candidate_window_refused", "post_commit_startup_failure", "commit_unknown"} {
+	for _, name := range []string{"complete", "chain", "precommit_backup_failure", "external_writer", "candidate_window_refused", "post_commit_startup_failure", "commit_unknown"} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(managerDrill, name)
 			t.Setenv("GORACE", "atexit_sleep_ms=0")
@@ -320,7 +327,11 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 			systemd := update.Build{Version: "service", Number: 1}
 			previous := stageReferenceManager(t, dir, exe, false)
 			candidate := stageReferenceManager(t, dir, next, true)
-			candidate.FromGeneration, err = ManagerCutoverGeneration(json.RawMessage(`{"format":1,"manager_from_generation":1}`))
+			declaration := json.RawMessage(`{"format":1,"manager_from_generation":1}`)
+			if name == "chain" {
+				declaration = json.RawMessage(`{"format":1,"manager_from_generation":2}`)
+			}
+			candidate.FromGeneration, err = ManagerCutoverGeneration(declaration)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -338,8 +349,11 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 			}
 			state := managerInstallState(dir)
 			switch name {
-			case "complete":
+			case "complete", "chain":
 				verifyReferenceCandidate(t, dir, true, run)
+				if name == "chain" {
+					assertManagerChain(t, state, url)
+				}
 				verifyReferenceCandidate(t, dir, false, run)
 				// A later startup failure must not turn the launcher or the generation-1 worker into a fallback.
 				if err := os.Remove(candidate.binary(dir)); err != nil {

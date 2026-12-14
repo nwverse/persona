@@ -19,11 +19,7 @@ func admitManagerUpdate(dir string) error { return managerInstallState(dir).Admi
 
 func (c *Controller) prepareGuardianCutover(ctx context.Context, p Plan) (upgrade.CutoverPlan, string, error) {
 	var plan upgrade.CutoverPlan
-	raw, err := standalonePublishedPolicy()
-	if err != nil {
-		return plan, "", err
-	}
-	from, err := ManagerCutoverGeneration(raw)
+	from, err := publishedManagerGeneration()
 	if err != nil || from == 0 {
 		return plan, "", err
 	}
@@ -53,7 +49,13 @@ func ObserveManagerShutdown(dir string, build update.Build, active *db.DB) (func
 	if err != nil {
 		return nil, err
 	}
-	if !(from == build.Version && sameProgram(exe, intent.ManagerProgramPath())) && !IsUpdateWorker(dir, build) {
+	if IsUpdateWorker(dir, build) {
+		if intent.Cutover().ManagerChain() {
+			if err := requireChainLauncher(dir); err != nil {
+				return nil, err
+			}
+		}
+	} else if from != build.Version || !sameProgram(exe, intent.ManagerProgramPath()) {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -125,6 +126,40 @@ func preflightManagerCutover(ctx context.Context, dir string, from int64, active
 	return plan, backup.CheckControlledSubscriptions(ctx, target)
 }
 
+// checkManagerChain runs in the verified package before the serving worker
+// drains. Only the candidate knows its compiled catalog and final write window.
+func checkManagerChain(ctx context.Context, dir string, out io.Writer) error {
+	from, err := publishedManagerGeneration()
+	if err != nil {
+		return err
+	}
+	plan, _, err := selectManagerCutover(ctx, dir, from, "")
+	if err != nil {
+		return err
+	}
+	return plan.WriteManagerChainProof(out)
+}
+
+// The build string identifies the supervising process. Only a range-aware
+// launcher passes it to workers. No build number implies a capability.
+const chainLauncherEnv = "PERSONA_MANAGER_CHAIN_LAUNCHER"
+
+func launcherIdentity(build update.Build) string {
+	return fmt.Sprintf("%s/%d/%s", build.Version, build.Number, build.Commit)
+}
+
+func requireChainLauncher(dir string) error {
+	var state developmentState
+	found, err := update.Load(developmentStatePath(dir), &state)
+	if err != nil {
+		return err
+	}
+	if !found || state.Launcher == "" || state.Launcher != os.Getenv(chainLauncherEnv) {
+		return errors.Join(errManagerBridge, errors.New("running launcher does not match the saved Manager launcher"))
+	}
+	return nil
+}
+
 // PreflightStandalone checks backup prerequisites and the shared retry deadline before the Manager stops.
 func (i *DevelopmentImage) PreflightStandalone(ctx context.Context, dir string, active *db.DB) (bool, error) {
 	if i.FromGeneration == 0 {
@@ -154,8 +189,23 @@ func (i *DevelopmentImage) preflightStandalone(ctx context.Context, dir string, 
 	if runtime.GOOS == "linux" {
 		exe = "/proc/self/exe" // the program running now, even if the launcher changed on disk
 	}
-	if _, err := preflightManagerCutover(ctx, dir, i.FromGeneration, identity, exe); err != nil {
+	plan, err := preflightManagerCutover(ctx, dir, i.FromGeneration, identity, exe)
+	if err != nil {
 		return err
+	}
+	if plan.ManagerChain() {
+		if os.Getenv(workerEnv) != "" {
+			if err := requireChainLauncher(dir); err != nil {
+				return err
+			}
+		}
+		if err := i.check(dir); err != nil {
+			return err
+		}
+		if err := plan.VerifyManagerChain(ctx, i.binary(dir), dir); err != nil {
+			return errors.Join(errManagerBridge, err)
+		}
+		i.CheckedChain = true
 	}
 	i.ActiveDatabase = identity
 	return nil
@@ -208,6 +258,11 @@ func AdmitManagerStartup(ctx context.Context, dir string, build update.Build, ur
 	if err := checkManagerHandoff(plan); err != nil {
 		return false, err
 	}
+	if plan.ManagerChain() && privateManagerCandidate(dir, status.Intent()) {
+		if err := requireChainLauncher(dir); err != nil {
+			return false, err
+		}
+	}
 	from, to := status.Intent().ManagerVersions()
 	archive, err := backup.NewManagerControlledBackup(dir, from, to, developmentStatePath(dir), i18n.Terminal())
 	if err != nil {
@@ -240,12 +295,16 @@ func AdmitManagerStartup(ctx context.Context, dir string, build update.Build, ur
 	return true, nil
 }
 
-func checkManagerHandoff(plan upgrade.CutoverPlan) error {
+func publishedManagerGeneration() (int64, error) {
 	raw, err := standalonePublishedPolicy()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	from, err := ManagerCutoverGeneration(raw)
+	return ManagerCutoverGeneration(raw)
+}
+
+func checkManagerHandoff(plan upgrade.CutoverPlan) error {
+	from, err := publishedManagerGeneration()
 	if err != nil {
 		return err
 	}
@@ -293,6 +352,17 @@ func prepareDevelopmentCutover(ctx context.Context, dir string, launcher update.
 	}
 	if err := candidate.check(dir); err != nil {
 		return cutover, err
+	}
+	if plan.ManagerChain() {
+		if !candidate.CheckedChain || s.Launcher != launcherIdentity(launcher) {
+			return cutover, errManagerBridge
+		}
+		// The first trial from an installed service has no saved worker yet.
+		if s.Current == nil {
+			if err := writeJSON(developmentStatePath(dir), s); err != nil {
+				return cutover, err
+			}
+		}
 	}
 	from := launcher.Version
 	var previous update.Swapped
