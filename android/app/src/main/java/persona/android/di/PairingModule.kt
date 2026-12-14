@@ -79,12 +79,22 @@ private class SelectedGroupAssistantSettings(
     override suspend fun modelRoles() = api().modelRoles()
     override suspend fun saveModelRole(id: String, input: ModelRoleSaveInput) = api().saveModelRole(id, input)
     override suspend fun deleteModelRole(id: String, revision: Long) = api().deleteModelRole(id, revision)
+    override suspend fun taskLauncherList(machineId: String, refresh: Boolean) = api().taskLauncherList(machineId, refresh)
+    override suspend fun launcherModels(machineId: String, launcher: String) = api().launcherModels(machineId, launcher)
+    override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) = api().launcherModels(machineId, launcher, refresh)
     override suspend fun endConversation(session: SessionKey) = api().endConversation(session)
+    override suspend fun makeDirection(session: SessionKey) = api().makeDirection(session)
+    override suspend fun endDirection(session: SessionKey) = api().endDirection(session)
+    override suspend fun pinConversation(session: SessionKey) = api().pinConversation(session)
+    override suspend fun unpinConversation(session: SessionKey) = api().unpinConversation(session)
+    override suspend fun endDirectionAndPin(session: SessionKey) = api().endDirectionAndPin(session)
     override suspend fun tasks() = api().tasks()
     override suspend fun saveTask(task: ScheduledTask) = api().saveTask(task)
     override suspend fun deleteTask(id: String) = api().deleteTask(id)
     override suspend fun runTask(id: String) = api().runTask(id)
     override suspend fun freshTask(id: String) = api().freshTask(id)
+    override suspend fun skipNextTask(id: String, at: String) = api().skipNextTask(id, at)
+    override suspend fun clearSkipNextTask(id: String, at: String, token: String) = api().clearSkipNextTask(id, at, token)
     override suspend fun runs() = api().runs()
     override suspend fun notes() = api().notes()
     override suspend fun setNotes(text: String) = api().setNotes(text)
@@ -93,6 +103,10 @@ private class SelectedGroupAssistantSettings(
     override suspend fun undoMemoryDream(id: String) = api().undoMemoryDream(id)
     override suspend fun saveMemory(name: String, content: String) = api().saveMemory(name, content)
     override suspend fun deleteMemory(name: String) = api().deleteMemory(name)
+    override suspend fun watches() = api().watches()
+    override suspend fun pauseWatch(id: String) = api().pauseWatch(id)
+    override suspend fun resumeWatch(id: String) = api().resumeWatch(id)
+    override suspend fun deleteWatch(id: String) = api().deleteWatch(id)
 }
 
 /** Selected-group fallback [CapabilitiesCatalogApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */
@@ -149,7 +163,7 @@ class WiredPairingService @Inject constructor(application: Application, private 
             val addresses = HubPairingClient.addresses(parsed)
             // A link's `url` behind a proxy with a public CA's certificate (#2622): that origin alone is checked like any site.
             val proxied = setOfNotNull(HubPairingClient.systemTrustedOrigin(parsed))
-            networking = HubPairingClient(parsed.hub, parsed.fp, addresses, app.clientVersion(), parsed.access, systemOrigins = proxied)
+            networking = HubPairingClient(parsed.hub, parsed.fp, addresses, app.clientVersion(), parsed.access, systemOrigins = proxied, appBuild = app.clientBuild())
             var replacedPrevious = false
             val result = networking.pair(
                 parsed.token,
@@ -235,3 +249,4 @@ class WiredPairingService @Inject constructor(application: Application, private 
 }
 
 private fun Application.clientVersion() = packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
+private fun Application.clientBuild() = packageManager.getPackageInfo(packageName, 0).longVersionCode

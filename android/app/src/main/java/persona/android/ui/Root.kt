@@ -111,6 +111,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal val pairingLinkHost: @Composable (@Composable () -> Unit) -> Unit = { content ->
+    ChatLinkHost { content() }
+}
+
 @Composable
 fun PersonaRoot(
     hub: Hub?,
@@ -156,11 +160,13 @@ private fun PersonaRootContent(
         else if (hub == null) entering = true
     }
     val link = MainActivity.pendingPairLink.value
-    // One toast slot for the window, as iOS: the newest notice replaces the one showing; the host plays its haptic.
-    LaunchedEffect(shell) { shell.feedback.notices.collect { toast.show(it) } }
+    val sheetToasts = remember(toast) { SheetToastHosts(toast) }
+    LaunchedEffect(shell, sheetToasts) { shell.feedback.notices.collect(sheetToasts::show) }
     // The GitHub star toast owed since first setup finished (#5761): here, so leaving the checklist for the shell keeps it.
     persona.feature.settings.StarPromptWelcome(toast::show)
-    CompositionLocalProvider(LocalAppFeedback provides shell.feedback, LocalToastDock provides toastDock) {
+    CompositionLocalProvider(LocalAppFeedback provides shell.feedback, LocalToastDock provides toastDock,
+        LocalSheetToastHosts provides sheetToasts, LocalConversationPlacements provides AppConversationPlacements,
+        LocalPairingLinkHost provides pairingLinkHost) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize()) {
                 val active = session
@@ -241,7 +247,9 @@ private fun PersonaRootContent(
                                     OverviewPreferencesHost(displayed.savedPromptsConnection, displayed.identity) {
                                         WorkspaceBoardHost(displayed.savedPromptsConnection, displayed.identity) {
                                             CompareRunsHost(displayed) {
-                                                PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                                ShellExtensionConversationHost(displayed) {
+                                                    PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                                }
                                             }
                                         }
                                     }
@@ -250,6 +258,17 @@ private fun PersonaRootContent(
                         }
                     }
                     active.phone?.let { PhoneConfirmationHost(it.confirmations) }
+                    val hubConnState by active.connection.state.collectAsStateWithLifecycle()
+                    HubWhatsNewAutoPopupHost(
+                        hubUpdates = services.hubUpdates,
+                        hubIdentity = active.identity,
+                        connectionState = hubConnState,
+                        enabled = !shell.automation && active.demo == null,
+                        readSettings = services.readSettings,
+                        onNavigate = { key ->
+                            openNavigation.value = { router -> router.parse(RouteInput.Internal(key)) }
+                        },
+                    )
                 }
                 persona.core.designsystem.JToastHost(toast, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = persona.core.designsystem.ToastTopBarClearance), toastDock)
             }
@@ -784,14 +803,8 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         val uriHandler = LocalUriHandler.current
         // Each page shows the connection state in its own title, so the shell adds no banner above it.
         val style = PersonaTheme.style
-        val connected = connection == ConnectionState.Online
         val working = sessions.any { it.agentState == AgentState.Working && currentAssistant.ownsOn(it.machineId, it.manager) }
-        val ambience = when {
-            !connected && connection != ConnectionState.Connecting && connection != ConnectionState.Updating -> Ambience.Alert
-            agentNeeds + inboxNeeds > 0 -> Ambience.NeedsYou
-            working -> Ambience.Working
-            else -> Ambience.Calm
-        }
+        val ambience = shellAmbience(connection, agentNeeds + inboxNeeds, working)
         val demoBadge = if (session.demo != null) stringResource(R.string.app_demo_badge) else null
         val items = navigationItems(badges)
         val extensionPages = slotsState?.navPages.orEmpty()
@@ -1007,7 +1020,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                             settingsSheetStack.add(SettingsRoute)
                             settingsOpened = true
                         },
-                        onInbox = { sidebarDestination(InboxRoute) }, onOverview = { sidebarDestination(persona.android.navigation.OverviewRoute) }, overviewCount = agentNeeds, overviewDot = needsYou.total > 0,
+                        onInbox = { sidebarDestination(InboxRoute) }, onOverview = { sidebarDestination(OverviewRoute) }, overviewCount = agentNeeds, overviewDot = needsYou.total > 0,
                         onKnowledge = { sidebarDestination(KnowledgeRoute) },
                         onTodos = { sidebarDestination(CoreTasksRoute) }, todoCount = uncompletedTodosCount, showTodos = todosSupported, tasksSplit = shellTasksSidebarSplit(currentAssistant, hubFeatures, session, ::sidebarDestination),
                         inboxCount = inboxUnread, settingsCount = slotBadge.count, settingsDot = slotBadge.dot, settingsBadge = demoBadge,
@@ -1017,7 +1030,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                                 key == "starred" -> sidebarDestination(persona.core.navigation.StarredMessagesRoute)
                                 key == "messages" && showLarkMessages -> sidebarDestination(LarkMessagesRoute)
                                 key == "machines" -> sidebarDestination(MachinesRoute)
-                                key == "workspace-board" -> sidebarDestination(persona.android.navigation.WorkspaceBoardRoute)
+                                key == "workspace-board" -> sidebarDestination(WorkspaceBoardRoute)
                                 else -> extensionPages.firstOrNull { extensionRailKey(it.extension, it.id) == key }?.let { page ->
                                     sidebarDestination(ExtensionUiRoute(page.extension, page.id, page.title.ifBlank { page.id }))
                                 }
@@ -1193,6 +1206,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         // A chat's terminal cover reads its machine's own hub group, as the terminal page does (`routed`).
         fun chatTerminal(route: ChatRoute) = session.terminal?.let { shell.groupTerminal(SessionKey(route.machineId, route.sessionId)) ?: it }
         val askSubscriptions = rememberSubscriptionAsk(session.sender, shell.feedback)
+        val conversationPage: @Composable (Navigator, ExtensionUiRoute) -> ExtensionConversationPage? = { nav, route ->
+            rememberExtensionConversationPage(session, services, nav, route)
+        }
         val composeExtensions: (Navigator, String, String?) -> Unit = { nav, text, manager ->
             prepareExtensionCompose(text, manager, sidebar)
             nav.selectTab(AppTab.Persona)
@@ -1254,7 +1270,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                 panes = shell.terminalPanes.takeIf { session.demo == null }, sessions = session.sessions,
                 routed = shell::groupTerminal,
                 resumer = SessionTerminalResumer({ session.sessions.sessions.value }, { session.agentsWiring.state.value.creation },
-                    { session.sessions.machines.value })) }
+                    { session.sessions.machines.value }),
+                machines = session.machines.takeIf { session.demo == null },
+                hostAbilities = session.hostAbilities) }
                 ?: run {
                     entry<TerminalRoute> { UnavailablePage(stringResource(R.string.app_demo_no_terminal), navigator) }
                     entry<persona.core.navigation.TerminalPanesRoute> { UnavailablePage(stringResource(R.string.app_demo_no_terminal), navigator) }
@@ -1267,7 +1285,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                 entry<persona.core.navigation.AddComputerRoute> { UnavailablePage(stringResource(R.string.app_demo_no_machines), navigator) }
                 entry<MachineDetailRoute> { UnavailablePage(stringResource(R.string.app_demo_no_machines), navigator) }
             }
-            settingsDetailEntries(navigator, services, askSubscriptions, composeExtensions)
+            settingsDetailEntries(navigator, services, askSubscriptions, composeExtensions, conversationPage)
             // Each module's pages (Modules.kt); in demo mode a module has no services and says why its pages cannot work.
             // What a module's pages use of the core (the knowledge base, the assistant, sending, sessions); none in demo mode.
             val moduleShell = session.knowledge?.let { knowledge ->
@@ -1569,7 +1587,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                       entry<PhoneToolsRoute> { session.phone?.let { PhoneToolsScreen(it, settingsNavigator) }
                           ?: UnavailablePage(stringResource(R.string.app_unavailable_phone_tools), settingsNavigator) }
                       assistantEntries(settingsNavigator)
-                      settingsDetailEntries(settingsNavigator, services, askSubscriptions, composeExtensions)
+                      settingsDetailEntries(settingsNavigator, services, askSubscriptions, composeExtensions, conversationPage)
                   }
                   // In a regular window the list of settings stays beside the page it opens, as on an open iPhone Duo
                   // (its divider is not kept: the sheet starts from the usual split each time). Elsewhere one page.
@@ -1857,6 +1875,13 @@ internal fun UnavailablePage(message: String, navigator: Navigator) {
         Text(message)
         TextButton(onClick = navigator::back) { Text(stringResource(R.string.app_back), maxLines = 1) }
     }
+}
+
+internal fun shellAmbience(connection: ConnectionState, needsYouCount: Int, working: Boolean): Ambience = when {
+    connection != ConnectionState.Online && connection != ConnectionState.Connecting && connection != ConnectionState.Updating -> Ambience.Alert
+    needsYouCount > 0 -> Ambience.NeedsYou
+    working -> Ambience.Working
+    else -> Ambience.Calm
 }
 
 /** The link pill under the home bar ([JLinkPill]) while the hub isn't connected; it appears and goes without moving the page. */

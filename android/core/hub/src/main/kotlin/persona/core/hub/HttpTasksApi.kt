@@ -305,6 +305,10 @@ class HttpTasksApi internal constructor(
         return TodoListSnapshot(todos, counts, sharedBlockers.orEmpty(), cursors, todoWriteSeq)
     }
 
+    /** Preserve snapshot identity on an unchanged 304 for callers and [todoList]'s cache check. */
+    private fun TodoListSnapshot.withWriteSeq(seq: Long?): TodoListSnapshot =
+        if (seq == null || seq == todoWriteSeq) this else copy(todoWriteSeq = seq)
+
     private suspend fun fetchTodosStreaming(cached: CachedTodoList?, supportsRevision: Boolean): CachedTodoList {
         suspend fun fetch(bounded: Boolean): CachedTodoList {
             val sameRead = cached?.takeIf { it.bounded == bounded }
@@ -318,9 +322,7 @@ class HttpTasksApi internal constructor(
                     val previous = requireNotNull(sameRead)
                     // An answer with no revision may be partial or have raced an update. Its ETag still applies.
                     previous.copy(
-                        snapshot = previous.snapshot.copy(
-                            todoWriteSeq = result.writeSeq ?: previous.snapshot.todoWriteSeq,
-                        ),
+                        snapshot = previous.snapshot.withWriteSeq(result.writeSeq),
                         revision = result.revision.takeIf { supportsRevision },
                         etag = result.etag ?: previous.etag,
                     )
@@ -359,8 +361,8 @@ class HttpTasksApi internal constructor(
             if (cached != null && revision != null && supportsRevision) {
                 val (current, writeSeq) = isTodoRevisionCurrent(revision)
                 if (current) {
-                    val snapshot = cached.snapshot.copy(todoWriteSeq = writeSeq ?: cached.snapshot.todoWriteSeq)
-                    cachedTodoList = cached.copy(snapshot = snapshot)
+                    val snapshot = cached.snapshot.withWriteSeq(writeSeq)
+                    if (snapshot !== cached.snapshot) cachedTodoList = cached.copy(snapshot = snapshot)
                     return@withLock snapshot
                 }
             }
@@ -810,6 +812,27 @@ class HttpTasksApi internal constructor(
         stamped(JsonCodec.decodeFromJsonElement(call(path("todos", todoId, "start", "answer"), "POST", buildJsonObject {
             put("choice", choice)
         }, slow = true)["todo"] ?: error("no todo in the answer")))
+
+    override suspend fun checkTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "check", parkAt)
+    }
+
+    override suspend fun stopTaskWatch(todoId: String, parkAt: String) {
+        controlTaskWatch(todoId, "stop", parkAt)
+    }
+
+    private suspend fun controlTaskWatch(todoId: String, action: String, parkAt: String) {
+        try {
+            call(path("todos", todoId, "watch", action), "POST", buildJsonObject {
+                put("park_at", parkAt)
+            })
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+                throw persona.core.contracts.api.TaskWatchUnsupportedException()
+            }
+            throw failure
+        }
+    }
 
     override suspend fun acceptTask(todoId: String, askedAt: String) {
         call(path("todos", todoId, "accept"), "POST", buildJsonObject { put("asked_at", askedAt) })
