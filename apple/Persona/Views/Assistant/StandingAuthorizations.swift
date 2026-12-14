@@ -19,14 +19,17 @@ nonisolated struct StandingAuthorization: Decodable, Hashable, Identifiable, Sen
     var grantedAt: Date?
     /// Whether the authorized work can be undone (not whether the grant can be revoked: every one can).
     var reversible: Bool
+    /// Explicit outward-message or Agent communication scope when this grant authorizes messaging.
+    var messages: MessageAuthorization?
 
     enum CodingKeys: String, CodingKey {
-        case id, directory, actions, conditions, quote, source, reversible
+        case id, directory, actions, conditions, quote, source, reversible, messages
         case machineID = "machine_id", grantedAt = "granted_at"
     }
 
     init(id: String, machineID: String = "", directory: String = "", actions: [String] = [], conditions: [String] = [],
-         quote: String = "", source: String = "", grantedAt: Date? = nil, reversible: Bool = false) {
+         quote: String = "", source: String = "", grantedAt: Date? = nil, reversible: Bool = false,
+         messages: MessageAuthorization? = nil) {
         self.id = id
         self.machineID = machineID
         self.directory = directory
@@ -36,6 +39,7 @@ nonisolated struct StandingAuthorization: Decodable, Hashable, Identifiable, Sen
         self.source = source
         self.grantedAt = grantedAt
         self.reversible = reversible
+        self.messages = messages
     }
 
     init(from decoder: Decoder) throws {
@@ -49,6 +53,7 @@ nonisolated struct StandingAuthorization: Decodable, Hashable, Identifiable, Sen
         source = (try? c.decodeIfPresent(String.self, forKey: .source)).flatMap { $0 } ?? ""
         grantedAt = (try? c.decodeIfPresent(Date.self, forKey: .grantedAt)).flatMap { $0 }
         reversible = (try? c.decodeIfPresent(Bool.self, forKey: .reversible)).flatMap { $0 } ?? false
+        messages = (try? c.decodeIfPresent(MessageAuthorization.self, forKey: .messages)).flatMap { $0 }
     }
 
     /// The folder by its name, as the owner knows it ("weather"); the whole path on the detail page.
@@ -56,6 +61,12 @@ nonisolated struct StandingAuthorization: Decodable, Hashable, Identifiable, Sen
         let name = (directory as NSString).lastPathComponent
         return name.isEmpty ? directory : name
     }
+
+    /// The Agent communication delegation scope when this grant authorizes an exact Agent session to communicate.
+    var communicationScope: AgentCommunicationScope? { messages?.delegation }
+
+    /// Whether this standing authorization is a scoped Agent communication grant.
+    var isCommunicationGrant: Bool { messages?.delegation != nil }
 }
 
 nonisolated struct StandingAuthorizationList: Decodable, Sendable {
@@ -173,9 +184,41 @@ enum StandingAuthorizationText {
         return nil
     }
 
-    /// "In weather on MacBook".
+    /// "In weather on MacBook", or the message/communication scope summary for message grants.
     static func place(_ grant: StandingAuthorization, machine: String) -> String {
-        String(localized: "In \(grant.folderName) on \(machine) [Standing Authorization]")
+        if let messages = grant.messages {
+            let chan = channel(messages.channel)
+            if let scope = messages.delegation {
+                let topic = scope.topic.isEmpty ? chan : scope.topic
+                return "\(chan) · \(topic)"
+            }
+            let target = messages.target.isEmpty ? String(localized: "All chats in this channel [Agent Communication]") : messages.target
+            return "\(chan) · \(target)"
+        }
+        return String(localized: "In \(grant.folderName) on \(machine) [Standing Authorization]")
+    }
+
+    static func senderIdentity(_ identity: String) -> String {
+        switch identity {
+        case "user": String(localized: "Me [Agent Communication]")
+        case "bot": String(localized: "Bot [Agent Communication]")
+        default: identity.isEmpty ? String(localized: "Bot [Agent Communication]") : identity
+        }
+    }
+
+    static func channel(_ channel: String) -> String {
+        switch channel {
+        case "larkcli": String(localized: "Lark (lark-cli) [Agent Communication]")
+        default: channel
+        }
+    }
+
+    static func scenario(_ scenario: String) -> String {
+        switch scenario {
+        case "inbox_reply": String(localized: "Suggested Inbox replies [Agent Communication]")
+        case "assistant_message": String(localized: "Assistant-authored messages [Agent Communication]")
+        default: scenario
+        }
     }
 
     /// "Only when all checks pass and no merge conflicts", nil without conditions.
@@ -191,7 +234,17 @@ enum StandingAuthorizationText {
 
     /// What revoking changes, for its confirmation: the scope, that done work stays, how to grant it again.
     static func revokeMessage(_ grant: StandingAuthorization, machine: String) -> String {
-        String(localized: "Persona will ask you again before it does this in \(grant.folderName) on \(machine): \(actionsPhrase(grant)). Work already done isn't affected. To grant it again, ask Persona in the main chat.")
+        if let messages = grant.messages {
+            let sender = senderIdentity(messages.identity)
+            if let scope = messages.delegation {
+                let recipients = scope.recipients.joined(separator: ", ")
+                let deadline = scope.expiresAt.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
+                return String(localized: "Revoke communication grant “\(scope.topic)” (\(sender), recipients: \(recipients), expires: \(deadline))? Future messages under this grant will stop. Messages already sent won't be recalled. [Agent Communication]")
+            }
+            let target = messages.target.isEmpty ? String(localized: "All chats in this channel [Agent Communication]") : messages.target
+            return String(localized: "Revoke automatic sending for \(channel(messages.channel)) · \(target) (\(sender))? Future automatic sends will stop. Messages already sent won't be recalled. [Agent Communication]")
+        }
+        return String(localized: "Persona will ask you again before it does this in \(grant.folderName) on \(machine): \(actionsPhrase(grant)). Work already done isn't affected. To grant it again, ask Persona in the main chat.")
     }
 }
 
