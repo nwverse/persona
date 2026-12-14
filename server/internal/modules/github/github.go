@@ -26,13 +26,12 @@ import (
 
 // Defined in the contract package githubwire (docs/architecture/core-and-modules.md "Provider seams"); the old names stay.
 type (
-	Config          = githubwire.Config
-	AuthConfig      = githubwire.AuthConfig
-	InboxOptions    = githubwire.InboxOptions
-	TokenSource     = githubwire.TokenSource
-	MachineLogin    = githubwire.MachineLogin
-	RequiredScope   = githubwire.RequiredScope
-	PRCheckSnapshot = githubwire.PRCheckSnapshot
+	Config        = githubwire.Config
+	AuthConfig    = githubwire.AuthConfig
+	InboxOptions  = githubwire.InboxOptions
+	TokenSource   = githubwire.TokenSource
+	MachineLogin  = githubwire.MachineLogin
+	RequiredScope = githubwire.RequiredScope
 )
 
 // Sources of the token.
@@ -314,6 +313,7 @@ func (c *Connector) statusLocked(ctx context.Context) connectorwire.Status {
 		st.Via = "来自 " + c.machine + " 的 gh 登录"
 	}
 	now := time.Now()
+	st.RateLimitReset = c.limitedUntil(now)
 	if st.State == connectorwire.StateOK {
 		var until time.Time
 		var key string

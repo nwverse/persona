@@ -32,5 +32,11 @@ func (c *Connector) Call(ctx context.Context, name string, args json.RawMessage)
 var _ connectorwire.ReadJSON = (*Connector)(nil)
 
 func (c *Connector) CallJSON(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, bool, error) {
-	return gh.Request(c.syncRequest).CallJSON(ctx, name, args, ValidRepo)
+	request := gh.Request(c.syncRequest)
+	// A structured host read, kept out of model tools and subscriptions.
+	if name == gh.SnapshotTool {
+		raw, err := request.Snapshot(ctx, c.cfg.Auth.Host, args, ValidRepo, c.ratesLow)
+		return raw, true, err
+	}
+	return request.CallJSON(ctx, name, args, ValidRepo)
 }

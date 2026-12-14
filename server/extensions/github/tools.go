@@ -385,15 +385,14 @@ func (c Request) checks(ctx context.Context, repo string, number int, ref string
 		if number == 0 {
 			return checksAnswer{}, fmt.Errorf("number or ref is required")
 		}
-		var pr struct {
-			Head struct {
-				SHA string `json:"sha"`
-			} `json:"head"`
-		}
-		if _, err := c.get(ctx, fmt.Sprintf("/repos/%s/pulls/%d", repo, number), &pr); err != nil {
+		var err error
+		ref, err = readHead(func(path string, out any) error {
+			_, err := c.get(ctx, path, out)
+			return err
+		}, repo, number)
+		if err != nil {
 			return checksAnswer{}, err
 		}
-		ref = pr.Head.SHA
 	}
 	var runs []CheckRun
 	total := 0
