@@ -36,7 +36,7 @@
 #   and TrackPushCap and answers Tracks (as trackRow, tracks_api.go, whose doc names the gate) and ConversationSpace.
 # - The tests: notifygate's fake Host answers the registry's tracks and a conversation's space, and records the
 #   spaces it was asked for; new tests cover the switch, its override and the cap. The root's testkit_inbox_test.go
-#   (setQuietForTest) and internal_card_test.go set the switch's override through the hook.
+#   sets the switch's override through the hook (setQuietForTest), and internal_card_test.go calls setQuietForTest.
 # - Comments and docs: attention.go and attentionmode/attention.go name the gate's QuietModeOn and CapPush;
 #   docs/assistant/health.md and docs/server/server.md name the package's files.
 #

@@ -55,22 +55,22 @@ func TestQuietOverrideAnswersUntilItIsTakenBack(t *testing.T) {
 	g := h.gate()
 	on, off := true, false
 
-	h.quiet.ForceForTest(&on)
+	h.quiet.force = &on
 	if !g.QuietModeOn(ctx) || g.LeaderReportLevel(ctx, assistantwire.LeaderDecision) != assistantwire.LevelP0 {
 		t.Error("forced on over a hello that says off: want on")
 	}
 	h.SetHello(assistantwire.Hello{QuietPush: true})
 	h.attention = assistantwire.Attention{Mode: assistantwire.AttentionImmersive}
-	h.quiet.ForceForTest(&off)
+	h.quiet.force = &off
 	if g.QuietModeOn(ctx) || g.LeaderReportLevel(ctx, assistantwire.LeaderDecision) != "" {
 		t.Error("forced off over the switch and immersive mode: want off")
 	}
-	h.quiet.ForceForTest(nil)
+	h.quiet.force = nil
 	if !g.QuietModeOn(ctx) {
 		t.Error("override taken back: want the hello's on")
 	}
 	// The override is the one handed to New: a gate made later reads it too.
-	h.quiet.ForceForTest(&off)
+	h.quiet.force = &off
 	if h.gate().QuietModeOn(ctx) {
 		t.Error("a new gate on the same switch: want the override's off")
 	}
