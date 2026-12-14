@@ -306,11 +306,7 @@ func fillMail(it *InboxItem, a assistantwire.InboxMailAccount, msgs []assistantw
 	it.Count = len(msgs)
 	it.UpdatedAt, _ = time.Parse(time.RFC3339, newest.Date)
 	it.Last = strconv.FormatUint(uint64(newest.UID), 10)
-	it.Mail.UIDs = it.Mail.UIDs[:0]
-	for _, m := range msgs {
-		it.Mail.UIDs = append(it.Mail.UIDs, m.UID)
-	}
-	it.MailReceipts = inboxreconcile.RememberMail(it.MailReceipts, it.Mail.MessageID, msgs)
+	it.Mail.UIDs, it.MailReceipts = inboxreconcile.RememberMail(it.MailReceipts, it.Mail.MessageID, msgs)
 	it.Mail.MessageID, it.Mail.From = newest.MessageID, newest.From
 	setInboxExternalPath(it, "", connector.InboxThing{})
 	it.Mail.Direct = false
@@ -351,9 +347,26 @@ func (b *inboxBook) mailBaseline(key string, f assistantwire.InboxMailFolder) (b
 	if b.mailBaselines == nil {
 		b.mailBaselines = map[string]uint32{}
 	}
-	baseline, since, generation, dirty := inboxreconcile.MailBaseline(b.mailBaselines, key, f)
-	b.mailBaselinesDirty = b.mailBaselinesDirty || dirty
-	return baseline, since, generation
+	validity := b.mailBaselines[key+"#v"]
+	renumbered := false
+	if f.UIDValidity != 0 && validity != f.UIDValidity {
+		b.mailBaselines[key+"#v"] = f.UIDValidity
+		b.mailBaselinesDirty = true
+		if validity != 0 {
+			renumbered = true
+			b.mailBaselines[key+"#e"]++
+		}
+	}
+	generation = b.mailBaselines[key+"#e"]
+	newest := inboxreconcile.NewestUID(f.Messages)
+	baseline, since = b.mailBaselines[key]
+	if since && !renumbered && (newest >= baseline || validity != 0 && f.UIDValidity != 0) {
+		return baseline, true, generation
+	}
+	// When either validity is unknown (including an upgrade), retain the original lower-page heuristic.
+	b.mailBaselines[key] = newest
+	b.mailBaselinesDirty = true
+	return newest, false, generation
 }
 
 // loadMailBaselines reads the mail accounts' baselines kept; false when the database could not be read.

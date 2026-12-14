@@ -9,31 +9,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// MailBaseline tracks read-on-arrival only. The archive checkpoint and
-// the Inbox have different consumers and never advance one another.
-func MailBaseline(baselines map[string]uint32, key string, f assistantwire.InboxMailFolder) (baseline uint32, since bool, generation uint32, changed bool) {
-	validity := baselines[key+"#v"]
-	renumbered := false
-	if f.UIDValidity != 0 && validity != f.UIDValidity {
-		baselines[key+"#v"] = f.UIDValidity
-		changed = true
-		if validity != 0 {
-			renumbered = true
-			baselines[key+"#e"]++
-		}
-	}
-	generation = baselines[key+"#e"]
+// NewestUID is the folder's read-on-arrival baseline, zero for an empty page.
+func NewestUID(msgs []assistantwire.InboxMailSummary) uint32 {
 	var newest uint32
-	for _, m := range f.Messages {
+	for _, m := range msgs {
 		newest = max(newest, m.UID)
 	}
-	baseline, since = baselines[key]
-	if since && !renumbered && (newest >= baseline || validity != 0 && f.UIDValidity != 0) {
-		return baseline, true, generation, changed
-	}
-	// When either validity is unknown (including an upgrade), retain the original lower-page heuristic.
-	baselines[key] = newest
-	return newest, false, generation, true
+	return newest
 }
 
 // An IMAP UID identifies a message only within its generation. Persist the
@@ -57,13 +39,17 @@ func IndexMail(index map[string]bool, receipts []string, legacy string) {
 	}
 }
 
-func RememberMail(receipts []string, legacy string, msgs []assistantwire.InboxMailSummary) []string {
+// RememberMail replaces the current UID targets while retaining stable
+// identities from every page that has contributed to the thread.
+func RememberMail(receipts []string, legacy string, msgs []assistantwire.InboxMailSummary) ([]uint32, []string) {
+	uids := make([]uint32, len(msgs))
 	keys := make(map[string]bool)
 	IndexMail(keys, receipts, legacy)
-	for _, m := range msgs {
+	for i, m := range msgs {
+		uids[i] = m.UID
 		keys[mailReceipt(m)] = true
 	}
-	return slices.Sorted(maps.Keys(keys))
+	return uids, slices.Sorted(maps.Keys(keys))
 }
 
 // WithoutMailReplays keeps the source page intact for the other readers.

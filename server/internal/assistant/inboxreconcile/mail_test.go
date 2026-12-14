@@ -15,9 +15,13 @@ func TestMailReplayAfterReload(t *testing.T) {
 		{UID: 1, MessageID: "first@example.test"},
 		{UID: 2, Subject: "No Message-ID", Snippet: "same content"},
 	}
-	receipts := inboxreconcile.RememberMail(nil, legacy, thread)
+	_, receipts := inboxreconcile.RememberMail(nil, legacy, thread)
 	// The next page retains only the latest message of this thread.
-	item := assistant.InboxItem{MailReceipts: inboxreconcile.RememberMail(receipts, "", thread[1:])}
+	uids, receipts := inboxreconcile.RememberMail(receipts, "", thread[1:])
+	if len(uids) != 1 || uids[0] != 2 || inboxreconcile.NewestUID(thread) != 2 || inboxreconcile.NewestUID(nil) != 0 {
+		t.Fatalf("wrong current targets %v", uids)
+	}
+	item := assistant.InboxItem{MailReceipts: receipts}
 	raw, err := json.Marshal(item)
 	if err != nil {
 		t.Fatal(err)
