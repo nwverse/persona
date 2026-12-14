@@ -379,6 +379,9 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
         opensNewSpaces = { machineId ->
             HttpTerminalPanes.offersNewSpace(stacks.of(machineId)?.connection?.serverFeatures?.value.orEmpty())
         },
+        opensInFolder = { machineId ->
+            HttpTerminalPanes.PANE_CWD in stacks.of(machineId)?.connection?.serverFeatures?.value.orEmpty()
+        },
         canWrite = { machineId ->
             stacks.of(machineId)?.connection?.currentHello?.value?.hello?.readOnly != true
         },
@@ -391,6 +394,7 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
     )
 
     val files: SessionFiles = routedFiles { stacks.of(it)?.files }
+    val skillCatalog: SkillCatalogApi = routedSkillCatalog { stacks.of(it)?.skillCatalog }
 
     val actions: ChatActions = object : ChatActions {
         private fun of(session: Session) = stacks.of(session.machineId)?.actions ?: throw HubFailure(HubError.NoNetwork)
@@ -447,6 +451,7 @@ internal fun routedTerminalPanes(
     available: Flow<Boolean>,
     lists: (String) -> Boolean = { true },
     opensNewSpaces: (String) -> Boolean = { true },
+    opensInFolder: (String) -> Boolean = { false },
     canWrite: (String) -> Boolean = { true },
     onPanesRead: (machineId: String, PanesResponse) -> Unit = { _, _ -> },
     use: suspend (namespace: String?, block: suspend (TerminalPanes) -> Any?) -> Any?,
@@ -458,6 +463,7 @@ internal fun routedTerminalPanes(
     override val available: Flow<Boolean> = available
     override fun lists(machineId: String): Boolean = lists(machineId)
     override fun opensNewSpaces(machineId: String): Boolean = opensNewSpaces(machineId)
+    override fun opensInFolder(machineId: String): Boolean = opensInFolder(machineId)
     override fun canWrite(machineId: String): Boolean = canWrite(machineId)
 
     override suspend fun panes(machineId: String): PanesResponse =
@@ -466,6 +472,9 @@ internal fun routedTerminalPanes(
 
     override suspend fun newTab(machineId: String, workspaceId: String, kind: String?, cwd: String?): NewPaneTab =
         call(machineId) { target, raw -> target.newTab(raw, workspaceId, kind, cwd) }
+
+    override suspend fun openInFolder(machineId: String, cwd: String, workspaceId: String?): NewPaneTab =
+        call(machineId) { target, raw -> target.openInFolder(raw, cwd, workspaceId) }
 
     override suspend fun close(machineId: String, pane: String) {
         call(machineId) { target, raw -> target.close(raw, pane) }
@@ -502,6 +511,24 @@ internal fun routedTerminalPanes(
  * no open group fails as offline. Every method is forwarded, the ones with a default implementation too, or the app
  * would get the default ("not supported") for them.
  */
+/**
+ * [MergedShellServices.skillCatalog]: routes every [SkillCatalogApi] call to the hub group owning [machineId]
+ * with its un-namespaced machine id (`GroupKeys.raw`). No open group fails as offline so calls never cross hubs.
+ */
+internal fun routedSkillCatalog(lookup: (machineId: String) -> SkillCatalogApi?): SkillCatalogApi = object : SkillCatalogApi {
+    private fun of(machineId: String) = lookup(machineId) ?: throw HubFailure(HubError.NoNetwork)
+    override suspend fun sessionSkills(machineId: String, sessionId: String): SkillCatalogResponse? =
+        of(machineId).sessionSkills(GroupKeys.raw(machineId), sessionId)
+
+    override suspend fun assistantSkills(
+        machineId: String,
+        sessionId: String?,
+        launcher: String?,
+        manager: String?,
+    ): SkillCatalogResponse? =
+        of(machineId).assistantSkills(GroupKeys.raw(machineId), sessionId, launcher, manager)
+}
+
 internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionFiles = object : SessionFiles {
     private fun of(machineId: String) = lookup(machineId) ?: throw HubFailure(HubError.NoNetwork)
     override suspend fun directory(machineId: String, cwd: String, path: String) = of(machineId).directory(machineId, cwd, path)
@@ -515,6 +542,11 @@ internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionF
     override suspend fun show(machineId: String, cwd: String, hash: String) = of(machineId).show(machineId, cwd, hash)
     override suspend fun pull(machineId: String, cwd: String) = of(machineId).pull(machineId, cwd)
     override suspend fun stat(machineId: String, cwd: String, paths: List<String>) = of(machineId).stat(machineId, cwd, paths)
+    override fun readsFileInfo(machineId: String) = lookup(machineId)?.readsFileInfo(machineId) == true
+    override suspend fun fileInfo(machineId: String, cwd: String, path: String) = of(machineId).fileInfo(machineId, cwd, path)
+    override fun changesPermissions(machineId: String) = lookup(machineId)?.changesPermissions(machineId) == true
+    override suspend fun chmod(machineId: String, cwd: String, path: String, mode: Int) = of(machineId).chmod(machineId, cwd, path, mode)
+    override suspend fun findFiles(machineId: String, directory: String, limit: Int?) = of(machineId).findFiles(machineId, directory, limit)
     override suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File) =
         of(machineId).download(machineId, cwd, path, into)
     override suspend fun download(

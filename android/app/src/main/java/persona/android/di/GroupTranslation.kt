@@ -150,7 +150,25 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
             }
         } },
         review = review?.inGroup(names),
+        skillCatalog = skillCatalog?.inGroup(names),
     )
+}
+
+internal fun SkillCatalogApi.inGroup(names: GroupNames): SkillCatalogApi {
+    if (names.plain) return this
+    val source = this
+    return object : SkillCatalogApi {
+        override suspend fun sessionSkills(machineId: String, sessionId: String): SkillCatalogResponse? =
+            source.sessionSkills(names.rawMachine(machineId), sessionId)
+
+        override suspend fun assistantSkills(
+            machineId: String,
+            sessionId: String?,
+            launcher: String?,
+            manager: String?,
+        ): SkillCatalogResponse? =
+            source.assistantSkills(names.rawMachine(machineId), sessionId, launcher, manager)
+    }
 }
 
 internal fun DraftRepository.inGroup(names: GroupNames): DraftRepository {
@@ -703,6 +721,13 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
         override suspend fun pull(machineId: String, cwd: String) = source.pull(names.rawMachine(machineId), cwd)
         override suspend fun show(machineId: String, cwd: String, hash: String) = source.show(names.rawMachine(machineId), cwd, hash)
         override suspend fun stat(machineId: String, cwd: String, paths: List<String>) = source.stat(names.rawMachine(machineId), cwd, paths)
+        override fun readsFileInfo(machineId: String) = source.readsFileInfo(names.rawMachine(machineId))
+        override suspend fun fileInfo(machineId: String, cwd: String, path: String) = source.fileInfo(names.rawMachine(machineId), cwd, path)
+        override fun changesPermissions(machineId: String) = source.changesPermissions(names.rawMachine(machineId))
+        override suspend fun chmod(machineId: String, cwd: String, path: String, mode: Int) =
+            source.chmod(names.rawMachine(machineId), cwd, path, mode)
+        override suspend fun findFiles(machineId: String, directory: String, limit: Int?) =
+            source.findFiles(names.rawMachine(machineId), directory, limit)
         override suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File) =
             source.download(names.rawMachine(machineId), cwd, path, into)
         override suspend fun download(
