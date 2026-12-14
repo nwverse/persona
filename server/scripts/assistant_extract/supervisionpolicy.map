@@ -37,7 +37,8 @@
 # - task/supervisionpolicy/host.go (the package doc, the layer, Settings, a Host that names platform.Base's Session
 #   rather than embedding the base, Startup, Component and New) is by hand. The moved methods get docs, and the
 #   receivers are s throughout.
-# - task/supervisionpolicy/supervision_instructions_test.go tests the component on a fake Host.
+# - task/supervisionpolicy/supervision_instructions_test.go tests the component on a fake Host;
+#   task/supervisionpolicy/rules_test.go runs the domain rules, as task/'s other packages do.
 #
 # What stays in the root, and why: supervision_instructions.go, the side described above, which keeps the file's name,
 # so the text that names it (supervise_round.go, supervise_round_test.go, the docs) stays valid; and the root's tests
