@@ -81,9 +81,11 @@ type write struct {
 }
 
 // kept is everything the fake Host records: the store's writes, the registry's invalidations, the tracks prepared,
-// the slugs a supervisor was set for, and the log. Its lookups (the tracks, the kinds, the rules, the default
-// directory, the writer check, the location) answer from the fake's rows and are not recorded. Every test compares
-// all of it, whole.
+// how many times the supervision directory was asked for, and the log. The directory has no database, so the change
+// it is handed (its slug, lead and row) is not recorded: trackdispatch/integration's TestSupervisorRoutes holds that.
+// Its lookups (the tracks, the kinds, the rules, the default directory, the writer check, the location) answer from
+// the fake's rows and are not recorded. Every test compares all of it, and all of each log line but one: the line of
+// rhythms that could not be made is compared up to the schedule's error, which follows it.
 type kept struct {
 	writes      []write
 	changed     int
@@ -746,7 +748,7 @@ func TestChangeSetsASpacesSupervisorThroughTheSupervisors(t *testing.T) {
 			}
 			w := serve(h, http.MethodPut, "/api/v1/assistant/tracks/lisbon", c.body)
 			// The fake's directory has no database, so the change it is handed fails as unavailable.
-			if w.Code != http.StatusServiceUnavailable {
+			if w.Code != http.StatusServiceUnavailable || errorOf(t, w) != i18n.Err("http-status.unavailable").Error() {
 				t.Fatalf("%d %s", w.Code, w.Body)
 			}
 			h.sameKept(t, kept{supervisors: 1, changed: 1})
@@ -772,7 +774,8 @@ func TestChangeRefusesWhatItCannotTake(t *testing.T) {
 		{name: "revision", slug: "lisbon", body: `{"revision":2}`, code: 409, msg: db.ErrTrackRevision.Error()},
 		{name: "no title", slug: "lisbon", body: `{"revision":3,"title":" "}`, code: 400, msg: "title: empty or longer than 80 characters"},
 		{name: "icon", slug: "lisbon", body: `{"revision":3,"icon":"9"}`, code: 400, msg: "icon: not an icon token's name"},
-		{name: "supervisor", slug: "lisbon", body: `{"revision":3,"config_override":{"supervisor":7}}`, code: 400},
+		{name: "supervisor", slug: "lisbon", body: `{"revision":3,"config_override":{"supervisor":7}}`, code: 400,
+			msg: supervisionstore.ErrAssignment.Error()},
 		{name: "override not an object", slug: "lisbon", body: `{"revision":3,"config_override":"x"}`, code: 400, msg: "config_override: not a JSON object"},
 		{name: "rhythms", slug: "lisbon", body: `{"revision":3,"config_override":{"rhythms":[]}}`, code: 400,
 			msg: "config_override.rhythms: set only when the track is created; change its scheduled tasks instead"},
@@ -795,7 +798,7 @@ func TestChangeRefusesWhatItCannotTake(t *testing.T) {
 				h.store = c.store(h)
 			}
 			w := serve(h, http.MethodPut, "/api/v1/assistant/tracks/"+c.slug, c.body)
-			if w.Code != c.code || c.msg != "" && errorOf(t, w) != c.msg {
+			if w.Code != c.code || errorOf(t, w) != c.msg {
 				t.Fatalf("%d %s, want %d %q", w.Code, w.Body, c.code, c.msg)
 			}
 			h.sameKept(t, c.kept)
@@ -924,21 +927,23 @@ func TestASpacesSupervisorIsSetOnlyOnAUsersTrack(t *testing.T) {
 		name, method, slug string
 		reader             bool
 		code               int
+		msg                string
 		kept               kept
 	}{
-		{name: "reader", method: http.MethodDelete, slug: "lisbon", reader: true, code: 403},
-		{name: "built-in", method: http.MethodDelete, slug: "health", code: 404},
-		{name: "unknown", method: http.MethodPut, slug: "porto", code: 404},
+		{name: "reader", method: http.MethodDelete, slug: "lisbon", reader: true, code: 403, msg: "only the user changes this"},
+		{name: "built-in", method: http.MethodDelete, slug: "health", code: 404, msg: db.ErrTrackNotFound.Error()},
+		{name: "unknown", method: http.MethodPut, slug: "porto", code: 404, msg: db.ErrTrackNotFound.Error()},
 		// The fake's directory has no database, so the change it is handed fails as unavailable.
-		{name: "delete", method: http.MethodDelete, slug: "lisbon", code: 503, kept: kept{supervisors: 1}},
+		{name: "delete", method: http.MethodDelete, slug: "lisbon", code: 503, msg: i18n.Err("http-status.unavailable").Error(),
+			kept: kept{supervisors: 1}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h, _ := newFakeHost(t)
 			h.tracks = append(h.tracks, trip())
 			h.reader = c.reader
 			w := serve(h, c.method, "/api/v1/assistant/spaces/"+c.slug+"/supervisor", `{"conversation_id":"lead1"}`)
-			if w.Code != c.code {
-				t.Fatalf("%d %s, want %d", w.Code, w.Body, c.code)
+			if w.Code != c.code || errorOf(t, w) != c.msg {
+				t.Fatalf("%d %s, want %d %q", w.Code, w.Body, c.code, c.msg)
 			}
 			h.sameKept(t, c.kept)
 		})
