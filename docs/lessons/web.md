@@ -259,6 +259,22 @@ they name. Startup entries are prefixes, so `sidepanel.back` also keeps `backgro
 `agents_progress` and `agent_failed`. Pin the exact eager set in a test, then let the production build prove no cold
 chunk needs a deferred key.
 
+## Compact path data can read as an IP address to the privacy scan (#31830)
+
+Writing SVG path numbers as short as they go drops the separator before a number that starts with its decimal point, so
+10.2, .7 and .4 come out run together, which `scripts/privacy_check.py` reads as a private IPv4 address and refuses at
+commit. The icon library's path writer (`web/src/ui/icon-library/path-data.mjs`) puts a space before every third number
+of such a run. A generator that compacts numbers needs the same guard, or the commit hook stops it on the first icon
+that happens to spell an address.
+
+## The first screen's icon list comes from what it draws, not from what its code names (#31830)
+
+A static scan of the first screen's modules finds about twice the icon names the first screen draws: extension
+vocabularies and route names spell icon names too. Measured by tracing the icons drawn on the mock hub's first screens,
+58 of 200 icons are enough (an icon only a lazily loaded page draws loads beside that page); `web/src/ui/icon-library/
+first-screen-icons.json` lists them, and its test keeps the other names the code writes in a "later" list that only
+shrinks. An icon not on the list is an empty frame until `nodes-rest.ts` loads, right after the first screen.
+
 ## Idle app ownership still needs takeover confirmation (#17419)
 
 A Codex takeover plan's `running` and `app_owned` flags describe different things. An idle app-owned session still
@@ -2195,6 +2211,16 @@ and the face fell back to the dumpling until the page reloaded. A hook that hand
 it has shown, and a component that falls back on a load error signs the file again (`signURL(url, { fresh: true })`)
 and tries once more first. The mock signs like the hub with `MOCK_URL_SIGN=1` (and `MOCK_URL_SIGN_TTL=<seconds>` for
 short lives in a shot run); without it, the web takes the blob path and never meets this.
+
+## Scan what the card shows, not the addresses the app made (#31897)
+
+The share studio clones the staged card and its redaction removes any attribute whose text matches a detector. The
+face's `src` always matched: a signed server URL carries its own `sig`, and the in-memory `blob:` URL that replaced it
+(#31681) holds the page's own origin, an IP when the page was opened by one. Chromium draws a cloned `<img>` whose `src`
+was removed as a broken image (an `<img alt="">` that never had one draws nothing), and the PNG copies the preview. A
+scan that guards shared text leaves out the parts of an attribute the app produced itself (`scannedText` in
+`lib/share-redact.ts`). Reproduce such a case against the mock at `127.0.0.1` and at `localhost`, because a `blob:` URL's
+text depends on the origin.
 
 ## A verdict on the session row reaches only the latest turn (#27007)
 
