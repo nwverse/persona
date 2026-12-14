@@ -28,7 +28,7 @@ func (s *Service) agentTasks(ctx context.Context) bool {
 // handling conversation, a side chat, a reporting conversation, a guest, or a runtime without supervision_policy). An unreadable
 // origin book does not establish side-supervision eligibility.
 func (s *Service) liveSideSupervisor(ctx context.Context, id string) bool {
-	if !s.sideSupervisor(ctx, s.settings(ctx), id) {
+	if !s.sideSupervisor(ctx, id) {
 		return false
 	}
 	if _, reports := s.reporterOf(ctx, id); reports {

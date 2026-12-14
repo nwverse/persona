@@ -553,10 +553,13 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		return []string{to}, t.ID, homeFor(to), to != ""
 	}
 	if s.supervisionRoleOf(ctx, lead).IsLeader() || s.sideAskSupervisor(ctx, cfg, t, lead) {
-		if t.Supervision.assigned() {
-			return []string{lead}, t.ID, homeFor(lead), true
+		// A main-space assignment keeps its designated reviewer. Space cards climb the full chain.
+		space, _ := s.conversationSpace(ctx, lead)
+		chain := s.supervisors(ctx).SupervisionChainAbove(ctx, lead, space)
+		if space == "" && t.Supervision.assigned() {
+			chain = chain[:min(1, len(chain))]
 		}
-		return s.supervisionChainAbove(ctx, lead), t.ID, homeFor(lead), true
+		return chain, t.ID, homeFor(lead), true
 	}
 	own := s.ownSupervisor(cfg)
 	return []string{own}, t.ID, homeFor(own), true
@@ -571,7 +574,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 // handOverUnreviewed transfers pending asks if the conversation turns out to be gone once the machine responds.
 func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, lead string) bool {
 	machine := s.directionMachine(ctx, cfg, lead)
-	if machine == "" || !s.sideSupervisor(ctx, cfg, lead) || isFormerMain(cfg, lead) {
+	if machine == "" || !s.sideSupervisor(ctx, lead) || isFormerMain(cfg, lead) {
 		return false
 	}
 	if _, reports := s.reporterOf(ctx, lead); reports {

@@ -43,7 +43,7 @@ func (s *Service) handOverUnreviewed(ctx context.Context, now time.Time) {
 			continue
 		}
 		side := v.Supervisor
-		if !s.sideSupervisor(ctx, cfg, side) {
+		if !s.sideSupervisor(ctx, side) {
 			continue
 		}
 		status, checked := statuses[side]
@@ -73,7 +73,7 @@ func (s *Service) handOverUnreviewed(ctx context.Context, now time.Time) {
 // handOverArchivedSide immediately hands open tasks supervised by a newly archived side conversation to main chat.
 func (s *Service) handOverArchivedSide(ctx context.Context, id string) {
 	cfg := s.settings(ctx)
-	if cfg.Main == "" || !s.sideSupervisor(ctx, cfg, id) {
+	if cfg.Main == "" || !s.sideSupervisor(ctx, id) {
 		return
 	}
 	machine := s.directionMachine(ctx, cfg, id)
@@ -82,23 +82,24 @@ func (s *Service) handOverArchivedSide(ctx context.Context, id string) {
 	}
 	s.handOverOpenWork(ctx, id, cfg.Main, "archived")
 }
+
 func (s *Service) handOverEndedSeat(ctx context.Context, id string) {
 	if main := s.settings(ctx).Main; main != "" && id != main && !s.supervisionRoleOf(ctx, id).IsLeader() {
 		s.handOverOpenWork(ctx, id, main, "ended")
 	}
 }
+
 func (s *Service) handOverOpenWork(ctx context.Context, id, main, reason string) {
-	for _, t := range s.todosOf(ctx, "*") {
-		if t.closedForGood() || t.Supervision == nil || t.Supervision.Supervisor != id {
-			continue
-		}
+	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool {
+		return !t.closedForGood() && t.Supervision != nil && t.Supervision.Supervisor == id
+	}) {
 		s.handOverSideTask(ctx, t, id, main, reason)
 	}
 }
 
 // sideSupervisor: supervisor is a side conversation that supervises what it handed out: not the main
 // conversation, a leader conversation, the background supervisor or a task leader's agent.
-func (s *Service) sideSupervisor(ctx context.Context, cfg Settings, supervisor string) bool {
+func (s *Service) sideSupervisor(ctx context.Context, supervisor string) bool {
 	return supervisor != "" && !s.isLeaderRef(supervisor) && s.supervisionRoleOf(ctx, supervisor) == supervisionrole.RoleSide()
 }
 
@@ -109,7 +110,7 @@ func (s *Service) sideSupervisor(ctx context.Context, cfg Settings, supervisor s
 // about a queue it leaves undelivered, and with no main conversation set there is no handover to wait for.
 // Inconclusive session or runtime inventory keeps the existing routing behavior too.
 func (s *Service) sideDigestWaits(ctx context.Context, cfg Settings, id string) bool {
-	if !s.sideSupervisor(ctx, cfg, id) {
+	if !s.sideSupervisor(ctx, id) {
 		return false
 	}
 	status, known, missing := s.sideConversationRead(ctx, cfg, id)

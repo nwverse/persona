@@ -120,6 +120,9 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 		return map[string]any{"session_id": "lead-target", "prepared": true}, nil
 	})
 	want, err := s.supervisionInstructions(ctx, "server", "side-chat")
+	if via == "space" {
+		want = s.settings(ctx).supervisionPolicyFor(s.supervisionRoleOf(ctx, "side-chat"))
+	}
 	if err != nil || want == "" || via != "space" && s.directionOf("side-chat") == nil {
 		t.Fatalf("leader policy: %q %v, direction record %v", want, err, s.directionOf("side-chat"))
 	}
@@ -128,10 +131,7 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 	if seat, _ := s.activeSupervisor(ctx, "side-chat"); via == "space" && (!seat.IsSpace() || seat.MachineID != "") {
 		t.Fatal(seat)
 	}
-	if prepared == nil {
-		t.Fatal("no preparation")
-	}
-	if prepared["supervision_instructions"] != want {
+	if prepared["supervision_role"] != "leader" || prepared["supervision_instructions"] != want {
 		t.Fatalf("preparation policy: %v", prepared["supervision_instructions"])
 	}
 	if source, _ := prepared["model_source"].(map[string]any); source["role"] != "leader" || source["session"] != "side-chat" || prepared["follows_setting"] != true {

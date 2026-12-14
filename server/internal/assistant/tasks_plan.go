@@ -835,9 +835,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	var b strings.Builder
 	supervisor := ""
 	fmt.Fprintf(&b, "Queued %d task(s) for dispatch without asking (plan %s):\n", len(started.Tasks), started.ID)
+	seat, _ := s.activeSupervisor(ctx, sessionID)
 	for i, t := range started.Tasks {
 		reason := "delegated by the direction lead"
-		if orchestrates && !s.supervisionRoleOf(ctx, sessionID).IsLeader() {
+		if orchestrates && !seat.IsDirection() {
 			reason = "released by you as their supervisor"
 		} else if !orchestrates && i < len(autoStartReasons) {
 			reason = autoStartReasons[i]

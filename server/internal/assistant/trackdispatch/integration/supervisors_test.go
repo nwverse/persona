@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
@@ -39,6 +40,10 @@ func TestSupervisorRoutes(t *testing.T) {
 		{MachineID: "node-a", SessionID: "lead-space-1", Space: "space-alpha"},
 		{MachineID: "node-a", SessionID: "side-1", Space: "space-alpha"},
 	}))
+	now := time.Now().UTC()
+	const work = "todo_space_review"
+	check(store.CreateTodo(ctx, db.TodoRow{ID: work, Title: "Review the draft", Origin: "member-1", CreatedAt: now, UpdatedAt: now}))
+	check(store.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: work, Supervisor: "side-1", SupervisorSource: "plan", DoneWhen: []string{"Draft checked"}, UpdatedAt: now}))
 	hub := newDispatchSpyHub()
 	hub.sessions = append(hub.sessions, proto.Session{MachineID: "node-a", SessionID: "side-1", Assistant: true, Space: "space-alpha", Status: proto.StatusIdle})
 	service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Logf: t.Logf})
@@ -102,7 +107,22 @@ func TestSupervisorRoutes(t *testing.T) {
 	}
 	request("GET", leaders+"?scope=other", "", 400)
 	t.Run("USM10Archive", func(t *testing.T) {
+		ledgers, err := store.ListTodoSupervision(ctx)
+		check(err)
+		if len(ledgers) != 1 || ledgers[0].Supervisor != "side-1" {
+			t.Fatal(ledgers)
+		}
 		request("POST", "/api/v1/assistant/conversations/side-1/archive", "{}", 200)
+		ledgers, err = store.ListTodoSupervision(ctx)
+		check(err)
+		if len(ledgers) != 1 || ledgers[0].Supervisor != "main-1" {
+			t.Fatal(ledgers)
+		}
+		notice, err := store.FeedItem(ctx, "side_handover_"+work+"_side-1_main-1")
+		check(err)
+		if notice == nil || notice.Conversation != "main-1" || notice.Ref != work {
+			t.Fatal(notice)
+		}
 		if got := findTrack(t, service, "space-alpha"); got.Supervisor != nil {
 			t.Fatal(got.Supervisor)
 		}
