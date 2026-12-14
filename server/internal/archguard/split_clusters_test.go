@@ -598,6 +598,20 @@ var movedClusters = []struct {
 	// so the row has no prefix. It lists the top-level names that left; the rest were methods, which the check does not
 	// read.
 	{"assistant", "assistant/fleetstate", nil, []string{"askBook", "askRow"}},
+	// The cards' history (#7891): GET /api/v1/interactions/history and what an extension's token is shown of the
+	// cards, in the feed component beside the scope that reads the same spaces and conversations.
+	// interaction_history.go moved whole and no root file keeps its stem (the root's interaction_history_test.go
+	// keeps its name; the check does not read tests). The row lists the top-level names that left; the rest were
+	// Service methods, which the check does not read (feed_wire.go keeps serveInteractionHistory as a forwarder).
+	{"assistant", "assistant/feed", []string{"interaction_history"}, []string{"historyRecord", "historyTime",
+		"reanswerable"}},
+	// The secret fill (#7891, #20352): whether a computer can take a fill of secrets into a page or an app now, why its
+	// node cannot take a secret, machines_list's secret_fill fact and the fill's card or Always rules, a component that
+	// holds no state. The root keeps the file's name, secret_fill.go, for its side (the accessor, the Host adapter and
+	// the forwarders SecretFillReady, ApproveSecretFill and secretNodeMissing), so the row has no prefix. Every name
+	// that left was a Service method, which the check does not read, so the row lists none: the root may not declare
+	// again a name the package exports.
+	{"assistant", "assistant/secretfill", nil, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
@@ -608,29 +622,41 @@ const clusterHint = "put the code in the subpackage instead (docs/server/archite
 var componentNames = []string{"New", "Options"}
 
 func TestMovedClustersStayOut(t *testing.T) {
+	// Many clusters came from the same large package. Parse its sources once per run.
+	type sourceIndex struct {
+		files    []string
+		declared map[string]string // top-level name -> file
+	}
+	sources := make(map[string]sourceIndex)
 	for _, c := range movedClusters {
-		oldDir := filepath.FromSlash(c.oldPkg)
-		files, err := filepath.Glob(filepath.Join("..", oldDir, "*.go"))
-		if err != nil || len(files) == 0 {
-			t.Fatalf("no files in %s: %v", c.oldPkg, err)
-		}
-		declared := map[string]string{} // top-level name of the old package -> file
-		for _, f := range files {
-			base := filepath.Base(f)
-			if strings.HasSuffix(base, "_test.go") {
-				continue
+		old, ok := sources[c.oldPkg]
+		if !ok {
+			files, err := filepath.Glob(filepath.Join("..", filepath.FromSlash(c.oldPkg), "*.go"))
+			if err != nil || len(files) == 0 {
+				t.Fatalf("no files in %s: %v", c.oldPkg, err)
 			}
-			for _, p := range c.filePrefixes {
+			old.declared = make(map[string]string)
+			for _, f := range files {
+				if strings.HasSuffix(f, "_test.go") {
+					continue
+				}
+				base := filepath.Base(f)
+				old.files = append(old.files, base)
+				for _, n := range topLevelNames(t, f, false) {
+					old.declared[n] = base
+				}
+			}
+			sources[c.oldPkg] = old
+		}
+		for _, p := range c.filePrefixes {
+			for _, base := range old.files {
 				if strings.HasPrefix(base, p) {
 					t.Errorf("internal/%s/%s is back: its %q cluster lives in internal/%s; %s", c.oldPkg, base, p, c.subPkg, clusterHint)
 				}
 			}
-			for _, n := range topLevelNames(t, f, false) {
-				declared[n] = base
-			}
 		}
 		for _, n := range c.names {
-			if where, ok := declared[n]; ok {
+			if where, ok := old.declared[n]; ok {
 				t.Errorf("internal/%s/%s declares %s again, which moved to internal/%s; %s", c.oldPkg, where, n, c.subPkg, clusterHint)
 			}
 		}
@@ -646,7 +672,7 @@ func TestMovedClustersStayOut(t *testing.T) {
 				continue
 			}
 			for _, n := range topLevelNames(t, f, true) {
-				if where, ok := declared[n]; ok && !slices.Contains(componentNames, n) {
+				if where, ok := old.declared[n]; ok && !slices.Contains(componentNames, n) {
 					t.Errorf("internal/%s/%s declares %s again, which internal/%s exports; %s", c.oldPkg, where, n, c.subPkg, clusterHint)
 				}
 			}
