@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/agentpick"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
@@ -22,7 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -1729,29 +1729,9 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 // pickTaskAgent is the agent of a task that most needs what is sent to it: one waiting for the user, then working,
 // then done unseen, then the latest. No agent picks no agent: every caller lists a task's agents and checks the list
 // before sending, and one that cannot must get the zero Session — an index past the end here reaches a background
-// goroutine with no recover, which takes the whole manager down with it (#27079).
-func pickTaskAgent(agents []proto.Session) proto.Session {
-	if len(agents) == 0 {
-		return proto.Session{}
-	}
-	rank := map[string]int{proto.StateNeedsYou: 0, proto.StateWorking: 1, proto.StateUnread: 2}
-	list := slices.Clone(agents)
-	sort.SliceStable(list, func(i, j int) bool {
-		ri, ok := rank[list[i].State]
-		if !ok {
-			ri = 3
-		}
-		rj, ok := rank[list[j].State]
-		if !ok {
-			rj = 3
-		}
-		if ri != rj {
-			return ri < rj
-		}
-		return list[i].UpdatedAt.After(list[j].UpdatedAt)
-	})
-	return list[0]
-}
+// goroutine with no recover, which takes the whole manager down with it (#27079). The ordering itself lives in the
+// agentpick component so the root package only shrinks.
+func pickTaskAgent(agents []proto.Session) proto.Session { return agentpick.Pick(agents) }
 
 // sendToTask sends text to task t's agent (pickTaskAgent) and keeps it in the conversation's feed as Persona's
 // (routedFromAssistant); an agent closed after a stretch of work is resumed first (that can take minutes: it goes on in
