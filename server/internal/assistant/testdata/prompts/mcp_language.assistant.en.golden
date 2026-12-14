@@ -3993,7 +3993,7 @@
             "properties": {
               "criterion": {
                 "type": "string",
-                "description": "done_when text or unique prefix"
+                "description": "exact text or unique prefix…"
               },
               "index": {
                 "type": "integer",
@@ -4109,11 +4109,11 @@
         },
         "until": {
           "type": "string",
-          "description": "duration/RFC3339; default 2h for URLs, else 24h"
+          "description": "duration/RFC3339"
         },
         "recheck_url_if_approval_required": {
           "type": "string",
-          "description": "Job URL for recheck; requires until."
+          "description": "job URL; set until"
         },
         "link": {
           "type": "string"
@@ -4271,7 +4271,7 @@
                 "internal",
                 "owner"
               ],
-              "description": "date needs consent; owner: card or needs_user"
+              "description": "owner: card ID or needs_user"
             },
             "url": {
               "type": "string",
@@ -4451,7 +4451,7 @@
                   }
                 }
               },
-              "description": "wake on reply (from req in groups)"
+              "description": "reply wake; from req in groups"
             },
             "reply": {
               "type": "object",
