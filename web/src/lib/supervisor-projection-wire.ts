@@ -168,3 +168,30 @@ export function supervisorProjectionSessionID(raw: string): SupervisorProjection
 export interface SupervisorProjectionAssignment {
   conversation_id: SupervisorProjectionID;
 }
+
+export type SupervisorProjectionTrackState = "active";
+export const SUPERVISOR_PROJECTION_TRACK_STATES: readonly SupervisorProjectionTrackState[] = ["active"];
+
+/** A SupervisorProjectionTrackState this app does not know, kept as it came. */
+export interface UnknownSupervisorProjectionTrackState {
+  unknown: string;
+}
+
+/** A raw SupervisorProjectionTrackState: one this app knows, or UnknownSupervisorProjectionTrackState with the raw value. */
+export function parseSupervisorProjectionTrackState(raw: string): SupervisorProjectionTrackState | UnknownSupervisorProjectionTrackState {
+  const known = SUPERVISOR_PROJECTION_TRACK_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSupervisorProjectionTrackState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The existing read-only track.supervisor assignment; state is active while assigned.
+ */
+export interface SupervisorProjectionTrackSupervisor {
+  conversation_id: SupervisorProjectionID;
+  name: string;
+  state: SupervisorProjectionTrackState;
+}

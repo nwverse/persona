@@ -32,7 +32,7 @@ vi.mock("../../lib/api", async (orig) => {
       if (path === "/assistant/spaces/money/supervisor") {
         if (hub.supervisorFail) return Promise.reject(new Error("Assignment unavailable"));
         return (hub.holdSupervisor ?? Promise.resolve()).then(() => {
-          hub.supervisor = (init!.json as { conversation_id: string }).conversation_id;
+          hub.supervisor = method === "DELETE" ? "" : (init!.json as { conversation_id: string }).conversation_id;
           return { conversation_id: hub.supervisor };
         });
       }
@@ -263,7 +263,7 @@ describe("space supervisor controls", () => {
     act(() => root.render(<Space slug="money" sid="c1" onToggleSidebar={() => {}} />));
     await flush();
     const entry = host.querySelector("[data-space-supervisor-entry]");
-    expect(entry?.textContent).toBe(t("spaces.supervisor_open", { name: "Money supervisor" }));
+    expect(entry?.textContent, JSON.stringify({ html: host.innerHTML, calls: hub.calls })).toBe(t("spaces.supervisor_open", { name: "Money supervisor" }));
     expect(entry?.getAttribute("href")).toBe("/tracks/money/new");
   });
 
@@ -298,7 +298,7 @@ describe("space supervisor controls", () => {
     await act(async () => button(t("spaces.supervisor_remove")).click());
     await flush();
     expect(section().textContent).toContain(t("spaces.supervisor_unset"));
-    expect(writes().map((c) => c.json)).toEqual([{ conversation_id: "c2" }, { conversation_id: "" }]);
+    expect(writes().map((c) => [c.method, c.json])).toEqual([["PUT", { conversation_id: "c2" }], ["DELETE", undefined]]);
   });
 
   it("preserves the assignment and chosen replacement after a rejected write, then retries", async () => {

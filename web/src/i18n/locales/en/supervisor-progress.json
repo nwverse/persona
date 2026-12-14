@@ -3,11 +3,9 @@
   "directions": "Directions",
   "spaces": "Spaces",
   "private_space": "Private space",
-  "running": "Working",
   "idle": "No work running",
   "reached": "Completed",
   "doing": "In progress",
-  "needs_you": "Needs you",
   "updated": "Updated",
   "link": "View result {count}"
 }

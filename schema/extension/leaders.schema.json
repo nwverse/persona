@@ -324,6 +324,33 @@
         "conversation_id"
       ],
       "description": "Assignment receipt; empty conversation_id confirms removal."
+    },
+    "SupervisorProjectionTrackState": {
+      "type": "string",
+      "enum": [
+        "active"
+      ],
+      "x-enum": "closed"
+    },
+    "SupervisorProjectionTrackSupervisor": {
+      "type": "object",
+      "description": "The existing read-only track.supervisor assignment; state is active while assigned.",
+      "required": [
+        "conversation_id",
+        "name",
+        "state"
+      ],
+      "properties": {
+        "conversation_id": {
+          "$ref": "#/$defs/SupervisorProjectionID"
+        },
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/SupervisorProjectionTrackState"
+        }
+      }
     }
   }
 }

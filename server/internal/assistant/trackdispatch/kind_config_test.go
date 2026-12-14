@@ -23,7 +23,7 @@ func TestKindConfigKeepsValidationAndNormalization(t *testing.T) {
 	normal := func(c assistantwire.TrackKindConfig) (assistantwire.TrackKindConfig, error) {
 		return trackdispatch.NormalKindConfig(c, []string{"space"}, func(icon string) bool { return icon == "" }, categories, func(assistantwire.TrackUsageRule) error { return usageErr }, schemaErr)
 	}
-	valid := assistantwire.TrackKindConfig{Template: "space", Attention: assistantwire.TrackAttention{PushCap: "P0", DeepDefault: "quick", EnterMode: "none"}}
+	valid := assistantwire.TrackKindConfig{Template: "space", Context: "track", Supervision: "none", Assembly: "track", Attention: assistantwire.TrackAttention{PushCap: "P0", DeepDefault: "quick", EnterMode: "none"}}
 	got, err := normal(valid)
 	if err != nil || got.Schema != assistantwire.TrackKindSchema || got.DefaultCategories == nil || got.TagFocus == nil || got.Channels == nil || got.Rhythms == nil || got.Usage == nil {
 		t.Fatal(got, err)

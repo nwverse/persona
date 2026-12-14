@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { t } from "../../i18n";
 import { normalizeTree, type DirectionTree, type SpaceSupervisor } from "../../lib/direction-tree";
 import { supervisorProjectionID } from "../../lib/supervisor-projection-wire";
+import { stateName } from "../../lib/state-labels";
 import { SupervisorProgressView } from "./SupervisorProgress";
 
 const counts = { working: 2, needs_you: 1, stuck: 3, review: 1, waiting: 2, planned: 4 };
@@ -37,6 +38,7 @@ describe("global supervisor progress", () => {
     expect(group.querySelector('[data-progress-count="working"]')?.textContent).toContain("2");
     expect(group.querySelector('[data-progress-count="needs_you"]')?.textContent).toContain("1");
     expect(group.querySelector('[data-progress-count="planned"]')?.textContent).toContain("4");
+    expect(group.querySelector("dl")?.textContent).toContain(stateName("needs_you"));
     expect(group.querySelector('a[href="/todos?id=task-1"]')).not.toBeNull();
     expect(group.querySelector('a[href="/s/computer-1/child-1"]')).not.toBeNull();
     expect(group.querySelector('a[href="https://example.com/itinerary"]')).not.toBeNull();

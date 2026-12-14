@@ -3,11 +3,9 @@
   "directions": "方向",
   "spaces": "空间",
   "private_space": "隐私空间",
-  "running": "进行中",
   "idle": "暂无工作运行",
   "reached": "已完成",
   "doing": "正在做",
-  "needs_you": "需要你",
   "updated": "更新时间",
   "link": "查看结果 {count}"
 }

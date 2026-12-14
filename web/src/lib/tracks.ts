@@ -7,8 +7,12 @@ import { api, ApiError, enc } from "./api";
 import { afterFirstMessages, isFirstScreenGateOpen } from "./first-screen-gate";
 import { onHubEvent } from "./store";
 import type { Session } from "./types";
-import type { TrackSupervisor } from "./supervisor-projection-wire";
+import type { SupervisorProjectionTrackSupervisor } from "./supervisor-projection-wire";
+
 import type { IconName } from "../ui/icons";
+
+/** IDs stay plain strings in the existing presentation store. */
+export type TrackSupervisor = Omit<SupervisorProjectionTrackSupervisor, "conversation_id"> & { conversation_id: string };
 
 /** The built-in health space's slug: it keeps its own page and sidebar entry (/health), never a row under Spaces. */
 export const HEALTH_TRACK = "health";
@@ -165,9 +169,19 @@ export function changeTrack(slug: string, change: TrackChange): Promise<Track> {
   return api<Track>(`/assistant/tracks/${enc(slug)}`, { method: "PUT", json: change });
 }
 
-/** Assigns explicitly; an empty conversation id removes the assignment on existing hubs too. */
+/** Assigns explicitly; removal uses DELETE with the established PUT fallback for older hubs. */
 export async function setSpaceSupervisor(slug: string, conversationId: string): Promise<void> {
-  await api(`/assistant/spaces/${enc(slug)}/supervisor`, { method: "PUT", json: { conversation_id: conversationId } });
+  const path = `/assistant/spaces/${enc(slug)}/supervisor`;
+  if (conversationId) {
+    await api(path, { method: "PUT", json: { conversation_id: conversationId } });
+    return;
+  }
+  try {
+    await api(path, { method: "DELETE" });
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 405) throw error;
+    await api(path, { method: "PUT", json: { conversation_id: "" } });
+  }
 }
 
 /** A fresh read after assignment; unlike background refresh, failures stay visible to the caller. */

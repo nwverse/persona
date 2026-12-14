@@ -3,6 +3,10 @@ set -euo pipefail
 source "$(dirname "$0")/common.sh"
 ci_run 'Web install' 600 bash -c 'cd web && npm ci --no-audit --no-fund'
 ci_run 'Web lint' 300 bash -c 'cd web && npm run lint'
+if [ -n "${CI_BASE_SHA:-}" ] && ! git diff --quiet "$CI_BASE_SHA...HEAD" -- \
+  web/src/views/spaces/SpaceSupervisor.tsx web/src/views/overview/SupervisorProgress.tsx web/e2e/space-supervisor.mjs; then
+  ci_run 'Supervisor view focused regressions' 120 bash -c 'cd web && npm test -- src/lib/state-labels.test.ts src/lib/tracks.test.ts src/lib/direction-tree.test.ts src/views/spaces/Space.test.tsx src/views/overview/SupervisorProgress.test.tsx'
+fi
 # The typecheck and the build (whose own tsc -b then has the typecheck's build info) run beside the tests rather than
 # after them: neither reads what the other writes (the build writes web/dist, ../dist/public-share and public/pake,
 # which npm test does not read). Their output follows the tests'; the exit code is the first failed step's, in this order.

@@ -4,6 +4,7 @@ import { directionStateName, directionTitle, leaderDirections, useDirectionTree,
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { clickLink, linkHref } from "../../lib/links";
 import { Rule } from "./MorningParts";
+import { stateName } from "../../lib/state-labels";
 
 export default function SupervisorProgress() {
   return <SupervisorProgressView tree={useDirectionTree()} />;
@@ -39,7 +40,7 @@ function ProgressRow({ row, space }: { row: Direction; space?: SpaceSupervisor }
       <div className="flex flex-wrap items-center gap-2">
         <a href={href(to)} onClick={(e) => onLinkClick(e, to)} className="min-w-0 truncate text-meta font-medium text-ink hover:text-accent-ink">{title}</a>
         {space && !privateSpace && <span className="text-submeta text-ink-3">{space.space_slug}</span>}
-        <span className="text-label text-ink-3">{t(row.running ? "supervisor-progress.running" : "supervisor-progress.idle")}</span>
+        <span className="text-label text-ink-3">{row.running ? stateName("working") : t("supervisor-progress.idle")}</span>
       </div>
       <Counts counts={row.counts} />
       {!privateSpace && (row.tasks ?? []).length > 0 && <ul className="mt-2 flex flex-col gap-2 border-l border-line pl-3">{row.tasks?.map((task) => {
@@ -50,7 +51,7 @@ function ProgressRow({ row, space }: { row: Direction; space?: SpaceSupervisor }
           <Agents agents={task.agents} />
         </li>;
       })}</ul>}
-      {progress && <dl className="mt-2 text-label text-ink-2">{(["reached", "doing", "needs_you"] as const).map((key) => progress[key] ? <div key={key}><dt className="inline font-medium">{t(`supervisor-progress.${key}`)}: </dt><dd className="inline whitespace-pre-wrap">{progress[key]}</dd></div> : null)}
+      {progress && <dl className="mt-2 text-label text-ink-2">{(["reached", "doing", "needs_you"] as const).map((key) => progress[key] ? <div key={key}><dt className="inline font-medium">{key === "needs_you" ? stateName("needs_you") : t(`supervisor-progress.${key}`)}: </dt><dd className="inline whitespace-pre-wrap">{progress[key]}</dd></div> : null)}
         <div className="mt-1 text-submeta text-ink-3"><dt className="inline">{t("supervisor-progress.updated")}: </dt><dd className="inline"><time dateTime={progress.at}>{formatDate(progress.at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</time></dd></div>
         {progress.links?.map((url, index) => linkHref(url) ? <div key={url}><a className="text-accent-ink hover:underline" href={linkHref(url)} onClick={(e) => clickLink(e, url)}>{t("supervisor-progress.link", { count: index + 1 })}</a></div> : null)}
       </dl>}
