@@ -237,6 +237,13 @@ reading `isOrchestratorModelId` through `lib/orchestrator-models.ts`'s re-export
 with it: `lib/extension-ui.ts`, on the first screen only for `KNOWN_ITEMS`, would move `lib/extension-ui-v6.ts` into the
 idle tier through the idle chart and view pages, over `IDLE_TIER_BUDGET`.
 
+Such a split also moves the idle line when no idle code changes (#31983). The idle pages import first-screen code by
+its minified export names, and the build counts their gzip without fixing names, so a change in what `app-first` exports
+renames those imports and the locals that follow them. Six splits that left every idle chunk's modules as they were
+moved the idle count by −12 to +34 B a step and +49 B in all; in the +34 B step no idle chunk's raw size changed by
+more than 3 B. Before chasing such a change, check that the idle chunks hold the same modules (source maps) and compare
+their raw sizes.
+
 ## Split a click-only overlay without moving its owner state
 
 A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
@@ -349,6 +356,19 @@ Test the rendered anchor and its click behavior at both the root and a nested ba
 The browser's repeat read and the computer's forced discovery are separate. Use the opening read for fast results
 and send `refresh=1` for an explicit refresh or Retry. Keep the previous list visible while the request runs, and
 verify that a changed catalog replaces its rows in the same opening.
+
+## A state set by a ref callback re-renders right after mount: keep a fade through it (#31932)
+
+The graph canvas measures its box through a callback ref that sets state, so every mount renders twice. The node fade
+was computed against the last committed signatures, so the second render saw nothing new and dropped the `fade-in`
+style a few milliseconds after the first commit put it there: the very first open never faded. Keep the set of fading
+nodes in a `useMemo` keyed on the signatures, so a render that changes nothing they read keeps the same set.
+
+## A label box sized from an estimate has no room for a border (#31932)
+
+`graph-route.ts` sizes an edge label from per-character widths, exact for CJK. A 1 px border on the pill (with
+`box-sizing: border-box`) took 2 px from the text, and every Chinese label ended in an ellipsis. Draw the pill's edge
+with a box shadow (`shadow-hairline`) and give the estimate a few pixels of slack for glyph rounding.
 
 ## A text shimmer needs an opaque source color (#15367)
 
