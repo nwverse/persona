@@ -16,11 +16,14 @@ fi
 # after them: neither reads what the other writes (the build writes web/dist, ../dist/public-share and public/pake,
 # which npm test does not read). Their output follows the tests'; the exit code is the first failed step's, in this order.
 log="$(mktemp "${TMPDIR:-/tmp}/persona-web-build.XXXXXX")"
-trap 'rm -f "$log"' EXIT
+build_config="$(mktemp -d "${TMPDIR:-/tmp}/persona-web-config.XXXXXX")"
+trap 'rm -f "$log"; rm -rf "$build_config"' EXIT
 (
   set -e
   ci_run 'Web typecheck' 300 bash -c 'cd web && npm run typecheck'
-  ci_run 'Web build and privacy' 600 bash -c 'cd web && npm run build'
+  # Like the guards lane, portable builds use an empty CI config. Machine-specific
+  # privacy checks still run at submission and on the contributor's staged diff.
+  ci_run 'Web build and privacy' 600 env XDG_CONFIG_HOME="$build_config" bash -c 'cd web && npm run build'
   if "$supervisor_preview"; then
     ci_run 'Space supervisor light/dark preview' 420 python3 scripts/ci/supervisor_preview.py
   fi
