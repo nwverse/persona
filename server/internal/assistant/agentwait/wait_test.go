@@ -60,16 +60,6 @@ func (r *waitRig) recorded() []waitCall {
 	return slices.Clone(r.calls)
 }
 
-func (r *waitRig) count(method string) int {
-	n := 0
-	for _, c := range r.recorded() {
-		if c.method == method {
-			n++
-		}
-	}
-	return n
-}
-
 func fixedTarget(machine, session string) Target {
 	return func(context.Context) (string, string, error) { return machine, session, nil }
 }
@@ -207,7 +197,8 @@ func TestWaitEndsInATimeoutOrACancellation(t *testing.T) {
 			r.items = func() ([]proto.Item, error) { return inlineItems("mine", t0)[:2], nil }
 			r.cards = func() ([]proto.Interaction, error) { return nil, nil }
 			r.base.SetSessions("box", proto.Session{SessionID: "s1", Status: proto.StatusWorking, UpdatedAt: t0})
-			text, res := Wait(context.Background(), r.base, sentReceipt, "mine", 3*time.Second, time.Second, fixedTarget("box", "s1"), noSummary(t))
+			// The deadline falls between two polls, so which comes first is not left to the scheduler.
+			text, res := Wait(context.Background(), r.base, sentReceipt, "mine", 2500*time.Millisecond, time.Second, fixedTarget("box", "s1"), noSummary(t))
 			want := Result{State: "timeout", AgentState: proto.StatusWorking, InputID: "mine", Machine: "box", Session: "s1",
 				Link: "https://persona.example/s/box/s1"}
 			if res == nil || *res != want {
@@ -215,6 +206,13 @@ func TestWaitEndsInATimeoutOrACancellation(t *testing.T) {
 			}
 			if raw, _ := json.Marshal(want); text != sentReceipt+observation+string(raw) {
 				t.Fatalf("text = %s", text)
+			}
+			// The first poll reads the transcript; the polls at 1 and 2 s only look for a question; the final read at
+			// the deadline reads both.
+			items := waitCall{"box", assistantwire.DeviceSessionItems, itemsParams}
+			list := waitCall{assistantwire.DeviceAll, assistantwire.DeviceInteractionsList, `{}`}
+			if calls, want := r.recorded(), []waitCall{items, list, list, list, items, list}; !slices.Equal(calls, want) {
+				t.Fatalf("calls = %+v, want %+v", calls, want)
 			}
 		})
 	})
@@ -254,13 +252,121 @@ func TestWaitPollsAtItsIntervalAndReadsTheTranscriptWhenDue(t *testing.T) {
 		if want := []time.Duration{0, 2 * time.Second, 4 * time.Second, 6 * time.Second, 8 * time.Second, 9 * time.Second}; !slices.Equal(asked, want) {
 			t.Fatalf("polls at %v, want %v", asked, want)
 		}
-		// The first poll and the final read; the polls between see the same working session, 16 s apart is not due.
-		if n := r.count(assistantwire.DeviceSessionItems); n != 2 {
-			t.Fatalf("transcript reads = %d, want 2 (%+v)", n, r.recorded())
+		// The transcript is read by the first poll and the final read: the polls between see the same working session,
+		// and a read 16 s apart is not due. Every poll and the final read look for a question the input raised.
+		items := waitCall{"box", assistantwire.DeviceSessionItems, itemsParams}
+		list := waitCall{assistantwire.DeviceAll, assistantwire.DeviceInteractionsList, `{}`}
+		if calls, want := r.recorded(), []waitCall{items, list, list, list, list, list, items, list}; !slices.Equal(calls, want) {
+			t.Fatalf("calls = %+v, want %+v", calls, want)
 		}
-		// Every poll and the final read look for a question the input raised.
-		if n := r.count(assistantwire.DeviceInteractionsList); n != 6 {
-			t.Fatalf("question reads = %d, want 6 (%+v)", n, r.recorded())
+	})
+}
+
+// A wait that has read the session once reads it before the transcript on every poll; when it cannot read the session
+// any more, it reads the transcript on every poll instead of waiting for one to be due.
+func TestWaitReadsTheTranscriptWhileItCannotReadTheSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newWaitRig(t)
+		t0 := time.Now()
+		r.items = func() ([]proto.Item, error) { return inlineItems("mine", t0)[:2], nil }
+		r.cards = func() ([]proto.Interaction, error) { return nil, nil }
+		r.base.SetSessions("box", proto.Session{SessionID: "s1", Status: proto.StatusWorking, UpdatedAt: t0})
+		polls := 0
+		target := func(context.Context) (string, string, error) {
+			polls++
+			if polls == 2 {
+				r.base.SetSessions("box")
+			}
+			return "box", "s1", nil
+		}
+		_, res := Wait(context.Background(), r.base, sentReceipt, "mine", 9*time.Second, 2*time.Second, target, noSummary(t))
+		want := Result{State: "timeout", AgentState: proto.StatusWorking, InputID: "mine", Machine: "box", Session: "s1",
+			Link: "https://persona.example/s/box/s1"}
+		if res == nil || *res != want {
+			t.Fatalf("outcome = %+v, want %+v", res, want)
+		}
+		// The first poll reads the transcript and looks for a question; the polls at 2, 4, 6 and 8 s and the final
+		// read at 9 s find no session and read the transcript each time.
+		items := waitCall{"box", assistantwire.DeviceSessionItems, itemsParams}
+		list := waitCall{assistantwire.DeviceAll, assistantwire.DeviceInteractionsList, `{}`}
+		if calls, want := r.recorded(), []waitCall{items, list, items, items, items, items, items}; !slices.Equal(calls, want) {
+			t.Fatalf("calls = %+v, want %+v", calls, want)
+		}
+	})
+}
+
+// The agent's state a wait reports is the one it saw last, also when the session read that saw it is not followed by a
+// transcript it can read.
+func TestWaitReportsTheAgentsNewStateWhenItsTranscriptFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newWaitRig(t)
+		t0 := time.Now()
+		reads := 0
+		r.items = func() ([]proto.Item, error) {
+			reads++
+			if reads == 1 {
+				return inlineItems("mine", t0)[:2], nil
+			}
+			return nil, errors.New("synthetic node down")
+		}
+		r.cards = func() ([]proto.Interaction, error) { return nil, nil }
+		r.base.SetSessions("box", proto.Session{SessionID: "s1", Status: proto.StatusWorking, UpdatedAt: t0})
+		polls := 0
+		target := func(context.Context) (string, string, error) {
+			polls++
+			if polls == 2 {
+				r.base.SetSessions("box", proto.Session{SessionID: "s1", Status: proto.StatusIdle, UpdatedAt: t0.Add(time.Second)})
+			}
+			return "box", "s1", nil
+		}
+		_, res := Wait(context.Background(), r.base, sentReceipt, "mine", 10*time.Second, time.Second, target, noSummary(t))
+		want := Result{State: "unavailable", AgentState: proto.StatusIdle, InputID: "mine", Machine: "box", Session: "s1",
+			Link: "https://persona.example/s/box/s1", Detail: "The dispatched input was not resent; read the agent before trying again."}
+		if res == nil || *res != want {
+			t.Fatalf("outcome = %+v, want %+v", res, want)
+		}
+		items := waitCall{"box", assistantwire.DeviceSessionItems, itemsParams}
+		list := waitCall{assistantwire.DeviceAll, assistantwire.DeviceInteractionsList, `{}`}
+		if calls, want := r.recorded(), []waitCall{items, list, items}; !slices.Equal(calls, want) {
+			t.Fatalf("calls = %+v, want %+v", calls, want)
+		}
+	})
+}
+
+// A wait cancelled while its target or its transcript read fails reports the cancellation, with the failure's detail.
+func TestWaitCancelledWhileItsTargetOrItsTranscriptFails(t *testing.T) {
+	t.Run("the target", func(t *testing.T) {
+		r := newWaitRig(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		target := func(context.Context) (string, string, error) {
+			cancel()
+			return "", "", errors.New("synthetic launch refused")
+		}
+		_, res := Wait(ctx, r.base, sentReceipt, "mine", time.Second, time.Millisecond, target, noSummary(t))
+		if want := (Result{State: "cancelled", InputID: "mine", Detail: "synthetic launch refused"}); res == nil || *res != want {
+			t.Fatalf("outcome = %+v, want %+v", res, want)
+		}
+		if calls := r.recorded(); len(calls) != 0 {
+			t.Fatalf("calls = %+v, want none", calls)
+		}
+	})
+	t.Run("the transcript", func(t *testing.T) {
+		r := newWaitRig(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r.items = func() ([]proto.Item, error) {
+			cancel()
+			return nil, errors.New("synthetic node down")
+		}
+		_, res := Wait(ctx, r.base, sentReceipt, "mine", time.Second, time.Millisecond, fixedTarget("box", "s1"), noSummary(t))
+		want := Result{State: "cancelled", InputID: "mine", Machine: "box", Session: "s1", Link: "https://persona.example/s/box/s1",
+			Detail: "The dispatched input was not resent; read the agent before trying again."}
+		if res == nil || *res != want {
+			t.Fatalf("outcome = %+v, want %+v", res, want)
+		}
+		if calls, want := r.recorded(), []waitCall{{"box", assistantwire.DeviceSessionItems, itemsParams}}; !slices.Equal(calls, want) {
+			t.Fatalf("calls = %+v, want %+v", calls, want)
 		}
 	})
 }
@@ -299,16 +405,22 @@ func TestWaitLogsAFailedQuestionReadOnce(t *testing.T) {
 		r.items = func() ([]proto.Item, error) { return inlineItems("mine", t0)[:2], nil }
 		r.cards = func() ([]proto.Interaction, error) { return nil, errors.New("synthetic list refused") }
 		r.base.SetSessions("box", proto.Session{SessionID: "s1", Status: proto.StatusBlocked, UpdatedAt: t0})
-		_, res := Wait(context.Background(), r.base, sentReceipt, "mine", 3*time.Second, time.Second, fixedTarget("box", "s1"), noSummary(t))
-		if res == nil || res.State != "timeout" {
-			t.Fatalf("outcome = %+v, want a timeout", res)
+		_, res := Wait(context.Background(), r.base, sentReceipt, "mine", 2500*time.Millisecond, time.Second, fixedTarget("box", "s1"), noSummary(t))
+		want := Result{State: "timeout", AgentState: proto.StatusBlocked, InputID: "mine", Machine: "box", Session: "s1",
+			Link: "https://persona.example/s/box/s1"}
+		if res == nil || *res != want {
+			t.Fatalf("outcome = %+v, want %+v", res, want)
 		}
-		if n := r.count(assistantwire.DeviceInteractionsList); n < 2 {
-			t.Fatalf("question reads = %d, want one per poll", n)
+		// The unchanged blocked session is read again once at 1 s; at 2 s only the questions are; the final read at the
+		// deadline reads both. Every question read fails.
+		items := waitCall{"box", assistantwire.DeviceSessionItems, itemsParams}
+		list := waitCall{assistantwire.DeviceAll, assistantwire.DeviceInteractionsList, `{}`}
+		if calls, want := r.recorded(), []waitCall{items, list, items, list, list, items, list}; !slices.Equal(calls, want) {
+			t.Fatalf("calls = %+v, want %+v", calls, want)
 		}
-		want := []string{"assistant: agent_wait box/s1: interactions.list: synthetic list refused"}
-		if logs := r.base.Logs(); !slices.Equal(logs, want) {
-			t.Fatalf("logs = %q, want %q", logs, want)
+		wantLogs := []string{"assistant: agent_wait box/s1: interactions.list: synthetic list refused"}
+		if logs := r.base.Logs(); !slices.Equal(logs, wantLogs) {
+			t.Fatalf("logs = %q, want %q", logs, wantLogs)
 		}
 	})
 }
