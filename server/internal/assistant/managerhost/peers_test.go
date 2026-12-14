@@ -99,7 +99,7 @@ func TestHostConstructionFailureLeavesPeersUsable(t *testing.T) {
 	defer stop()
 	var failure error
 	peers := Peers{report: func(err error) { failure = err }}
-	if host := peers.NewExtensions(extmgr.Options{}, nil, nil); host != nil || failure == nil || peers.Serving() != 0 {
+	if host := peers.NewExtensions(extmgr.Options{}, nil, nil); host != nil || failure == nil || peers.Serving() != 0 || peers.BusySessions() != 0 {
 		t.Fatal("failed construction published a host or went unreported")
 	}
 	up := make(chan struct{})
@@ -130,12 +130,14 @@ func TestLateExitCannotDetachReplacement(t *testing.T) {
 		peers.host.Store(&generation{devicePorts: replacement})
 		return nil
 	})
-	if err != nil || peers.ready() == nil || peers.Serving() != 1 {
+	if err != nil || peers.ready() == nil || peers.Serving() != 1 || peers.BusySessions() != 2 {
 		t.Fatal("old host exit detached its replacement")
 	}
 }
 
 type nodePeer struct {
+	mu           sync.Mutex
+	connected    []string
 	started      chan struct{}
 	panicOnEvent bool
 }
@@ -149,8 +151,13 @@ func (peer *nodePeer) Available() bool {
 	}
 }
 
-func (peer *nodePeer) Serving() int64       { return 1 }
-func (peer *nodePeer) NodeConnected(string) {}
+func (peer *nodePeer) Serving() int64      { return 1 }
+func (peer *nodePeer) BusySessions() int64 { return 2 }
+func (peer *nodePeer) NodeConnected(machine string) {
+	peer.mu.Lock()
+	peer.connected = append(peer.connected, machine)
+	peer.mu.Unlock()
+}
 func (peer *nodePeer) NodeEvent(string, string, json.RawMessage) bool {
 	if peer.panicOnEvent {
 		panic("bad event")
@@ -219,5 +226,24 @@ func TestNodeEventPanicFallsThrough(t *testing.T) {
 	opts := peers.devices(devices.Options{})
 	if opts.OnEvent("node", "event", nil) || failure == nil {
 		t.Fatal("panic hid the event from the assistant or went unreported")
+	}
+}
+
+func TestDevicePortsOnResumedNotifiesPeer(t *testing.T) {
+	peer := &nodePeer{started: make(chan struct{})}
+	close(peer.started)
+	peers := Peers{report: func(err error) { t.Errorf("unexpected failure: %v", err) }}
+	peers.host.Store(&generation{devicePorts: peer})
+	var resumed string
+	opts := peers.devices(devices.Options{OnResumed: func(machine string) { resumed = machine }})
+	opts.OnResumed("nas")
+	if resumed != "nas" {
+		t.Fatalf("OnResumed assistant callback got %q, want %q", resumed, "nas")
+	}
+	peer.mu.Lock()
+	got := append([]string(nil), peer.connected...)
+	peer.mu.Unlock()
+	if len(got) != 1 || got[0] != "nas" {
+		t.Fatalf("OnResumed peer NodeConnected calls = %v, want [nas]", got)
 	}
 }

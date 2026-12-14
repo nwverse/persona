@@ -83,6 +83,12 @@ Optional (for each one present, the SDK declares the capability in `runtime.hell
 | `listHistory({since, until, cursor, limit})` | Sessions active in a time window, archived, finished and offline ones too (`caps.history`); returns `{rows, next_cursor, complete}`. See "History" below |
 | `watchChanged(id, watching, {transcript})` | The phone starts / stops watching a session (when a new node connects or the runtime stops, all stop): for runtimes that only follow a session while someone is watching (Paseo subscribes to the timeline per session). A watch is the one sign that someone has the chat open: every App watches a chat it opens, the manager watches only the turn of a message a channel delivered there, and background reads never watch. A runtime whose engine would start a stopped agent just to read it (Paseo loads an agent it let go, relaunching its provider, #8132) reads such a session only while it is watched, and answers other reads from what it already has or refuses them with `RpcError(…, 'not_loaded')` (`items`, `item`) |
 
+The SDK caches send results in memory. A driver that owns pending input can opt into
+`createQueueJournal` in `integrations/runtime-sdk/lib/queue-journal.js` (#17774). Restore before listing the queue,
+save changes before acknowledging them and mark dispatch immediately before the native write. The driver supplies
+private atomic storage, decides which settings can be reused and confirms delivery from native evidence.
+Antigravity uses this helper. Drivers that hand off to a native queue keep that queue as the sole owner.
+
 In `createRuntime`'s options, a runtime that runs several Agents can also pass `launchers: [{name, model, agent, models, auto_accept}]`: besides `launcher`, the new-session form then has these entries, one per provider,
 each with the Agent and models it starts; when they change later, call `rt.launchersChanged(list)`. `auto_accept: true` marks an entry whose Agents ask for approval
 unless a switch is on, which its `start` turns on for `permission_mode: "bypassPermissions"` (Paseo's Auto Accept): the manager starts its own Agents there in
@@ -1158,7 +1164,7 @@ generic `Agent execution terminated due to error.`, the text is the native short
 as it is (a picture in the history it cannot decode, an invalid argument): a Continue sends it again, so it is published
 as `turn_error_kind: "user"` (#11742). The one exception is the service's bare generic 400 with nothing naming a cause (no
 reason, no field violation, the generic provider message): it is `turn_error_kind: "transient"` with `turn_error_code:
-"upstream_invalid_argument"`, which no tier continues by itself (`docs/assistant/agent-work.md`, "Upstream invalid
+"upstream_invalid_argument"`, which the default tier never continues by itself and only the autonomous tier recovers within a bounded 1+1 budget (`docs/assistant/agent-work.md`, "Upstream invalid
 argument"). New input clears the session's `turn_error` while the error stays in the
 history; a rewind drops recovered errors past its cut. Rejected ACP prompts also publish their failure through the session's error state.
 agy can also stream a failed model request as the turn's only message text, `⚠ FAILED_PRECONDITION (code 400): …`, end
@@ -1229,7 +1235,7 @@ When run from that store without `--no-update`, the companion reports `persona-a
 installs the version `personad` carries as the new `current` ("Auto-update (optional)" above), waits for active ACP turns,
 availability probes, rewinds, phone permission cards and finite background work to finish, then stops `agy acp` and exits so
 its supervisor restarts it on the new code; direct launches outside the store leave self-update off. Finite background work
-is what the node's drain counts above, found in every session an `agy acp` process has loaded (`acpFiniteBackground`): a
+is what the node's drain counts above, found in every session an `agy acp` process has loaded; the companion's own check for this wait is `acpProtected(acp, true)` in `integrations/antigravity/lib/runtime.js` (the node-side `agyFiniteBackground` in `server/internal/node/agybridge.go` only reads the session rows the companion reports): a
 command matched to its call, a workflow, a subagent, never a `schedule`, and only tasks started after that process did
 (#17138), since stopping the process stops them all; an unreadable summary database counts as work, as in the
 stalled-prompt recovery. `updateDrainMaxMs` (10 minutes by default) still bounds that wait. The same work keeps the
@@ -1375,6 +1381,10 @@ with their description and arguments (#10756). Local verified setup uses the pro
 generation so both ends use the same receipt format. Other setups resolve `<store>/current/antigravity/mcp-proxy.mjs`
 when available. The proxy is self-contained across package pruning. It retains enum constraints that are nonempty
 arrays of nonempty strings for Gemini, and clips large tool results at UTF-16 character boundaries.
+Results past 9600 bytes (`PERSONA_MCP_RESULT_MAX_BYTES`) keep their head and tail around a marker. Before that guard can
+cut a read a second time, the proxy lowers a larger `max_bytes` on `conversation_read`, `agent_read`, `a2a_read`,
+`agents_list` and `kb_get` to 600 bytes under the cap, so the tool's own notice (what was left out, the offset to read
+on) describes what the caller sees, and puts `[max_bytes N lowered to M: …]` first in the result (#31561).
 For assistant sessions, when the upstream catalog marks core tools with `_meta["anthropic/alwaysLoad"] === true`,
 the proxy declares only those always-load tools (larger than `persona_call`) and keeps deferred tools reachable through
 `persona_call`; when all tools carry `alwaysLoad` (e.g. `assistant.load_all_tools = true`) or none do (older servers),
@@ -1387,7 +1397,11 @@ while oversized folded cores (such as the leader core exceeding Agy's declaratio
 weighted budget with both meta-tools kept strictly smaller than every other declared tool (#10756); withheld core tools
 are merged into `persona_tools_search` (and `work_tools_search` / empty-name `persona_call`) responses and rewritten
 from `persona_tool_call` / `persona_call` into direct upstream `tools/call` requests so server-side per-name rules and
-gates keep working without deadlocking (#25770).
+gates keep working without deadlocking (#25770). agy 1.5.26 and later load an ACP server's tools lazily through
+`call_mcp_tool` and refuse a name missing from its `tools/list` ("tool X is not enabled for server persona_<hex>"), so
+for them the proxy passes a folded list through whole, with schema cleaning only and no eager-load hint. The companion
+hands the proxy the version agy reports in its ACP `initialize` reply (`agentInfo.version`) as `PERSONA_AGY_VERSION` on
+the `persona` server's `mcpServers` entry; an older, unknown or unreported version keeps the trim (#31520).
 
 Ordinary local sessions get an ACP identity before their first Persona MCP discovery. A managed prompt requires
 the current ACP worker and a nonempty tool list from its Persona proxy. A preload timeout or failed discovery
@@ -1443,10 +1457,30 @@ Antigravity Agent and Assistant sessions publish waiting messages in `Session.qu
 photo-only message. Send Now cancels only the active prompt and starts the next queued message when it settles.
 Interrupt cancels the active prompt and clears the queue.
 
-A `/compact` turn settles its compaction (`session.compaction.settled`) as soon as the export shows the `CHECKPOINT`
-agy wrote after the turn's base, not only when agy answers the prompt (#28400). agy can keep working in that prompt
-after the checkpoint, for example when a restart notice wakes the model and it leaves a background command running,
-and then not answer for a long time. Once exported work follows the checkpoint, the queued messages are steered into
+Once Antigravity returns `queued: true`, the companion owns the input (#17774). It flushes a private queue file
+in the conversation's brain directory and replaces it atomically before acknowledging an enqueue or an edit.
+The file is scoped to the runtime, launcher and session prefix. It holds the ordered text, pictures and client IDs.
+It excludes environment variables, context, policies and credentials. A write failure leaves the old queue intact.
+
+After a restart the queue is visible again. Send Now can resume plain inputs in order when their execution
+settings still match. For requests that need fresh context or authorization, including the main Assistant's write
+policy, use Edit to return each input to the composer and resend it with the current settings from the node.
+For several such inputs, take them back and resend them in order, then use Send Now once all are refreshed.
+
+Before writing a queued prompt to ACP, including a steer into a running turn, the companion saves a dispatch
+marker. An unconfirmed dispatch stays visible and blocks resuming the queue. Check the conversation before
+withdrawing it. A matching explicit native user input clears the marker and the payload. When the export lacks
+a client ID, this requires a text-only match at the expected input ordinal, after the saved step and at or after
+dispatch. The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
+
+An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new `CHECKPOINT` (#28400).
+For automatic compaction the node sends `silent_compaction: true`. The companion reports `session.compaction.checkpoint`
+to let waiting input reach the queue, then settles when the prompt finishes or a new message is successfully steered
+into it (#31119). This keeps the previous reply and timestamp in the session list while agy runs tools or acknowledges
+the checkpoint. A runtime without checkpoint notifications releases waiting input on settlement.
+
+The prompt can stay open after the checkpoint, for example when a restart notice wakes the model and it leaves a
+background command running. Once exported work follows the checkpoint, the queued messages are steered into
 that prompt in order, under the same conditions as Send Now, and later messages are steered instead of queued. A
 `/compact` that answers at its checkpoint leaves its queue to run as turns of their own, and other turns keep the
 queue as described above.
@@ -1547,6 +1581,21 @@ The script runs signed out, sends no prompt and spends no tokens. It checks:
 
 It prints one `PASS` / `FAIL` / `TIMEOUT` line (exit 0 / 1 / 2) and removes its copies. Raise `VERIFIED_AGY` in
 the same PR as a passing run on a new agy version.
+
+To see what agy actually sends, run `scripts/test/agy-sandbox/run.sh --mode all` on a Linux machine (#31540). It is a
+troubleshooting tool for a new agy version or an odd behaviour, not part of CI or any merge check. It runs agy
+unmodified (the official release, sha512 checked against its manifest and cached per version, or `--agy-bin`) in
+bwrap, where only `/usr`, a synthetic `/etc` and the run directory are visible, or, where bwrap cannot run (a
+container that refuses mounts), in unshare namespaces, where the host's files stay visible. The network namespace has
+only `lo`. A fake egress answers DNS with 127.0.0.1, terminates TLS with a throwaway CA (agy trusts `SSL_CERT_FILE` and
+`AGY_CA_CERT`) and plays a scripted Gemini model at `GOOGLE_GEMINI_BASE_URL` with a fake API key, so no account is
+used. A fake MCP server offers 10 probe tools; the script calls one of them and ends the turn. Every request is
+recorded with secrets redacted. The verdict says, per probe tool, whether the first model request that declares tools
+declares it with its schema, lists it in the system prompt's `<mcp_servers>` block (eager or lazy) or leaves it out,
+and lists the hosts agy contacted and what the sandbox could see and write. The modes differ in how the tools are
+attached (agy's default, `alwaysLoad`, the `_meta.antigravity` placements) plus `update`, which runs `agy update`
+against the fake release server. What it found for agy 1.5.30 is in `docs/lessons/agents.md` ("What a real agy
+sends, seen without an account or a network").
 
 ### Runtime token usage
 

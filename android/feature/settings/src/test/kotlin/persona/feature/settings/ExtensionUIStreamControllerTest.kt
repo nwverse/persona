@@ -8,6 +8,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.contracts.api.ExtensionViewAction
 import persona.core.contracts.generated.*
 import persona.core.contracts.stream.*
 
@@ -17,7 +18,8 @@ class ExtensionUIStreamControllerTest {
         override val state = MutableStateFlow(ConnectionState.Online)
         override val events = MutableSharedFlow<ServerEvent>()
         // Protocol-only synthetic tests; live acceptance never injects hello or transport frames.
-        override var lastHello: Hello? = Hello(features = listOf("extension_ui_stream_v1"), hubId = "synthetic-hub", clientId = "synthetic-principal")
+        override var lastHello: Hello? = Hello(features = listOf("extension_ui_stream_v1", "extension_ui_conversation_v1"),
+            hubId = "synthetic-hub", clientId = "synthetic-principal")
         val sent = mutableListOf<JsonObject>()
         override fun send(message: JsonObject): Boolean { sent.add(message); return true }
         override fun reconnect() {}
@@ -36,7 +38,7 @@ class ExtensionUIStreamControllerTest {
         session.visibility(true,true)
         val open = connection.sent.single().getValue("request").jsonObject
         assertEquals(JsonPrimitive(""),open["state"])
-        assertEquals(JsonPrimitive(15), open.getValue("context").jsonObject["ui_version"])
+        assertEquals(JsonPrimitive(18), open.getValue("context").jsonObject["ui_version"])
         assertNull(open.getValue("context").jsonObject["conversation_presentations"])
         assertEquals(JsonPrimitive("manager-a"),connection.sent.single()["manager"])
         connection.frame("""{"type":"extension_ui_stream","kind":"snapshot","manager":"manager-a","request_id":${open.getValue("request_id")},"snapshot":$snapshot}""")
@@ -98,6 +100,49 @@ class ExtensionUIStreamControllerTest {
         val context = connection.sent.last().getValue("request").jsonObject.getValue("context").jsonObject
         assertNull(context["conversation_presentations"])
         controller.close()
+    }
+
+    @Test fun invalidConversationOpenRetriesOnceWithoutPresentationsAndStaysOnStream() = runTest {
+        verifyConversationRetry(withRequestId = true)
+    }
+
+    @Test fun strictDecoderCanRejectAnOpenBeforeReadingItsRequestId() = runTest {
+        verifyConversationRetry(withRequestId = false)
+    }
+
+    private suspend fun TestScope.verifyConversationRetry(withRequestId: Boolean) {
+        val connection = Connection()
+        val controller = controller(connection)
+        controller.conversations = RecordingConversationHost().page()
+        val session = controller.adapter.session
+        runCurrent()
+        session.visibility(true, true)
+        val first = connection.sent.single().getValue("request").jsonObject
+        val context = first.getValue("context").jsonObject
+        assertEquals(JsonArray(listOf(JsonPrimitive("sheet"))), context["conversation_presentations"])
+        connection.invalid(if (withRequestId) first else null)
+        runCurrent()
+        assertEquals(2, connection.sent.size)
+        val retry = connection.sent.last().getValue("request").jsonObject
+        assertNotEquals(first["request_id"], retry["request_id"])
+        assertEquals(first - "request_id" - "context", retry - "request_id" - "context")
+        assertEquals(context - "conversation_presentations", retry.getValue("context").jsonObject)
+        open(controller, connection)
+        assertEquals(NativeStreamPhase.Ready, session.state.value.phase)
+        controller.updateConversationAccess()
+        assertEquals(2, connection.sent.size)
+        controller.close()
+    }
+
+    @Test fun invalidOpenWithoutPresentationsDoesNotRetry() = runTest {
+        val connection = Connection()
+        val controller = controller(connection)
+        runCurrent()
+        controller.adapter.session.visibility(true, true)
+        connection.invalid(connection.sent.single().getValue("request").jsonObject)
+        runCurrent()
+        assertEquals(1, connection.sent.size)
+        assertEquals(NativeStreamPhase.Closed, controller.adapter.session.state.value.phase)
     }
 
     @Test fun aForbiddenStreamActionRevokesTheLiveVisit() = runTest {
@@ -163,7 +208,7 @@ class ExtensionUIStreamControllerTest {
         controller.close()
     }
 
-    @Test fun v15AdvertisementRetainsTheNativeStreamV1TableProfile() = runTest {
+    @Test fun v18AdvertisementRetainsTheNativeStreamV1TableProfile() = runTest {
         val connection = Connection()
         val controller = controller(connection)
         val payload = """
@@ -186,7 +231,7 @@ class ExtensionUIStreamControllerTest {
         val firstSection = modelessView.getValue("sections").jsonArray.single().jsonObject
         val firstTable = firstSection.getValue("items").jsonArray.single().jsonObject
         for ((key, value) in listOf(
-            "visible" to JsonPrimitive(false), "sortable" to JsonPrimitive(true), "cell_styles" to JsonArray(emptyList())
+            "sortable" to JsonPrimitive(true), "cell_styles" to JsonArray(emptyList())
         )) {
             val extendedTable = JsonObject(firstTable + (key to value))
             val extendedSection = JsonObject(firstSection + ("items" to JsonArray(listOf(extendedTable))))
@@ -196,20 +241,48 @@ class ExtensionUIStreamControllerTest {
         controller.close()
     }
 
-    @Test fun v16PageAdvertisementKeepsNativeStreamV1At15AndRejectsHeaderThumbnail() = runTest {
-        assertEquals(16, ExtensionUi.SupportedVersion)
-        assertEquals(16, persona.core.hub.HttpExtensionManagement.UI_VERSION)
-        assertEquals(15, NativeStreamUiVersion)
+    @Test fun v18PageAndNativeStreamShareVersionButKeepStreamComponentRestrictions() = runTest {
+        assertEquals(18, ExtensionUi.SupportedVersion)
+        assertEquals(18, persona.core.hub.HttpExtensionManagement.UI_VERSION)
         val connection = Connection()
         val controller = controller(connection)
         runCurrent()
         controller.adapter.session.visibility(true, true)
         val open = connection.sent.single().getValue("request").jsonObject
-        assertEquals(JsonPrimitive(15), open.getValue("context").jsonObject["ui_version"])
+        assertEquals(JsonPrimitive(18), open.getValue("context").jsonObject["ui_version"])
         val headerWithThumbnail = JsonCodec.parseToJsonElement(
             """{"sections":[{"key":"albums","items":[{"type":"header","key":"album","title":"Field recordings","thumbnail":{"ref":"coast-cover","aspect":"wide"}}]}]}"""
         ).jsonObject
         assertThrows(IllegalArgumentException::class.java) { NativeStreamSchema.validate("UIStreamView", headerWithThumbnail) }
+        val chartWithV17 = JsonCodec.parseToJsonElement(
+            """{"sections":[{"key":"health","items":[{"type":"chart","key":"week","kind":"bar","right_unit":"h","reference_lines":[{"value":8000}],"series":[{"points":[{"label":"Mon","value":9000}]}]}]}]}"""
+        ).jsonObject
+        assertThrows(IllegalArgumentException::class.java) { NativeStreamSchema.validate("UIStreamView", chartWithV17) }
+        controller.close()
+    }
+
+    @Test fun fieldDraftDrivesStreamVisibilityWithoutChangingTheTreeOrSubmitKey() = runTest {
+        val connection = Connection()
+        val controller = controller(connection)
+        val payload = """{"protocol":1,"session":"session-a","epoch":"epoch-a","version":1,"root_key":"root",
+          "view":{"model":{"type":"summary"},"sections":[{"key":"section","items":[
+            {"type":"field","key":"node","kind":"text","label":"Title","name":"title","bind":"type"},
+            {"type":"button","key":"copy","title":"Copy","action":{"id":"local","copy":{"text":"sample"}},
+             "visible":{"${'$'}expr":["eq",["get","type"],"details"]}}]}]}}"""
+        open(controller, connection, payload)
+        val session = controller.adapter.session
+        val tree = requireNotNull(session.state.value.tree)
+        val initial = nativeExtensionDisplay(session.state.value)
+        val section = initial.view!!.sections.single()
+        assertEquals(1, initial.visibleItems(section).size)
+        assertTrue(session.edit("node", JsonPrimitive("details"), expectedTree = tree))
+        val edited = nativeExtensionDisplay(session.state.value)
+        assertEquals(2, edited.visibleItems(section).size)
+        assertEquals(JsonPrimitive("summary"), tree.viewRaw()["model"]!!.jsonObject["type"])
+        assertEquals(JsonObject(mapOf("title" to JsonPrimitive("details"))),
+            nativeStreamValues(session.state.value, "save", ExtensionViewAction("save", submit = true), emptyMap(), emptyMap()))
+        assertFalse(session.event("copy", "local", "press", JsonObject(emptyMap())))
+        assertEquals(1, connection.sent.size)
         controller.close()
     }
 
@@ -285,6 +358,10 @@ class ExtensionUIStreamControllerTest {
         val request = connection.sent.last().getValue("request").jsonObject
         connection.frame("""{"type":"extension_ui_stream","kind":"snapshot","manager":"manager-a","request_id":${request.getValue("request_id")},"snapshot":$payload}""")
         runCurrent()
+    }
+    private suspend fun Connection.invalid(request: JsonObject?) {
+        val correlation = request?.let { """"request_id":${it.getValue("request_id")},""" }.orEmpty()
+        frame("""{"type":"extension_ui_stream","kind":"error","manager":"manager-a",${correlation}"error":{"code":"invalid","message":"Invalid request"}}""")
     }
     private suspend fun Connection.closed() {
         val request = sent.last().getValue("request").jsonObject
