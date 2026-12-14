@@ -261,6 +261,17 @@ describe("default palette contrast", () => {
 const PENDING_APART = { light: 1.15, dark: 1.9 };
 
 // Tones (#19395, src/ui/tone.ts): five neutral palettes for each scheme, each held to the default palette's floors.
+it("keeps the softer default control blue distinct on tinted surfaces and the dark check readable", () => {
+  const { light, dark, tones } = pageTokens(css);
+  expect(light.accent).toBe("#0285ff");
+  for (const tone of ["paper", "warm", "forest", "lavender"]) {
+    const palette = tones.light[tone];
+    expect(palette.accent).toBe("#356da3");
+    for (const bg of BACKGROUNDS) expect(contrast(palette.accent, palette[bg]), tone + bg).toBeGreaterThanOrEqual(4);
+  }
+  expect(contrast(dark.accent, light.ink)).toBeGreaterThanOrEqual(6.5);
+});
+
 const VARIANTS = (["light", "dark"] as const).flatMap((scheme) => TONES.map((tone) => [scheme, tone] as const));
 describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
   const all = pageTokens(css);
@@ -269,6 +280,22 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
   const t: Record<string, string> = { "neutral-bubble": neutralBubble, ...all[scheme], ...overrides };
   // A light tooltip stays the dark default one, so it is checked only against its own text.
   const backgrounds = [...BACKGROUNDS, "stripe-bg", "accent-tint", "red-tint", "neutral-bubble", ...(scheme === "dark" ? ["tooltip-bg"] : [])];
+
+  it("keeps sidebar marks and disclosure arrows at 3:1 and small foregrounds at AA", () => {
+    const status = css.split(`[data-terminal-scheme="${scheme}"],`).map((block) => block.split("}")[0]).find((block) => block.includes("--status-idle:"));
+    const light = scheme === "light";
+    const idle = light ? mix(t.canvas, t["ink-3"], 0.78) : t["ink-3"];
+    expect(status).toContain(light ? "--status-idle: color-mix(in srgb, var(--ink-3) 78%, var(--canvas))" : "--status-idle: var(--ink-3)");
+    const unread = light ? "#218653" : t.green;
+    const arc = light ? "#bf600e" : t.orange;
+    expect(status).toContain(`--status-unread: ${light ? unread : "var(--green)"};`);
+    expect(status).toContain(`--status-arc: ${light ? arc : "var(--status-working)"};`);
+    for (const [role, color] of Object.entries({ idle, unread, arc, chevron: mix(t.canvas, t["ink-3"], 0.8) })) {
+      expect(contrast(color, t.canvas), role).toBeGreaterThanOrEqual(3);
+    }
+    expect(contrast(t["ink-2"], t.field), "count").toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
+    expect(contrast(t["accent-ink"], t.inset), "file disclosure").toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
+  });
 
   if (scheme === "dark") {
     it("separates the sidebar and keeps the tree thumb visible on the canvas", () => {
