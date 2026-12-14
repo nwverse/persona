@@ -206,11 +206,15 @@ export function ReworkEscalationSettings({
 
           <div className="flex items-center gap-3">
             <Button
-              variant="primary"
+              tone="primary"
               disabled={disabled || saving || !dirty}
               onClick={async () => {
-                await onSave(wire);
-                setSavedTick((n) => n + 1);
+                try {
+                  await onSave(wire);
+                  setSavedTick((n) => n + 1);
+                } catch {
+                  // The host owns the failure toast; keep the dirty state and the check hidden.
+                }
               }}
             >
               {t("common.save")}

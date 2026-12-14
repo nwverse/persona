@@ -13,7 +13,7 @@ export const LADDER_TIERS = ["dev", "core", "review", "fast", "daily", "writing"
 export type LadderTier = (typeof LADDER_TIERS)[number];
 
 export const DEFAULT_LADDER: LadderAction[] = ["retry", "next", "stay"];
-export const DEFAULT_EXCLUDED_KINDS = ["external_input", "substantive_new"];
+export const DEFAULT_EXCLUDED_KINDS: ReworkKind[] = ["external_input", "substantive_new"];
 export const REWORK_KINDS = ["external_input", "substantive_new", "repeated_error", "low_roi_edge"] as const;
 export type ReworkKind = (typeof REWORK_KINDS)[number];
 
