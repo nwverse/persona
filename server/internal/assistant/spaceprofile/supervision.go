@@ -10,8 +10,7 @@ import (
 
 const maxSupervisorIDLen = 200
 
-// SupervisorID is the conversation id that supervises a space ("" for none). The zero SupervisorID is no supervisor;
-// SupervisorIDNone and ParseSupervisorID return it for empty text.
+// SupervisorID validates an unmigrated track override. It conveys no runtime role.
 type SupervisorID struct{ supervisorID string }
 
 // SupervisorIDNone is the absence of a space-level supervisor conversation.

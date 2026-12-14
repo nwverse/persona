@@ -10,7 +10,7 @@ import (
 )
 
 func TestLegacySupervisorValidation(t *testing.T) {
-	if spaceprofileadapt.CheckSupervisorJSON(`""`) != nil ||
+	if spaceprofileadapt.CheckSupervisorJSON(`null`) == nil || spaceprofileadapt.CheckSupervisorJSON(`""`) != nil ||
 		spaceprofileadapt.CheckSupervisorJSON(`"x"`) != nil ||
 		spaceprofileadapt.CheckSupervisorJSON(`["x"]`) == nil ||
 		spaceprofileadapt.CheckSupervisorJSON(`"a b"`) == nil ||

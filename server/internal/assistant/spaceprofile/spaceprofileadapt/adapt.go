@@ -11,17 +11,13 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
-const supervisorKey = "supervisor"
-
 var errSupervisor = errors.New(`supervisor: a conversation id ("" for none), without spaces`)
 
 // Record is one space profile's configuration data as plain text fields.
 type Record struct {
 	Slug        string
 	DirName     string
-	Supervision string
 	WorkDirRoot string
-	Supervisor  string
 }
 
 // Catalog accumulates state directory names, an optional custom data directory, and registered space profiles before
@@ -58,12 +54,7 @@ func (c *Catalog) Add(r Record) {
 	if sf != nil || df != nil || rf != nil || slug.IsMain() {
 		return
 	}
-	supID, idFail := outcome.Unpack(spaceprofile.ParseSupervisorID(r.Supervisor))
-	if idFail != nil {
-		supID = spaceprofile.SupervisorIDNone()
-	}
-
-	c.profiles = append(c.profiles, spaceprofile.NewProfile(slug, dir, root, supID))
+	c.profiles = append(c.profiles, spaceprofile.NewProfile(slug, dir, root))
 }
 
 // JudgeWorkdir judges whether POSIX-normalized cwd may host an agent under the accumulated host layout.
@@ -83,20 +74,11 @@ func (c *Catalog) JudgeWorkdir(cwd string) spaceprofile.WorkdirVerdict {
 // CheckSupervisorJSON validates the raw JSON value of a track config_override's "supervisor" field: a JSON string that
 // is empty (none) or a conversation id of at most 200 bytes without whitespace.
 func CheckSupervisorJSON(raw string) error {
-	_, err := parseSupervisorJSON(raw)
-	return err
-}
-
-func parseSupervisorJSON(raw string) (spaceprofile.SupervisorID, error) {
-	var id string
-	if err := json.NewDecoder(strings.NewReader(raw)).Decode(&id); err != nil {
-		return spaceprofile.SupervisorIDNone(), errSupervisor
+	var id *string
+	if json.Unmarshal([]byte(raw), &id) != nil || id == nil || !spaceprofile.ParseSupervisorID(*id).IsOk() {
+		return errSupervisor
 	}
-	parsed, f := outcome.Unpack(spaceprofile.ParseSupervisorID(id))
-	if f != nil {
-		return spaceprofile.SupervisorIDNone(), errSupervisor
-	}
-	return parsed, nil
+	return nil
 }
 
 // CheckWorkdirRoot validates a configured workdir_root value (empty is valid and means the default "work").

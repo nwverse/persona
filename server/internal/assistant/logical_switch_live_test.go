@@ -100,6 +100,7 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 	target := "server"
 	if via == "space" {
 		target = "node-b"
+		f.setSessions(target)
 		mustDo(t, d.InsertTrack(ctx, db.Track{Slug: "space-alpha", Title: "Alpha", Kind: trackKindSpace, Template: trackTemplateSpace}))
 		mustDo(t, d.NoteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: "side-chat", Space: "space-alpha"}}))
 		mustDo(t, s.supervisors(ctx).SetSpaceSupervisor(ctx, "space-alpha", "side-chat", nil))
