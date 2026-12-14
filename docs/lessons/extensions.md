@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- An official package can leave a disabled built-in in its slot after uninstall (#31852). A retained space can
+  also keep its ID through restore and a second retirement. Match the retirement generation in the deletion
+  transaction and check the retained settings row before moving files. A compatible reinstall consumes that
+  row and adopts the directories even while the old business space remains detached.
+
 - A managed key can pass a write/read test and still fail after host key rotation (#31301). Preserve the same
   authenticated installation, name and space when checking backups and resealing both active and retained rows.
   Test an explicit restore after rotation, not just the live installation.
