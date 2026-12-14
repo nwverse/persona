@@ -210,13 +210,7 @@ func (s *Service) isTrustedSupervisorID(ctx context.Context, eff Settings, sid s
 	if sid == "" || sid == OriginInbox || s.isRoom(sid) {
 		return false
 	}
-	if eff.Main != "" && sid == eff.Main {
-		return true
-	}
-	if eff.BackgroundSupervisor != "" && sid == eff.BackgroundSupervisor {
-		return true
-	}
-	return s.runtimeLeadEligible(ctx, sid)
+	return sid == eff.Main || sid == eff.BackgroundSupervisor || s.runtimeLeadEligible(ctx, sid)
 }
 
 func (s *Service) trustedSupervisedTaskChain(ctx context.Context, eff Settings, machine, session string) (bool, bool) {
@@ -615,7 +609,7 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 	if cur, ok := s.todoNow(excludeTodoID); ok {
 		taskDir, taskProject = strings.TrimSpace(cur.DirectionID), strings.TrimSpace(cur.Project)
 	}
-	if taskProject == "" && s.supervisionRoleOf(ctx, self).IsLeader() {
+	if seat, _ := s.activeSupervisor(ctx, self); taskProject == "" && seat.IsDirection() {
 		s.directions.mu.Lock()
 		if s.directionsLocked(ctx) && s.directions.m[self] != nil {
 			taskProject = strings.TrimSpace(s.directions.m[self].Project)

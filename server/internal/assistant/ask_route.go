@@ -512,8 +512,11 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if s.ownerKeepsAgentCard(ctx, ix) {
 		return nil, "", "", false // the owner answers their Agents' cards themselves (ask_owner.go)
 	}
-	if s.ownersOwnCard(ctx, ix) || ix.Kind != proto.IxScreen && userApproval(ix) != "" {
-		return nil, "", "", false
+	ownerCard := s.ownersOwnCard(ctx, ix)
+	if ownerCard {
+		if dispatch := s.cardDispatch(ctx, ix); dispatch != "" && dispatch != sid {
+			return nil, "", "", false
+		}
 	}
 	t, found := s.cardTask(ctx, ix)
 	if !found || t.Supervision == nil {
@@ -526,14 +529,13 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if t.Supervision.state(t) == reviewNeedsUser && !t.Supervision.assigned() {
 		return nil, "", "", false
 	}
-	homeFor := func(id string) string {
-		m := s.directionMachine(ctx, cfg, id)
-		if s.devs != nil {
-			m = s.devs.Canonical(m) // as the session lists the apps see are (busyLocked reads published marks)
-		}
-		return m
-	}
+	homeFor := func(id string) string { return s.canonical(s.directionMachine(ctx, cfg, id)) }
 	lead := s.effectiveSupervisor(ctx, cfg, t)
+	// An actual lead may deny or escalate an owner decision, never approve it.
+	leader := s.supervisionRoleOf(ctx, lead).IsLeader()
+	if ix.Kind != proto.IxScreen && !leader && (ownerCard || userApproval(ix) != "") {
+		return nil, "", "", false
+	}
 	if s.agentSupervised(t) {
 		if ix.Kind != proto.IxScreen {
 			return nil, "", "", false
@@ -552,7 +554,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		to := s.digestTarget(ctx, cfg, superviseSignal{Todo: t.ID, Kind: sigAsk, To: lead})
 		return []string{to}, t.ID, homeFor(to), to != ""
 	}
-	if s.supervisionRoleOf(ctx, lead).IsLeader() || s.sideAskSupervisor(ctx, cfg, t, lead) {
+	if leader || s.sideAskSupervisor(ctx, cfg, t, lead) {
 		// A main-space assignment keeps its designated reviewer. Space cards climb the full chain.
 		space, _ := s.conversationSpace(ctx, lead)
 		chain := s.supervisors(ctx).SupervisionChainAbove(ctx, lead, space)

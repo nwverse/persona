@@ -419,7 +419,7 @@ func (s *Service) taskDirectionOf(ctx context.Context, t *PlanTask) string {
 	}
 	if todoID != "" {
 		if todo, ok := s.todoNow(todoID); ok {
-			if s.supervisionRoleOf(ctx, todo.Origin).IsLeader() {
+			if s.isLeader(ctx, todo.Origin) {
 				return todo.Origin
 			}
 			if t.Parent != "" && todo.PlanID != "" {
@@ -584,7 +584,7 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 			return dID, bound, true
 		},
 		func(id string) bool { return s.agentSupervised(todos[id]) },
-		func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
+		func(id string) bool { return s.isLeader(ctx, id) },
 		func(id string) (bool, bool, string) {
 			d := s.directionOf(id)
 			if d == nil {

@@ -97,8 +97,10 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 	ctx := t.Context()
 	f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Agent: "claude", Title: "Project notes", Rev: 100})
 	s.originSet(ctx, "server", "side-chat", OriginUser, "", "")
+	target := "server"
 	if via == "space" {
-		mustDo(t, d.InsertTrack(ctx, db.Track{Slug: "space-alpha", Title: "Alpha", Kind: "orchestration", Template: "space"}))
+		target = "node-b"
+		mustDo(t, d.InsertTrack(ctx, db.Track{Slug: "space-alpha", Title: "Alpha", Kind: trackKindSpace, Template: trackTemplateSpace}))
 		mustDo(t, d.NoteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: "side-chat", Space: "space-alpha"}}))
 		mustDo(t, s.supervisors(ctx).SetSpaceSupervisor(ctx, "space-alpha", "side-chat", nil))
 	} else if via == "card" { // the assistant.leaders settings card saves the list; the directions sync after it records the lead
@@ -108,14 +110,17 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 		t.Fatal(err)
 	}
 	mustDo(t, d.ResolveConversationSwitch(ctx, "server", "side-chat", "operation", "rejected", ""))
-	request, _ := json.Marshal(logicalSwitchRequest{OperationID: "lead", ExpectedEpoch: 1, MachineID: "server", Launcher: "codex"})
+	request, _ := json.Marshal(logicalSwitchRequest{OperationID: "lead", ExpectedEpoch: 1, MachineID: target, Launcher: "codex"})
 	mustDo(t, d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "lead", ExpectedEpoch: 1, SourceSegment: "one", Request: request}))
 	mustDo(t, d.PutConversationHandoff(ctx, "server", "side-chat", "lead", json.RawMessage(`{"summary":"saved summary"}`)))
 	f.answerNode("assistant.segment.check", func(string, json.RawMessage) (any, error) {
 		return segmentTarget{Registered: true, Engine: "codex", Prepare: true, SupervisionPolicy: true}, nil
 	})
 	var prepared map[string]any
-	f.answerNode("assistant.segment.prepare", func(_ string, raw json.RawMessage) (any, error) {
+	f.answerNode("assistant.segment.prepare", func(machine string, raw json.RawMessage) (any, error) {
+		if machine != target {
+			t.Fatal(machine)
+		}
 		_ = json.Unmarshal(raw, &prepared)
 		return map[string]any{"session_id": "lead-target", "prepared": true}, nil
 	})
@@ -127,7 +132,26 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 		t.Fatalf("leader policy: %q %v, direction record %v", want, err, s.directionOf("side-chat"))
 	}
 	c, _ := d.LogicalConversation(ctx, "server", "side-chat")
+	if via == "space" {
+		nodes := newFleetDevs()
+		for _, id := range []string{"server", target} {
+			nodes.add(id, id).call = func(method string, raw json.RawMessage) (any, error) {
+				return f.DeviceCall(ctx, DeviceCall{Device: id, Method: method, Params: raw})
+			}
+		}
+		s.devs = spaceDevs{fleetDevs: nodes}
+	}
 	mustDo(t, s.advanceLogicalConversation(ctx, d, c))
+	if via == "space" {
+		s.devs = nil
+		if len(f.prepared) == 0 {
+			t.Fatal("missing space preparation")
+		}
+		space, _ := f.prepared[len(f.prepared)-1]["space"].(map[string]any)
+		if space["slug"] != "space-alpha" || space["initial_space_md"] == nil {
+			t.Fatal(space)
+		}
+	}
 	if seat, _ := s.activeSupervisor(ctx, "side-chat"); via == "space" && (!seat.IsSpace() || seat.MachineID != "") {
 		t.Fatal(seat)
 	}
@@ -149,7 +173,7 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 		}
 	}
 	// A save between preparation and input must leave the prepared thread's first policy alone.
-	f.setSessions("server", proto.Session{SessionID: "lead-target", Assistant: true, Agent: "codex", Rev: 100})
+	f.setSessions(target, proto.Session{SessionID: "lead-target", Assistant: true, Agent: "codex", Rev: 100})
 	if directFirst {
 		accepted, err := d.AcceptIdleConversationSwitch(ctx, "server", "side-chat", "lead", 1)
 		if err != nil || !accepted {

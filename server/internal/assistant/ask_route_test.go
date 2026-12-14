@@ -134,9 +134,7 @@ func TestLeaderEscalatesAnApproval(t *testing.T) {
 	}
 
 	yes := true
-	if err := e.s.resolve("ix1", proto.Resolution{Allow: &yes}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.resolve("ix1", proto.Resolution{Allow: &yes}))
 	if r := answerOf(t, got); r.Allow == nil || !*r.Allow {
 		t.Fatalf("the agent got %+v", r)
 	}
@@ -744,9 +742,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 			if ix := e.lastShown(q.ID); ix.Delegating || ix.Delegate == nil || ix.Delegate.Reason != "Need owner choice on branch" {
 				t.Fatalf("escalated question card = %+v %+v", ix, ix.Delegate)
 			}
-			if err := e.s.resolve(q.ID, proto.Resolution{Answers: map[string]string{"用哪个分支？": "feat/x"}}); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, e.s.resolve(q.ID, proto.Resolution{Answers: map[string]string{"用哪个分支？": "feat/x"}}))
 			answerOf(t, qDone)
 
 			e.settle()
@@ -864,9 +860,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 				if e.lastShown(tc.ix.ID).Delegating {
 					t.Errorf("%s was marked delegating", tc.name)
 				}
-				if err := e.s.resolve(tc.ix.ID, tc.res); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, e.s.resolve(tc.ix.ID, tc.res))
 				answerOf(t, done)
 			}
 
@@ -902,9 +896,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 				t.Fatal(err)
 			}
 			mustDo(t, e.s.superviseTodo(ctx, leaderTodo.ID, "conv1", nil, 0))
-			if err := e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""))
 			workerTodo, err := e.s.createTodo(ctx, "Worker task", "", leaderRef("mac", "task-leader-1"), "")
 			if err != nil {
 				t.Fatal(err)
@@ -959,9 +951,7 @@ func TestNeedsUserTaskKeepsUnroutedAgentPlanInApp(t *testing.T) {
 	if _, pending := e.s.pendingIx(ix.ID); !pending {
 		t.Fatal("the unrouted plan disappeared from the app")
 	}
-	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}))
 	answerOf(t, done)
 }
 
@@ -975,9 +965,7 @@ func TestAgentSupervisedPlanStaysInAppWithoutOwnerPush(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustDo(t, e.s.superviseTodo(ctx, leaderTodo.ID, "conv1", nil, 0))
-	if err := e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""))
 	workerTodo, err := e.s.createTodo(ctx, "Worker task", "", leaderRef("mac", "task-leader-1"), "")
 	if err != nil {
 		t.Fatal(err)
@@ -1001,9 +989,7 @@ func TestAgentSupervisedPlanStaysInAppWithoutOwnerPush(t *testing.T) {
 	if _, pending := e.s.pendingIx(ix.ID); !pending {
 		t.Fatal("the unrouted plan disappeared from the app")
 	}
-	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}))
 	answerOf(t, done)
 }
 
@@ -1281,9 +1267,7 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		waitFor(t, "escalated card pushed to owner", func() bool { return e.pushesOf(escPerm.ID) == 1 })
 		e.noticeWith("conv1", "signal=escalated")
 		allow := true
-		if err := e.s.resolve(escPerm.ID, proto.Resolution{Allow: &allow}); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, e.s.resolve(escPerm.ID, proto.Resolution{Allow: &allow}))
 		answerOf(t, escDone)
 
 		// Without leaders configured, an agent's plan still goes to its supervisor; six-class owner cards stay out.

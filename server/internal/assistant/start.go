@@ -2152,8 +2152,9 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 	if c, found := s.session(ctx, p.MachineID, p.SessionID); found && !c.Assistant {
 		return s.agentNaming().Rename(ctx, p, c)
 	}
+	seat, _ := s.activeSupervisor(ctx, p.SessionID)
 	directionTitle := strings.TrimSpace(title) != "" && p.Extension == "" &&
-		p.MachineID == s.settings(ctx).MachineID && s.supervisionRoleOf(ctx, p.SessionID).IsLeader()
+		p.MachineID == s.settings(ctx).MachineID && seat.IsDirection()
 	if c, _ := s.session(ctx, p.MachineID, p.SessionID); c.Agent == "codex" || directionTitle {
 		delete(params, "title") // only the assistant's title for Codex (its conversation_rename does the same)
 	}

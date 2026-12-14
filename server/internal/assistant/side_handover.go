@@ -216,6 +216,17 @@ func sideRuntimeInventoryReady(id string, list []proto.Session) bool {
 	return taskapp.SideRuntimeInventoryReady(id, "", list)
 }
 
+func (s *Service) moveHandoverAsks(ctx context.Context, t Todo, side, to string) {
+	if cur, ok := s.todoNow(t.ID); ok && cur.Supervision != nil {
+		s.supervise.routingMu.Lock()
+		terr := s.transferPendingAsks(ctx, cur)
+		s.supervise.routingMu.Unlock()
+		if terr != nil {
+			s.logf("task %s: transfer pending signals from %s to %s: %v", t.ID, short(side), short(to), terr)
+		}
+	}
+}
+
 // handOverSideTask atomically moves an open task supervised by a gone or archived side conversation to main chat's
 // follow-up, transfers any pending signals/asks, posts a one-time notice explaining why, and re-signals review if needed.
 func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason string) {
@@ -240,14 +251,7 @@ func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason
 	}
 	s.logf("task %s: side conversation %s is %s; the main conversation's follow-up takes it over", t.ID, short(side), reason)
 	s.taskCard(ctx, to, t.ID, wakeActive)
-	if cur, ok := s.todoNow(t.ID); ok && cur.Supervision != nil {
-		s.supervise.routingMu.Lock()
-		terr := s.transferPendingAsks(ctx, cur)
-		s.supervise.routingMu.Unlock()
-		if terr != nil {
-			s.logf("task %s: transfer pending signals from %s to %s: %v", t.ID, short(side), short(to), terr)
-		}
-	}
+	s.moveHandoverAsks(ctx, t, side, to)
 	s.sideHandoverNotice(ctx, t, side, to, reason)
 	if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil && v.state(cur) == reviewPending {
 		detail := "派出它的对话已不存在，转给你跟进验收" // i18n-ignore: the supervision message is the assistant's prompt
@@ -324,14 +328,7 @@ func (s *Service) handOverReview(ctx context.Context, t Todo, side, to string, n
 	}
 	s.logf("task %s: conversation %s left its review waiting for %s; the main conversation's follow-up takes it over",
 		t.ID, short(side), waited.Round(time.Minute))
-	if cur, ok := s.todoNow(t.ID); ok && cur.Supervision != nil {
-		s.supervise.routingMu.Lock()
-		terr := s.transferPendingAsks(ctx, cur)
-		s.supervise.routingMu.Unlock()
-		if terr != nil {
-			s.logf("task %s: transfer pending signals from %s to %s: %v", t.ID, short(side), short(to), terr)
-		}
-	}
+	s.moveHandoverAsks(ctx, t, side, to)
 	detail := fmt.Sprintf("派出它的对话过了 %d 分钟没验收，转给你验收", int(waited.Minutes())) // i18n-ignore: the supervision message is the assistant's prompt
 	s.signalHandedOverReview(t.ID, to, reviewKey(&v), detail)
 }

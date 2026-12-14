@@ -395,7 +395,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// its copies alike.
 		space, spaceKnown := s.selfSpace(ctx, self)
 		if !spaceKnown && self != "" {
-			spaceKnown = s.isMain(ctx, self) || s.supervisionRoleOf(ctx, self).IsLeader() // the assistant's own, even before its machine lists it
+			spaceKnown = s.isMain(ctx, self) || s.isLeader(ctx, self) // the assistant's own, even before its machine lists it
 		}
 		if s.exitPolicy(ctx, a.Title+"\n"+a.Body, self, space).Redact {
 			a.Title, a.Body = s.redactedNotice(ctx, s.lang(ctx), space)
@@ -2258,6 +2258,9 @@ func (s *Service) machineIDs(ctx context.Context) string {
 // agentCallerSpace uses the calling conversation on its own machine. Calls without
 // a snapshot use only the node-attested launch directory, if available.
 func (s *Service) agentCallerSpace(ctx context.Context, machine, self string) string {
+	if seat, _ := s.activeSupervisor(ctx, self); seat.IsSpace() {
+		return seat.Space
+	}
 	if self != "" && machine != "" {
 		if c, ok := s.callerSpaceSession(ctx, machine, self); ok {
 			return runSpace(c) // a space's subdirectories count for the tools' access boundary

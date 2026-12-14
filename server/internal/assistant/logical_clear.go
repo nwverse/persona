@@ -124,11 +124,9 @@ func clearRefusal(ctx context.Context, out assistantwire.DirectionClearResponse,
 }
 
 func (s *Service) directionClearEligible(ctx context.Context, id string) bool {
-	if !s.supervisionRoleOf(ctx, id).IsLeader() {
-		return false
-	}
-	if seat, _ := s.activeSupervisor(ctx, id); seat.IsSpace() {
-		return true
+	seat, ok := s.activeSupervisor(ctx, id)
+	if !ok || seat.IsSpace() {
+		return ok
 	}
 	d, _, loaded := s.directionSnapshot(ctx, id)
 	return loaded && d.Outside == nil && d.EndedAt == nil

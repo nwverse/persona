@@ -50,7 +50,8 @@ func (s *Service) validateSupervisorLead(ctx context.Context, id string) error {
 // supervises: conversation id may hand out tasks rather than being a worker: the main conversation or a leader.
 // Planning direction leads own their tasks from dispatch through review and cancellation.
 func (s *Service) supervises(ctx context.Context, id string) bool {
-	return s.isMain(ctx, id) || s.supervisionRoleOf(ctx, id).IsLeader()
+	role := s.supervisionRoleOf(ctx, id)
+	return role.IsMain() || role.IsLeader()
 }
 
 // defaultPlanSupervisor assigns a direction lead or live assistant side conversation its own plans, and otherwise uses

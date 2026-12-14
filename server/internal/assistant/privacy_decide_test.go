@@ -121,6 +121,11 @@ func TestSpaceTaskPlanTimeoutAndCapabilityCeilingAutoStart(t *testing.T) {
 		proto.Session{SessionID: "space-lead", MachineID: "server", Assistant: true, Space: "qa-plain", PermissionMode: "acceptEdits", Status: proto.StatusIdle},
 	)
 	spaceSupervised(s, "qa-plain", "space-lead")
+	task := PlanTask{UserRequested: true}
+	s.applyTaskDispatchDefaults(ctx, "space-lead", "space-lead", &task, nil)
+	if task.Audience != db.AudienceAutonomous || task.DirectionID != "" {
+		t.Fatal(task.Audience, task.DirectionID)
+	}
 	msg := relayMsg{Tool: superviseTool, Signals: encodeDigestSignals([]superviseSignal{{Kind: sigNeedsYou}})}
 	if space, _, _ := s.contextSpace(ctx, ContextParams{SessionID: "space-lead"}, false); space != "qa-plain" || !s.supervisionRoleOf(ctx, "space-lead").IsLeader() || s.liveSideSupervisor(ctx, "space-lead") || !s.shouldHoldSupervisionPushes(ctx, "space-lead", msg) || s.shouldHoldSupervisionPushes(ctx, "space-member", msg) {
 		t.Fatal("USM-02: space, role or push policy")

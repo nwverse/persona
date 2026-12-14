@@ -954,6 +954,9 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			if p.ConfigDir != "" {
 				params["config_dir"] = p.ConfigDir
 			}
+			if seat, _ := s.activeSupervisor(ctx, c.SessionID); seat.IsSpace() {
+				row.Space = seat.Space
+			}
 			cwd, err := s.prepareSpace(ctx, p.MachineID, row.Space)
 			if err != nil {
 				_ = s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "preparation unavailable", err)
