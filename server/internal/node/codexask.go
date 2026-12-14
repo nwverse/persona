@@ -159,10 +159,7 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	skippable := map[string]bool{}
 	for _, c := range n.codexCardsNow(ctx, "") {
 		cards = append(cards, c.ix)
-		// A desktop history projection may have assigned the preceding item's time for display.
-		// A legacy projection has no proof of which time it used.
-		if c.ix.IsNativeCodexQuestion() && !c.ask.SyntheticAt &&
-			(c.desktop == nil || c.desktop.path != "" || c.ask.RecordedAppTime) {
+		if c.ix.IsNativeCodexQuestion() && c.ask.HasStableOccurrence(c.desktop != nil && c.desktop.path == "") {
 			skippable[c.ix.ID] = true
 		}
 	}

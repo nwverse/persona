@@ -1191,7 +1191,7 @@ awaitLoop:
 	if status == "expired" && ownerOnlyTimedCard(expiredIx) {
 		s.noteOwnerActionCardExpired(expiredIx)
 	}
-	s.recordEndBy(id, status, endedByOfStatus(status), nil)
+	s.recordEndBy(id, status, cardanswer.EndedBy(status, nil), nil)
 	s.finishPending(p)
 	// Why nobody answered it, so that whoever waits on it never takes the end for the user's decline: its time
 	// ran out, or the one waiting went away first.
@@ -1390,38 +1390,7 @@ func (s *Service) recordEndOccurrenceStrictBy(ix proto.Interaction, status, by s
 
 var errInteractionIDReused = askround.ErrInteractionIDReused
 
-// endedByOf is who or what ended a card, as far as its history's status and the answer kept on it tell: someone who
-// answered for the user (AnsweredBy), a kept "Always allow", its time running out, its asker going away, or a newer
-// card. "" when they do not tell (an answer whose route does not say it came from a device).
-func endedByOf(status string, r *proto.Resolution) string {
-	if r != nil {
-		switch {
-		case r.AnsweredBy != "":
-			return r.AnsweredBy
-		case r.Remembered:
-			return db.EndedByRemembered
-		case r.Dismiss && (r.Reason == proto.DismissedCleared || r.Reason == "replaced"):
-			return db.EndedByCleared
-		case r.Dismiss && r.Reason == proto.DismissedWithdrawn:
-			return db.EndedByWithdrawn
-		case r.Dismiss && r.Reason == proto.DismissedExpired:
-			return db.EndedByExpired
-		}
-	}
-	return endedByOfStatus(status)
-}
-
-// endedByOfStatus is who or what ended a card nobody answered, by its history's status: its time ran out (expired), or
-// its asker went away (cancelled). "" for any other status.
-func endedByOfStatus(status string) string {
-	switch status {
-	case "expired":
-		return db.EndedByExpired
-	case "cancelled":
-		return db.EndedByWithdrawn
-	}
-	return ""
-}
+func endedByOf(status string, r *proto.Resolution) string { return cardanswer.EndedBy(status, r) }
 
 // errNotPending: the interaction was answered, withdrawn or expired already.
 var errNotPending = errors.New("no longer pending")
@@ -1439,36 +1408,9 @@ func (e *answeredJustNow) Error() string {
 }
 func (e *answeredJustNow) Unwrap() error { return errNotPending }
 
-// endStatus is how an answer ends its card in the history.
-func endStatus(r proto.Resolution) string {
-	switch {
-	case r.Cancel:
-		return "cancelled"
-	case r.Dismiss:
-		return "dismissed"
-	}
-	return "resolved"
-}
+func endStatus(r proto.Resolution) string { return cardanswer.EndStatus(r) }
 
 var errInvalidElicitation = errors.New("elicitation requires action accept, decline or cancel")
-var errMissingAllow = errors.New("permission resolution requires allow")
-var errMissingApprove = errors.New("plan resolution requires approve")
-
-func validateInteractionDecision(ix proto.Interaction, r proto.Resolution) error {
-	if r.Cancel && (!ix.CanCancel || ix.Kind != proto.IxQuestion || !r.IsQuestionCancel()) {
-		return errInvalidQuestionCancel
-	}
-	if r.Dismiss {
-		return nil
-	}
-	switch {
-	case ix.Kind == proto.IxPermission && r.Allow == nil:
-		return errMissingAllow
-	case ix.Kind == proto.IxPlan && r.Approve == nil:
-		return errMissingApprove
-	}
-	return nil
-}
 
 var errMissingInteractionField = errors.New("a required interaction field is missing")
 
@@ -1680,7 +1622,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	if p != nil && p.prepared != nil {
 		ix := p.ix
 		s.fleet.mu.Unlock()
-		if err := validateInteractionDecision(ix, r); err != nil {
+		if err := cardanswer.ValidateDecision(ix, r); err != nil {
 			return err
 		}
 		return s.resolvePreparedAnswerAt(ctx, p, r, remember, authorization, expected)
@@ -1705,7 +1647,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 			deny := false
 			r.Allow = &deny
 		}
-		if err := validateInteractionDecision(p.displayInteraction(), r); err != nil {
+		if err := cardanswer.ValidateDecision(p.displayInteraction(), r); err != nil {
 			s.fleet.mu.Unlock()
 			return err
 		}
@@ -2952,7 +2894,7 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 		)
 		if rec != nil && rec.Status == "pending" && sameDurableApprovalOccurrence(ix, rec.Interaction) {
 			if ix.IsNativeCodexQuestion() {
-				skipped, err := checkSkippedCodexQuestion(ctx, store, ix)
+				skipped, err := codexq.SkippedCall(ctx, store, ix, historyTimeout)
 				if err != nil || skipped {
 					s.fleet.mu.Unlock()
 					releaseAdmission()

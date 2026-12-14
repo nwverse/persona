@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
@@ -19,36 +18,17 @@ var (
 
 const codexAnnouncedFor = 24 * time.Hour
 
-type skippedCodexQuestionStore interface {
-	SkippedCodexQuestion(context.Context, proto.Interaction) (bool, error)
-}
-
-func checkSkippedCodexQuestion(ctx context.Context, store Store, ix proto.Interaction) (bool, error) {
-	st, ok := store.(skippedCodexQuestionStore)
-	if !ok {
-		return false, nil
-	}
-	ctx, done := context.WithTimeout(ctx, historyTimeout)
-	defer done()
-	return st.SkippedCodexQuestion(ctx, ix)
-}
-
 func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) {
 	p, ok := codexq.ParseSyncPayload(params)
 	if !ok {
 		return
 	}
 	store := s.store()
-	_, canStoreSkip := store.(skippedCodexQuestionStore)
 	lang := s.commandInputLang(p.Interactions)
-	listed := codexq.BuildListed(machine, p.Interactions, reservedCard,
+	listed := codexq.BuildListed(machine, p, store, reservedCard,
 		func(ix proto.Interaction) { s.logf("[%s] codex card %s: %v", machine, ix.ID, errReservedCard) },
 		func(ix proto.Interaction, input bool) proto.Interaction {
 			ix = screencard.CleanTitle(ix)
-			if ix.IsNativeCodexQuestion() {
-				ix.CanCancel = canStoreSkip && p.NativeEvidence && !ix.CreatedAt.IsZero() &&
-					slices.Contains(p.SkippableQuestions, proto.CodexQuestionID(ix.ID))
-			}
 			if input {
 				ix = commandInputCard(lang, ix)
 			}
@@ -72,16 +52,15 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		return "", false
 	}, loadRec)
 	existing := make([]codexq.ExistingCard, 0, len(m))
-	var changed []*pending
 	for id, pd := range m {
-		if next, ok := listed[id]; ok && pd.codex && pd.ix.IsNativeCodexQuestion() &&
-			sameDurableApprovalOccurrence(pd.ix, next) && pd.nativeCanSkip != next.CanCancel {
-			pd.nativeCanSkip = next.CanCancel
-			changed = append(changed, pd)
-		}
-		existing = append(existing, codexq.NewExistingCard(id, pd.ix, pd.codex, pd.answerIntent, pd.answerDelivery, pd.nativeSourceUnknown, pd.nativeTerminalOnly))
+		existing = append(existing, codexq.NewExistingCard(id, pd.displayInteraction(), pd.codex, pd.answerIntent, pd.answerDelivery, pd.nativeSourceUnknown, pd.nativeTerminalOnly))
 	}
 	diff := codexq.ReconcileExisting(machine, p.NativeEvidence, p.Facts, existing, listed, sameDurableApprovalOccurrence)
+	var changed []*pending
+	diff.EachSkipChange(func(id string, canSkip bool) {
+		m[id].nativeCanSkip = canSkip
+		changed = append(changed, m[id])
+	})
 	var completed []nativeQuestionOutcome
 	diff.EachCompleted(func(id string, out codexq.Outcome) {
 		completed = append(completed, nativeQuestionOutcome{p: m[id], Outcome: out})
@@ -105,19 +84,12 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		if codexq.ShouldSkipListed(ix, m[ix.ID] != nil, s.fleet.codexAnswered[ix.ID], func() bool { return hasOwnedNativeCall(m, ix) }) {
 			continue
 		}
-		intent, skip := codexq.RestoreIntent(recs[ix.ID], ix, sameDurableApprovalOccurrence)
+		intent, skip, err := codexq.RestoreListedIntent(s.runCtx(), store, recs[ix.ID], ix, sameDurableApprovalOccurrence, historyTimeout)
+		if err != nil {
+			s.logf("check skipped Codex call: %v", err)
+		}
 		if skip {
 			continue
-		}
-		if ix.IsNativeCodexQuestion() {
-			skipped, err := checkSkippedCodexQuestion(s.runCtx(), store, ix)
-			if err != nil {
-				s.logf("check skipped Codex call: %v", err)
-				continue
-			}
-			if skipped {
-				continue
-			}
 		}
 		pd := s.newCodexPending(machine, ix, intent)
 		for id, old := range m {
@@ -129,13 +101,8 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		m[ix.ID] = pd
 		added = append(added, pd.displayInteraction())
 	}
-	if s.fleet.codexAnnounced == nil {
-		s.fleet.codexAnnounced = map[string]time.Time{}
-	}
-	if s.fleet.codexEnded == nil {
-		s.fleet.codexEnded = map[string]time.Time{}
-	}
-	quiet := codexq.TrackAnnounced(time.Now(), codexAnnouncedFor, codexAskedAgain, s.fleet.codexAnnounced, s.fleet.codexEnded, s.fleet.codexAnswered, diff, added, recs, sameDurableApprovalOccurrence)
+	quiet, announced, ended := codexq.TrackAnnounced(time.Now(), codexAnnouncedFor, codexAskedAgain, s.fleet.codexAnnounced, s.fleet.codexEnded, s.fleet.codexAnswered, diff, added, recs, sameDurableApprovalOccurrence)
+	s.fleet.codexAnnounced, s.fleet.codexEnded = announced, ended
 	s.fleet.mu.Unlock()
 	for _, out := range completed {
 		s.settleNativeQuestion(out)

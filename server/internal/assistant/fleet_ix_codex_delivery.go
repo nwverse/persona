@@ -37,11 +37,8 @@ func (p *pending) interruptAuthorized() bool {
 }
 
 func (p *pending) displayInteraction() proto.Interaction {
-	ix := p.ix
-	if p.codex && ix.IsNativeCodexQuestion() {
-		ix.CanCancel = p.nativeCanSkip
-	}
-	return codexq.DisplayInteraction(ix, p.answerDelivery, p.nativeTerminalOnly, p.nativeSourceUnknown, p.answerWaitReason, p.answerInterruptRequested)
+	canSkip := p.codex && p.nativeCanSkip || !p.codex && p.ix.CanCancel
+	return codexq.DisplayInteraction(p.ix, p.answerDelivery, p.nativeTerminalOnly, p.nativeSourceUnknown, p.answerWaitReason, p.answerInterruptRequested, canSkip)
 }
 
 // codexCard is the manager's side of answering one Codex card (codexq.DeliveryHooks, codexq.LocalHooks): the card's
@@ -131,21 +128,8 @@ func (s *Service) skipNativeCodexQuestionLocked(ctx context.Context, p *pending,
 	if st == nil {
 		return nil, errNoTable
 	}
-	ctx, done := context.WithTimeout(db.WithEndedBy(context.WithoutCancel(ctx), by), historyTimeout)
-	defer done()
-	matched, _, err := st.FinishInteractionOccurrence(ctx, p.ix, "cancelled", &r)
-	if err != nil {
+	if err := codexq.PersistSkip(ctx, st, p.ix, r, by, historyTimeout); err != nil {
 		return nil, err
-	}
-	if !matched {
-		return nil, errInteractionIDReused
-	}
-	_, kept, err := st.InteractionOutcome(ctx, p.ix.ID)
-	if err != nil {
-		return nil, err
-	}
-	if kept == nil || !kept.IsQuestionCancel() {
-		return nil, errInteractionIDReused
 	}
 	now := time.Now()
 	var olderCards []*pending

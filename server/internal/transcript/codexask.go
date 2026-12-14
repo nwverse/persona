@@ -32,6 +32,12 @@ type CodexAsk struct {
 	RecordedAppTime bool // the desktop item supplied its own time, rather than inheriting a display time
 }
 
+// HasStableOccurrence reports whether the ask can be identified across node restarts.
+// A desktop projection may inherit a display time from a preceding item.
+func (a CodexAsk) HasStableOccurrence(desktopProjection bool) bool {
+	return !a.At.IsZero() && !a.SyntheticAt && (!desktopProjection || a.RecordedAppTime)
+}
+
 // CodexAskQuestion is one question of a call.
 type CodexAskQuestion struct {
 	Index    int    // its place in the call (a reply names it by that)
