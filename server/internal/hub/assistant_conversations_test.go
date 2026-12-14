@@ -185,6 +185,34 @@ func TestConversationReadTool(t *testing.T) {
 	}
 }
 
+// A long conversation read with a large budget returns that budget, starts with a notice saying what it left out, and
+// offset pages return the omitted part (#31561).
+func TestConversationReadLongConversationPages(t *testing.T) {
+	h, n := conversationsHub(t)
+	for i := range 120 {
+		n.items = append(n.items,
+			proto.Item{Role: "user", Kind: proto.KindText, Text: fmt.Sprintf("问题 %d：比较两个方案", i)},
+			proto.Item{Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("Answer %d: %s", i, strings.Repeat("方案对比：成本、速度、稳定性。", 20))})
+	}
+	out, isErr := tool(t, h, n, "main-0001", "conversation_read", `{"id":"trip-0002","turns":10,"max_bytes":35000}`)
+	if isErr || len(out) > 35000 || len(out) < 34800 {
+		t.Fatalf("a 35000-byte read returned %d bytes (error %v)", len(out), isErr)
+	}
+	notice, rest, _ := strings.Cut(out, "\n")
+	if !strings.HasPrefix(notice, "[TRUNCATED: showing bytes ") || !strings.Contains(notice, "(max_bytes=35000)") ||
+		!strings.Contains(notice, "offset=0") || !strings.HasPrefix(rest, "「1030 | 探索 | 周末出游」 trip-0002") {
+		t.Fatalf("the notice does not come first:\n%s", out[:400])
+	}
+	if strings.Contains(out, "问题 0：") || !strings.Contains(out, "Answer 119: ") {
+		t.Fatal("a tail read keeps the newest turns")
+	}
+	page, isErr := tool(t, h, n, "main-0001", "conversation_read", `{"id":"trip-0002","turns":10,"max_bytes":35000,"offset":0}`)
+	if isErr || len(page) > 35000 || !strings.HasPrefix(page, "[PAGE: showing bytes 0-") || !strings.Contains(page, "Next page: offset=") ||
+		!strings.Contains(page, "User: 问题 0：比较两个方案") {
+		t.Fatalf("offset 0 starts at the beginning (error %v):\n%s", isErr, page[:400])
+	}
+}
+
 // "MMDD | type | topic" with the day it started; the user's title stays unless they asked; a Codex conversation's title
 // is only the hub's; the automatic title doesn't replace the assistant's.
 func TestConversationRenameTool(t *testing.T) {
