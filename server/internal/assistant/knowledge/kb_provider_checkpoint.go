@@ -46,16 +46,12 @@ func lookupHistoryCheckpoint(e *kb.Engine, cfg *assistantwire.KBHistory, binding
 		return wire.KBImportCheckpointResult{}, false
 	}
 	sel, ret := e.HistorySelection()
-	facts, need, ok := p.ApprovedChat(sel, ret, chatID)
+	archived, exists := e.Store.Chat(chatID)
+	facts, need, ok := p.ApprovedChat(sel, ret, chatID, archived)
 	if !ok || facts.ID != string(binding.SourceID) || facts.Source != binding.FiledAs {
 		return wire.KBImportCheckpointResult{}, false
 	}
 	cID, filed := facts.ID, facts.Source
-	archived, exists := e.Store.Chat(chatID)
-	if exists && (archived.ID != chatID || archived.Source != filed || archived.SourceID != cID ||
-		archived.Connector != connector && !(archived.Connector == "" && filed == connector)) {
-		return wire.KBImportCheckpointResult{}, false
-	}
 	if day != "" {
 		// Sent markers cover only the owner's messages. Other message rules (such as mentions) may retain this chat
 		// for a longer time. Judge the owner's marker with the same per-source history view as the read plan.
