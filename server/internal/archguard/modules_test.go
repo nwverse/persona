@@ -145,6 +145,36 @@ func TestStandardExtensionImports(t *testing.T) {
 	}
 }
 
+// TestStandardExtensionsArePortable checks transitive dependencies, including
+// tests, from each independently buildable module's own dependency graph.
+// TestStandardExtensionImports also covers files excluded on this platform.
+func TestStandardExtensionsArePortable(t *testing.T) {
+	mods, err := filepath.Glob("../../extensions/*/go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mods) == 0 {
+		t.Fatal("no standalone extension modules found")
+	}
+	for _, mod := range mods {
+		dir := filepath.Dir(mod)
+		t.Run(filepath.Base(dir), func(t *testing.T) {
+			cmd := exec.Command("go", "list", "-deps", "-test", "./...")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("offline dependency check: %v\n%s", err, out)
+			}
+			for _, dep := range strings.Fields(string(out)) {
+				if under(dep, modulePath+"internal") {
+					t.Errorf("standalone extension depends on %s", dep)
+				}
+			}
+		})
+	}
+}
+
 // coreModuleImports are the core's imports of a module, as "<package> <module package>" (a test file's as
 // "<package> (test) <module package>"), and the roots that import internal/modules/all. A root's code may import
 // internal/modules/all; so may any core package's tests, to run as the manager does, and a module's stand-in

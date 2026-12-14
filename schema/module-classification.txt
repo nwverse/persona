@@ -57,6 +57,7 @@ module web-publishing
 go server/extensions/briefing briefing
 go server/extensions/cache-monitor cache-monitor
 go server/extensions/imessage/... imessage
+go server/extensions/knowledge-history knowledge-history
 go server/extensions/office/... office
 go server/extensions/second-opinion second-opinion
 go server/extensions/volc/... volc
