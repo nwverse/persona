@@ -68,27 +68,3 @@ func Interval(verdict string, userCheck bool, at, parkEndedAt time.Time, nextAt 
 	}
 	return at, updatedAt
 }
-
-// ActiveSince subtracts the intervals the root's interval function returns for each of count reviews from the
-// inactive span since..now, with the same overlap clamping taskapp.ActiveTimeOutsideParks uses. The root keeps the
-// ledger and projects each review through Interval, so this component declares no record type.
-func ActiveSince(since, now time.Time, count int, interval func(i int) (time.Time, time.Time)) time.Duration {
-	active, cursor := now.Sub(since), since
-	for i := 0; i < count; i++ {
-		start, end := interval(i)
-		if start.IsZero() {
-			continue
-		}
-		if end.After(now) {
-			end = now
-		}
-		if cursor.After(start) {
-			start = cursor
-		}
-		if end.After(start) {
-			active -= end.Sub(start)
-			cursor = end
-		}
-	}
-	return active
-}

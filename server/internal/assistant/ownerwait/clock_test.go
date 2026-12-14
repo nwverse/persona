@@ -69,37 +69,3 @@ func TestIntervalDiscountsOwnerWaitStates(t *testing.T) {
 		}
 	})
 }
-
-func TestActiveSinceSubtractsDiscounts(t *testing.T) {
-	now := time.Date(2026, 12, 14, 3, 45, 0, 0, time.UTC)
-	moved := now.Add(-591 * time.Minute)
-
-	t.Run("no owner wait keeps the whole span", func(t *testing.T) {
-		got := ActiveSince(moved, now, 1, func(int) (time.Time, time.Time) { return time.Time{}, time.Time{} })
-		if got != 591*time.Minute {
-			t.Fatalf("active=%v want 591m", got)
-		}
-	})
-
-	t.Run("current user_check discounts all", func(t *testing.T) {
-		got := ActiveSince(moved, now, 1, func(i int) (time.Time, time.Time) {
-			return Interval(VerdictAccepted, true, moved, time.Time{}, time.Time{}, false, StateUserCheck, now, now)
-		})
-		if got != 0 {
-			t.Fatalf("active=%v want 0", got)
-		}
-	})
-
-	t.Run("closed user_check leaves the active rework tail", func(t *testing.T) {
-		reopenedAt := moved.Add(300 * time.Minute)
-		got := ActiveSince(moved, now, 2, func(i int) (time.Time, time.Time) {
-			if i == 0 {
-				return Interval(VerdictAccepted, true, moved, time.Time{}, reopenedAt, true, "", now, now)
-			}
-			return time.Time{}, time.Time{}
-		})
-		if want := 591*time.Minute - 300*time.Minute; got != want {
-			t.Fatalf("active=%v want %v", got, want)
-		}
-	})
-}

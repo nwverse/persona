@@ -426,9 +426,10 @@ func (t *Todo) resetReopenedUserCheck(resetAt time.Time) {
 	}
 }
 
-// activeTimeSince discounts owner-wait intervals; the rule is ownerwait.Interval over the root ledger.
+// activeTimeSince discounts owner-wait intervals; the interval classification is ownerwait.Interval, and the
+// overlap arithmetic stays in taskapp.ActiveTimeOutsideParks.
 func (v *Supervision) activeTimeSince(since, now time.Time) time.Duration {
-	return ownerwait.ActiveSince(since, now, len(v.Reviews), func(i int) (time.Time, time.Time) {
+	return taskapp.ActiveTimeOutsideParks(since, now, len(v.Reviews), func(i int) (time.Time, time.Time) {
 		r := v.Reviews[i]
 		next, hasNext := time.Time{}, i+1 < len(v.Reviews)
 		if hasNext {
