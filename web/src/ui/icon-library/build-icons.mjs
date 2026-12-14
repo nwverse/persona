@@ -162,6 +162,9 @@ const HEADER = [
 /** nodes.ts and nodes-rest.ts. */
 export function renderNodes(meta, nodes, first) {
   const canonical = new Set(meta.map((m) => m.name));
+  const later = meta.filter((m) => !first.has(m.name));
+  const aliases = meta.flatMap((m) => m.aliases.filter((a) => !canonical.has(a)).map((a) => [a, m.name]));
+  for (const [a] of aliases) if (!/^[A-Za-z][\w-]*$/.test(a)) throw new Error(`build-icons: alias ${a} cannot be written in the compact table`);
   const ts = [
     ...HEADER,
     "// This file holds the icons the first screen draws (first-screen-icons.json); nodes-rest.ts holds the others.",
@@ -172,18 +175,21 @@ export function renderNodes(meta, nodes, first) {
     ...meta.filter((m) => first.has(m.name)).map((m) => `  ${key(m.name)}: ${nodeText(nodes[m.name])},`),
     "} as const satisfies Record<string, IconNode>;",
     "",
+    "// The two name tables below are written as one string each and split when the module loads: the same tables in",
+    "// fewer first-screen bytes (quotes and commas cost about 2 bytes a name).",
+    "",
     "/** The icons nodes-rest.ts draws, loaded after the first screen. */",
-    `export const LATER_ICONS = [${meta.filter((m) => !first.has(m.name)).map((m) => q(m.name)).join(", ")}] as const;`,
+    `export type LaterIconName = ${later.map((m) => q(m.name)).join(" | ")};`,
+    `export const LATER_ICONS = ${q(later.map((m) => m.name).join(" "))}.split(" ") as LaterIconName[];`,
     "",
     "/** The canonical name of the icon. */",
-    "export type CanonicalIconName = keyof typeof ICON_NODES | (typeof LATER_ICONS)[number];",
+    "export type CanonicalIconName = keyof typeof ICON_NODES | LaterIconName;",
     "",
     "/** The web's earlier names (ui/icons.tsx, admin/icons.tsx), each for its canonical icon. An earlier name that is also",
     " *  another icon's canonical name (pencil, hand, phone, terminal, shield) is not here: the canonical name wins, and",
     " *  ui/icons.tsx and admin/icons.tsx keep their own earlier meaning for it. */",
-    "export const ICON_ALIASES = {",
-    ...meta.flatMap((m) => m.aliases.filter((a) => !canonical.has(a)).map((a) => `  ${key(a)}: ${q(m.name)},`)),
-    "} as const satisfies Record<string, CanonicalIconName>;",
+    `export type IconAliasName = ${aliases.map(([a]) => q(a)).join(" | ")};`,
+    `export const ICON_ALIASES = Object.fromEntries(${q(aliases.map(([a, n]) => `${a}:${n}`).join(" "))}.split(" ").map((p) => p.split(":"))) as Record<IconAliasName, CanonicalIconName>;`,
     "",
     "/** The icons that may be filled: on request (`state`) or always (`always`). */",
     'export const ICON_FILLED: Partial<Record<CanonicalIconName, "state" | "always">> = {',

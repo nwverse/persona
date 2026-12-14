@@ -271,9 +271,9 @@ that happens to spell an address.
 
 A static scan of the first screen's modules finds about twice the icon names the first screen draws: extension
 vocabularies and route names spell icon names too. Measured by tracing the icons drawn on the mock hub's first screens,
-65 of 200 icons are enough; `web/src/ui/icon-library/first-screen-icons.json` lists them, and its test keeps the other
-names the code writes in a "later" list that only shrinks. An icon not on the list is an empty frame until
-`nodes-rest.ts` loads, right after the first screen.
+58 of 200 icons are enough (an icon only a lazily loaded page draws loads beside that page); `web/src/ui/icon-library/
+first-screen-icons.json` lists them, and its test keeps the other names the code writes in a "later" list that only
+shrinks. An icon not on the list is an empty frame until `nodes-rest.ts` loads, right after the first screen.
 
 ## Idle app ownership still needs takeover confirmation (#17419)
 
