@@ -48,20 +48,25 @@ func BridgeRecommendation(err error) *string {
 	if !errors.As(err, &bridge) {
 		return nil
 	}
-	return new(PublicBridgeVersion(bridge.version))
+	return PublicBridgeVersion(bridge.version)
 }
 
-// PublicBridgeVersion allows only a short stable release number in status and replay.
-func PublicBridgeVersion(version string) string {
-	if len(version) <= 32 && stableBridge.MatchString(version) {
-		return version
+func validBridgeVersion(version string) bool {
+	return len(version) <= 32 && stableBridge.MatchString(version)
+}
+
+// PublicBridgeVersion keeps a bridge recommendation present even when its
+// version must be omitted from the message.
+func PublicBridgeVersion(version string) *string {
+	if !validBridgeVersion(version) {
+		version = ""
 	}
-	return ""
+	return &version
 }
 
 // BridgeMessage keeps candidate diagnostics out of localized status and history.
 func BridgeMessage(version string) error {
-	if PublicBridgeVersion(version) == "" {
+	if !validBridgeVersion(version) {
 		return i18n.Err("hub-selfupdate.upgrade_bridge")
 	}
 	return i18n.Err("hub-selfupdate.upgrade_bridge_version", i18n.Args{"version": version})

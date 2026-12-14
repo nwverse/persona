@@ -195,7 +195,7 @@ func publicUpdateView(v updateView, lang i18n.Lang) updateView {
 		case out.Upgrade.Attempt == nil && out.Upgrade.Risk == proto.HubUpgradeRiskHardBlock:
 			out.Error = su(lang, "upgrade_checks_blocked")
 			if v.BridgeVersion != nil {
-				out.BridgeVersion = new(installupgrade.PublicBridgeVersion(*v.BridgeVersion))
+				out.BridgeVersion = installupgrade.PublicBridgeVersion(*v.BridgeVersion)
 				out.Error = i18n.Localize(installupgrade.BridgeMessage(*out.BridgeVersion), lang)
 			}
 			out.Why = out.Error
