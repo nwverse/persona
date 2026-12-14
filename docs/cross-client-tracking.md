@@ -19,7 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [scheduled-run-outcomes](#scheduled-run-outcomes) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [scheduled-run-outcomes](#scheduled-run-outcomes) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `experiment` | `gap` |
 | [scheduled-task-tags](#scheduled-task-tags) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `experiment` |
 | [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -38,7 +38,7 @@
 | [integrations-v2](#integrations-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [counts-view](#counts-view) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [question-reads-sync](#question-reads-sync) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
-| [archived-agent-deeplink-search](#archived-agent-deeplink-search) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
+| [archived-agent-deeplink-search](#archived-agent-deeplink-search) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [remote-file-conflict-edit-zip](#remote-file-conflict-edit-zip) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [agent-engine-switch](#agent-engine-switch) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [scheduled-cron-editor](#scheduled-cron-editor) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
@@ -91,12 +91,12 @@
    - **Server** (`experiment`): Emits phases, retains the watch across restarts and correlates a late end by the scheduled input.
    - **Web** (`experiment`): History, task editor and overview presentation are tracked separately in issue 30117.
    - **iOS** (`gap`): The profile, settings, history and Inbox need native phase handling and simulator verification.
-   - **Android** (`gap`): Check native history and unknown phase handling before rollout.
+   - **Android** (`experiment`): Decodes `run_states` with legacy `runs` fallback, closed-set `ScheduledRunPhase` with explicit unknown-phase handling, and `last_phase` / `last_phase_at`. Proactive overview, run history and task editor separate confirmed completion from receipt, running, unconfirmed and legacy states, and keep execution or labeled source chats openable in en, zh and ja; verified with MockWebServer, Compose/Robolectric tests and 360dp light/dark captures (pending live hub rollout).
    - **Harmony** (`gap`): Verify support for the additive history and summary fields.
 5. **Exit bar**: Verify receipt, delayed completion, failure, uncertainty and chat navigation with mixed client versions.
 6. **Evidence**:
-   - Issues: [#30116](https://github.com/nwverse/persona/issues/30116), [#30117](https://github.com/nwverse/persona/issues/30117)
-   - Paths: `server/internal/assistant/schedule/schedule_lifecycle.go`, `server/internal/assistant/schedule/schedule_lifecycle_test.go`, `server/internal/assistantwire/schedule_phase.go`, `docs/protocol/protocol.md`
+   - Issues: [#30116](https://github.com/nwverse/persona/issues/30116), [#30117](https://github.com/nwverse/persona/issues/30117), [#31559](https://github.com/nwverse/persona/issues/31559)
+   - Paths: `server/internal/assistant/schedule/schedule_lifecycle.go`, `server/internal/assistant/schedule/schedule_lifecycle_test.go`, `server/internal/assistantwire/schedule_phase.go`, `docs/protocol/protocol.md`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/AssistantManagement.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HttpAssistantManagement.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveModel.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveText.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveComponents.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/TaskEditor.kt`
 
 ### scheduled-task-tags
 
@@ -478,12 +478,12 @@
    - **Server** (`shipped`): Supports `agent_session_archives`, archive origin metadata, and `include_archived=1` on exact session lookup and ranked search.
    - **Web** (`shipped`): Resolves cold-start archived deep links via `include_archived=1` (`runtime-session.ts`), renders archive views (`AgentArchives.tsx`), and includes archived rows in unified search (`runtime-search.ts`).
    - **iOS** (`shipped`): Resolves cold-start archive links, including short IDs, with archive-aware exact lookup and an older-hub `/info` fallback. Unified Agents search includes archived matches, and the archive list, transcript, and Session Overview show localized archive provenance.
-   - **Android** (`gap`): Provides `AgentArchivesScreen` browsing, but lacks `include_archived=1` cold-start deep-link resolution and unified archived search parity.
+   - **Android** (`shipped`): Resolves cold-start archived Agent deep links (including short IDs) via `include_archived=1` with an older-hub `/info` fallback, queries unified Agents search with `include_archived=1` across single- and multi-hub setups, and displays localized archive origin metadata with transcript Restore in `AgentArchivesScreen`, `ChatScreen`, and `SessionOverviewSheet`.
    - **Harmony** (`shipped`): `AssistantSearch.ts`, `ClientModel.ets`, `AgentWorkspace.ets`, and `Conversation.ets` resolve cold-start archived deep links via `include_archived=1` (with `/info` fallback), render archive origin metadata, and include archived matches in unified search.
 5. **Exit bar**: Cold-start deep links to archived Agents open directly with origin metadata, and unified search returns archived matches via `include_archived=1` on iOS, Android, and Harmony.
 6. **Evidence**:
-   - Issues: [#19902](https://github.com/nwverse/persona/issues/19902)
-   - Paths: `server/internal/hub/sessions_archived.go`, `server/internal/sessionlist/index.go`, `server/internal/sessionlist/params.go`, `web/src/lib/runtime-session.ts`, `web/src/lib/runtime-search.ts`, `web/src/views/agents/AgentArchives.tsx`, `apple/Persona/App/HubPageRouting.swift`, `apple/Persona/Views/Assistant/AssistantFullSearch.swift`, `apple/Persona/Views/Chats/ArchivedAgentsView.swift`, `android/feature/agents/src/main/kotlin/persona/feature/agents/AgentArchivesScreen.kt`, `harmony/entry/src/main/ets/core/AssistantSearch.ts`, `harmony/entry/src/main/ets/models/AgentWorkspace.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
+   - Issues: [#19902](https://github.com/nwverse/persona/issues/19902), [#31537](https://github.com/nwverse/persona/issues/31537)
+   - Paths: `server/internal/hub/sessions_archived.go`, `server/internal/sessionlist/index.go`, `server/internal/sessionlist/params.go`, `web/src/lib/runtime-session.ts`, `web/src/lib/runtime-search.ts`, `web/src/views/agents/AgentArchives.tsx`, `apple/Persona/App/HubPageRouting.swift`, `apple/Persona/Views/Assistant/AssistantFullSearch.swift`, `apple/Persona/Views/Chats/ArchivedAgentsView.swift`, `android/core/contracts/src/main/kotlin/persona/core/contracts/ArchiveSource.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HttpChatActions.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HubChatTransport.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ChildSessionCards.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/SessionOverviewSheet.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantFullSearch.kt`, `android/feature/agents/src/main/kotlin/persona/feature/agents/AgentArchivesScreen.kt`, `harmony/entry/src/main/ets/core/AssistantSearch.ts`, `harmony/entry/src/main/ets/models/AgentWorkspace.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
 
 ### remote-file-conflict-edit-zip
 

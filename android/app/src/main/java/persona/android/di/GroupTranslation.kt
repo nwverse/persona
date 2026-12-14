@@ -243,6 +243,8 @@ internal fun ChatActions.inGroup(names: GroupNames): ChatActions {
             source.deleteUndelivered(names.rawSession(session), messageId)
         override suspend fun info(session: Session) = source.info(names.rawSession(session))
         override suspend fun completeRow(session: Session) = source.completeRow(names.rawSession(session))?.let(names::session)
+        override suspend fun completeRow(session: Session, includeArchived: Boolean) =
+            source.completeRow(names.rawSession(session), includeArchived)?.let(names::session)
         override suspend fun childRows(session: Session) = source.childRows(names.rawSession(session)).map(names::session)
         override suspend fun childPage(session: Session, since: String?): SessionListPage {
             val page = source.childPage(names.rawSession(session), since)
@@ -353,6 +355,13 @@ internal fun MachineManagement.inGroup(names: GroupNames): MachineManagement {
         override suspend fun browser(machineId: String) = source.browser(names.rawMachine(machineId))
         override suspend fun setBrowser(machineId: String, enabled: Boolean) = source.setBrowser(names.rawMachine(machineId), enabled)
         override suspend fun browserJob(machineId: String, action: String) = source.browserJob(names.rawMachine(machineId), action)
+        override suspend fun computer(machineId: String) = source.computer(names.rawMachine(machineId))
+        override suspend fun setComputer(machineId: String, enabled: Boolean) = source.setComputer(names.rawMachine(machineId), enabled)
+        override suspend fun computerJob(machineId: String, action: String) = source.computerJob(names.rawMachine(machineId), action)
+        override suspend fun computerApps(machineId: String, expectedManager: String?) =
+            source.computerApps(names.rawMachine(machineId), expectedManager)
+        override suspend fun revokeComputerApp(machineId: String, bundleId: String, expectedManager: String?) =
+            source.revokeComputerApp(names.rawMachine(machineId), bundleId, expectedManager)
         override suspend fun usageWindows() = source.usageWindows()
         override suspend fun moveToManager(machineId: String, manager: String) =
             source.moveToManager(names.rawMachine(machineId), manager).let { it.copy(machineId = names.machineId(it.machineId)) }
@@ -461,7 +470,13 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun revokeTaskStartGrant(id: String, kind: String?) = source.revokeTaskStartGrant(id, kind).local()
         override suspend fun skipNextTask(id: String, at: String) = source.skipNextTask(id, at).local()
         override suspend fun clearSkipNextTask(id: String, at: String, token: String) = source.clearSkipNextTask(id, at, token).local()
-        override suspend fun runs() = source.runs().map { it.copy(machineId = it.machineId?.let(names::machineId)) }
+        override suspend fun runs() = source.runs().map {
+            it.copy(
+                machineId = it.machineId?.takeIf { id -> id.isNotBlank() }?.let(names::machineId),
+                originMachineId = it.originMachineId?.takeIf { id -> id.isNotBlank() }?.let(names::machineId),
+                execution = it.execution?.local(),
+            )
+        }
         override suspend fun notes() = source.notes().let { it.copy(machineId = names.machineId(it.machineId)) }
         override suspend fun setNotes(text: String) = source.setNotes(text)
         override suspend fun memory() = source.memory()
@@ -781,6 +796,17 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
         override suspend fun fileOperation(machineId: String, operationId: String) =
             source.fileOperation(names.rawMachine(machineId), operationId)
         override fun createsFolders(machineId: String) = source.createsFolders(names.rawMachine(machineId))
+        override fun uploadsFiles(machineId: String) = source.uploadsFiles(names.rawMachine(machineId))
+        override suspend fun upload(
+            machineId: String,
+            cwd: String,
+            directory: String,
+            name: String,
+            contentLength: Long,
+            openInput: () -> java.io.InputStream,
+            conflict: SessionMoveConflictPolicy?,
+            onProgress: (uploaded: Long, total: Long) -> Unit,
+        ) = source.upload(names.rawMachine(machineId), cwd, directory, name, contentLength, openInput, conflict, onProgress)
         override suspend fun makeFolder(machineId: String, cwd: String, directory: String, name: String) =
             source.makeFolder(names.rawMachine(machineId), cwd, directory, name)
         override fun writesTextFiles(machineId: String) = source.writesTextFiles(names.rawMachine(machineId))
