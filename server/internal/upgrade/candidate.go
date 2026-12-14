@@ -16,15 +16,28 @@ import (
 )
 
 type candidateRequest struct {
-	Format   int             `json:"format"`
-	Policy   hubPolicyWire   `json:"policy"`
-	Snapshot hubSnapshotWire `json:"snapshot"`
+	Format       int             `json:"format"`
+	Policy       hubPolicyWire   `json:"policy"`
+	Snapshot     hubSnapshotWire `json:"snapshot"`
+	RequireChain bool            `json:"require_chain,omitempty"`
 }
 
 type candidateResponse struct {
 	Format                int                     `json:"format"`
 	Checks                []proto.HubUpgradeCheck `json:"checks"`
 	CheckedDatabaseWrites bool                    `json:"checked_database_writes,omitempty"`
+	CheckedChain          bool                    `json:"checked_chain,omitempty"`
+}
+
+// A release declares the last predecessor. The ledger reports the live
+// generation, while database_generations describes the projected startup.
+func (r candidateRequest) needsChain() bool {
+	l := r.Snapshot.DatabaseLedgers
+	return l != nil && (l.Hub.needsChain(r.Policy.HubFrom) || l.Manager.needsChain(r.Policy.ManagerFrom))
+}
+
+func (l *candidateLedger) needsChain(from int64) bool {
+	return l != nil && !l.Fresh && from > l.Generation
 }
 
 // PreflightDatabaseLedgerArg opts in to the ledger snapshot. Older candidate CLIs reject the flag with exit 2.
@@ -35,14 +48,15 @@ const PreflightDatabaseLedgerArg = "--database-ledger"
 func RunHubPreflight(ctx context.Context, binary string, policy HubPolicy, snapshot HubSnapshot) ([]proto.HubUpgradeCheck, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	request := candidateRequest{preflightFormat, policy.rules, snapshot.data}
+	request := candidateRequest{Format: preflightFormat, Policy: policy.rules, Snapshot: snapshot.data}
+	request.RequireChain = request.needsChain()
 	var args []string
 	if snapshot.data.DatabaseLedgers != nil {
 		args = []string{PreflightDatabaseLedgerArg}
 	}
 	out, err := runCandidatePreflight(ctx, binary, request, args...)
 	var exit *exec.ExitError
-	if len(args) != 0 && errors.As(err, &exit) && exit.ExitCode() == 2 {
+	if errors.As(err, &exit) && !request.RequireChain {
 		// The legacy command accepts only generations and rejects unknown JSON fields.
 		request.Snapshot.DatabaseLedgers = nil
 		out, err = runCandidatePreflight(ctx, binary, request)
@@ -59,6 +73,9 @@ func RunHubPreflight(ctx context.Context, binary string, policy HubPolicy, snaps
 	}
 	if snapshot.data.DatabaseGenerations != nil && !response.CheckedDatabaseWrites {
 		return nil, errors.New("candidate Hub preflight did not check database writes")
+	}
+	if response.CheckedChain != request.RequireChain {
+		return nil, errors.New("candidate Hub preflight did not confirm the requested migration chain")
 	}
 	for _, check := range response.Checks {
 		if !check.Category.Valid() || !check.Severity.Valid() || !check.Code.Valid() || !check.NextStep.Valid() {
@@ -86,7 +103,7 @@ func runCandidatePreflight(ctx context.Context, binary string, request candidate
 	cmd.Stdout, cmd.WaitDelay = &out, 200*time.Millisecond
 	if err := cmd.Run(); err != nil {
 		if exit, ok := err.(*exec.ExitError); ok && len(args) != 0 && exit.ExitCode() == 2 {
-			return nil, exit // the old CLI rejected the argument; this is the only reason to retry
+			return nil, exit // Only a generation-only retry can handle this legacy CLI.
 		}
 		return nil, errors.New("candidate Hub preflight did not complete")
 	}
@@ -147,25 +164,44 @@ func serveHubPreflight(in io.Reader, out io.Writer, binaryBuild int64, source []
 	if len(request.Snapshot.References) != len(policy.rules.Retired) || len(request.Snapshot.Config) != len(policy.rules.Config) {
 		return errors.New("candidate Hub preflight snapshot does not match its declaration")
 	}
+	if request.RequireChain != request.needsChain() {
+		return errors.New("candidate Hub preflight chain requirement does not match the ledger")
+	}
 	checks := policy.Evaluate(HubSnapshot{request.Snapshot})
 	generations := request.Snapshot.DatabaseGenerations
 	ledgers := request.Snapshot.DatabaseLedgers
-	checks = append(checks, generations.checkWrites(func(track db.MigrationTrack, generation int64) bool {
+	if request.RequireChain && (generations == nil || generations.Hub == 0 || ledgers.Manager != nil && generations.Manager == 0) {
+		return errors.New("missing database generation for candidate Hub preflight")
+	}
+	writes := generations.checkWrites(func(track db.MigrationTrack, generation int64) bool {
 		p := compatibility(track)
 		if ledgers == nil {
 			// A generation-only caller cannot attest to milestones. Keep its original check.
 			return p.SupportsWritesAt(generation)
 		}
-		ledger := ledgers.Hub
-		if track == db.ManagerMigrationTrack() {
-			ledger = ledgers.Manager
-		}
+		ledger := ledgers.forTrack(track)
 		if ledger == nil {
 			return false
 		}
+		from := request.Policy.HubFrom
+		if track == db.ManagerMigrationTrack() {
+			from = request.Policy.ManagerFrom
+		}
+		if !ledger.Fresh && generation != max(ledger.Generation, from+1) {
+			return false
+		}
+		if ledger.needsChain(from) {
+			receipts := make([]db.MigrationReceipt, len(ledger.Receipts))
+			for i, receipt := range ledger.Receipts {
+				receipts[i] = db.MigrationReceipt{Track: track, Generation: receipt.Generation, UnitID: receipt.Unit}
+			}
+			_, err := registry.resolveMigrationRange(p, from, ledger.Generation, ledger.Fresh, receipts, ledger.ClassifyAt)
+			return err == nil && ledger.LatestMigration > 0
+		}
 		result, err := ledger.ClassifyAt(p, generation)
 		return err == nil && result.Writable
-	})...)
+	})
+	checks = append(checks, writes...)
 	for _, spec := range []struct {
 		track    db.MigrationTrack
 		affected proto.HubUpgradeAffected
@@ -192,6 +228,6 @@ func serveHubPreflight(in io.Reader, out io.Writer, binaryBuild int64, source []
 		checks = []proto.HubUpgradeCheck{}
 	}
 	return json.NewEncoder(out).Encode(candidateResponse{
-		Format: preflightFormat, Checks: checks, CheckedDatabaseWrites: generations != nil,
+		Format: preflightFormat, Checks: checks, CheckedDatabaseWrites: generations != nil, CheckedChain: request.RequireChain && len(writes) == 0,
 	})
 }

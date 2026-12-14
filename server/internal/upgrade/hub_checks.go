@@ -31,8 +31,44 @@ type databaseGenerations struct {
 }
 
 type databaseLedgers struct {
-	Hub     *db.MigrationCompatibilitySnapshot `json:"hub,omitempty"`
-	Manager *db.MigrationCompatibilitySnapshot `json:"manager,omitempty"`
+	Hub     *candidateLedger `json:"hub,omitempty"`
+	Manager *candidateLedger `json:"manager,omitempty"`
+}
+
+type candidateLedger struct {
+	db.MigrationCompatibilitySnapshot
+	Receipts []candidateReceipt `json:"receipts,omitempty"`
+}
+
+type candidateReceipt struct {
+	Generation int64  `json:"generation"`
+	Unit       string `json:"unit"`
+}
+
+// RecordStartup adds history only for a real chain. Check the part-aware
+// layout here, where it is visible without giving the candidate database access.
+func (s *HubSnapshot) RecordStartup(track db.MigrationTrack, target int64, ledger db.MigrationLedger) error {
+	facts := ledger.CompatibilitySnapshot(track)
+	s.RequireDatabaseStartup(track, target, facts)
+	if target-facts.Generation <= 1 || facts.Fresh {
+		return nil
+	}
+	entry := db.ControlledMigration{Track: track, FromGeneration: facts.Generation}
+	if !entry.Matches(ledger) {
+		return db.ErrMigrationPrerequisite
+	}
+	l := s.data.DatabaseLedgers.forTrack(track)
+	for _, receipt := range ledger.Receipts(track) {
+		l.Receipts = append(l.Receipts, candidateReceipt{receipt.Generation, receipt.UnitID})
+	}
+	return nil
+}
+
+func (l *databaseLedgers) forTrack(track db.MigrationTrack) *candidateLedger {
+	if track == db.ManagerMigrationTrack() {
+		return l.Manager
+	}
+	return l.Hub
 }
 
 // RequireDatabaseStartup records the expected generation and ledger facts of an active track.
@@ -43,9 +79,9 @@ func (s *HubSnapshot) RequireDatabaseStartup(track db.MigrationTrack, generation
 	}
 	switch track {
 	case db.HubMigrationTrack():
-		s.data.DatabaseGenerations.Hub, s.data.DatabaseLedgers.Hub = generation, &ledger
+		s.data.DatabaseGenerations.Hub, s.data.DatabaseLedgers.Hub = generation, &candidateLedger{MigrationCompatibilitySnapshot: ledger}
 	case db.ManagerMigrationTrack():
-		s.data.DatabaseGenerations.Manager, s.data.DatabaseLedgers.Manager = generation, &ledger
+		s.data.DatabaseGenerations.Manager, s.data.DatabaseLedgers.Manager = generation, &candidateLedger{MigrationCompatibilitySnapshot: ledger}
 	}
 }
 
