@@ -14,10 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// heldBy is the card that holds the conversation's turn, if any. Not one asked without waiting (its turn ended when it
-// went up, and its closing words are the answer: ask_later.go), nor a prepared approval whose original tool call was
-// released (kept waiting a day after its initial wait: a detachable command or message_send card, #29260) or ended. In
-// its initial wait, or with no local coordinator state (a restart before journal restoration), a card holds the run.
+// heldBy is the card that holds the conversation's turn: not one asked without waiting (ask_later.go), nor a released prepared approval (#29260) or an ended one.
 func (s *Service) heldBy(ctx context.Context, machine, session string) *proto.Interaction {
 	var res struct {
 		Interactions []proto.Interaction `json:"interactions"`
@@ -107,9 +104,8 @@ func (s *Service) checkChannelRun(id string) (unrelated bool) {
 		return
 	case channel.Finish:
 		if step.End == channel.EndGone {
-			// The run ends without reading the conversation: its answer, and those of the messages folded into it, never
-			// go out. Said in the log, so a conversation its node does not list (a session scope it runs outside of) can
-			// be told from one that was really closed.
+			// The run ends without reading the conversation: its answer never goes out. Said in the log, so a conversation
+			// its node does not list can be told from one that was really closed.
 			s.logf("channels: %s: %s/%s is not listed while its machine is online, %s after it was asked: ending the run (%d messages) as gone",
 				snap.ID, snap.MachineID, snap.SessionID, look.Now.Sub(snap.WaitFrom()).Round(time.Second), max(len(snap.MsgIDs), 1))
 		}
@@ -146,8 +142,15 @@ func (s *Service) checkChannelRun(id string) (unrelated bool) {
 	if rd.Stopped == "" && !look.Working {
 		rd.Stopped = channel.StopReason(sess.TurnError) // a Codex turn the model service failed writes no line of it
 	}
+	if rd.InFlight && !look.Working && !prog.inFlightNoted { // the row contradicts the transcript: say which, once (#31323)
+		prog.inFlightNoted = true
+		s.logf("channels: %s: session %s status=%s starting=%v compacting=%v offline=%v exists=%v (seen working=%v) while its transcript ends in a tool call; waiting", r.ID, r.SessionID, sess.Status, sess.Starting, sess.Compaction.Running(), look.Offline, look.Exists, snap.Seen)
+	}
 	res := snap.Decide(rd, look)
 	if res == nil {
+		c.mu.Lock()
+		prog.unsettled = time.Time{} // still waiting: a settle mark from before the wait must not end the turn early
+		c.mu.Unlock()
 		return
 	}
 	if res.Note != "" && channel.Placeholder(res.Answer) {
@@ -183,9 +186,7 @@ func (s *Service) checkChannelRun(id string) (unrelated bool) {
 	return s.finishChannelRun(r, res)
 }
 
-// askAgain sends the conversation of a turn that ended without an answer (nothing, or a placeholder like "No
-// response requested.") a message asking for it, once; the run then waits for that turn. False when it was not
-// sent (a coding agent's conversation is not asked: the message would land in its work).
+// askAgain asks a turn that ended without an answer for one, once; false when not sent (a coding agent's conversation).
 func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, last int, history string, renumbered bool) bool {
 	if r.TargetKind == channel.TargetAgent {
 		return false
@@ -402,8 +403,7 @@ func (s *Service) answerAgain(prog *chanLive, now time.Time) bool {
 
 func cloneExt(m map[string]string) map[string]string { return maps.Clone(m) }
 
-// channelAnswered: the conversation's turn is (or just was) answered in a channel, so the sync mirror leaves it
-// alone (the hub's finished push goes by the same, from the snapshot). "Just": within the finished push's delay.
+// channelAnswered: the conversation's turn is (or just was, within the finished push's delay) answered in a channel, so the sync mirror leaves it alone.
 func (s *Service) channelAnswered(ctx context.Context, machine, session string) bool {
 	window := 30*time.Second + time.Duration(s.hello(ctx).DoneDelayMS)*time.Millisecond
 	c := &s.chans
@@ -424,9 +424,8 @@ func (s *Service) transientRetryTurn(ctx context.Context, sess proto.Session) bo
 	return s.triageSwitches(ctx).transientOn() && turnErrorTransient(sess) && !modelretry.LocalNetworkFailure(sess.TurnError)
 }
 
-// channelTurnEnded: a conversation finished a turn (session.turn_ended). Its runs are checked at once rather than on
-// the next tick; a turn nobody asked for in a channel is mirrored to those that sync — not a quiet task's normal finish
-// (quietTaskTurn, #2396), whose news, if any, went out with notify_user.
+// channelTurnEnded: a conversation finished a turn (session.turn_ended). Its runs are checked at once; a turn nobody asked
+// for in a channel is mirrored to those that sync — not a quiet task's finish (quietTaskTurn, #2396).
 func (s *Service) channelTurnEnded(ctx context.Context, machine, session string) {
 	if s.meetingTurnNow(machine, session) {
 		return // a meeting's batch: neither a channel's answer nor mirrored (meeting_turns.go)
@@ -461,8 +460,7 @@ func (s *Service) channelTurnEnded(ctx context.Context, machine, session string)
 	}
 }
 
-// emptyAnswer is what a channel is told of a turn that ended without words: why it stopped, when the conversation
-// says (an API error, an interruption), so the owner need not open the app to find out.
+// emptyAnswer tells a channel of a turn that ended without words, with why it stopped when the conversation says.
 func emptyAnswer(l i18n.Lang, stopped string) string {
 	if stopped = strings.TrimSpace(stopped); stopped != "" {
 		return i18n.T(l, "assistant-channels_runs.no_text_stopped", i18n.Args{"reason": stopped})
