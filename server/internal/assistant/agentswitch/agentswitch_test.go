@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // fakeHost is a Host on platformtest's FakeBase (the store, the log, the owner's hello, the computers and their
@@ -263,23 +264,27 @@ func TestAgentSwitchContinuesAnAgentItsLimitStopped(t *testing.T) {
 	h.SetHello(assistantwire.Hello{Locale: "ja"})
 	h.SetSessions("mac", limited("s1"))
 	h.supervised = true
-	got, err := New(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work"}))
+	in := args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work"})
+	got, err := New(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", in)
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := prompts.RenderSideConversation(prompts.RenderAgentLimitContinue(answerlang.Of("ja")))
+	plain := prompts.RenderAgentLimitContinue(answerlang.Of("ja"))
+	text := prompts.RenderSideConversation(plain)
+	equal(t, "answer", got, "Moved s1 on Mac from launcher sub to work: the same conversation goes on in the same terminal, and it was sent: "+
+		textfmt.Clip(textfmt.OneLine(text), 200))
 	equal(t, "node calls", h.nodeCalls(), []nodeCall{
 		{"mac", assistantwire.DeviceSessionModes, map[string]any{"session_id": "s1", "launcher": "work", "from": "sub"}},
 		{"mac", assistantwire.DeviceSessionSend, map[string]any{"session_id": "s1", "text": text, "apply_switch": true, "switch_now": true,
 			"message_source": &proto.MessageSource{Kind: proto.SourceAutoContinue}}},
 	})
 	// The phone is shown the continuation as written, before the side conversation's wrapping; the tool sent no text.
-	plain := prompts.RenderAgentLimitContinue(answerlang.Of("ja"))
-	equal(t, "confirmation summary", h.confirms[0].summary, "s1 · Mac → work\n\n"+plain)
-	equal(t, "confirmation text", h.confirms[0].text, "")
-	if !strings.HasPrefix(got, "Moved s1 on Mac from launcher sub to work:") {
-		t.Fatalf("answer: %q", got)
-	}
+	equal(t, "confirmation", h.confirms, []confirmAsk{{"server", "conv1", "agent_switch", "", "s1 · Mac → work\n\n" + plain, string(in)}})
+	equal(t, "supervision read", h.supervisions, []supervisionAsk{{"conv1", "mac", "s1"}})
+	equal(t, "node asked", h.ready, []readyAsk{{"mac", nodeproto.LauncherSwitchNow}})
+	equal(t, "scope asked", h.scopes, []scopeAsk{{"mac", "work"}})
+	equal(t, "not done", h.notDone, []notDoneAsk(nil))
+	equal(t, "log", h.Logs(), []string{"agent_switch s1 on mac: sub → work (from conv1)"})
 }
 
 // Every refusal says why and touches nothing: no node call, and none past the checks reaches the phone.
@@ -395,23 +400,56 @@ func TestAgentSwitchDropsASwitchWhoseMessageDidNotGo(t *testing.T) {
 		{"mac", assistantwire.DeviceSessionSend, map[string]any{"session_id": "s1", "text": "x", "apply_switch": true, "switch_now": true}},
 		{"mac", assistantwire.DeviceSessionModes, map[string]any{"session_id": "s1", "launcher": "sub", "from": "sub"}},
 	})
+	equal(t, "log", h.Logs(), []string(nil))
 
 	back := newHost(t)
 	off := agent("s1", "kimi", proto.StatusIdle)
 	off.OffLauncher = true
 	back.SetSessions("mac", off)
 	back.answer = h.answer
-	if _, err := New(back, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "kimi", "text": "x"})); err == nil {
-		t.Fatal("the switch back went")
+	_, err = New(back, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "kimi", "text": "x"}))
+	if err == nil || err.Error() != "s1 was not moved to kimi: busy. Nothing was sent" {
+		t.Fatalf("the switch back: err %v", err)
 	}
-	if calls := back.nodeCalls(); len(calls) != 2 {
-		t.Fatalf("the switch back was dropped: %+v", calls)
-	}
+	// No third call: picking kimi again would not drop the switch back, it is the switch back.
+	equal(t, "the switch back's node calls", back.nodeCalls(), []nodeCall{
+		{"mac", assistantwire.DeviceSessionModes, map[string]any{"session_id": "s1", "launcher": "kimi", "from": "kimi"}},
+		{"mac", assistantwire.DeviceSessionSend, map[string]any{"session_id": "s1", "text": "x", "apply_switch": true, "switch_now": true}},
+	})
+	equal(t, "the switch back's log", back.Logs(), []string(nil))
 }
 
-// What agents_switch plans for each agent, by its state, as its preview says: nothing is asked or moved.
+// A switch the node has begun goes on when its caller stops waiting: the node calls run on a context of their own.
+func TestAgentSwitchOutlivesItsCaller(t *testing.T) {
+	h := newHost(t)
+	h.SetSessions("mac", agent("s1", "sub", proto.StatusIdle))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	var callErrs []error
+	h.HandleCalls(func(cctx context.Context, _, method string, _ any) (any, error) {
+		if method == assistantwire.DeviceSessionModes {
+			cancel() // the caller stops waiting once the pick is made
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		callErrs = append(callErrs, cctx.Err())
+		return nil, nil
+	})
+	if _, err := New(h, &Queue{}).AgentSwitch(ctx, "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work", "text": "x"})); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	equal(t, "the calls' contexts", callErrs, []error{nil, nil})
+}
+
+// What agents_switch plans for each agent, by its state, as its preview says: nothing is asked or moved. The filters
+// keep the computer asked for and leave out the archived agents; a loop counts as busy.
 func TestAgentsSwitchPreviewPlansEachAgentByItsState(t *testing.T) {
 	h := newHost(t)
+	box := assistantwire.Device{ID: "box", Name: "Box"}
+	h.SetDevices(mac, box)
 	persona := agent("s4stop", "sub", proto.StatusOffline)
 	persona.StartedByPersona = true
 	stranger := agent("s5gone", "sub", proto.StatusOffline)
@@ -419,24 +457,49 @@ func TestAgentsSwitchPreviewPlansEachAgentByItsState(t *testing.T) {
 	h.unresolved["mac/s6wait"] = true
 	assistantRow := agent("s7chat", "sub", proto.StatusIdle)
 	assistantRow.Assistant = true
+	looping := agent("sxloop", "sub", proto.StatusIdle)
+	looping.Loop = &proto.LoopInfo{Kind: "goal"}
+	archived := agent("syarch", "sub", proto.StatusIdle)
+	archived.Archived = true
+	elsewhere := agent("szbox", "sub", proto.StatusIdle)
+	elsewhere.MachineID = "box"
 	h.SetSessions("mac", agent("s3busy", "sub", proto.StatusWorking), agent("s2idle", "sub", proto.StatusIdle), limited("s1limit"),
-		persona, stranger, waiting, assistantRow, agent("s8there", "work", proto.StatusIdle), agent("s9other", "kimi", proto.StatusIdle))
+		persona, stranger, waiting, assistantRow, agent("s8there", "work", proto.StatusIdle), agent("s9other", "kimi", proto.StatusIdle),
+		looping, archived)
+	h.SetSessions("box", elsewhere)
 	got, err := New(h, &Queue{}).AgentsSwitch(context.Background(), "server", "conv1",
-		args(t, map[string]any{"launcher": "work", "from_launcher": "sub", "preview": true}))
+		args(t, map[string]any{"launcher": "work", "from_launcher": "sub", "machine": "Mac", "preview": true}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	equal(t, "answer", got, "Preview, nothing done yet (→ launcher work): 1 switched_and_continued, 1 switched, 1 switched_on_resume, 1 queued, 1 refused\n"+
+	equal(t, "answer", got, "Preview, nothing done yet (→ launcher work): 1 switched_and_continued, 1 switched, 1 switched_on_resume, 2 queued, 1 refused\n"+
 		"- s1limit · machine=mac session_id=s1limit · launcher=sub: will switch now and continue (its usage limit stopped it)\n"+
 		"- s2idle · machine=mac session_id=s2idle · launcher=sub: will switch now, nothing sent (idle)\n"+
 		"- s3busy · machine=mac session_id=s3busy · launcher=sub: will be queued: busy now, switches when its turn ends\n"+
 		"- s4stop · machine=mac session_id=s4stop · launcher=sub: stopped: will switch, takes effect when it is resumed\n"+
-		"- s6wait · machine=mac session_id=s6wait · launcher=sub: refused, nothing changed: has an unresolved approval or question: resolve it directly with the owner first; switching never grants or dismisses approvals\n")
+		"- s6wait · machine=mac session_id=s6wait · launcher=sub: refused, nothing changed: has an unresolved approval or question: resolve it directly with the owner first; switching never grants or dismisses approvals\n"+
+		"- sxloop · machine=mac session_id=sxloop · launcher=sub: will be queued: busy now, switches when its turn ends\n")
 	if calls, confirms := h.nodeCalls(), h.confirms; len(calls) != 0 || len(confirms) != 0 {
 		t.Fatalf("a preview moved or asked: %+v %+v", calls, confirms)
 	}
-	equal(t, "node asked", h.ready, []readyAsk{{"mac", nodeproto.LauncherSwitchIdle}, {"mac", nodeproto.LauncherSwitchIdle},
-		{"mac", nodeproto.LauncherSwitchIdle}, {"mac", nodeproto.LauncherSwitchIdle}})
+	idle := readyAsk{"mac", nodeproto.LauncherSwitchIdle}
+	equal(t, "node asked", h.ready, []readyAsk{idle, idle, idle, idle, idle})
+	work := scopeAsk{"mac", "work"}
+	equal(t, "scope asked", h.scopes, []scopeAsk{work, work, work, work, work})
+}
+
+// The agents a call names are each planned once, however often or by whichever name of their computer they are named.
+func TestAgentsSwitchPlansANamedAgentOnce(t *testing.T) {
+	h := newHost(t)
+	h.SetSessions("mac", agent("s1", "sub", proto.StatusIdle))
+	got, err := New(h, &Queue{}).AgentsSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"launcher": "work", "preview": true,
+		"agents": []map[string]any{{"machine": "mac", "session_id": "s1"}, {"machine": "Mac", "session_id": "s1"}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "answer", got, "Preview, nothing done yet (→ launcher work): 1 switched\n"+
+		"- s1 · machine=mac session_id=s1 · launcher=sub: will switch now, nothing sent (idle)\n")
+	equal(t, "node asked", h.ready, []readyAsk{{"mac", nodeproto.LauncherSwitchIdle}})
 }
 
 // The batch goes after one confirmation: the idle agent is switched with nothing sent, the one its limit stopped
@@ -493,15 +556,39 @@ func TestAgentsSwitchCarriesOutTheBatch(t *testing.T) {
 		w.At, w.seq = time.Time{}, 0
 		items[k] = w
 	}
-	equal(t, "queue", items, map[string]queuedSwitch{
+	queued := map[string]queuedSwitch{
 		"mac/s3busy": {Machine: "mac", Session: "s3busy", Launcher: "work", Model: "m1", From: "sub", By: "conv1"},
 		"mac/s5full": {Machine: "mac", Session: "s5full", Launcher: "work", Model: "m1", From: "sub", By: "conv1"},
-	})
-	var saved map[string]queuedSwitch
-	if ok, err := h.Store().Setting(context.Background(), switchQueueKey, &saved); !ok || err != nil || len(saved) != 2 ||
-		saved["mac/s3busy"].Launcher != "work" || saved["mac/s5full"].Launcher != "work" {
-		t.Fatalf("saved %v, %v: %+v", ok, err, saved)
 	}
+	equal(t, "queue", items, queued)
+	// The store keeps the same switches, without their generation, which is the queue's own.
+	var saved map[string]queuedSwitch
+	if ok, err := h.Store().Setting(context.Background(), switchQueueKey, &saved); !ok || err != nil {
+		t.Fatalf("saved %v, %v", ok, err)
+	}
+	for k, w := range saved {
+		if w.At.IsZero() {
+			t.Fatalf("%s saved without its time: %+v", k, w)
+		}
+		w.At = time.Time{}
+		saved[k] = w
+	}
+	equal(t, "saved", saved, queued)
+	equal(t, "supervision read", h.supervisions, []supervisionAsk{{"conv1", "mac", "s1limit"}})
+	idle := readyAsk{"mac", nodeproto.LauncherSwitchIdle}
+	equal(t, "node asked", h.ready, []readyAsk{idle, idle, idle, idle, idle})
+	work := scopeAsk{"mac", "work"}
+	equal(t, "scope asked", h.scopes, []scopeAsk{work, work, work, work, work})
+	equal(t, "not done", h.notDone, []notDoneAsk(nil))
+	logs := h.Logs()
+	slices.Sort(logs)
+	equal(t, "log", logs, []string{
+		"agents_switch s1limit on mac: sub → work (switched_and_continued, from conv1)",
+		"agents_switch s2idle on mac: sub → work (switched, from conv1)",
+		"agents_switch s3busy on mac: queued → work for the end of its turn",
+		"agents_switch s4stop on mac: stopped; resumes on work now (from conv1)",
+		"agents_switch s5full on mac: queued → work for the end of its turn",
+	})
 }
 
 // The batch the owner did not let go moves nothing and queues nothing.
