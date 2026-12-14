@@ -77,6 +77,43 @@ var componentHooks = []struct {
 	{"internal/assistant/sharedresources/hooks.go", 2},
 	// the root's BotMux owner suggestions test: the suggestion it decodes and the fan-out's bound (#7891)
 	{"internal/assistant/botmuxowner/hooks.go", 2},
+	// the root's question read marks test: the bounds of one POST it goes one past (#7891)
+	{"internal/assistant/questionreads/hooks.go", 2},
+	// the root's missing reply test after a restart: the recheck of one conversation, run at once (#7891)
+	{"internal/assistant/missingreply/hooks.go", 1},
+	// the root's dictation stop test: the stop's wait it shortens (#7891)
+	{"internal/assistant/dictationsocket/hooks.go", 1},
+	// the root's MCP wait tests: a push on a call's reporter, whether a context has one and whether a call is still
+	// live (#7891)
+	{"internal/assistant/mcpwaitreport/hooks.go", 3},
+	// the root's side chat tests: the question and the answer, the opening, a refusal's status and code, and the
+	// nodes' announcement (#7891)
+	{"internal/assistant/aside/hooks.go", 5},
+	// the root's member hub computer test: the kind it gives that computer (#7891)
+	{"internal/assistant/authrelay/hooks.go", 1},
+	// the root's attachment copy test: the most one attachment may weigh, which it goes one past (#7891)
+	{"internal/assistant/attachments/hooks.go", 1},
+	// the root's adapter inventory test: an inventory's expiry, so the next listing asks the computer again (#7891)
+	{"internal/assistant/nodeadapters/hooks.go", 1},
+	// the root's skill import tool tests: the tool's arguments they send and its answer they read (#7891)
+	{"internal/assistant/skillimport/hooks.go", 2},
+	// the root's quick capture tests: a sorting round on a store, a round's batch and the tries a capture gets; the
+	// root's storage checks test: the kinds and statuses a capture may have (#7891)
+	{"internal/assistant/captures/hooks.go", 5},
+	// the root's attention mode tests: the mode's clock, a stored write, the stored mode and one turn of the loop
+	// (#7891)
+	{"internal/assistant/attentionmode/hooks.go", 4},
+	// the root's machine handoff tests: a request queued, a pass of the loop and a step saved (#7891)
+	{"internal/assistant/machinehandoff/hooks.go", 3},
+	// the root's agents switch tests: a queued switch and its generation, the queue's setting key and a switch's key,
+	// the queue's state read, seeded, put and changed, its load and save, a switch queued, a pass of the queue and an
+	// agent's plan (#7891)
+	{"internal/assistant/agentswitch/hooks.go", 13},
+	// the root's native archive tests: the records' setting key, the records' read after a restart, a book read with
+	// one pending archive, and one call of the worker (#7891)
+	{"internal/assistant/nativearchive/hooks.go", 4},
+	// the root's reversible settings test: which cards an extension's token is not shown (#7891)
+	{"internal/assistant/feed/hooks.go", 1},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +

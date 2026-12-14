@@ -1,6 +1,6 @@
 {
   "name": "todo_complete",
-  "description": "Close personal to-dos at the user's request. Direction leaders may close their own agentless to-dos directly when the work or all children are done. Record the outcome or reason in the notes. Phone confirmation is required for another conversation's to-dos or tasks with active Agents. If declined, nothing changes. Use concern_report for concerns.",
+  "description": "Close to-dos at the user's request. Leaders may close own agentless to-dos once the work or all children are done; note the outcome. Another conversation's to-dos and tasks with active Agents need phone confirmation (declined: no change). Concerns: concern_report. Your todo_ask_… to-do: close once answered in chat or overtaken, saying why.",
   "input_schema": {
     "type": "object",
     "required": [

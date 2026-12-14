@@ -35,6 +35,7 @@ export interface AgentModel {
   id: string;
   name: string;
   description?: string;
+  context_window?: number;
   /** The concrete model an alias stands for with this launcher's settings. */
   resolved?: string;
   /** What the agent runs when no model is given. A concrete ID is still selectable. */
@@ -113,6 +114,8 @@ export interface LocalCLIDefault {
 export interface LauncherModels {
   /** Hub-confirmed per-model quota blocks; null means the reset is unknown. */
   unavailable_models?: Record<string, string | null>;
+  /** Blocked models due for verification after an estimated or unknown reset. */
+  pending_quota_models?: string[];
   /** What the launcher runs: claude, codex, traex, a runtime's agent. */
   agent: string;
   /** Empty: this agent has no list (no picker). */

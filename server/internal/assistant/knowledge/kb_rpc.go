@@ -140,6 +140,10 @@ func (c *Component) RPCRequest(ctx context.Context, method string, raw json.RawM
 		return rpcAnswer(c.kbBarePutSpeakerTurns(ctx, raw))
 	case assistantwire.MethodKBReadRecordingAudio:
 		return handleKBRPC(ctx, assistantwire.KBReadRecordingAudioMethod, assistantwire.MethodKBReadRecordingAudio, raw, c.kbReadRecordingAudioRPC)
+	case assistantwire.MethodKBExtensionAckRecordingAudio:
+		return handleKBRPC(ctx, assistantwire.KBExtensionAckRecordingAudioMethod, assistantwire.MethodKBAckRecordingAudio, raw, c.kbExtensionAckRecordingAudioRPC)
+	case assistantwire.MethodKBAckRecordingAudio:
+		return rpcAnswer(c.kbBareAckRecordingAudio(ctx, raw))
 	case assistantwire.MethodKBExtensionRegenerateRecap:
 		return handleKBRPC(ctx, assistantwire.KBExtensionRegenerateRecapMethod, assistantwire.MethodKBRegenerateRecap, raw, c.kbExtensionRegenerateRecapRPC)
 	case assistantwire.MethodKBRegenerateRecap:
@@ -473,6 +477,12 @@ func (c *Component) kbUpdateRPC(ctx context.Context, update assistantwire.KBUpda
 	e, err := c.Get(ctx)
 	if err != nil {
 		return nil, kbRPCError(err)
+	}
+	if update.Kind == kb.KindTopic && organizing(update, extension) {
+		return topicOrganizeRPC(e, update, extension) // kb_topic_organize.go
+	}
+	if organizing(update, "") {
+		return nil, kbInvalidParams(method, "parent, move_points, rename_path, fold_path and the batch fields are for topics")
 	}
 	if extension != "" {
 		res, err := e.ApplyExtension(update.Kind.String(), update.ID.String(), update.Update,

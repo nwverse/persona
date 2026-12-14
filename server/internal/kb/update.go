@@ -394,6 +394,14 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	}
 	if kind == KindTopic {
 		d.Points = e.Store.TopicPoints(id)
+		// The fingerprint is of what this answer shows, so edits made from it are checked against it (topic_organize.go).
+		var t Topic
+		if json.Unmarshal(d.Meta, &t) == nil {
+			d.Fingerprint = organizeFingerprint(&t, d.Points)
+		}
+		if b := e.TopicBatches(d.ID); len(b) > 0 {
+			d.Organizing = b
+		}
 	}
 	if kind == KindPerson {
 		if all := e.Store.profiles(SafeID(id)); len(all) > 0 {
@@ -542,6 +550,8 @@ func (e *Engine) applyUserFields(kind, id string, uu UserUpdate) (string, error)
 			}
 		}
 		u = e.projectUpdate(u, uu.OpID != "")
+	} else if kind == KindTopic {
+		uu.Milestones, uu.Milestone = nil, nil // a topic's parent is checked and written with the topic (topic_tree.go)
 	} else {
 		uu.Parent, uu.Milestones, uu.Milestone = nil, nil, nil
 	}
@@ -1016,6 +1026,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if uu.replayPrimaryApplied {
 			return id, nil
 		}
+		if writer == UserWriter {
+			e.Store.noteUserTopicEdit(e.now()) // a pass that rearranges topics waits while the user is at it (TopicEditedByUserAt)
+		}
 		// The curation owns the points (topics.go); by hand the name, the one line, aliases, tags and pinned facts,
 		// which the merge reads and never overwrites.
 		if u.Summary != "" {
@@ -1029,6 +1042,16 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 				return "", ErrNotFound
 			}
 			t = &Topic{Slug: id, Name: id, Created: now, Updated: now}
+		}
+		if uu.Parent != nil { // the user's word: checked against the topics as they are now, then locked
+			parent, err := e.Store.topicParent(t.Slug, *uu.Parent)
+			if err != nil {
+				return "", err
+			}
+			t.Parent = parent
+			t.LockedFields = addUnique(t.LockedFields, "parent")
+			slices.Sort(t.LockedFields)
+			delete(t.Provenance, "parent") // the user takes over an organizing extension's hold (topic_organize.go)
 		}
 		tagUpdate(u, &t.Tagging)
 		protectUpdate(u, &t.Tagging, le)

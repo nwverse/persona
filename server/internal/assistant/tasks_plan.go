@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/capability/capabilityadapt"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
@@ -29,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // queuedPlanReceipt describes a task whose start was not initiated. Exact blocker IDs are resolved to titles from the
@@ -367,6 +369,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
 			t.Attachments, t.Mentioned, t.AttachFrom = atts, s.mentionedAttachments(ctx, machine, sessionID, t.Prompt+"\n\n"+t.Context, atts), ""
+			t.Project = s.archived.projects.Inherited(ctx, convProjectHost{s}, sessionID, t.Project) // #31854
 			if t.Project, err = s.todoProject(ctx, t.Project); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
@@ -500,7 +503,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 							t.Resolved = nil
 						}
 					}
-					if t.Permission == "plan" {
+					if dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability) {
 						t.Readonly = true
 					}
 					if t.Permission != "" || t.Readonly {
@@ -532,7 +535,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 					if t.Permission == "" {
 						t.Permission = configuredMode
 					}
-				case fit.AllowAllOver(t.Permission) && s.planCallerCapabilityCeiling(ctx, machine, sessionID) >= planCapFull:
+				case fit.AllowAllOver(t.Permission) && s.planCallerCapabilityCeiling(ctx, machine, sessionID) >= dispatchcap.PlanCeilingRank("full"):
 					t.Permission = "bypassPermissions"
 				}
 			}
@@ -799,7 +802,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			title, body = s.redactedNotice(ctx, l, space)
 		}
 		s.push(withCard(ctx, planCardSource(step)), Notification{CardID: p.ID, Subtitle: machineName, DeviceID: here, SessionID: sessionID, Title: title, Body: body})
-		if lead != "" || s.isLeader(ctx, sessionID) {
+		if lead != "" || s.supervisionRoleOf(ctx, sessionID).IsLeader() {
 			s.lreports.plansDue.Store(true)
 			s.directionsSoon() // a leader's plan waiting for Start is a decision for the owner (leader_reports.go)
 		}
@@ -833,9 +836,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	var b strings.Builder
 	supervisor := ""
 	fmt.Fprintf(&b, "Queued %d task(s) for dispatch without asking (plan %s):\n", len(started.Tasks), started.ID)
+	seat, _ := s.activeSupervisor(ctx, sessionID)
 	for i, t := range started.Tasks {
 		reason := "delegated by the direction lead"
-		if orchestrates && !s.isLeader(ctx, sessionID) {
+		if orchestrates && !seat.IsDirection() {
 			reason = "released by you as their supervisor"
 		} else if !orchestrates && i < len(autoStartReasons) {
 			reason = autoStartReasons[i]
@@ -954,19 +958,18 @@ func canReusePendingCard(t PlanTask) bool {
 
 func samePendingWork(pending, release PlanTask) bool {
 	retry := pending.automaticStartFailed
-	if !canReusePendingCard(pending) ||
-		slices.ContainsFunc(release.DistinctFrom, func(d TaskDistinctFrom) bool { return d.TodoID == pending.ReservedTodoID }) {
+	exclusions := distinctReasonMap(release)
+	if _, excluded := exclusions[pending.ReservedTodoID]; !canReusePendingCard(pending) || excluded {
 		return false
 	}
 	a, b := pending.Brief, release.Brief
 	if retry {
 		// Rewriting the explanation for an existing overlap or changing an exclusion can be part of retrying.
 		// A plan that was waiting for the owner still requires the original scope and the stricter distinct-work guard.
-		if len(pending.DistinctFrom) != len(release.DistinctFrom) ||
-			slices.ContainsFunc(pending.DistinctFrom, func(old TaskDistinctFrom) bool {
-				return !slices.ContainsFunc(release.DistinctFrom, func(next TaskDistinctFrom) bool { return old.TodoID == next.TodoID })
-			}) {
-			return false
+		for _, old := range pending.DistinctFrom {
+			if _, retained := exclusions[old.TodoID]; !retained {
+				return false
+			}
 		}
 	} else if len(pending.DistinctFrom) != 0 || !slices.Equal(a.OutOfBounds, b.OutOfBounds) {
 		return false
@@ -984,15 +987,16 @@ func samePendingWork(pending, release PlanTask) bool {
 		reflect.DeepEqual(pending.Workspace, release.Workspace)
 }
 
-// planSupervisor validates an optional initial leader assignment. A lead may name itself; main may choose
-// a current lead explicitly. Omission uses the planning lead, or main for an ordinary conversation.
+// Main and active supervisors can delegate to each other. Omission keeps the default assignment.
 func (s *Service) planSupervisor(ctx context.Context, self, lead string) (string, error) {
 	lead = strings.TrimSpace(lead)
 	switch {
 	case lead == "" || lead == self:
 		return "", nil
-	case !s.isMain(ctx, self):
-		return "", errors.New("supervisor: only the main conversation may name another leader; omit it to keep this direction lead as supervisor")
+	case !s.supervises(ctx, self):
+		return "", errors.New("supervisor: only the main conversation or a supervisor may delegate")
+	case s.isMain(ctx, lead):
+		return lead, nil
 	}
 	if err := s.validateSupervisorLead(ctx, lead); err != nil {
 		return "", fmt.Errorf("supervisor: %w", err)
@@ -1187,10 +1191,7 @@ func (s *Service) planPushOver(id string) { s.resolveCard(id) }
 
 // planSupervisorOrchestrates requires a supervision role and a ceiling covering every task.
 func (s *Service) planSupervisorOrchestrates(ctx context.Context, machine, sessionID string, tasks []PlanTask) bool {
-	if !s.hasPlanSupervisionRole(ctx, machine, sessionID) {
-		return false
-	}
-	return s.planCapabilityCovers(ctx, machine, sessionID, tasks)
+	return s.hasPlanSupervisionRole(ctx, machine, sessionID) && s.planCapabilityCovers(ctx, machine, sessionID, tasks)
 }
 
 func (s *Service) hasPlanSupervisionRole(ctx context.Context, machine, sessionID string) bool {
@@ -1203,27 +1204,14 @@ func (s *Service) hasPlanSupervisionRole(ctx context.Context, machine, sessionID
 			return false // fail closed when guests cannot be ruled out
 		}
 	}
-	if s.isLeader(ctx, sessionID) {
+	if s.supervisionRoleOf(ctx, sessionID).IsLeader() {
 		return true
 	}
-	if space := s.conversationSpaces(ctx, []string{sessionID})[sessionID].space; space != "" &&
-		s.spaceSupervisor(ctx, space) == sessionID && s.liveSideSupervisor(ctx, sessionID) {
-		return true
+	if machine == "" && s.isMain(ctx, sessionID) || machine != "" && s.isMainOn(ctx, machine, sessionID) {
+		return !s.mainPlansWait
 	}
-	if machine != "" {
-		if s.isMainOn(ctx, machine, sessionID) {
-			return !s.mainPlansWait
-		}
-		if s.isBackgroundCallerOn(ctx, machine, sessionID) {
-			return true
-		}
-	} else {
-		if s.isMain(ctx, sessionID) {
-			return !s.mainPlansWait
-		}
-		if s.isBackground(ctx, sessionID) {
-			return true
-		}
+	if machine == "" && s.isBackground(ctx, sessionID) || machine != "" && s.isBackgroundCallerOn(ctx, machine, sessionID) {
+		return true
 	}
 	if home != "" {
 		if role, ok := s.workingSupervisionRole(ctx, home, sessionID); ok {
@@ -1236,67 +1224,53 @@ func (s *Service) hasPlanSupervisionRole(ctx context.Context, machine, sessionID
 	return false
 }
 
-const (
-	planCapReadonly  = 0
-	planCapWorkspace = 1
-	planCapFull      = 2
-)
-
-// planCallerCapabilityCeiling returns the caller's attested or session capability ceiling: readonly (0),
-// workspace (1), or full (2). When neither a live SourcePermission proof nor a session permission mode is present,
-// the caller is treated as unrestricted (preserving existing manager-internal behavior).
-func (s *Service) planCallerCapabilityCeiling(ctx context.Context, machine, sessionID string) int {
+func (s *Service) callerCapabilityCeiling(ctx context.Context, machine, sessionID string, assistantEntry ...bool) (string, string) {
+	if sessionID == "" {
+		return "full", "assistant_default"
+	}
+	machine = s.canonical(machine)
+	if resolved, ok := s.resolvedLaunchFor(ctx, machine, sessionID); ok {
+		if level := capabilityadapt.ResolvedLevel(resolved.Capability, resolved.LegacyMode).Level; level != "" {
+			return level, "custody"
+		}
+	}
+	if readonly, err := s.isReadonlyTaskSession(ctx, machine, sessionID); err != nil {
+		return "readonly", "unverified"
+	} else if readonly {
+		return "readonly", "task_plan"
+	}
 	if proof := devicewire.SourcePermissionFrom(ctx); proof.Valid() && proof.Session == sessionID {
-		switch proof.Class {
-		case "bypass":
-			return planCapFull
-		case "prompting":
-			return planCapWorkspace
-		default:
-			return planCapReadonly
+		if level := map[string]string{"bypass": "full", "prompting": "workspace"}[proof.Class]; level != "" {
+			return level, "source_permission"
 		}
 	}
 	home := machine
 	if home == "" {
 		home = s.directionMachine(ctx, s.settings(ctx), sessionID)
 	}
+	c, ok := proto.Session{}, false
 	if home != "" {
-		c, ok := s.nodeSession(home, sessionID)
+		c, ok = s.nodeSession(home, sessionID)
 		if !ok && !s.isMain(ctx, sessionID) {
 			c, ok = s.session(ctx, home, sessionID)
 		}
-		if ok && c.PermissionMode != "" {
-			switch c.PermissionMode {
-			case "bypassPermissions":
-				return planCapFull
-			case "default", "acceptEdits", "auto":
-				return planCapWorkspace
-			case "plan":
-				return planCapReadonly
-			}
-		}
 	}
-	return planCapFull
+	trusted := (len(assistantEntry) > 0 && assistantEntry[0] && !s.dispatchedAgent(ctx, machine, sessionID)) || s.isMain(ctx, sessionID) || s.supervisionRoleOf(ctx, sessionID).IsLeader() || ok && c.Assistant
+	return dispatchcap.TrustedSessionCeiling(trusted, c.PermissionMode)
 }
 
-// planCapabilityCovers says whether the caller's attested or session capability level covers every task in tasks:
-// readonly (0) covers only read-only/plan tasks, workspace (1) covers writable tasks without bypassPermissions, and
-// full (2) covers everything.
+func (s *Service) planCallerCapabilityCeiling(ctx context.Context, machine, sessionID string) int {
+	level, _ := s.callerCapabilityCeiling(ctx, machine, sessionID, true)
+	return dispatchcap.PlanCeilingRank(level)
+}
+
 func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID string, tasks []PlanTask) bool {
 	ceiling := s.planCallerCapabilityCeiling(ctx, machine, sessionID)
 	for _, t := range tasks {
 		if t.Skipped {
 			continue
 		}
-		need := planCapWorkspace
-		switch {
-		case t.Readonly && (t.CallerPermission == nil || *t.CallerPermission != "bypassPermissions"):
-			need = planCapReadonly
-		case t.Permission == "bypassPermissions":
-			need = planCapFull
-		case t.Permission == "plan":
-			need = planCapReadonly
-		}
+		need := dispatchcap.PlanCeilingRank(dispatchcap.RequiredTaskCeiling(t.Readonly, t.Permission, t.Capability, t.CallerPermission != nil && *t.CallerPermission == "bypassPermissions"))
 		if need > ceiling {
 			return false
 		}

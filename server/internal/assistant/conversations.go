@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"net/http"
 	"path"
 	"slices"
 	"sort"
@@ -17,13 +16,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spaceborrow"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
@@ -51,7 +52,7 @@ import (
 // gives its place back.
 
 const (
-	archivedKey = "assistant.archived"
+	archivedKey = convpins.ArchiveKey
 	relayKey    = "assistant.relay"
 
 	relayMaxHops    = 3                // hops from the user's own message; an answer adds none
@@ -75,9 +76,10 @@ type convArchived struct {
 	By        string    `json:"by"` // user | assistant
 }
 type archiveBook struct {
-	mu     sync.Mutex
-	loaded bool
-	m      map[string]*convArchived // by session id
+	projects convproject.Book // each conversation's knowledge-base project (#31854), under its own lock
+	mu       sync.Mutex
+	loaded   bool
+	m        map[string]*convArchived // by session id
 }
 
 // archivedLocked reads the set once; b.mu is held. A failed read leaves it unloaded (nothing is saved over it).
@@ -128,10 +130,10 @@ func (s *Service) isArchived(id string) bool {
 	return rows[id] != nil
 }
 
-var errArchiveMain = i18n.Err("assistant-conversations.archive_main")
+var errArchiveMain = convpins.ErrArchiveMain
 
 // errArchiveBackground: the background supervisor is built in and stays listed (supervise_background.go).
-var errArchiveBackground = i18n.Err("assistant-conversations.archive_background_supervisor")
+var errArchiveBackground = convpins.ErrArchiveBackground
 
 // setArchived archives (on) or brings back a conversation; by is who did it. It reports whether anything changed.
 func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, by string) (bool, error) {
@@ -142,17 +144,16 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 	if on && s.settings(ctx).Main == id {
 		return false, errArchiveMain
 	}
-	var changed, ended bool
-	var before []string
+	var changed, ended, pinChanged bool
 	var next map[string]*convArchived
-	_, err := s.updateSettingsSave(ctx, func(v *Settings) error {
+	_, err := s.updateProfile(ctx, func(v *Settings, write settings.ProfileEdit) error {
 		if on && v.Main == id {
 			return errArchiveMain
 		}
 		if on && v.BackgroundSupervisor == id {
 			return errArchiveBackground
 		}
-		rows, err := s.archiveSnapshot(ctx)
+		rows, err := convpins.Archives[convArchived](ctx, write, machine, id, s.sameMachine)
 		if err != nil {
 			return err
 		}
@@ -169,47 +170,40 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 		}
 		// An old archive restored for the first time must also come back unpinned.
 		ended = (on || was) && slices.Contains(v.Leaders, id)
+		pinChanged = (on || was) && convpins.DropPin(&v.PinnedConversations, id)
 		if ended {
 			d, _, loaded := s.directionSnapshot(ctx, id)
 			if !loaded || d.Outside != nil {
 				return errDirectionUnavailable
 			}
-			before = v.Leaders
-			v.Leaders = slices.DeleteFunc(slices.Clone(before), func(l string) bool { return l == id })
+			convpins.End(&v.Leaders, id)
 		}
 		return nil
-	}, func(ctx context.Context, st Store, profile storedSettings) error {
-		if ended {
-			batch, ok := st.(interface {
-				PutSettings(context.Context, map[string]any) error
-			})
-			if !ok {
-				return errors.New("archiving a direction needs atomic settings storage")
-			}
-			s.directionRolesChanged(ctx, before, profile.Value().Leaders)
-			if err := batch.PutSettings(ctx, map[string]any{settingsKey: profile, archivedKey: next}); err != nil {
-				return err
-			}
-		} else if changed {
-			if err := st.PutSetting(ctx, archivedKey, next); err != nil {
-				return err
-			}
-		}
+	}, profileEditOptions{save: func(ctx context.Context, w settings.ProfileEdit, profile storedSettings) error {
+		err := convpins.SaveArchive(ctx, w, profile, next, changed, ended || pinChanged)
 		s.archived.mu.Lock()
-		s.archived.m = next
+		if err == nil {
+			s.archived.m = next
+		}
+		s.archived.loaded = err == nil
 		s.archived.mu.Unlock()
-		return nil
-	})
+		return err
+	}})
 	if err != nil {
 		return false, err
+	}
+	if on && !ended {
+		if err := s.supervisors(ctx).EndSpaceConversation(ctx, id, "archived"); err != nil {
+			return changed, err
+		}
 	}
 	if ended {
 		s.finishEndedDirection(context.WithoutCancel(ctx), id)
 		s.settingsChanged(ctx)
 	}
-	if changed {
+	if changed || pinChanged {
 		s.invalidateSpaceCatalog()
-		if on {
+		if changed && on {
 			s.afterConversationArchived(ctx, machine, id)
 		}
 		s.publish(ctx)
@@ -242,28 +236,10 @@ func (s *Service) unarchiveOnSend(machine, id string) bool {
 
 // archiveRoutes: POST /api/v1/assistant/conversations/{id}/archive and …/unarchive.
 func (s *Service) archiveRoutes() {
-	for _, op := range []struct {
-		path string
-		on   bool
-	}{{"archive", true}, {"unarchive", false}} {
-		s.handle("POST /api/v1/assistant/conversations/{id}/"+op.path, func(w http.ResponseWriter, r *http.Request) {
-			id := r.PathValue("id")
-			if !validSessionID(id) {
-				apierr.Write(w, http.StatusBadRequest, errors.New("invalid conversation id"))
-				return
-			}
-			machine := s.directionMachine(r.Context(), s.settings(r.Context()), id)
-			if _, err := s.setArchived(r.Context(), machine, id, op.on, titleByUser); err != nil {
-				status := http.StatusInternalServerError
-				if errors.Is(err, errArchiveMain) || errors.Is(err, errArchiveBackground) {
-					status = http.StatusBadRequest
-				}
-				apierr.Write(w, status, err)
-				return
-			}
-			apierr.WriteJSON(w, map[string]any{"ok": true, "archived": op.on})
-		})
-	}
+	convpins.ArchiveRoutes(s.handle, validSessionID, func(ctx context.Context, id string, on bool) error {
+		_, err := s.setArchived(ctx, s.directionMachine(ctx, s.settings(ctx), id), id, on, titleByUser)
+		return err
+	})
 }
 
 var sessionIDRe = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
@@ -639,11 +615,28 @@ const (
 func (s *Service) saveRelayLocked() error {
 	return s.writeRelayLocked(context.WithoutCancel(s.runCtx()))
 }
+
+// saveRelayBestEffortLocked writes the relay queue and, when that fails in a way a later write can fix, retries it in
+// the background (retryRelaySave): a transient database error, or the lease fence refusing the write after the
+// manager slept past its writer lease. A fenced write committed nothing; once the lease is reclaimed
+// (observeStoreWriteErr, or the renewal loop's next tick) the retry writes the live state once more. A fenced write
+// replaces a pending transient retry (that one stops at its next tick: saveRetry is no longer its).
 func (s *Service) saveRelayBestEffortLocked() {
+	bound := s.boundWriterLease()
 	err := s.saveRelayLocked()
 	b := &s.relays
 	run := s.runCtx()
-	if !db.IsTransientWriteError(err) || run.Err() != nil || (b.saveRetry != nil && b.saveRetry.Err() == nil) {
+	var lease *db.ManagerWriterLease
+	var fencedAt time.Time
+	if errors.Is(err, db.ErrWriterLeaseLost) {
+		if bound == nil || !sameWriterLease(bound, s.boundWriterLease()) {
+			return // no lease, or rebound while this write was out: nothing to retry under
+		}
+		lease, fencedAt = bound, time.Now()
+	} else if !db.IsTransientWriteError(err) {
+		return
+	}
+	if run.Err() != nil || (lease == nil && b.saveRetry != nil && b.saveRetry.Err() == nil) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(run, db.BackgroundWriteTimeout)
@@ -652,13 +645,17 @@ func (s *Service) saveRelayBestEffortLocked() {
 	go func() {
 		defer b.endInflight()
 		defer cancel()
-		s.retryRelaySave(ctx)
+		s.retryRelaySave(ctx, lease, fencedAt)
 	}()
 }
 
 // Save the live state under the usual lock so a retry cannot restore an older queue.
-// Never block on that lock or hold it between attempts.
-func (s *Service) retryRelaySave(ctx context.Context) {
+// Never block on that lock or hold it between attempts. A write the lease fence refused (at fencedAt, under lease, or
+// under the binding bound when a transient retry meets the fence) waits until that binding was renewed or reclaimed past
+// the refusal; then the fence gets one more chance to refuse, and a second refusal ends the retry. Transient errors
+// keep the usual retry within the same bound. A released or rebound binding writes nothing, and after another manager
+// took over the fence refuses that one write as any other.
+func (s *Service) retryRelaySave(ctx context.Context, lease *db.ManagerWriterLease, fencedAt time.Time) {
 	b := &s.relays
 	timer := time.NewTimer(relayWriteBackoff)
 	defer timer.Stop()
@@ -668,14 +665,30 @@ func (s *Service) retryRelaySave(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
+		if lease != nil {
+			cur := s.boundWriterLease()
+			if !sameWriterLease(cur, lease) {
+				return
+			}
+			if !cur.ExpiresAt.After(fencedAt) { // not reclaimed yet: wait, without spending the one attempt
+				timer.Reset(relayWriteBackoff)
+				continue
+			}
+		}
 		if b.mu.TryLock() {
 			if !b.loaded || b.saveRetry != ctx || ctx.Err() != nil {
 				b.mu.Unlock()
 				return
 			}
+			bound := s.boundWriterLease()
 			err := s.writeRelayLocked(ctx)
 			b.mu.Unlock()
-			if !db.IsTransientWriteError(err) {
+			if errors.Is(err, db.ErrWriterLeaseLost) && lease == nil {
+				if bound == nil || !sameWriterLease(bound, s.boundWriterLease()) {
+					return
+				}
+				lease, fencedAt = bound, time.Now()
+			} else if !db.IsTransientWriteError(err) {
 				return
 			}
 		}
@@ -788,7 +801,7 @@ func (s *Service) relayRouteFor(ctx context.Context, self string) relayRoute {
 	if cfg.Main == "" || cfg.Main != self {
 		return relayRoute{}
 	}
-	return relayRoute{fromMain: true, leaders: slices.Clone(cfg.Leaders)}
+	return relayRoute{fromMain: true, leaders: s.supervisors(ctx).ActiveIDs(ctx)}
 }
 
 // relayAllowed checks the hop and rate limits for a message from → to and counts it when allowed. It returns the
@@ -1572,7 +1585,9 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 		if c.Agent == "codex" {
 			marks = append(marks, "codex")
 		}
-		if sp := spaceOf(c); sp != callerSpace {
+		if seat, ok := s.activeSupervisor(ctx, c.SessionID); ok && seat.IsSpace() {
+			marks = append(marks, "leader", "space:"+seat.Space)
+		} else if sp := spaceOf(c); sp != callerSpace {
 			marks = append(marks, "space:"+cmp.Or(sp, "main"))
 		}
 		fmt.Fprintf(&b, "- %s 「%s」", c.SessionID, name)
@@ -1581,6 +1596,9 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 		}
 		if c.Tags != nil && len(*c.Tags) > 0 {
 			fmt.Fprintf(&b, " · tags: %s", strings.Join(*c.Tags, ", "))
+		}
+		if p := s.archived.projects.Project(ctx, s.store(), c.SessionID); p != "" {
+			fmt.Fprintf(&b, " · project: %s", p)
 		}
 		if !c.UpdatedAt.IsZero() {
 			fmt.Fprintf(&b, " · last active %s (%s)", c.UpdatedAt.In(loc).Format("01-02 15:04"), ago(c.UpdatedAt))
@@ -1660,7 +1678,7 @@ func (s *Service) toolConversationRename(ctx context.Context, self string, args 
 	if c.SessionID == s.settings(ctx).Main {
 		return "", errors.New("the main conversation is always shown as 主对话: it has no title to change")
 	}
-	if s.isLeader(ctx, c.SessionID) {
+	if seat, _ := s.activeSupervisor(ctx, c.SessionID); seat.IsDirection() {
 		if d := s.directionOf(c.SessionID); d != nil && d.NameBy == directionByUser && !a.UserAsked {
 			return "", errors.New("the user named this direction themselves: rename it only when they ask you to, and then pass user_asked")
 		}
@@ -1786,8 +1804,8 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	var preset models.ModelTier
 	var tierChoice models.TierPick
+	var speed models.AssistantStartSpeed // the preset's faster speed, where the conversation can start on it
 	a.Tier = strings.TrimSpace(a.Tier)
 	if a.Tier != "" {
 		// Pick the tier's candidate for the computer where the conversation will start.
@@ -1795,8 +1813,8 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 		if err != nil {
 			return "", err
 		}
-		preset = tierChoice.Tier
 	}
+	preset := tierChoice.Tier
 	counted := time.Now()
 	hop, _, err := s.relayAllowedOn(s.relayRouteFor(ctx, self), self, relayNewKey, counted) // an opening message is a request, never an answer
 	if err != nil {
@@ -1822,9 +1840,9 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	event := s.relaySystemEvent(sctx, relayMsgID(relayNewKey, msg), msg)
 	c, err := s.startSystemEvent(sctx, targetMachine, event, func(machine, body string) (proto.Session, error) {
 		delivery := msg
-		delivery.Text = body
+		delivery.Text, speed = body, s.models().AssistantStartSpeedOf(sctx, cmp.Or(machine, s.settings(sctx).MachineID), preset)
 		return s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(delivery, words), msg.source()), MachineID: machine, Space: space, Origin: OriginSpawned, OriginRef: self,
-			Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, RequireLauncher: a.Tier != ""})
+			Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, ServiceTier: speed.ServiceTier(), RequireLauncher: a.Tier != ""})
 	})
 	if err != nil && c.SessionID == "" {
 		return "", err
@@ -1855,12 +1873,12 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	note := quoteNote(quote)
 	lang := s.lang(ctx)
 	if a.Tier != "" {
-		run := models.ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort}
-		note += " " + i18n.T(lang, "assistant-conversations.started_on", i18n.Args{"run": run.Runs()})
+		run := models.ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort, Speed: speed.Speed()}
+		note += " " + i18n.T(lang, "assistant-conversations.started_on", i18n.Args{"run": run.Runs()}) + speed.Note(lang)
 		row := models.ModelRoutingOf(tierChoice, c.MachineID)
 		row.SessionID = c.SessionID
 		s.models().RecordModelRouting(ctx, row)
-		pick := models.ModelPick{MachineID: c.MachineID, Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, At: time.Now().UTC()}
+		pick := models.ModelPick{MachineID: c.MachineID, Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, At: time.Now().UTC(), Source: assistantwire.ModelPickSourceTier}
 		if err := s.models().SetModelPick(sctx, c.SessionID, &pick); err != nil {
 			note += " " + i18n.T(lang, "assistant-conversations.pick_save_failed", i18n.Args{"error": err.Error()})
 		}
@@ -2136,6 +2154,9 @@ func (s *Service) selfSpace(ctx context.Context, self string) (string, bool) {
 	if self == "" {
 		return "", true
 	}
+	if seat, _ := s.activeSupervisor(ctx, self); seat.IsSpace() {
+		return seat.Space, true
+	}
 	machine := s.directionMachine(ctx, s.settings(ctx), self)
 	c, ok := s.callerSpaceSession(ctx, machine, self)
 	if !ok {
@@ -2173,40 +2194,40 @@ func (s *Service) confirmCrossSpaceMutation(ctx context.Context, self string, ta
 }
 
 // borrowHost is spaceborrow's Host: a private space's one-time, read-only borrow by the owner's own main turn (#29609).
-type borrowHost struct{ *Service }
+type borrowHost struct{ s *Service } // a named field: an embedded *Service makes the compiler write a wrapper per Service method
 
 func (s *Service) borrow() spaceborrow.Borrow { return spaceborrow.New(borrowHost{s}) }
 
-func (s *Service) borrowArgs(ctx context.Context, tools []proto.Tool) []proto.Tool {
-	return spaceborrow.WithArgs(tools, borrowHost{s}.Enabled(ctx))
+func (h borrowHost) Call(ctx context.Context, device, method string, params, out any) error {
+	return h.s.Call(ctx, device, method, params, out)
 }
-
+func (h borrowHost) Lang(ctx context.Context) i18n.Lang { return h.s.Lang(ctx) }
 func (h borrowHost) Enabled(ctx context.Context) bool {
-	return *cmp.Or(h.settings(ctx).CrossSpaceBorrow, new(false))
+	return *cmp.Or(h.s.settings(ctx).CrossSpaceBorrow, new(false))
 }
 
 func (h borrowHost) MainCaller(ctx context.Context, self string) (string, bool) {
-	cfg := h.settings(ctx)
+	cfg := h.s.settings(ctx)
 	_, aside := ctx.Value(asideCallerKey{}).(asideCallerRef)
 	if self == "" || self != cfg.Main || aside || toolSetOf(ctx) != "" || interactionOrigin(ctx) == OriginInbox || isOutwardReader(ctx) {
 		return "", false
 	}
-	machine := h.directionMachine(ctx, cfg, self)
-	_, guest, err := h.guestOf(ctx, machine, self)
+	machine := h.s.directionMachine(ctx, cfg, self)
+	_, guest, err := h.s.guestOf(ctx, machine, self)
 	return machine, machine != "" && err == nil && !guest
 }
 
 func (h borrowHost) Isolated(ctx context.Context, space string) bool {
-	return h.trackPolicy(ctx, space).DenyMainRead
+	return h.s.trackPolicy(ctx, space).DenyMainRead
 }
 
 func (h borrowHost) Conversations(ctx context.Context, space string) []proto.Session {
-	list, _ := h.conversations(ctx, false, space)
+	list, _ := h.s.conversations(ctx, false, space)
 	return list
 }
 
 func (h borrowHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
-	return h.ask(withCard(ctx, cardSecretForm), ix)
+	return h.s.ask(withCard(ctx, cardSecretForm), ix)
 }
 
 func (s *Service) accessibleConversation(ctx context.Context, self, id string) (proto.Session, error) {

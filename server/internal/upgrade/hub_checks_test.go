@@ -15,16 +15,56 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/upgrade"
 )
 
-func publishedCandidateRequest(t *testing.T, facts string) string {
+func TestMain(main *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "hub" {
+		if len(os.Args) != 4 || os.Args[2] != "preflight" || os.Args[3] != upgrade.PreflightDatabaseLedgerArg {
+			os.Exit(1)
+		}
+		if err := upgrade.ServeHubPreflightWithRegistry(context.Background(), os.Stdin, os.Stdout, 10,
+			[]byte(`{"format":1}`), upgrade.Registry{}, db.CurrentCompatibility); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(main.Run())
+}
+
+func TestCandidatePreflightLegacyWebDevManifest(t *testing.T) {
+	manifest, err := update.ParseManifest([]byte(`{"version":"web-dev-legacy","build":10,
+		"files":{"linux-amd64":{}},"hub_preflight":{"format":1}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := hubPolicy(t, string(manifest.HubPreflight)).WithClientFloors(manifest.MinAppBuild, manifest.MinClientProtocol)
+	snapshot := policy.NewSnapshot(manifest.Build, manifest.Protocol)
+	for _, track := range []db.MigrationTrack{db.HubMigrationTrack(), db.ManagerMigrationTrack()} {
+		snapshot.RequireDatabaseStartup(track, 1, db.MigrationCompatibilitySnapshot{Generation: 1, LatestMigration: 419})
+	}
+	checks, err := upgrade.RunHubPreflight(t.Context(), os.Args[0], policy, snapshot)
+	if err != nil || len(checks) != 0 {
+		t.Fatalf("legacy web-dev preflight: %v, %v", checks, err)
+	}
+}
+
+func publishedCandidateRequest(t *testing.T, protocol int, facts string) string {
 	t.Helper()
 	declaration, err := upgrade.PublishedHubPolicy()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d%s}}`, declaration, proto.Protocol, facts)
+	// An empty installation reports one false predicate per declared rule.
+	var rules struct{ Config, Retired []json.RawMessage }
+	if err := json.Unmarshal(declaration, &rules); err != nil {
+		t.Fatal(err)
+	}
+	config, _ := json.Marshal(make([]bool, len(rules.Config)))
+	references, _ := json.Marshal(make([]bool, len(rules.Retired)))
+	return fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d,"config":%s,"references":%s%s}}`,
+		declaration, protocol, config, references, facts)
 }
 
 func TestCandidatePreflightChecksProjectedMilestones(t *testing.T) {
@@ -54,9 +94,10 @@ func TestCandidatePreflightChecksProjectedMilestones(t *testing.T) {
 		{"legacy generation-only caller", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			request := publishedCandidateRequest(t, generations+tc.facts)
+			const source = `{"format":1,"hub_from_generation":1}`
+			request := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d%s}}`, source, proto.Protocol, generations+tc.facts)
 			var out bytes.Buffer
-			err := upgrade.ServeHubPreflightWithChecks(t.Context(), strings.NewReader(request), &out, 10, upgrade.Registry{}, compatibility, nil)
+			err := upgrade.ServeHubPreflightWithRegistry(t.Context(), strings.NewReader(request), &out, 10, []byte(source), upgrade.HubMigrationRegistry(), compatibility)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -150,11 +191,15 @@ func TestPublishedPolicyAndCandidateAgree(t *testing.T) {
 	if !policy.Declared() || policy.ReadsClients() != enabled {
 		t.Fatalf("unexpected preflight or client inventory requirement: %s", declaration)
 	}
-	var output bytes.Buffer
-	payload := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d,"clients":[{"initiating":true}]}}`, declaration, proto.Protocol)
-	if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &output, 10); err != nil ||
-		strings.Contains(output.String(), "initiating_client") != enabled {
-		t.Fatalf("published declaration: %s, %v", &output, err)
+	for _, protocol := range []int{0, proto.Protocol} {
+		clients := fmt.Sprintf(`,"clients":[{"initiating":true},{"active":true,"build":%d,"protocol":%d,"min_hub_protocol":%d}]`,
+			proto.MinAppBuild, proto.MinClientProtocol, proto.Protocol)
+		payload := publishedCandidateRequest(t, protocol, clients)
+		var output bytes.Buffer
+		if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &output, 10); err != nil ||
+			strings.Contains(output.String(), "initiating_client") != enabled || strings.Contains(output.String(), "active_clients") {
+			t.Fatalf("published declaration with protocol %d: %s, %v", protocol, &output, err)
+		}
 	}
 }
 
@@ -170,12 +215,12 @@ func TestCandidateRejectsInconsistentDeclarations(t *testing.T) {
 		{"missing declaration", `{}`, proto.Protocol},
 		{"null declaration", `null`, proto.Protocol},
 		{"unknown format", `{"format":2}`, proto.Protocol},
-		{"undeclared protocol", string(declaration), 0},
+		{"missing declaration with legacy protocol", `{}`, 0},
 		{"different protocol", string(declaration), proto.Protocol + 1},
 		{"different build floor", fmt.Sprintf(`{"format":1,"client":{"min_app_build":%d}}`, proto.MinAppBuild+1), proto.Protocol},
 		{"different protocol floor", fmt.Sprintf(`{"format":1,"client":{"min_client_protocol":%d}}`, proto.MinClientProtocol+1), proto.Protocol},
 		{"different reverse check", `{"format":1,"client":{"check_client_hub_floor":true}}`, proto.Protocol},
-		{"different extension check", `{"format":1,"extensions":true}`, proto.Protocol},
+		{"different extension check", fmt.Sprintf(`{"format":1,"extensions":%t}`, !hubPolicy(t, string(declaration)).ReadsExtensions()), proto.Protocol},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			payload := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d}}`, test.policy, test.protocol)
@@ -335,7 +380,7 @@ func assertHubChecks(t *testing.T, policy upgrade.HubPolicy, snapshot upgrade.Hu
 }
 
 func TestCandidatePreflightProtocolIsReadOnlyAndBounded(t *testing.T) {
-	payload := publishedCandidateRequest(t, "")
+	payload := publishedCandidateRequest(t, proto.Protocol, "")
 	var output bytes.Buffer
 	if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &output, 10); err != nil ||
 		!strings.Contains(output.String(), `"checks":[]`) {
@@ -383,7 +428,7 @@ printf '%s' '{"format":1,"checks":[]}'`, true, false},
 }
 
 func TestCandidatePreflightChecksActiveDatabaseWrites(t *testing.T) {
-	payload := publishedCandidateRequest(t, `,"database_generations":{"hub":1,"manager":2}`)
+	payload := publishedCandidateRequest(t, proto.Protocol, `,"database_generations":{"hub":2,"manager":2}`)
 	var out bytes.Buffer
 	if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &out, 10); err != nil {
 		t.Fatal(err)
@@ -428,7 +473,7 @@ func TestCandidatePreflightChecksActiveDatabaseWrites(t *testing.T) {
 }
 
 func TestCandidatePreflightBlocksContractMigrationDDL(t *testing.T) {
-	payload := publishedCandidateRequest(t, `,"database_generations":{"hub":1,"manager":1}`)
+	payload := publishedCandidateRequest(t, proto.Protocol, `,"database_generations":{"hub":1,"manager":1}`)
 	contractCheck := func(track db.MigrationTrack) ([]db.MigrationContractViolation, error) {
 		if track == db.ManagerMigrationTrack() {
 			return []db.MigrationContractViolation{{
@@ -442,7 +487,7 @@ func TestCandidatePreflightBlocksContractMigrationDDL(t *testing.T) {
 	}
 	var out bytes.Buffer
 	if err := upgrade.ServeHubPreflightWithChecks(
-		t.Context(), strings.NewReader(payload), &out, 10, upgrade.Registry{}, db.CurrentCompatibility, contractCheck,
+		t.Context(), strings.NewReader(payload), &out, 10, upgrade.HubMigrationRegistry(), db.CurrentCompatibility, contractCheck,
 	); err != nil {
 		t.Fatal(err)
 	}

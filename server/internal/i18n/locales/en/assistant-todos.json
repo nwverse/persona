@@ -1,4 +1,10 @@
 {
+  "action_priority": "Set the priority of {id} to {priority}?",
+  "action_version": "Apply only if this to-do is unchanged since revision {version}.",
+  "action_approve": "Apply change",
+  "action_decline": "Keep as is",
+  "action_apply": "Change the priority once if the revision matches.",
+  "action_unchanged": "The priority stays the same.",
   "categories_owner": "Only the owner can manage to-do categories.",
   "categories_unavailable": "Categories are temporarily unavailable. Try again in a moment.",
   "categories_changed": "Categories or this to-do changed. Refresh and try again.",
@@ -18,6 +24,7 @@
   "delete_batch_card": "Permanently delete {count} to-dos?\n{preview}",
   "delete_batch_more": "and {count} more",
   "complete_card": "Mark the task “{title}” done (its agents are closed once they are idle)",
+  "question_close_card": "Close the question “{title}” without an answer in the to-do",
   "reopen_card": "Reopen the task “{title}”",
   "supervision_needs_deployment": "Merged; deployment and live verification still required",
   "someday_closed": "Only an open to-do can be put off to Someday",

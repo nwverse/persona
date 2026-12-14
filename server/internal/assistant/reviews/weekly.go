@@ -3,101 +3,108 @@ package reviews
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
+	"slices"
+	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/extmgr/storage"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 )
 
-const (
-	weeklyReviewKeys   = "weekly_review."
-	weeklyReviewKeyMax = 64
-)
+const weeklyReviewKeys = "weekly_review."
 
-// WeeklyArchive keeps review records and serves the stored history even without a review producer.
-type WeeklyArchive struct {
-	store func() platform.Store
-	logf  func(string, ...any)
+type archiveStore interface {
+	VisitExtensionArchives(context.Context, string, string, *time.Time, func(json.RawMessage, *extension.StoragePermission) error) error
 }
 
-// NewWeeklyArchive resolves the current database each time it reads or writes a review.
-func NewWeeklyArchive(store func() platform.Store, logf func(string, ...any)) WeeklyArchive {
-	return WeeklyArchive{store: store, logf: logf}
-}
-
-func (p WeeklyArchive) List(w http.ResponseWriter, r *http.Request) {
-	reviews, err := modapi.ReadWeeklyReviewList(r.Context(), p.Load)
-	if err != nil {
-		p.logf("list weekly reviews: %v", err)
-		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
-		return
+// Live weeks take precedence. Earlier generations are visible only to the
+// owner's clients, never to a new installation, even while it is running.
+func (bridge WeeklyCompat) archive(out http.ResponseWriter, req *http.Request, slot extmgr.Installation, live []byte) error {
+	if !weeklyCallerAllowed(req) {
+		apierr.Write(out, http.StatusForbidden, i18n.Err("http-status.forbidden"))
+		return nil
 	}
-	apierr.WriteJSON(w, reviews)
-}
-
-func (p WeeklyArchive) Open(w http.ResponseWriter, r *http.Request) {
-	id := assistantwire.WeeklyReviewID(r.PathValue("id"))
-	if !modapi.ValidWeeklyReviewID(id) {
-		apierr.Write(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
-		return
+	id := assistantwire.WeeklyReviewID(req.PathValue("id"))
+	key := "index"
+	var reference func([]byte) (string, int, error)
+	if id != "" {
+		if !extwire.ValidReviewWeek(id.String()) {
+			apierr.Write(out, http.StatusNotFound, i18n.Err("http-status.not_found"))
+			return nil
+		}
+		key, reference = "review."+id.String(), readBlobReference
 	}
-	review, found, err := modapi.ReadWeeklyReview(r.Context(), p.Load, id)
-	if err != nil {
-		p.logf("read weekly review %s: %v", id, err)
-		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
-		return
+	list := assistantwire.WeeklyReviewList{Reviews: []assistantwire.WeeklyReviewSummary{}}
+	var review assistantwire.WeeklyReview
+	collect := func(data []byte) error {
+		if len(data) == 0 {
+			return nil
+		}
+		if id != "" {
+			if review.ID == id {
+				return nil
+			}
+			review = assistantwire.WeeklyReview{}
+			return json.Unmarshal(data, &review)
+		}
+		var index assistantwire.WeeklyReviewList
+		if err := json.Unmarshal(data, &index); err != nil {
+			return err
+		}
+		list.Reviews = append(list.Reviews, index.Reviews...)
+		return nil
 	}
-	if !found {
-		apierr.Write(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
-		return
-	}
-	review.Meeting = nil // only the active module offers meeting actions; the stored appointment is untouched
-	apierr.WriteJSON(w, review)
-}
-
-func (p WeeklyArchive) Load(ctx context.Context, key string) (json.RawMessage, error) {
-	if err := weeklyReviewKeyCheck(key); err != nil {
-		return nil, err
-	}
-	st := p.store()
-	if st == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	var raw json.RawMessage
-	found, err := st.Setting(ctx, weeklyReviewKeys+key, &raw)
-	if err != nil || !found {
-		return nil, err
-	}
-	return raw, nil
-}
-
-func (p WeeklyArchive) Save(ctx context.Context, key string, raw json.RawMessage) error {
-	if err := weeklyReviewKeyCheck(key); err != nil {
+	if err := collect(live); err != nil {
 		return err
 	}
-	if !json.Valid(raw) {
-		return errors.New("weekly review record " + key + " is not JSON")
+	ctx := req.Context()
+	backend := bridge.store()
+	reader, ok := backend.(archiveStore)
+	if !ok {
+		return storage.ErrUnavailable
 	}
-	st := p.store()
-	if st == nil {
-		return errors.New("no database on this hub")
-	}
-	return st.PutSetting(ctx, weeklyReviewKeys+key, raw)
-}
-
-// weeklyReviewKeyCheck refuses an empty, overlong or non-printable key.
-func weeklyReviewKeyCheck(key string) error {
-	if key == "" || len(key) > weeklyReviewKeyMax {
-		return errors.New("weekly review record key must be 1 to 64 bytes")
-	}
-	for _, r := range key {
-		if r <= ' ' || r > '~' {
-			return errors.New("weekly review record key must be printable ASCII without spaces")
+	err := reader.VisitExtensionArchives(ctx, WeeklyID, key, slot.ArchiveGeneration(), func(data json.RawMessage, grant *extension.StoragePermission) error {
+		var state storage.State
+		if len(data) > storage.DocumentMost || json.Unmarshal(data, &state) != nil || state.Validate() != nil {
+			return storage.ErrCorrupt
 		}
+		raw, err := state.ReadArchive(grant, key, reference)
+		if err != nil {
+			return err
+		}
+		return collect(raw)
+	})
+	if err != nil {
+		return err
+	}
+	var migrated bool
+	if _, err := backend.Setting(ctx, weeklyMarker, &migrated); err != nil {
+		return err
+	}
+	if !migrated {
+		var raw json.RawMessage
+		if _, err := backend.Setting(ctx, weeklyReviewKeys+key, &raw); err != nil {
+			return err
+		}
+		if err := collect(raw); err != nil {
+			return err
+		}
+	}
+	if id == "" {
+		slices.SortStableFunc(list.Reviews, func(a, b assistantwire.WeeklyReviewSummary) int { return strings.Compare(b.ID.String(), a.ID.String()) })
+		list.Reviews = slices.CompactFunc(list.Reviews, func(a, b assistantwire.WeeklyReviewSummary) bool { return a.ID == b.ID })
+		apierr.WriteJSON(out, list)
+	} else if review.ID == id {
+		review.Meeting = nil
+		apierr.WriteJSON(out, review)
+	} else {
+		apierr.Write(out, http.StatusNotFound, i18n.Err("http-status.not_found"))
 	}
 	return nil
 }

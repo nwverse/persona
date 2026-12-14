@@ -191,6 +191,17 @@ func TestAssistantPrepareSettingsSkill(t *testing.T) {
 	}
 	check := func(cwd string, want bool) {
 		t.Helper()
+		out, err := n.handle(t.Context(), "skills.list", mustJSON(map[string]any{"cwd": cwd}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		skills := out.(map[string]any)["skills"].([]assistantskills.Skill)
+		listed := slices.ContainsFunc(skills, func(skill assistantskills.Skill) bool {
+			return skill.Name == "persona-settings" && skill.Source == "builtin"
+		})
+		if listed != want {
+			t.Fatalf("skills.list for %s: built-in persona-settings listed=%t, want %t", cwd, listed, want)
+		}
 		for _, root := range []string{".claude", ".agents"} {
 			at := filepath.Join(cwd, root, "skills", "persona-settings")
 			if !want {
@@ -461,8 +472,8 @@ func TestWorkGuideSurvivesNodeRestart(t *testing.T) {
 		}
 		cwd := out.(map[string]any)["cwd"].(string)
 		n.assistantPrepared = nil
-		args, _ := n.codexAssistantArgs("test", n.dir, cwd)
-		if slices.Contains(args, "features.mcp_tool_list_changed=true") != (guide != "") {
+		args := n.codexAssistantArgs("test", false)
+		if index := slices.Index(args, "mcp_tool_list_changed"); index < 1 || args[index-1] != "--enable" {
 			t.Fatal("wrong Codex discovery mode", args)
 		}
 		_, release, _ := n.assistantLarkEnvNamed(cwd, "resumed")

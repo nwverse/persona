@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/behaviorevents"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -69,7 +70,7 @@ func (s *Service) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interac
 			if todo.Supervision != nil {
 				sup = strings.TrimSpace(todo.Supervision.Supervisor)
 			}
-			if sup != "" && s.isLeader(ctx, sup) {
+			if sup != "" && s.supervisionRoleOf(ctx, sup).IsLeader() {
 				addTag(entryTagDirectionPrefix + sup)
 				if len(projects) == 0 {
 					slug, _ := s.leaderBoundProject(ctx, sup)
@@ -80,7 +81,7 @@ func (s *Service) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interac
 			}
 		}
 	}
-	if s.isLeader(ctx, ix.SessionID) {
+	if s.supervisionRoleOf(ctx, ix.SessionID).IsLeader() {
 		addTag(entryTagDirectionPrefix + ix.SessionID)
 		if len(projects) == 0 {
 			slug, _ := s.leaderBoundProject(ctx, ix.SessionID)
@@ -109,7 +110,7 @@ func (s *Service) ledgerCardDecisions(ctx context.Context, ix proto.Interaction,
 		return nil
 	}
 	if ix.ID != "" && len(r.Answers) > 0 {
-		s.recordAskBehavior(ctx, ix, r.AnsweredBy)
+		behaviorevents.New(func() any { return s.store() }, s.logf).RecordAskBehavior(ctx, ix, r.AnsweredBy)
 	}
 	if r.AnsweredBy != "" || status != "resolved" {
 		return nil
@@ -190,7 +191,7 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 			if p.By != "" || p.Trust != "" || (p.Status != "" && p.Status != "active") {
 				memoryOmitted = "ledger_filters"
 			} else {
-				projectSlug, projectName := s.resolveRecallProject(ctx, session, p.Project)
+				projectSlug, projectName := s.resolveRecallProject(ctx, machine, session, p.Project, p.Tag)
 				memory = s.recallExtensionMemoryFor(ctx, session, p.Tag, projectSlug, projectName)
 			}
 			if len(memory) > 0 {

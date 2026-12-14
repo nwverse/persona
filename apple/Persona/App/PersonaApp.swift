@@ -9,6 +9,7 @@ struct PersonaApp: App {
     @State private var model = AppModel.shared
     @Environment(\.scenePhase) private var phase
     #if DEBUG
+    private static let webBundleSample = UserDefaults.standard.string(forKey: "webBundleSample")
     private static let streamScrollScenario = UserDefaults.standard.string(forKey: "streamScrollFixture")
         .flatMap(StreamScrollFixture.Scenario.init(rawValue:))
     #endif
@@ -18,7 +19,15 @@ struct PersonaApp: App {
         if let scenario = Self.streamScrollScenario {
             StreamScrollFixture.Launch(scenario: scenario)
         } else {
+            #if os(iOS)
+            if let mode = Self.webBundleSample {
+                WebBundleSample(mode: mode)
+            } else {
+                RootView()
+            }
+            #else
             RootView()
+            #endif
         }
         #else
         RootView()
@@ -292,10 +301,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // words and why it ended, instead of the sample's own (long texts for the screenshots). `-showCallSampleLook
         // package|uploaded|<id>`: that look's avatar (waits up to 30 s for it to be on the phone; the mock's
         // MOCK_PERSONAS=builtin MOCK_LOOK=nwverse has a package). `-showCallSampleAgent YES`: a call to an Agent session.
+        // `-showCallSampleAvatar portrait|square|poster|noposter`: a talking-head avatar of abstract shapes, no hub
+        // (`CallSampleAvatar`, #30533); its display mode is the device's kept one.
         if let sample = d.string(forKey: "showCallSample").flatMap(PersonaCalls.Sample.init(rawValue:)) {
             let name = d.string(forKey: "showCallSampleName"), caption = d.string(forKey: "showCallSampleCaption")
             let reason = d.string(forKey: "showCallSampleReason"), wanted = d.string(forKey: "showCallSampleLook")
             let agent = d.bool(forKey: "showCallSampleAgent")
+            let avatar = d.string(forKey: "showCallSampleAvatar").flatMap(CallSampleAvatar.Kind.init(rawValue:))
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(2))
                 var look: Persona?
@@ -306,7 +318,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                         try? await Task.sleep(for: .milliseconds(500))
                     }
                 }
-                PersonaCalls.shared.showSample(sample, name: name, caption: caption, reason: reason, look: look, agent: agent)
+                PersonaCalls.shared.showSample(sample, name: name, caption: caption, reason: reason, look: look, agent: agent,
+                                               avatar: avatar)
             }
         }
         #endif

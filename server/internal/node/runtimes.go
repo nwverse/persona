@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -109,6 +110,10 @@ type runtimeHello struct {
 		// policy channel (separate from user messages) on session.start and session.send, and fails closed
 		// (assistant_supervision_runtime) when a nonempty policy cannot be applied (#11173).
 		SupervisionPolicy bool `json:"supervision_policy"`
+		// SupervisionPolicyRotates: a changed policy moves the conversation to a new native session, which keeps none
+		// of the model-side context (OpenCode 2.x keeps a session's creation-time instructions in its system prompt).
+		// The node sends that input with the full context and the compaction recovery (runtimePolicyRotates).
+		SupervisionPolicyRotates bool `json:"supervision_policy_rotates,omitempty"`
 		// InboxPolicy: the built-in companion enforces Persona's Inbox origin attestation and isolation policy
 		// before exposing tools or running turns on origin:inbox.
 		InboxPolicy bool `json:"inbox_policy,omitempty"`
@@ -188,6 +193,8 @@ type runtimeConn struct {
 	hello    runtimeHello
 	ready    bool            // runtime.hello arrived
 	sessions []proto.Session // its last runtime.sessions
+	// observedModes suppresses unchanged observed_mode reports, read only by this connection's event loop.
+	observedModes runtimeextras.ModeBaseline
 	// sessionsListed is true once this connection has pushed its first runtime.sessions list.
 	// Before that arrives (for example while a freshly started runtime scans disk), absence from
 	// runtimeRegistry.owner/known cannot prove a runtime session is gone.
@@ -207,8 +214,9 @@ type runtimeConn struct {
 	// What its list said beyond the rows the apps see: the terminal pane a session runs in (pane_id: the extension of a
 	// pi in a herdr pane, pi.go), how the terminal engine resumes one it lists offline (resume_argv), the Claude
 	// session whose transcript holds a session's conversation (transcript: a runtime running Claude Code through its
-	// SDK, Paseo; runtimetranscript.go), and the Codex thread a session's conversation is (codex_thread: a runtime
-	// running Codex, Paseo; runtimecodex.go), and the Claude sessions that conversation ran in before it
+	// SDK, Paseo; runtimetranscript.go), the Codex thread a session's conversation is (codex_thread: a runtime running
+	// Codex, Paseo; runtimecodex.go), the Antigravity conversation a session runs (agy_conversation: a runtime running
+	// Antigravity CLI, Paseo; runtimeagy.go), and the Claude sessions that conversation ran in before it
 	// (earlier_transcripts: a T3 Code thread whose provider thread was replaced; runtimetranscript.go).
 	panes       map[string]string
 	resume      map[string][]string
@@ -223,6 +231,7 @@ type runtimeConn struct {
 	// pendingPlanModes records approved plan target modes awaiting post-apply mode.set confirmation from the runtime.
 	pendingPlanModes map[string]pendingPlanMode
 	codexThreads     map[string]string
+	agyConversations map[string]string
 	// agyPaneBackground holds running tasks projected for a live terminal when the ACP row hides them.
 	agyPaneBackground map[string][]proto.BackgroundTask
 	// agyNative: the rows whose conversation Persona neither started nor continued, as the last list said
@@ -440,6 +449,13 @@ func (h *runtimeConn) supervisionPolicy() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.hello.Caps.Assistant && h.hello.Caps.SupervisionPolicy
+}
+
+// supervisionPolicyRotates reports whether h starts a new native session when a conversation's policy changes.
+func (h *runtimeConn) supervisionPolicyRotates() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.Assistant && h.hello.Caps.SupervisionPolicy && h.hello.Caps.SupervisionPolicyRotates
 }
 
 // inboxPolicyLocked reports whether h is a verified built-in Antigravity companion that satisfies Persona's full Inbox

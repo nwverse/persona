@@ -1002,10 +1002,9 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
       className={cx(
         "relative z-10 flex w-full items-center gap-2 rounded-[10px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px] disabled:opacity-40",
         it.wrap || detail ? "min-h-8 py-1.5" : "h-8",
-        dangerNow ? "text-red" : accentNow ? "text-mode-acts" : "text-ink",
+        dangerNow ? "text-red" : accentNow ? "text-mode-acts" : it.dim ? "text-ink-2" : "text-ink",
         asking && "bg-red-tint font-medium",
         it.current && !asking && "bg-hover-2 font-medium",
-        it.dim && "opacity-55",
       )}
     >
       {it.state && <StatusMark state={it.state} />}
@@ -1336,7 +1335,8 @@ export function Dialog({
             <IconButton icon="x" label={t("ui-atoms.close")} onClick={onClose} size={26} iconSize={14} />
           </div>
         )}
-        <div ref={body} data-dialog-body className={cx("min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-2 pb-4 [overflow-anchor:none]", !shown.footer && "max-sm:pb-[calc(16px+env(safe-area-inset-bottom))]")}>{shown.children}</div>
+        {/* text-meta: what the body does not size itself reads a step under the 14 px title, not at the page's 16 px */}
+        <div ref={body} data-dialog-body className={cx("min-h-0 flex-1 overflow-y-auto overscroll-contain text-meta [overflow-anchor:none] pt-2 pb-4 px-4", !shown.footer && "max-sm:pb-[calc(16px+env(safe-area-inset-bottom))]")}>{shown.children}</div>
         {/* data-dialog-footer: what a toast on a phone keeps clear of (Toasts) */}
         {shown.footer && <div data-dialog-footer className="flex shrink-0 items-center justify-end gap-2 border-t border-line bg-inset px-4 py-2.5 max-sm:pb-[calc(10px+env(safe-area-inset-bottom))]">{shown.footer}</div>}
       </div>

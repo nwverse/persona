@@ -182,8 +182,8 @@ Space ids carry no host kind, so a session's row names its host (`space_kind`), 
 | Rename spaces / tabs | Yes | Yes (written into Herdr App's layout) | Yes (`worktree.set` display name; `terminal.rename` for tabs, the assistant's guarded tab rename and the bulk rename included, #17043; on the web and iOS also a native chat's space, #17053, #17056) | Yes | Yes (`session.set_label` / `session.set_window_label`) | Spaces (Paseo's projects) and workspace titles on the web, #6297; no tabs (backend supports session names; app button currently only for terminal sessions) |
 | Native workspace pins first in the Agents workspace tree | No | No | Yes (Orca's own Pin, `isPinned` on a local worktree, in Orca's order; read only, #19323; [orca.md](orca.md), "Mapping") | No | No | Yes (Paseo's Pin, newest first, #9300; `docs/integrations/paseo.md` ("Pinned workspaces")) |
 | Split a pane, close a whole tab ([terminal.md](terminal.md), "21. Node menus") | Yes | No | Yes (`terminal.split`, `terminal.closeTab`; an Orca without them is refused and its `abilities` say so, #17043; the web, Android and iOS offer each item where `abilities` say, #17053, #17056) | No | Yes | No (no terminal) |
-| Live terminal, phone takeover | Yes | No | No live terminal; taking control fits the terminal to the phone's size, read by screen, typed into through `/keys` and given back when control ends (Android, and the web on a touch device, #19343; Orca's `terminal.resizeForClient`, #19324, [terminal.md](terminal.md) "32. Orca terminals at the phone's size") | No | No | No (no terminal) |
-| Colored screen reads, draft detection | Yes | No (plain text, dialogs only) | No colors; drafts seen (Orca 1.4.277 hands back the input box's text, which a plain read puts back in its row); before a message or one of Persona's own slash commands, Claude's grey suggestion is told from a draft by typing one character into the box and erasing it, so a draft refuses a message with `input_draft` as on herdr and Clear and Send (`clear_draft`) clears a one-row draft ([orca.md](orca.md), "The box probe (#17042)" and "Clearing a draft (#19340)") | Yes | Yes (`rex capture --format=vt`) | No (no terminal) |
+| Live terminal, phone takeover | Yes | Passive live view Yes with observer-capable cores (#22329); older cores fall back to screen reads; phone takeover No | No live terminal; taking control fits the terminal to the phone's size, read by screen, typed into through `/keys` and given back when control ends (Android, and the web on a touch device, #19343; Orca's `terminal.resizeForClient`, #19324, [terminal.md](terminal.md) "32. Orca terminals at the phone's size") | No | No | No (no terminal) |
+| Colored screen reads, draft detection | Yes | Yes through passive attach when the core offers observers (#22329), plain-text fallback on older cores; the colored path does draft / grey-text detection, while the plain fallback refuses dialogs only (herdr-core has no box probe) | No colors; drafts seen (Orca 1.4.277 hands back the input box's text, which a plain read puts back in its row); before a message or one of Persona's own slash commands, Claude's grey suggestion is told from a draft by typing one character into the box and erasing it, so a draft refuses a message with `input_draft` as on herdr and Clear and Send (`clear_draft`) clears a one-row draft ([orca.md](orca.md), "The box probe (#17042)" and "Clearing a draft (#19340)") | Yes | Yes (`rex capture --format=vt`) | No (no terminal) |
 | Change permission mode / thinking effort | Yes | Supported, untested | Yes (fake-runtime tests; checked on isolated Orca 1.4.277 and 1.4.284 with Claude Code 2.1.331): the mode by shift+tab; effort, speed and the model while the input box is empty or shows only Claude's grey suggestion (the box probe, #17042); a draft refuses them | Supported, untested | Supported, untested | Yes (end-to-end tested) |
 
 Windows: herdr has native Windows support since 0.9.5; except live terminal, capabilities match above. Orca works too. See [windows.md](../operations/windows.md), "herdr."
@@ -325,7 +325,7 @@ Selecting `herdr-both` attaches both herdr and herdr-core hosts:
 - Agents merges sessions; spaces / tabs, state, screen reads, messages, keys, closing route to the pane's own host, as when selected alone.
 - **Phone create / continue Not running / space rename use classic herdr** (complete capabilities); New Agent can also be pointed at Herdr App
   in its host picker. Continuing an exited Herdr App session from phone opens a new herdr pane with `--resume` (same Claude session ID, continuous
-  history, different window). herdr-core live terminal / phone takeover remain unavailable.
+  history, different window). herdr-core passive live view is available with observer-capable cores (#22329, with the plain-read fallback otherwise); phone takeover remains unavailable.
 - Neither slows the other: snapshots fetched concurrently with separate timeouts; herdr-core events refresh only herdr-core,
   herdr events only herdr; a failed side clears only its own online state.
 - Available only when both herdr and herdr-core are detected (can preselect offline, effective on reconnect; if only one exists,
@@ -487,13 +487,45 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   or process state cannot be verified, the terminal stays open. Older Orca runtimes without `terminal.inspectProcess` (#17039)
   cannot distinguish a shell from another program for this cleanup, so even an identified terminal is kept.
 - **Who closes a terminal**: the user (**Close** on a session, **Archive and close**, force archive of an Agent blocked on a confirmation, closing a pane or tab from the terminal list), the grace period above for a finished Agent's terminal, and a finished review's reviewer, an internal helper, which closes with its worktree copy.
-- **Checks**: `server/internal/archguard/terminal_guard_test.go` pins the manager functions that ask a node to close something, `server/internal/node/terminal_guard_test.go` the node functions that close a pane or tab; `TestHerdrStopKeepsTheTerminal`, `TestOrcaRetireKeepsTheTerminal` and `TestStartStartsHerdrFirst` cover the behavior; `TestOrcaGraceCloseOnlyAnIdleShell`, `TestOrcaFinishedTerminalsByHand`, `TestOrcaResumeInTheKeptShell` and `TestOrcaAdoptedRunIsGuarded` (`server/internal/node/hostorca_foreground_test.go`) cover Orca's.
+- **Checks**: `server/internal/archguard/terminal_guard_test.go` pins the manager functions that ask a node to close something, `server/internal/node/terminal_guard_test.go` the node functions that close a pane or tab; `TestHerdrStopKeepsTheTerminal`, `TestOrcaRetireKeepsTheTerminal` and `TestStartStartsHerdrFirst` cover the behavior; `TestOrcaGraceCloseOnlyAnIdleShell`, `TestOrcaFinishedTerminalsByHand`, `TestOrcaResumeInTheKeptShell` and `TestOrcaAdoptedRunIsGuarded` (`server/internal/node/hostorca_foreground_test.go`, `server/internal/node/orcahost/foreground_test.go`) cover Orca's.
+
+## Optional terminal drivers
+
+For maintainers packaging Tern and Rex, each CLI and its host form an independent, trusted driver package shipped
+inside the node. Both are omitted with `persona_without_engines_extra` or `persona_core_only`. **Neither counts as
+a zero-glue marketplace extension.** Orca remains a core engine.
+
+The composition root in `server/internal/modules/all/node/enginesextra.go` registers two functions per kind through
+`server/internal/node/engineport`. The driver packages have no dependency on the node.
+
+- `Probe(ctx)` returns availability and the binary version without opening a host or starting a session. Tern checks
+  `inspect` and Rex checks `server.status` with autostart disabled. The port supplies the registered ID and display
+  name, including when a driver is missing or disabled. In that case no CLI runs and the row is unavailable.
+- `Open(logf)` creates a fresh concrete host. Only the node uses the resulting internal `host.Host` and discovers
+  capabilities on the original instance. Both drivers watch changes, launch commands in panes, rename spaces and
+  slots, close panes and identify foreground programs. Only Rex can also split panes and close whole slots.
+
+The node chooses the host for start and resume, retains saved `tern:` and `rex:block:` pane IDs and refuses a missing
+engine without redirecting input. Its per-host context cancels the watcher when the module is disabled. Detaching
+views and streams leaves saved sessions and other hosts intact. Older nodes need no new feature or wire message.
+
+The public `NodeRuntime` in `sdk/go/wire/wire_gen.go` describes a packaged program. The node manages its lease,
+RPC and events in `server/internal/node/plugins_run.go` and allows only the hub callbacks listed by
+`PluginNodeHubMethod` in `server/internal/proto/plugin_node.go`. A session lifecycle API alone cannot preserve
+interactive access to existing panes. The node needs layout snapshots, screen contents, raw text and key input,
+foreground process IDs and pane environment names. Launching also passes a command to a terminal shell. These
+operations stay inside the trusted terminal host layer. The extension protocol grants no new terminal, shell or
+process-control methods.
 
 ## Tern
 
-[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` command line (`server/internal/modules/engines-extra/terncli`,
-`server/internal/modules/engines-extra/ternhost`, wired through `server/internal/node/engineport`, #2154): nothing else to install, and `tern` is found on PATH, in `~/.local/bin` or in the app bundle
-(`/Applications/Tern.app/Contents/MacOS/tern`), so a node with only the system's PATH (launchd, systemd) finds it too.
+[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` CLI (#2154).
+The client in `server/extensions/engines-extra/terncli` uses only the Go standard library. Maintainers can build
+and test it offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
+`server/internal/modules/engines-extra/ternhost` uses the same client through the existing node registration.
+
+The client looks for `tern` on PATH, then in `~/.local/bin`, then on macOS in the system or user Tern app bundle.
+This lets a node running under launchd or systemd find Tern even with only the system PATH.
 
 - **Spaces, slots, panes**: Tern's sessions are spaces and their tabs slots; every terminal block is a pane, `tern:<block id>` (the number Tern
   puts in the block's processes as `TERN_PANE`, which hooks read: `nodeclient.HookPane`). Browser and file blocks are not panes. Every open window is
@@ -519,11 +551,15 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
 
 ## Rex
 
-Rex is a multiplexing terminal driven through its `rex` CLI and server control API (`server/internal/modules/engines-extra/rexcli`,
-`server/internal/modules/engines-extra/rexhost`, wired through `server/internal/node/engineport`, #12334). `rex` is located on PATH, in `~/.local/bin/rex`, or on macOS inside
+Rex is a multiplexing terminal driven through its `rex` CLI and server control API (#12334). The client in
+`server/extensions/engines-extra/rexcli` uses only the Go standard library. Maintainers can build and test it
+offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
+`server/internal/modules/engines-extra/rexhost` uses that same client and keeps the terminal host contract inside the node.
+
+The client looks for `rex` on PATH, in `~/.local/bin/rex`, or on macOS inside
 `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex` and
-the Rex app bundles. Every command passes `--autostart=false` so probing and snapshotting never launch a Rex server
-unexpectedly.
+the Rex app bundles. The binary reports its version locally. Every server request passes `--autostart=false`
+so probing and snapshotting never launch a Rex server.
 
 - **Spaces, slots, panes**: Rex sessions are spaces, windows are slots, and `com.superlogical.terminal` blocks are
   panes stored as `rex:<block id>` (where `<block id>` is Rex's full `block:<uuid>`, matching the `REX_BLOCK`
@@ -584,6 +620,25 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   of its earlier ones too, newest first (`earlier_transcripts`, [runtimes.md](runtimes.md)), so the node lists none of them as a session
   not running beside the thread and the manager shows no archive record under them (#26214). A thread whose latest provider thread is not
   Claude's still names none, earlier ones included.
+- **A thread's Codex conversation** (`node/t3codebridge_transcripts.go`, #31322): a thread on a Codex provider runs Codex through T3
+  Code's own app-server, so its conversation is also a Codex rollout on this computer, which the node used to list a second time as
+  Codex history (read-only, not running) and archived on its own once it idled out. The same state database names that Codex thread
+  (the `codex` driver's native thread), and a thread whose latest provider thread is Codex's names it on its row (`codex_thread`, as
+  Paseo's rows do, [runtimes.md](runtimes.md)): the thread is listed once and the Codex thread's own sub-Agents hang off it. Its
+  content, sending and Resume stay the bridge's (`/mcp` and `t3 thread send`); the history row only ever offered reading, so nothing
+  sent to its id is redirected. Only the latest Codex thread is named: one of an earlier, replaced Codex provider thread is still listed as
+  history. Archive records the history rows got before this stay in Archived.
+- **T3 Code's sender note** (`transcript/t3code.go`): in front of a message an agent or a tool sent rather than a person typed,
+  T3 Code writes a line for the model and a blank line (`[T3 Code: this message came through T3 Code's tools, not from the user
+  typing in this chat.]`, or that another thread's agent or a scheduled task sent it). Every message the node sends with
+  `t3 thread send` comes with it, so in the thread's Claude transcript Persona's provenance block was no longer the message's leading
+  block: an A2A request's relay id went unread, and its task stayed `working` after the thread had answered; a relayed message read
+  as the owner's words. The node's transcript reader drops the note on lines T3 Code wrote (entrypoint `t3-code`) where a Persona
+  context block follows it, and on reads, so transcripts written before this read the same way. The note also kept the line of a
+  message sent from the app from fitting what was sent, so the line was tied to no send (no `client_msg_id`) and the owner saw the
+  note in front of their own words (#31309). The node's echo matching reads a line's words without the note, and the line it ties to
+  a send Persona made is served without it: the send's record says who sent it (the owner, or its `message_source`). The transcript
+  keeps the note. Anywhere else the note stays: before another agent's own words it is the only sign that the owner did not write them.
 - **Waiting on the user**: a run that asks a question or wants an approval keeps running in T3 Code, and its thread's status says only
   `running`; T3 Code's `waiting` means background work the run still holds. So for each live thread the bridge reads `pendingRequestCount`
   (`t3_thread_read`, as T3 Code's own command line does), and a thread with one or more is Needs you; `waiting` with none is working. A server
@@ -622,6 +677,16 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   missing receipt) return `delivered: "unknown"` without falling back so the message is never delivered twice. A new thread goes to the
   T3 project whose folder is the deepest one holding the chosen directory, in the permission mode picked (below), else that project's
   default mode; a directory outside every T3 project is refused.
+- **Calls from a thread** (`node/clicall.go`, `claudeCallerSession`; `node/runtimetranscript.go`, `t3codeThreadOf`): a thread on
+  Claude has no Persona MCP tools, so its Agent runs `personad tool <name>`, as Codex does. Its claude is in no pane and no Codex thread,
+  and its Claude session is not one Persona lists: Persona lists the thread, whose row names that session as its transcript (above). The
+  node binds such a call to the thread itself: the live claude nearest the caller in its process lineage, that claude's session from
+  Claude's own session file, the bridge's one row naming that session, and that claude being a child of the T3 server the bridge reads
+  (the pid in its runtime state). Anything else goes as before: no such row or two, or a claude elsewhere that resumed the thread's
+  session (in a terminal, or nested under a thread's claude), which speaks for itself. Before, an A2A call went as the Claude session
+  (an `a2a_send` recorded a sender nobody lists, `a2a_report` found no task addressed to it) and the Agent tools of the thread's to-do
+  (`todo_decisions`, `report_to_supervisor` and the rest of `callerTools`) were refused as if no Agent had called them. The permission
+  evidence of a send (`source_permission`) is the thread's, its class read from the mode the Claude session runs in.
 - **Provider and model of a new thread** (`node/t3codebridge_models.go`): T3 Code starts a thread with the model its caller passes, else
   its default model for the project, options and all: the project's own, else the default for all projects (Settings › Threads › New
   threads › Model); it refuses a start when there is neither ("Pass modelSelection: the project has no default model"). That default may be
@@ -1084,10 +1149,10 @@ hubs and logs (`docs/protocol/rolling-upgrade-compatibility.md`, "Orca refusals 
 
 | Code | Data `reason` | When |
 | --- | --- | --- |
-| `orca_not_registered`, `orca_workspace_unavailable` | | a start Orca could not place: no project open, or the chosen workspace gone (`node/hostorca_launch.go`) |
+| `orca_not_registered`, `orca_workspace_unavailable` | | a start Orca could not place: no project open, or the chosen workspace gone (`node/orcahost/launch.go`) |
 | `runtime_session` | | a resume of a session another app's runtime owns, an Orca chat's (`node/control.go`) |
 | `codex_launch_preferences` | `unreadable`, `custom`, `shell`, `quoting` | Orca's Codex launch settings a stock Codex start cannot follow (`node/codex_orca_launch_defaults.go`) |
-| `engine_missing` | `not_running`, `not_installed`, `incompatible`, `unavailable`, `start_failed`, `resume_unavailable`, `not_enabled`, `none` | the engine could not take the start or resume; `engine` names it, except for `none` (no engine turned on) |
+| `engine_missing` | `not_running`, `not_installed`, `incompatible`, `unavailable`, `start_failed`, `resume_unavailable`, `not_enabled`, `none` | the engine could not take the start or resume; `engine` names it, except for `none` (no engine turned on). For `unavailable` and `start_failed` of a start, `available` lists the other engines the computer was found to have (node.info's `engines`), and the words name them and where to switch (Settings › Computers › this computer › Engine) instead of only installing the missing one (`node/control.go` workspaceFor, #31300) |
 | `not_running` | `engine`, `directory_gone`, `resume_timeout`, `agent_exited` | a message to a session that is not running (`node/sendsafe.go`, `node/pi.go`) |
 | `not_delivered` | `terminal_refused`, `terminal_finished`, `screen_unreadable` | nothing was typed |
 | `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`); for a herdr terminal that holds something else, `occupant` (`agent`, `command`, `shell`) with `program`, `title`, `folder`, `working` and a `close_token` the user's confirmation sends back as `terminal_token` (`node/close_occupant.go`, #22965) |

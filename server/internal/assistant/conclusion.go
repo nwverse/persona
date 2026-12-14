@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -164,14 +165,20 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 	c := botcard.NewCard(title, color, clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).Tag(i18n.T(l, "assistant-reports.tag_conclusion"), botcard.Neutral)
 	// The goal, where it is now (with how far the work went out) and the evidence below (#3218).
 	now := botcard.EscapeMarkdown(verdictText(l, &a, delivery))
-	if live := liveText(l, s.todoStages(ctx)[t.ID]); live != "" {
-		now += " · " + botcard.EscapeMarkdown(live)
+	notice := acceptedDeliveryNotice(l, t)
+	if notice == "" || delivery != nil && delivery.State == deliveryLive {
+		if live := liveText(l, s.todoStages(ctx)[t.ID]); live != "" {
+			now += " · " + botcard.EscapeMarkdown(live)
+		}
 	}
 	c.Markdown(i18n.T(l, "assistant-reports.goal_head", i18n.Args{"goal": botcard.EscapeMarkdown(clip(oneLine(t.Title), 80)), "now": now}))
 	// The criteria and how each ended stay on the task's page, not on the card (#10380): the card leads with the result,
 	// and names only what was not met, so a shortfall is never hidden behind "Done".
 	if line := notMetLine(l, s.resultOfTodo(t.ID)); line != "" {
 		c.Markdown(line)
+	}
+	if notice != "" {
+		c.Markdown(botcard.EscapeMarkdown(strings.TrimSpace(notice)))
 	}
 	if len(a.Links) == 0 && a.Link != "" {
 		c.Markdown(i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(a.Link, 80)) + "](" + a.Link + ")"}))
@@ -392,27 +399,11 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		return c
 	}
 
-	var bs []botcard.Button
-	var menu []botcard.MenuItem
 	hint := "assistant-reports.verdict_decide_hint_none"
 	if a.Recommend != "" {
-		bs = append(bs, botcard.Btn(i18n.T(l, "assistant-reports.verdict_take"), botcard.Primary, map[string]any{"a": "accept", "id": t.ID}))
 		hint = "assistant-reports.verdict_decide_hint"
 	}
-	for i, o := range a.Options {
-		if i == 0 && a.Recommend != "" && o.Label == a.Recommend {
-			continue
-		}
-		if len(bs) < 3 {
-			bs = append(bs, botcard.Btn(clipWordSafe(o.Label, 20), botcard.Default, map[string]any{"a": "accept", "id": t.ID, "opt": o.Label}))
-			continue
-		}
-		menu = append(menu, botcard.MenuItem{Label: clipWordSafe(o.Label, 20), Value: map[string]any{"opt": o.Label}})
-	}
-	for _, r := range ownerResponses {
-		menu = append(menu, botcard.MenuItem{Label: i18n.T(l, "assistant-reports.decision_response_"+r), Value: map[string]any{"resp": r}})
-	}
-	c.Buttons(append(bs, botcard.Overflow(map[string]any{"a": "accept", "id": t.ID}, menu...))...)
+	c.Buttons(decisionformat.CardActions(l, t.ID, a.Recommend, a.Options, ownerResponses)...)
 	if followUpNotice != "" {
 		c.Note(followUpNotice)
 	}

@@ -139,18 +139,49 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
             }
             resolve
         },
-        agentShares = agentShares?.let { provider -> AgentSharesProvider { session, manager ->
+        agentShares = agentShares?.inGroup(names),
+        review = review?.inGroup(names),
+        skillCatalog = skillCatalog?.inGroup(names),
+    )
+}
+
+internal fun AgentSharesProvider.inGroup(names: GroupNames): AgentSharesProvider {
+    if (names.plain) return this
+    val provider = this
+    return object : AgentSharesProvider {
+        override fun forSession(session: SessionKey, manager: String): AgentShares =
+            forSession(session, manager, ShareTargetKind.Agent)
+
+        override fun forSession(session: SessionKey, manager: String, kind: ShareTargetKind): AgentShares {
             if (GroupKeys.namespaceOf(session.machineId) != names.namespace) throw AgentShareFailure("session_conflict")
-            val api = provider.forSession(names.raw(session), manager)
-            object : AgentShares by api {
+            val api = provider.forSession(names.raw(session), manager, kind)
+            return object : AgentShares by api {
                 override suspend fun create(request: ShareCreateRequest): ShareCreated {
-                    if (request.machine != session.machineId || request.sessionId != session.sessionId) throw AgentShareFailure("session_conflict")
+                    if (request.machine != session.machineId || request.sessionId != session.sessionId) {
+                        throw AgentShareFailure("session_conflict")
+                    }
                     return api.create(request.copy(machine = names.rawMachine(request.machine)))
                 }
             }
-        } },
-        review = review?.inGroup(names),
-    )
+        }
+    }
+}
+
+internal fun SkillCatalogApi.inGroup(names: GroupNames): SkillCatalogApi {
+    if (names.plain) return this
+    val source = this
+    return object : SkillCatalogApi {
+        override suspend fun sessionSkills(machineId: String, sessionId: String): SkillCatalogResponse? =
+            source.sessionSkills(names.rawMachine(machineId), sessionId)
+
+        override suspend fun assistantSkills(
+            machineId: String,
+            sessionId: String?,
+            launcher: String?,
+            manager: String?,
+        ): SkillCatalogResponse? =
+            source.assistantSkills(names.rawMachine(machineId), sessionId, launcher, manager)
+    }
 }
 
 internal fun DraftRepository.inGroup(names: GroupNames): DraftRepository {
@@ -225,6 +256,8 @@ internal fun ChatActions.inGroup(names: GroupNames): ChatActions {
             source.deleteUndelivered(names.rawSession(session), messageId)
         override suspend fun info(session: Session) = source.info(names.rawSession(session))
         override suspend fun completeRow(session: Session) = source.completeRow(names.rawSession(session))?.let(names::session)
+        override suspend fun completeRow(session: Session, includeArchived: Boolean) =
+            source.completeRow(names.rawSession(session), includeArchived)?.let(names::session)
         override suspend fun childRows(session: Session) = source.childRows(names.rawSession(session)).map(names::session)
         override suspend fun childPage(session: Session, since: String?): SessionListPage {
             val page = source.childPage(names.rawSession(session), since)
@@ -236,6 +269,11 @@ internal fun ChatActions.inGroup(names: GroupNames): ChatActions {
         }
         override suspend fun interactionHistory(session: Session) = source.interactionHistory(names.rawSession(session))
             .map { it.copy(interaction = names.interaction(it.interaction)) }
+        override suspend fun standingAuthorizations(session: Session) = source.standingAuthorizations(names.rawSession(session))?.let { list ->
+            list.translateMachines(names)
+        }
+        override suspend fun revokeStandingAuthorization(session: Session, id: String) =
+            source.revokeStandingAuthorization(names.rawSession(session), id)
         override suspend fun restoreModel(session: Session) = source.restoreModel(names.rawSession(session))
         override suspend fun catalogPrices(ids: List<String>) = source.catalogPrices(ids)
         override suspend fun fork(session: Session, atItemId: String) = source.fork(names.rawSession(session), atItemId)
@@ -263,6 +301,9 @@ internal fun ChatActions.inGroup(names: GroupNames): ChatActions {
                 is AgentStartResult.Created -> AgentStartResult.Created(names.session(r.session))
                 else -> r
             }
+        override suspend fun questionReads(session: SessionKey) = source.questionReads(names.raw(session))
+        override suspend fun markQuestionsRead(session: SessionKey, ids: List<String>) =
+            source.markQuestionsRead(names.raw(session), ids)
     }
 }
 
@@ -314,6 +355,16 @@ internal fun MachineManagement.inGroup(names: GroupNames): MachineManagement {
             names.machine(source.setEngineHosts(names.rawMachine(machineId), hosts, default))
         override suspend fun botmux(machineId: String) = source.botmux(names.rawMachine(machineId))
         override suspend fun setBotmux(machineId: String, on: Boolean) = source.setBotmux(names.rawMachine(machineId), on)
+        override suspend fun personaSessionFilter(machineId: String, manager: String?) =
+            source.personaSessionFilter(names.rawMachine(machineId), manager)
+        override suspend fun setPersonaSessionFilter(
+            machineId: String,
+            on: Boolean,
+            scope: MachinePersonaSessionFilterScope,
+            manager: String?,
+        ) = source.setPersonaSessionFilter(names.rawMachine(machineId), on, scope, manager)
+        override fun personaSessionFilterChanges(machineId: String, manager: String?) =
+            source.personaSessionFilterChanges(names.rawMachine(machineId), manager)
         override suspend fun setOrcaChatStarts(machineId: String, on: Boolean) = source.setOrcaChatStarts(names.rawMachine(machineId), on)
         override suspend fun claudeSettings(machineId: String) = source.claudeSettings(names.rawMachine(machineId))
         override suspend fun setClaudeSetting(machineId: String, key: String, value: JsonElement) =
@@ -335,6 +386,13 @@ internal fun MachineManagement.inGroup(names: GroupNames): MachineManagement {
         override suspend fun browser(machineId: String) = source.browser(names.rawMachine(machineId))
         override suspend fun setBrowser(machineId: String, enabled: Boolean) = source.setBrowser(names.rawMachine(machineId), enabled)
         override suspend fun browserJob(machineId: String, action: String) = source.browserJob(names.rawMachine(machineId), action)
+        override suspend fun computer(machineId: String) = source.computer(names.rawMachine(machineId))
+        override suspend fun setComputer(machineId: String, enabled: Boolean) = source.setComputer(names.rawMachine(machineId), enabled)
+        override suspend fun computerJob(machineId: String, action: String) = source.computerJob(names.rawMachine(machineId), action)
+        override suspend fun computerApps(machineId: String, expectedManager: String?) =
+            source.computerApps(names.rawMachine(machineId), expectedManager)
+        override suspend fun revokeComputerApp(machineId: String, bundleId: String, expectedManager: String?) =
+            source.revokeComputerApp(names.rawMachine(machineId), bundleId, expectedManager)
         override suspend fun usageWindows() = source.usageWindows()
         override suspend fun moveToManager(machineId: String, manager: String) =
             source.moveToManager(names.rawMachine(machineId), manager).let { it.copy(machineId = names.machineId(it.machineId)) }
@@ -353,10 +411,24 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
                 steps = r.steps.map { step -> step.copy(machine = step.machine?.takeIf(String::isNotBlank)?.let(names::machineId)) })
         }
         override suspend fun dismissReadiness(dismissed: Boolean) = source.dismissReadiness(dismissed)
-        override suspend fun config() = source.config().let { it.copy(machineId = names.machineId(it.machineId)) }
+        override suspend fun config() = source.config().let { cfg ->
+            cfg.copy(
+                machineId = names.machineId(cfg.machineId),
+                conversationPins = cfg.conversationPins.map { pin ->
+                    if (pin.machineId.isBlank()) pin else pin.copy(machineId = names.machineId(pin.machineId))
+                },
+            )
+        }
         override suspend fun updateConfig(update: AssistantConfigUpdate) =
             source.updateConfig(update.copy(machineId = update.machineId?.let(names::rawMachine)))
-                .let { it.copy(machineId = names.machineId(it.machineId)) }
+                .let { cfg ->
+                    cfg.copy(
+                        machineId = names.machineId(cfg.machineId),
+                        conversationPins = cfg.conversationPins.map { pin ->
+                            if (pin.machineId.isBlank()) pin else pin.copy(machineId = names.machineId(pin.machineId))
+                        },
+                    )
+                }
         override suspend fun launchers(machineId: String) = source.launchers(names.rawMachine(machineId))
         override suspend fun assistantLaunchers(machineId: String) = source.assistantLaunchers(names.rawMachine(machineId))
         override suspend fun assistantLauncherList(machineId: String) = source.assistantLauncherList(names.rawMachine(machineId))
@@ -364,8 +436,13 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
             source.assistantLauncherList(names.rawMachine(machineId), refresh)
         override suspend fun mainAssistantLauncherList(machineId: String, refresh: Boolean) =
             source.mainAssistantLauncherList(names.rawMachine(machineId), refresh)
+        override suspend fun taskLauncherList(machineId: String, refresh: Boolean) =
+            source.taskLauncherList(names.rawMachine(machineId), refresh)
         override suspend fun launcherModels(machineId: String, launcher: String) = source.launcherModels(names.rawMachine(machineId), launcher)
+        override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) =
+            source.launcherModels(names.rawMachine(machineId), launcher, refresh)
         override suspend fun setModelPick(session: SessionKey, pick: persona.core.contracts.ModelPick) = source.setModelPick(names.raw(session), pick)
+        override suspend fun setModelPickPinned(session: SessionKey, pinned: Boolean) = source.setModelPickPinned(names.raw(session), pinned)
         override suspend fun clearModelPick(session: SessionKey) = source.clearModelPick(names.raw(session))
         override suspend fun lastGoodModel(session: SessionKey) = source.lastGoodModel(names.raw(session))?.let { g ->
             g.copy(machine = g.machine.takeIf(String::isNotBlank)?.let(names::machineId).orEmpty())
@@ -386,10 +463,26 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
             )
         override suspend fun endConversation(session: SessionKey) = source.endConversation(names.raw(session))
         override suspend fun compactConversation(session: SessionKey) = source.compactConversation(names.raw(session))
+        override suspend fun deliverQuietRelays(session: SessionKey) = source.deliverQuietRelays(names.raw(session))
         override suspend fun archiveConversation(session: SessionKey) = source.archiveConversation(names.raw(session))
         override suspend fun unarchiveConversation(session: SessionKey) = source.unarchiveConversation(names.raw(session))
         override suspend fun deleteConversation(session: SessionKey) = source.deleteConversation(names.raw(session))
         override suspend fun setConversationTags(session: SessionKey, tags: List<String>) = source.setConversationTags(names.raw(session), tags)
+        override suspend fun saveConversationGroups(
+            groups: List<ConversationGroup>,
+            expected: List<ConversationGroup>,
+        ) = source.saveConversationGroups(groups, expected)
+        override suspend fun setConversationGroup(
+            session: SessionKey,
+            group: String,
+            color: String?,
+            expected: List<ConversationGroup>?,
+        ) = source.setConversationGroup(names.raw(session), group, color, expected)
+        override suspend fun renameConversationGroup(
+            from: String,
+            to: String,
+            expected: List<ConversationGroup>?,
+        ) = source.renameConversationGroup(from, to, expected)
         override suspend fun archivedConversations() = source.archivedConversations().map(names::session)
         override suspend fun searchChats(query: String, limit: Int) = source.searchChats(query, limit)?.let { answer ->
             answer.copy(results = answer.results.map { result ->
@@ -399,20 +492,40 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun renameConversation(session: SessionKey, title: String) = source.renameConversation(names.raw(session), title)
         override suspend fun makeDirection(session: SessionKey) = source.makeDirection(names.raw(session))
         override suspend fun endDirection(session: SessionKey) = source.endDirection(names.raw(session))
+        override suspend fun pinConversation(session: SessionKey) = source.pinConversation(names.raw(session))
+        override suspend fun unpinConversation(session: SessionKey) = source.unpinConversation(names.raw(session))
+        override suspend fun endDirectionAndPin(session: SessionKey) = source.endDirectionAndPin(names.raw(session))
         override suspend fun newMainConversation(carrySummary: Boolean, expect: String?) =
             source.newMainConversation(carrySummary, expect)
         override suspend fun clearMainConversation(expect: String?) = source.clearMainConversation(expect)
+        private fun TaskExecution.local() =
+            copy(machineId = machineId.takeIf { it.isNotBlank() }?.let(names::machineId).orEmpty())
         private fun ScheduledTask.local() =
             copy(machineId = machineId?.takeIf { it.isNotBlank() }?.let(names::machineId),
-                runMachineId = runMachineId?.takeIf { it.isNotBlank() }?.let(names::machineId))
+                runMachineId = runMachineId?.takeIf { it.isNotBlank() }?.let(names::machineId),
+                executionMachineId = executionMachineId?.takeIf { it.isNotBlank() }?.let(names::machineId),
+                execution = execution?.local(),
+                runExecution = runExecution?.local())
         override suspend fun tasks() = source.tasks().map { it.local() }
-        override suspend fun saveTask(task: ScheduledTask) = source.saveTask(task).local()
+        override suspend fun tasks(tag: String?) = source.tasks(tag).map { it.local() }
+        override suspend fun saveTask(task: ScheduledTask) = source.saveTask(
+            task.copy(executionMachineId = task.executionMachineId?.let { id -> if (id.isEmpty()) "" else names.rawMachine(id) }),
+        ).local()
+        override suspend fun patchTask(id: String, patch: ScheduledTaskPatch) = source.patchTask(id, patch).local()
         override suspend fun deleteTask(id: String) = source.deleteTask(id)
         override suspend fun runTask(id: String) = names.key(source.runTask(id))
         override suspend fun freshTask(id: String) = source.freshTask(id).local()
         override suspend fun previewCron(expression: String) = source.previewCron(expression)
         override suspend fun revokeTaskStartGrant(id: String, kind: String?) = source.revokeTaskStartGrant(id, kind).local()
-        override suspend fun runs() = source.runs().map { it.copy(machineId = it.machineId?.let(names::machineId)) }
+        override suspend fun skipNextTask(id: String, at: String) = source.skipNextTask(id, at).local()
+        override suspend fun clearSkipNextTask(id: String, at: String, token: String) = source.clearSkipNextTask(id, at, token).local()
+        override suspend fun runs() = source.runs().map {
+            it.copy(
+                machineId = it.machineId?.takeIf { id -> id.isNotBlank() }?.let(names::machineId),
+                originMachineId = it.originMachineId?.takeIf { id -> id.isNotBlank() }?.let(names::machineId),
+                execution = it.execution?.local(),
+            )
+        }
         override suspend fun notes() = source.notes().let { it.copy(machineId = names.machineId(it.machineId)) }
         override suspend fun setNotes(text: String) = source.setNotes(text)
         override suspend fun memory() = source.memory()
@@ -426,12 +539,15 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun skills() = source.skills().let { it.copy(machineId = names.machineId(it.machineId)) }
         override suspend fun alwaysGrants(session: SessionKey) = source.alwaysGrants(names.raw(session))
         override suspend fun revokeAlwaysGrant(session: SessionKey, keyHash: String) = source.revokeAlwaysGrant(names.raw(session), keyHash)
-        override suspend fun standingAuthorizations() = source.standingAuthorizations().let { list ->
-            list.copy(authorizations = list.authorizations.map { grant ->
-                grant.copy(machineId = grant.machineId.takeIf { it.isNotBlank() }?.let(names::machineId).orEmpty())
-            })
-        }
+        override suspend fun standingAuthorizations() = source.standingAuthorizations().translateMachines(names)
         override suspend fun revokeStandingAuthorization(id: String) = source.revokeStandingAuthorization(id)
+        override suspend fun outboundMessages() = source.outboundMessages()
+        override suspend fun setAgentCommunication(enabled: Boolean) = source.setAgentCommunication(enabled)
+        override suspend fun outboundApprovalStatus(approvalId: String) = source.outboundApprovalStatus(approvalId)
+        override suspend fun watches() = source.watches()
+        override suspend fun pauseWatch(id: String) = source.pauseWatch(id)
+        override suspend fun resumeWatch(id: String) = source.resumeWatch(id)
+        override suspend fun deleteWatch(id: String) = source.deleteWatch(id)
         override suspend fun tracks() = source.tracks()
         override suspend fun trackKinds() = source.trackKinds()
         override suspend fun createTrack(track: persona.core.contracts.api.TrackCreate) = source.createTrack(track)
@@ -481,17 +597,34 @@ internal fun AssistantConversations.inGroup(names: GroupNames, scope: CoroutineS
     val source = this
     return object : AssistantConversations {
         override val assistant = source.assistant.mapIn(scope) { snapshot ->
-            AssistantSnapshot(snapshot.mainSession?.let(names::key), snapshot.conversations.map(names::session), snapshot.manager, snapshot.managerId,
-                snapshot.leaders, snapshot.directionNames,
+            snapshot.copy(
+                mainSession = snapshot.mainSession?.let(names::key),
+                conversations = snapshot.conversations.map(names::session),
                 directionTree = snapshot.directionTree?.mapMachines(names::machineId),
-                backgroundSupervisor = snapshot.backgroundSupervisor, recentTaskChats = snapshot.recentTaskChats,
                 externalDirections = snapshot.externalDirections.mapValues { it.value.mapMachine(names::machineId) },
-                tasksKernel = snapshot.tasksKernel)
+                conversationPins = snapshot.conversationPins.map { pin ->
+                    if (pin.machineId.isBlank()) pin else pin.copy(machineId = names.machineId(pin.machineId))
+                },
+            )
         }
         override val pinned = source.pinned.mapIn(scope) { keys -> keys.mapTo(LinkedHashSet(), names::key) }
         override suspend fun refresh() = source.refresh()
         override suspend fun updateRecentTaskChats(value: Boolean?) = source.updateRecentTaskChats(value)
         override suspend fun recentTaskChatsUpdater() = source.recentTaskChatsUpdater()
+        override suspend fun updateConversationOrder(value: List<String>?) = source.updateConversationOrder(value)
+        override suspend fun conversationOrderUpdater() = source.conversationOrderUpdater()
+        override suspend fun updateConversationTagFilters(value: ConversationTagFilters) = source.updateConversationTagFilters(value)
+        override suspend fun conversationTagFiltersUpdater() = source.conversationTagFiltersUpdater()
+        override suspend fun updateConversationGroups(value: ConversationGroupsSetting) = source.updateConversationGroups(value)
+        override suspend fun conversationGroupsUpdater() = source.conversationGroupsUpdater()
+        override suspend fun conversationPinsUpdater(): suspend (List<ConversationPin>) -> Unit {
+            val rawUpdater = source.conversationPinsUpdater()
+            return { pins ->
+                rawUpdater(pins.map { pin ->
+                    if (pin.machineId.isBlank()) pin else pin.copy(machineId = names.rawMachine(pin.machineId))
+                })
+            }
+        }
         override suspend fun applyAssistantConfig(owner: String, config: persona.core.contracts.api.AssistantConfig) =
             source.applyAssistantConfig(owner, config)
         override suspend fun beginConversationArchive(session: SessionKey, archived: Boolean) =
@@ -540,6 +673,13 @@ internal fun AgentOperations.inGroup(names: GroupNames): AgentOperations {
                 is AgentStartResult.Created -> AgentStartResult.Created(names.session(r.session))
                 else -> r
             }
+        override suspend fun fullDeviceAccess(machineId: String) = source.fullDeviceAccess(names.rawMachine(machineId))
+        override suspend fun previewSpaceClose(machineId: String, request: SpaceClosePreviewRequest) =
+            source.previewSpaceClose(names.rawMachine(machineId), request)
+        override suspend fun confirmSpaceClose(machineId: String, token: String) =
+            source.confirmSpaceClose(names.rawMachine(machineId), token)
+        override suspend fun undoSpaceClose(machineId: String, undoToken: String) =
+            source.undoSpaceClose(names.rawMachine(machineId), undoToken)
     }
 }
 
@@ -593,6 +733,7 @@ internal fun AgentsWiringState.inGroup(names: GroupNames, scope: CoroutineScope)
         },
         creation = creation?.inGroup(names),
         archives = archives?.inGroup(names),
+        agentShares = agentShares?.inGroup(names),
         drafts = drafts?.let { source -> AgentsDraftSource { key -> source.observe(names.raw(key)) } },
         mainSender = mainSender?.inGroup(names, scope),
     )
@@ -646,6 +787,13 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
         override suspend fun pull(machineId: String, cwd: String) = source.pull(names.rawMachine(machineId), cwd)
         override suspend fun show(machineId: String, cwd: String, hash: String) = source.show(names.rawMachine(machineId), cwd, hash)
         override suspend fun stat(machineId: String, cwd: String, paths: List<String>) = source.stat(names.rawMachine(machineId), cwd, paths)
+        override fun readsFileInfo(machineId: String) = source.readsFileInfo(names.rawMachine(machineId))
+        override suspend fun fileInfo(machineId: String, cwd: String, path: String) = source.fileInfo(names.rawMachine(machineId), cwd, path)
+        override fun changesPermissions(machineId: String) = source.changesPermissions(names.rawMachine(machineId))
+        override suspend fun chmod(machineId: String, cwd: String, path: String, mode: Int) =
+            source.chmod(names.rawMachine(machineId), cwd, path, mode)
+        override suspend fun findFiles(machineId: String, directory: String, limit: Int?) =
+            source.findFiles(names.rawMachine(machineId), directory, limit)
         override suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File) =
             source.download(names.rawMachine(machineId), cwd, path, into)
         override suspend fun download(
@@ -669,11 +817,71 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
             source.rename(names.rawMachine(machineId), cwd, path, name)
         override suspend fun move(machineId: String, cwd: String, path: String, directory: String, conflict: SessionMoveConflictPolicy?) =
             source.move(names.rawMachine(machineId), cwd, path, directory, conflict)
+        override suspend fun move(
+            machineId: String,
+            cwd: String,
+            paths: List<String>,
+            directory: String,
+            conflict: SessionMoveConflictPolicy?,
+        ) = source.move(names.rawMachine(machineId), cwd, paths, directory, conflict)
         override suspend fun trash(machineId: String, cwd: String, paths: List<String>) = source.trash(names.rawMachine(machineId), cwd, paths)
         override suspend fun restore(machineId: String, trashIds: List<String>) = source.restore(names.rawMachine(machineId), trashIds)
+        override fun copiesFiles(machineId: String) = source.copiesFiles(names.rawMachine(machineId))
+        override suspend fun copy(
+            machineId: String,
+            cwd: String,
+            paths: List<String>,
+            directory: String,
+            conflict: SessionMoveConflictPolicy?,
+            operationId: String?,
+        ) = source.copy(names.rawMachine(machineId), cwd, paths, directory, conflict, operationId)
+        override fun zipsFiles(machineId: String) = source.zipsFiles(names.rawMachine(machineId))
+        override suspend fun zip(
+            machineId: String,
+            cwd: String,
+            paths: List<String>,
+            name: String?,
+            directory: String?,
+            operationId: String?,
+        ) = source.zip(names.rawMachine(machineId), cwd, paths, name, directory, operationId)
+        override suspend fun fileOperation(machineId: String, operationId: String) =
+            source.fileOperation(names.rawMachine(machineId), operationId)
+        override fun createsFolders(machineId: String) = source.createsFolders(names.rawMachine(machineId))
+        override fun uploadsFiles(machineId: String) = source.uploadsFiles(names.rawMachine(machineId))
+        override suspend fun upload(
+            machineId: String,
+            cwd: String,
+            directory: String,
+            name: String,
+            contentLength: Long,
+            openInput: () -> java.io.InputStream,
+            conflict: SessionMoveConflictPolicy?,
+            onProgress: (uploaded: Long, total: Long) -> Unit,
+        ) = source.upload(names.rawMachine(machineId), cwd, directory, name, contentLength, openInput, conflict, onProgress)
+        override suspend fun makeFolder(machineId: String, cwd: String, directory: String, name: String) =
+            source.makeFolder(names.rawMachine(machineId), cwd, directory, name)
+        override fun writesTextFiles(machineId: String) = source.writesTextFiles(names.rawMachine(machineId))
+        override suspend fun writeTextFile(
+            machineId: String,
+            cwd: String,
+            path: String,
+            text: String,
+            options: SessionFileWriteOptions,
+        ) = source.writeTextFile(names.rawMachine(machineId), cwd, path, text, options)
         override fun reviewsChanges(machineId: String) = source.reviewsChanges(names.rawMachine(machineId))
         override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec) =
             source.review(names.rawMachine(machineId), cwd, target)
+        override fun previewsArchives(machineId: String) = source.previewsArchives(names.rawMachine(machineId))
+        override suspend fun archiveList(machineId: String, cwd: String, path: String) =
+            source.archiveList(names.rawMachine(machineId), cwd, path)
+        override suspend fun downloadArchiveEntry(
+            machineId: String, cwd: String, path: String, entry: String, revision: String,
+            into: java.io.File, inline: Boolean, onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.downloadArchiveEntry(names.rawMachine(machineId), cwd, path, entry, revision, into, inline, onProgress)
+        override suspend fun downloadArchiveEntry(
+            machineId: String, cwd: String, path: String, entry: String, revision: String,
+            into: java.io.OutputStream, inline: Boolean, onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.downloadArchiveEntry(names.rawMachine(machineId), cwd, path, entry, revision, into, inline, onProgress)
     }
 }
 
@@ -750,3 +958,17 @@ internal fun mergeFleets(fleets: List<FleetState>, selected: FleetState?): Fleet
     return base.copy(phase = phase, needsYou = needsYou, working = working, unread = unread,
         items = requests + others, workingSince = fleets.mapNotNull { it.workingSince }.minOrNull())
 }
+
+private fun StandingAuthorizationList.translateMachines(names: GroupNames): StandingAuthorizationList =
+    copy(authorizations = authorizations.map { grant ->
+        val translatedMessages = grant.messages?.let { messages ->
+            val translatedDelegation = messages.delegation?.let { scope ->
+                scope.copy(machineId = scope.machineId.takeIf { it.isNotBlank() }?.let(names::machineId).orEmpty())
+            }
+            messages.copy(delegation = translatedDelegation)
+        }
+        grant.copy(
+            machineId = grant.machineId.takeIf { it.isNotBlank() }?.let(names::machineId).orEmpty(),
+            messages = translatedMessages,
+        )
+    })

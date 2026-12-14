@@ -153,7 +153,7 @@ func publicUpdateView(v updateView, lang i18n.Lang) updateView {
 	out := updateView{
 		Version: publicUpdateVersion(v.Version), Build: v.Build, CanUpdate: v.CanUpdate,
 		CanCancel: v.CanCancel, Cancelling: v.Cancelling, SupportsPreview: v.SupportsPreview,
-		Auto: v.Auto, AutoUpdateNodes: v.AutoUpdateNodes, AutoNotice: v.AutoNotice, Confirmed: v.Confirmed,
+		Auto: v.Auto, AutoUpdateNodes: v.AutoUpdateNodes, AutoNotice: v.AutoNotice, HideUpdateNotice: v.HideUpdateNotice, Confirmed: v.Confirmed,
 		LastCheck: v.LastCheck, SourceBehind: v.SourceBehind, Process: v.Process,
 		Busy: make([]busyItem, len(v.Busy)), Upgrade: publicUpgradeStatus(v.Upgrade),
 	}
@@ -190,8 +190,19 @@ func publicUpdateView(v updateView, lang i18n.Lang) updateView {
 	if v.Error != "" {
 		out.Error = su(lang, "broadcast_error")
 	}
-	if out.Upgrade != nil && out.Upgrade.Attempt != nil && out.Upgrade.Attempt.Phase == proto.HubUpgradePhaseRecoveryBlocked {
-		out.Error = su(lang, "broadcast_recovery")
+	if out.Upgrade != nil {
+		switch {
+		case out.Upgrade.Attempt == nil && out.Upgrade.Risk == proto.HubUpgradeRiskHardBlock:
+			out.Error = su(lang, "upgrade_checks_blocked")
+			if v.BridgeVersion != nil {
+				out.BridgeVersion = installupgrade.PublicBridgeVersion(*v.BridgeVersion)
+				out.Error = i18n.Localize(installupgrade.BridgeMessage(*out.BridgeVersion), lang)
+			}
+			out.Why = out.Error
+		case out.Upgrade.Attempt != nil && out.Upgrade.Attempt.Phase == proto.HubUpgradePhaseRecoveryBlocked:
+			out.Error = su(lang, "broadcast_recovery")
+			out.Why = out.Error
+		}
 	}
 	for i := range out.Busy {
 		// Only the count and a row identity are needed in the shared event. The authorized read can name the work.

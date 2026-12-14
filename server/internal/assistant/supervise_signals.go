@@ -71,6 +71,9 @@ const (
 	sigPRMerged = "pr_merged"
 	// sigParentCloseout: an open parent to-do with no active Agent has all part_of children done (todo_parent_closeout.go, #13100).
 	sigParentCloseout = "parent_closeout"
+	// sigCoveredByDone: the task another to-do covered by (#31238) reached a terminal state; the registering supervisor
+	// gets one look-back reminder (todo_covered_by.go).
+	sigCoveredByDone = "covered_by_done"
 	// sigOutageRecovery: coalesced per-task recovery digest emitted once a provider-wide outage recovers after holding
 	// outage-caused interrupted and unjudged signals (supervise_outage.go, #13158).
 	sigOutageRecovery = "outage_recovery"
@@ -133,6 +136,8 @@ type agentSendWakeTarget struct {
 // superviseSignal is one thing about one task the supervisor should know. Key names the stretch of state it is about:
 // the same signal with the same key is told once.
 type superviseSignal struct {
+	RaisedBy        string             `json:"raised_by,omitempty"`
+	SpaceSlug       string             `json:"space_slug,omitempty"`
 	WakeDelivery    *stuckWakeDelivery `json:"wake_delivery,omitempty"`
 	WorkerSet       string             `json:"worker_set,omitempty"` // accepted child generation of an orphaned leader
 	Todo, Kind, Key string
@@ -156,11 +161,13 @@ type superviseSignal struct {
 	// Closeout evidence is captured with the signal so retries render and acknowledge the same facts.
 	MergedPRs      []string               `json:"merged_prs,omitzero"`
 	ClosedChildren *concernClosedChildren `json:"closed_children,omitempty"`
-	PREventID      string                 `json:"pr_event_id,omitempty"` // names a review or comment, including during owner decisions
-	Deliveries     []todoruntime.Key      `json:"todo_deliveries,omitempty"`
-	BlockerPRs     []string               `json:"blocker_prs,omitempty"`
-	MergeTrainTurn *mergeTrainTurnWake    `json:"merge_train_turn,omitempty"`
-	WriteConflict  *writeConflictWake     `json:"write_conflict,omitempty"`
+	// CoveredByDone carries the covering task id/outcome for a sigCoveredByDone look-back wake (#31238).
+	CoveredByDone  *coveredByDoneSignal `json:"covered_by_done,omitempty"`
+	PREventID      string               `json:"pr_event_id,omitempty"` // names a review or comment, including during owner decisions
+	Deliveries     []todoruntime.Key    `json:"todo_deliveries,omitempty"`
+	BlockerPRs     []string             `json:"blocker_prs,omitempty"`
+	MergeTrainTurn *mergeTrainTurnWake  `json:"merge_train_turn,omitempty"`
+	WriteConflict  *writeConflictWake   `json:"write_conflict,omitempty"`
 	// Unreachable: this decision exists because its assigned task leader Agent or Assistant supervisor could not be
 	// reached, not because the worker waits for the user. It stays a decision even when the worker is not needs_user.
 	// Recipient distinguishes an unreachable Assistant supervisor from the existing task-leader-Agent escalation.
@@ -281,7 +288,7 @@ func (g superviseSignal) userLevel() bool {
 		return false
 	}
 	switch g.Kind {
-	case sigAcceptanceRecheck, sigReview, sigHandoffResult, sigAgentSendReplies, sigCardlessWait, sigPRMerged, sigParentCloseout,
+	case sigAcceptanceRecheck, sigReview, sigHandoffResult, sigAgentSendReplies, sigCardlessWait, sigPRMerged, sigParentCloseout, sigCoveredByDone,
 		sigNeedsYou, sigAsk, sigDecide, sigEscalated, sigDecisionReply, sigRecheck,
 		sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigNeedsUserExternalInfo, sigStaleTodo,
 		sigParkDecided, sigParkedDue, sigFailed, sigInterrupted, sigOrphaned, sigTimedOut, sigAllStopped, sigStuck, sigStuckEscalated:
@@ -398,7 +405,7 @@ func (g superviseSignal) custodyClass() custody.Class {
 	}
 	switch g.Kind {
 	case sigAcceptanceRecheck, sigReview, sigIdle, sigAllStopped, sigTimedOut, sigInterrupted, sigFailed, sigStarted, sigOrphaned, sigRecovered,
-		sigAgentSendReplies, sigHandoffResult, sigPRMerged, sigParentCloseout, sigPREvent:
+		sigAgentSendReplies, sigHandoffResult, sigPRMerged, sigParentCloseout, sigCoveredByDone, sigPREvent:
 		return custody.ClassReturn()
 	case sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck,
 		sigUndecidable, sigDeliveryHold, sigAdmissionWait, sigCardlessWait, sigStuck, sigStuckEscalated, sigParkedDue,
@@ -1742,6 +1749,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.startAgentWaitSweep(ctx, now)
 	s.sweepTodoAfterReady(ctx)
 	s.sweepParentCloseout(ctx)
+	s.sweepCoveredByLookbacks(ctx)
 	s.sweepStaleTodos(ctx, now)
 	if err := s.replayPRStatusClaims(ctx); err != nil {
 		s.logf("PR status: replay observations: %v", err)

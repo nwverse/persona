@@ -1,3 +1,4 @@
+import { catalogModelName, modelDisplayName, modelRowDescription, explicitEffort } from '../core/ModelDisplay';
 import { LengthMetrics } from '@kit.ArkUI';
 import type { ClientModel } from '../models/ClientModel';
 import { ResourceRow } from '../models/Wire';
@@ -34,14 +35,19 @@ export struct AssistantModelSheet {
     this.controller.dispose();
   }
 
-  @Monitor('conversationRow')
+  @Monitor('conversationRow', 'model', 'model.connected', 'model.profile', 'model.mainMachineId', 'model.demo')
   conversationChanged(): void {
+    if (!this.controller.sameConversation(this.model, this.conversationRow)) {
+      this.otherOpen = false;
+      this.typedModelId = '';
+    }
     void this.controller.load(this.model, this.conversationRow, false, this.startOnSwitch);
   }
 
   private headerSubtitle(): string {
     const setup = this.controller.effectiveSetup;
-    const parts = [setup.launcher, setup.model || tr('default'), setup.effort].filter((v: string) => !!v);
+    const parts = [setup.launcher, modelDisplayName(setup.model) || tr('rm_default_row'),
+      explicitEffort(setup.effort) ? this.effortName(setup.effort) : ''].filter((v: string) => !!v);
     const value = parts.join(' · ');
     if (setup.source === 'pick') return tr('assistant_model_header_picked').replace('{value}', value);
     if (setup.source === 'default') return tr('assistant_model_header_default').replace('{value}', value);
@@ -59,22 +65,58 @@ export struct AssistantModelSheet {
     return this.controller.defaultRule === 'own' ? tr('assistant_model_undo_pick') : tr('assistant_model_follow_default');
   }
 
+  private canReadCatalog(): boolean {
+    return (this.model.connected || this.model.demo) && !this.controller.loading &&
+      !this.controller.modelsLoading && !this.controller.saving;
+  }
+
+  private catalogMessage(): string {
+    if (!this.model.connected && !this.model.demo) return 'offline';
+    return this.controller.error || this.controller.modelsError;
+  }
+
   private activeLauncherEligible(): boolean {
+    if (!this.controller.sameConversation(this.model, this.conversationRow) || !this.controller.canPickFromCatalog()) return false;
     const opt = this.activeLauncherOption();
     return !opt || this.controller.launcherEligibleForRule(opt);
   }
 
+  private effortName(key: string): string {
+    if (!explicitEffort(key)) return tr('rm_effort_default');
+    return ['low','medium','high','xhigh','max'].includes(key) ? tr(key) : key;
+  }
+
+  private rowTitle(entry: AssistantModelOption): string {
+    return entry.isDefault ? tr('rm_default_row') : catalogModelName(entry.id, entry.name);
+  }
+
+  private rowDescription(entry: AssistantModelOption): string {
+    if (entry.isDefault && entry.resolved) {
+      return tr('rm_default_row_runs').replace('{model}', () => modelDisplayName(entry.resolved));
+    }
+    return modelRowDescription(entry.description, entry.id, entry.efforts, tr);
+  }
+
   private handleModelPick(launcherName: string, modelId: string): void {
+    if (!this.controller.sameConversation(this.model, this.conversationRow) ||
+      !this.controller.canPickFromCatalog() || this.controller.saving) return;
     const opt = this.controller.launchers.find((l: AssistantLauncherOption) => l.name === launcherName);
     if (opt && !this.controller.launcherEligibleForRule(opt)) {
       this.controller.error = 'assistant_supervision_unavailable';
       return;
     }
     Haptics.selection();
+    const previous = this.controller.currentEffortForSheet();
+    const lost = previous && !this.controller.carriedEffort(modelId, this.conversationRow);
+    const target = modelDisplayName(modelId) || tr('rm_default_row');
     void this.controller.chooseModelOrStageSwitch(this.model, this.conversationRow, launcherName, modelId)
       .then((saved: boolean) => {
+        if (lost && (saved || this.controller.pendingSwitchTargetLauncher === launcherName)) {
+          toastCenter.show(tr('rm_effort_not_kept').replace('{model}', () => target)
+            .replace('{effort}', () => this.effortName(previous)));
+        }
         if (saved && this.controller.notice) {
-          toastCenter.success(tr(this.controller.notice));
+          if (!lost) toastCenter.success(tr(this.controller.notice));
           this.onClose();
         }
       });
@@ -139,12 +181,16 @@ export struct AssistantModelSheet {
           .layoutWeight(1)
 
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink])
+            if (this.controller.hasModelCatalog && (this.controller.loading || this.controller.modelsLoading)) {
+              LoadingProgress().width(18).height(18).color(Colors.secondary)
+            } else {
+              SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink])
+            }
           }
           .attributeModifier(ButtonStyles.icon)
           .width(Tokens.touch)
           .height(Tokens.touch)
-          .enabled(!this.controller.loading && !this.controller.saving)
+          .enabled(this.canReadCatalog())
           .accessibilityText(tr('agent_refresh_models'))
           .onClick(() => {
             Haptics.tap();
@@ -175,7 +221,7 @@ export struct AssistantModelSheet {
                   .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                   .fontColor(Colors.link)
                   .constraintSize({ minHeight: Tokens.touch })
-                  .enabled(!this.controller.saving)
+                  .enabled(this.canReadCatalog())
                   .onClick(() => this.handleUndoPick())
                   .id('assistant.model.undo_pick')
               }.width('100%')
@@ -197,6 +243,7 @@ export struct AssistantModelSheet {
                   .backgroundColor(Colors.control)
                   .fontColor(Colors.ink)
                   .constraintSize({ minHeight: Tokens.touch })
+                  .enabled(this.canReadCatalog())
                   .onClick(() => this.handleUndoPick())
               }
               .width('100%')
@@ -239,22 +286,26 @@ export struct AssistantModelSheet {
 
             if (this.controller.switchUncertain) {
               Column({ space: Tokens.spaceS }) {
-                Text(tr('assistant_model_switch_uncertain'))
+                Text(tr(this.controller.canRetrySwitch() ? 'assistant_model_switch_uncertain' : 'inbox_write_pending'))
                   .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('secondary'))
                   .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.danger)
                   .width('100%')
-                Button(tr('retry'), { type: ButtonType.Capsule })
+                Button(tr(this.controller.canRetrySwitch() ? 'retry' : 'check_status'), { type: ButtonType.Capsule })
                   .fontSize(Tokens.typeSize('buttonPrimary', nativeEnvironment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('buttonPrimary'))
                   .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
                   .backgroundColor(Colors.action)
                   .fontColor(Colors.onAction)
                   .constraintSize({ minHeight: Tokens.touch })
-                  .enabled(!this.controller.saving)
+                  .enabled(this.canReadCatalog())
                   .onClick(() => {
-                    void this.controller.submitSwitch(this.model, this.conversationRow, true);
+                    if (this.controller.canRetrySwitch()) {
+                      void this.controller.submitSwitch(this.model, this.conversationRow, true);
+                    } else {
+                      void this.controller.load(this.model, this.conversationRow, true);
+                    }
                   })
                   .id('assistant.model.retry_switch')
               }
@@ -262,16 +313,6 @@ export struct AssistantModelSheet {
               .padding(Tokens.inset)
               .backgroundColor(Colors.sheetCard)
               .borderRadius(Tokens.radiusControl)
-            }
-
-            if (this.controller.error) {
-              Text(tr(this.controller.error))
-                .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontColor(Colors.danger)
-                .width('100%')
-                .id('assistant.model.error')
             }
 
             if (this.controller.segmentsSupported) {
@@ -300,7 +341,7 @@ export struct AssistantModelSheet {
                   .fontColor(this.controller.segmentsEnabled ? Colors.ink : Colors.onAction)
                   .backgroundColor(this.controller.segmentsEnabled ? Colors.control : Colors.action)
                   .constraintSize({ minHeight: Tokens.touch })
-                  .enabled(!this.controller.saving)
+                  .enabled(this.canReadCatalog())
                   .onClick(() => {
                     void this.controller.toggleSegments(this.model, this.conversationRow, !this.controller.segmentsEnabled);
                   })
@@ -312,6 +353,11 @@ export struct AssistantModelSheet {
               .borderRadius(Tokens.radiusCard)
             }
 
+            if (this.model.eligibleLaunchComputers().length > 1 || this.controller.launchers.length > 1) {
+              Text(tr('rm_advanced_routing')).fontSize(Tokens.caption)
+                .minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                .fontColor(Colors.secondary).width('100%').id('assistant.model.advanced')
+            }
             if (this.model.eligibleLaunchComputers().length > 1) {
               Column({ space: Tokens.spaceXs }) {
                 Text(tr('launch_computer_target_label'))
@@ -340,7 +386,7 @@ export struct AssistantModelSheet {
                       .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
                       .minFontScale(Tokens.typeMinScale('caption'))
                       .maxFontScale(Tokens.typeMaxScale('caption'))
-                      .enabled(!this.controller.saving)
+                      .enabled(this.canReadCatalog())
                       .onClick(() => {
                         Haptics.selection();
                         this.controller.setTargetMachine(comp.id, this.model, this.conversationRow);
@@ -393,10 +439,10 @@ export struct AssistantModelSheet {
                   .padding(0)
                   .backgroundColor(Color.Transparent)
                   .constraintSize({ minHeight: Tokens.touch })
-                  .enabled(this.controller.launcherEligibleForRule(opt))
+                  .enabled(this.canReadCatalog() && this.controller.launchersFresh && this.controller.launcherEligibleForRule(opt))
                   .bindTips(this.controller.launcherEligibleForRule(opt) ? (opt.displayName || opt.name) : tr('assistant_supervision_unavailable'))
                   .onClick(() => {
-                    if (!this.controller.launcherEligibleForRule(opt)) return;
+                    if (!this.canReadCatalog() || !this.controller.launchersFresh || !this.controller.launcherEligibleForRule(opt)) return;
                     Haptics.selection();
                     void this.controller.loadModelsForLauncher(this.model, this.conversationRow, opt.name);
                   })
@@ -406,7 +452,7 @@ export struct AssistantModelSheet {
               .width('100%')
             }
 
-            if (this.controller.loading || this.controller.modelsLoading) {
+            if ((this.controller.loading || this.controller.modelsLoading) && !this.controller.hasModelCatalog) {
               Row({ space: Tokens.gap }) {
                 LoadingProgress().width(18).height(18).color(Colors.secondary)
                 Text(tr('loading'))
@@ -432,20 +478,21 @@ export struct AssistantModelSheet {
                   Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
                     Row({ space: Tokens.gap }) {
                       Column({ space: 2 }) {
-                        Text(entry.name || entry.id)
+                        Text(this.rowTitle(entry))
                           .fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
                           .minFontScale(Tokens.typeMinScale('bodyUi'))
                           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                           .fontWeight(FontWeight.Medium)
                           .fontColor(Colors.ink)
-                        if (entry.description || entry.resolved) {
-                          Text(entry.description || entry.resolved)
-                            .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
-                            .minFontScale(Tokens.typeMinScale('label'))
-                            .maxFontScale(Tokens.typeMaxScale('label'))
-                            .fontColor(Colors.secondary)
-                            .maxLines(2)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(this.rowDescription(entry))
+                          .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                          .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+                          .fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        if (!entry.isDefault || entry.resolved) {
+                          Text(entry.isDefault ? entry.resolved : entry.id).fontFamily('monospace')
+                            .fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption))
+                            .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                            .fontColor(Colors.secondary).wordBreak(WordBreak.BREAK_ALL)
                         }
                       }
                       .alignItems(HorizontalAlign.Start)
@@ -467,12 +514,12 @@ export struct AssistantModelSheet {
                   .width('100%')
                   .onClick(() => this.handleModelPick(this.controller.inspectedLauncher, entry.isDefault ? '' : entry.id))
                   .id('assistant.model.item.' + entry.id)
-                }, (entry: AssistantModelOption) => this.controller.inspectedLauncher + ':' + entry.id + ':' + entry.resolved + ':' + (this.controller.selectedModelIdFor(this.controller.inspectedLauncher) === (entry.isDefault ? '' : entry.id) ? '1' : '0') + ':' + (this.controller.unavailableModelMap[entry.id] ? 'u' : 'a'))
+                }, (entry: AssistantModelOption) => this.controller.inspectedLauncher + ':' + entry.id + ':' + entry.name + ':' + entry.efforts.join(',') + ':' + entry.description + ':' + entry.resolved + ':' + (this.controller.selectedModelIdFor(this.controller.inspectedLauncher) === (entry.isDefault ? '' : entry.id) ? '1' : '0') + ':' + (this.controller.unavailableModelMap[entry.id] ? 'u' : 'a'))
 
                 if (this.activeLauncherOption() && configuredFallback(this.activeLauncherOption()!, this.controller.visibleModels, this.controller.modelsLocked)) {
                   Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
                     Row({ space: Tokens.gap }) {
-                      Text(configuredFallback(this.activeLauncherOption()!, this.controller.visibleModels, this.controller.modelsLocked)!.id)
+                      Text(modelDisplayName(configuredFallback(this.activeLauncherOption()!, this.controller.visibleModels, this.controller.modelsLocked)!.id))
                         .fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
                         .minFontScale(Tokens.typeMinScale('bodyUi'))
                         .maxFontScale(Tokens.typeMaxScale('bodyUi'))
@@ -499,7 +546,7 @@ export struct AssistantModelSheet {
                   .id('assistant.model.fallback')
                 }
 
-                if (this.controller.activeEffortsForSheet().length > 0) {
+                if (this.controller.effortChoices().length > 0) {
                   Column({ space: Tokens.spaceXs }) {
                     Text(tr('effort'))
                       .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
@@ -513,8 +560,8 @@ export struct AssistantModelSheet {
                       alignContent: FlexAlign.Center,
                       space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) }
                     }) {
-                      ForEach(this.controller.activeEffortsForSheet(), (level: string) => {
-                        Button(level, { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+                      ForEach(this.controller.effortChoices(), (level: string) => {
+                        Button(this.effortName(level), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
                           .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
                           .minFontScale(Tokens.typeMinScale('caption'))
                           .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -526,7 +573,7 @@ export struct AssistantModelSheet {
                           .constraintSize({ minHeight: Tokens.touch })
                           .enabled(!this.controller.saving && this.activeLauncherEligible() && this.controller.canSwitchEffortOnRow(this.conversationRow))
                           .onClick(() => this.handleEffortPick(level))
-                          .id('assistant.model.effort.' + level)
+                          .id('assistant.model.effort.' + (level || 'default'))
                       }, (level: string) => level + ':' + (this.controller.currentEffortForSheet() === level ? '1' : '0'))
                     }
                     .width('100%')
@@ -563,6 +610,7 @@ export struct AssistantModelSheet {
                   .padding(0)
                   .backgroundColor(Color.Transparent)
                   .constraintSize({ minHeight: Tokens.touch })
+                  .enabled(this.controller.canPickFromCatalog())
                   .onClick(() => this.otherOpen = !this.otherOpen)
                   .id('assistant.model.other_toggle')
 
@@ -633,6 +681,18 @@ export struct AssistantModelSheet {
         .width('100%')
         .layoutWeight(1)
         .align(Alignment.Top)
+        .id('assistant.model.list')
+
+        if (this.catalogMessage()) {
+          Text(tr(this.catalogMessage()))
+            .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .width('100%')
+            .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
+            .id('assistant.model.error')
+        }
       }
       .width('100%')
       .height('100%')
@@ -675,6 +735,7 @@ export struct AssistantModelSheet {
                 .backgroundColor(Colors.action)
                 .fontColor(Colors.onAction)
                 .constraintSize({ minHeight: Tokens.touch })
+                .enabled(this.canReadCatalog() && this.controller.canPickFromCatalog())
                 .onClick(() => {
                   void this.controller.submitSwitch(this.model, this.conversationRow, false)
                     .then((switched: boolean) => {

@@ -81,10 +81,7 @@ func (s *Service) retireModelLedPolicy(ctx context.Context) {
 	if !moved || err != nil {
 		return
 	}
-	b.mu.Lock()
-	b.at = time.Time{} // read them again
-	b.gen++
-	b.mu.Unlock()
+	b.profile.Invalidate(nil)
 	b.modelLedRetired.Store(true)
 	s.logf("assistant: settings: orchestration_policy model_led was retired; it is guided now")
 }
@@ -143,6 +140,31 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string)
 	}
 	canon := s.canonical(machine)
 	cc := autonomy.NewCallerContext(policy, canon, session).WithWebBundleReview(extwire.IsWebBundleReviewSession(session))
+	restrictions := s.callerRestrictions(ctx, canon, session)
+	isMain := eff.Main != "" && eff.Main == session && s.sameMachine(canon, eff.mainRouteMachine())
+	isLeader := s.runtimeLeadEligible(ctx, session)
+	if isLeader {
+		lead := s.directionMachine(ctx, eff, session)
+		isLeader = lead == "" || s.sameMachine(canon, lead)
+	}
+	isBg := s.isBackgroundCallerOn(ctx, canon, session)
+	supervised, sched, owner, trustErr, originErr := false, false, false, false, false
+	if !isMain && !isLeader && !isBg {
+		if supervised, trustErr = s.trustedSupervisedTaskChain(ctx, eff, canon, session); !supervised && !trustErr {
+			owner, sched, originErr = s.autonomyOriginRole(ctx, canon, session)
+		}
+	}
+	cc = cc.WithTrustVerificationError(restrictions.failed || trustErr || originErr)
+	return autonomy.EvaluateCaller(cc.WithGuest(restrictions.guest).WithExternalWatchWake(restrictions.waking).
+		WithExternalOrigin(restrictions.external).WithExternalDataTurn(restrictions.tainted).
+		WithRoles(isMain, isLeader, isBg, supervised).WithTrustedSchedule(sched).WithOwnerConversation(owner))
+}
+
+type callerRestrictions struct {
+	guest, waking, external, tainted, failed bool
+}
+
+func (s *Service) callerRestrictions(ctx context.Context, canon, session string) callerRestrictions {
 	_, guest, guestErr := s.guestOf(ctx, canon, session)
 	isGuest := guest || s.isRoom(session)
 	if sess, ok := s.nodeSession(canon, session); !isGuest && ok {
@@ -158,21 +180,8 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string)
 		s.isPageRoutineConversation(ctx, canon, session)
 	extDataTurn := meetingRunning || s.meetingTurnNow(canon, session) || s.justMeNow(canon, session) ||
 		autonomy.IsExternalDataTurnContext(ctx) || s.autonomyEngine().HasExternalDataTurn(canon, session, time.Now())
-	isMain := eff.Main != "" && eff.Main == session && s.sameMachine(canon, eff.mainRouteMachine())
-	isLeader := s.isLeader(ctx, session) && s.validateSupervisorLead(ctx, session) == nil
-	if isLeader {
-		lead := s.directionMachine(ctx, eff, session)
-		isLeader = lead == "" || s.sameMachine(canon, lead)
-	}
-	isBg := s.isBackgroundCallerOn(ctx, canon, session)
-	supervised, sched, owner, trustErr, originErr := false, false, false, false, false
-	if !isMain && !isLeader && !isBg {
-		if supervised, trustErr = s.trustedSupervisedTaskChain(ctx, eff, canon, session); !supervised && !trustErr {
-			owner, sched, originErr = s.autonomyOriginRole(ctx, canon, session)
-		}
-	}
-	cc = cc.WithTrustVerificationError(guestErr != nil || meetingErr != nil || inboxErr != nil || trustErr || originErr)
-	return autonomy.EvaluateCaller(cc.WithGuest(isGuest).WithExternalWatchWake(waking).WithExternalOrigin(extOrigin).WithExternalDataTurn(extDataTurn).WithRoles(isMain, isLeader, isBg, supervised).WithTrustedSchedule(sched).WithOwnerConversation(owner))
+	return callerRestrictions{guest: isGuest, waking: waking, external: extOrigin, tainted: extDataTurn,
+		failed: guestErr != nil || meetingErr != nil || inboxErr != nil}
 }
 
 // autonomyOriginRole: session on machine is, as the origin book noted at its start (never a backfill's guess, no
@@ -201,13 +210,7 @@ func (s *Service) isTrustedSupervisorID(ctx context.Context, eff Settings, sid s
 	if sid == "" || sid == OriginInbox || s.isRoom(sid) {
 		return false
 	}
-	if eff.Main != "" && sid == eff.Main {
-		return true
-	}
-	if eff.BackgroundSupervisor != "" && sid == eff.BackgroundSupervisor {
-		return true
-	}
-	return s.isLeader(ctx, sid) && s.validateSupervisorLead(ctx, sid) == nil
+	return sid == eff.Main || sid == eff.BackgroundSupervisor || s.runtimeLeadEligible(ctx, sid)
 }
 
 func (s *Service) trustedSupervisedTaskChain(ctx context.Context, eff Settings, machine, session string) (bool, bool) {
@@ -537,6 +540,12 @@ func prioritizeOwnerRequestsOf(v Settings) bool {
 	return v.PrioritizeOwnerRequests != nil && *v.PrioritizeOwnerRequests
 }
 
+// coveredByTaskOn reports whether the opt-in covered-by relation (#31238) is enabled. Nil/false keeps the historical
+// follow-up and internal-date-park behavior exactly.
+func coveredByTaskOn(v Settings) bool {
+	return v.CoveredByTask != nil && *v.CoveredByTask
+}
+
 func (s *Service) verifiedOwnerRequestTurn(ctx context.Context, machine, session string) bool {
 	if machine == "" || session == "" || ctx.Value(asideCallerKey{}) != nil || isOutwardReader(ctx) ||
 		s.handedOver(session) || s.autopullReplenishTurnActive(machine, session) {
@@ -586,6 +595,11 @@ func (s *Service) allowWaitBacklogHint(self, todoID, verdict, digest string, act
 	return true
 }
 
+func (s *Service) runtimeLeadEligible(ctx context.Context, id string) bool {
+	seat, _ := s.activeSupervisor(ctx, id)
+	return seat.IsSpace() || seat.IsDirection() && s.validateSupervisorLead(ctx, id) == nil
+}
+
 func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTodoID string) ([]Todo, int, int) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, 0, 0
@@ -595,7 +609,7 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 	if cur, ok := s.todoNow(excludeTodoID); ok {
 		taskDir, taskProject = strings.TrimSpace(cur.DirectionID), strings.TrimSpace(cur.Project)
 	}
-	if taskProject == "" && s.isLeader(ctx, self) {
+	if seat, _ := s.activeSupervisor(ctx, self); taskProject == "" && seat.IsDirection() {
 		s.directions.mu.Lock()
 		if s.directionsLocked(ctx) && s.directions.m[self] != nil {
 			taskProject = strings.TrimSpace(s.directions.m[self].Project)

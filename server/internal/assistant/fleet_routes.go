@@ -75,7 +75,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			// (a kept grant would allow later owner-only cards unseen). It may only decline or dismiss a card the owner
 			// alone decides (owner_only_cards.go); /choose comes here as a resolve too. Refused before anything is
 			// claimed: the card stays pending for the owner.
-			res.Always = false
+			res.Always, res.AlwaysAllow = false, nil
 			if ix, open := s.openForAnswer(id); open {
 				if card := extensionAnswerRefused(ix, res); card.ownerOnly() {
 					s.refuseOwnerOnly(w, r, ix, card, "resolve")
@@ -120,7 +120,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			case errors.Is(err, errNotPending):
 				s.writeEnded(r.Context(), w, id, res, err, r.Header.Get(RoleHeader) == roleExtension)
 			case errors.Is(err, errInvalidElicitation), errors.Is(err, errInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer),
-				errors.Is(err, errInvalidSenderSelection), errors.Is(err, errMissingAllow), errors.Is(err, errMissingApprove), errors.Is(err, errMissingInteractionField):
+				errors.Is(err, errInvalidSenderSelection), errors.Is(err, cardanswer.ErrMissingAllow), errors.Is(err, cardanswer.ErrMissingApprove), errors.Is(err, errMissingInteractionField):
 				apierr.Write(w, http.StatusBadRequest, err)
 			default:
 				var refusal *commandInputRefusal

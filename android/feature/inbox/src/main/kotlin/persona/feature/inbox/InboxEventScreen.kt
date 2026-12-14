@@ -46,7 +46,9 @@ import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.inbox.InboxFollowTarget
 import persona.core.domain.inbox.InboxTier
+import persona.core.domain.inbox.canCreateInboxPersonalTodo
 import persona.core.domain.inbox.canGovernInboxTaskLinks
+import persona.core.domain.inbox.supportsInboxPersonalTodos
 import persona.core.domain.inbox.supportsTasksInbox
 import persona.core.domain.inbox.terminalThreadState
 import persona.core.navigation.AppTab
@@ -150,6 +152,16 @@ fun InboxEventScreen(
     val canGovernTaskLinks = remember(tasksInboxAvailable, viewerRole) {
         canGovernInboxTaskLinks(tasksInboxAvailable = tasksInboxAvailable, viewerRole = viewerRole)
     }
+    val personalTodosAvailable = remember(hubFeatures, managerRoster, record?.manager) {
+        supportsInboxPersonalTodos(hubFeatures, managerRoster, record?.manager)
+    }
+    val canAddPersonalTodo = remember(personalTodosAvailable, viewerRole, effectiveDone) {
+        canCreateInboxPersonalTodo(
+            personalTodosAvailable = personalTodosAvailable,
+            viewerRole = viewerRole,
+            isDone = effectiveDone,
+        )
+    }
     val processingAction: (@Composable () -> Unit)? = record?.let { current ->
         inboxProcessingSession(current)?.let { session ->
             {
@@ -230,7 +242,13 @@ fun InboxEventScreen(
                     else -> null
                 }
             })
-            if (record != null) InboxSameMatterMenu(repository, record, onLinked = { lineageRevision++ }, externalSources = externalSources)
+            if (record != null) InboxSameMatterMenu(
+                repository = repository,
+                record = record,
+                onLinked = { lineageRevision++ },
+                externalSources = externalSources,
+                onFolderMoved = { if (listedRecord == null) lookupAttempt++ },
+            )
         },
         bottomBar = if (record == null || handOff == null) null else ({
             InboxHandOffBar(
@@ -266,6 +284,9 @@ fun InboxEventScreen(
                     else Spacer(Modifier.weight(1f))
                     threadState?.let { JTag(stringResource(inboxThreadStateLabelRes(it))) }
                     JTextButton(stringResource(R.string.inbox_event_view_source), { navigator.navigate(pages.open(record)) }, icon = PhIcons.ArrowSquareOut)
+                }
+                record.item.folder?.takeIf { it.isNotEmpty() }?.let { folderPath ->
+                    InboxRowFolderBadge(folderPath)
                 }
             }
         }
@@ -323,7 +344,11 @@ fun InboxEventScreen(
                 }
             }
         }
-        if (record.event.linkedTasks.isNotEmpty()) {
+        val showTaskWorkflowSection = record.event.linkedTasks.isNotEmpty() ||
+            record.event.linkedPersonalTodos.isNotEmpty() ||
+            canGovernTaskLinks ||
+            canAddPersonalTodo
+        if (showTaskWorkflowSection) {
             item("event-task-links") {
                 val capturedRouteId = route.itemId
                 InboxTaskLinksSection(
@@ -336,6 +361,8 @@ fun InboxEventScreen(
                     onMutated = { if (listedRecord == null) lookupAttempt++ },
                     isRouteActive = { currentItemId == capturedRouteId },
                     modifier = Modifier.padding(bottom = Tokens.Space.s),
+                    canAddPersonalTodo = canAddPersonalTodo,
+                    personalTodosAvailable = personalTodosAvailable,
                 )
             }
         }

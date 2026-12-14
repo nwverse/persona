@@ -21,11 +21,17 @@ type Preview struct {
 	before, after, note string
 	hasText             bool
 	diff                *CardDiff
+	details             json.RawMessage
 }
 
 // NewPreview creates the before and after content shown for a setting change.
 func NewPreview(before, after, note string) *Preview {
 	return &Preview{before: before, after: after, note: note, hasText: true}
+}
+
+// NewDetailsPreview keeps exact values in Original without offering a line diff.
+func NewDetailsPreview(details json.RawMessage) *Preview {
+	return &Preview{details: details}
 }
 
 const maxSettingPreviewBytes = 64 * 1024
@@ -164,6 +170,12 @@ func cardToolInputPayload(key, title, action string, value json.RawMessage, prev
 		if cutBefore || cutAfter {
 			payload["truncated"] = true
 		}
+	} else if preview != nil && preview.details != nil {
+		if len(preview.details) <= maxSettingPreviewBytes {
+			if redacted := proto.RedactArgs(preview.details); redacted != "" {
+				payload["details"] = json.RawMessage(redacted)
+			}
+		}
 	} else if len(bytes.TrimSpace(value)) > 0 {
 		if redacted := proto.RedactArgs(value); redacted != "" {
 			payload["value"] = json.RawMessage(redacted)
@@ -187,13 +199,16 @@ func CardToolInput(toolName, key, title, action string, value json.RawMessage, p
 	return shown
 }
 
-// AutoApproveReversibleSettingsKey is the administrator switch recorded in the decision history.
+// AutoApproveReversibleSettingsKey is the owner switch recorded in the decision history.
 const AutoApproveReversibleSettingsKey = "assistant.auto_approve_reversible_settings"
 
 // ReversibleSettingAutoApproved is the complete allowlist. Adding a setter descriptor alone cannot bypass a card.
 func ReversibleSettingAutoApproved(key string) bool {
 	switch key {
-	case "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits":
+	case "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
+		"labs.todo_detail_layout", "labs.verify_drawer", "labs.review_report", "labs.sidebar_keep_place",
+		"labs.code_projects", "labs.timeline_highlights",
+		"labs.agents_highlights", "labs.visual_answers_density", "labs.intelligent_ui_v1":
 		return true
 	default:
 		return false

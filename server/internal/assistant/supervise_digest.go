@@ -726,7 +726,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 				key, _ := digestFingerprint(e, all[i])
 				ackKeys[[2]string{g.id(), g.Key}] = key
 				allEntries = append(allEntries, e)
-			} else if g.Kind == sigPRMerged || g.Kind == sigParentCloseout {
+			} else if g.Kind == sigPRMerged || g.Kind == sigParentCloseout || g.Kind == sigCoveredByDone {
 				// A closeout receipt must match an entry rendered into the replacement text.
 				replace = false
 				break
@@ -1055,6 +1055,8 @@ func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSi
 		return s.prMergedDigestEntry(ctx, g, web)
 	case sigParentCloseout:
 		return s.parentCloseoutDigestEntry(ctx, g, web)
+	case sigCoveredByDone:
+		return s.coveredByDoneDigestEntry(ctx, g, web)
 	case sigTopicFollowup:
 		return s.topicFollowupDigestEntry(ctx, g, web)
 	case sigCardlessWait:
@@ -1202,6 +1204,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return e, ok
 	case sigParentCloseout:
 		e, ok, _ := s.parentCloseoutDigestEntry(ctx, g, web)
+		return e, ok
+	case sigCoveredByDone:
+		e, ok, _ := s.coveredByDoneDigestEntry(ctx, g, web)
 		return e, ok
 	case sigOwnerWords: // without a task: a standing instruction for the leader's own direction (#29466)
 		if g.Todo == "" {
@@ -1583,6 +1588,12 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	if driftCheck != "" && !triedQueued && !s.driftCheckStillValid(ctx, "", t, prompts.SuperviseEntry{}, g) {
 		driftCheck = ""
 	}
+	if g.Kind == sigEscalated || g.Kind == sigLeaderStuck || g.Unreachable || g.Kind == sigStuckEscalated {
+		seat, _ := s.activeSupervisor(ctx, v.Supervisor)
+		if s.privateSupervisor(ctx, cmp.Or(g.SpaceSlug, seat.Space)) {
+			return prompts.SuperviseEntry{ID: t.ID, Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind, SupervisorGone: g.Unreachable}, true
+		}
+	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen,
 		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet, DriftCheck: driftCheck}
 	if g.Kind == sigOutageRecovery {
@@ -1633,7 +1644,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	if g.Kind == sigEscalated {
 		e.Recommend = g.Ask // the leader's recommendation (escalate)
 		e.Asks = g.Cards
-		e.Background = !s.isLeader(ctx, v.Supervisor) && !s.sideSupervisor(ctx, s.settings(ctx), v.Supervisor) // only the background supervisor escalates a task neither a leader nor a side conversation supervises
+		e.Background = !s.supervisionRoleOf(ctx, v.Supervisor).IsLeader() && !s.sideSupervisor(ctx, v.Supervisor) // only the background supervisor escalates a task neither a leader nor a side conversation supervises
 	}
 	if g.Kind == sigDecide {
 		e.Recommend = g.Ask // the task leader's recommendation
@@ -1656,7 +1667,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		dctx, cancel := context.WithTimeout(ctx, deliveryverify.DigestBudget())
 		report := ensureDeliveryEvidence(dctx, s, t, binding, extra, primary)
 		cancel()
-		e.DeliveryEvidence = deliveryverify.RenderSummaryPtr(report)
+		e.DeliveryEvidence = deliveryverify.RenderSummary(report, string(s.botLang(ctx)))
 	}
 	if g.Kind == sigUnjudged || g.Kind == sigOutageRecovery {
 		work, err := time.Parse(time.RFC3339Nano, g.Key)
@@ -1871,8 +1882,7 @@ func (s *Service) shouldHoldSupervisionPushes(ctx context.Context, to string, ms
 	if msg.Tool != superviseTool {
 		return false
 	}
-	cfg := s.settings(ctx)
-	if !s.sideSupervisor(ctx, cfg, to) {
+	if !s.sideSupervisor(ctx, to) {
 		return true
 	}
 	signals, ok := decodeDigestSignals(msg.Signals)

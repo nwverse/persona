@@ -6,6 +6,7 @@ import persona.core.contracts.PushInterceptsResponse
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.generated.TodoBoardProjection
 import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoSharedBlocker
 
@@ -28,6 +29,10 @@ data class TodoListSnapshot(
     val closedCursors: List<TodoHistoryCursor> = emptyList(),
     /** Monotonic to-do write high-water mark; null from an older or mixed-manager hub. */
     val todoWriteSeq: Long? = null,
+    /** Server-owned v2 board projection carried on `GET /api/v1/todos`; null on older hubs. */
+    val board: TodoBoardProjection? = null,
+    /** Per-manager v2 board projections on multi-manager hubs; null on single-manager or older hubs. */
+    val boardsByManager: Map<String, TodoBoardProjection>? = null,
 )
 
 /** An opaque continuation belongs to the manager whose list supplied it. */
@@ -38,6 +43,9 @@ data class TodoHistoryPage(val todos: List<Todo>, val nextCursor: String? = null
 
 /** The capability disappeared before a launcher-specific Retry; never turn it into a plain Retry. */
 class LauncherRetryUnsupportedException : UnsupportedOperationException("Launcher retry unavailable")
+
+/** The connected hub does not expose the parked-watch control routes (`watch/check`, `watch/stop`). */
+class TaskWatchUnsupportedException : UnsupportedOperationException("Task watch controls unavailable")
 
 /** Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md; docs/protocol/protocol.md "Tasks and the chat feed"). */
 interface TasksApi {
@@ -160,10 +168,21 @@ interface TasksApi {
     /** Answer a failed start's terminal question (feature `todo_start_answer`), returning the reopened to-do. */
     suspend fun answerTaskStart(todoId: String, choice: String): Todo =
         throw UnsupportedOperationException("Task start answers unavailable")
+    /** Request an immediate check for the displayed parked watch round (`POST /api/v1/todos/{id}/watch/check`). */
+    suspend fun checkTaskWatch(todoId: String, parkAt: String): Unit =
+        throw TaskWatchUnsupportedException()
+    /** Stop periodic checks for the displayed parked watch round (`POST /api/v1/todos/{id}/watch/stop`). */
+    suspend fun stopTaskWatch(todoId: String, parkAt: String): Unit =
+        throw TaskWatchUnsupportedException()
     /** Removes a task: its todo goes; its agents and their chats stay. */
     suspend fun removeTask(todoId: String)
     /** Accept only the owner's displayed round, never a newer ask under the same todo id. */
     suspend fun acceptTask(todoId: String, askedAt: String): Unit = error("Task acceptance unavailable")
+    /** Accept displayed plain verification rounds in the main conversation (`POST /api/v1/todos/accept-verifications`). */
+    suspend fun acceptVerifications(
+        conversation: String,
+        items: List<AcceptVerificationItem>,
+    ): AcceptVerificationsResponse = throw AcceptVerificationsUnsupportedException()
     /**
      * Answer a decision's round through the same accept route (#3804, docs/assistant/todos.md "Decisions the owner can
      * answer"): one of its options, or a fixed answer that says the owner cannot answer it as asked.

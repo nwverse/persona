@@ -1,93 +1,148 @@
-// Lazy-loaded display-options checklist menu for the Web sidebar's conversation rows (#27527).
-// Loaded on hover/focus/click from SidebarDisplayControls so menu copy and rendering stay off the first screen.
 import { t } from "../i18n";
 import {
-  isDefaultRowDisplay,
-  resetSidebarRowDisplay,
-  restoreSidebarRowDisplay,
-  toggleSidebarRowDisplayOption,
+  DIRECTIONS_MAX_VISIBLE_DEFAULT, DIRECTIONS_MAX_VISIBLE_PRESETS, setDirectionsMaxVisible, useDirectionsMaxVisible,
+} from "../lib/sidebar-directions";
+import {
+  isDefaultRowDisplay, resetSidebarRowDisplay, restoreSidebarRowDisplay, toggleSidebarRowDisplayOption,
   useSidebarRowDisplay,
 } from "../lib/sidebar-display";
+import {
+  DIRECTIONS_ORDER_DEFAULT,
+  DIRECTIONS_ORDER_OPTIONS,
+  isDefaultTimeSort,
+  setDirectionsOrder,
+  setSidebarTimeSort,
+  TIME_SORT_DEFAULT,
+  TIME_SORT_MODES,
+  useDirectionsOrder,
+  useSidebarTimeSort,
+  type DirectionsOrder,
+  type SidebarTimeSortMode,
+} from "../lib/sidebar-time-sort";
+import { publicPlacementsSnapshot } from "../lib/ui-placements-client";
 import { Menu, toast, type MenuItem } from "../ui/atoms";
-import { DEFAULT_SIDEBAR_CONVERSATIONS, effectiveSidebarRowDisplay, type ProjectedSidebarConversations } from "./sidebar-placements";
+import { SIDEBAR_ROW_META_DESCRIPTORS as rows, saveDisplayEdits, useDisplayLayout, visibilityEdit } from "./display-placement-edits";
+import { projectSidebarConversations, SIDEBAR_CONVERSATIONS_REGION } from "./sidebar-placements";
+
+const directionsOrderLabel = (value: DirectionsOrder) => t(`ui-look.directions_order_${value}`);
+const timeSortLabel = (value: SidebarTimeSortMode) => t(`ui-look.sidebar_time_sort_${value}`);
 
 export function SidebarRowDisplayMenu({
   anchor,
   onClose,
-  convPlacement = DEFAULT_SIDEBAR_CONVERSATIONS,
 }: {
   anchor: HTMLElement;
   onClose: () => void;
-  convPlacement?: ProjectedSidebarConversations;
 }) {
-  const prefs = useSidebarRowDisplay();
-  const effective = effectiveSidebarRowDisplay(prefs, convPlacement);
-  const isDefault = isDefaultRowDisplay(prefs);
-  const reset = () => {
-    const before = resetSidebarRowDisplay();
-    toast(t("sidebar-display.row_reset_done"), "info", {
-      label: t("sidebar-display.undo"),
-      run: () => restoreSidebarRowDisplay(before),
-    });
+  const layout = useDisplayLayout();
+  const prefs = useSidebarRowDisplay(layout && projectSidebarConversations(layout.base, layout.formFactor).rowDisplay);
+  const maxDirections = useDirectionsMaxVisible();
+  const directionsOrder = useDirectionsOrder();
+  const timeSort = useSidebarTimeSort();
+  const directionOptions: readonly number[] = (DIRECTIONS_MAX_VISIBLE_PRESETS as readonly number[]).includes(maxDirections)
+    ? DIRECTIONS_MAX_VISIBLE_PRESETS
+    : [...DIRECTIONS_MAX_VISIBLE_PRESETS, maxDirections].sort((left, right) => left - right);
+  const directionLabel = (value: number) => (value === 0 ? t("sidebar-display.unlimited") : String(value));
+  const edit = (id: string, shown: boolean) => visibilityEdit(SIDEBAR_CONVERSATIONS_REGION, id, shown);
+  const reset = async () => {
+    const prevMaxDirections = maxDirections;
+    const prevDirectionsOrder = directionsOrder;
+    const prevTimeSort = timeSort;
+    const resetLocal = () => {
+      setDirectionsMaxVisible(DIRECTIONS_MAX_VISIBLE_DEFAULT);
+      setDirectionsOrder(DIRECTIONS_ORDER_DEFAULT);
+      setSidebarTimeSort(TIME_SORT_DEFAULT);
+    };
+    const restoreLocal = () => {
+      setDirectionsMaxVisible(prevMaxDirections);
+      setDirectionsOrder(prevDirectionsOrder);
+      setSidebarTimeSort(prevTimeSort);
+    };
+    let undo = () => {
+      restoreSidebarRowDisplay(prefs);
+      restoreLocal();
+    };
+    if (layout) {
+      const saved = isDefaultRowDisplay(prefs) ? null : await saveDisplayEdits(layout, rows.map((row) => edit(row.placementId, true)));
+      if (!isDefaultRowDisplay(prefs) && !saved) return;
+      resetLocal();
+      undo = () => {
+        restoreLocal();
+        if (!saved) return;
+        const base = publicPlacementsSnapshot();
+        const owner = layout.base.layout.owner;
+        if (base?.layout.revision !== saved.revision || base.layout.owner.hub_scope !== owner.hub_scope || base.layout.owner.manager_id !== owner.manager_id) {
+          toast(t("sidebar-display.save_failed"), "error");
+          return;
+        }
+        void saveDisplayEdits({ ...layout, base }, rows.map((row) => edit(row.placementId, prefs[row.key])));
+      };
+    } else {
+      resetSidebarRowDisplay();
+      resetLocal();
+    }
+    toast(t("sidebar-display.row_reset_done"), "info", { label: t("sidebar-display.undo"), run: undo });
   };
+  const isAllDefault = isDefaultRowDisplay(prefs)
+    && maxDirections === DIRECTIONS_MAX_VISIBLE_DEFAULT
+    && directionsOrder === DIRECTIONS_ORDER_DEFAULT
+    && isDefaultTimeSort(timeSort);
   const items: MenuItem[] = [
+    ...rows.map(({ key, labelKey, icon, placementId }) => ({
+      key, label: t(labelKey), icon, checkbox: true, checked: prefs[key], keepOpen: true,
+      onSelect: () => layout ? void saveDisplayEdits(layout, [edit(placementId, !prefs[key])]) : toggleSidebarRowDisplayOption(key),
+    })),
     {
-      key: "machineBadge",
-      label: t("sidebar-display.machine_badge"),
-      icon: "machine",
-      checkbox: true,
-      checked: effective.machineBadge,
-      disabled: !convPlacement.showRowMachine,
-      keepOpen: true,
-      onSelect: () => toggleSidebarRowDisplayOption("machineBadge"),
+      key: "directions-max-visible",
+      label: t("sidebar-display.directions_max_visible"),
+      icon: "layers",
+      hint: directionLabel(maxDirections),
+      divider: true,
+      onSelect: () => {},
+      children: directionOptions.map((value) => ({
+        key: `directions-max-visible-${value}`,
+        label: directionLabel(value),
+        radio: true,
+        checked: value === maxDirections,
+        onSelect: () => setDirectionsMaxVisible(value),
+      })),
     },
     {
-      key: "originMark",
-      label: t("sidebar-display.origin_mark"),
-      icon: "fork",
-      checkbox: true,
-      checked: effective.originMark,
-      disabled: !convPlacement.showRowOrigin,
-      keepOpen: true,
-      onSelect: () => toggleSidebarRowDisplayOption("originMark"),
+      key: "directions-order",
+      label: t("sidebar-display.directions_order"),
+      icon: "list",
+      hint: directionsOrderLabel(directionsOrder),
+      onSelect: () => {},
+      children: DIRECTIONS_ORDER_OPTIONS.map((value) => ({
+        key: `directions-order-${value}`,
+        label: directionsOrderLabel(value),
+        radio: true,
+        checked: value === directionsOrder,
+        onSelect: () => setDirectionsOrder(value),
+      })),
     },
     {
-      key: "timestamp",
-      label: t("sidebar-display.timestamp"),
+      key: "time-sort",
+      label: t("sidebar-display.time_sort"),
       icon: "clock",
-      checkbox: true,
-      checked: effective.timestamp,
-      disabled: !convPlacement.showRowTimestamp,
-      keepOpen: true,
-      onSelect: () => toggleSidebarRowDisplayOption("timestamp"),
-    },
-    {
-      key: "secondaryHints",
-      label: t("sidebar-display.secondary_hints"),
-      icon: "info",
-      checkbox: true,
-      checked: effective.secondaryHints,
-      disabled: !convPlacement.showRowSecondaryHints,
-      keepOpen: true,
-      onSelect: () => toggleSidebarRowDisplayOption("secondaryHints"),
+      hint: timeSortLabel(timeSort),
+      onSelect: () => {},
+      children: TIME_SORT_MODES.map((value): MenuItem => ({
+        key: `time-sort-${value}`,
+        label: timeSortLabel(value),
+        radio: true,
+        checked: timeSort === value,
+        onSelect: () => setSidebarTimeSort(value),
+      })),
     },
     {
       key: "reset",
       label: t("sidebar-display.reset"),
       icon: "undo",
       divider: true,
-      disabled: isDefault,
+      disabled: isAllDefault,
       onSelect: reset,
     },
   ];
-  return (
-    <Menu
-      anchor={anchor}
-      onClose={onClose}
-      align="right"
-      width={240}
-      header={t("sidebar-display.row_header")}
-      items={items}
-    />
-  );
+  return <Menu anchor={anchor} onClose={onClose} align="right" width={256} header={t("sidebar-display.row_header")} items={items} />;
 }

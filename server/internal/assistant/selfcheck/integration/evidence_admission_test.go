@@ -23,7 +23,7 @@ func decisionArgs(path, machine string) map[string]any {
 	return map[string]any{
 		"todo_id": "todo_evidence",
 		"verdict": "needs_user", "why_owner": "irreversible", "headline": "Approve the visual result?",
-		"reason": "Approve the visual result?", "recommend": "Approve", "cost_of_waiting": "Work stays paused.",
+		"reason": "Approve the visual result?", "recommend": "Approve", "cost_of_waiting": "Work stays paused.", "prior_decision": "none", "new_context": "new screenshots",
 		"options":         []map[string]any{{"label": "Approve", "leads_to": "Ships."}, {"label": "Hold", "leads_to": "Waits."}},
 		"visual_evidence": map[string]any{"screenshots": []any{shot}},
 	}
@@ -170,7 +170,8 @@ func TestAskUserTodoIDRedirectsOnlyReviewableAcceptance(t *testing.T) {
 		"questions": []any{question}}
 	f := newEvidenceFixture(t, nil, "")
 	res := f.ask("conv1", args)
-	if !res.IsError || !strings.Contains(resultText(res), "task_review") || !strings.Contains(resultText(res), `"todo_id": "todo_evidence"`) {
+	if !res.IsError || !strings.Contains(resultText(res), "task_review") || !strings.Contains(resultText(res), `"todo_id": "todo_evidence"`) ||
+		!strings.Contains(resultText(res), `"prior_decision"`) || !strings.Contains(resultText(res), `"new_context"`) {
 		t.Fatalf("reviewable acceptance ask was not redirected: %v %s", res.IsError, resultText(res))
 	}
 	if raw, _ := f.store.MemStore.Raw("assistant.acceptance"); len(raw) > 0 && strings.Contains(string(raw), "inspect the screenshot") {

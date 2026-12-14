@@ -99,6 +99,7 @@ type parkWatchTestStore struct {
 	row        db.ParkWatchRow
 	writes     int
 	controlErr error
+	granted    map[string]bool // computer + "\n" + command → approved; only a set map keeps ApproveParkWatch's grants
 }
 
 func (st *parkWatchTestStore) PutParkWatch(_ context.Context, r db.ParkWatchRow) error {
@@ -113,10 +114,13 @@ func (st *parkWatchTestStore) FinishParkWatch(_ context.Context, r db.ParkWatchR
 	st.writes++
 	return true, nil
 }
-func (st *parkWatchTestStore) ParkWatchApproved(context.Context, string, string) (bool, error) {
-	return false, nil
+func (st *parkWatchTestStore) ParkWatchApproved(_ context.Context, machine, command string) (bool, error) {
+	return st.granted[machine+"\n"+command], nil
 }
-func (st *parkWatchTestStore) ApproveParkWatch(context.Context, string, string, string, time.Time) error {
+func (st *parkWatchTestStore) ApproveParkWatch(_ context.Context, machine, command, _ string, _ time.Time) error {
+	if st.granted != nil {
+		st.granted[machine+"\n"+command] = true
+	}
 	return nil
 }
 func (st *parkWatchTestStore) ControlParkWatch(context.Context, string, time.Time, bool, time.Time) (bool, error) {
@@ -479,7 +483,7 @@ func TestParkWatchOwnerOnlyCommandIsEscalatedByTheReviewer(t *testing.T) {
 	if st.grants() != 0 {
 		t.Fatal("refused allow granted the command")
 	}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"interaction_id": ix.ID, "why_owner": "priority",
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "interaction_id": ix.ID, "why_owner": "priority",
 		"reason": "The watch pipes its output and only the owner allows that", "recommend": "Allow"}); err != nil {
 		t.Fatal(err)
 	}

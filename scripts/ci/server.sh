@@ -76,14 +76,12 @@ TEST_GOFLAGS=$(sh scripts/test/go_trimpath.sh --test)
 # internal/assistant's and internal/node's test binaries, about two minutes each on a hosted runner, for tests those
 # lanes already ran in full.
 if [ "$lane" = all ] || [ "$lane" = node ]; then
-  if [ -d server/internal/modules/office ]; then
-    ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra persona_without_engines_extra; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra" ./internal/node/ || exit 1; done'
-  fi
+  ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra persona_without_engines_extra; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra" ./internal/node/ || exit 1; done'
   # Persona Core without its feature modules (docs/architecture/core-and-modules.md "The switch"): the core builds, and
   # the module list, the kernel and the assistant's tests of the briefing's paths (they skip what needs the module and
   # check the core without it) pass with the pilot left out; with every module left out they are the core lanes'. The
   # assistant runs a -run subset: its whole package takes about 9 minutes per tag, too long for this lane.
-  GOFLAGS="$TEST_GOFLAGS" ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... ./internal/modules/briefing/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ ./internal/assistant/convattention/ ./internal/assistant/webfonts/ || exit 1; done'
+  GOFLAGS="$TEST_GOFLAGS" ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... ./extensions/briefing/... ./cmd/briefing/... ./internal/assistant/briefingadapt/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ ./internal/assistant/convattention/ ./internal/assistant/webfonts/ || exit 1; done'
 fi
 if [ "$lane" = all ] || [ "$lane" = node ]; then
   # Mail (docs/architecture/core-and-modules.md "Provider seams"): the extension manager reaches it through its port, so
@@ -101,7 +99,7 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
   # The built-in modules that run as extension programs (docs/architecture/core-and-modules.md "Provider seams"): left
   # out, the binaries build without their subcommands and the extension host registers no such extension. The modules'
   # own tests do not depend on the tags: they run in the shards.
-  if [ -d server/internal/modules/volc ] || [ -d server/internal/modules/voice ]; then
+  if [ -d server/extensions/volc ] || [ -d server/internal/modules/voice ]; then
     GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the speech modules' 900 bash -c 'cd server && for t in persona_without_volc persona_without_voice; do go test -tags "$t" -count=1 -timeout=6m ./internal/builtinext/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=6m -run "Volc|Voice|Transcription|Orphan|ModulesOff" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TranscriptionEndToEnd" ./internal/assistant/ || exit 1; done'
   fi
   if [ -d server/internal/modules/lark ]; then
@@ -158,6 +156,15 @@ if [ "$lane" = all ] || [ "$lane" = node ] || [ "$lane" = core-node ]; then
 fi
 # Every step from here is a shard's go test: they take TEST_GOFLAGS (above); core only adds its tag to it.
 GOFLAGS=$TEST_GOFLAGS
+# With every lane (all), this run's 'Server vet' (compile_steps, above) has already vetted every package of the module,
+# test files included, for this GOOS with no build tag, and a vet failure ended the run there. scripts/ci/full.sh sets
+# PERSONA_CI_SERVER_VETTED=1 for a shard lane when its server-build lane, which runs that vet, is in the same run and
+# fails it on a vet failure. Then the plain shards' go test skips its own vet: server-shards.py --vetted passes
+# -vet=off (PERSONA_GO_TEST_VET=1 keeps it). A shard lane run alone, as each hosted job is, has no vet of its own, and
+# core only compiles files its tag selects, which that vet has not read: both keep go test's vet.
+# docs/operations/testing.md, "Test steps without go test's vet".
+vetted=()
+if [ "$lane" = all ] || [ "${PERSONA_CI_SERVER_VETTED:-0}" = 1 ]; then vetted=(--vetted); fi
 for shard in node managers other; do
   shard_budget=600
   # The managers shard carries the three largest partitioned packages (internal/assistant, internal/hub and
@@ -170,7 +177,7 @@ for shard in node managers other; do
   # 3300 s to measure them under the hosted 60-minute limit (#28119); the final value follows the measurement.
   if [ "$shard" = managers ]; then shard_budget=3300; fi
   if [ "$lane" = all ] || [ "$lane" = "$shard" ]; then
-    ci_run "Server $shard tests with Postgres" "$shard_budget" python3 scripts/ci/server-shards.py "$shard" --database-file "$fixture/database.json"
+    ci_run "Server $shard tests with Postgres" "$shard_budget" python3 scripts/ci/server-shards.py "$shard" --database-file "$fixture/database.json" ${vetted[@]+"${vetted[@]}"}
   fi
   # Persona Core alone (#13978): the same shard's every package with every module left out (persona_core_only); tests
   # of a module's own behaviour skip without it (needsBriefingModule, needsVoiceModule, needsVolcModule).

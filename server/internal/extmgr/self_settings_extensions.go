@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,7 +45,7 @@ func (h *Manager) extensionSettings() []selfSetting {
 		if p.ReadOnly() || p.Record.Source == extension.SourceDev {
 			continue
 		}
-		id, name := p.Record.ID, extensionDisplayName(p)
+		id, name := p.Record.ID, extensionApprovalName(p)
 		enabledTitle := i18n.T(l, "hub-self_settings_extensions.enabled_title", i18n.Args{"name": name})
 		out = append(out, selfSetting{
 			key:   extensionSettingPrefix + id + extensionEnabledSuffix,
@@ -96,10 +98,10 @@ func formatDependentViews(deps []DependentView) string {
 func joinDependentNames(deps []DependentView, sep string) string {
 	names := make([]string, 0, len(deps))
 	for _, d := range deps {
-		if d.Name != "" {
+		if d.Name != "" && d.Name != d.ID {
 			names = append(names, d.Name)
 		} else {
-			names = append(names, d.ID)
+			names = append(names, settings.ShortApprovalID(d.ID))
 		}
 	}
 	return strings.Join(names, sep)
@@ -280,6 +282,14 @@ func (h *Manager) setExtensionEnabled(ctx context.Context, id, title string, v j
 	}, nil
 }
 
+func extensionApprovalName(p *extension.Extension) string {
+	name := extensionDisplayName(p)
+	if name == p.Record.ID {
+		return settings.ShortApprovalID(name)
+	}
+	return name
+}
+
 func extensionDisplayName(p *extension.Extension) string {
 	if p.Manifest != nil && strings.TrimSpace(p.Manifest.Name) != "" {
 		return p.Manifest.Name
@@ -304,9 +314,6 @@ func (h *Manager) extensionSettingsText(id string) (string, error) {
 	fmt.Fprintf(&b, "Settings of %s (%s); set changes only the fields given, null puts one back to its default:\n", extensionDisplayName(p), p.Record.ID)
 	saved := savedSettings(h.extensions.reg.SavedConfig(p))
 	for _, f := range assistantExtensionFields(p.Schema.Fields) {
-		if isVolc(h.modules(), p) && f.Name == volcMeetingsField {
-			continue // the owner's choice of meeting transcription, never set here
-		}
 		if f.Type == "object" {
 			fmt.Fprintf(&b, "- %s%s: a group of these fields (set takes {\"%s\": {<field>: <value>}})\n", f.Name, quotedTitle(f), f.Name)
 			if f.Description != "" {
@@ -480,9 +487,6 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	if p == nil {
 		return nil, fmt.Errorf("no extension %s", id)
 	}
-	if _, ok := patch[volcMeetingsField]; ok && id == volcID(h.modules()) {
-		return nil, errors.New(volcMeetingsField + " is the owner's choice of meeting transcription: only Settings › Extensions or Recording settings on a device change it")
-	}
 	for _, f := range iphoneOwnFields {
 		if _, ok := patch[f]; ok && id == iphoneExtensionID {
 			return nil, errors.New(f + " is set by each iPhone's own consent: only that iPhone's Persona app changes it (Settings › Devices & Persona Server › This iPhone)")
@@ -518,7 +522,7 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	}
 	beforeRaw, _ := json.Marshal(patchedBefore)
 	afterRaw, _ := json.Marshal(patchedAfter)
-	preview := h.extensionChangePreview(l, fields, before, next)
+	preview := h.extensionChangePreview(l, title, fields, before, next)
 	return &selfChange{
 		summary:        strings.Join(lines, "\n"),
 		preview:        preview,
@@ -625,12 +629,13 @@ func (h *Manager) settingChangesMasked(l i18n.Lang, fields []extension.Field, be
 
 // extensionChangePreview builds a redacted, non-secret before/after JSON preview of changed extension fields.
 // If every changed field is secret-named, the preview is marked redacted with empty before/after.
-func (h *Manager) extensionChangePreview(l i18n.Lang, fields []extension.Field, before, after map[string]json.RawMessage) *settingPreview {
+func (h *Manager) extensionChangePreview(l i18n.Lang, title string, fields []extension.Field, before, after map[string]json.RawMessage) *settingPreview {
 	beforeObj, afterObj := map[string]any{}, map[string]any{}
 	var notes []string
 	var hasVisible, hasSecret bool
-	var collect func(fields []extension.Field, b, a map[string]json.RawMessage, prefix string, masked bool)
-	collect = func(fields []extension.Field, b, a map[string]json.RawMessage, prefix string, masked bool) {
+	var rows []settings.CardDiffField
+	var collect func(fields []extension.Field, b, a map[string]json.RawMessage, prefix, group string, masked bool)
+	collect = func(fields []extension.Field, b, a map[string]json.RawMessage, prefix, group string, masked bool) {
 		for _, f := range fields {
 			was, now := b[f.Name], a[f.Name]
 			if sameValue(was, now) {
@@ -640,12 +645,16 @@ func (h *Manager) extensionChangePreview(l i18n.Lang, fields []extension.Field, 
 			if prefix != "" {
 				path = prefix + "." + f.Name
 			}
+			label := cmp.Or(f.Title, f.Name)
+			if group != "" {
+				label = group + " · " + label
+			}
 			fieldMasked := masked || proto.SecretKey(f.Name)
 			if f.Type == "object" {
 				bSub, aSub := map[string]json.RawMessage{}, map[string]json.RawMessage{}
 				_ = json.Unmarshal(was, &bSub)
 				_ = json.Unmarshal(now, &aSub)
-				collect(f.Fields, bSub, aSub, path, fieldMasked)
+				collect(f.Fields, bSub, aSub, path, label, fieldMasked)
 				continue
 			}
 			if f.Confirm != "" && turnsOn(f, was, now) {
@@ -653,14 +662,16 @@ func (h *Manager) extensionChangePreview(l i18n.Lang, fields []extension.Field, 
 			}
 			if fieldMasked {
 				hasSecret = true
+				rows = append(rows, settings.CardDiffField{Label: label, Before: proto.Redacted})
 				continue
 			}
 			hasVisible = true
-			beforeObj[path] = h.fieldValueText(l, f, was)
-			afterObj[path] = h.fieldValueText(l, f, now)
+			beforeText, afterText := h.fieldValueText(l, f, was), h.fieldValueText(l, f, now)
+			beforeObj[path], afterObj[path] = beforeText, afterText
+			rows = append(rows, settings.DiffField(label, settings.DiffDefault(l, beforeText), settings.DiffDefault(l, afterText)))
 		}
 	}
-	collect(fields, before, after, "", false)
+	collect(fields, before, after, "", "", false)
 	if !hasVisible {
 		if hasSecret {
 			return &settingPreview{redacted: true}
@@ -695,6 +706,7 @@ func (h *Manager) extensionChangePreview(l i18n.Lang, fields []extension.Field, 
 		before: string(bJSON),
 		after:  string(aJSON),
 		note:   strings.Join(notes, "\n"),
+		diff:   settings.NewCardDiff(l, []settings.CardDiffGroup{{Title: title, Fields: rows, Note: strings.Join(notes, "\n")}}),
 	}
 }
 
@@ -755,7 +767,11 @@ func (h *Manager) fieldValueText(l i18n.Lang, f extension.Field, v json.RawMessa
 		return string(v)
 	}
 	if f.Format == "machine" {
-		return h.machineName(s)
+		name := h.machineName(s)
+		if name == "" || name == s {
+			return settings.ShortApprovalID(s)
+		}
+		return name
 	}
 	return s
 }

@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"context"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +17,37 @@ import (
 // extension supplies a module's flag only when the host's own list (modapi.ExtensionModules) names its id and the
 // installation is the official one. What the package's manifest says never counts: it cannot name a module, and the
 // reserved features are dropped from what it publishes (extension_api.go).
+
+// Match the full declaration, including contributions the owner switched off.
+// The effective manifest and runtime continue to enforce those choices.
+func (h *Manager) verifyContribution(ctx context.Context, p *extension.Extension) extension.VerifiedProvenance {
+	m := p.Full
+	if !slices.Contains(h.opts.BuiltinModuleAliases, m.ID) || !m.Runtime.SpeaksRPC() {
+		return extension.VerifiedProvenance{}
+	}
+	// The catalog must verify today. The installed package may have been
+	// verified by an official key that has since rotated.
+	signedSpec := func(id string) (string, bool) {
+		market, ok := h.moduleMarket(ctx, id)
+		return market.Spec, ok && market.ID == id && market.HasTrustedSignature()
+	}
+	for _, alias := range modapi.ExtensionAliases() {
+		if !approvedModuleProvider(alias, p.Record, signedSpec) {
+			continue
+		}
+		if alias.RequiresHTTP && !m.Runtime.HTTP {
+			return extension.VerifiedProvenance{}
+		}
+		for _, required := range alias.Contributions {
+			point, id, _ := strings.Cut(required, "/")
+			if !slices.Contains(m.Items(point), id) {
+				return extension.VerifiedProvenance{}
+			}
+		}
+		return extension.OfficialSigned()
+	}
+	return extension.VerifiedProvenance{}
+}
 
 // moduleMarketWait bounds reading the markets for the report: the first report after a start may be the one that
 // reads them from the database.
@@ -36,23 +68,31 @@ func (h *Manager) reportModules() []extwire.ModuleProvider {
 		if !approvedModuleProvider(m, p.Record, h.marketSpec) {
 			continue
 		}
-		out = append(out, extwire.ModuleProvider{ID: extwire.ModuleID(m.ID), On: h.moduleProviderOn(m, p.Record)})
+		out = append(out, extwire.ModuleProvider{ID: extwire.ModuleID(m.ID), On: h.moduleProviderOn(m, p)})
 	}
 	return out
 }
 
-// moduleProviderOn is moduleProviderOn plus the switch of a connector-point contribution: a module whose only
-// contribution is a connector (imessage -> connectors/imessage) has that contribution's switch at the connector's
-// own toggle (extension/contributions.go redirects it there), so turning the Messages connector off reports
-// module.imessage off too. Non-connector contributions keep the stored DisabledContributions rule.
-func (h *Manager) moduleProviderOn(m modapi.ExtensionModule, rec extension.Record) bool {
-	if !moduleProviderOn(m, rec, h.modules()) {
+// An approved provider must also pass the connector's own switch or match the host's skill grant.
+// A signed package may lack the program that a skill needs.
+func (h *Manager) moduleProviderOn(m modapi.ExtensionModule, p *extension.Extension) bool {
+	if !moduleProviderOn(m, p.Record, h.modules()) {
 		return false
 	}
 	for _, c := range m.Contributions {
-		point, id, ok := strings.Cut(c, "/")
-		if ok && point == "connectors" && !h.connectorSwitchShown(id) {
-			return false
+		point, id, _ := strings.Cut(c, "/")
+		switch point {
+		case "connectors":
+			if !h.connectorSwitchShown(id) {
+				return false
+			}
+		case "skills":
+			if p.Manifest == nil || !slices.ContainsFunc(p.Manifest.AgentSkills(), func(s extension.SkillItem) bool {
+				_, matches := matchesSkillGrant(p, s, path.Base(s.Dir))
+				return s.ID == id && matches
+			}) {
+				return false
+			}
 		}
 	}
 	return true
@@ -136,15 +176,20 @@ func (h *Manager) marketSpec(id string) (string, bool) {
 }
 
 func (h *Manager) marketSpecFor(ctx context.Context, id string) (string, bool) {
+	market, ok := h.moduleMarket(ctx, id)
+	return market.Spec, ok
+}
+
+func (h *Manager) moduleMarket(ctx context.Context, id string) (extension.MarketRecord, bool) {
 	if h.marketsLoad(ctx) != nil {
-		return "", false
+		return extension.MarketRecord{}, false
 	}
 	ms := h.marketsState()
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 	s := ms.byID[id]
 	if s == nil {
-		return "", false
+		return extension.MarketRecord{}, false
 	}
-	return s.rec.Spec, true
+	return s.rec, true
 }

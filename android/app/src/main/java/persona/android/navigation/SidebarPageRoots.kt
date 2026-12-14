@@ -15,8 +15,12 @@ import persona.core.navigation.InboxRoute
 import persona.core.navigation.InteractionRoute
 import persona.core.navigation.LarkMessagesRoute
 import persona.core.navigation.MachinesRoute
+import persona.core.navigation.OverviewRoute
+import persona.core.navigation.SidebarScheduleRoute
 import persona.core.navigation.StarredMessagesRoute
+import persona.core.navigation.HomeTerminalRoute
 import persona.core.navigation.TerminalRoute
+import persona.core.navigation.WorkspaceBoardRoute
 import persona.core.navigation.CoreTaskDetailRoute
 import persona.core.navigation.CoreTasksRoute
 import persona.core.navigation.PersonalTodoDetailRoute
@@ -162,6 +166,7 @@ internal fun sidebarShadeKey(root: NavKey): String = when (root) {
     }
     is InteractionRoute -> sidebarShadeKey(root.chat)
     is TerminalRoute -> AssistantSidebarShade.agent(SessionKey(root.machineId, root.sessionId))
+    is HomeTerminalRoute -> AssistantSidebarShade.Terminal
     is ExtensionUiRoute -> if (root.depth == 0) extensionSidebarKey(root.extensionId, root.uiId) else AssistantSidebarShade.None
     else -> AssistantSidebarShade.None
 }
@@ -283,6 +288,7 @@ internal fun sidebarHostId(root: NavKey): String = when (root) {
     is TodoDetailRoute -> "todo:${root.todoId}"
     is CoreTaskDetailRoute -> "core-task:${root.manager}:${root.taskId}"
     is PersonalTodoDetailRoute -> "personal-todo:${root.manager}:${root.todoId}"
+    is HomeTerminalRoute -> "home-terminal"
     is ExtensionUiRoute -> "extension:${root.extensionId}/${root.uiId}"
     else -> "other:${root::class.qualifiedName ?: "route"}"
 }

@@ -33,7 +33,12 @@ type stateFile struct {
 	provisionalGuestRooms map[string]string
 	revokedGuests         map[string]revokedGuest
 	revokedGuestRooms     map[string]revokedGuest
-	persist               func(id string, v sessionState)
+	// guestRooms indexes Sessions by non-empty GuestRoomID (room id -> session id) for hasGuestRoomID, which the session
+	// list and the runtime host's events ask once per session: a scan of every record per call made those O(records x
+	// sessions) under mu (#31687). Built by the first lookup; storeLocked and dropLocked set it to nil (rebuild) when a
+	// write changes or removes a record's GuestRoomID, which only meeting rooms have.
+	guestRooms map[string]string
+	persist    func(id string, v sessionState)
 	// loading: the hub's copy has yet to come (Serve opens it before loadState runs, which closes it). Until then a
 	// session missing from Sessions may still be Persona's. Nil once loaded.
 	loading chan struct{}
@@ -81,12 +86,16 @@ type sessionState struct {
 	Cwd               string `json:"cwd"`
 	// MCPPolicy is the third-party MCP exposure this Agent started with. Nil on a row written before the policy keeps
 	// the legacy inheritance behavior on resume; a non-nil policy is retained across restarts and launcher switches.
-	MCPPolicy               *agentMCPPolicy               `json:"mcp_policy,omitempty"`
-	TaskID                  string                        `json:"task_id,omitempty"`
-	WorkspaceID             string                        `json:"workspace_id,omitempty"`
-	WorkspaceHost           string                        `json:"workspace_host,omitempty"`
-	WorkspaceLabel          string                        `json:"workspace_label,omitempty"`
-	IsMain                  bool                          `json:"is_main,omitempty"`
+	MCPPolicy      *agentMCPPolicy `json:"mcp_policy,omitempty"`
+	TaskID         string          `json:"task_id,omitempty"`
+	WorkspaceID    string          `json:"workspace_id,omitempty"`
+	WorkspaceHost  string          `json:"workspace_host,omitempty"`
+	WorkspaceLabel string          `json:"workspace_label,omitempty"`
+	IsMain         bool            `json:"is_main,omitempty"`
+	// IsLeader attests the conversation is a current direction lead (assistant.leaders) as the
+	// manager decides, symmetric with IsMain. It gates the manager's idle/turn-end compaction
+	// state on the node; a request that merely carries an idle_compaction policy cannot set it.
+	IsLeader                bool                          `json:"is_leader,omitempty"`
 	SupervisionInstructions string                        `json:"supervision_instructions,omitempty"`
 	SupervisionRole         assistantwire.SupervisionRole `json:"supervision_role,omitempty"`
 	StyleInstructions       string                        `json:"style_instructions,omitempty"` // the tone card it runs with; never a guest's
@@ -131,12 +140,13 @@ type sessionState struct {
 	// an explicit one outranks the manager's current default, while other agents always retain their legacy AppMode
 	// precedence.
 	// PlanThen: the mode this session, started in plan mode, goes on in once its plan is approved (planthen.go).
-	PlanThen        string `json:"plan_then,omitempty"`
-	AppMode         string `json:"app_mode,omitempty"`
-	AppModeExplicit bool   `json:"app_mode_explicit,omitempty"`
-	AppModeAt       int64  `json:"app_mode_at,omitempty"`
-	AutoDegraded    bool   `json:"auto_degraded,omitempty"`
-	AppEffort       string `json:"app_effort,omitempty"`
+	PlanThen         string `json:"plan_then,omitempty"`
+	DispatchReadonly bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
+	AppMode          string `json:"app_mode,omitempty"`
+	AppModeExplicit  bool   `json:"app_mode_explicit,omitempty"`
+	AppModeAt        int64  `json:"app_mode_at,omitempty"`
+	AutoDegraded     bool   `json:"auto_degraded,omitempty"`
+	AppEffort        string `json:"app_effort,omitempty"`
 	// DesktopImportPlan requires a plan-mode transcript before a pending Claude Desktop import.
 	DesktopImportPlan bool `json:"desktop_import_plan,omitempty"`
 	// DesktopPendingModel / DesktopPendingEffort: requested initial Codex App settings still awaiting the owning
@@ -310,7 +320,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 					s.revokedGuestRooms[revRoomID] = revokedGuest{kind: cmp.Or(specificGuestKind(prevRoom.kind, effKind), guestMeeting), cwd: cmp.Or(prevRoom.cwd, strings.TrimSpace(v.Cwd))}
 				}
 			}
-			s.Sessions[id] = v
+			s.storeLocked(id, v)
 		} else {
 			cur.keepLaunchMetadata(v)
 			cur.SidePromoted = cur.SidePromoted || v.SidePromoted
@@ -332,6 +342,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			if cur.TodoCreationID == "" {
 				cur.TodoCreationID = v.TodoCreationID
 			}
+			cur.DispatchReadonly = cur.DispatchReadonly || v.DispatchReadonly
 			if v.RuntimeAssistant && cur.Pane == "" {
 				cur.RuntimeAssistant = true
 			}
@@ -363,7 +374,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 				cur.RevokedGuestRoomID = cmp.Or(cur.RevokedGuestRoomID, v.RevokedGuestRoomID)
 			}
 			cur.RemoteAgent = cur.RemoteAgent || v.RemoteAgent
-			s.Sessions[id] = cur
+			s.storeLocked(id, cur)
 		}
 		s.indexStartAlias(id, s.Sessions[id].LaunchTranscript)
 	}
@@ -462,7 +473,7 @@ func (s *stateFile) setUltracode(id string, rec ultracodeRecord) bool {
 		return false
 	}
 	v.Ultracode = &rec
-	s.Sessions[id] = v
+	s.storeLocked(id, v)
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
@@ -506,12 +517,13 @@ func (s *stateFile) restoreLaunch(id string, prev sessionState, had bool, launch
 		prev.keepLaunchMetadata(v)
 		v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort = prev.Launcher, prev.Model, prev.ModelFingerprint, prev.ModelEffort
 		v.Cwd, v.StartedAt, v.PlanThen, v.EngineRuntime = prev.Cwd, prev.StartedAt, prev.PlanThen, prev.EngineRuntime
+		v.DispatchReadonly = v.DispatchReadonly || prev.DispatchReadonly
 		v.MCPPolicy = cloneAgentMCPPolicy(prev.MCPPolicy)
 	} else {
 		v.Launcher, v.Model, v.ModelFingerprint = launcher, "", ""
 	}
 	v.PendingSwitch = nil
-	s.Sessions[id] = v
+	s.storeLocked(id, v)
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
@@ -537,6 +549,7 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 		cur.ModelSource = v.ModelSource
 		cur.Launcher, cur.Model, cur.ModelFingerprint, cur.ModelEffort = v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort
 		cur.Cwd, cur.StartedAt, cur.PlanThen, cur.Pane, cur.PendingSwitch = v.Cwd, v.StartedAt, v.PlanThen, v.Pane, v.PendingSwitch
+		cur.DispatchReadonly = cur.DispatchReadonly || v.DispatchReadonly
 		cur.EngineHistory, cur.PendingHandoff = v.EngineHistory, v.PendingHandoff // a switch to another engine (engine_switch.go)
 		cur.MCPPolicy = cloneAgentMCPPolicy(v.MCPPolicy)
 		cur.EngineRuntime = v.EngineRuntime
@@ -546,7 +559,7 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 		}
 		v = cur
 	}
-	s.Sessions[id] = v
+	s.storeLocked(id, v)
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
@@ -599,7 +612,7 @@ func (s *stateFile) updateRecordLocked(id string, initial *sessionState, change 
 	if !change(&v) {
 		return sessionState{}, nil, true
 	}
-	s.Sessions[id] = v
+	s.storeLocked(id, v)
 	return v, s.persist, true
 }
 
@@ -745,10 +758,18 @@ func (s *stateFile) hasGuestRoomID(roomID string) (sessionState, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, v := range s.Sessions {
-		if v.GuestRoomID == roomID {
-			return v, true
+	if s.guestRooms == nil {
+		rooms := map[string]string{}
+		for id := range s.Sessions {
+			rid := s.Sessions[id].GuestRoomID
+			if cur, seen := rooms[rid]; rid != "" && (!seen || id < cur) {
+				rooms[rid] = id
+			}
 		}
+		s.guestRooms = rooms
+	}
+	if id, ok := s.guestRooms[roomID]; ok {
+		return s.Sessions[id], true
 	}
 	for _, rid := range s.provisionalGuestRooms {
 		if rid == roomID {
@@ -759,6 +780,22 @@ func (s *stateFile) hasGuestRoomID(roomID string) (sessionState, bool) {
 		return sessionState{Guest: []string{}, GuestKind: cmp.Or(rev.kind, guestMeeting), Cwd: rev.cwd, GuestRoomID: roomID}, true
 	}
 	return sessionState{}, false
+}
+
+// storeLocked writes v as session id's record (mu held), keeping guestRooms right.
+func (s *stateFile) storeLocked(id string, v sessionState) {
+	if s.Sessions[id].GuestRoomID != v.GuestRoomID {
+		s.guestRooms = nil
+	}
+	s.Sessions[id] = v
+}
+
+// dropLocked removes session id's record (mu held), keeping guestRooms right.
+func (s *stateFile) dropLocked(id string) {
+	if s.Sessions[id].GuestRoomID != "" {
+		s.guestRooms = nil
+	}
+	delete(s.Sessions, id)
 }
 
 // revokedGuestKind reports whether id was revoked/aborted/deleted as a guest session in this node process.
@@ -934,7 +971,7 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
 	}
 	s.indexStartAlias(id, v.LaunchTranscript)
-	s.Sessions[id] = v
+	s.storeLocked(id, v)
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
@@ -990,7 +1027,7 @@ func (s *stateFile) revokeGuestWithCwd(id, kind, cwd string) {
 	old := s.Sessions[id]
 	prevRev := s.revokedGuests[id]
 	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms[id]))
-	delete(s.Sessions, id)
+	s.dropLocked(id)
 	delete(s.provisionalGuestRooms, id)
 	effectiveKind := specificGuestKind(kind, old.GuestKind, prevRev.kind)
 	tombstoneKind := cmp.Or(effectiveKind, "revoked")
@@ -1036,7 +1073,7 @@ func (s *stateFile) delete(id string) {
 	old, had := s.Sessions[id]
 	prevRev := s.revokedGuests[id]
 	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms[id]))
-	delete(s.Sessions, id)
+	s.dropLocked(id)
 	delete(s.provisionalGuestRooms, id)
 	wasGuest := (had && (old.Guest != nil || old.GuestKind != "" || old.GuestRoomID != "")) || roomID != ""
 	effKind := specificGuestKind(old.GuestKind, prevRev.kind)

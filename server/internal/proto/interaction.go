@@ -61,6 +61,18 @@ const DismissedCleared = "cleared"
 // one ask_user card that is Resumable (a waiting one lives in the manager's memory and is not).
 func (ix Interaction) AskedWithoutWaiting() bool { return ix.ToolName == "ask_user" && ix.Resumable }
 
+// UnwaitedAcrossRestart reports whether no live turn is held by ix and restart recovery restores the pending card
+// without changing its decision. It includes AskedWithoutWaiting and persistent exact owner-action batch/item
+// proposals. NoExpiry is manager-owned and valid only on those proposals, and ApprovalBatchID excludes other
+// owner-only cards. Non-persistent proposals, ordinary and detachable approvals, and waiting questions stay false.
+// Callers that also protect an executing turn must check the session's working/blocked state separately.
+func (ix Interaction) UnwaitedAcrossRestart() bool {
+	if ix.AskedWithoutWaiting() {
+		return true
+	}
+	return ix.Kind == IxPermission && ix.OwnerProposal && ix.ApprovalBatchID != "" && ix.Resumable && ix.NoExpiry
+}
+
 // OneTapQuestion is the question ix asks when one tap may answer it without opening the app (a notification's
 // options, a to-do's row): a question card with exactly one question, options to choose from and no fields or context,
 // not raised in a Just me turn (whose push says nothing of what it asks), and whose asker did not say going ahead
@@ -208,6 +220,8 @@ type GatedCommandSummary struct {
 }
 
 type Interaction struct {
+	// CanAttachReceipt advertises a tool-result hook for this specific card.
+	CanAttachReceipt          bool            `json:"can_attach_receipt,omitempty"`
 	TerminalOnly              bool            `json:"terminal_only,omitempty"`
 	NodeQuestionID            CodexQuestionID `json:"node_question_id,omitempty"` // hub-assigned original id when two machines report the same native card
 	NativeQuestionIndices     []int           `json:"native_question_indices,omitempty"`
@@ -309,7 +323,7 @@ type Interaction struct {
 	MCPServerName   string       `json:"mcp_server_name,omitempty"`
 	MCPConfigSource string       `json:"mcp_config_source,omitempty"`
 	Elicitation     *Elicitation `json:"elicitation,omitempty"`
-	// CanCancel is advertised only by runtimes supporting question-only cancellation.
+	// CanCancel is advertised when Persona or the runtime can close the question on its own.
 	CanCancel bool `json:"can_cancel,omitempty"`
 	// CanClarify advertises an assistant-owned prepared approval whose owner may ask a question without resolving it.
 	// Only the authoritative creation path sets it; older clients ignore it and keep their existing Allow/Deny behavior.
@@ -386,6 +400,10 @@ type Interaction struct {
 	// cards: the extensions' tools, persona_settings…), so the apps offer only Allow and Deny. Absent (an older manager,
 	// and Agents sessions' cards, whose agent keeps it itself) the apps keep their own rule.
 	AlwaysHonored *bool `json:"always_honored,omitempty"`
+	// AutoAllowOptions are the "always allow" choices the manager offers on a connector write's card (#30587,
+	// docs/protocol/protocol.md "Auto-allow rules"): which scopes and durations an answer with Resolution.AlwaysAllow may
+	// pick. Absent: the card offers none, and an AlwaysAllow in the answer is ignored.
+	AutoAllowOptions []AutoAllowOption `json:"auto_allow_options,omitempty"`
 	// ToolTitle is the tool's name for people in the user's language ("iPhone control" for iphone_do), set by the
 	// manager on its own tools' cards and on a node's card for one of Persona's own MCP tools ("Report to supervisor ·
 	// Done", #4966); the apps name the tool with it, else with ToolName as before.
@@ -511,6 +529,8 @@ const ReasonDetachedApproved = "detached_approved"
 type ApprovalID string
 
 type Resolution struct {
+	// AttachReceipt confirms the manager left delivery to the advertised result hook.
+	AttachReceipt bool `json:"attach_receipt,omitempty"`
 	// ModeActor is manager-authenticated display provenance for a plan mode change; callers cannot set it.
 	ModeActor *ModeActor `json:"mode_actor,omitempty"`
 	// Cancel discards only this question, without supplying answers or interrupting the task.
@@ -523,14 +543,16 @@ type Resolution struct {
 	Feedback string            `json:"feedback,omitempty"`
 	Allow    *bool             `json:"allow,omitempty"`
 	// ReceiptMessage is the complete, localized, actor-attributed receipt for a card outcome. On a plan or
-	// permission denial the node hook feeds it to the child Agent as the tool-error text. On an allow, plan
-	// approval or question answer it records the same attribution that the manager sends to the session as a
-	// steering message, because a native successful response has no free-text model field. The manager renders it
-	// through assistant/cardreceipt; a node uses the denial form verbatim instead of composing its own prefix.
+	// permission denial the node hook feeds it to the child Agent as the tool-error text. Successful answers use the
+	// negotiated tool-result hook or a separate manager notice.
 	// Absent on resolutions from older managers; newer nodes fall back to their legacy composition.
 	ReceiptMessage string `json:"receipt_message,omitempty"`
 	Always         bool   `json:"always,omitempty"`
-	Message        string `json:"message,omitempty"`
+	// AlwaysAllow is the owner's pick of one of the card's AutoAllowOptions on an Allow (#30587): the manager allows
+	// this write and makes the auto-allow rule (or, for an extension that keeps its own lease, runs the write with
+	// always_allow). Only the owner's own answer on a device carries it.
+	AlwaysAllow *AutoAllowChoice `json:"always_allow,omitempty"`
+	Message     string           `json:"message,omitempty"`
 	// EditedText is the replacement body text on a plain Allow of an editable_text card, and nothing else in the
 	// answer: no route, target, recipients, tool or other arguments can be changed from the card.
 	EditedText string `json:"edited_text,omitempty"`

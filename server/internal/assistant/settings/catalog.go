@@ -19,6 +19,8 @@ const (
 	PromptRuntimeSlimKey       = "assistant.prompt_runtime_slim"
 	PromptContextDedupKey      = "assistant.prompt_context_dedup"
 	ParkWatchAutoApproveKey    = "assistant.park_watch_auto_approve"
+	DeliveryGateKey            = "assistant.delivery_gate"
+	DoneNeedsDeliveryKey       = "assistant.done_needs_delivery"
 	CapabilityPinningKey       = "assistant.capability_pinning"
 	CapabilityUsageKey         = "assistant.capability_usage"
 	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
@@ -27,6 +29,11 @@ const (
 	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
 	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
 	CrossSpaceBorrowKey = "assistant.cross_space_borrow_enabled"
+	// ScheduleConclusionRelayKey puts a scheduled run's conclusion into the main conversation as a quiet message (#30415).
+	ScheduleConclusionRelayKey = "assistant.schedule_conclusion_relay"
+	// ScheduleLauncherFallbackKey reruns a scheduled run once on the role's next launcher when it hits a usage limit
+	// or fails to start, and escalates repeated failures (#30414).
+	ScheduleLauncherFallbackKey = "assistant.schedule_launcher_fallback"
 )
 
 // promptSlimTierNote ends the catalog entry of each prompt-slimming switch (autonomy.PromptSlimSetting).
@@ -397,7 +404,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: "true or false",
 		},
 		"assistant.main_compact_window": {
-			Title: "Compaction window for the main chat and leader conversations",
+			Title: "Compaction window for the main chat and directions",
 			About: "400000 (the default): the main conversation and each leader conversation (a direction's lead, " +
 				"assistant.leaders) are compacted at about this many tokens (and sent /compact when idle at 75% of it) instead " +
 				"of their model's whole window, when they run on a launcher Persona manages that declares a larger one; fewer " +
@@ -434,20 +441,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: prompts.RenderMeetingTranscriptionSetting(),
 			Value: "device or hub",
 		},
-		"assistant.delivery_gate": {
+		DeliveryGateKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_delivery_gate"),
-			About: "merged (the default): supervised tasks with linked PR(s) or GitHub issue(s) stay open until the PR is merged " +
-				"and linked issue(s) are closed (unless explicitly PR-only/draft-only or outcome cannot). off: close strictly on " +
-				"done_when with no delivery gate. live: also require the change to be deployed and live on the running hub " +
-				"(equivalent to assistant.done_needs_delivery=true). Applies from the next judgment / review",
+			About: "Minimum delivery requirement for supervised code tasks. Opening a PR is not completion. " +
+				"merged (default): wait for delivery PRs to merge and related issues to close. live: also verify deployment. " +
+				"off: no global requirement. Stricter task commitments still apply. Tasks without code delivery are unaffected. Changes require owner confirmation.",
 			Value: "off, merged or live",
 		},
-		"assistant.done_needs_delivery": {
+		DoneNeedsDeliveryKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_done_needs_delivery"),
-			About: "legacy boolean alias for assistant.delivery_gate: true sets delivery_gate to live (close only once live and " +
-				"checked, and hand the delivery standard to the agent); false sets delivery_gate to off (no delivery gate). " +
-				"Prefer assistant.delivery_gate (off / merged / live). Either way the judge never closes a supervised task: delivery " +
-				"waits for its supervisor's task_review. Applies from the next judgment / task",
+			About: "Legacy alias for assistant.delivery_gate: true sets live, false sets off. Prefer assistant.delivery_gate for merged. Changes require owner confirmation.",
 			Value: "true or false",
 		},
 		"assistant.review_sample_percent": {
@@ -458,14 +461,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: "a whole number, 0–100",
 		},
 		"assistant.leaders": {
-			Title: "Leader conversations",
+			Title: "Directions",
 			About: "empty (the default): ordinary conversations use main for supervision. A direction lead supervises the tasks it " +
 				"plans or starts, and Agents explicitly assigned to it: ordinary signals, question cards, failed starts, retries, " +
 				"task_review and cancellation stay with that lead. Only needs_user escalations go to the main conversation. " +
 				"Main supervises its own tasks; explicit agent_transfer assignments persist across manager restarts",
 			Value: "the whole list of leader conversation ids (conversations_list), [] for none",
 		},
-		"assistant.briefing_waits": {
+		BriefingWaitsKey: {
 			Title: "Briefing wait rows",
 			About: "thresholds for the deterministic per-direction wait rows in morning/evening facts. Defaults come from the existing " +
 				"supervision floors: stalled_minutes=20 (superviseStallMin), silent_minutes=120 (superviseSilentMin), " +
@@ -473,7 +476,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"rows per direction, and every owner-wait row is kept. These values do not change supervision notifications",
 			Value: "the whole object {stalled_minutes, silent_minutes, orphan_minutes, card_minutes, max_rows}; minutes 1–10080, max_rows 1–100; null restores the defaults",
 		},
-		"assistant.weekly_review": {
+		WeeklyReviewKey: {
 			Title: "Weekly review",
 			About: "whether Persona prepares a review of the owner's last seven days on its own each week, on which weekday and at " +
 				"what local time, and which sources it may read; a review asked for by hand is prepared either way",
@@ -577,6 +580,31 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"learned again. Applies from the next acceptance and the next new Agent",
 			Value: "true or false",
 		},
+		"assistant.accept_goal_landing_check": {
+			Title: "Check accepted work against its landing goal",
+			About: "off (the default): task_review accepted closes a task on its criteria and the delivery gate as before. " +
+				"on: when the brief goal or completion mode asks for a merge, pull request, release or deployment and the delivery " +
+				"has no PR, merge or deploy evidence (only a local branch/commit or report), bare accepted is refused with the remedy " +
+				"(linked landing follow-up, rework, or needs_user). Deterministic keyword and delivery-state rules only; no model call. " +
+				"Applies from the next task review",
+			Value: "true or false",
+		},
+		"assistant.accept_unlanded_followup_required": {
+			Title: "Require a follow-up for unlanded deliveries",
+			About: "off (the default): a task whose delivery is only a local commit, draft, proposal or report can be accepted without " +
+				"another to-do. on: such a delivery must carry an open linked follow_up_todo_id with deferred_scope before accepted " +
+				"closes the task, unless landing evidence (PR, merge or deploy) exists. Pure research/report goals are exempt. " +
+				"Applies from the next task review",
+			Value: "true or false",
+		},
+		"assistant.handoff_requires_structure": {
+			Title: "Require structured cross-conversation handoffs",
+			About: "off (the default): a chat sentence saying another conversation handles the remaining PR/CI/release work is enough " +
+				"for acceptance as before. on: when the review or final report delegates closeout to the main or another conversation, " +
+				"accepted is refused unless the handoff is structural: a linked follow-up, a successful agent_transfer or todo_update " +
+				"transfer_supervision, or an agent_send handoff. Applies from the next task review",
+			Value: "true or false",
+		},
 		"assistant.memory_dreaming": {
 			Title: "Consolidate preferences into memory",
 			About: "off (the default, or follows manager.json's assistant.memory_dreaming until changed here): nothing runs in the background. " +
@@ -655,6 +683,22 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_context_dedup"),
 			About: "off by default. On groups follow-up signals for the same task and skips repeating About Me notes when recovering after compaction." +
 				promptSlimTierNote,
+			Value: "true or false",
+		},
+		ScheduleConclusionRelayKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_schedule_conclusion_relay"),
+			About: "off by default. On puts each scheduled run's conclusion (the task title, the answer up to a length cap " +
+				"and a link to its conversation) into the main conversation as a quiet message that does not wake it, unless " +
+				"the run ended with schedule_run_quiet or ran in the main conversation itself; a failed run is relayed too. " +
+				"Applies from the next run" + promptSlimTierNote,
+			Value: "true or false",
+		},
+		ScheduleLauncherFallbackKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_schedule_launcher_fallback"),
+			About: "off by default. On reruns a scheduled run that hit its usage limit or failed to start once, at once, on " +
+				"the next launcher of its role (the task's tier, else the default collaboration role) in a new conversation " +
+				"for that round only. When that rerun fails too, or a task fails twice in a row, the main conversation gets a " +
+				"quiet message that does not wake it and the Inbox a row. Applies from the next run" + promptSlimTierNote,
 			Value: "true or false",
 		},
 		"assistant.auto_supervision_messages": {
@@ -842,7 +886,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"model_profiles.bindings": {
 			Title: "Model profile purpose and launcher bindings",
 			About: "one model profile's purpose bindings and managed-launcher model fields; set atomically patches the named profile at the revision read for its approval card, without applying current settings or changing tiers",
-			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id: {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null}}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; omitted launcher fields stay unchanged, null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
+			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id (assistant, agent.new, kb, inbox.triage, agent.delegate, translate): {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null}}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; omitted launcher fields stay unchanged, null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
 		},
 		"model_profiles.tiers": {
 			Title: "Collaboration roles",
@@ -1037,11 +1081,11 @@ var CardTitleKeys = map[string]string{
 	"assistant.recording_days":                      "title_recording_days",
 	"assistant.recording_audio_days":                "title_recording_audio_days",
 	"assistant.recording_text_days":                 "title_recording_text_days",
-	"assistant.delivery_gate":                       "title_delivery_gate",
-	"assistant.done_needs_delivery":                 "title_done_needs_delivery",
+	DeliveryGateKey:                                 "title_delivery_gate",
+	DoneNeedsDeliveryKey:                            "title_done_needs_delivery",
 	"assistant.review_sample_percent":               "title_review_sample_percent",
 	"assistant.leaders":                             "title_leaders",
-	"assistant.briefing_waits":                      "title_briefing_waits",
+	BriefingWaitsKey:                                "title_briefing_waits",
 	"assistant.background_supervisor_keeps_context": "title_background_supervisor_keeps_context",
 	"assistant.main_handoff_skips_background":       "title_main_handoff_skips_background",
 	"assistant.chat_reply_relay":                    "title_chat_reply_relay",
@@ -1053,6 +1097,9 @@ var CardTitleKeys = map[string]string{
 	"assistant.wait_until":                          "title_wait_until",
 	"assistant.space_local_review_enabled":          "title_space_local_review",
 	"assistant.task_lessons":                        "title_task_lessons",
+	"assistant.accept_goal_landing_check":           "title_accept_goal_landing_check",
+	"assistant.accept_unlanded_followup_required":   "title_accept_unlanded_followup_required",
+	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
@@ -1081,6 +1128,8 @@ var CardTitleKeys = map[string]string{
 	DiscoveredOptInKey:                              "title_execution_discovered_opt_in",
 	"assistant.supervision_triage":                  "title_supervision_triage",
 	PromptContextDedupKey:                           "title_prompt_context_dedup",
+	ScheduleConclusionRelayKey:                      "title_schedule_conclusion_relay",
+	ScheduleLauncherFallbackKey:                     "title_schedule_launcher_fallback",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
 	"assistant.cross_space_borrow_enabled":          "title_cross_space_borrow",
 	PromptWorkerSlimKey:                             "title_prompt_worker_slim",

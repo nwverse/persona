@@ -53,6 +53,11 @@ internal fun TaskOwnerDecision(
         return
     }
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
+    val awaitingRecheckMap by host.tasks.awaitingAcceptanceRecheck.collectAsStateWithLifecycle()
+    val recheck = todo.supervision?.acceptanceRecheck
+    val localAwaitingRecheck = todo.id in awaitingRecheckMap &&
+        awaitingRecheckMap[todo.id].let { seen -> seen == null || todo.supervision?.updatedAt == null || todo.supervision?.updatedAt == seen }
+    val recheckWaiting = recheck != null || localAwaitingRecheck
     val resources = LocalResources.current
     val palette = PersonaTheme.palette
     val parsed = remember(ask.verdict) { parseTaskVerdict(ask.verdict) }
@@ -83,24 +88,26 @@ internal fun TaskOwnerDecision(
                     if (onOpen != null) {
                         Text(todo.title, style = PersonaTheme.type.bodyStrong, color = palette.ink)
                     }
-                    Text(
+                    CardLinkText(
                         parsed.text,
-                        style = if (onOpen != null) PersonaTheme.type.callout else PersonaTheme.type.bodyStrong,
-                        color = palette.ink,
+                        style = (if (onOpen != null) PersonaTheme.type.callout else PersonaTheme.type.bodyStrong).copy(color = palette.ink),
+                        inlineCodeStyle = true,
                     )
                     ask.summary?.takeIf(String::isNotBlank)?.let { summary ->
-                        Text(summary, style = PersonaTheme.type.caption, color = palette.ink2)
+                        CardLinkText(summary, style = PersonaTheme.type.caption.copy(color = palette.ink2))
                     }
                     ask.recommend?.takeIf(String::isNotBlank)?.let { recommendation ->
-                        Text(
+                        CardLinkText(
                             stringResource(R.string.chat_tray_recommended, recommendation),
-                            style = PersonaTheme.type.caption,
-                            color = palette.ink2,
+                            style = PersonaTheme.type.caption.copy(color = palette.ink2),
                         )
                     }
                 }
             }
             TodoCardLinks(ask.links, ask.link)
+            if (recheckWaiting) {
+                AcceptanceRecheckStatus(recheck = recheck, todoId = todo.id)
+            }
             if (ask.askedAt.isNotBlank() && (ask.outcome != "decide" || !ask.recommend.isNullOrBlank())) {
                 Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                     JButton(
@@ -113,7 +120,7 @@ internal fun TaskOwnerDecision(
                         Modifier.fillMaxWidth().testTag("assistant-accept-${todo.id}"),
                         kind = JButtonKind.Primary,
                         size = JButtonSize.Medium,
-                        enabled = enabled,
+                        enabled = enabled && !recheckWaiting,
                         loading = "accept:${todo.id}" in busy,
                     )
                     if (onOpen != null) {
@@ -200,10 +207,10 @@ private fun TaskDecisionRecommendation(todo: Todo, ask: TodoAsk, host: Assistant
     JCard(Modifier.fillMaxWidth().testTag("assistant-task-decision-${todo.id}"), padding = Tokens.Space.l) {
         Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
             if (onOpen != null) Text(todo.title, style = PersonaTheme.type.bodyStrong, color = PersonaTheme.palette.ink)
-            Text(parsed.text, style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink)
+            CardLinkText(parsed.text, style = PersonaTheme.type.callout.copy(color = PersonaTheme.palette.ink), inlineCodeStyle = true)
             TodoCardLinks(ask.links, ask.link)
             ask.recommend?.takeIf(String::isNotBlank)?.let {
-                Text(stringResource(R.string.chat_tray_recommended, it), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+                CardLinkText(stringResource(R.string.chat_tray_recommended, it), style = PersonaTheme.type.caption.copy(color = PersonaTheme.palette.ink2))
             }
             if (ask.forBriefing) ForBriefingMark()
             if (failed) Text(stringResource(R.string.chat_tray_finish_failed), style = PersonaTheme.type.caption, color = PersonaTheme.palette.danger.text)

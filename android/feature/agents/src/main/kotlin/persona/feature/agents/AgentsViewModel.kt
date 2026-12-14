@@ -117,18 +117,25 @@ internal class AgentsViewModel(
 ) : ViewModel() {
     val archives = archiveService?.let { api -> AgentArchivesState(api, viewModelScope) { key, archived ->
         if (archived) bindings?.onSessionClosed?.invoke(key)
-        else {
-            // Restored offline history must be discoverable even when the list was showing only running agents.
-            previous = null
-            groupFilter.value = null
-            settings.update { it.copy(quick = AgentQuickFilter.All, query = "", machineFilter = "", kept = emptySet(),
-                folded = if (it.query.isNotEmpty()) stashedFolds ?: it.folded else it.folded).also { stashedFolds = null } }
-            preferences.range(pairingScope, AgentRange.All)
-        }
+        else resetFiltersForRestoredAgents()
         _notice.value = AgentText(if (archived) R.string.agents_notice_archived else R.string.agents_notice_restored)
         _haptics.tryEmit(Haptic.Tap)
         repository.refresh()
     } }
+
+    private suspend fun resetFiltersForRestoredAgents() {
+        // Restored offline history must be discoverable even when the list was showing only running agents.
+        previous = null
+        groupFilter.value = null
+        settings.update { it.copy(quick = AgentQuickFilter.All, query = "", machineFilter = "", kept = emptySet(),
+            folded = if (it.query.isNotEmpty()) stashedFolds ?: it.folded else it.folded).also { stashedFolds = null } }
+        preferences.range(pairingScope, AgentRange.All)
+    }
+
+    /** Clears filters so Agents restored by Close Space Undo are immediately visible after refresh. */
+    internal fun revealRestoredAgents() {
+        viewModelScope.launch { resetFiltersForRestoredAgents() }
+    }
     private val operations = bindings?.operations?.let { AgentOperationsState(it, preferences.hubCache) }
     internal val sessions: SessionsRepository get() = repository
     internal val operationsApi: AgentOperations? get() = bindings?.operations
@@ -236,14 +243,14 @@ internal class AgentsViewModel(
     val hubNotice: StateFlow<HubNotice?> = combine(
         _hubUpdate,
         _hubHello,
-        connection.state,
+        combine(connection.state, connection.compatibility, ::Pair),
         _hubNoticeDismissed,
         selectedGroup,
-    ) { update, hello, connState, dismissed, _ ->
+    ) { update, hello, (connState, reportedCompat), dismissed, _ ->
         // The selected hub's hello as its connection kept it: the events carry every paired hub's, the last one is not
-        // necessarily the hub this page shows (#2157). Before any hello there is nothing to say (HubCompat.of).
-        // A plain getter: switching between two online groups changes no state, so the selection is read again here.
-        val compat = HubCompat.of(connection.lastHello ?: hello, appBuild, connected = connState == ConnectionState.Online)
+        // necessarily the hub this page shows (#2157). Retained admission incompatibility persists after disconnect.
+        val compat = if (reportedCompat != HubCompat.Ok) reportedCompat
+            else HubCompat.of(connection.lastHello ?: hello, appBuild, connected = connState == ConnectionState.Online)
         HubNotice.of(update, compat, dismissed)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -278,13 +285,20 @@ internal class AgentsViewModel(
         }
     }
 
-    fun startHubUpdate() {
+    fun startHubUpdate(onNeedsConfirmation: (() -> Unit)? = null) {
         viewModelScope.launch {
             try {
                 val updated = hubUpdates?.start(now = false)
                 if (updated != null) _hubUpdate.value = updated
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (conflict: HubUpdateConflictException) {
+                _hubUpdate.value = conflict.status
+                if (conflict.status.isClientCompatWarning) {
+                    onNeedsConfirmation?.invoke()
+                } else {
+                    _notice.value = AgentText(R.string.agents_notice_update_failed, persona.core.designsystem.failureReasonText(conflict))
+                }
             } catch (e: Exception) {
                 _notice.value = AgentText(R.string.agents_notice_update_failed, persona.core.designsystem.failureReasonText(e))
             }
@@ -301,6 +315,38 @@ internal class AgentsViewModel(
         launch { preferences.watchDisplaySettings(workspaceRefresh) }
         preferences.snapshots(pairingScope).collect { send(it) }
     }.shareIn(viewModelScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
+    /** Hub-ranked archived Agent search hits (`include_archived=1`) for non-blank queries in the Agents search box. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val archivedSearchHits: StateFlow<List<Session>> = combine(
+        settings.map { Triple(it.query.trim(), it.machineFilter, it.quick) }.distinctUntilChanged(),
+        groupFilter,
+        assistant,
+        listPreferences.map { it.hiddenBotmuxHubs }.distinctUntilChanged(),
+    ) { (query, machine, quick), group, currentAssistant, hiddenBotmuxHubs ->
+        ArchivedSearchInput(query, machine, quick, group, currentAssistant, hiddenBotmuxHubs)
+    }.flatMapLatest { input ->
+        if (input.query.isEmpty() || input.quick != AgentQuickFilter.All) flowOf(emptyList())
+        else flow {
+            emit(emptyList())
+            if (listContext != kotlin.coroutines.EmptyCoroutineContext) kotlinx.coroutines.delay(200)
+            val result = try {
+                repository.searchAgentSessions(input.query, limit = 50, includeArchived = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            val activeKeys = repository.sessions.value.mapTo(mutableSetOf()) { it.key }
+            val hits = result?.sessions.orEmpty().filter { session ->
+                session.isArchivedAgent && !session.isSubagent && session.key !in activeKeys &&
+                    (!session.isBotmux || GroupKeys.namespaceOf(session.machineId) !in input.hiddenBotmuxHubs) &&
+                    (input.machine.isEmpty() || session.machineId == input.machine) &&
+                    (input.group == null || input.group.admits(session.machineId)) &&
+                    (input.assistant == null || input.assistant.ownsOn(session.machineId, session.manager))
+            }.distinctBy { it.key }
+            emit(hits)
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     private val projectedPage = combine(renamer?.project(repository.sessions) ?: repository.sessions, repository.machines,
         listPreferences.combine(repository.listStatus) { prefs, status -> prefs to status },
         combine(settings, groupFilter, assistant, visibleChat, heldChat.combine(finishedChat, ::HeldChats)) { settings, group, assistant, visible, held -> HeldInputs(settings, group, assistant, visible, held) }
@@ -1273,6 +1319,15 @@ internal class AgentsViewModel(
         }
     }
 }
+
+private data class ArchivedSearchInput(
+    val query: String,
+    val machine: String,
+    val quick: AgentQuickFilter,
+    val group: GroupFilter?,
+    val assistant: persona.core.contracts.api.CurrentAssistant?,
+    val hiddenBotmuxHubs: Set<String?>,
+)
 
 /** As iOS AppModel.resolve: a changed dialog nudges, one already answered elsewhere plays nothing, the rest is an error. */
 internal fun answerFailureHaptic(error: Exception): Haptic? = when (error) {

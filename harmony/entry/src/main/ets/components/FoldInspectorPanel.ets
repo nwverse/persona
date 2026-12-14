@@ -1,3 +1,5 @@
+import type { SessionModelFacts } from '../core/ModelDisplay';
+import { sessionModelFacts } from '../core/ModelDisplay';
 import { WorkspacePlacementTabs } from './WorkspacePlacementTabs';
 import { LengthMetrics } from '@kit.ArkUI';
 import { Colors } from '../design/Colors';
@@ -14,6 +16,7 @@ import { MachineAlert, MachineReading, formatGpuSummaryText, machineAlerts, mach
 import type { MachineGpuReading, MachineProblem } from '../models/MachineDashboard';
 import { MachineAlertChips } from './MachineOpsSections';
 import { MachineLimitSheet } from './MachineLimitSheet';
+import { QuotaAccountLabel } from './MachineSubscriptionCards';
 import { SubscriptionAccount, SubscriptionWindow, usageProviderTitle } from '../models/MachineSubscriptionUsage';
 import { SessionWorkspace } from '../models/SessionWorkspace';
 import { ResourceRow, Wire } from '../models/Wire';
@@ -141,12 +144,13 @@ export struct FoldInspectorPanel {
     }
   }
 
-  @Monitor('model.connected', 'model.profile')
+  @Monitor('model', 'model.connected', 'model.profile')
   connectionStateChanged(): void {
+    this.telemetryRevision++;
+    this.telemetryLoading = false;
+    this.usageAccounts = [];
     if (!this.model.profile.id) {
-      this.telemetryRevision++;
       this.machineReadings = new Map();
-      this.usageAccounts = [];
       return;
     }
     if (this.workbenchTab === 2 && this.model.connected) {
@@ -490,6 +494,21 @@ export struct FoldInspectorPanel {
     } else {
       Circle().width(8).height(8).fill(Colors.tertiary)
     }
+  }
+
+  @Computed get modelFacts(): SessionModelFacts {
+    return sessionModelFacts(this.sessionData(), {}, tr);
+  }
+
+  @Builder modelInfo(label: string, value: string) {
+    Column({ space: Tokens.spaceXs }) {
+      Text(label).fontSize(Tokens.typeSize('label', this.isCompactPane))
+        .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+        .fontColor(Colors.secondary)
+      Text(value).fontSize(Tokens.typeSize('label', this.isCompactPane)).fontFamily('monospace')
+        .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+        .wordBreak(WordBreak.BREAK_ALL).fontColor(Colors.ink)
+    }.alignItems(HorizontalAlign.Start).width('100%')
   }
 
   @Builder metaRow(label: string, value: string, mono: boolean = false, startEllipsis: boolean = false) {
@@ -1068,7 +1087,11 @@ export struct FoldInspectorPanel {
             }.width('100%').alignItems(VerticalAlign.Center)
             Divider().strokeWidth(Tokens.divider).color(Colors.divider)
             this.metaRow(tr('machine'), this.activeOwner().machineName(this.selectedSession()!.machine) || this.selectedSession()!.machine)
-            this.metaRow(tr('model'), (Wire.text(this.sessionData(), 'model').split('/').pop() || Wire.text(this.sessionData(), 'launcher') || 'Claude'))
+            if (this.modelFacts.picked) this.modelInfo(tr('rm_reply_model_picked'), this.modelFacts.picked)
+            if (this.modelFacts.launcher) this.metaRow(tr('launcher'), this.modelFacts.launcher)
+            if (this.modelFacts.answered) this.modelInfo(tr('rm_reply_model_answered'), this.modelFacts.answered)
+            if (this.modelFacts.effort) this.metaRow(tr('phone_session_effort'), this.modelFacts.effort)
+            if (this.modelFacts.window) this.metaRow(tr('rm_window'), this.modelFacts.window)
             this.metaRow(tr('branch'), Wire.text(this.sessionData(), 'git_branch'), true)
             this.metaRow(tr('phone_session_folder'), Wire.text(this.sessionData(), 'cwd'), true, true)
             if (this.selectedSession()!.kind === 'session' && this.selectedSession()!.machine) {
@@ -1531,7 +1554,7 @@ export struct FoldInspectorPanel {
             ForEach(this.usageAccounts, (account: SubscriptionAccount) => {
               Column({ space: Tokens.spaceSm }) {
                 Row({ space: Tokens.spaceSm }) {
-                  Text(account.name || usageProviderTitle(account.provider, 'AI'))
+                  Text(account.title || usageProviderTitle(account.provider, 'AI'))
                     .fontSize(Tokens.typeSize('caption', this.isCompactPane))
                     .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1544,6 +1567,7 @@ export struct FoldInspectorPanel {
                     PersonaStatusPill({ tone: 'neutral', label: account.plan })
                   }
                 }.width('100%')
+                if (account.accountLabel) QuotaAccountLabel({ label: account.accountLabel, compact: this.isCompactPane })
                 ForEach(account.liveWindows(Date.now()).slice(0, 2), (w: SubscriptionWindow) => {
                   this.usageWindowRow(w)
                 }, (w: SubscriptionWindow) => w.label + ':' + String(w.minutes) + ':' + String(w.percent))

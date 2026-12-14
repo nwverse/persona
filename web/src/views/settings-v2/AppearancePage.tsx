@@ -15,13 +15,17 @@ import { Icon, type IconName } from "../../ui/icons";
 import { setTheme, useTheme, type Theme } from "../theme";
 import {
   AgentIconStyleRows,
+  ChatWidthRows,
   ConversationTopicsBarRow,
+  DirectionsCountRow,
+  DirectionsOrderRow,
   FontRows,
   NavRailSideRow,
   PhoneNavRow,
   RecentChatsRow,
   SidebarConversationTreeRow,
   SidebarIconsRow,
+  SidebarTimeSortRow,
   SidebarUsageRow,
   SurfaceStyleRow,
   TextSizeRow,
@@ -74,6 +78,7 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
 
       <Group title={t("ui-look.typography")} anchor="typography">
         <TextSizeRow />
+        <ChatWidthRows />
         <FontRows />
       </Group>
 
@@ -97,7 +102,10 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
       <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav">
         <AgentIconStyleRows />
         <SidebarIconsRow />
+        <DirectionsCountRow />
+        <DirectionsOrderRow />
         <RecentChatsRow />
+        <SidebarTimeSortRow />
         <SidebarConversationTreeRow />
         <SidebarUsageRow />
         <UsageSettingsRow />

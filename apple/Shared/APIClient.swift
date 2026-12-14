@@ -93,7 +93,7 @@ nonisolated struct APIError: LocalizedError, Sendable {
     var status: Int
     var message: String
     /// The response's other string fields: a refused send (409) has code (dialog_open / input_draft), delivered
-    /// (none / unknown), draft and clearable (docs/protocol/protocol.md「发消息」).
+    /// (none / unknown), draft and clearable (docs/protocol/protocol.md「Sending messages」).
     var fields: [String: String] = [:]
     /// The hub logs failed requests under this id (X-Request-Id): a server error shows it, to find that line.
     var requestID: String?
@@ -140,6 +140,10 @@ nonisolated struct APIError: LocalizedError, Sendable {
             || path == "/api/v1/recordings" || path?.hasPrefix("/api/v1/recordings/") == true
         if knowledge, status == 503, code == "internal", fields["detail"] == "the knowledge base is off" { return "kb_disabled" }
         return code
+    }
+    /// Non-nil when the Hub refused this HTTP request at admission with HTTP 409 `app_too_old` or `hub_too_old`.
+    var hubCompat: HubCompat? {
+        status == 409 ? HubCompat(errorCode: code) : nil
     }
 
     /// Business codes precede status and free-form server wording. Raw fields remain available for diagnostics.
@@ -266,6 +270,9 @@ nonisolated struct APIClient: Sendable {
     var sessionsCrossMachineHierarchy = false
     /// Execution surface is diagnostic only; authorization still uses the paired hub credential.
     var clientMetadata: RequestClientMetadata = .current
+    /// Called when any HTTP request receives 409 `app_too_old` or `hub_too_old` from Hub admission so the link
+    /// retains the update prompt and stops automatic reconnects.
+    var onIncompatibility: (@Sendable (_ compat: HubCompat, _ message: String?) -> Void)?
     /// Answers the demo config's requests (DemoHub registers it at launch); every endpoint goes through `request`.
     nonisolated(unsafe) static var local: (@Sendable (LocalRequest) async throws -> Data)?
     /// The app's answer to a hub that retired this device's push registration (#9612): registers with the group again
@@ -379,14 +386,16 @@ nonisolated struct APIClient: Sendable {
         return c
     }
 
-    /// Whether a request goes by the manager the Persona page shows: the assistant's routes (`/api/v1/assistant…`), but
-    /// not one conversation's (`/api/v1/assistant/conversations/{id}…`), which the hub sends to the conversation's own
-    /// manager and a named one would override, nor the health space's (`space`), which stays the default's.
+    /// Whether a request goes by the manager the Persona page shows: the assistant's routes (`/api/v1/assistant…`),
+    /// including per-manager ordinary conversation pins (`/api/v1/assistant/conversations/{id}/pin`), but not other
+    /// single-conversation routes (`/api/v1/assistant/conversations/{id}…`), which the hub sends to the conversation's
+    /// own manager and a named one would override, nor the health space's (`space`), which stays the default's.
     nonisolated static func assistantRoute(_ path: String, query: [String: String]) -> Bool {
         let base = "/api/v1/assistant"
         guard path == base || path.hasPrefix(base + "/") || path.hasPrefix(base + "?"),
               query["space"]?.isEmpty != false, !path.contains("space=") else { return false }
         let parts = path.dropFirst(base.count).split(separator: "?", maxSplits: 1).first?.split(separator: "/") ?? []
+        if parts.count == 3 && parts[0] == "conversations" && parts[2] == "pin" { return true }
         return !(parts.count > 1 && parts[0] == "conversations")
     }
 
@@ -416,7 +425,7 @@ nonisolated struct APIClient: Sendable {
         return q
     }
 
-    /// `opID`: the write's op id (`X-Persona-Op-Id`, docs/protocol/protocol.md「操作回执」): the hub does it once however often
+    /// `opID`: the write's op id (`X-Persona-Op-Id`, docs/protocol/protocol.md「Operation receipts」): the hub does it once however often
     /// it arrives. A repeat it cannot answer yet comes back `202 {"state":"pending" | "unknown"}`: thrown as an
     /// APIError with `OpReceipt.pendingCode` / `unknownCode`, so no caller takes it for done.
     /// `extraHeaders`: what this one request says besides (a hand-off card's approval declares its feature).
@@ -432,12 +441,13 @@ nonisolated struct APIClient: Sendable {
 
     func request(_ method: String, _ path: String, query: [String: String] = [:], repeated: [URLQueryItem] = [], body: (any Encodable)? = nil,
                  timeout: TimeInterval = 30, opID: UUID? = nil, extraHeaders: [String: String] = [:],
-                 followRedirects: Bool = true) async throws -> Data {
+                 followRedirects: Bool = true, maxResponseBytes: Int? = nil) async throws -> Data {
         // Keep the non-Sendable Encodable body in this request's task instead of sending it to a concurrent local function.
         nonisolated(nonsending) func send() async throws -> Data {
             let routed = try await preparedForRequest()
             return try await routed.sendRequest(method, path, query: query, repeated: repeated, body: body, timeout: timeout,
-                                                opID: opID, extraHeaders: extraHeaders, followRedirects: followRedirects)
+                                                opID: opID, extraHeaders: extraHeaders, followRedirects: followRedirects,
+                                                maxResponseBytes: maxResponseBytes)
         }
         do {
             return try await send()
@@ -450,7 +460,8 @@ nonisolated struct APIClient: Sendable {
     }
 
     private func sendRequest(_ method: String, _ path: String, query: [String: String], repeated: [URLQueryItem], body: (any Encodable)?,
-                             timeout: TimeInterval, opID: UUID?, extraHeaders: [String: String], followRedirects: Bool) async throws -> Data {
+                             timeout: TimeInterval, opID: UUID?, extraHeaders: [String: String], followRedirects: Bool,
+                             maxResponseBytes: Int?) async throws -> Data {
         let query = larkScoped(path, query)
         try Self.refuseReplayed(path, query)
         let headers = clientMetadata.headers.merging(opID.map(HubNaming.operationHeaders) ?? [:]) { _, operation in operation }
@@ -463,8 +474,10 @@ nonisolated struct APIClient: Sendable {
                                                      body: try body.map { try JSON.encoder.encode(AnyEncodable($0)) }, headers: headers, timeout: timeout))
             } catch var error as APIError {
                 error.requestPath = path
+                notifyIfIncompatible(error)
                 throw error
             }
+            if let maxResponseBytes, data.count > maxResponseBytes { throw URLError(.dataLengthExceedsMaximum) }
             if opID != nil { try Self.checkReceipt(data, status: nil) }
             return data
         }
@@ -483,7 +496,25 @@ nonisolated struct APIClient: Sendable {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let delegate: URLSessionTaskDelegate = followRedirects ? redirects : HubNoRedirects.instance
-        let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: delegate)
+        let connection = config.session(for: req, otherwise: session)
+        let (data, resp): (Data, URLResponse)
+        if let maxResponseBytes {
+            let (stream, response) = try await connection.bytes(for: req, delegate: delegate)
+            let task = stream.task
+            defer { task.cancel() }
+            guard response.expectedContentLength <= maxResponseBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            data = try await withTaskCancellationHandler {
+                var buffer = Data()
+                for try await byte in stream {
+                    guard buffer.count < maxResponseBytes else { throw URLError(.dataLengthExceedsMaximum) }
+                    buffer.append(byte)
+                }
+                return buffer
+            } onCancel: { task.cancel() }
+            resp = response
+        } else {
+            (data, resp) = try await connection.data(for: req, delegate: delegate)
+        }
         let ok = try checked(data, resp, requestID: requestID, path: path)
         if opID != nil { try Self.checkReceipt(ok, status: (resp as? HTTPURLResponse)?.statusCode ?? 0) }
         return ok
@@ -503,14 +534,22 @@ nonisolated struct APIClient: Sendable {
         }
     }
 
+    private func notifyIfIncompatible(_ error: APIError) {
+        guard let compat = error.hubCompat else { return }
+        let trimmed = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        onIncompatibility?(compat, trimmed.isEmpty ? nil : trimmed)
+    }
+
     private func checked(_ data: Data, _ resp: URLResponse, requestID: String, path: String? = nil) throws -> Data {
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status),
-                           fields: APIError.fields(in: data),
-                           requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id") ?? requestID,
-                           details: try? JSON.decoder.decode(JSONValue.self, from: data), rawBody: data, requestPath: path)
+            let error = APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status),
+                                 fields: APIError.fields(in: data),
+                                 requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id") ?? requestID,
+                                 details: try? JSON.decoder.decode(JSONValue.self, from: data), rawBody: data, requestPath: path)
+            notifyIfIncompatible(error)
+            throw error
         }
         return data
     }
@@ -541,6 +580,7 @@ nonisolated struct APIClient: Sendable {
                 let inferredStatus = fields?.delivered == .later ? 202 : 200
                 return (inferredStatus, data)
             } catch let error as APIError {
+                notifyIfIncompatible(error)
                 if error.status == 202, error.code == OpReceipt.pendingCode || error.code == OpReceipt.unknownCode {
                     throw error
                 }
@@ -561,6 +601,10 @@ nonisolated struct APIClient: Sendable {
         let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: redirects)
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 409 {
+            let error = APIError(status: status, message: APIError.message(in: data) ?? "", fields: APIError.fields(in: data), rawBody: data, requestPath: path)
+            notifyIfIncompatible(error)
+        }
         if (200..<300).contains(status), opID != nil {
             try Self.checkReceipt(data, status: status)
         }
@@ -681,6 +725,7 @@ nonisolated struct APIClient: Sendable {
                                                         wifiOnly: wifiOnly))
             } catch var error as APIError {
                 error.requestPath = path
+                notifyIfIncompatible(error)
                 throw error
             }
         }
@@ -880,8 +925,10 @@ nonisolated struct APIClient: Sendable {
         var epoch: Int
         var supervisionRequired: Bool?
         var directionClear: Bool?
+        var activeSwitch: ConversationSwitchReceipt?
         enum CodingKeys: String, CodingKey {
             case enabled, epoch
+            case activeSwitch = "switch"
             case supervisionRequired = "supervision_required", directionClear = "direction_clear"
         }
     }
@@ -919,6 +966,18 @@ nonisolated struct APIClient: Sendable {
             case sourceMachineID = "source_machine_id"
             case machineID = "machine_id"
             case permissionMode = "permission_mode"
+        }
+    }
+
+    struct ConversationSwitchReceipt: Decodable, Sendable {
+        var operationID: String
+        var phase: String
+        var expectedEpoch: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case operationID = "operation_id"
+            case phase
+            case expectedEpoch = "expected_epoch"
         }
     }
     nonisolated struct SessionsResponse: Decodable, Sendable { var sessions: [Session] }
@@ -1218,9 +1277,16 @@ nonisolated struct APIClient: Sendable {
         }
     }
 
+    /// Reads one operation from the logical conversation's switch ledger.
+    func conversationSwitchStatus(machine: String, conversation: String, operationID: String) async throws -> ConversationSwitchReceipt {
+        try await get(conversationSwitchPath(conversation, suffix: "switch/\(operationID)"),
+                      query: ["machine_id": machine], as: ConversationSwitchReceipt.self)
+    }
+
     /// Submits the explicit operation prepared from `conversationSwitchState`; the response may only acknowledge staging.
-    func switchConversation(machine: String, conversation: String, request body: ConversationSwitchRequest) async throws {
-        _ = try await post(conversationSwitchPath(conversation, suffix: "switch"), body: body, timeout: 60)
+    func switchConversation(machine: String, conversation: String, request body: ConversationSwitchRequest) async throws -> ConversationSwitchReceipt {
+        try await post(conversationSwitchPath(conversation, suffix: "switch"), body: body, timeout: 60,
+                       as: ConversationSwitchReceipt.self)
     }
     /// The models the launcher's agent lists in its /model menu (New Agent's model picker). The node starts the CLI to
     /// ask (a few seconds, kept 10 minutes); refresh asks it again. Assistant purpose asks the shell launcher's list,
@@ -1725,7 +1791,7 @@ nonisolated struct APIClient: Sendable {
 
     /// A QR code's modules as the hub draws them: rows of "0" / "1".
     struct QRRows: Decodable, Hashable, Sendable { var size: Int; var rows: [String] }
-    /// A one-time pairing code (`jp_…`, ten minutes, traded once) for another device (docs/protocol/protocol.md「临时配对」).
+    /// A one-time pairing code (`jp_…`, ten minutes, traded once) for another device (docs/protocol/protocol.md「Temporary pairing」).
     struct PairCode: Decodable, Hashable, Sendable {
         var token: String
         var expiresAt: Date
@@ -2043,7 +2109,52 @@ nonisolated struct APIClient: Sendable {
         try await post(sp(k) + "/queue/send-now", timeout: 30)
     }
 
+    /// Response from `POST /api/v1/assistant/conversations/{id}/relays/deliver` (`assistantwire.RelaysDeliverReply`).
+    /// `queuedCount` counts kept relays admitted for delivery, not completed turns.
+    nonisolated struct RelaysDeliverReply: Decodable, Equatable, Sendable {
+        var queuedCount: Int
+
+        enum CodingKeys: String, CodingKey {
+            case queuedCount = "queued_count"
+        }
+    }
+
+    /// Promotes kept quiet or deferred relays in an assistant conversation to delivery (`POST …/relays/deliver`).
+    func deliverQueuedRelays(_ conversationID: String) async throws -> RelaysDeliverReply {
+        let reply: RelaysDeliverReply = try await post(
+            "/api/v1/assistant/conversations/\(Self.enc(conversationID))/relays/deliver",
+            timeout: 30,
+            as: RelaysDeliverReply.self
+        )
+        guard reply.queuedCount >= 0 else {
+            throw APIError(status: 500, message: String(localized: "Couldn't queue messages for delivery. Try again. [Queue Strip]"))
+        }
+        return reply
+    }
+
     struct AssistantState: Codable, Equatable, Sendable {
+        /// One ordinary pinned conversation entry from `GET /api/v1/assistant` (#31269).
+        struct ConversationPin: Codable, Hashable, Equatable, Sendable {
+            var conversationId: String
+            var machineId: String
+
+            init(conversationId: String, machineId: String = "") {
+                self.conversationId = conversationId
+                self.machineId = machineId
+            }
+
+            enum CodingKeys: String, CodingKey {
+                case conversationId = "conversation_id"
+                case machineId = "machine_id"
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                conversationId = try c.decode(String.self, forKey: .conversationId)
+                machineId = (try c.decodeIfPresent(String.self, forKey: .machineId)) ?? ""
+            }
+        }
+
         var machineID: String
         var launcher: String
         var cwd: String
@@ -2173,6 +2284,12 @@ nonisolated struct APIClient: Sendable {
         var visualAnswersDensity: String?
         /// Phase 1 borderless HTML container + semantic theme token injection Lab switch.
         var intelligentUIV1: Bool?
+        /// Ordinary pinned conversations for this manager (#31269), newest-pinned-first.
+        /// Read-only projection; missing or null decodes as `[]` for older hubs and cached snapshots.
+        @DefaultEmptyPins var pinnedConversations: [ConversationPin] = []
+        /// Whether this hub and manager support ordinary conversation pins (#31269).
+        /// Missing or null decodes as `false`; clients gate pin UI and writes strictly on `true`.
+        @DefaultFalse var conversationPinsSupported: Bool = false
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
             case defaultPermissionMode = "default_permission_mode"
@@ -2210,6 +2327,8 @@ nonisolated struct APIClient: Sendable {
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
             case intelligentUIV1 = "intelligent_ui_v1"
+            case pinnedConversations = "pinned_conversations"
+            case conversationPinsSupported = "conversation_pins_supported"
         }
 
         /// Whether conversation `id` is the built-in background supervisor (#5083): listed with the scheduled tasks'
@@ -2271,6 +2390,53 @@ nonisolated struct APIClient: Sendable {
             case machineID = "machine_id", sessionID = "session_id"
         }
     }
+    /// Receipt returned by `POST` and `DELETE /api/v1/assistant/conversations/{id}/pin` (#31269).
+    struct ConversationPinReceipt: Decodable, Equatable, Sendable {
+        var conversationId: String
+        var pinned: Bool
+        var changed: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case conversationId = "conversation_id"
+            case pinned, changed
+        }
+    }
+
+    /// Receipt returned by `POST /api/v1/assistant/directions/{id}/end-and-pin` (#31269).
+    struct EndAndPinReceipt: Decodable, Equatable, Sendable {
+        var conversationId: String
+        var ended: Bool
+        var pinned: Bool
+        var changed: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case conversationId = "conversation_id"
+            case ended, pinned, changed
+        }
+    }
+
+    /// Pins an ordinary conversation for navigation (`POST /api/v1/assistant/conversations/{id}/pin`, #31269).
+    @discardableResult
+    func pinConversation(_ id: String) async throws -> ConversationPinReceipt {
+        let data = try await request("POST", "/api/v1/assistant/conversations/\(TodosLogic.pathComponent(id))/pin")
+        return try JSON.decoder.decode(ConversationPinReceipt.self, from: data)
+    }
+
+    /// Removes an ordinary conversation pin (`DELETE /api/v1/assistant/conversations/{id}/pin`, #31269).
+    @discardableResult
+    func unpinConversation(_ id: String) async throws -> ConversationPinReceipt {
+        let data = try await request("DELETE", "/api/v1/assistant/conversations/\(TodosLogic.pathComponent(id))/pin")
+        return try JSON.decoder.decode(ConversationPinReceipt.self, from: data)
+    }
+
+    /// Ends a conversation-backed direction and keeps it as an ordinary pin atomically
+    /// (`POST /api/v1/assistant/directions/{id}/end-and-pin`, #31269). Never falls back to legacy `/end`.
+    @discardableResult
+    func endDirectionAndPin(_ id: String) async throws -> EndAndPinReceipt {
+        let data = try await request("POST", "/api/v1/assistant/directions/\(TodosLogic.pathComponent(id))/end-and-pin")
+        return try JSON.decoder.decode(EndAndPinReceipt.self, from: data)
+    }
+
     /// Makes a conversation a direction (#4331, `POST /api/v1/assistant/directions/{id}/make`): its work is led from
     /// there from now on.
     func makeDirection(_ id: String) async throws {
@@ -2537,6 +2703,8 @@ nonisolated struct APIClient: Sendable {
         var lastRun: Date?        // read-only, set by the hub
         var lastSessionID: String?
         var lastStatus: String?   // of the last run: ok / failed / skipped
+        var lastPhase: String?    // read-only execution phase: accepted / running / unconfirmed / succeeded / failed / skipped
+        var lastPhaseAt: Date?    // read-only timestamp of lastPhase while a run is unresolved
         var lastError: String?
         var nextRun: Date?
         /// Read-only (#8045): the kinds of task this task's own runs start without the plan card. Only the owner adds to it,
@@ -2547,7 +2715,7 @@ nonisolated struct APIClient: Sendable {
             case repeats = "repeat", everyMinutes = "every_minutes", machineID = "machine_id", sessionID = "session_id"
             case permissionMode = "permission_mode", createdBy = "created_by"
             case lastRun = "last_run", lastSessionID = "last_session_id", nextRun = "next_run"
-            case lastStatus = "last_status", lastError = "last_error"
+            case lastStatus = "last_status", lastPhase = "last_phase", lastPhaseAt = "last_phase_at", lastError = "last_error"
             case runMachineID = "run_machine_id", runSessionID = "run_session_id"
             case cron, cronText = "cron_text", nextRuns = "next_runs"
         }
@@ -2568,8 +2736,19 @@ nonisolated struct APIClient: Sendable {
         static let inboxWorthy = "worthy", inboxEvery = "every"
         /// Where the next run goes when the task isn't continuing the conversation it came from.
         var ownConversation: SessionKey? {
-            guard let m = runMachineID, let s = runSessionID else { return nil }
+            guard let m = runMachineID, !m.isEmpty, let s = runSessionID, !s.isEmpty else { return nil }
             return SessionKey(machineID: m, sessionID: s)
+        }
+        /// The explicitly identified source conversation this task came from, when both machine and session IDs are present.
+        var originConversation: SessionKey? {
+            guard let m = machineID, !m.isEmpty, let s = sessionID, !s.isEmpty else { return nil }
+            return SessionKey(machineID: m, sessionID: s)
+        }
+        /// Timestamp of the latest run summary; prefers `last_phase_at` while a run is unresolved.
+        var effectiveLastRunAt: Date? { lastPhaseAt ?? lastRun }
+        /// Resolved execution phase of the latest run summary (`last_phase` / `last_status`).
+        var resolvedLastPhase: ScheduledRunPhase {
+            ScheduledRunPhase.resolve(phase: lastPhase, status: lastStatus)
         }
         init(id: String = "", title: String, prompt: String, repeats: Repeat = .daily, at: Date? = nil, time: String = "09:00",
              weekdays: [Int] = [], everyMinutes: Int = 30, enabled: Bool = true, push: String? = nil) {
@@ -2598,7 +2777,8 @@ nonisolated struct APIClient: Sendable {
             createdBy = text(.createdBy)
             push = text(.push)
             inbox = text(.inbox)
-            lastRun = date(.lastRun); lastSessionID = text(.lastSessionID); lastStatus = text(.lastStatus); lastError = text(.lastError)
+            lastRun = date(.lastRun); lastSessionID = text(.lastSessionID); lastStatus = text(.lastStatus)
+            lastPhase = text(.lastPhase); lastPhaseAt = date(.lastPhaseAt); lastError = text(.lastError)
             nextRun = date(.nextRun)
             runMachineID = text(.runMachineID); runSessionID = text(.runSessionID)
             startGrant = (try? c.decodeIfPresent(StartGrant.self, forKey: .startGrant)) ?? nil
@@ -2743,8 +2923,14 @@ nonisolated struct APIClient: Sendable {
         return SessionKey(group: group, machineID: r.machineID, sessionID: r.sessionID)
     }
 
-    /// One entry of the schedule's history: a routine or follow-up that ran, failed to start, or was skipped.
+    /// One entry of the schedule's history: a routine or follow-up that ran, failed to start, was skipped, or is in progress.
     struct ScheduleRun: Decodable, Identifiable, Hashable, Sendable {
+        /// Where tapping a run opens: its execution chat (`isSource == false`) or its explicitly identified source chat.
+        struct ChatTarget: Equatable, Hashable, Sendable {
+            var key: SessionKey
+            var isSource: Bool
+        }
+
         var id: String
         var kind: String          // routine / followup
         var refID: String
@@ -2756,19 +2942,96 @@ nonisolated struct APIClient: Sendable {
         var manual: Bool?
         var machineID: String?
         var sessionID: String?
+        var phase: String?
+        var deliveryUnknown: Bool?
+        var originMachineID: String?
+        var originSessionID: String?
+        var ownerSkipped: Bool?
+        var quiet: Bool?
+        var summary: String?
+
         enum CodingKeys: String, CodingKey {
-            case id, kind, title, due, at, status, error, manual
+            case id, kind, title, due, at, status, error, manual, phase, quiet, summary
             case refID = "ref_id", machineID = "machine_id", sessionID = "session_id"
+            case deliveryUnknown = "delivery_unknown"
+            case originMachineID = "origin_machine_id", originSessionID = "origin_session_id"
+            case ownerSkipped = "owner_skipped"
         }
+
+        init(id: String, kind: String, refID: String, title: String, due: Date, at: Date, status: String,
+             error: String? = nil, manual: Bool? = nil, machineID: String? = nil, sessionID: String? = nil,
+             phase: String? = nil, deliveryUnknown: Bool? = nil, originMachineID: String? = nil,
+             originSessionID: String? = nil, ownerSkipped: Bool? = nil, quiet: Bool? = nil, summary: String? = nil) {
+            self.id = id
+            self.kind = kind
+            self.refID = refID
+            self.title = title
+            self.due = due
+            self.at = at
+            self.status = status
+            self.error = error
+            self.manual = manual
+            self.machineID = machineID
+            self.sessionID = sessionID
+            self.phase = phase
+            self.deliveryUnknown = deliveryUnknown
+            self.originMachineID = originMachineID
+            self.originSessionID = originSessionID
+            self.ownerSkipped = ownerSkipped
+            self.quiet = quiet
+            self.summary = summary
+        }
+
+        /// Resolved execution phase; unknown future wire phases map to `.unknown`, never `.succeeded`.
+        var resolvedPhase: ScheduledRunPhase {
+            ScheduledRunPhase.resolve(phase: phase, status: status, deliveryUnknown: deliveryUnknown == true, quiet: quiet == true)
+        }
+
+        /// The recorded execution chat of this run, when both machine and session IDs are present.
         var key: SessionKey? {
-            guard let machineID, let sessionID, !sessionID.isEmpty else { return nil }
+            guard let machineID, !machineID.isEmpty, let sessionID, !sessionID.isEmpty else { return nil }
             return SessionKey(machineID: machineID, sessionID: sessionID)
         }
+
+        /// Execution chat when recorded, otherwise the explicitly identified source chat (`origin_machine_id` + `origin_session_id`).
+        /// Never guesses a machine ID for a source chat link.
+        func chatTarget(fallbackMachine: String? = nil) -> ChatTarget? {
+            if let sid = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                let mid = machineID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback = fallbackMachine?.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let resolvedMachine = (mid?.isEmpty == false ? mid : nil) ?? (fallback?.isEmpty == false ? fallback : nil) else {
+                    return nil
+                }
+                return ChatTarget(key: SessionKey(machineID: resolvedMachine, sessionID: sid), isSource: false)
+            }
+            guard let origSession = originSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !origSession.isEmpty,
+                  let origMachine = originMachineID?.trimmingCharacters(in: .whitespacesAndNewlines), !origMachine.isEmpty else {
+                return nil
+            }
+            return ChatTarget(key: SessionKey(machineID: origMachine, sessionID: origSession), isSource: true)
+        }
     }
-    struct RunsBody: Decodable { var runs: [ScheduleRun] }
+    struct RunsBody: Decodable {
+        var runs: [ScheduleRun]
+        var runStates: [ScheduleRun]?
+
+        enum CodingKeys: String, CodingKey {
+            case runs
+            case runStates = "run_states"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            runs = try c.decodeIfPresent([ScheduleRun].self, forKey: .runs) ?? []
+            runStates = try c.decodeIfPresent([ScheduleRun].self, forKey: .runStates)
+        }
+
+        /// Complete run list (newest first): prefers `run_states` when present, falling back to legacy `runs` on older hubs.
+        var effectiveRuns: [ScheduleRun] { runStates ?? runs }
+    }
     /// Newest first; `ref` limits it to one routine or follow-up.
     func scheduleRuns(ref: String? = nil) async throws -> [ScheduleRun] {
-        try await get("/api/v1/assistant/runs", query: ["ref": ref ?? ""], as: RunsBody.self).runs
+        try await get("/api/v1/assistant/runs", query: ["ref": ref ?? ""], as: RunsBody.self).effectiveRuns
     }
 
     /// One file of the assistant's memory (Claude Code auto-memory): frontmatter (name / description / type) + body.
@@ -3521,5 +3784,136 @@ private nonisolated final class UploadProgress: HubOriginRedirects, @unchecked S
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
                     totalBytesExpectedToSend: Int64) {
         report(totalBytesSent)
+    }
+}
+
+/// Decodes an optional/omitted/null `[APIClient.AssistantState.ConversationPin]` as `[]` so legacy hubs and cached
+/// Codable snapshots decode without migration (#31269).
+@propertyWrapper
+nonisolated struct DefaultEmptyPins: Codable, Equatable, Sendable {
+    var wrappedValue: [APIClient.AssistantState.ConversationPin]
+
+    init(wrappedValue: [APIClient.AssistantState.ConversationPin] = []) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            wrappedValue = []
+        } else {
+            wrappedValue = try c.decode([APIClient.AssistantState.ConversationPin].self)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(wrappedValue)
+    }
+}
+
+/// Decodes an optional/omitted/null `Bool` capability flag as `false` so legacy hubs and cached Codable snapshots
+/// decode without migration (#31269).
+@propertyWrapper
+nonisolated struct DefaultFalse: Codable, Equatable, Sendable {
+    var wrappedValue: Bool
+
+    init(wrappedValue: Bool = false) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            wrappedValue = false
+        } else {
+            wrappedValue = try c.decode(Bool.self)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(wrappedValue)
+    }
+}
+
+nonisolated extension KeyedDecodingContainer {
+    func decode(_ type: DefaultEmptyPins.Type, forKey key: Key) throws -> DefaultEmptyPins {
+        try decodeIfPresent(type, forKey: key) ?? DefaultEmptyPins()
+    }
+
+    func decode(_ type: DefaultFalse.Type, forKey key: Key) throws -> DefaultFalse {
+        try decodeIfPresent(type, forKey: key) ?? DefaultFalse()
+    }
+}
+
+/// Closed-set execution phase of a scheduled run (`server/internal/assistantwire/schedule_phase.go`).
+///
+/// Unknown future wire phases decode to `.unknown(wire)` and are always treated as unresolved/unconfirmed,
+/// never misclassified as `.succeeded`.
+nonisolated enum ScheduledRunPhase: Hashable, Sendable {
+    case accepted
+    case running
+    case unconfirmed
+    case succeeded
+    case failed
+    case skipped
+    /// Legacy hub `status: "ok"` record without a phase (receipt and completion were indistinguishable).
+    case legacyRan
+    /// Future phase string not yet understood by this client; always unresolved, never success.
+    case unknown(String)
+
+    /// True only when the server confirmed execution completed.
+    var isConfirmedSuccess: Bool { self == .succeeded }
+
+    /// True only when execution definitely failed (never true for unconfirmed or unknown phases).
+    var isDefiniteFailure: Bool { self == .failed }
+
+    /// True when execution is acknowledged, underway, or its outcome has not been confirmed.
+    var isUnresolved: Bool {
+        switch self {
+        case .accepted, .running, .unconfirmed, .unknown: true
+        case .succeeded, .failed, .skipped, .legacyRan: false
+        }
+    }
+
+    /// True when the outcome is unconfirmed or an unknown future phase (never auto-resent, never shown as success).
+    var isUncertain: Bool {
+        switch self {
+        case .unconfirmed, .unknown: true
+        case .accepted, .running, .succeeded, .failed, .skipped, .legacyRan: false
+        }
+    }
+
+    /// Classifies a scheduled run or task summary from wire fields, matching server & Android & Web:
+    /// - `deliveryUnknown == true` is always `.unconfirmed`, even if legacy `status` is `"failed"` or `"ok"`.
+    /// - Known `phase` wire values map 1:1.
+    /// - Unknown non-blank `phase` strings map to `.unknown(normalized)` (unresolved, never `.succeeded`).
+    /// - Absent/blank `phase` falls back to legacy `status`: `"failed"` -> `.failed`, `"skipped"` -> `.skipped`,
+    ///   `"ok"` -> `.succeeded` when `quiet == true` else `.legacyRan`, anything else -> `.unconfirmed`.
+    static func resolve(
+        phase: String?,
+        status: String?,
+        deliveryUnknown: Bool = false,
+        quiet: Bool = false
+    ) -> ScheduledRunPhase {
+        if deliveryUnknown { return .unconfirmed }
+        if let normalized = phase?.trimmingCharacters(in: .whitespacesAndNewlines), !normalized.isEmpty {
+            switch normalized {
+            case "accepted": return .accepted
+            case "running": return .running
+            case "unconfirmed": return .unconfirmed
+            case "succeeded": return .succeeded
+            case "failed": return .failed
+            case "skipped": return .skipped
+            default: return .unknown(normalized)
+            }
+        }
+        switch status?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "failed": return .failed
+        case "skipped": return .skipped
+        case "ok": return quiet ? .succeeded : .legacyRan
+        default: return .unconfirmed
+        }
     }
 }

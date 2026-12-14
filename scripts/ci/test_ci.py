@@ -242,6 +242,44 @@ class PullRequestBaseTests(unittest.TestCase):
         self.assertTrue(json.loads(stale)["web"])
         self.assertIn(self.tip, self.git("rev-list", self.opened + "..HEAD").split())
 
+    def test_fast_guards_use_the_first_parent_for_paths_and_core_rules(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = yaml.load((root / ".github/workflows/pr-fast-guards.yml").read_text(), Loader=yaml.BaseLoader)
+        steps = workflow["jobs"]["static"]["steps"]
+        select = next(step["run"] for step in steps if step.get("id") == "paths")
+        metadata = next(step["run"] for step in steps if "Core label" in step.get("name", ""))
+        self.git("checkout", "-q", "main")
+        for name in ("scripts/ci/android-shards.py", "scripts/privacy_check.py", "config.example.json",
+                     "scripts/hooks/core-change-check.py", "scripts/test/core_paths.py",
+                     "scripts/test/module_classification.py", "schema/core-paths.txt",
+                     "schema/module-classification.txt", "android/settings.gradle.kts"):
+            target = self.repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / name, target)
+        base = self.commit("server/main.go", "package main", "the base adds the guards and server code")
+        runner = self.output_file.parent
+        env = dict(os.environ, GITHUB_WORKSPACE=str(self.repo), GITHUB_EVENT_PATH=str(self.event_file),
+                   GITHUB_ENV=str(runner / "env"), GITHUB_OUTPUT=str(self.output_file), RUNNER_TEMP=str(runner))
+        for path, expected, core in (
+            ("docs/guide.md", [], False),
+            ("server/internal/db/migrations/CLAUDE.md", ["archguard=true", "migrations=true", "guides=true"], True),
+            ("schema/example.txt", ["archguard=true"], False),
+            ("schema/core-paths.txt", ["archguard=true"], True),
+        ):
+            self.git("checkout", "-q", "--detach", base)
+            head = self.commit(path, "guide", "edit a guide")
+            self.git("checkout", "-q", "--detach", base)
+            self.git("merge", "-q", "--no-ff", "-m", "synthetic merge", head)
+            self.output_file.write_text("")
+            env["PR_HEAD"] = head
+            subprocess.run(["bash", "-c", select], cwd=self.repo, env=env, check=True, capture_output=True)
+            self.assertEqual(["base=" + base, *expected], self.output_file.read_text().splitlines())
+            for labels, body, valid in (([], None, False), ([{"name": "core-change"}], "TBD", False),
+                                        ([{"name": "core-change"}], "## Why this must change the core\nShared rules", True)):
+                self.event_file.write_text(json.dumps({"pull_request": {"labels": labels, "body": body}}))
+                result = subprocess.run(["bash", "-e", "-c", metadata], cwd=self.repo, env=env, capture_output=True)
+                self.assertEqual(result.returncode, 0 if valid or not core else 1, (path, result.stderr))
+
     def test_event_base_sha_is_only_a_fallback(self):
         parents = (self.tip, self.head)
         self.assertEqual(paths.resolve_base(event=self.event, parents=parents), self.tip)
@@ -270,6 +308,7 @@ class ManualWorkflowTests(unittest.TestCase):
         workflows = sorted((root / '.github/workflows').glob('*.yml'))
         self.assertTrue(workflows)
         release_triggers = {
+            'ui-governance.yml': {'pull_request': ''},
             'release.yml': {'push': {'tags': ['v*']}},
             'release-publish.yml': {'workflow_run': {'workflows': ['release-pr'], 'types': ['completed']}},
             'release-schedule.yml': {'schedule': [{'cron': '0 4 * * *'}, {'cron': '0 */2 * * *'}]},
@@ -292,6 +331,9 @@ class ManualWorkflowTests(unittest.TestCase):
                     self.assertEqual(set(triggers['pull_request']), {'types'})
                     self.assertCountEqual(triggers['pull_request']['types'],
                                           ['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited'])
+                elif workflow.name == 'pr-fast-guards.yml':
+                    self.assertEqual(triggers, {'pull_request': {'types': [
+                        'opened', 'synchronize', 'reopened', 'edited', 'labeled']}})
                 elif workflow.name == 'harmony-native.yml':
                     self.assertEqual(set(triggers), {'workflow_dispatch', 'pull_request'})
                     self.assertEqual(set(triggers['pull_request']), {'types'})
@@ -378,6 +420,51 @@ class ManualWorkflowTests(unittest.TestCase):
                 checkout = next(step for step in job['steps'] if step.get('uses') == 'actions/checkout@v4')
                 self.assertEqual(checkout['with'],
                                  {'fetch-depth': '0', 'filter': 'blob:none', 'persist-credentials': 'false'})
+
+    def test_ui_governance_always_checks_the_merge_with_read_only_access(self):
+        path = Path(__file__).resolve().parents[2] / '.github/workflows/ui-governance.yml'
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(set(workflow['on']), {'pull_request', 'workflow_dispatch'})
+        self.assertEqual(workflow['on']['pull_request'], '')
+        self.assertEqual(workflow['permissions'], {'contents': 'read'})
+        job = workflow['jobs']['governance']
+        self.assertEqual(job['name'], 'Core UI Governance')
+        self.assertNotIn('if', job)
+        checkout, check = job['steps']
+        self.assertIn("github.event_name == 'pull_request' && github.sha", checkout['with']['ref'])
+        self.assertEqual(checkout['with']['fetch-depth'], '2')
+        self.assertEqual(checkout['with']['filter'], 'blob:none')
+        self.assertEqual(checkout['with']['sparse-checkout'], '/scripts/ci/')
+        self.assertEqual(checkout['with']['sparse-checkout-cone-mode'], 'false')
+        self.assertEqual(checkout['with']['persist-credentials'], 'false')
+        self.assertNotIn('if', check)
+        self.assertNotIn('continue-on-error', check)
+        self.assertNotIn('PR_BASE', check['env'])
+        self.assertEqual(check['env']['PR_HEAD'], '${{ github.event.pull_request.head.sha }}')
+        self.assertEqual(check['env']['PERSONA_UI_FETCH_TYPESCRIPT'], '1')
+        self.assertIn('"$base:scripts/ci"', check['run'])
+        self.assertIn('"$base:scripts/test"', check['run'])
+        self.assertIn('python3 -I -B "$RUNNER_TEMP/scripts/ci/changed_ratchets.py" --ui-only', check['run'])
+        self.assertIn('--base "$base" --head HEAD', check['run'])
+        self.assertNotRegex(check['run'], r'\b(?:PR_BASE|fetch|npm|npx|node)\b')
+
+    def test_fast_guards_use_read_only_merge_checkouts_and_scope_go(self):
+        path = Path(__file__).resolve().parents[2] / '.github/workflows/pr-fast-guards.yml'
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(workflow['permissions'], {'contents': 'read'})
+        self.assertEqual(workflow['concurrency']['cancel-in-progress'], 'true')
+        self.assertIn('github.event.pull_request.number', workflow['concurrency']['group'])
+        self.assertNotIn('pull_request.base.sha', path.read_text())
+        jobs = workflow['jobs']
+        for job in jobs.values():
+            checkout = job['steps'][0]['with']
+            self.assertEqual(checkout['ref'], '${{ github.sha }}')
+            self.assertEqual(checkout['fetch-depth'], '2')
+            self.assertEqual(checkout['persist-credentials'], 'false')
+        self.assertEqual(jobs['static']['if'], "github.event.pull_request.state == 'open'")
+        self.assertNotIn('setup-go', str(jobs['static']))
+        self.assertEqual(jobs['archguard']['needs'], 'static')
+        self.assertIn("needs.static.outputs.archguard == 'true'", jobs['archguard']['if'])
 
     def test_standalone_scripts_checkout_can_merge_base_origin_main(self):
         root = Path(__file__).resolve().parents[2]
@@ -800,18 +887,47 @@ class ServerTestGoFlagsTests(unittest.TestCase):
         fixtures = self.root / "fixtures"
         fixtures.mkdir()
         # The module directories the optional steps look for.
-        for module in ("office", "recording", "volc", "voice", "lark", "github", "imessage", "briefing", "mail"):
+        for module in ("recording", "voice", "lark", "github", "imessage"):
             (self.root / "server/internal/modules" / module).mkdir(parents=True)
         self.environment = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                                 TMPDIR=str(fixtures), FIXTURE_STEPS=str(self.steps), GOFLAGS="-mod=readonly")
         self.environment.pop("PERSONA_GO_TEST_DWARF", None)
+        self.environment.pop("PERSONA_CI_SERVER_VETTED", None)
 
-    def trace(self, **env):
+    def trace(self, lane="all", **env):
         self.steps.write_text("")
-        result = subprocess.run(["bash", str(self.root / "server.sh"), "all"], cwd=self.root,
+        result = subprocess.run(["bash", str(self.root / "server.sh"), lane], cwd=self.root,
                                 env=dict(self.environment, **env), capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         return [line.split("|", 2) for line in self.steps.read_text().splitlines()]
+
+    def test_only_the_plain_shards_after_the_server_vet_skip_go_tests_vet(self):
+        # With every lane, 'Server vet' (go vet ./... in server/, no tag, this GOOS) runs first, so the plain shards
+        # pass --vetted and server-shards.py adds -vet=off to their go test; core only's tag selects files that vet has
+        # not read, and a shard lane run alone (each hosted job) runs no vet: both keep go test's vet.
+        rows = self.trace()
+        labels = [label for label, _, _ in rows]
+        vet = [(goflags, command) for label, goflags, command in rows if label == "Server vet"]
+        self.assertEqual(vet, [("-mod=readonly -trimpath", "bash -c cd server && go vet -ldflags= ./...")])
+        vetted = [label for label, _, command in rows if "--vetted" in command.split()]
+        self.assertEqual(set(vetted), self.SHARD_STEPS)
+        self.assertLess(labels.index("Server vet"), min(labels.index(label) for label in vetted))
+        for label, goflags, command in rows:
+            if label in self.SHARD_STEPS:
+                self.assertEqual(command.split()[-1], "--vetted")
+                self.assertNotIn("-tags", goflags)
+        for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other", "build"):
+            with self.subTest(lane=lane):
+                self.assertFalse([label for label, _, command in self.trace(lane) if "--vetted" in command])
+                # scripts/ci/full.sh sets PERSONA_CI_SERVER_VETTED=0 when its server-build lane is not in the run, and
+                # 1 when it is.
+                for value in ("0", ""):
+                    self.assertFalse([label for label, _, command in self.trace(lane, PERSONA_CI_SERVER_VETTED=value)
+                                      if "--vetted" in command], value)
+                vetted = [label for label, _, command in self.trace(lane, PERSONA_CI_SERVER_VETTED="1")
+                          if "--vetted" in command.split()]
+                self.assertEqual(vetted, [f"Server {lane} tests with Postgres"] if lane in ("node", "managers", "other")
+                                 else [])
 
     def test_only_the_test_binary_steps_leave_dwarf_out(self):
         rows = self.trace()

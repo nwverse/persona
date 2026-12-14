@@ -2,7 +2,7 @@
 // chat: the transcript's notices of one compaction fold into one divider.
 import { formatDate, t } from "../i18n";
 import { enc } from "./api";
-import { formatTokens } from "./tokens";
+import { formatTokens } from "./token-count";
 import type { Compaction, Item } from "./types";
 
 // ── the actions ─────────────────────────────────────────
@@ -100,6 +100,14 @@ function isBoundary(it: Item): boolean {
 /** A notice that stands for a compaction (after `foldCompactions`): one divider. */
 export function isCompaction(it: Item): boolean {
   return it.kind === "notice" && Boolean(it.compact);
+}
+
+/** A compaction started on its own (/compact command, manual or idle trigger), not mid-turn auto-compaction. */
+export function isStandaloneCompaction(it: Item): boolean {
+  if (!isCompaction(it)) return false;
+  const trigger = it.compact?.trigger;
+  if (trigger === "manual" || trigger === "idle") return true;
+  return Boolean(it.compact?.notes?.some((n) => n.trim() === COMMAND_TEXT));
 }
 
 /**

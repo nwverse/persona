@@ -657,7 +657,7 @@ type inboxMemStore struct {
 	done map[string]*time.Time
 	ids  map[string]int
 	fail error // InboxItems fails
-	down error // PutInboxItem fails (writeFails)
+	down error // PutInboxItem fails (inboxWriteFails)
 	feed []db.FeedRow
 }
 
@@ -841,8 +841,8 @@ func (s *inboxMemStore) DoneInboxDays(_ context.Context, zone string, connectors
 	return b.doneDays(loc, connectors), nil
 }
 
-// writeFails makes every row write fail (on) or succeed again.
-func (s *inboxMemStore) writeFails(on bool) {
+// inboxWriteFails makes every row write fail (on) or succeed again.
+func inboxWriteFails(s *inboxMemStore, on bool) {
 	s.imu.Lock()
 	defer s.imu.Unlock()
 	s.down = nil
@@ -855,6 +855,41 @@ func (s *inboxMemStore) saved(id string) bool {
 	s.imu.Lock()
 	defer s.imu.Unlock()
 	return s.ids[id] > 0
+}
+
+// inboxOver is inboxMemStore with some methods replaced, as fleetOver is fleetMem: a func field set runs instead of
+// the method of its name, a nil one runs inboxMemStore's own.
+type inboxOver struct {
+	*inboxMemStore
+	putInboxItem      func(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error
+	inboxItems        func(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error
+	deleteInboxSource func(ctx context.Context, source string, ids []string) ([]string, error)
+	putSetting        func(ctx context.Context, key string, v any) error
+}
+
+func (o *inboxOver) PutInboxItem(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error {
+	if o.putInboxItem != nil {
+		return o.putInboxItem(ctx, id, data, updatedAt, doneAt)
+	}
+	return o.inboxMemStore.PutInboxItem(ctx, id, data, updatedAt, doneAt)
+}
+func (o *inboxOver) InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error {
+	if o.inboxItems != nil {
+		return o.inboxItems(ctx, doneSince, each)
+	}
+	return o.inboxMemStore.InboxItems(ctx, doneSince, each)
+}
+func (o *inboxOver) DeleteInboxSource(ctx context.Context, source string, ids []string) ([]string, error) {
+	if o.deleteInboxSource != nil {
+		return o.deleteInboxSource(ctx, source, ids)
+	}
+	return o.inboxMemStore.DeleteInboxSource(ctx, source, ids)
+}
+func (o *inboxOver) PutSetting(ctx context.Context, key string, v any) error {
+	if o.putSetting != nil {
+		return o.putSetting(ctx, key, v)
+	}
+	return o.inboxMemStore.PutSetting(ctx, key, v)
 }
 
 // inboxHub is an assistant whose inbox runs on a fakeInbox, under the names the hub's inbox tests used: h.inbox is

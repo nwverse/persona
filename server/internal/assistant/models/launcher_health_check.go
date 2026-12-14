@@ -84,7 +84,8 @@ func (c *Component) HealthLaunchersOf(ctx context.Context, machine string, list 
 		switch {
 		case StartableLauncher(l), l.Name == "claude" && l.Source == "builtin":
 			names = append(names, l.Name)
-		case runtimeLauncher(l):
+		case runtimeLauncher(l), l.Source == "builtin" && l.Agent == "agy" && !proto.IsExternalLauncher(l.Name):
+			// Built-in AGY aliases also need recovery, without probing healthy accounts each round.
 			runtimes = append(runtimes, l.Name)
 		}
 	}
@@ -146,7 +147,7 @@ func (c *Component) StartLauncher(ctx context.Context, launcher string) string {
 const transientHealthRetry = 5 * time.Minute
 
 // LimitContinueAfter is how long after a usage limit's reset the root continues the turn the limit stopped
-// (usage_limit.go's limitContinueAfter) and the health check retries the launcher it found at its limit.
+// (limitwait's LimitContinueAfter) and the health check retries the launcher it found at its limit.
 const LimitContinueAfter = time.Minute
 const maxTransientHealthRetries = 3
 
@@ -575,6 +576,9 @@ func (c *Component) probeLauncherWithRetry(ctx context.Context, machine, launche
 // HealthyMachine is another reachable machine that runs launcher and whose check of it did not fail: one where it
 // passed first, then one where it was never checked. Optional filters keep candidates that can host the work.
 func (c *Component) HealthyMachine(ctx context.Context, launcher, except string, suitable ...func(assistantwire.Device) bool) (assistantwire.Device, bool) {
+	if proto.IsAgyAccountLauncher(launcher) {
+		return assistantwire.Device{}, false
+	}
 	best, rank := assistantwire.Device{}, 3
 	for _, d := range c.host.DeviceList(ctx) {
 		if d.ID == except {
@@ -724,6 +728,9 @@ func (c *Component) LauncherUnusableNow(ctx context.Context, machine, launcher s
 // says it may fail. A usage limit with a known reset says when that is, and a saturated account pool (capacity.go)
 // adds the fleet-wide "no schedulable account" fact and its nearest recovery when the data is fresh.
 func (c *Component) HealthDetour(ctx context.Context, m assistantwire.Device, launcher string, suitable ...func(assistantwire.Device) bool) (assistantwire.Device, string, bool) {
+	if proto.IsAgyAccountLauncher(launcher) {
+		return m, "", false
+	}
 	r, bad := c.LauncherUnusableNow(ctx, m.ID, launcher)
 	if !bad {
 		return m, "", false
@@ -830,6 +837,9 @@ func (c *Component) WithHealth(ctx context.Context, machine string, list []assis
 // (ResolveLaunch: New Agent, tasks, the assistant's agent_start), which says it ran this one instead and why: no
 // launcher is swapped unsaid.
 func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, list []proto.Launcher) string {
+	if proto.IsAgyAccountLauncher(name) {
+		return ""
+	}
 	now := time.Now()
 	if r, ok := c.LauncherHealth(ctx, machine, name); name == "" || !ok || !r.SignedOut(now) {
 		return ""
@@ -839,7 +849,7 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 		return ""
 	}
 	for _, l := range list {
-		if l.Name == name || !StartableLauncher(l) || l.RemoteAgent || ReplacementAgentKind(l.Name, cmp.Or(l.Agent, "claude")) != kind {
+		if l.Name == name || strings.HasPrefix(l.Name, "agy@") || !StartableLauncher(l) || l.RemoteAgent || ReplacementAgentKind(l.Name, cmp.Or(l.Agent, "claude")) != kind {
 			continue
 		}
 		if r, ok := c.LauncherHealth(ctx, machine, l.Name); ok && r.Unusable() {

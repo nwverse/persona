@@ -1,5 +1,11 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Check for a first message before adding machine rules (#30491)
+
+A launcher without a dedicated instruction channel can send standing rules as a user message and start a model turn.
+Check the caller's input before reading the node's rules. Exercise a launcher alias in the waiting-session test so
+the dedicated Codex instruction channel cannot hide a regression.
+
 ## Antigravity keepalive follows the runtime path (#20918)
 
 Antigravity Assistant sessions use the runtime companion, not the Claude process starter. A cache proxy gate alone
@@ -148,6 +154,17 @@ the node with the keep the manager sends (`node.configure keep_sessions`), as th
 the keep accepts the ids the runtime uses: `setKept` took only hex ids and dropped every `agy-<uuid>`. Detail fields the
 protocol reserves for full session info stay out of whole lists and deltas even when the encoded row holds them.
 
+## Keep an acknowledged queue entry through the ACP write (#17774)
+
+A synthetic `USER_INPUT` can appear before ACP setup finishes. Removing the durable entry on that echo or on
+dequeue loses it if setup fails. Waiting until after the ACP write to mark dispatch leaves a crash window that
+can repeat work. Persist the marker in `beforeSend` and reconcile against the native export, including a late
+append after a client has primed the history cache. Test both sides of the write with a fresh companion.
+
+A dispatch marker belongs to one input (#31800). When an older attempt lacks delivery evidence, select the
+first unsent input and remove that exact entry on write. Shifting the first visible row instead loses the
+review copy and leaves the written input in the queue. Test a late receipt while a review edit is pending.
+
 ## Flush finished turns and pre-publish dequeued inputs before slow setup (#22388)
 
 Between turns in Antigravity's `runQueue` (`integrations/antigravity/lib/runtime.js`), deferring `syncTranscriptAppend` until after `queuedTurns` shifts—and waiting for
@@ -246,6 +263,8 @@ that card's recipient is a separate decision from whether the shell command was 
 For native Codex children, test the reply at the app-server boundary too (#26078). Approval can arrive before the
 first inventory update. The same-home parent can identify the dispatch, while the original child and card occurrence
 identify the reply. An assistant-attributed resolution alone cannot prove that a routed supervisor decided it.
+Check whether the observer can deliver the decision before using the task's dispatch record (#31107). Direct dispatch
+can establish custody even when the observer has no native parent. Test both allow and deny through the owner card.
 
 ## A stopped Agent's row is a contract beyond the node (#17809)
 
@@ -406,6 +425,16 @@ the new snapshot decides whether the record still belongs to the pane's Agent.
 
 - The Companion's first `session/resume` both attaches `personad mcp` and triggers native agy's initial catalog read. A task role linked only after `session.start` returns is therefore too late for that catalog; `notifications/tools/list_changed` is not evidence that agy lists again. Create with no MCP, return the real `agy-<uuid>` as `starting: true`, link the role and supervision relationship, then let the ordinary first `session.send` resume with MCP and prompt.
 - Rolling upgrades need no new activation RPC: an older Companion ignores `defer_mcp` and finishes normally, so only an answer actually marked `starting: true` gets the post-link send. Keep the same `client_msg_id` across the start and activation. Close a definite unused start, but never close or retry an uncertain activation whose prompt may already be running.
+
+## A trim that kept agy's declarations whole later hid tools from it (#31520)
+
+agy 1.5.26 loads an ACP server's tools lazily through its own `call_mcp_tool` and refuses any name missing from that
+server's `tools/list` ("tool kb_search is not enabled for server persona_<hex>"). The Antigravity proxy's folded-list
+trim (26 KB, meta-tools smallest) was written for builds that declared every tool up front, so after that release it
+only removed tools the model still called by name. Gate a proxy rule that rests on how agy loads tools on the version
+agy reports in ACP `initialize` (`agentInfo.version`, handed to the proxy as `PERSONA_AGY_VERSION`), keep the old rule
+for older or unknown versions, and read agy's changelog for loading changes when it updates. The refusal comes from
+agy, not Persona: check the proxy's `tools/list` for that scene and language before suspecting permissions.
 
 ## Project MCP enums only in agy's tool declarations (#9944)
 
@@ -1213,6 +1242,11 @@ other engines' panes (Orca) keep their original error.
 claude itself must pick Claude Code out first (`herdr.Client.PaneProcesses`): matching `argv0` found nothing, and the port scan reported Claude Code's own
 loopback listener as a server the Agent runs, which kept every idle Agent behind a wrapper from Close (#14681).
 
+A foreground list can also omit the Agent entirely (#32001). Test both a wrapper followed by the Agent and a lone
+wrapper with the Agent below it in the process table. In `bash → bwrap → agy → node`, exclude only the Agent's PID
+from the listener scan. Dropping its subtree would hide the dev server, and filtering by loopback address or HTTP
+status would miss real local servers.
+
 - A Claude Code turn ending with a model API error ("API Error: Connection lost mid-response…", overload, rate limit, expired login) is done in herdr just like normal completion, so hub counts it unread:
   task_plan tasks once showed green "Done" cards with the raw error as summary and "finished" in snapshots (#1516). Only the last text distinguishes this: when a session is stopped and `last_text` begins with these errors, hub sets `turn_error` (prefix only;
   mentioning "API Error" in an answer doesn't count), marks the task interrupted, doesn't auto-close it, and writes an `interrupted` receipt. Ordinary Agent pushes also stop using a success marker.
@@ -1340,8 +1374,9 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
   Reproduce with a fake `personad` that is an app-server only when it gets `app-server`
   (`TestManagedCodexModelsAskTheAppServer`).
 - A PATH wrapper or bundled Codex CLI resolved to an absolute path also bypasses the shell's `codex` function
-  (#30376). Quote the discovered path and pass `app-server` once. Test the arguments received by the executable
-  because the shell script can contain the subcommand in a function that never runs.
+  (#30376). Share the launch script between model discovery and Assistant startup (#30446). Quote the discovered
+  path, pass `app-server` once and forward the Assistant's configuration with `"$@"`. Test the arguments received
+  by the executable because the shell script can contain the subcommand in a function that never runs.
 - Whatever the node does while `launcher.env` waits counts against the 10 seconds `personad launch` waits for the
   node (`LaunchNodeWait`), and those steps add up: finding codex can run a login shell for 15 seconds, a `codex
   --version` whose wrapper's child keeps stdout open outlives its timeout without `WaitDelay`, and the probe takes 5
@@ -2453,6 +2488,27 @@ The TUI in such a `HOME` (agy 1.5.20, #16531) stops at its sign-in choice and op
 background self-update, which would replace the installed binary when a newer version exists: start it with
 `AGY_CLI_DISABLE_AUTO_UPDATE=true` (`1` is ignored). Never press Enter on the sign-in: the first choice starts Google
 OAuth and may open a text browser in the terminal.
+
+## What a real agy sends, seen without an account or a network (#31540)
+
+`scripts/test/agy-sandbox/run.sh` runs the real agy against a fake egress with a fake Gemini API key
+(`docs/integrations/runtimes.md`, "Compatibility probe and live smoke (#16311)"). With agy 1.5.30:
+
+- MCP servers attached over ACP load lazily by default. The model request declares only `call_mcp_tool`
+  (`ServerName`, `ToolName`, `Arguments`); the system prompt lists each server's tool names under `Eager:` / `Lazy:`
+  in a `<mcp_servers>` block, and the schemas are files under the agy data directory (`mcp/<server>/<tool>.json`).
+- Three switches make agy declare a server's tools with their schemas: `_meta.antigravity.eagerMcpServers` on
+  `session/new`, `_meta` on the `mcpServers` entry, and `_meta["antigravity/alwaysLoad"]` on a tool in the server's
+  `tools/list`. Such tools are declared as `mcp_<server>_<tool>` with a required `toolSummary` agy adds; a call without
+  it fails agy's argument validation before it reaches the server. `forceAllToolsEager` on `session/new` or on
+  `initialize` changes nothing, although the changelog names it.
+- One turn contacts the model base URL three times (a title on `gemini-3.1-flash-lite`, then the turn on
+  `gemini-3.1-pro-preview`) and `play.googleapis.com/log` for telemetry, nothing else. No host pins its certificate.
+  `agy acp` does not look for updates within a short turn; `agy update` asks the release server for
+  `/manifests/linux_amd64.json`, and when the directory holding the binary is read-only it stops before any request,
+  so a read-only binary is enough to block self-updates.
+- In a container that refuses mounts, bwrap cannot start (`Failed to make / slave`), so the tool falls back to unshare;
+  where both run, their verdicts match and only bwrap hides the host's files.
 
 ## Another agy process can cancel a running turn's queued tool steps (#18233)
 

@@ -3,15 +3,16 @@ package persona.feature.settings
 import persona.core.moduleapi.SecondaryAction
 import persona.core.moduleapi.SecondaryPlacementRegion
 
-internal data class SecondaryPlacementGroup(
+data class SecondaryPlacementGroup(
     val title: Int,
     val sections: List<Pair<SecondaryPlacementRegion, Int>>,
 )
 
-internal val secondaryPlacementGroups = listOf(
+val secondaryPlacementGroups = listOf(
     SecondaryPlacementGroup(R.string.settings_layout_page_inbox, listOf(
         SecondaryPlacementRegion.InboxList to R.string.settings_layout_area_inbox_list,
         SecondaryPlacementRegion.InboxDetail to R.string.settings_layout_area_inbox_detail,
+        SecondaryPlacementRegion.Messages to R.string.settings_layout_area_collaboration,
     )),
     SecondaryPlacementGroup(R.string.settings_layout_page_tasks, listOf(
         SecondaryPlacementRegion.TasksBoard to R.string.settings_layout_area_tasks_board,
@@ -42,6 +43,9 @@ internal val SecondaryAction.layoutLabel: Int get() = when (this) {
     SecondaryAction.InboxSearch -> R.string.settings_layout_action_inbox_search
     SecondaryAction.InboxSources -> R.string.settings_layout_action_inbox_sources
     SecondaryAction.InboxSelection -> R.string.settings_layout_action_inbox_selection
+    SecondaryAction.InboxCollaboration -> R.string.settings_layout_area_collaboration
+    SecondaryAction.NewCollaboration -> R.string.settings_layout_action_new_collaboration
+    SecondaryAction.CollaborationMentions -> R.string.settings_layout_action_collaboration_mentions
     SecondaryAction.InboxHandOff -> R.string.settings_layout_action_inbox_hand_off
     SecondaryAction.InboxStatus -> R.string.settings_layout_action_inbox_status
     SecondaryAction.InboxReplyQuote -> R.string.settings_layout_action_inbox_reply_quote

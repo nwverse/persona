@@ -1,6 +1,11 @@
 // Loaded when a sidebar conversation menu opens; the first screen does not carry its delete and arrange controls (#12017).
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../lib/compaction";
+import { canConvertDirectionToPin, canPinConversation, endDirectionAndPin, setConversationPinned } from "../lib/assistant-conversation-pin-actions";
+import { isConversationPinned } from "../lib/assistant-conversation-pins";
+import { groupOf } from "../lib/conversation-group-actions";
+import { groupWriteCurrent, type GroupWriteContext } from "../lib/conversation-groups-scope";
+import type { GroupEditorSource } from "./use-sidebar-groups";
 import { useCanDeleteConversation } from "../lib/conversation-delete";
 import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree } from "../lib/direction-tree";
@@ -135,6 +140,7 @@ export interface ConversationRowMenuProps {
   s: Session;
   main: boolean;
   leader?: boolean;
+  pinned?: boolean;
   builtIn?: boolean;
   anchor: HTMLElement;
   at?: MenuAt;
@@ -148,6 +154,13 @@ export interface ConversationRowMenuProps {
    *  chat is in (""): New group… / Move to group › / Remove from group. `onGroup`'s "" takes it out of its group. */
   groups?: readonly ConversationGroup[];
   group?: string;
+  /** Captured at menu open. The row may have been decorated or replaced before this module loads. */
+  groupSource?: {
+    action: GroupWriteContext;
+    chat: Session;
+    onChoose?: () => void;
+    edit: (source: GroupEditorSource) => void;
+  };
   onGroup?: (action: { kind: "new" } | { kind: "move"; tag: string }) => void;
   onNavigate?: () => void;
   deps?: ConversationRowMenuDeps;
@@ -425,6 +438,9 @@ interface ConversationRowMenuBodyProps {
   s: Session;
   main: boolean;
   leader?: boolean;
+  pinned?: boolean;
+  canPin: boolean;
+  canConvertToPin: boolean;
   builtIn?: boolean;
   at: MenuAt;
   canDelete: boolean;
@@ -436,7 +452,7 @@ interface ConversationRowMenuBodyProps {
   hasCustomItems: boolean;
   controlledItems?: readonly MenuItem[];
   orderItems: MenuItem[];
-  groupMenu?: { groups: readonly ConversationGroup[]; group: string };
+  groupMenu?: { groups: readonly ConversationGroup[]; group: string; choose: NonNullable<ConversationRowMenuProps["onGroup"]> };
   menuPlacements: ResolvedSidebarConversationMenuPlacements;
   effectiveEpoch: number;
   deletingGen: number;
@@ -444,7 +460,6 @@ interface ConversationRowMenuBodyProps {
   deps?: ConversationRowMenuDeps;
   depsRef: { current?: ConversationRowMenuDeps };
   onCloseRef: { current: () => void };
-  onGroupRef: { current?: ConversationRowMenuProps["onGroup"] };
   onNavigateRef: { current?: () => void };
   canDeleteRef: { current: boolean };
   mainCapsRef: { current: MainCapabilities };
@@ -463,6 +478,9 @@ function ConversationRowMenuBody({
   s,
   main,
   leader,
+  pinned,
+  canPin,
+  canConvertToPin,
   builtIn,
   at,
   canDelete,
@@ -482,7 +500,6 @@ function ConversationRowMenuBody({
   deps,
   depsRef,
   onCloseRef,
-  onGroupRef,
   onNavigateRef,
   canDeleteRef,
   mainCapsRef,
@@ -525,6 +542,10 @@ function ConversationRowMenuBody({
       fenceAsync(isOpCurrent, () => Promise.resolve((depsRef.current?.menuDeps?.refresh ?? conversationMenuDeps.refresh)()), undefined),
     lead: (session, on) =>
       fenceAsync(isOpCurrent, () => Promise.resolve((depsRef.current?.menuDeps?.lead ?? conversationMenuDeps.lead)(session, on)), undefined),
+    pin: (session, on) =>
+      fenceAsync(isOpCurrent, () => Promise.resolve((depsRef.current?.menuDeps?.pin ?? setConversationPinned)(session, on)), undefined),
+    endAndPin: (session) =>
+      fenceAsync(isOpCurrent, () => Promise.resolve((depsRef.current?.menuDeps?.endAndPin ?? endDirectionAndPin)(session)), undefined),
     compact: (session) =>
       fenceAsync(isOpCurrent, () => Promise.resolve((depsRef.current?.menuDeps?.compact ?? conversationMenuDeps.compact!)(session)), undefined),
     clearMain: (session) =>
@@ -575,6 +596,9 @@ function ConversationRowMenuBody({
         {
           main,
           leader,
+          pinned,
+          canPin,
+          canConvertToPin,
           builtIn,
           canDelete,
           onDelete: openDelete,
@@ -603,7 +627,7 @@ function ConversationRowMenuBody({
   }
   if (groupMenu && !builtIn) {
     const pick = (action: { kind: "new" } | { kind: "move"; tag: string }) => () => {
-      if (isMenuCurrent()) onGroupRef.current?.(action);
+      if (isMenuCurrent()) groupMenu.choose(action);
     };
     const groupItems: MenuItem[] = [
       // ui-placement-ok: projected through core/navigation.conversation-group
@@ -688,8 +712,28 @@ function ConversationRowMenuBody({
   return <ConversationRowMenuView {...viewProps} />;
 }
 
+function sidebarGroupMenu(source: NonNullable<ConversationRowMenuProps["groupSource"]>, anchor: HTMLElement): ConversationRowMenuBodyProps["groupMenu"] {
+  const { action, chat, onChoose, edit } = source;
+  if (!groupWriteCurrent(action)) return;
+  return {
+    groups: action.expected,
+    group: groupOf(chat.tags, action.expected),
+    choose: choice => {
+      if (!groupWriteCurrent(action)) return;
+      onChoose?.();
+      if (choice.kind === "new") edit({ action, anchor, chat });
+      else void import("../lib/conversation-groups-save").then(m => m.moveToGroup(action, chat, choice.tag));
+    },
+  };
+}
+
 /** The menu of a row (`at`: where a right click opened it; without it, beside `anchor`). */
-export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onClose, order, leaderOrder, groups, group, onGroup, onNavigate, deps }: ConversationRowMenuProps) {
+export function ConversationRowMenu({ s, main, leader, pinned, builtIn, anchor, at, onClose, order, leaderOrder, groups, group, onGroup, groupSource, onNavigate, deps }: ConversationRowMenuProps) {
+  const assistant = useStore((st) => st.assistant);
+  const readOnlySession = useStore((st) => st.readOnlySession);
+  const effectivePinned = pinned ?? isConversationPinned(assistant, s.session_id);
+  const canPin = canPinConversation(s, { assistant, main, leader, builtIn, readOnly: readOnlySession });
+  const canConvertToPin = canConvertDirectionToPin(s, { assistant, main, leader, builtIn, readOnly: readOnlySession });
   const trackedScope = useTrackedScope(deps?.scopeKey, deps?.subscribeScopeKey);
   const rowScope = JSON.stringify([trackedScope.token, s.machine_id, s.session_id, s.manager ?? "", main, Boolean(builtIn)]);
   const [scope, setScope] = useState<{ key: string; epoch: number }>(() => ({ key: rowScope, epoch: 1 }));
@@ -780,7 +824,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const activeNewMainGenRef = useRef(newMainGen);
   const depsRef = useRef(deps);
   const onCloseRef = useRef(onClose);
-  const onGroupRef = useRef(onGroup);
   const onNavigateRef = useRef(onNavigate);
   const canDeleteRef = useRef(controlledCanDelete ?? false);
   const mainCapsRef = useRef<MainCapabilities>(controlledMainCaps ?? NO_MAIN_CAPABILITIES);
@@ -794,7 +837,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   useLayoutEffect(() => {
     depsRef.current = deps;
     onCloseRef.current = onClose;
-    onGroupRef.current = onGroup;
     onNavigateRef.current = onNavigate;
     sRef.current = s;
     mainRef.current = main;
@@ -887,12 +929,16 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const recentOrderItems = useOrderItems(s, order);
   const pinnedOrderItems = useLeaderOrderItems(s, leader, main, builtIn, leaderOrder, () => depsRef.current?.saveLeaderOrder ?? saveLeaderOrder);
   const orderItems = recentOrderItems.length ? recentOrderItems : pinnedOrderItems;
-  const groupMenu = groups && onGroup ? { groups, group: group ?? "" } : undefined;
+  const groupMenu = groupSource ? sidebarGroupMenu(groupSource, anchor)
+    : groups && onGroup ? { groups, group: group ?? "", choose: onGroup } : undefined;
   const renderBody = (canDelete: boolean, mainCaps: MainCapabilities, canMoveToDirection: boolean) => (
     <ConversationRowMenuBody
       s={s}
       main={main}
       leader={leader}
+      pinned={effectivePinned}
+      canPin={canPin}
+      canConvertToPin={canConvertToPin}
       builtIn={builtIn}
       at={p}
       canDelete={canDelete}
@@ -912,7 +958,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       deps={deps}
       depsRef={depsRef}
       onCloseRef={onCloseRef}
-      onGroupRef={onGroupRef}
       onNavigateRef={onNavigateRef}
       canDeleteRef={canDeleteRef}
       mainCapsRef={mainCapsRef}

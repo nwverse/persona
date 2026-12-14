@@ -120,7 +120,8 @@ func ParseHubPolicy(raw []byte) (HubPolicy, error) {
 func (rules hubPolicyWire) validate() (HubPolicy, error) {
 	p := HubPolicy{rules}
 	if (rules.Format != preflightFormat && (rules.Format != 0 || !p.Empty())) ||
-		rules.HubFrom < 0 || rules.ManagerFrom < 0 || rules.Client.MinAppBuild < 0 || rules.Client.MinClientProtocol < 0 {
+		validatePredecessor(db.HubMigrationTrack(), rules.HubFrom) != nil || validatePredecessor(db.ManagerMigrationTrack(), rules.ManagerFrom) != nil ||
+		rules.Client.MinAppBuild < 0 || rules.Client.MinClientProtocol < 0 {
 		return HubPolicy{}, errors.New("invalid Hub preflight declaration")
 	}
 	for _, ref := range rules.Retired {
@@ -161,7 +162,15 @@ func (p HubPolicy) MigrationGenerations() (hubFrom, managerFrom int64) {
 
 // HubMigrationRegistry is the release composition point for Hub and built-in Manager migrations. Each new unit
 // also declares its predecessor in hub-preflight.json and its supported generations in db.CurrentCompatibility.
-func HubMigrationRegistry() Registry { return Registry{} }
+func HubMigrationRegistry() Registry { return webBundleReviewRegistry() }
+
+func webBundleReviewRegistry() Registry {
+	var registry Registry
+	if err := registry.RegisterMigration(NewMigrationUnit(db.RetireWebBundleReviews(), true)); err != nil {
+		panic(err)
+	}
+	return registry
+}
 
 func (p HubPolicy) checkMigrations(registry Registry) error {
 	for _, ref := range []struct {

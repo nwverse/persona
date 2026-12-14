@@ -46,7 +46,7 @@ A new line is written when usage changes too. A `null` `goal` means cleared. The
   maps to `complete`, `met: false` to `active`, and the check's reason goes into `reason`. Achievement and Codex's non-active statuses produce a `notice` in the chat, only when the status changes.
 - **node**: a goal may be set at the start of a transcript hundreds of MB long, which the quick meta (reading only the last 384 KB) cannot see. So `bgScan` reads it, together with `/loop` and background tasks:
   the whole file once, then only appended data, parsing only lines containing a marker (`goal_status`, `Goal set: `, `Goal cleared`, `thread_goal_updated`).
-  The session list carries `goal`, and the list signature (`listKey` / `listKeySized` in `node/listkey.go`) includes the goal, status, and reason, so any change triggers a push.
+  The session list carries `goal`, and the list signature (`ListKey` in `node/nodekit/listkey.go`) includes the goal, status, and reason, so any change triggers a push.
 - **Protocol**: `Session.goal`, see `docs/protocol/protocol.md`. Fields are only added; old clients that don't know it simply don't show it.
 - **Clients**: `GoalBar` on iOS / Mac (`Views/Session/SessionPanes.swift`) and the `GoalSheet` details; on the web a bar over the composer (`views/chat/GoalBar.tsx`, #5421, cindy's goal indicator) that opens the details.
   Android (#2888): `Session.goal` (`GoalInfo`) in `core:contracts`, `ChatGoalBar` below the chat's top bar (`feature/chat/ChatGoal.kt`, the design system's `JActivityBar`), tapping opens `ChatGoalSheet`;
@@ -217,6 +217,19 @@ wake has a new generation and a fresh budget. Generation, reserved attempts, las
 outcome and alert marker persist in `codex_wake_recovery` by machine and session. A manager restart continues the same
 budget on the next recovery call; there is no worker that reconstructs and replays an arbitrary original wake message,
 so the existing send/watch retry still owns that delivery and passes through this barrier.
+
+A confirmed resume arms an in-memory **wake fence** (`codexgoal.WakeFenceBook`) keyed by the bare wait generation (the
+`wake:` namespace and any `:retryN` suffix are normalized away). A coalesced pause sync that still observes the old
+parked state and carries the same generation is suppressed while the fence is live, including a same-process node
+reconnect reconciliation, because the wait outcome, the runtime clear and the turn-start write are committed a few
+seconds apart and a late pause otherwise re-pauses the goal 1–3 s into the wake turn; the Agent then reads
+"goal paused" and ends the task (#30468). The fence matches the exact wait identity, so a genuinely new wait gets a
+new generation and is paused normally; the fence is cleared when a later sync observes the task outside the wait and
+expires after ten minutes as a lost-event safety net. A manager restart drops the in-memory fence, after which the
+post-restart reconnect reconciliation authoritatively re-applies the current wait state. If the goal was paused on
+entry and the barrier did not resume it (`unchanged`: the pause is the owner's manual one, or an old node without goal
+sync), the wake text gets one idempotent note that a paused goal does not pause the task; owner card answers are never
+annotated.
 
 Watch `match` remains one literal byte substring. New admission directs ambiguous `|` alternatives to `match_any` (up to 32
 nonempty literal substrings, any hit) or `match_regex` (Go RE2, compiled at admission). Use the corresponding trigger

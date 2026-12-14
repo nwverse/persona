@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { t } from "../i18n";
 import { ModelPicker } from "./ModelPicker";
 
 function render(model: string, name?: string) {
@@ -22,4 +23,20 @@ describe("模型选择项的显示名称", () => {
     expect(render("gpt-")).toContain("GPT");
     expect(render("")).toContain("默认");
   });
+});
+
+it("shows the context window and a cooldown badge for only the affected Antigravity model", () => {
+  const markup = renderToStaticMarkup(<ModelPicker
+    models={{ status: "ready", list: { agent: "agy", models: [
+      { id: "gemini-pro", name: "Gemini Pro", context_window: 1_000_000 },
+      { id: "gemini-flash", name: "Gemini Flash", context_window: 200_000 },
+    ], unavailable_models: { "gemini-pro": null }, pending_quota_models: ["gemini-pro"] } }}
+    model="" open query="" search={{ current: null }}
+    onToggle={() => {}} onQuery={() => {}} onPick={() => {}} onReload={() => {}} failedNote=""
+  />);
+  expect(markup).toContain(`>${t("ui-modelpanel.quota_pending")}</span>`);
+  expect(markup).not.toContain(t("ui-modelpanel.quota_exhausted"));
+  expect(markup).toContain("1M");
+  expect(markup).toContain("200K");
+  expect(markup.match(/data-model-cooldown=/g)).toHaveLength(1);
 });

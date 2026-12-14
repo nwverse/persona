@@ -29,6 +29,7 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.AssistantFeedEvent
 import persona.core.contracts.AssistantSurfaceStreamEvent
+import persona.core.contracts.AssistantTrayEvent
 import persona.core.contracts.AssistantViewActionEvent
 import persona.core.contracts.AssistantViewBlockEvent
 import persona.core.contracts.AssistantViewEvent
@@ -47,6 +48,7 @@ import persona.core.contracts.TodoDecisionBatchResponse
 import persona.core.contracts.TodoDecisionBatchResult
 import persona.core.contracts.TODO_IMAGES_FEATURE
 import persona.core.contracts.TodoCausalTraceResponse
+import persona.core.contracts.generated.TodoBoardProjection
 import persona.core.contracts.generated.TodoBoardRead
 import persona.core.contracts.TodoDue
 import persona.core.contracts.TodoImageUpload
@@ -68,6 +70,7 @@ import persona.core.contracts.api.TaskRepositorySet
 import persona.core.contracts.api.TodoHistoryCursor
 import persona.core.contracts.api.hubCodedFailure
 import persona.core.contracts.api.TasksApi
+import persona.core.contracts.generated.ConversationTray
 import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoLineKey
 import persona.core.contracts.generated.TodoReason
@@ -121,6 +124,8 @@ interface TodoCache {
 data class TodoListMetadata(
     val counts: TodoCounts? = null,
     val sharedBlockers: List<TodoSharedBlocker> = emptyList(),
+    val board: TodoBoardProjection? = null,
+    val boardsByManager: Map<String, TodoBoardProjection>? = null,
 )
 
 data class TodoHistoryState(
@@ -261,6 +266,9 @@ class TasksStore(
     val feeds: StateFlow<Map<String, List<FeedItem>>> = _feeds.asStateFlow()
     private val _taskCards = MutableStateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>>(emptyMap())
     val taskCards: StateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>> = _taskCards.asStateFlow()
+    private val _trays = MutableStateFlow<Map<String, ConversationTray>>(emptyMap())
+    /** Each conversation's server-sorted tray (#25810): from feed reads and `assistant_tray` events. */
+    val trays: StateFlow<Map<String, ConversationTray>> = _trays.asStateFlow()
     /** Conversations whose whole feed has been read once: a live item alone does not make a later load incremental (#4689). */
     private val loaded = MutableStateFlow<Set<String>>(emptySet())
     /** Conversation → the task the next message goes straight to ("Say to 'xx'"). */
@@ -268,6 +276,10 @@ class TasksStore(
     val busy = MutableStateFlow<Set<String>>(emptySet())
     private val _briefOutcomes = MutableStateFlow<Map<String, BriefOutcome>>(emptyMap())
     val briefOutcomes = _briefOutcomes.asStateFlow()
+
+    /** Transient local state after a 422 `todo_accept_delivery_changed` refusal while reloading `acceptance_recheck`. */
+    private val _awaitingAcceptanceRecheck = MutableStateFlow<Map<String, String?>>(emptyMap())
+    val awaitingAcceptanceRecheck = _awaitingAcceptanceRecheck.asStateFlow()
     private val _ruleAnswers = MutableStateFlow<Map<String, RuleAnswer>>(emptyMap())
     /**
      * Card → the answer given here to the suggested rule it carried. Kept by the card, never by the suggestion's id: the
@@ -309,52 +321,6 @@ class TasksStore(
                 next.remove(victim.key)
             }
             next
-        }
-    }
-
-    init {
-        require(maxPlans > 0 && maxFeedVersions > 0 && maxFeedItemsPerConversation > 0 && maxFeedTextChars > 0)
-        if (cache != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val cached = try { cache.read() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-            if (!cached.isNullOrEmpty()) synchronized(todosLock) {
-                if (answered == null && _todos.value.isEmpty()) { written = cached; _todos.value = cached }
-            }
-        }
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            connection.events.collect { e ->
-                when (e) {
-                    is TodosEvent -> requestTodosReload(immediate = false)
-                    is persona.core.contracts.SessionsListEvent -> agentLookup.refresh()
-                    is AssistantFeedEvent -> {
-                        api.noteFeedOwner(e.item, e.manager)
-                        received(listOf(e.item))
-                        if (e.item.kind == "task") ensureTodo(e.item.ref, e.item.todoWriteSeq)
-                        e.item.plan?.let(::ensurePlanTodos)
-                    }
-                    is TaskPlanEvent -> {
-                        putPlans(mapOf(e.plan.id to e.plan))
-                        ensurePlanTodos(e.plan)
-                    }
-                    is AssistantViewEvent -> cards.view(e.conversation, e.view)
-                    is AssistantViewActionEvent -> cards.answer(e.conversation, e.action)
-                    is AssistantViewBlockEvent -> cards.block(e.conversation, e.key)
-                    is AssistantSurfaceStreamEvent -> cards.surfaceStream(e)
-                    else -> Unit
-                }
-            }
-        }
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            connection.state.collect {
-                if (it == ConnectionState.Online) {
-                    reloadTodos()
-                    agentLookup.refresh()
-                    loaded.value.forEach(::load)
-                    refreshPushIntercepts()
-                } else {
-                    heldPushesRevision.incrementAndGet()
-                    _heldPushesLoading.value = false
-                }
-            }
         }
     }
 
@@ -549,7 +515,12 @@ class TasksStore(
                         }
                     }
                     _todoWindow.value = shown
-                    _todoListMetadata.value = TodoListMetadata(snapshot.counts, snapshot.sharedBlockers)
+                    _todoListMetadata.value = TodoListMetadata(
+                        counts = snapshot.counts,
+                        sharedBlockers = snapshot.sharedBlockers,
+                        board = snapshot.board,
+                        boardsByManager = snapshot.boardsByManager,
+                    )
                     publishTodoHistory()
                     todosReady.value = true
                 }
@@ -1061,6 +1032,7 @@ class TasksStore(
                     }
                 }
                 cards.snapshot(conversation, res.views, res.viewActions, res.viewBlocks)
+                res.tray?.let { keepTray(conversation, it) }
                 synchronized(feedLock) { fullFeedReads.remove(conversation) }
                 cards.clearFullSnapshotNeeded(conversation)
                 received(res.items, conversation, versions)
@@ -1082,6 +1054,8 @@ class TasksStore(
             val page = reader.read(since, cursor)
             val heldCards = result.taskCards
             val pageCards = page.taskCards
+            val heldTray = result.tray
+            val pageTray = page.tray
             result = page.copy(
                 items = result.items + page.items,
                 plans = result.plans + page.plans,
@@ -1093,6 +1067,12 @@ class TasksStore(
                     pageCards == null -> heldCards
                     else -> heldCards + pageCards
                 },
+                tray = when {
+                    pageTray == null -> heldTray
+                    heldTray == null -> pageTray
+                    newerTray(heldTray, pageTray) -> pageTray
+                    else -> heldTray
+                },
             )
             val next = page.nextCursor
             if (next.isNullOrEmpty()) return result // Missing: an older hub; empty: explicit EOF, even on a full page.
@@ -1100,6 +1080,14 @@ class TasksStore(
             cursor = next
         }
         error("Feed page limit exceeded")
+    }
+
+    private fun keepTray(conversation: String, tray: ConversationTray) {
+        if (conversation.isBlank() || tray.epoch.raw.isBlank() || tray.rev < 0) return
+        _trays.update { held ->
+            val current = held[conversation]
+            if (!newerTray(current, tray)) held else held + (conversation to tray)
+        }
     }
 
     @Volatile private var main: String? = null
@@ -1328,6 +1316,59 @@ class TasksStore(
         } finally { busy.update { it - key } }
     }
 
+    /**
+     * Request an immediate check for [todo]'s displayed parked watch round (`POST /api/v1/todos/{id}/watch/check`).
+     * Returns false if another watch control request for the same to-do is already in flight or [parkAt] is blank.
+     */
+    suspend fun checkTaskWatch(todo: Todo, parkAt: String): Boolean =
+        controlTaskWatch(todo, parkAt, stop = false)
+
+    /**
+     * Stop periodic checks for [todo]'s displayed parked watch round (`POST /api/v1/todos/{id}/watch/stop`).
+     * Marks that watch round stopped locally once accepted and refreshes the to-do list.
+     * Returns false if another watch control request for the same to-do is already in flight or [parkAt] is blank.
+     */
+    suspend fun stopTaskWatch(todo: Todo, parkAt: String): Boolean =
+        controlTaskWatch(todo, parkAt, stop = true)
+
+    private suspend fun controlTaskWatch(todo: Todo, parkAt: String, stop: Boolean): Boolean {
+        val cleanParkAt = parkAt.trim()
+        if (cleanParkAt.isEmpty()) return false
+        val key = watchControlKey(todo.id)
+        var acquired = false
+        busy.update { current ->
+            if (key in current) current
+            else {
+                acquired = true
+                current + key
+            }
+        }
+        if (!acquired) return false
+        try {
+            withManager(todo.manager) {
+                if (stop) api.stopTaskWatch(todo.id, cleanParkAt)
+                else api.checkTaskWatch(todo.id, cleanParkAt)
+            }
+            if (stop) {
+                synchronized(todosLock) {
+                    val markStopped: (Todo) -> Todo = { row ->
+                        val wait = row.wait
+                        val watch = wait?.watch
+                        if (row.id == todo.id && wait != null && watch != null && watch.parkAt == cleanParkAt) {
+                            row.copy(wait = wait.copy(watch = watch.copy(stopped = true)))
+                        } else row
+                    }
+                    _todos.update { it.map(markStopped) }
+                    answered = answered?.map(markStopped)
+                }
+            }
+            reloadTodos()
+            return true
+        } finally {
+            busy.update { it - key }
+        }
+    }
+
     /** Removes a task that does not run (one whose agent never started): its todo goes, and any route to it. */
     fun removeTask(todo: Todo, onError: (Throwable) -> Unit) = act("remove:${todo.id}", onError) {
         api.removeTask(todo.id)
@@ -1341,12 +1382,96 @@ class TasksStore(
         if (ask.askedAt.isBlank()) return
         act("accept:${todo.id}", onError) {
             if (_todos.value.firstOrNull { it.id == todo.id }?.ask != ask) { onChanged(); return@act }
-            api.acceptTask(todo.id, ask.askedAt)
+            try {
+                api.acceptTask(todo.id, ask.askedAt)
+            } catch (error: Throwable) {
+                val coded = hubCodedFailure(error)
+                if (coded?.status == 422 && coded.code == "todo_accept_delivery_changed") {
+                    _awaitingAcceptanceRecheck.update { it + (todo.id to todo.supervision?.updatedAt) }
+                    reloadTodos()
+                    return@act
+                }
+                throw error
+            }
+            _awaitingAcceptanceRecheck.update { it - todo.id }
             synchronized(todosLock) {
                 acceptedAsks += todo.id to ask.askedAt
                 _todos.update { rows -> rows.map { if (it.id == todo.id && it.ask == ask) it.copy(ask = null) else it } }
             }
             reloadTodos()
+        }
+    }
+
+    /**
+     * Accepts the displayed plain verification rounds in the main conversation (`POST /api/v1/todos/accept-verifications`, #21863).
+     * Atomically claims the conversation's batch key in [busy] to prevent double submission, clears accepted asks
+     * locally for immediate convergence, and refreshes to-dos from the hub on completion. Returns null when already
+     * busy or given an empty batch.
+     */
+    suspend fun acceptVerifications(
+        conversation: String,
+        items: List<persona.core.contracts.api.AcceptVerificationItem>,
+        manager: String? = null,
+    ): AcceptVerificationsFeedback? {
+        val trimmedConversation = conversation.trim()
+        val bounded = items.take(ACCEPT_ALL_VERIFICATIONS_MAX)
+        if (trimmedConversation.isEmpty() || bounded.isEmpty()) return null
+        val key = acceptVerificationsKey(trimmedConversation)
+        var acquired = false
+        busy.update { current ->
+            if (key in current) current else {
+                acquired = true
+                current + key
+            }
+        }
+        if (!acquired) return null
+        return try {
+            val reply = withManager(manager) {
+                api.acceptVerifications(trimmedConversation, bounded)
+            }
+            val acceptedIds = reply.results
+                .filter {
+                    it.result == persona.core.contracts.api.AcceptVerificationResult.RESULT_ACCEPTED ||
+                        it.result == persona.core.contracts.api.AcceptVerificationResult.RESULT_HANDLED
+                }
+                .mapTo(HashSet()) { it.todoId }
+            if (acceptedIds.isNotEmpty()) {
+                val sentRoundById = bounded.associate { it.todoId to it.askedAt }
+                val completedAt = clock.instant().toString()
+                synchronized(todosLock) {
+                    for (id in acceptedIds) {
+                        sentRoundById[id]?.takeIf(String::isNotBlank)?.let { askedAt ->
+                            acceptedAsks += id to askedAt
+                        }
+                    }
+                    _todos.update { rows ->
+                        rows.map { todo ->
+                            if (todo.id !in acceptedIds) {
+                                todo
+                            } else {
+                                val sentRound = sentRoundById[todo.id]
+                                val sameRound = sentRound == null || todo.ask?.askedAt == sentRound
+                                if (sameRound) {
+                                    todo.copy(
+                                        ask = null,
+                                        doneAt = todo.doneAt ?: completedAt,
+                                    )
+                                } else {
+                                    todo
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            summarizeAcceptVerifications(reply)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            summarizeAcceptVerificationsFailure(error)
+        } finally {
+            reloadTodos()
+            busy.update { it - key }
         }
     }
 
@@ -1392,6 +1517,13 @@ class TasksStore(
                 _briefOutcomes.update { it + (key to BriefOutcome.Taken) }
                 reloadTodos()
             } catch (error: Throwable) {
+                val coded = hubCodedFailure(error)
+                if (coded?.status == 422 && coded.code == "todo_accept_delivery_changed") {
+                    val seenAt = _todos.value.firstOrNull { it.id == todoId }?.supervision?.updatedAt
+                    _awaitingAcceptanceRecheck.update { it + (todoId to seenAt) }
+                    reloadTodos()
+                    return@act
+                }
                 if (!briefActionTerminal(key, error)) throw error
             }
         }
@@ -1625,8 +1757,61 @@ class TasksStore(
         }
     }
 
+    init {
+        require(maxPlans > 0 && maxFeedVersions > 0 && maxFeedItemsPerConversation > 0 && maxFeedTextChars > 0)
+        if (cache != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val cached = try { cache.read() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            if (!cached.isNullOrEmpty()) synchronized(todosLock) {
+                if (answered == null && _todos.value.isEmpty()) { written = cached; _todos.value = cached }
+            }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            connection.events.collect { e ->
+                when (e) {
+                    is TodosEvent -> requestTodosReload(immediate = false)
+                    is persona.core.contracts.SessionsListEvent -> agentLookup.refresh()
+                    is AssistantFeedEvent -> {
+                        api.noteFeedOwner(e.item, e.manager)
+                        received(listOf(e.item))
+                        if (e.item.kind == "task") ensureTodo(e.item.ref, e.item.todoWriteSeq)
+                        e.item.plan?.let(::ensurePlanTodos)
+                    }
+                    is AssistantTrayEvent -> e.tray?.let { keepTray(e.conversation, it) }
+                    is TaskPlanEvent -> {
+                        putPlans(mapOf(e.plan.id to e.plan))
+                        ensurePlanTodos(e.plan)
+                    }
+                    is AssistantViewEvent -> cards.view(e.conversation, e.view)
+                    is AssistantViewActionEvent -> cards.answer(e.conversation, e.action)
+                    is AssistantViewBlockEvent -> cards.block(e.conversation, e.key)
+                    is AssistantSurfaceStreamEvent -> cards.surfaceStream(e)
+                    else -> Unit
+                }
+            }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            connection.state.collect {
+                if (it == ConnectionState.Online) {
+                    reloadTodos()
+                    agentLookup.refresh()
+                    loaded.value.forEach(::load)
+                    refreshPushIntercepts()
+                } else {
+                    heldPushesRevision.incrementAndGet()
+                    _heldPushesLoading.value = false
+                }
+            }
+        }
+    }
+
     companion object {
         /** The [busy] key of a task's "Retry". */
         fun retryKey(todoId: String) = "retry:$todoId"
+
+        /** The [busy] key of a task's parked-watch check/stop actions. */
+        fun watchControlKey(todoId: String) = "watch:$todoId"
+
+        /** The [busy] key of a conversation's batch verification acceptance. */
+        fun acceptVerificationsKey(conversation: String) = "accept-verifications:$conversation"
     }
 }

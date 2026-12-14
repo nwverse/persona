@@ -30,7 +30,7 @@ func TestInboxMailReplyTargetConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitNeedsYouIdle(t, h.Service)
-	h.Service.inbox.items[item.ID] = item
+	h.putItems(item)
 	code, out := inboxCall(t, mux, http.MethodGet, "/api/v1/inbox/mail-item", "")
 	target, _ := out["reply_target"].(map[string]any)
 	version, _ := target["version"].(string)
@@ -67,8 +67,10 @@ func TestInboxMailReplyTargetConflict(t *testing.T) {
 	// Each carries the tone card it was written with (#28985): the suggestion's, the handed draft's; "OK" was handed with none.
 	for i, c := range [][2]string{{quote + ai, "map[authored:model surface:inbox_suggestion tone_card:tc_00000000000000f1 tone_card_version:3]"}, {"Thanks for the report! I'll send the updated invoice tomorrow.", "map[authored:model_edited surface:inbox_suggestion tone_card:tc_00000000000000f1 tone_card_version:3]"},
 		{"Can we move the call to Friday afternoon?", "map[authored:model_edited surface:inbox_draft tone_card:tc_00000000000000f2]"}, {"Something else entirely.", "<nil>"}, {"OK", "<nil>"}, {quote + "Please hold the payment until I approve it.", "<nil>"}, {"Please hold the payment until I approve it.\n\nOn Mon, Dec 7, 2026 at 9:00 AM Billing <billing@example.com> wrote:\n" + ai, "<nil>"}} {
+		h.Service.inbox.mu.Lock() // the "Needs you" teller the last reply started reads the item on a goroutine of its own
 		item.Suggestion, item.Agent = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: quote + ai, ToneCard: proto.ToneCardRef{ID: "tc_00000000000000f1", Version: 3}}, &InboxAgent{State: AgentDrafted, Draft: quote + ai}
 		item.HandedDrafts, item.HandedCards = outboundvoice.HandDraftWith([]string{"OK"}, nil, "Can we move the call to Friday afternoon instead?", proto.ToneCardRef{ID: "tc_00000000000000f2"})
+		h.Service.inbox.mu.Unlock()
 		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", fmt.Sprintf(`{"text":%q}`, c[0])); code != http.StatusOK || len(h.in.mail.sent) != i+2 || fmt.Sprint(h.in.mail.sent[i+1]["draft"]) != c[1] {
 			t.Fatalf("legacy reply %q: %d %v, sent %v", c[0], code, out, h.in.mail.sent[i+1:])
 		}
@@ -344,9 +346,7 @@ func TestInboxReplyInDoubtIsSentOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := &InboxItem{ID: "mail-item", Source: "mail", Kind: KindMail, Last: "7", Mail: &InboxMail{AccountID: "account", Mailbox: "INBOX", UIDs: []uint32{7}}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[item.ID] = item
-	h.Service.inbox.mu.Unlock()
+	h.putItems(item)
 	h.in.mail = &fakeMail{}
 	h.in.inDoubt = true
 	code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", `{"text":"收到"}`)
@@ -765,7 +765,7 @@ func TestInboxAdmitRollsBackFailedRows(t *testing.T) {
 		return n
 	}
 
-	st.writeFails(true)
+	inboxWriteFails(st, true)
 	collectAndAdmit(h)
 	if n := listed(); n != 0 || len(st.ids) != 0 || h.in.kicks != 0 {
 		t.Fatalf("the failed admission stuck: %d listed, stored %v, %d kick(s)", n, st.ids, h.in.kicks)
@@ -776,7 +776,7 @@ func TestInboxAdmitRollsBackFailedRows(t *testing.T) {
 		}
 	}
 
-	st.writeFails(false)
+	inboxWriteFails(st, false)
 	asked := len(model.asked())
 	collectAndAdmit(h)
 	if n := len(model.asked()) - asked; n != triageConcurrency {
@@ -792,7 +792,7 @@ func TestInboxAdmitRollsBackFailedRows(t *testing.T) {
 func TestInboxTranslateRollsBackAFailedRow(t *testing.T) {
 	h, en, _, translated := translateHub(t)
 	ctx := context.Background()
-	h.st.writeFails(true)
+	inboxWriteFails(h.st, true)
 	h.Service.translateInbox(ctx)
 	h.passOver()
 	h.Service.inbox.mu.Lock()
@@ -802,7 +802,7 @@ func TestInboxTranslateRollsBackAFailedRow(t *testing.T) {
 		t.Fatalf("the failed translation stuck: %+v (stored %v, %d asked)", kept, h.st.saved(en.ID), translated())
 	}
 
-	h.st.writeFails(false)
+	inboxWriteFails(h.st, false)
 	h.Service.translateInbox(ctx)
 	h.passOver()
 	h.Service.inbox.mu.Lock()

@@ -61,9 +61,15 @@ type hubL4 struct {
 	pushes     []assistantwire.Notification
 	// runRetry is the Service's runRetry, which a test sets on it.
 	runRetry time.Duration
+	// conclusionRelay is assistant.schedule_conclusion_relay in effect; kept are the notices kept for a conversation.
+	conclusionRelay bool
+	kept            []keptL4
 	// bases are the platform bases of the Services made on the hub, each told what the hub says now.
 	bases []*platformtest.FakeBase
 }
+
+// keptL4 is one notice the root's keepNoticeLater kept for conversation to (relay_later.go, wake: false).
+type keptL4 struct{ to, src, title, text string }
 
 // newFakeHubL4 is the root's newFakeHub: no machine, nothing pushed.
 func newFakeHubL4() *hubL4 { return &hubL4{sessions: map[string][]proto.Session{}} }
@@ -186,7 +192,8 @@ func newServiceOnL4(t testing.TB, f *hubL4, st platform.Store) *Component {
 	f.applyLocked(b)
 	f.bases = append(f.bases, b)
 	f.mu.Unlock()
-	return New(&hostL4{FakeBase: b, f: f, models: models.New(&modelsTestHost{base: b})})
+	host := &hostL4{FakeBase: b, f: f, models: models.New(&modelsTestHost{base: b})}
+	return NewWithFeatures(host, nil, nil, host.PushRoutine)
 }
 
 // newStorelessL4 is the root's newStorelessService (and New on a hub with no settings): no database.
@@ -263,6 +270,28 @@ func (h *hostL4) KeepWorkoutReceipt(ctx context.Context, t Task) error {
 // default); no session has work recorded or a transient turn error. Each is fixed: a test moved here later that saves
 // or sets what the root method reads must give this host the root's logic for it.
 
+// ScheduleConclusionRelay is the root's guided tier with assistant.schedule_conclusion_relay stored on when a test turns
+// it on, else unset.
+func (h *hostL4) ScheduleConclusionRelay(context.Context) (string, *bool) {
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	if !h.f.conclusionRelay {
+		return "", nil
+	}
+	return "", new(true)
+}
+
+// ConversationLink is the root's openLink: the hub here has no web address, so there is none.
+func (h *hostL4) ConversationLink(context.Context, string, string) (string, string) { return "", "" }
+
+// KeepNoticeLater is the root's keepNoticeLater: the notice is kept for conversation to, which never refuses here.
+func (h *hostL4) KeepNoticeLater(to, src, title, text string) (int, bool) {
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	h.f.kept = append(h.f.kept, keptL4{to: to, src: src, title: title, text: text})
+	return len(h.f.kept), true
+}
+
 // ExitRedact is the root's exitRedact (the exit policy of the conversation's track); no track is set.
 func (h *hostL4) ExitRedact(context.Context, string, string, string) bool { return false }
 
@@ -276,12 +305,9 @@ func (h *hostL4) CrossSpaceDenied(context.Context, string, string) bool { return
 // to-do of the task's conversation); none is set.
 func (h *hostL4) ScheduleFailureTarget(context.Context, Task) (string, bool) { return "", false }
 
-// RunHold is the root's runHold (relay_drain.go): a run waits only while the owner was present in its conversation,
-// and OwnersPresent here says nobody is, so nothing is held.
-func (h *hostL4) RunHold(map[string]time.Time, Task, time.Time, time.Time) time.Duration { return 0 }
+func (h *hostL4) OwnerHold(time.Time) func(Task, time.Time) time.Duration { return noOwnerHold }
 
-// OwnersPresent is the root's ownersPresent (the relay's owners); the relay is empty.
-func (h *hostL4) OwnersPresent(time.Time) map[string]time.Time { return map[string]time.Time{} }
+func noOwnerHold(Task, time.Time) time.Duration { return 0 }
 
 // TransientTriageOn is the root's transientTriageOn (the triage switches); none is saved, so its default.
 func (h *hostL4) TransientTriageOn(context.Context) bool { return true }

@@ -886,14 +886,14 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     const checkQuota = onCheckQuota && p.engine === "agy";
     if (!loading && !refresh && !checkQuota) return null;
     return (
-      <div className="flex items-center justify-end px-2">
+      <div className="flex items-center justify-end gap-1 px-2">
         {loading && (
           <div role="status" className="mr-auto flex items-center gap-2 px-1 py-2 text-label text-ink-3">
             <Spinner size={12} />
             {t("ui-modelpanel.loading")}
           </div>
         )}
-        {checkQuota && <QuotaRecheckButton onCheck={() => onCheckQuota!(p.id)} />}
+        {checkQuota && <QuotaRecheckButton key={`${machineId}\n${p.id}`} onCheck={() => onCheckQuota!(p.id)} />}
         {refresh && (
           <Button
             tone="quiet"

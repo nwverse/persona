@@ -80,8 +80,10 @@ func TestModelProfileSwitchRollbackPreservesSecretsAndNewConversationProfile(t *
 	// Repeating the same switch must preserve the rollback, cached context and preferences.
 	before, puts := profileStoreSnapshot(st.memStore)
 	cached := &prompts.Snapshot{Now: time.Now(), Zone: "UTC"}
-	s.live.snap, s.live.at, s.prefs.at = cached, time.Now(), time.Now()
-	cacheAt, prefsAt := s.live.at, s.prefs.at
+	s.live.snap, s.live.at = cached, time.Now()
+	profile, _, _ := s.prefs.profile.Snapshot()
+	cacheAt, prefsAt := s.live.at, time.Now()
+	s.prefs.profile.Replace(profile, prefsAt)
 	f.mu.Lock()
 	calls := len(f.calls)
 	f.mu.Unlock()
@@ -89,7 +91,7 @@ func TestModelProfileSwitchRollbackPreservesSecretsAndNewConversationProfile(t *
 		t.Fatalf("repeat switch: %+v %v", sw, err)
 	}
 	requireProfileStoreUnchanged(t, st.memStore, before, puts)
-	if s.live.snap != cached || s.live.at != cacheAt || s.prefs.at != prefsAt || f.eventTypes() != "model_profile" {
+	if _, at, _ := s.prefs.profile.Snapshot(); s.live.snap != cached || s.live.at != cacheAt || at != prefsAt || f.eventTypes() != "model_profile" {
 		t.Fatal("no-op switch invalidated caches or broadcast an event")
 	}
 	f.mu.Lock()
@@ -149,32 +151,28 @@ func TestModelProfileSwitchRollbackPreservesSecretsAndNewConversationProfile(t *
 	}
 }
 
-// profileFailureStore fails one read or the entire atomic batch, without bypassing memStore's atomic behavior.
-type profileFailureStore struct {
-	*memStore
+// profileFailures fail one read or the entire atomic batch of their store, without bypassing memStore's atomic behavior.
+type profileFailures struct {
 	readKey    string
 	writeError error
 	readError  error
 	batches    int
 }
 
-func (st *profileFailureStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == st.readKey {
-		return false, st.readError
-	}
-	return st.memStore.Setting(ctx, key, out)
+func (st *profileFailures) store(m *memStore) *memOver {
+	return &memOver{memStore: m, setting: func(ctx context.Context, key string, out any) (bool, error) {
+		if key == st.readKey {
+			return false, st.readError
+		}
+		return m.Setting(ctx, key, out)
+	}, putSettings: func(ctx context.Context, values map[string]any) error {
+		st.batches++
+		if st.writeError != nil {
+			return st.writeError
+		}
+		return m.PutSettings(ctx, values)
+	}}
 }
-
-func (st *profileFailureStore) PutSettings(ctx context.Context, values map[string]any) error {
-	st.batches++
-	if st.writeError != nil {
-		return st.writeError
-	}
-	return st.memStore.PutSettings(ctx, values)
-}
-
-// Embedding only Store deliberately hides PutSettings, like a store without transaction support.
-type nonAtomicProfileStore struct{ Store }
 
 func TestModelProfilesFailuresAreAtomicAndPropagated(t *testing.T) {
 	ctx := context.Background()
@@ -203,15 +201,17 @@ func TestModelProfilesFailuresAreAtomicAndPropagated(t *testing.T) {
 					t.Fatal(err)
 				}
 				failed := errors.New("test database failure")
-				failing := &profileFailureStore{memStore: st.memStore, readError: failed}
+				faults := &profileFailures{readError: failed}
+				failing := faults.store(st.memStore)
 				s.setStore(func() Store { return failing })
 				switch failure {
 				case "write":
-					failing.writeError = failed
+					faults.writeError = failed
 				case "non-atomic":
-					s.setStore(func() Store { return nonAtomicProfileStore{Store: failing} })
+					// Only Store's methods: no PutSettings, like a store without transaction support.
+					s.setStore(func() Store { return &storeOver{Store: failing} })
 				default:
-					failing.readKey = failure
+					faults.readKey = failure
 				}
 				before, puts := profileStoreSnapshot(st.memStore)
 				cached := &prompts.Snapshot{Now: time.Now(), Zone: "UTC"}
@@ -268,7 +268,8 @@ func TestModelProfileMissingLauncherRejectedBeforeTransaction(t *testing.T) {
 					Profile: "before", Purposes: purposes, Launchers: launchers}}); err != nil {
 					t.Fatal(err)
 				}
-				fs := &profileFailureStore{memStore: st.memStore}
+				faults := &profileFailures{}
+				fs := faults.store(st.memStore)
 				s.setStore(func() Store { return fs })
 				before, puts := profileStoreSnapshot(st.memStore)
 				var err error
@@ -277,8 +278,8 @@ func TestModelProfileMissingLauncherRejectedBeforeTransaction(t *testing.T) {
 				} else {
 					_, err = s.models().ApplyModelProfile(ctx, "selected", models.ProfileActor{})
 				}
-				if err == nil || fs.batches != 0 {
-					t.Fatalf("missing launcher was not rejected before writing: %v, batches %d", err, fs.batches)
+				if err == nil || faults.batches != 0 {
+					t.Fatalf("missing launcher was not rejected before writing: %v, batches %d", err, faults.batches)
 				}
 				requireProfileStoreUnchanged(t, st.memStore, before, puts)
 				if f.eventTypes() != "" {
@@ -394,14 +395,16 @@ func TestModelProfileRollbackNoOpPreservesPreviousAndCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 	cached := &prompts.Snapshot{Now: time.Now(), Zone: "UTC"}
-	s.live.snap, s.live.at, s.prefs.at = cached, time.Now(), time.Now()
-	cacheAt, prefsAt := s.live.at, s.prefs.at
+	s.live.snap, s.live.at = cached, time.Now()
+	profile, _, _ := s.prefs.profile.Snapshot()
+	cacheAt, prefsAt := s.live.at, time.Now()
+	s.prefs.profile.Replace(profile, prefsAt)
 	before, puts := profileStoreSnapshot(st.memStore)
 	if sw, err := s.models().RollbackModelProfile(ctx, models.ProfileActor{}); err != nil || len(sw.Changed) != 0 {
 		t.Fatalf("no-op rollback: %+v %v", sw, err)
 	}
 	requireProfileStoreUnchanged(t, st.memStore, before, puts)
-	if s.live.snap != cached || s.live.at != cacheAt || s.prefs.at != prefsAt || f.eventTypes() != "" || len(f.managed) != 0 {
+	if _, at, _ := s.prefs.profile.Snapshot(); s.live.snap != cached || s.live.at != cacheAt || at != prefsAt || f.eventTypes() != "" || len(f.managed) != 0 {
 		t.Fatal("no-op rollback invalidated caches or pushed an event")
 	}
 }

@@ -174,7 +174,8 @@
   "err_run_no_machine": "这个供应商要在主对话的电脑上运行，但还没设置：在 设置 › 助手 里选一台",
   "err_run_offline": "{name} 不在线。这项用途要在它上面运行 {launcher}：让它上线，或在 设置 › 模型配置 换一个供应商",
   "err_run_logged_out": "{launcher} 在 {name} 上没有登录：到那台电脑上登录，或在 设置 › 模型配置 换一个供应商",
-  "err_run_timeout": "{name} 上的 {launcher} 没有及时回答",
+  "err_run_timeout": "{name} 上的 {launcher} 未及时响应，暂时无法使用",
+  "err_run_unavailable": "这台电脑上的 {launcher} 暂时无法使用，请稍后重试",
   "err_run_quota": "{name} 上的 {launcher} 额度用完了：等额度重置后再试，或在 设置 › 模型配置 换一个供应商",
   "err_run_quota_reason": "{name} 上的 {launcher} 额度用完了（{reason}）：等额度重置后再试，或在 设置 › 模型配置 换一个供应商",
   "err_candidates_extension_only": "只有扩展的用途才有候选模型",
@@ -220,6 +221,7 @@
   "err_switch_all_provider": "这个模型来源在当前 Manager 上不可用。",
   "switch_skip_already_matches": "已经在用这个模型。",
   "switch_skip_incompatible": "不能在这个模型来源上运行。",
+  "switch_skip_not_selected": "未选择此预设。",
   "switch_skip_read_only": "这项设置不能在这里修改。",
   "switch_skip_triage_in_use": "筛选消息的插件需要当前的筛选模型。",
   "switch_skip_launcher_required": "需要 Agent 启动器，不能用直连 API。",
@@ -230,5 +232,11 @@
   "switch_skip_inheritor": "已跳过，以免跟随这个默认设置的「{use}」无法运行。",
   "err_direction_pin_lead": "只有方向主管对话可以固定模型。",
   "err_direction_pin_provider": "请选择这台服务器认识的 Agent 启动器，以及它能运行的模型和思考档位。",
-  "switch_skip_pinned_direction": "这位方向主管固定了自己的模型。"
+  "switch_skip_pinned_direction": "这位方向主管固定了自己的模型。",
+  "switch_skip_pinned_conversation": "这个对话固定了自己的模型。",
+  "err_switch_all_balanced_count": "平衡使用模式需要选择 2 到 3 个模型来源。",
+  "err_switch_all_balanced_duplicate": "平衡使用模式里的模型来源不能重复。",
+  "err_switch_all_balanced_launchers": "平衡使用模式至少需要 2 个 Agent 启动器或托管来源。",
+  "switch_balanced_profile_name": "平衡使用",
+  "switch_balanced_profile_desc": "由「切换全部模型」自动创建，按剩余额度在所选来源间均衡分流。"
 }

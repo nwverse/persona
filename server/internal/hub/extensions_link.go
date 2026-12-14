@@ -655,7 +655,8 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	}
 	keep := r.Method == http.MethodGet && slices.Contains(extwire.KeptRoutes, r.URL.Path)
 	platform := relayedUIPlatform(r)
-	key := keptAnswerKey(r, id, platform)
+	caps := extwire.ParseUICapabilities(r.Header.Values(extwire.HeaderUICapabilities))
+	key := keptAnswerKey(r, id, platform, caps)
 	conn := h.busConnOf(id)
 	if conn == nil && (id != assistantwire.AssistantID || !h.awaitManagerFor(r.Context(), id, linkManagerWait)) {
 		if keep && h.writeKept(w, key) {
@@ -683,6 +684,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	}
 	set(extwire.HeaderHub, h.hubID())
 	set(extwire.HeaderUIPlatform, platform)
+	set(extwire.HeaderUICapabilities, string(caps))
 	set(extwire.HeaderWebBundleOwnerProof, webBundleOwnerProofOf(r.Context()))
 	if rc := requestClientOf(r.Context()); rc.Platform != "" {
 		v := rc.Platform
@@ -817,13 +819,16 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	}
 }
 
-func keptAnswerKey(r *http.Request, manager, platform string) string {
+func keptAnswerKey(r *http.Request, manager, platform string, caps extwire.UICapabilities) string {
 	key := r.URL.Path + "?" + r.URL.RawQuery
 	if manager != assistantwire.AssistantID {
 		key = manager + " " + key
 	}
 	if platform != "" {
 		key = platform + " " + key
+	}
+	if caps != "" {
+		key = string(caps) + "\x00" + key
 	}
 	return key
 }
@@ -1026,6 +1031,7 @@ func (h *Hub) authorizeExtension(ctx context.Context, tok string, r *http.Reques
 			Manager: id, extHash: query.Hash, extAt: asked}
 		if a.OK {
 			p.extAuthConn, p.extOwner = c, a.Owner
+			p.notifyInstallation = a.NotifyInstallation
 		}
 		return p, true, a.OK, a.Scope, true
 	}
@@ -1086,6 +1092,7 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 		Extension     string                    `json:"extension"`
 		Request       json.RawMessage           `json:"request"`
 		Hash          string                    `json:"hash"`
+		Level         string                    `json:"level"`
 	}
 	if len(p.Params) > 0 {
 		if err := json.Unmarshal(p.Params, &a); err != nil {
@@ -1102,8 +1109,14 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 				return nil, true, err
 			}
 		}
-		// the manager's extension's: not to the devices that turned that manager's pushes off
-		h.push.sendFrom(from, func(l i18n.Lang) map[string]any { return localizedPayload(a.Payloads, l) }, managerCollapseID(from, a.CollapseID), nil, quietNone, nil)
+		// the manager's extension's: not to the devices that turned that manager's pushes off. Graded P1 unless the manager
+		// says P0 or P2 (an extension that stopped and waits for the owner, extmgr extensionPaused).
+		level := assistantwire.LevelP1
+		if a.Level == assistantwire.LevelP0 || a.Level == assistantwire.LevelP2 {
+			level = a.Level
+		}
+		h.push.sendFromPolicy(from, pushPolicy{kind: kindAlert, level: level, manager: from},
+			func(l i18n.Lang) map[string]any { return localizedPayload(a.Payloads, l) }, managerCollapseID(from, a.CollapseID), nil, quietNone, nil, nil)
 		out = map[string]any{}
 	case extwire.HubPushBackground:
 		if err := h.pushPayloadAllowed(from, a.Payload); err != nil {

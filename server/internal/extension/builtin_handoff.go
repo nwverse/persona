@@ -22,7 +22,7 @@ func (r *Registry) CanHandoffBuiltin(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := r.extensions[id]
-	return r.handoffs[id] && p != nil && p.Record.Source == SourceBuiltin && r.keptOff[id] == nil
+	return r.handoffs[id] && p != nil && !p.bootstrapFailed && p.Record.Source == SourceBuiltin && r.keptOff[id] == nil
 }
 
 func builtinOrigin(id string) string { return "builtin:" + id }
@@ -35,6 +35,13 @@ func (row Record) VerifiedBuiltinPredecessor() bool {
 		row.MarketKey != "" && (row.MarketKey == Official.SigningKey || slices.Contains(Official.PreviousSigningKeys, row.MarketKey))
 }
 
+// Only the installed program can serve a fresh alias. An attached process
+// cannot prove that it is the binary from the signed package.
+func (row Record) freshPackage() bool {
+	return row.Source == SourceInstalled && !row.BuiltinPredecessor && row.Remote == nil &&
+		row.ID == row.StorageKey() && !row.InstalledAt.IsZero()
+}
+
 // Check the private verification result at commit too. A raw package cannot
 // target a stateful installation by borrowing its public ID or catalog URL.
 func (r *Registry) checkHandoffPreview(old *Extension, pv *Preview, requested string) error {
@@ -43,7 +50,7 @@ func (r *Registry) checkHandoffPreview(old *Extension, pv *Preview, requested st
 		return ErrIdentity
 	}
 	if pv.builtinHandoff {
-		if old.Record.Source != SourceBuiltin || !r.handoffs[old.Record.ID] || r.keptOff[old.Record.ID] != nil {
+		if old.Record.Source != SourceBuiltin || old.bootstrapFailed || !r.handoffs[old.Record.ID] || r.keptOff[old.Record.ID] != nil {
 			return ErrIdentity
 		}
 		if requested == "" || requested != pv.Digest {
@@ -91,16 +98,21 @@ func (r *Registry) guardHandoff(ctx context.Context, old *Extension, row *Record
 	return nil
 }
 
+// Keep the identity error contract for older callers while explaining why
+// a recorded handoff has no rollback target on this build.
+var ErrNoBuiltinRollback = messageOfKind(ErrIdentity, "extension-identity.no_builtin_rollback")
+
 // rollbackBuiltin restores the compiled code, schema, default grants and
 // translations. It writes the current owner settings into the same slot without
 // deleting the sealed credentials, installation storage or files.
 func (r *Registry) rollbackBuiltin(ctx context.Context, old *Extension, actor string, unlock func()) (*Extension, error) {
 	id := old.Record.ID
-	r.mu.Lock()
-	back := snapshotExtension(r.yielded[id])
-	r.mu.Unlock()
-	if back == nil || !old.Record.VerifiedBuiltinPredecessor() {
+	if !old.Record.VerifiedBuiltinPredecessor() {
 		return nil, ErrIdentity
+	}
+	back := r.yieldedSnapshot(id)
+	if back == nil {
+		return nil, ErrNoBuiltinRollback
 	}
 	if old.Record.Enabled {
 		if err := r.canEnable(ctx, back.Record, back.Full); err != nil {

@@ -288,19 +288,6 @@ func (h *noIOHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	return h.Hub.DeviceCall(ctx, p)
 }
 
-type noIOStore struct {
-	Store
-	calls atomic.Int64
-}
-
-func (st *noIOStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	st.calls.Add(1)
-	if st.Store == nil {
-		return false, nil
-	}
-	return st.Store.Setting(ctx, key, out)
-}
-
 func TestResolveInteractionSessionTitleNilHubAndZeroIOHotPath(t *testing.T) {
 	// Zero-value Service (s.hub == nil) must never panic in withTask or resolveInteractionSessionTitle.
 	bare := withKnowledge(&Service{})
@@ -315,19 +302,23 @@ func TestResolveInteractionSessionTitleNilHubAndZeroIOHotPath(t *testing.T) {
 	// withTask hot path must perform zero DB reads and zero hub RPCs while still resolving cached titles.
 	// Using a quiet Service with nil embedded Hub/Store ensures ANY accidental I/O fails immediately.
 	hubSpy := &noIOHub{}
-	storeSpy := &noIOStore{}
+	var storeReads atomic.Int64
+	storeSpy := &storeOver{setting: func(context.Context, string, any) (bool, error) {
+		storeReads.Add(1)
+		return false, nil
+	}}
 	devs := newFleetDevs()
 	devs.add("mac", "Mac")
 	devs.setSessions("mac", []proto.Session{{MachineID: "mac", SessionID: "dir-1", Cwd: "/home/u/.persona/assistant", Title: "Raw", Assistant: true}})
 	hot := withKnowledge(&Service{hub: hubSpy, devs: devs})
 	var fn func() Store = func() Store { return storeSpy }
 	hot.storeFn.Store(&fn)
-	hot.prefs.cached = new(storedSettings{}.With(Settings{
+	hot.prefs.profile.Replace(new(storedSettings{}.With(Settings{
 		MachineID:     "mac",
 		Main:          "main-chat",
 		MainMachineID: "mac",
 		Leaders:       []string{"dir-1", "leader-no-rec", "main-chat"},
-	}))
+	})), time.Time{})
 	hot.titles.loaded = true
 	hot.titles.m = map[string]*convTitle{
 		"dir-1": {Title: "Stored conv title", MachineID: "mac"},
@@ -349,8 +340,8 @@ func TestResolveInteractionSessionTitleNilHubAndZeroIOHotPath(t *testing.T) {
 	if hubSpy.calls.Load() != 0 {
 		t.Fatalf("withTask performed %d hub RPC calls, want 0", hubSpy.calls.Load())
 	}
-	if storeSpy.calls.Load() != 0 {
-		t.Fatalf("withTask performed %d store reads, want 0", storeSpy.calls.Load())
+	if storeReads.Load() != 0 {
+		t.Fatalf("withTask performed %d store reads, want 0", storeReads.Load())
 	}
 
 	// Unloaded cachedAgentDirs must fail closed for non-assistant sessions without calling HiddenAgentDirs (zero DB).
@@ -369,7 +360,7 @@ func TestResolveInteractionSessionTitleNilHubAndZeroIOHotPath(t *testing.T) {
 
 	// When settings cache is absent (hasCfg == false) and raw node row has Assistant == false but matches m.isAssistant,
 	// mainChecked must remain false so main chat's raw first message is never leaked.
-	hot.prefs.cached = nil
+	hot.prefs.profile.Replace(nil, time.Time{})
 	hot.agentDirs = nil
 	if gotRawMain := hot.withTask(proto.Interaction{ID: "ix_raw_main", MachineID: "mac", SessionID: "raw-main", Cwd: "/home/u/.persona/assistant", SessionTitle: "Persona", Kind: proto.IxPermission, ToolName: "Bash"}); gotRawMain.SessionTitle != "Persona" {
 		t.Fatalf("withTask leaked raw assistant session title with nil cached settings: %q", gotRawMain.SessionTitle)

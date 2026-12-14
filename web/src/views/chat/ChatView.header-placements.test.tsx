@@ -97,7 +97,7 @@ vi.mock("../../lib/ui-placements-client", async (original) => ({
 const { ChatView, Header } = await import("./ChatView");
 const { chooseManager } = await import("../../lib/manager-choice");
 const { applyCompleteSessions, reset, upsertSession } = await import("../../lib/store");
-const { closePanel, getPanel } = await import("../../lib/panel");
+const { closePanel, getPanel, openPanel } = await import("../../lib/panel");
 const { clearSidebarLocate, getPendingSidebarLocate } = await import("../../lib/sidebar-api");
 const { initI18n, t } = await import("../../i18n");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -267,6 +267,36 @@ afterEach(() => {
 });
 
 describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)", () => {
+  it("copies the bound AGY conversation from the header menu", async () => {
+    const uuid = "aaaaaaaa-0000-4000-8000-000000000001";
+    const writeText = vi.fn();
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const session = { ...agentSession, agent: "agy", session_id: "agy-w6g-p6", pane_id: "w6g:p6", aliases: [`agy-${uuid}`] };
+    applyCompleteSessions([session], [], { features: [AGENT_ARCHIVES_FEATURE] });
+    act(() => root.render(<ChatView mid="mac" sid={session.session_id} inPage />));
+    await flush();
+    await openMoreMenu();
+    allMenuLabels(true);
+    const copy = menuRows().find((row) => row.textContent?.includes(t("chat-chatview.copy_session_id")));
+    await act(async () => copy!.click());
+    expect(writeText).toHaveBeenCalledWith(uuid);
+  });
+
+  it("uses the existing overview button to return from a subagent opened from a card", async () => {
+    applyCompleteSessions([agentSession], []);
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+    act(() => openPanel({ kind: "subagent", mid: "mac", sid: "s1@child", from: "card" }));
+    const buttons = host.querySelectorAll<HTMLButtonElement>("[data-session-overview-trigger]");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].classList.contains("bg-hover")).toBe(true);
+    expect(buttons[0].getAttribute("aria-pressed")).toBe("false");
+    act(() => buttons[0].click());
+    await flush();
+    expect(getPanel()).toBeNull();
+    expect(buttons[0].getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("preserves exact online defaults on old Hub (no placements) and pre-Phase-3 frozen baseline", async () => {
     applyCompleteSessions([agentSession], [], { features: [AGENT_ARCHIVES_FEATURE, ASSISTANT_ASIDE_FEATURE] });
 
@@ -279,7 +309,8 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(toolbarButtonByLabel(t("chat-chatview.session_overview"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("chat-chatview.files"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("sidepanel.conversation_tasks"))).toBeTruthy();
-    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeTruthy();
+    // Share defaults to More even without Hub placements — never a standalone top-bar button (#30772).
+    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeUndefined();
 
     await openMoreMenu();
     const oldHubLabels = allMenuLabels(true);
@@ -288,6 +319,22 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(oldHubLabels).toContain(t("chat-chatview.rename"));
     expect(oldHubLabels).toContain(t("chat-chatview.export"));
     expect(oldHubLabels).toContain(t("agentmenus.archive"));
+
+    // Clicking Share… inside ⋯ opens SharingDialog for the Agent session.
+    const fetched: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof globalThis.fetch>(async (url) => {
+        fetched.push(String(url));
+        return new Response(JSON.stringify({ shares: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    const shareRow = menuRows().find((r) => r.textContent?.includes(t("chat-chatview.share")));
+    expect(shareRow).toBeTruthy();
+    act(() => shareRow!.click());
+    await vi.waitFor(() => {
+      expect(fetched.some((u) => u.includes("/api/v1/agent-shares?machine=mac&session_id=s1"))).toBe(true);
+    });
 
     // Close menu and remount with frozen pre-Phase-3 baseline (only tasks in layout.baseline).
     act(() => root.unmount());
@@ -311,12 +358,14 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await flush();
 
-    // Adopted tasks honors its override (hidden), while the 11 unadopted entries keep exact online defaults.
+    // Adopted tasks honors its override (hidden), while the 11 unadopted entries keep defaults (Share in More).
     expect(toolbarButtonByLabel(t("sidepanel.conversation_tasks"))).toBeUndefined();
     expect(toolbarButtonByLabel(t("chat-chatview.locate_in_sidebar"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("chat-chatview.session_overview"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("chat-chatview.files"))).toBeTruthy();
-    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeTruthy();
+    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeUndefined();
+    await openMoreMenu();
+    expect(allMenuLabels(true)).toContain(t("chat-chatview.share"));
   });
 
   it("projects all 12 entries on desktop with limit enforcement, custom order, pin, overflow, and hide", async () => {

@@ -54,6 +54,7 @@ import { formatNumber, t } from "../../../i18n";
 import { snapshotRevision } from "../../../lib/text-digest";
 import { findMarkdownRange, revealMarkdownRange } from "./markdown-anchor";
 import { keepSource, keepSpot, keptSource, keptSpot, type Spot } from "../../../lib/panel-memory";
+import { takeVideoPlayback, usePanel } from "../../../lib/panel";
 import { lazyOverlay } from "../../LazyOverlay";
 import { defaultReviewTitle } from "../../../sharing/review-assets";
 import { matchReviewSnapshotForFile, useReviewSnapshots } from "../../../sharing/review-unread";
@@ -615,7 +616,7 @@ export function FileView({
   } else if (kind === "image" && !(typeof f.text === "string" && mode === "source")) {
     body = <ImageView file={f} src={inlineSrc(mid, f, cwd)} fallback={/^image\/hei[cf]/.test(f.mime ?? "") || /\.(heic|heif)$/i.test(f.name) ? fileThumbURL(mid, f.path, cwd, 1024) : undefined} />;
   } else if (kind === "video" || kind === "audio") {
-    body = <MediaView mid={mid} cwd={cwd} file={f} kind={kind} />;
+    body = <MediaView mid={mid} cwd={cwd} requestedPath={path} file={f} kind={kind} />;
   } else if (kind === "pdf") {
     body = <PdfView file={f} src={f.stream ? inlineSrc(mid, f, cwd) : ""} />;
   } else if (kind === "html" && mode === "rendered" && !(doc.next > 0 && !wantAll)) {
@@ -962,7 +963,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
 
   return (
     <>
-      <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-line px-3 py-1 text-[11.5px] text-ink-3">
+      <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-line px-3 py-1 text-submeta text-ink-3">
         <span className="whitespace-nowrap tabular-nums">{t("session-files-fileview.lines", { count: lines.length, n: formatNumber(lines.length) })}</span>
         <span>·</span>
         <span className="whitespace-nowrap">{bytes(file.size)}</span>
@@ -999,7 +1000,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
       ) : (
         <div
           ref={scroller}
-          className="min-h-0 flex-1 overflow-auto bg-inset font-mono text-[12px]"
+          className="min-h-0 flex-1 overflow-auto bg-inset font-mono text-label"
           style={{ lineHeight: `${LH}px` }}
           data-testid="file-code"
           data-wrap={wrapped ? "true" : undefined}
@@ -1092,7 +1093,7 @@ function MoreButton({ doc, file }: { doc: FileDoc; file: FileContent }) {
       <Button icon="arrowDown" onClick={() => void doc.more()} busy={doc.loadingMore}>
         {t("session-files-fileview.load_more")}
       </Button>
-      <span className="text-[11.5px] whitespace-nowrap text-ink-3">
+      <span className="text-submeta whitespace-nowrap text-ink-3">
         {t("session-files-fileview.read_progress", { read: bytes(doc.next), size: bytes(file.size) })}
       </span>
     </div>
@@ -1256,7 +1257,7 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment, jump, keep }: {
                 <Button icon="arrowDown" onClick={() => void doc.more()} busy={doc.loadingMore}>
                   {t("session-files-fileview.load_more")}
                 </Button>
-                <span className="text-[11.5px] whitespace-nowrap text-ink-3">
+                <span className="text-submeta whitespace-nowrap text-ink-3">
                   {t("session-files-fileview.read_progress", { read: bytes(doc.next), size: bytes(file.size) })}
                 </span>
               </div>
@@ -1292,7 +1293,7 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
   const scale = dims ? Math.max(1, Math.min(8, Math.floor(160 / Math.max(dims[0], dims[1])))) : 1;
   return (
     <>
-      <div className="flex min-h-8 shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-[11.5px] whitespace-nowrap text-ink-3 tabular-nums">
+      <div className="flex min-h-8 shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-submeta whitespace-nowrap text-ink-3 tabular-nums">
         {dims && (
           <>
             <span>
@@ -1351,18 +1352,26 @@ export function viewerImage(file: FileContent, src: string, fallback: boolean): 
 }
 
 /** A video or an audio file, playing from file/download by Range (or the old base64 when it is all there). */
-function MediaView({ mid, cwd, file, kind }: { mid: string; cwd?: string; file: FileContent; kind: "video" | "audio" }) {
+function MediaView({ mid, cwd, requestedPath, file, kind }: { mid: string; cwd?: string; requestedPath: string; file: FileContent; kind: "video" | "audio" }) {
+  const panel = usePanel();
+  const playLinkedVideo = useCallback((video: HTMLVideoElement | null) => {
+    // The panel keeps the clicked path, while file.path can have the node's home directory expanded.
+    if (video && takeVideoPlayback(panel, mid, requestedPath)) {
+      // A browser may refuse audible playback. Leave the native controls available.
+      void video.play().catch(() => {});
+    }
+  }, [panel, mid, requestedPath]);
   if (!file.stream && file.truncated)
     return <Empty icon="info" title={t("session-files-fileview.hub_too_old_media")} detail={t("session-files-fileview.hub_too_old_media_detail", { size: bytes(file.size) })} />;
   return (
     <>
-      <div className="flex min-h-8 shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-[11.5px] whitespace-nowrap text-ink-3 tabular-nums">
+      <div className="flex min-h-8 shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-submeta whitespace-nowrap text-ink-3 tabular-nums">
         <span>{bytes(file.size)}</span>
         <span>·</span>
         <span>{file.mime}</span>
       </div>
       <div className={cx("flex min-h-0 flex-1 items-center justify-center overflow-auto p-6", kind === "video" ? "selection-inverted bg-black/90" : "bg-inset")}>
-        {kind === "video" ? <MediaPlayer mid={mid} path={file.path} cwd={cwd} kind="video" className="max-h-full max-w-full" /> : (
+        {kind === "video" ? <MediaPlayer mid={mid} path={file.path} cwd={cwd} kind="video" videoRef={playLinkedVideo} className="max-h-full max-w-full" /> : (
           <div className="flex w-full max-w-[560px] flex-col items-center gap-4 rounded-[16px] bg-surface p-6 shadow-hairline">
             <span className="flex size-16 items-center justify-center rounded-full bg-accent-tint text-accent-ink">
               <Icon name="play" size={26} />
@@ -1407,14 +1416,14 @@ function FolderList({ file, onOpen }: { file: FileContent; onOpen: (p: string) =
             key={e}
             type="button"
             onClick={() => onOpen(joinPath(file.path, n))}
-            className="flex h-10 w-full items-center gap-3 px-4 text-left text-[13px] text-ink transition-colors hover:bg-hover"
+            className="flex h-10 w-full items-center gap-3 px-4 text-left text-meta text-ink transition-colors hover:bg-hover"
           >
             <FileGlyph name={n} dir={dir} />
             <span className="min-w-0 flex-1 truncate">{n}</span>
           </button>
         );
       })}
-      {entries.length >= 500 && <p className="px-4 py-2 text-[11.5px] text-ink-3">{t("session-files-fileview.folder_truncated")}</p>}
+      {entries.length >= 500 && <p className="px-4 py-2 text-submeta text-ink-3">{t("session-files-fileview.folder_truncated")}</p>}
     </div>
   );
 }
