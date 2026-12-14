@@ -113,7 +113,7 @@ func (s *Service) toolAgentsSwitch(ctx context.Context, machine, self string, ar
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "agents_switch", "", summary, args); err != nil {
 		return "", err
 	} else if !ok {
-		return outboundNotDone(outcome, "The user declined on the phone: no agent was moved and nothing was sent.",
+		return s.switchNotDone(outcome, "The user declined on the phone: no agent was moved and nothing was sent.",
 			"no agent was moved and nothing was sent"), nil
 	}
 	sem := make(chan struct{}, switchParallel)
@@ -169,7 +169,7 @@ func (s *Service) switchItems(ctx context.Context, a agentsSwitchArgs, t switchT
 			// The filter takes the running Claude Code agents in terminals; the rest is not what "all of them" means.
 			// A stopped one only when Persona started it: its record says how it resumes.
 			if c.Assistant || c.SourceKind != "" || c.Archived || (c.Agent != "" && c.Agent != "claude") ||
-				switchStopped(c) && !c.StartedByPersona {
+				s.switchNothingRuns(c) && !c.StartedByPersona {
 				continue
 			}
 			own := cmp.Or(c.Launcher, "claude")
@@ -193,7 +193,7 @@ func (s *Service) switchPlan(ctx context.Context, m Device, c proto.Session, t s
 	if s.switchAwaitsOwner(c) {
 		return refuse(fmt.Errorf("has an unresolved approval or question: resolve it directly with the owner first; switching never grants or dismisses approvals"))
 	}
-	stopped := switchStopped(c)
+	stopped := s.switchNothingRuns(c)
 	if stopped && !c.Assistant && c.SourceKind == "" && (c.Agent == "" || c.Agent == "claude") {
 		if cmp.Or(c.Launcher, "claude") == t.Launcher {
 			return refuse(fmt.Errorf("resumes on %s already", t.Launcher))
@@ -204,7 +204,7 @@ func (s *Service) switchPlan(ctx context.Context, m Device, c proto.Session, t s
 		it.plan = switchOnResume
 		return it
 	}
-	if err := switchUnsupported(c, t.Launcher); errors.Is(err, errOnLauncherAlready) {
+	if err := s.switchUnsupported(c, t.Launcher); errors.Is(err, errOnLauncherAlready) {
 		return refuse(fmt.Errorf("runs on %s already", t.Launcher))
 	} else if err != nil {
 		return refuse(err)
@@ -222,11 +222,6 @@ func (s *Service) switchPlan(ctx context.Context, m Device, c proto.Session, t s
 		it.plan = switchDone
 	}
 	return it
-}
-
-// switchStopped: nothing runs agent c now (it stopped, or its terminal went).
-func switchStopped(c proto.Session) bool {
-	return stoppedAgent(c) || c.Status == proto.StatusOffline || c.Status == proto.StatusInterrupted
 }
 
 // limitStopped: c's last turn ended on a subscription's usage limit and nothing runs it now.
@@ -287,8 +282,8 @@ func (s *Service) switchNowOrQueue(ctx context.Context, it *switchItem, t switch
 	var source *proto.MessageSource
 	if it.plan == switchContinued {
 		text = prompts.RenderAgentLimitContinue(answerLanguage(s.hello(ctx).Locale))
-		source = autoContinueSource()
-		if _, theirs, err := s.supervisedElsewhere(ctx, self, it.m, it.c); err == nil && theirs {
+		source = s.switchAutoContinue()
+		if theirs, err := s.switchSupervisedElsewhere(ctx, self, it.m, it.c); err == nil && theirs {
 			text = prompts.RenderSideConversation(text)
 		}
 	}
@@ -502,7 +497,7 @@ func (s *Service) runSwitchQueue(ctx context.Context, machine string) {
 		switch {
 		case now.Sub(w.At) > switchQueueMaxAge:
 			drop = "queued over a day ago"
-		case !ok || switchStopped(c) && !c.StartedByPersona:
+		case !ok || s.switchNothingRuns(c) && !c.StartedByPersona:
 			drop = "it stopped or is gone"
 		case cmp.Or(c.Launcher, "claude") == w.Launcher && !c.OffLauncher: // off it: the switch back (#11792)
 			drop = "it runs there already"
@@ -510,7 +505,7 @@ func (s *Service) runSwitchQueue(ctx context.Context, machine string) {
 			drop = "it moved to another launcher meanwhile"
 		case s.switchAwaitsOwner(c):
 			drop = "has an unresolved approval or question"
-		case switchStopped(c): // stopped meanwhile: its Resume is pointed there instead
+		case s.switchNothingRuns(c): // stopped meanwhile: its Resume is pointed there instead
 		case !onLimit && switchWaits(c):
 			continue
 		}
@@ -562,12 +557,12 @@ func (s *Service) runQueuedSwitch(ctx context.Context, w queuedSwitch, c proto.S
 	text := ""
 	var source *proto.MessageSource
 	var err error
-	if switchStopped(c) {
+	if s.switchNothingRuns(c) {
 		err = s.retargetStopped(ctx, m, c, t)
 	} else {
 		if s.stoppedOnLimit(c) {
 			text = prompts.RenderAgentLimitContinue(answerLanguage(s.hello(ctx).Locale))
-			source = autoContinueSource()
+			source = s.switchAutoContinue()
 		}
 		err = s.moveAgent(ctx, m, c, t, text, source)
 	}

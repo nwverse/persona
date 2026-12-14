@@ -55,7 +55,7 @@ func (s *Service) toolAgentSwitch(ctx context.Context, machine, self string, arg
 	if s.switchAwaitsOwner(c) {
 		return "", fmt.Errorf("%s has an unresolved approval or question waiting for the owner: resolve it directly first; switching never grants or dismisses approvals. Nothing was done", label)
 	}
-	if err := switchUnsupported(c, t.Launcher); err != nil {
+	if err := s.switchUnsupported(c, t.Launcher); err != nil {
 		if errors.Is(err, errOnLauncherAlready) {
 			return "", fmt.Errorf("%s runs on launcher %s already: to go on, use agent_send. Nothing was done", label, t.Launcher)
 		}
@@ -70,9 +70,9 @@ func (s *Service) toolAgentSwitch(ctx context.Context, machine, self string, arg
 				"goes on without it). Nothing was done", label)
 		}
 		text = prompts.RenderAgentLimitContinue(answerLanguage(s.hello(ctx).Locale)) // what the manager sends it once the limit resets (agents_work_tick.go)
-		source = autoContinueSource()
+		source = s.switchAutoContinue()
 	}
-	if exitText(text) {
+	if s.switchExitText(text) {
 		return "", errors.New("text cannot be /exit or /quit: the agent is moved to go on working. Nothing was done")
 	}
 	if err := s.switchReachable(ctx, am, t.Launcher, nodeproto.LauncherSwitchNow); err != nil {
@@ -81,11 +81,11 @@ func (s *Service) toolAgentSwitch(ctx context.Context, machine, self string, arg
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "agent_switch", strings.TrimSpace(a.Text), label+" · "+am.Name+" → "+t.Launcher+"\n\n"+text, args); err != nil {
 		return "", err
 	} else if !ok {
-		return outboundNotDone(outcome, "The user declined on the phone: the agent was not moved and nothing was sent.",
+		return s.switchNotDone(outcome, "The user declined on the phone: the agent was not moved and nothing was sent.",
 			"the agent was not moved and nothing was sent"), nil
 	}
 	// Read after the phone, as agent_send: a task another conversation supervises gets the words as a side conversation.
-	if _, theirs, err := s.supervisedElsewhere(ctx, self, am, c); err != nil {
+	if theirs, err := s.switchSupervisedElsewhere(ctx, self, am, c); err != nil {
 		return "", err
 	} else if theirs {
 		text = prompts.RenderSideConversation(text)
@@ -109,7 +109,7 @@ var errOnLauncherAlready = errors.New("on that launcher already")
 
 // switchUnsupported says why agent c cannot be moved to launcher at all, nil when it can: only a Claude Code agent in
 // a terminal that is running moves (the node checks the rest).
-func switchUnsupported(c proto.Session, launcher string) error {
+func (s *Service) switchUnsupported(c proto.Session, launcher string) error {
 	label := agentLabel(c)
 	switch {
 	case c.Assistant:
@@ -118,7 +118,7 @@ func switchUnsupported(c proto.Session, launcher string) error {
 		return fmt.Errorf("%s runs in %s, which keeps its own launcher: only a Claude Code agent in a terminal moves", label, c.SourceKind)
 	case c.Agent != "" && c.Agent != "claude":
 		return fmt.Errorf("%s runs %s: only a Claude Code agent moves to another launcher", label, c.Agent)
-	case stoppedAgent(c) || c.Status == proto.StatusOffline:
+	case s.switchStoppedAgent(c) || c.Status == proto.StatusOffline:
 		return fmt.Errorf("%s has stopped, so it was not moved. agents_switch can make its next resume (the user's Resume, or "+
 			"agent_send with resume) come up on the launcher, or start a new agent with agent_start in its directory on that launcher", label)
 	case cmp.Or(c.Launcher, "claude") == launcher && !c.OffLauncher: // off it, its own launcher is a switch back (#11792)
@@ -130,15 +130,15 @@ func switchUnsupported(c proto.Session, launcher string) error {
 // switchReachable says why agents on am cannot be moved to launcher now, nil when they can: this manager connects the
 // computer, its node can (capability), and the launcher is in the computer's scope.
 func (s *Service) switchReachable(ctx context.Context, am Device, launcher, capability string) error {
-	nodes, _ := s.physicalDevices().(nodeAnnouncer)
-	if s.devs == nil || nodes == nil || !s.devs.Has(am.ID) {
+	connected, announced := s.switchNodeReady(am.ID, capability)
+	if !connected {
 		return fmt.Errorf("%s is not connected by this manager: it cannot move agents there", am.Name)
 	}
-	if !nodes.NodeAnnounced(am.ID, capability) {
+	if !announced {
 		return fmt.Errorf("%s cannot move an agent to another launcher now: its node is offline or older than this. "+
 			"Update it; meanwhile the user can switch it from the agent's chat on the web", am.Name)
 	}
-	return s.models().LauncherScopeErr(ctx, am.ID, launcher) // a provider out of this computer's scope
+	return s.switchLauncherScopeErr(ctx, am.ID, launcher) // a provider out of this computer's scope
 }
 
 // moveAgent switches agent c on am to t now: the pick (session.modes with the launcher and from), then text with
@@ -165,7 +165,7 @@ func (s *Service) moveAgent(ctx context.Context, am Device, c proto.Session, t s
 	if text == "" {
 		err = s.call(wctx, am.ID, DeviceSessionSwitch, map[string]any{"session_id": c.SessionID}, nil)
 	} else {
-		params := sendParams(c.SessionID, text, false)
+		params := s.switchSendParams(c.SessionID, text, false)
 		params["apply_switch"], params["switch_now"] = true, true
 		if source != nil {
 			params["message_source"] = source
