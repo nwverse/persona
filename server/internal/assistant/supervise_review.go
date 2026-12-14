@@ -609,7 +609,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		(s.investigationDecisionPiece(ctx, self, t, decision.Reason) ||
 			decision.Headline != "" && decision.Headline != decision.Reason && s.investigationDecisionPiece(ctx, self, t, decision.Headline))
 	ledger := t.Supervision != nil || isMain && verdict == reviewAccepted || a.UserCheck || decisionPiece || ownerDelivery != nil
-	if err := deferredScopeLedgerError(ledger, a.DeferredScope); err != nil {
+	if err := reworkescalation.DeferredScopeLedgerError(ledger, a.DeferredScope); err != nil {
 		return "", err
 	}
 	if t.Supervision == nil && (verdict == reviewRework || verdict == reviewNeedsUser && !decisionPiece || parkRequested) {
@@ -1484,13 +1484,6 @@ func withdrawNeedsUserError(t Todo, self string, isMain bool) error {
 	// not the user's and the work is done.
 	if t.DoneAt != nil || t.Supervision.state(t) != reviewNeedsUser && t.Supervision.Waits == nil {
 		return fmt.Errorf("task %s does not wait for the user (needs_user): nothing to withdraw; review it as usual", t.ID)
-	}
-	return nil
-}
-
-func deferredScopeLedgerError(ledger bool, deferredScope string) error {
-	if !ledger && deferredScope != "" {
-		return errors.New("accepted: deferred scope requires a review ledger. Ask the main conversation to review it or use accepted with user_check: true. Nothing was written.")
 	}
 	return nil
 }

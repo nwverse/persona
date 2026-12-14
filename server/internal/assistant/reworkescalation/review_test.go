@@ -7,6 +7,19 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
+func TestDeferredScopeLedgerError(t *testing.T) {
+	const scope = "Decide whether to repair existing affected work."
+	if err := DeferredScopeLedgerError(false, scope); err == nil || !strings.Contains(err.Error(), "review ledger") {
+		t.Fatalf("deferred scope without a ledger must be refused: %v", err)
+	}
+	if err := DeferredScopeLedgerError(true, scope); err != nil {
+		t.Fatalf("recordable deferred scope was refused: %v", err)
+	}
+	if err := DeferredScopeLedgerError(false, ""); err != nil {
+		t.Fatalf("ordinary legacy acceptance was refused: %v", err)
+	}
+}
+
 func TestToPromptsMapsChecks(t *testing.T) {
 	got := ToPrompts([]assistantwire.ReviewCheck{{Criterion: "c", Met: true, Evidence: "e"}})
 	if len(got) != 1 || got[0].Criterion != "c" || !got[0].Met || got[0].Evidence != "e" {

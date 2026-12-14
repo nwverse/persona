@@ -162,9 +162,10 @@ func TestTaskReviewExternalInputAndSubstantiveNewReset(t *testing.T) {
 		t.Fatalf("expected stalled refusal at stalled=2, got %v", err)
 	}
 
-	// But external_input is STILL allowed even when stalled==2 (keeps stalled at 2).
+	// But external_input is STILL allowed even when stalled==2 (keeps stalled at 2). The exact reply wording is
+	// pinned by reworkescalation/reply_test.go; here the ledger effect is what matters.
 	res = reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkExternalInput, "note": "upstream merge conflict"})
-	if !strings.Contains(res, "Rework round 6 of 10 (external_input; stalled/low-ROI 2 of 2)") {
+	if !strings.Contains(res, reworkExternalInput) {
 		t.Fatalf("external_input at stalled=2 reply: %q", res)
 	}
 	if v := todoNow(s, todo.ID).Supervision; v.Round != 6 || v.stalledReworkRounds() != 2 {
@@ -174,7 +175,7 @@ func TestTaskReviewExternalInputAndSubstantiveNewReset(t *testing.T) {
 	// substantive_new resets consecutive stalled_rework_rounds back to 0!
 	waitsForReview(t, s, f, todo.ID, "rebased cleanly")
 	res = reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkSubstantiveNew, "note": "prior fix landed; new auth bypass found"})
-	if !strings.Contains(res, "Rework round 7 of 10 (substantive_new; stalled/low-ROI 0 of 2)") {
+	if !strings.Contains(res, reworkSubstantiveNew) {
 		t.Fatalf("substantive_new reply: %q", res)
 	}
 	if v := todoNow(s, todo.ID).Supervision; v.Round != 7 || v.StalledReworkRounds != 0 || v.stalledReworkRounds() != 0 {
@@ -372,7 +373,7 @@ func TestTaskReviewEscalatesToNextCandidate(t *testing.T) {
 		if i == 1 {
 			b := len(startsOf(f))
 			reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": kind, "note": "y"})
-			waitFor(t, "candidate-2 start", func() bool { return len(startsOf(f)) > b })
+			waitFor(t, "candidate-2", func() bool { return len(startsOf(f)) > b })
 			if got := launchOf(startsOf(f)[b]); got != [3]string{"second", "m2", "low"} {
 				t.Fatalf("start %v", got)
 			}

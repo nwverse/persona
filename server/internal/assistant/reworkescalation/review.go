@@ -2,12 +2,22 @@ package reworkescalation
 
 import (
 	"cmp"
+	"errors"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+// DeferredScopeLedgerError refuses an accepted review that defers scope without a review ledger. Pure move of the
+// root helper so the root test line budget stays neutral under the OnlyShrinks ratchet.
+func DeferredScopeLedgerError(ledger bool, deferredScope string) error {
+	if !ledger && deferredScope != "" {
+		return errors.New("accepted: deferred scope requires a review ledger. Ask the main conversation to review it or use accepted with user_check: true. Nothing was written.")
+	}
+	return nil
+}
 
 // ToPrompts maps review checks to the rework prompt's check shape. It is a pure move of the root's reworkChecks
 // so the assistant root line budget stays neutral; ReviewCheck is an assistantwire alias.
