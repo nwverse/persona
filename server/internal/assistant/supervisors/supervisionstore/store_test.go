@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	a "github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
@@ -115,6 +116,12 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 		})
 		var body struct{ Leaders []map[string]any }
 		check(json.Unmarshal(w.Body.Bytes(), &body))
+		if scope != "" && body.Leaders[0]["scope"] == nil {
+			t.Fatal(w.Body.String())
+		}
+		if scope == "space" && (body.Leaders[0]["name"] != "space-alpha" || body.Leaders[0]["title"] != "space-alpha") {
+			t.Fatal(w.Body.String())
+		}
 		if len(body.Leaders) != want || (scope == "" || scope == "direction") && body.Leaders[0]["id"] != "lead-dir-1" {
 			t.Fatal(w.Body.String())
 		}
@@ -134,6 +141,7 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 		}
 	}
 
+	checkLastGood(t, st)
 	// Direct writes also drive the rollback profile without leaking space assignments.
 	check(st.Transaction(ctx, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE assistant_supervisors SET ended_at=now() WHERE conversation_id='lead-dir-2' AND ended_at IS NULL`)
@@ -166,5 +174,113 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 	}
 	if v, _ := d.SpaceSupervisorOf(ctx, edit.Slug); v.ID != "side-1" {
 		t.Fatal("legacy edit dropped")
+	}
+	checkProjection(t, st, d, rows[0])
+}
+
+func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec := func(q string) error {
+		return st.Transaction(ctx, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, q); return err })
+	}
+	scalar := func(q string) int64 {
+		var n int64
+		check(st.Transaction(ctx, func(tx pgx.Tx) error { return tx.QueryRow(ctx, q).Scan(&n) }))
+		return n
+	}
+	now := time.Now()
+	edit.ArchivedAt = &now
+	check(d.SetSpaceSupervisor(ctx, edit.Slug, "", &edit))
+	if _, ok := d.SpaceSupervisorOf(ctx, edit.Slug); ok {
+		t.Fatal("archived seat")
+	}
+	check(d.SetSpaceSupervisor(ctx, edit.Slug, "", nil))
+	if !errors.Is(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", nil), a.ErrAssignment) {
+		t.Fatal("appointed into archive")
+	}
+	edit.Revision++
+	edit.ArchivedAt = nil
+	check(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", &edit))
+	check(d.EndSupervisor(ctx, "side-1", "test"))
+	if _, ok := d.ActiveSupervisor(ctx, "side-1"); ok {
+		t.Fatal("stale dismissal")
+	}
+	for _, origin := range []string{"meeting", "weekly_review", "channel", "lark_agent", "extension", "aside", "subagent", "task", "spawned", "inbox"} {
+		check(st.PutSetting(ctx, "assistant.origins", map[string]any{"side-1": map[string]string{"origin": origin}}))
+		if !errors.Is(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", nil), a.ErrAssignment) {
+			t.Fatal(origin)
+		}
+	}
+	check(st.PutSetting(ctx, "assistant.origins", map[string]any{}))
+	check(exec(`INSERT INTO todos(id,title) VALUES('task-worker','Work')`))
+	check(exec(`INSERT INTO todo_agents(todo_id,machine_id,session_id) VALUES('task-worker','node-a','side-1')`))
+	if !errors.Is(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", nil), a.ErrAssignment) {
+		t.Fatal("worker")
+	}
+	check(exec(`UPDATE todos SET done_at=now() WHERE id='task-worker'`))
+	for _, key := range []string{"main", "background_supervisor"} {
+		check(st.PutSetting(ctx, "assistant", map[string]any{key: "side-1", "leaders": []string{"side-1", "lead-dir-1"}}))
+		if !errors.Is(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", nil), a.ErrAssignment) {
+			t.Fatal(key)
+		}
+		if scalar(`SELECT count(*) FROM assistant_supervisors WHERE ended_at IS NULL AND conversation_id='side-1'`) != 0 {
+			t.Fatal(key)
+		}
+	}
+	check(st.PutSetting(ctx, "assistant", map[string]any{"leaders": []string{"lead-dir-1"}}))
+	check(st.PutSetting(ctx, "assistant.directions", json.RawMessage(`{"lead-dir-1":{"projects":null,"at":"2024-01-01T00:00:00Z"},"old":{"ended_at":"bad"}}`)))
+	if scalar(`SELECT count(*) FROM assistant_supervisors WHERE (conversation_id='old' AND ended_at IS NOT NULL) OR (conversation_id='lead-dir-1' AND projects_json='[]' AND created_at='2024-01-01T00:00:00Z')`) != 2 {
+		t.Fatal("history")
+	}
+	const revision = `SELECT revision FROM settings WHERE key='assistant'`
+	rev := scalar(revision)
+	const version = `SELECT xmin::text::bigint FROM assistant_supervisors WHERE conversation_id='lead-dir-1' AND ended_at IS NULL`
+	first := scalar(version)
+	check(exec(`UPDATE settings SET value=jsonb_set(value,'{lead-dir-1,told}','true') WHERE key='assistant.directions'`))
+	if first != scalar(version) {
+		t.Fatal("unrelated metadata rewrote a seat")
+	}
+	check(exec(`UPDATE assistant_supervisors SET notes='review' WHERE conversation_id='lead-dir-1'`))
+	if scalar(revision) != rev {
+		t.Fatal("metadata bumped revision")
+	}
+	check(exec(`INSERT INTO assistant_outside_directions(direction_id) VALUES('lead-dir-1')`))
+	check(exec(`UPDATE assistant_outside_directions SET machine_id='node-a',session_id='session-a' WHERE direction_id='lead-dir-1'`))
+	if scalar(`SELECT count(*) FROM assistant_supervisors WHERE outside_json->>'session_id'='session-a'`) != 1 {
+		t.Fatal("binding update")
+	}
+	check(exec(`DELETE FROM assistant_outside_directions WHERE direction_id='lead-dir-1'`))
+	if scalar(`SELECT count(*) FROM assistant_supervisors WHERE outside_json IS NOT NULL AND conversation_id='lead-dir-1'`) != 0 {
+		t.Fatal("binding removal")
+	}
+	start := make(chan struct{})
+	results := make(chan error, 3)
+	for _, q := range []string{
+		`INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('new-a','direction')`,
+		`INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('new-b','direction')`,
+		`UPDATE settings SET value=value||'{"main":"main-1"}' WHERE key='assistant'`,
+	} {
+		go func() { <-start; results <- exec(q) }()
+	}
+	close(start)
+	for range 3 {
+		check(<-results)
+	}
+	if scalar(`SELECT jsonb_array_length(value->'leaders') FROM settings WHERE key='assistant'`) != 3 || scalar(revision) != rev+3 {
+		t.Fatal("lost update or redundant CAS")
+	}
+	check(d.EndSupervisor(ctx, "new-a", "first"))
+	check(exec(`INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('new-a','direction')`))
+	check(d.EndSupervisor(ctx, "new-a", "second"))
+	check(st.PutSetting(ctx, "assistant.directions", json.RawMessage(`{"new-a":{"ended_at":"2020-01-01T00:00:00Z"}}`)))
+	if scalar(`SELECT count(*) FROM assistant_supervisors WHERE conversation_id='new-a' AND ended_at>='2024-01-01'`) != 2 {
+		t.Fatal("stale end")
 	}
 }

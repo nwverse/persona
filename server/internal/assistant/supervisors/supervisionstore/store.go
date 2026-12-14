@@ -3,7 +3,6 @@ package supervisionstore
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -18,12 +17,16 @@ import (
 
 type repository interface {
 	Transaction(context.Context, func(pgx.Tx) error) error
-	ConversationRegistrations(context.Context, string) ([]db.SpaceConversation, error)
+
 	Tracks(context.Context) ([]db.Track, error)
 }
 
 type Directory struct {
 	repo             repository
+	cache            *Cache
+	leaders          []string
+	tracks           func(func(string, string, string))
+	changed          func(context.Context, []string, []string)
 	main, background string
 	restricted       func(context.Context, string) bool
 }
@@ -32,51 +35,7 @@ func Persistent(store any) bool { _, ok := store.(repository); return ok }
 
 func Open(store any, main, background string, restricted func(context.Context, string) bool) Directory {
 	repo, _ := store.(repository)
-	return Directory{repo, main, background, restricted}
-}
-
-func (d Directory) lookup(ctx context.Context, where, arg string) (supervisorsadapt.Record, bool) {
-	var v supervisorsadapt.Record
-	if d.repo == nil || arg == "" {
-		return v, false
-	}
-	err := d.repo.Transaction(ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT conversation_id,scope,space_slug,name,machine_id,outside_json,projects_json,notes,created_at
- FROM assistant_supervisors WHERE ended_at IS NULL AND `+where, arg).Scan(&v.ID, &v.Scope, &v.Space, &v.Name, &v.MachineID, &v.Outside, &v.Projects, &v.Notes, &v.CreatedAt)
-	})
-	return v, err == nil
-}
-
-func (d Directory) ActiveSupervisor(ctx context.Context, id string) (supervisorsadapt.Record, bool) {
-	return d.lookup(ctx, "conversation_id=$1", id)
-}
-
-func (d Directory) SpaceSupervisorOf(ctx context.Context, slug string) (supervisorsadapt.Record, bool) {
-	return d.lookup(ctx, "scope='space' AND space_slug=$1", slug)
-}
-
-func (d Directory) Spaces(ctx context.Context) ([]supervisorsadapt.Record, error) {
-	out := []supervisorsadapt.Record{}
-	if d.repo == nil {
-		return out, nil
-	}
-	err := d.repo.Transaction(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT conversation_id,scope,space_slug,name,created_at FROM assistant_supervisors
- WHERE scope='space' AND ended_at IS NULL ORDER BY space_slug`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var v supervisorsadapt.Record
-			if err := rows.Scan(&v.ID, &v.Scope, &v.Space, &v.Name, &v.CreatedAt); err != nil {
-				return err
-			}
-			out = append(out, v)
-		}
-		return rows.Err()
-	})
-	return out, err
+	return Directory{repo: repo, main: main, background: background, restricted: restricted, cache: new(Cache)}
 }
 
 func conversation(raw string) s.ConversationID {
@@ -107,8 +66,8 @@ func (d Directory) SupervisionRoleOf(ctx context.Context, id string) supervision
 }
 
 func (d Directory) SupervisionChainAbove(ctx context.Context, id, slug string) []string {
-	v, _ := d.ActiveSupervisor(ctx, id)
-	lead, _ := d.SpaceSupervisorOf(ctx, slug)
+	snap, _ := d.read(ctx)
+	v, lead := snap.byID[id], snap.bySpace[slug]
 	var p []string
 	chain := s.EscalationChain(d.role(id, v), conversation(id), conversation(lead.ID), conversation(d.main))
 	for _, hop := range supervisorsadapt.StoreChain(chain) {
@@ -122,8 +81,12 @@ type Target struct {
 	privacyBlocked            bool
 }
 
-func NewTarget(space, origin, supervisor string, privacyBlocked bool) Target {
-	return Target{space, origin, supervisor, privacyBlocked}
+func NewTarget(space, origin, supervisor string) Target {
+	return Target{space: space, origin: origin, supervisor: supervisor}
+}
+func (t Target) WithPrivacyBlocked() Target {
+	t.privacyBlocked = true
+	return t
 }
 
 func (d Directory) CanGovern(ctx context.Context, id string, t Target) bool {
@@ -138,36 +101,85 @@ func (d Directory) CanGovern(ctx context.Context, id string, t Target) bool {
 
 var ErrAssignment = i18n.Err("assistant-supervisors.invalid")
 
-func (d Directory) validate(ctx context.Context, slug, id string) error {
+func lockProjection(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('assistant_supervisors'))`)
+	return err
+}
+
+func (d Directory) validate(ctx context.Context, tx pgx.Tx, slug, id string) error {
 	if id == "" {
 		return nil
-	}
-	if strings.TrimSpace(id) != id || d.restricted == nil || d.restricted(ctx, id) {
-		return ErrAssignment
-	}
-	rows, err := d.repo.ConversationRegistrations(ctx, id)
-	if err != nil {
-		return err
 	}
 	seat, f := outcome.Unpack(supervisorsadapt.Restore(supervisorsadapt.Record{ID: id, Scope: "space", Space: slug}))
 	if f != nil {
 		return ErrAssignment
 	}
-	found := false
-	for _, r := range rows {
-		if r.SessionID != id {
-			continue
-		}
-		home, h := outcome.Unpack(supervisorsadapt.Jurisdiction(r.Space))
-		if r.Deleted || r.Archived || h != nil || !s.ValidateAssign(seat, d.role(id, supervisorsadapt.Record{}), home).IsOk() {
-			return ErrAssignment
-		}
-		found = true
+	var space, origin string
+	var blocked bool
+	err := tx.QueryRow(ctx, `WITH registrations AS MATERIALIZED (
+ SELECT space FROM assistant_conversation_spaces WHERE session_id=$1 FOR SHARE
+ ), profile AS (SELECT value FROM settings WHERE key='assistant')
+ SELECT coalesce((SELECT min(nullif(space,'')) FROM registrations),''),
+ coalesce((SELECT value->($1::text)->>'origin' FROM settings WHERE key='assistant.origins'),''),
+ EXISTS(SELECT FROM profile WHERE value->>'main'=$1 OR value->>'background_supervisor'=$1)
+ OR EXISTS(SELECT FROM settings WHERE key='assistant.archived' AND nullif(value->($1::text),'null'::jsonb) IS NOT NULL)
+ OR EXISTS(SELECT FROM todo_agents a JOIN todos t ON t.id=a.todo_id WHERE a.session_id=$1 AND a.released_at IS NULL AND t.done_at IS NULL)
+ OR EXISTS(SELECT FROM settings CROSS JOIN LATERAL jsonb_each(settings.value) e WHERE settings.key=$2 AND e.value->>'session_id'=$1)`, id, db.ConversationDeletionsKey).Scan(&space, &origin, &blocked)
+	if err != nil {
+		return err
 	}
-	if !found {
+	home, h := outcome.Unpack(supervisorsadapt.Jurisdiction(space))
+	if blocked || RestrictedOrigin(origin) || h != nil || !s.ValidateAssign(seat, d.role(id, supervisorsadapt.Record{}), home).IsOk() {
 		return ErrAssignment
 	}
 	return nil
+}
+
+func RestrictedOrigin(origin string) bool {
+	switch origin {
+	case "inbox", "meeting", "weekly_review", "channel", "lark_agent", "extension", "aside", "subagent", "task", "spawned":
+		return true
+	}
+	return false
+}
+
+func EndSpaceSupervisorTx(ctx context.Context, tx pgx.Tx, slug string) error {
+	_, err := tx.Exec(ctx, `UPDATE assistant_supervisors SET ended_at=now(),updated_at=now(),end_reason='space change'
+ WHERE scope='space' AND space_slug=$1 AND ended_at IS NULL`, slug)
+	return err
+}
+
+func (d Directory) committed(ctx context.Context, old, next string) {
+	d.cache.Invalidate()
+	if d.changed != nil && old != next {
+		var before, after []string
+		if old != "" {
+			before = []string{old}
+		}
+		if next != "" {
+			after = []string{next}
+		}
+		d.changed(context.WithoutCancel(ctx), before, after)
+	}
+}
+
+func (d Directory) EndSupervisor(ctx context.Context, id, reason string) error {
+	if d.repo == nil {
+		return i18n.Err("http-status.unavailable")
+	}
+	var ended bool
+	err := d.repo.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := lockProjection(ctx, tx); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE assistant_supervisors SET ended_at=now(),updated_at=now(),end_reason=$2 WHERE conversation_id=$1 AND ended_at IS NULL`, id, reason)
+		ended = tag.RowsAffected() > 0
+		return err
+	})
+	if err == nil && ended {
+		d.committed(ctx, id, "")
+	}
+	return err
 }
 
 // SetSpaceSupervisor applies an optional legacy track edit in the same transaction.
@@ -180,15 +192,18 @@ func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, 
 	if d.repo == nil {
 		return i18n.Err("http-status.unavailable")
 	}
-	if invalid == nil {
-		invalid = d.validate(ctx, slug, id)
+	if invalid == nil && id != "" && (d.restricted == nil || d.restricted(ctx, id)) {
+		invalid = ErrAssignment
 	}
 	if invalid != nil && (!migrate || !errors.Is(invalid, ErrAssignment)) {
 		return invalid
 	}
+	var current string
 	err := d.repo.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := lockProjection(ctx, tx); err != nil {
+			return err
+		}
 		var archived bool
-		var current string
 		var rev int64
 		err := tx.QueryRow(ctx, `SELECT archived_at IS NOT NULL,revision FROM assistant_tracks WHERE slug=$1 FOR UPDATE`, slug).Scan(&archived, &rev)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -203,7 +218,16 @@ func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, 
 		if edit != nil && rev != edit.Revision {
 			return db.ErrTrackRevision
 		}
-		if archived || (edit != nil && edit.ArchivedAt != nil) {
+		if edit != nil {
+			archived = edit.ArchivedAt != nil
+		}
+		if invalid == nil {
+			invalid = d.validate(ctx, tx, slug, id)
+			if invalid != nil && !errors.Is(invalid, ErrAssignment) {
+				return invalid
+			}
+		}
+		if archived && id != "" {
 			invalid = ErrAssignment
 		}
 		if !migrate && invalid != nil {
@@ -225,14 +249,14 @@ func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, 
 			return nil
 		}
 		if current != "" {
-			if _, err = tx.Exec(ctx, `UPDATE assistant_supervisors SET ended_at=now(),updated_at=now() WHERE space_slug=$1 AND ended_at IS NULL`, slug); err != nil {
+			if err = EndSpaceSupervisorTx(ctx, tx, slug); err != nil {
 				return err
 			}
 		}
 		if id == "" {
 			return nil
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO assistant_supervisors(conversation_id,scope,space_slug) VALUES($1,'space',$2) ON CONFLICT DO NOTHING`, id, slug)
+		tag, err := tx.Exec(ctx, `INSERT INTO assistant_supervisors(conversation_id,scope,space_slug,name) SELECT $1,'space',slug,coalesce(nullif(title,''),slug) FROM assistant_tracks WHERE slug=$2 ON CONFLICT DO NOTHING`, id, slug)
 		if err != nil {
 			return err
 		}
@@ -251,6 +275,9 @@ func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, 
 	}
 	if err != nil {
 		return err
+	}
+	if invalid == nil {
+		d.committed(ctx, current, id)
 	}
 	return invalid
 }

@@ -1,0 +1,120 @@
+-- A row trigger alone is too late: the executor already owns the row.
+-- Both generations of manager must acquire this lock before either row.
+CREATE OR REPLACE FUNCTION assistant_lock_projection() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisors'));
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS assistant_lock_projection ON settings;
+CREATE TRIGGER assistant_lock_projection BEFORE INSERT OR UPDATE OR DELETE ON settings
+    FOR EACH STATEMENT EXECUTE FUNCTION assistant_lock_projection();
+DROP TRIGGER IF EXISTS assistant_lock_projection ON assistant_supervisors;
+CREATE TRIGGER assistant_lock_projection BEFORE INSERT OR UPDATE OR DELETE ON assistant_supervisors
+    FOR EACH STATEMENT EXECUTE FUNCTION assistant_lock_projection();
+DROP TRIGGER IF EXISTS assistant_lock_projection ON assistant_outside_directions;
+CREATE TRIGGER assistant_lock_projection BEFORE INSERT OR UPDATE OR DELETE ON assistant_outside_directions
+    FOR EACH STATEMENT EXECUTE FUNCTION assistant_lock_projection();
+
+ALTER TABLE assistant_supervisors ADD COLUMN IF NOT EXISTS end_reason text NOT NULL DEFAULT '';
+
+CREATE OR REPLACE FUNCTION assistant_sync_directions(profile jsonb, book jsonb)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    leaders jsonb := CASE WHEN jsonb_typeof(profile->'leaders')='array' THEN profile->'leaders' ELSE '[]' END;
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisors'));
+    IF jsonb_typeof(book) IS DISTINCT FROM 'object' THEN book := '{}'; END IF;
+    leaders := leaders - coalesce(profile->>'main','') - coalesce(profile->>'background_supervisor','');
+    UPDATE assistant_supervisors SET ended_at=clock_timestamp(),updated_at=now()
+    WHERE scope='direction' AND ended_at IS NULL AND NOT (leaders ? conversation_id);
+
+    INSERT INTO assistant_supervisors(conversation_id,scope,sort_order)
+    SELECT id,'direction',min(pos)-1 FROM jsonb_array_elements_text(leaders) WITH ORDINALITY AS a(id,pos)
+    WHERE id !~ '[[:space:]]' AND id<>'' GROUP BY id
+    ON CONFLICT (conversation_id) WHERE ended_at IS NULL DO UPDATE
+        SET sort_order=excluded.sort_order,updated_at=now()
+        WHERE assistant_supervisors.scope='direction' AND assistant_supervisors.sort_order<>excluded.sort_order;
+    IF EXISTS (SELECT FROM assistant_supervisors WHERE scope='space' AND ended_at IS NULL AND leaders ? conversation_id) THEN
+        RAISE EXCEPTION 'Conversation already supervises a space' USING ERRCODE='23505';
+    END IF;
+
+    -- A legacy book can retain an inactive entry with no usable end date.
+    INSERT INTO assistant_supervisors(conversation_id,scope,ended_at)
+    SELECT key,'direction',CASE WHEN pg_input_is_valid(value->>'ended_at','timestamptz')
+        THEN (value->>'ended_at')::timestamptz ELSE now() END FROM jsonb_each(book)
+    WHERE btrim(key)<>'' AND key IS DISTINCT FROM profile->>'main'
+      AND key IS DISTINCT FROM profile->>'background_supervisor'
+      AND NOT EXISTS (SELECT FROM assistant_supervisors WHERE scope='direction' AND conversation_id=key);
+
+    WITH details AS (
+        SELECT key AS id, coalesce(value->>'name','') AS label,coalesce(value->>'name_by','') AS author,
+            coalesce(nullif(value->'projects','null'::jsonb),
+              CASE WHEN NOT (value ? 'projects') AND value->>'project'<>'' THEN jsonb_build_array(value->>'project') ELSE '[]'::jsonb END) AS projects,
+            coalesce(value->>'notes','') AS notes, coalesce(value->>'notes_in_effect','') AS effective,
+            coalesce(value->>'role_in_effect','') AS role_word,coalesce(value->>'machine_id','') AS machine,
+            CASE WHEN pg_input_is_valid(value->>'at','timestamptz') THEN (value->>'at')::timestamptz END AS started,
+            CASE WHEN o.direction_id IS NULL THEN nullif(value->'outside','null'::jsonb)
+                 ELSE jsonb_build_object('machine_id',o.machine_id,'session_id',o.session_id) END AS binding
+        FROM jsonb_each(book) LEFT JOIN assistant_outside_directions o ON o.direction_id=key
+    ), desired AS (
+        SELECT d.*, live.seat_id,CASE WHEN live.seat_id=first_id THEN coalesce(d.started,live.created_at)
+            ELSE live.created_at END AS created
+        FROM details d JOIN LATERAL (
+            SELECT seat_id,created_at,min(seat_id) OVER () first_id FROM assistant_supervisors
+            WHERE scope='direction' AND conversation_id=d.id ORDER BY seat_id DESC LIMIT 1
+        ) live ON true
+    )
+    UPDATE assistant_supervisors s SET name=d.label,name_by=d.author,projects_json=d.projects,
+        notes=d.notes,notes_in_effect=d.effective,role_in_effect=d.role_word,machine_id=d.machine,
+        outside_json=d.binding,created_at=d.created,updated_at=now()
+    FROM desired d WHERE s.seat_id=d.seat_id AND
+        (s.name,s.name_by,s.projects_json,s.notes,s.notes_in_effect,s.role_in_effect,s.machine_id,s.outside_json,s.created_at)
+        IS DISTINCT FROM (d.label,d.author,d.projects,d.notes,d.effective,d.role_word,d.machine,d.binding,d.created);
+
+    UPDATE assistant_supervisors s SET outside_json=jsonb_build_object('machine_id',o.machine_id,'session_id',o.session_id),updated_at=now()
+    FROM assistant_outside_directions o WHERE s.scope='direction' AND s.conversation_id=o.direction_id
+      AND NOT (book ? o.direction_id) AND s.ended_at IS NULL
+      AND s.outside_json IS DISTINCT FROM jsonb_build_object('machine_id',o.machine_id,'session_id',o.session_id);
+END $$;
+
+CREATE OR REPLACE FUNCTION assistant_direction_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF pg_trigger_depth()>1 THEN RETURN NULL; END IF;
+    IF TG_TABLE_NAME='settings' THEN
+        IF TG_OP='UPDATE' AND NEW.key='assistant' AND NEW.value->'leaders' IS NOT DISTINCT FROM OLD.value->'leaders'
+            AND NEW.value->'main' IS NOT DISTINCT FROM OLD.value->'main'
+            AND NEW.value->'background_supervisor' IS NOT DISTINCT FROM OLD.value->'background_supervisor' THEN RETURN NULL; END IF;
+    ELSIF TG_OP='DELETE' OR (TG_OP='UPDATE' AND OLD.direction_id<>NEW.direction_id) THEN
+        UPDATE assistant_supervisors SET outside_json=NULL,updated_at=now()
+          WHERE scope='direction' AND conversation_id=OLD.direction_id AND ended_at IS NULL AND outside_json IS NOT NULL;
+    END IF;
+    PERFORM assistant_sync_directions((SELECT value FROM settings WHERE key='assistant'),
+                                     (SELECT value FROM settings WHERE key='assistant.directions'));
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS assistant_binding_change ON assistant_outside_directions;
+CREATE TRIGGER assistant_binding_change AFTER INSERT OR UPDATE OR DELETE ON assistant_outside_directions
+    FOR EACH ROW EXECUTE FUNCTION assistant_direction_change();
+
+CREATE OR REPLACE FUNCTION assistant_project_leaders() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE ids jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('assistant_supervisors'));
+    IF pg_trigger_depth()>1 OR (TG_OP='INSERT' AND NEW.scope='space') OR
+       (TG_OP='DELETE' AND OLD.scope='space') OR
+       (TG_OP='UPDATE' AND OLD.scope='space' AND NEW.scope='space') THEN RETURN NULL; END IF;
+    SELECT coalesce(jsonb_agg(conversation_id ORDER BY sort_order,seat_id),'[]')
+    INTO ids FROM assistant_supervisors WHERE scope='direction' AND ended_at IS NULL;
+    -- A real membership change must advance CAS exactly once.
+    IF EXISTS (SELECT FROM settings WHERE key='assistant' AND coalesce(nullif(value->'leaders','null'),'[]')=ids)
+       OR (ids='[]' AND NOT EXISTS (SELECT FROM settings WHERE key='assistant')) THEN RETURN NULL; END IF;
+    INSERT INTO settings(key,value) VALUES ('assistant',jsonb_build_object('leaders',ids))
+    ON CONFLICT (key) DO UPDATE SET value=jsonb_set(settings.value,'{leaders}',ids),updated_at=now()
+    WHERE settings.value->'leaders' IS DISTINCT FROM ids;
+    RETURN NULL;
+END $$;
+
+UPDATE assistant_supervisors s SET ended_at=now(),updated_at=now(),end_reason='archived'
+FROM assistant_tracks t WHERE t.slug=s.space_slug AND s.scope='space' AND t.archived_at IS NOT NULL AND s.ended_at IS NULL;
+SELECT assistant_sync_directions((SELECT value FROM settings WHERE key='assistant'),
+                                 (SELECT value FROM settings WHERE key='assistant.directions'));

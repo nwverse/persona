@@ -1304,6 +1304,7 @@ assistant.start_defaults PUT /api/v1/assistant/start-defaults
 -                    PUT /api/v1/assistant/tasks/{id}
 -                    PUT /api/v1/assistant/tool-visibility
 -                    PUT /api/v1/assistant/track-kinds/{slug}
+spaces               PUT /api/v1/assistant/spaces/{slug}/supervisor
 spaces               PUT /api/v1/assistant/tracks/{slug}
 spaces               PUT /api/v1/assistant/tracks/{slug}/space-md
 -                    PUT /api/v1/assistant/urgent-call
