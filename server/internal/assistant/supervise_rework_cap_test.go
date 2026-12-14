@@ -352,9 +352,7 @@ func TestTaskLeaderReworkKindTwoTrackCap(t *testing.T) {
 	}
 }
 
-// TestTaskReviewEscalatesToNextCandidate proves root wiring: two counted reworks start strict candidate 1 (#31963);
-// the ladder decision matrix lives in reworkescalation/scenario_test.go.
-func TestTaskReviewEscalatesToNextCandidate(t *testing.T) {
+func TestTaskReviewEscalatesToNextCandidate(t *testing.T) { // root wiring; matrix in reworkescalation/scenario_test.go
 	st := restartHistoryStore{&profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
 	setCollaborationRoles(t, s, true)
@@ -365,17 +363,13 @@ func TestTaskReviewEscalatesToNextCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.SetModelRoutings([]db.ModelRoutingRow{{TodoID: todo.ID, Active: true, Tier: "deep", Candidate: 0, Of: 2, Launcher: "first", Model: "m1"}})
-	for i, kind := range []string{reworkRepeatedError, reworkLowROIEdge} {
-		waitsForReview(t, s, f, todo.ID, "x")
-		if i == 1 {
-			b := len(startsOf(f))
-			reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": kind, "note": "y"})
-			waitFor(t, "candidate-2", func() bool { return len(startsOf(f)) > b })
-			if got := launchOf(startsOf(f)[b]); got != [3]string{"second", "m2", "low"} {
-				t.Fatalf("start %v", got)
-			}
-			return
-		}
-		reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": kind, "note": "x"})
+	waitsForReview(t, s, f, todo.ID, "1")
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkRepeatedError, "note": "x"})
+	waitsForReview(t, s, f, todo.ID, "2")
+	b := len(startsOf(f))
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkLowROIEdge, "note": "y"})
+	waitFor(t, "candidate-2", func() bool { return len(startsOf(f)) > b })
+	if got := launchOf(startsOf(f)[b]); got != [3]string{"second", "m2", "low"} {
+		t.Fatalf("start %v", got)
 	}
 }
