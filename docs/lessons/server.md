@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## Test what a rollback writer leaves behind (#31852)
+
+A successful reopen misses writes made by the previous release. Exercise its update and delete paths against
+the expanded schema, then query conflicts before reading the edited booking. A foreign key with `ON DELETE SET NULL`
+erases the evidence that an appointment had a reminder. Persist that evidence separately and test that a stale
+occurrence creates neither a call nor a receipt, even when the earlier writer's clock runs behind.
+
 ## A receipt in front of a retry-safe send must not keep what typed nothing (2026-12-14)
 
 The main chat's Agent refused a message before typing it (its sign-in had expired). The node's send log, the hub's
@@ -3553,6 +3560,13 @@ wrapped network errors, which carry addresses, stream query parameters and certi
 An ordinary update can replace a completed cutover's `.prev` files. Archive the predecessor executables and their
 restore targets alongside the database dumps, and verify recovery after a real same-generation update. A Manager
 snapshot also records an absent package selection so recovery clears a selection written by the newer launcher.
+
+## Check the cutover destination after the process handoff (#31759)
+
+An older writer can read a new attempt and silently drop `to_generation` when it acknowledges shutdown. Resolve
+the range from the candidate declaration and live receipts even when the first step alone would land inside the
+write window. Check the intent again under the journal lock after backup. Pin that attempt's recovery directory
+during rotation because a clock correction can put a newly published snapshot outside the three newest names.
 
 ## A new screenshot is not an old resolved exchange (#9124)
 

@@ -11,6 +11,7 @@ import (
 // trackRoutes are the assistant's tracks and track kinds (#13472, docs/assistant/health.md "Tracks and kinds"): only
 // a full-access client (the user in the app) creates or changes either.
 var trackRoutes = []string{
+	"DELETE /api/v1/assistant/spaces/{slug}/supervisor",
 	"PUT /api/v1/assistant/spaces/{slug}/supervisor",
 	"GET /api/v1/assistant/tracks",
 	"POST /api/v1/assistant/tracks",
@@ -29,6 +30,7 @@ const TrackKindSchema = 1
 // TrackKindConfig is what a track of a kind does, each field one of the options the assistant defines (a new option is
 // a code change; a new combination of options is a new kind, config only). Nothing branches on a kind's name.
 type TrackKindConfig struct {
+	SpacePrivacy bool `json:"space_privacy,omitempty"`
 	// Schema is the config's version (TrackKindSchema).
 	Schema int `json:"schema"`
 	// Template is the instructions the track's conversations get: "assistant" (the main chat's), "space" (a short
