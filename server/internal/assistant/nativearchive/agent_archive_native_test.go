@@ -362,9 +362,15 @@ func TestOnceAsksOnlyWhenDue(t *testing.T) {
 			}
 			loaded(c, recs)
 			c.nativeArchiveOnce(t.Context(), key)
-			calls, _, _ := h.got()
-			if asked := len(calls) > 0; asked != tc.asked {
-				t.Fatalf("asked the tool %v, want %v (%+v)", asked, tc.asked, calls)
+			var wantCalls []nodeCall
+			var wantSeen []seenMark
+			if tc.asked {
+				wantCalls = []nodeCall{archiveCall("mac", SessionArchive, "s1")}
+				wantSeen = []seenMark{{"mac", "s1", tc.listed.UpdatedAt}}
+			}
+			calls, logs, seen := h.got()
+			if !reflect.DeepEqual(calls, wantCalls) || len(logs) != 0 || !reflect.DeepEqual(seen, wantSeen) {
+				t.Fatalf("calls %+v, logs %q, read receipts %+v; want calls %+v, read receipts %+v", calls, logs, seen, wantCalls, wantSeen)
 			}
 			if _, ok := h.store.Raw(recordsKey); ok != tc.asked {
 				t.Errorf("records written %v, want %v", ok, tc.asked)
@@ -424,9 +430,13 @@ func TestTheSameWishMadeDuringTheCallIsMadeAgain(t *testing.T) {
 		}
 		c.Wanted(row, true)
 		synctest.Wait()
-		calls, _, _ := h.got()
+		calls, logs, seen := h.got()
 		if want := []nodeCall{archiveCall("mac", SessionArchive, "s1"), archiveCall("mac", SessionArchive, "s1")}; !reflect.DeepEqual(calls, want) {
 			t.Errorf("calls %+v", calls)
+		}
+		// Only the answer that is kept moves the read receipt; the node lists no row of s1, so it moves to no time.
+		if want := []seenMark{{"mac", "s1", time.Time{}}}; len(logs) != 0 || !reflect.DeepEqual(seen, want) {
+			t.Errorf("logs %q, read receipts %+v", logs, seen)
 		}
 		key := archiveread.RuntimeListID("mac", "s1")
 		want := agentNativeArchive{MachineID: "mac", SessionID: "s1", Archived: true, State: Done, Via: "cli", At: time.Now().UTC()}
@@ -485,6 +495,9 @@ func TestWishesBeforeTheReadWinOverIt(t *testing.T) {
 	if got := c.View("mac", "s3"); got != nil {
 		t.Fatalf("view of a session never asked %+v", got)
 	}
+	if calls, logs, seen := h.got(); len(calls) != 0 || len(logs) != 0 || len(seen) != 0 {
+		t.Fatalf("calls %+v, logs %q, read receipts %+v", calls, logs, seen)
+	}
 }
 
 // An archive request waits for the tool's answer at most nativeArchiveAwait, and not at all when nothing is asked.
@@ -520,6 +533,11 @@ func TestAwaitedWaitsALittleForTheTool(t *testing.T) {
 		if got := c.Awaited(t.Context(), "mac", "s1"); !reflect.DeepEqual(got, &proto.NativeArchive{Archived: true, State: Done}) || time.Since(start) != 0 {
 			t.Fatalf("once the tool answered: %+v after %v", got, time.Since(start))
 		}
+		calls, logs, seen := h.got()
+		if !reflect.DeepEqual(calls, []nodeCall{archiveCall("mac", SessionArchive, "s1")}) || len(logs) != 0 ||
+			!reflect.DeepEqual(seen, []seenMark{{"mac", "s1", time.Time{}}}) {
+			t.Fatalf("calls %+v, logs %q, read receipts %+v", calls, logs, seen)
+		}
 	})
 }
 
@@ -544,7 +562,7 @@ func TestListedFollowsPersonasOwnRestore(t *testing.T) {
 		}
 		c.Listed("mac")
 		synctest.Wait()
-		calls, _, _ := h.got()
+		calls, logs, seen := h.got()
 		slices.SortFunc(calls, func(a, b nodeCall) int {
 			return strings.Compare(a.Params["session_id"].(string), b.Params["session_id"].(string))
 		})
@@ -554,6 +572,10 @@ func TestListedFollowsPersonasOwnRestore(t *testing.T) {
 		}
 		if h.personaReads != 1 {
 			t.Fatalf("Persona's records read %d times for one list", h.personaReads)
+		}
+		// The archive of s3 the tool now has moves its read receipt; the restore of s1 moves none.
+		if want := []seenMark{{"mac", "s3", time.Time{}}}; len(logs) != 0 || !reflect.DeepEqual(seen, want) {
+			t.Fatalf("logs %q, read receipts %+v", logs, seen)
 		}
 		if got := c.View("mac", "s1"); !reflect.DeepEqual(got, &proto.NativeArchive{State: Done}) {
 			t.Fatalf("s1 %+v", got)
@@ -565,15 +587,27 @@ func TestListedFollowsPersonasOwnRestore(t *testing.T) {
 func TestListedBeforeTheReadStartsThatMachinesWishes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, h := newTest()
+		k1, k2 := archiveread.RuntimeListID("mac", "s1"), archiveread.RuntimeListID("box", "s2")
 		c.book.intents = map[string]agentNativeArchive{
-			archiveread.RuntimeListID("mac", "s1"): {MachineID: "mac", SessionID: "s1", Archived: true, State: Pending, wish: 1},
-			archiveread.RuntimeListID("box", "s2"): {MachineID: "box", SessionID: "s2", Archived: true, State: Pending, wish: 2},
+			k1: {MachineID: "mac", SessionID: "s1", Archived: true, State: Pending, wish: 1},
+			k2: {MachineID: "box", SessionID: "s2", Archived: true, State: Pending, wish: 2},
 		}
 		c.Listed("mac")
 		synctest.Wait()
-		calls, _, _ := h.got()
+		calls, logs, seen := h.got()
 		if want := []nodeCall{archiveCall("mac", SessionArchive, "s1")}; !reflect.DeepEqual(calls, want) {
 			t.Fatalf("calls %+v", calls)
+		}
+		if want := []seenMark{{"mac", "s1", time.Time{}}}; len(logs) != 0 || !reflect.DeepEqual(seen, want) {
+			t.Fatalf("logs %q, read receipts %+v", logs, seen)
+		}
+		// The read took both wishes in; box's waits for box's list.
+		want := map[string]agentNativeArchive{
+			k1: {MachineID: "mac", SessionID: "s1", Archived: true, State: Done, At: time.Now().UTC()},
+			k2: {MachineID: "box", SessionID: "s2", Archived: true, State: Pending},
+		}
+		if got := stored(t, h); !reflect.DeepEqual(got, want) {
+			t.Fatalf("stored %+v\nwant %+v", got, want)
 		}
 		if h.personaReads != 0 {
 			t.Fatalf("Persona's records read %d times before the native ones", h.personaReads)
@@ -590,18 +624,19 @@ func TestStoreFailuresAreLogged(t *testing.T) {
 	if c.nativeArchiveOnce(t.Context(), key) {
 		t.Fatal("another wish reported")
 	}
-	calls, logs, _ := h.got()
-	if len(calls) != 0 || !reflect.DeepEqual(logs, []string{"native archive: no database"}) {
-		t.Fatalf("without a database: calls %+v, logs %q", calls, logs)
+	calls, logs, seen := h.got()
+	if len(calls) != 0 || len(seen) != 0 || !reflect.DeepEqual(logs, []string{"native archive: no database"}) {
+		t.Fatalf("without a database: calls %+v, logs %q, read receipts %+v", calls, logs, seen)
 	}
 
 	c, h = newTest()
 	h.store.FailPuts(errors.New("disk full"))
 	loaded(c, map[string]agentNativeArchive{key: {MachineID: "mac", SessionID: "s1", Archived: true, State: Pending, wish: 1}})
 	c.nativeArchiveOnce(t.Context(), key)
-	calls, logs, _ = h.got()
-	if len(calls) != 1 || !reflect.DeepEqual(logs, []string{"save native archive: disk full"}) {
-		t.Fatalf("a refused write: calls %+v, logs %q", calls, logs)
+	calls, logs, seen = h.got()
+	if !reflect.DeepEqual(calls, []nodeCall{archiveCall("mac", SessionArchive, "s1")}) ||
+		!reflect.DeepEqual(logs, []string{"save native archive: disk full"}) || !reflect.DeepEqual(seen, []seenMark{{"mac", "s1", time.Time{}}}) {
+		t.Fatalf("a refused write: calls %+v, logs %q, read receipts %+v", calls, logs, seen)
 	}
 	if got, _ := record(c, key); got.State != Done {
 		t.Fatalf("the answer is kept in memory: %+v", got)
