@@ -2,7 +2,6 @@
 // (ModelPill.tsx AssistantModelPill). Opens by launcher in a 3-column layout, with model-first and advanced Engine × Channel views available.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { tRich } from "../../i18n/rich";
 import { agentName, providerAgent, sessionAgent } from "../../lib/agent-kind";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import { queryAGYQuota } from "../../lib/manual-quota";
@@ -1044,6 +1043,12 @@ function AssistantModelPanelView({
 
   const activeQuotaTarget: QuotaTargets = [inspected.display, state.current];
   const switchDisplayName = destination ? switchSummary(destination) : named || switchPick?.launcher || "";
+  // The sentence stays one entry, as i18n/rich keeps it, split around the name here: importing rich would add its chunk
+  // to this panel's preload list on the first screen.
+  const [switchLead, switchTail = ""] = t(crossMachineSwitch ? "chat-modelpanel.switch_computer_explanation" : "chat-modelpanel.switch_next", {
+    name: "\u0000",
+    computer: targetMachineName ?? "",
+  }).split("\u0000");
 
   return ( <>
     {controlledQuotas !== undefined ? (
@@ -1055,13 +1060,8 @@ function AssistantModelPanelView({
       footer={<><Button disabled={switching} onClick={cancelSwitch}>{t(switchUncertain ? "common.close" : "common.cancel")}</Button><Button tone="primary" disabled={switching || !switchAvailable} busy={switching} onClick={() => void confirmSwitch()}>{t("chat-modelpanel.switch_confirm")}</Button></>}>
       <div className="space-y-2 text-meta leading-relaxed text-ink-2">
         {destination && <p>{t("chat-modelpanel.switch_retained", { engine: currentEngine })}</p>}
-        <p className="break-words">
-          {/* the connection it switches to is what this asks about: only its name stands out */}
-          {tRich(crossMachineSwitch ? "chat-modelpanel.switch_computer_explanation" : "chat-modelpanel.switch_next", {
-            name: <span className="font-medium text-ink">{switchDisplayName}</span>,
-            computer: targetMachineName,
-          })}
-        </p>
+        {/* the connection it switches to is what this asks about: only its name stands out */}
+        <p className="break-words">{switchLead}<span className="font-medium text-ink">{switchDisplayName}</span>{switchTail}</p>
         <p>{t("chat-modelpanel.switch_explanation")}</p>
       </div>
       {canChooseMachine && (

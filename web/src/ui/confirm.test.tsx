@@ -38,7 +38,7 @@ describe("askConfirm", () => {
     const message = dialog()!.querySelector("[data-confirm-message]")!;
     expect(message.classList).toContain("text-meta");
     expect(message.classList).not.toContain("text-sm");
-    expect(dialog()!.querySelector("[data-dialog-body]")!.classList).toContain("text-meta");
+    expect(message.closest("[data-dialog-body]")!.classList).toContain("text-meta");
   });
 
   it("answers false for Cancel and for Esc", async () => {
