@@ -98,6 +98,15 @@ func TestSupervisorRoutes(t *testing.T) {
 		}
 	}
 	request("GET", leaders+"?scope=other", "", 400)
+	t.Run("USM10Archive", func(t *testing.T) {
+		request("POST", "/api/v1/assistant/conversations/side-1/archive", "{}", 200)
+		if got := findTrack(t, service, "space-alpha"); got.Supervisor != nil {
+			t.Fatal(got.Supervisor)
+		}
+		request("PUT", path, assign, 409)
+		request("POST", "/api/v1/assistant/conversations/side-1/unarchive", "{}", 200)
+		request("PUT", path, assign, 200)
+	})
 	request("PUT", tracks+"/space-alpha", `{"revision":2,"archived":true}`, 200)
 	if got := findTrack(t, service, "space-alpha"); !got.Archived || got.Supervisor != nil {
 		t.Fatalf("archived track: %+v", got)

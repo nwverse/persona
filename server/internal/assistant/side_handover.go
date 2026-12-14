@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,6 +30,9 @@ func (s *Service) handOverUnreviewed(ctx context.Context, now time.Time) {
 	cfg := s.settings(ctx)
 	if cfg.Main == "" || cfg.MachineID == "" {
 		return
+	}
+	if err := s.supervisors(ctx).ReconcileSpaces(ctx); err != nil {
+		s.logf("reconcile space supervisors: %v", err)
 	}
 	statuses := map[string]string{} // each side conversation's gone/archived status is checked once
 	originKnown := map[string]bool{}
@@ -76,19 +80,26 @@ func (s *Service) handOverArchivedSide(ctx context.Context, id string) {
 	if _, known := s.inboxOrigin(ctx, machine, id); !known {
 		return // retry through the next watch after the origin book recovers
 	}
+	s.handOverOpenWork(ctx, id, cfg.Main, "archived")
+}
+func (s *Service) handOverEndedSeat(ctx context.Context, id string) {
+	if main := s.settings(ctx).Main; main != "" && id != main && !s.supervisionRoleOf(ctx, id).IsLeader() {
+		s.handOverOpenWork(ctx, id, main, "ended")
+	}
+}
+func (s *Service) handOverOpenWork(ctx context.Context, id, main, reason string) {
 	for _, t := range s.todosOf(ctx, "*") {
 		if t.closedForGood() || t.Supervision == nil || t.Supervision.Supervisor != id {
 			continue
 		}
-		s.handOverSideTask(ctx, t, id, cfg.Main, "archived")
+		s.handOverSideTask(ctx, t, id, main, reason)
 	}
 }
 
 // sideSupervisor: supervisor is a side conversation that supervises what it handed out: not the main
 // conversation, a leader conversation, the background supervisor or a task leader's agent.
 func (s *Service) sideSupervisor(ctx context.Context, cfg Settings, supervisor string) bool {
-	return supervisor != "" && supervisor != cfg.Main && !s.isLeader(ctx, supervisor) && !s.isBackground(ctx, supervisor) &&
-		!s.isLeaderRef(supervisor)
+	return supervisor != "" && !s.isLeaderRef(supervisor) && s.supervisionRoleOf(ctx, supervisor) == supervisionrole.RoleSide()
 }
 
 // sideDigestWaits reports that a side conversation must not receive a supervision digest. Inbox handling conversations
@@ -242,6 +253,9 @@ func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason
 		if reason == "archived" {
 			detail = "派出它的对话已归档，转给你跟进验收" // i18n-ignore: the supervision message is the assistant's prompt
 		}
+		if reason == "ended" {
+			detail = i18n.T(s.lang(ctx), "assistant-supervisors.ended", i18n.Args{"title": t.Title})
+		}
 		s.signalHandedOverReview(t.ID, to, reviewKey(&v), detail)
 	}
 }
@@ -253,6 +267,9 @@ func (s *Service) sideHandoverNotice(ctx context.Context, t Todo, side, to, reas
 	l := s.lang(ctx)
 	convName := s.originDisplayName(ctx, cfg, side)
 	key := "assistant-tasks.side_handover_gone"
+	if reason == "ended" {
+		key = "assistant-supervisors.ended"
+	}
 	if reason == "archived" {
 		key = "assistant-tasks.side_handover_archived"
 	}
@@ -315,6 +332,9 @@ func (s *Service) handOverReview(ctx context.Context, t Todo, side, to string, n
 		}
 	}
 	detail := fmt.Sprintf("派出它的对话过了 %d 分钟没验收，转给你验收", int(waited.Minutes())) // i18n-ignore: the supervision message is the assistant's prompt
+	if reason == "ended" {
+		detail = i18n.T(s.lang(ctx), "assistant-supervisors.ended", i18n.Args{"title": t.Title})
+	}
 	s.signalHandedOverReview(t.ID, to, reviewKey(&v), detail)
 }
 

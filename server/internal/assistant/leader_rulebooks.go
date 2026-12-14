@@ -33,7 +33,7 @@ func (s *Service) leaderRulebooksSection(ctx context.Context, machine, session s
 }
 
 func (s *Service) leaderRulebooksSectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
-	if !s.isLeader(ctx, session) {
+	if !s.supervisionRoleOf(ctx, session).IsLeader() {
 		return ""
 	}
 	books := s.LoadRulebooks(ctx)

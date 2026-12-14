@@ -58,16 +58,12 @@ func (c *Catalog) Add(r Record) {
 	if sf != nil || df != nil || rf != nil || slug.IsMain() {
 		return
 	}
-	supOpt, supFail := outcome.Unpack(spaceprofile.ParseSupervisionOption(r.Supervision))
-	if supFail != nil {
-		supOpt = spaceprofile.SupervisionOptionNone()
-	}
 	supID, idFail := outcome.Unpack(spaceprofile.ParseSupervisorID(r.Supervisor))
 	if idFail != nil {
 		supID = spaceprofile.SupervisorIDNone()
 	}
-	sup := spaceprofile.ResolveSupervisor(supOpt, supID)
-	c.profiles = append(c.profiles, spaceprofile.NewProfile(slug, dir, root, sup))
+
+	c.profiles = append(c.profiles, spaceprofile.NewProfile(slug, dir, root, supID))
 }
 
 // JudgeWorkdir judges whether POSIX-normalized cwd may host an agent under the accumulated host layout.
@@ -89,32 +85,6 @@ func (c *Catalog) JudgeWorkdir(cwd string) spaceprofile.WorkdirVerdict {
 func CheckSupervisorJSON(raw string) error {
 	_, err := parseSupervisorJSON(raw)
 	return err
-}
-
-// ReadSupervision resolves the effective supervisor conversation for a space whose kind has supervision option
-// supervision and whose track config_override JSON is overrideJSON. Record.Supervisor is "" when supervision is "none",
-// the override names none, or the override cannot be read.
-func ReadSupervision(supervision, overrideJSON string) Record {
-	supOpt, supFail := outcome.Unpack(spaceprofile.ParseSupervisionOption(supervision))
-	if supFail != nil || supOpt.IsNone() || strings.TrimSpace(overrideJSON) == "" {
-		return Record{Supervision: supervision}
-	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(overrideJSON), &fields) != nil {
-		return Record{Supervision: supervision}
-	}
-	raw, ok := fields[supervisorKey]
-	if !ok {
-		return Record{Supervision: supervision}
-	}
-	id, err := parseSupervisorJSON(string(raw))
-	if err != nil {
-		return Record{Supervision: supervision}
-	}
-	return Record{
-		Supervision: supervision,
-		Supervisor:  spaceprofile.ResolveSupervisor(supOpt, id).Wire(),
-	}
 }
 
 func parseSupervisorJSON(raw string) (spaceprofile.SupervisorID, error) {

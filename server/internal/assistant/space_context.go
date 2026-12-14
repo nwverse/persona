@@ -36,7 +36,7 @@ const spaceLookupTimeout = 2 * time.Second
 // notified list, notified_snapshot.go).
 func (s *Service) contextSpace(ctx context.Context, p ContextParams, background bool) (track string, suppressMain, known bool) {
 	id := p.SessionID
-	if background || (id != "" && (s.isMain(ctx, id) || s.isLeader(ctx, id))) {
+	if sup, _ := s.activeSupervisor(ctx, id); background || s.isMain(ctx, id) || sup.IsDirection() {
 		return "", false, true
 	}
 	if id != "" {

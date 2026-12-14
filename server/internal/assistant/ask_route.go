@@ -31,8 +31,7 @@ import (
 // agent's question, approval, plan or terminal dialog goes to its supervisor: apps show it delegating, nothing rings,
 // and the supervisor answers or denies as the assistant, never as the user. Only owner-only decisions (secrets/forms,
 // sending as the user, spending, irreversible deletion) need ask_escalate, which rings the owner once with the
-// supervisor's reason. Without leaders, the six owner-only classes and plans stay with the user; other agent cards
-// still take the active route (#16291).
+// supervisor's reason.
 //
 // Nothing reaches the user on a timeout. A card moves one rung up each askHoldFor, and a permission/plan moves at once
 // when its rung needs the user. Past its last rung it returns to its task's supervisor parked: reminded each
@@ -471,33 +470,15 @@ func routable(ix proto.Interaction) bool {
 // supervisorConversation identifies supervising sessions. Their ordinary internal
 // cards go to an independent reviewer through handNonOwnerCard, never back to
 // themselves. Owner-only cards retain their explicit owner path.
-func (v Settings) supervisorConversation(session string) bool {
-	return session != "" && (session == v.Main || session == v.BackgroundSupervisor || slices.Contains(v.Leaders, session))
-}
-
-// noLeaderAskRoutable reports whether ix routes through askLadder when assistant.leaders is empty (#16291): parsed
-// terminal dialogs, and an agent's permissions, questions and plans that are not six-class, take the active supervision
-// route (sigAsk + askTick) instead of handNonOwnerCard's passive keepRelayLater queue. Six-class owner cards
-// (secrets/forms, outward writes, userApproval matches, manager/confirm_outbound cards) stay out.
-func (s *Service) noLeaderAskRoutable(ix proto.Interaction) bool {
-	switch ix.Kind {
-	case proto.IxScreen:
-		return true
-	case proto.IxPermission, proto.IxPlan:
-		src := s.inputCardSource(ix, false)
-		return (src == cardAgentPermission || src == cardAgentPlan) && !secretOrForm(ix) && userApproval(ix) == ""
-	case proto.IxQuestion:
-		return s.inputCardSource(ix, false) == cardAgentQuestion && !secretOrForm(ix)
-	default:
-		return false
-	}
+func (s *Service) supervisorConversation(ctx context.Context, session string) bool {
+	role := s.supervisionRoleOf(ctx, session)
+	return session != "" && (role.IsMain() || role.IsLeader() || role.IsBackground())
 }
 
 // askLadder is where a card of machine/sid's goes first: the conversations supervising its task, nearest first, the
 // task, and the machine those conversations are on (the assistant's: its leaders, live side conversations, and its
 // main conversation). None when the agent is no supervised task's, the task already waits for the user, or the agent
-// is a supervising conversation (supervisorConversation). Without configured leaders, parsed terminal dialogs and
-// non-six-class agent permissions, plans and questions still route to the task's supervisor (noLeaderAskRoutable).
+// is a supervising conversation (supervisorConversation).
 //
 // A task no leader or eligible side conversation supervises has one rung: the task's own supervisor (ownSupervisor,
 // supervise_background.go — the main conversation).
@@ -518,7 +499,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 			ok = len(ladder) > 0
 		}
 	}()
-	if cfg.supervisorConversation(sid) {
+	if s.supervisorConversation(ctx, sid) {
 		if !routable(ix) || !s.internalCard(ix) || s.ownerStartedSupervisorPermission(ctx, ix) {
 			return nil, "", "", false
 		}
@@ -531,13 +512,8 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if s.ownerKeepsAgentCard(ctx, ix) {
 		return nil, "", "", false // the owner answers their Agents' cards themselves (ask_owner.go)
 	}
-	if len(cfg.Leaders) == 0 && !s.noLeaderAskRoutable(ix) {
+	if s.ownersOwnCard(ctx, ix) || ix.Kind != proto.IxScreen && userApproval(ix) != "" {
 		return nil, "", "", false
-	}
-	if s.ownersOwnCard(ctx, ix) {
-		if dispatch := s.cardDispatch(ctx, ix); dispatch != "" && dispatch != sid {
-			return nil, "", "", false
-		}
 	}
 	t, found := s.cardTask(ctx, ix)
 	if !found || t.Supervision == nil {
@@ -576,17 +552,11 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		to := s.digestTarget(ctx, cfg, superviseSignal{Todo: t.ID, Kind: sigAsk, To: lead})
 		return []string{to}, t.ID, homeFor(to), to != ""
 	}
-	if lead != cfg.Main && slices.Contains(cfg.Leaders, lead) {
+	if s.supervisionRoleOf(ctx, lead).IsLeader() || s.sideAskSupervisor(ctx, cfg, t, lead) {
 		if t.Supervision.assigned() {
-			return []string{lead}, t.ID, homeFor(lead), true // only owner-decision escalations go to main
+			return []string{lead}, t.ID, homeFor(lead), true
 		}
-		return []string{lead, cfg.Main}, t.ID, homeFor(lead), true
-	}
-	if s.sideAskSupervisor(ctx, cfg, t, lead) {
-		if t.Supervision.assigned() {
-			return []string{lead}, t.ID, homeFor(lead), true // only owner-decision escalations go to main
-		}
-		return []string{lead, s.spaceLeadAbove(ctx, lead), cfg.Main}, t.ID, homeFor(lead), true // a space's own supervisor first
+		return s.supervisionChainAbove(ctx, lead), t.ID, homeFor(lead), true
 	}
 	own := s.ownSupervisor(cfg)
 	return []string{own}, t.ID, homeFor(own), true

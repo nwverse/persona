@@ -166,7 +166,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	}
 	cfg := s.settings(ctx)
 	main := cfg.Main == p.SessionID && cfg.mainRouteMachine() == p.MachineID
-	leader := s.isLeader(ctx, p.SessionID)
+	leader := s.supervisionRoleOf(ctx, p.SessionID).IsLeader()
 	if d := s.directionOf(p.SessionID); leader && (d == nil || cmp.Or(d.MachineID, cfg.MachineID) != p.MachineID || d.EndedAt != nil) {
 		leader = false
 	}
@@ -338,7 +338,7 @@ func (s *Service) compactRecoveryBudget(ctx context.Context, p ContextParams) in
 	if cfg.Main == p.SessionID && cfg.mainRouteMachine() == p.MachineID {
 		return compactRecoveryBytes
 	}
-	if s.isLeader(ctx, p.SessionID) {
+	if s.supervisionRoleOf(ctx, p.SessionID).IsLeader() {
 		if d := s.directionOf(p.SessionID); d != nil && cmp.Or(d.MachineID, cfg.MachineID) == p.MachineID && d.EndedAt == nil {
 			return compactRecoveryBytes
 		}

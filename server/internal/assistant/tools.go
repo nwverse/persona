@@ -395,7 +395,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// its copies alike.
 		space, spaceKnown := s.selfSpace(ctx, self)
 		if !spaceKnown && self != "" {
-			spaceKnown = s.isMain(ctx, self) || s.isLeader(ctx, self) // the assistant's own, even before its machine lists it
+			spaceKnown = s.isMain(ctx, self) || s.supervisionRoleOf(ctx, self).IsLeader() // the assistant's own, even before its machine lists it
 		}
 		if s.exitPolicy(ctx, a.Title+"\n"+a.Body, self, space).Redact {
 			a.Title, a.Body = s.redactedNotice(ctx, s.lang(ctx), space)
@@ -2412,7 +2412,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 		switch {
 		case self == "" || s.isMain(ctx, self):
 			scope = "all"
-		case callerSpace != "" && s.isLeader(ctx, self):
+		case callerSpace != "" && s.supervisionRoleOf(ctx, self).IsLeader():
 			scope = "space"
 		case callerSpace != "":
 			scope = "default_space"
@@ -2492,7 +2492,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	if machine != "" {
 		want, wanted = s.machineByName(ctx, machine)
 	}
-	callerIsLead := self != "" && s.isLeader(ctx, self)
+	callerIsLead := self != "" && s.supervisionRoleOf(ctx, self).IsLeader()
 	for _, m := range s.devices(ctx) {
 		if machine != "" && (!wanted || want.ID != m.ID) {
 			continue
