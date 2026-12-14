@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -41,15 +42,15 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 		logf = func(string, ...any) {}
 	}
 	rep := CopyReport{Rows: map[string]int64{}}
-	fromID, err := from.Identity(ctx)
+	fromID, err := from.target(ctx)
 	if err != nil {
 		return rep, err
 	}
-	toID, err := to.Identity(ctx)
+	toID, err := to.target(ctx)
 	if err != nil {
 		return rep, err
 	}
-	if fromID == toID {
+	if fromID.physical == toID.physical {
 		return rep, ErrSameDatabase
 	}
 	order, err := to.copyOrder(ctx)
@@ -166,7 +167,7 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 				return fmt.Errorf("%s: sequences: %w", t, err)
 			}
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('in', $1)`, fromID)
+		_, err := tx.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('in', $1)`, fromID.identity())
 		return err
 	})
 	return rep, err
@@ -197,14 +198,61 @@ func dumpFormats(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// Identity names d's database for comparing: its server's system identifier and the database's name (no credentials).
+// Identity binds a database to the schema the migration runner will actually use.
+// The public schema keeps the historical system/database spelling in move receipts.
 func (d *DB) Identity(ctx context.Context) (string, error) {
-	var sys int64
-	var name string
-	if err := d.pool.QueryRow(ctx, `SELECT system_identifier, current_database() FROM pg_control_system()`).Scan(&sys, &name); err != nil {
+	target, err := d.target(ctx)
+	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%d/%s", sys, name), nil
+	return target.identity(), nil
+}
+
+type databaseTarget struct {
+	physical, schema string
+}
+
+func (t databaseTarget) identity() string {
+	if t.schema == "public" {
+		return t.physical
+	}
+	return t.physical + "/" + url.PathEscape(t.schema)
+}
+
+func (d *DB) target(ctx context.Context) (databaseTarget, error) {
+	var target databaseTarget
+	err := ReadSnapshot(ctx, d, func(tx pgx.Tx) error {
+		var err error
+		target, err = readTarget(ctx, tx)
+		return err
+	})
+	return target, err
+}
+
+// SnapshotIdentity checks the same ledger resolution on the exporting connection.
+func SnapshotIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
+	target, err := readTarget(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	return target.identity(), nil
+}
+
+func readTarget(ctx context.Context, tx pgx.Tx) (databaseTarget, error) {
+	layout, err := readMigrationLayout(ctx, tx)
+	if err != nil {
+		return databaseTarget{}, err
+	}
+	return layout.target(ctx, tx)
+}
+
+func (l migrationLayout) target(ctx context.Context, tx pgx.Tx) (databaseTarget, error) {
+	var sys int64
+	var name string
+	if err := tx.QueryRow(ctx, `SELECT system_identifier, pg_catalog.current_database() FROM pg_catalog.pg_control_system()`).Scan(&sys, &name); err != nil {
+		return databaseTarget{}, err
+	}
+	return databaseTarget{fmt.Sprintf("%d/%s", sys, url.PathEscape(name)), l.schema}, nil
 }
 
 // MovedIn: d is the default manager's own database and the copy that filled it went through (CopyTables), at.
