@@ -64,7 +64,7 @@ type agentSendWaitTarget struct {
 
 // agentWaitPoll is how often the inline wait of agent_send, agent_start and task_plan (agentwait.Wait) reads the
 // agent; tests shorten it. agentWaitResult is the wait's outcome under the name agent_send_wake_test.go uses.
-var agentWaitPoll = time.Second
+var agentWaitPoll = agentwait.PollInterval
 
 type agentWaitResult = agentwait.Result
 
