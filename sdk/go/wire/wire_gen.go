@@ -1499,7 +1499,7 @@ type UIItem struct {
 	WebBundle *WebBundle `json:"web_bundle,omitempty"`
 }
 
-// WebBundleTier: static pages have no action bridge. Privileged pages may declare named extension actions.
+// WebBundleTier: static pages have no data or action bridge. Privileged pages may declare named queries and actions.
 // A value this side does not know keeps its raw string and is not Valid.
 type WebBundleTier string
 
@@ -1530,6 +1530,8 @@ type WebBundle struct {
 	Files []WebBundleFile `json:"files"`
 	// Privileged only. Exact extension action names that the page may request.
 	AllowedActions []string `json:"allowed_actions,omitempty"`
+	// Privileged only. Exact read-only queries the page may run without a user gesture.
+	AllowedQueries []string `json:"allowed_queries,omitempty"`
 	// Privileged only. Optional confirmation requirements keyed by allowed action name.
 	ActionMetadata map[string]WebBundleActionMetadata `json:"action_metadata,omitempty"`
 }
@@ -2113,12 +2115,17 @@ type ViewerDeviceID string
 // String returns the ID as it is on the wire.
 func (v ViewerDeviceID) String() string { return string(v) }
 
+// One JSON value whose shape belongs to the extension's named query or action.
+type WebBundleValue = json.RawMessage
+
 // UIParams: ui.render's and ui.action's parameters: what to draw, where, for whom.
 type UIParams struct {
 	Contribution string            `json:"contribution"`
 	State        string            `json:"state"`
 	Action       string            `json:"action,omitempty"`
 	Values       map[string]string `json:"values,omitempty"`
+	// Structured Web page action input, independent of the legacy string values.
+	Params WebBundleValue `json:"params,omitempty"`
 	// ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
 	// the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
 	OwnerUIToken string `json:"owner_ui_token,omitempty"`
@@ -2135,6 +2142,32 @@ type UIParams struct {
 	Machine                   *UIMachine              `json:"machine,omitempty"`
 	Launcher                  *UILauncher             `json:"launcher,omitempty"`
 	Item                      *UIInboxItem            `json:"item,omitempty"`
+}
+
+// UIBundleActionResult: A custom page's ui.action reply. Only toast, view.state and optional JSON data reach the
+// page.
+type UIBundleActionResult struct {
+	Toast string         `json:"toast,omitempty"`
+	View  *View          `json:"view,omitempty"`
+	Data  WebBundleValue `json:"data,omitempty"`
+}
+
+// UIQueryParams: A read-only ui.query from an authorized custom page. May run on load or after ui.invalidate, without
+// a user gesture.
+type UIQueryParams struct {
+	Contribution   string         `json:"contribution"`
+	Query          string         `json:"query"`
+	Params         WebBundleValue `json:"params,omitempty"`
+	Placement      string         `json:"placement"`
+	Size           string         `json:"size"`
+	UIVersion      int            `json:"ui_version"`
+	Platform       string         `json:"platform,omitempty"`
+	ViewerDeviceID ViewerDeviceID `json:"viewer_device_id,omitempty"`
+	Locale         string         `json:"locale,omitempty"`
+}
+
+type UIQueryResult struct {
+	Data WebBundleValue `json:"data"`
 }
 
 // UIImageParams: ui.image's parameters (UI version 6): the hub asks the extension for a picture it drew as a ref, for
@@ -3061,9 +3094,93 @@ type Section struct {
 	Icon      string       `json:"icon,omitempty"`
 	IconColor string       `json:"icon_color,omitempty"`
 	Link      *SectionLink `json:"link,omitempty"`
-	// How many rows sit side by side in the section on a wide screen (UI version 8), in reading order; one on a narrow
-	// screen and when absent. Other components keep the whole width.
+	// How many rows (UI version 8) or fields (UI version 18) sit side by side in reading order on wide screens. One on
+	// narrow screens or when absent. Other components keep the whole width unless they opt in with span.
 	Columns int `json:"columns,omitempty"`
+	// Let the user expand or collapse this section locally.
+	Collapsible SectionFoldFlag `json:"collapsible,omitzero"`
+	// Initially collapsed. Requires collapsible: true; otherwise sections start expanded.
+	Collapsed SectionFoldFlag `json:"collapsed,omitzero"`
+}
+
+// SectionFoldFlag: A section folding option. Native stream updates distinguish an explicit false from an absent
+// property.
+// It has three values: SectionFoldFlagDefault (absent from the JSON), SectionFoldFlagTrue and SectionFoldFlagFalse.
+type SectionFoldFlag uint8
+
+const (
+	// SectionFoldFlagDefault: absent.
+	SectionFoldFlagDefault SectionFoldFlag = iota
+	// SectionFoldFlagTrue: true.
+	SectionFoldFlagTrue
+	// SectionFoldFlagFalse: false.
+	SectionFoldFlagFalse
+)
+
+// IsZero reports SectionFoldFlagDefault, which omitzero leaves out of the JSON.
+func (v SectionFoldFlag) IsZero() bool { return v == SectionFoldFlagDefault }
+
+// Or is the boolean v says, or absent when v is the default.
+func (v SectionFoldFlag) Or(absent bool) bool {
+	switch v {
+	case SectionFoldFlagTrue:
+		return true
+	case SectionFoldFlagFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; SectionFoldFlagDefault is null (a field tagged omitzero leaves it out instead).
+func (v SectionFoldFlag) MarshalJSON() ([]byte, error) {
+	switch v {
+	case SectionFoldFlagDefault:
+		return []byte("null"), nil
+	case SectionFoldFlagTrue:
+		return []byte("true"), nil
+	case SectionFoldFlagFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("SectionFoldFlag: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as absent; anything else fails.
+func (v *SectionFoldFlag) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = SectionFoldFlagDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = SectionFoldFlagFalse
+	if b {
+		*v = SectionFoldFlagTrue
+	}
+	return nil
+}
+
+// ComponentSpan: space in a section's columns (UI version 18): auto takes one column, full starts a new row and spans
+// it.
+// A value this side does not know keeps its raw string and is not Valid.
+type ComponentSpan string
+
+const (
+	ComponentSpanAuto ComponentSpan = "auto"
+	ComponentSpanFull ComponentSpan = "full"
+)
+
+// ComponentSpans are the values of ComponentSpan, in order.
+var ComponentSpans = []ComponentSpan{ComponentSpanAuto, ComponentSpanFull}
+
+// Valid reports whether v is one of ComponentSpans.
+func (v ComponentSpan) Valid() bool {
+	switch v {
+	case ComponentSpanAuto, ComponentSpanFull:
+		return true
+	}
+	return false
 }
 
 // Component: one component of a view, told apart by type. A type an app does not know is skipped and the rest drawn.
@@ -3072,6 +3189,7 @@ type Component struct {
 	Type string `json:"type"`
 	// Whether to show this item. Defaults to true. A binding can read the local view model.
 	Visible   *BindableBoolean `json:"visible,omitempty"`
+	Span      ComponentSpan    `json:"span,omitempty"`
 	Key       string           `json:"key,omitempty"`
 	Text      string           `json:"text,omitempty"`
 	Style     string           `json:"style,omitempty"`
@@ -3093,13 +3211,15 @@ type Component struct {
 	Control *RowControl `json:"control,omitempty"`
 	// Extra actions in the row's menu and under a swipe: shortcuts only, the same must be possible on the page the row
 	// opens.
-	Actions     []RowAction `json:"actions,omitempty"`
-	Role        string      `json:"role,omitempty"`
-	URL         string      `json:"url,omitempty"`
-	Name        string      `json:"name,omitempty"`
-	Kind        string      `json:"kind,omitempty"`
-	Choices     []Choice    `json:"choices,omitempty"`
-	Placeholder string      `json:"placeholder,omitempty"`
+	Actions []RowAction `json:"actions,omitempty"`
+	Role    string      `json:"role,omitempty"`
+	URL     string      `json:"url,omitempty"`
+	Name    string      `json:"name,omitempty"`
+	Kind    string      `json:"kind,omitempty"`
+	// Mirror edits to this local View.model key without an RPC. Never on a secret field. Submission still uses name.
+	Bind        string   `json:"bind,omitempty"`
+	Choices     []Choice `json:"choices,omitempty"`
+	Placeholder string   `json:"placeholder,omitempty"`
 	// date, time, datetime: the first one allowed, written like value.
 	Earliest string `json:"earliest,omitempty"`
 	// date, time, datetime: the last one allowed.
@@ -3221,7 +3341,6 @@ type Component struct {
 	ViewBox       []float64          `json:"view_box,omitempty"`
 	DiagramNodes  []DiagramNode      `json:"-"`
 	Terms         []FormulaTerm      `json:"terms,omitempty"`
-	Bind          string             `json:"bind,omitempty"`
 	Options       []ControlBarOption `json:"options,omitempty"`
 	Min           *float64           `json:"min,omitempty"`
 	Max           *float64           `json:"max,omitempty"`
@@ -4047,8 +4166,18 @@ type ViewChangedError struct {
 	View *AssistantView `json:"view,omitempty"`
 }
 
-// Action: what a row, a button or a segmented does: ui.action with its id. An object, so later kinds of action (push
-// or pop a page) are fields added here.
+// CopyAction: copy text on the device after a user gesture (UI version 18). A sensitive copy must not be persisted.
+// Only clear the clipboard if it still contains this copy.
+type CopyAction struct {
+	Text              string `json:"text"`
+	Sensitive         bool   `json:"sensitive,omitempty"`
+	ClearAfterSeconds *int   `json:"clear_after_seconds,omitempty"`
+	Label             string `json:"label,omitempty"`
+	Toast             string `json:"toast,omitempty"`
+}
+
+// Action: A row, button or control calls ui.action with its id unless it declares another behavior such as
+// navigation, set or copy.
 type Action struct {
 	ID string `json:"id"`
 	// Ask the user first, in these words.
@@ -4069,6 +4198,9 @@ type Action struct {
 	// Local DataModel mutation map (UI version 14). Mutually exclusive with reply/open/push/pop; cannot combine with
 	// confirm or submit; never consumes persistent reply.
 	Set *SetActionTarget `json:"set,omitempty"`
+	// Local clipboard action only. The id identifies the action, never an RPC. Do not combine with other actions,
+	// confirm, submit or values.
+	Copy *CopyAction `json:"copy,omitempty"`
 	// Values the action carries (UI version 4; BindableString entries in UI version 14): sent with the page's and the
 	// component's values, these winning on a name they share. An older app sends none.
 	Values map[string]string `json:"values,omitempty"`
@@ -4154,10 +4286,32 @@ func (v Action) MarshalJSON() ([]byte, error) {
 	return json.Marshal(fields)
 }
 
+// PushPresentation: how to present the destination (UI version 18): a page by default, or a sheet.
+// A value this side does not know keeps its raw string and is not Valid.
+type PushPresentation string
+
+const (
+	PushPresentationPage  PushPresentation = "page"
+	PushPresentationSheet PushPresentation = "sheet"
+)
+
+// PushPresentations are the values of PushPresentation, in order.
+var PushPresentations = []PushPresentation{PushPresentationPage, PushPresentationSheet}
+
+// Valid reports whether v is one of PushPresentations.
+func (v PushPresentation) Valid() bool {
+	switch v {
+	case PushPresentationPage, PushPresentationSheet:
+		return true
+	}
+	return false
+}
+
 // Push: A page pushed on the navigation stack: ui.render of the extension's ui (this one when empty; a full page:
 // extension_page, plugin_page or nav_page) with state. title is shown until the view comes.
 type Push struct {
-	UI string `json:"ui,omitempty"`
+	UI           string           `json:"ui,omitempty"`
+	Presentation PushPresentation `json:"presentation,omitempty"`
 	// Assistant only: a page in the root View.pages. Never combined with ui or state.
 	Page  string `json:"page,omitempty"`
 	State string `json:"state,omitempty"`
@@ -10940,9 +11094,10 @@ type UIStreamActionResult struct {
 // UIStreamPush: extension-owned native Push only: no assistant page or arbitrary target. State is additionally
 // bounded to 16 KiB UTF-8. Not authority to invoke an action.
 type UIStreamPush struct {
-	UI    string `json:"ui,omitempty"`
-	State string `json:"state,omitempty"`
-	Title string `json:"title,omitempty"`
+	UI           string           `json:"ui,omitempty"`
+	Presentation PushPresentation `json:"presentation,omitempty"`
+	State        string           `json:"state,omitempty"`
+	Title        string           `json:"title,omitempty"`
 }
 
 // UIStreamFileLines: native FileLines presentation response correlated to the saved event, not filesystem access or
@@ -14104,11 +14259,12 @@ func (v requiredJSONComponent) MarshalJSON() ([]byte, error) {
 		return json.Marshal(struct {
 			plain
 			Kind   string                   `json:"kind"`
-			Shapes []requiredJSONSceneShape `json:"shapes,omitempty"`
 			Bind   string                   `json:"bind"`
+			Shapes []requiredJSONSceneShape `json:"shapes,omitempty"`
 		}{
 			plain: plain(v),
 			Kind:  v.Kind,
+			Bind:  v.Bind,
 			Shapes: func() []requiredJSONSceneShape {
 				if v.Shapes == nil {
 					return nil
@@ -14119,7 +14275,6 @@ func (v requiredJSONComponent) MarshalJSON() ([]byte, error) {
 				}
 				return out
 			}(),
-			Bind: v.Bind,
 		})
 	default:
 		return json.Marshal(plain(v))
@@ -14354,6 +14509,9 @@ var newDef = map[string]func() any{
 	"ExtensionInfo":                   func() any { return new(ExtensionInfo) },
 	"InitializeResult":                func() any { return new(InitializeResult) },
 	"UIParams":                        func() any { return new(UIParams) },
+	"UIBundleActionResult":            func() any { return new(UIBundleActionResult) },
+	"UIQueryParams":                   func() any { return new(UIQueryParams) },
+	"UIQueryResult":                   func() any { return new(UIQueryResult) },
 	"UIImageParams":                   func() any { return new(UIImageParams) },
 	"UIImage":                         func() any { return new(UIImage) },
 	"UIMachine":                       func() any { return new(UIMachine) },
@@ -14449,6 +14607,7 @@ var newDef = map[string]func() any{
 	"AssistantHTMLActionInput":        func() any { return new(AssistantHTMLActionInput) },
 	"AssistantHTMLOpenResult":         func() any { return new(AssistantHTMLOpenResult) },
 	"ViewChangedError":                func() any { return new(ViewChangedError) },
+	"CopyAction":                      func() any { return new(CopyAction) },
 	"Action":                          func() any { return new(Action) },
 	"Push":                            func() any { return new(Push) },
 	"Search":                          func() any { return new(Search) },
@@ -15040,6 +15199,7 @@ type Call struct {
 // Calls are the calls and events the schemas describe, by name as on the wire.
 var Calls = map[string]Call{
 	"activity.read":                    {Name: "activity.read", From: "program", Params: "ActivityReadParams", Result: "ActivityReadResult"},
+	"ui.query":                         {Name: "ui.query", From: "hub", Params: "UIQueryParams", Result: "UIQueryResult"},
 	"connector.status":                 {Name: "connector.status", From: "hub", Params: "ConnectorParams", Result: "ConnectorStatus"},
 	"connector.manifest":               {Name: "connector.manifest", From: "hub", Params: "ConnectorParams", Result: "ConnectorManifest"},
 	"connector.catalog.list":           {Name: "connector.catalog.list", From: "hub", Params: "ConnectorParams", Result: "ConnectorCatalog"},

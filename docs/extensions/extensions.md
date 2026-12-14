@@ -134,7 +134,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
 | `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `sensitivity?` (`normal`/`outward`/`high`), `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
 | `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections rendered into the main assistant directory's `CLAUDE.md` / `AGENTS.md` in the owner's language; see "Assistant prompt sections (`prompt_sections`, #13401)" |
-| `ui` (version 17) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
+| `ui` (version 18) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im` / `mention`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
@@ -786,8 +786,6 @@ Scopes cover what an extension calls with its token. The owner's own answers tha
   The `hub_api` grant covers every scope but those named-only scopes: upgrading from `hub_api` to a new version that asks for only a few scopes needs no new consent, unless one of them is one of those named-only scopes (which `added_permissions` then lists); the reverse does.
 - The permission summary includes the scopes (normalized: sorted, deduplicated); for extensions without `hub` the summary is the same as before. An upgrade that adds scopes needs consent again, and `added_permissions` shows "Use more of the hub's features".
 
-<a id="知识库-rpc1908"></a>
-
 ### Knowledge base RPC (#1908)
 
 An extension's program can call the methods below directly, without passing a token over HTTP. Permissions are still declared only in `permissions.hub`; the hub checks against the permissions actually granted,
@@ -895,7 +893,7 @@ The person's summary.md shows it under its own headings, every line labelled wit
   "inferences":[{"text":"Prefers written updates","basis":"asked for a written summary after three of four calls","sources":["chats/<dm id>"]}],
   "commitments":[{"text":"Send the review notes","owes":"user","due":"2026-11-20","sources":["chats/<dm id>/messages/2026-11-04.md"]}]}}
 ```
-Protection rules, which entities they apply to, encryption of the owner's identity and history limits are in [Knowledge base](../assistant/knowledge.md#扩展整理知识库1908). The owner's aliases are edited by the user in the assistant settings;
+Protection rules, which entities they apply to, encryption of the owner's identity and history limits are in [Knowledge base](../assistant/knowledge.md#extensions-organizing-the-knowledge-base-1908). The owner's aliases are edited by the user in the assistant settings;
 there is no separate RPC for extensions to write the owner's identity.
 
 Subscription example:
@@ -4150,29 +4148,35 @@ and actions, with the link or page state as supplied.
 kept lists by platform. HTTP page requests accept `context.platform` between those hints. Stream opens use `context.platform`.
 The desktop Web shell (`desktop`) negotiates as `web`. The manager excludes unavailable entries during discovery and answers a
 direct HTTP request with `404` and code `unsupported_client` when no supported fallback exists. When no recognized platform
-is sent, the manager keeps the original declarative contribution and negotiates the fallback of a custom Web page.
+is sent, the manager keeps the original declarative contribution and, by default, negotiates the fallback of a custom Web page.
 Component fitting still uses `ui_version` and `unsupported`.
 The widget list and render routes use the same platform rules.
+
+Clients can send `X-Persona-UI-Capabilities` on UI lists, extension details and task discovery. Include the exact
+`web_bundle` token in the comma-separated list only when the client can isolate custom pages. An explicit list
+without that token selects the declarative fallback or omits the page. `none` takes precedence over other tokens.
+If the header is absent, only Web and its desktop shell support custom pages. The Hub keeps these three cases
+separate in its offline cache. Renderer support never overrides a `clients` restriction or grants page access.
 
 Hubs that predate these manifest fields read manifests strictly. Set an appropriate minimum in `engines.persona` when
 publishing either field and offer older releases through the marketplace's signed `releases` when needed.
 
 ### Custom Web pages
 
-An extension can declare `web_bundle` on a full page. Persona Web discovers its tier, entry and available
+An extension can declare `web_bundle` on a full page. A supported client discovers its tier, entry and available
 `fallback_ui` through the ordinary UI list. Other clients open the negotiated declarative fallback through the
 original contribution ID. An extension with only static custom pages can declare them without a backend process.
 On Web, a declarative extension page can push its own discovered custom subpage by setting `push.ui` to that
 page's ID. An `extension_page` stays out of the sidebar. Browser Back returns to the previous page, and the
 standard-view button follows the manifest's `fallback_ui`.
 
-Before installation, the owner sees each page's ID, whether it can call the extension, and which actions
-ask for confirmation. The permission digest binds those declarations, not the files. A new privileged page,
-an added action or a weaker confirmation requirement needs approval. Removing actions or requiring stronger
-confirmation does not. Automatic upgrades compare all other permissions against the saved digest, using the
+Before installation, the owner sees each page's ID, its allowed queries and actions, and which actions ask for
+confirmation. The permission digest binds those declarations, not the files. A new privileged page, an added
+action or query, or a weaker confirmation requirement needs approval. Removing actions or queries or requiring
+stronger confirmation does not. Automatic upgrades compare all other permissions against the saved digest, using the
 installed page contracts (or the older format without pages) after checking for expansion.
 
-The sealed page's `ConsentDigest()` covers its ID, tier, allowed actions and effective metadata. Its execution
+The sealed page's `ConsentDigest()` covers its ID, tier, allowed actions, allowed queries and effective metadata. Its execution
 `Digest()` still binds the entry, files and privileged backend artifact. Styling and backend fixes can therefore
 rotate a running page without expanding install permissions. Neither digest is itself a grant or revives a revoked one.
 
@@ -4207,6 +4211,20 @@ client platform (Web for older requests) and the authenticated viewing device ID
 from the guest payload. The guest promise resolves with the optional
 `toast` and `state` strings from the result, or `false` on refusal. A change to the verified backend retires
 the dependent privileged grants. With unchanged consent, the next open gets a fresh grant for the new artifact.
+
+The v2 host contract also accepts an optional JSON `params` value on an action. If both inputs are present,
+`payload` still becomes `values` and `params` travels separately, without merging. The reply can include JSON
+`data` alongside `toast` and `state`. The same 16 KiB limit covers each entire encoded request or reply.
+Go extensions can use `Page.BundleAction` instead of `Page.Action` to return a `wire.UIBundleActionResult`;
+TypeScript pages return `data` from `action`. Neither input format skips the gesture or confirmation checks.
+
+For reads, declare exact `allowed_queries` names on a privileged page and implement `Page.Query` (Go) or
+`query` (TypeScript). Adding a name requires upgrade consent. The host can post the same instance fields and
+optional JSON `params` to `/api/v1/extensions/{id}/web-bundles/{page}/queries/{query}` on load or after the
+existing `ui.invalidate` event. There is no gesture, action token or confirmation. The extension must keep
+`ui.query` read-only and return `{"data": ...}`; mutations belong in actions. The manager checks the active
+grant and backend and allows 32 reads per page in five seconds, independently of actions. The encoded request
+may be at most 64 KiB and the encoded reply at most 512 KiB. The host must not cache either response.
 
 ### Slot table
 
@@ -4259,14 +4277,14 @@ In the manifest:
 
 Extension authors can declare a `web_bundle` on a `nav_page`, `extension_page` or its legacy name `plugin_page`. The Web host serves only sealed snapshots with a live grant. [#22675](https://github.com/nwverse/persona/issues/22675)
 
-- Put every asset under `web/static/<page_id>/` for `tier: "static"`, or `web/privileged/<page_id>/` for `tier: "privileged"`. A manifest whose UI consists solely of static pages can omit the backend RPC runtime. Privileged pages can include `allowed_actions`, an array of distinct action names. Its order has no effect.
+- Put every asset under `web/static/<page_id>/` for `tier: "static"`, or `web/privileged/<page_id>/` for `tier: "privileged"`. A manifest whose UI consists solely of static pages can omit the backend RPC runtime. Only privileged pages can include `allowed_actions` and `allowed_queries`, arrays of distinct names. Their order has no effect.
 - Set `entry` to a listed `.html` or `.htm` path relative to the page directory. List every regular file in `files` by ascending `path`, with its lowercase `sha256` and integer `bytes`. Use URL-unreserved characters and slash separators. Segments ending in a dot, case aliases, links and unlisted files are rejected. The scanner rejects recognizable cross-page references in HTML, CSS and JavaScript. `personad extension pack` includes the listed files.
 - Persona scans the extracted package on install and when switching an installed package on. Executable HTML, JavaScript, WebAssembly and scripted SVG outside a declared scope cause verification to fail. This includes scripted SVG supplied as artwork. A package that runs a process program, the default `process` runtime on the hub or a `node` program on computers, may carry JavaScript (`.js`, `.mjs`, `.cjs`, or a file whose content is JavaScript) outside `web/` as that program's code: the program already runs arbitrary code under the install consent, and a browser can reach a script only through an HTML or SVG document. HTML, WebAssembly and scripted SVG stay refused there, as does every script under `web/`. Packages with only static pages or a Deno backend keep the whole-package scan, so their only script outside declared pages is the verified Deno bundle. The separately verified Deno backend artifact and the files within a declared Web Shell retain their existing host contracts. A Web Shell cannot overlap a custom page directory.
-- Build for a relative base. Link `.js` / `.mjs` chunks with `<script type="module">` and `.css` sheets with `<link rel="stylesheet">`. Imports and CSS `url()` resolve from the referring file, not from the package root. Use paths such as `./assets/index-42.js` and `./ui.woff2`, never absolute paths, `..` or external URLs. Web resolves only sealed files, without a network fallback.
+- Build for a relative base. Link `.js` / `.mjs` chunks with `<script type="module">` and `.css` sheets with `<link rel="stylesheet">`. Imports and CSS `url()` resolve from the referring file, not from the package root. Use paths such as `./assets/index-42.js` and `./ui.woff2`, never absolute paths, `..` or external URLs. File references must match a listed path after removing `.` segments. Do not add query strings, fragments or percent escapes. Same-document references such as `href="#chart"` on an anchor and `url(#gradient)` in CSS do not load files. Web resolves only sealed files, without a network fallback.
 - Images (`.png`, `.jpg` / `.jpeg`, `.webp`, `.gif`, `.avif`, `.svg`), fonts (`.woff2`, `.woff`) and UTF-8 `.json` data must match their file types. SVG is an image only: use static shapes and local fragment references, without scripts, event handlers, external links or embedded documents. Import JSON as a default export, for example `import chart from "./chart.json"`. WebAssembly and other unrecognized files are refused.
-- **Seal:** at most 256 files and 2 MiB of original bytes per page, including the entry. One file can use up to 2 MiB. **Load:** the encoded JSON response allows 13 MiB for base64 or worst-case six-byte JSON escapes plus framing. **Bridge:** the existing action request and response each allow 16 KiB. The reserved read-only query limits are 64 KiB per request and 512 KiB per response; they do not enable a query endpoint.
+- **Seal:** at most 256 files and 2 MiB of original bytes per page, including the entry. One file can use up to 2 MiB. **Load:** the encoded JSON response allows 13 MiB for base64 or worst-case six-byte JSON escapes plus framing. **Bridge:** action requests and responses each allow 16 KiB. Read-only queries allow 64 KiB per request and 512 KiB per response.
 - The scanner rejects external references and reports scripts, dynamic code, forms and credential fields. It checks minified JavaScript the same way as other scripts. A privileged bridge marker such as `persona.callAction` or `personaBridge` blocks a static page. The owner can inspect the findings before enabling the page.
-- The manager seals verified bytes in a snapshot with exact-path lookup. Its SHA-256 page digest binds the tier, entry, ordered file records and sorted action names. Extension metadata and files outside the page do not enter the digest. A privileged page can additionally bind a verified backend artifact digest. Upgrade previews use the verified snapshots to report added, modified and removed files and added and removed action names.
+- The manager seals verified bytes in a snapshot with exact-path lookup. Its SHA-256 page digest binds the tier, entry, ordered file records, sorted query and action names, and action confirmation rules. Extension metadata and files outside the page do not enter the digest. A privileged page also binds a verified backend artifact digest. Upgrade previews compare the verified snapshots to report file changes and added or removed actions and queries.
 
 For a Vite, esbuild or Rollup build, emit the final files directly into a clean page directory with relative URLs and no source maps. Run the TypeScript SDK adapter in your build script, not in the page:
 
@@ -4430,7 +4448,7 @@ If you do not want to see an extension's entries and cards: disable the extensio
 
 ### Compatibility
 
-**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). Version 17 adds [chart annotations, dual axes and missing points](#ui-version-17-chart-annotations-dual-axes-and-missing-points). The hub reports version 17 in `hub.extension_points.ui` in `initialize`.
+**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). Version 17 adds [chart annotations, dual axes and missing points](#ui-version-17-chart-annotations-dual-axes-and-missing-points). Version 18 adds [local forms, copy and sheet navigation](#ui-version-18-local-forms-copy-and-sheet-navigation). The hub reports version 18 in `hub.extension_points.ui` in `initialize`.
 
 `progress.style` is an unversioned drawing hint: an app that does not recognize it keeps drawing a bar, so it needs no UI version bump or downgrade. Native stream does not accept this field.
 
@@ -4816,7 +4834,7 @@ authoritative in `schema/extension/view.schema.json` (`x-since: 8`); examples ar
 | `Section.span` | `full` | In a columns view the card takes the whole row (the "Needs me" card); absent, one column. Other layouts ignore it |
 | `Section.icon`, `Section.icon_color` | a `NavIcon`, a `Color` | An icon before the section's title, from the same set and colors as a row's (`icon_color` only colors the icon, never text) |
 | `Section.link` | `{title (1–40), action}` | A link beside the title ("Calendar ›"): pressing it does `action` as a row's action does, through `ui.action`, so the answer may push a page, or `action.push` opens one without asking. It is one of the view's actions (`wire.Actions`): its `push` is checked like any other, an assistant-only action is taken out of an extension's view. The bottom link ("3 more this week ›") stays what it was: a row with an action, or `more` |
-| `Section.columns` | 1–3 | How many rows sit side by side in the section on a wide screen, in reading order; one on a narrow screen and when absent. Any other component in the section keeps the whole width |
+| `Section.columns` | 1–3 | How many rows sit side by side in the section on a wide screen, in reading order; one on a narrow screen and when absent. Before version 18, other components keep the whole width |
 
 A section's link, icon and columns work in every layout, not only `columns`. In a columns view the title, icon and link are drawn inside
 the card, at its top; elsewhere where the title always was.
@@ -5264,6 +5282,27 @@ axis's groups in the order of their first series; the right-axis charts use `rig
 title and the others add their first series' name; `detail` stays on the last chart; a key gets `#1`, `#2` in that
 order, skipping a key another item of the view already has. An action's in-place `items` holding a chart that would
 be split make an older app draw the page again. Native stream protocol 1 does not accept these fields.
+
+## UI version 18: local forms, copy and sheet navigation
+
+Extension authors can let people edit a form, reveal related fields and copy a value without waiting for a round trip.
+Use these fields only with a hub advertising `hub.extension_points.ui` of at least 18. The hub validates the source
+before fitting snapshots and native stream views to `context.ui_version`.
+
+| Field | Version 18 | Older clients |
+| --- | --- | --- |
+| `field.bind` | Mirror edits to a local `View.model` key so `visible` can react immediately. Use a 1–64 character key as for `Action.set`, never a prototype-chain key or a `secret` field. | The field keeps its value and submits under `name` without the binding. |
+| `Action.copy` | Copy `text` (1–4096 characters) on a user gesture. Optional `label`, `toast`, `sensitive` and `clear_after_seconds` (5–300). Keep the action `id` for identity, not a callback. Do not combine with another behavior, `confirm`, `submit` or `values`. | Remove the action, not the row. Omit controls that require the removed action; never call `ui.action` instead. |
+| `Section.columns` and component `span` | Lay out fields as well as rows in 1–3 columns. `auto` takes one column, `full` starts a new row across all columns. | Ignore component spans. Keep the existing row layout and stack fields. |
+| `Section.collapsible`, `collapsed` | Allow local expansion and collapse. Set the initial `collapsed` state only with `collapsible: true`. The default is expanded. | Show the whole section expanded. |
+| `Push.presentation` | `page` (default) or `sheet` for a navigation action or its result. | Push the same destination as a page on clients that support push. |
+
+For example, `{"id":"copy-code","copy":{"text":"Example","sensitive":true,"clear_after_seconds":30}}` requests
+clearing only if the clipboard still holds that copy. Mark the view `no_cache: true` for sensitive data. The hub also
+sets this flag when delivering a sensitive copy. An in-place update that needs the flag or loses a whole control
+requests a fresh render instead. Native stream protocol 1 carries `model` and `visible` for version 18 clients;
+it strips both for older clients. A local copy is never a stream callback.
+
 ## System-level placements (#1858)
 
 Extension content **outside the app**: Home Screen widgets, Lock Screen and Apple Watch complications (the `ui` slot `widget`), actions in Shortcuts and Siri (extension point `shortcuts`),
@@ -6920,7 +6959,7 @@ binding identifies the owner. When the administrator creates the first subject f
 admissions and active leases are rejected. Enrolled owners authorize under their own subjects.
 
 The owner can query `GET /api/v1/extensions/{id}/-/web-bundles/{page}` on the manager that owns the installation.
-The response includes the verified provenance and publisher, action contract, file manifest, upgrade diff and
+The response includes the verified provenance and publisher, allowed queries, action contract, file manifest, upgrade diff and
 static scan findings. A disabled page has `revoked: true`. To enable or disable the page, `POST` to `/authorize`
 or `/revoke` below that path with the opaque `page_revision` and `digest` from the status. Each operation returns
 the current status. The Hub gives the selected manager a one-use proof for that exact request and rechecks the
@@ -6942,4 +6981,4 @@ The development path supplies the same sealed snapshot and uses the same gates.
 
 A renderer uses the sealed bytes for its activation and binds the instance and its confirmations to
 `OpenWebBundleUse`. A lost Hub connection closes active uses. Privileged dispatch checks the lease and the dependent
-backend artifact before using the action contract.
+backend artifact before dispatching an allowed query or action.
