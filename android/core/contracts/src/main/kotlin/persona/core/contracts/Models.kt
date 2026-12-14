@@ -1183,6 +1183,13 @@ data class Item(
     /** The client message id of the message sent from a phone that this item came from (#968): its text, images,
      *  queued copy, or the notice it became. Older hubs never send it. */
     @SerialName("client_msg_id") val clientMsgId: String? = null,
+    /**
+     * Claude Code took this message back before answering it (Esc, or Interrupt from an app, before any reply):
+     * set by the node on every item of the message (its words and its pictures); absent on older hubs and ordinary
+     * items (defaults to false). Kept in the store, never drawn as a sent message or allowed to start a turn
+     * (docs/protocol/protocol.md "Withdrawn messages", #24231, #24370).
+     */
+    @SerialName("withdrawn") val withdrawn: Boolean = false,
     /** On a notice: the context was compacted here (Claude Code's compact_boundary); the chat draws it as a divider. */
     val compact: CompactBoundary? = null,
     /** A message Persona typed in for the model (a task's notice, a scheduled run…), not by the user; the hub marks it
@@ -1199,6 +1206,12 @@ data class Item(
     val model: String? = null,
     /** What the model requests this item stands for used (#5426). Older hubs omit it. */
     val usage: List<TokenUsage> = emptyList(),
+    /**
+     * The language the assistant text reply is written in ("zh", "ja", or "en"), read off its words by the node and
+     * forwarded by the hub (`server/internal/textlang`, `docs/protocol/protocol.md` "text_lang", #21695, #21713).
+     * Absent when the hub cannot tell, on non-assistant items, and from older hubs/nodes.
+     */
+    @SerialName("text_lang") val textLang: String? = null,
     val narration: Boolean? = null,
     @SerialName("codex_heartbeat_quiet") val codexHeartbeatQuiet: Boolean? = null,
     @SerialName("source_fingerprint") val sourceFingerprint: String? = null,
@@ -1312,6 +1325,8 @@ data class ModelPick(
     val effort: String? = null,
     val runtime: String? = null,
     val channel: String? = null,
+    /** Pinned (feature `assistant_model_pick_pin`): Switch all models never makes the conversation follow the defaults. */
+    val pinned: Boolean = false,
 ) {
     override fun toString(): String = buildString {
         append("ModelPick(launcher=").append(launcher)
@@ -1321,6 +1336,7 @@ data class ModelPick(
             append(", runtime=").append(runtime)
             append(", channel=").append(channel)
         }
+        if (pinned) append(", pinned=true")
         append(')')
     }
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
@@ -41,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/machineresources"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
@@ -56,8 +58,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repomirrors"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -124,6 +128,7 @@ type Options struct {
 	// RemoteImageCache is where the remote image route keeps the pictures it fetched (remoteimagehttp; a cache the
 	// directory of which may be deleted at any time); "" keeps them in no file (tests).
 	RemoteImageCache string
+	HealthCatalogDir string // Manager-owned directory for the optional public exercise library.
 	// DecisionScratchRoot is the manager-host directory whose images a decision may read when the request targets
 	// this manager. Production sets it under HostDataDir; "" disables the scratch allowance.
 	DecisionScratchRoot string
@@ -209,7 +214,7 @@ type Service struct {
 	commitments      outboundBook
 	repositoryConfig string
 	repositoryCheck  func(context.Context, repository.Identity) error // tests only; production uses the guarded checker
-	// gitlabReview reads a GitLab merge request (tests only; production uses the guarded checker, code_host_gitlab.go).
+	// gitlabReview reads a GitLab merge request (tests only; production uses the guarded checker, internal/assistant/gitlabhost).
 	gitlabReview func(ctx context.Context, id repository.Identity, link repository.TaskLink, token string) (repository.ReviewStatus, error)
 	// repoExt is the extensions' repository providers (SetExtensions; repository_providers.go); nil: none.
 	repoExt           repository.Extensions
@@ -260,6 +265,7 @@ type Service struct {
 	todoCategoriesComponent atomic.Pointer[categories.Component]
 	// Background components are shared by their loops, routes and recovery, including on a zero-value Service.
 	backgroundComponents struct {
+		briefing    *briefingadapt.Runner
 		schedule    atomic.Pointer[schedule.Component]
 		memoryDream atomic.Pointer[memorydream.Component]
 	}
@@ -270,7 +276,7 @@ type Service struct {
 	trans              transcribers
 	transcriptionReady transcriptionReadiness
 	dictationReady     dictationReadiness
-	dictationSessions  atomic.Int32
+	dictationComp      dictationSocketRef // the dictation socket, made on first use (sockets.go)
 	// heard is told when the owner speaks in a conversation (extensions.go ownerHeard): the extensions' when they
 	// listen; nil: none.
 	heard ownerHeard
@@ -391,38 +397,38 @@ type Service struct {
 	// interrupts: the interrupted receipts re-sent when their tasks change (interruptions.go).
 	interrupts interruptBook
 
-	titles           titleBook              // titles.go
-	extEvents        extEventBook           // extension_event.go
-	phoneKept        keptPhoneTools         // fleet_tools.go: the phone's tools as the hub last listed them
-	agentNames       agentNamingRef         // agentnaming_wire.go: the naming component, made at its first use
-	taskActivity     taskActivityBook       // task_close_activity.go: owner input/view activity, not read receipts
-	taskCloseStops   taskCloseStopBook      // tasks_close_stops.go: stopped Agents of completed tasks
-	spawnedDone      spawnedDoneBook        // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
-	prefs            settingsBook           // profile.go
-	guard            dispatchGuardBook      // dispatch_guard.go
-	main             mainBook               // start.go
-	mainAutoCompact  maincompact.Book       // main_auto_compact.go
-	archived         archiveBook            // conversations.go
-	tags             conversationTagsBook   // conversation_tags.go
-	directionFilings directionSessionsBook  // direction_sessions.go
-	origins          originBook             // origins.go
-	guests           guestBook              // guest.go
-	relays           relayBook              // conversations.go
-	quietMessages    keptwatch.RateBook     // quiet_messages.go: external quiet note rate limiting
-	eventLaunches    sync.Map               // event ID to systemEventLaunchWait
-	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
-	undelivered      undeliveredSide        // undelivered_wire.go: the owner's messages that could not go in (assistant/undelivered)
-	quotes           quoteBook              // relay_quote.go: the owner's messages relays carried, verified
-	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
-	avail            availBook              // availability_wire.go: the rounds the manager saw, and the component
-	quiet            quietBook              // quiet.go
-	supervise        superviseBook          // supervise_signals.go
-	progress         progressBook           // supervise_progress.go
-	stuck            stuckBook              // stuck_watch.go
-	preempt          preemptBook            // owner_preempt.go
-	tbriefs          taskBriefBook          // task_brief.go
-	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
-	search           searchIndexRef         // searchindex_wire.go: the chat search index (internal/assistant/searchindex)
+	titles           titleBook                     // titles.go
+	extEvents        extEventBook                  // extension_event.go
+	phoneKept        keptPhoneTools                // fleet_tools.go: the phone's tools as the hub last listed them
+	agentNames       agentNamingRef                // agentnaming_wire.go: the naming component, made at its first use
+	taskActivity     taskActivityBook              // task_close_activity.go: owner input/view activity, not read receipts
+	taskCloseStops   taskCloseStopBook             // tasks_close_stops.go: stopped Agents of completed tasks
+	spawnedDone      spawnedDoneBook               // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
+	prefs            settingsBook                  // profile.go
+	guard            dispatchGuardBook             // dispatch_guard.go
+	main             mainBook                      // start.go
+	mainAutoCompact  maincompact.Book              // main_auto_compact.go
+	archived         archiveBook                   // conversations.go
+	tags             convtags.Book[storedSettings] // conversation_tags.go
+	directionFilings directionSessionsBook         // direction_sessions.go
+	origins          originBook                    // origins.go
+	guests           guestBook                     // guest.go
+	relays           relayBook                     // conversations.go
+	quietMessages    keptwatch.RateBook            // quiet_messages.go: external quiet note rate limiting
+	eventLaunches    sync.Map                      // event ID to systemEventLaunchWait
+	chatReplies      chatReplyBook                 // chat_reply.go: what conversations that wrote as the user were told of the chats
+	undelivered      undeliveredSide               // undelivered_wire.go: the owner's messages that could not go in (assistant/undelivered)
+	quotes           quoteBook                     // relay_quote.go: the owner's messages relays carried, verified
+	handovers        handoverBook                  // relay_handover.go: the owner's words handed to and from a direction's lead
+	avail            availBook                     // availability_wire.go: the rounds the manager saw, and the component
+	quiet            quietBook                     // quiet.go
+	supervise        superviseBook                 // supervise_signals.go
+	progress         progressBook                  // supervise_progress.go
+	stuck            stuckBook                     // stuck_watch.go
+	preempt          preemptBook                   // owner_preempt.go
+	tbriefs          taskBriefBook                 // task_brief.go
+	handoffs         todoHandoffRecordStore        // test store, used only when the manager has no database
+	search           searchIndexRef                // searchindex_wire.go: the chat search index (internal/assistant/searchindex)
 	// knowledge is the knowledge base (internal/assistant/knowledge; knowledge_wire.go). Only New builds one, and
 	// only through it is a Service's knowledge base reachable: a test that builds a zero-value Service{} and takes a
 	// path that reads the knowledge base (any kbGet, kbDir or kbWritable caller) wraps it in withKnowledge first
@@ -451,8 +457,8 @@ type Service struct {
 	// briefsOptional: task_plan takes a task without done_when / expect_minutes (briefRequired). Only the tests of
 	// what a plan does once it exists set it; the hub never does.
 	briefsOptional bool
-	// asideAnnounced replaces the nodes' assistant_aside_v1 announcement in tests (aside.go); nil asks the devices.
-	asideAnnounced func(machine string) bool
+	// asideComp is the side chats (internal/assistant/aside), made on first use by asides() (aside_policy.go).
+	asideComp asideRef
 	// mainPlansWait: a plan from the main conversation waits on its card as an ordinary conversation's does, as before
 	// decision rights (task_plan). Only the tests written before then, which start the main conversation's plans from
 	// their cards, set it; the hub never does.
@@ -461,9 +467,9 @@ type Service struct {
 	// with none set up. Tests turn tagging off unless they are about it: a model's socket inside a synctest bubble
 	// never counts as blocked.
 	noInfoTag      bool
-	background     backgroundBook         // supervise_background.go
-	autoRuns       autoReviewBook         // supervise_autoreview.go
-	sessionReviews sessionReviewRef       // sessionreview_wire.go: the independent session reviews (assistant/sessionreview)
+	background     backgroundBook // supervise_background.go
+	autoRuns       autoReviewBook // supervise_autoreview.go
+	sessionReviews sessionReviewRef
 	reports        reportBook             // reports.go
 	dispatch       dispatchBook           // dispatch.go: dispatch_start, dispatch_read
 	admission      admissionBook          // admission.go: execution-agent resource and direction gate
@@ -532,8 +538,7 @@ type Service struct {
 
 	devs          Devices // the computers (devices.go); nil: no fleet
 	devicesList   *devicelist.Cache[devicesListReply]
-	mcpWaitMu     sync.Mutex
-	mcpWaits      map[string]*mcpWaitReporter // live opted-in mcp.call requests, by their validated call id
+	mcpWaits      mcpwaitreport.Calls // live opted-in mcp.call requests, by their validated call id
 	agentArchives agentArchiveBook
 	spaceCloses   spaceCloseBook            // close a space's previews and undos (space_close.go)
 	orphans       orphanBook                // tasks_orphan.go: the open to-dos nobody works on
@@ -656,7 +661,7 @@ func New(o Options) *Service {
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
 	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
 	s.archiveRoutes()
-	convtags.Routes(s.handle, tagsHost{s})
+	convtags.Routes(s.handle, s.tagEditor())
 	s.topics().Routes()
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
@@ -676,7 +681,7 @@ func New(o Options) *Service {
 	s.alwaysRoutes()
 	s.infoAccessRoutes()
 	s.trackRoutes()
-	s.captureRoutes()      // captures.go: quick capture
+	s.captureRoutes()      // captures/captures.go: quick capture
 	s.notifyLog().Routes() // notifylog/notifications_log.go: unified notification log
 	s.healthTell().Routes()
 	s.keptMessages().Routes()
@@ -710,7 +715,7 @@ func New(o Options) *Service {
 	s.directionNameRoutes()
 	s.directionNotesRoutes()
 	s.originRoutes()
-	s.asideRoutes()
+	s.asides().Routes()
 	s.profileRoutes()
 	s.entriesRoutes()
 	s.skillImportRoutes()
@@ -721,7 +726,7 @@ func New(o Options) *Service {
 	s.startRoutes()
 	s.capabilityInventory().InventoryRoutes(s.handle)
 	s.workouts().Routes()
-	s.healthRoutes() // the Health module (health_layer.go)
+	s.healthRoutes(o.HealthCatalogDir) // the Health module (health_layer.go)
 	s.schedule().ScheduleRoutes()
 	s.schedule().ScheduleGrantRoutes()
 	s.overviewDigestRoutes() // PR-D2: server-owned overview digest (overviewdigest component)
@@ -749,7 +754,8 @@ func New(o Options) *Service {
 	s.todoRoutes()
 	s.taskReadRoutes()
 	s.handle("POST /api/v1/later/{id}/handled", schedule.LaterHandledHandler(s.laterHandled))
-	s.weeklyReviewHistoryRoutes()
+	reviews.BindWeekly(s.weeklyReviews, s.handle, s.store)
+	s.sessionReviews.scoped = secondopinionadapt.Bind(secondOpinionHost{s}, func() any { return s.ext }, s.lang, s.handle)
 	s.handleTask(assistantwire.RouteTaskQuiet, s.putTaskQuiet)
 	s.taskLinkRoutes()
 	s.agentRoutes()
@@ -783,7 +789,6 @@ func New(o Options) *Service {
 	s.models().LauncherImportRoutes()
 	s.models().LauncherHealthRoutes()
 	remoteimagehttp.Routes(s.handle, s.remoteImages, s.logf)
-	s.moduleSwitchRoutes()
 	// Core routes form the reserved namespace for module routes. Runtime module access starts only after New returns.
 	s.loadModules(o.Modules, o.ModulesOff)
 	return s
@@ -1427,6 +1432,10 @@ func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 
 // publish reports the whole snapshot (manager.snapshot) after a change; the hub shows it.
 func (s *Service) publish(ctx context.Context) {
+	s.publishSnapshot(ctx, true)
+}
+
+func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	s.seedFleetSessionViews(ctx)
 	s.pubMu.Lock()
 	snap := s.snapshot(ctx)
@@ -1436,7 +1445,9 @@ func (s *Service) publish(ctx context.Context) {
 	if finishFleet != nil {
 		snap.Interactions = nil
 	}
-	s.directionTreeSoon() // invalidate before the hub can announce the snapshot (direction_tree.go)
+	if directions {
+		s.directionTreeSoon()
+	}
 	_, err := s.currentHub().Snapshot(ctx, snap)
 	s.pubMu.Unlock()
 	if err != nil && !errors.Is(err, ErrStaleSnapshot) {
@@ -1446,7 +1457,9 @@ func (s *Service) publish(ctx context.Context) {
 		s.fleet.followUps.Add(1)
 		go func() { defer s.fleet.followUps.Add(-1); finishFleet() }()
 	}
-	s.directionsSoon() // a leader, its title or its tasks may have changed (directions.go)
+	if directions {
+		s.directionsSoon()
+	}
 }
 
 func (s *Service) Resync(ctx context.Context) {
@@ -1456,7 +1469,7 @@ func (s *Service) Resync(ctx context.Context) {
 	})
 }
 
-func (s *Service) seedBookSessionViews(_ context.Context, cfg Settings) (map[string]*SessionView, func(string, string) *SessionView, map[string]shownTitle, bool) {
+func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[string]*SessionView, func(string, string) *SessionView, map[string]shownTitle, bool) {
 	views := map[string]*SessionView{}
 	view := func(id, machine string) *SessionView {
 		v := views[id]
@@ -1488,14 +1501,17 @@ func (s *Service) seedBookSessionViews(_ context.Context, cfg Settings) (map[str
 	tagRecords, ok := s.conversationTagsRecords()
 	partial = partial || !ok
 	for id, rec := range tagRecords {
-		if len(rec.Tags) > 0 {
+		if rec != nil && len(rec.Tags) > 0 {
 			view(id, rec.MachineID).Tags = slices.Clone(rec.Tags)
 		}
 	}
 	picks, ok := s.models().ModelPicksSet()
 	partial = partial || !ok
+	pinned := s.models().PinnedPicks(ctx, cfg.Main, cfg.Leaders, picks) // model_pick.pinned (models/model_pick_pins.go)
 	for id, p := range picks {
-		view(id, p.MachineID).ModelPick = p.ProtoPick()
+		pick := p.ProtoPick()
+		pick.Pinned = pinned[id]
+		view(id, p.MachineID).ModelPick = pick
 	}
 	return views, view, titles, partial
 }

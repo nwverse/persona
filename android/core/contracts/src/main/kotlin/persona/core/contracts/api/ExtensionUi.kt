@@ -3,6 +3,11 @@
 package persona.core.contracts.api
 
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.KeepGeneratedSerializer
+import kotlinx.serialization.Transient
+import kotlinx.serialization.json.JsonTransformingSerializer
+import persona.core.contracts.generated.ExtensionConversationIntent
+import persona.core.contracts.stream.NativeStreamSchema
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.Serializable
@@ -13,11 +18,16 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import persona.core.contracts.generated.ExtensionBindableBoolean
 import persona.core.contracts.generated.ExtensionCellStripComponent
+import persona.core.contracts.generated.ExtensionChartAxis
+import persona.core.contracts.generated.ExtensionChartReferenceBand
+import persona.core.contracts.generated.ExtensionChartReferenceLine
+import persona.core.contracts.generated.ExtensionChartSeriesKind
 import persona.core.contracts.generated.ExtensionControlBarComponent
 import persona.core.contracts.generated.ExtensionDiagramComponent
 import persona.core.contracts.generated.ExtensionFormulaComponent
@@ -44,7 +54,7 @@ import persona.core.contracts.generated.ExtensionUIGroup
 interface ExtensionUi {
     companion object {
         /** Highest declarative UI version supported by the Android renderer. */
-        const val SupportedVersion = 16
+        const val SupportedVersion = 17
     }
 
     /** Selected authenticated connection scope. A page pins it for its entire navigation lifetime. */
@@ -135,6 +145,7 @@ data class ExtensionUiContext(
     val assistant: String? = null,
     /** Components this client cannot draw even when it supports the rest of the UI version. */
     val unsupported: List<String>? = null,
+    @Transient val conversation: ExtensionConversationAccess? = null,
 )
 
 /**
@@ -459,6 +470,10 @@ data class ExtensionViewItem(
     val steps: List<ExtensionGraphStep>? = null,
     val sortable: Boolean? = null,
     @SerialName("cell_styles") val cellStyles: List<ExtensionTableCellStyle>? = null,
+    // UI version 17: chart annotations and right value axis.
+    @SerialName("reference_lines") val referenceLines: List<ExtensionChartReferenceLine>? = null,
+    @SerialName("reference_bands") val referenceBands: List<ExtensionChartReferenceBand>? = null,
+    @SerialName("right_unit") val rightUnit: String? = null,
 )
 
 /**
@@ -620,15 +635,35 @@ data class ExtensionChartSeries(
     val points: List<ExtensionChartPoint> = emptyList(),
     /** UI version 6: a named colour. */
     val color: String? = null,
+    /** UI version 17: this series' own kind (`bar` | `line` | `area`); the chart's kind when omitted. */
+    val kind: ExtensionChartSeriesKind? = null,
+    /** UI version 17: this series' value axis (`left` | `right`); `left` when omitted. */
+    val axis: ExtensionChartAxis? = null,
 )
 
 /** A value at a label (a day, a model); [display] is how to write it ("¥1.20"), else the app writes it with the unit. */
-@Serializable
+@KeepGeneratedSerializer
+@Serializable(with = ExtensionChartPointSerializer::class)
 data class ExtensionChartPoint(
     val label: String = "", val value: Double = 0.0, val display: String? = null,
     /** UI version 6: a candlestick's. */
     val open: Double? = null, val high: Double? = null, val low: Double? = null, val close: Double? = null, val volume: Double? = null,
+    /** UI version 17: no reading at this label (a gap, not a zero). */
+    val missing: Boolean? = null,
 )
+
+object ExtensionChartPointSerializer : JsonTransformingSerializer<ExtensionChartPoint>(ExtensionChartPoint.generatedSerializer()) {
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        val obj = element as? JsonObject ?: return element
+        if (obj["value"] !is JsonNull) return element
+        val copy = obj.toMutableMap()
+        copy["value"] = JsonPrimitive(0.0)
+        if (copy["missing"] == null || copy["missing"] is JsonNull) {
+            copy["missing"] = JsonPrimitive(true)
+        }
+        return JsonObject(copy)
+    }
+}
 
 /** One number of a stat_grid; [tone] colours its detail. */
 @Serializable
@@ -670,7 +705,8 @@ data class ExtensionViewChoice(val value: String = "", val title: String? = null
 }
 
 /** What a pressed button brings back; all empty means: draw the view again. */
-@Serializable
+@KeepGeneratedSerializer
+@Serializable(with = ExtensionUiResultSerializer::class)
 data class ExtensionUiResult(
     val view: ExtensionView? = null,
     val toast: String? = null,
@@ -683,7 +719,15 @@ data class ExtensionUiResult(
     val lines: ExtensionFileLines? = null,
     /** UI version 5: components in place of those with the same key (the rest is not drawn again). */
     @Serializable(with = LenientItemsSerializer::class) val items: List<ExtensionViewItem> = emptyList(),
+    val conversation: ExtensionConversationIntent? = null,
 )
+
+object ExtensionUiResultSerializer : JsonTransformingSerializer<ExtensionUiResult>(ExtensionUiResult.generatedSerializer()) {
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        if (element is JsonObject) NativeStreamSchema.validateConversation(element)
+        return element
+    }
+}
 
 /** Lines of one side of a file from [start] (1 the first); [total] is how many the file has. */
 @Serializable

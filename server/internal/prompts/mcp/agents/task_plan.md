@@ -1,4 +1,4 @@
-Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Lookup only for repo work. See persona-work references/task-plan.md.
+Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
 
 wait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, cancels. task_review supervision applies. Older nodes time out (no wrong reply).{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request.{{end}}{{template "shared/mcp_language" .}}
 
@@ -41,7 +41,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "type": "string",
             "description": "{{if eq .Lang "en"}}English card title, under 20 chars.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese card title, <20 chars.{{end}}"
           },
-          "context": {"type": "string", "description": "extra facts"},
+          "context": {"type": "string"},
           "prompt": {
             "type": "string",
             "description": "goal, bounds, facts"
@@ -66,7 +66,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "placement_constraints": {
             "type": "object",
             "additionalProperties": false,
-            "description": "when machine omitted",
+            "description": "if no machine",
             "properties": {
               "os": {"type": "string", "enum": ["linux", "darwin", "windows"]},
               "capabilities": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
@@ -142,7 +142,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "completion_mode": {
             "type": "string",
             "enum": ["inherit", "draft", "ready", "landed", "verified"],
-            "description": "Omit unless stricter"
+            "description": "Omit by default"
           },
           "user_requested": {
             "type": "boolean",
@@ -151,7 +151,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
           "why": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}English reason: machine, dir, model.{{else if eq .Lang "ja"}}コンピュータ・ディレクトリ・モデルの理由（日本語）。{{else}}Chinese reason: machine, dir, model.{{end}}"
+            "description": "{{if eq .Lang "en"}}English reason: machine/dir/model.{{else if eq .Lang "ja"}}コンピュータ・ディレクトリ・モデルの理由（日本語）。{{else}}Chinese reason: machine/dir/model.{{end}}"
           },
           "done_when": {
             "type": "array",
@@ -241,7 +241,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "part_of": {
             "type": "string",
-            "description": "matter root for separately accepted work"
+            "description": "matter root; separate acceptance"
           },
           "after": {
             "type": "array",
@@ -252,7 +252,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "todo_id": {
             "type": "string",
-            "description": "own todo without live Agent"
+            "description": "own todo, no live Agent"
           },
           "inbox_item": {
             "type": "string",
@@ -264,7 +264,8 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "speed": {
             "type": "string",
-            "enum": ["standard", "fast", "ultrafast"]
+            "enum": ["standard", "fast", "ultrafast"],
+            "description": "speed: standard/fast/ultrafast"
           },
           "effort": {
             "type": "string"

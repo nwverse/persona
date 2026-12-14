@@ -5,15 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-const workspaceEnvelopeBytes = 32 << 10
-
 func decodeWorkspace(definition string, raw []byte, destination any) error {
-	if len(raw) > workspaceEnvelopeBytes {
-		return fmt.Errorf("%s exceeds %d bytes", definition, workspaceEnvelopeBytes)
+	if len(raw) > wire.WorkspaceEnvelopeMost {
+		return fmt.Errorf("%s exceeds %d bytes", definition, wire.WorkspaceEnvelopeMost)
 	}
 	if strictJSON(raw) != nil {
 		return fmt.Errorf("%s: invalid or ambiguous JSON", definition)
@@ -28,21 +27,48 @@ type ConversationScope struct {
 	declaration wire.ConversationScope
 }
 
+type conversationScopes []wire.ConversationScope
+
+func (scopes *conversationScopes) UnmarshalJSON(raw []byte) error {
+	var declarations []json.RawMessage
+	if err := json.Unmarshal(raw, &declarations); err != nil {
+		return err
+	}
+	if len(declarations) == 0 || len(declarations) > 16 {
+		return errors.New("conversation_scopes: expected 1 to 16 scopes")
+	}
+	*scopes = make(conversationScopes, len(declarations))
+	for index, declaration := range declarations {
+		if err := decodeWorkspace("ConversationScope", declaration, &(*scopes)[index]); err != nil {
+			return fmt.Errorf("conversation_scopes[%d]: %w", index, err)
+		}
+	}
+	return nil
+}
+
+func (installed *Extension) workspaceAvailable() bool {
+	return installed != nil && installed.Record.Enabled && installed.Problem == "" && installed.Manifest != nil
+}
+
 func (installed *Extension) ParseConversationScope(raw []byte) (ConversationScope, error) {
-	if installed == nil || !installed.Record.Enabled || installed.Problem != "" || installed.Manifest == nil {
+	if !installed.workspaceAvailable() {
 		return ConversationScope{}, errors.New("workspace: extension unavailable")
 	}
 	var declaration wire.ConversationScope
 	if err := decodeWorkspace("ConversationScope", raw, &declaration); err != nil {
 		return ConversationScope{}, err
 	}
-	pages := installed.Manifest.Items("ui")
+	return installed.Manifest.conversationScope(declaration)
+}
+
+func (manifest *Manifest) conversationScope(declaration wire.ConversationScope) (ConversationScope, error) {
+	pages := manifest.Items("ui")
 	for _, page := range declaration.UI {
 		if !slices.Contains(pages, page.String()) {
 			return ConversationScope{}, fmt.Errorf("workspace: UI %q unavailable", page)
 		}
 	}
-	prompts := installed.Manifest.Prompts()
+	prompts := manifest.Prompts()
 	for _, requested := range declaration.Prompts {
 		if !slices.ContainsFunc(prompts, func(prompt PromptItem) bool {
 			return prompt.ID == requested.String() && prompt.Kind == PromptQuick
@@ -53,11 +79,71 @@ func (installed *Extension) ParseConversationScope(raw []byte) (ConversationScop
 	return ConversationScope{declaration: declaration}, nil
 }
 
+func (installed *Extension) ParseConversationAction(origin wire.WorkspaceUIID, raw []byte) (wire.ConversationIntent, error) {
+	var fields map[string]json.RawMessage
+	if strictJSON(raw) != nil || json.Unmarshal(raw, &fields) != nil {
+		return wire.ConversationIntent{}, errors.New("workspace: ambiguous action result")
+	}
+	for name := range fields {
+		if strings.EqualFold(name, "open_url") || strings.EqualFold(name, "push") || strings.EqualFold(name, "pop") {
+			return wire.ConversationIntent{}, errors.New("workspace: conversation cannot accompany other navigation")
+		}
+		if name != "conversation" && strings.EqualFold(name, "conversation") {
+			return wire.ConversationIntent{}, errors.New("workspace: invalid conversation field")
+		}
+	}
+	return installed.ParseConversationIntent(origin, fields["conversation"])
+}
+
+// ParseConversationIntent validates the original bytes against the effective declaration, before decoding can discard fields.
+func (installed *Extension) ParseConversationIntent(origin wire.WorkspaceUIID, raw []byte) (wire.ConversationIntent, error) {
+	if !installed.workspaceAvailable() {
+		return wire.ConversationIntent{}, errors.New("workspace: extension unavailable")
+	}
+	var intent wire.ConversationIntent
+	if err := decodeWorkspace("ConversationIntent", raw, &intent); err != nil {
+		return wire.ConversationIntent{}, err
+	}
+	scope, err := installed.WorkspaceScope(intent.Scope)
+	if err != nil {
+		return wire.ConversationIntent{}, err
+	}
+	return scope.checkIntent(origin, intent)
+}
+
+func (installed *Extension) WorkspaceScope(id wire.ConversationScopeID) (ConversationScope, error) {
+	if installed.workspaceAvailable() {
+		for _, declaration := range installed.Manifest.ConversationScopes {
+			if declaration.ID == id {
+				return installed.Manifest.conversationScope(declaration)
+			}
+		}
+	}
+	return ConversationScope{}, errors.New("workspace: undeclared conversation scope")
+}
+
+func ParseWorkspaceArguments(raw []byte, allowed ...string) (map[string]json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if len(raw) > wire.WorkspaceEnvelopeMost || strictJSON(raw) != nil || json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return nil, errors.New("workspace: invalid arguments")
+	}
+	for field := range fields {
+		if !slices.Contains(allowed, field) {
+			return nil, errors.New("workspace: unsupported argument")
+		}
+	}
+	return fields, nil
+}
+
 func (scope ConversationScope) ParseIntent(origin wire.WorkspaceUIID, raw []byte) (wire.ConversationIntent, error) {
 	var intent wire.ConversationIntent
 	if err := decodeWorkspace("ConversationIntent", raw, &intent); err != nil {
 		return wire.ConversationIntent{}, err
 	}
+	return scope.checkIntent(origin, intent)
+}
+
+func (scope ConversationScope) checkIntent(origin wire.WorkspaceUIID, intent wire.ConversationIntent) (wire.ConversationIntent, error) {
 	if intent.Scope != scope.declaration.ID || !slices.Contains(scope.declaration.UI, origin) {
 		return wire.ConversationIntent{}, errors.New("workspace: intent outside declared UI or scope")
 	}

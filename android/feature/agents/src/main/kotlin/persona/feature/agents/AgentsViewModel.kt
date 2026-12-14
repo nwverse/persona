@@ -117,18 +117,25 @@ internal class AgentsViewModel(
 ) : ViewModel() {
     val archives = archiveService?.let { api -> AgentArchivesState(api, viewModelScope) { key, archived ->
         if (archived) bindings?.onSessionClosed?.invoke(key)
-        else {
-            // Restored offline history must be discoverable even when the list was showing only running agents.
-            previous = null
-            groupFilter.value = null
-            settings.update { it.copy(quick = AgentQuickFilter.All, query = "", machineFilter = "", kept = emptySet(),
-                folded = if (it.query.isNotEmpty()) stashedFolds ?: it.folded else it.folded).also { stashedFolds = null } }
-            preferences.range(pairingScope, AgentRange.All)
-        }
+        else resetFiltersForRestoredAgents()
         _notice.value = AgentText(if (archived) R.string.agents_notice_archived else R.string.agents_notice_restored)
         _haptics.tryEmit(Haptic.Tap)
         repository.refresh()
     } }
+
+    private suspend fun resetFiltersForRestoredAgents() {
+        // Restored offline history must be discoverable even when the list was showing only running agents.
+        previous = null
+        groupFilter.value = null
+        settings.update { it.copy(quick = AgentQuickFilter.All, query = "", machineFilter = "", kept = emptySet(),
+            folded = if (it.query.isNotEmpty()) stashedFolds ?: it.folded else it.folded).also { stashedFolds = null } }
+        preferences.range(pairingScope, AgentRange.All)
+    }
+
+    /** Clears filters so Agents restored by Close Space Undo are immediately visible after refresh. */
+    internal fun revealRestoredAgents() {
+        viewModelScope.launch { resetFiltersForRestoredAgents() }
+    }
     private val operations = bindings?.operations?.let { AgentOperationsState(it, preferences.hubCache) }
     internal val sessions: SessionsRepository get() = repository
     internal val operationsApi: AgentOperations? get() = bindings?.operations
@@ -236,14 +243,14 @@ internal class AgentsViewModel(
     val hubNotice: StateFlow<HubNotice?> = combine(
         _hubUpdate,
         _hubHello,
-        connection.state,
+        combine(connection.state, connection.compatibility, ::Pair),
         _hubNoticeDismissed,
         selectedGroup,
-    ) { update, hello, connState, dismissed, _ ->
+    ) { update, hello, (connState, reportedCompat), dismissed, _ ->
         // The selected hub's hello as its connection kept it: the events carry every paired hub's, the last one is not
-        // necessarily the hub this page shows (#2157). Before any hello there is nothing to say (HubCompat.of).
-        // A plain getter: switching between two online groups changes no state, so the selection is read again here.
-        val compat = HubCompat.of(connection.lastHello ?: hello, appBuild, connected = connState == ConnectionState.Online)
+        // necessarily the hub this page shows (#2157). Retained admission incompatibility persists after disconnect.
+        val compat = if (reportedCompat != HubCompat.Ok) reportedCompat
+            else HubCompat.of(connection.lastHello ?: hello, appBuild, connected = connState == ConnectionState.Online)
         HubNotice.of(update, compat, dismissed)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -278,13 +285,20 @@ internal class AgentsViewModel(
         }
     }
 
-    fun startHubUpdate() {
+    fun startHubUpdate(onNeedsConfirmation: (() -> Unit)? = null) {
         viewModelScope.launch {
             try {
                 val updated = hubUpdates?.start(now = false)
                 if (updated != null) _hubUpdate.value = updated
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (conflict: HubUpdateConflictException) {
+                _hubUpdate.value = conflict.status
+                if (conflict.status.isClientCompatWarning) {
+                    onNeedsConfirmation?.invoke()
+                } else {
+                    _notice.value = AgentText(R.string.agents_notice_update_failed, persona.core.designsystem.failureReasonText(conflict))
+                }
             } catch (e: Exception) {
                 _notice.value = AgentText(R.string.agents_notice_update_failed, persona.core.designsystem.failureReasonText(e))
             }
