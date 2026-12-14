@@ -73,6 +73,7 @@ interface AgentsDependencies {
     fun coreTasksApi(): CoreTasksApi? = null
     fun personalTodosApi(): PersonalTodosApi? = null
     fun assistantModulesApi(): AssistantModulesApi? = null
+    fun standingAuthorizations(): StandingAuthorizationsSource? = null
     fun hubFeatures(): kotlinx.coroutines.flow.StateFlow<Set<String>> = kotlinx.coroutines.flow.MutableStateFlow(emptySet())
 }
 
@@ -92,6 +93,9 @@ val LocalAgentsDraftSource = staticCompositionLocalOf<AgentsDraftSource?> { null
 
 /** App supplies a service bound to the active pairing and pinned HTTP route. */
 val LocalAgentCreationService = staticCompositionLocalOf<AgentCreationService?> { null }
+
+/** App supplies the authority-bound sharing provider for the active hub groups. */
+val LocalAgentSharesProvider = staticCompositionLocalOf<AgentSharesProvider?> { null }
 
 @Suppress("UNUSED_PARAMETER")
 fun EntryProviderScope<NavKey>.agentsEntries(
@@ -186,6 +190,7 @@ fun AgentsListHost(
     androidx.compose.runtime.CompositionLocalProvider(
         LocalAgentsOperations provides (wiring.operations ?: LocalAgentsOperations.current),
         LocalAgentCreationService provides (wiring.creation ?: LocalAgentCreationService.current),
+        LocalAgentSharesProvider provides (wiring.agentShares ?: LocalAgentSharesProvider.current),
         LocalAgentsDraftSource provides (wiring.drafts ?: LocalAgentsDraftSource.current),
         persona.feature.chat.LocalHostAbilities provides hostAbilities,
     ) {

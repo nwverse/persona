@@ -1,11 +1,13 @@
 // One conversation: an agent in herdr on one of your computers, or a Persona assistant conversation.
 import { useAssistantIdentity } from "../../lib/assistant-identity";
+import { useRpgRoleIcons, type RpgRole } from "../../ui/RpgRoleIcon";
 import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
 import { defaultManager, LinkManager, useShownManager } from "../../lib/manager-choice";
 import { ReviewSourceContext } from "../../ui/review-source-context";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../lib/prompt-cache";
 import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { createPortal } from "react-dom";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import type { TextAnchor } from "../../lib/comments";
 import { attentionReason, copyableSessionId, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
@@ -14,6 +16,7 @@ import { conversationPage } from "../../lib/conversation-page";
 import { navigate, subscribeRoute, syncRouteAfterReplace, type SessionView } from "../../lib/router";
 import { canShowTerminal, composerSlot, otherView, terminalWaits, useSessionView, viewOnlyRow } from "../../lib/session-view";
 import { invalidateOverviewPanel } from "../../lib/use-shortcuts";
+import { runShortcut } from "../../lib/shortcuts";
 import { resumeInTerminal, terminalResume } from "../../lib/agent-resume";
 import { openLink } from "../../lib/links";
 import { closePanel, getPanel, openPanel, togglePanel, usePanel, useSidePanelHeader, type Panel } from "../../lib/panel";
@@ -72,16 +75,15 @@ import {
 import { Button, copyText, cx, Dialog, IconButton, Loading, Menu, toast, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
 import { Icon } from "../../ui/icons";
+import { subscribe as subscribeLook } from "../../ui/look";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../ui/code-terminal";
-import { useSidebarDerivedNav } from "../../lib/labs";
+import { useSidebarDerivedNav, workspaceLab } from "../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../lib/shell-entry";
 const SessionRelationBar = lazy(() => import("./SessionRelationBar").then((m) => ({ default: m.SessionRelationBar })));
 const ArchivedNotice = lazy(() => import("../../ui/ArchivedNotice"));
 const TakeoverAction = lazy(() => import("./TakeoverAction"));
-// Its words are in the rest of the catalog: a chunk of its own keeps them (and the toggle) out of the first screen.
-const ChatWidthToggle = lazy(() => import("./ChatWidthToggle").then((m) => ({ default: m.ChatWidthToggle })));
 const ClosedTaskNotice = lazy(() => import("./ClosedTaskNotice"));
 // Put in terminal on a reply's shell code blocks (ui/code-terminal.ts): its own chunk, loaded once one is drawn
 const PutInTerminal = lazy(() => import("./PutInTerminal").then((m) => ({ default: m.PutInTerminal })));
@@ -113,6 +115,7 @@ import {
   CONVERSATION_ARCHIVE,
   CONVERSATION_ASK_ON_SIDE,
   CONVERSATION_BACKGROUND_ACTIVITY,
+  CONVERSATION_CHAT_WIDTH,
   CONVERSATION_CLEAR,
   CONVERSATION_COMPACT,
   CONVERSATION_COPY_SESSION_ID,
@@ -134,6 +137,7 @@ import {
   CONVERSATION_SHARE,
   CONVERSATION_TASKS,
   CONVERSATION_TERMINAL,
+  chatWidthControl,
   projectConversationHeaderPlacements,
   resolveConversationHeaderPlacements,
   type ChatHeaderOfferedAction,
@@ -583,8 +587,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   embedded?: boolean;
   /** A task's or an Agent's side panel (TaskPanel, AgentPanel): the header is the panel's (PanelChrome). */
   panel?: PanelChrome;
-  /** The SidePanel that owns an embedded chat with its own header. */
-  embeddedPanel?: "team" | "sides" | "subagent";
+  /** The SidePanel that owns an embedded chat with its own header (a task's or an Agent's under the workspace's tabs,
+   *  #30419: Clear Context hands that panel its replacement as it does a chat with the panel's chrome). */
+  embeddedPanel?: "team" | "sides" | "subagent" | "task" | "agent";
   /** The work browser has verified that this session has an interactive pane. Standalone chats use their existing policy. */
   terminalAvailable?: boolean;
   /** Under the header: the assistant page's manager switcher (docs/assistant/managers.md "Clients"). */
@@ -3340,8 +3345,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     return Boolean(c && c.total > (c.sides ?? 0));
   });
   const [overviewOpen, setOverviewOpen] = useState(false);
+  // the right-hand workspace's Overview tab (#30419, D3, Settings › Labs): the overview drawn into the side panel's place
+  // for it (views/SidePanel.tsx OverviewSlot) instead of beside the chat
+  const overviewTab = panel?.kind === "overview" && panel.mid === mid && panel.sid === sid;
+  const overviewSlot = useOverviewSlot(overviewTab, mid, sid);
   const [focusSubagents, setFocusSubagents] = useState(0);
-  const kids = useChildSessions(mid, sid, (sideParent ? sideKids : Boolean(session?.children?.total) || Boolean(session?.archived) || overviewOpen) || Boolean(linkedChild), true, sideParent);
+  const kids = useChildSessions(mid, sid, (sideParent ? sideKids : Boolean(session?.children?.total) || Boolean(session?.archived) || overviewOpen || overviewTab) || Boolean(linkedChild), true, sideParent);
   // a lead's workers (#5180) are in its Team panel, not cards in its chat, and so are a parent's side sessions in its Side
   // sessions panel (#7944); the rest of what folds under it are child cards
   const childRows = useMemo(() => (kids.rows.some((c) => isWorker(c) || isSide(c)) ? kids.rows.filter((c) => !isWorker(c) && !isSide(c)) : kids.rows), [kids.rows]);
@@ -4203,7 +4212,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (activePanel && (activePanel.kind === "background" || activePanel.kind === "subagent") && activePanel.from === "overview") {
       openPanel(null);
     }
-    setOverviewOpen(true);
+    if (workspaceLab()) openPanel({ kind: "overview", mid, sid });
+    else setOverviewOpen(true);
     setFocusSubagents((n) => n + 1);
   }, [overviewSubagentsAsk, showOverview, mid, sid]);
   const subagentPanelAsk = useSubagentPanelAsk(mid, sid);
@@ -4784,8 +4794,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       >
         {/* everything over the composer: it shrinks and scrolls before the composer does (the composer grew, and its
             cards, task questions and notes stood taller than the dock, drawn up over the chat or pushing it to nothing);
-            the box clips what is in it, so its children keep a little room for their shadows (p-1; -m-1 gives it back) */}
-        <div ref={dockAbove} data-chat-dock-above data-scroll-box hidden={Boolean(picker) || composerLockedByHistory} className="-m-1 flex min-h-0 shrink flex-col gap-2 overflow-y-auto overscroll-contain p-1 empty:hidden">
+            the box clips what is in it, so its children keep a little room for their shadows (p-1; -m-1 gives it back).
+            Its bottom keeps 6 px (pb-1.5, -mb-1.5): the tray entries' row (Tasks.tsx), often last here, reaches 6 px out
+            for its touch area, and any more than this box keeps is a scrollbar beside them (#31584) */}
+        <div ref={dockAbove} data-chat-dock-above data-scroll-box hidden={Boolean(picker) || composerLockedByHistory} className="-m-1 -mb-1.5 flex min-h-0 shrink flex-col gap-2 overflow-y-auto overscroll-contain p-1 pb-1.5 empty:hidden">
         {/* a phone on its side: the plan's pill, the run's status and the queue share one line. One wrapper either way
             (no box of its own otherwise), so the pill and a flyout pinned on it stay when the phone turns */}
         {(pills || running || (short && queue)) && (
@@ -5028,6 +5040,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       </div>
       {decisionDrill && (
         <DecisionSourceDialog key={decisionKey(decisionDrill)} open card={decisionDrill} onClose={() => setDecisionDrill(null)} />
+      )}
+      {session && showOverview && overviewSlot && createPortal(
+        <PageBoundary page={`overview:${mid}/${sid}`}>
+          <Suspense fallback={null}>
+            <SessionOverview inPanel id={overviewId} session={session} machineName={machineName} items={tr.items} tasks={tasks}
+              children={kids.rows} onJumpToCall={jump} focusSubagents={focusSubagents} />
+          </Suspense>
+        </PageBoundary>,
+        overviewSlot,
       )}
       {session && overview && overviewMounted && (
         <PageBoundary page={`overview:${mid}/${sid}`}>
@@ -5281,6 +5302,16 @@ export const Header = memo(function Header({
   takeoverBusy?: boolean;
 }) {
   const preferTab = useHerdrTabName();
+  const rpgIcons = useRpgRoleIcons();
+  const headerRpgRole: RpgRole | undefined = !rpgIcons
+    ? undefined
+    : assistant && main
+      ? "wizard"
+      : direction
+        ? "wraith"
+        : session && !assistant
+          ? rpgIcons.sessionRpgRole(session)
+          : undefined;
   const primaryTab = session && !assistant && !direction ? sessionDisplayTab(session, preferTab) : "";
   const title = primaryTab || baseTitle;
   const titleDetail = primaryTab && session ? sessionTitleDetail(session, preferTab) : "";
@@ -5382,6 +5413,19 @@ export const Header = memo(function Header({
     ? () => openSideTerminal(session.machine_id, session.session_id)
     : undefined;
   const showFiles = Boolean(session && !assistant && session.cwd);
+  // Settings › Labs › "Right-hand workspace" (#30419): the side panel's own buttons fold into one Workspace button, in an
+  // Agent chat Session overview's place (its first tab, D3), in a Persona chat Tasks'; Files, Screen and Terminal are its
+  // tabs (⌘J and ⋯ still switch the middle). As ⌘B it closes the panel or brings back the one closed last, else the
+  // overview or the tasks.
+  const workspaceAgent = !chrome && Boolean(overview) && workspaceLab();
+  const workspace = workspaceAgent || Boolean(!chrome && assistant && placement && workspaceLab());
+  const toWorkspace = (first: () => void) => ({
+    label: t("chat-chatview.workspace"),
+    icon: "workspace" as const,
+    pressed: Boolean(panel),
+    checked: Boolean(panel),
+    onSelect: () => { if (!runShortcut("right-panel")) first(); },
+  });
   const flipView = () => view && onView?.(otherView(view));
   const openFiles = () => session && togglePanel({ kind: "files", mid: session.machine_id, sid: session.session_id, cwd: session.cwd });
   const openGit = () => session && togglePanel({ kind: "git", mid: session.machine_id, sid: session.session_id, cwd: session.current_cwd || session.current_worktree || session.cwd });
@@ -5481,11 +5525,13 @@ export const Header = memo(function Header({
         : undefined;
   const offeredHeaderActions: ChatHeaderOfferedAction[] = [];
   if (placement) {
+    const tasks = () => placement.onSelect(CONVERSATION_TASKS);
     offeredHeaderActions.push({
       id: CONVERSATION_TASKS,
       pressed: placement.checked,
       checked: placement.checked,
-      onSelect: () => placement.onSelect(CONVERSATION_TASKS),
+      onSelect: tasks,
+      ...(workspace && assistant && toWorkspace(tasks)),
     });
   }
   if (resolvedLocateTarget) {
@@ -5514,9 +5560,14 @@ export const Header = memo(function Header({
         if (showingSubagent) closePanel();
         if (!showingSubagent || !overview.open) overview.toggle();
       },
+      // with the running count it had, and the terminal's dot while the terminal waits on a dialog
+      ...(workspaceAgent && session && {
+        ...toWorkspace(() => openPanel({ kind: "overview", mid: session.machine_id, sid: session.session_id })),
+        attentionDot: termDot ? { terminalWaits: true } : undefined,
+      }),
     });
   }
-  if (showFiles) {
+  if (showFiles && !workspaceAgent) {
     offeredHeaderActions.push({
       id: CONVERSATION_FILES,
       menuKey: "files",
@@ -5594,7 +5645,7 @@ export const Header = memo(function Header({
       onSelect: () => { if (agentArchiveOffer !== "busy") void archiveAgent(session, false, appArchiveDeps); },
     });
   }
-  if (showTerminal && phone && !(isAgentMenu && !chrome && terminalVisible)) {
+  if (showTerminal && (phone || workspaceAgent) && !(isAgentMenu && !chrome && terminalVisible)) {
     offeredHeaderActions.push({
       id: CONVERSATION_TERMINAL,
       menuKey: "terminal",
@@ -5718,6 +5769,13 @@ export const Header = memo(function Header({
       menuKey: "background-activity",
       onSelect: () => { void BackgroundActivity.preload().then(onActivity, onActivity); },
     });
+  }
+  const widthControl = chatWidthControl.useModule(!compactHeaderWidth && Boolean(projectedPlacements?.regular.entries.some(
+    (entry) => entry.id === CONVERSATION_CHAT_WIDTH && entry.visibility !== "hidden",
+  )));
+  const chatWidth = useSyncExternalStore(subscribeLook, () => widthControl?.chatWidth(), () => undefined);
+  if (widthControl && chatWidth) {
+    offeredHeaderActions.push({ id: CONVERSATION_CHAT_WIDTH, ...widthControl.chatWidthAction(chatWidth) });
   }
   const { toolbar, overflow, overflowIds } = resolveConversationHeaderPlacements(
     logicalWidth,
@@ -5891,7 +5949,13 @@ export const Header = memo(function Header({
         {pinned && !assistant && <span role="img" aria-label={t("chat-chatview.pinned")} title={t("chat-chatview.pinned")} className="mr-1 flex shrink-0 text-ink-3"><Icon name="pin" size={13} /></span>}
         {session?.loop && !assistant && <LoopMark session={session} now={now} onOpen={() => openBackgroundPanel(session.machine_id, session.session_id)} />}
         {session && !assistant && <AgentDeviceMark session={session} machineName={machineName} />}
-        {assistant && !headBesidePage && <span data-chat-face className="mr-1.5 flex shrink-0"><AssistantFace session={session} last={last} /></span>}
+        {rpgIcons && headerRpgRole ? (
+          <span data-chat-role-icon={headerRpgRole} className="mr-1.5 flex shrink-0">
+            <rpgIcons.RpgRoleIcon role={headerRpgRole} size={26} />
+          </span>
+        ) : (
+          assistant && !headBesidePage && <span data-chat-face className="mr-1.5 flex shrink-0"><AssistantFace session={session} last={last} /></span>
+        )}
         {editing && session ? (
           <TitleEditor session={session} title={primaryTab ? session.title || baseTitle : title} onDone={() => setEditing(false)} />
         ) : assistant && main && items.length > 0 ? (
@@ -5938,7 +6002,6 @@ export const Header = memo(function Header({
         </Button>
       )}
       <ChatHeaderActions actions={toolbar} />
-      <Suspense fallback={null}><ChatWidthToggle /></Suspense>
       {team && (
         <span className="relative flex shrink-0">
           <IconButton icon="users" label={team.needs && !team.open ? t("chat-chatview.team_needs_you") : t("chat-chatview.team")} onClick={team.onToggle} active={team.open} />
@@ -5967,9 +6030,9 @@ export const Header = memo(function Header({
         </span>
       )}
       {/* at every width, a press away (the owner, 2026-12-04): on a phone too, beside the ⋯ rather than in it */}
-      {screenOffered && <IconButton icon="monitor" label={t("chat-chatview.screen")} onClick={openScreen} active={screenOpen} />}
+      {screenOffered && !workspace && <IconButton icon="monitor" label={t("chat-chatview.screen")} onClick={openScreen} active={screenOpen} />}
       {/* the terminal: one button to the other view at every width (cindy's terminal is one of its right sidebar's tabs) */}
-      {view && onView && !toolbarHasTerminal && (terminalVariant === "icon-label" ? (
+      {view && onView && !toolbarHasTerminal && !workspaceAgent && (terminalVariant === "icon-label" ? (
         <ChatHeaderActions action={{
           key: CONVERSATION_TERMINAL,
           icon: view === "chat" ? "terminal" : "chat",
@@ -6083,6 +6146,19 @@ function LoopMark({ session, now, onOpen }: { session: Session; now: number; onO
       <Icon name="loop" size={13} />
     </button>
   );
+}
+
+/** The side panel's place for the session overview while the workspace's Overview tab shows it (#30419): OverviewSlot in
+ *  views/SidePanel.tsx tells the window when it comes and goes. */
+function useOverviewSlot(on: boolean, mid: string, sid: string): HTMLElement | null {
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    const find = () => setSlot(on ? document.querySelector<HTMLElement>(`[data-overview-slot=${JSON.stringify(`${mid}/${sid}`)}]`) : null);
+    find();
+    window.addEventListener("persona:overview-slot", find);
+    return () => window.removeEventListener("persona:overview-slot", find);
+  }, [on, mid, sid]);
+  return slot;
 }
 
 /** The title being renamed in place (#5421, cindy's SessionRenameInput): Enter or leaving the field saves, Esc cancels

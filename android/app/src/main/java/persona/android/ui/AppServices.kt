@@ -83,6 +83,10 @@ class ShellSession(
     val personalTodosApi: PersonalTodosApi? = null,
     val assistantModulesApi: AssistantModulesApi? = null,
     val capabilitiesCatalogApi: CapabilitiesCatalogApi? = null,
+    /** Terminal panes across every hub group (Open Terminal Here, #5832); null in demo mode. */
+    val panes: TerminalPanes? = null,
+    /** Selected hub group standing authorizations (for Core Task communication grants); null in demo mode. */
+    val standingAuthorizations: StandingAuthorizationsSource? = null,
 ) {
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
@@ -100,6 +104,7 @@ class ShellSession(
         override fun coreTasksApi() = this@ShellSession.coreTasksApi
         override fun personalTodosApi() = this@ShellSession.personalTodosApi
         override fun assistantModulesApi() = this@ShellSession.assistantModulesApi
+        override fun standingAuthorizations() = this@ShellSession.standingAuthorizations
         override fun hubFeatures() = this@ShellSession.features
     }
 }
@@ -123,6 +128,7 @@ class AppServices @Inject constructor(
     private val hubUpdates: persona.core.contracts.api.HubUpdates,
     private val computers: ComputerPairing,
     private val privilegedShell: PrivilegedShellController,
+    private val standingAuthorizations: StandingAuthorizationsSource,
 ) {
     private val app = application as PersonaApp
     /** Terminal, files, chat actions and machine metrics of every hub group (docs/android/android.md "Multiple hubs"). */
@@ -161,7 +167,10 @@ class AppServices @Inject constructor(
                 if (app.hub.value !== hub) return@collectLatest
                 val socket = hub.connection
                 val knowledgeState = MutableStateFlow<KnowledgeRepository?>(null)
-                val knowledgeConnection = object : KnowledgeConnection { override val current = knowledgeState.asStateFlow() }
+                val knowledgeConnection = object : KnowledgeConnection {
+                    override val current = knowledgeState.asStateFlow()
+                    override val events = socket.events
+                }
                 fun current() = app.hub.value === hub
                 // Each carried module's part of this pairing (Modules.kt); its calls follow the live route with the pairing's
                 // pinned client and active route's token, like metrics.
@@ -229,7 +238,8 @@ class AppServices @Inject constructor(
                     countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement,
                     review = stack.bindings.review, coreTasksApi = stack.coreTasksApi,
                     personalTodosApi = stack.personalTodosApi, assistantModulesApi = stack.assistantModulesApi,
-                    capabilitiesCatalogApi = stack.capabilitiesCatalogApi)
+                    capabilitiesCatalogApi = stack.capabilitiesCatalogApi, panes = shell.panes,
+                    standingAuthorizations = standingAuthorizations)
                 try {
                     coroutineScope {
                         launch {
@@ -397,6 +407,8 @@ internal class OnlyWithRoute(private val delegate: KnowledgeRepository, private 
     override suspend fun handOff(id: String, request: MeetingHandoffRequest) = routed { delegate }.handOff(id, request)
     override suspend fun topicsCurationEnabled() = routed { delegate }.topicsCurationEnabled()
     override suspend fun setTopicsCurationEnabled(enabled: Boolean) = routed { delegate }.setTopicsCurationEnabled(enabled)
+    override suspend fun liveMeetingRoom(id: String) = routed { delegate }.liveMeetingRoom(id)
+    override suspend fun setMeetingAttendance(id: String, role: MeetingAttendanceRole) = routed { delegate }.setMeetingAttendance(id, role)
 }
 
 @Module

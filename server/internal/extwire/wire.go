@@ -17,18 +17,22 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+const webBundleConsumeCopyRoute = "POST " + webBundleRuntimePath + "/copy-refs/{ref}/consume"
+
 // Routes are the routes the manager answers (net/http patterns): the hub relays each request on them to the manager
 // over a relay stream (RelayKind), so a response streams (SSE, a WebSocket) as it did. The manager registers these
 // and no others (extmgr.TestRoutesAreTheWireOnes).
 var Routes = []string{
 	"/api/v1/extensions",
 	"/api/v1/extensions/",
+	"GET /api/v1/extensions/-/discover",
 	"GET " + webBundlePath,
-	"POST " + webBundlePath + "/review",
 	"POST " + webBundlePath + "/authorize",
 	"POST " + webBundlePath + "/revoke",
 	"GET " + webBundleRuntimePath + "/payload",
 	"POST " + webBundleRuntimePath + "/actions/{action}",
+	webBundleConsumeCopyRoute,
+	"POST " + webBundleRuntimePath + "/queries/{query}",
 	"/api/v1/extensions/-/web-shells",
 	RouteThemeTokens,
 	RouteWebSurfaces,
@@ -108,8 +112,9 @@ var KeptRoutes = []string{
 // Headers the hub sets on a relayed request: who asked, as its auth found it. Any the client sent are dropped.
 const (
 	HeaderHub            = "X-Persona-Hub"
-	HeaderClient         = "X-Persona-Client"          // sanitized client platform/version ("web/1", "ios-app/3.0+400", …)
-	HeaderUIPlatform     = "X-Persona-UI-Platform"     // the platform in the hub's kept UI list key
+	HeaderClient         = "X-Persona-Client"      // sanitized client platform/version ("web/1", "ios-app/3.0+400", …)
+	HeaderUIPlatform     = "X-Persona-UI-Platform" // the platform in the hub's kept UI list key
+	HeaderUICapabilities = "X-Persona-UI-Capabilities"
 	HeaderDevice         = "X-Persona-Device"          // the device token's id ("" for the master token)
 	HeaderDeviceName     = "X-Persona-Device-Name"     // its name
 	HeaderRole           = wire.HeaderRole             // full | answer | extension | … (the Go SDK has it too)

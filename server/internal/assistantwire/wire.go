@@ -87,9 +87,6 @@ type Hello struct {
 	// TodoAnswerDelivery means the hub takes EventTodoAnswerDelivery: it settles the receipts of answers the manager
 	// answered with delivered "pending" (#25289). An older hub never sends it, and drops the event.
 	TodoAnswerDelivery bool `json:"todo_answer_delivery,omitempty"`
-	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
-	// to the owner request and supports jobs executed entirely by the manager.
-	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
 	// QuietPush: the hub's push tiering switch (the low-distraction switch, docs/server/server.md) is on. The manager
 	// then holds back what is its own to send, by the same levels the hub filters pushes by: a supervised card is not
 	// handed to the owner on a timeout, a P1 escalation and conclusion / progress cards post nothing. An older hub never
@@ -204,6 +201,10 @@ type Placement struct {
 	// manager.json ("assistant_rewind_enabled": false). Default is enabled (false); never disables read-only viewing
 	// of already saved historical branches (#18238).
 	AssistantRewindOff bool `json:"assistant_rewind_off,omitempty"`
+	// AutoMemoryOff: manager.json's "assistant.auto_memory" is false. The assistant's instructions say not to write
+	// memory, and the conversations in its own directory start without the shared memory (proto.AssistantLark
+	// carries it to the nodes). Default (false) keeps the memory.
+	AutoMemoryOff bool `json:"auto_memory_off,omitempty"`
 }
 
 // DeviceCall is device.call's params. Device is a machine id, or DeviceAll for DeviceDevicesList and fleet-wide DeviceInteractionsList.

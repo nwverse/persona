@@ -70,6 +70,8 @@ type UIPlace struct {
 	FallbackUI string                  `json:"fallback_ui,omitempty"`
 	// DefaultHidden is a producer annotation for new entries that are discovered through the placement protocol.
 	DefaultHidden bool `json:"-"`
+	// Upload: the files a button of the page (action.upload) may take from the user (extension_uploads.go).
+	Upload *extension.UIUpload `json:"upload,omitempty"`
 }
 
 // uiPlaces are the plugins' UI of placement (every slot's but launcher sections' when it is empty); for launcher
@@ -96,7 +98,7 @@ func hasUIPlaces(provider *extension.Extension) bool {
 	return provider != nil && provider.Full != nil && len(provider.Full.Contributes["ui"]) != 0
 }
 
-func (ps *extensions) uiPlaces(placement, base, platform string) []UIPlace {
+func (ps *extensions) uiPlaces(placement, base, platform string, caps extwire.UICapabilities) []UIPlace {
 	out := []UIPlace{}
 	if ps == nil {
 		return out
@@ -137,12 +139,12 @@ func (ps *extensions) uiPlaces(placement, base, platform string) []UIPlace {
 			case u.Placement == "inbox_item" && (hp == nil || !ps.servesConnector(hp, u.Connector)):
 				continue
 			}
-			selected, available := p.Manifest.UIFor(items, u, platform)
+			selected, available := p.Manifest.UIForCapabilities(items, u, platform, caps)
 			if !available {
 				continue
 			}
 			custom := selected.WebBundle.Tier != ""
-			if custom && p.ReviewableWebBundle(selected.ID) == nil {
+			if custom && p.ActiveWebBundle(selected.ID) == nil {
 				selected, available = p.Manifest.DeclarativeUIFor(items, u, platform)
 				custom = false
 			}
@@ -151,7 +153,7 @@ func (ps *extensions) uiPlaces(placement, base, platform string) []UIPlace {
 			}
 			// The saved navigation entry and route keep the primary page's ID.
 			place := UIPlace{Extension: p.Record.ID, ExtensionName: p.Manifest.Name, ID: u.ID, Title: u.Title, Placement: u.Placement,
-				Size: slot.Size, Icon: u.Icon, Opens: u.Opens, Connector: u.Connector, Group: u.Group, IconColor: u.IconColor}
+				Size: slot.Size, Icon: u.Icon, Opens: u.Opens, Connector: u.Connector, Group: u.Group, IconColor: u.IconColor, Upload: u.Upload}
 			if custom {
 				place.WebBundle = &extwire.WebBundlePlace{Tier: extwire.WebBundleTier(selected.WebBundle.Tier), Entry: selected.WebBundle.Entry}
 				if fallback, ok := p.Manifest.DeclarativeUIFor(items, u, platform); ok && hasUI {
@@ -265,6 +267,8 @@ type uiRequest struct {
 	State  string            `json:"state,omitempty"`
 	Action string            `json:"action,omitempty"`
 	Values map[string]string `json:"values,omitempty"`
+	// Uploads are the finished uploads an action with upload sends (extension_uploads.go).
+	Uploads []string `json:"uploads,omitempty"`
 }
 
 func requestUIPlatform(r *http.Request, uiContext string) string {
@@ -460,6 +464,17 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 				return res, err
 			}
 		}
+		if len(in.Uploads) > 0 {
+			if in.Action == "" {
+				return res, uploadRefused(http.StatusBadRequest, "bad_request", "only an action takes files")
+			}
+			files, done, err := h.claimUploads(p.Record.ID, item, in.Uploads)
+			if err != nil {
+				return res, err
+			}
+			defer done()
+			params.Files = files
+		}
 		if result, handled, err := h.pageLegacy(ctx, p, hp, item, slot, params, in); handled {
 			return result, err
 		}
@@ -548,7 +563,7 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 
 // checkPushes holds the pages a view's actions (and an action's answer) push to the extension's own whole pages: a
 // push names one of its ui contributions that is an extension_page or a nav_page, or none for the one drawing (which
-// must then be a whole page itself: a card or a machine's section opens a page by name).
+// must then be a whole page or a side panel itself: a card or a machine's section opens a page by name).
 func checkPushes(m *extension.Manifest, from extension.UIItem, v *extension.View, also *extension.Push) error {
 	pushes := []*extension.Push{also}
 	for _, a := range extension.Actions(v) {
@@ -569,7 +584,8 @@ func checkPushes(m *extension.Manifest, from extension.UIItem, v *extension.View
 			}
 			target = m.UIs()[i]
 		}
-		if !extension.FullPage(target.Placement) {
+		// a side panel pushes pages of its own (no ui, or its own id); a named push opens a whole page
+		if !extension.FullPage(target.Placement) && !(target.ID == from.ID && extension.SidePanel(from.Placement)) {
 			return i18n.Err("hub-extension_ui.push_not_page", i18n.Args{"ui": target.ID})
 		}
 	}
@@ -704,7 +720,8 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 				base = gw.base
 			}
 		}
-		places := h.extensions.localizeUI(h.requestLang(r), h.extensions.uiPlaces(placement, base, discoveryUIPlatform(r)))
+		caps := principalOf(r.Context()).UICapabilities
+		places := h.extensions.localizeUI(h.requestLang(r), h.extensions.uiPlaces(placement, base, discoveryUIPlatform(r), caps))
 		pagesOverview := r.URL.Query().Get("pages_overview") == "1"
 		places = append(places, h.pagesPlaces(r, placement, pagesOverview)...) // the assistant's pages, after the extensions' own (pages_hook.go)
 		if h.opts.LegacyUIPlaces != nil {
@@ -730,7 +747,10 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 		var nativeResult json.RawMessage
 		in.nativeResult = &nativeResult
 		res, err := h.uiCall(r.Context(), r.PathValue("id"), r.PathValue("ui"), in)
+		var refused *uploadError
 		switch {
+		case errors.As(err, &refused):
+			writeExtensionResponseError(w, r, refused.status, refused.code, refused)
 		case errors.Is(err, errNoExtension), errors.Is(err, errNoMachine), errors.Is(err, errNoItem):
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", err)
 		case errors.Is(err, errUnsupportedClient):
@@ -881,7 +901,7 @@ func (ps *extensions) tellInvalid(hp *hubExtension, p *extension.Extension) {
 			continue
 		}
 		for _, platform := range wire.Platforms {
-			if page, ok := p.Manifest.UIFor(items, item, platform); ok && ids[page.ID] {
+			if page, ok := p.Manifest.DeclarativeUIFor(items, item, platform); ok && ids[page.ID] {
 				aliases = append(aliases, item.ID)
 				break
 			}

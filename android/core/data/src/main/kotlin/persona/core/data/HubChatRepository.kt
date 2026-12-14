@@ -461,9 +461,13 @@ class HubChatRepository(
         override suspend fun deleteUndelivered(session: Session, messageId: String) = delegate.deleteUndelivered(session, messageId)
         override suspend fun info(session: Session) = delegate.info(session)
         override suspend fun completeRow(session: Session) = delegate.completeRow(session)
+        override suspend fun completeRow(session: Session, includeArchived: Boolean) =
+            delegate.completeRow(session, includeArchived)
         override suspend fun childRows(session: Session) = delegate.childRows(session)
         override suspend fun childPage(session: Session, since: String?) = delegate.childPage(session, since)
         override suspend fun interactionHistory(session: Session) = delegate.interactionHistory(session)
+        override suspend fun standingAuthorizations(session: Session) = delegate.standingAuthorizations(session)
+        override suspend fun revokeStandingAuthorization(session: Session, id: String) = delegate.revokeStandingAuthorization(session, id)
         override suspend fun restoreModel(session: Session) = delegate.restoreModel(session)
         override suspend fun catalogPrices(ids: List<String>) = delegate.catalogPrices(ids)
         override suspend fun fork(session: Session, atItemId: String): String {
@@ -486,6 +490,9 @@ class HubChatRepository(
             delegate.startCodexContinuation(session, info, operationId)
         override suspend fun codexContinuationOperation(session: Session, operationId: String) =
             delegate.codexContinuationOperation(session, operationId)
+        override suspend fun questionReads(session: SessionKey) = delegate.questionReads(session)
+        override suspend fun markQuestionsRead(session: SessionKey, ids: List<String>) =
+            delegate.markQuestionsRead(session, ids)
     }
 
     /** The composer shares interruption state with menu actions. Failed requests leave it unchanged. */

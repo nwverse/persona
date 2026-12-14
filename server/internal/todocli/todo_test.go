@@ -7,13 +7,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/clitext"
+	"github.com/nwverse/persona/server/internal/hubclient"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 const testToken = "fixture-device-credential"
@@ -97,6 +101,40 @@ func TestListResolveAndShow(t *testing.T) {
 	}
 }
 
+// TestNoteStampReadsTheUserZone: a note's stamp is in the user's zone as the Persona server reports it for the to-do's
+// manager, and in labelled UTC while the server does not know it or cannot answer, never in this computer's zone.
+func TestNoteStampReadsTheUserZone(t *testing.T) {
+	now := time.Date(2026, 12, 13, 14, 6, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		want       string
+	}{
+		{"user zone", `{"timezone":"Asia/Tokyo"}`, http.StatusOK, "[2026-12-13 23:06] "},
+		{"zone not known", `{}`, http.StatusOK, "[2026-12-13 14:06 UTC] "},
+		{"zone not valid", `{"timezone":"Not/AZone"}`, http.StatusOK, "[2026-12-13 14:06 UTC] "},
+		{"server unavailable", `{"error":"unavailable"}`, http.StatusServiceUnavailable, "[2026-12-13 14:06 UTC] "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != assistantPath || r.URL.Query().Get("manager") != "other" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			})
+			base, err := hubclient.BaseURL(os.Getenv("PERSONA_TODO_HUB"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := hubclient.New(base, testToken, i18n.En, 5*time.Second)
+			if got := noteStamp(t.Context(), c, url.Values{"manager": {"other"}}, now); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBindingsAndWrites(t *testing.T) {
 	requests := make(chan string, 10)
 	setup(t, func(w http.ResponseWriter, r *http.Request) {
@@ -106,6 +144,10 @@ func TestBindingsAndWrites(t *testing.T) {
 		}
 		if r.URL.Query().Get("manager") != "assistant" {
 			t.Error("wrong manager")
+		}
+		if r.Method == "GET" && r.URL.Path == assistantPath {
+			io.WriteString(w, `{"timezone":"Asia/Tokyo"}`)
+			return
 		}
 		if r.Method != "GET" {
 			body, _ := io.ReadAll(r.Body)
@@ -225,5 +267,95 @@ func TestExactIDAndSafeBinding(t *testing.T) {
 	}
 	if err := Run(t.Context(), []string{"new", "Plant", "--bind"}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "todo_created") {
 		t.Fatalf("missing created ID: %v", err)
+	}
+}
+
+func TestLocalHubJSONDiscoveryAndRemoteTokenGuard(t *testing.T) {
+	const localTok = "local-hub-secret-token-xyz"
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		if gotAuth != "Bearer "+localTok {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == todosPath {
+			io.WriteString(w, rows)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	home := t.TempDir()
+	listenAddr := strings.TrimPrefix(srv.URL, "http://")
+	cfgBytes, err := json.Marshal(localHubConfig{Listen: listenAddr, Token: localTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "hub.json"), cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PERSONA_HOME", home)
+	t.Setenv("PERSONA_TODO_HUB", "")
+	t.Setenv("PERSONA_TODO_TOKEN", "")
+	t.Chdir(t.TempDir())
+
+	// 1. Zero-config local hub.json auto-discovery succeeds without env vars or flags.
+	var out strings.Builder
+	if err := Run(t.Context(), []string{"ls"}, nil, &out); err != nil {
+		t.Fatalf("local hub.json discovery failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Garden") || strings.Contains(out.String(), localTok) {
+		t.Fatalf("unexpected output or token leak: %q", out.String())
+	}
+
+	// 2. Explicit loopback --hub without token still borrows local hub.json token.
+	out.Reset()
+	if err := Run(t.Context(), []string{"ls", "--hub", srv.URL, "--json"}, nil, &out); err != nil {
+		t.Fatalf("loopback --hub with local token failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Garden") || strings.Contains(out.String(), localTok) {
+		t.Fatalf("unexpected loopback output or token leak: %q", out.String())
+	}
+
+	// 3. Guard: explicit non-loopback --hub must NEVER borrow local hub.json's master token.
+	out.Reset()
+	err = Run(t.Context(), []string{"ls", "--hub", "https://hub.example.com"}, nil, &out)
+	if err == nil || strings.Contains(err.Error(), localTok) || strings.Contains(out.String(), localTok) {
+		t.Fatalf("expected error without borrowing or leaking local token, got err=%v out=%q", err, out.String())
+	}
+
+	// 4. Guard: explicit non-loopback PERSONA_TODO_HUB must NEVER borrow local hub.json's master token.
+	t.Setenv("PERSONA_TODO_HUB", "https://hub.example.com")
+	out.Reset()
+	err = Run(t.Context(), []string{"ls"}, nil, &out)
+	if err == nil || strings.Contains(err.Error(), localTok) || strings.Contains(out.String(), localTok) {
+		t.Fatalf("expected error for non-loopback env hub without borrowing local token, got err=%v out=%q", err, out.String())
+	}
+
+	// 5. Explicit --hub and --token-file override both local hub.json and env vars.
+	const overrideTok = "explicit-override-token-123"
+	overrideSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+overrideTok {
+			http.Error(w, `{"error":"wrong token"}`, http.StatusUnauthorized)
+			return
+		}
+		io.WriteString(w, `{"todos":[{"id":"todo_ov1","title":"Override"}]}`)
+	}))
+	t.Cleanup(overrideSrv.Close)
+
+	tokFile := filepath.Join(t.TempDir(), "override-token")
+	if err := os.WriteFile(tokFile, []byte(overrideTok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PERSONA_TODO_TOKEN", "wrong-env-token")
+	out.Reset()
+	if err := Run(t.Context(), []string{"ls", "--hub", overrideSrv.URL, "--token-file", tokFile}, nil, &out); err != nil {
+		t.Fatalf("explicit flags did not override env/hub.json: %v", err)
+	}
+	if !strings.Contains(out.String(), "Override") || strings.Contains(out.String(), overrideTok) || strings.Contains(out.String(), localTok) {
+		t.Fatalf("unexpected override output or token leak: %q", out.String())
 	}
 }

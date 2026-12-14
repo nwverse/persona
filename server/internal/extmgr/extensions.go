@@ -162,7 +162,9 @@ type hubExtension struct {
 	contributions    map[string][]extension.ExportedContribution
 	invalid          invalidations
 	modelChannel     modelChannelDebouncer
+	memChangedWarned atomic.Bool
 	webBundleActions checkLimiter
+	webBundleQueries checkLimiter
 	reviewTickets    sync.Map
 
 	id     string
@@ -253,6 +255,8 @@ type extensions struct {
 	runtimeLocks map[string]*runtimeApplyLock
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
+	// memory tracks per-source memory.changed invalidations and targeted single-source refreshes (memory_sources.go).
+	memory memorySourcesTracker
 	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
 	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
 	dropLogs dropLogLimiter
@@ -483,7 +487,6 @@ func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) E
 	if ps.h != nil {
 		ps.speechProviderView(ctx, p, &v)
 		ps.voiceView(ctx, p, &v)    // runs, but no conversation starts without an upstream (voice_extension.go)
-		ps.volcView(ctx, p, &v)     // runs, but nothing transcribes or reads aloud without a key (volc_extension.go)
 		ps.imessageView(ctx, p, &v) // no connector until its one Mac is picked (imessage_extension.go)
 	}
 	if m.NodeProgram() != nil {
@@ -658,7 +661,6 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 		}
 	}
 	h.addVoiceExtension(ctx, reg, store) // `personad voice`, taking hub.json's entry of it over (voice_extension.go)
-	h.addVolcExtension(ctx, reg, store)  // `personad volc`, off until the owner turns it on (volc_extension.go)
 	// The rows of a module an installed extension may supply wait unread while nothing may serve them: a built-in's
 	// row on a build without it, or any row of a module the modules setting switched off (module_providers.go).
 	for _, m := range modapi.ExtensionModules() {
@@ -745,7 +747,7 @@ func (ps *extensions) changed(c extension.Change) {
 		}
 		ps.h.webBundleInstallationChanged(ctx, c.ID, prune)
 	}
-	memorySourcesChanged()                                               // the memory sources are read again at the next assembly (memory_sources.go)
+	ps.memorySourcesConfigChanged(c)                                     // the memory sources are read again at the next assembly (memory_sources.go)
 	go ps.refreshLeaseReadiness(ps.runtimeContext(context.Background())) // read the readiness again off the lease round's path
 	if ps.h != nil && ps.h.opts.TranscriptionChanged != nil {
 		defer ps.h.opts.TranscriptionChanged()
@@ -1040,6 +1042,8 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	hp := &hubExtension{id: id, kind: p.Manifest.Kind(), stats: ps.stats.of(id), recordUpdatedAt: p.Record.UpdatedAt, settingsEpoch: &epoch}
 	hp.webBundleActions.most = 8
 	hp.webBundleActions.window = webBundleActionWindow
+	hp.webBundleQueries.most = 32
+	hp.webBundleQueries.window = webBundleQueryWindow
 	if p.Manifest.Exports != nil {
 		hp.contributions = ps.reg.ContributionsToContext(ctx, id)
 	}
@@ -1257,6 +1261,11 @@ func (ps *extensions) spec(ctx context.Context, p *extension.Extension, hp *hubE
 			}
 		}
 	}
+	// The machine programs it reuses (manifest.tools), as install found them; in a Linux sandbox (Wrap set), still ones
+	// the sandbox shows. Not for a built-in, which never runs a package's tools (specOf).
+	if err == nil && p.Record.Source != extension.SourceBuiltin && p.Record.Remote == nil {
+		err = ps.reusedToolsUsable(p.Record.ID, p.Record.Version, s.Wrap != nil && runtime.GOOS == "linux")
+	}
 	// The HTTP socket the manager hands out, where confine left it; the program binds it itself. One that serves only
 	// HTTP has nothing to run without it. One that speaks the protocol still starts and its log says why its HTTP side
 	// will not: a program that keeps serving the protocol without that socket keeps working (the Go SDK's Main exits).
@@ -1288,7 +1297,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	hp.standIn.Store(standIn)
 	m := p.Manifest
 	id := p.Record.ID
-	s := host.Spec{ID: id, Name: m.Name, Logf: ps.hostLogf()}
+	s := host.Spec{ID: id, Name: m.Name, Logf: ps.hostLogf(), PrivateOutput: p.Record.Granted.Secrets != nil}
 	if st := ps.stats.of(id); st != nil {
 		s.Observe = st
 	}
@@ -1558,6 +1567,8 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return ps.storageCall(ctx, p, method, params)
 		}
 		switch method {
+		case "secrets.get", "secrets.put", "secrets.delete", "secrets.list":
+			return ps.secretsCall(ctx, p, method, params)
 		case "hub.context":
 			return ps.h.runtimeInfo(), nil
 		case "notify.compat":
@@ -1673,6 +1684,10 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if event == extwire.EventModelChannelChanged {
 			ps.modelChannelChangedEvent(hp, p, params)
+			return
+		}
+		if event == extwire.EventMemoryChanged {
+			ps.memoryChanged(hp, p, params)
 			return
 		}
 		if rest, ok := strings.CutPrefix(event, serve.Namespace+"."); ok {

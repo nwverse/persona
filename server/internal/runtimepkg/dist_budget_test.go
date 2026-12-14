@@ -541,7 +541,24 @@ func TestDistBudget(t *testing.T) {
 	// Supporting OpenCode 2.x `opencode api model.list` fallback with allowlisted metadata extraction and
 	// ACP `effort`/`thought_level` option parsing in `integrations/opencode/lib/{models,companion}.js` (#31226)
 	// adds 613 B packed (471,067 B to 471,680 B, measured on upstream/main 8db61337cd).
-	const budget = 471_680
+	// Keeping acknowledged Antigravity follow-ups across companion restarts (#17774), including the
+	// shared runtime-sdk queue journal, adds 4,315 B packed (471,680 B on 7aba74b4e7 to 475,995 B
+	// on 3bdc9fdd2a, measured with Go 1.27.1).
+	// Handing agy's ACP-reported version to the Antigravity MCP proxy (`PERSONA_AGY_VERSION`, `lib/acp.js`) and the
+	// proxy's check that keeps the whole folded tool list for agy 1.5.26 and later (`mcp-proxy.mjs`, #31520) add
+	// 167 B packed (475,995 B on main d4e5e00bd6 to 476,162 B); the owner approved this raise on 2026-12-14.
+	// Lowering a read tool's max_bytes above the Antigravity MCP proxy's result cap before forwarding, and starting the
+	// result with a note saying so (`mcp-proxy.mjs`, #31561), adds 329 B packed (476,162 B on main 5046a376b8 to
+	// 476,491 B, measured with Go 1.27.1).
+	// Supporting unprivileged Windows directory junctions in `installCurrent` and `currentHash`
+	// (`integrations/runtime-sdk/lib/package.js`, #31702) adds 154 B packed (477,004 B on main 8b8bb55c07 to
+	// 477,158 B, measured with Go 1.27.1).
+	// #31689 had grown the packages 513 B past the 476,491 B budget (476,491 B on bf9033d9f5 to 477,004 B on
+	// 079e00e077), and the 477,158 B above counted those 513 B in. Building `integrations/antigravity/lib/provider.js`
+	// minified from `src/provider.js` (#31729) takes the packages to 476,276 B, so the budget comes back to 476,491 B
+	// plus the 154 B of the Windows junction change above (#31711), without #31689's 513 B: 476,645 B, 369 B above the
+	// measured size (Go 1.27.3).
+	const budget = 476_645
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

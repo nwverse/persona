@@ -13,6 +13,8 @@ import { useHerdrTabName } from "../lib/agents-display";
 import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
 import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../lib/inbox";
 import { useNavPages, type NavPage } from "./Sidebar";
+import type { UIPlace } from "../lib/extension-ui-slots";
+import { toggleExtensionPanel } from "../lib/panel";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import type { EvidenceSnippet } from "../lib/agent-chatlist-filter";
 import { storedValue } from "../lib/compatibility";
@@ -49,6 +51,9 @@ import type { PaletteAiSearchState } from "./palette/AiSearchSection";
 import { useSavedSearches, type SavedSearchPanel } from "./palette/SavedSearches";
 
 const aiSearchParts = onDemand(() => import("./palette/AiSearchSection"));
+const extensionDiscoverParts = onDemand(() => import("./palette/ExtensionDiscoverSection"));
+import type { ExtensionOfferRow } from "./palette/ExtensionDiscoverSection";
+import type { OfferNavigationTarget, TaskOffer } from "../lib/extension-discover";
 import type { SavedAgentSearch } from "../lib/saved-agent-searches";
 import { runtimeSearchKey, useRuntimeSearch } from "./palette/RuntimeSearch";
 import { t } from "../i18n";
@@ -81,6 +86,7 @@ type Row =
   | { kind: "place"; key: string; hit: PlaceHit }
   | { kind: "command"; key: string; cmd: PaletteCommand }
   | { kind: "saved"; key: string; item: SavedAgentSearch }
+  | ExtensionOfferRow
   | FileRow;
 
 // A result row's title, the line under it, and what its end says (a time, "Terminal"), as the Inbox, pane and
@@ -136,6 +142,9 @@ function score(s: Session, q: string, machine: string, persona = false, preferTa
 
 const HOME: Route = { name: "home" };
 const NO_INTERACTIONS: Interaction[] = [];
+const NO_SIDE_PANELS: PaletteSidePanel[] = [];
+/** An extension's side panel page ⌘K opens beside the page, with the assistant whose extension it is. */
+export type PaletteSidePanel = Pick<UIPlace, "extension" | "id" | "title" | "extension_name"> & { manager?: string };
 const NO_SESSIONS_BY_MACHINE: Record<string, Session[]> = {};
 const NO_CONVERSATIONS: Session[] = [];
 const NO_FEATURES: string[] = [];
@@ -211,6 +220,8 @@ export interface PaletteProps {
   inboxItems?: readonly InboxItem[];
   /** Controlled navigation pages for "Go to"; skips `useNavPages()`. */
   pages?: readonly PaletteNavPage[];
+  /** Controlled extension side panel pages for "Go to" (they open beside the page); skips `useExtensionSlot("side_panel")`. */
+  sidePanels?: readonly PaletteSidePanel[];
   /** Controlled recent chats ledger; skips `useRecentChats()`. */
   recentChats?: PaletteRecentChats;
   /** Controlled shortcut bindings; skips `useBindings()`. */
@@ -245,6 +256,10 @@ export interface PaletteProps {
   searchAssistant?: (query: string, signal: AbortSignal) => Promise<AssistantSearchAnswer | null | undefined>;
   /** Controlled assistant snippet highlighter paired with `searchAssistant`. */
   markAssistantSnippet?: typeof import("../lib/assistant-search").markParts;
+  /** Controlled extension discovery replacing `discoverExtensions`. */
+  discoverExtensions?: (query: string, signal: AbortSignal) => Promise<TaskOffer[]>;
+  /** Controlled extension offer activation callback replacing default offer navigation. */
+  onOpenExtension?: (offer: TaskOffer, target: OfferNavigationTarget) => void;
   /** Controlled command list for `>` mode; skips `node-palette`, `contextCommands`, `handlerOf`, and `runShortcut`. */
   commands?: readonly PaletteCommand[];
   /** Controlled context commands replacing global `contextCommands({ route, pane })`. */
@@ -291,6 +306,7 @@ interface PaletteSources {
   searchOn: boolean;
   inboxItems: readonly InboxItem[];
   pages: readonly PaletteNavPage[];
+  sidePanels: readonly PaletteSidePanel[];
   recentChats: PaletteRecentChats;
   bindings: Bindings;
   preferTab: boolean;
@@ -356,6 +372,7 @@ export function Palette(props: PaletteProps) {
           searchOn: Boolean(props.searchAssistant) || features.includes("assistant_search"),
           inboxItems: props.inboxItems!,
           pages: props.pages!,
+          sidePanels: props.sidePanels ?? NO_SIDE_PANELS,
           recentChats: props.recentChats!,
           bindings: props.bindings ?? EMPTY_BINDINGS,
           preferTab: props.preferTab ?? false,
@@ -391,7 +408,7 @@ function DefaultPaletteSources(props: PaletteProps) {
   const several = useScope().several;
   const defaultBindings = useBindings();
   const defaultInboxItems = useInbox((s) => s.items);
-  const { all: defaultPages } = useNavPages();
+  const { all: defaultPages, sidePanels: defaultSidePanels } = useNavPages();
   const features = props.features ?? defaultFeatures;
   const pins = props.pins ?? defaultPins;
   const todosSupported = props.todosSupported ?? defaultTodosSupported;
@@ -425,6 +442,7 @@ function DefaultPaletteSources(props: PaletteProps) {
         searchOn: Boolean(props.searchAssistant) || features.includes("assistant_search"),
         inboxItems: props.inboxItems ?? defaultInboxItems,
         pages: props.pages ?? defaultPages,
+        sidePanels: props.sidePanels ?? defaultSidePanels ?? NO_SIDE_PANELS,
         recentChats: props.recentChats ?? defaultRecentChats,
         bindings: props.bindings ?? defaultBindings,
         preferTab: props.preferTab ?? defaultPreferTab,
@@ -586,6 +604,8 @@ function PaletteView({
   onCopyFileMention,
   searchAssistant,
   markAssistantSnippet,
+  discoverExtensions: controlledDiscoverExtensions,
+  onOpenExtension,
   commands: controlledCommands,
   contextCommands: controlledContextCommands,
   isCommandAvailable,
@@ -602,7 +622,7 @@ function PaletteView({
 }: PaletteViewProps) {
   const {
     route, listShown, q, hasControlledQuery, setQ, sessions, assistant, machines, pins, interactions,
-    completeList, panesOn, searchOn, inboxItems, pages, recentChats, bindings, preferTab, owner, epoch, revision, isDeleted, features,
+    completeList, panesOn, searchOn, inboxItems, pages, sidePanels, recentChats, bindings, preferTab, owner, manager, epoch, revision, controlledScope, isDeleted, features,
   } = sources;
   const homeOn = features.includes(HOME_FEATURE);
   const account = JSON.stringify([owner, epoch]);
@@ -688,6 +708,7 @@ function PaletteView({
   // the pages come anew each render: kept by what they are, so the list (and the highlight under it) stays put
   const hasAssistant = Boolean(assistant);
   const pagesKey = pages.map((p) => [p.k, p.label, p.icon, p.navIconUrl ?? "", formatHref(p.to)].join("\u0001")).join("\n");
+  const sidePanelsKey = sidePanels.map((p) => [p.extension, p.id, p.title, p.extension_name ?? "", p.manager ?? ""].join("\u0001")).join("\n");
   const places = useMemo<PlaceInput[]>(
     () => [
       ...(hasAssistant ? [{ key: "persona", title: t("palette.place_persona"), icon: "home" as const, to: { name: "persona" } as Route }, { key: "history", title: t("sidebar.all_chats"), icon: "list" as const, to: { name: "history" } as Route }] : []),
@@ -697,9 +718,19 @@ function PaletteView({
       // the Terminal page (/shell) where the hub opens My terminals; else the Terminals list (#4754), to open one and type
       ...(homeOn ? [{ key: "shell", title: t("sidebar.nav_shell"), icon: "terminal" as const, to: { name: "shell" } as Route }]
         : panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
-    ].map((p) => ({ ...p, words: agentSearch?.placeWords(p.key) ?? "" })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `pages` is new each render; pagesKey says what it holds
-    [hasAssistant, pagesKey, panesOn, homeOn, agentSearch],
+      // an extension's side panel pages (docs/extensions/extensions.md "Side panel pages"): opened beside the page, not
+      // instead of it; found by their own title too
+      ...sidePanels.map((p) => ({
+        key: `side-panel:${p.extension}/${p.id}`,
+        title: t("extensions-extensionslots.side_panel_place", { title: p.title }),
+        icon: "sidebar" as const,
+        to: { name: "extension", extension: p.extension, ui: p.id } as Route,
+        run: () => toggleExtensionPanel(p.extension, p.id, p.manager),
+        words: [p.title, p.extension_name].filter(Boolean).join(" "),
+      })),
+    ].map((p) => ({ ...p, words: [("words" in p ? p.words : "") as string, agentSearch?.placeWords(p.key) ?? ""].filter(Boolean).join(" ") })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `pages` and `sidePanels` are new each render; their keys say what they hold
+    [hasAssistant, pagesKey, sidePanelsKey, panesOn, homeOn, agentSearch],
   );
   const rows = useRef<(HTMLButtonElement | null)[]>([]);
   const list = useRef<HTMLDivElement>(null);
@@ -761,6 +792,9 @@ function PaletteView({
   }, [asked, scope, currentScope, hasSearchAssistant]);
   useEffect(() => { setFound((f) => f.answer ? { ...f, answer: { ...f.answer, results: f.answer.results.filter((r) => !isDeleted(r.machine_id, r.session_id)) } } : f); }, [revision, isDeleted]);
   const answer = asked && found.q === asked && found.scope === scope ? found.answer : undefined;
+  const discoverOn = open && !managing && mode === "jump" && !operators && text.trim().length > 0 && (Boolean(controlledDiscoverExtensions) || !controlledScope);
+  const extDiscoverMod = extensionDiscoverParts.useModule(discoverOn);
+  const [extensionRows, setExtensionRows] = useState<ExtensionOfferRow[]>([]);
   const hits = useMemo((): Row[] => {
     if (mode !== "jump") return EMPTY_ROWS;
     const query = text.toLowerCase();
@@ -850,7 +884,7 @@ function PaletteView({
     return filterCommands(all, text).map((cmd) => ({ kind: "command" as const, key: cmd.id, cmd }));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `route` is parsed anew each render; its path says it all
   }, [open, mode, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, machinePanes, homeOn, agentSearch, pane?.mid, pane?.sid, formatHref(route), onNewAgent, recentChats, sessions, assistant, preferTab, nodeCommandsToken, go, notify, resolveConversationRoute]);
-  const shown = useMemo(() => (mode === "command" ? commands : [...hits, ...files.rows]), [mode, commands, hits, files.rows]);
+  const shown = useMemo(() => (mode === "command" ? commands : [...hits, ...(discoverOn && extDiscoverMod ? extensionRows : EMPTY_ROWS), ...files.rows]), [mode, commands, hits, discoverOn, extDiscoverMod, extensionRows, files.rows]);
 
   // Saved shortcuts can arrive or move while the palette is open. Keep the highlighted identity rather than
   // opening whichever row later happens to occupy that index; a removed choice waits for another arrow press.
@@ -977,9 +1011,13 @@ function PaletteView({
     if (r.kind === "saved") { setQ(r.item.query); input.current?.focus({ preventScroll: true }); return; }
     onClose();
     if (r.kind === "command") r.cmd.run();
+    else if (r.kind === "extension") extDiscoverMod?.openOfferTarget(r.offer, manager, onNavigate, onOpenExtension);
     else if (r.kind === "file") openFile(r);
     else if (r.kind === "inbox") go(inboxRouteFor(r.hit.item));
-    else if (r.kind === "place") go(r.hit.place.to);
+    else if (r.kind === "place") {
+      if (r.hit.place.run) r.hit.place.run();
+      else go(r.hit.place.to);
+    }
     else {
       if (r.kind === "session" && r.hit.s.archived && !r.hit.assistant) noteArchived(r.hit.s, true);
       go(r.hit.to);
@@ -1018,6 +1056,17 @@ function PaletteView({
             machines={machines}
             preferTab={preferTab}
             onChange={setAiState}
+          />
+        )}
+        {extDiscoverMod && (
+          <extDiscoverMod.ExtensionDiscoverDriver
+            active={discoverOn}
+            scope={scope}
+            currentScope={currentScope}
+            query={text}
+            manager={manager}
+            discover={controlledDiscoverExtensions}
+            onChange={setExtensionRows}
           />
         )}
         {open ? (kept.current = <>
@@ -1114,6 +1163,14 @@ function PaletteView({
             }
             if (r.kind === "saved") return { key: r.key, heading: shown[i - 1]?.kind !== "saved" ? <GroupHeading>{t("palette.saved_searches")}</GroupHeading> : null,
               row: saved.module ? <saved.module.SavedSearchQuickRow ref={ref} item={r.item} option={option} className={rowClass} onMouseMove={() => setActive(i)} onClick={() => pick(r)} /> : null };
+            if (r.kind === "extension") {
+              const first = (shown[i - 1] as Row | undefined)?.kind !== "extension";
+              return {
+                key: r.key,
+                heading: first && extDiscoverMod ? <extDiscoverMod.ExtensionOfferHeading /> : null,
+                row: extDiscoverMod ? <extDiscoverMod.ExtensionOfferResultRow ref={ref} row={r} manager={manager} option={option} className={rowClass} onMouseMove={() => setActive(i)} onClick={() => pick(r)} /> : null,
+              };
+            }
             if (r.kind === "file") {
               const first = (shown[i - 1] as Row | undefined)?.kind !== "file";
               return { key: r.key, heading: first ? <FilesHeading /> : null, row: <FileResultRow ref={ref} row={r} option={option} className={rowClass} onMouseMove={() => setActive(i)} onClick={() => pick(r)} /> };

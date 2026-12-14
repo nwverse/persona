@@ -9,6 +9,11 @@ import { AgyAcpClient } from '../lib/acp.js'
 const TIMEOUT = { timeout: 15_000 }
 const PRELOAD_WARN =
   "W1205 02:10:30.355213 120 session_handlers.go:401] Failed to preload the session's MCP servers: context deadline exceeded\n"
+// What agy 1.5.30 logs on a resume while it cannot reach Google, and once it reaches Google again.
+const GOOGLE_UNREACHABLE =
+  'E1214 05:38:24.137183 33 server.go:871] failed to get model config: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+const GOOGLE_REACHED =
+  'I1214 05:44:13.160385 675 http_helpers.go:816] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x1\n'
 
 function makeFakeAgyScript(dir) {
   const scriptPath = join(dir, 'fake-agy-preload.mjs')
@@ -32,7 +37,7 @@ function cfg() {
   try { return JSON.parse(readFileSync(cfgPath, 'utf8')) } catch { return {} }
 }
 function record(entry) {
-  if (callsPath) appendFileSync(callsPath, JSON.stringify(entry) + '\\n')
+  if (callsPath) appendFileSync(callsPath, JSON.stringify({ ...entry, at: Date.now() }) + '\\n')
 }
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\\n')
@@ -98,8 +103,15 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('close', () =>
     resumeCount++
     const warnCount = Number(c.warnOnResumeCount || 0)
     const delayMs = Number((Array.isArray(c.resumeDelays) ? c.resumeDelays[resumeCount - 1] : c.resumeDelayMs) || 0)
+    const n = resumeCount
     setTimeout(async () => {
-      await preload(msg, msg.params.sessionId, c)
+      // While Google is unreachable agy starts no MCP server; it logs the failed settings fetch instead.
+      if (n <= Number(c.unreachableResumes || 0)) {
+        if (logFile) appendFileSync(logFile, ${JSON.stringify(GOOGLE_UNREACHABLE)})
+        if (logFile && c.reachedAfterMs !== undefined && n === Number(c.unreachableResumes)) {
+          setTimeout(() => appendFileSync(logFile, ${JSON.stringify(GOOGLE_REACHED)}), Number(c.reachedAfterMs))
+        }
+      } else await preload(msg, msg.params.sessionId, c)
       if (logFile && resumeCount <= warnCount) appendFileSync(logFile, ${JSON.stringify(PRELOAD_WARN)})
       send({
         jsonrpc: '2.0',
@@ -144,6 +156,8 @@ function makeHarness(t, cfg, clientOpts = {}, dir = mkdtempSync(join(tmpdir(), '
 }
 
 const MCP_SERVERS = [{ name: 'persona', command: 'node', args: ['mcp.mjs'], env: [] }]
+// What agy receives: the companion adds the version agy reported (1.5.20 in this fake) for the proxy.
+const SENT_SERVERS = [{ ...MCP_SERVERS[0], env: [{ name: 'PERSONA_AGY_VERSION', value: '1.5.20' }] }]
 const PROXY = fileURLToPath(new URL('../mcp-proxy.mjs', import.meta.url))
 const UPSTREAM = fileURLToPath(new URL('./fake-mcp-server.mjs', import.meta.url))
 function proxiedMcp(dir, tools) {
@@ -172,7 +186,48 @@ describe('required Persona MCP discovery', () => {
     })
   }
 
-  it('confirms Persona MCP inside the write sandbox before prompting', { ...TIMEOUT, skip: process.platform !== 'darwin' }, async (t) => {
+  it('waits for agy to reach Google again before retrying, then recovers', TIMEOUT, async (t) => {
+    const { dir, client, calls, logs } = makeHarness(
+      t, { preload: true, unreachableResumes: 1, reachedAfterMs: 400 }, { verifyPersonaMcp: true },
+    )
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    await client.ensureSessionLoaded('s-blip', dir, servers)
+    await client.prompt('s-blip', [{ type: 'text', text: 'First input' }])
+    const resumes = calls().filter((call) => call.method === 'session/resume')
+    assert.equal(resumes.length, 2)
+    const waited = resumes[1].at - resumes[0].at
+    assert.ok(waited >= 350 && waited < 4_000, `retried ${waited} ms after the unreachable resume`)
+    assert.deepEqual(preloadLogs(logs).map(({ outcome, reason }) => [outcome, reason]), [
+      ['retrying', 'google_unreachable'], ['recovered', undefined],
+    ])
+  })
+
+  it('says Google is unreachable when agy cannot reach it within the budget', TIMEOUT, async (t) => {
+    const { dir, client, calls, logs } = makeHarness(
+      t, { preload: true, unreachableResumes: 10 }, { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 900 },
+    )
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    const started = Date.now()
+    await assert.rejects(async () => {
+      await client.ensureSessionLoaded('s-offline', dir, servers)
+      await client.prompt('s-offline', [{ type: 'text', text: 'First input' }])
+    }, (error) => {
+      assert.equal(error.code, 'agy_mcp_unavailable')
+      assert.equal(error.message, 'Antigravity can’t reach Google right now. Check the network connection, then try again.')
+      assert.deepEqual(error.data, { delivered: 'none', retryable: true, reason: 'google_unreachable' })
+      return true
+    })
+    const resumes = calls().filter((call) => call.method === 'session/resume')
+    assert.equal(resumes.length, 3, 'the first resume and two retries')
+    for (let i = 1; i < resumes.length; i++) {
+      assert.ok(resumes[i].at - resumes[i - 1].at >= 200, 'retries wait instead of following at once')
+    }
+    assert.ok(Date.now() - started < 3_000)
+    assert.equal(calls().some((call) => call.method === 'session/prompt'), false)
+    assert.equal(preloadLogs(logs).at(-1)?.reason, 'google_unreachable')
+  })
+
+  it('confirms Persona MCP inside the write sandbox before prompting',{ ...TIMEOUT, skip: process.platform !== 'darwin' }, async (t) => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agy-sandbox-mcp-')))
     const runtimeTmp = join(dir, 'runtime-tmp')
     mkdirSync(runtimeTmp)
@@ -245,7 +300,7 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
     const res = await client.ensureSessionLoaded('s-recover', dir, MCP_SERVERS)
     const resumes = calls().filter((c) => c.method === 'session/resume')
     assert.equal(resumes.length, 2, 'should retry session/resume once after preload timeout')
-    assert.deepEqual(resumes[1].params.mcpServers, MCP_SERVERS)
+    assert.deepEqual(resumes[1].params.mcpServers, SENT_SERVERS)
     assert.equal(res?.models?.availableModels?.[0]?.id, 'm-resume-2')
     assert.equal(client.loadedSessions.get('s-recover')?.mcpKey, JSON.stringify(MCP_SERVERS))
     assert.deepEqual(preloadLogs(logs).map(({ method, outcome }) => [method, outcome]), [
@@ -260,7 +315,7 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
     const resumes = calls().filter((c) => c.method === 'session/resume')
     assert.equal(resumes.length, 1, 'should recover session/new preload timeout with session/resume')
     assert.equal(resumes[0].params.sessionId, 'sess-fresh-1')
-    assert.deepEqual(resumes[0].params.mcpServers, MCP_SERVERS)
+    assert.deepEqual(resumes[0].params.mcpServers, SENT_SERVERS)
     assert.equal(client.loadedSessions.get('sess-fresh-1')?.mcpKey, JSON.stringify(MCP_SERVERS))
     assert.equal(client.availableModels?.[0]?.id, 'm-resume-1')
     assert.deepEqual(preloadLogs(logs).map(({ method, outcome }) => [method, outcome]), [
