@@ -101,7 +101,7 @@ class DockerContextTests(unittest.TestCase):
         server = ROOT / "server"
         manifest = re.sub(r"//[^\n]*", "", (server / "go.mod").read_text())
         targets = re.findall(r'=>\s*"?(\.{1,2}/[^"\s]+)', manifest)
-        modules = {(server / target).resolve().relative_to(ROOT).as_posix() for target in targets}
+        modules = {(server / target).resolve().relative_to(ROOT).as_posix() + "/" for target in targets}
         self.assertTrue(modules)
         for module in modules:
             self.assertTrue((ROOT / module / "go.mod").is_file(), module)
