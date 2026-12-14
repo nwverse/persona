@@ -188,7 +188,7 @@ func (s InstallState) ExecuteCutover(ctx context.Context, id AttemptID, registry
 	if err := archive.Save(ctx, destination, archivePrograms, databases, progress); err != nil {
 		return err
 	}
-	if err := backup.RotateControlledBackups(s.BackupRoot()); err != nil && logf != nil {
+	if err := backup.RotateControlledBackups(s.BackupRoot(), destination); err != nil && logf != nil {
 		logf("rotate controlled upgrade backups: %v", err)
 	}
 	migrations := make(map[string]cutoverDatabase, len(plan.changes))
