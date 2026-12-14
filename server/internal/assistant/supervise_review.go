@@ -1421,14 +1421,8 @@ func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kin
 	if err != nil || !cfg.Enabled() {
 		return false
 	}
-	row := s.reworkRouting(ctx, t.ID)
-	if row == nil {
-		return false
-	}
 	vs, ks := reworkHistoryOf(v.Reviews)
-	in := reworkescalation.PlanInput(row.Tier, kind, false, vs, ks, row.Effort, s.reworkLevels(ctx, row), row.Candidate, row.Of)
-	_, done, err := reworkescalation.Execute(ctx, reworkescalation.NewFuncHost(
-		s.reworkDispatch, s.reworkContinue, s.reworkEmit, s.reworkOwner), cfg, in, t.ID, "", text)
+	_, done, err := reworkescalation.NewBridge(s).Run(ctx, cfg, t.ID, "", kind, text, vs, ks)
 	if err != nil {
 		s.logf("task %s: rework escalation fell back to ordinary send: %v", t.ID, err)
 	}
@@ -1444,52 +1438,29 @@ func reworkHistoryOf(rs []TaskReview) ([]string, []string) {
 	return vs, ks
 }
 
-func (s *Service) reworkRouting(ctx context.Context, id string) *db.ModelRoutingRow {
+func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutingRow, error) {
 	st, ok := s.store().(models.ModelRoutingLatest)
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	r, err := st.LatestModelRouting(ctx, id)
-	if err != nil {
-		s.logf("task %s: latest routing for escalation: %v", id, err)
-	}
-	return r
+	return st.LatestModelRouting(ctx, id)
 }
 
-func (s *Service) reworkLevels(ctx context.Context, r *db.ModelRoutingRow) []string {
-	p, err := s.models().ActiveTiers(ctx)
-	if err != nil || p == nil {
-		return nil
-	}
-	return reworkescalation.EffortLevelsOf(reworkescalation.TierList(p, r.Tier), r.Launcher, r.Model)
+func (s *Service) ReworkProfile(ctx context.Context) (*models.ModelProfile, error) {
+	return s.models().ActiveTiers(ctx)
 }
 
-func (s *Service) reworkDispatch(ctx context.Context, id string) (string, string, string, string, int, int, []string, bool) {
-	r := s.reworkRouting(ctx, id)
-	if r == nil {
-		return "", "", "", "", 0, 0, nil, false
-	}
-	return r.Tier, r.Launcher, r.Model, r.Effort, r.Candidate, r.Of, s.reworkLevels(ctx, r), true
-}
-
-func (s *Service) reworkContinue(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, idx, _ int) error {
-	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt}
-	if idx >= 0 { // strict ordered position: never let the pace scorer pick another candidate
-		if p, err := s.models().ActiveTiers(ctx); err == nil {
-			if l, m, e, ok := reworkescalation.ResolveCandidate(p, tier, idx); ok {
-				req.Launcher, req.Model, req.Effort = l, m, e
-			}
-		}
-	}
-	_, _, _, err := s.executeOwnerTodoHandoff(ctx, id, req)
+func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, _ int, _ int) error {
+	_, _, _, err := s.executeOwnerTodoHandoff(ctx, id, todoHandoffPostRequest{
+		Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt})
 	return err
 }
 
-func (s *Service) reworkEmit(ctx context.Context, d map[string]any) {
+func (s *Service) ReworkEmit(ctx context.Context, d map[string]any) {
 	s.workEvent("", "", reworkescalation.ReworkEscalatedEvent, d)
 }
 
-func (s *Service) reworkOwner(ctx context.Context, id, reason string) error {
+func (s *Service) ReworkOwner(ctx context.Context, id, reason string) error {
 	_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		if v.State == reviewNeedsUser {
 			return false
@@ -1505,8 +1476,7 @@ func (s *Service) reworkOwner(ctx context.Context, id, reason string) error {
 
 // reworkEscalationRoutes registers the manager-scoped JSON settings document; the handlers live in the component.
 func (s *Service) reworkEscalationRoutes() {
-	s.handle("GET "+reworkescalation.Route, reworkescalation.GetHandler(s.store()))
-	s.handle("PUT "+reworkescalation.Route, reworkescalation.PutHandler(s.store()))
+	reworkescalation.RegisterRoutes(s.handle, s.store())
 }
 
 // withdrawNeedsUserError refuses task_review withdraw_needs_user on task t from conversation self unless self

@@ -21,6 +21,15 @@ type SettingsStore interface {
 // with its route binder; keeping the HTTP logic here keeps the assistant root line budget neutral.
 const Route = "/api/v1/assistant/rework-escalation"
 
+// RouteBinder is the subset of Service.handle the root passes; RegisterRoutes binds both methods in one root line.
+type RouteBinder func(pattern string, fn http.HandlerFunc)
+
+// RegisterRoutes binds the GET/PUT document handlers. The root calls it once from its route table.
+func RegisterRoutes(bind RouteBinder, st SettingsStore) {
+	bind("GET "+Route, GetHandler(st))
+	bind("PUT "+Route, PutHandler(st))
+}
+
 var errFullOnly = errors.New("full credentials required to read or change rework escalation")
 
 // GetHandler returns the stored document (an empty object when none was saved, so the client applies the off default).
