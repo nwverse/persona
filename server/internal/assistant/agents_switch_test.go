@@ -338,9 +338,9 @@ func TestAgentsSwitchBackOntoTheLauncherAnAgentRunsOff(t *testing.T) {
 	}
 }
 
-func savedSwitchQueue(t *testing.T, st Store) map[string]agentswitch.QueuedSwitch {
+func savedSwitchQueue(t *testing.T, st Store) map[string]agentswitch.QueuedSwitchForTest {
 	t.Helper()
-	var saved map[string]agentswitch.QueuedSwitch
+	var saved map[string]agentswitch.QueuedSwitchForTest
 	if _, err := st.Setting(context.Background(), switchQueueKey, &saved); err != nil {
 		t.Fatalf("read saved switch queue: %v", err)
 	}
@@ -606,7 +606,7 @@ func TestRunQueuedSwitchPreservesNewerQueuedSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Force identical timestamps to prove seq alone distinguishes the replacement entry.
-		ft.s.switchQ.UpdateQueuedForTest(k, func(w2 *agentswitch.QueuedSwitch) { w2.At = firstAt })
+		ft.s.switchQ.UpdateQueuedForTest(k, func(w2 *agentswitch.QueuedSwitchForTest) { w2.At = firstAt })
 
 		releaseFirst()
 		waitSwitchIdle(t, ft.s, "mac", id)
@@ -632,8 +632,8 @@ func TestRunQueuedSwitchPreservesNewerQueuedSwitch(t *testing.T) {
 		const id = "s1load0001"
 		k := switchKey("mac", id)
 		retryUntil := time.Now().Add(time.Minute)
-		queued := agentswitch.QueuedSwitch{Machine: "mac", Session: id, Launcher: "work", From: "sub", At: time.Now().UTC()}.WithSeqForTest(1)
-		ft.s.switchQ.SeedQueueForTest(false, map[string]agentswitch.QueuedSwitch{k: queued}, map[string]bool{k: true}, map[string]time.Time{k: retryUntil})
+		queued := agentswitch.QueuedSwitchForTest{Machine: "mac", Session: id, Launcher: "work", From: "sub", At: time.Now().UTC()}.WithSeqForTest(1)
+		ft.s.switchQ.SeedQueueForTest(false, map[string]agentswitch.QueuedSwitchForTest{k: queued}, map[string]bool{k: true}, map[string]time.Time{k: retryUntil})
 
 		ft.s.agentSwitch().LoadQueueForTest(context.Background())
 
@@ -664,7 +664,7 @@ func TestRunQueuedSwitchPreservesNewerQueuedSwitch(t *testing.T) {
 		ft, _ := switchRigOn(t, st)
 		const id = "s1save0001"
 		k := switchKey("mac", id)
-		ft.s.switchQ.SeedQueueForTest(true, map[string]agentswitch.QueuedSwitch{}, map[string]bool{}, map[string]time.Time{})
+		ft.s.switchQ.SeedQueueForTest(true, map[string]agentswitch.QueuedSwitchForTest{}, map[string]bool{}, map[string]time.Time{})
 
 		// Start a slow saveSwitchQueue of the empty queue.
 		doneFirst := make(chan struct{})

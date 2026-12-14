@@ -532,7 +532,7 @@ var movedClusters = []struct {
 	// Service field's type, now an alias of the component's Queue; the accessor; the Host adapter; the forwarders; and
 	// switchStopped, which root files outside the switch read), so the prefix is the moved file's full name and the
 	// root's agents_switch_test.go stays. The row lists the set's own top-level names that left, which the package keeps
-	// unexported but queuedSwitch, now QueuedSwitch; the rest were Service methods, which the check does not read.
+	// unexported; the rest were Service methods, which the check does not read.
 	{"assistant", "assistant/agentswitch", []string{"agents_switch.go"}, []string{"switchQueueKey", "switchQueueMaxAge",
 		"switchRetryAfter", "switchParallel", "switchContinued", "switchDone", "switchOnResume", "switchQueued",
 		"switchRefused", "agentsSwitchArgs", "switchItem", "limitStopped", "switchWaits", "switchBusy", "switchReport",

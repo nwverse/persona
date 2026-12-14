@@ -358,8 +358,8 @@ func switchReport(head string, t switchTarget, items []switchItem, preview bool)
 
 // ---- the queue ----
 
-// QueuedSwitch is a switch waiting for the end of its agent's turn, as the queue saves it.
-type QueuedSwitch struct {
+// queuedSwitch is a switch waiting for the end of its agent's turn.
+type queuedSwitch struct {
 	Machine  string    `json:"machine"`
 	Session  string    `json:"session"`
 	Launcher string    `json:"launcher"`
@@ -378,7 +378,7 @@ type Queue struct {
 	saveMu  sync.Mutex // serializes snapshot+PutSetting in saveSwitchQueue (lock order: saveMu -> mu)
 	loaded  bool
 	seq     uint64
-	items   map[string]QueuedSwitch
+	items   map[string]queuedSwitch
 	running map[string]bool      // being carried out now
 	retry   map[string]time.Time // not tried again before (the node found it busy)
 }
@@ -394,7 +394,7 @@ func (c *Component) loadSwitchQueue(ctx context.Context) {
 	if loaded {
 		return
 	}
-	items := map[string]QueuedSwitch{}
+	items := map[string]queuedSwitch{}
 	if st := c.host.Store(); st != nil {
 		if _, err := st.Setting(ctx, switchQueueKey, &items); err != nil {
 			c.host.Logf("switch queue: read: %v", err)
@@ -407,7 +407,7 @@ func (c *Component) loadSwitchQueue(ctx context.Context) {
 		return
 	}
 	if items == nil {
-		items = map[string]QueuedSwitch{}
+		items = map[string]queuedSwitch{}
 	}
 	maps.Copy(items, q.items) // queued while it was read
 	if q.running == nil {
@@ -443,10 +443,10 @@ func (s *Component) queueSwitch(ctx context.Context, it *switchItem, t switchTar
 	k := switchKey(it.m.ID, it.c.SessionID)
 	q.mu.Lock()
 	if q.items == nil {
-		q.items = map[string]QueuedSwitch{}
+		q.items = map[string]queuedSwitch{}
 	}
 	q.seq++
-	q.items[k] = QueuedSwitch{Machine: it.m.ID, Session: it.c.SessionID, Launcher: t.Launcher,
+	q.items[k] = queuedSwitch{Machine: it.m.ID, Session: it.c.SessionID, Launcher: t.Launcher,
 		Model: t.Model, Effort: t.Effort, From: cmp.Or(it.c.Launcher, "claude"), At: time.Now().UTC(), By: self, seq: q.seq}
 	delete(q.retry, k)
 	q.mu.Unlock()
@@ -468,7 +468,7 @@ func (c *Component) Listed(machine string) {
 	q := c.q
 	q.mu.Lock()
 	loaded := q.loaded
-	idle := loaded && !slices.ContainsFunc(slices.Collect(maps.Values(q.items)), func(w QueuedSwitch) bool { return w.Machine == machine })
+	idle := loaded && !slices.ContainsFunc(slices.Collect(maps.Values(q.items)), func(w queuedSwitch) bool { return w.Machine == machine })
 	q.mu.Unlock()
 	if idle || c.host.Store() == nil && !loaded {
 		return // nothing queued there (or nothing ever queued without a store)
@@ -483,7 +483,7 @@ func (s *Component) runSwitchQueue(ctx context.Context, machine string) {
 	q := s.q
 	now := time.Now()
 	q.mu.Lock()
-	var mine []QueuedSwitch
+	var mine []queuedSwitch
 	for k, w := range q.items {
 		if w.Machine == machine && !q.running[k] {
 			mine = append(mine, w)
@@ -491,7 +491,7 @@ func (s *Component) runSwitchQueue(ctx context.Context, machine string) {
 	}
 	q.mu.Unlock()
 	type due struct {
-		w QueuedSwitch
+		w queuedSwitch
 		c proto.Session
 	}
 	var run []due
@@ -552,7 +552,7 @@ func (s *Component) runSwitchQueue(ctx context.Context, machine string) {
 
 // runQueuedSwitch carries out one queued switch now: kept for a later try when the node finds the agent busy again,
 // dropped otherwise (done or refused).
-func (s *Component) runQueuedSwitch(ctx context.Context, w QueuedSwitch, c proto.Session) {
+func (s *Component) runQueuedSwitch(ctx context.Context, w queuedSwitch, c proto.Session) {
 	k := switchKey(w.Machine, w.Session)
 	q := s.q
 	m, ok := s.host.Device(ctx, w.Machine)

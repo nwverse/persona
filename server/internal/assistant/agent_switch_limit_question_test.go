@@ -128,7 +128,7 @@ func TestAgentsSwitchPastTheUsageLimitQuestion(t *testing.T) {
 func TestQueuedAgentsSwitchPastTheUsageLimitQuestion(t *testing.T) {
 	eachLimitQuestionCase(t, "s1limitq03", func(t *testing.T, ft *fleetTest, goes bool) {
 		k := switchKey("mac", "s1limitq03")
-		items := map[string]agentswitch.QueuedSwitch{k: {Machine: "mac", Session: "s1limitq03", From: "sub", Launcher: "work", At: time.Now().UTC()}}
+		items := map[string]agentswitch.QueuedSwitchForTest{k: {Machine: "mac", Session: "s1limitq03", From: "sub", Launcher: "work", At: time.Now().UTC()}}
 		ft.s.switchQ.SeedQueueForTest(true, items, nil, nil) // nothing was carried out or tried: no store, no list ran the queue
 		ft.s.agentSwitch().RunQueueForTest(context.Background(), "mac")
 		if !goes {

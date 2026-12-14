@@ -20,10 +20,10 @@
 #   the physical devices' nodeAnnouncer assertion in the root.
 # - agentswitch/host.go is by hand: the package doc, the layer, and a Host that names platform.Base's Store, Logf,
 #   Call, Hello, Device, DeviceList and Sessions itself rather than embedding the base; Component (the queue) and New.
-# - switchQueue becomes Queue and queuedSwitch QueuedSwitch (the root's tests build queued switches), whose generation
-#   stays unexported; the component reads the queue through c.q. Docs for AgentSwitch and AgentsSwitch.
-# - agentswitch/hooks.go has the queue's key and reads, seeds and runs for the root's three switch tests and one
-#   subtest of todo_context_handoff_test.go, which reach the queue through ft.s.switchQ and ft.s.agentSwitch().
+# - switchQueue becomes Queue; the component reads the queue through c.q. Docs for AgentSwitch and AgentsSwitch.
+# - agentswitch/hooks.go has a queued switch (QueuedSwitchForTest, an alias of queuedSwitch, which keeps its name), the
+#   queue's key and reads, seeds and runs for the root's three switch tests and one subtest of
+#   todo_context_handoff_test.go, which reach the queue through ft.s.switchQ and ft.s.agentSwitch().
 # - agentswitch/agentswitch_test.go tests both tools, the plans, the batch and the queue on a fake Host over
 #   platformtest.FakeBase.
 

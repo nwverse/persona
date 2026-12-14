@@ -493,11 +493,11 @@ func TestAgentsSwitchCarriesOutTheBatch(t *testing.T) {
 		w.At, w.seq = time.Time{}, 0
 		items[k] = w
 	}
-	equal(t, "queue", items, map[string]QueuedSwitch{
+	equal(t, "queue", items, map[string]queuedSwitch{
 		"mac/s3busy": {Machine: "mac", Session: "s3busy", Launcher: "work", Model: "m1", From: "sub", By: "conv1"},
 		"mac/s5full": {Machine: "mac", Session: "s5full", Launcher: "work", Model: "m1", From: "sub", By: "conv1"},
 	})
-	var saved map[string]QueuedSwitch
+	var saved map[string]queuedSwitch
 	if ok, err := h.Store().Setting(context.Background(), switchQueueKey, &saved); !ok || err != nil || len(saved) != 2 ||
 		saved["mac/s3busy"].Launcher != "work" || saved["mac/s5full"].Launcher != "work" {
 		t.Fatalf("saved %v, %v: %+v", ok, err, saved)
@@ -535,15 +535,15 @@ func TestQueueRunsAtTheEndOfATurnAndDropsWhatNoLongerApplies(t *testing.T) {
 			agent("s3gone", "sub", proto.StatusOffline), moved, agent("s5there", "work", proto.StatusIdle), waiting,
 			agent("s7old", "sub", proto.StatusIdle), agent("s8other", "sub", proto.StatusIdle))
 		var q Queue
-		queued := func(id string, at time.Time) QueuedSwitch {
-			return QueuedSwitch{Machine: "mac", Session: id, Launcher: "work", From: "sub", At: at}
+		queued := func(id string, at time.Time) queuedSwitch {
+			return queuedSwitch{Machine: "mac", Session: id, Launcher: "work", From: "sub", At: at}
 		}
-		items := map[string]QueuedSwitch{}
+		items := map[string]queuedSwitch{}
 		for _, id := range []string{"s1done", "s2busy", "s3gone", "s4moved", "s5there", "s6wait", "s9absent"} {
 			items["mac/"+id] = queued(id, now)
 		}
 		items["mac/s7old"] = queued("s7old", old)
-		other := QueuedSwitch{Machine: "box", Session: "s8other", Launcher: "work", From: "sub", At: now}
+		other := queuedSwitch{Machine: "box", Session: "s8other", Launcher: "work", From: "sub", At: now}
 		items["box/s8other"] = other
 		q.SeedQueueForTest(true, items, nil, nil)
 		c := New(h, &q)
@@ -554,16 +554,16 @@ func TestQueueRunsAtTheEndOfATurnAndDropsWhatNoLongerApplies(t *testing.T) {
 			{"mac", assistantwire.DeviceSessionSwitch, map[string]any{"session_id": "s1done"}},
 		})
 		_, left, running, _ := q.QueueStateForTest()
-		equal(t, "left", left, map[string]QueuedSwitch{"mac/s2busy": queued("s2busy", now), "box/s8other": other})
+		equal(t, "left", left, map[string]queuedSwitch{"mac/s2busy": queued("s2busy", now), "box/s8other": other})
 		equal(t, "running", running, map[string]bool{})
 		if c.QueuedLauncher("mac", "s2busy") != "work" || c.QueuedLauncher("mac", "s1done") != "" {
 			t.Fatal("QueuedLauncher does not read the queue")
 		}
-		var saved map[string]QueuedSwitch
+		var saved map[string]queuedSwitch
 		if _, err := h.Store().Setting(context.Background(), switchQueueKey, &saved); err != nil {
 			t.Fatal(err)
 		}
-		equal(t, "saved", saved, map[string]QueuedSwitch{"mac/s2busy": queued("s2busy", now), "box/s8other": other})
+		equal(t, "saved", saved, map[string]queuedSwitch{"mac/s2busy": queued("s2busy", now), "box/s8other": other})
 		logs := h.Logs()
 		slices.Sort(logs)
 		equal(t, "log", logs, []string{
@@ -588,7 +588,7 @@ func TestQueueContinuesOrRetargetsWhatStoppedMeanwhile(t *testing.T) {
 		h.SetSessions("mac", limited("s1limit"), persona)
 		var q Queue
 		now := time.Now().UTC()
-		q.SeedQueueForTest(true, map[string]QueuedSwitch{
+		q.SeedQueueForTest(true, map[string]queuedSwitch{
 			"mac/s1limit": {Machine: "mac", Session: "s1limit", Launcher: "work", Effort: "low", From: "sub", At: now},
 			"mac/s2stop":  {Machine: "mac", Session: "s2stop", Launcher: "work", Model: "m2", From: "sub", At: now},
 		}, nil, nil)
@@ -625,12 +625,12 @@ func TestQueueTriesABusyAgentAgainLater(t *testing.T) {
 		}
 		var q Queue
 		c := New(h, &q)
-		w := QueuedSwitch{Machine: "mac", Session: "s1", Launcher: "work", From: "sub", At: time.Now().UTC()}
-		q.SeedQueueForTest(true, map[string]QueuedSwitch{"mac/s1": w}, nil, nil)
+		w := queuedSwitch{Machine: "mac", Session: "s1", Launcher: "work", From: "sub", At: time.Now().UTC()}
+		q.SeedQueueForTest(true, map[string]queuedSwitch{"mac/s1": w}, nil, nil)
 		c.runSwitchQueue(context.Background(), "mac")
 		synctest.Wait()
 		_, items, running, retry := q.QueueStateForTest()
-		equal(t, "kept", items, map[string]QueuedSwitch{"mac/s1": w})
+		equal(t, "kept", items, map[string]queuedSwitch{"mac/s1": w})
 		equal(t, "running", running, map[string]bool{})
 		equal(t, "retry", retry, map[string]time.Time{"mac/s1": time.Now().Add(switchRetryAfter)})
 		equal(t, "log", h.Logs(), []string{"agents_switch s1 on mac: queued switch to work waits: busy again"})
@@ -652,14 +652,14 @@ func TestQueueTriesABusyAgentAgainLater(t *testing.T) {
 // next look, and without a store a session list runs nothing while nothing was ever queued.
 func TestQueueLoadsOnce(t *testing.T) {
 	h := newHost(t)
-	stored := QueuedSwitch{Machine: "mac", Session: "s1", Launcher: "work", From: "sub", At: time.Unix(100, 0).UTC()}
-	if err := h.Store().PutSetting(context.Background(), switchQueueKey, map[string]QueuedSwitch{"mac/s1": stored}); err != nil {
+	stored := queuedSwitch{Machine: "mac", Session: "s1", Launcher: "work", From: "sub", At: time.Unix(100, 0).UTC()}
+	if err := h.Store().PutSetting(context.Background(), switchQueueKey, map[string]queuedSwitch{"mac/s1": stored}); err != nil {
 		t.Fatal(err)
 	}
 	var q Queue
 	c := New(h, &q)
-	meanwhile := QueuedSwitch{Machine: "mac", Session: "s2", Launcher: "kimi", From: "sub", At: time.Unix(200, 0).UTC()}
-	q.SeedQueueForTest(false, map[string]QueuedSwitch{"mac/s2": meanwhile}, nil, nil)
+	meanwhile := queuedSwitch{Machine: "mac", Session: "s2", Launcher: "kimi", From: "sub", At: time.Unix(200, 0).UTC()}
+	q.SeedQueueForTest(false, map[string]queuedSwitch{"mac/s2": meanwhile}, nil, nil)
 	h.MemStore().FailSettings(errors.New("read failed"))
 	c.loadSwitchQueue(context.Background())
 	if loaded, items, _, _ := q.QueueStateForTest(); loaded || len(items) != 1 {
@@ -670,11 +670,11 @@ func TestQueueLoadsOnce(t *testing.T) {
 	c.loadSwitchQueue(context.Background())
 	loaded, items, running, retry := q.QueueStateForTest()
 	equal(t, "loaded", loaded, true)
-	equal(t, "items", items, map[string]QueuedSwitch{"mac/s1": stored, "mac/s2": meanwhile})
+	equal(t, "items", items, map[string]queuedSwitch{"mac/s1": stored, "mac/s2": meanwhile})
 	equal(t, "running", running, map[string]bool{})
 	equal(t, "retry", retry, map[string]time.Time{})
-	later := QueuedSwitch{Machine: "mac", Session: "s3", Launcher: "work", From: "sub", At: time.Unix(300, 0).UTC()}
-	if err := h.Store().PutSetting(context.Background(), switchQueueKey, map[string]QueuedSwitch{"mac/s3": later}); err != nil {
+	later := queuedSwitch{Machine: "mac", Session: "s3", Launcher: "work", From: "sub", At: time.Unix(300, 0).UTC()}
+	if err := h.Store().PutSetting(context.Background(), switchQueueKey, map[string]queuedSwitch{"mac/s3": later}); err != nil {
 		t.Fatal(err)
 	}
 	c.loadSwitchQueue(context.Background())
