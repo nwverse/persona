@@ -46,6 +46,10 @@ func (d Directory) Migrate(ctx context.Context, warn func(string, error)) {
 		return
 	}
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			warn(row.Slug, err)
+			return
+		}
 		_, id, err := SplitOverride(row.ConfigOverride)
 		if err != nil {
 			id = new(string)

@@ -116,13 +116,16 @@ func TestSupervisorMigrationAndAPI(t *testing.T) {
 		})
 		var body struct{ Leaders []map[string]any }
 		check(json.Unmarshal(w.Body.Bytes(), &body))
+		if len(body.Leaders) != want {
+			t.Fatal(w.Body.String())
+		}
 		if scope != "" && body.Leaders[0]["scope"] == nil {
 			t.Fatal(w.Body.String())
 		}
 		if scope == "space" && (body.Leaders[0]["name"] != "space-alpha" || body.Leaders[0]["title"] != "space-alpha") {
 			t.Fatal(w.Body.String())
 		}
-		if len(body.Leaders) != want || (scope == "" || scope == "direction") && body.Leaders[0]["id"] != "lead-dir-1" {
+		if (scope == "" || scope == "direction") && body.Leaders[0]["id"] != "lead-dir-1" {
 			t.Fatal(w.Body.String())
 		}
 	}
@@ -195,6 +198,10 @@ func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
 		check(st.Transaction(ctx, func(tx pgx.Tx) error { return tx.QueryRow(ctx, q).Scan(&n) }))
 		return n
 	}
+	var changes [][2]string
+	d = d.Shared(new(a.Cache), nil, nil, func(_ context.Context, before, after []string) {
+		changes = append(changes, [2]string{strings.Join(before, ","), strings.Join(after, ",")})
+	})
 	now := time.Now()
 	edit.ArchivedAt = &now
 	check(d.SetSpaceSupervisor(ctx, edit.Slug, "", &edit))
@@ -209,6 +216,9 @@ func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
 	edit.ArchivedAt = nil
 	check(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", &edit))
 	check(d.EndSupervisor(ctx, "side-1", "test"))
+	if !slices.Equal(changes, [][2]string{{"side-1", ""}, {"", "side-1"}, {"side-1", ""}}) {
+		t.Fatal("post-commit role changes", changes)
+	}
 	if _, ok := d.ActiveSupervisor(ctx, "side-1"); ok {
 		t.Fatal("stale dismissal")
 	}
@@ -219,6 +229,11 @@ func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
 		}
 	}
 	check(st.PutSetting(ctx, "assistant.origins", map[string]any{}))
+	check(st.PutSetting(ctx, db.ConversationDeletionsKey, json.RawMessage(`{"deleted":{"session_id":"side-1"}}`)))
+	if !errors.Is(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", nil), a.ErrAssignment) {
+		t.Fatal("deleted conversation")
+	}
+	check(st.PutSetting(ctx, db.ConversationDeletionsKey, map[string]any{}))
 	check(exec(`INSERT INTO todos(id,title) VALUES('task-worker','Work')`))
 	check(exec(`INSERT INTO todo_agents(todo_id,machine_id,session_id) VALUES('task-worker','node-a','side-1')`))
 	if !errors.Is(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", nil), a.ErrAssignment) {
@@ -256,23 +271,32 @@ func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
 	if scalar(`SELECT count(*) FROM assistant_supervisors WHERE outside_json->>'session_id'='session-a'`) != 1 {
 		t.Fatal("binding update")
 	}
+	terms, _, err := d.Directions(ctx, nil)
+	check(err)
+	if terms["lead-dir-1"].Binding == nil || terms["lead-dir-1"].Binding.SessionID != "session-a" {
+		t.Fatal("missing current binding")
+	}
 	check(exec(`DELETE FROM assistant_outside_directions WHERE direction_id='lead-dir-1'`))
 	if scalar(`SELECT count(*) FROM assistant_supervisors WHERE outside_json IS NOT NULL AND conversation_id='lead-dir-1'`) != 0 {
 		t.Fatal("binding removal")
 	}
-	start := make(chan struct{})
-	results := make(chan error, 3)
-	for _, q := range []string{
-		`INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('new-a','direction')`,
-		`INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('new-b','direction')`,
-		`UPDATE settings SET value=value||'{"main":"main-1"}' WHERE key='assistant'`,
-	} {
-		go func() { <-start; results <- exec(q) }()
-	}
-	close(start)
-	for range 3 {
-		check(<-results)
-	}
+	t.Run("ConcurrentProfileAndSeats", func(t *testing.T) {
+		start := make(chan struct{})
+		results := make(chan error, 3)
+		for _, q := range []string{
+			`INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('new-a','direction')`,
+			`INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('new-b','direction')`,
+			`UPDATE settings SET value=value||'{"main":"main-1"}' WHERE key='assistant'`,
+		} {
+			go func() { <-start; results <- exec(q) }()
+		}
+		close(start)
+		for range 3 {
+			if err := <-results; err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	if scalar(`SELECT jsonb_array_length(value->'leaders') FROM settings WHERE key='assistant'`) != 3 || scalar(revision) != rev+3 {
 		t.Fatal("lost update or redundant CAS")
 	}

@@ -624,7 +624,8 @@ func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
 			if detail := b.m[id]; detail != nil {
 				d = *detail
 			}
-			d.Name, d.Notes, d.MachineID, d.At, d.EndedAt = term.Name, term.Notes, term.MachineID, *term.CreatedAt, term.EndedAt
+			d.Name, d.Notes, d.MachineID, d.At, d.EndedAt = term.Name, term.Notes, term.MachineID, term.CreatedAt, term.EndedAt
+			d.Outside = (*directionOutside)(term.Binding)
 			list = append(list, directionLeaderView(id, &d, titles[id].title, pnames, pok))
 		}
 	}

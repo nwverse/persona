@@ -40,6 +40,9 @@ CREATE TRIGGER assistant_guard_candidate AFTER INSERT OR UPDATE ON settings
 
 ALTER TABLE assistant_supervisors ADD COLUMN IF NOT EXISTS end_reason text NOT NULL DEFAULT '';
 
+CREATE INDEX IF NOT EXISTS idx_assistant_supervisor_terms
+    ON assistant_supervisors(conversation_id,seat_id DESC) WHERE scope='direction';
+
 CREATE OR REPLACE FUNCTION assistant_sync_directions(profile jsonb, book jsonb)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
@@ -52,8 +55,12 @@ BEGIN
     WHERE scope='direction' AND ended_at IS NULL AND NOT (leaders ? conversation_id);
 
     INSERT INTO assistant_supervisors(conversation_id,scope,sort_order)
-    SELECT id,'direction',min(pos)-1 FROM jsonb_array_elements_text(leaders) WITH ORDINALITY AS a(id,pos)
-    WHERE id !~ '[[:space:]]' AND id<>'' GROUP BY id
+    SELECT id,'direction',ord FROM (
+        SELECT id,min(pos)-1 AS ord FROM jsonb_array_elements_text(leaders) WITH ORDINALITY AS a(id,pos)
+        WHERE id !~ '[[:space:]]' AND id<>'' GROUP BY id
+    ) wanted WHERE NOT EXISTS (
+        SELECT FROM assistant_supervisors s WHERE s.conversation_id=wanted.id AND s.ended_at IS NULL AND s.sort_order=wanted.ord
+    )
     ON CONFLICT (conversation_id) WHERE ended_at IS NULL DO UPDATE
         SET sort_order=excluded.sort_order,updated_at=now()
         WHERE assistant_supervisors.scope='direction' AND assistant_supervisors.sort_order<>excluded.sort_order;

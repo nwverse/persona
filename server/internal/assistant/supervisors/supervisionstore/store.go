@@ -3,6 +3,7 @@ package supervisionstore
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -166,7 +167,13 @@ func (d Directory) committed(ctx context.Context, old, next string) {
 		if next != "" {
 			after = []string{next}
 		}
-		d.changed(context.WithoutCancel(ctx), before, after)
+		notify := context.WithoutCancel(ctx)
+		if deadline, ok := ctx.Deadline(); ok {
+			bounded, cancel := context.WithDeadline(notify, deadline)
+			defer cancel()
+			notify = bounded
+		}
+		d.changed(notify, before, after)
 	}
 }
 
@@ -289,23 +296,31 @@ func (d Directory) change(ctx context.Context, slug, id string, edit *db.Track, 
 	return invalid
 }
 
+// DirectionTerm is the authoritative part of a legacy leader view.
+type DirectionTerm struct {
+	ID, Name, Notes, MachineID string
+	Binding                    *db.OutsideDirection
+	CreatedAt                  time.Time
+	EndedAt                    *time.Time
+}
+
 // Directions returns one term per conversation for the legacy leader list.
 // Historical terms remain in storage even after a conversation returns to office.
 // A nil map identifies a store without a supervisor table.
-func (d Directory) Directions(ctx context.Context, legacy []string) (map[string]supervisorsadapt.Record, map[string]int, error) {
+func (d Directory) Directions(ctx context.Context, legacy []string) (map[string]DirectionTerm, map[string]int, error) {
 	rank := make(map[string]int)
 	if d.repo == nil {
 		for _, id := range legacy {
-			if _, ok := rank[id]; !ok && id != "" && id != d.main {
+			if _, ok := rank[id]; !ok && id != "" && id != d.main && id != d.background {
 				rank[id] = len(rank)
 			}
 		}
 		return nil, rank, nil
 	}
-	terms := make(map[string]supervisorsadapt.Record)
+	terms := make(map[string]DirectionTerm)
 	err := d.repo.Transaction(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT conversation_id,name,notes,machine_id,created_at,ended_at
- FROM (SELECT DISTINCT ON (conversation_id) conversation_id,name,notes,machine_id,created_at,ended_at,sort_order,seat_id
+		rows, err := tx.Query(ctx, `SELECT conversation_id,name,notes,machine_id,outside_json,created_at,ended_at
+ FROM (SELECT DISTINCT ON (conversation_id) conversation_id,name,notes,machine_id,outside_json,created_at,ended_at,sort_order,seat_id
  FROM assistant_supervisors WHERE scope='direction'
  ORDER BY conversation_id,(ended_at IS NULL) DESC,seat_id DESC) latest ORDER BY sort_order,seat_id`)
 		if err != nil {
@@ -313,8 +328,8 @@ func (d Directory) Directions(ctx context.Context, legacy []string) (map[string]
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var v supervisorsadapt.Record
-			if err := rows.Scan(&v.ID, &v.Name, &v.Notes, &v.MachineID, &v.CreatedAt, &v.EndedAt); err != nil {
+			var v DirectionTerm
+			if err := rows.Scan(&v.ID, &v.Name, &v.Notes, &v.MachineID, &v.Binding, &v.CreatedAt, &v.EndedAt); err != nil {
 				return err
 			}
 			terms[v.ID] = v

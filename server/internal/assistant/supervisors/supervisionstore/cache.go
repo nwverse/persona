@@ -103,6 +103,9 @@ func (d Directory) load(ctx context.Context, s *snapshot) error {
 		if d.tracks != nil {
 			d.tracks(func(slug, id, name string) {
 				if slug != "" && id != d.main && id != d.background {
+					if name == "" {
+						name = slug
+					}
 					s.add(a.Record{ID: id, Space: slug, Scope: "space", Name: name})
 				}
 			})
