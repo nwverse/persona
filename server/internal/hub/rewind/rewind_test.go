@@ -17,14 +17,40 @@ import (
 type fakeNode struct {
 	calls       []string
 	params      []map[string]any
-	points      []Checkpoint
+	points      []checkpointEntry
 	convAnswer  map[string]any
 	convCode    string
 	restoreCode string
 	restore     map[string]any
 }
 
-func (f *fakeNode) call(w http.ResponseWriter, _ *http.Request, method string, params any, _ time.Duration, _ string, onErr func(error) bool) (json.RawMessage, bool) {
+func (f *fakeNode) FullDevice(context.Context) bool { return true }
+
+func (f *fakeNode) PaneAddress(id string) bool { return strings.HasPrefix(id, "pane:") }
+
+func (f *fakeNode) Decode(_ http.ResponseWriter, r *http.Request, dst any, _ int64) error {
+	return json.NewDecoder(r.Body).Decode(dst)
+}
+
+func (f *fakeNode) WriteErr(w http.ResponseWriter, status int, err error) {
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+}
+
+func (f *fakeNode) WriteBodyErr(w http.ResponseWriter, err, _ error) {
+	f.WriteErr(w, http.StatusBadRequest, err)
+}
+
+func (f *fakeNode) WriteErrCode(w http.ResponseWriter, status int, code string, err error) {
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "error": err.Error()})
+}
+
+func (f *fakeNode) WriteRawJSON(w http.ResponseWriter, out json.RawMessage) { _, _ = w.Write(out) }
+
+func (f *fakeNode) WriteJSON(w http.ResponseWriter, v any) { _ = json.NewEncoder(w).Encode(v) }
+
+func (f *fakeNode) CallNode(w http.ResponseWriter, _ *http.Request, method string, params any, _ time.Duration, _ string, onErr func(error) bool) (json.RawMessage, bool) {
 	f.calls = append(f.calls, method)
 	if m, ok := params.(map[string]any); ok {
 		f.params = append(f.params, m)
@@ -34,7 +60,7 @@ func (f *fakeNode) call(w http.ResponseWriter, _ *http.Request, method string, p
 		if onErr != nil {
 			onErr(err)
 		} else {
-			WriteErrCode(w, http.StatusConflict, code, err)
+			f.WriteErrCode(w, http.StatusConflict, code, err)
 		}
 		return nil, false
 	}
@@ -42,9 +68,9 @@ func (f *fakeNode) call(w http.ResponseWriter, _ *http.Request, method string, p
 	case assistantwire.DeviceCheckpointList:
 		points := f.points
 		if points == nil {
-			points = []Checkpoint{{Turn: 1}, {Turn: 2}, {Turn: 3}}
+			points = []checkpointEntry{{Turn: 1}, {Turn: 2}, {Turn: 3}}
 		}
-		out, _ := json.Marshal(List{Checkpoints: points})
+		out, _ := json.Marshal(checkpointList{Checkpoints: points})
 		return out, true
 	case assistantwire.DeviceSessionRewind:
 		if f.convCode != "" {
@@ -60,60 +86,31 @@ func (f *fakeNode) call(w http.ResponseWriter, _ *http.Request, method string, p
 			out, _ := json.Marshal(f.restore)
 			return out, true
 		}
-		out, _ := json.Marshal(RestoreResult{Turn: 2, Hash: "cafe", BackupRef: "refs/persona/checkpoints/s/pre-restore-1",
+		out, _ := json.Marshal(restoreResult{Turn: 2, Hash: "cafe", BackupRef: "refs/persona/checkpoints/s/pre-restore-1",
 			BackupHash: "beef", Restored: 2, Removed: 1, Files: []string{"+a.txt", "+b.txt", "-c.txt"}})
 		return out, true
 	}
 	return json.RawMessage(`{}`), true
 }
 
-func WriteErr(w http.ResponseWriter, status int, err error) {
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
-}
-
-func WriteErrCode(w http.ResponseWriter, status int, code string, err error) {
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "error": err.Error()})
-}
-
-func WriteJSON(w http.ResponseWriter, v any) { _ = json.NewEncoder(w).Encode(v) }
-
-func WriteRawJSON(w http.ResponseWriter, out json.RawMessage) { _, _ = w.Write(out) }
-
-func testDeps(f *fakeNode) Deps {
-	return Deps{
-		FullDevice:  func(_ context.Context) bool { return true },
-		PaneAddress: func(id string) bool { return strings.HasPrefix(id, "pane:") },
-		Decode: func(w http.ResponseWriter, r *http.Request, dst any, _ int64) error {
-			return json.NewDecoder(r.Body).Decode(dst)
-		},
-		CallNode: f.call,
-		WriteErr: WriteErr,
-		WriteBodyErr: func(w http.ResponseWriter, err, _ error) {
-			WriteErr(w, http.StatusBadRequest, err)
-		},
-		WriteErrCode: WriteErrCode,
-		WriteRawJSON: WriteRawJSON,
-		WriteJSON:    WriteJSON,
-	}
-}
-
-func newFake(t *testing.T, f *fakeNode) *httptest.ResponseRecorder {
+func post(t *testing.T, f *fakeNode, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	d := testDeps(f)
-	r := httptest.NewRequest("POST", "/api/v1/sessions/m1/s1/rewind", strings.NewReader(`{"prompt":"fix it","occurrence":1,"restore":"code_and_conversation","checkpoint_turn":2}`))
+	r := httptest.NewRequest("POST", "/api/v1/sessions/m1/s1/rewind", strings.NewReader(body))
 	r.SetPathValue("sid", "s1")
 	w := httptest.NewRecorder()
-	Handler(d)(w, r)
+	Handler(f)(w, r)
 	return w
+}
+
+func checkpointBody() string {
+	return `{"prompt":"fix it","occurrence":1,"restore":"code_and_conversation","checkpoint_turn":2}`
 }
 
 // The checkpoint path proves the target exists, rewinds the conversation first, and restores files only after that
 // succeeded. The answer carries the restored files and the safety ref.
 func TestCheckpointIsAtomicAndConversationFirst(t *testing.T) {
 	f := &fakeNode{convAnswer: map[string]any{"prompt": "fix it", "restore": "conversation", "branch_id": "br1"}}
-	w := newFake(t, f)
+	w := post(t, f, checkpointBody())
 	if w.Code != http.StatusOK {
 		t.Fatalf("checkpoint rewind: %d %s", w.Code, w.Body.String())
 	}
@@ -140,8 +137,8 @@ func TestCheckpointIsAtomicAndConversationFirst(t *testing.T) {
 
 // A missing checkpoint is refused before conversation or file changes.
 func TestCheckpointMissingTouchesNothing(t *testing.T) {
-	f := &fakeNode{points: []Checkpoint{{Turn: 1}}}
-	w := newFake(t, f)
+	f := &fakeNode{points: []checkpointEntry{{Turn: 1}}}
+	w := post(t, f, checkpointBody())
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"checkpoint_not_found"`) {
 		t.Fatalf("missing checkpoint: %d %s", w.Code, w.Body.String())
 	}
@@ -153,7 +150,7 @@ func TestCheckpointMissingTouchesNothing(t *testing.T) {
 // A failed conversation rewind stops there: no restore call, no file touched.
 func TestCheckpointConversationFailureSkipsRestore(t *testing.T) {
 	f := &fakeNode{convCode: "rewind_busy"}
-	w := newFake(t, f)
+	w := post(t, f, checkpointBody())
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"rewind_busy"`) {
 		t.Fatalf("conversation refusal: %d %s", w.Code, w.Body.String())
 	}
@@ -166,7 +163,7 @@ func TestCheckpointConversationFailureSkipsRestore(t *testing.T) {
 // A restore failure after a successful conversation rewind says exactly that.
 func TestCheckpointRestoreFailureReportsConversationRewound(t *testing.T) {
 	f := &fakeNode{restoreCode: "checkpoint_restore_failed"}
-	w := newFake(t, f)
+	w := post(t, f, checkpointBody())
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"checkpoint_restore_failed"`) ||
 		!strings.Contains(w.Body.String(), "conversation was rewound") {
 		t.Fatalf("restore failure: %d %s", w.Code, w.Body.String())
@@ -181,10 +178,9 @@ func TestCheckpointRequestValidation(t *testing.T) {
 		"too large":         `{"prompt":"x","occurrence":1,"restore":"code_and_conversation","checkpoint_turn":100001}`,
 	} {
 		f := &fakeNode{}
-		d := testDeps(f)
 		r := httptest.NewRequest("POST", "/rewind", strings.NewReader(body))
 		w := httptest.NewRecorder()
-		Handler(d)(w, r)
+		Handler(f)(w, r)
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
 		}

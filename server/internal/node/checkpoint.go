@@ -55,7 +55,11 @@ type checkpointTracker struct {
 	capture func(context.Context, string, string, int64) (checkpointResult, error)
 }
 
-type checkpointRef = checkpointrewind.Ref
+type checkpointRef struct {
+	Ref  string
+	Hash string
+	Turn int64
+}
 
 type checkpointResult struct {
 	Ref  string
@@ -689,8 +693,13 @@ func acquireCheckpointGCLock(gitDir string) (func(), error) {
 
 func (n *Node) checkpointRepoLock(repo string) func() { return checkpointrewind.Lock(repo) }
 
-func checkpointRefs(ctx context.Context, root, session string) ([]checkpointrewind.Ref, error) {
-	return checkpointrewind.Refs(ctx, gitWithEnv, root, session)
+func checkpointRefs(ctx context.Context, root, session string) ([]checkpointRef, error) {
+	refs, err := checkpointrewind.Refs(ctx, gitWithEnv, root, session)
+	out := make([]checkpointRef, len(refs))
+	for i, r := range refs {
+		out[i] = checkpointRef{Ref: r.Ref, Hash: r.Hash, Turn: r.Turn}
+	}
+	return out, err
 }
 
 func (n *Node) pruneCheckpointRefs(ctx context.Context, root, session string, keep int) error {
@@ -720,32 +729,71 @@ func gitWithEnvInput(ctx context.Context, dir string, env []string, in io.Reader
 // ---- listing and restoring a session's turn checkpoints (Labs: workspace_checkpoint_rewind) ----
 // The list and restore live in internal/node/checkpointrewind; these wrappers pass the node's primitives in.
 
-func (n *Node) checkpointRewindDeps() checkpointrewind.Deps {
-	return checkpointrewind.Deps{
-		Git:    gitWithEnv,
-		GitDir: n.gitDir,
-		SessionCwd: func(session string) string {
-			if n.state != nil {
-				if st, ok := n.state.get(session); ok {
-					return st.Cwd
-				}
-			}
-			return ""
-		},
-		Lock: n.checkpointRepoLock,
-		Backup: func(ctx context.Context, cwd, session, ref string) (string, string, error) {
-			backup, err := n.captureCheckpointRefLocked(ctx, cwd, session, 0, ref, true)
-			return backup.Ref, backup.Hash, err
-		},
+func (n *Node) checkpointRewindDeps() checkpointrewind.Port { return rewindPort{n} }
+
+// rewindPort is one list or restore's access to the node.
+type rewindPort struct{ n *Node }
+
+func (p rewindPort) Git(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	return gitWithEnv(ctx, dir, env, args...)
+}
+
+func (p rewindPort) GitDir(cwd string) (string, error) { return p.n.gitDir(cwd) }
+
+func (p rewindPort) SessionCwd(session string) string {
+	if p.n.state != nil {
+		if st, ok := p.n.state.get(session); ok {
+			return st.Cwd
+		}
 	}
+	return ""
+}
+
+func (p rewindPort) Lock(commonDir string) func() { return p.n.checkpointRepoLock(commonDir) }
+
+func (p rewindPort) Backup(ctx context.Context, cwd, session, ref string) (string, string, error) {
+	backup, err := p.n.captureCheckpointRefLocked(ctx, cwd, session, 0, ref, true)
+	return backup.Ref, backup.Hash, err
 }
 
 // listCheckpoints reads the turn refs of a session, oldest first.
-func (n *Node) listCheckpoints(ctx context.Context, session, cwd string) ([]checkpointrewind.Turn, error) {
+func (n *Node) listCheckpoints(ctx context.Context, session, cwd string) ([]map[string]any, error) {
 	return checkpointrewind.List(ctx, n.checkpointRewindDeps(), session, cwd)
 }
 
 // restoreCheckpoint puts the working tree back to the snapshot commit of one turn.
-func (n *Node) restoreCheckpoint(ctx context.Context, session string, turn int64, cwd string) (checkpointrewind.Restore, error) {
+func (n *Node) restoreCheckpoint(ctx context.Context, session string, turn int64, cwd string) (map[string]any, error) {
 	return checkpointrewind.RestoreTurn(ctx, n.checkpointRewindDeps(), session, turn, cwd)
+}
+
+func init() {
+	nodeRPC("checkpoint.list", (*Node).checkpointListRPC)
+	nodeRPC("checkpoint.restore", (*Node).checkpointRestoreRPC)
+}
+
+// checkpointListRPC is checkpoint.list: the session's turn checkpoints, for the rewind menu.
+func (n *Node) checkpointListRPC(ctx context.Context, p struct {
+	SessionID string `json:"session_id"`
+	Cwd       string `json:"cwd"`
+}) (map[string]any, error) {
+	if p.SessionID == "" {
+		return nil, errors.New("checkpoint.list needs session_id")
+	}
+	points, err := n.listCheckpoints(ctx, p.SessionID, p.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"checkpoints": points}, nil
+}
+
+// checkpointRestoreRPC is checkpoint.restore: one turn's working tree back, after its conversation was rewound.
+func (n *Node) checkpointRestoreRPC(ctx context.Context, p struct {
+	SessionID string `json:"session_id"`
+	Cwd       string `json:"cwd"`
+	Turn      int64  `json:"turn"`
+}) (map[string]any, error) {
+	if p.SessionID == "" || p.Turn <= 0 {
+		return nil, errors.New("checkpoint.restore needs session_id and a positive turn")
+	}
+	return n.restoreCheckpoint(ctx, p.SessionID, p.Turn, p.Cwd)
 }

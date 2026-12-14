@@ -11,15 +11,15 @@ import (
 	"sync"
 )
 
-// Ref is one turn ref under refs/persona/checkpoints/<session>/<turn>.
-type Ref struct {
+// ref is one turn ref under refs/persona/checkpoints/<session>/<turn>.
+type ref struct {
 	Ref  string
 	Hash string
 	Turn int64
 }
 
-// GitFunc runs Git in dir; env is appended to the command's environment.
-type GitFunc func(ctx context.Context, dir string, env []string, args ...string) (string, error)
+// gitFunc runs Git in dir; env is appended to the command's environment.
+type gitFunc func(ctx context.Context, dir string, env []string, args ...string) (string, error)
 
 var repoLocks struct {
 	mu sync.Mutex
@@ -43,13 +43,13 @@ func Lock(repo string) func() {
 }
 
 // Refs reads a session's turn refs, oldest first.
-func Refs(ctx context.Context, git GitFunc, root, session string) ([]Ref, error) {
+func Refs(ctx context.Context, git gitFunc, root, session string) ([]ref, error) {
 	prefix := "refs/persona/checkpoints/" + SessionComponent(session) + "/"
 	out, err := git(ctx, root, nil, "for-each-ref", "--format=%(refname) %(objectname)", prefix)
 	if err != nil {
 		return nil, err
 	}
-	var refs []Ref
+	var refs []ref
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		f := strings.Fields(line)
 		if len(f) != 2 {
@@ -59,7 +59,7 @@ func Refs(ctx context.Context, git GitFunc, root, session string) ([]Ref, error)
 		if err != nil || turn <= 0 {
 			continue
 		}
-		refs = append(refs, Ref{Ref: f[0], Hash: f[1], Turn: turn})
+		refs = append(refs, ref{Ref: f[0], Hash: f[1], Turn: turn})
 	}
 	sort.Slice(refs, func(i, j int) bool {
 		if refs[i].Turn == refs[j].Turn {
@@ -71,7 +71,7 @@ func Refs(ctx context.Context, git GitFunc, root, session string) ([]Ref, error)
 }
 
 // Prune deletes all but the newest keep turn refs in one transaction.
-func Prune(ctx context.Context, git GitFunc, gitIn func(context.Context, string, []string, io.Reader, ...string) (string, error), root, session string, keep int) error {
+func Prune(ctx context.Context, git gitFunc, gitIn func(context.Context, string, []string, io.Reader, ...string) (string, error), root, session string, keep int) error {
 	refs, err := Refs(ctx, git, root, session)
 	if err != nil {
 		return err

@@ -2,7 +2,7 @@
 // terminal and walks its screens (node/rewind.go), or, behind the workspace_checkpoint_rewind Labs switch, rewinds the
 // conversation first and then restores the turn's working tree (node/checkpointrewind).
 //
-//persona:layer adapter
+//persona:layer library
 package rewind
 
 import (
@@ -44,8 +44,8 @@ const (
 	checkpointRestoreTimeout = 3 * time.Minute
 )
 
-// Request is the rewind body.
-type Request struct {
+// request is the rewind body.
+type request struct {
 	Prompt          string             `json:"prompt"`
 	Occurrence      int                `json:"occurrence"`
 	PromptsAfter    *int               `json:"prompts_after"`
@@ -58,18 +58,18 @@ type Request struct {
 	CheckpointTurn int64 `json:"checkpoint_turn"`
 }
 
-// Checkpoint is one entry of the node's checkpoint list.
-type Checkpoint struct {
+// checkpoint is one entry of the node's checkpoint list.
+type checkpointEntry struct {
 	Turn int64 `json:"turn"`
 }
 
-// List is the node's checkpoint.list answer.
-type List struct {
-	Checkpoints []Checkpoint `json:"checkpoints"`
+// list is the node's checkpoint.list answer.
+type checkpointList struct {
+	Checkpoints []checkpointEntry `json:"checkpoints"`
 }
 
-// RestoreResult is the node's checkpoint.restore answer.
-type RestoreResult struct {
+// restoreResult is the node's checkpoint.restore answer.
+type restoreResult struct {
 	Turn       int64    `json:"turn"`
 	Hash       string   `json:"hash"`
 	BackupRef  string   `json:"backup_ref"`
@@ -79,22 +79,22 @@ type RestoreResult struct {
 	Files      []string `json:"files"`
 }
 
-// Deps are the hub's HTTP and node primitives. CallNode writes its own error response and reports whether the node
-// answered; onErr lets a caller replace that response when a later step fails after the node already acted.
-type Deps struct {
-	FullDevice   func(ctx context.Context) bool
-	PaneAddress  func(id string) bool
-	Decode       func(w http.ResponseWriter, r *http.Request, dst any, limit int64) error
-	CallNode     func(w http.ResponseWriter, r *http.Request, method string, params any, timeout time.Duration, outdated string, onErr func(error) bool) (json.RawMessage, bool)
-	WriteErr     func(w http.ResponseWriter, status int, err error)
-	WriteBodyErr func(w http.ResponseWriter, err, bad error)
-	WriteErrCode func(w http.ResponseWriter, status int, code string, err error)
-	WriteRawJSON func(w http.ResponseWriter, out json.RawMessage)
-	WriteJSON    func(w http.ResponseWriter, v any)
+// Port is the hub's HTTP and node access. CallNode writes its own error response and reports whether the node answered;
+// onErr lets a caller replace that response when a later step fails after the node already acted.
+type Port interface {
+	FullDevice(ctx context.Context) bool
+	PaneAddress(id string) bool
+	Decode(w http.ResponseWriter, r *http.Request, dst any, limit int64) error
+	CallNode(w http.ResponseWriter, r *http.Request, method string, params any, timeout time.Duration, outdated string, onErr func(error) bool) (json.RawMessage, bool)
+	WriteErr(w http.ResponseWriter, status int, err error)
+	WriteBodyErr(w http.ResponseWriter, err, bad error)
+	WriteErrCode(w http.ResponseWriter, status int, code string, err error)
+	WriteRawJSON(w http.ResponseWriter, out json.RawMessage)
+	WriteJSON(w http.ResponseWriter, v any)
 }
 
 // Handler is the route handler.
-func Handler(d Deps) http.HandlerFunc {
+func Handler(d Port) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !d.FullDevice(r.Context()) {
 			d.WriteErr(w, http.StatusForbidden, errors.New("rewinding a session needs a full device"))
@@ -105,7 +105,7 @@ func Handler(d Deps) http.HandlerFunc {
 			d.WriteErr(w, http.StatusBadRequest, errors.New("a terminal opened by pane is not a session"))
 			return
 		}
-		var body Request
+		var body request
 		if err := d.Decode(w, r, &body, MaxPrompt+8<<10); err != nil {
 			d.WriteBodyErr(w, err, errors.New("bad request body"))
 			return
@@ -164,13 +164,13 @@ func Handler(d Deps) http.HandlerFunc {
 // checkpoint is the atomic code-and-conversation rewind: the checkpoint is proved to exist before anything moves,
 // the conversation is rewound first, and the working tree is restored only once that succeeded. A failed or
 // unsupported conversation rewind therefore touches no file.
-func checkpoint(d Deps, w http.ResponseWriter, r *http.Request, sid string, body Request) {
+func checkpoint(d Port, w http.ResponseWriter, r *http.Request, sid string, body request) {
 	// 1. The target exists, before the conversation or a single file moves.
 	listOut, ok := d.CallNode(w, r, assistantwire.DeviceCheckpointList, map[string]any{"session_id": sid}, checkpointListTimeout, "hub-rewind.checkpoints_outdated", nil)
 	if !ok {
 		return
 	}
-	var list List
+	var list checkpointList
 	if err := json.Unmarshal(listOut, &list); err != nil {
 		d.WriteErr(w, http.StatusBadGateway, err)
 		return
@@ -206,7 +206,7 @@ func checkpoint(d Deps, w http.ResponseWriter, r *http.Request, sid string, body
 	if !ok {
 		return
 	}
-	var res RestoreResult
+	var res restoreResult
 	if err := json.Unmarshal(restoreOut, &res); err != nil {
 		d.WriteErr(w, http.StatusBadGateway, err)
 		return
@@ -230,7 +230,7 @@ func checkpoint(d Deps, w http.ResponseWriter, r *http.Request, sid string, body
 }
 
 // nodeParams is the generic session.rewind request: only fields the app sent.
-func nodeParams(sid string, body Request) map[string]any {
+func nodeParams(sid string, body request) map[string]any {
 	params := conversationParams(sid, body)
 	params["restore"] = body.Restore
 	return params
@@ -238,7 +238,7 @@ func nodeParams(sid string, body Request) map[string]any {
 
 // conversationParams is the checkpoint path's session.rewind request: only fields the app sent, always
 // conversation-only.
-func conversationParams(sid string, body Request) map[string]any {
+func conversationParams(sid string, body request) map[string]any {
 	params := map[string]any{"session_id": sid, "restore": "conversation"}
 	if body.Prompt != "" {
 		params["prompt"] = body.Prompt

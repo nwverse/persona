@@ -1,7 +1,7 @@
 // Package checkpointrewind lists and restores a session's turn checkpoints (Labs: workspace_checkpoint_rewind).
 // It owns the list/restore half of internal/node/checkpoint.go while the node keeps capture and pruning.
 //
-//persona:layer adapter
+//persona:layer library
 package checkpointrewind
 
 import (
@@ -20,8 +20,8 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Turn is one captured turn, as the apps list it in the rewind menu.
-type Turn struct {
+// turn is one captured turn, as the apps list it in the rewind menu.
+type turn struct {
 	Turn      int64     `json:"turn"`
 	Ref       string    `json:"ref"`
 	Hash      string    `json:"hash"`
@@ -29,8 +29,8 @@ type Turn struct {
 	Changed   int       `json:"changed"`
 }
 
-// Restore is what a restore did: the files put back and the safety snapshot written first.
-type Restore struct {
+// restore is what a restore did: the files put back and the safety snapshot written first.
+type restore struct {
 	Turn       int64     `json:"turn"`
 	Ref        string    `json:"ref"`
 	Hash       string    `json:"hash"`
@@ -42,21 +42,15 @@ type Restore struct {
 	At         time.Time `json:"at"`
 }
 
-// Deps are the node's primitives. Git runs with an optional environment; GitDir resolves a worktree's git directory;
+// Port is the node's primitives. Git runs with an optional environment; GitDir resolves a worktree's git directory;
 // SessionCwd is the node's last known folder for a session; Lock serialises one repository; Backup writes a named
 // safety ref and returns its ref and commit.
-type Deps struct {
-	Git        func(ctx context.Context, dir string, env []string, args ...string) (string, error)
-	GitDir     func(cwd string) (string, error)
-	SessionCwd func(session string) string
-	Lock       func(commonDir string) func()
-	Backup     func(ctx context.Context, cwd, session, ref string) (string, string, error)
-}
-
-type ref struct {
-	Ref  string
-	Hash string
-	Turn int64
+type Port interface {
+	Git(ctx context.Context, dir string, env []string, args ...string) (string, error)
+	GitDir(cwd string) (string, error)
+	SessionCwd(session string) string
+	Lock(commonDir string) func()
+	Backup(ctx context.Context, cwd, session, ref string) (string, string, error)
 }
 
 func fail(code, format string, args ...any) error {
@@ -65,31 +59,31 @@ func fail(code, format string, args ...any) error {
 
 // List reads the turn refs of a session, oldest first. A ref whose object is missing is left out rather than listed
 // as restorable.
-func List(ctx context.Context, deps Deps, session, cwd string) ([]Turn, error) {
+func List(ctx context.Context, p Port, session, cwd string) ([]map[string]any, error) {
 	if strings.TrimSpace(session) == "" {
 		return nil, errors.New("session is required")
 	}
 	if cwd == "" {
-		cwd = deps.SessionCwd(session)
+		cwd = p.SessionCwd(session)
 	}
 	if cwd == "" {
 		return nil, errors.New("the session has no known folder")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	root, _, commonDir, err := repository(ctx, deps, cwd)
+	root, _, commonDir, err := repository(ctx, p, cwd)
 	if err != nil {
 		return nil, err
 	}
-	unlock := deps.Lock(commonDir)
+	unlock := p.Lock(commonDir)
 	defer unlock()
-	refs, err := refsOf(ctx, deps.Git, root, session)
+	refs, err := refsOf(ctx, p.Git, root, session)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Turn, 0, len(refs))
+	out := make([]map[string]any, 0, len(refs))
 	for _, r := range refs {
-		hashOut, err := deps.Git(ctx, root, nil, "rev-parse", "--verify", "-q", r.Ref+"^{commit}")
+		hashOut, err := p.Git(ctx, root, nil, "rev-parse", "--verify", "-q", r.Ref+"^{commit}")
 		if err != nil {
 			continue
 		}
@@ -97,16 +91,16 @@ func List(ctx context.Context, deps Deps, session, cwd string) ([]Turn, error) {
 		if hash == "" {
 			continue
 		}
-		info := Turn{Turn: r.Turn, Ref: r.Ref, Hash: hash}
-		if stamp, err := deps.Git(ctx, root, nil, "show", "-s", "--format=%ct", hash); err == nil {
+		info := map[string]any{"turn": r.Turn, "ref": r.Ref, "hash": hash, "changed": 0, "created_at": time.Time{}}
+		if stamp, err := p.Git(ctx, root, nil, "show", "-s", "--format=%ct", hash); err == nil {
 			if sec, err := strconv.ParseInt(strings.TrimSpace(stamp), 10, 64); err == nil {
-				info.CreatedAt = time.Unix(sec, 0).UTC()
+				info["created_at"] = time.Unix(sec, 0).UTC()
 			}
 		}
-		if changed, err := deps.Git(ctx, root, nil, "diff-tree", "--no-commit-id", "--name-only", "--root", "-r", hash); err == nil {
+		if changed, err := p.Git(ctx, root, nil, "diff-tree", "--no-commit-id", "--name-only", "--root", "-r", hash); err == nil {
 			for _, line := range strings.Split(changed, "\n") {
 				if strings.TrimSpace(line) != "" {
-					info.Changed++
+					info["changed"] = info["changed"].(int) + 1
 				}
 			}
 		}
@@ -117,27 +111,27 @@ func List(ctx context.Context, deps Deps, session, cwd string) ([]Turn, error) {
 
 // RestoreTurn puts the working tree back to one turn's snapshot without touching HEAD, branches, the index or history.
 // A pre-restore ref keeps what was there first; only files that differ are written or removed.
-func RestoreTurn(ctx context.Context, deps Deps, session string, turn int64, cwd string) (Restore, error) {
+func RestoreTurn(ctx context.Context, p Port, session string, turn int64, cwd string) (map[string]any, error) {
 	if strings.TrimSpace(session) == "" || turn <= 0 {
-		return Restore{}, errors.New("session and a positive turn are required")
+		return nil, errors.New("session and a positive turn are required")
 	}
 	if cwd == "" {
-		cwd = deps.SessionCwd(session)
+		cwd = p.SessionCwd(session)
 	}
 	if cwd == "" {
-		return Restore{}, errors.New("the session has no known folder")
+		return nil, errors.New("the session has no known folder")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	root, gitDir, commonDir, err := repository(ctx, deps, cwd)
+	root, gitDir, commonDir, err := repository(ctx, p, cwd)
 	if err != nil {
-		return Restore{}, err
+		return nil, err
 	}
-	unlock := deps.Lock(commonDir)
+	unlock := p.Lock(commonDir)
 	defer unlock()
-	refs, err := refsOf(ctx, deps.Git, root, session)
+	refs, err := refsOf(ctx, p.Git, root, session)
 	if err != nil {
-		return Restore{}, err
+		return nil, err
 	}
 	var target *ref
 	for i := range refs {
@@ -147,40 +141,40 @@ func RestoreTurn(ctx context.Context, deps Deps, session string, turn int64, cwd
 		}
 	}
 	if target == nil {
-		return Restore{}, fail("checkpoint_not_found", "no checkpoint for that turn")
+		return nil, fail("checkpoint_not_found", "no checkpoint for that turn")
 	}
-	hashOut, err := deps.Git(ctx, root, nil, "rev-parse", "--verify", "-q", target.Ref+"^{commit}")
+	hashOut, err := p.Git(ctx, root, nil, "rev-parse", "--verify", "-q", target.Ref+"^{commit}")
 	if err != nil {
-		return Restore{}, fail("checkpoint_not_found", "the checkpoint's commit is not there")
+		return nil, fail("checkpoint_not_found", "the checkpoint's commit is not there")
 	}
 	hash := strings.TrimSpace(hashOut)
 	if hash == "" || hash != target.Hash {
-		return Restore{}, fail("checkpoint_not_found", "the checkpoint moved; reload and try again")
+		return nil, fail("checkpoint_not_found", "the checkpoint moved; reload and try again")
 	}
 	backupRef := fmt.Sprintf("refs/persona/checkpoints/%s/pre-restore-%d", sessionComponent(session), time.Now().UTC().UnixNano())
-	backupRefOut, backupHash, err := deps.Backup(ctx, cwd, session, backupRef)
+	backupRefOut, backupHash, err := p.Backup(ctx, cwd, session, backupRef)
 	if err != nil {
-		return Restore{}, fmt.Errorf("could not write the pre-restore backup: %w", err)
+		return nil, fmt.Errorf("could not write the pre-restore backup: %w", err)
 	}
-	restored, removed, files, err := applyTree(ctx, deps.Git, root, gitDir, hash)
+	restored, removed, files, err := applyTree(ctx, p.Git, root, gitDir, hash)
 	if err != nil {
-		return Restore{Turn: turn, Ref: target.Ref, Hash: hash, BackupRef: backupRefOut, BackupHash: backupHash},
+		return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backupRefOut, "backup_hash": backupHash},
 			fmt.Errorf("restore stopped: %w (the pre-restore snapshot is %s)", err, backupRefOut)
 	}
 	sort.Strings(files)
-	return Restore{Turn: turn, Ref: target.Ref, Hash: hash, BackupRef: backupRefOut, BackupHash: backupHash,
-		Restored: restored, Removed: removed, Files: files, At: time.Now().UTC()}, nil
+	return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backupRefOut, "backup_hash": backupHash,
+		"restored": restored, "removed": removed, "files": files, "at": time.Now().UTC()}, nil
 }
 
-func repository(ctx context.Context, deps Deps, cwd string) (root, gitDir, commonDir string, err error) {
-	dir, err := deps.GitDir(cwd)
+func repository(ctx context.Context, p Port, cwd string) (root, gitDir, commonDir string, err error) {
+	dir, err := p.GitDir(cwd)
 	if err != nil {
 		return "", "", "", err
 	}
 	if _, err := os.Stat(dir); err != nil {
 		return "", "", "", errors.New("folder is not there")
 	}
-	out, err := deps.Git(ctx, dir, nil, "rev-parse", "--show-toplevel")
+	out, err := p.Git(ctx, dir, nil, "rev-parse", "--show-toplevel")
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", "", "", errors.New("timed out")
@@ -191,11 +185,11 @@ func repository(ctx context.Context, deps Deps, cwd string) (root, gitDir, commo
 	if root == "" {
 		return "", "", "", errors.New("not a Git repository")
 	}
-	if gitDir, err = deps.Git(ctx, root, nil, "rev-parse", "--absolute-git-dir"); err != nil {
+	if gitDir, err = p.Git(ctx, root, nil, "rev-parse", "--absolute-git-dir"); err != nil {
 		return "", "", "", err
 	}
 	gitDir = strings.TrimSpace(gitDir)
-	if commonDir, err = deps.Git(ctx, root, nil, "rev-parse", "--git-common-dir"); err != nil {
+	if commonDir, err = p.Git(ctx, root, nil, "rev-parse", "--git-common-dir"); err != nil {
 		return "", "", "", err
 	}
 	commonDir = strings.TrimSpace(commonDir)
