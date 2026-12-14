@@ -459,10 +459,11 @@
     </plurals>
     <string name="designsystem_core_hub_restarting">正在重启，会断开一会儿</string>
     <string name="designsystem_core_hub_confirming">新版本正在确认</string>
-    <string name="designsystem_core_hub_app_too_old">App 版本太旧，配不上这个 hub：请到 TestFlight 更新</string>
+    <string name="designsystem_core_hub_app_too_old">App 版本太旧，配不上这个 Hub：请更新 Android App</string>
     <string name="designsystem_core_hub_too_old">hub 版本太旧，部分功能用不了</string>
     <string name="designsystem_core_hub_updating">hub 正在更新：%1$s</string>
     <string name="designsystem_core_hub_auto_on">hub 会在空闲时自动更新</string>
+    <string name="designsystem_core_hub_auto_paused">hub %1$s 自动更新已暂停：部分设备需要先更新 App</string>
     <string name="designsystem_core_hub_available">hub 有新版本 %1$s</string>
     <string name="designsystem_core_hub_new_image">hub 有新镜像 %1$s</string>
     <string name="designsystem_core_not_measured">未实测</string>
@@ -579,4 +580,6 @@
     <string name="designsystem_core_always_scope_approved">批准的范围在这段对话中持续有效</string>
     <string name="designsystem_core_api_conversation_invalid">此会话已失效：压缩上下文属于另一个账号。请换新会话接着做。</string>
     <string name="designsystem_core_api_conversation_invalid_label">已失效</string>
+    <string name="designsystem_core_api_images_too_large">该对话中的图片数量过多或体积过大，超出了模型限制。</string>
+    <string name="designsystem_core_api_context_too_long">这个对话已经超出模型的上下文长度上限。</string>
 </resources>

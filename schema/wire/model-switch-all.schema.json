@@ -126,6 +126,30 @@
           "items": {
             "$ref": "#/$defs/ModelSwitchSource"
           }
+        },
+        "balanced": {
+          "type": "boolean",
+          "description": "True when POST /api/v1/model-config/switch-all accepts 2–3 sources to form a cross-family, remaining-quota-paced balanced pool."
+        }
+      }
+    },
+    "ModelSwitchSourceTarget": {
+      "type": "object",
+      "description": "One source chosen for a balanced Switch all models request.",
+      "required": [
+        "provider"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string",
+          "description": "Empty keeps the provider's own default model."
+        },
+        "effort": {
+          "type": "string",
+          "description": "Empty keeps each target's own thinking level where the new model takes it, else gives it its rung of the level ladder."
         }
       }
     },
@@ -157,6 +181,13 @@
           "type": "string",
           "description": "Empty keeps each target's own thinking level where the new model takes it, else gives it its rung of the level ladder."
         },
+        "sources": {
+          "type": "array",
+          "description": "2–3 distinct sources (at least two launcher or managed sources) to form a cross-family, remaining-quota-paced balanced pool on Agent presets. Omit for a single-source switch; when set, provider names the first source.",
+          "items": {
+            "$ref": "#/$defs/ModelSwitchSourceTarget"
+          }
+        },
         "include_overrides": {
           "type": "boolean",
           "description": "Also switch the explicit per-use overrides under the three defaults. Uses that inherit follow without a write."
@@ -164,6 +195,17 @@
         "include_tiers": {
           "type": "boolean",
           "description": "Also switch the active model profile's Agent presets."
+        },
+        "tiers_only": {
+          "type": "boolean",
+          "description": "Switch only Agent presets. Leave defaults, overrides and conversation picks unchanged."
+        },
+        "balanced_tiers": {
+          "type": "array",
+          "description": "Limit balanced pools to these preset names. An empty list selects all presets.",
+          "items": {
+            "type": "string"
+          }
         },
         "tiers_mode": {
           "$ref": "#/$defs/ModelSwitchTiersMode"
@@ -240,6 +282,17 @@
         },
         "after": {
           "$ref": "#/$defs/ModelSwitchBinding"
+        },
+        "after_candidates": {
+          "type": "array",
+          "description": "The candidates of a balanced preset pool, in order, when this change writes one.",
+          "items": {
+            "$ref": "#/$defs/ModelSwitchBinding"
+          }
+        },
+        "balanced": {
+          "type": "boolean",
+          "description": "True when this change writes a cross-family, remaining-quota-paced balanced pool."
         }
       }
     },
@@ -298,6 +351,19 @@
         "other"
       ]
     },
+    "ModelPickSource": {
+      "type": "string",
+      "x-enum": "closed",
+      "description": "How a conversation came to run on a model of its own instead of the defaults.",
+      "enum": [
+        "app",
+        "start",
+        "tier",
+        "switch",
+        "chat",
+        "last_good"
+      ]
+    },
     "ModelConversationPick": {
       "type": "object",
       "required": [
@@ -322,6 +388,10 @@
         },
         "role": {
           "$ref": "#/$defs/ModelConversationRole"
+        },
+        "source": {
+          "$ref": "#/$defs/ModelPickSource",
+          "description": "How the conversation's own model was set. Omitted for picks saved before sources were recorded."
         },
         "picked_at": {
           "type": "string",
@@ -408,11 +478,26 @@
         "target": {
           "$ref": "#/$defs/ModelSwitchBinding"
         },
+        "sources": {
+          "type": "array",
+          "description": "The resolved sources of a balanced switch, in order. Absent for a single-source switch.",
+          "items": {
+            "$ref": "#/$defs/ModelSwitchBinding"
+          }
+        },
         "active_profile_id": {
           "type": "string"
         },
         "active_profile_name": {
           "type": "string"
+        },
+        "will_create_profile": {
+          "type": "boolean",
+          "description": "True when no model profile is active and a balanced switch creates and activates one."
+        },
+        "created_profile": {
+          "type": "boolean",
+          "description": "True when applying a balanced switch created and activated the profile named by active_profile_id."
         },
         "changes": {
           "type": "array",

@@ -1,30 +1,57 @@
 package extmgr
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
+type SeedImporter func(context.Context, pgx.Tx, extension.Record, *storage.Seed) (bool, error)
+
+func BuiltinSeed(marker string, importer SeedImporter, retire func(context.Context, pgx.Tx) error) extension.BuiltinBootstrap {
+	return func(ctx context.Context, store extension.Store, row extension.Record, checkEnable func() error) error {
+		database, ok := store.(*db.DB)
+		if !ok {
+			return storage.ErrUnavailable
+		}
+		return database.BootstrapBuiltin(ctx, row, marker, func(tx pgx.Tx) (bool, json.RawMessage, error) {
+			seed := storage.NewSeed(row.Granted.Storage)
+			enabled, err := importer(ctx, tx, row, seed)
+			if err == nil && enabled {
+				err = checkEnable()
+			}
+			if err != nil {
+				return false, nil, err
+			}
+			data, err := seed.Encode()
+			return enabled, data, err
+		}, retire)
+	}
+}
+
 func (h *Manager) addStandardBuiltins(reg *extension.Registry) {
 	for _, desc := range builtinext.StandardExtensions(moduleswitch.Set{}) {
 		if err := h.addStandardBuiltin(reg, desc); err != nil {
-			h.logf("standard extension %s: %v", desc.Subcommand(), err)
+			h.logf("standard extension %s: %v", desc.Subcommand, err)
 		}
 	}
 }
 
 func (h *Manager) addStandardBuiltin(reg *extension.Registry, desc builtinext.StandardExtension) error {
-	raw, locales := desc.Package()
-	manifest, err := extension.Parse(raw)
+	manifest, err := extension.Parse(desc.Manifest)
 	if err != nil {
 		return err
 	}
-	if builtinext.ProgramOff(h.modules(), desc.Subcommand()) {
+	if builtinext.ProgramOff(h.modules(), desc.Subcommand) {
 		reg.HoldModule(manifest.ID, true)
 		return nil
 	}
@@ -33,7 +60,7 @@ func (h *Manager) addStandardBuiltin(reg *extension.Registry, desc builtinext.St
 	}
 	translations := extension.Translations{}
 	for _, lang := range i18n.Langs {
-		if raw, exists := locales[string(lang)]; exists {
+		if raw, exists := desc.Locales[string(lang)]; exists {
 			translation, err := extension.ParseTranslation(raw)
 			if err != nil {
 				return fmt.Errorf("%s/%s.json: %w", extension.L10nDir, lang, err)
@@ -42,12 +69,11 @@ func (h *Manager) addStandardBuiltin(reg *extension.Registry, desc builtinext.St
 		}
 	}
 	manifest.Runtime.Command = extension.Command{Path: "personad"}
-	manifest.Runtime.Args = []string{desc.Subcommand()}
-	enabled, handoff := desc.Defaults()
-	if err := reg.AddStandardBuiltin(manifest, enabled, translations); err != nil {
+	manifest.Runtime.Args = []string{desc.Subcommand}
+	if err := reg.AddStandardBuiltin(manifest, desc.EnabledByDefault, translations); err != nil {
 		return err
 	}
-	if handoff {
+	if !desc.DisableBuiltinHandoff {
 		reg.AllowBuiltinHandoff(manifest.ID)
 	}
 	return nil
