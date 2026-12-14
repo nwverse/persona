@@ -225,7 +225,7 @@ type Manager struct {
 	imessageReads      sync.RWMutex // joins node calls before the next reader starts
 	imessageEpoch      atomic.Uint64
 	imessageAIPending  atomic.Bool
-    // Owner routes and sharing gates observe the same selected Mac and revision.
+	// Owner routes and sharing gates observe the same selected Mac and revision.
 	imessageProvider atomic.Pointer[providerReader]
 	// imessageSwitch is the single derived switch record for id imessage (#16271, T16271-7): the connector
 	// regime (none/package/other/outgoing), the owner's stored generic choice G and whether it is known,

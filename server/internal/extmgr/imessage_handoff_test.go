@@ -887,7 +887,15 @@ func TestIMessageSameSourcePostgres(t *testing.T) {
 			other.online = true
 			other.mu.Unlock()
 			manager.imessageProviderMachineOnline("other")
+			// MachineOnline runs asynchronously. An OK cached before disconnect
+			// cannot confirm recovery. Let the new status reach the registry
+			// before expiring the next lease.
+			reconnecting := time.Now()
 			manager.connectors.MachineOnline("other")
+			waitLong(t, "the reconnected Mac's status", func() bool {
+				st := connector.StatusOf(ctx, manager.connectors.Get(before.ID))
+				return st.State == connector.StateOK && st.LastSync.After(reconnecting)
+			})
 			reconnected := readPage("other", switched.Next)
 			if reconnected.Generation == switched.Generation || reconnected.Next != switched.Next || !slices.Equal(cursors, []string{"", "3"}) {
 				t.Fatalf("lost database boundary on reconnect: %q %q", cursors, reconnected.Next)
