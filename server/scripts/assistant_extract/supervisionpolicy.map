@@ -6,7 +6,7 @@
 #     -field zzsupervisionpolicy -to internal/assistant/task/supervisionpolicy \
 #     -map scripts/assistant_extract/platform.map,scripts/assistant_extract/supervisionpolicy.map rewrite
 # The set holds no state and no test: supervision_instructions_test.go runs the policy through a whole Service, keeps
-# the root's names and stays (an open pull request holds it, so this move does not edit it).
+# the root's names and stays (item 7 of the notice on #19908 names it among the files this move does not edit).
 # The rewrite moves the file (git mv; the root then gets a new supervision_instructions.go, below), turns the
 # Service's members into Host methods and exports the names the rest of the package calls. Then the hand edits, which
 # the move's commit lists:
