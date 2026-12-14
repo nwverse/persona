@@ -117,8 +117,8 @@ var movedClusters = []struct {
 	{"assistant", "assistant/logicalhistory", []string{"logical_history", "logical_navigation",
 		"conversation_branches"}, nil},
 	// The managed rulebooks (#7891): the rulebooks' and factbooks' settings, the extensions' managed calls, the
-	// rulebook_read tool, the rendering and the copies on computers. leader_rulebooks.go (a leader's rulebooks in its
-	// context) and rulebooks_wire.go stay in the root and match none of these prefixes.
+	// rulebook_read tool, the rendering and the copies on computers. leader_rulebooks.go (the root's forwarders of a
+	// leader's rulebooks in its context) and rulebooks_wire.go stay in the root and match none of these prefixes.
 	{"assistant", "assistant/rulebooks", []string{"rulebook_", "rulebooks.go", "rulebooks_rpc"}, nil},
 	// The conversation switch book (#7891): the conversations_switch tool and routes, the durable batches of logical
 	// switches, restore and cancel, the wake, and the marks the automatic batches carry. convswitch_wire.go is the
@@ -654,6 +654,22 @@ var movedClusters = []struct {
 	// the check does not read.
 	{"assistant", "assistant/trackapi", []string{"track_rhythms.go"}, []string{"trackWriteStore", "trackDescriptionMax",
 		"trackBodyMax", "wireKind", "checkTrackText", "decodeTrackBody", "rhythmTask"}},
+	// The task files (#7891, #10511): the paths a task's Agent hands over, their copies, what each task handed over and
+	// the turn's whole answer, a component on the to-do book's taskFiles field whose Host names what it uses. The root
+	// keeps the file's name, task_files.go, for its side (taskFileBook, the field's type, now an alias of the
+	// component's Book; taskFile, a type over assistantwire.TaskFile; taskFilesMost; the accessor; the Host adapter; and
+	// the forwarders under their old names), so the row has no prefix: task_files_test.go and the other task_*.go files
+	// are other things. It lists the set's own top-level names that left, which the package keeps unexported; the rest
+	// were Service methods, which the check does not read.
+	{"assistant", "assistant/task/taskfiles", nil, []string{"taskFileMostBytes", "taskFilesMostBytes", "taskFileLine",
+		"taskFilePath", "oldNodeUpload"}},
+	// A leader's rulebooks in its context (#7891): the section a leader's context snapshot carries, which rulebooks name
+	// the leader and the rules that fit a rulebook's snapshot size joined the rulebooks component
+	// (scripts/assistant_extract/rulebooksleader.map). The root keeps the file's name, leader_rulebooks.go, for its
+	// forwarders leaderRulebooksSectionWith and leaderRulebooksSection, so the row has no prefix. It lists the set's
+	// own top-level names that left, which the package keeps unexported.
+	{"assistant", "assistant/rulebooks", nil, []string{"rulebookSnapshotMaxBytes", "rulebookHardPriority",
+		"rulebookForLeader", "fitRulebookSnapshot", "fitRulebookSnapshotEntries"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
