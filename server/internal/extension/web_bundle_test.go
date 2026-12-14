@@ -632,7 +632,10 @@ func TestWebBundlePermissionChanges(t *testing.T) {
 	if !AutoUpgradeNeedsConsent(current, after) {
 		t.Error("a tighter policy bypassed the non-page digest check")
 	}
-	for _, test := range []struct{ item, policy string }{{static, "view only"}, {plain, "without asking"}, {confirm, "ask first"}, {destructive, "destructive"}, {reads(`["items"]`), "items (read only)"}} {
+	for _, test := range []struct{ item, policy string }{
+		{static, "view only"}, {plain, "without asking"}, {confirm, "ask first"}, {destructive, "destructive"},
+		{biometric, "biometrics required"}, {fallback, "biometrics or confirmation"}, {reads(`["items"]`), "items (read only)"},
+	} {
 		lines := ExplainIn(i18n.En, manifest(test.item))
 		if !slices.ContainsFunc(lines, func(line PermissionLine) bool {
 			return line.Key == "web_bundles" && strings.Contains(line.Detail, "page") && strings.Contains(line.Detail, test.policy) && (test.item == static || strings.Contains(line.Detail, "reset"))
