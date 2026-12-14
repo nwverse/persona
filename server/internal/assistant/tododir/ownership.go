@@ -141,7 +141,7 @@ func PlanSupervisionMove(
 ) (MovePlan, error) {
 	main := mainID != "" && mainID == self
 	if !main && !isLeader(self) {
-		return MovePlan{}, errors.New("only the main conversation or a direction's lead transfers supervision: nothing changed")
+		return MovePlan{}, errors.New("only the main conversation or a supervisor transfers supervision: nothing changed")
 	}
 	target := t.directionID
 	if label != nil {

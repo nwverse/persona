@@ -146,6 +146,7 @@ type BriefCriterion struct{ Criterion, State, Change string }
 
 // BriefLeader is one direction in the briefing's facts.
 type BriefLeader struct {
+	ID, SpaceSlug            string
 	Name                     string
 	Open, Waiting, Stuck     int
 	Reached, Doing, NeedsYou string
@@ -165,6 +166,7 @@ type BriefLeader struct {
 
 // BriefDirection is one direction's open-work count and deterministic wait rows.
 type BriefDirection struct {
+	Scope, SpaceSlug           string
 	ID, Name, Link             string
 	Owner                      bool
 	Open, Active, Undispatched int

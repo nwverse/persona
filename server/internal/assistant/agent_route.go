@@ -194,7 +194,7 @@ func (s *Service) transferTarget(ctx context.Context, cfg Settings, lead string)
 func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireSupervisor string) (
 	moved Todo, blockedBy string, err error) {
 	direction := lead
-	if !s.isLeader(ctx, lead) {
+	if seat, _ := s.activeSupervisor(ctx, lead); !seat.IsDirection() {
 		direction = ""
 	}
 	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(live Todo) bool {
@@ -241,7 +241,7 @@ func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireS
 // transferRefused explains why a direction lead may not move a task supervised by cur, naming cur and who can move it.
 func (s *Service) transferRefused(ctx context.Context, c proto.Session, t Todo, cur string) error {
 	who := "only the main conversation or the owner can move it"
-	if !s.isMain(ctx, cur) && s.isLeader(ctx, cur) {
+	if !s.isMain(ctx, cur) && s.supervisionRoleOf(ctx, cur).IsLeader() {
 		who = "only that supervisor, the main conversation, or the owner can move it"
 	}
 	return fmt.Errorf("%s works for task %q (%s), supervised by %s: %s", agentLabel(c), t.Title, t.ID, s.conversationPhrase(ctx, cur), who)
@@ -251,7 +251,7 @@ func (s *Service) transferRefused(ctx context.Context, c proto.Session, t Todo, 
 // Main may move any open supervised task; a direction lead may hand off only one it supervises.
 func (s *Service) toolAgentTransfer(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	main := s.isMain(ctx, self)
-	if !main && !s.isLeader(ctx, self) {
+	if !main && !s.supervisionRoleOf(ctx, self).IsLeader() {
 		return "", errors.New("only the main conversation or a direction's lead transfers tasks between supervisors")
 	}
 	var a struct {

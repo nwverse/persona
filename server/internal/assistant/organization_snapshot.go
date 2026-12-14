@@ -21,26 +21,19 @@ const (
 	orgNotApplicable          = "not_applicable"
 )
 
-// orgAvailability says how much an authoritative source can establish. A value
-// can be present and still be stale or offline; it is never presented as live
-// in those states.
-type orgAvailability struct {
-	Status     string     `json:"status"`
-	Reason     string     `json:"reason,omitempty"`
-	Source     string     `json:"source"`
-	ObservedAt *time.Time `json:"observed_at,omitempty"`
-}
-
-// orgField keeps a missing value distinct from a known zero, false, or empty
-// string. Value is non-nil when the source returned one, including an empty
-// requested model (the launcher default).
-type orgField[T any] struct {
-	Value      *T         `json:"value"`
-	Status     string     `json:"status"`
-	Reason     string     `json:"reason,omitempty"`
-	Source     string     `json:"source"`
-	ObservedAt *time.Time `json:"observed_at,omitempty"`
-}
+type orgAvailability = assistantwire.OrgAvailability
+type orgField[T any] = assistantwire.OrgField[T]
+type orgLink = assistantwire.OrgLink
+type orgReviewSummary = assistantwire.OrgReviewSummary
+type orgConcurrency = assistantwire.OrgConcurrency
+type orgNode = assistantwire.OrgNode
+type orgOpenTodo = assistantwire.OrgOpenTodo
+type orgMachine = assistantwire.OrgMachine
+type orgModelObservation = assistantwire.OrgModelObservation
+type orgModelDay = assistantwire.OrgModelDay
+type orgP0Item = assistantwire.OrgP0Item
+type orgP0Snapshot = assistantwire.OrgP0Snapshot
+type orgSnapshot = assistantwire.OrgSnapshot
 
 func orgObserved(status, reason, source string, at *time.Time) orgAvailability {
 	return orgAvailability{Status: status, Reason: reason, Source: source, ObservedAt: at}
@@ -63,125 +56,6 @@ func orgTime(at time.Time) *time.Time {
 }
 
 func orgString(value string) *string { return &value }
-
-type orgLink struct {
-	Path string `json:"path"`
-	App  string `json:"app"`
-	Web  string `json:"web,omitempty"`
-}
-
-type orgReviewSummary struct {
-	State                  string     `json:"state"`
-	PendingCount           int        `json:"pending_count"`
-	AutoReviewPendingCount int        `json:"auto_review_pending_count"`
-	LatestReviewAt         *time.Time `json:"latest_review_at,omitempty"`
-	TaskIDs                []string   `json:"task_ids"`
-}
-
-type orgConcurrency struct {
-	Running             orgField[int] `json:"running"`
-	UnlinkedStartClaims orgField[int] `json:"unlinked_start_claims"`
-	Limit               orgField[int] `json:"limit"`
-}
-
-type orgNode struct {
-	ID                    string                     `json:"id"`
-	ParentID              *string                    `json:"parent_id"`
-	ParentAvailability    orgAvailability            `json:"parent_availability"`
-	Kind                  string                     `json:"kind"`
-	DisplayName           string                     `json:"display_name"`
-	State                 *string                    `json:"state"`
-	Activity              string                     `json:"activity,omitempty"`
-	StateAvailability     orgAvailability            `json:"state_availability"`
-	CurrentGoal           orgField[string]           `json:"current_goal"`
-	UpdatedAt             *time.Time                 `json:"updated_at"`
-	UpdatedAtAvailability orgAvailability            `json:"updated_at_availability"`
-	Conversation          orgField[orgLink]          `json:"conversation"`
-	Todo                  orgField[orgLink]          `json:"todo"`
-	Agent                 orgField[orgLink]          `json:"agent"`
-	OrganizationDirection orgField[string]           `json:"organization_direction"`
-	Launcher              orgField[string]           `json:"launcher"`
-	Model                 orgField[string]           `json:"model"`
-	RequestedModel        orgField[string]           `json:"requested_model"`
-	Effort                orgField[string]           `json:"effort"`
-	Preset                orgField[string]           `json:"preset"`
-	Review                orgField[orgReviewSummary] `json:"review"`
-	Drift                 orgField[string]           `json:"drift"`
-	Concurrency           *orgConcurrency            `json:"concurrency,omitempty"`
-}
-
-type orgOpenTodo struct {
-	ID                    string            `json:"id"`
-	Title                 string            `json:"title"`
-	State                 string            `json:"state"`
-	Section               string            `json:"section"`
-	DirectionID           string            `json:"direction_id"`
-	NodeIDs               []string          `json:"node_ids"`
-	Continues             string            `json:"continues,omitempty"`
-	SupersededBy          string            `json:"superseded_by,omitempty"`
-	ContinuationStatus    string            `json:"continuation_status"`
-	ContinuationReason    string            `json:"continuation_reason,omitempty"`
-	OrganizationDirection orgField[string]  `json:"organization_direction"`
-	RuntimeDirection      orgField[string]  `json:"runtime_direction"`
-	Availability          orgAvailability   `json:"availability"`
-	Link                  orgField[orgLink] `json:"link"`
-}
-
-type orgMachine struct {
-	MachineID           string          `json:"machine_id"`
-	DisplayName         string          `json:"display_name"`
-	State               string          `json:"state"`
-	Freshness           orgAvailability `json:"freshness"`
-	Running             orgField[int]   `json:"running"`
-	UnlinkedStartClaims orgField[int]   `json:"unlinked_start_claims"`
-	ConcurrencyLimit    orgField[int]   `json:"concurrency_limit"`
-}
-
-type orgModelObservation struct {
-	NodeID         string           `json:"node_id"`
-	ItemID         string           `json:"item_id,omitempty"`
-	Seq            int              `json:"seq,omitempty"`
-	ObservedAt     *time.Time       `json:"observed_at"`
-	Availability   orgAvailability  `json:"availability"`
-	Model          orgField[string] `json:"model"`
-	RequestedModel orgField[string] `json:"requested_model"`
-	Effort         orgField[string] `json:"effort"`
-	Preset         orgField[string] `json:"preset"`
-}
-
-type orgModelDay struct {
-	Observations []orgModelObservation `json:"observations"`
-	Availability orgAvailability       `json:"availability"`
-}
-
-type orgP0Item struct {
-	ID           string            `json:"id"`
-	Kind         string            `json:"kind"`
-	SourceNodeID string            `json:"source_node_id,omitempty"`
-	TodoID       string            `json:"todo_id,omitempty"`
-	Path         []string          `json:"path"`
-	AgentLineage []string          `json:"agent_lineage,omitempty"`
-	Status       string            `json:"status"`
-	Reason       string            `json:"reason,omitempty"`
-	ObservedAt   *time.Time        `json:"observed_at,omitempty"`
-	Link         orgField[orgLink] `json:"link"`
-}
-
-type orgP0Snapshot struct {
-	Items        []orgP0Item     `json:"items"`
-	Availability orgAvailability `json:"availability"`
-}
-
-type orgSnapshot struct {
-	GeneratedAt time.Time     `json:"generated_at"`
-	Day         string        `json:"day"`
-	TimeZone    string        `json:"time_zone"`
-	Nodes       []orgNode     `json:"nodes"`
-	OpenTodos   []orgOpenTodo `json:"open_todos"`
-	Machines    []orgMachine  `json:"machines"`
-	ModelsToday orgModelDay   `json:"models_today"`
-	P0Paths     orgP0Snapshot `json:"p0_paths"`
-}
 
 type orgSubagent struct {
 	parent [2]string

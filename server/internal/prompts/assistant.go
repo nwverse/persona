@@ -567,8 +567,9 @@ type AssistantContext struct {
 	Snapshot          string
 	// Directions: for the main conversation, the current leaders used as direction labels;
 	// LeaderName: for a leader, its direction's name.
-	Directions []ContextDirection
-	LeaderName string
+	Directions       []ContextDirection
+	SpaceSupervisors []BriefLeader
+	LeaderName       string
 	// LeaderStatus: for a leader whose direction has notes, the one-line status of the knowledge-base project it is
 	// filed under (#10086). Here rather than in its system prompt: a summary rewrite changes it, and a changed system
 	// prompt would restart the leader.

@@ -559,7 +559,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
 			return todoNotAllowed(outcome, err)
 		}
-		leader = s.isLeader(ctx, self)
+		leader = s.supervisionRoleOf(ctx, self).IsLeader()
 		piece = !leader && row.PartOf != "" && self != "" && s.workerRefusal(ctx, machine, self) == nil
 		if leader || piece {
 			row.Origin, row.Quiet = self, s.quietTask(ctx, self)
@@ -668,6 +668,9 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		{"direction_id", a.DirectionID, func(v string) error {
 			dir := strings.TrimSpace(v)
 			e.DirectionID = &dir
+			if seat, _ := s.activeSupervisor(ctx, dir); a.TransferSupervision && seat.IsSpace() {
+				return nil
+			}
 			return s.checkTodoDirectionLabel(ctx, dir)
 		}},
 		{"conversation_id", a.ConversationID, func(v string) error {
@@ -720,6 +723,11 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if a.TransferSupervision {
 		if move, err = s.planTodoSupervisionMove(ctx, self, t, e.DirectionID); err != nil {
 			return "", err
+		}
+	}
+	if e.DirectionID != nil {
+		if seat, _ := s.activeSupervisor(ctx, *e.DirectionID); seat.IsSpace() {
+			*e.DirectionID = ""
 		}
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_update", "", t.Title, args); err != nil || !ok {
@@ -776,7 +784,7 @@ func (s *Service) planTodoSupervisionMove(ctx context.Context, self string, t To
 	cfg := s.settings(ctx)
 	return tododir.PlanSupervisionMove(self, cfg.Main, todoDirRef(t), label,
 		func(id string) bool { return s.isMain(ctx, id) },
-		func(id string) bool { return s.isLeader(ctx, id) },
+		func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
 		func(id string) string { return s.conversationPhrase(ctx, id) },
 		func(target string) error { return s.transferTarget(ctx, cfg, target) })
 }

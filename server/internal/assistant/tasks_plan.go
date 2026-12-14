@@ -993,8 +993,10 @@ func (s *Service) planSupervisor(ctx context.Context, self, lead string) (string
 	switch {
 	case lead == "" || lead == self:
 		return "", nil
-	case !s.isMain(ctx, self):
-		return "", errors.New("supervisor: only the main conversation may name another leader; omit it to keep this direction lead as supervisor")
+	case !s.supervises(ctx, self):
+		return "", errors.New("supervisor: only the main conversation or a supervisor may delegate")
+	case s.isMain(ctx, lead):
+		return lead, nil
 	}
 	if err := s.validateSupervisorLead(ctx, lead); err != nil {
 		return "", fmt.Errorf("supervisor: %w", err)

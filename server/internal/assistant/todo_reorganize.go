@@ -97,8 +97,10 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 	var targetDirection *string
 	if in.DirectionID != nil {
 		d := strings.TrimSpace(*in.DirectionID)
-		if err := s.checkTodoDirectionLabel(ctx, d); err != nil {
-			return todoReorganizeResponse{}, reorganizeBadRequestError{err}
+		if seat, _ := s.activeSupervisor(ctx, d); !in.TransferSupervision || !seat.IsSpace() {
+			if err := s.checkTodoDirectionLabel(ctx, d); err != nil {
+				return todoReorganizeResponse{}, reorganizeBadRequestError{err}
+			}
 		}
 		targetDirection = &d
 	}
@@ -110,8 +112,11 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 
 	lead := ""
 	if in.TransferSupervision && targetDirection != nil && *targetDirection != "" {
-		if s.isLeader(ctx, *targetDirection) && s.transferTarget(ctx, s.settings(ctx), *targetDirection) == nil {
+		if s.supervisionRoleOf(ctx, *targetDirection).IsLeader() && s.transferTarget(ctx, s.settings(ctx), *targetDirection) == nil {
 			lead = *targetDirection
+			if seat, _ := s.activeSupervisor(ctx, lead); seat.IsSpace() {
+				*targetDirection = ""
+			}
 			// Keep the assignment and the ensuing routing changes ordered with ordinary transfers.
 			s.supervise.routingMu.Lock()
 			defer s.supervise.routingMu.Unlock()

@@ -5,11 +5,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -158,4 +160,32 @@ func TestLeaderProgress(t *testing.T) {
 		t.Fatalf("kept: %+v", d)
 	}
 	_ = context.Background()
+}
+
+func TestUSM07SpaceProgress(t *testing.T) {
+	e := directionEnv(t, &memStore{})
+	s, ctx := e.s, t.Context()
+	setSettings(t, s, func(v *Settings) { v.Main = "conv_main" })
+	spaceSupervised(s, "space-alpha", "lead-space")
+	if _, err := s.toolLeaderProgress(ctx, "lead-space", []byte(`{"doing":"review sample"}`)); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() string { return s.Context(ctx, ContextParams{SessionID: "conv_main"}).Text }
+	if got := snapshot(); !strings.Contains(got, "space_slug=space-alpha") || !strings.Contains(got, "review sample") {
+		t.Fatal(got)
+	}
+	dirs, _ := s.briefDirections(ctx, time.Now(), s.lang(ctx), "")
+	if !slices.ContainsFunc(dirs, func(d prompts.BriefDirection) bool { return d.Scope == "space" && d.SpaceSlug == "space-alpha" }) {
+		t.Fatal(dirs)
+	}
+	s.trackReg.mu.Lock()
+	for i := range s.trackReg.list {
+		if s.trackReg.list[i].Slug == "space-alpha" {
+			s.trackReg.list[i].Config.SpacePrivacy = true
+		}
+	}
+	s.trackReg.mu.Unlock()
+	if got := snapshot(); strings.Contains(got, "review sample") || !strings.Contains(got, "scope=space") {
+		t.Fatal(got)
+	}
 }

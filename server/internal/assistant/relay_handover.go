@@ -134,7 +134,7 @@ func (b *handoverBook) saveLocked(s *Service, now time.Time) {
 // (quote): its id goes on the message (relayMsg.Handover). "" when it is none: no quote, or neither end is a
 // direction's lead. It becomes an entry only once the send is accepted; done forgets it if it was not.
 func (s *Service) handoverFor(ctx context.Context, from, to, toTitle string, quote *relayRequest) (string, func()) {
-	if quote == nil || !s.isLeader(ctx, from) && !s.isLeader(ctx, to) {
+	if quote == nil || !s.supervisionRoleOf(ctx, from).IsLeader() && !s.supervisionRoleOf(ctx, to).IsLeader() {
 		return "", func() {}
 	}
 	now := time.Now().UTC()
@@ -401,8 +401,8 @@ func (s *Service) queueLeads(ctx context.Context) map[string]bool {
 		return nil
 	}
 	out := map[string]bool{}
-	for _, id := range s.settings(ctx).Leaders {
-		if s.isLeader(ctx, id) {
+	for _, id := range s.supervisors(ctx).ActiveIDs(ctx) {
+		if s.supervisionRoleOf(ctx, id).IsLeader() {
 			out[id] = true
 		}
 	}

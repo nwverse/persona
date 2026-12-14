@@ -3,20 +3,19 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
-	"slices"
+
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -28,29 +27,9 @@ import (
 // what was reached, what is being done and where it is stuck, what the owner has to do, with evidence links; it goes
 // to the extensions as leader.report kind progress and the last one stays on the direction.
 
-const (
-	directionNameMost = 40  // characters
-	progressPartMost  = 200 // characters of each part
-	progressLinksMost = 5
-)
+const directionNameMost = 40
 
-const (
-	// briefLeaderProgressFresh is how long a leader_progress reads as the current summary in the
-	// Leaders line; an older one only contributes its last-update timestamp and stale marker.
-	briefLeaderProgressFresh = 24 * time.Hour
-	// briefLeaderParkLong is the park age at which an explicit external wait earns a compact mention
-	// in the Leaders line (the same "over a day" bar as the inbox's long-wait list).
-	briefLeaderParkLong = 24 * time.Hour
-)
-
-// leaderProgress is a leader's summary of its direction.
-type leaderProgress struct {
-	Reached  string    `json:"reached,omitempty"`
-	Doing    string    `json:"doing,omitempty"`
-	NeedsYou string    `json:"needs_you,omitempty"`
-	Links    []string  `json:"links,omitempty"`
-	At       time.Time `json:"at"`
-}
+type leaderProgress = supervisequeue.Progress
 
 var errNoDirection = errors.New("no such direction: GET /api/v1/assistant/leaders lists them")
 
@@ -111,19 +90,8 @@ func (s *Service) toolDirectionName(ctx context.Context, self string, args json.
 	return fmt.Sprintf("Direction %s is called “%s” now (the app and the work-log extension show it).", a.ID, clip(oneLine(a.Name), directionNameMost)), nil
 }
 
-// normalizeLeaderProgress applies the same normalization to MCP, HTTP and node CLI reports.
 func normalizeLeaderProgress(a directionProgressInput, at time.Time) (leaderProgress, error) {
-	p := leaderProgress{Reached: clip(oneLine(a.Reached), progressPartMost), Doing: clip(oneLine(a.Doing), progressPartMost),
-		NeedsYou: clip(oneLine(a.NeedsYou), progressPartMost), At: at}
-	for _, l := range a.Links {
-		if l = strings.TrimSpace(l); l != "" && !slices.Contains(p.Links, l) && len(p.Links) < progressLinksMost {
-			p.Links = append(p.Links, clip(l, 500))
-		}
-	}
-	if p.Reached == "" && p.Doing == "" && p.NeedsYou == "" {
-		return leaderProgress{}, errors.New("say at least one of reached, doing and needs_you")
-	}
-	return p, nil
+	return supervisequeue.NormalizeProgress(a, at)
 }
 
 // toolLeaderProgress is leader_progress: a leader reports its direction's progress at the goal level.
@@ -132,7 +100,7 @@ func (s *Service) toolLeaderProgress(ctx context.Context, self string, args json
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
-	if !s.isLeader(ctx, self) {
+	if !s.supervisionRoleOf(ctx, self).IsLeader() {
 		return "", errors.New("only a leader conversation (assistant.leaders) reports its direction's progress: tell the user in your reply instead")
 	}
 	p, err := normalizeLeaderProgress(a, time.Now().UTC())
@@ -152,52 +120,60 @@ func (s *Service) toolLeaderProgress(ctx context.Context, self string, args json
 // leaderProgressReport keeps p as leader lead's latest and tells the extensions that subscribe (false: this hub tells
 // none).
 func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leaderProgress) (bool, error) {
-	leadMachine := s.directionMachine(ctx, s.settings(ctx), lead)
-	b := &s.directions
-	b.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		b.mu.Unlock()
-		return false, errors.New("the directions could not be read")
-	}
-	d := b.m[lead]
-	created := d == nil
-	if created { // a leader the sync has not recorded yet
-		d = &direction{MachineID: leadMachine, By: directionByAssistant, At: p.At}
-		b.m[lead] = d
-	} else if d.Outside == nil && d.MachineID == "" && leadMachine != "" {
-		d.MachineID = leadMachine
-	}
-	previous := d.Progress
-	cp := p
-	d.Progress = &cp
-	if err := s.saveDirectionsCheckedLocked(ctx); err != nil {
-		if created {
-			delete(b.m, lead)
-		} else {
-			d.Progress = previous
+	seat, _ := s.activeSupervisor(ctx, lead)
+	if seat.IsSpace() {
+		b := &s.lreports
+		b.mu.Lock()
+		if !s.leaderReportsLocked(ctx) {
+			b.mu.Unlock()
+			return false, errors.New("cannot read supervisor progress")
+		}
+		if b.told.Progress == nil {
+			b.told.Progress = map[string]leaderProgress{}
+		}
+		b.told.Progress[seat.Space+"/"+lead] = p
+		err := s.saveLeaderReportsLocked(ctx)
+		if err != nil {
+			b.loaded = false
 		}
 		b.mu.Unlock()
-		return false, err
+		if err != nil {
+			return false, err
+		}
+	} else {
+		leadMachine := s.directionMachine(ctx, s.settings(ctx), lead)
+		b := &s.directions
+		b.mu.Lock()
+		if !s.directionsLocked(ctx) {
+			b.mu.Unlock()
+			return false, errors.New("the directions could not be read")
+		}
+		d := b.m[lead]
+		created := d == nil
+		if created { // a leader the sync has not recorded yet
+			d = &direction{MachineID: leadMachine, By: directionByAssistant, At: p.At}
+			b.m[lead] = d
+		} else if d.Outside == nil && d.MachineID == "" && leadMachine != "" {
+			d.MachineID = leadMachine
+		}
+		previous := d.Progress
+		cp := p
+		d.Progress = &cp
+		if err := s.saveDirectionsCheckedLocked(ctx); err != nil {
+			if created {
+				delete(b.m, lead)
+			} else {
+				d.Progress = previous
+			}
+			b.mu.Unlock()
+			return false, err
+		}
+		b.mu.Unlock()
 	}
-	b.mu.Unlock()
 	if !s.todoEventsOn() {
 		return false, nil
 	}
-	l := s.lang(ctx)
-	var parts []string
-	for _, x := range []struct{ key, text string }{{"progress_reached", p.Reached}, {"progress_doing", p.Doing}, {"progress_needs_you", p.NeedsYou}} {
-		if x.text != "" {
-			parts = append(parts, i18n.T(l, "assistant-reports."+x.key, i18n.Args{"text": x.text}))
-		}
-	}
-	key := "progress|" + lead + "|" + p.At.Format(time.RFC3339Nano)
-	sum := sha256.Sum256([]byte(key))
-	ev := assistantwire.LeaderReportEvent{ID: "lrep_" + hex.EncodeToString(sum[:8]), Leader: lead, Kind: assistantwire.LeaderProgress,
-		Text: clip(strings.Join(parts, "\n"), assistantwire.LeaderReportTextMost), At: p.At, Reached: p.Reached, Doing: p.Doing,
-		NeedsYou: p.NeedsYou, Links: p.Links, Level: s.leaderReportLevel(ctx, assistantwire.LeaderProgress)}
-	if len(p.Links) > 0 {
-		ev.Link = p.Links[0]
-	}
+	ev := p.Event(s.lang(ctx), lead, seat.Space, s.leaderReportLevel(ctx, assistantwire.LeaderProgress), s.privateSupervisor(ctx, seat.Space))
 	s.todoQueue(todoNotice{assistantwire.EventLeaderReport, ev})
 	return true, nil
 }
@@ -326,7 +302,13 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 		} else {
 			name = directionName(nil, titles[id].title, "")
 		}
-		out[id] = cmp.Or(clip(oneLine(name), 40), id)
+		if seat, _ := s.activeSupervisor(ctx, id); seat.IsSpace() {
+			name = cmp.Or(seat.Name, name, id) + " [space:" + seat.Space + "]"
+			if s.privateSupervisor(ctx, seat.Space) {
+				name = "Private space"
+			}
+		}
+		out[id] = cmp.Or(clip(oneLine(name), 80), id)
 	}
 	return out
 }
@@ -338,7 +320,8 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 // shows its parts, an older one only the stale marker with that timestamp, so last night's closeout is never called
 // today's missing summary.
 func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.BriefLeader {
-	cfg := s.settings(ctx)
+	ids := s.supervisors(ctx).ActiveIDs(ctx)
+	progress := map[string]leaderProgress{}
 	l, loc := s.lang(ctx), s.location(ctx)
 	var out []prompts.BriefLeader
 	stuck := map[string]time.Time{}
@@ -346,6 +329,7 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 	b.mu.Lock()
 	if s.leaderReportsLocked(ctx) {
 		maps.Copy(stuck, b.told.Stuck)
+		maps.Copy(progress, b.told.Progress)
 	}
 	b.mu.Unlock()
 	var todos []Todo // every supervised task, as the leaders' reports read them (leader_reports.go)
@@ -356,12 +340,10 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 		}
 	}
 	s.todos.mu.RUnlock()
-	names := s.leaderNames(ctx, cfg.Leaders)
-	for _, id := range cfg.Leaders {
-		if id == "" || id == cfg.Main {
-			continue
-		}
-		bl := prompts.BriefLeader{Name: names[id]}
+	names := s.leaderNames(ctx, ids)
+	for _, id := range ids {
+		seat, _ := s.activeSupervisor(ctx, id)
+		bl := prompts.BriefLeader{ID: id, SpaceSlug: seat.Space, Name: names[id]}
 		var stuckOldest, parkOldest time.Time
 		for _, t := range todos {
 			if t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor != id {
@@ -380,7 +362,7 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 					stuckOldest = last
 				}
 			}
-			if r := t.Supervision.parking(); r != nil && !r.At.IsZero() && now.Sub(r.At) >= briefLeaderParkLong {
+			if r := t.Supervision.parking(); r != nil && !r.At.IsZero() && now.Sub(r.At) >= supervisequeue.BriefLeaderParkLong {
 				bl.ParkedLong++
 				if parkOldest.IsZero() || r.At.Before(parkOldest) {
 					parkOldest = r.At
@@ -393,16 +375,20 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 		if bl.ParkedLong > 0 {
 			bl.ParkedWait = boardWait(l, boardWaited(now, parkOldest))
 		}
-		if d := s.directionOf(id); d != nil && d.Progress != nil {
-			p := d.Progress
-			bl.UpdatedAt = p.At.In(loc).Format("01-02 15:04")
-			if now.Sub(p.At) < briefLeaderProgressFresh {
-				bl.Reached, bl.Doing, bl.NeedsYou = clip(p.Reached, 120), clip(p.Doing, 120), clip(p.NeedsYou, 120)
-			} else {
-				bl.Stale = true
-			}
+		p := progress[seat.Space+"/"+id]
+		if d := s.directionOf(id); seat.IsDirection() && d != nil && d.Progress != nil {
+			p = *d.Progress
 		}
+		p.Brief(&bl, now, loc, s.privateSupervisor(ctx, seat.Space))
 		out = append(out, bl)
 	}
 	return out
+}
+
+func (s *Service) privateSupervisor(ctx context.Context, slug string) bool {
+	if slug == "" {
+		return false
+	}
+	track, ok := s.trackEntryOf(ctx, slug)
+	return ok && track.Config.SpacePrivacy
 }

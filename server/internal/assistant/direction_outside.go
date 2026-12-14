@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"maps"
 	"net/http"
 	"slices"
@@ -31,12 +32,7 @@ type directionCreateInput struct {
 	SessionID string `json:"session_id,omitempty"`
 }
 
-type directionProgressInput struct {
-	Reached  string   `json:"reached"`
-	Doing    string   `json:"doing"`
-	NeedsYou string   `json:"needs_you"`
-	Links    []string `json:"links"`
-}
+type directionProgressInput = supervisequeue.ProgressInput
 
 func directionInvalidf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errDirectionInvalid, fmt.Sprintf(format, args...))

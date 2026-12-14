@@ -103,6 +103,11 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 				c.Directions = append(c.Directions, prompts.ContextDirection{ID: id, Name: names[id]})
 			}
 		}
+		for _, lead := range s.briefLeaders(ctx, time.Now()) {
+			if lead.SpaceSlug != "" {
+				c.SpaceSupervisors = append(c.SpaceSupervisors, lead)
+			}
+		}
 	case c.Leader:
 		c.LeaderName = s.leaderNames(ctx, []string{p.SessionID})[p.SessionID]
 		c.LeaderStatus = s.directionStatus(ctx, p.SessionID)

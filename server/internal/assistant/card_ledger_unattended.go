@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"cmp"
+	"context"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
@@ -50,6 +51,28 @@ func todoHeld(t Todo, cfg Settings) bool {
 	return slices.ContainsFunc(cfg.Leaders, func(id string) bool {
 		return id != "" && todoMatchesSupervisorDirection(t, id, "", cfg.Leaders)
 	})
+}
+
+func (s *Service) unattendedBySupervisor(ctx context.Context, list []Todo) ([]Todo, []Todo) {
+	cfg := s.settings(ctx)
+	seats, _ := s.supervisors(ctx).ActiveSupervisors(ctx)
+	for _, seat := range seats {
+		if seat.IsSpace() {
+			for i, t := range list {
+				if cmp.Or(supervisorOf(t), t.Origin) == seat.ID {
+					if s.privateSupervisor(ctx, seat.Space) {
+						list[i].Title = "Private space"
+					} else {
+						list[i].Title = "[space:" + seat.Space + "] " + t.Title
+					}
+					if t.Supervision == nil {
+						list[i].Supervision = &Supervision{Supervisor: seat.ID}
+					}
+				}
+			}
+		}
+	}
+	return unattendedOwnerless(list, cfg)
 }
 
 func unattendedOwnerless(list []Todo, cfg Settings) (ownerless, queued []Todo) {
