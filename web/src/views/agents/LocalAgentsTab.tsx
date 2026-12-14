@@ -8,7 +8,7 @@ import { setChatList, useChatList } from "../../lib/agent-chat-list";
 import { AGENT_FILTERS, applyFilter, arrangeSpaces, extendKept, filterCounts, isAgentIntroduced, isBotmux, isSpaceMuted, matchesFilter, matchingKeys, removeKept, shownFilters, unreadOf, withoutBotmux, type AgentFilter, type FilterCounts } from "../../lib/agent-filter";
 import { agentGrouping, AGENT_GROUPINGS, buildAgentGroups, buildSpaces, heldPlace, HIGHLIGHTS_GROUPING, isAtsTaskSession, isHeldSeen, isQuiet, needsSeenOf, sessionHost, splitAgentSessions, type AgentGroup, type AgentGrouping, type OrdinaryAgentGrouping, type Space } from "../../lib/agent-groups";
 import { pagedFilterOf, setAgentListFilters, useAgentListFilters } from "../../lib/agent-list-filters";
-import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityRanks } from "../../lib/agent-sort";
+import { priorityOrder, priorityTrees, useActivityDates, useActivityRanks, useStabilizedActivityOrder } from "../../lib/agent-sort";
 import { smartAgentOrder, smartPriorityTrees, useSmartFocusRevision } from "../../lib/smart-agent-sort";
 import { chooseAgentRowStyle, chooseAgentSort, shareGrouping, useAgentRowStyle, useAgentsDisplay, useAgentSort, useBotmuxHidden, useHubGrouping, type AgentRowStyle, type AgentsDisplay, type AgentSort } from "../../lib/agents-display";
 import { keepAgentsSnapshot, useAgentsSnapshot, type AgentsSnapshot } from "../../lib/agents-snapshot";
@@ -923,7 +923,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const byUpdate = sort === "updated" && shownGrouping !== "state";
   const activityDates = useActivityDates(agents, engaged);
   const activityRanks = useActivityRanks(agents, engaged);
-  const activity = useMemo(() => activityOrder(activityDates), [activityDates]);
+  const activity = useStabilizedActivityOrder(agents, engaged, byUpdate);
   const byPriority = useMemo(() => priorityOrder(activityRanks, activityDates), [activityRanks, activityDates]);
   const smartOn = sort === "smart" && shownGrouping !== "state";
   const priorityOn = sort === "priority" && shownGrouping !== "state";

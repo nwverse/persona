@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
@@ -662,6 +663,7 @@ func New(o Options) *Service {
 	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
 	s.archiveRoutes()
 	convtags.Routes(s.handle, s.tagEditor())
+	convproject.Routes(s.handle, &s.archived.projects, convProjectHost{s})
 	s.topics().Routes()
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
@@ -1061,10 +1063,26 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			p["interject_background"] = true // what the node does with a message that comes while it answers
 		}
 	}
-	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) && p["is_main"] == true {
-		p["idle_compaction"] = s.idleCompactionPolicy(ctx)
-		if id, _ := p["session_id"].(string); id != "" {
-			s.noteMainAutoCompactInput(device, id)
+	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {
+		id, _ := p["session_id"].(string)
+		cfg := s.settings(ctx)
+		// The idle/turn-end compaction policy travels with the main conversation and every
+		// current direction lead; the node gates its unattended-delivery and release
+		// compaction on this policy being present (#15318 window delivery alone was not enough).
+		role := ""
+		switch {
+		case id != "":
+			role = s.compactRole(ctx, cfg, device, id)
+		case p["is_main"] == true:
+			// A brand-new main start carries is_main but no session_id yet; the role is main by
+			// the manager's attestation, mirroring the pre-change is_main-only behavior.
+			role = "main"
+		}
+		if role == "main" || role == "leader" {
+			p["idle_compaction"] = s.idleCompactionPolicy(ctx)
+			if id != "" {
+				s.noteMainAutoCompactInput(device, id)
+			}
 		}
 	}
 	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {
@@ -1084,7 +1102,15 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		// window (and never adopts the spare). Put on every send, a value a caller set included: the node applies the
 		// window that comes with any conversation, so only this manager says which ones are held to it.
 		id, _ := p["session_id"].(string)
-		putMainCompactWindow(s.settings(ctx), p, s.isLeader(ctx, id))
+		cfg := s.settings(ctx)
+		putMainCompactWindow(cfg, p, s.supervisionRoleOf(ctx, id).IsLeader())
+		// The manager alone attests the leader role; overwrite any caller-supplied value so a
+		// non-leader conversation cannot open the node's leader idle-compaction gate.
+		if s.compactRole(ctx, cfg, device, id) == "leader" {
+			p["is_leader"] = true
+		} else {
+			delete(p, "is_leader")
+		}
 		// Interactive Claude Code (#10058) is part of what a process runs: every send and warm carries it, or the node
 		// restarts a conversation between the two kinds as messages without it come.
 		if _, set := p["claude_interactive"]; !set && s.claudeInteractive(ctx) {
@@ -1507,7 +1533,7 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	}
 	picks, ok := s.models().ModelPicksSet()
 	partial = partial || !ok
-	pinned := s.models().PinnedPicks(ctx, cfg.Main, cfg.Leaders, picks) // model_pick.pinned (models/model_pick_pins.go)
+	pinned := s.models().PinnedPicks(ctx, cfg.Main, s.supervisors(ctx).ActiveIDs(ctx), picks) // model_pick.pinned (models/model_pick_pins.go)
 	for id, p := range picks {
 		pick := p.ProtoPick()
 		pick.Pinned = pinned[id]

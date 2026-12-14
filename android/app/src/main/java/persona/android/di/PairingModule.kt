@@ -57,6 +57,7 @@ object PairingModule {
         desktops = (application as PersonaApp).desktops, clearCacheFiles = { files -> persona.core.data.CacheClearing.delete(files) },
         assistantManagement = SelectedGroupAssistantSettings(stacks),
         capabilitiesCatalog = SelectedGroupCapabilitiesCatalog(stacks),
+        integrationsProjection = SelectedGroupIntegrationsProjection(stacks),
         assistantModules = SelectedGroupAssistantModules(stacks),
         readSettings = preferences)
 }
@@ -89,6 +90,21 @@ private class SelectedGroupAssistantSettings(
     override suspend fun pinConversation(session: SessionKey) = api().pinConversation(session)
     override suspend fun unpinConversation(session: SessionKey) = api().unpinConversation(session)
     override suspend fun endDirectionAndPin(session: SessionKey) = api().endDirectionAndPin(session)
+    override suspend fun saveConversationGroups(
+        groups: List<ConversationGroup>,
+        expected: List<ConversationGroup>,
+    ) = api().saveConversationGroups(groups, expected)
+    override suspend fun setConversationGroup(
+        session: SessionKey,
+        group: String,
+        color: String?,
+        expected: List<ConversationGroup>?,
+    ) = api().setConversationGroup(session, group, color, expected)
+    override suspend fun renameConversationGroup(
+        from: String,
+        to: String,
+        expected: List<ConversationGroup>?,
+    ) = api().renameConversationGroup(from, to, expected)
     override suspend fun tasks() = api().tasks()
     override suspend fun saveTask(task: ScheduledTask) = api().saveTask(task)
     override suspend fun deleteTask(id: String) = api().deleteTask(id)
@@ -127,6 +143,21 @@ private class SelectedGroupCapabilitiesCatalog(private val stacks: GroupStacks) 
         api().detail(manager, kind, id, lang)
 }
 
+/** Selected-group fallback [IntegrationsProjectionApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */
+private class SelectedGroupIntegrationsProjection(private val stacks: GroupStacks) : IntegrationsProjectionApi {
+    private fun api(): IntegrationsProjectionApi =
+        stacks.selected.value?.integrationsProjectionApi ?: throw HubFailure(HubError.NoNetwork)
+
+    override suspend fun catalog(manager: persona.core.contracts.generated.TaskManagerID) =
+        api().catalog(manager)
+
+    override suspend fun detail(
+        manager: persona.core.contracts.generated.TaskManagerID,
+        kind: persona.core.contracts.generated.IntegrationKind,
+        id: String,
+    ) = api().detail(manager, kind, id)
+}
+
 /** Selected-group fallback [AssistantModulesApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */
 private class SelectedGroupAssistantModules(private val stacks: GroupStacks) : AssistantModulesApi {
     private fun api(): AssistantModulesApi =
@@ -154,12 +185,18 @@ class WiredPairingService @Inject constructor(application: Application, private 
     override suspend fun pair(request: PairingRequest) = pair(request) {}
 
     // The runtime replaces the pairing and carries over the same hub's saved routes.
-    override suspend fun pair(request: PairingRequest, progress: (PairingProgress) -> Unit) = pair(request, progress) { it, access -> runtime.pair(it, access) }
+    override suspend fun pair(request: PairingRequest, progress: (PairingProgress) -> Unit) =
+        pair(request, progress) { credentials, access, hubName, mesh -> runtime.pair(credentials, access, hubName, mesh) }
 
     /** Pairs one more hub next to the existing ones (settings › hub › "Add hub"); the same checks as [pair]. */
-    suspend fun addHub(request: PairingRequest, progress: (PairingProgress) -> Unit) = pair(request, progress) { it, access -> runtime.addHub(it, access) }
+    suspend fun addHub(request: PairingRequest, progress: (PairingProgress) -> Unit) =
+        pair(request, progress) { credentials, access, hubName, mesh -> runtime.addHub(credentials, access, hubName, mesh) }
 
-    private suspend fun pair(request: PairingRequest, progress: (PairingProgress) -> Unit, save: suspend (HubCredentials, HubAccess?) -> Unit) = lock.withLock {
+    private suspend fun pair(
+        request: PairingRequest,
+        progress: (PairingProgress) -> Unit,
+        save: suspend (HubCredentials, HubAccess?, String?, List<persona.core.contracts.MeshHub>?) -> Unit,
+    ) = lock.withLock {
         var networking: HubPairingClient? = null
         try {
             progress(PairingProgress(PairingStage.Parse))
@@ -167,9 +204,19 @@ class WiredPairingService @Inject constructor(application: Application, private 
             val parsed = request.parsedPairingLink()?.copy(access = request.access)
                 ?: request.copy(url = request.url.trim(), token = request.token.trim())
             val addresses = HubPairingClient.addresses(parsed)
+            val viaCandidates = HubPairingClient.viaCandidates(parsed)
             // A link's `url` behind a proxy with a public CA's certificate (#2622): that origin alone is checked like any site.
             val proxied = setOfNotNull(HubPairingClient.systemTrustedOrigin(parsed))
-            networking = HubPairingClient(parsed.hub, parsed.fp, addresses, app.clientVersion(), parsed.access, systemOrigins = proxied, appBuild = app.clientBuild())
+            networking = HubPairingClient(
+                parsed.hub,
+                parsed.fp,
+                addresses,
+                app.clientVersion(),
+                parsed.access,
+                systemOrigins = proxied,
+                appBuild = app.clientBuild(),
+                viaCandidates = viaCandidates,
+            )
             var replacedPrevious = false
             val result = networking.pair(
                 parsed.token,
@@ -181,7 +228,7 @@ class WiredPairingService @Inject constructor(application: Application, private 
             val saved = HubCredentials(result.address, result.hubId, result.fingerprint,
                 result.candidates, result.token, result.deviceId, systemOrigins = result.systemOrigins.toList())
             withContext(NonCancellable) {
-                save(saved, parsed.access)
+                save(saved, parsed.access, result.hubName, result.mesh)
                 if (replacedPrevious && result.deviceId != null) {
                     runtime.forgetUnrevokedDeviceId(result.hubId)
                 }

@@ -21,12 +21,12 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [extension-page-uploads](#extension-page-uploads) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [extension-side-panel](#extension-side-panel) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
-| [scheduled-run-outcomes](#scheduled-run-outcomes) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `experiment` | `gap` |
+| [scheduled-run-outcomes](#scheduled-run-outcomes) | `P1` | `sync-fix` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 | [scheduled-task-tags](#scheduled-task-tags) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `experiment` |
 | [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [subscription-quota-account-label](#subscription-quota-account-label) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
-| [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
+| [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
@@ -133,13 +133,13 @@
 4. **Client status**:
    - **Server** (`experiment`): Emits phases, retains the watch across restarts and correlates a late end by the scheduled input.
    - **Web** (`experiment`): History, task editor and overview presentation are tracked separately in issue 30117.
-   - **iOS** (`gap`): The profile, settings, history and Inbox need native phase handling and simulator verification.
+   - **iOS** (`experiment`): Decodes `run_states` with legacy `runs` fallback, closed-set `ScheduledRunPhase` with explicit unknown-phase handling, and `last_phase` / `last_phase_at`. Overview, settings/proactive views, run history, task editor, and Inbox history separate confirmed completion from receipt, running, unconfirmed/unknown, failed, skipped, and legacy states, and keep execution or explicitly labeled source chats openable in en, zh-Hans and ja; verified with iOS Simulator unit/UI tests and light, dark, and `.xxxLarge` captures (pending live hub rollout).
    - **Android** (`experiment`): Decodes `run_states` with legacy `runs` fallback, closed-set `ScheduledRunPhase` with explicit unknown-phase handling, and `last_phase` / `last_phase_at`. Proactive overview, run history and task editor separate confirmed completion from receipt, running, unconfirmed and legacy states, and keep execution or labeled source chats openable in en, zh and ja; verified with MockWebServer, Compose/Robolectric tests and 360dp light/dark captures (pending live hub rollout).
    - **Harmony** (`gap`): Verify support for the additive history and summary fields.
 5. **Exit bar**: Verify receipt, delayed completion, failure, uncertainty and chat navigation with mixed client versions.
 6. **Evidence**:
-   - Issues: [#30116](https://github.com/nwverse/persona/issues/30116), [#30117](https://github.com/nwverse/persona/issues/30117), [#31559](https://github.com/nwverse/persona/issues/31559)
-   - Paths: `server/internal/assistant/schedule/schedule_lifecycle.go`, `server/internal/assistant/schedule/schedule_lifecycle_test.go`, `server/internal/assistantwire/schedule_phase.go`, `docs/protocol/protocol.md`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/AssistantManagement.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HttpAssistantManagement.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveModel.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveText.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveComponents.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/TaskEditor.kt`
+   - Issues: [#30116](https://github.com/nwverse/persona/issues/30116), [#30117](https://github.com/nwverse/persona/issues/30117), [#31559](https://github.com/nwverse/persona/issues/31559), [#31885](https://github.com/nwverse/persona/issues/31885)
+   - Paths: `server/internal/assistant/schedule/schedule_lifecycle.go`, `server/internal/assistant/schedule/schedule_lifecycle_test.go`, `server/internal/assistantwire/schedule_phase.go`, `docs/protocol/protocol.md`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/AssistantManagement.kt`, `android/core/hub/src/main/kotlin/persona/core/hub/HttpAssistantManagement.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveModel.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveText.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/ProactiveComponents.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/TaskEditor.kt`, `apple/Shared/APIClient.swift`, `apple/Shared/AssistantNotifications.swift`, `apple/Persona/Views/Assistant/AssistantProfileView.swift`, `apple/Persona/Views/Settings/AssistantRoutinesModel.swift`, `apple/Persona/Views/Settings/AssistantProactiveViews.swift`, `apple/Persona/Features/Overview/OverviewModel.swift`, `apple/Persona/Features/Overview/OverviewSectionsView.swift`, `apple/Persona/Views/Inbox/InboxHistoryRows.swift`, `apple/Persona/Views/Inbox/InboxHistoryList.swift`
 
 ### scheduled-task-tags
 
@@ -230,17 +230,17 @@
    - Offer an owner-controlled Deliver now action for quiet and deferred relays without a throwaway message.
    - Parse both quiet and deferred sender labels and distinguish queue admission from execution.
 2. **Impact**: Owners can release quiet relays while preserving sender provenance and non-interrupting delivery.
-3. **Rollout**: Web and HarmonyOS offer delivery beside the queue. Wake defaults stay unchanged. iOS and Android remain follow-up work.
+3. **Rollout**: Web, HarmonyOS and iOS offer delivery beside the queue. Wake defaults stay unchanged. Android remains follow-up work.
 4. **Client status**:
    - **Server** (`experiment`): Owner-only endpoint atomically promotes kept rows and cancels deadlines; race-tested admission, rollback, reservations, and restart recovery pass. Not deployed.
    - **Web** (`experiment`): Guarded queue action and three-language feedback; 217 focused tests, production build, first-screen budget, and isolated light/dark narrow-screen checks pass. Two unrelated full-suite failures reproduce on the base.
-   - **iOS** (`gap`): Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
+   - **iOS** (`experiment`): PersonaKit parses quiet and deferred relay labels; the iOS queue strip offers guarded single-flight Deliver now over relays/deliver with conversation-scoped admission/error feedback and en/zh-Hans/ja copy. Verified with PersonaKit tests, Xcode unit/UI tests, Apple guards, and light/dark/xxxLarge screenshots.
    - **Android** (`gap`): Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
    - **Harmony** (`experiment`): Owners can deliver quiet and deferred messages from the queue. The client reports admission and waits for the Hub to update the rows.
 5. **Exit bar**: Verify and ship the server and Web action, then add native queue-strip parity or record a product decision.
 6. **Evidence**:
-   - Issues: [#28393](https://github.com/nwverse/persona/issues/28393), [#30926](https://github.com/nwverse/persona/issues/30926)
-   - Paths: `server/internal/assistantwire/relays_deliver.go`, `server/internal/assistant/keptwatch/deliver.go`, `web/src/views/chat/QueuePanel.tsx`, `docs/assistant/quiet-relay-delivery.md`, `harmony/entry/src/main/ets/components/ComposerTopStrip.ets`, `harmony/entry/src/main/ets/models/RelayDelivery.ets`, `harmony/tests/composer-queue-craft.test.mjs`
+   - Issues: [#28393](https://github.com/nwverse/persona/issues/28393), [#30926](https://github.com/nwverse/persona/issues/30926), [#31884](https://github.com/nwverse/persona/issues/31884)
+   - Paths: `server/internal/assistantwire/relays_deliver.go`, `server/internal/assistant/keptwatch/deliver.go`, `web/src/views/chat/QueuePanel.tsx`, `docs/assistant/quiet-relay-delivery.md`, `harmony/entry/src/main/ets/components/ComposerTopStrip.ets`, `harmony/entry/src/main/ets/models/RelayDelivery.ets`, `harmony/tests/composer-queue-craft.test.mjs`, `apple/Packages/PersonaKit/Sources/PersonaKit/QueuedRelay.swift`, `apple/Packages/PersonaKit/Tests/PersonaKitTests/QueuedRelayTests.swift`, `apple/Shared/APIClient.swift`, `apple/Persona/App/AppModel.swift`, `apple/Persona/Views/Chat/ComposerTopSlot.swift`, `apple/Persona/Views/Chat/QueueRows.swift`, `apple/PersonaTests/QueueSteerTests.swift`, `apple/PersonaUITests/PersonaQueueUITests.swift`
 
 ### park-watch-auto-approve
 

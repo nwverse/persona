@@ -29,6 +29,7 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.AssistantFeedEvent
 import persona.core.contracts.AssistantSurfaceStreamEvent
+import persona.core.contracts.AssistantTrayEvent
 import persona.core.contracts.AssistantViewActionEvent
 import persona.core.contracts.AssistantViewBlockEvent
 import persona.core.contracts.AssistantViewEvent
@@ -47,6 +48,7 @@ import persona.core.contracts.TodoDecisionBatchResponse
 import persona.core.contracts.TodoDecisionBatchResult
 import persona.core.contracts.TODO_IMAGES_FEATURE
 import persona.core.contracts.TodoCausalTraceResponse
+import persona.core.contracts.generated.TodoBoardProjection
 import persona.core.contracts.generated.TodoBoardRead
 import persona.core.contracts.TodoDue
 import persona.core.contracts.TodoImageUpload
@@ -68,6 +70,7 @@ import persona.core.contracts.api.TaskRepositorySet
 import persona.core.contracts.api.TodoHistoryCursor
 import persona.core.contracts.api.hubCodedFailure
 import persona.core.contracts.api.TasksApi
+import persona.core.contracts.generated.ConversationTray
 import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoLineKey
 import persona.core.contracts.generated.TodoReason
@@ -121,6 +124,8 @@ interface TodoCache {
 data class TodoListMetadata(
     val counts: TodoCounts? = null,
     val sharedBlockers: List<TodoSharedBlocker> = emptyList(),
+    val board: TodoBoardProjection? = null,
+    val boardsByManager: Map<String, TodoBoardProjection>? = null,
 )
 
 data class TodoHistoryState(
@@ -261,6 +266,9 @@ class TasksStore(
     val feeds: StateFlow<Map<String, List<FeedItem>>> = _feeds.asStateFlow()
     private val _taskCards = MutableStateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>>(emptyMap())
     val taskCards: StateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>> = _taskCards.asStateFlow()
+    private val _trays = MutableStateFlow<Map<String, ConversationTray>>(emptyMap())
+    /** Each conversation's server-sorted tray (#25810): from feed reads and `assistant_tray` events. */
+    val trays: StateFlow<Map<String, ConversationTray>> = _trays.asStateFlow()
     /** Conversations whose whole feed has been read once: a live item alone does not make a later load incremental (#4689). */
     private val loaded = MutableStateFlow<Set<String>>(emptySet())
     /** Conversation → the task the next message goes straight to ("Say to 'xx'"). */
@@ -507,7 +515,12 @@ class TasksStore(
                         }
                     }
                     _todoWindow.value = shown
-                    _todoListMetadata.value = TodoListMetadata(snapshot.counts, snapshot.sharedBlockers)
+                    _todoListMetadata.value = TodoListMetadata(
+                        counts = snapshot.counts,
+                        sharedBlockers = snapshot.sharedBlockers,
+                        board = snapshot.board,
+                        boardsByManager = snapshot.boardsByManager,
+                    )
                     publishTodoHistory()
                     todosReady.value = true
                 }
@@ -1019,6 +1032,7 @@ class TasksStore(
                     }
                 }
                 cards.snapshot(conversation, res.views, res.viewActions, res.viewBlocks)
+                res.tray?.let { keepTray(conversation, it) }
                 synchronized(feedLock) { fullFeedReads.remove(conversation) }
                 cards.clearFullSnapshotNeeded(conversation)
                 received(res.items, conversation, versions)
@@ -1040,6 +1054,8 @@ class TasksStore(
             val page = reader.read(since, cursor)
             val heldCards = result.taskCards
             val pageCards = page.taskCards
+            val heldTray = result.tray
+            val pageTray = page.tray
             result = page.copy(
                 items = result.items + page.items,
                 plans = result.plans + page.plans,
@@ -1051,6 +1067,12 @@ class TasksStore(
                     pageCards == null -> heldCards
                     else -> heldCards + pageCards
                 },
+                tray = when {
+                    pageTray == null -> heldTray
+                    heldTray == null -> pageTray
+                    newerTray(heldTray, pageTray) -> pageTray
+                    else -> heldTray
+                },
             )
             val next = page.nextCursor
             if (next.isNullOrEmpty()) return result // Missing: an older hub; empty: explicit EOF, even on a full page.
@@ -1058,6 +1080,14 @@ class TasksStore(
             cursor = next
         }
         error("Feed page limit exceeded")
+    }
+
+    private fun keepTray(conversation: String, tray: ConversationTray) {
+        if (conversation.isBlank() || tray.epoch.raw.isBlank() || tray.rev < 0) return
+        _trays.update { held ->
+            val current = held[conversation]
+            if (!newerTray(current, tray)) held else held + (conversation to tray)
+        }
     }
 
     @Volatile private var main: String? = null
@@ -1746,6 +1776,7 @@ class TasksStore(
                         if (e.item.kind == "task") ensureTodo(e.item.ref, e.item.todoWriteSeq)
                         e.item.plan?.let(::ensurePlanTodos)
                     }
+                    is AssistantTrayEvent -> e.tray?.let { keepTray(e.conversation, it) }
                     is TaskPlanEvent -> {
                         putPlans(mapOf(e.plan.id to e.plan))
                         ensurePlanTodos(e.plan)

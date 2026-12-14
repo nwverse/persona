@@ -356,7 +356,7 @@ func (s *Component) getKBSelectionCandidates(w http.ResponseWriter, r *http.Requ
 	}
 	chats, listedAt, cached, err := s.ui.Chats(ctx, e.Store.Dir, source)
 	if err != nil {
-		switch problem, text := s.ui.ChatsProblem(err, s.host.RequestCtxLang(ctx)); problem {
+		switch problem, text := s.ui.ChatsProblem(err, i18n.From(ctx).Or(s.host.Lang(ctx))); problem {
 		case "no_history":
 			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-kb_selection.no_history", i18n.Args{"source": source}))
 		case "stopped":
@@ -382,7 +382,7 @@ func (s *Component) getKBSelectionCandidates(w http.ResponseWriter, r *http.Requ
 			cp := *it
 			cand.Item = &cp
 		}
-		switch need := s.ui.Need(sel, ret, source, c); {
+		switch need := sel.HistoryNeed(ret, source, kb.HistoryChatFacts(source, c)); {
 		case need.Whole:
 			cand.Read, cand.Days = "whole", need.Days
 		case need.Read:

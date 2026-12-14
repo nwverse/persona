@@ -53,9 +53,13 @@ module task-workspace
 module second-opinion
 module web-publishing
 
-# Module roots and independently packaged standard extensions.
+# Module roots, standard extensions and portable driver clients.
 go server/extensions/briefing briefing
 go server/extensions/cache-monitor cache-monitor
+go server/extensions/engines-extra/... engines-extra
+go server/extensions/github/... github
+go server/extensions/imessage/... imessage
+go server/extensions/knowledge-history knowledge-history
 go server/extensions/office/... office
 go server/extensions/second-opinion second-opinion
 go server/extensions/volc/... volc
@@ -71,6 +75,8 @@ gradle :module:* *
 go sdk/go core
 go sdk/go/ext core
 go sdk/go/exttest core
+go sdk/go/history core
+go sdk/go/textfmt core
 go sdk/go/wire core
 go server/cmd/briefing briefing
 go server/cmd/password-wasm core
@@ -170,6 +176,7 @@ go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexgoal core
 go server/internal/assistant/codexq core
+go server/internal/assistant/codexq/codexqtest core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
 go server/internal/assistant/conversationhistory core
@@ -179,6 +186,7 @@ go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/convinturn core
 go server/internal/assistant/convpins core
 go server/internal/assistant/convpins/integration core
+go server/internal/assistant/convproject core
 go server/internal/assistant/convswitch core
 go server/internal/assistant/convswitch/integration core
 go server/internal/assistant/convtags core
@@ -292,6 +300,7 @@ go server/internal/assistant/managedworkspace core
 go server/internal/assistant/managerhost core
 go server/internal/assistant/managerhost/integration core
 go server/internal/assistant/mcpdedup core
+go server/internal/assistant/mcpdiscovery core
 go server/internal/assistant/mcpwaitreport core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
@@ -379,6 +388,7 @@ go server/internal/assistant/schedulewatch core
 go server/internal/assistant/screencard core
 go server/internal/assistant/searchindex core
 go server/internal/assistant/secondopinionadapt core
+go server/internal/assistant/secretfill core
 go server/internal/assistant/secrets core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/selfcheck core
@@ -635,6 +645,7 @@ go server/internal/node/nodekit core
 go server/internal/node/readonlyguard core
 go server/internal/node/runtimeextras core
 go server/internal/node/screenport core
+go server/internal/node/sessionsearch core
 go server/internal/node/transcripttail core
 go server/internal/nodeclient core
 go server/internal/nodecmd core
@@ -727,6 +738,7 @@ go server/internal/update/updatetest core
 go server/internal/updatelayers core
 go server/internal/upgrade core
 go server/internal/usagesource core
+go server/internal/visiblewrite core
 go server/internal/voicelint core
 go server/internal/webasset core
 go server/internal/webasset/precompress core
@@ -900,6 +912,8 @@ web web/src/ui core
 web web/src/ui/brands core
 web web/src/ui/engines core
 web web/src/ui/font-assets core
+web web/src/ui/icon-library core
+web web/src/ui/icon-library/svg core
 web web/src/ui/model-panel core
 web web/src/ui/stream core
 web web/src/views core

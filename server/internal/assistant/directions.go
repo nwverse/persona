@@ -297,7 +297,7 @@ func (s *Service) directionMachine(ctx context.Context, cfg Settings, id string)
 	if cfg.BackgroundSupervisor != "" && id == cfg.BackgroundSupervisor {
 		return cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID)
 	}
-	if d := s.directionOf(id); d != nil && d.Outside == nil && d.MachineID != "" {
+	if d := s.directionOf(id); d != nil && d.EndedAt == nil && d.Outside == nil && d.MachineID != "" {
 		return d.MachineID
 	}
 	if m := s.conversationMachineWithSettings(ctx, cfg, id); m != "" {
@@ -595,7 +595,7 @@ func directionLeaderView(id string, d *direction, title string, pnames map[strin
 // told of (installed after they were made); the events keep it up to date from then on.
 func (s *Service) directionRoutes() {
 	s.handle("GET /api/v1/assistant/leaders", func(w http.ResponseWriter, r *http.Request) {
-		supervisionstore.Leaders(s.supervisors(r.Context()), w, r, s.directionList)
+		supervisionstore.Leaders(s.supervisors(r.Context()), w, r, s.directionList, s.privateSupervisor)
 	})
 }
 
@@ -706,7 +706,7 @@ func (s *Service) conversationMachineWithSettings(ctx context.Context, cfg Setti
 	if best := s.dedupeAssistantConversations(cfg, found); len(best) > 0 {
 		return best[0].MachineID
 	}
-	if d := s.directionOf(sid); d != nil && d.Outside == nil && d.MachineID != "" {
+	if d := s.directionOf(sid); d != nil && d.EndedAt == nil && d.Outside == nil && d.MachineID != "" {
 		return d.MachineID
 	}
 	if m := s.originMachine(ctx, sid); m != "" {
