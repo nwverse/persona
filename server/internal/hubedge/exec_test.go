@@ -50,11 +50,17 @@ func runEdgeHelper(control string) error {
 			if err := os.WriteFile(path+".paused", nil, 0600); err != nil {
 				return err
 			}
+			tick := time.NewTicker(10 * time.Millisecond)
+			defer tick.Stop()
 			for ctx.Err() == nil {
 				if _, err := os.Stat(path + ".paused"); os.IsNotExist(err) {
 					return osproc.ExecKeepingListeners(path, os.Args, os.Environ(), sockets, "")
 				}
-				time.Sleep(10 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-tick.C:
+				}
 			}
 			return ctx.Err()
 		},
@@ -127,15 +133,19 @@ func TestEdgeSelfExecAfterConfirmation(t *testing.T) {
 		t.Fatalf("expected new slot behind old edge: %+v", before)
 	}
 	getBody(t, "http://"+address+"/refresh?confirm=1")
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.NewTimer(10 * time.Second)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer deadline.Stop()
+	defer tick.Stop()
 	for {
 		if _, err := os.Stat(program + ".paused"); err == nil {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-deadline.C:
 			t.Fatal("edge did not reach exec")
+		case <-tick.C:
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	if _, err := os.Stat(control); !os.IsNotExist(err) {
 		t.Fatalf("control socket still present during exec: %v", err)
