@@ -24,7 +24,7 @@ import (
 type WebBundleSpec wire.WebBundle
 
 func (b *WebBundleSpec) UnmarshalJSON(raw []byte) error {
-	if err := wire.ValidateJSON("WebBundle", raw); err != nil {
+	if err := wire.ValidateJSON("StoredWebBundle", raw); err != nil {
 		return err
 	}
 	var spec wire.WebBundle
@@ -54,7 +54,7 @@ func (b *WebBundleSpec) UnmarshalJSON(raw []byte) error {
 			}
 		}
 		total += file.Bytes
-		if total > PackageMost {
+		if file.Bytes > PackageMost || total > PackageMost {
 			return errors.New("web_bundle files exceed the package size limit")
 		}
 	}
@@ -68,6 +68,20 @@ func (b *WebBundleSpec) UnmarshalJSON(raw []byte) error {
 	}
 	*b = WebBundleSpec(spec)
 	return nil
+}
+
+func (b WebBundleSpec) withinBudget() bool {
+	if len(b.Files) > wire.WebBundleFilesMost {
+		return false
+	}
+	var total int64
+	for _, file := range b.Files {
+		total += file.Bytes
+		if file.Bytes > wire.WebBundleFileBytesMost || total > wire.WebBundlePageBytesMost {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manifest) hasOnlyStaticUI() bool {
@@ -174,7 +188,7 @@ func (s webBundleSnapshots) containsPath(name string) bool {
 // The file contents and metadata can be shared with review and serving without reopening a pathname.
 type WebBundleSnapshot struct {
 	contract wire.WebBundle
-	data     []string
+	data     []sealedWebFile
 	scan     staticScanReport
 	digest   string
 	consent  string
@@ -205,7 +219,7 @@ func (s *WebBundleSnapshot) Open(name string) (*strings.Reader, bool) {
 	if !ok {
 		return nil, false
 	}
-	return strings.NewReader(s.data[i]), true
+	return strings.NewReader(s.data[i].body), true
 }
 
 // WithBackendArtifactDigest binds a privileged page to an independently verified backend artifact.
@@ -288,21 +302,25 @@ func diffWebBundles(prior, next *WebBundleSnapshot) webBundleDiff {
 }
 
 func verifyWebPackage(ctx context.Context, m *Manifest, root, platform string) (webBundleSnapshots, error) {
+	return verifyWebPackageFor(ctx, m, root, platform, admitPackage)
+}
+
+func verifyWebPackageFor(ctx context.Context, m *Manifest, root, platform string, installed bool) (webBundleSnapshots, error) {
 	dirs, err := checkedWebDirs(m, root)
 	if err != nil {
 		return nil, err
 	}
-	sealed, err := sealWebBundles(ctx, m, root, platform, dirs)
+	sealed, err := sealWebBundles(ctx, m, root, platform, dirs, installed)
 	if err != nil {
 		return nil, err
 	}
-	if err := scanUndeclaredWebAssets(ctx, m, root, dirs, sealed); err != nil {
+	if err := scanUndeclaredWebAssets(ctx, m, root, dirs); err != nil {
 		return nil, err
 	}
 	return sealed, nil
 }
 
-func sealWebBundles(ctx context.Context, m *Manifest, root, platform string, shells []string) (webBundleSnapshots, error) {
+func sealWebBundles(ctx context.Context, m *Manifest, root, platform string, shells []string, installed bool) (webBundleSnapshots, error) {
 	items := m.WebBundleItems()
 	if len(items) == 0 {
 		return nil, nil
@@ -331,6 +349,9 @@ func sealWebBundles(ctx context.Context, m *Manifest, root, platform string, she
 	out := make(webBundleSnapshots, len(items))
 	var backend string
 	for _, u := range items {
+		if installed && !u.WebBundle.withinBudget() {
+			continue
+		}
 		s, err := sealWebBundle(ctx, root, u)
 		if err != nil {
 			return nil, err
@@ -385,6 +406,9 @@ func webBundleBackendDigest(runtime *Runtime, root, platform string) (string, er
 
 func sealWebBundle(ctx context.Context, root string, item UIItem) (*WebBundleSnapshot, error) {
 	dir := item.WebBundleDir()
+	if !item.WebBundle.withinBudget() {
+		return nil, webPackageError("page_limit", dir)
+	}
 	base := root
 	for part := range strings.SplitSeq(dir, "/") {
 		base = filepath.Join(base, part)
@@ -400,7 +424,7 @@ func sealWebBundle(ctx context.Context, root string, item UIItem) (*WebBundleSna
 	contract.Files = slices.Clone(contract.Files)
 	page := item.webBundleCapability()
 	contract.AllowedActions, contract.ActionMetadata = page.AllowedActions, page.ActionMetadata
-	s := &WebBundleSnapshot{contract: contract, data: make([]string, len(contract.Files))}
+	s := &WebBundleSnapshot{contract: contract, data: make([]sealedWebFile, len(contract.Files))}
 	pos := make(map[string]int, len(contract.Files))
 	for i, f := range contract.Files {
 		pos[f.Path] = i
@@ -429,7 +453,7 @@ func sealWebBundle(ctx context.Context, root string, item UIItem) (*WebBundleSna
 		if err != nil {
 			return err
 		}
-		s.data[i], found[i] = data, true
+		s.data[i].body, found[i] = data, true
 		return nil
 	})
 	if err != nil {
@@ -439,14 +463,21 @@ func sealWebBundle(ctx context.Context, root string, item UIItem) (*WebBundleSna
 		if !found[i] {
 			return nil, webPackageError("missing_file", dir+"/"+f.Path)
 		}
-		for _, finding := range scanWebFile(dir, f.Path, s.data[i]) {
+		file := &s.data[i]
+		for _, finding := range scanWebFile(dir, f.Path, file.body, pos) {
 			switch {
 			case finding.Kind == StaticCrossBundle:
 				return nil, webPackageError("cross_bundle", dir+"/"+f.Path)
 			case finding.Kind == StaticPrivilegedBridge && s.Tier() == wire.WebBundleTierStatic:
 				return nil, webPackageError("static_bridge", dir+"/"+f.Path)
+			case finding.Kind == StaticExternalURL:
+				return nil, webPackageError("external_url", dir+"/"+f.Path)
 			}
 			s.scan.Findings = append(s.scan.Findings, finding)
+		}
+		file.media = sealedWebMediaType(f.Path, file.body)
+		if file.media == "" || (f.Path == contract.Entry) != (file.media == "text/html") {
+			return nil, webPackageError("unsupported_asset", dir+"/"+f.Path)
 		}
 	}
 	capability, _ := json.Marshal(page)
