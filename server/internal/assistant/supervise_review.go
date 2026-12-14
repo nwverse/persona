@@ -964,7 +964,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				}
 			}
 			if wasNeedsUser {
-				supersededReason = reviewSupersededReason(verdict, a.Reason, note, decision.Reason, checks)
+				supersededReason = reworkescalation.SupersededReason(verdict, a.Reason, note, decision.Reason, checks)
 				r.SupersededReason = supersededReason
 			}
 			v.State, v.Waits = verdict, nil // reviewed: the supervisor answered what the judge found
@@ -1133,7 +1133,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.clearPlaceholderState(ctx, t.ID, false)
 			if cur, ok := s.todoNow(t.ID); ok {
 				ag := lastAgent(cur)
-				s.askAcceptanceRound(cur, ag.MachineID, ag.SessionID, reviewReply(note, checks), true)
+				s.askAcceptanceRound(cur, ag.MachineID, ag.SessionID, reworkescalation.ReviewReply(note, checks), true)
 			}
 			// Delivered advisory (#29998): ordinary after dependents may learn the work is delivered and awaiting
 			// owner verification now; this never resolves blockers or auto-starts anything.
@@ -1399,7 +1399,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if reworkescalation.IsStalledKind(a.ReworkKind) && v.Round <= reworkCap {
 		displayMax = reworkCap
 	}
-	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: reworkChecks(checks), Note: note})
+	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: reworkescalation.ToPrompts(checks), Note: note})
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
 	if s.reworkEscalate(deliveryCtx, t, v, a.ReworkKind, text) {
@@ -1488,15 +1488,6 @@ func withdrawNeedsUserError(t Todo, self string, isMain bool) error {
 	return nil
 }
 
-// reviewReply is what a review says of the work, as the reply a "Please verify" card's three lines are read from.
-func reviewReply(note string, checks []ReviewCheck) string {
-	lines := []string{note}
-	for _, c := range checks {
-		lines = append(lines, c.Criterion+": "+c.Evidence)
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
-}
-
 func deferredScopeLedgerError(ledger bool, deferredScope string) error {
 	if !ledger && deferredScope != "" {
 		return errors.New("accepted: deferred scope requires a review ledger. Ask the main conversation to review it or use accepted with user_check: true. Nothing was written.")
@@ -1511,14 +1502,6 @@ func deferredScopeError(followUpTodoID string) error {
 	}
 	return fmt.Errorf("accepted: deferred scope has no owner action.%s Use needs_user for a decision or "+
 		"name an open linked follow-up to-do in follow_up_todo_id. Nothing was written.", detail)
-}
-
-func reworkChecks(list []ReviewCheck) []prompts.SuperviseCheck {
-	out := make([]prompts.SuperviseCheck, 0, len(list))
-	for _, c := range list {
-		out = append(out, prompts.SuperviseCheck{Criterion: c.Criterion, Met: c.Met, Evidence: c.Evidence})
-	}
-	return out
 }
 
 // feedReview is a review in the conversation's feed: ref the todo id, body reviewFeedBody.
@@ -1545,34 +1528,6 @@ type reviewFeedBody struct {
 	Result *BriefResult `json:"result,omitempty"`
 	// SupersededReason records why this review superseded an earlier pending needs_user decision (#13112).
 	SupersededReason string `json:"superseded_reason,omitempty"`
-}
-
-// reviewSupersededReason extracts the supervisor's natural-language reason when task_review supersedes a pending needs_user.
-func reviewSupersededReason(verdict, reason, note, decisionReason string, checks []ReviewCheck) string {
-	reason = strings.TrimSpace(reason)
-	switch verdict {
-	case reviewRework:
-		if note != "" {
-			return clip(oneLine(note), 300)
-		}
-		for _, c := range checks {
-			if !c.Met {
-				if c.Evidence != "" {
-					return clip(oneLine(c.Criterion+": "+c.Evidence), 300)
-				}
-				return clip(oneLine(c.Criterion), 300)
-			}
-		}
-	case reviewNeedsUser:
-		if s := cmp.Or(note, decisionReason, reason); s != "" {
-			return clip(oneLine(s), 300)
-		}
-	default:
-		if s := cmp.Or(reason, note); s != "" {
-			return clip(oneLine(s), 300)
-		}
-	}
-	return ""
 }
 
 // reviewDoneTodo closes todo id after its review (done_by review or cancelled, with reason); false when it was done already. An
