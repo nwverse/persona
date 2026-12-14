@@ -338,10 +338,7 @@ func (c *Remote) CatalogCall(ctx context.Context, q wire.ConnectorCatalogCallPar
 		if err != nil {
 			return "", errors.New(c.Explain(err))
 		}
-		if things == nil {
-			things = []wire.ConnectorInboxThing{}
-		}
-		out, err := json.Marshal(map[string]any{"things": things})
+		out, err := json.Marshal(map[string]any{"things": subscriptionRows(things)})
 		return string(out), err
 	}
 	out, ok, err := c.CallJSON(ctx, ID+"_"+q.Tool, q.Args)

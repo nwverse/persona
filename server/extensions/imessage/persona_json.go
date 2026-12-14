@@ -3,6 +3,7 @@ package imessage
 import (
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/extensions/imessage/reader"
 )
 
@@ -120,4 +121,28 @@ func rfc3339(t time.Time) string {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339)
+}
+
+// The existing inbox_things feed includes started_at even for a zero time.
+// The SDK omits it on the connector RPC. Keep the subscription shape stable
+// and expose only the two fields used by Messages.
+type subscriptionExtra struct {
+	StartedAt time.Time `json:"started_at"`
+	RuleTier  string    `json:"rule_tier,omitempty"`
+}
+
+type subscriptionRow struct {
+	wire.ConnectorInboxThing
+	Extra *subscriptionExtra `json:"extra,omitempty"`
+}
+
+func subscriptionRows(things []wire.ConnectorInboxThing) []subscriptionRow {
+	rows := make([]subscriptionRow, len(things))
+	for i, t := range things {
+		rows[i].ConnectorInboxThing = t
+		if t.Extra != nil {
+			rows[i].Extra = &subscriptionExtra{StartedAt: t.Extra.StartedAt, RuleTier: t.Extra.RuleTier}
+		}
+	}
+	return rows
 }

@@ -94,6 +94,10 @@ func TestManagerProtocol(t *testing.T) {
 	}
 	args := json.RawMessage(`{"chat":"imessage-0123456789ab","before":"5.7"}`)
 	var got wire.ConnectorCallResult
+	call("catalog.call", wire.ConnectorCatalogCallParams{Contribution: "imessage", Source: "imessage", Tool: "inbox_things"}, &got)
+	if !strings.Contains(got.Text, `"extra":{"started_at":"0001-01-01T00:00:00Z","rule_tier":"action"}`) {
+		t.Fatalf("legacy subscription fields: %s", got.Text)
+	}
 	call("catalog.call", wire.ConnectorCatalogCallParams{Contribution: "imessage", Source: "imessage", Tool: "read", Args: args}, &got)
 	if !strings.Contains(got.Text, `"before":"4.6"`) || !strings.Contains(got.Text, `"id":"17"`) || strings.Contains(got.Text, "867530") {
 		t.Fatalf("history: %s", got.Text)
