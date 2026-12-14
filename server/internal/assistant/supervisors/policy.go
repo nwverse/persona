@@ -1,7 +1,6 @@
 package supervisors
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"strings"
@@ -17,27 +16,35 @@ func ParseSpace(raw string) (out outcome.Of[Space, Fail]) {
 	return out.Ok(Space{space: raw})
 }
 
+// Role is a participant's authority. Zero grants no rights.
+type Role struct{ role uint8 }
+
+func RoleMain() Role       { return Role{role: 1} }
+func RoleBackground() Role { return Role{role: 2} }
+func RoleLeader() Role     { return Role{role: 3} }
+func RoleSide() Role       { return Role{role: 4} }
+
 // RoleOf keeps the four existing roles. Reserved conversations cannot be promoted.
-func RoleOf(self, main, background ConversationID, active opt.Option[Seat]) supervisionrole.Role {
+func RoleOf(self, main, background ConversationID, active opt.Option[Seat]) Role {
 	if self != (ConversationID{}) {
 		if self == main {
-			return supervisionrole.RoleMain()
+			return RoleMain()
 		}
 		if self == background {
-			return supervisionrole.RoleBackground()
+			return RoleBackground()
 		}
 		if opt.Fold(active, func(s Seat) bool { return s.ID() == self }, func() bool { return false }) {
-			return supervisionrole.RoleLeader()
+			return RoleLeader()
 		}
 	}
-	return supervisionrole.RoleSide()
+	return RoleSide()
 }
 
 // ValidateAssign requires a free, eligible conversation in the requested jurisdiction.
 // Callers pass only conflicts, excluding an idempotent renewal of this seat.
-func ValidateAssign(candidate Seat, role supervisionrole.Role, home, requested Space) (out outcome.Of[Seat, Fail]) {
+func ValidateAssign(candidate Seat, role Role, home, requested Space) (out outcome.Of[Seat, Fail]) {
 	candidate.known("supervisors.ValidateAssign")
-	valid := role == supervisionrole.RoleSide() && home == requested && (candidate.scope == ScopeSpace()) == (requested != Space{})
+	valid := role == RoleSide() && home == requested && (candidate.scope == ScopeSpace()) == (requested != Space{})
 	if !valid {
 		return out.Err(invalidParts(wrong(nil, false, "supervisors.assignment.conflict", "candidate")))
 	}
@@ -55,20 +62,20 @@ func NewTarget(space Space, origin, supervisor ConversationID) Target {
 }
 
 // CanGovern assumes the caller has applied any explicit space privacy restriction.
-func CanGovern(role supervisionrole.Role, self ConversationID, jurisdiction Space, t Target) bool {
+func (role Role) CanGovern(self ConversationID, jurisdiction Space, t Target) bool {
 	if self == (ConversationID{}) {
 		return false
 	}
 	owned := self == t.origin || self == t.supervisor
 	switch role {
-	case supervisionrole.RoleMain():
+	case RoleMain():
 		return true
-	case supervisionrole.RoleLeader():
+	case RoleLeader():
 		if jurisdiction != (Space{}) {
 			return jurisdiction == t.space
 		}
 		return owned || (t.space == Space{} && t.supervisor == ConversationID{})
-	case supervisionrole.RoleSide():
+	case RoleSide():
 		return owned
 	}
 	return false
@@ -78,8 +85,8 @@ func CanGovern(role supervisionrole.Role, self ConversationID, jurisdiction Spac
 type Chain struct{ self, lead, main ConversationID }
 type ChainVisitor interface{ VisitConversationID(id ConversationID) }
 
-func EscalationChain(role supervisionrole.Role, self, lead, main ConversationID) Chain {
-	if role != supervisionrole.RoleSide() || lead == self || lead == main {
+func EscalationChain(role Role, self, lead, main ConversationID) Chain {
+	if role != RoleSide() || lead == self || lead == main {
 		lead = ConversationID{}
 	}
 	if self == main {

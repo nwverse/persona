@@ -91,6 +91,17 @@ func (d *DB) InsertTrack(ctx context.Context, t Track) error {
 // archived) over the row of its slug, if that row is still at revision; the row's revision goes up by one, and the
 // new one is returned.
 func (d *DB) UpdateTrack(ctx context.Context, t Track, revision int64) (int64, error) {
+	return updateTrack(ctx, d.pool, t, revision)
+}
+
+// UpdateTrackTx keeps a compatibility edit and its supervisor assignment atomic.
+func UpdateTrackTx(ctx context.Context, tx pgx.Tx, t Track, revision int64) (int64, error) {
+	return updateTrack(ctx, tx, t, revision)
+}
+
+func updateTrack(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, t Track, revision int64) (int64, error) {
 	override := t.ConfigOverride
 	if len(override) == 0 {
 		override = []byte("{}")
@@ -100,13 +111,13 @@ func (d *DB) UpdateTrack(ctx context.Context, t Track, revision int64) (int64, e
 		cats = []string{}
 	}
 	var next int64
-	err := d.pool.QueryRow(ctx, `UPDATE assistant_tracks SET title = $3, icon = $4, description = $5, default_categories = $6, template = $7,
+	err := q.QueryRow(ctx, `UPDATE assistant_tracks SET title = $3, icon = $4, description = $5, default_categories = $6, template = $7,
 		config_override = $8, archived_at = $9, revision = revision + 1
 		WHERE slug = $1 AND revision = $2 RETURNING revision`,
 		t.Slug, revision, t.Title, t.Icon, t.Description, cats, t.Template, string(override), t.ArchivedAt).Scan(&next)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var exists bool
-		if err := d.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM assistant_tracks WHERE slug = $1)`, t.Slug).Scan(&exists); err != nil {
+		if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM assistant_tracks WHERE slug = $1)`, t.Slug).Scan(&exists); err != nil {
 			return 0, err
 		}
 		if !exists {
