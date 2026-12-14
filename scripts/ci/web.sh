@@ -22,6 +22,11 @@ wait "$build_pid" || build_rc=$?
 cat "$log"
 if [ "$build_rc" -ne 0 ]; then exit "$build_rc"; fi
 if [ "$tests_rc" -ne 0 ]; then exit "$tests_rc"; fi
+# Keep the new supervision views checkable when their UI or smoke fixture changes.
+if [ -n "${CI_BASE_SHA:-}" ] && ! git diff --quiet "$CI_BASE_SHA...HEAD" -- \
+  web/src/views/spaces/SpaceSupervisor.tsx web/src/views/overview/SupervisorProgress.tsx web/e2e/space-supervisor.mjs; then
+  ci_run 'Space supervisor light/dark preview' 420 python3 scripts/ci/supervisor_preview.py
+fi
 # Persona Core alone (#13932, docs/web/web.md "Modules"): built and tested with zero feature modules. Fails when a file
 # outside web/src/modules reaches a module's files, or a core test only passes with a module registered.
 ci_run 'Web core-only build' 600 bash -c 'cd web && npm run build:core-only'

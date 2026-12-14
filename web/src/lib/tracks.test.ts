@@ -21,6 +21,8 @@ import { href, parse } from "./router";
 import {
   changeConversationCategories,
   changeTrack,
+  setSpaceSupervisor,
+  refreshSpaceTrack,
   createTrack,
   formSlug,
   hasTrackDispatch,
@@ -167,6 +169,21 @@ describe("the client", () => {
       ["POST", "/assistant/conversations?space=family", { prompt: "hi", space: "family" }],
       ["PUT", "/assistant/conversations/c1/categories", { remove: ["finance"] }],
     ]);
+  });
+
+  it("assigns, replaces and removes a space supervisor through the explicit API", async () => {
+    await setSpaceSupervisor("travel space", "side-1");
+    await setSpaceSupervisor("travel space", "side-2");
+    await setSpaceSupervisor("travel space", "");
+    expect(calls.map(({ path, init }) => [path, init?.method, init?.json])).toEqual([
+      ["/assistant/spaces/travel%20space/supervisor", "PUT", { conversation_id: "side-1" }],
+      ["/assistant/spaces/travel%20space/supervisor", "PUT", { conversation_id: "side-2" }],
+      ["/assistant/spaces/travel%20space/supervisor", "PUT", { conversation_id: "" }],
+    ]);
+  });
+
+  it("does not swallow refresh failures after an acknowledged assignment", async () => {
+    await expect(refreshSpaceTrack("travel-space")).rejects.toBeInstanceOf(TracksUnsupported);
   });
 
   it("reads an extension's trust, a third party's with no grant without a row", async () => {

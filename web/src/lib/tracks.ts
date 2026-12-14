@@ -7,6 +7,7 @@ import { api, ApiError, enc } from "./api";
 import { afterFirstMessages, isFirstScreenGateOpen } from "./first-screen-gate";
 import { onHubEvent } from "./store";
 import type { Session } from "./types";
+import type { TrackSupervisor } from "./supervisor-projection-wire";
 import type { IconName } from "../ui/icons";
 
 /** The built-in health space's slug: it keeps its own page and sidebar entry (/health), never a row under Spaces. */
@@ -77,6 +78,7 @@ export interface TrackKindConfig {
 
 /** assistantwire.Track: one track with its effective config. */
 export interface Track {
+  supervisor?: TrackSupervisor;
   slug: string;
   kind: string;
   title: string;
@@ -161,6 +163,20 @@ export function createTrack(body: TrackCreate): Promise<Track> {
 
 export function changeTrack(slug: string, change: TrackChange): Promise<Track> {
   return api<Track>(`/assistant/tracks/${enc(slug)}`, { method: "PUT", json: change });
+}
+
+/** Assigns explicitly; an empty conversation id removes the assignment on existing hubs too. */
+export async function setSpaceSupervisor(slug: string, conversationId: string): Promise<void> {
+  await api(`/assistant/spaces/${enc(slug)}/supervisor`, { method: "PUT", json: { conversation_id: conversationId } });
+}
+
+/** A fresh read after assignment; unlike background refresh, failures stay visible to the caller. */
+export async function refreshSpaceTrack(slug: string): Promise<void> {
+  const response = await api<{ tracks?: Track[] }>("/assistant/tracks", { dedupe: false });
+  if (!Array.isArray(response?.tracks)) throw new TracksUnsupported();
+  const track = response.tracks.find((item) => item.slug === slug);
+  if (!track) throw new TracksUnsupported();
+  noteTrack(track);
 }
 
 /** The kinds a new track may be of: enabled ones (a disabled kind's tracks are left out). */
