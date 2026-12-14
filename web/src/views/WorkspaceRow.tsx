@@ -6,8 +6,9 @@ import type { ReactNode } from "react";
 import { t } from "../i18n";
 import { useStore } from "../lib/store";
 import type { WorkspaceTab } from "../lib/workspace";
-import { Menu, useMenu, type MenuItem } from "../ui/atoms";
+import { cx, Menu, useMenu, type MenuItem } from "../ui/atoms";
 import { Icon } from "../ui/icons";
+import { PANEL_TITLE_TEXT } from "../ui/PanelHeader";
 import { StatusMark } from "../ui/StatusMark";
 import { Tabs, type TabItem } from "../ui/Tabs";
 // types only from WorkspaceTabs: a value imported from it would make that module a chunk shared by two lazy parts
@@ -46,7 +47,6 @@ export function SubjectPicker({ agents, shown, onPick }: { agents: readonly Chat
   }));
   return (
     <div className="min-w-0 flex-1">
-      {/* ui-placement-ok: the workspace's own picker of the Agent its tabs show (#30419) */}
       <button
         type="button"
         data-workspace-subject={shown?.key ?? ""}
@@ -57,7 +57,7 @@ export function SubjectPicker({ agents, shown, onPick }: { agents: readonly Chat
         className="touch-hit -ml-1.5 flex max-w-full min-w-0 items-center gap-1.5 rounded-control px-1.5 py-1 text-left hover:bg-hover"
       >
         {shown?.state && <StatusMark state={shown.state} size="sm" label={false} />}
-        <span className="min-w-0 truncate text-[13.5px] leading-tight font-semibold text-ink">{shown?.label ?? ""}</span>
+        <span className={cx("min-w-0 truncate", PANEL_TITLE_TEXT)}>{shown?.label ?? ""}</span>
         {shown && <span className="shrink-0 text-submeta text-ink-3">· {where(shown.mid)}</span>}
         <Icon name="chevron" size={12} stroke={2.1} className="shrink-0 text-ink-3" />
       </button>

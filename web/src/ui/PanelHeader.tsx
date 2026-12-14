@@ -15,6 +15,9 @@ export interface PanelHeaderTitleButton {
   buttonRef?: React.Ref<HTMLButtonElement>;
 }
 
+/** A panel title's words: the slim bar's title and, beside a Persona chat, the workspace's Agent picker (#30419). */
+export const PANEL_TITLE_TEXT = "text-[13.5px] leading-tight font-semibold text-ink";
+
 /** Shared title + subtitle slot for PanelHeader and BackHeader; renders a quiet interactive trigger when `titleButton` is provided. */
 export function PanelHeaderTitle({
   title,
@@ -28,7 +31,7 @@ export function PanelHeaderTitle({
   const content = (
     <>
       <span className="flex max-w-full min-w-0 items-center gap-1">
-        <span className="min-w-0 truncate text-[13.5px] leading-tight font-semibold text-ink">{title}</span>
+        <span className={cx("min-w-0 truncate", PANEL_TITLE_TEXT)}>{title}</span>
         {titleButton && (
           <Icon
             name="chevron"
