@@ -256,7 +256,8 @@ func (s *Service) limitFallbackPassedOver(ctx context.Context, machine, name, mo
 // health already shows unusable there (a usage limit until its reset, a failing gateway), the conversation starts on
 // the first launcher of assistant.limit_fallbacks that can take it, with that launcher's default model and effort,
 // rather than sending its first message into a refusal it would then have to fall back from. Nothing is moved back
-// later: the conversation stays where it started, as one moved by an explicit switch does, and the next new
+// later (its launcher note names a usage limit only when that is what the health shows, and otherwise just says the
+// launcher is unavailable): the conversation stays where it started, as one moved by an explicit switch does, and the next new
 // conversation reads the health again, so one started after the reset runs on the configured launcher. With the
 // setting off, no launcher able to take it, or an Antigravity quota (per model: FinishMainChatModel's own check),
 // params are left as they are.
@@ -302,7 +303,11 @@ func (s *Service) limitFallbackStartLauncher(ctx context.Context, machine, purpo
 		maps.Copy(params, next)
 		used, _ := params["launcher"].(string)
 		s.logf("limit fallback: new conversation on %s: %s is %s, starting on %s", machine, name, cmp.Or(h.Kind, h.State), used)
-		models.LeaveLauncherNote(ctx, i18n.T(s.lang(ctx), "assistant-start.launcher_limit_backup", i18n.Args{"launcher": name, "to": used}))
+		note := "assistant-start.launcher_unavailable_backup"
+		if h.Kind == models.ErrKindUsageLimit {
+			note = "assistant-start.launcher_limit_backup"
+		}
+		models.LeaveLauncherNote(ctx, i18n.T(s.lang(ctx), note, i18n.Args{"launcher": name, "to": used}))
 		return
 	}
 	s.logf("limit fallback: new conversation on %s: %s is %s, and no backup launcher can take it (%s)", machine, name,

@@ -5,11 +5,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,6 +28,20 @@ func limitStartFixture(t *testing.T) (*Service, *fakeHub) {
 		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw2", BaseURL: "https://gw2.example", Model: "m2"}})
 	setSettings(t, s, func(v *Settings) { v.LimitFallbacks = []string{"gw2"} })
 	return s, f
+}
+
+// setFailingHealth records launcher as failing with kind (not a usage limit), checked just now.
+func setFailingHealth(s *Service, launcher, kind string) {
+	s.models().HealthState().Mu.Lock()
+	defer s.models().HealthState().Mu.Unlock()
+	s.models().HealthLoadLocked(context.Background())
+	s.models().HealthState().Recs[models.HealthKey("server", launcher)] = &models.LauncherHealth{Machine: "server", Launcher: launcher,
+		State: models.HealthFailing, Kind: kind, CheckedAt: time.Now()}
+}
+
+// startNote is key's launcher note for a start moved from gw to gw2, in the hub's language.
+func startNote(s *Service, key string) string {
+	return i18n.T(s.lang(context.Background()), key, i18n.Args{"launcher": "gw", "to": "gw2"})
 }
 
 // startApp is the app's POST /api/v1/assistant/conversations: its status, the new session and its launcher note.
@@ -51,10 +67,24 @@ func TestNewConversationStartsOnABackupWhileItsLauncherIsLimited(t *testing.T) {
 		if p := f.lastSend(t); p["launcher"] != "gw2" || p["model"] == "m1" {
 			t.Fatalf("first message: %v", p)
 		}
-		if note == "" {
-			t.Fatal("no launcher note says why it runs on the backup")
+		if want := startNote(s, "assistant-start.launcher_limit_backup"); note != want {
+			t.Fatalf("launcher note: %q, want %q", note, want)
 		}
 	})
+	for _, kind := range []string{models.ErrKindUpstream, models.ErrKindTimeout} {
+		t.Run("default launcher failing: "+kind, func(t *testing.T) {
+			s, f := limitStartFixture(t)
+			setFailingHealth(s, "gw", kind)
+			_, _, note := startApp(t, s, `{"prompt":"plan the trip"}`)
+			if p := f.lastSend(t); p["launcher"] != "gw2" || p["model"] == "m1" {
+				t.Fatalf("first message: %v", p)
+			}
+			if want := startNote(s, "assistant-start.launcher_unavailable_backup"); note != want ||
+				note == startNote(s, "assistant-start.launcher_limit_backup") || strings.Contains(note, "usage limit") {
+				t.Fatalf("launcher note: %q, want %q", note, want)
+			}
+		})
+	}
 	t.Run("the limit is over", func(t *testing.T) {
 		s, f := limitStartFixture(t)
 		setLimitHealth(s, "gw", time.Now().Add(-time.Minute))
