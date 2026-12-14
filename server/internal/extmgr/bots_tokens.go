@@ -25,7 +25,7 @@ import (
 // extension's lark_token_providers contribution: then every token the hub would get with the secret (the tenant
 // token, the long connection's address, a user token from an authorization code or a refresh token) is asked of that
 // extension (token_providers.go), no secret is kept, read or sent, and a failure of the extension fails the call:
-// nothing falls back to a secret, not even one left in hub.json. What exchanging takes is the extension's business.
+// nothing falls back to a secret, not even one left in manager.json. What exchanging takes is the extension's business.
 //
 // Switching to an extension is tried first: one tenant token through it and the bot's info with that token; only
 // when both work is the choice saved and the kept secret deleted. Switching back means entering an app secret again
@@ -48,9 +48,9 @@ const (
 // botTokenTestTimeout bounds a switch's try: one provider call for a tenant token and one bot info call.
 var botTokenTestTimeout = 40 * time.Second
 
-// checkTokenSource holds hub.json's token_source to its two values, any case. Another value is said once and read as
-// an extension with none chosen: its calls fail until it is fixed, rather than using a secret the owner may have meant
-// to give up. The bot view says so too (config_token_source_invalid), not only the manager's log.
+// checkTokenSource holds manager.json's token_source to its two values, any case. Another value is said once and read
+// as an extension with none chosen: its calls fail until it is fixed, rather than using a secret the owner may have
+// meant to give up. The bot view says so too (config_token_source_invalid), not only the manager's log.
 func (c *FeishuBotConfig) checkTokenSource(warnings *[]string) {
 	c.tokenSourceInvalid = false
 	switch ts := strings.ToLower(strings.TrimSpace(c.TokenSource)); ts {
@@ -70,8 +70,8 @@ func botConfigured(appID string, secretStored, fromExtension bool) bool {
 }
 
 // botTokenProviderLocked is the provider of the bot app's tokens and true when an extension supplies them, read from
-// where botCredentialsLocked reads the app (the app's settings, else hub.json). The provider may be "" (a hub.json that
-// names none): the calls then fail, they never fall back to a secret. h.bots.mu is held.
+// where botCredentialsLocked reads the app (the app's settings, else manager.json). The provider may be "" (a
+// manager.json that names none): the calls then fail, they never fall back to a secret. h.bots.mu is held.
 func (h *Manager) botTokenProviderLocked() (string, bool) {
 	s := h.bots.set
 	if s.AppID != "" && s.TokenSource == botTokenSourceExtension {
@@ -267,9 +267,9 @@ type botTokenFields struct {
 	TokenProviderName string                 `json:"token_provider_name,omitempty"`
 	TokenProviders    []botTokenProviderView `json:"token_providers"`
 	TokenStatus       *botTokenStatusView    `json:"token_status,omitempty"`
-	// ConfigSecretIgnored: hub.json still holds an app secret its token source makes the hub ignore.
+	// ConfigSecretIgnored: manager.json still holds an app secret its token source makes the hub ignore.
 	ConfigSecretIgnored bool `json:"config_secret_ignored,omitempty"`
-	// ConfigTokenSourceInvalid: the app is hub.json's and its token_source there is neither "secret" nor "extension"
+	// ConfigTokenSourceInvalid: the app is manager.json's and its token_source there is neither "secret" nor "extension"
 	// (checkTokenSource), so no extension is chosen and every token call fails until the file is fixed.
 	ConfigTokenSourceInvalid bool `json:"config_token_source_invalid,omitempty"`
 }
@@ -297,8 +297,8 @@ func botTokenKind(domain string) string {
 	return "feishu"
 }
 
-// botTokenView fills v's token source fields; h.bots.mu is not held. configSecret and configInvalid are about hub.json:
-// it still holds an app secret the extension mode ignores, and its token_source is not valid.
+// botTokenView fills v's token source fields; h.bots.mu is not held. configSecret and configInvalid are about
+// manager.json: it still holds an app secret the extension mode ignores, and its token_source is not valid.
 func (h *Manager) botTokenView(ctx context.Context, v *feishuBotView, provider string, fromExtension bool, domain string, configSecret, configInvalid bool) {
 	v.TokenSource = botTokenSourceSecret
 	v.TokenProviders = []botTokenProviderView{}

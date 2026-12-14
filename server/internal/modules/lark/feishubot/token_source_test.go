@@ -45,9 +45,15 @@ func (f *fakeTokens) Endpoint(context.Context) (string, time.Duration, error) {
 }
 
 // platformWithoutSecrets serves bot info for the sentinel token and fails the test on the secret token exchange, the
-// secret long-connection endpoint, or anything carrying a secret or Basic authentication.
+// secret long-connection endpoint, or anything carrying a secret or Basic authentication. A Persona node on the machine
+// running the tests probes every local port (GET / with User-Agent persona-ports, node/ports.go): that probe is answered
+// 404, as configureSrv answers it, and is not a client call.
 func platformWithoutSecrets(t *testing.T) *httptest.Server {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" { // a local node's port probe (node/ports.go), not a client call
+			http.NotFound(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		for _, bad := range []string{"app_secret", "client_secret", "AppSecret"} {
 			if strings.Contains(string(body), bad) {
@@ -73,6 +79,27 @@ func platformWithoutSecrets(t *testing.T) *httptest.Server {
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// The local node's port probe (GET /, node/ports.go) reaches the fake platform whenever a node runs on the machine: it
+// is answered 404 and fails nothing. It made TestTenantTokenFromTokenSourceFailureIsFinal fail now and then (its
+// backoff keeps the fake open long enough for a probe to land).
+func TestPlatformWithoutSecretsIgnoresPortProbes(t *testing.T) {
+	srv := platformWithoutSecrets(t)
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("User-Agent", "persona-ports") // node.portProbeAgent
+	req.Header.Set("Accept", "text/html")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("a port probe: HTTP %d, want 404", res.StatusCode)
+	}
 }
 
 // The tenant token comes from the extension, once, and is kept for its lifetime like one exchanged with the secret;
