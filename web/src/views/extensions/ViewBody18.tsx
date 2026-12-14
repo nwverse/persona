@@ -61,7 +61,7 @@ export function CollapsibleSection({
         >
           <DisclosureChevron open={expanded} size={12} className="shrink-0 text-ink-3" />
           {glyph && <Icon name={glyph} size={14} className="shrink-0" style={{ color: hue(section.icon_color, "var(--ink-2)") }} />}
-          <span className={cx("min-w-0 flex-1 truncate font-medium", wrappedCard || card ? "text-[13px] text-ink" : "text-[12px] text-ink-2")}>
+          <span className={cx("min-w-0 flex-1 truncate font-medium", wrappedCard || card ? "text-meta text-ink" : "text-label text-ink-2")}>
             {headerTitle}
           </span>
         </button>
@@ -81,7 +81,7 @@ export function CollapsibleSection({
         <div id={panelId} className={cx(wrappedCard && "border-t border-line/70")}>
           {children}
           {section.footer && (
-            <p className={cx("leading-relaxed text-ink-3", compact ? "px-4 pb-1 text-[11px]" : "px-4 pt-1 pb-3 text-[11.5px]")}>
+            <p className={cx("leading-relaxed text-submeta text-ink-3", compact ? "px-4 pb-1" : "px-4 pt-1 pb-3")}>
               {section.footer}
             </p>
           )}

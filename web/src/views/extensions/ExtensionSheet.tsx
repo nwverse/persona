@@ -50,7 +50,7 @@ export function ExtensionSheet({ open, title, onClose, children }: ExtensionShee
         <div className="bg-surface">
           <div className="ext-sheet-grabber" aria-hidden="true" />
           <header className="ext-sheet-header">
-            <h2 id={titleId} className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">
+            <h2 id={titleId} className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">
               {heading}
             </h2>
             <IconButton
