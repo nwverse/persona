@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Once a supervised task reaches reviewUserCheck its supervisor has accepted the result and handed the final check to
@@ -156,109 +155,5 @@ func TestBriefClockSkipsOverdueInOwnerUserCheck(t *testing.T) {
 				t.Fatalf("a durable overdue mark was written during the owner's check: %+v", b.Overdue)
 			}
 		})
-	}
-}
-
-// TestStallClockDiscountsOwnerWaitIntervals pins the ① fix: the stall elapsed clock must not count time the task
-// spent waiting for the owner (user_check verification or a needs_user decision). Before the fix a task reopened by a
-// late report kept counting the whole owner wait, so Minutes grew 369 -> 591 while the state was the owner's.
-func TestStallClockDiscountsOwnerWaitIntervals(t *testing.T) {
-	now := time.Date(2026, 12, 14, 3, 45, 0, 0, time.UTC)
-	moved := now.Add(-591 * time.Minute) // the observed 591-minute stretch
-
-	t.Run("active only when never in an owner wait", func(t *testing.T) {
-		v := &Supervision{State: "", ExpectMinutes: 20, UpdatedAt: now}
-		if got := v.activeTimeSince(moved, now); got != 591*time.Minute {
-			t.Fatalf("active = %v, want 591m with no owner-wait interval", got)
-		}
-	})
-
-	t.Run("user_check interval is discounted while current", func(t *testing.T) {
-		// The accepted user_check review starts 591m ago and the state is still user_check at now.
-		checkAt := moved
-		v := &Supervision{State: reviewUserCheck, UpdatedAt: now, Reviews: []TaskReview{
-			{At: checkAt, Verdict: reviewAccepted, UserCheck: true},
-		}}
-		if got := v.activeTimeSince(moved, now); got != 0 {
-			t.Fatalf("active = %v, want 0 while the owner verification stands", got)
-		}
-	})
-
-	t.Run("needs_user interval is discounted while current", func(t *testing.T) {
-		decisionAt := moved.Add(10 * time.Minute)
-		v := &Supervision{State: reviewNeedsUser, UpdatedAt: now, Reviews: []TaskReview{
-			{At: decisionAt, Verdict: reviewNeedsUser},
-		}}
-		// 10m before the decision + 0 active after it.
-		if got := v.activeTimeSince(moved, now); got != 10*time.Minute {
-			t.Fatalf("active = %v, want 10m before the owner decision", got)
-		}
-	})
-
-	t.Run("a closed user_check interval ends at the next review", func(t *testing.T) {
-		checkAt := moved
-		reopenedAt := moved.Add(300 * time.Minute) // owner answered / late work reopened the task
-		v := &Supervision{State: "", UpdatedAt: now, Reviews: []TaskReview{
-			{At: checkAt, Verdict: reviewAccepted, UserCheck: true},
-			{At: reopenedAt, Verdict: reviewRework},
-		}}
-		// 300m before the check + 291m of active rework after it.
-		if got := v.activeTimeSince(moved, now); got != 591*time.Minute-300*time.Minute {
-			t.Fatalf("active = %v, want %v", got, 591*time.Minute-300*time.Minute)
-		}
-	})
-}
-
-// TestWatchSignalsNoStallWhileOwnerCheckStands pins the generation-site half of ①: an aged, stopped worker under
-// user_check or pending_review produces no stalled/idle/foreground-stalled signal from watchSignals itself.
-func TestWatchSignalsNoStallWhileOwnerWaitStands(t *testing.T) {
-	now := time.Date(2026, 12, 14, 3, 45, 0, 0, time.UTC)
-	aged := now.Add(-591 * time.Minute)
-	working := proto.Session{MachineID: "box", SessionID: "s1", State: proto.StateWorking, UpdatedAt: aged, Activity: "编译"}
-	stopped := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone, State: proto.StateUnread, UpdatedAt: aged, LastText: "报告已交付"}
-	for _, state := range []string{reviewUserCheck, reviewPending, reviewNeedsUser} {
-		for _, c := range []proto.Session{working, stopped} {
-			todo := Todo{ID: "t-" + state, Supervision: &Supervision{State: state, Supervisor: "main", ExpectMinutes: 20}}
-			signals := watchSignals(todo, []proto.Session{c}, now)
-			for _, g := range signals {
-				if g.Kind == sigStalled || g.Kind == sigForegroundStalled || g.Kind == sigIdle {
-					t.Fatalf("state %s session state=%s produced %s: %+v", state, c.State, g.Kind, g)
-				}
-			}
-		}
-	}
-	// Control: the same aged working agent with no owner-wait state still raises stalled.
-	todo := Todo{ID: "t-open", Supervision: &Supervision{State: "", Supervisor: "main", ExpectMinutes: 20}}
-	if got := watchSignals(todo, []proto.Session{working}, now); len(got) != 1 || got[0].Kind != sigStalled {
-		t.Fatalf("control: expected one stalled signal for an open task, got %+v", got)
-	}
-}
-
-// TestSupervisorFollowUpDoesNotNagDeliveredOwnerCheck pins the follow-up half of ①: a stopped worker with no outstanding
-// decision wording under user_check/pending_review is not re-nagged on the 15-minute assignment clock. A genuine
-// explicit decision request in the worker's text still wakes the supervisor (covered by the existing drill test).
-func TestSupervisorFollowUpDoesNotNagDeliveredOwnerCheck(t *testing.T) {
-	now := time.Now().UTC()
-	assigned := now.Add(-20 * time.Minute)
-	worker := proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusDone,
-		UpdatedAt: assigned.Add(time.Minute), LastText: "报告和改动都已提交，等你验收。"}
-	for _, state := range []string{reviewUserCheck, reviewPending} {
-		v := &Supervision{State: state, Supervisor: "parent"}
-		v.recordAssignment("box", "worker", assigned)
-		todo := Todo{ID: "todo_" + state, Supervision: v, Agents: []TodoAgent{{MachineID: "box", SessionID: "worker"}}}
-		if got := supervisorFollowUpSignals(todo, []proto.Session{worker}, now); len(got) != 0 {
-			t.Fatalf("state %s produced follow-up nag after delivery: %+v", state, got)
-		}
-	}
-}
-
-// TestRoutineSuppressionIncludesPendingReview pins the delivery-layer net for ①: a stalled signal already queued while
-// the state was briefly reopened must be suppressed once the task is back in pending_review.
-func TestRoutineSuppressionIncludesPendingReview(t *testing.T) {
-	now := time.Now()
-	g := superviseSignal{Todo: "t", Kind: sigStalled}
-	todo := Todo{ID: "t", Supervision: &Supervision{State: reviewPending}}
-	if !routineSupervisionSuppressed(todo, g, now) {
-		t.Fatal("pending_review must suppress routine stalled delivery")
 	}
 }

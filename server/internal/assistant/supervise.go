@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -240,10 +242,10 @@ type TaskReview struct {
 }
 
 // OwnerWait is a judgment that a supervised task's stretch of work (begun at Work) stopped on a decision its agent
+// OwnerWait is a judgment that a supervised task's stretch of work (begun at Work) stopped on a decision its agent
 // says is the owner's: when it was judged and the judge's reason. It goes to the supervisor, never straight to the
-// owner (noteOwnerWait). PushPending and NotifiedAt are what earlier versions recorded of their own push to the owner;
-// they are read and kept, never set. CardlessToldAt records this wait's own card-less hand-back independently of the
-// pending_review round marker on Supervision.
+// owner (noteOwnerWait). PushPending and NotifiedAt are earlier versions' own push records, read and kept;
+// CardlessToldAt records this wait's own card-less hand-back. InteractionID binds an ask_user card that ends it.
 type OwnerWait struct {
 	Work           time.Time  `json:"work"`
 	At             time.Time  `json:"at"`
@@ -251,10 +253,7 @@ type OwnerWait struct {
 	PushPending    bool       `json:"push_pending,omitempty"`
 	NotifiedAt     *time.Time `json:"notified_at,omitempty"`
 	CardlessToldAt *time.Time `json:"cardless_told_at,omitempty"`
-	// InteractionID names the exact pending ask_user card this wait is bound to. It is empty for judge-owned waits
-	// without a card. The answer to that card ends the wait and wakes the asking conversation through the existing
-	// resolution channel.
-	InteractionID string `json:"interaction_id,omitempty"`
+	InteractionID  string     `json:"interaction_id,omitempty"`
 }
 
 type ReviewCheck = assistantwire.ReviewCheck
@@ -426,46 +425,82 @@ func (t *Todo) resetReopenedUserCheck(resetAt time.Time) {
 	}
 }
 
-// reviewCountsAsOwnerWait reports whether a review interval is a wait on the owner rather than work the Agent owes:
-// a parked wait (external event/date/owner card), an explicit needs_user decision, or an accepted review handed to
-// the owner for personal verification (user_check). The stall clock must not count these intervals as Agent inactivity;
-// otherwise a task reopened by a late report keeps counting the whole owner wait (the observed 369→591 minutes).
-func reviewCountsAsOwnerWait(r TaskReview) bool {
-	if r.Verdict == reviewParked || r.Verdict == reviewNeedsUser {
-		return true
-	}
-	return r.Verdict == reviewAccepted && r.UserCheck
+// activeTimeSince is the inactive duration with owner-wait intervals discounted. The classification lives in the
+// ownerwait component; this closure projects the root TaskReview ledger onto its primitive interval rule.
+func (v *Supervision) activeTimeSince(since, now time.Time) time.Duration {
+	return ownerwait.ActiveSince(since, now, len(v.Reviews), func(i int) (time.Time, time.Time) {
+		r := v.Reviews[i]
+		var nextAt time.Time
+		hasNext := i+1 < len(v.Reviews)
+		if hasNext {
+			nextAt = v.Reviews[i+1].At
+		}
+		return ownerwait.Interval(r.Verdict, r.UserCheck, r.At, r.ParkEndedAt, nextAt, hasNext, v.State, v.UpdatedAt, now)
+	})
 }
 
-func (v *Supervision) activeTimeSince(since, now time.Time) time.Duration {
-	n := len(v.Reviews)
-	return taskapp.ActiveTimeOutsideParks(since, now, n, func(i int) (time.Time, time.Time) {
-		r := v.Reviews[i]
-		if !reviewCountsAsOwnerWait(r) {
-			return time.Time{}, time.Time{}
+// registerAskUserOwnerWait records a validated task-bound ask_user card as the owner wait; stronger states/existing
+// waits win. The pure decision is ownerwait.BuildRegisteredWait.
+func (s *Service) registerAskUserOwnerWait(ctx context.Context, id, ixID, reason string) {
+	if id == "" || ixID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		work, ok := ownerwait.RegisterDecision(v.Waits != nil, v.State, v.UpdatedAt, now, ixID)
+		if !ok {
+			return false
 		}
-		if r.Verdict == reviewParked {
-			end := r.ParkEndedAt
-			if end.IsZero() {
-				end = v.UpdatedAt
-				if i+1 < n {
-					end = v.Reviews[i+1].At
-				}
-			}
-			return r.At, end
+		v.Waits = &OwnerWait{Work: work, At: now, Reason: ownerwait.ClipReason(reason), InteractionID: ixID}
+		return true
+	}); err != nil {
+		s.logf("task %s: register ask_user owner wait %s: %v", id, ixID, err)
+	}
+}
+
+// clearAskUserOwnerWait ends the wait only when the answered card is the exact bound one.
+func (s *Service) clearAskUserOwnerWait(ctx context.Context, ix proto.Interaction, r proto.Resolution) bool {
+	id := string(ix.TodoID)
+	if id == "" {
+		return false
+	}
+	cleared := false
+	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		bound := ""
+		if v.Waits != nil {
+			bound = v.Waits.InteractionID
 		}
-		// A needs_user decision or a user_check verification is still the current owner wait: discount it up to now.
-		// Once a later review exists it ended at that review; if the state was reopened without new work, the reopen
-		// write (UpdatedAt) bounds the discount so the post-reopen stretch is still measured.
-		if i+1 < n {
-			return r.At, v.Reviews[i+1].At
+		if !ownerwait.MatchesAnswer(bound, ix, r) {
+			return false
 		}
-		if (r.Verdict == reviewNeedsUser && v.State == reviewNeedsUser) ||
-			(r.Verdict == reviewAccepted && r.UserCheck && v.State == reviewUserCheck) {
-			return r.At, now
+		v.Waits, cleared = nil, true
+		return true
+	}); err != nil {
+		s.logf("task %s: clear ask_user owner wait %s: %v", id, ix.ID, err)
+		return false
+	}
+	return cleared
+}
+
+// bindExplicitAskTodo validates the model-supplied todo_id for the reviewer/supervisor or an active task agent.
+func (s *Service) bindExplicitAskTodo(ctx context.Context, machine, session, explicit string) (string, bool) {
+	id := strings.TrimSpace(explicit)
+	if id == "" || s.ensureTodosLoaded(ctx) != nil {
+		return "", false
+	}
+	t, ok := s.todoNow(id)
+	if !ok || t.DoneAt != nil || t.Cancelled() || t.Supervision == nil {
+		return "", false
+	}
+	if s.canReviewLedger(ctx, session, t, t.Supervision) {
+		return id, true
+	}
+	for _, a := range t.Agents {
+		if a.SessionID == session && a.MachineID == machine && a.active() {
+			return id, true
 		}
-		return r.At, v.UpdatedAt
-	})
+	}
+	return "", false
 }
 
 func parkedDueReminder(r *TaskReview, key string) (int, bool) {

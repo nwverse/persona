@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -3053,19 +3054,14 @@ func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da as
 	if a.DecisionScope == "internal" && (a.WhyOwner != "" || a.OwnerAction != "") {
 		return a, da, deadline, errors.New("an owner reason or personal action cannot be labelled internal")
 	}
-	// grants_execute only unlocks a read-only task's writable continuation. It must never launder a dedicated
-	// owner gate for money, outward writes, irreversible actions or identity/personal actions: those keep their
-	// own Start/approval path even when an option is labelled as granting execution.
+	// grants_execute only unlocks a read-only task's writable continuation; the component owns the safety rule that it
+	// must not launder a spending/personal/outward/irreversible or internal owner gate.
 	for qi := range a.Questions {
 		for _, o := range a.Questions[qi].Options {
-			if !o.GrantsExecute {
-				continue
-			}
-			if a.OwnerAction != "" || a.WhyOwner == whyVisible || a.WhyOwner == whyIrreversible {
-				return a, da, deadline, errors.New("grants_execute cannot be combined with spending, a personal/unlock action, an outward write or an irreversible decision; use the owner Start/approval flow for those")
-			}
-			if a.DecisionScope == "internal" {
-				return a, da, deadline, errors.New("grants_execute on an option requires an owner-facing question, not decision_scope=internal")
+			if o.GrantsExecute {
+				if reason := ownerwait.GrantRejection(a.OwnerAction, a.WhyOwner, a.DecisionScope); reason != "" {
+					return a, da, deadline, errors.New(reason)
+				}
 			}
 		}
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -303,9 +304,9 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 // write the behavior entry twice.
 func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interaction, r proto.Resolution) {
 	// End the bound owner wait and wake the supervisor first: this must not depend on the decision-row eligibility
-	// (which also excludes assistant-answered or legacy resolutions) or on a configured decision store.
+	// or on a configured decision store.
 	if todoID := string(ix.TodoID); todoID != "" && s.clearAskUserOwnerWait(ctx, ix, r) {
-		s.signal(superviseSignal{Todo: todoID, Kind: sigOwnerWords, Key: "ask-answer@" + ix.ID,
+		s.signal(superviseSignal{Todo: todoID, Kind: sigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
 			Detail: "The owner answered the task's ask_user card."})
 	}
 	todo, ok := askround.DecisionTodo(ix, r, "resolved")
@@ -331,24 +332,15 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 		if q == "" || c == "" {
 			continue
 		}
-		// A microsecond apart, so they list in the card's order (the list orders by time, then by the random id).
-		at := at.Add(time.Duration(i) * time.Microsecond)
+		at := at.Add(time.Duration(i) * time.Microsecond) // microsecond apart, card order
 		row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
 			Question: q, Choice: c, Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID,
 			SourceMessage: ix.ID, CreatedAt: at}
-		// An owner-selected option explicitly marked grants_execute records the grant and the same decision-round
-		// provenance the task_review needs_user path writes. Plain options keep the interaction id and never grant.
-		// The round stamp derives from card creation so the Action and InteractionResolved answer paths write the same
-		// source message and the unique index keeps one row. The strict cross-machine gate independently requires the
-		// row's machine/session to match the read-only predecessor agent (validContinuationDecision); a supervisor-issued
-		// card therefore still passes the same-machine time-based OwnerReadonlyApproval gate but not the strict one.
-		if _, ok := selectedGrantOption(ix, a.Question, a.Answer); ok {
-			roundAt := ix.CreatedAt.UTC()
-			if roundAt.IsZero() {
-				roundAt = at
-			}
+		// A selected grants_execute option gets the strict-gate round provenance; plain options keep ix.ID. The
+		// component derives the deterministic stamp the two answer paths share; validContinuationDecision still gates.
+		if _, ok := ownerwait.GrantOption(ix, a.Question, a.Answer); ok {
 			row.GrantsExecute = true
-			row.SourceMessage = askDecisionPrefix + roundAt.Truncate(time.Microsecond).Format(time.RFC3339Nano)
+			row.SourceMessage = ownerwait.DecisionSourceMessage(ix.CreatedAt, at)
 		}
 		ok, err := s.insertDecision(insertCtx, st, row)
 		if err != nil {
@@ -362,26 +354,6 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 	if wrote {
 		s.decisionsChanged(ctx, todoID, last)
 	}
-}
-
-// selectedGrantOption reports whether the owner's answer selected an option explicitly marked grants_execute. Free
-// text or a label that does not exactly match a grant option never grants, even if the text mentions execution.
-func selectedGrantOption(ix proto.Interaction, question, answer string) (proto.QuestionOption, bool) {
-	answer = strings.TrimSpace(answer)
-	if answer == "" {
-		return proto.QuestionOption{}, false
-	}
-	for _, q := range ix.Questions {
-		if q.Question != question {
-			continue
-		}
-		for _, o := range q.Options {
-			if o.GrantsExecute && strings.TrimSpace(o.Label) == answer {
-				return o, true
-			}
-		}
-	}
-	return proto.QuestionOption{}, false
 }
 
 // agentDecisionTool runs todo_decisions / todo_decision_add / todo_visual for agent machine/session (#5279, #23675).
