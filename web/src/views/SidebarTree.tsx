@@ -37,7 +37,7 @@ import type { MenuAt } from "../ui/menu-model";
 import type { TermSpace } from "../lib/terminals";
 import { LocateGeneration, useFolded } from "../lib/use-folded";
 import { stateCount, stateName, type WaitReason } from "../lib/state-labels";
-import { neverConnected } from "../lib/add-computer";
+import { neverConnected } from "../lib/computer-reads";
 import { type GoFn, GroupCount, holdsRow, type NodeMenuFn, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup } from "./SidebarParts";
 import { InGroupFill, SessionRow, ShellRow, UnreadTally, unreadShown } from "./SidebarRows";
 import { WindowedRows } from "./WindowedRows";
