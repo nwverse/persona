@@ -192,7 +192,7 @@ internal fun SectionLink(section: ExtensionViewSection, state: ExtensionViewStat
  */
 @Composable
 internal fun SectionHead(section: ExtensionViewSection, state: ExtensionViewState, handle: ExtensionViewHandle,
-                         fold: MutableState<Boolean>? = null, modifier: Modifier = Modifier) {
+                         fold: MutableState<Boolean>?, modifier: Modifier = Modifier) {
     val title = section.title?.takeIf { it.isNotBlank() } ?: if (fold != null) stringResource(R.string.settings_ext_section) else ""
     val icon = !section.icon.isNullOrBlank()
     val link = ExtensionColumns.hasLink(section)

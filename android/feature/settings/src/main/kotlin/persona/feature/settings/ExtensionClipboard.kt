@@ -8,6 +8,7 @@ import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,11 +64,12 @@ internal class ExtensionClipboard(private val scope: CoroutineScope) {
 internal fun extensionCopy(): (ExtensionCopyAction) -> Unit {
     val context = LocalContext.current
     val feedback = LocalAppFeedback.current
+    val success = stringResource(DesignR.string.designsystem_copied)
+    val failure = stringResource(R.string.settings_ext_copy_failed)
     return { action ->
         val clipboard = context.applicationContext.getSystemService(ClipboardManager::class.java)
         val copied = clipboard != null && ExtensionClipboard.shared.write(clipboard, action)
-        val message = if (copied) action.toast?.takeIf { it.isNotBlank() } ?: context.getString(DesignR.string.designsystem_copied)
-            else context.getString(R.string.settings_ext_copy_failed)
+        val message = if (copied) action.toast?.takeIf { it.isNotBlank() } ?: success else failure
         if (feedback?.notice(message, if (copied) FeedbackStyle.Success else FeedbackStyle.Error) != true) {
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         }
