@@ -163,13 +163,6 @@ private struct WebBundleSource: View {
 private struct WebBundleConsent: View {
     let status: WebBundleStatus
     let allow: () -> Void
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    private var actionLayout: AnyLayout {
-        typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.xs))
-            : AnyLayout(HStackLayout())
-    }
 
     var body: some View {
         ScrollView {
@@ -188,9 +181,9 @@ private struct WebBundleConsent: View {
                         Text("Can perform").font(Theme.Font.heading)
                         ForEach(actions.allowed, id: \.self) { name in
                             let verification = actions.verification(for: name)
-                            actionLayout {
-                                Text(verbatim: name).frame(maxWidth: .infinity, alignment: .leading)
-                                VStack(alignment: typeSize.isAccessibilitySize ? .leading : .trailing, spacing: Theme.Space.xs) {
+                            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                                Text(verbatim: name)
+                                Group {
                                     switch verification {
                                     case .biometric:
                                         Text("Requires Face ID or Touch ID")
