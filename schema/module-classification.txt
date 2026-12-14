@@ -139,6 +139,7 @@ go server/internal/assistant/askround/integration core
 go server/internal/assistant/attachments core
 go server/internal/assistant/attentionmetrics core
 go server/internal/assistant/attentionmetrics/integration core
+go server/internal/assistant/attentionmode core
 go server/internal/assistant/authrelay core
 go server/internal/assistant/autofresh core
 go server/internal/assistant/autonomy core
@@ -153,6 +154,7 @@ go server/internal/assistant/briefingadapt core
 go server/internal/assistant/callerror core
 go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
+go server/internal/assistant/captures core
 go server/internal/assistant/cardanswer core
 go server/internal/assistant/clientapps core
 go server/internal/assistant/cardburst core
@@ -281,6 +283,7 @@ go server/internal/assistant/livesnapshot core
 go server/internal/assistant/localimage core
 go server/internal/assistant/logicalhistory core
 go server/internal/assistant/logicalrow core
+go server/internal/assistant/machinehandoff core
 go server/internal/assistant/machineresources core
 go server/internal/assistant/maincompact core
 go server/internal/assistant/managedworkspace core
@@ -300,6 +303,7 @@ go server/internal/assistant/modruntime core
 go server/internal/assistant/modruntime/integration core
 go server/internal/assistant/navprefs core
 go server/internal/assistant/navprefs/navprefshttp core
+go server/internal/assistant/nodeadapters core
 go server/internal/assistant/noderecovery core
 go server/internal/assistant/nodeupdate core
 go server/internal/assistant/northstar core
@@ -386,6 +390,7 @@ go server/internal/assistant/sharedresources core
 go server/internal/assistant/sidebar core
 go server/internal/assistant/spacereview core
 go server/internal/assistant/sidebar/integration core
+go server/internal/assistant/skillimport core
 go server/internal/assistant/spaceborrow core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
@@ -469,7 +474,6 @@ go server/internal/assistant/usagelimit core
 go server/internal/assistant/views core
 go server/internal/assistant/visualanswers core
 go server/internal/assistant/visualevidence core
-go server/internal/assistant/webbundlereview core
 go server/internal/assistant/webfonts core
 go server/internal/assistant/webpublishadapt core
 go server/internal/assistant/webpublishadapt/integration core
