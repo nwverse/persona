@@ -114,6 +114,10 @@ func TestMain(m *testing.M) {
 		serveSecretProviderExtensionForTest()
 		return
 	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "larktokens" {
+		serveLarkTokenProviderExtensionForTest()
+		return
+	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "routine" {
 		serveRoutineForTest()
 		return

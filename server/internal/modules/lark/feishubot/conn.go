@@ -119,6 +119,9 @@ func (c *Conn) Run(ctx context.Context) {
 
 // endpoint asks for the connection's address.
 func (c *Conn) endpoint(ctx context.Context) (string, *clientConfig, bool, error) {
+	if c.api.tokens != nil {
+		return c.tokenSourceEndpoint(ctx)
+	}
 	body, _ := json.Marshal(map[string]string{"AppID": c.api.appID, "AppSecret": c.api.appSecret})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.api.domain+"/callback/ws/endpoint", bytes.NewReader(body))
 	if err != nil {
@@ -150,6 +153,25 @@ func (c *Conn) endpoint(ctx context.Context) (string, *clientConfig, bool, error
 	official := (c.api.domain == DomainFeishu || c.api.domain == DomainLark) &&
 		resp.Request.URL.String() == req.URL.String() && verifiedTLS(resp)
 	return out.Data.URL, out.Data.ClientConfig, official, nil
+}
+
+// tokenSourceEndpoint is the address the app's token source gives (NewWithTokens). The owner chose that source to act
+// for the app as the official endpoint would, so on the two clouds its address counts as theirs; the dial itself still
+// has to be wss with a verified TLS peer on that host before callbacks are marked official (once).
+func (c *Conn) tokenSourceEndpoint(ctx context.Context) (string, *clientConfig, bool, error) {
+	raw, ping, err := c.api.tokens.Endpoint(ctx)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if raw == "" {
+		return "", nil, false, &APIError{Op: "endpoint", Msg: "the token source answered no address"}
+	}
+	var cfg *clientConfig
+	if ping > 0 {
+		cfg = &clientConfig{PingInterval: int(ping / time.Second)}
+	}
+	official := c.api.domain == DomainFeishu || c.api.domain == DomainLark
+	return raw, cfg, official, nil
 }
 
 func verifiedTLS(resp *http.Response) bool {
