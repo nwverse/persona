@@ -129,24 +129,42 @@ func TestTenantTokenFromTokenSourceFailureIsFinal(t *testing.T) {
 	}
 }
 
+// The cloud of each open platform is read from its constant (the platform's host without "open."), never spelled
+// again in pieces; any other domain, a private deployment's, has none.
+func TestPlatformCloud(t *testing.T) {
+	for domain, want := range map[string]string{
+		DomainFeishu: "feishu.cn", DomainLark: "larksuite.com",
+		"https://open.example.invalid": "", "": "", "feishu": "", "lark": "",
+	} {
+		if got := platformCloud(domain); got != want {
+			t.Fatalf("platformCloud(%q) = %q, want %q", domain, got, want)
+		}
+	}
+}
+
 // The long connection's address comes from the extension on every connect, with its ping interval; callbacks count
 // as official only on the two clouds, and only from a host of the app's own cloud.
 func TestEndpointFromTokenSource(t *testing.T) {
 	src := &fakeTokens{ping: 90 * time.Second}
-	larkHost := "wss://msg-frontier.larksuite" + ".com/ws?service_id=7"
-	for _, tc := range []struct {
+	larkHost := "wss://msg-frontier.larksuite.com/ws?service_id=7"
+	cases := []struct {
 		domain, url string
 		official    bool
 	}{
 		{DomainFeishu, "wss://msg-frontier.feishu.cn/ws?service_id=7", true},
 		{DomainFeishu, "wss://FEISHU.CN/ws", true},
 		{DomainLark, larkHost, true},
+		{DomainLark, "wss://LARKSUITE.COM/ws", true},
 		{DomainFeishu, larkHost, false},                                          // another cloud's host
+		{DomainLark, "wss://msg-frontier.feishu.cn/ws", false},                   // another cloud's host
 		{DomainFeishu, "wss://events.example.invalid/ws", false},                 // not the cloud's
 		{DomainFeishu, "wss://feishu.cn.example.invalid/ws", false},              // a look-alike
 		{DomainFeishu, "wss://notfeishu.cn/ws", false},                           // a look-alike
+		{DomainLark, "wss://larksuite.com.example.invalid/ws", false},            // a look-alike
+		{DomainLark, "wss://notlarksuite.com/ws", false},                         // a look-alike
 		{"https://open.example.invalid", "wss://open.example.invalid/ws", false}, // a private deployment
-	} {
+	}
+	for _, tc := range cases {
 		src.url = tc.url
 		conn := NewConn(NewWithTokens("cli_test", src, tc.domain), nil, nil)
 		raw, cfg, official, err := conn.endpoint(t.Context())
@@ -157,7 +175,7 @@ func TestEndpointFromTokenSource(t *testing.T) {
 			t.Fatalf("%s %s: endpoint = %q %+v official %v", tc.domain, tc.url, raw, cfg, official)
 		}
 	}
-	if n := src.endpoints.Load(); n != 8 {
+	if n := src.endpoints.Load(); n != int32(len(cases)) {
 		t.Fatalf("asked %d times, want once per connect", n)
 	}
 	failing := NewConn(NewWithTokens("cli_test", &fakeTokens{err: errors.New("down")}, DomainFeishu), nil, nil)
