@@ -532,7 +532,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	homeFor := func(id string) string { return s.canonical(s.directionMachine(ctx, cfg, id)) }
 	lead := s.effectiveSupervisor(ctx, cfg, t)
 	// An actual lead may deny or escalate an owner decision, never approve it.
-	leader := s.supervisionRoleOf(ctx, lead).IsLeader()
+	seat, leader := s.activeSupervisor(ctx, lead)
 	if ix.Kind != proto.IxScreen && !leader && (ownerCard || userApproval(ix) != "") {
 		return nil, "", "", false
 	}
@@ -556,9 +556,12 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	}
 	if leader || s.sideAskSupervisor(ctx, cfg, t, lead) {
 		// A main-space assignment keeps its designated reviewer. Space cards climb the full chain.
-		space, _ := s.conversationSpace(ctx, lead)
+		space := seat.Space
+		if space == "" {
+			space, _ = s.conversationSpace(ctx, lead)
+		}
 		chain := s.supervisors(ctx).SupervisionChainAbove(ctx, lead, space)
-		if space == "" && t.Supervision.assigned() {
+		if space == "" && !seat.IsSpace() && t.Supervision.assigned() {
 			chain = chain[:min(1, len(chain))]
 		}
 		return chain, t.ID, homeFor(lead), true
@@ -579,10 +582,7 @@ func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, l
 	if machine == "" || !s.sideSupervisor(ctx, lead) || isFormerMain(cfg, lead) {
 		return false
 	}
-	if _, reports := s.reporterOf(ctx, lead); reports {
-		return false
-	}
-	if s.isArchived(lead) {
+	if _, reports := s.reporterOf(ctx, lead); reports || s.isArchived(lead) {
 		return false
 	}
 	inbox, known := s.inboxOrigin(ctx, machine, lead)

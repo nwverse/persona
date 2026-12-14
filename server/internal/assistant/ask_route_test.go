@@ -1135,18 +1135,15 @@ func newSideRouteEnv(t *testing.T, leaders bool, source string, sideSession *pro
 	e.f.setSessions("worker-box", worker)
 
 	todo, err := e.s.createTodo(ctx, "Side conversation task", "Dispatched from side1 to worker-box", "side1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	mustDo(t, e.s.superviseTodo(ctx, todo.ID, "side1", []string{"tests pass"}, 30))
 	if source != "" {
-		if _, _, err := e.s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		_, _, err := e.s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 			v.Supervisor = "side1"
 			v.SupervisorSource = source
 			return true
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
+		mustDo(t, err)
 	}
 	mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "worker-box", worker.SessionID, worker.Title, worker.Cwd, "claude"))
 	return e, todoNow(e.s, todo.ID)
@@ -1174,12 +1171,23 @@ func remoteAskPlan(id, session string) proto.Interaction {
 
 func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 	liveSide := func() *proto.Session {
-		return &proto.Session{
-			SessionID: "side1", MachineID: "server", Cwd: assistantHome,
-			Assistant: true, Status: proto.StatusIdle,
-		}
+		return &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
 	}
 
+	t.Run("offline_space_supervisor", func(t *testing.T) {
+		e, _ := newSideRouteEnv(t, false, "plan", nil)
+		spaceSupervised(e.s, "trip", "side1")
+		ctx := t.Context()
+		if space, known := e.s.conversationSpace(ctx, "side1"); space != "" || known {
+			t.Fatalf("unexpected registration %q %v", space, known)
+		}
+		if space, _, known := e.s.contextSpace(ctx, ContextParams{SessionID: "side1"}, false); !known || space != "trip" {
+			t.Fatal(space, known)
+		}
+		if got, _, _, ok := e.s.askLadder(ctx, remoteAskPermission("ix_offline", "remote-worker-1")); !ok || !slices.Equal(got, []string{"side1", "conv1"}) {
+			t.Fatal(got)
+		}
+	})
 	t.Run("USM01SpaceLadder", func(t *testing.T) {
 		side := liveSide()
 		side.Space = "trip"

@@ -356,7 +356,7 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 	if s.sideDigestWaits(ctx, cfg, to) {
 		return ""
 	}
-	if to != cfg.Main {
+	if seat, _ := s.activeSupervisor(ctx, to); seat.IsDirection() {
 		d, _, loaded := s.directionSnapshot(ctx, to)
 		if !loaded {
 			return ""
