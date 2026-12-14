@@ -6443,9 +6443,6 @@ struct ChatView: View {
             }
             if style == .dev { AppModel.rememberChat(key) }
             #if DEBUG
-            if style == .assistant, UserDefaults.standard.bool(forKey: "checkpointLongDraft") {
-                model.drafts[key] = String(repeating: "x", count: 4096)
-            }
             if UserDefaults.standard.bool(forKey: "openTerminalPane") { openTerminal() }
             if UserDefaults.standard.bool(forKey: "openSpaceFromChat") { // chat → its space page
                 UserDefaults.standard.set(false, forKey: "openSpaceFromChat")
