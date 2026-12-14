@@ -23,17 +23,12 @@ import (
 // PaneEnv is the environment variable Tern sets in every block's processes: the block's number.
 const PaneEnv = "TERN_PANE"
 
-type Driver struct{}
-
-func (Driver) Kind() string { return host.Tern }
-
-func (Driver) Host(logf func(string, ...any)) host.Host {
+// Open creates a fresh Tern host with its own CLI client.
+func Open(logf func(string, ...any)) *Host {
 	client := terncli.New()
 	client.SetLog(logf)
 	return New(client)
 }
-
-func (Driver) Probe(ctx context.Context) proto.Engine { return Probe(ctx, terncli.New()) }
 
 // Host is Tern through its `tern` command line. A pane is a terminal block, its id the block's number — what Tern puts
 // in the block's processes as TERN_PANE. Spaces are Tern sessions and slots their tabs, from every open window (each
@@ -67,16 +62,17 @@ func New(c *terncli.Client) *Host { return &Host{c: c} }
 
 // Probe reports Tern's availability and version for node.info: available when its binary is there and its session
 // daemon answers (`tern inspect`); the version is the binary's, also while Tern is not running.
-func Probe(ctx context.Context, c *terncli.Client) proto.Engine {
-	e := proto.Engine{ID: proto.EngineTern, Name: proto.EngineNames[proto.EngineTern]}
+func Probe(ctx context.Context) (available bool, version string) {
+	return probe(ctx, terncli.New())
+}
+
+func probe(ctx context.Context, c *terncli.Client) (available bool, version string) {
 	if c == nil || c.Bin() == "" {
-		return e
+		return false, ""
 	}
-	e.Version = c.Version(ctx)
-	if _, err := c.Inspect(ctx, ""); err == nil {
-		e.Available = true
-	}
-	return e
+	version = c.Version(ctx)
+	_, err := c.Inspect(ctx, "")
+	return err == nil, version
 }
 
 const (

@@ -26,17 +26,12 @@ import (
 // PaneEnv is the environment variable Rex sets in every terminal block's processes: the block's full ID ("block:<uuid>").
 const PaneEnv = "REX_BLOCK"
 
-type Driver struct{}
-
-func (Driver) Kind() string { return host.Rex }
-
-func (Driver) Host(logf func(string, ...any)) host.Host {
+// Open creates a fresh Rex host with its own CLI client.
+func Open(logf func(string, ...any)) *Host {
 	client := rexcli.New()
 	client.SetLog(logf)
 	return New(client)
 }
-
-func (Driver) Probe(ctx context.Context) proto.Engine { return Probe(ctx, rexcli.New()) }
 
 // Host is Rex driven through its `rex` command line and control API. A pane is a terminal block
 // (`com.superlogical.terminal`), its id the block's full ID ("block:<uuid>" — what Rex puts in the block's processes as
@@ -73,16 +68,16 @@ func New(c *rexcli.Client) *Host { return &Host{c: c} }
 
 // Probe reports Rex's availability and version for node.info: available when its binary is there and its server answers
 // (`server.status` with --autostart=false); the version is the binary's, also while Rex is not running.
-func Probe(ctx context.Context, c *rexcli.Client) proto.Engine {
-	e := proto.Engine{ID: proto.EngineRex, Name: proto.EngineNames[proto.EngineRex]}
+func Probe(ctx context.Context) (available bool, version string) {
+	return probe(ctx, rexcli.New())
+}
+
+func probe(ctx context.Context, c *rexcli.Client) (available bool, version string) {
 	if c == nil || c.Bin() == "" {
-		return e
+		return false, ""
 	}
-	e.Version = c.Version(ctx)
-	if err := c.Status(ctx); err == nil {
-		e.Available = true
-	}
-	return e
+	version = c.Version(ctx)
+	return c.Status(ctx) == nil, version
 }
 
 const (
