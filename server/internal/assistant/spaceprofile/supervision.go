@@ -10,7 +10,7 @@ import (
 
 const maxSupervisorIDLen = 200
 
-// SupervisorID validates an unmigrated track override. The zero SupervisorID means no assignment.
+// SupervisorID validates an unmigrated track override. The zero SupervisorID is the absence of an assignment.
 type SupervisorID struct{ supervisorID string }
 
 // SupervisorIDNone is the absence of a space-level supervisor conversation.
