@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"testing/fstest"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -130,6 +129,10 @@ func TestOpenBootstrapsFreshDatabaseAtHighGeneration(t *testing.T) {
 			if got := ledger.Generation(track); got != 2 || !ledger.HasMigration(track, policy.RequiredMigrations[0]) {
 				t.Fatalf("generation=%d and device-tokens milestone present=%t", got, ledger.HasMigration(track, policy.RequiredMigrations[0]))
 			}
+			want := []MigrationReceipt{{track, "retire-web-bundle-reviews", 2}}
+			if got := ledger.Receipts(track); !slices.Equal(got, want) {
+				t.Fatalf("receipts = %+v, want %+v", got, want)
+			}
 			var tokensExist bool
 			if err := d.QueryRow(ctx, `SELECT to_regclass('public.device_tokens') IS NOT NULL`).Scan(&tokensExist); err != nil || !tokensExist {
 				t.Fatalf("device_tokens exists=%t, error=%v", tokensExist, err)
@@ -158,10 +161,10 @@ func TestHighGenerationBootstrapRollsBackOnMigrationError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	broken := fstest.MapFS{
-		"migrations/hub/0001_items.sql":  {Data: []byte("CREATE TABLE bootstrap_items (id int)")},
-		"migrations/hub/0002_broken.sql": {Data: []byte("SELECT 1 / 0")},
-	}
+	broken := withMigrations(t, map[string]string{
+		"hub/" + hubProbe: `CREATE TABLE bootstrap_items (id int);
+			SELECT 1 / (version + 2) FROM schema_migrations WHERE name = 'upgrade:retire-web-bundle-reviews'`,
+	})
 	var pgErr *pgconn.PgError
 	if err := d.migrateFrom(ctx, broken); !errors.As(err, &pgErr) || pgErr.Code != "22012" {
 		t.Fatalf("bootstrap error = %v, want division by zero", err)
