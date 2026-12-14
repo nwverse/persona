@@ -83,6 +83,9 @@ type AssistantLark struct {
 	ApprovalInlinePreview ApprovalInlinePreview `json:"approval_inline_preview,omitempty"`
 	// ApprovalInlinePreviewMaxChars caps the inline preview body length in runes. Zero uses the node default (8000).
 	ApprovalInlinePreviewMaxChars int `json:"approval_inline_preview_max_chars,omitempty"`
+	// AutoMemoryOff: manager.json's assistant.auto_memory is false, so conversations in the assistant's own directory
+	// start without the shared memory (node/memory_merge.go autoMemoryOff). Omitted (false) keeps it.
+	AutoMemoryOff bool `json:"auto_memory_off,omitempty"`
 }
 
 // AssistantMCPServer is one extension's MCP server for the Claude assistant: a command line on its machine, its tools

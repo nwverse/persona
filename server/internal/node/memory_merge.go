@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -186,6 +187,14 @@ func (n *Node) conversationMemoryDir(id, cwd string) string {
 		return ""
 	}
 	return n.memoryForUse(cwd)
+}
+
+// autoMemoryOff: the manager turned the assistant's memory off (manager.json assistant.auto_memory: false, carried in
+// proto.AssistantLark) and cwd is the assistant's own directory. Its conversations then start without the shared
+// memory, like the Inbox's: Claude Code with auto memory disabled, Codex and the other runtimes without the memory
+// section. The files stay where they are, and the health space and tracks keep their own.
+func (n *Node) autoMemoryOff(ctx context.Context, cwd string) bool {
+	return cwd != "" && oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff
 }
 
 func (n *Node) memoryMergeRoot(key string) string {
