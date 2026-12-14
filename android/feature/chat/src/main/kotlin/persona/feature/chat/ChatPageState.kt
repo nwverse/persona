@@ -420,10 +420,11 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     val earliest = remember(snapshot.hasOlder, snapshot.olderBoundaryKnown, snapshot.loading, snapshot.items) {
         loadedEarliest(snapshot.items, snapshot.hasOlder, snapshot.olderBoundaryKnown, snapshot.loading)
     }
-    val baseLines = remember(assistantPresentation, search.selected, resolvedJumpItem, feed, tasks, taskPlans, taskTodos,
+    val replyModelProjection = remember(assistantPresentation, search.selected, resolvedJumpItem, feed, tasks, taskPlans, taskTodos,
         taskCardProjection, renderStyle, inlineRecords, nestedSubagents, viewedStrips, modelChanges, places, snapshot.hasOlder,
-        earliest, openWork, collaborationRoles) {
-        searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: resolvedJumpItem)
+        earliest, openWork, collaborationRoles, session?.requestedModel, session?.modelPick, session?.agent, session?.launcher,
+        session?.model, session?.modelFallback, snapshot.loading, snapshot.error) {
+        val base = searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: resolvedJumpItem)
             .let {
                 when {
                     tasks == null -> it
@@ -442,7 +443,16 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
                     persona.core.domain.lines.EngineChanges.mark(it, collaborationRoles, compactOnly = renderStyle != ChatRenderStyle.Agent)
                 else it
             }
+        persona.core.domain.lines.ModelChanges.markReplyModels(
+            lines = base,
+            asked = persona.core.domain.lines.ModelChanges.effectiveRequestedModel(session),
+            replyModelAgent = session?.agent,
+            activeModelFallback = session?.modelFallback,
+            stale = snapshot.loading || snapshot.error != null,
+            collaborationRoles = collaborationRoles,
+        )
     }
+    val baseLines = replyModelProjection.lines
     val applicableModeChanges = remember(renderStyle, modeChanges, earliest, modeChangesUntil) {
         if (renderStyle == ChatRenderStyle.Assistant || modeChanges.isEmpty()) emptyList()
         else modeChanges.filter { change ->
@@ -455,7 +465,7 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
         if (applicableModeChanges.isEmpty()) baseLines.asReversed()
         else persona.core.domain.lines.ModeChanges.merge(baseLines, applicableModeChanges).asReversed()
     }
-    return ChatPageLines(jumpItemState, assistantPresentation, subagentCards, lines)
+    return ChatPageLines(jumpItemState, assistantPresentation, subagentCards, lines, replyModelProjection.byId)
 }
 
 /**
@@ -496,6 +506,7 @@ internal class ChatPageLines(
     val assistantPresentation: persona.core.domain.tasks.AssistantConversation,
     val subagentCards: Boolean,
     val lines: List<ChatLine>,
+    val replyModels: Map<String, persona.core.domain.lines.ReplyModel> = emptyMap(),
 )
 
 /** ChatPage's open recap line and what closes it (moved as is). */
@@ -694,7 +705,8 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
     historyReadOnly: Boolean, historyFooter: (@Composable () -> Unit)?, historySession: Session?,
     res: android.content.res.Resources, sessionList: List<Session>, listedSessions: List<Session>, adoptedSessions: List<Session>,
     keptReceipts: List<persona.core.contracts.api.MessageSendReceipt>,
-    sessions: SessionsRepository? = null, optimisticUndelivered: List<HeldAgentMessage> = emptyList()): ChatPageSession {
+    sessions: SessionsRepository? = null, optimisticUndelivered: List<HeldAgentMessage> = emptyList(),
+    reconciledModes: ReconciledModes? = null): ChatPageSession {
     val (parent, child, workflowParent, workflowAgent, sessionRow) = remember(sessionList, key) {
         val foundParent = sessionList.firstOrNull {
             it.machineId == key.machineId && it.subagents.orEmpty().any { child -> child.sessionId == key.sessionId }
@@ -830,11 +842,12 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
     } ?: lastSession
     val liveWithOptimistic = liveSession?.withOptimisticUndelivered(optimisticUndelivered)
     SideEffect { if (liveSession != null) lastSession = liveSession }
-    val session = liveWithOptimistic ?: readOnlySessionMetadata(key, historyReadOnly, historySession)
+    val rawSession = liveWithOptimistic ?: readOnlySessionMetadata(key, historyReadOnly, historySession)
         ?: optimisticUndelivered.takeIf { it.isNotEmpty() && !readOnly }?.let {
             Session(key.machineId, key.sessionId, assistant = renderStyle == ChatRenderStyle.Assistant, undelivered = it)
         }
-    return ChatPageSession(child, workflowAgent, historyOnly, footer, readOnly, row, session, switch?.version ?: 0L, refreshDetail, ownerOffline != null)
+    val session = rawSession?.let { reconciledModes?.over(it) ?: it }
+    return ChatPageSession(child, workflowAgent, historyOnly, footer, readOnly, row, session, switch?.version ?: 0L, refreshDetail, ownerOffline != null, rawSession = rawSession)
 }
 
 private data class SessionLookup(
@@ -857,6 +870,7 @@ internal class ChatPageSession(
     val switchObservation: Long,
     val refreshDetail: suspend () -> Unit,
     val managerOffline: Boolean = false,
+    val rawSession: Session? = session,
 )
 
 /** ChatPage's launcher switch and closeout: the switch drawn here, the closeout card's detail (moved as is). */

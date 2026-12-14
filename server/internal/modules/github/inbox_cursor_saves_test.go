@@ -7,6 +7,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	gh "github.com/nwverse/persona/server/extensions/github"
 )
 
 func cursorSaveFixture(t *testing.T) (*fakeNotifications, *Connector) {
@@ -29,7 +31,7 @@ func TestPollBatchesMessageCursorSaves(t *testing.T) {
 	store := &gatedSecrets{
 		data: []byte(`{"account":{"login":"me","epoch":2}}`),
 		onSave: func(_ int, _ []byte) error {
-			if got := things(t, c); len(got) != 0 || len(c.inbox.seen) != 0 || len(c.inbox.marks) != 0 {
+			if got := things(t, c); len(got) != 0 {
 				t.Errorf("poll published state before saving the batch: %+v", got)
 			}
 			return nil
@@ -50,7 +52,7 @@ func TestPollBatchesMessageCursorSaves(t *testing.T) {
 	}
 	for thread, thing := range got {
 		record := saved.InboxMessages[thread]
-		if record.Last != thing.Last || lastEpoch(record.Last) != 2 || !record.Seen.Equal(thing.At) {
+		if record.Last != thing.Last || gh.LastEpoch(record.Last) != 2 || !record.Seen.Equal(thing.At) {
 			t.Fatalf("saved cursor for %s does not match its item and epoch: %+v", thread, record)
 		}
 	}
@@ -99,7 +101,7 @@ func TestPollReplayedMessageCursorsSkipSaveAfterRestart(t *testing.T) {
 		t.Fatalf("restart did not reconstruct both items: %+v", got)
 	}
 	for thread, thing := range got {
-		if thing.Last != before[thread].Last || lastEpoch(thing.Last) != 2 {
+		if thing.Last != before[thread].Last || gh.LastEpoch(thing.Last) != 2 {
 			t.Fatalf("restart lost the cursor for %s: %q -> %q", thread, before[thread].Last, thing.Last)
 		}
 	}
@@ -125,7 +127,7 @@ func TestPollFailedMessageCursorBatchRetries(t *testing.T) {
 	if _, moved, err := c.poll(ctx); err != nil || moved || store.saves != 1 {
 		t.Fatalf("failed batch: moved=%t, saves=%d, err=%v, want one failed attempt", moved, store.saves, err)
 	}
-	if len(things(t, c)) != 0 || len(c.inbox.seen) != 0 || len(c.inbox.marks) != 0 {
+	if len(things(t, c)) != 0 {
 		t.Fatal("failed save published inbox state")
 	}
 	if !bytes.Equal(store.data, baseline) || !bytes.Equal(c.savedDev, baseline) {
@@ -156,7 +158,7 @@ func TestPollDiscardsStagedItemsAfterAccountChange(t *testing.T) {
 		onSave: func(_ int, _ []byte) error {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			c.adopt(c.acct.cred, "other", nil)
+			c.adopt(c.acct.Generation(), "other", nil)
 			return nil
 		},
 	}
@@ -164,8 +166,8 @@ func TestPollDiscardsStagedItemsAfterAccountChange(t *testing.T) {
 	if _, moved, err := c.poll(ctx); err != nil || moved || store.saves != 1 {
 		t.Fatalf("account change during save: moved=%t, saves=%d, err=%v, want one save and no publication", moved, store.saves, err)
 	}
-	st := &c.inbox
-	if st.epoch != 1 || len(things(t, c)) != 0 || len(st.seen) != 0 || len(st.marks) != 0 || st.lastModified != "" || st.polled {
+	_, epoch := c.inbox.Bind(ctx)
+	if epoch != 1 || len(things(t, c)) != 0 || c.inbox.TakeLeft() {
 		t.Fatal("a round from the previous epoch repopulated the inbox")
 	}
 	var saved deviceLogin
@@ -198,7 +200,7 @@ func TestPollSavesMessageCursorPruneOnReplay(t *testing.T) {
 	last := saved.InboxMessages[newestMessageThread].Last
 	saved.InboxMessages[expired] = inboxMessageRecord{Last: last, Seen: now.Add(-forgetAfter - time.Hour)}
 	saved.InboxMessages[fresh] = inboxMessageRecord{Last: last, Seen: now.Add(-forgetAfter + time.Hour)}
-	saved.InboxMessages[oldEpoch] = inboxMessageRecord{Last: markLast(unmarkedLast(last), 1), Seen: now}
+	saved.InboxMessages[oldEpoch] = inboxMessageRecord{Last: gh.MarkLast(gh.UnmarkedLast(last), 1), Seen: now}
 	raw, err := json.Marshal(saved)
 	if err != nil {
 		t.Fatal(err)

@@ -34,7 +34,7 @@ func TestMachineRedeployThroughLogicalDevices(t *testing.T) {
 
 func TestNodeCapabilitiesThroughLogicalDevices(t *testing.T) {
 	s, _ := newTaskService(t)
-	s.devs = &logicalDevices{Devices: closeoutDevices{newFleetDevs()}, s: s}
+	s.devs = &logicalDevices{Devices: closeoutDevices(newFleetDevs()), s: s}
 	if got := s.closeoutForm("box", "en"); got != closeout.MarkdownExample("en") {
 		t.Fatalf("a node announcing markdown closeouts got the XML form through the logical devices: %q", got)
 	}
@@ -42,14 +42,15 @@ func TestNodeCapabilitiesThroughLogicalDevices(t *testing.T) {
 
 // The models component (internal/assistant/models, #23574) reaches the devices through its Host's DeviceLayer, which
 // is the same wrapper: a type assertion on it misses the same capabilities. So does one on the Host's Nodes in the
-// BotMux Owner Union ID (internal/assistant/botmuxowner), on the Host's Devs in the auth relay (authrelay) or on
-// the devs of the node adapters (nodeadapters), which were all root code that read s.devs.
+// BotMux Owner Union ID (internal/assistant/botmuxowner), on the Host's Devs in the auth relay (authrelay), on the
+// devs of the node adapters (nodeadapters) or in the agents switch (agentswitch, whose Host's NodeReady asks the
+// physical devices), which were all root code that read s.devs.
 func TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{"models", "botmuxowner", "authrelay", "nodeadapters"} {
+	for _, dir := range []string{"models", "botmuxowner", "authrelay", "nodeadapters", "agentswitch"} {
 		component, err := filepath.Glob(filepath.Join(dir, "*.go"))
 		if err != nil {
 			t.Fatal(err)

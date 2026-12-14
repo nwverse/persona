@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	gh "github.com/nwverse/persona/server/extensions/github"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/modules/github/githubtest"
 )
 
 // fakeNotifications is GitHub's notifications and the threads they are about, on made-up data. The test changes
@@ -85,10 +87,7 @@ func (f *fakeNotifications) server(t *testing.T) *Connector {
 }
 
 func note(id, reason, typ, url, updated string) string {
-	b, _ := json.Marshal(map[string]any{"id": id, "reason": reason, "updated_at": updated,
-		"subject":    map[string]string{"title": "Subject " + id, "url": url, "type": typ},
-		"repository": map[string]string{"full_name": "example-org/example-repo", "html_url": "https://github.com/example-org/example-repo"}})
-	return string(b)
+	return githubtest.Note(id, reason, typ, url, updated)
 }
 
 const (
@@ -99,7 +98,7 @@ const (
 // fixtureDay is midnight UTC the day before the test run, and fixture times are offsets from it (from dayBefore for
 // times on the day before that). Fixed dates would age past the windows the code measures against the clock
 // (forgetAfter, archiveFirstDays, archiveForget) and fail the tests once the real date moves on.
-var fixtureDay = time.Now().UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)
+var fixtureDay = githubtest.Yesterday()
 
 const dayBefore = -24 * time.Hour
 
@@ -111,11 +110,7 @@ var (
 	t2 = fixtureAt(9*time.Hour + 30*time.Minute)
 )
 
-func openPR(reviewers string) string {
-	return `{"title":"Add the example","state":"open","merged":false,"user":{"login":"alice"},"body":"示例描述\n第二行",
-		"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},
-		"html_url":"https://github.com/example-org/example-repo/pull/12","requested_reviewers":[` + reviewers + `]}`
-}
+func openPR(reviewers string) string { return githubtest.OpenPR(reviewers) }
 
 func things(t *testing.T, c *Connector) map[string]connectorwire.InboxThing {
 	out := map[string]connectorwire.InboxThing{}
@@ -126,22 +121,9 @@ func things(t *testing.T, c *Connector) map[string]connectorwire.InboxThing {
 	return out
 }
 
-// notificationsFixture is a GitHub with a review request, an assignment, and a subscription the rules leave out
-// (CI: ci_test.go).
 func notificationsFixture() *fakeNotifications {
-	f := &fakeNotifications{prs: map[string]string{
-		api12: openPR(`{"login":"me"}`),
-		"/repos/example-org/example-repo/issues/12": `{"comments":1}`,
-		api7: `{"title":"Example bug","state":"open","user":{"login":"bob"},"body":"出错了","html_url":"https://github.com/example-org/example-repo/issues/7","comments":0}`,
-	}, comments: map[string]string{
-		"/repos/example-org/example-repo/issues/12/comments": `[{"user":{"login":"bob"},"body":"请看一下示例","created_at":"` + fixtureAt(8*time.Hour+59*time.Minute) + `"}]`,
-	}}
-	f.notifications = "[" + strings.Join([]string{
-		note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, t1),
-		note("2", "assign", "Issue", "https://api.github.com"+api7, t1),
-		note("4", "subscribed", "Issue", "https://api.github.com/repos/example-org/example-repo/issues/8", t1),
-	}, ",") + "]"
-	return f
+	list, prs, comments := githubtest.Notifications(fixtureDay)
+	return &fakeNotifications{notifications: list, prs: prs, comments: comments}
 }
 
 func TestNotificationsBecomeThings(t *testing.T) {
@@ -183,7 +165,7 @@ func TestNotificationsBecomeThings(t *testing.T) {
 	// Answered: my comment is the newest; the review request withdrawn without a review: read; the issue is gone
 	// from the unread list: read elsewhere, at the second read it is missing from (inbox_read_test.go).
 	f.notModified = false
-	c.inbox.fullAt = time.Time{}
+	c.inbox.Refresh()
 	f.comments["/repos/example-org/example-repo/issues/12/comments"] = `[{"user":{"login":"bob"},"body":"请看一下示例","created_at":"` + fixtureAt(8*time.Hour+59*time.Minute) + `"},
 		{"user":{"login":"me"},"body":"看过了","created_at":"` + fixtureAt(9*time.Hour+29*time.Minute) + `"}]`
 	f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, t2) + "]"
@@ -216,7 +198,7 @@ func TestReviewRequestWithdrawnOrMerged(t *testing.T) {
 
 	f.comments["/repos/example-org/example-repo/pulls/12/reviews"] = `[{"user":{"login":"me"},"state":"APPROVED","body":"","submitted_at":"` + fixtureAt(9*time.Hour+10*time.Minute) + `"}]`
 	f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, t2) + "]"
-	c.inbox.fullAt = time.Time{}
+	c.inbox.Refresh()
 	c.poll(context.Background())
 	if th := things(t, c)["example-org/example-repo#12"]; th.Done != connectorwire.DoneReplied {
 		t.Errorf("reviewed: %+v", th)
@@ -224,7 +206,7 @@ func TestReviewRequestWithdrawnOrMerged(t *testing.T) {
 
 	f.prs[api12] = strings.Replace(openPR(`{"login":"me"}`), `"merged":false`, `"merged":true`, 1)
 	f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, fixtureAt(10*time.Hour)) + "]"
-	c.inbox.fullAt = time.Time{}
+	c.inbox.Refresh()
 	c.poll(context.Background())
 	if th := things(t, c)["example-org/example-repo#12"]; th.Done != connectorwire.DoneRead || th.ThreadState != "merged" {
 		t.Errorf("merged: %+v", th)
@@ -249,7 +231,7 @@ func TestFewRequestsLeftReadsNoThreads(t *testing.T) {
 	f.mu.Unlock()
 	var ns []notification
 	_ = json.Unmarshal([]byte(f.notifications), &ns)
-	c.applyNotifications(context.Background(), ns, true, time.Now())
+	c.poller().ApplyNotifications(context.Background(), ns, true, time.Now())
 	if len(f.requests) != before {
 		t.Fatalf("threads were read with few requests left: %v", f.requests[before:])
 	}
@@ -290,7 +272,7 @@ func TestPushOrEditIsNoNewMessage(t *testing.T) {
 	// The author pushes a commit and edits the body: a later notification, no new comment or review.
 	f.prs[api12] = strings.Replace(openPR(""), "示例描述", "示例描述（改过）", 1)
 	f.notifications = "[" + note("1", "author", "PullRequest", "https://api.github.com"+api12, t2) + "]"
-	c.inbox.fullAt = time.Time{}
+	c.inbox.Refresh()
 	c.poll(context.Background())
 	if again := things(t, c)["example-org/example-repo#12"]; again.Last != pr.Last || !strings.Contains(again.Context, "示例描述（改过）") {
 		t.Fatalf("a push or edit counted as a new message: Last %q → %q\n%s", pr.Last, again.Last, again.Context)
@@ -302,7 +284,7 @@ func TestPushOrEditIsNoNewMessage(t *testing.T) {
 		`"body":"Automated review found 2 issues.","submitted_at":"` + reviewAt + `"},{"user":{"login":"carol"},"state":"APPROVED",` +
 		`"body":"Looks good now.","submitted_at":"` + newer + `"}]`
 	f.notifications = "[" + note("1", "author", "PullRequest", "https://api.github.com"+api12, fixtureAt(9*time.Hour+41*time.Minute)) + "]"
-	c.inbox.fullAt = time.Time{}
+	c.inbox.Refresh()
 	c.poll(context.Background())
 	if last := things(t, c)["example-org/example-repo#12"]; messageLastTime(t, last.Last) != newer {
 		t.Fatalf("a new review kept Last %q", last.Last)
@@ -336,7 +318,7 @@ func TestNewestReviewBeyondTheFirstPage(t *testing.T) {
 	f.pages[path][1] = "[" + review(100) + `,{"user":{"login":"carol"},"state":"APPROVED","body":"Looks good now.","submitted_at":"` + newer + `"}]`
 	f.notifications = "[" + note("1", "author", "PullRequest", "https://api.github.com"+api12, t2) + "]"
 	f.mu.Unlock()
-	c.inbox.fullAt = time.Time{}
+	c.inbox.Refresh()
 	c.poll(context.Background())
 	if pr := things(t, c)["example-org/example-repo#12"]; messageLastTime(t, pr.Last) != newer || pr.Preview != "批准了 Looks good now." {
 		t.Fatalf("a review on the second page was not the newest message: %+v", pr)
@@ -346,8 +328,8 @@ func TestNewestReviewBeyondTheFirstPage(t *testing.T) {
 func messageLastTime(t *testing.T, last string) string {
 	t.Helper()
 	var head messageHead
-	if !strings.HasPrefix(unmarkedLast(last), messageLastPrefix) ||
-		json.Unmarshal([]byte(strings.TrimPrefix(unmarkedLast(last), messageLastPrefix)), &head) != nil {
+	if !strings.HasPrefix(gh.UnmarkedLast(last), messageLastPrefix) ||
+		json.Unmarshal([]byte(strings.TrimPrefix(gh.UnmarkedLast(last), messageLastPrefix)), &head) != nil {
 		t.Fatalf("invalid message identity: %q", last)
 	}
 	return head.At.UTC().Format(time.RFC3339)
@@ -597,50 +579,6 @@ func TestDescribeCommentsPagination(t *testing.T) {
 	})
 }
 
-func TestApplyNotificationsPrunesExpiredCIState(t *testing.T) {
-	f := &fakeNotifications{notifications: "[]"}
-	c := f.server(t)
-
-	now := time.Now().UTC()
-	expiredThread := ciThread("example-org/example-repo", "old-branch")
-	freshThread := ciThread("example-org/example-repo", "active-branch")
-
-	c.inbox.mu.Lock()
-	c.inbox.things = map[string]*connectorwire.InboxThing{
-		expiredThread: {Thread: expiredThread, At: now.Add(-forgetAfter - time.Hour)},
-		freshThread:   {Thread: freshThread, At: now.Add(-time.Hour)},
-	}
-	c.inbox.marks = map[string]*readMark{
-		expiredThread: {notified: now.Add(-forgetAfter - time.Hour)},
-		freshThread:   {notified: now.Add(-time.Hour)},
-	}
-	c.inbox.ci = map[string]*ciMeta{
-		expiredThread: {repo: "example-org/example-repo", branch: "old-branch"},
-		freshThread:   {repo: "example-org/example-repo", branch: "active-branch"},
-	}
-	c.inbox.mu.Unlock()
-
-	c.applyNotifications(context.Background(), nil, true, now)
-
-	c.inbox.mu.Lock()
-	defer c.inbox.mu.Unlock()
-	if _, ok := c.inbox.things[expiredThread]; ok {
-		t.Errorf("expired CI thread still in st.things")
-	}
-	if _, ok := c.inbox.marks[expiredThread]; ok {
-		t.Errorf("expired CI thread still in st.marks")
-	}
-	if _, ok := c.inbox.ci[expiredThread]; ok {
-		t.Errorf("expired CI thread leaked in st.ci")
-	}
-	if _, ok := c.inbox.things[freshThread]; !ok {
-		t.Errorf("fresh CI thread removed from st.things")
-	}
-	if _, ok := c.inbox.ci[freshThread]; !ok {
-		t.Errorf("fresh CI thread removed from st.ci")
-	}
-}
-
 func TestReviewRequestInlineOnlyCommentedReviewMarksReplied(t *testing.T) {
 	reviewAt := fixtureAt(9*time.Hour + 10*time.Minute)
 	replyAt := fixtureAt(9*time.Hour + 20*time.Minute)
@@ -665,3 +603,14 @@ func TestReviewRequestInlineOnlyCommentedReviewMarksReplied(t *testing.T) {
 		t.Fatalf("inline-only COMMENTED review followed by another comment: Done=%q, want %q", got.Done, connectorwire.DoneReplied)
 	}
 }
+
+type notification = gh.Notification
+type messageHead = gh.MessageHead
+
+const (
+	messageLastPrefix    = gh.MessageLastPrefix
+	forgetAfter          = gh.ForgetAfter
+	notificationsPage    = gh.NotificationsPage
+	maxNotificationPages = gh.MaxNotificationPages
+	readAfter            = gh.ReadAfter
+)

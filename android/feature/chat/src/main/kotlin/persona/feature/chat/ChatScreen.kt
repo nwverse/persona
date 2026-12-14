@@ -64,12 +64,14 @@ import persona.core.domain.sort.canApprove
 import persona.core.domain.sort.canAnswerInteraction
 import persona.core.domain.sort.canChangeEffortOnly
 import persona.core.domain.sort.canChangeModes
+import persona.core.domain.sort.canConfigureStoppedClaudeModes
 import persona.core.domain.sort.canContinueCodex
 import persona.core.domain.sort.canSwitchListedModes
 import persona.core.domain.sort.canInterrupt
 import persona.core.domain.sort.isForegroundWorking
 import persona.core.domain.sort.canSend
 import persona.core.domain.sort.isStoppedAgent
+import persona.core.domain.sort.stoppedClaudeModes
 import persona.core.domain.sort.TerminalResume
 import persona.core.domain.sort.terminalResume
 import persona.core.domain.sort.canTerminal
@@ -707,11 +709,18 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val writtenAt by pageSources.writtenAt
     val sendReceipts = pageSources.sendReceipts
     val keptReceipts = remember(sendReceipts) { sendReceipts.filter { it.state == "kept" } }
+    var reconciledModes by remember(key) { mutableStateOf<ReconciledModes?>(null) }
     val pageSession = rememberChatPageSession(
         key, chrome, renderStyle, historyReadOnly, inputs.historyFooter, inputs.historySession, res,
         sessionList, listedSessions, adoptedSessions, keptReceipts, sessions,
         pageSources.optimisticUndelivered.value[key].orEmpty(),
+        reconciledModes = reconciledModes,
     )
+    LaunchedEffect(pageSession.rawSession) {
+        val active = reconciledModes ?: return@LaunchedEffect
+        val raw = pageSession.rawSession
+        if (raw == null || !active.matchesBase(raw)) reconciledModes = null
+    }
     val child = pageSession.child
     val workflowAgent = pageSession.workflowAgent
     val historyOnly = pageSession.historyOnly
@@ -744,8 +753,24 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val canApprove = session?.canApprove ?: true
     val canTerminal = session?.canTerminal ?: true
     val connection = chrome.connection?.state?.collectAsStateWithLifecycle()?.value
+    val latestRawSession by rememberUpdatedState(pageSession.rawSession)
+    val latestRefreshDetail by rememberUpdatedState(pageSession.refreshDetail)
     val controls = remember(key, chrome.actions, pageSources.renamer, interactions) {
-        ChatChromeState(res, chrome.actions, scope, sessions::refresh, inputs.onBack, pageSources.renamer, interactions)
+        ChatChromeState(
+            res, chrome.actions, scope,
+            refresh = {
+                sessions.refresh()
+                latestRefreshDetail()
+            },
+            onClosed = inputs.onBack,
+            renamer = pageSources.renamer,
+            interactions = interactions,
+            onModesReconciled = { _, action ->
+                val base = latestRawSession ?: return@ChatChromeState
+                reconciledModes = reconciledModes?.takeIf { it.matchesBase(base) }?.merge(action)
+                    ?: ReconciledModes(key, base, action)
+            },
+        )
     }
     val flags = remember(key) { ChatPageFlags() }
     val actions = remember(key) { ChatPageActions() }
@@ -1208,7 +1233,17 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         defaultMode = chrome.replyTranslationMode,
         onModeChanged = chrome.onReplyTranslationModeChange,
     )
+    val codeTerminal = rememberCodeTerminalController(
+        assistant = ctx.inputs.renderStyle == ChatRenderStyle.Assistant || ctx.session?.assistant == true,
+        chatMachineId = ctx.key.machineId,
+        sessionCwd = ctx.session?.cwd,
+        machines = ctx.pageSources.machines.value,
+        panes = chrome.terminalPanes,
+        onOpenHomeTerminal = chrome.onOpenHomeTerminal,
+        historyReadOnly = ctx.historyOnly,
+    )
     CompositionLocalProvider(
+        LocalCodeTerminal provides codeTerminal,
         LocalChatMarkdownCache provides ctx.pageReader.markdownCache,
         LocalChatRowActions provides ctx.messageActions.actions,
         LocalContentColor provides PersonaTheme.palette.ink,
@@ -1225,6 +1260,7 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         LocalChatJumpToCall provides jumpToCall,
         LocalToolNames provides pageLinks.toolNames,
         LocalReplyUsage provides ctx.replyUsage,
+        LocalReplyModels provides ctx.pageLines.replyModels,
         LocalReplyAnswers provides replyAnswers,
         LocalReplyTranslation provides replyTranslation,
         LocalMessageFooterPlacement provides rememberChatActionPlacement(MessageFooterAction.region),
@@ -1482,6 +1518,7 @@ private fun ChatPageTopBar(
                     reviewApi = chrome.review,
                     pendingInteractions = ctx.pageRequests.requests,
                     withdrawnTail = ctx.pageAwait.withdrawnTail,
+                    onInspectContext = { openContextInspector(ctx) },
                 )
                 if (tabs && session != null && onOpenSibling != null) {
                     ChatSiblingTabs(session, siblingSessions, onOpenSibling, trailing = activityPill)
@@ -1657,9 +1694,45 @@ private fun ChatPageBottomBar(
                     takeoverEnabled = (ctx.connection == null || ctx.connection == ConnectionState.Online) && machine?.online != false,
                 )
             }
+            val stoppedSession = ctx.pageCloseout.switchSession ?: session
+            val stoppedOnline = (ctx.connection == null || ctx.connection == ConnectionState.Online) && !ctx.pageSession.managerOffline
+            val canConfigureStopped = !ctx.readOnly && stoppedSession.stoppedClaudeModes
             ChatStoppedNote(
                 ctx.pageFolds.agentTerminal,
                 ctx.pageFolds.resumeInTerminal?.takeIf { terminalResume(session, machine) == TerminalResume.Available },
+                modes = if (canConfigureStopped) ({
+                    if (stoppedSession.canConfigureStoppedClaudeModes) {
+                        HeaderModeButton(
+                            stoppedSession,
+                            ctx.controls,
+                            stoppedOnline,
+                            onOverlay = actions.onModeOverlay,
+                        )
+                    }
+                    val (canModel, canEffort) = AgentModelPanel.switches(stoppedSession)
+                    if (canModel || canEffort) {
+                        AgentModelPill(
+                            stoppedSession,
+                            ctx.controls,
+                            chrome.worktrees?.invoke(),
+                            stoppedOnline,
+                            ModelPillWidth.AgentComposer,
+                            onSwitch = { switch ->
+                                ctx.pageCloseout.drawnSwitch.value = switch
+                                ctx.scope.launch {
+                                    try { ctx.pageSession.refreshDetail() }
+                                    catch (cancelled: CancellationException) { throw cancelled }
+                                    catch (_: Exception) { }
+                                }
+                            },
+                            onOverlay = actions.onPillOverlay,
+                            switchObservation = ctx.pageSession.switchObservation,
+                            onConfigure = chrome.onFixModel?.let { fix ->
+                                { fix(persona.core.designsystem.ReadinessActionId.EditProvider, null, stoppedSession.manager) }
+                            },
+                        )
+                    }
+                }) else null,
             )
         } else if (!ctx.canSend && session != null && session.canContinueCodex && pageTakeover != null) {
             ChatSourceNote(
@@ -2083,6 +2156,19 @@ private fun ChatPageOverlaysHost(ctx: ChatPageContext) {
         imageLimits = ctx.imageLimits, canUploadPhotos = inputs.composerService != null,
         eligibilityOf = rewindEdit.eligibilityOf, onEditTarget = rewindEdit.onEditTarget,
         viewingHistory = rewindEdit.branchView.viewingHistory,
+        contextInspector = flags.contextInspector,
+        onInspectContext = { openContextInspector(ctx) },
+    )
+}
+
+private fun openContextInspector(ctx: ChatPageContext) {
+    ctx.flags.contextInspector.value = ContextInspector.build(
+        items = ctx.viewSnapshot.items,
+        lines = ctx.lines,
+        contextTokens = ctx.session?.contextTokens,
+        contextWindow = ctx.session?.contextWindow,
+        hasOlder = ctx.viewSnapshot.hasOlder,
+        canonicalItemIds = ctx.viewSnapshot.canonicalItemIds,
     )
 }
 

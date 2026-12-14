@@ -324,9 +324,12 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
                 close()
                 blocks.append(.row(row))
             case .notice(let item):
-                // Inside a turn: "interrupted" closes it visibly; compaction / API errors are part of the process
-                // (auto-compaction happens mid-turn and must not split it).
-                if item.modelRefusal != nil {
+                // A model switch (#26534) closes the prior exchange so it never folds into the previous turn's work;
+                // it draws nothing of its own and marks the next reply (`ModelChanges.markReplyModels`).
+                if item.isModelSwitch {
+                    close()
+                    blocks.append(.row(row))
+                } else if item.modelRefusal != nil {
                     // An upstream refusal (#4489): a line of its own after the exchange, never folded into the work row.
                     if current == nil { current = Turn(id: row.id) }
                     current!.trailing.append(row)
@@ -2194,7 +2197,8 @@ nonisolated enum ChatCache {
     /// v25: folds retain `changes` for completed Agent turn Changed Files cards (#12016); older copies lacked `changes`.
     /// v26: tool results and folds retain the plan snapshots that came with them.
     /// Bump it whenever the item structure or the text the hub gives an item changes.
-    static let folder = "chats-v26"
+    // v27 omits private extension cards from the transcript. Discard pre-filter disk copies.
+    static let folder = "chats-v27"
 
     /// Once per launch, before the first copy is read or written (a static let runs once, on whichever thread asks first).
     private static let dropOlder: Void = {
@@ -2351,10 +2355,17 @@ nonisolated enum ChatCache {
     static func save(_ key: SessionKey, items: [Item], hasMore: Bool, history: String? = nil, covered: Int? = nil,
                      clearFloorSeq: Int? = nil, in root: URL? = nil) {
         guard let url = url(key, in: root), !items.isEmpty || clearFloorSeq != nil else { return }
-        var entry = Entry(items: items, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
+        let safe = items.map { item in
+            var copy = item
+            if item.role == "assistant", let text = item.text { copy.text = AssistantCardText.forPersistentCache(text) }
+            if let views = item.toolViews { copy.toolViews = views.filter(\.allowsPersistentCache) }
+            if let views = item.fold?.toolViews { copy.fold?.toolViews = views.filter { $0.view.allowsPersistentCache } }
+            return copy
+        }
+        var entry = Entry(items: safe, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
         guard var data = try? CacheWrites.encoder.encode(entry) else { return }
         if data.count > maxBytes { // screenshots make turns huge: keep the words, drop the pictures
-            entry.items = items.filter { $0.kind != .image }
+            entry.items = safe.filter { $0.kind != .image }
             guard let slim = try? CacheWrites.encoder.encode(entry) else { return }
             data = slim
         }

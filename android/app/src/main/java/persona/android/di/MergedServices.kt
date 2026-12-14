@@ -313,6 +313,16 @@ internal fun mergedMachineManagement(
         routes.on(machineId) { it.setEngineHosts(machineId, hosts, default) }
     override suspend fun botmux(machineId: String) = routes.on(machineId) { it.botmux(machineId) }
     override suspend fun setBotmux(machineId: String, on: Boolean) = routes.on(machineId) { it.setBotmux(machineId, on) }
+    override suspend fun personaSessionFilter(machineId: String, manager: String?) =
+        routes.on(machineId) { it.personaSessionFilter(machineId, manager) }
+    override suspend fun setPersonaSessionFilter(
+        machineId: String,
+        on: Boolean,
+        scope: MachinePersonaSessionFilterScope,
+        manager: String?,
+    ) = routes.on(machineId) { it.setPersonaSessionFilter(machineId, on, scope, manager) }
+    override fun personaSessionFilterChanges(machineId: String, manager: String?) =
+        routes.flowOn(machineId) { it.personaSessionFilterChanges(machineId, manager) }
     override suspend fun setOrcaChatStarts(machineId: String, on: Boolean) = routes.on(machineId) { it.setOrcaChatStarts(machineId, on) }
     override suspend fun claudeSettings(machineId: String) = routes.on(machineId) { it.claudeSettings(machineId) }
     override suspend fun setClaudeSetting(machineId: String, key: String, value: kotlinx.serialization.json.JsonElement) =
@@ -377,6 +387,7 @@ internal class GroupUsage {
 /** Runs a call on the machine management of the group [machineId] names, in that group's lifetime (GroupStacks.use). */
 internal interface MachineRoutes {
     suspend fun <T> on(machineId: String, call: suspend (MachineManagement) -> T): T
+    fun <T> flowOn(machineId: String, observe: (MachineManagement) -> Flow<T>): Flow<T> = emptyFlow()
 }
 
 /** Terminal, files, chat actions and machine metrics for the shell: each call goes to its machine's group. */
@@ -406,6 +417,10 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
             if (list.isEmpty()) flowOf(false)
             else combine(list.map { it.connection.serverFeatures }) { features -> features.any { HttpTerminalPanes.TERMINAL_PANES in it } }
         }.distinctUntilChanged(),
+        homeSpaceAvailable = stacks.stacks.flatMapLatest { list ->
+            if (list.isEmpty()) flowOf(false)
+            else combine(list.map { it.connection.serverFeatures }) { features -> features.any { HttpTerminalPanes.HOME_SPACE in it } }
+        }.distinctUntilChanged(),
         lists = { machineId ->
             stacks.of(machineId)?.connection?.serverFeatures?.value?.contains(HttpTerminalPanes.TERMINAL_PANES) == true
         },
@@ -414,6 +429,9 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
         },
         opensInFolder = { machineId ->
             HttpTerminalPanes.PANE_CWD in stacks.of(machineId)?.connection?.serverFeatures?.value.orEmpty()
+        },
+        supportsHomeSpace = { machineId ->
+            HttpTerminalPanes.HOME_SPACE in stacks.of(machineId)?.connection?.serverFeatures?.value.orEmpty()
         },
         canWrite = { machineId ->
             stacks.of(machineId)?.connection?.currentHello?.value?.hello?.readOnly != true
@@ -455,9 +473,11 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
  */
 internal fun routedTerminalPanes(
     available: Flow<Boolean>,
+    homeSpaceAvailable: Flow<Boolean> = flowOf(false),
     lists: (String) -> Boolean = { true },
     opensNewSpaces: (String) -> Boolean = { true },
     opensInFolder: (String) -> Boolean = { false },
+    supportsHomeSpace: (String) -> Boolean = { false },
     canWrite: (String) -> Boolean = { true },
     onPanesRead: (machineId: String, PanesResponse) -> Unit = { _, _ -> },
     use: suspend (namespace: String?, block: suspend (TerminalPanes) -> Any?) -> Any?,
@@ -467,9 +487,11 @@ internal fun routedTerminalPanes(
         use(GroupKeys.namespaceOf(machineId)) { target -> block(target, GroupKeys.raw(machineId)) } as T
 
     override val available: Flow<Boolean> = available
+    override val homeSpaceAvailable: Flow<Boolean> = homeSpaceAvailable
     override fun lists(machineId: String): Boolean = lists(machineId)
     override fun opensNewSpaces(machineId: String): Boolean = opensNewSpaces(machineId)
     override fun opensInFolder(machineId: String): Boolean = opensInFolder(machineId)
+    override fun supportsHomeSpace(machineId: String): Boolean = supportsHomeSpace(machineId)
     override fun canWrite(machineId: String): Boolean = canWrite(machineId)
 
     override suspend fun panes(machineId: String): PanesResponse =
@@ -481,6 +503,9 @@ internal fun routedTerminalPanes(
 
     override suspend fun openInFolder(machineId: String, cwd: String, workspaceId: String?): NewPaneTab =
         call(machineId) { target, raw -> target.openInFolder(raw, cwd, workspaceId) }
+
+    override suspend fun openHomeShell(machineId: String, reuse: Boolean, cwd: String?, kind: String?): NewPaneTab =
+        call(machineId) { target, raw -> target.openHomeShell(raw, reuse, cwd, kind) }
 
     override suspend fun close(machineId: String, pane: String) {
         call(machineId) { target, raw -> target.close(raw, pane) }
@@ -541,6 +566,8 @@ internal fun routedChatActions(
     override suspend fun childRows(session: Session) = of(session.machineId).childRows(session)
     override suspend fun childPage(session: Session, since: String?) = of(session.machineId).childPage(session, since)
     override suspend fun interactionHistory(session: Session) = of(session.machineId).interactionHistory(session)
+    override suspend fun standingAuthorizations(session: Session) = of(session.machineId).standingAuthorizations(session)
+    override suspend fun revokeStandingAuthorization(session: Session, id: String) = of(session.machineId).revokeStandingAuthorization(session, id)
     override suspend fun restoreModel(session: Session) = of(session.machineId).restoreModel(session)
     override suspend fun catalogPrices(ids: List<String>): Map<String, ModelPrice?> =
         (catalogTarget() ?: throw HubFailure(HubError.NoNetwork)).catalogPrices(ids)

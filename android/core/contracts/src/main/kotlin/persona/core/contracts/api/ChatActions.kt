@@ -35,9 +35,23 @@ sealed interface ChatAction {
 
 sealed interface ChatActionResult {
     data object Done : ChatActionResult
+    /** A `POST …/modes` response that reported how the change was applied (`"now"`, `"restart"`, `"resume"`). */
+    data class ModesDone(val applied: String) : ChatActionResult
     data object Unknown : ChatActionResult
     data class Failed(val reason: CoreText, val cause: Throwable? = null) : ChatActionResult
+
+    companion object {
+        const val APPLIED_NOW = "now"
+        const val APPLIED_RESTART = "restart"
+        const val APPLIED_RESUME = "resume"
+    }
 }
+
+val ChatActionResult.isDone: Boolean
+    get() = this is ChatActionResult.Done || this is ChatActionResult.ModesDone
+
+val ChatActionResult.modesApplied: String?
+    get() = (this as? ChatActionResult.ModesDone)?.applied
 
 /** Scope one instance to the paired hub. Unknown operations must be verified before another of the same kind. */
 interface ChatActions {
@@ -132,6 +146,20 @@ interface ChatActions {
      * info's questions the assistant answered. A hub that keeps the history from this device (403) or has none (404) gives none.
      */
     suspend fun interactionHistory(session: Session): List<persona.core.contracts.InteractionRecord> = emptyList()
+
+    /**
+     * Standing authorizations on the hub/manager owning [session] (`GET /api/v1/assistant/standing-authorizations`),
+     * used by Session Info to inspect scoped Agent communication grants.
+     * Returns null when the route is unavailable (404/405/501) or the device lacks full access (403).
+     */
+    suspend fun standingAuthorizations(session: Session): persona.core.contracts.StandingAuthorizationList? = null
+
+    /**
+     * Revokes one standing authorization (`DELETE /api/v1/assistant/standing-authorizations/{id}`) on the hub/manager
+     * owning [session].
+     */
+    suspend fun revokeStandingAuthorization(session: Session, id: String): Unit =
+        throw UnsupportedOperationException("Standing authorizations unavailable")
 
     /**
      * "Back to the configured model" after a refusal fallback (#2528, POST …/restore-model, no body): the node closes a

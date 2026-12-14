@@ -25,9 +25,12 @@ var movedClusters = []struct {
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
+	{"node", "host", nil, []string{"InertEscape", "DefaultSubmitGap", "ShellProgram", "StripSpinner",
+		"IsClaudeCmd", "AgentOfCmd", "FillSpaceDirectories", "PasteGap", "ProgName"}},
 	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
-	{"assistant", "modules/knowledge-history/kbhistory", []string{"kb_history"}, nil}, // moved on into the history import module (#14407, #16266)
+	{"assistant", "../extensions/knowledge-history", []string{"kb_history"}, nil}, // moved on into the portable driver (#31852)
+	{"knowledgeuihost/historyadapt", "../extensions/knowledge-history", []string{"pace", "retry", "media_staging", "status", "tools", "call", "source", "anchor", "run"}, nil},
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
 	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module, now knowledge-history (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
@@ -523,6 +526,18 @@ var movedClusters = []struct {
 	{"assistant", "assistant/machinehandoff", []string{"machine_handoff.go"}, []string{"machineHandoffMaxAgents",
 		"machineHandoffWait", "machineHandoffAttempt", "machineHandoffRequestIDPattern", "validMachineHandoff",
 		"sameMachineHandoff", "countMachineHandoff", "finishMachineHandoffItem"}},
+	// The agents switch (#7891, #5973, #6008): agent_switch and agents_switch, which move Claude Code agents to another
+	// launcher, and the queue of the busy ones, a component whose Host names what it uses. agents_switch.go moved whole;
+	// the root keeps the name agent_switch.go, which the cross-client tracking spec cites, for its side (switchQueue, the
+	// Service field's type, now an alias of the component's Queue; the accessor; the Host adapter; the forwarders; and
+	// switchStopped, which root files outside the switch read), so the prefix is the moved file's full name and the
+	// root's agents_switch_test.go stays. The row lists the set's own top-level names that left, which the package keeps
+	// unexported; the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/agentswitch", []string{"agents_switch.go"}, []string{"switchQueueKey", "switchQueueMaxAge",
+		"switchRetryAfter", "switchParallel", "switchContinued", "switchDone", "switchOnResume", "switchQueued",
+		"switchRefused", "agentsSwitchArgs", "switchItem", "limitStopped", "switchWaits", "switchBusy", "switchReport",
+		"queuedSwitch", "switchKey", "agentSwitchWait", "agentSwitchArgs", "switchTarget", "errOnLauncherAlready",
+		"switchUnsupported"}},
 	// The usage-limit waits (#31033): when a subscription's usage limit resets, whether a session waits it out or is
 	// taken up after it, when the manager continues, and a failed scheduled run's provider recovery time. usage_limit.go
 	// moved whole; the root reads the names it calls through aliases under their old names (fleet.go), so the row lists
@@ -598,6 +613,38 @@ var movedClusters = []struct {
 	// so the row has no prefix. It lists the top-level names that left; the rest were methods, which the check does not
 	// read.
 	{"assistant", "assistant/fleetstate", nil, []string{"askBook", "askRow"}},
+	// The cards' history (#7891): GET /api/v1/interactions/history and what an extension's token is shown of the
+	// cards, in the feed component beside the scope that reads the same spaces and conversations.
+	// interaction_history.go moved whole and no root file keeps its stem (the root's interaction_history_test.go
+	// keeps its name; the check does not read tests). The row lists the top-level names that left; the rest were
+	// Service methods, which the check does not read (feed_wire.go keeps serveInteractionHistory as a forwarder).
+	{"assistant", "assistant/feed", []string{"interaction_history"}, []string{"historyRecord", "historyTime",
+		"reanswerable"}},
+	// The secret fill (#7891, #20352): whether a computer can take a fill of secrets into a page or an app now, why its
+	// node cannot take a secret, machines_list's secret_fill fact and the fill's card or Always rules, a component that
+	// holds no state. The root keeps the file's name, secret_fill.go, for its side (the accessor, the Host adapter and
+	// the forwarders SecretFillReady, ApproveSecretFill and secretNodeMissing), so the row has no prefix. Every name
+	// that left was a Service method, which the check does not read, so the row lists none: the root may not declare
+	// again a name the package exports.
+	{"assistant", "assistant/secretfill", nil, nil},
+	// The MCP tool discovery (#7891): the assistant's answer to a personad mcp tool discovery, the revision that names
+	// the list and the watch for its next change, a component whose Host adapter and forwarders are in the root's
+	// mcp_tools_changes.go, which stays as its side, so the row has no prefix. The set declared no top-level name the
+	// root gave up (revisionDiscoveryKey stays as an alias; the rest were Service methods, which the check does not
+	// read), so the row lists none, and the root may not declare a name the package exports.
+	{"assistant", "assistant/mcpdiscovery", nil, nil},
+	// The space close (#7891, #19120): a space's preview, confirmation and undo, a component on the Service's
+	// spaceCloses book whose Host names what it uses. The root keeps the file's name, space_close.go, for its side
+	// (spaceCloseBook, the Service field's type, now an alias of the component's Book; the outcomes the root's tests
+	// compare under their old names; the forwarder spaceCloseRoutes; and the Host adapter), so the row has no prefix:
+	// space_close_test.go and the other space_*.go files are other things. It lists the set's own top-level names that
+	// left, which the package keeps unexported; the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/spaceclose", nil, []string{"spaceCloseTTL", "spaceCloseMaxAgents", "spaceCloseParallel",
+		"spaceCloseStatusWait", "spaceCloseWorkspaceMax", "spaceCloseHerdr", "spaceCloseGone", "spaceCloseRequest",
+		"spaceCloseAgent", "spaceCloseWorkspace", "spaceClosePreview", "spaceCloseDone", "spaceCloseUndone",
+		"spaceClosePlan", "spaceCloseUndo", "spaceCloseError", "spaceCloseRefusal", "spaceCloseListed", "spaceCloseRunning",
+		"inSpaceWorkspace", "spaceCloseBusyKey", "workspaceOutsiders", "compactSessionIDs", "spaceCloseWorkspaceFailed",
+		"newSpaceCloseToken"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
@@ -608,29 +655,41 @@ const clusterHint = "put the code in the subpackage instead (docs/server/archite
 var componentNames = []string{"New", "Options"}
 
 func TestMovedClustersStayOut(t *testing.T) {
+	// Many clusters came from the same large package. Parse its sources once per run.
+	type sourceIndex struct {
+		files    []string
+		declared map[string]string // top-level name -> file
+	}
+	sources := make(map[string]sourceIndex)
 	for _, c := range movedClusters {
-		oldDir := filepath.FromSlash(c.oldPkg)
-		files, err := filepath.Glob(filepath.Join("..", oldDir, "*.go"))
-		if err != nil || len(files) == 0 {
-			t.Fatalf("no files in %s: %v", c.oldPkg, err)
-		}
-		declared := map[string]string{} // top-level name of the old package -> file
-		for _, f := range files {
-			base := filepath.Base(f)
-			if strings.HasSuffix(base, "_test.go") {
-				continue
+		old, ok := sources[c.oldPkg]
+		if !ok {
+			files, err := filepath.Glob(filepath.Join("..", filepath.FromSlash(c.oldPkg), "*.go"))
+			if err != nil || len(files) == 0 {
+				t.Fatalf("no files in %s: %v", c.oldPkg, err)
 			}
-			for _, p := range c.filePrefixes {
+			old.declared = make(map[string]string)
+			for _, f := range files {
+				if strings.HasSuffix(f, "_test.go") {
+					continue
+				}
+				base := filepath.Base(f)
+				old.files = append(old.files, base)
+				for _, n := range topLevelNames(t, f, false) {
+					old.declared[n] = base
+				}
+			}
+			sources[c.oldPkg] = old
+		}
+		for _, p := range c.filePrefixes {
+			for _, base := range old.files {
 				if strings.HasPrefix(base, p) {
 					t.Errorf("internal/%s/%s is back: its %q cluster lives in internal/%s; %s", c.oldPkg, base, p, c.subPkg, clusterHint)
 				}
 			}
-			for _, n := range topLevelNames(t, f, false) {
-				declared[n] = base
-			}
 		}
 		for _, n := range c.names {
-			if where, ok := declared[n]; ok {
+			if where, ok := old.declared[n]; ok {
 				t.Errorf("internal/%s/%s declares %s again, which moved to internal/%s; %s", c.oldPkg, where, n, c.subPkg, clusterHint)
 			}
 		}
@@ -646,7 +705,7 @@ func TestMovedClustersStayOut(t *testing.T) {
 				continue
 			}
 			for _, n := range topLevelNames(t, f, true) {
-				if where, ok := declared[n]; ok && !slices.Contains(componentNames, n) {
+				if where, ok := old.declared[n]; ok && !slices.Contains(componentNames, n) {
 					t.Errorf("internal/%s/%s declares %s again, which internal/%s exports; %s", c.oldPkg, where, n, c.subPkg, clusterHint)
 				}
 			}

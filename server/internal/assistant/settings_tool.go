@@ -35,7 +35,7 @@ import (
 // in the main chat") are its to read and change; the hub's (the inbox's rules, the blocked Claude config directories,
 // mail accounts…) are the hub's settings app's, which asks the user itself (app.tool persona_settings). Reads are free;
 // every change is a card on the phone that says what changes (before → after) and is applied only when approved, except
-// the exact reversible-setting allowlist when the administrator's manager.json switch is on.
+// the exact reversible-setting allowlist when the owner's switch is on.
 
 // personaSettingsInput is the complete built-in call, shared by direct and exact-batch execution.
 type personaSettingsInput struct {
@@ -52,8 +52,9 @@ type personaSettingsInput struct {
 // ownSetting is one of the assistant's own settings persona_settings offers.
 type ownSetting struct {
 	Setting
-	get func(ctx context.Context) (string, error)
-	set func(ctx context.Context, v json.RawMessage) (*ownChange, error)
+	catalogValue func(Settings) string
+	get          func(ctx context.Context) (string, error)
+	set          func(ctx context.Context, v json.RawMessage) (*ownChange, error)
 	// cardTitle localizes a dynamic setting's title (direction.<id>.prompt); static keys use settingTitles instead.
 	cardTitle func(l i18n.Lang) string
 	// toolName is the managed wrapper's card name; empty is persona_settings.
@@ -99,6 +100,7 @@ type settingChangePreview struct {
 	after    string
 	note     string
 	redacted bool
+	details  json.RawMessage
 }
 
 func settingProposalDigest(key, action, before, after string) string {
@@ -132,14 +134,18 @@ func (c *ownChange) approvalPreview(l i18n.Lang, title, footer string, sensitive
 		return nil
 	}
 	var p *settings.Preview
-	if c.preview != nil {
+	if c.preview != nil && c.preview.details != nil {
+		p = settings.NewDetailsPreview(c.preview.details)
+	} else if c.preview != nil {
 		p = settings.NewPreview(c.preview.before, c.preview.after, c.preview.note)
 	}
+	// The groups already name the setting. Keep the title in the plain summary for older clients.
+	_, context, _ := strings.Cut(strings.TrimSpace(footer), "\n")
 	if c.cardDiff != nil {
-		return settings.WithCardDiff(p, c.cardDiff(l), footer)
+		return settings.WithCardDiff(p, c.cardDiff(l), context)
 	}
 	if c.preview != nil {
-		return settings.WithCardDiff(p, settings.CompactCardDiff(l, title, c.preview.before, c.preview.after, c.preview.note), footer)
+		return settings.WithCardDiff(p, settings.CompactCardDiff(l, title, c.preview.before, c.preview.after, c.preview.note), context)
 	}
 	return p
 }
@@ -178,11 +184,7 @@ func (s *Service) settingsReversible(ctx context.Context, beforeVal, afterVal an
 	}
 }
 
-// reversibleSettingJSON cannot fail for the Boolean pointers and raw module values in the allowlist.
-func reversibleSettingJSON(v any) json.RawMessage {
-	raw, _ := json.Marshal(v)
-	return raw
-}
+func reversibleSettingJSON(v any) json.RawMessage { return settings.SettingJSON(v) }
 
 // card is what the approval card says in l.
 func (c *ownChange) card(l i18n.Lang) string {
@@ -243,9 +245,16 @@ func (s *Service) setModuleSwitch(ctx context.Context, raw json.RawMessage) (*ow
 	if replacement == nil {
 		return &ownChange{summary: summary}, nil
 	}
-	return &ownChange{applyChecksProposal: true, cardText: replacement.CardText, apply: func(ctx context.Context) (string, error) {
-		return s.moduleChanges.ApplySwitch(ctx, host, *replacement)
-	}}, nil
+	before, after := replacement.ApprovalImages()
+	details, _ := json.Marshal(map[string]json.RawMessage{"before": before, "after": after})
+	return &ownChange{
+		applyChecksProposal: true, cardText: replacement.CardText, cardDiff: replacement.CardDiff,
+		preview:        &settingChangePreview{details: details},
+		proposalDigest: settingProposalDigest(modulesKey, "set", string(before), string(after)),
+		apply: func(ctx context.Context) (string, error) {
+			return s.moduleChanges.ApplySwitch(ctx, host, *replacement)
+		},
+	}, nil
 }
 
 func (s *Service) allOwnSettings() []ownSetting {
@@ -610,7 +619,16 @@ func (s *Service) allOwnSettings() []ownSetting {
 				if !p.HasApply() {
 					return &ownChange{summary: p.Summary()}, nil
 				}
-				return &ownChange{cardText: p.CardText, apply: p.Apply, preview: &settingChangePreview{before: p.PreviewBefore(), after: p.PreviewAfter(), note: p.PreviewNote()}}, nil
+				return &ownChange{
+					cardText: p.CardText, apply: p.Apply,
+					preview: &settingChangePreview{before: p.PreviewBefore(), after: p.PreviewAfter(), note: p.PreviewNote()},
+					cardDiff: func(l i18n.Lang) *settings.CardDiff {
+						return settings.NewCardDiff(l, []settings.CardDiffGroup{{
+							Title: i18n.T(l, "assistant-settings_tool.title_execution_discovered_opt_in"),
+							Note:  strings.TrimSpace(p.CardText(l) + "\n" + p.PreviewNote()),
+						}})
+					},
+				}, nil
 			}},
 		{Setting: settings.ManagerEntry(admissionSettingsKey, getSet), get: s.getAdmission, set: s.setAdmission},
 		// Dashboards (#15017, views/pages_tool.go): read only. The owner turns it on in Settings › Assistant; a change from
@@ -668,12 +686,66 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
+	settings = append(settings, s.labsOwnSettings()...)
 	if s.managerIdentity() == assistantwire.AssistantID {
 		settings = append(settings, s.webFontSetting("sans"), s.webFontSetting("mono"))
 	}
 	settings = append(settings, s.staleTodoOwnSettings()...)
 	settings = append(settings, s.idleAutoRotateSettings(getSet)...)
 	return append(settings, communicationSetting)
+}
+
+func (s *Service) labsOwnSettings() []ownSetting {
+	catalog := settings.NewLabCatalog(s.settingsLastGood, s.savedSettings, s.autoApproveReversibleSettings, s.prepareLabsChange, errAssistantSettingsUnread)
+	entries := catalog.UI(func(v *Settings) *assistantwire.UILabs { return &v.UILabs })
+	entries = append(entries,
+		catalog.Bool("timeline_highlights", func(v *Settings) **bool { return &v.TimelineHighlights }, false),
+		catalog.Bool("agents_highlights", func(v *Settings) **bool { return &v.AgentsHighlights }, false),
+		catalog.Density(func(v *Settings) *string { return &v.VisualAnswersDensity }),
+		catalog.Bool("intelligent_ui_v1", func(v *Settings) **bool { return &v.IntelligentUIV1 }, false),
+		catalog.Bool("visual_answers_lane2b", func(v *Settings) **bool { return &v.VisualAnswersLane2B }, false),
+		catalog.Approval(func(v *Settings) **bool { return &v.AutoApproveReversibleSettings }),
+	)
+	result := make([]ownSetting, 0, len(entries))
+	for _, entry := range entries {
+		result = append(result, settings.BindLab(entry, func(spec assistantwire.Setting, title func(i18n.Lang) string,
+			value func(Settings) string, get func(context.Context) (string, error), set func(context.Context, json.RawMessage) (*ownChange, error)) ownSetting {
+			return ownSetting{Setting: spec, cardTitle: title, catalogValue: value, get: get, set: set}
+		}))
+	}
+	return result
+}
+
+func (s *Service) prepareLabsChange(lab settings.LabChange[Settings]) (*ownChange, error) {
+	if summary, unchanged := lab.Unchanged(); unchanged {
+		return &ownChange{summary: summary}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	before, after := lab.Preview()
+	applied := lab.Applied()
+	change := &ownChange{decisionClass: proto.DecisionInPerson, applyChecksProposal: true, proposalDigest: lab.Digest(),
+		preview: &settingChangePreview{before: before, after: after}, cardText: lab.CardText,
+		apply: func(ctx context.Context) (string, error) {
+			_, err := s.updateSettingsChecked(ctx, func(v *Settings) error {
+				lab.Assign(v)
+				return nil
+			}, lab.Check)
+			if err != nil {
+				return "", err
+			}
+			broadcastSettingsChanged(ctx, s)
+			s.settingsChanged(ctx)
+			return applied, nil
+		},
+	}
+	if before, after, current, reversible := lab.Reversible(); reversible {
+		change.decisionClass = proto.DecisionOwnerKnows
+		change.reversible = &reversibleSetting{before: before, after: after, current: current, assign: func(v *Settings) error { lab.Assign(v); return nil },
+			applied: applied, afterSave: func(ctx context.Context) { broadcastSettingsChanged(ctx, s) }}
+	}
+	return change, nil
 }
 
 func (s *Service) webFontSetting(role string) ownSetting {
@@ -961,7 +1033,7 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	}
 	autoSwitch := ""
 	switch {
-	case action == "set" && !s.autonomousOrchestration(ctx) && s.hello(ctx).Assistant.AutoApproveReversibleSettings && reversibleSettingAutoApproved(o.Key) && change.reversible != nil:
+	case action == "set" && !s.autonomousOrchestration(ctx) && s.reversibleSettingsEnabled(ctx) && reversibleSettingAutoApproved(o.Key) && change.reversible != nil:
 		autoSwitch = autoApproveReversibleSettingsKey
 	case (action == "set" || action == "add" || action == "remove") && change.reversible != nil && !sensitive &&
 		(class == proto.DecisionDirection || class == proto.DecisionOwnerKnows) &&
@@ -1051,7 +1123,7 @@ func (s *Service) applyAutomaticReversibleSetting(ctx context.Context, call Tool
 	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
 		Private: s.justMeNow(call.MachineID, call.SessionID), Summary: proposal}
 	return settings.AutoReversible(ctx, s.fleetStore(), s.logf,
-		settings.NewAutoReversibleSave(s.updateSettingsChecked, s.settingsChanged),
+		settings.NewAutoReversibleSave(s.updateSettingsChecked, s.settingsChanged, s.autoApproveReversibleSettings),
 		card, key, action, switchKey, class,
 		r.toolName, r.operation, r.restoreTool, r.restoreArgs, r.before, r.after, r.checkRaw,
 		r.applied, r.customSave, r.afterSave, r.assign, r.current)
@@ -1079,12 +1151,24 @@ func (s *Service) setCapabilityPinning(ctx context.Context, raw json.RawMessage)
 		s.capabilityPinningChanged(ctx)
 		return string(reversibleSettingJSON(map[string]any{"overrides": p.Overrides, "reversible": true, "restore": undo})), nil
 	}
+	group := func(l i18n.Lang) settings.CardDiffGroup {
+		titleKey := "pinning_change"
+		if edit.Reset() {
+			titleKey = "pinning_reset"
+		}
+		return settings.CardDiffGroup{Title: i18n.T(l, "assistant-capabilities."+titleKey), Fields: edit.CardFields(l)}
+	}
 	return &ownChange{applyChecksProposal: true, apply: apply, preview: &settingChangePreview{before: before, after: after},
+		cardDiff: func(l i18n.Lang) *settings.CardDiff {
+			return settings.NewCardDiff(l, []settings.CardDiffGroup{group(l)})
+		},
 		cardText: func(l i18n.Lang) string {
-			if edit.Reset() {
-				return i18n.T(l, "assistant-capabilities.pinning_reset")
+			content := group(l)
+			lines := []string{content.Title}
+			for _, field := range content.Fields {
+				lines = append(lines, field.Label+" · "+field.Before+" → "+*field.After)
 			}
-			return i18n.T(l, "assistant-capabilities.pinning_change")
+			return strings.Join(lines, "\n")
 		}, reversible: &reversibleSetting{before: json.RawMessage(before), after: json.RawMessage(after), customSave: apply,
 			restoreTool: settings.ToolName, restoreArgs: reversibleSettingJSON(undo)}}, nil
 }
@@ -1408,7 +1492,7 @@ func (s *Service) setBoolSettingWith(ctx context.Context, v json.RawMessage, cur
 func (s *Service) setReversibleBoolSetting(ctx context.Context, v json.RawMessage, defaultValue bool,
 	current func(context.Context) bool, unchanged string, card func(l i18n.Lang, before, after string) string,
 	field func(*Settings) **bool, applied string) (*ownChange, error) {
-	auto := s.hello(ctx).Assistant.AutoApproveReversibleSettings || s.hello(ctx).Assistant.InternalFleetAutonomy
+	auto := s.reversibleSettingsEnabled(ctx) || s.hello(ctx).Assistant.InternalFleetAutonomy
 	var next *bool
 	if err := json.Unmarshal(v, &next); err != nil {
 		return nil, errors.New("value must be true or false")

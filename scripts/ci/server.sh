@@ -76,9 +76,7 @@ TEST_GOFLAGS=$(sh scripts/test/go_trimpath.sh --test)
 # internal/assistant's and internal/node's test binaries, about two minutes each on a hosted runner, for tests those
 # lanes already ran in full.
 if [ "$lane" = all ] || [ "$lane" = node ]; then
-  if [ -d server/internal/modules/office ]; then
-    ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra persona_without_engines_extra; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra" ./internal/node/ || exit 1; done'
-  fi
+  ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra persona_without_engines_extra; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra" ./internal/node/ || exit 1; done'
   # Persona Core without its feature modules (docs/architecture/core-and-modules.md "The switch"): the core builds, and
   # the module list, the kernel and the assistant's tests of the briefing's paths (they skip what needs the module and
   # check the core without it) pass with the pilot left out; with every module left out they are the core lanes'. The
@@ -113,11 +111,11 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
   fi
 fi
 if [ "$lane" = all ] || [ "$lane" = core-node ]; then
-  if [ -d server/internal/modules/github ] || [ -d server/internal/modules/imessage ]; then
-    # The connector modules (docs/architecture/core-and-modules.md "Provider seams"): GitHub and iMessage reach the
-    # extension manager through their ports (iMessage's node side through the node's), so the core without either builds,
-    # the manager registers no such connector (the connector, inbox, sent and golden tests pass; those that need the
-    # module skip), the assistant's CI checks still run on githubwire and the node answers as one without Messages.
+  if [ -d server/internal/modules/github ] || [ -d server/extensions/imessage ]; then
+    # A trimmed Manager registers no built-in Messages program. The node still
+    # accepts an official handoff, but neither command graph links the reader. One line, like every step here:
+    # scripts/ci/test_ci.py and test_server_module_steps.py read the scheduled steps one line each.
+    ci_run 'Messages stays out of trimmed commands' 180 bash -ec 'cd server; for t in persona_without_imessage persona_core_only; do deps=$(go list -deps -tags "$t" ./cmd/...); if grep -F "/server/extensions/imessage" <<<"$deps"; then exit 1; fi; done'
     GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the connector modules' 900 bash -c 'cd server && for t in persona_without_github persona_without_imessage; do go test -tags "$t" -count=1 -timeout=6m ./internal/githubwire/... ./internal/imessagewire/... ./internal/connector/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=6m -run "GitHub|IMessage|Connector|Inbox|Sent|Recall|Golden|Subscription|Market|Audit" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TestCI|TestIMessage|Builtin|LocalConnector" ./internal/assistant/ ./internal/assistant/owndb/ ./internal/node/ || exit 1; done'
   fi
 fi

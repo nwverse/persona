@@ -45,6 +45,7 @@ import persona.core.domain.sort.deleteConfirmation
 import persona.core.domain.sort.displayTabName
 import persona.core.domain.sort.displayTitle
 import persona.core.domain.sort.displayTitleDetail
+import persona.core.domain.sort.shareTitle
 import persona.core.domain.sort.isRex
 import persona.core.domain.sort.isTern
 import persona.core.domain.sort.resumeCommand
@@ -125,6 +126,7 @@ internal fun ChatHeader(
     topicsState: ConversationTopicsUiState? = null,
     topicsActions: ConversationTopicsActions? = null,
     onJumpToMessage: ((String) -> Unit)? = null,
+    onInspectContext: (() -> Unit)? = null,
     hostAbilities: HostAbilitiesSnapshot = LocalHostAbilities.current,
     reviewApi: ReviewApi? = null,
     pendingInteractions: List<Interaction> = emptyList(),
@@ -402,7 +404,7 @@ internal fun ChatHeader(
                 session = target.key,
                 api = api,
                 onDismiss = { sharing = null },
-                title = target.displayTitle(preferHerdrTabName),
+                title = target.shareTitle(preferHerdrTabName),
                 computerName = machine?.displayName.orEmpty(),
             )
         }
@@ -504,6 +506,7 @@ internal fun ChatHeader(
                 topicsState = effectiveTopicsState,
                 topicsActions = effectiveTopicsActions,
                 onJumpToMessage = onJumpToMessage ?: { itemId -> MessageJumps.request(target.machineId, target.sessionId, itemId) },
+                onInspectContext = onInspectContext,
                 onDismiss = {
                     savedOverviewIndex = 0
                     savedOverviewOffset = 0

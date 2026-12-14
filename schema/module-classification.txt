@@ -52,11 +52,17 @@ module personal-todos
 module task-workspace
 module second-opinion
 module web-publishing
+module openai-speech
 
-# Module roots and independently packaged standard extensions.
+# Module roots, standard extensions and portable driver clients.
 go server/extensions/briefing briefing
 go server/extensions/cache-monitor cache-monitor
+go server/extensions/engines-extra/... engines-extra
+go server/extensions/github/... github
+go server/extensions/imessage/... imessage
+go server/extensions/knowledge-history/... knowledge-history
 go server/extensions/office/... office
+go server/extensions/openai-speech openai-speech
 go server/extensions/second-opinion second-opinion
 go server/extensions/volc/... volc
 go server/extensions/web-publishing web-publishing
@@ -71,8 +77,11 @@ gradle :module:* *
 go sdk/go core
 go sdk/go/ext core
 go sdk/go/exttest core
+go sdk/go/history core
+go sdk/go/textfmt core
 go sdk/go/wire core
 go server/cmd/briefing briefing
+go server/cmd/openai-speech openai-speech
 go server/cmd/password-wasm core
 go server/cmd/persona-carrier core
 go server/cmd/persona-hub core
@@ -121,6 +130,7 @@ go server/internal/assistant/agenthighlights/agenthighlightstest core
 go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentnaming core
+go server/internal/assistant/agentswitch core
 go server/internal/assistant/answerlang core
 go server/internal/assistant/appointments core
 go server/internal/assistant/appointments/appointmenttest core
@@ -170,6 +180,7 @@ go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexgoal core
 go server/internal/assistant/codexq core
+go server/internal/assistant/codexq/codexqtest core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
 go server/internal/assistant/conversationhistory core
@@ -179,6 +190,7 @@ go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/convinturn core
 go server/internal/assistant/convpins core
 go server/internal/assistant/convpins/integration core
+go server/internal/assistant/convproject core
 go server/internal/assistant/convswitch core
 go server/internal/assistant/convswitch/integration core
 go server/internal/assistant/convtags core
@@ -292,6 +304,7 @@ go server/internal/assistant/managedworkspace core
 go server/internal/assistant/managerhost core
 go server/internal/assistant/managerhost/integration core
 go server/internal/assistant/mcpdedup core
+go server/internal/assistant/mcpdiscovery core
 go server/internal/assistant/mcpwaitreport core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
@@ -379,6 +392,7 @@ go server/internal/assistant/schedulewatch core
 go server/internal/assistant/screencard core
 go server/internal/assistant/searchindex core
 go server/internal/assistant/secondopinionadapt core
+go server/internal/assistant/secretfill core
 go server/internal/assistant/secrets core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/selfcheck core
@@ -396,6 +410,7 @@ go server/internal/assistant/spacereview core
 go server/internal/assistant/sidebar/integration core
 go server/internal/assistant/skillimport core
 go server/internal/assistant/spaceborrow core
+go server/internal/assistant/spaceclose core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
@@ -409,6 +424,9 @@ go server/internal/assistant/supervisequeue core
 go server/internal/assistant/supervisequeue/integration core
 go server/internal/assistant/supervisionrole core
 go server/internal/assistant/supervisionrole/supervisionroleadapt core
+go server/internal/assistant/supervisors core
+go server/internal/assistant/supervisors/supervisionstore core
+go server/internal/assistant/supervisors/supervisorsadapt core
 go server/internal/assistant/task core
 go server/internal/assistant/task/events core
 go server/internal/assistant/task/events/eventsadapt core
@@ -514,6 +532,7 @@ go server/internal/component core
 go server/internal/configuration core
 go server/internal/connector core
 go server/internal/connector/conformance core
+go server/internal/connector/conformance/imessagetest core
 go server/internal/connector/proc core
 go server/internal/connector/serve core
 go server/internal/connectorwire core
@@ -536,6 +555,7 @@ go server/internal/domainkit/instant core
 go server/internal/domainkit/opt core
 go server/internal/domainkit/outcome core
 go server/internal/domainkit/slot core
+go server/internal/entityref core
 go server/internal/errreport core
 go server/internal/exportfile core
 go server/internal/execpoolhost core
@@ -551,7 +571,6 @@ go server/internal/extension/sourcevalidate core
 go server/internal/extension/uistream core
 go server/internal/extmgr core
 go server/internal/extmgr/githubport core
-go server/internal/extmgr/imessageport core
 go server/internal/extmgr/mailport core
 go server/internal/extmgr/storage core
 go server/internal/extwire core
@@ -584,6 +603,7 @@ go server/internal/kb/historyconsent/historyconsentadapt core
 go server/internal/kbcli core
 go server/internal/kbwire core
 go server/internal/knowledgeuihost core
+go server/internal/knowledgeuihost/historyadapt knowledge-history
 go server/internal/larkhost core
 go server/internal/larkmeetingwire core
 go server/internal/larksyncwire core
@@ -628,9 +648,12 @@ go server/internal/node/machdiag core
 go server/internal/node/managedworkspace core
 go server/internal/node/mcpcatalog core
 go server/internal/node/nodekit core
+go server/internal/node/orcahost core
+go server/internal/node/orcahost/orcaisotest core
 go server/internal/node/readonlyguard core
 go server/internal/node/runtimeextras core
 go server/internal/node/screenport core
+go server/internal/node/sessionsearch core
 go server/internal/node/transcripttail core
 go server/internal/nodeclient core
 go server/internal/nodecmd core
@@ -645,6 +668,8 @@ go server/internal/nodeupdate core
 go server/internal/operations/backup core
 go server/internal/operations/profileexport core
 go server/internal/operations/recovery core
+go server/internal/orcart core
+go server/internal/orcart/orcarttest core
 go server/internal/osproc core
 go server/internal/osproc/osproctest core
 go server/internal/outboxcli core
@@ -723,6 +748,7 @@ go server/internal/update/updatetest core
 go server/internal/updatelayers core
 go server/internal/upgrade core
 go server/internal/usagesource core
+go server/internal/visiblewrite core
 go server/internal/voicelint core
 go server/internal/webasset core
 go server/internal/webasset/precompress core
@@ -744,8 +770,6 @@ go server/scripts/transcribelive voice
 go server/internal/lark lark
 go server/internal/screen core
 go server/internal/protectedapps computer-use
-go server/internal/node/orcahost/... engines-extra
-go server/internal/orcart/... engines-extra
 
 # --- Apple ------------------------------------------------------------------------------------------------------
 apple apple/AboutVersionAccessibilityHost core
@@ -896,6 +920,8 @@ web web/src/ui core
 web web/src/ui/brands core
 web web/src/ui/engines core
 web web/src/ui/font-assets core
+web web/src/ui/icon-library core
+web web/src/ui/icon-library/svg core
 web web/src/ui/model-panel core
 web web/src/ui/stream core
 web web/src/views core

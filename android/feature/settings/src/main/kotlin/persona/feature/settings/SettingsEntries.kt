@@ -129,10 +129,14 @@ data class SettingsServices(
     val readSettings: persona.core.contracts.api.HubPreferences? = null,
     /** Pure `/api/v1/assistant/capabilities` catalog API (per-manager scoped); null in demo or older call sites. */
     val capabilitiesCatalog: CapabilitiesCatalogApi? = null,
+    /** Per-manager `/api/v1/assistant/integrations` projection API; null in demo or older call sites. */
+    val integrationsProjection: IntegrationsProjectionApi? = null,
     /** Per-manager built-in module switches (`GET`/`PUT /api/v1/assistant/modules`); null in demo or older call sites. */
     val assistantModules: AssistantModulesApi? = null,
     /** The public layout of the selected Hub group, shared with chat. */
     val uiPlacements: persona.core.contracts.UIPlacementEditor? = null,
+    /** Whether any paired hub announces `pane_home_space` (gates the Put in terminal preference); null defaults to shown. */
+    val homeTerminalAvailable: kotlinx.coroutines.flow.Flow<Boolean>? = null,
 )
 
 fun EntryProviderScope<NavKey>.settingsEntries(navigator: Navigator, services: SettingsServices? = null) {

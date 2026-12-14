@@ -121,6 +121,7 @@ internal fun SessionOverviewSheet(
     topicsState: ConversationTopicsUiState = ConversationTopicsUiState.Hidden,
     topicsActions: ConversationTopicsActions = ConversationTopicsActions(),
     onJumpToMessage: ((String) -> Unit)? = null,
+    onInspectContext: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val copyText = rememberCopy()
@@ -193,6 +194,7 @@ internal fun SessionOverviewSheet(
     val contextRows = remember(effectiveSession, info, res) {
         overviewContextRows(res, effectiveSession, info)
     }
+    val totalContextRowCount = contextRows.size + if (onInspectContext != null) 1 else 0
 
     val hasBackground = !effectiveSession.assistant && bgSections != null && (
         bgSession.loop != null ||
@@ -206,16 +208,17 @@ internal fun SessionOverviewSheet(
     val subagentsSectionMounted = !subagents.isEmpty || loadingEmbeddedSubagents || failedEmbeddedSubagents
 
     // Keep the scroll request pending until the Subagents section header is actually mounted in the list.
-    LaunchedEffect(scrollToSubagents, subagentsSectionMounted, topicsItemCount, envRows.size, contextRows.size, info != null, infoError != null) {
+    LaunchedEffect(scrollToSubagents, subagentsSectionMounted, topicsItemCount, envRows.size, totalContextRowCount, info != null, infoError != null) {
         if (!scrollToSubagents || !subagentsSectionMounted) return@LaunchedEffect
         val index = computeSubagentsHeaderIndex(
             topicsItemCount = topicsItemCount,
             hasExternalLink = effectiveSession.externalLink != null,
             hasDelegated = !effectiveSession.assistant,
+            hasAgentCommGrants = !effectiveSession.assistant,
             envRowCount = envRows.size,
             hasInfoError = infoError != null && info == null,
             hasInfoLoading = info == null && infoError == null,
-            contextRowCount = contextRows.size,
+            contextRowCount = totalContextRowCount,
         )
         listState.scrollToItem(index)
         onSubagentsScrolled()
@@ -291,6 +294,9 @@ internal fun SessionOverviewSheet(
                 item(key = "delegated-history") {
                     DelegatedHistorySection(session, state)
                 }
+                item(key = "agent-comm-grants") {
+                    AgentCommunicationGrantsSection(session, machine, state)
+                }
             }
 
             // 1. Environment
@@ -323,19 +329,7 @@ internal fun SessionOverviewSheet(
             }
 
             // 2. Context
-            if (contextRows.isNotEmpty()) {
-                item(key = "section-context") {
-                    JSectionHeader(
-                        title = stringResource(R.string.chat_overview_section_context),
-                        leading = {
-                            JIcon(PersonaIcons.context, null, size = Tokens.Size.markS, tint = PersonaTheme.palette.ink2, decorative = true)
-                        },
-                    )
-                }
-                itemsIndexed(contextRows, key = { idx, row -> "ctx:$idx:${row.label}" }) { index, row ->
-                    OverviewFactGroupRow(row, index, contextRows.size, copyText, res, onDismiss)
-                }
-            }
+            overviewContextSection(contextRows, copyText, res, onInspectContext, onDismiss)
 
             // 3. Subagents
             if (subagentsSectionMounted) {
@@ -494,10 +488,50 @@ internal fun SessionOverviewSheet(
     ConversationTopicsDialogs(topicsDialogs, topicsActions)
 }
 
+private fun androidx.compose.foundation.lazy.LazyListScope.overviewContextSection(
+    contextRows: List<SessionInfoRow>,
+    copyText: CopyAction,
+    res: android.content.res.Resources,
+    onInspectContext: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val total = contextRows.size + if (onInspectContext != null) 1 else 0
+    if (total == 0) return
+    item(key = "section-context") {
+        JSectionHeader(
+            title = stringResource(R.string.chat_overview_section_context),
+            leading = {
+                JIcon(PersonaIcons.context, null, size = Tokens.Size.markS, tint = PersonaTheme.palette.ink2, decorative = true)
+            },
+        )
+    }
+    itemsIndexed(contextRows, key = { idx, row -> "ctx:$idx:${row.label}" }) { index, row ->
+        OverviewFactGroupRow(row, index, total, copyText, res, onDismiss)
+    }
+    if (onInspectContext != null) {
+        item(key = "ctx:inspect") {
+            JGroupItem(GroupPosition.of(contextRows.size, total)) {
+                JRow(
+                    title = stringResource(R.string.chat_context_inspector_open),
+                    subtitle = stringResource(R.string.chat_context_inspector_open_subtitle),
+                    leadingIcon = PersonaIcons.context,
+                    chevron = true,
+                    modifier = Modifier.testTag("overview-inspect-context"),
+                    onClick = {
+                        onDismiss()
+                        onInspectContext()
+                    },
+                )
+            }
+        }
+    }
+}
+
 private fun computeSubagentsHeaderIndex(
     topicsItemCount: Int,
     hasExternalLink: Boolean,
     hasDelegated: Boolean,
+    hasAgentCommGrants: Boolean,
     envRowCount: Int,
     hasInfoError: Boolean,
     hasInfoLoading: Boolean,
@@ -506,6 +540,7 @@ private fun computeSubagentsHeaderIndex(
     var idx = 1 + topicsItemCount // header + Conversation Topics items (0 when empty)
     if (hasExternalLink) idx++
     if (hasDelegated) idx++
+    if (hasAgentCommGrants) idx++
     idx += 1 + envRowCount // section-environment + rows
     if (hasInfoError || hasInfoLoading) idx++
     if (contextRowCount > 0) idx += 1 + contextRowCount // section-context + rows
@@ -544,6 +579,8 @@ private fun OverviewFactGroupRow(
                 },
                 onClick = { copyText(value, res.getString(R.string.chat_info_copied_item, copy)) },
             )
+        } else if (row.multiline) {
+            JRow(row.label, subtitle = value, subtitleLines = 3)
         } else {
             JRow(row.label, value = value)
         }
@@ -607,8 +644,14 @@ internal fun overviewEnvironmentRows(
         add(SessionInfoRow(res.getString(R.string.chat_overview_computer), machine?.displayName ?: GroupKeys.raw(session.machineId)))
         cwd?.let { add(SessionInfoRow(directoryLabel, it, copy = directoryLabel)) }
         branch?.let { add(SessionInfoRow(branchLabel, it, copy = branchLabel)) }
-        info?.model.orSession(session.model)?.let { add(SessionInfoRow(res.getString(R.string.chat_info_model), it)) }
-        info?.launcher.orSession(session.launcher)?.let { add(SessionInfoRow(res.getString(R.string.chat_info_launcher), it)) }
+        pickedModelText(session)?.let { add(SessionInfoRow(res.getString(R.string.chat_info_picked_model), it, multiline = true)) }
+        launcherWithChannel(info?.launcher.orSession(session.launcher), session.modelPick?.channel)?.let {
+            add(SessionInfoRow(res.getString(R.string.chat_info_launcher), it))
+        }
+        val answeredByLabel = res.getString(R.string.chat_info_answered_by)
+        info?.model.orSession(session.model)?.let {
+            add(SessionInfoRow(answeredByLabel, it, copy = answeredByLabel))
+        }
         runtimeStatus(res, session)?.let { add(SessionInfoRow(res.getString(R.string.chat_info_runtime), it)) }
         info?.version?.takeIf(String::isNotBlank)?.let {
             add(SessionInfoRow(if (session.isClaude) "Claude Code" else session.agentLabel, it))
@@ -632,6 +675,9 @@ internal fun overviewEnvironmentRows(
         SessionModes.effortLabel(info?.effort.orSession(session.effort), res)?.let {
             add(SessionInfoRow(res.getString(R.string.chat_info_effort), it))
         }
+        session.contextWindow?.takeIf { it > 0 }?.let { window ->
+            add(SessionInfoRow(res.getString(R.string.chat_info_context_window), res.getString(R.string.chat_info_tokens, formatTokens(window, res))))
+        }
         if (Ultracode.infoShown(session, features)) {
             add(SessionInfoRow(Ultracode.NAME, Ultracode.infoWord(session, res)))
         }
@@ -653,17 +699,17 @@ internal fun overviewContextRows(
             counted -> info!!.contextTokens
             else -> session.contextTokens
         }
-        if (tokens != null && (counted || tokens > 0)) {
-            add(SessionInfoRow(res.getString(R.string.chat_info_context), res.getString(R.string.chat_info_tokens, formatTokens(tokens, res))))
-        }
-        ContextUsage.of(session)?.let { usage ->
+        val usage = ContextUsage.of(tokens, session.contextWindow) ?: ContextUsage.of(session)
+        if (usage != null) {
             add(
                 SessionInfoRow(
-                    res.getString(R.string.chat_info_context_left),
+                    formatContextMeter(res, usage.tokens, usage.window),
                     res.getString(R.string.chat_info_context_left_value, usage.left),
                     usage = usage,
                 ),
             )
+        } else if (tokens != null && (counted || tokens > 0)) {
+            add(SessionInfoRow(res.getString(R.string.chat_info_context), formatContextMeter(res, tokens, null)))
         }
         if (counted && info != null) {
             if (info.compactions > 0) {

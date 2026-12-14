@@ -87,6 +87,7 @@ DOMAINS = [
     "weekly_review_mock",  # a ready weekly review with its meeting booked and its call (#19127), MOCK_WEEKLY_REVIEW
     "live_calls_mock",  # the calls going on now on the owner's devices (#21320), MOCK_LIVE_CALLS
     "extension_scene_mock",  # UI version 11's scene on a made-up Home page (#12544), MOCK_EXTENSION_SCENE
+    "extension_side_panel_mock",  # a made-up reader's side_panel page beside any page (#29519), MOCK_EXTENSION_SIDE_PANEL
     "space_folders_mock",  # two of the MacBook's spaces with one name, in two folders (#13522), MOCK_SPACE_FOLDERS
     "extension_map_mock",  # UI version 12's map page, overview card, and tool_views (#14730), MOCK_EXTENSION_MAP
     "spaces_mock",  # domain spaces: tracks, kinds, SPACE.md, categories, extension trust (#13500), MOCK_SPACES
@@ -122,6 +123,7 @@ DOMAINS = [
     "reply_table_mock",  # a long reply with a table mid-reply whose cells wrap on a phone (#21184), MOCK_REPLY_TABLE
     "reply_files_mock",  # answers naming files on the computer: pictures as thumbnails, the rest folded (#25541), MOCK_REPLY_FILES
     "direction_clear_mock",  # iOS direction /clear and its earlier transcript (#20862)
+    "schedule_outcomes_mock",  # scheduled runs in every phase from the start (#31885, #32067), MOCK_SCHEDULE_OUTCOMES
     "quiet_run_mock",  # a scheduled run that ended as nothing to report (#20495), MOCK_QUIET_RUN
     "inbox_scopes_mock",  # connector items with channels and an extension's Inbox scopes (#21259), MOCK_INBOX_SCOPES
     "inbox_task_progress_mock",  # a linked task's progress on an Inbox item (#25267), MOCK_INBOX_TASK_PROGRESS
@@ -163,6 +165,7 @@ DOMAINS = [
     "machine_resources_mock",  # each computer's load and placement suggestions (/api/v1/assistant/machine-resources, #29570), MOCK_RESOURCES
     "model_roles_mock",  # the collaboration-role catalog (/api/v1/model-roles), model_roles feature and role cards (#30331), MOCK_MODEL_ROLES
     "sent_ledger_mock",  # the MOCK_AUTO_ALLOW main-chat card (#30587); its MOCK_SENT ledger and auto-allow-rules routes stay wired from mock_hub.py
+    "agent_communication_mock",  # default-off Agent outbound communication switch + scoped grant (#31885), MOCK_AGENT_COMMUNICATION
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

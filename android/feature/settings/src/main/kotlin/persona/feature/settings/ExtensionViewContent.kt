@@ -33,9 +33,11 @@ import persona.core.contracts.api.ExtensionViewAction
 import persona.core.contracts.api.ExtensionViewItem
 import persona.core.contracts.api.ExtensionViewPush
 import persona.core.contracts.api.ExtensionViewSection
+import persona.core.contracts.generated.ExtensionUIUpload
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.views.AssistantOpenTarget
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
 
@@ -81,6 +83,8 @@ internal class ExtensionViewHandle(
     /** UI version 6: a date, time or datetime field was tapped: its picker opens. */
     val pick: (ExtensionViewItem) -> Unit = {},
     val bind: ((String, JsonElement) -> Unit)? = null,
+    /** Cancels an active chunked file upload (`action.upload = true`). */
+    val cancelUpload: () -> Unit = {},
 ) {
     private val folds = mutableMapOf<String, MutableState<Boolean>>()
 
@@ -101,7 +105,9 @@ internal class ExtensionViewHandle(
 @Composable
 internal fun rememberExtensionView(model: ExtensionViewModel, appLink: (String) -> Boolean = { false },
                                    onPush: (ExtensionViewPush) -> Unit = {}, onPop: () -> Unit = {},
-                                   onOpenTarget: ((AssistantOpenTarget) -> Unit)? = null): ExtensionViewHandle {
+                                   onOpenTarget: ((AssistantOpenTarget) -> Unit)? = null,
+                                   uploadSpec: ExtensionUIUpload? = null,
+                                   allowUpload: Boolean = false): ExtensionViewHandle {
     val scope = rememberCoroutineScope()
     val feedback = LocalAppFeedback.current
     val copy by rememberUpdatedState(extensionCopy())
@@ -113,11 +119,15 @@ internal fun rememberExtensionView(model: ExtensionViewModel, appLink: (String) 
     var choosing by remember(model) { mutableStateOf<ExtensionViewItem?>(null) }
     var picking by remember(model) { mutableStateOf<ExtensionViewItem?>(null) }
     var confirmingControl by remember(model) { mutableStateOf<Pair<persona.core.contracts.api.ExtensionRowControl, String>?>(null) }
+    var pendingUpload by remember(model) { mutableStateOf<Triple<ExtensionViewAction, Map<String, String>?, ExtensionUIUpload>?>(null) }
+    var activeUploadJob by remember(model) { mutableStateOf<Job?>(null) }
     val context = LocalContext.current
     val routes by rememberUpdatedState(appLink)
     val push by rememberUpdatedState(onPush)
     val pop by rememberUpdatedState(onPop)
     val openTarget by rememberUpdatedState(onOpenTarget)
+    val currentUploadSpec by rememberUpdatedState(uploadSpec)
+    val currentAllowUpload by rememberUpdatedState(allowUpload)
     val open: (String) -> Unit = { url -> if (!routes(url) && ExtensionViewText.isHttps(url)) { val _ = runCatching { uri.openUri(url) } } }
     fun show(outcome: ExtensionActionOutcome) {
         outcome.copy?.let(copy)
@@ -128,7 +138,48 @@ internal fun rememberExtensionView(model: ExtensionViewModel, appLink: (String) 
         outcome.push?.let(push)
         if (outcome.pop) pop()
     }
-    fun run(action: ExtensionViewAction, values: Map<String, String>? = null) = scope.launch { show(model.press(action, values)) }
+    val launchUploadPicker = rememberExtensionUploadPicker(
+        onPicked = { picked ->
+            val pending = pendingUpload ?: return@rememberExtensionUploadPicker
+            pendingUpload = null
+            val (action, values, spec) = pending
+            activeUploadJob?.cancel()
+            activeUploadJob = scope.launch {
+                val outcome = model.uploadAndPress(action, picked, spec, values, context.cacheDir)
+                show(outcome)
+            }
+        },
+        onError = { message ->
+            pendingUpload = null
+            model.showUploadError(message)
+            feedback?.notice(message.resolve(res), FeedbackStyle.Error)
+        },
+    )
+    fun run(action: ExtensionViewAction, values: Map<String, String>? = null) {
+        if (action.upload) {
+            if (model.state.value.busy) return
+            if (!currentAllowUpload) {
+                val unavailable = UiText.Res(R.string.settings_ext_upload_unavailable)
+                model.showUploadError(unavailable)
+                feedback?.notice(unavailable.resolve(res), FeedbackStyle.Error)
+                return
+            }
+            scope.launch {
+                val spec = model.resolveUploadSpec(currentUploadSpec)
+                if (spec == null) {
+                    val unavailable = UiText.Res(R.string.settings_ext_upload_unavailable)
+                    model.showUploadError(unavailable)
+                    feedback?.notice(unavailable.resolve(res), FeedbackStyle.Error)
+                } else {
+                    model.clearUploadError()
+                    pendingUpload = Triple(action, values, spec)
+                    launchUploadPicker(spec)
+                }
+            }
+            return
+        }
+        scope.launch { show(model.press(action, values)) }
+    }
     val prefs = LocalContext.current.getSharedPreferences(CodeReviewState.Prefs, android.content.Context.MODE_PRIVATE)
     val review = remember(model) {
         CodeReviewState(prefs) { action, values, done ->
@@ -165,6 +216,11 @@ internal fun rememberExtensionView(model: ExtensionViewModel, appLink: (String) 
             picture = model::picture,
             pick = { picking = it },
             bind = model::bind,
+            cancelUpload = {
+                pendingUpload = null
+                activeUploadJob?.cancel()
+                activeUploadJob = null
+            },
         )
     }
     confirmingControl?.let { (control, value) ->
@@ -358,7 +414,7 @@ private fun ExtensionRow(item: ExtensionViewItem, state: ExtensionViewState, han
     val iconHue = ExtensionViewText.hue(item.iconColor)
     val icon = item.icon?.takeIf { it.isNotBlank() }?.let(ExtensionIcons::of)
     val leading = rowLeading(item, handle)
-    val busy = action != null && state.acting == action.id
+    val busy = (action != null && state.acting == action.id) || actions.any { state.acting == it.action.id }
     val slider = control?.takeIf { it.under() }
     val rowValue = if (slider == null) item.value?.takeIf { it.isNotBlank() } else null
     val stackedSpark = spark != null && rowValue != null
@@ -378,7 +434,7 @@ private fun ExtensionRow(item: ExtensionViewItem, state: ExtensionViewState, han
             }
             if (busy) JSpinner() else badge?.let { ExtensionBadge(it) }
             end?.let { RowControlEnd(it, state, handle, rowHandlesSwitch = rowHandlesSwitch) }
-            RowActionsMenu(actions, menu, { menu = it }, handle, enabled = true)
+            RowActionsMenu(actions, menu, { menu = it }, handle, enabled = enabled)
         }
     }) else null
     val (start, swipeEnd) = rowSwipes(actions, handle)
@@ -492,7 +548,23 @@ internal fun StandaloneItem(item: ExtensionViewItem, state: ExtensionViewState, 
                 { JButton(b.title, { handle.press(item, b.action) }, kind = JButtonKind.Secondary, loading = state.acting == b.action.id,
                     enabled = !state.busy) }
             })
-        "loading" -> JLoading(top, item.title?.takeIf { it.isNotBlank() })
+        "loading" -> {
+            val label = item.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.settings_ext_loading)
+            if (LocalExtensionPreviewCompact.current) {
+                ItemPanel(top) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = rowPadding, vertical = Tokens.Space.m),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+                    ) {
+                        JSpinner()
+                        Text(label, Modifier.weight(1f), style = type.callout, color = palette.ink2)
+                    }
+                }
+            } else {
+                JLoading(top, label)
+            }
+        }
         "html" -> LocalViewHtml.current?.invoke(item, top)
         "header" -> CodeHeader(item, handle, top)
         "breadcrumb" -> CodeBreadcrumb(item, state, handle, top)
@@ -673,7 +745,8 @@ private fun CardItem(item: ExtensionViewItem, state: ExtensionViewState, handle:
         "empty" -> Text(item.title.orEmpty(), style = type.callout, color = palette.ink2)
         "loading" -> Row(verticalAlignment = Alignment.CenterVertically) {
             JSpinner()
-            item.title?.takeIf { it.isNotBlank() }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.caption, color = palette.ink3) }
+            Spacer(Modifier.width(Tokens.Space.s))
+            Text(item.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.settings_ext_loading), style = type.caption, color = palette.ink3)
         }
         // UI version 6: a card's grid has at most four tiles, its carousel six (the hub holds them to it)
         "image" -> ExtensionImage(item, handle, compact = true)
@@ -764,7 +837,7 @@ private fun CardLine(item: ExtensionViewItem, state: ExtensionViewState, handle:
         }
         // a card takes a switch or a stepper (the hub leaves no slider there), and the row's actions only in its menu
         item.drawnControl()?.takeIf { !link && !it.under() }?.let { Spacer(Modifier.width(Tokens.Space.s)); RowControlEnd(it, state, handle) }
-        if (actions.isNotEmpty()) RowActionsMenu(actions, menu, { menu = it }, handle, enabled = true)
+        if (actions.isNotEmpty()) RowActionsMenu(actions, menu, { menu = it }, handle, enabled = !state.busy)
         if (action != null && state.acting == action.id) { Spacer(Modifier.width(Tokens.Space.s)); JSpinner() }
         else if (click != null && actions.isEmpty()) {
             Spacer(Modifier.width(Tokens.Space.xs))

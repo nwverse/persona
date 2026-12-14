@@ -7,6 +7,7 @@ import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
 import type { VoiceLintReport } from "./voice-lint-wire";
+import type { CollaborationRoleConfig } from "./role-pipeline";
 // The hub's wire types (docs/protocol/protocol.md). Only the fields the web client reads.
 
 /** Frozen Session.state and the host-state filters on older paging endpoints. */
@@ -489,6 +490,8 @@ export interface Session {
   pending_interactions?: number;
   unseen_result?: boolean;
   queued?: string[];
+  /** Zero-based positions in queued that may already have been delivered. Review or withdraw only. */
+  queued_unconfirmed?: number[];
   /** In a Persona chat, the last this many of `queued` came from other conversations: the assistant delivers them when
    *  the turn ends, and the strip's actions leave them alone (#4342). */
   queued_relayed?: number;
@@ -1539,6 +1542,9 @@ export interface AutoFreshSegmentSettings {
   max_tokens_max?: number;
 }
 
+/** The hub returns null until a choice is saved. Older hubs omit unsupported fields. */
+export type UILabChoice = boolean | null;
+
 export interface AssistantInfo extends TodoReadMetadata {
   /** Omitted by older hubs; zero is an authoritative empty list. */
   sidebar?: { unarchived_chat_count: number } | null;
@@ -1546,6 +1552,12 @@ export interface AssistantInfo extends TodoReadMetadata {
   machine_handoffs?: boolean;
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
+  auto_approve_reversible_settings?: boolean;
+  todo_detail_layout?: UILabChoice;
+  verify_drawer?: UILabChoice;
+  review_report?: UILabChoice;
+  sidebar_keep_place?: UILabChoice;
+  code_projects?: UILabChoice;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
   dictation_transcription_mode?: "auto" | "hub" | "device";
@@ -1617,12 +1629,16 @@ export interface AssistantInfo extends TodoReadMetadata {
   timeline_highlights?: boolean;
   /** Experimental collaboration roles and compact handoffs (#26447); off by default and absent from older managers. */
   collaboration_roles?: boolean;
+  /** The owner's saved collaboration role definitions (Settings › Models); defaults fill the rest. */
+  collaboration_role_catalog?: CollaborationRoleConfig[];
+  /** Atomic workspace + conversation rewind from a turn checkpoint Labs toggle; off by default and absent from older hubs. */
+  workspace_checkpoint_rewind?: boolean;
   /** Covered-by task relation (#31238); off by default and absent from older hubs. */
   covered_by_task?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
   /** null until saved, absent on managers without this UI lab. */
-  focused_directions?: boolean | null;
+  focused_directions?: UILabChoice;
   /** Visual answer density preference: "auto" (default), "compact", or "text_only". */
   visual_answers_density?: "auto" | "compact" | "text_only";
   /** Phase 1 borderless container & semantic `--p-*` theme injection Lab toggle; off by default. */
@@ -1636,8 +1652,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** More legible chat work rows Labs toggle (#30031); off by default and absent from older managers. */
   readable_work_rows?: boolean;
   /** Absent on older hubs, null until a shared choice is saved. */
-  task_detail_tabs?: boolean | null;
-  rpg_role_icons?: boolean | null;
+  task_detail_tabs?: UILabChoice;
+  rpg_role_icons?: UILabChoice;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];
@@ -1693,11 +1709,12 @@ export interface SessionLive {
   thought_s?: number;
   /** Generation is paused (for example, while a tool call executes), so token-rate measuring pauses. */
   paused?: boolean;
-  /** The model request error Claude is retrying, without the countdown or attempt suffix. */
+  /** The model request error being retried (Claude's screen, or the Antigravity runtime from agy's transcript), without
+   *  the countdown or attempt suffix. */
   retry_error?: string;
-  /** Current model request attempt, as shown on screen. */
+  /** Current model request attempt (the first retry is attempt 2). */
   retry_attempt?: number;
-  /** Maximum number of attempts, as shown on screen. */
+  /** Maximum number of attempts, when known: Claude shows it; agy does not say, so its retries have none. */
   retry_max?: number;
   /** When the node read it (RFC 3339). */
   at?: string;

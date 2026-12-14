@@ -309,6 +309,13 @@ as a session not running, also while the runtime is away, and the manager shows 
 (`docs/protocol/protocol.md`). At most 32 count, ids Claude itself uses only; a row without a `transcript` names none, and an older node
 ignores the field.
 
+A row with a `transcript` whose turn is over may also carry `background_held`: the ids of the background tasks the runtime still holds for
+that session (Claude's task ids; `[]` for none). The transcript has a background command or Monitor running until its
+`<task-notification>`, which never comes when the runtime ended the session that ran it (Stop in T3 Code, #31310); node ends the
+transcript's running background commands and Monitors not among these ids, as it ends gone ones in a terminal. A row without the
+field, and one listed `working` or `blocked`, leaves the transcript to say alone; at most 64 ids count, and an older node ignores the
+field.
+
 Three things stay the runtime's word on such a row. Its own `background` list is kept beside the background tasks the transcript shows (#4494): work the runtime started for the
 session outside Claude Code. If both sources name the same task ID, it counts once and the transcript keeps its richer local details
 (including its output file, #9320). Its `model` decides the context window when it names a 1M variant (`…[1m]`, #4496): Claude Code writes the id without the suffix into the
@@ -1414,7 +1421,11 @@ the `persona` server's `mcpServers` entry; an older, unknown or unreported versi
 Ordinary local sessions get an ACP identity before their first Persona MCP discovery. A managed prompt requires
 the current ACP worker and a nonempty tool list from its Persona proxy. A preload timeout or failed discovery
 triggers up to two resumes on the same worker within a 15-second recovery budget, then a retryable setup error.
-The next independent turn after compaction checks a fresh list. Guest and Inbox workers complete attestation
+agy starts no MCP server while it cannot fetch its account settings from Google, so when the failed preload's native
+log shows `failed to get load code assist response`, the reason is `google_unreachable`: each retry first waits for
+agy's next successful settings fetch (`loadCodeAssist Trace`) or an even share of the remaining budget, and the final
+error says Antigravity can't reach Google (data `reason: "google_unreachable"`, worded by the hub in every language,
+#31745). The next independent turn after compaction checks a fresh list. Guest and Inbox workers complete attestation
 before MCP attachment. A completed model turn can also resume native OAuth recovery from its outage pause
 (#21466). If interactive authentication times out, the companion replaces that worker.
 
@@ -1476,10 +1487,16 @@ policy, use Edit to return each input to the composer and resend it with the cur
 For several such inputs, take them back and resend them in order, then use Send Now once all are refreshed.
 
 Before writing a queued prompt to ACP, including a steer into a running turn, the companion saves a dispatch
-marker. An unconfirmed dispatch stays visible and blocks resuming the queue. Check the conversation before
-withdrawing it. A matching explicit native user input clears the marker and the payload. When the export lacks
-a client ID, this requires a text-only match at the expected input ordinal, after the saved step and at or after
-dispatch. The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
+marker. If delivery is uncertain, the input stays visible for review. Its zero-based index in `Session.queued`
+appears in `queued_unconfirmed`. Send Now and automatic handoff skip these inputs. Check the conversation before
+using Edit to recover one or Delete to withdraw it. A review edit can include `expected_queue` and
+`expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
+
+An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
+completed input must match the expected ordinal, follow the saved step and have a timestamp at or after dispatch.
+The normalized text and ordered attachments must match, including an empty caption for photos alone. Each photo
+requires the same media type and exact bytes from the native export or a readable local file.
+The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
 
 An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new `CHECKPOINT` (#28400).
 For automatic compaction the node sends `silent_compaction: true`. The companion reports `session.compaction.checkpoint`

@@ -55,7 +55,8 @@ internal fun rememberShellSettingsServices(
     val placements = wiring?.takeIf { it.scope.path == session.identity && !shellServices.demo }?.uiPlacements
     return remember(
         shellServices, extensionSlots, session.preferences, session.sidebarNavigation, session.assistant,
-        session.assistantManagement, session.capabilitiesCatalogApi, session.assistantModulesApi, placements,
+        session.assistantManagement, session.capabilitiesCatalogApi, session.integrationsProjectionApi,
+        session.assistantModulesApi, session.panes, placements,
     ) {
         shellServices.copy(
             extensionSlots = extensionSlots,
@@ -64,8 +65,10 @@ internal fun rememberShellSettingsServices(
             assistant = session.assistant.takeUnless { shellServices.demo },
             assistantManagement = session.assistantManagement.takeUnless { shellServices.demo },
             capabilitiesCatalog = session.capabilitiesCatalogApi.takeUnless { shellServices.demo },
+            integrationsProjection = session.integrationsProjectionApi.takeUnless { shellServices.demo },
             assistantModules = session.assistantModulesApi.takeUnless { shellServices.demo },
             uiPlacements = placements,
+            homeTerminalAvailable = session.panes?.homeSpaceAvailable?.takeUnless { shellServices.demo },
         )
     }
 }
@@ -86,6 +89,7 @@ internal fun shellSidebarOrganizerPages(
     showHealth: Boolean,
     tasksSplit: Boolean = false,
     showPersonalTodos: Boolean = false,
+    showHomeTerminal: Boolean = false,
 ): List<SidebarOrganizerPage> = buildList {
     add(SidebarOrganizerPage(
         key = "home",
@@ -136,6 +140,13 @@ internal fun shellSidebarOrganizerPages(
             key = "health",
             label = stringResource(persona.feature.assistant.R.string.assistant_health),
             icon = PersonaIcons.health,
+        ))
+    }
+    if (showHomeTerminal) {
+        add(SidebarOrganizerPage(
+            key = "terminal",
+            label = stringResource(persona.feature.assistant.R.string.assistant_terminal),
+            icon = PersonaIcons.terminal,
         ))
     }
     sidebarPages.forEach { page ->

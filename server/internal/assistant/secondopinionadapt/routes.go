@@ -1,11 +1,11 @@
 package secondopinionadapt
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -18,17 +18,16 @@ const (
 
 func (client *Client) serve(out http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
-	if _, ok := client.installation(ctx); !ok {
+	slot, ok := client.installation(ctx)
+	if !ok {
 		http.NotFound(out, req)
 		return
 	}
-	roles := req.Header.Values(assistantwire.RoleHeader)
-	read := req.Method == http.MethodGet || req.Method == http.MethodHead
-	trusted := len(roles) == 0 || len(roles) == 1 && (strings.TrimSpace(roles[0]) == "full" || read && roles[0] == "answer")
-	if !trusted || len(req.Header.Values(assistantwire.ExtensionHeader)) != 0 || strings.HasPrefix(req.Header.Get(assistantwire.DeviceIDHeader), "extension:") {
+	if !assistantwire.DeviceRequest(req) {
 		apierr.Write(out, http.StatusForbidden, errors.New("review not allowed"))
 		return
 	}
+	ctx = context.WithValue(ctx, reviewInstallation{}, slot)
 	var result any
 	var err error
 	switch {

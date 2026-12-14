@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -24,18 +25,60 @@ type Installation struct {
 
 type installationHTTP struct{}
 
+// ErrNoProvider keeps a failed bootstrap distinct from a missing contribution.
+var ErrNoProvider = fmt.Errorf("no verified provider: %w", extension.ErrIdentity)
+
 func (manager *Manager) BuiltinInstallation(ctx context.Context, id string) (Installation, error) {
 	if !manager.ready(ctx) || manager.extensions == nil {
 		return Installation{}, storage.ErrUnavailable
 	}
-	provider, epoch := manager.extensions.reg.SnapshotExactWithSettingsEpoch(id)
-	if epoch%2 != 0 || provider == nil || !provider.Record.TrustedBuiltin() || provider.Problem != "" {
+	slot, reason := manager.snapshotBuiltinInstallation(ctx, id)
+	if reason == assistantwire.CapabilityReasonCodeModuleLoadFailed {
 		return Installation{}, extension.ErrIdentity
 	}
-	return Installation{host: manager, provider: provider, epoch: epoch}, nil
+	if reason != "" {
+		return Installation{}, ErrNoProvider
+	}
+	return slot, nil
 }
 
-func (slot Installation) Enabled() bool { return slot.provider.Record.Enabled }
+// The caller checks manager availability. Keep the reason tied to the same
+// snapshot as the switch, without exposing a raw bootstrap error to clients.
+func (manager *Manager) snapshotBuiltinInstallation(ctx context.Context, id string) (Installation, assistantwire.CapabilityReasonCode) {
+	provider, epoch := manager.extensions.reg.SnapshotExactWithSettingsEpoch(id)
+	switch {
+	case epoch%2 != 0 || provider == nil:
+		return Installation{}, assistantwire.CapabilityReasonCodeReadFailed
+	case provider.Problem != "":
+		return Installation{}, assistantwire.CapabilityReasonCodeModuleLoadFailed
+	case !manager.extensions.reg.ContributionProvider(ctx, provider):
+		return Installation{}, assistantwire.CapabilityReasonCodeOwnerUnverified
+	}
+	return Installation{host: manager, provider: provider, epoch: epoch}, ""
+}
+
+// FreshOfficial distinguishes a verified independent package from the
+// built-in or its verified successor. The zero Installation is neither.
+func (slot Installation) FreshOfficial() bool {
+	return slot.InstalledPackage() && !slot.provider.Record.BuiltinPredecessor
+}
+
+// InstalledPackage includes verified handoffs as well as independent installations.
+func (slot Installation) InstalledPackage() bool {
+	return slot.provider != nil && slot.provider.Record.Source == extension.SourceInstalled
+}
+
+// ArchiveGeneration fences dormant reads to the verified installation.
+// Without a provider the host can still find an unbundled built-in.
+func (slot Installation) ArchiveGeneration() *time.Time {
+	if slot.provider == nil {
+		return nil
+	}
+	installed := slot.provider.Record.InstalledAt
+	return &installed
+}
+
+func (slot Installation) Enabled() bool { return slot.provider != nil && slot.provider.Record.Enabled }
 
 func (manager *Manager) SwitchModuleAlias(ctx context.Context, change assistantwire.ModuleSwitchUpdate, actor string) error {
 	if manager == nil || !slices.Contains(manager.opts.BuiltinModuleAliases, change.Module) || !change.State.Valid() {
@@ -48,15 +91,53 @@ func (manager *Manager) SwitchModuleAlias(ctx context.Context, change assistantw
 	return slot.SetEnabled(ctx, change.State == assistantwire.ModuleSwitchStateEnabled, actor)
 }
 
+func (manager *Manager) ReplaceModuleAliases(ctx context.Context, approved extension.BuiltinSwitches, changes map[string]bool, actor string, commit extension.BuiltinSwitchCommit) error {
+	if !manager.Available() || manager.extensions == nil || manager.extensions.loadFailed.Load() {
+		return errAssistantOffline
+	}
+	for id := range changes {
+		if !slices.Contains(manager.opts.BuiltinModuleAliases, id) {
+			return extension.ErrIdentity
+		}
+	}
+	if err := manager.extensions.reg.ReplaceBuiltinSwitches(ctx, approved, changes, actor, commit); err != nil {
+		return err
+	}
+	for _, id := range manager.opts.BuiltinModuleAliases {
+		if changes[id] {
+			manager.aliasEnabled(ctx, id)
+		}
+	}
+	return nil
+}
+
+// BindAPI scopes work using an active API contribution to its current process.
+// The manifest here is the effective one, after the owner's switches.
+func (slot Installation) BindAPI(ctx context.Context, id string) (context.Context, context.CancelFunc, bool) {
+	p := slot.provider
+	if p == nil || p.Manifest == nil || !slices.Contains(p.Manifest.Items("api"), id) || slot.host.extensions.reg.SettingsMoved(p.Record.ID, slot.epoch) {
+		return nil, nil, false
+	}
+	runtime := slot.host.aliasRuntime(p.Record)
+	if runtime == nil {
+		return nil, nil, false
+	}
+	return runtime.proc.BindRun(ctx)
+}
+
 func (slot Installation) SetEnabled(ctx context.Context, enabled bool, actor string) error {
 	programs := slot.host.extensions
 	if err := programs.reg.SetBuiltinEnabled(ctx, slot.provider.Record, enabled, actor); err != nil || !enabled {
 		return err
 	}
-	if slot.host.waitForAlias(ctx, slot.provider.Record.ID) && slot.host.opts.ModuleAliasesChanged != nil {
-		slot.host.opts.ModuleAliasesChanged()
-	}
+	slot.host.aliasEnabled(ctx, slot.provider.Record.ID)
 	return nil
+}
+
+func (manager *Manager) aliasEnabled(ctx context.Context, id string) {
+	if manager.waitForAlias(ctx, id) && manager.opts.ModuleAliasesChanged != nil {
+		manager.opts.ModuleAliasesChanged()
+	}
 }
 
 func (manager *Manager) waitForAlias(ctx context.Context, id string) bool {
@@ -74,7 +155,7 @@ func (slot Installation) Archive(ctx context.Context, key string, reference func
 	backend, ok := slot.host.store.(interface {
 		DormantBuiltinStorage(context.Context, extension.Record) (json.RawMessage, error)
 	})
-	if !ok || row.Enabled || !row.Granted.Storage.Allows(key) || slot.host.extensions.reg.SettingsMoved(row.ID, slot.epoch) {
+	if !ok || !row.TrustedBuiltin() || row.Enabled || !row.Granted.Storage.Allows(key) || slot.host.extensions.reg.SettingsMoved(row.ID, slot.epoch) {
 		return nil, storage.ErrDenied
 	}
 	raw, err := backend.DormantBuiltinStorage(ctx, row)
@@ -131,14 +212,20 @@ func (slot Installation) Dispatch(out http.ResponseWriter, req *http.Request, pa
 func (manager *Manager) installationRequest(req *http.Request, path string) (*http.Request, error) {
 	caller, trusted := req.Context().Value(principalKey{}).(principal)
 	if !trusted {
-		if roles := req.Header.Values(assistantwire.RoleHeader); len(roles) > 1 || len(roles) == 1 && strings.TrimSpace(roles[0]) == "" {
-			return nil, extension.ErrIdentity
-		}
 		caller = principalFrom(req)
 		caller.ID = req.Header.Get(assistantwire.DeviceIDHeader)
 	}
+	if caller.Role != roleFull && caller.Role != roleAnswer && caller.Role != roleExtension {
+		return nil, extension.ErrIdentity
+	}
 	if caller.Extension != "" {
 		caller.Role = roleExtension
+	}
+	if caller.Role != roleExtension && strings.HasPrefix(caller.ID, "extension:") {
+		return nil, extension.ErrIdentity
+	}
+	if caller.Role != roleFull && req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return nil, extension.ErrIdentity
 	}
 	ctx := context.WithValue(withPrincipal(req.Context(), caller), installationHTTP{}, true)
 	forward := req.Clone(ctx)
@@ -156,6 +243,11 @@ func (manager *Manager) installationRequest(req *http.Request, path string) (*ht
 }
 
 func (slot Installation) CallJSON(ctx context.Context, method, path string, data json.RawMessage, condition string, result any) (string, error) {
+	// Only this host-created request may originate without a relayed role.
+	// Keep an existing manager principal, including its restrictions.
+	if _, ok := ctx.Value(principalKey{}).(principal); !ok {
+		ctx = withPrincipal(ctx, principal{Role: roleFull})
+	}
 	req, err := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(data))
 	if err != nil {
 		return "", err

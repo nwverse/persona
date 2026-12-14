@@ -123,6 +123,50 @@ interface AssistantManagement {
     suspend fun setConversationTags(session: SessionKey, tags: List<String>): Unit =
         throw UnsupportedOperationException("Conversation tags unavailable")
     /**
+     * Reads one assistant conversation's knowledge-base project binding and suggestions
+     * (`GET /api/v1/assistant/conversations/{id}/project`, #31854).
+     * Returns null on older hubs without the route (404 / 405 / 501).
+     */
+    suspend fun conversationProject(session: SessionKey): ConversationProject? = null
+    /**
+     * Binds [session] to knowledge-base [project] (slug, name or alias), or unbinds it when [project] is empty
+     * (`PUT /api/v1/assistant/conversations/{id}/project`, #31854). Answers the updated binding as saved by the hub.
+     */
+    suspend fun setConversationProject(session: SessionKey, project: String): ConversationProject =
+        throw UnsupportedOperationException("Conversation project unavailable")
+    /**
+     * Atomically replaces the ordered sidebar conversation group list (`PUT /api/v1/assistant/conversation-groups`,
+     * #25940 / #30681) when [expected] matches the manager's current list in order and color.
+     */
+    suspend fun saveConversationGroups(
+        groups: List<ConversationGroup>,
+        expected: List<ConversationGroup>,
+    ): ConversationGroupAnswer =
+        throw UnsupportedOperationException("Conversation groups unavailable")
+    /**
+     * Moves [session] into [group] (creating the group with optional [color] when new) or removes it from every group
+     * when [group] is empty (`PUT /api/v1/assistant/conversations/{id}/group`). Sends `expected_conversation_groups`
+     * when [expected] is non-null.
+     */
+    suspend fun setConversationGroup(
+        session: SessionKey,
+        group: String,
+        color: String? = null,
+        expected: List<ConversationGroup>? = null,
+    ): ConversationGroupAnswer =
+        throw UnsupportedOperationException("Conversation groups unavailable")
+    /**
+     * Renames a sidebar conversation group from [from] to [to] across the group list, filter entries, and every chat
+     * (`POST /api/v1/assistant/conversation-groups/rename`). Refuses taken target names with
+     * [ConversationGroupConflictException] (409) and missing source groups with [ConversationGroupNotFoundException] (404).
+     */
+    suspend fun renameConversationGroup(
+        from: String,
+        to: String,
+        expected: List<ConversationGroup>? = null,
+    ): ConversationGroupAnswer =
+        throw UnsupportedOperationException("Conversation groups unavailable")
+    /**
      * The archived conversations, newest first ("Archived (N)", iOS `archivedConversations`): those `GET /api/v1/assistant?archived=1`
      * marks `archived`, never a health chat. Only the ones their computer still lists (docs/assistant/assistant.md
      * "Managing its own conversations").
@@ -259,6 +303,27 @@ interface AssistantManagement {
      */
     suspend fun revokeStandingAuthorization(id: String): Unit =
         throw UnsupportedOperationException("Standing authorizations unavailable")
+
+    /**
+     * Current outward-message settings (`GET /api/v1/assistant/outbound-messages`, #22499), including the
+     * off-by-default `agent_communication` toggle and any pending approval card id.
+     * Throws [persona.core.contracts.OutboundMessagesUnsupportedException] on older hubs (404/405/501).
+     */
+    suspend fun outboundMessages(): persona.core.contracts.OutboundMessagesState =
+        throw persona.core.contracts.OutboundMessagesUnsupportedException()
+
+    /**
+     * Requests an owner-confirmed toggle of `assistant.agent_communication` (`POST /api/v1/assistant/outbound-messages`).
+     * Returns `Pending` with `approvalId` while awaiting the owner's permission card, or `Unchanged`.
+     */
+    suspend fun setAgentCommunication(enabled: Boolean): persona.core.contracts.OutboundApprovalResult =
+        throw persona.core.contracts.OutboundMessagesUnsupportedException()
+
+    /**
+     * Polls the outcome of an outward-message settings approval card (`GET /api/v1/assistant/outbound-messages?approval={id}`).
+     */
+    suspend fun outboundApprovalStatus(approvalId: String): persona.core.contracts.OutboundApprovalStatus =
+        throw persona.core.contracts.OutboundMessagesUnsupportedException()
 
     /**
      * Plain-language external watches for the selected assistant (`GET /api/v1/assistant/watches`, #21594).
@@ -411,6 +476,26 @@ data class AssistantSearchAnswer(
     /** Some chats are not in the index yet, or it could not be searched this time. */
     val partial: Boolean = false,
     val indexed: AssistantSearchIndexed? = null,
+)
+
+/** One project a conversation's title and tags suggest (`server/internal/assistantwire/conversation_projects.go`). */
+@Serializable
+data class ConversationProjectSuggestion(
+    val project: String = "",
+    val name: String = "",
+)
+
+/**
+ * One assistant conversation's knowledge-base project binding (`GET`/`PUT /api/v1/assistant/conversations/{id}/project`,
+ * #31854). [project] is the bound project slug ("" for none); [suggestions] come only while unbound, best first.
+ */
+@Serializable
+data class ConversationProject(
+    @SerialName("conversation_id") val conversationId: String = "",
+    @SerialName("machine_id") val machineId: String = "",
+    val project: String = "",
+    val name: String = "",
+    val suggestions: List<ConversationProjectSuggestion> = emptyList(),
 )
 
 /** One remembered "Always allow": the tool it covers and when; only the key's hash is stored, not the exact scope. */

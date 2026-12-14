@@ -5,7 +5,7 @@ import { SidebarRowDisplayButton } from "./SidebarDisplayControls";
 import { storedValue, storeValue } from "../lib/compatibility";
 // Beautiful UI's Sidebar Nav: workspace row, quick search, sections, one gliding highlight. Persona's main conversation
 // is the first entry (the app opens on the assistant); a new conversation and a new agent are the "+" of their sections (#1239).
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { t } from "../i18n";
 import { NARROW, useMedia } from "../lib/viewport";
 import { reportBoundary } from "../lib/error-hook";
@@ -22,6 +22,10 @@ import { conversationGroups, groupConversations, useGroupPreview, withPendingTag
 import { groupProfileCurrent } from "../lib/conversation-groups-scope";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { useRecentCount } from "../lib/sidebar-recent";
+import { activeDirectionId, useOrderedSidebarDirections } from "../lib/sidebar-directions";
+import { useSidebarEngaged } from "../lib/sidebar-engaged";
+import { useDirectionsOrder } from "../lib/sidebar-time-sort";
+import { useHeldPersonaChats } from "./use-held-persona-chats";
 import { useTagGroupFolds } from "../lib/use-tag-group-folds";
 import { isConversationPinned, matchesDisplayedPinnedConversation, resolveSidebarPinnedConversations } from "../lib/assistant-conversation-pins";
 import { sidebarLeaders } from "./sidebar-persona-order";
@@ -77,6 +81,7 @@ import { ShellLive } from "../core/ShellSlots";
 import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../lib/ui-placements-client";
 import {
   DEFAULT_SIDEBAR_AGENTS,
+  DEFAULT_SIDEBAR_CONVERSATION_INDENT,
   NAV_CONVERSATION_DISPLAY,
   NAV_CONVERSATION_PINNED_SECTION,
   NAV_CONVERSATION_RECENT_SECTION,
@@ -236,7 +241,16 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const conversationOf = (id: string) => conversationById.get(id);
   const directionNames = useDirectionNames(leaders.map((id) => `${id}\u0000${conversationOf(id)?.title ?? ""}`).join("\u0001"));
   const baseCounts = useLeaderCounts();
-  const directions = useMemo(
+  const sidebarRoot = useRef<HTMLElement>(null);
+  const chatsHeld = useSidebarEngaged(sidebarRoot);
+  const mutes = useStore((s) => s.mutes);
+  const directionsOrder = useDirectionsOrder();
+  const directionSessionsByMachine = useStore((s) => (directionsOrder === "recent" ? s.sessions : null));
+  const directionAgentSessions = useMemo(
+    () => (directionSessionsByMachine ? Object.values(directionSessionsByMachine).flat() : NO_CONVERSATIONS),
+    [directionSessionsByMachine],
+  );
+  const rawDirections = useMemo(
     () => resolveSidebarDirections({
       leaders,
       main: assistant?.main,
@@ -247,6 +261,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     // directionNames and baseCounts re-run when direction tree / leaders metadata refreshes directionExternal.
     [leaders, assistant?.main, background, allConversations, directionNames, baseCounts],
   );
+  const directions = useOrderedSidebarDirections(rawDirections, directionTree, directionAgentSessions, chatsHeld);
   const lastPointerType = useRef("");
   const lastClickDetail = useRef(1);
   const consumeNonMouseActivation = useCallback(() => {
@@ -344,7 +359,25 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const listedChats = useMemo(() => allConversations.filter((c) => c.session_id !== assistant?.main), [allConversations, assistant?.main]);
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
   const recentCount = convPlacement.recentLimit;
-  const ownChats = recentConversations(mainline, assistant?.main, leaders, background, false, assistant?.conversation_order, undefined, displayedPinIds);
+  const heldMainline = useHeldPersonaChats(
+    mainline,
+    chatsHeld,
+    mutes,
+    activeKey.startsWith("j:") ? activeKey.slice(2) : undefined,
+    undefined,
+    displayedPinIds,
+  );
+  const ownChats = recentConversations(
+    heldMainline.conversations,
+    assistant?.main,
+    leaders,
+    background,
+    false,
+    assistant?.conversation_order,
+    heldMainline.timeOf,
+    displayedPinIds,
+    heldMainline.compare,
+  );
   // the conversation groups (#25940), as in Sidebar.tsx
   const canGroup = groupProfileCurrent(assistant);
   const preview = useGroupPreview(assistant);
@@ -488,6 +521,12 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const showTagGroups = convPlacement.showTagGroups && hasPinnedTags;
   const showRecent = convPlacement.showRecentSection;
   const hasSubgroups = hasPinnedSection || showTagGroups;
+  const convIndent = convPlacement.indent;
+  const customIndent = convIndent !== DEFAULT_SIDEBAR_CONVERSATION_INDENT;
+  const useConvIndent = hasSubgroups || customIndent;
+  const convIndentStyle = useConvIndent
+    ? ({ "--conv-heading-u": convIndent.heading_units, "--conv-row-u": convIndent.row_units } as CSSProperties)
+    : undefined;
   const hasMineRows = hasPinnedSection || showTagGroups || (showRecent && recent.length > 0);
   const [recentFolded, toggleRecent] = useFolded("recent-chats", false, { holds: recent.some((c) => revealKey === `j:${c.session_id}`), locateGen: locate.locateGen });
   const unreadRecent = recent.filter(unreadShown).length;
@@ -530,7 +569,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     ? <SidebarConversationRow key={c.session_id} id={c.session_id} name={conversationTitle(c)} node={conversationTrees.get(c.session_id)} reserveSlot={reserveSlot} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} row={(leading) => chatRow(c, false, { leading, pinned })} />
     : chatRow(c, false, { pinned });
 
-  const canReorderDirections = directions.length > 1;
+  const canReorderDirections = directionsOrder === "manual" && directions.length > 1;
   const onReorderDirections = useCallback((visibleOrder: string[]) => {
     void import("../lib/leader-order-save").then((m) => {
       const merged = m.mergeHiddenLeaders(visibleOrder, getState().assistant?.leaders);
@@ -578,6 +617,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     <SidebarConversationsPlacementContext.Provider value={convPlacement}>
     <InSidebarRoot.Provider value>
     <aside
+      ref={sidebarRoot}
       data-sidebar-root
       data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"}
       onPointerDownCapture={(e) => { lastPointerType.current = e.pointerType; }}
@@ -728,6 +768,11 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                     {hasMineRows ? (
                       <InGroupFill.Provider value>
                         <div className={GROUP_FILL} onPointerDown={arrangeDown} onPointerEnter={preloadHoldArrange}>
+                          <div
+                            className="flex flex-col gap-px"
+                            data-conv-indent={useConvIndent ? convIndent.anchor : undefined}
+                            style={convIndentStyle}
+                          >
                           {convPlacement.sectionOrder.map((sectionId) => {
                             if (sectionId === NAV_CONVERSATION_PINNED_SECTION) {
                               return hasPinnedSection ? (
@@ -741,9 +786,11 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                                       hover={hover}
                                       go={go}
                                       onNavigate={onNavigate}
-                                      onReorder={onReorderDirections}
+                                      onReorder={directionsOrder === "manual" ? onReorderDirections : undefined}
                                       directionTree={directionTree ?? null}
                                       isHiddenFiledSession={isHiddenFiledSession}
+                                      activeId={activeDirectionId(directions, revealKey)}
+                                      counts={counts}
                                     />
                                   )}
                                   {hasPinnedChats && (
@@ -790,20 +837,21 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                                       />
                                     </div>
                                     <Collapse open={!recentFolded} sidebarFold>
-                                      <div className="sidebar-indent" inert={recentFolded || undefined} data-arrange-group="">
+                                      <div className="sidebar-indent" data-conv-rows="" inert={recentFolded || undefined} data-arrange-group="">
                                         {recent.map((c) => conversationRow(c, recentSlots))}
                                       </div>
                                     </Collapse>
                                   </div>
                                 ) : null
                               ) : (
-                                <div key={sectionId} data-ui-placement={sectionId}>
+                                <div key={sectionId} data-ui-placement={sectionId} data-conv-rows={customIndent ? "" : undefined}>
                                   {recent.map((c) => conversationRow(c, recentSlots))}
                                 </div>
                               );
                             }
                             return null;
                           })}
+                          </div>
                         </div>
                       </InGroupFill.Provider>
                     ) : (

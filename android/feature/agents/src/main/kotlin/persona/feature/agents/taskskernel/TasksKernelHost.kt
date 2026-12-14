@@ -16,6 +16,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.CoreTasksApi
 import persona.core.contracts.api.PersonalTodosApi
 import persona.core.contracts.api.TaskAddress
+import persona.core.contracts.api.forManager
 import persona.core.contracts.generated.TaskID
 import persona.core.contracts.generated.TaskManagerID
 import persona.core.contracts.generated.TodoID
@@ -27,6 +28,7 @@ import persona.core.navigation.CoreTasksRoute
 import persona.core.navigation.Navigator
 import persona.core.navigation.PersonalTodoDetailRoute
 import persona.core.navigation.PersonalTodosRoute
+import persona.core.navigation.TerminalRoute
 import persona.feature.agents.AgentsDependencies
 
 /**
@@ -189,6 +191,11 @@ fun TasksKernelCoreDetailHost(
     val loadLaunchers = remember(machineManagement) {
         machineManagement?.let { mgmt -> suspend { machineId: String -> mgmt.launchers(machineId) } }
     }
+    val standingSource = remember(dependencies, routeState.managerId) {
+        val raw = dependencies.standingAuthorizations() ?: return@remember null
+        val mgr = routeState.managerId.raw.trim()
+        if (mgr.isEmpty()) raw else raw.forManager(mgr)
+    }
     CoreTaskDetailScreen(
         address = address,
         controller = controller,
@@ -202,6 +209,11 @@ fun TasksKernelCoreDetailHost(
         machines = machines,
         sessions = sessions,
         loadLaunchers = loadLaunchers,
+        standingAuthorizations = standingSource,
+        onOpenTerminal = { key ->
+            val scoped = scopeSessionKeyForHubGroup(key, managerGroup)
+            navigator.navigate(TerminalRoute(scoped.machineId, scoped.sessionId))
+        },
     )
 }
 
@@ -298,6 +310,11 @@ fun TasksKernelPersonalDetailHost(
         val loadLaunchers = remember(machineManagement) {
             machineManagement?.let { mgmt -> suspend { machineId: String -> mgmt.launchers(machineId) } }
         }
+        val standingSource = remember(dependencies, routeState.managerId) {
+            val raw = dependencies.standingAuthorizations() ?: return@remember null
+            val mgr = routeState.managerId.raw.trim()
+            if (mgr.isEmpty()) raw else raw.forManager(mgr)
+        }
         CoreTaskDetailScreen(
             address = address,
             controller = coreController,
@@ -311,6 +328,11 @@ fun TasksKernelPersonalDetailHost(
             machines = machines,
             sessions = sessions,
             loadLaunchers = loadLaunchers,
+            standingAuthorizations = standingSource,
+            onOpenTerminal = { key ->
+                val scoped = scopeSessionKeyForHubGroup(key, managerGroup)
+                navigator.navigate(TerminalRoute(scoped.machineId, scoped.sessionId))
+            },
         )
         return
     }

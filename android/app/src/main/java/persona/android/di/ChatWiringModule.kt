@@ -77,7 +77,7 @@ object ChatWiringModule {
             }
             val host = AssistantHostBindings(active.scope.path, active.assistantManagement, active.drafts,
                 active.coroutineScope, available, machines, conversations, active.mainSender, hello = active.connection.currentHello,
-                connection = active.connection, agentShares = active.agentShares, chatContent = { key, options ->
+                connection = active.connection, agentShares = active.agentShares, knowledge = session?.knowledge, chatContent = { key, options ->
                 ChatDestination(ChatRoute(key.machineId, key.sessionId,
                     kind = if (options.assistant) ConversationKind.Assistant else ConversationKind.Agent), navigator,
                     renderStyle = if (options.assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
@@ -86,7 +86,8 @@ object ChatWiringModule {
                     historyReadOnly = options.readOnlyNote != null,
                     healthChat = options.healthChat,
                     onLatestItemChanged = options.onLatestItemChanged,
-                    historyFooter = options.readOnlyNote?.let { note -> { persona.core.designsystem.JNotice(note, status = persona.core.designsystem.Status.Offline) } })
+                    historyFooter = options.readOnlyNote?.let { note -> { persona.core.designsystem.JNotice(note, status = persona.core.designsystem.Status.Offline) } },
+                    terminalPanes = session?.panes.takeIf { session?.demo == null })
             })
             CompositionLocalProvider(LocalAssistantHost provides host, LocalAssistantManagers provides managers) { key(active.scope.path) { content() } }
         }
@@ -190,6 +191,23 @@ private class RoutedAssistantManagement(
     override suspend fun unarchiveConversation(session: SessionKey) = api().unarchiveConversation(session)
     override suspend fun deleteConversation(session: SessionKey) = api().deleteConversation(session)
     override suspend fun setConversationTags(session: SessionKey, tags: List<String>) = api().setConversationTags(session, tags)
+    override suspend fun conversationProject(session: SessionKey) = api().conversationProject(session)
+    override suspend fun setConversationProject(session: SessionKey, project: String) = api().setConversationProject(session, project)
+    override suspend fun saveConversationGroups(
+        groups: List<ConversationGroup>,
+        expected: List<ConversationGroup>,
+    ) = api().saveConversationGroups(groups, expected)
+    override suspend fun setConversationGroup(
+        session: SessionKey,
+        group: String,
+        color: String?,
+        expected: List<ConversationGroup>?,
+    ) = api().setConversationGroup(session, group, color, expected)
+    override suspend fun renameConversationGroup(
+        from: String,
+        to: String,
+        expected: List<ConversationGroup>?,
+    ) = api().renameConversationGroup(from, to, expected)
     override suspend fun archivedConversations() = api().archivedConversations()
     override suspend fun searchChats(query: String, limit: Int) = api().searchChats(query, limit)
     override suspend fun renameConversation(session: SessionKey, title: String) = api().renameConversation(session, title)
@@ -228,6 +246,9 @@ private class RoutedAssistantManagement(
     override suspend fun revokeAlwaysGrant(session: SessionKey, keyHash: String) = api().revokeAlwaysGrant(session, keyHash)
     override suspend fun standingAuthorizations() = api().standingAuthorizations()
     override suspend fun revokeStandingAuthorization(id: String) = api().revokeStandingAuthorization(id)
+    override suspend fun outboundMessages() = api().outboundMessages()
+    override suspend fun setAgentCommunication(enabled: Boolean) = api().setAgentCommunication(enabled)
+    override suspend fun outboundApprovalStatus(approvalId: String) = api().outboundApprovalStatus(approvalId)
     override suspend fun watches() = api().watches()
     override suspend fun pauseWatch(id: String) = api().pauseWatch(id)
     override suspend fun resumeWatch(id: String) = api().resumeWatch(id)

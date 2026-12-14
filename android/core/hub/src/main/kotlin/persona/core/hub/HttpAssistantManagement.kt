@@ -1,8 +1,14 @@
 package persona.core.hub
 
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.OutboundApprovalResult
+import persona.core.contracts.OutboundApprovalStatus
+import persona.core.contracts.OutboundMessagesState
+import persona.core.contracts.OutboundMessagesUnsupportedException
 import persona.core.contracts.decodeExternalWatchEnvelope
 import persona.core.contracts.decodeExternalWatchList
+import persona.core.contracts.decodeOutboundApprovalResult
+import persona.core.contracts.decodeOutboundMessagesState
 import persona.core.contracts.decodeStandingAuthorizations
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -95,6 +101,40 @@ class HttpAssistantManagement private constructor(
         require(id.isNotBlank())
         // One path segment, so a slash or a question mark in an id cannot change the route.
         assistant("DELETE", "standing-authorizations", id)
+    }
+
+    override suspend fun outboundMessages(): OutboundMessagesState = try {
+        decodeOutboundMessagesState(assistant("GET", "outbound-messages"))
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+            throw OutboundMessagesUnsupportedException(failure.message)
+        }
+        throw failure
+    }
+
+    override suspend fun setAgentCommunication(enabled: Boolean): OutboundApprovalResult = try {
+        decodeOutboundApprovalResult(
+            assistant("POST", "outbound-messages", body = buildJsonObject { put("agent_communication", enabled) }),
+        )
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 405 || failure.status == 501) {
+            throw OutboundMessagesUnsupportedException(failure.message)
+        }
+        throw failure
+    }
+
+    override suspend fun outboundApprovalStatus(approvalId: String): OutboundApprovalStatus {
+        require(approvalId.isNotBlank())
+        return try {
+            decodeOutboundApprovalResult(
+                request("GET", listOf("api", "v1", "assistant", "outbound-messages"), query = mapOf("approval" to approvalId)),
+            ).status
+        } catch (failure: HubFailure) {
+            if (failure.status == 405 || failure.status == 501) {
+                throw OutboundMessagesUnsupportedException(failure.message)
+            }
+            throw failure
+        }
     }
 
     override suspend fun watches(): persona.core.contracts.ExternalWatchList = try {
@@ -480,6 +520,83 @@ class HttpAssistantManagement private constructor(
         assistant("PUT", "conversations", session.sessionId, "tags", body = buildJsonObject {
             put("tags", JsonArray(tags.map(::JsonPrimitive)))
         })
+    }
+    override suspend fun conversationProject(session: SessionKey): ConversationProject? {
+        require(session.sessionId.isNotBlank())
+        return try {
+            JsonCodec.decodeFromJsonElement(
+                assistant("GET", "conversations", session.sessionId, "project"),
+            )
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405 || failure.status == 501) null else throw failure
+        }
+    }
+    override suspend fun setConversationProject(session: SessionKey, project: String): ConversationProject {
+        require(session.sessionId.isNotBlank())
+        return JsonCodec.decodeFromJsonElement(
+            assistant("PUT", "conversations", session.sessionId, "project", body = buildJsonObject {
+                put("project", project)
+            }),
+        )
+    }
+    override suspend fun saveConversationGroups(
+        groups: List<ConversationGroup>,
+        expected: List<ConversationGroup>,
+    ): ConversationGroupAnswer = JsonCodec.decodeFromJsonElement(
+        conversationGroupErrors {
+            assistant("PUT", "conversation-groups", body = buildJsonObject {
+                put("conversation_groups", encodeConversationGroups(groups))
+                put("expected_conversation_groups", encodeConversationGroups(expected))
+            })
+        },
+    )
+    override suspend fun setConversationGroup(
+        session: SessionKey,
+        group: String,
+        color: String?,
+        expected: List<ConversationGroup>?,
+    ): ConversationGroupAnswer {
+        require(session.sessionId.isNotBlank())
+        return JsonCodec.decodeFromJsonElement(
+            conversationGroupErrors {
+                assistant("PUT", "conversations", session.sessionId, "group", body = buildJsonObject {
+                    put("group", group.trim())
+                    color?.trim()?.takeIf(String::isNotEmpty)?.let { put("color", it) }
+                    expected?.let { put("expected_conversation_groups", encodeConversationGroups(it)) }
+                })
+            },
+        )
+    }
+    override suspend fun renameConversationGroup(
+        from: String,
+        to: String,
+        expected: List<ConversationGroup>?,
+    ): ConversationGroupAnswer {
+        val trimmedFrom = from.trim()
+        val trimmedTo = to.trim()
+        require(trimmedFrom.isNotEmpty() && trimmedTo.isNotEmpty())
+        return JsonCodec.decodeFromJsonElement(
+            conversationGroupErrors {
+                assistant("POST", "conversation-groups", "rename", body = buildJsonObject {
+                    put("from", trimmedFrom)
+                    put("to", trimmedTo)
+                    expected?.let { put("expected_conversation_groups", encodeConversationGroups(it)) }
+                })
+            },
+        )
+    }
+    private fun encodeConversationGroups(groups: List<ConversationGroup>): JsonArray =
+        JsonArray(groups.map { JsonCodec.encodeToJsonElement(ConversationGroup.serializer(), it) })
+    private inline fun <T> conversationGroupErrors(block: () -> T): T = try {
+        block()
+    } catch (failure: HubFailure) {
+        when {
+            failure.status == 409 -> throw ConversationGroupConflictException(failure.message, failure.code, failure)
+            failure.status == 404 -> throw ConversationGroupNotFoundException(failure.message, failure.code, failure)
+            failure.delivered == "unknown" || failure.code == "assistant_in_doubt" ->
+                throw ConversationGroupUnconfirmedException(failure.message, failure.status, failure.code, failure)
+            else -> throw failure
+        }
     }
     override suspend fun searchChats(query: String, limit: Int): AssistantSearchAnswer? = try {
         val q = query.trim().take(200)

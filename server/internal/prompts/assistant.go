@@ -205,6 +205,7 @@ type SnapshotApp struct {
 }
 
 type SnapshotAgent struct {
+	Space                   string             `json:"-"` // Used only for disclosure checks after a cached read.
 	Label, Machine, Session string             // Session: the short id
 	Line                    string             // what it waits for, or what it concluded ("" when not known)
 	Link                    string             // its page in the hub's web app ("" when the hub has no public_url)
@@ -271,10 +272,11 @@ type SnapshotFollowing struct {
 // SnapshotPlan is a plan card in the main conversation still waiting for the user's "Start" (#4453): nothing of it has
 // started, and it shows nowhere else.
 type SnapshotPlan struct {
-	ID     string    // the plan's id, for task_plan_withdraw (#6739)
-	At     time.Time // when it was put up, in the user's zone
-	Titles []string  // its tasks' titles (at most three)
-	Tasks  int       // how many tasks it has
+	Supervisors []string  `json:"-"` // Used only for disclosure checks after a cached read.
+	ID          string    // the plan's id, for task_plan_withdraw (#6739)
+	At          time.Time // when it was put up, in the user's zone
+	Titles      []string  // its tasks' titles (at most three)
+	Tasks       int       // how many tasks it has
 }
 
 // SnapshotAsked is an ask_user question that became a to-do (#1617): what was asked, the to-do, when it was asked (in the
@@ -567,8 +569,9 @@ type AssistantContext struct {
 	Snapshot          string
 	// Directions: for the main conversation, the current leaders used as direction labels;
 	// LeaderName: for a leader, its direction's name.
-	Directions []ContextDirection
-	LeaderName string
+	Directions       []ContextDirection
+	SpaceSupervisors []BriefLeader
+	LeaderName       string
 	// LeaderStatus: for a leader whose direction has notes, the one-line status of the knowledge-base project it is
 	// filed under (#10086). Here rather than in its system prompt: a summary rewrite changes it, and a changed system
 	// prompt would restart the leader.
@@ -987,7 +990,7 @@ type SuperviseEntry struct {
 	ExternalInfo *NeedsUserExternalInfo
 	// ParentCloseout: localized closeout guidance when all part_of children of an open parent to-do are done (#13100).
 	ParentCloseout string
-	// CoveredByDone: localized look-back guidance when the task covering this one reached a terminal state (#31238).
+	// CoveredByDone: look-back guidance when the task covering this one reached a terminal state (#31238).
 	CoveredByDone string
 	// OutageRecovery: localized coalesced recovery summary after a provider-wide outage held interrupted/unjudged signals (#13158).
 	OutageRecovery string
@@ -1468,3 +1471,33 @@ func RenderSegmentHandoff(h SegmentHandoff) string { return render("assistant/se
 func RenderSegmentSummary(language string) string {
 	return render("assistant/segment_summary", struct{ Language string }{Language: language})
 }
+
+// RoleStagePrompt is what a multi-role pipeline's stage sends to the agent already working the task: the stage, its
+// role and the contract its receipt must satisfy (assistantwire.RolePipelineStageContract).
+type RoleStagePrompt struct {
+	Language         string
+	Index, Total     int
+	Role, Kind       string
+	Prompt           string
+	Rework           bool
+	Round            int
+	Findings, Head   string
+	Commit, Artifact bool
+	Verdict          bool
+}
+
+func RenderRoleStage(p RoleStagePrompt) string { return render("assistant/role_stage", p) }
+
+// RoleHotSwapPrompt is the in-task handoff message when a stage's role changes without a new session: the compact
+// handoff of what the previous role concluded, with the workspace and permission ceiling kept.
+type RoleHotSwapPrompt struct {
+	Language         string
+	Index, Total     int
+	FromRole, ToRole string
+	Summary          string
+	Findings         string
+	Reason           string
+	Prompt           string
+}
+
+func RenderRoleHotSwap(p RoleHotSwapPrompt) string { return render("assistant/role_hot_swap", p) }

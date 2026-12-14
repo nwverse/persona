@@ -1,5 +1,64 @@
 # Lessons: extension settings lifecycle
 
+- When moving a connector into a standard built-in (#31852), replay the chosen account and preferences
+  before its first poll. Drain the old watcher before starting the replacement. Restoring the legacy
+  connector in that interval starts a second producer with access to the same sealed checkpoint.
+
+- A Messages ROWID belongs to one Mac (#31852). Bind a legacy cursor to its original Mac before the
+  first selection change, even if syncing has yet to start. Keep each Mac's position in the same
+  checkpoint as the archived page. Test a switch with an outstanding read and an admitted commit.
+
+- The connector host caches status (#31852). When a selected computer reconnects, a successful
+  check inside the program can still leave the host showing it offline. Notify the host and wake
+  the existing watcher, including when the newest conversation has stayed the same.
+
+- A disabled alias in the saved modules row may fence a retired producer (#31852). Filter those entries
+  before expanding parent switches. Filtering afterwards also drops a real disable inherited from the
+  parent, such as turning off the knowledge pages and their history importer together.
+
+- A signed package can supply a settings switch without inheriting a built-in installation (#31852).
+  Verify its declared contributions and market before projecting or writing the switch. Keep archive access
+  tied to the original installation, and check for a local rollback target even after a verified handoff.
+
+- A single call to an HTTP client can send a POST twice on a 307 or 308 redirect (#31852).
+  For an approved comment or review, count requests at the receiving server and reject redirects
+  even on the same origin. Keep signed log downloads working through GET redirects.
+
+- After a GitHub connector handback, the same slot can hold a different login at the same epoch (#31852).
+  Compare the saved sign-in on reload, retire conflicting epochs, and check the selected computer and
+  host again after a token request returns. Test a revoked login separately from restoring business data.
+
+- A trimmed build can succeed while a manager import still brings in the GitHub extension (#31852).
+  Check the command dependency graph with `go list -deps` under both `persona_without_github` and `persona_core_only`.
+
+- A reserved skill name can outlive its built-in command (#31852). Keep the name reserved for verified
+  packages even on trimmed nodes. Include the available built-ins in the Agent plugin version so a different
+  build never reuses a directory that still contains a script it cannot run.
+
+- An official package can leave a disabled built-in in its slot after uninstall (#31852). A retained space can
+  also keep its ID through restore and a second retirement. Match the retirement generation in the deletion
+  transaction and check the retained settings row before moving files. A compatible reinstall consumes that
+  row and adopts the directories even while the old business space remains detached.
+
+- A computer acknowledges a lease renewal even when the program has already stopped (#31852). Drop the
+  expiry notification and the next status reply in tests. Check that a later round recovers the program
+  and that a reply delayed across a withdrawal cannot restore the grant. Older computers report revision
+  zero even after the owner removes a computer or deletes a required secret.
+
+- During built-in migration, a disabled module ID can be a fence for an old producer (#31852). Capture prior
+  manager settings with the first migration receipt, before another program writes a fence or removes an opt-in.
+  Test each order and restart between commits. Sorting alone can make the wrong default reproducible.
+
+- A module approval covers the settings row and every projected installation (#31852). A manager mutex cannot
+  join separate commits. Check even unchanged installation revisions in the same transaction and notify runtimes
+  only after the whole batch is visible. Fail the second database write in a test as well as the second enable
+  check. Only the former proves that a successful first write rolls back.
+
+- A module PUT returns the whole switch view after committing one choice (#31852). A broken installation
+  elsewhere can make that successful write look like a failure. Test the HTTP receipt and the next startup
+  with an enabled installation whose legacy producer is marked disabled. Keep the marker in storage and
+  omit the installation from both choice lists while its identity is in doubt.
+
 - A managed key can pass a write/read test and still fail after host key rotation (#31301). Preserve the same
   authenticated installation, name and space when checking backups and resealing both active and retained rows.
   Test an explicit restore after rotation, not just the live installation.
@@ -172,6 +231,13 @@
   the declared directory's components before discovery. Open files without following links when reading the payload
   because a development folder can change between discovery and opening.
 
+## Draining a Messages reader
+
+When changing Macs or providers, close admission and join outstanding node reads before stopping the
+connector process. Stopping it first cancels its RPC contexts and can make the switch finish while a read
+is still pending. `TestIMessageInFlightSwitchPostgres` holds a real request at the synthetic Mac and
+checks the retired reply against the archive fence.
+
 ## Settings recovery and connector identity
 
 - A failed initial settings read is unknown state, not a fresh install (#12676). Decode into a temporary defaulted value, publish only on success, and gate both mutations and status reports until then; reporting an empty owner can make a downstream manager clear valid pairing state. A later successful lookup must also restart the saved enabled transport, with one shared retry cooldown across readers and writers.
@@ -187,6 +253,10 @@
 - Manual Lark pairing has two settings writes: committing the owner/code, then enriching the contact name (#12703). Publish success audits, greetings and assistant notifications only after the owner/code write succeeds; on failure restore the pending code and allow a fresh message with the same text immediately. If only the name write fails, restore that name while retaining the durable owner. Use the real bot event path with independently failing writes to test both contracts.
 
 ## Message intake and recalls
+
+- GitHub can return 304 for page one while a later notification page still needs a retry (#31852).
+  After a failed page or unfinished detail reads, fetch the list unconditionally. Keep the stamps of
+  committed threads so the retry only fetches missing details. Test with an unchanged Last-Modified value.
 
 - Register pending owner messages before waiting on their inbound predecessor (#12644). A handed-message history cannot recognize a recall of a message still waiting in that queue. Bind both pending cancellation and handed recall evidence to the bot identity, owner, chat and message; serialize the cancellation-to-handoff transition under the same lock, and keep pending records until their handlers finish rather than evicting them with bounded history. Deduplicate pending references and reserve their queue position in one short lock even after the recent-id ring evicts them; release only the reservation owned by that handler and refresh the existing bounded recent history on completion. Bind the production connection callback to its source generation, and check that source and any supplied envelope App ID under the admission/recall lock; same-app credential refreshes retain stable pending references. After local cancellation, retain its exact source in bounded recent history with a canceled state, distinct from a handoff: the assistant recall wire carries only an id, so losing that source makes a wrong DM look unknown. Ownership evidence does not grant receive permission: reapply the current topic and mention policy after the wait. Reproduce the window with real inbound events and a fake assistant blocked inside the first handoff, then use a normal next message as the completion barrier.
 

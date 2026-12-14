@@ -612,7 +612,7 @@ data class ModeChange(
     val kind: String = "",
     val from: String? = null,
     val to: String? = null,
-    /** For set: now, restart when it takes effect after this turn, or empty from an older node. */
+    /** For set: now, restart when it takes effect after this turn, resume when saved for next start, or empty from an older node. */
     val applied: String? = null,
     /** Who asked: device, hub or extension. */
     @SerialName("actor_kind") val actorKind: String? = null,
@@ -713,6 +713,12 @@ data class Session(
     val attached: Boolean = false,
     @SerialName("launcher") val launcher: String? = null,
     @SerialName("model") val model: String? = null,
+    /**
+     * The model this session was last asked to run (started with or picked since, #26534 / #26575):
+     * `""` means the launcher's own default; `null` means an older node or an observed session.
+     * Distinct from [model], which is what the latest reply reported answering with.
+     */
+    @SerialName("requested_model") val requestedModel: String? = null,
     @SerialName("permission_mode") val permissionMode: String? = null,
     /**
      * The agent's process can take Allow Everything while it runs (its start flags put the mode in its cycle, read off the
@@ -766,6 +772,8 @@ data class Session(
     @SerialName("opened_by") val openedBy: String? = null,
     @SerialName("space_id") val spaceId: String? = null,
     @SerialName("space_name") val spaceName: String? = null,
+    /** Role of the space this session runs in (`"home"` for My terminals; absent for ordinary spaces and older hubs). */
+    @SerialName("space_role") val spaceRole: String? = null,
     @SerialName("slot_name") val slotName: String? = null,
     @SerialName("slot_index") val slotIndex: Int? = null,
     /**
@@ -956,6 +964,8 @@ data class Session(
     @SerialName("service_tier") val serviceTier: String? = null,
     /** Advertised live speed choices for this running session; empty on an older hub or when speed switching is unsupported. */
     @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
+    /** Current computer after a logical chat moves. Routing and identity still use [machineId]. */
+    @SerialName("execution_machine_id") val executionMachineId: String? = null,
 ) {
     val key: SessionKey get() = SessionKey(machineId, sessionId)
     /** True for an archived non-assistant Agent session kept outside the active list. */
@@ -1235,6 +1245,11 @@ data class Item(
      * model); null where it does not say (user items, older hubs). The chat marks where the replies' model changes by it.
      */
     val model: String? = null,
+    /**
+     * On a system notice: a silent model switch recorded here (`""` for the launcher default, #26534 / #26575).
+     * Folded onto the following reply's model label rather than drawn as a standalone row. Absent on older hubs.
+     */
+    @SerialName("model_switch") val modelSwitch: String? = null,
     /** What the model requests this item stands for used (#5426). Older hubs omit it. */
     val usage: List<TokenUsage> = emptyList(),
     /**

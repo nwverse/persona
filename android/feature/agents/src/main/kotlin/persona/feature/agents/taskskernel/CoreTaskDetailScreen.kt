@@ -17,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +51,7 @@ import persona.core.contracts.api.CoreTaskLink
 import persona.core.contracts.api.CoreTaskPatch
 import persona.core.contracts.api.CoreTaskRetry
 import persona.core.contracts.api.CoreTaskTimeline
+import persona.core.contracts.api.StandingAuthorizationsSource
 import persona.core.contracts.api.TaskAddress
 import persona.core.contracts.generated.CoreTaskPhase
 import persona.core.contracts.generated.TaskWaitKind
@@ -102,6 +104,8 @@ fun CoreTaskDetailScreen(
     machines: List<Machine> = emptyList(),
     sessions: List<Session> = emptyList(),
     loadLaunchers: (suspend (String) -> List<AgentLauncher>)? = null,
+    standingAuthorizations: StandingAuthorizationsSource? = null,
+    onOpenTerminal: ((SessionKey) -> Unit)? = null,
 ) {
     val detailRead by controller.store.detail.collectAsStateWithLifecycle()
     val timelineRead by controller.store.timeline.collectAsStateWithLifecycle()
@@ -112,6 +116,8 @@ fun CoreTaskDetailScreen(
     var actionError by remember { mutableStateOf<String?>(null) }
     var roundsExpanded by remember(address) { mutableStateOf(false) }
     var showRevisedDecisions by remember(address) { mutableStateOf(false) }
+    var commGrantsRefresh by remember(address) { mutableIntStateOf(0) }
+    val commGrantsState = rememberCoreTaskCommunicationGrants(address.id.raw, standingAuthorizations, commGrantsRefresh)
     val scope = rememberCoroutineScope()
     val feedback = LocalAppFeedback.current
     val uriHandler = LocalUriHandler.current
@@ -273,7 +279,7 @@ fun CoreTaskDetailScreen(
         onBack = onBack,
         largeTitle = false,
         refreshing = detailRead.load is TaskLoadState.Loading && detail != null,
-        onRefresh = { scope.launch { controller.openDetail(address.id) } },
+        onRefresh = { commGrantsRefresh++; scope.launch { controller.openDetail(address.id) } },
         actions = {
             if (canWrite && detail != null) {
                 Box {
@@ -371,18 +377,7 @@ fun CoreTaskDetailScreen(
             }
         }
         val isDecisionAsk = content.ask?.outcome == "decide"
-        val serverReview = content.decisionReview
-        val activeDismissal = if (!isDecisionAsk) {
-            null
-        } else if (serverReview != null) {
-            serverReview.takeIf { !it.dismissalId.isNullOrBlank() }
-        } else {
-            val expectedReviewAt = content.ask?.askedAt?.trim()?.takeIf(String::isNotEmpty)
-            dismissReceipt?.takeIf { local ->
-                !local.dismissalId.isNullOrBlank() &&
-                    (expectedReviewAt == null || local.reviewAt == expectedReviewAt)
-            }
-        }
+        val activeDismissal = activeDecisionDismissal(isDecisionAsk, content.decisionReview, content.ask?.askedAt, dismissReceipt)
         if (activeDismissal != null) {
             item(key = "core-detail-ask-dismissed") {
                 Spacer(Modifier.height(Tokens.Space.m))
@@ -397,33 +392,22 @@ fun CoreTaskDetailScreen(
                 val reviewAt = CoreTaskDetailFormat.effectiveReviewAt(content.decisionReview, ask)
                 item(key = "core-detail-ask") {
                     Spacer(Modifier.height(Tokens.Space.m))
-                    CoreTaskAskCard(
+                    CoreTaskAskCardHost(
+                        address = address,
+                        controller = controller,
                         ask = ask,
+                        agents = content.agents,
+                        reviewAt = reviewAt,
+                        isDecisionAsk = isDecisionAsk,
                         canWrite = canWrite,
-                        canDismiss = isDecisionAsk && reviewAt != null,
                         busy = busy,
-                        onAccept = { input -> runAction(acceptedToast) { controller.accept(address, input) } },
-                        onAnswerAsk = { askId, input ->
-                            actionError = null
-                            scope.launch {
-                                controller.answerAsk(address, askId, input).onSuccess { reply ->
-                                    showAnsweredFeedback(reply, askId, reviewAt)
-                                }.onFailure { err ->
-                                    actionError = err.message?.takeIf(String::isNotBlank) ?: fallbackError
-                                }
-                            }
-                        },
-                        onAnswerAskText = { askId, text ->
-                            actionError = null
-                            val result = controller.answerAsk(address, askId, TodoAskAnswer(text = text))
-                            result.onSuccess { reply ->
-                                showAnsweredFeedback(reply, askId, reviewAt)
-                            }.onFailure { err ->
-                                actionError = err.message?.takeIf(String::isNotBlank) ?: fallbackError
-                            }
-                            result.isSuccess
-                        },
+                        overlays = overlays,
+                        acceptedToast = acceptedToast,
+                        fallbackError = fallbackError,
+                        onActionError = { actionError = it },
+                        onAnsweredFeedback = ::showAnsweredFeedback,
                         onDismissDecision = { reviewAt?.let(::runDismissDecision) },
+                        onOpenTerminal = onOpenTerminal,
                     )
                 }
             }
@@ -444,6 +428,7 @@ fun CoreTaskDetailScreen(
             hasRounds = detail.rounds.isNotEmpty(),
             onJumpToRounds = { roundsExpanded = true },
         )
+        coreTaskCommunicationGrantsSection(commGrantsState, machines)
         coreTaskDependencySections(
             gates = detail.gates,
             blocks = detail.blocks,
@@ -497,6 +482,21 @@ fun CoreTaskDetailScreen(
         onActionError = { actionError = it },
         onDeleted = onBack,
     )
+    CoreTaskCommunicationGrantsDialog(commGrantsState, machines)
+}
+
+private fun activeDecisionDismissal(
+    isDecisionAsk: Boolean,
+    serverReview: DecisionReview?,
+    askedAt: String?,
+    dismissReceipt: DecisionReview?,
+): DecisionReview? {
+    if (!isDecisionAsk) return null
+    if (serverReview != null) return serverReview.takeIf { !it.dismissalId.isNullOrBlank() }
+    val expectedReviewAt = askedAt?.trim()?.takeIf(String::isNotEmpty)
+    return dismissReceipt?.takeIf { local ->
+        !local.dismissalId.isNullOrBlank() && (expectedReviewAt == null || local.reviewAt == expectedReviewAt)
+    }
 }
 
 @Composable

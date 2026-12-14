@@ -145,6 +145,61 @@ func TestStandardExtensionImports(t *testing.T) {
 	}
 }
 
+// A successful build can still pull an omitted module in through an indirect host import.
+func TestTrimmedCommandsExcludeOptionalPackages(t *testing.T) {
+	github := []string{"extensions/github", "internal/modules/github"}
+	engines := []string{"extensions/engines-extra", "internal/modules/engines-extra"}
+	for tag, excluded := range map[string][]string{
+		"persona_without_github":        github,
+		"persona_without_engines_extra": engines,
+		"persona_core_only":             append(engines, github...),
+	} {
+		cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-tags", tag, "./cmd/...")
+		cmd.Dir = filepath.Join("..", "..")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list with %s: %v\n%s", tag, err, out)
+		}
+		for _, dep := range strings.Fields(string(out)) {
+			for _, pkg := range excluded {
+				if under(dep, modulePath+pkg) {
+					t.Errorf("%s includes %s: keep imports of %s behind its build tag", tag, dep, pkg)
+				}
+			}
+		}
+	}
+}
+
+// A nested Go module is outside the server's ./... pattern. Check its full
+// test dependency graph offline as well as the direct imports in every build.
+func TestStandardExtensionsArePortable(t *testing.T) {
+	mods, err := filepath.Glob(filepath.Join("..", "..", "extensions", "*", "go.mod"))
+	if err != nil || len(mods) == 0 {
+		t.Fatalf("find standalone standard extensions: %v, %v", mods, err)
+	}
+	for _, mod := range mods {
+		dir := filepath.Dir(mod)
+		t.Run(filepath.Base(dir), func(t *testing.T) {
+			run := func(args ...string) string {
+				t.Helper()
+				cmd := exec.CommandContext(t.Context(), "go", args...)
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
+				}
+				return string(out)
+			}
+			deps := run("list", "-mod=readonly", "-deps", "-test", "./...")
+			if strings.Contains(deps, modulePath+"internal/") {
+				t.Fatal("standalone extension depends on a private server package")
+			}
+			run("test", "-mod=readonly", "-count=1", "./...")
+		})
+	}
+}
+
 // coreModuleImports are the core's imports of a module, as "<package> <module package>" (a test file's as
 // "<package> (test) <module package>"), and the roots that import internal/modules/all. A root's code may import
 // internal/modules/all; so may any core package's tests, to run as the manager does, and a module's stand-in
@@ -212,10 +267,10 @@ type moduleManifest struct {
 // moduleImportProblems checks the modules under root/internal/modules: each directory but all has a module.json whose
 // id is its name, and every file in it (tests and every build constraint included) imports only the standard library,
 // third-party packages, internal/modapi and the other contract packages, the leaf libraries (testdata/libraries.txt),
-// its own packages, and the modules its manifest needs. A module it only wants may be left out of the build
-// (persona_without_<id>), so it is reached through the kernel, never imported. The known exceptions (services, from
-// testdata/module_services.txt) are "<module id> <core package>" for any file of the module and "<module id> (test)
-// <core package>" for its tests only; used says which were needed.
+// its own packages (including its standard extension), and the modules its manifest needs. A module it only wants
+// may be left out of the build (persona_without_<id>), so it is reached through the kernel, never imported.
+// The known exceptions in testdata/module_services.txt are "<module id> <core package>" for any file of the module
+// and "<module id> (test) <core package>" for its tests only. The used map records which were needed.
 // Task Workspace uses only modapi from Persona and shares no imports with other modules.
 func moduleImportProblems(t *testing.T, root string, files []goFile, contracts, libraries, services []string) (problems []string, checked int, used map[string]bool) {
 	used = map[string]bool{}
@@ -255,6 +310,10 @@ func moduleImportProblems(t *testing.T, root string, files []goFile, contracts, 
 					problems = append(problems, f.pkg+"/"+f.name+" imports "+rel+": task-workspace reaches Persona only through internal/modapi")
 				case own != taskWorkspaceDir && under(rel, taskWorkspaceDir):
 					problems = append(problems, f.pkg+"/"+f.name+" imports "+rel+": modules must not import task-workspace")
+				case inServer && under(rel, "extensions"):
+					if !under(rel, "extensions/"+id) {
+						problems = append(problems, f.pkg+"/"+f.name+" imports "+rel+": a module may reuse only its own standard extension")
+					}
 				case !inServer && !strings.Contains(strings.SplitN(imp, "/", 2)[0], "."): // the standard library
 				case !inServer && (slices.Contains(contracts, imp) || slices.Contains(libraries, imp)):
 				case !inServer && !strings.HasPrefix(imp, repoPath): // a third-party package: not Persona's core
@@ -390,6 +449,24 @@ _ "github.com/nwverse/persona/server/extensions/sample/other"
 	if p := standInProblems(files, []string{"internal/modapi"}, nil); len(p) != 1 || !strings.Contains(p[0], "voicetest") {
 		t.Fatalf("stand-in problems %q", p)
 	}
+
+	t.Run("a module can use only its own standard extension", func(t *testing.T) {
+		for _, tc := range []struct {
+			dep     string
+			allowed bool
+		}{
+			{"extensions/briefing/reader", true},
+			{"extensions/briefing-extra/reader", false},
+			{"extensions/voice/reader", false},
+			{"extensions/voice/internal/wire", false},
+		} {
+			file := goFile{pkg: "internal/modules/briefing", name: "read.go", imports: []string{modulePath + tc.dep}}
+			problems, _, _ := moduleImportProblems(t, root, []goFile{file}, []string{"extensions/voice/internal/wire"}, nil, nil)
+			if (len(problems) == 0) != tc.allowed {
+				t.Errorf("briefing importing %s, allowed=%t, problems=%q", tc.dep, tc.allowed, problems)
+			}
+		}
+	})
 
 	t.Run("task workspace stays independent", func(t *testing.T) {
 		write("internal/modules/personal-todos/module.json", `{"id":"personal-todos","needs":["task-workspace"]}`)

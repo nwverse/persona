@@ -1055,7 +1055,8 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
         onFocus={() => hover(k)}
         onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) hover(null); }}
         className={cx(
-          "group/row relative z-10 flex w-full items-center rounded-row",
+          "group/row relative z-10 flex items-center rounded-row",
+          !leading && "w-full",
           leading ? "pl-1.5" : "pl-2",
           onMenu ? "pr-1.5 [@media(pointer:coarse)_and_(width<64rem)]:pr-2" : "pr-2",
           active && CURRENT_ROW,
@@ -1249,7 +1250,7 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
       >
         <AgentAvatar s={s} size={16} />
         <span className={cx("min-w-0 flex-1 truncate text-[13px]", active || unread ? "font-medium text-ink" : "text-ink-2")}>{title}</span>
-        {unread && <span className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold text-white tabular-nums", !active && "group-hover/row:invisible")}>{s.unreadCount}</span>}
+        {unread && <span className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-ink-2 tabular-nums", !active && "group-hover/row:invisible")}>{s.unreadCount}</span>}
       </a>
       <button
         type="button"

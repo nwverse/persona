@@ -19,13 +19,18 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import persona.core.designsystem.LocalIsSidebarRoot
+import persona.core.designsystem.LocalManagerGroup
 import persona.core.navigation.OverviewRoute
 import persona.core.navigation.SidebarScheduleRoute
 import persona.android.navigation.needsYouRoute
+import persona.core.contracts.GroupKeys
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.Todo
 import persona.core.contracts.api.AskAnswer
+import persona.core.contracts.api.TaskAnswerDelivery
+import persona.core.designsystem.operationFeedback
+import persona.core.navigation.TerminalRoute
 import persona.core.contracts.api.CurrentAssistant
 import persona.core.contracts.api.ExtensionUiPlace
 import persona.core.contracts.api.HubConnection
@@ -166,6 +171,7 @@ private fun ShellOverviewPage(
     onSidebarDestination: (NavKey) -> Unit,
     onOpenWithCard: (ResolvedRoute) -> Unit,
 ) {
+    val context = LocalContext.current
     val machines by session.sessions.machines.collectAsStateWithLifecycle()
     val inboxSnapshot by session.inbox.snapshot.collectAsStateWithLifecycle()
     val assistantSnapshot by session.assistant.assistant.collectAsStateWithLifecycle()
@@ -221,10 +227,13 @@ private fun ShellOverviewPage(
     val extensionCards: List<ExtensionUiPlace> = slotsState.cards
     val extensionUi = services.extensions?.takeUnless { services.demo }
     val invalidations = extensionSlots?.invalidations ?: emptyFlow()
+    val managerGroup = LocalManagerGroup.current
 
     val actions = remember(
+        context,
         navigator,
         session.tasks,
+        managerGroup,
         onShowAssistantHome,
         onSidebarDestination,
         onOpenWithCard,
@@ -241,16 +250,43 @@ private fun ShellOverviewPage(
             onOpenExtensionRoute = { route -> navigator.navigate(route) },
             onAnswerDecision = session.tasks?.let { tasksStore ->
                 { todo, optionLabel, onDone, onError ->
-                    tasksStore.answerTask(
+                    tasksStore.answerTaskWithDelivery(
                         todo = todo,
                         answer = AskAnswer.Option(optionLabel),
-                        onError = { err -> onError(err.message.orEmpty()) },
+                        onError = { err -> onError(operationFeedback(err).text.resolve(context.resources)) },
                         onChanged = { onDone(OverviewDecisionAnswerResult.AlreadyHandled) },
-                        onDone = { taken ->
-                            onDone(if (taken) OverviewDecisionAnswerResult.Taken else OverviewDecisionAnswerResult.AlreadyHandled)
+                        onDone = { taken, delivery ->
+                            onDone(
+                                when {
+                                    !taken -> OverviewDecisionAnswerResult.AlreadyHandled
+                                    delivery == TaskAnswerDelivery.Pending -> OverviewDecisionAnswerResult.Pending
+                                    delivery == TaskAnswerDelivery.RecordedForSupervisor -> OverviewDecisionAnswerResult.RecordedForSupervisor
+                                    else -> OverviewDecisionAnswerResult.Taken
+                                },
+                            )
                         },
                     )
                 }
+            },
+            onDeclineBlockedDecision = session.tasks?.let { tasksStore ->
+                { todo, onDone, onError ->
+                    tasksStore.declineBlockedAsk(
+                        todo = todo,
+                        onError = { err -> onError(operationFeedback(err).text.resolve(context.resources)) },
+                        onChanged = { onDone(OverviewDecisionAnswerResult.AlreadyHandled) },
+                        onDone = { taken, _ ->
+                            onDone(
+                                if (taken) OverviewDecisionAnswerResult.RecordedForSupervisor
+                                else OverviewDecisionAnswerResult.AlreadyHandled,
+                            )
+                        },
+                    )
+                }
+            },
+            onOpenTerminal = { key ->
+                val scoped = if (managerGroup.isNullOrBlank() || GroupKeys.namespaceOf(key.machineId) != null) key
+                    else GroupKeys.key(key, managerGroup)
+                navigator.navigate(TerminalRoute(scoped.machineId, scoped.sessionId))
             },
         )
     }

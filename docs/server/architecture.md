@@ -1401,7 +1401,7 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
-  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `views.PageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the knowledge-history module's `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
+  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `views.PageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
 - **Pending names**: `python3 scripts/test/name_freezes.py pending` lists the names that open PRs add, read from their
@@ -1834,7 +1834,13 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   apps read it (`shownFeed`), which is the tasks' presentation and logical history's archive. `tasks.go` (#19908's lane)
   and `profile.go` (Settings v2) compile unchanged through one-line forwarders under the names they call. The root's
   integration tests of the feed stay in the root while they read it through a `Service`; the component's own tests run
-  on a `platformtest.FakeBase`.
+  on a `platformtest.FakeBase`. The cards' history (`GET /api/v1/interactions/history`: the cards that were raised and
+  how each ended, and which of them an extension's token is shown, failing closed) joined it later, as
+  `interaction_history.go` (`server/scripts/assistant_extract/interactionhistory.map`). The feed's `Host` kept its
+  width: `ExtensionHidesInteraction` became the component's own method, and `InteractionStore` came in, the store the
+  history is read from (none when the manager keeps none) with the machine as the fleet names it. The root keeps
+  `serveInteractionHistory`, the name `fleet_routes.go` registers, as a forwarder; its `reversible_settings_test.go`
+  reads which cards are hidden through the test hook `ExtensionHiddenCards` (`hooks.go`).
 - **The fleet's live content** is `assistant/fleetlive` (#7891): the "Fleet" Live Activity's content and the island's
   numbers the manager tells the hub, Persona Link's "Needs you" summary it hands the devices, and the counts view's
   fill of the same agents and cards, worked out by one loop. `fleet_live.go` and `fleet_attention.go` moved with the
@@ -2587,6 +2593,24 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   feed, and the to-do handoff's run and record. The root's machine handoff tests move agents through a whole
   `Service` and reach the component through `hooks.go`; the request's checks, the route, the job, the loop's passes
   and a handoff's outcome are the component's own tests, on a `platformtest.FakeBase`.
+- **The agents switch** is `assistant/agentswitch` (#7891, #5973, #6008): `agent_switch` moves a running Claude Code
+  agent to another launcher and goes on with it, sending the switch with its message (or the continuation, when its
+  usage limit stopped it); `agents_switch` plans every matching agent by its state, previews or carries out the batch
+  after one confirmation, points a stopped agent's next resume at the launcher, and queues the busy ones, persisted,
+  for the end of their turns. `agent_switch.go`'s body and `agents_switch.go` moved with the codemod
+  (`server/scripts/assistant_extract/agentswitch.map` has the replay command, which runs after the commit that put the
+  set's root reads behind methods of their own, and the hand edits). Its state is the `Service`'s `switchQ` field,
+  whose type `switchQueue` is an alias of the component's `Queue`, so the `Service` gains no field: the root makes the
+  component at each use on that field through `s.agentSwitch()`. The root keeps the file's name, `agent_switch.go`,
+  which the cross-client tracking spec cites, for its side: the alias, the accessor, the `Host` adapter, the forwarders
+  `toolAgentSwitch`, `toolAgentsSwitch`, `queuedSwitchOf` and `switchQueueListed` (which keep `tools.go` and
+  `service.go` unchanged), and `switchStopped`, which root files outside the switch read too. Its `Host` embeds
+  nothing: it names the `platform.Base` methods it uses, the agent and computer lookups, the cards and unresolved
+  approvals, the phone's confirmation, the send's parameters, what counts as stopped, the launcher's scope, the task's
+  supervision, and whether the computer is connected and its node announced a switch (the root asks the physical
+  devices). The root's switch tests run it through a whole `Service` and reach the queue through `hooks.go`; both
+  tools' moves and refusals, the plans, the batch, and the queue's runs, drops, retries and load are the component's
+  own tests, on a fake `Host`.
 - **The native archive** is `assistant/nativearchive` (#7891, #88, `docs/integrations/codex.md`): an archive or
   restore the user makes in Persona is asked of the tool that owns the session too (`session.archive` /
   `session.unarchive` on its node), what the tool answered is kept per session under the `sessions.archived.native`
@@ -2619,6 +2643,54 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   whether the reading extension is shown a space, one memory call, the codes of its failures and the log. The root's
   extension memory tests run `assistant.memory` through a whole `Service`; the spaces read, a track's failure, the
   main track's, the frontmatter and the bounds are the component's own tests, on a fake `Host`.
+- **The secret fill** is `assistant/secretfill` (#7891, #20352, `docs/extensions/secret-providers.md` "Filling a page
+  in the browser"): whether a computer can take a fill of secrets into a page or an app now (the hub vouches for who
+  approves hand-off cards, this manager connects the computer, and its resident node announced the fill), why a
+  computer's node cannot take a secret, for a fill and for an Agent's hand-off, `machines_list`'s `secret_fill` fact,
+  and the fill's approval: Always rules that cover every item in a turn the user sent themselves, else the hand-off
+  card, which only an approval the hub relayed with the device it vouched for answers. The body of `secret_fill.go`
+  moved with the codemod (`server/scripts/assistant_extract/secretfill.map` has the replay command and the hand edits).
+  It holds no state, so the root makes it at each use through `s.secretFill()` and the `Service` gains no field. The
+  root keeps the file's name, `secret_fill.go`, for its side: the accessor, the `Host` adapter and one-line forwarders
+  for the exported `SecretFillReady` and `ApproveSecretFill` (the manager wires them into extmgr's `Options`) and for
+  `secretNodeMissing` (`secret_handoff.go`'s). Its `Host` is `platform.Base` and methods for the nodes' word on what
+  they announced (the adapter asks the physical devices, so the type assertion stays in the root, inside
+  `TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices`' scan), whether this manager connects a computer, the
+  provider extensions, whether a turn is the user's, the card, the hand-off claim and push it takes, and the two card
+  waits the root's tests shorten; no root type is in it. The root's fill tests run it through a whole `Service` on the
+  hand-off rig; the cases of a computer that cannot take a fill, the facts, the rules, the card, the approvals and the
+  refusals are the component's own tests, on a fake `Host`.
+- **The MCP tool discovery** is `assistant/mcpdiscovery` (#7891, `mcp.tools` in `docs/protocol/protocol.md`): the
+  assistant's answer to a `personad mcp` tool discovery, the tools a session may list with the revision that names
+  that list and its catalog digest, and, when the caller already holds the current revision, the watch that waits for
+  the next change or the heartbeat before it lists again. It moved with the codemod
+  (`server/scripts/assistant_extract/mcpdiscovery.map` has the replay command, which runs after the commit that put
+  the discovery in a file of its own, and the hand edits). It holds no state, so the root makes it at each use and the
+  `Service` gains no field. The root keeps the file's name, `mcp_tools_changes.go`, for its side: the `Host` adapter,
+  the forwarders `sessionMCPToolsSince` and `mcpVisibilityDiscoveryFailure` (which keep `fleet_events.go`
+  unchanged), `revisionDiscoveryKey` as an alias of the component's `RevisionKey` (which `task_leader.go` reads), and
+  what stays in the root: the heartbeat and the watch-event hook the root's tests set, the discovery context and the
+  extension manager's callback. Its `Host` embeds nothing: the discovery context, the visibility decision, the
+  dispatch guard's sample and its part of the revision, the change cursor, the module capture, the tool language, the
+  tools, the heartbeat, the watch-event hook and the user's language. The root's discovery tests run it through a
+  whole `Service`; the answer and its revision, the visibility it names, failing closed, a failed or empty list and the
+  watch's change, heartbeat and cancellation are the component's own tests, on a fake `Host`.
+- **The space close** is `assistant/spaceclose` (#7891, #19120, `docs/protocol/protocol.md` "Close a space"):
+  `POST /api/v1/machines/{mid}/spaces/close` previews what would happen to each of a space's Agents and to its herdr
+  workspace with a token, confirms it by archiving and closing each Agent as "Archive and close" does and then closing
+  the workspace, and undoes what the close archived. `space_close.go`'s body moved with the codemod
+  (`server/scripts/assistant_extract/spaceclose.map` has the replay command and the hand edits). Its state is the
+  `Service`'s `spaceCloses` field, whose type `spaceCloseBook` is an alias of the component's `Book`, so the `Service`
+  gains no field: the forwarder `spaceCloseRoutes` makes the component once, on that field, and binds its route, whose
+  handler keeps it. The root keeps `space_close.go` for its side: the alias, the outcomes its tests compare under their
+  old names, the forwarder `spaceCloseRoutes` (which keeps `service.go` unchanged) and the `Host` adapter. Its `Host`
+  embeds nothing: it names the `platform.Base` methods it uses (`Call`, `Logf`), the route, the machine's id and its
+  list as the archive sees it, and the archive's rules and operations, which stay in `agent_archives.go` and
+  `agent_archive_close.go`: whether an Agent is busy, the archive-and-close answered as its outcome, reason key and
+  detail, a refusal's status and code, a restore, the archive's error answer, the list's publish and the archive's
+  source. The list timeout and the three archive-and-close outcomes it reads are `New`'s arguments, not copies. The
+  root's space close tests run the route through a whole `Service`; the tokens' expiry, the outcomes of the preview, the
+  confirmation and the undo, the workspace's close and the refusals are the component's own tests, on a fake `Host`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

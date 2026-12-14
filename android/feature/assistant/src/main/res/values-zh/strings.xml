@@ -180,8 +180,9 @@
     <string name="assistant_source_mail">邮件</string>
     <string name="assistant_needs_you_agent">Agent</string>
     <string name="assistant_pair_first">请先配对 hub</string>
-    <plurals name="assistant_show_all_recent">
-        <item quantity="other">全部对话（%1$d）</item>
+    <string name="assistant_all_chats">全部对话</string>
+    <plurals name="assistant_unarchived_chat_count">
+        <item quantity="other">%1$d 个未归档对话</item>
     </plurals>
     <plurals name="assistant_needs_you_more">
         <item quantity="other">还有 %1$d 件在收件箱</item>
@@ -359,4 +360,17 @@
     <string name="assistant_delete_confirm">删除对话</string>
     <string name="assistant_deleted">已删除</string>
     <string name="assistant_delete_unavailable">此对话正在运行或等待回复，暂时无法删除。</string>
+    <!-- Conversation knowledge-base project binding -->
+    <string name="assistant_conversation_project_title">项目</string>
+    <string name="assistant_conversation_project_menu">项目…</string>
+    <string name="assistant_conversation_project_explain">把这个对话放进一个知识库项目。之后它派出的任务和待办都会归到这个项目。</string>
+    <string name="assistant_conversation_project_search">查找项目</string>
+    <string name="assistant_conversation_project_loading">加载中…</string>
+    <string name="assistant_conversation_project_none">没有找到项目</string>
+    <string name="assistant_conversation_project_suggested">推荐</string>
+    <string name="assistant_conversation_project_current">当前</string>
+    <string name="assistant_conversation_project_remove">移出项目</string>
+    <string name="assistant_conversation_project_saved">已放入 %1$s</string>
+    <string name="assistant_conversation_project_cleared">已移出项目</string>
+    <string name="assistant_conversation_project_unsupported">当前 Persona 服务暂不支持对话绑定项目。</string>
 </resources>
