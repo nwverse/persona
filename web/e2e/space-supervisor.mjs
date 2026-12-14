@@ -67,6 +67,7 @@ try {
       } }));
       const editor = page.locator("[data-space-supervisor]");
       const shot = async (name) => {
+        await page.locator(name === "global" ? "[data-supervisor-progress]" : "[data-space-supervisor]").scrollIntoViewIfNeeded();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "No horizontal overflow");
         await page.screenshot({ path: join(output, `${width}-${theme}-${name}.png`), fullPage: true });
       };
