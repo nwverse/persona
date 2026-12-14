@@ -44,13 +44,13 @@ nonisolated extension ExtensionUIContext {
     /// (`ExtensionTiles.swift`), 10's native graph canvas (`ExtensionGraph.swift`, #9727), 11's 3D scene
     /// (`ExtensionScene.swift`, #12544), 12's interactive map (`ExtensionMap.swift`), 13's code navigate,
     /// 14's native reactive engine (`cell_strip`, `matrix_grid`, `diagram`, `formula`, `control_bar`, `$expr`),
-    /// 15's visibility, graph steps and sortable tables, 16's header thumbnails and 17's annotated, mixed dual-axis charts.
-    static let pageVersion = 17
+    /// 15's visibility, graph steps and sortable tables, 16's header thumbnails, 17's charts and 18's local forms, copy, folding and sheets.
+    static let pageVersion = 18
 
     /// The UI version the app's cards and sections draw: the same components, with code components read-only and a
     /// graph, 3D scene or map as a still preview which opens full screen. Widgets, the watch and the system extensions
     /// keep `version` (Shared, 3): they draw none of it.
-    static let cardVersion = 17
+    static let cardVersion = 18
     #else
     /// Other older surfaces keep the version they can actually draw.
     static let pageVersion = 8
@@ -88,43 +88,45 @@ nonisolated extension ExtensionComponent {
     }
 
     /// The component's `key` (unique on the page): what keeps its place when the page is drawn again.
-    var key: String? {
+    var key: String? { layout.key }
+
+    var layout: (key: String?, span: ExtensionComponentSpan?) {
         switch self {
-        case .text(let c): c.key
-        case .metric(let c): c.key
-        case .progress(let c): c.key
-        case .row(let c): c.key
-        case .button(let c): c.key
-        case .link(let c): c.key
-        case .field(let c): c.key
-        case .divider(let c): c.key
-        case .chart(let c): c.key
-        case .statGrid(let c): c.key
-        case .segmented(let c): c.key
-        case .markdown(let c): c.key
-        case .table(let c): c.key
-        case .empty(let c): c.key
-        case .loading(let c): c.key
-        case .html(let c): c.key
-        case .header(let c): c.key
-        case .breadcrumb(let c): c.key
-        case .fileTree(let c): c.key
-        case .code(let c): c.key
-        case .diff(let c): c.key
-        case .commentThread(let c): c.key
-        case .composer(let c): c.key
-        case .image(let c): c.key
-        case .grid(let c): c.key
-        case .carousel(let c): c.key
-        case .graph(let c): c.key
-        case .scene(let c): c.key
-        case .map(let c): c.key
-        case .cellStrip(let c): c.key
-        case .matrixGrid(let c): c.key
-        case .diagram(let c): c.key
-        case .formula(let c): c.key
-        case .controlBar(let c): c.key
-        case .unknown: nil
+        case .text(let c): (c.key, c.span)
+        case .metric(let c): (c.key, c.span)
+        case .progress(let c): (c.key, c.span)
+        case .row(let c): (c.key, c.span)
+        case .button(let c): (c.key, c.span)
+        case .link(let c): (c.key, c.span)
+        case .field(let c): (c.key, c.span)
+        case .divider(let c): (c.key, c.span)
+        case .chart(let c): (c.key, c.span)
+        case .statGrid(let c): (c.key, c.span)
+        case .segmented(let c): (c.key, c.span)
+        case .markdown(let c): (c.key, c.span)
+        case .table(let c): (c.key, c.span)
+        case .empty(let c): (c.key, c.span)
+        case .loading(let c): (c.key, c.span)
+        case .html(let c): (c.key, c.span)
+        case .header(let c): (c.key, c.span)
+        case .breadcrumb(let c): (c.key, c.span)
+        case .fileTree(let c): (c.key, c.span)
+        case .code(let c): (c.key, c.span)
+        case .diff(let c): (c.key, c.span)
+        case .commentThread(let c): (c.key, c.span)
+        case .composer(let c): (c.key, c.span)
+        case .image(let c): (c.key, c.span)
+        case .grid(let c): (c.key, c.span)
+        case .carousel(let c): (c.key, c.span)
+        case .graph(let c): (c.key, c.span)
+        case .scene(let c): (c.key, c.span)
+        case .map(let c): (c.key, c.span)
+        case .cellStrip(let c): (c.key, c.span)
+        case .matrixGrid(let c): (c.key, c.span)
+        case .diagram(let c): (c.key, c.span)
+        case .formula(let c): (c.key, c.span)
+        case .controlBar(let c): (c.key, c.span)
+        case .unknown: (nil, nil)
         }
     }
 }
@@ -388,7 +390,7 @@ extension APIClient {
                 if fileLines.count < 64 || fileLines[frozen.interaction.key] != nil { fileLines[frozen.interaction.key] = lines }
             }
             if let push = result.push, depth < Self.maxDepth {
-                pushed = ExtensionPush(ui: push.ui, state: push.state, title: push.title)
+                pushed = ExtensionPush(ui: push.ui, presentation: push.presentation, state: push.state, title: push.title)
             }
             if result.pop == true { popped = true }
             return linkOutcome(result.openUrl, toast: result.toast, lines: result.lines)
@@ -420,6 +422,7 @@ extension APIClient {
     @ObservationIgnored private var tabSelectionGeneration = 0
     /// The fields' and segmented's values by name (a toggle "true" / "false"); a secret starts empty, whatever the
     /// extension sends.
+    let sectionFolds = ExtensionSectionFolds()
     private(set) var keepsComponentState = false
     var values: [String: String] = [:]
     @ObservationIgnored private var editedFields: Set<String> = []
@@ -1061,6 +1064,7 @@ extension APIClient {
     private func show(_ v: ExtensionView?, keeping typed: [String: String] = [:], searched: Bool = false) {
         guard let v = v.map(keepingLoaded) else { return }
         keepsComponentState = v.keepsComponentState
+        sectionFolds.reconcile(v.sections)
         var drafts = typed
         var previous: [String: ExtensionFieldComponent] = [:]
         for case .field(let field) in components {

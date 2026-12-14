@@ -14,6 +14,7 @@ nonisolated struct ExtensionV14ItemLocation: Equatable, Hashable, Sendable {
 /// Mutations via `control_bar` and `Action.set` run strictly locally in `< 1 ms` with zero Hub roundtrip.
 @MainActor @Observable
 final class ExtensionV14Runtime {
+    let sectionFolds = ExtensionSectionFolds()
     private(set) var model: [String: JSONValue]
     private(set) var bindings: ExtensionV14BindingMap
     var readOnly: Bool
