@@ -20,6 +20,17 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
 
+func TestMissingConversationHasNoAuthority(t *testing.T) {
+	d := a.Open(nil, "main", "", nil)
+	ctx := context.Background()
+	if d.CanGovern(ctx, " ", a.NewTarget("", "", "")) {
+		t.Fatal("a missing conversation governed an unassigned task")
+	}
+	if got := d.SupervisionChainAbove(ctx, " ", ""); !slices.Equal(got, []string{"main"}) {
+		t.Fatalf("chain with no conversation or lead = %v", got)
+	}
+}
+
 func TestSupervisorMigrationAndAPI(t *testing.T) {
 	ctx := context.Background()
 	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
@@ -225,6 +236,19 @@ func checkProjection(t *testing.T, st *db.DB, d a.Directory, edit db.Track) {
 	if _, ok := d.ActiveSupervisor(ctx, "side-1"); ok {
 		t.Fatal("stale dismissal")
 	}
+	t.Run("USM10Detached", func(t *testing.T) {
+		check(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", nil))
+		check(d.ReconcileSpaces(ctx))
+		if _, ok := d.ActiveSupervisor(ctx, "side-1"); !ok {
+			t.Fatal("active seat lost")
+		}
+		check(exec(`UPDATE assistant_conversation_spaces SET space='other' WHERE session_id='side-1'`))
+		check(d.ReconcileSpaces(ctx))
+		if _, ok := d.ActiveSupervisor(ctx, "side-1"); ok || scalar(`SELECT count(*) FROM assistant_supervisors WHERE conversation_id='side-1' AND ended_at IS NOT NULL AND end_reason='detached'`) != 1 {
+			t.Fatal("detached seat retained")
+		}
+		check(exec(`UPDATE assistant_conversation_spaces SET space='space-alpha' WHERE session_id='side-1'`))
+	})
 	for _, origin := range []string{"meeting", "weekly_review", "channel", "lark_agent", "extension", "aside", "subagent", "task", "spawned", "inbox"} {
 		check(st.PutSetting(ctx, "assistant.origins", map[string]any{"side-1": map[string]string{"origin": origin}}))
 		if !errors.Is(d.SetSpaceSupervisor(ctx, edit.Slug, "side-1", nil), a.ErrAssignment) {

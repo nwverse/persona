@@ -2875,6 +2875,31 @@ nothing is refused. Off, the map reads and draws what it did before and the topi
 parents and their points are kept. The mock hub's `MOCK_KB_TOPIC_TREE=1` (`scripts/mock/kb_topic_tree_mock.py`) has
 fictional nested topics, and `MOCK_KB_TOPICS_DIR=<topics dir>` reads a knowledge base's `topics/` directory instead.
 
+**Keeping the place on the topic tree map** (`web/src/lib/kb-map-place.ts`). With the switch on, the knowledge map
+remembers which topics the person opened or closed and the node they last picked, in this browser only
+(`localStorage`, one entry per assistant, at most 200 changes and a 16-level path) and draws them again on the next
+visit, so the map does not start from the root. Only the topic tree does this, since only its node ids (`t:<slug>`)
+stay the same when the map is rebuilt. A kept node that no longer exists is skipped; a picked one that is gone falls
+back to the nearest topic above it that is still there. Nothing is sent to the hub.
+
+**Ask Persona about a topic** (`web/src/lib/kb-map-ask.ts`). With the switch on, the map's panel for a topic or subtopic
+has an "Ask Persona about this topic" button, and each subtopic section of a topic page has an "Ask about this" one.
+Both use the existing "Add as context" hand-off (`giveContext`, `web/src/views/link/handoff.ts`): the topic's name, the
+way down to it, its one line and up to 30 of its points (4,000 characters at most) go into the composer of the chat on
+screen, or of Persona's main chat, as a context card, and the person writes the question. Nothing is sent until they
+press Send, and no new protocol or setting is added. Off, neither button is drawn.
+
+**Sources on the topic tree map** (`web/src/lib/kb-map-sources.ts`). With the switch on, the map's panel for a topic,
+a subtopic or a group of topics says how many points it stands on and from how many sources, and lists the biggest
+sources (a chat summary or a project, named by the topic's own links) with the number of points each backs. Each row opens that
+entry's page. A group with no points of its own counts everything under it. A point's panel shows the day each source
+said it, and a subtopic section of a topic page shows the same totals. Only sources the topic's detail names are
+counted, as on the topic page today; nothing new is read from the hub. Off, the panels and the page are as before.
+
+**Exporting the topic tree.** With the switch on, the map's root panel has "Download Markdown" and "Copy Markdown"
+(`web/src/lib/kb-map-export.ts`): the topic tree as it is drawn, topics and subtopics as headings, each point as a
+bullet with its kind, reason, sources and day. It is read only and reads nothing more from the hub.
+
 **Collaboration roles** (#26447, `web/src/lib/labs-collaboration-roles.ts`) is an opt-in trial for the selected Assistant.
 It defaults to off. `GET /api/v1/assistant` reports the boolean `collaboration_roles`. Settings saves it for that
 explicit manager with `PUT /api/v1/assistant` and checks `expected_collaboration_roles` to avoid overwriting another
