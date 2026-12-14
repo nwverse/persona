@@ -16,6 +16,10 @@
   Verify its declared contributions and market before projecting or writing the switch. Keep archive access
   tied to the original installation, and check for a local rollback target even after a verified handoff.
 
+- A single call to an HTTP client can send a POST twice on a 307 or 308 redirect (#31852).
+  For an approved comment or review, count requests at the receiving server and reject redirects
+  even on the same origin. Keep signed log downloads working through GET redirects.
+
 - After a GitHub connector handback, the same slot can hold a different login at the same epoch (#31852).
   Compare the saved sign-in on reload, retire conflicting epochs, and check the selected computer and
   host again after a token request returns. Test a revoked login separately from restoring business data.
@@ -222,6 +226,13 @@
 - A local surface directory can be a link even if every file under it is regular (#23336). Check the package root and
   the declared directory's components before discovery. Open files without following links when reading the payload
   because a development folder can change between discovery and opening.
+
+## Draining a Messages reader
+
+When changing Macs or providers, close admission and join outstanding node reads before stopping the
+connector process. Stopping it first cancels its RPC contexts and can make the switch finish while a read
+is still pending. `TestIMessageInFlightSwitchPostgres` holds a real request at the synthetic Mac and
+checks the retired reply against the archive fence.
 
 ## Settings recovery and connector identity
 
