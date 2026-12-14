@@ -415,7 +415,9 @@ func (h *Manager) switchBotTokenSource(ctx context.Context, provider string, app
 		return http.StatusServiceUnavailable, err
 	}
 	id, _, dom, _, _ := h.botCredentialsLocked()
+	_, fromExtension := h.botTokenProviderLocked()
 	b.mu.Unlock()
+	curID, curDom := id, dom
 	if appID != nil {
 		id = strings.TrimSpace(*appID)
 	}
@@ -424,6 +426,11 @@ func (h *Manager) switchBotTokenSource(ctx context.Context, provider string, app
 	}
 	if id == "" {
 		return http.StatusBadRequest, i18n.Err("hub-bots.token_source_needs_app")
+	}
+	if fromExtension && (id != curID || botcard.ResolveDomain(dom) != botcard.ResolveDomain(curDom)) {
+		// While an extension supplies the tokens the app stays as it is: a switch never moves the bot to another app (and
+		// ends its pairing) because an App ID was edited. Another app comes through its App Secret, or after clearing it.
+		return http.StatusConflict, i18n.Err("hub-bots.token_source_app_locked")
 	}
 	if !botport.Available(h.modules()) {
 		return http.StatusServiceUnavailable, botport.ErrUnavailable

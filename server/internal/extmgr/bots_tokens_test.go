@@ -445,6 +445,16 @@ func TestBotTokenSourceTestChangesNothing(t *testing.T) {
 	if storedBotSettings(w) != before || auditRows(w) != audits {
 		t.Fatal("the test saved the settings or recorded a credentials change")
 	}
+	// The switch itself refuses another app while the extension supplies the tokens: the pairing is never dropped by it.
+	for _, body := range []string{`{"provider":"` + testTokenProvider + `","app_id":"cli_edited"}`,
+		`{"provider":"` + testTokenProvider + `","domain":"lark"}`} {
+		if code, out := w.do(t, "POST", "/api/v1/bots/feishu/token-source", body); code != http.StatusConflict {
+			t.Fatalf("switch to another app in extension mode: %d %v", code, out)
+		}
+	}
+	if storedBotSettings(w) != before || w.settings().Owner == nil {
+		t.Fatal("a refused switch changed the settings or the pairing")
+	}
 	fake.fail(errors.New("the provider refused this app"))
 	if code, out := w.do(t, "POST", "/api/v1/bots/feishu/token-source/test", `{}`); code != http.StatusBadGateway ||
 		!strings.Contains(fmt.Sprint(out["error"]), "the provider refused this app") {

@@ -43,5 +43,6 @@
   "token_source_failed": "拡張機能がこのアプリで使えるトークンを取得できなかったため、何も変更していません：{error}",
   "token_source_no_register": "このボットのトークンは拡張機能から取得しているため、ここで新しいアプリを作成できません。先にボットを App Secret に戻してください。",
   "token_source_not_extension": "このボットは App Secret を使っているため、テストする拡張機能がありません。",
-  "token_source_test_failed": "拡張機能がこのアプリで使えるトークンを取得できませんでした：{error}"
+  "token_source_test_failed": "拡張機能がこのアプリで使えるトークンを取得できませんでした：{error}",
+  "token_source_app_locked": "拡張機能からトークンを取得している間は、App ID とプラットフォームは変更できません。別のアプリを使うには、先にその App Secret に戻すか、アプリを消去してください。"
 }

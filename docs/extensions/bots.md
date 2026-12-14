@@ -154,7 +154,8 @@ The hub holds no exchange logic for that case: how the extension gets a token is
 - **Status and test**: the page shows the mode, the extension and the time and outcome of its last answer (memory only, said again
   after a restart by the next call). **Test again** (`POST /api/v1/bots/feishu/token-source/test`) asks the saved extension for a new
   tenant token on a client of its own and calls bot info once: nothing is saved, the bot is not reconnected and no credentials change
-  is recorded. While an extension supplies the tokens the App ID and platform cannot be edited on the page.
+  is recorded. While an extension supplies the tokens the App ID and platform cannot be changed, on the page or through the switch
+  (a 409): another app comes through its App Secret, or after clearing the app (`app_id: ""`).
 - **Switching back**: enter the App Secret again; it is checked as any new secret is and switches the app back. Saving the same
   App ID and platform (compared as the cloud they name) keeps the extension; another App ID or platform needs the source chosen
   again. Switching to an extension with another App ID moves the bot to that app and ends its pairing, as new credentials always do;

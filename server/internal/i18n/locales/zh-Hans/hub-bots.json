@@ -43,5 +43,6 @@
   "token_source_failed": "扩展没能为这个应用拿到可用的令牌，设置未改动：{error}",
   "token_source_no_register": "这个机器人的令牌由扩展提供，不能在这里新建应用。请先把机器人切回 App Secret。",
   "token_source_not_extension": "这个机器人用的是 App Secret，没有可测试的扩展。",
-  "token_source_test_failed": "扩展没能为这个应用拿到可用的令牌：{error}"
+  "token_source_test_failed": "扩展没能为这个应用拿到可用的令牌：{error}",
+  "token_source_app_locked": "令牌由扩展提供期间，App ID 和平台保持不变。要换成别的应用，请先切回它的 App Secret，或先清除这个应用。"
 }
