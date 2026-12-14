@@ -142,17 +142,3 @@ func (s *Service) a2aLaunchWhere(ctx context.Context, launch *a2aLaunch) string 
 	}
 	return where
 }
-
-// dispatchRetry: messageID names a dispatch this Agent asked for already (admitDispatchA2A answers it and matches the
-// tier it named then), so its tier is not resolved again.
-func (s *Service) dispatchRetry(ctx context.Context, from a2aRef, messageID string) bool {
-	if messageID == "" {
-		return false
-	}
-	st, err := s.a2aStore()
-	if err != nil {
-		return false
-	}
-	row, err := st.A2ARequest(ctx, a2aSessionCaller(from).Owner, messageID)
-	return err == nil && row != nil
-}
