@@ -3,9 +3,27 @@ import { t } from "../../i18n";
 import { BASE, stripBase } from "../../lib/base";
 import { safeWebURL } from "../../lib/format";
 import { hubLinkTarget } from "../../lib/links";
-import { navigate, parse, type Route } from "../../lib/router";
+import { navigate, parse, routePath, type Route } from "../../lib/router";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+
+/** Matches a minted task report page path (/report/<todo>/<id>, with optional BASE prefix). */
+function reportLinkRoute(pathname: string, search: string): Extract<Route, { name: "report" }> | undefined {
+  const clean = stripBase(pathname);
+  const m = /^\/report\/([^/]+)\/([^/]+)\/?$/.exec(clean);
+  if (!m) return undefined;
+  let todoId = "";
+  let reportId = "";
+  try {
+    todoId = decodeURIComponent(m[1]);
+    reportId = decodeURIComponent(m[2]);
+  } catch {
+    return undefined;
+  }
+  if (!todoId || !reportId) return undefined;
+  const manager = new URLSearchParams(search).get("manager")?.trim() || undefined;
+  return { name: "report", todoId, reportId, ...(manager && { manager }) };
+}
 
 /** A validated, display-ready evidence link for a decision card (#14659). */
 interface DecisionEvidenceLink {
@@ -24,6 +42,14 @@ function evidenceLink(raw: string | undefined, todoId: string): DecisionEvidence
   if (!safe) return undefined;
   const parsed = new URL(safe);
   const target = hubLinkTarget(safe);
+  // Task-private report links are minted with the hub's configured base, which may differ from
+  // the address this page was opened on (loopback vs LAN/public). Open them as an in-app route
+  // on the current origin so the authenticated API fetch keeps the session; do not hand the
+  // absolute URL to a new tab that would lack the token.
+  const reportRoute = reportLinkRoute(parsed.pathname, parsed.search);
+  if (reportRoute) {
+    return { href: `${BASE}${routePath(reportRoute)}`, label: t("report.title"), icon: "doc", external: false, route: reportRoute };
+  }
   const cleanPath = (target ? target.pathname : parsed.pathname).replace(/\/+$/, "");
   const stripped = stripBase(cleanPath).replace(/\/+$/, "");
   const selfEncoded = `/todos/${encodeURIComponent(todoId)}`;
