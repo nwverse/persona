@@ -220,8 +220,6 @@
   "item_agents_row_pin_desc": "将该 Agent 置顶或取消置顶。",
   "item_agents_row_rename": "重命名",
   "item_agents_row_rename_desc": "修改该 Agent 会话的显示名称。",
-  "item_agents_row_auto_rename": "自动命名",
-  "item_agents_row_auto_rename_desc": "让 Persona 按对话内容给这个 Agent 起个名字。",
   "item_agents_row_seen": "标为已看",
   "item_agents_row_seen_desc": "清除该 Agent 的未读或刚完成提示。",
   "item_agents_row_stop": "中止运行",

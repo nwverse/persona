@@ -40,8 +40,7 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/agents.directory-group-actions=more`},
 		{"core/agents.row-menu", `
 			core/agents.row-seen=more core/agents.row-attach=more core/agents.row-open-spatial=more
-			core/agents.row-open-split=more core/agents.row-pin=more core/agents.row-rename=more core/agents.row-auto-rename=hidden
-			core/agents.row-mute=more
+			core/agents.row-open-split=more core/agents.row-pin=more core/agents.row-rename=more core/agents.row-mute=more
 			core/agents.row-hand-off=more core/agents.row-link-todo=more core/agents.row-unlink-todo=more
 			core/agents.row-move-direction=more core/agents.row-copy-folder=more core/agents.row-copy-resume=more
 			core/agents.row-archive=more core/agents.row-close=more core/agents.row-delete=more`, ""},

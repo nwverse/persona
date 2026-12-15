@@ -19,7 +19,6 @@ import {
 import { agentRowMenuItems } from "../AgentRowMenu";
 import {
   AGENT_ROW_ARCHIVE,
-  AGENT_ROW_AUTO_RENAME,
   AGENT_ROW_DELETE,
   AGENT_ROW_LINK_TODO,
   AGENT_ROW_MENU_DEFAULTS,
@@ -28,7 +27,6 @@ import {
   AGENT_ROW_MUTE,
   AGENT_ROW_PIN,
   AGENT_ROW_RENAME,
-  applyAgentRowMenuPlacements,
   projectAgentRowMenu,
 } from "./agent-row-menu-placements";
 
@@ -83,22 +81,6 @@ describe("core/agents.row-menu live projection", () => {
     expect(liveDefault.slice(0, 2)).toEqual(["open-tab", "stop"]);
     expect(liveDefault).toContain("pin");
     expect(liveDefault).toContain("rename");
-  });
-
-  it("keeps the opt-in Auto Rename out until it is chosen, older Hubs included (#32843)", () => {
-    const items = [
-      { key: "rename", label: "Rename…", onSelect: vi.fn() },
-      { key: "auto-rename", label: "Auto Rename", onSelect: vi.fn() },
-    ];
-    const keys = (placements?: PublicPlacements) => applyAgentRowMenuPlacements(items, projectAgentRowMenu(placements, "regular")).map((i) => i.key);
-    expect(AGENT_ROW_MENU_DEFAULTS[AGENT_ROW_AUTO_RENAME]).toBe("hidden");
-    expect(keys(undefined)).toEqual(["rename"]);
-    expect(keys(makeSnapshot())).toEqual(["rename"]);
-    expect(keys(makeSnapshot([{
-      region_id: AGENT_ROW_MENU_REGION,
-      scope: uIPlacementScope("web:regular"),
-      entries: [{ id: uIPlacementID(AGENT_ROW_AUTO_RENAME), visibility: "more" }],
-    }]))).toEqual(["rename", "auto-rename"]);
   });
 
   it("hides, reorders, and promotes pinned entries while keeping Stop host-protected", () => {
