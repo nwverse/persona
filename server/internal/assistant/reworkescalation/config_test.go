@@ -98,3 +98,28 @@ func TestLoadMissingAndCorrupt(t *testing.T) {
 		t.Fatalf("valid load: %+v err=%v", cfg, err)
 	}
 }
+
+func TestEqualSemanticDocuments(t *testing.T) {
+	base, err := Parse(json.RawMessage(`{"enabled":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withDefaults, err := Parse(json.RawMessage(`{"enabled":true,"idle_failure":true,"top_action":"retry_top","excluded_kinds":["external_input","substantive_new"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !Equal(base, withDefaults) {
+		t.Fatal("omitted fields must compare equal to their normalized defaults")
+	}
+	other, err := Parse(json.RawMessage(`{"enabled":true,"ladders":{"dev":["retry","next","stay"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if Equal(base, other) {
+		t.Fatal("an explicitly stored tier ladder is a distinct document even with default cells")
+	}
+	off, err := Parse(json.RawMessage(`{"enabled":false}`))
+	if err != nil || Equal(base, off) {
+		t.Fatalf("enabled and disabled must differ: %v", err)
+	}
+}
