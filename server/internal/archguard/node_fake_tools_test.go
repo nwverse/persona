@@ -1,4 +1,4 @@
-package node
+package archguard
 
 import (
 	"fmt"
@@ -8,33 +8,25 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
 
-// skipPOSIXOnWindows skips, on Windows, a test of what a macOS or Linux node does with a POSIX shell: bash or zsh as
-// the login shell, launchers that are scripts on PATH found by their #! line and executable bit. A Windows node runs
-// launchers, model lists and probes in PowerShell 7 and finds programs by PATHEXT, so the test has nothing to check
-// there, and its fixtures are POSIX scripts that PowerShell would hand to Windows' "Choose an app" dialog (#32726). A
-// bare bash found on PATH may be WSL's System32\bash.exe there, which runs in a Linux distro, and Git Bash splits a
-// script on its command line by its own rules. A test of a fake CLI the node merely runs writes the fake with fakeexe
-// instead, and runs on Windows too.
-func skipPOSIXOnWindows(t testing.TB, what string) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skipf("%s: macOS and Linux only, a Windows node runs PowerShell (#32726)", what)
-	}
-}
+// server/internal/node's tests write their fake tools (a fake gh, agy, claude…) with
+// internal/testkit/fakeexe, which makes a program Windows starts too. A #! script written by hand is a file Windows
+// can't start, and PowerShell, which a Windows node runs launchers, model lists and probes in, hands it to the
+// "Choose an app" dialog on the desktop, once per call (#32726). testdata/node_hand_written_fakes.txt counts, per
+// file, the #! scripts written by hand that are left; the counts only go down.
 
-// fakeWriters are the calls that write a fake tool so that Windows starts it: fakeexe's, and this package's writers
+// fakeWriters are the calls that write a fake tool so that Windows starts it: fakeexe's, and internal/node's writers
 // that send a #! body through it.
 var fakeWriters = map[string]bool{"fakeexe.Write": true, "fakeexe.WriteMode": true, "writeExecutable": true,
 	"writePathLauncher": true, "writeFakeCodexBin": true, "writeDeliveryScript": true}
 
 // handWritten counts, per test file in dir built on Windows too, the #! scripts that do not go through fakeWriters.
-func handWritten(t *testing.T, dir string) map[string]int {
+func fakeHandWritten(t *testing.T, dir string) map[string]int {
 	t.Helper()
 	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
 	if err != nil {
@@ -47,7 +39,7 @@ func handWritten(t *testing.T, dir string) map[string]int {
 			t.Fatal(err)
 		}
 		name := filepath.Base(file)
-		if name == "posixfixture_test.go" || !builtOnWindows(name, string(b)) { // this file names #! to look for it
+		if !fakeBuiltOnWindows(name, string(b)) {
 			continue
 		}
 		hand, err := scriptsByHand(name, b)
@@ -88,12 +80,12 @@ func scriptsByHand(name string, src []byte) (int, error) {
 		for p := parents[n]; p != nil; n, p = p, parents[p] {
 			switch p := p.(type) {
 			case *ast.CallExpr:
-				if fakeWriters[callName(p.Fun)] && n != p.Fun {
+				if fakeWriters[fakeCallName(p.Fun)] && n != p.Fun {
 					return true
 				}
 			case *ast.BinaryExpr, *ast.ParenExpr, *ast.CompositeLit, *ast.KeyValueExpr:
 			case *ast.ValueSpec, *ast.AssignStmt:
-				return namesRouted(file, assigned(p, n), routed, seen)
+				return fakeNamesRouted(file, fakeAssigned(p, n), routed, seen)
 			default:
 				return false
 			}
@@ -111,8 +103,8 @@ func scriptsByHand(name string, src []byte) (int, error) {
 	return hand, nil
 }
 
-// assigned is the name a value spec or assignment gives the expression holding n ("" when it can't tell).
-func assigned(stmt ast.Node, n ast.Node) string {
+// fakeAssigned is the name a value spec or assignment gives the expression holding n ("" when it can't tell).
+func fakeAssigned(stmt ast.Node, n ast.Node) string {
 	var names, values []ast.Expr
 	switch s := stmt.(type) {
 	case *ast.ValueSpec:
@@ -133,9 +125,9 @@ func assigned(stmt ast.Node, n ast.Node) string {
 	return ""
 }
 
-// namesRouted says whether every use of name in file reaches a fake writer (a name it is assigned to in turn counts
+// fakeNamesRouted says whether every use of name in file reaches a fake writer (a name it is fakeAssigned to in turn counts
 // by its own uses).
-func namesRouted(file *ast.File, name string, routed func(ast.Node, map[string]bool) bool, seen map[string]bool) bool {
+func fakeNamesRouted(file *ast.File, name string, routed func(ast.Node, map[string]bool) bool, seen map[string]bool) bool {
 	if name == "" || name == "_" {
 		return false
 	}
@@ -150,7 +142,7 @@ func namesRouted(file *ast.File, name string, routed func(ast.Node, map[string]b
 		if !isID || id.Name != name || !ok {
 			return ok
 		}
-		if isDefinition(file, id) {
+		if fakeIsDefinition(file, id) {
 			return true
 		}
 		uses++
@@ -160,8 +152,8 @@ func namesRouted(file *ast.File, name string, routed func(ast.Node, map[string]b
 	return ok && uses > 0
 }
 
-// isDefinition says whether id is the name being declared or assigned, not a use.
-func isDefinition(file *ast.File, id *ast.Ident) bool {
+// fakeIsDefinition says whether id is the name being declared or fakeAssigned, not a use.
+func fakeIsDefinition(file *ast.File, id *ast.Ident) bool {
 	def := false
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch s := n.(type) {
@@ -179,7 +171,7 @@ func isDefinition(file *ast.File, id *ast.Ident) bool {
 	return def
 }
 
-func callName(fun ast.Expr) string {
+func fakeCallName(fun ast.Expr) string {
 	switch f := fun.(type) {
 	case *ast.Ident:
 		return f.Name
@@ -191,9 +183,9 @@ func callName(fun ast.Expr) string {
 	return ""
 }
 
-// builtOnWindows says whether a Go file named name is compiled for windows/amd64: by its file name's OS suffix and its
+// fakeBuiltOnWindows says whether a Go file named name is compiled for windows/amd64: by its file name's OS suffix and its
 // //go:build line.
-func builtOnWindows(name, src string) bool {
+func fakeBuiltOnWindows(name, src string) bool {
 	stem := strings.TrimSuffix(strings.TrimSuffix(name, ".go"), "_test")
 	for _, goos := range []string{"aix", "android", "darwin", "dragonfly", "freebsd", "illumos", "ios", "js", "linux",
 		"netbsd", "openbsd", "plan9", "solaris", "wasip1"} {
@@ -220,7 +212,7 @@ func builtOnWindows(name, src string) bool {
 	return true
 }
 
-func TestHandWrittenFakeGuard(t *testing.T) {
+func TestNodeFakeToolsGuardCountsHandWrittenScripts(t *testing.T) {
 	for _, body := range []string{
 		"os.WriteFile(p, []byte(\"#!/bin/sh\\nexit 0\\n\"), 0o755)",
 		"script := `#!/bin/sh\necho hi\n`\n\tos.WriteFile(bin, []byte(script), 0o700)",
@@ -252,7 +244,7 @@ func TestHandWrittenFakeGuard(t *testing.T) {
 		"d_unix_test.go":    "//go:build unix\n\npackage node\n",
 		"herdrlive_test.go": "//go:build herdrlive\n\npackage node\n",
 	} {
-		if builtOnWindows(name, src) {
+		if fakeBuiltOnWindows(name, src) {
 			t.Errorf("%s is not built on Windows", name)
 		}
 	}
@@ -261,16 +253,28 @@ func TestHandWrittenFakeGuard(t *testing.T) {
 		"a_windows_test.go": "//go:build windows\n\npackage node\n",
 		"b_test.go":         "//go:build windows || linux\n\npackage node\n",
 	} {
-		if !builtOnWindows(name, src) {
+		if !fakeBuiltOnWindows(name, src) {
 			t.Errorf("%s is built on Windows", name)
 		}
 	}
 }
 
-// New tests write their fake tools with fakeexe, which makes a program Windows starts too, not as a #! file written
-// by hand (#32726); a file that writes fewer of them by hand lowers its count in handWrittenFakes.
+// internal/node's tests write their fake tools with fakeexe, which makes a program Windows starts too, not as a #! file
+// written by hand (#32726); a file that writes fewer of them by hand lowers its count in the baseline.
 func TestNodeTestsWriteFakeToolsWithFakeexe(t *testing.T) {
-	found := handWritten(t, ".")
+	handWrittenFakes := map[string]int{}
+	for _, line := range strings.Split(readTestdata(t, "node_hand_written_fakes.txt"), "\n") {
+		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, count, ok := strings.Cut(line, " ")
+		n, err := strconv.Atoi(strings.TrimSpace(count))
+		if !ok || err != nil {
+			t.Fatalf("testdata/node_hand_written_fakes.txt: %q is no \"<file> <count>\"", line)
+		}
+		handWrittenFakes[name] = n
+	}
+	found := fakeHandWritten(t, filepath.Join(serverDir, "internal", "node"))
 	var more, fewer []string
 	for name, n := range found {
 		if n > handWrittenFakes[name] {
@@ -279,17 +283,18 @@ func TestNodeTestsWriteFakeToolsWithFakeexe(t *testing.T) {
 	}
 	for name, n := range handWrittenFakes {
 		if found[name] < n {
-			fewer = append(fewer, fmt.Sprintf("%q: %d", name, found[name]))
+			fewer = append(fewer, fmt.Sprintf("%s %d", name, found[name]))
 		}
 	}
 	slices.Sort(more)
 	slices.Sort(fewer)
 	if len(more) > 0 {
-		t.Errorf("write fake tools with fakeexe.Write (or a writer of fakeWriters), or skip on Windows with "+
-			"skipPOSIXOnWindows, not as a #! file written by hand (#32726): %s", strings.Join(more, ", "))
+		t.Error(guardDiagnostic(t.Name(), "RULE node-fake-tools internal/node test files write #! scripts by hand (#32726): "+
+			strings.Join(more, ", "), "Write the fake with fakeexe.Write (or a writer of fakeWriters), or skip the test on "+
+			"Windows with skipPOSIXOnWindows before it writes one"))
 	}
 	if len(fewer) > 0 {
-		t.Errorf("these write fewer #! files by hand now: lower their counts in handWrittenFakes (posixfixture_baseline_test.go), "+
-			"0 takes a file off: %s", strings.Join(fewer, ", "))
+		t.Error(guardDiagnostic(t.Name(), "RULE node-fake-tools these write fewer #! scripts by hand now: "+
+			strings.Join(fewer, ", "), "Lower their counts in testdata/node_hand_written_fakes.txt (0 takes a file off)"))
 	}
 }
