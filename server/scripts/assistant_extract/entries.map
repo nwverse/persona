@@ -17,8 +17,9 @@
 # - The generated zzentries_wire.go becomes the root's entries.go, so the root keeps the file's name: entriesRef, the
 #   Service field's type (an atomic pointer to the component); the accessor entries(), which makes the component at
 #   its first use, a Service a test builds as a literal too; the adapter entriesHost with the Service in a field; and
-#   what stays in the root: BusHub's EntriesEvent and EntriesReadAccess and their interfaces entriesEventPublisher and
-#   entriesAuthorizer, which rulebooks_wire.go and the hub's extension registry still use.
+#   what stays in the root: BusHub's EntriesEvent and EntriesReadAccess and their interfaces entriesEventPublisher,
+#   which rulebooks_wire.go publishes through, and entriesAuthorizer, which EntriesReadAccess asks the hub's
+#   extension registry for.
 # - service.go: the field entriesDial keeps its name and becomes the component's pointer, of type entriesRef (a new
 #   name would be a field the root ratchet names as gained while the root is over its field limit; the Service gains
 #   no field), and New binds s.entries().Routes(). conversations_rpc.go, entries_sources.go
@@ -26,6 +27,8 @@
 #   entriesEventPublisher.
 # - The component's state is the dial, unexported: c.dial, nil meaning nodeclient.DialInterruptible. The root's tests
 #   set it through the hook SetNodeDialForTest (entries/hooks.go), one line for each of their four writes.
+# - entriesStore, the store's ledger and DB's result, becomes the exported Ledger. The rewrite leaves it unexported,
+#   because the rest of the package does not name it.
 # - s.settings(ctx).MachineID becomes Host.OwnerMachine(ctx), so the root's Settings is not in the Host.
 #   listEntriesForExtension's grant and track-use reads (readerGrant, trackUse, extensionHidesEntryWith, over the
 #   root's infoUse) become one Host method, ExtensionHidesEntry(ctx), a filter that reads the grant once and each
@@ -36,6 +39,9 @@
 # - entries/host.go (the package doc, the layer, a Host that names the base's Store and Logf rather than embedding
 #   platform.Base, Component and New), entries/shared.go (the copies of the root's strictParams,
 #   conversationsInvalid and roleExtension, each naming the root file it copies) and entries/hooks.go are by hand.
+# - entries/entries.go gets doc comments on Ledger, DB, List, ExtensionEntries, Routes, ReadAccess and eventPublisher.
+# - Comments that named the root's entries.go or entriesStore for what moved name the package now:
+#   docs/assistant/health.md, rulebooks/shared.go, rulebooks/host.go and memory_assemble_test.go.
 # - entries/entries_test.go tests the routes and the RPC answers on a fake Host.
 # - entries_test.go's four entriesDial writes become SetNodeDialForTest calls, and rulebooks_test.go's listEntries
 #   call goes through s.entries().List, each the same number of lines.
@@ -58,7 +64,6 @@ ident roleExtension roleExtension
 # The exported names of what the rest of the package uses.
 export entriesRoutes Routes
 export entriesDB DB
-export entriesStore Store
 export listEntries List
 export extensionEntries ExtensionEntries
 export listMemoryDeliveries MemoryDeliveries
