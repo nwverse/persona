@@ -30,7 +30,10 @@ enum class SecondaryPlacementRegion(private val surface: String) {
     FilePreview("files.preview-toolbar"),
     FileBrowser("files.browser-toolbar"),
     FileWorkspace("files.workspace-tabs"),
-    LinkPreview("web-and-document-preview.toolbar");
+    LinkPreview("web-and-document-preview.toolbar"),
+    TodoCalendar("todos.calendar-options"),
+    PublishedCard("published.card-actions"),
+    Delivery("conversation.delivery-actions");
 
     val namespace = surface.substringBefore('.')
     val actions by lazy { SecondaryAction.entries.filter { it.surface == this } }
@@ -119,7 +122,13 @@ enum class SecondaryAction(
     GitPush(SecondaryPlacementRegion.FileWorkspace, "git-push", Hidden),
     GitStageAll(SecondaryPlacementRegion.FileWorkspace, "git-stage-all", Hidden),
     LinkCopy(SecondaryPlacementRegion.LinkPreview, "copy-link"),
-    LinkOpen(SecondaryPlacementRegion.LinkPreview, "open-tab");
+    LinkOpen(SecondaryPlacementRegion.LinkPreview, "open-tab"),
+    TaskWorkspace(SecondaryPlacementRegion.TasksBoard, "open-workspace", Hidden),
+    DirectoryIncludeHidden(SecondaryPlacementRegion.AgentsDirectory, "directory-include-hidden", Hidden),
+    CalendarDeviceEvents(SecondaryPlacementRegion.TodoCalendar, "device-events", Hidden),
+    PageData(SecondaryPlacementRegion.PublishedCard, "manage-data", Hidden),
+    PageDelete(SecondaryPlacementRegion.PublishedCard, "permanent-delete", Hidden),
+    StopBackgroundAndSend(SecondaryPlacementRegion.Delivery, "stop-background-and-send", Hidden);
 
     val id = UIPlacementID("core/${surface.namespace}.$name")
 }

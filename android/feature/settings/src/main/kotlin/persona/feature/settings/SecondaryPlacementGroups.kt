@@ -36,6 +36,15 @@ val secondaryPlacementGroups = listOf(
     SecondaryPlacementGroup(R.string.settings_layout_page_link_preview, listOf(
         SecondaryPlacementRegion.LinkPreview to R.string.settings_layout_page_link_preview,
     )),
+    SecondaryPlacementGroup(R.string.settings_layout_page_calendar, listOf(
+        SecondaryPlacementRegion.TodoCalendar to R.string.settings_layout_page_calendar,
+    )),
+    SecondaryPlacementGroup(R.string.settings_layout_page_published, listOf(
+        SecondaryPlacementRegion.PublishedCard to R.string.settings_layout_page_published,
+    )),
+    SecondaryPlacementGroup(R.string.settings_layout_page_delivery, listOf(
+        SecondaryPlacementRegion.Delivery to R.string.settings_layout_page_delivery,
+    )),
 )
 
 internal val SecondaryAction.layoutLabel: Int get() = when (this) {
@@ -116,4 +125,10 @@ internal val SecondaryAction.layoutLabel: Int get() = when (this) {
     SecondaryAction.GitStageAll -> R.string.settings_layout_action_git_stage_all
     SecondaryAction.LinkCopy -> R.string.settings_layout_action_link_copy
     SecondaryAction.LinkOpen -> R.string.settings_layout_action_link_open
+    SecondaryAction.TaskWorkspace -> R.string.settings_layout_action_task_workspace
+    SecondaryAction.DirectoryIncludeHidden -> R.string.settings_layout_action_include_hidden
+    SecondaryAction.CalendarDeviceEvents -> R.string.settings_layout_action_device_events
+    SecondaryAction.PageData -> R.string.settings_layout_action_page_data
+    SecondaryAction.PageDelete -> R.string.settings_layout_action_page_delete
+    SecondaryAction.StopBackgroundAndSend -> R.string.settings_layout_action_stop_background
 }
