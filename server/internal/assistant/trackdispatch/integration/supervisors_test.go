@@ -214,7 +214,7 @@ func TestSpaceSupervisorReadonlyReview(t *testing.T) {
 				hub.sessions = append(hub.sessions, proto.Session{MachineID: "server", SessionID: id, Space: space, Assistant: true, Status: proto.StatusIdle})
 			}
 			now := time.Now().UTC().Add(-time.Minute)
-			hub.sessions = append(hub.sessions, proto.Session{MachineID: "server", SessionID: worker, Agent: "claude", Cwd: "/example", Status: proto.StatusDone, UpdatedAt: now})
+			hub.sessions = append(hub.sessions, proto.Session{MachineID: "server", SessionID: worker, Space: space, Agent: "claude", Cwd: "/example", Status: proto.StatusDone, UpdatedAt: now})
 			service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Logf: t.Logf})
 			// Seed a started assignment so review must resolve its execution binding after transfer.
 			tasks, err := json.Marshal([]assistant.PlanTask{{Title: criterion, TodoID: todo, Machine: "server", Readonly: true, UserRequested: true, Audience: tc.audience}})
