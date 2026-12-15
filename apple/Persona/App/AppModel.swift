@@ -5966,12 +5966,17 @@ final class AppModel {
     /// The model picked for the next message here, with assistantLaunchers (nil: the launcher's default).
     var assistantModels: [SessionKey: String] = [:]
 
-    /// A missing preference is the hub's compatibility signal. The node chooses how to deliver a steer.
-    func followUpSteer(_ key: SessionKey, text: String = "", choice: Bool? = nil) -> Bool? {
-        guard let row = latest(key), row.canSend, text != "/clear", text != "/compact" else { return nil }
-        let settings = key.group == (hub?.group ?? "") ? assistantConfig : heldAssistant(key.group)
-        guard let preference = settings?.interjectBackground,
-              !row.assistant || row.manager == nil || row.manager == settings?.manager else { return nil }
+    /// An older hub omits this setting. Never borrow a different hub's or manager's preference.
+    func followUpPreference(for row: Session) -> Bool? {
+        let settings = row.group == (hub?.group ?? "") ? assistantConfig : heldAssistant(row.group)
+        guard !row.assistant || row.manager == nil || row.manager == settings?.manager else { return nil }
+        return settings?.interjectBackground
+    }
+
+    /// Only the node chooses how to deliver a steer. Check live guards when dispatching, including outbox retries.
+    func followUpSteer(_ key: SessionKey, text: String, choice: Bool? = nil) -> Bool? {
+        guard let row = latest(key), row.canSend, text != "/clear", text != "/compact",
+              let preference = followUpPreference(for: row) else { return nil }
         if row.state == .needsYou || row.status == .blocked || row.pendingInteractions > 0 ||
             row.pendingSwitch != nil || row.switching == true || row.bypassPending ||
             row.compaction?.state == .running || compactionRequests[key] != nil || liveCompactionCells[key]?.value != nil ||

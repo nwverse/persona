@@ -8333,14 +8333,14 @@ struct Composer: View, Equatable {
     }
 
     /// The main conversation cannot answer yet: send goes to what is missing, the draft stays.
-    private var willQueue: Bool { status.isActive && model.followUpSteer(key) != true }
-
     private var gate: SendGate? { isMain && !status.isActive ? model.readinessGate(route: $failureRoute, pickModel: openAssistantModel) : nil }
 
     private var composerNotes: some View {
         let voice = model.voice
         let inCall = voice?.isLive(on: key) ?? false
         let session = model.session(key)
+        // Keep the ordinary placeholder for Steer. Only the send path needs to inspect pending cards.
+        let showQueueHint = status.isActive && session.flatMap { model.followUpPreference(for: $0) } != true
         let showsUltracodeLost = session.map { Ultracode.lostShown($0, features: model.features(key.group)) } == true
         let showsAgyQuota = !status.isActive && session.map(AgyQuotaNotice.applies) == true
         let showsModelFallback = session.flatMap { ModelFallbackText.card($0, headless: $0.assistant == true) } != nil
@@ -8517,7 +8517,7 @@ struct Composer: View, Equatable {
                     .transition(.opacity)
             } else if usesShellComposer {
                 // The shell's composer (docs/apple/ios.md「New shell」), whatever the style: the assistant's and an agent's (#1091).
-                ShellComposerBar(placeholder: willQueue ? String(localized: "Add a note (queued)")
+                ShellComposerBar(placeholder: showQueueHint ? String(localized: "Add a note (queued)")
                                      : (suggestion ?? (shellChat ? String(localized: "Ask \(model.assistantShownName)") : placeholder ?? String(localized: "Message Claude"))),
                                  text: textBinding, selection: $selection,
                                  focused: {
@@ -8597,7 +8597,7 @@ struct Composer: View, Equatable {
             } else if AppStyle.current.usesBeautifulUI {
                 // The BeautifulUI style's prompt bar; every other style keeps the original input line. Its direct
                 // model action opens the main chat's Change Model sheet, including on macOS (#6542).
-                PromptComposer(placeholder: willQueue ? String(localized: "Add a note (queued)") : (suggestion ?? placeholder ?? String(localized: "Message Claude")),
+                PromptComposer(placeholder: showQueueHint ? String(localized: "Add a note (queued)") : (suggestion ?? placeholder ?? String(localized: "Message Claude")),
                                text: textBinding, selection: $selection, focused: $fieldFocused,
                                hasAttachments: hasAttachments,
                                stop: status.isActive && model.session(key)?.canInterrupt == true ? { Task { await model.interrupt(key) } } : nil,
@@ -8684,7 +8684,7 @@ struct Composer: View, Equatable {
                                    }
                                })
             } else {
-                ComposerRow(placeholder: willQueue ? String(localized: "Add a note (queued)") : (suggestion ?? placeholder ?? String(localized: "Message Claude")),
+                ComposerRow(placeholder: showQueueHint ? String(localized: "Add a note (queued)") : (suggestion ?? placeholder ?? String(localized: "Message Claude")),
                             text: textBinding, selection: $selection, focused: $fieldFocused, canSend: canSend,
                             stop: status.isActive && model.session(key)?.canInterrupt == true ? { Task { await model.interrupt(key) } } : nil,
                             send: { deliverOrGate() }, quotes: contexts,

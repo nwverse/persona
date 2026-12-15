@@ -78,8 +78,18 @@ struct FollowUpDeliveryTests {
         #expect(try body(hub)["steer"] == nil)
     }
 
+    @Test func aRestoredSteerIsOmittedIfTheHubNoLongerSupportsIt() async throws {
+        let (app, hub) = try fixture(true)
+        #expect(app.sendNow(key, text: "Another thought"))
+        let pending = try #require(app.chat(key).pending.last)
+        #expect(pending.steer == true)
+        app.assistantSettingsSaved(try settings(nil))
+        #expect(await app.sendPending(key, pending) == .sent)
+        #expect(try body(hub)["steer"] == nil)
+    }
+
     @Test(arguments: [#","state":"idle""#, #","background_working":true"#, #","queued":["earlier"]"#,
-                      #","guest":true"#, #","origin":"inbox""#])
+                      #","guest":true"#, #","origin":"inbox""#, #","manager":"other""#])
     func noActiveSteerableTurnOmitsTheField(_ extra: String) async throws {
         let (app, hub) = try fixture(true, assistant: true, extra: extra)
         #expect(await app.send(key, text: "Hello"))
