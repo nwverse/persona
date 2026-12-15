@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
@@ -63,8 +64,30 @@ func readReleaseDeployedCommits(dir string) ([]byte, error) {
 	return data, err
 }
 
-// StageReleaseDeployedCommits fetches the history from the same release as the Hub binary.
-func StageReleaseDeployedCommits(ctx context.Context, client *http.Client, base string, m *Manifest, dir string) error {
+// StageReleaseHistory downloads the optional history before the Hub replaces its binary.
+// A historical release or a development build has no history to stage.
+func StageReleaseHistory(ctx context.Context, client *http.Client, release *Published, dir string, timeout time.Duration, source func() (string, error)) (*File, error) {
+	m := release.Manifest
+	if release.Development != nil || m.DeployedCommits == nil {
+		return nil, nil
+	}
+	base := release.Source
+	if base == "" {
+		var err error
+		base, err = source()
+		if err != nil {
+			return nil, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := stageReleaseDeployedCommits(ctx, client, base, m, dir); err != nil {
+		return nil, err
+	}
+	return m.DeployedCommits, nil
+}
+
+func stageReleaseDeployedCommits(ctx context.Context, client *http.Client, base string, m *Manifest, dir string) error {
 	a := m.DeployedCommits
 	if a == nil || a.Name != DeployedCommitsName || a.Size <= 0 || a.Size > maxDeployedManifestSize || !IsFullCommitSHA(m.Commit) {
 		return fmt.Errorf("invalid %s descriptor", DeployedCommitsName)
@@ -82,9 +105,21 @@ func StageReleaseDeployedCommits(ctx context.Context, client *http.Client, base 
 	return managerconf.WriteFileAtomic(filepath.Join(dir, DeployedCommitsName), data, 0o600)
 }
 
-// InstallReleaseDeployedCommits publishes verified history after the new Hub
-// confirms. The old build keeps its local history while rollback is possible.
-func InstallReleaseDeployedCommits(dir, staged, head string, a *File) error {
+// InstallReleaseHistory publishes the staged history after confirmation, or installs the packaged fallback.
+func InstallReleaseHistory(dir, staged, commit string, asset *File, logf func(string, ...any)) {
+	if asset != nil {
+		err := installReleaseDeployedCommits(dir, staged, commit, asset)
+		if err == nil {
+			return
+		}
+		logf("update: install %s: %v", DeployedCommitsName, err)
+	}
+	if err := InstallPackagedDeployedCommits(dir, commit); err != nil {
+		logf("update: install packaged %s: %v", DeployedCommitsName, err)
+	}
+}
+
+func installReleaseDeployedCommits(dir, staged, head string, a *File) error {
 	data, err := readReleaseDeployedCommits(staged)
 	if err != nil {
 		return err

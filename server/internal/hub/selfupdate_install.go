@@ -281,7 +281,13 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		fail(err)
 		return
 	}
-	history := u.stageReleaseHistory(ctx, r, staged)
+	history, historyErr := update.StageReleaseHistory(ctx, u.client, r, staged, updateRequestLimit, func() (string, error) {
+		src, err := u.installSource(m)
+		return src.url, err
+	})
+	if historyErr != nil {
+		u.h.logf("update: %s: %v", update.DeployedCommitsName, historyErr)
+	}
 	// The programs the hub runs beside it (persona-hub and persona-manager): this platform's build of each, checked like personad. One
 	// the release has no build of keeps its old file (persona-hub and persona-manager only when no service runs it:
 	// unreplaced).
@@ -624,29 +630,6 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		}
 		return
 	}
-}
-
-func (u *updater) stageReleaseHistory(ctx context.Context, r *update.Published, staged string) *update.File {
-	m := r.Manifest
-	if r.Development != nil || m.DeployedCommits == nil {
-		return nil
-	}
-	base := r.Source
-	if base == "" {
-		src, err := u.installSource(m)
-		if err != nil {
-			u.h.logf("update: %s: %v", update.DeployedCommitsName, err)
-			return nil
-		}
-		base = src.url
-	}
-	ctx, cancel := context.WithTimeout(ctx, updateRequestLimit)
-	defer cancel()
-	if err := update.StageReleaseDeployedCommits(ctx, u.client, base, m, staged); err != nil {
-		u.h.logf("update: %s: %v", update.DeployedCommitsName, err)
-		return nil
-	}
-	return m.DeployedCommits
 }
 
 // download fetches f of release m, the one the update installs, into dir: from the release's own address where the
