@@ -160,13 +160,9 @@ func TestKillingTheFakeEndsWhatItStarted(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(30 * time.Second)
-	for !fileHas(pidFile) {
-		if time.Now().After(deadline) {
-			_ = cmd.Process.Kill()
-			t.Fatal("the script never started its child")
-		}
-		time.Sleep(20 * time.Millisecond)
+	if !eventually(30*time.Second, func() bool { return fileHas(pidFile) }) {
+		_ = cmd.Process.Kill()
+		t.Fatal("the script never started its child")
 	}
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
@@ -175,14 +171,28 @@ func TestKillingTheFakeEndsWhatItStarted(t *testing.T) {
 	// The sleep's MSYS pid is not a Windows pid: ask Git Bash's ps whether it is still there.
 	ps := filepath.Join(filepath.Dir(mustGitBash(t)), "..", "usr", "bin", "ps.exe")
 	pid, _ := os.ReadFile(pidFile)
-	for time.Now().Before(deadline) {
+	gone := eventually(30*time.Second, func() bool {
 		out, err := exec.Command(ps, "-p", strings.TrimSpace(string(pid))).CombinedOutput()
-		if err != nil || !bytes.Contains(out, []byte("sleep")) {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+		return err != nil || !bytes.Contains(out, []byte("sleep"))
+	})
+	if !gone {
+		t.Fatal("the script's sleep outlived the killed fake")
 	}
-	t.Fatal("the script's sleep outlived the killed fake")
+}
+
+// eventually says whether ok holds within d, asking it again every 50 ms.
+func eventually(d time.Duration, ok func() bool) bool {
+	retry := time.NewTicker(50 * time.Millisecond)
+	defer retry.Stop()
+	deadline := time.After(d)
+	for !ok() {
+		select {
+		case <-deadline:
+			return ok()
+		case <-retry.C:
+		}
+	}
+	return true
 }
 
 func fileHas(path string) bool {
