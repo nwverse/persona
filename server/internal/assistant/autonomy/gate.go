@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/approval"
 	"strings"
 	"sync"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -178,6 +178,10 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 	case settings.ToolName:
 		if runtimePatch {
 			id, _, _, _ := prepared[0].ExtensionConfig.Snapshot()
+			var item settingsCardPayload
+			if id == "" || json.Unmarshal(ix.ToolInput, &item) != nil || item.Key != "extension."+id || item.Action != "set" || item.Redacted || len(item.Changes) != 0 {
+				return denyGate("extension_proposal_mismatch")
+			}
 			return allowGate(assistantwire.AutonomousActionPersonaSettings, "extension."+id, "runtime_patch")
 		}
 		return evaluatePersonaSettingsCard(ix)
@@ -513,6 +517,9 @@ func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep str
 
 // EvaluateParkWatch decides whether a non-forbidden park_watch command may execute without an approval card.
 func EvaluateParkWatch(caller TrustDecision, risk, machine, command string) GateDecision {
+	if caller.CanAudit() && !caller.Allowed() && risk != "low" {
+		return denyGate("policy_not_autonomous")
+	}
 	if !caller.Allowed() && !(caller.CanAudit() && risk == "low" && strings.TrimSpace(command) != "") {
 		return denyGate(caller.Reason())
 	}

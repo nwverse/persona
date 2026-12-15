@@ -1010,7 +1010,7 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	if !class.Valid() {
 		class = proto.SettingDecisionClass(o.Key, action, false)
 	}
-	if change.reversible != nil && settings.SettingRiskTier(o.Key, action, sensitive, class == proto.DecisionDirection || class == proto.DecisionOwnerKnows) == settings.Tier1InternalReversible && s.trustedInternalCaller(ctx, call.MachineID, call.SessionID) {
+	if _, historyOK := s.fleetStore().(resolvedInteractionInserter); historyOK && change.reversible != nil && settings.SettingRiskTier(o.Key, action, sensitive, class == proto.DecisionDirection || class == proto.DecisionOwnerKnows) == settings.Tier1InternalReversible && s.trustedInternalCaller(ctx, call.MachineID, call.SessionID) {
 		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, action, settings.InternalFleetAutonomyKey, class, cardSummary, change.reversible)
 	}
 	footer := settingcard.Text(ctx, l, title, o.Key, class, sensitive)

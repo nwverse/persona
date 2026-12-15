@@ -20,7 +20,8 @@ type ExtensionPatchAssessment struct {
 }
 
 func (a ExtensionPatchAssessment) Tier() autonomy.RiskTier { return a.tier }
-func (a ExtensionPatchAssessment) Reason() string          { return a.reason }
+
+func (a ExtensionPatchAssessment) Reason() string { return a.reason }
 
 // AssessExtensionPatch admits only declared scalar controls. Nested data requires owner review.
 func AssessExtensionPatch(p *extension.Extension, patch map[string]json.RawMessage) ExtensionPatchAssessment {
@@ -91,14 +92,17 @@ func (r runtimePatch) Snapshot() (string, string, json.RawMessage, json.RawMessa
 	a := r.assessment
 	return r.id, a.baseRevision, a.before, a.after
 }
+
 func (r runtimePatch) Commit(ctx context.Context) (string, error) {
 	id, base, b, a := r.Snapshot()
 	return r.manager.writeRuntimePatch(ctx, id, base, b, a, false)
 }
+
 func (h *Manager) RestoreExtensionConfig(ctx context.Context, id, revision string, before, after json.RawMessage) error {
 	_, err := h.writeRuntimePatch(ctx, id, revision, before, after, true)
 	return err
 }
+
 func (h *Manager) writeRuntimePatch(ctx context.Context, id, revision string, before, after json.RawMessage, undo bool) (string, error) {
 	reg := h.extensions.reg
 	p := reg.Snapshot(id)

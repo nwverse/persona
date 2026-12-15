@@ -1,8 +1,9 @@
 package settings
 
 import (
-	"github.com/nwverse/persona/server/internal/proto"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // RiskTier is shared by settings and the authorization engine.
@@ -35,9 +36,11 @@ func SettingRiskTier(key, action string, hasFields, payloadGuardOK bool) RiskTie
 	}
 	return Tier2OwnerSixClassSoft
 }
+
 func InternalFleetAutoApproved(key string) bool {
 	return SettingRiskTier(key, "set", false, true) == Tier1InternalReversible && fleetSetting(key)
 }
+
 func ReversibleSettingAutoApproved(key string) bool {
 	return displaySetting(key) && SettingRiskTier(key, "set", false, true) == Tier1InternalReversible
 }

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"io"
 	"maps"
 	"slices"
@@ -16,7 +15,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -493,7 +494,7 @@ func sameValue(a, b json.RawMessage) bool {
 // setExtensionSettings is set's card: the fields that change, before → after, checked first.
 func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*selfChange, error) {
 	var patch map[string]json.RawMessage
-	if err := json.Unmarshal(v, &patch); err != nil || patch == nil {
+	if err := json.Unmarshal(v, &patch); err != nil || patch == nil || connector.HasRepeatedField(v) {
 		return nil, errors.New(`value must be an object of the fields to change, like {"<field>": <value>}`)
 	}
 	p := h.extensions.reg.Snapshot(id)

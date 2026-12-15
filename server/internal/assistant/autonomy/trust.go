@@ -102,8 +102,7 @@ func (c CallerContext) WithOwnerConversation(v bool) CallerContext {
 
 // TrustDecision is the fail-closed outcome of EvaluateCaller.
 type TrustDecision struct {
-	policy string
-
+	policy    string
 	allowed   bool
 	role      assistantwire.AutonomousCallerRole
 	reason    string

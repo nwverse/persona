@@ -3,9 +3,10 @@ package autonomy
 import (
 	"context"
 	"errors"
+	"testing"
+
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/proto"
-	"testing"
 )
 
 func TestGuidedTier1Trust(t *testing.T) {
@@ -20,6 +21,7 @@ func TestGuidedTier1Trust(t *testing.T) {
 		}
 	}
 }
+
 func TestTier3HardRedLine(t *testing.T) {
 	for _, policy := range []string{"guided", "autonomous"} {
 		d := EvaluateCallerTrust(NewCallerContext(policy, "machine", "session").WithRoles(true, false, false, false))
@@ -43,6 +45,7 @@ func TestTier3HardRedLine(t *testing.T) {
 type failedAudit struct{ *memSettingStore }
 
 func (failedAudit) PutSetting(context.Context, string, any) error { return errors.New("unavailable") }
+
 func TestGuidedTier1AuditFailure(t *testing.T) {
 	d := EvaluateCallerTrust(NewCallerContext("guided", "machine", "session").WithRoles(true, false, false, false))
 	gate := EvaluateTaskPlan(d, false, "", false)

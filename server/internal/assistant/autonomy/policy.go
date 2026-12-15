@@ -2,7 +2,9 @@ package autonomy
 
 import (
 	"encoding/json"
+
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,10 +31,11 @@ const (
 func EvaluateCallerTrust(c CallerContext) TrustDecision {
 	d := verifyCaller(c)
 	d.policy = c.policy
-
 	return d
 }
-func (d TrustDecision) Trusted() bool  { return d.allowed }
+
+func (d TrustDecision) Trusted() bool { return d.allowed }
+
 func (d TrustDecision) Policy() string { return d.policy }
 
 func Authorize(trust TrustDecision, policy string, tier RiskTier) AuthDisposition {
@@ -52,6 +55,7 @@ func Authorize(trust TrustDecision, policy string, tier RiskTier) AuthDispositio
 	}
 	return DispositionDeny
 }
+
 func (d TrustDecision) CanAudit() bool {
 	return Authorize(d, d.policy, Tier1InternalReversible) == DispositionAllowAuditedReversible
 }
@@ -59,7 +63,7 @@ func (d TrustDecision) CanAudit() bool {
 // A hub card has no prepared rollback callback. Only the fixed display subset
 // can be proven reversible without the setter's payload checks.
 func displayChange(ix proto.Interaction) bool {
-	if ix.ToolName != settings.ToolName || ix.OutwardWrite || ix.DecisionClass != "" && ix.DecisionClass != proto.DecisionDirection && ix.DecisionClass != proto.DecisionOwnerKnows {
+	if connector.HasRepeatedField(ix.ToolInput) || ix.ToolName != settings.ToolName || ix.OutwardWrite || ix.DecisionClass != "" && ix.DecisionClass != proto.DecisionDirection && ix.DecisionClass != proto.DecisionOwnerKnows {
 		return false
 	}
 	var item settingsCardPayload
