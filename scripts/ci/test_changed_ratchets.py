@@ -965,7 +965,7 @@ class CoreUIGovernanceTests(CommandCase):
             "android/spacepro/src/main/kotlin/Panel.kt": 'Switch(checked, onCheckedChange = setMode)',
             "web/src/views/extensions/New.tsx": 'export const More = () => <FeatureBadge />',
             "web/src/views/chat/Extra.tsx": 'export const Extra = () => <button onClick={run} />',
-            "web/src/views/chat/Composer.tsx": (ROOT / "web/src/views/chat/FollowUpModeToggle.tsx").read_text(),
+            "web/src/views/chat/UnregisteredToggle.tsx": (ROOT / "web/src/views/chat/FollowUpModeToggle.tsx").read_text(),
             "web/src/views/chat/Tools.tsx": 'import {Panel} from "../settings/Panel"; const View = () => <Panel />',
             "web/src/views/chat/Side.tsx": 'import {Panel} from "../../modules/voice/Panel"; const View = () => <Panel />',
         }
