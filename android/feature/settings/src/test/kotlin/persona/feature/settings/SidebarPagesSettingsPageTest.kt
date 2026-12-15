@@ -437,6 +437,19 @@ class SidebarPagesSettingsPageTest {
             rule.onNode(hasText(label) and hasText("Hide")).assertExists()
         }
         capture("terminal")
+        for ((section, actions) in listOf(
+            "To-do calendar menu" to listOf("Show phone calendar events"),
+            "Published page cards" to listOf("Manage page data", "Delete page permanently"),
+            "Message delivery shortcuts" to listOf("Stop background tasks and send"),
+        )) {
+            rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(section))
+            rule.onNodeWithText(section).performClick()
+            for (label in actions) {
+                rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(label))
+                rule.onNode(hasText(label) and hasText("Hide")).assertExists()
+            }
+        }
+        capture("optional")
         rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Organize sidebar"))
         rule.onNodeWithText("Organize sidebar").performClick()
         rule.onNodeWithContentDescription("Hide Inbox from the sidebar and More").performClick()
