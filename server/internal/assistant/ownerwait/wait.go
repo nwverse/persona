@@ -58,6 +58,21 @@ func SuppressesRoutine(state string) bool {
 	}
 }
 
+// FreshCheckWork reports the #22485 backstop states: once the owner is verifying an accepted result
+// (user_check) or a review is pending, a later fresh assignment that has gone quiet still leaves stopped
+// work the supervisor must wake for, even if the worker never phrased a decision request. Parked and
+// needs_user are excluded: those waits already belong to the owner/Agent yield path.
+func FreshCheckWork(state string) bool {
+	return state == StateUserCheck || state == StatePendingReview
+}
+
+// FreshCheckFollowUpReminds is the exact decision the root follow-up gate makes for the fresh-work branch:
+// the task is in a #22485 backstop state AND the session has no live owner card. A live ask_user/approval
+// card or native needs-you state is the wait itself and is the one exception that keeps the backstop silent.
+func FreshCheckFollowUpReminds(state string, c proto.Session) bool {
+	return FreshCheckWork(state) && !LiveCardAwaits(c)
+}
+
 // CardAnswerWakeKey is the durable signal key raised when the bound card is answered.
 func CardAnswerWakeKey(interactionID string) string {
 	return "ask-answer@" + strings.TrimSpace(interactionID)

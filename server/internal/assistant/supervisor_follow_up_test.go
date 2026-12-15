@@ -304,3 +304,15 @@ func TestSupervisorWaitWithoutPriorReportOrFollowUp(t *testing.T) {
 		t.Fatalf("initial stopped worker lost: %+v", signals)
 	}
 }
+
+func TestSupervisorFollowUpFreshCheckWorkBackstop(t *testing.T) { // #22485; truth table ownerwait.TestFreshCheckFollowUpReminds
+	now := time.Now()
+	todo := Todo{ID: "fc", Supervision: &Supervision{State: reviewUserCheck}, Agents: []TodoAgent{{MachineID: "b", SessionID: "w", LinkedAt: now.Add(-20 * time.Minute)}}}
+	w := proto.Session{MachineID: "b", SessionID: "w", Status: proto.StatusDone, UpdatedAt: now.Add(-19 * time.Minute), LastText: "Task finished quietly."}
+	got := len(supervisorFollowUpSignals(todo, []proto.Session{w}, now))
+	w.State = proto.StateNeedsYou
+	carded := len(supervisorFollowUpSignals(todo, []proto.Session{w}, now))
+	if got != 1 || carded != 0 {
+		t.Fatalf("fresh-work backstop no-card=%d card=%d", got, carded)
+	}
+}

@@ -87,6 +87,32 @@ func TestLiveCardAwaitsAndSuppression(t *testing.T) {
 	}
 }
 
+func TestFreshCheckFollowUpReminds(t *testing.T) {
+	quiet := proto.Session{} // no needs-you state and no pending interaction: the live-card predicate is false
+	carded := proto.Session{State: proto.StateNeedsYou}
+	pendingCard := proto.Session{PendingInteractions: 1}
+	for _, state := range []string{StateUserCheck, StatePendingReview} {
+		if !FreshCheckWork(state) {
+			t.Fatalf("%s is a #22485 fresh-check backstop state", state)
+		}
+		if !FreshCheckFollowUpReminds(state, quiet) {
+			t.Fatalf("%s with no pending card must remind the supervisor", state)
+		}
+		if FreshCheckFollowUpReminds(state, carded) {
+			t.Fatalf("%s with a needs-you card must stay silent", state)
+		}
+		if FreshCheckFollowUpReminds(state, pendingCard) {
+			t.Fatalf("%s with a pending interaction card must stay silent", state)
+		}
+	}
+	// Parked/needs_user/empty/rework are owned by other wait paths, so the fresh-work backstop must not fire there.
+	for _, state := range []string{VerdictParked, StateNeedsUser, "", "rework", "accepted"} {
+		if FreshCheckWork(state) || FreshCheckFollowUpReminds(state, quiet) {
+			t.Fatalf("state %q is outside the fresh-check backstop", state)
+		}
+	}
+}
+
 func TestClipReason(t *testing.T) {
 	got := ClipReason("  one   line\nwith newline  ")
 	if got != "one line with newline" {
