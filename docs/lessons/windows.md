@@ -130,7 +130,7 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
 
 `server/internal/nodeupdate`; see [windows.md](../operations/windows.md) ("Updates through the hub"). Found on a physical Windows 11 machine on 2026-11-12:
 
-- **A running program's file cannot be replaced, but can be renamed**: `os.Rename(new, running.exe)` fails with access denied, while renaming `running.exe` away works. Move the old file aside, then put the new one in place; delete the aside file once its process is gone (deleting it earlier fails the same way).
+- **A running program's file cannot be replaced, but can be renamed**: `os.Rename(new, running.exe)` fails with access denied, while renaming `running.exe` away works. Move the old file aside, then put the new one in place; delete the aside file once its process is gone (deleting it earlier fails the same way). Every path that installs the node's own file needs this, not only the update protocol: a tailcat upload renamed over it and failed (#32712); both go through `nodeupdate.ReplaceProgram` / `replaceFile` now.
 - **Go's `os.Open` does not share delete**: a rename over a file this process (or any other) holds open fails with access denied. Close the file before renaming over it.
 - **Only files ending in `.exe` start**: `exec.Command` on a staged `.node-update-stage-123` reports "executable file not found". Anything that is run (the staged build's self-check, the watchdog's backup copy) needs the suffix.
 - **`FlushFileBuffers` needs a handle that may write**: `f.Sync()` on a file opened with `os.Open`, or on a directory, returns access denied. Open the file read-write to flush it; a directory cannot be flushed: use `MoveFileEx` with `MOVEFILE_WRITE_THROUGH` for a durable rename instead.
