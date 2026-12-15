@@ -679,3 +679,272 @@ func TestRetirementInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Exercise the whole gate with a future policy, without tying a regression
+// to today's floor or requiring a real bridge release.
+const retirementFixture = `{
+  "schema": 1,
+  "items": [{
+    "id": "example.list", "kind": "api",
+    "requires": {"min_client_protocol": 2, "verified_bridge": true, "evidence": ["historical-versions","external-consumers"]},
+    "providers": [{"file":"server/internal/list.go","match":"route","value":"GET /api/v1/todos"}],
+    "consumers": [{"match":"route","value":"GET /api/v1/todos"}],
+    "evidence": [{"check":"historical-versions","url":"https://example.com/history"},{"check":"external-consumers","url":"https://example.com/clients"}],
+    "state":"deprecated", "removed_in":""
+  }]
+}`
+
+func exampleLedger(t *testing.T) retirementLedger {
+	t.Helper()
+	l, err := decodeRetirements([]byte(retirementFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func wantRejection(t *testing.T, err error, reason string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("want rejection containing %q, got %v", reason, err)
+	}
+}
+
+func TestRetirementFieldIdentity(t *testing.T) {
+	const stored = "type Settings struct { TodosV2 *bool `json:\"todos_v2,omitempty\"` }\n"
+	const wire = "type View struct { TodosV2 bool `json:\"todos_v2\"` }\n"
+	const file = "server/internal/profile.go"
+	src := func(body string) retirementTree {
+		t.Helper()
+		s, err := goProvider(file, "package example\n"+body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return retirementTree{file: s}
+	}
+	key := selector{"json-key", "todos_v2"}
+	field := provider{File: file, selector: key, Type: "View", Symbol: "TodosV2"}
+	keep := field
+	keep.Type = "Settings"
+	l := exampleLedger(t)
+	l.Keep = []provider{keep}
+	l.Items[0].Providers = []provider{field}
+	l.Items[0].Consumers = []selector{key, {"symbol", "TodosV2"}}
+	p := releasePolicy{MinClientProtocol: 1, RecommendedBridge: "v1.0.0"}
+	t.Run("premature field deletion", func(t *testing.T) {
+		wantRejection(t, l.audit(src(stored+"// "+wire), p, nil), "View.TodosV2")
+	})
+	t.Run("exact key excludes all six preferences", func(t *testing.T) {
+		pattern := key.pattern(false)
+		for _, suffix := range []string{"auto_seen", "pending_review_sla_hours", "can_wait_sla_hours", "fold_children", "quiet_hours", "digest_window_minutes"} {
+			if pattern.MatchString(strings.ReplaceAll(wire, "todos_v2", "todos_v2_"+suffix)) {
+				t.Errorf("matched preference %s", suffix)
+			}
+		}
+		for _, text := range []string{stored, wire, `{"todos_v2":false}`, `{todos_v2: true}`, `@SerialName("todos_v2")`, `case value = "todos_v2"`, `object.todos_v2`} {
+			if !pattern.MatchString(text) {
+				t.Errorf("missed %s", text)
+			}
+		}
+		if pattern.MatchString(`{"expected_todos_v2": true}`) {
+			t.Error("matched write precondition")
+		}
+	})
+	t.Run("storage survives wire removal", func(t *testing.T) {
+		p.MinClientProtocol = 2
+		wantRejection(t, l.audit(src(stored+wire+"var extra = map[string]bool{\"todos_v2\": true}"), p, nil), "residual consumers")
+		if err := l.audit(src(stored+wire), p, nil); err != nil {
+			t.Fatal(err)
+		}
+		wantRejection(t, l.audit(src(wire), p, nil), "Settings.TodosV2")
+		wantRejection(t, l.audit(src(stored+strings.Replace(wire, "TodosV2", "Other", 1)), p, nil), "View.TodosV2")
+		wantRejection(t, l.audit(src(stored+wire+wire), p, nil), "found 2")
+		l.Items[0].State, l.Items[0].RemovedIn = "removed", "v1.1.0"
+		if err := l.audit(src(stored), p, nil); err != nil {
+			t.Fatal(err)
+		}
+		wantRejection(t, l.audit(src(stored+wire), p, nil), "want 0")
+		wantRejection(t, l.audit(src(stored+strings.Replace(wire, "TodosV2", "Other", 1)), p, nil), "removal blocked")
+	})
+}
+
+func TestRetirementMergeBase(t *testing.T) {
+	dir := t.TempDir()
+	retirementGit(t, dir, "init", "-q")
+	writeRetirementFile(t, dir, retirementFile, retirementFixture)
+	const original = "server/internal/list.go"
+	writeRetirementFile(t, dir, original, `package example
+const list = "GET /api/v1/todos"`)
+	retirementGit(t, dir, "add", retirementFile, original)
+	retirementGit(t, dir, "-c", "user.name=Example", "-c", "user.email=me@example.com", "-c", "commit.gpgSign=false", "commit", "-qm", "Record compatibility")
+	t.Setenv("CI_BASE_SHA", "HEAD")
+	const moved = "server/internal/moved.go"
+	retirementGit(t, dir, "mv", original, moved)
+	current := exampleLedger(t)
+	current.Items[0].Providers[0].File = moved
+	if err := current.checkBase(retirementBase(t, dir)); err != nil {
+		t.Fatalf("legitimate move: %v", err)
+	}
+	// Remove the provider and the record together in the working tree.
+	retirementGit(t, dir, "rm", "-qf", moved)
+	writeRetirementFile(t, dir, retirementFile, strings.Replace(retirementFixture, "example.list", "example.other", 1))
+	base := retirementBase(t, dir)
+	raw, err := os.ReadFile(filepath.Join(dir, retirementFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err = decodeRetirements(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRejection(t, current.checkBase(base), "missing retirement record")
+	originalLedger := exampleLedger(t)
+	originalLedger.Keep = []provider{{File: original, selector: selector{"symbol", "ChannelExpectedRevision"}}}
+	wantRejection(t, base.checkBase(originalLedger), "lost permanent")
+	originalLedger = exampleLedger(t)
+	originalLedger.Items[0].State, originalLedger.Items[0].RemovedIn = "removed", "v1.1.0"
+	wantRejection(t, base.checkBase(originalLedger), "changed removal record")
+	for _, tc := range []struct {
+		name, reason string
+		edit         func(*retirement)
+	}{
+		{"lower floor", "weakened", func(r *retirement) { r.Requires.MinClient-- }},
+		{"drop bridge", "weakened", func(r *retirement) { r.Requires.VerifiedBridge = false }},
+		{"drop evidence requirement", "weakened", func(r *retirement) { r.Requires.Evidence = r.Requires.Evidence[:1] }},
+		{"drop target", "lost retirement target", func(r *retirement) { r.Providers = nil }},
+		{"substitute target", "lost retirement target", func(r *retirement) { r.Providers[0].Value = "POST /api/v1/todos" }},
+		{"narrow consumers", "lost retirement target", func(r *retirement) { r.Consumers = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := exampleLedger(t)
+			tc.edit(&current.Items[0])
+			wantRejection(t, current.checkBase(base), tc.reason)
+		})
+	}
+}
+
+func writeRetirementFile(t *testing.T, dir, name, data string) {
+	t.Helper()
+	file := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetirementSchema(t *testing.T) {
+	for _, bad := range []string{
+		strings.Replace(retirementFixture, "schema", "unknown", 1),
+		strings.Replace(retirementFixture, "deprecated", "removed", 1),
+		strings.Replace(retirementFixture, "https://example.com/clients", "pending", 1),
+		strings.Replace(retirementFixture, `"route"`, `"substring"`, 1),
+		retirementFixture + "{}",
+	} {
+		if _, err := decodeRetirements([]byte(bad)); err == nil {
+			t.Errorf("accepted invalid ledger %s", bad)
+		}
+	}
+}
+
+func TestRetirementProductionScan(t *testing.T) {
+	dir := t.TempDir()
+	retirementGit(t, dir, "init", "-q")
+	l := exampleLedger(t)
+	p := releasePolicy{MinClientProtocol: 2, RecommendedBridge: "v1.0.0"}
+	writeRetirementFile(t, dir, "server/internal/list.go", "package example\nconst list = \"GET /api/v1/todos\"\n")
+	for _, name := range []string{"web/src/list.test.ts", "sdk/fixtures/history.json", "server/internal/testdata/list.go", "scripts/test/example.py"} {
+		writeRetirementFile(t, dir, name, `"GET /api/v1/todos"`)
+	}
+	retirementGit(t, dir, "add", ".")
+	if err := l.audit(retirementSources(t, dir, l), p, nil); err != nil {
+		t.Fatalf("fixture classified as production: %v", err)
+	}
+	writeRetirementFile(t, dir, "scripts/list.sh", `curl -X GET "$HUB/api/v1/todos"`)
+	retirementGit(t, dir, "add", "scripts/list.sh")
+	wantRejection(t, l.audit(retirementSources(t, dir, l), p, nil), "scripts/list.sh:1")
+	writeRetirementFile(t, dir, "scripts/list.sh", `curl -X POST "$HUB/api/v1/todos"`)
+	for _, name := range []string{"apple/Generated/List.swift", "android/generated/List.kt", "harmony/list.ets", "web/src/list.ts", "desktop/main.js", "browser-extension/run.js", "server/internal/app/list.go", "server/cmd/cli.go", "server/extensions/list.js", "sdk/templates/list.tmpl", "scripts/check.sh"} {
+		t.Run(name, func(t *testing.T) {
+			writeRetirementFile(t, dir, name, `call("GET", "/api/v1/todos?limit=1")`)
+			wantRejection(t, l.audit(retirementSources(t, dir, l), p, nil), name+":1")
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestRetirementMethods(t *testing.T) {
+	l := exampleLedger(t)
+	p := releasePolicy{MinClientProtocol: 2, RecommendedBridge: "v1.0.0"}
+	list := &l.Items[0]
+	list.State, list.RemovedIn = "removed", "v1.1.0"
+	tree := retirementTree{"server/internal/list.go": {text: `route("POST /api/v1/todos")
+        route("GET /api/v1/todos/places")
+        route("GET /api/v1/todos-old")
+        api("/todos", {
+          method: "POST"
+        })
+        c.JSON(ctx, http.MethodPost, "/api/v1/todos")
+        request('/api/v1/todos', 'POST')
+        navigate("/todos")`}}
+	if err := l.audit(tree, p, nil); err != nil {
+		t.Fatal(err)
+	}
+	tree["server/internal/list.go"] = retirementSource{text: `route("GET /api/v1/todos")`}
+	wantRejection(t, l.audit(tree, p, nil), "want 0")
+	delete(tree, "server/internal/list.go")
+	tree["server/internal/new.go"] = retirementSource{text: `route("GET /api/v1/todos")`}
+	wantRejection(t, l.audit(tree, p, nil), "new.go:1")
+	list.Consumers[0].Value = "POST /api/v1/todos"
+	list.Providers[0].Value = "POST /api/v1/todos"
+	if err := l.audit(tree, p, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetirementForecastAndEvidence(t *testing.T) {
+	l := exampleLedger(t)
+	r := &l.Items[0]
+	r.State, r.RemovedIn = "removed", "v1.1.0"
+	real := releasePolicy{RecommendedBridge: "v1.0.0"}
+	t.Setenv("UPGRADE_AUDIT_MIN_CLIENT", "2")
+	proposed := inventoryPolicy(t, real)
+	if !r.report(l, proposed, nil).ready() {
+		t.Fatal("expected a forecast with complete evidence")
+	}
+	wantRejection(t, l.audit(nil, real, nil), "minimum client protocol")
+	wantRejection(t, l.audit(nil, real, func(r retirement, hits []string) { r.report(l, proposed, hits) }), "minimum client protocol")
+	wantRejection(t, l.audit(nil, releasePolicy{MinClientProtocol: 2}, nil), "verified bridge missing")
+	for i, check := range r.Requires.Evidence {
+		candidate := exampleLedger(t)
+		item := &candidate.Items[0]
+		item.Evidence = slices.Delete(item.Evidence, i, i+1)
+		a := item.report(candidate, proposed, nil)
+		if a.ready() || !slices.Equal(a.manual, []string{check}) {
+			t.Fatalf("missing %s must require manual verification: %+v", check, a)
+		}
+		item.State, item.RemovedIn = "removed", "v1.1.0"
+		wantRejection(t, candidate.audit(nil, proposed, nil), check)
+	}
+}
+
+func TestRetirementSelectors(t *testing.T) {
+	for _, tc := range []struct {
+		match, value, text string
+		count              int
+	}{
+		{"config-key", "assistant.legacy.enabled", `{"assistant":{"legacy":{"enabled":false}}}`, 1},
+		{"config-key", "assistant.legacy.enabled", `{"assistant":{"other":{"enabled":true}},"assistant.legacy.enabled":1}`, 0},
+		{"symbol", "TodosV2", "OldTodosV2 TodosV2 TodosV2QuietHours", 1},
+		{"literal", "--old-mode", "--old-mode-extra --old-mode=off", 1},
+		{"route", "GET /api/v1/todos", `"POST /api/v1/todos" "GET /api/v1/todos" "GET /api/v1/todos/places"`, 1},
+	} {
+		p := provider{selector: selector{tc.match, tc.value}}
+		if n := len(p.find(retirementSource{text: tc.text})); n != tc.count {
+			t.Errorf("%+v: got %d", tc, n)
+		}
+	}
+}
