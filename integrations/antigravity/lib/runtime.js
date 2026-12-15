@@ -3402,24 +3402,27 @@ function findLastBlockAtOrBeforeSeq(blocks, seq) {
 }
 
 async function mapCheckpointRangeAsync(rawId, ctx, bStart, bEnd, opts) {
-  const { bDir, ver, cpIndex, tailComplete, rtState } = ctx;
+  const { bDir, ver, cpIndex, rtState } = ctx;
   const blocks = cpIndex.blocks;
   const firstBlk = blocks[bStart];
   const lastBlk = blocks[bEnd];
-  const expectedCount = lastBlk.nextStepIndex - firstBlk.stepIndex;
-  let sliceSteps = null;
-  const cachedSteps = getCachedTranscriptSteps(ver.target, cpIndex);
-  if (cachedSteps && cachedSteps.length >= lastBlk.nextStepIndex) {
-    sliceSteps = cachedSteps.slice(firstBlk.stepIndex, lastBlk.nextStepIndex);
-  } else {
-    sliceSteps = await readCheckpointSliceAsync(ver.target, firstBlk.byteOffset, lastBlk.nextByteOffset, expectedCount, {
-      signal: opts.signal,
-      priority: opts.priority,
-    });
-    if (!sliceSteps) {
+  // Only a newest page can extend the final block through a validated append.
+  const atTip = bEnd === blocks.length - 1;
+  const stepEnd = atTip ? ctx.metaSource.meta.count : lastBlk.nextStepIndex;
+  const byteEnd = atTip ? ver.size : lastBlk.nextByteOffset;
+  const cached = getCachedTranscriptSteps(ver.target, cpIndex);
+  // A rolling cursor may be ahead of the parsed snapshot. Its append starts
+  // at the index's byte boundary, so keep the cached blocks and read just that suffix.
+  const cachedEnd = !cached ? firstBlk.stepIndex : cached.length >= stepEnd ? stepEnd : cpIndex.stepCount;
+  let sliceSteps = cached?.slice(firstBlk.stepIndex, cachedEnd);
+  if (cachedEnd < stepEnd) {
+    const byteStart = cached ? cpIndex.byteLength : firstBlk.byteOffset;
+    const suffix = await readCheckpointSliceAsync(ver.target, byteStart, byteEnd, stepEnd - cachedEnd, opts);
+    if (!suffix) {
       clearCheckpointIndexes(ver.target);
       return null;
     }
+    sliceSteps = sliceSteps ? sliceSteps.concat(suffix) : suffix;
   }
   const isSteeredInput = steeredInputFor(rawId);
   const mapped = await stepsToItemsAsync(sliceSteps, {
@@ -3434,7 +3437,7 @@ async function mapCheckpointRangeAsync(rawId, ctx, bStart, bEnd, opts) {
     resumeState: firstBlk.mapState,
     resumeItems: [],
     skipCache: true,
-    turnEnded: bEnd === blocks.length - 1 && tailComplete ? rtState.turnEnded : false,
+    turnEnded: atTip && rtState.turnEnded,
     signal: opts.signal,
     priority: opts.priority,
   });
@@ -3442,7 +3445,7 @@ async function mapCheckpointRangeAsync(rawId, ctx, bStart, bEnd, opts) {
     const items = bStart > 0
       ? mapped.items.filter((it) => !(it.kind === "turn_duration" && it.seq < firstBlk.minStepSeq))
       : mapped.items.slice();
-    if (lastBlk.closedPendingReply && !(bEnd === blocks.length - 1 && tailComplete) &&
+    if (lastBlk.closedPendingReply && !atTip &&
         (bStart === 0 || lastBlk.closedPendingReply.seq >= firstBlk.minStepSeq)) {
       const id = `${lastBlk.closedPendingReply.line}#turn_duration`;
       if (!items.some((it) => it.id === id)) insertTurnDuration(items, lastBlk.closedPendingReply);
@@ -3462,12 +3465,13 @@ async function tryCheckpointItemsAsync(rawId, params, priority, signal, tailEntr
   const hasBefore = typeof params.before_seq === "number" && params.before_seq > 0;
   const hasThrough = typeof params.through_seq === "number" && params.through_seq > 0;
   const hasAfter = params.after_seq != null;
-  if (!hasBefore && !hasThrough && !hasAfter) return null;
+  const newest = !hasBefore && !hasThrough && !hasAfter;
+  if (newest && !(params.turns > 0 || params.limit > 0)) return null;
   const ctx = resolveValidCheckpointContext(rawId, tailEntry);
   if (!ctx) return null;
   const { bDir, ver, cpIndex, tailComplete, history, toSeq } = ctx;
   const fullCacheKey = `${bDir}|0|1|${history}|m${sentMsgVersionOf(rawId)}`;
-  if (hasCachedTranscript(ver.target) && hasCachedItems(fullCacheKey)) return null;
+  if (!newest && hasCachedTranscript(ver.target) && hasCachedItems(fullCacheKey)) return null;
   const blocks = cpIndex.blocks;
 
   if (hasThrough) {
@@ -3512,61 +3516,32 @@ async function tryCheckpointItemsAsync(rawId, params, priority, signal, tailEntr
   }
 
   const beforeSeq = params.before_seq;
-  if (!tailComplete && beforeSeq > cpIndex.maxSeq) return null;
-  const bEnd = findLastBlockBeforeSeq(blocks, beforeSeq);
+  if (hasBefore && !tailComplete && beforeSeq > cpIndex.maxSeq) return null;
+  const bEnd = newest ? blocks.length - 1 : findLastBlockBeforeSeq(blocks, beforeSeq);
   if (bEnd < 0) {
     if (cpIndex.minSeq > 0 && beforeSeq <= cpIndex.minSeq) return { items: [], has_more: false, history, to_seq: 0 };
     return null;
   }
-  if (!tailComplete && (bEnd === blocks.length - 1 || blocks[bEnd].hasUnclosedTailReply)) return null;
-  const hasTurns = typeof params.turns === "number" && params.turns > 0;
+  if (hasBefore && !tailComplete && (bEnd === blocks.length - 1 || blocks[bEnd].hasUnclosedTailReply)) return null;
+
+  // The tip contributes a whole block. A before cursor may cut anywhere in
+  // its block, so only count complete blocks strictly before it.
+  const turns = params.turns > 0;
+  const want = turns ? Math.min(Math.max(1, Math.floor(params.turns)), 10) : Infinity;
+  const maxItems = turns
+    ? (params.limit > 0 ? Math.min(Math.max(1, Math.floor(params.limit)), 2000) : 2000)
+    : (params.limit > 0 ? Math.min(params.limit, 500) : 80);
   let bStart = bEnd;
-  if (!hasTurns) {
-    const limit = typeof params.limit === "number" && params.limit > 0 ? Math.min(params.limit, 500) : 80;
-    let strictBefore = 0;
-    while (bStart > 0 && strictBefore < limit + 1) {
-      bStart--;
-      strictBefore += blocks[bStart].itemCount;
-    }
-    const sliceItems = await mapCheckpointRangeAsync(rawId, ctx, bStart, bEnd, { full: false, signal, priority });
-    if (!sliceItems) return null;
-    const out = page(sliceItems, params, { history, toSeq });
-    let hasEarlier = false;
-    for (let i = 0; i < bStart; i++) if (blocks[i].itemCount > 0) { hasEarlier = true; break; }
-    if (hasEarlier) out.has_more = true;
-    if (out.items.length) out.items = await hydrateExternalSizesAsync(out.items);
-    return out;
-  }
-  const want = Math.min(Math.max(1, Math.floor(params.turns)), 10);
-  const maxItems = typeof params.limit === "number" && params.limit > 0 ? Math.min(Math.max(1, Math.floor(params.limit)), 2000) : 2000;
-  let strictBeforeItems = 0;
-  let strictBeforePrompts = 0;
-  while (bStart > 0 && strictBeforeItems < maxItems && strictBeforePrompts < want) {
-    bStart--;
-    strictBeforeItems += blocks[bStart].itemCount;
-    strictBeforePrompts += blocks[bStart].pagePromptCount;
+  let itemCount = newest ? blocks[bEnd].itemCount : 0;
+  let prompts = newest ? blocks[bEnd].pagePromptCount : 0;
+  while (bStart > 0 && itemCount < maxItems && prompts < want) {
+    const block = blocks[--bStart];
+    itemCount += block.itemCount;
+    prompts += block.pagePromptCount;
   }
   const sliceItems = await mapCheckpointRangeAsync(rawId, ctx, bStart, bEnd, { full: false, signal, priority });
   if (!sliceItems) return null;
-  const sliceBefore = sliceItems.filter((it) => it.seq < beforeSeq);
-  let slicePrompts = 0;
-  let hasUser = false;
-  for (let i = 0; i < sliceBefore.length; i++) {
-    const it = sliceBefore[i];
-    if (it.role === "user" && (it.kind === "text" || it.kind === "image")) {
-      hasUser = true;
-      if (isTailUserBoundary(sliceBefore, i) && isPagePrompt(it)) slicePrompts++;
-    }
-  }
-  let earlierPrompts = 0;
-  let hasEarlier = false;
-  for (let i = 0; i < bStart; i++) {
-    if (blocks[i].itemCount > 0) hasEarlier = true;
-    earlierPrompts += blocks[i].pagePromptCount;
-  }
-  if (bStart > 0 && slicePrompts < want && sliceBefore.length < maxItems && !(earlierPrompts === 0 && slicePrompts === 0 && hasUser)) {
-    return null;
-  }
+  const hasEarlier = cpIndex.minSeq > 0 && cpIndex.minSeq < blocks[bStart].minStepSeq;
   const out = page(sliceItems, params, { history, toSeq });
   if (bStart > 0 && hasEarlier) out.has_more = true;
   if (out.items.length) out.items = await hydrateExternalSizesAsync(out.items);
