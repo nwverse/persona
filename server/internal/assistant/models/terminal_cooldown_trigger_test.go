@@ -54,7 +54,9 @@ func TestTerminalCooldownRecordOutcomeStrictTable(t *testing.T) {
 			s.terminalCooldown.Now = func() time.Time { return now }
 			s.terminalCfgMu.Lock()
 			s.terminalCfg = terminalCooldownConfig{Duration: 15 * time.Minute, Enabled: true, Match: tc.match, Notify: false}
-			s.terminalCfgAt = now
+			// The config TTL is wall-clock based: pin the cache timestamp to now, not the book's fixed clock, so a
+			// run later than the fixed instant does not expire the pinned mode and fall back to strict.
+			s.terminalCfgAt = time.Now()
 			s.terminalCfgMu.Unlock()
 			s.terminalCooldown.SetEnabled(true)
 
@@ -78,7 +80,7 @@ func TestTerminalCooldownProbeFailureReopensWithoutRegate(t *testing.T) {
 	s.terminalCooldown.Cooldown = time.Minute
 	s.terminalCfgMu.Lock()
 	s.terminalCfg = terminalCooldownConfig{Duration: time.Minute, Enabled: true, Match: terminalCooldownMatchStrict, Notify: false}
-	s.terminalCfgAt = now
+	s.terminalCfgAt = time.Now()
 	s.terminalCfgMu.Unlock()
 
 	key := terminalCooldownKey{Provider: "p", Model: "m"}
