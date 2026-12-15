@@ -306,6 +306,19 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return settings.NormalizeExtensionInstructionsMode(s.settings(ctx).ExtensionInstructionsMode), nil
 			},
 			set: s.setExtensionInstructionsMode},
+		{Setting: settings.ManagerEntry(settings.CompactInstructionsModeKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return settings.NormalizeCompactInstructionsMode(s.settings(ctx).CompactInstructionsMode), nil
+			},
+			set: s.setCompactInstructionsMode},
+		{Setting: settings.ManagerEntry(settings.CompactInstructionsCustomKey, getSet),
+			get: func(ctx context.Context) (string, error) { return s.settings(ctx).CompactInstructionsCustom, nil },
+			set: s.setCompactInstructionsCustom},
+		{Setting: settings.ManagerEntry(settings.CompactSummaryMaxBytesKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(settings.NormalizeCompactSummaryMaxBytes(s.settings(ctx).CompactSummaryMaxBytes)), nil
+			},
+			set: s.setCompactSummaryMaxBytes},
 		s.offByDefaultBoolSetting("assistant.conversation_topics_context", "assistant-settings_tool.change_conversation_topics_context", getSet,
 			func(v *Settings) **bool { return &v.ConversationTopicsContext }),
 		s.offByDefaultBoolSetting("assistant.conversation_topics_auto", "assistant-settings_tool.change_conversation_topics_auto", getSet,

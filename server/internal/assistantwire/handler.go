@@ -256,13 +256,16 @@ type ContextParams struct {
 // Receipts also carry what else the hub wants confirmed as delivered with the message (the background supervisor's
 // announcement, item_id "background_supervisor"): the node sends them all back as they are.
 type ContextResult struct {
-	RecoveryID          string             `json:"recovery_id,omitempty"`
-	Recovery            string             `json:"recovery,omitempty"`
-	CompactInstructions string             `json:"compact_instructions,omitempty"`
-	Text                string             `json:"text"`
-	Revision            int64              `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
-	ViewErrors          string             `json:"view_errors,omitempty"`
-	Receipts            []ViewErrorReceipt `json:"view_error_receipts,omitempty"`
+	RecoveryID          string `json:"recovery_id,omitempty"`
+	Recovery            string `json:"recovery,omitempty"`
+	CompactInstructions string `json:"compact_instructions,omitempty"`
+	// CompactInstructionsSet marks that CompactInstructions is an intentional value, including the empty string of
+	// the "none" mode. Older hubs omit it and nodes keep their last cached instruction (#32648).
+	CompactInstructionsSet bool               `json:"compact_instructions_set,omitempty"`
+	Text                   string             `json:"text"`
+	Revision               int64              `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
+	ViewErrors             string             `json:"view_errors,omitempty"`
+	Receipts               []ViewErrorReceipt `json:"view_error_receipts,omitempty"`
 }
 
 // ViewErrorReceipt names the reported errors of one reply as they were read: an ack whose digest no longer matches
