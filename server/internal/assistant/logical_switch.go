@@ -1572,25 +1572,24 @@ func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string
 		}
 	}
 	s.todos.mu.RUnlock()
-	waits := truth.Read(ctx, waitHost{s, todos, machine, sid, nil})
+	waits := truth.Read(ctx, waitHost{s, todos, machine, sid, nil, hidden})
 	waits.AuditSummary(summary, s.logf)
 	var ptrs []segmentrotate.OpenTodoPointer
 	for _, t := range todos {
 		if t.DoneAt != nil || t.CancelledAt != nil {
 			continue
 		}
-		review, waiting, blocker := "", cmp.Or(t.WaitingOn, t.WaitingKind), cmp.Or(t.WaitingOn, t.WaitingKind)
-		if v := t.Supervision; v != nil {
-			review = v.State
-			if w := v.Parked; w != nil {
-				waiting, blocker = w.WaitingOn, cmp.Or(w.Reason, w.WaitingOn)
-			}
+		phase := string(t.Phase)
+		if phase == "" && t.Supervision != nil {
+			phase = t.Supervision.State
 		}
-		if w := t.WaitState; w != nil {
-			waiting = string(w.WaitingOn)
-			blocker = cmp.Or(w.Reason, w.Target.Summary, w.Target.Ref, waiting)
+		item := truth.NewHandoff(t.ID, t.Title, phase, t.Stage, t.UpdatedAt, t.CreatedAt)
+		item.Wait(cmp.Or(t.WaitingOn, t.WaitingKind), "")
+		if v := t.Supervision; v != nil && v.Parked != nil {
+			item.Wait(v.Parked.WaitingOn, v.Parked.Reason)
 		}
-		ptrs = append(ptrs, truth.Pointer(waits, segmentrotate.NewOpenTodoPointer, t.ID, t.Title, string(t.Phase), review, t.Stage, waiting, blocker, t.UpdatedAt, t.CreatedAt))
+		item.Runtime(t.WaitState)
+		ptrs = append(ptrs, truth.Pointer(waits, item, segmentrotate.NewOpenTodoPointer))
 	}
 	return segmentrotate.FormatOpenTodoPointers(string(s.lang(ctx)), ptrs)
 }

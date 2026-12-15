@@ -1,12 +1,15 @@
-//persona:layer library
-
 // Package truth projects scoped, answerable waits for recovery and handoffs.
+//
+//persona:layer library
 package truth
 
 import (
 	"context"
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,10 +29,18 @@ type Projection struct {
 
 func Read(ctx context.Context, h Host) Projection {
 	p := Projection{ids: map[string]bool{}}
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
 	h.ReadWaits(ctx, &p)
 	if ctx.Err() != nil {
 		p.Missing("timeout")
 	}
+	slices.SortStableFunc(p.cards, func(a, b prompts.RecoveryEntry) int {
+		if c := strings.Compare(a.Source, b.Source); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Text, b.Text)
+	})
 	p.scanned = true
 	return p
 }
@@ -77,5 +88,30 @@ func Pending(c proto.Session) bool {
 func (p *Projection) Worker(id string, c proto.Session, awaiting, unread bool) {
 	if Pending(c) || awaiting || unread && (c.AwaitsReply || c.Work != nil && c.Work.Phase == proto.WorkBlocked && c.Work.On == proto.WaitUser) {
 		p.add(id, "worker_interaction")
+	}
+}
+
+// A2A reads only participant rows for an already scoped session. A full page
+// cannot establish absence, even when a database returns no error.
+func (p *Projection) ReadA2A(ctx context.Context, store interface {
+	A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]db.A2ARow, error)
+}, owner, machine, session string, ids []string) {
+	if machine == "" || session == "" {
+		p.Missing("a2a")
+		return
+	}
+	for _, state := range []string{"input_required", "auth_required"} {
+		if ctx.Err() != nil {
+			return
+		}
+		rows, err := store.A2AList(ctx, owner, machine, session, "", state, "", true, nil, 101)
+		if err != nil || len(rows) >= 101 {
+			p.Missing("a2a")
+		}
+		for _, r := range rows {
+			for _, id := range ids {
+				p.A2A(id, r.State)
+			}
+		}
 	}
 }

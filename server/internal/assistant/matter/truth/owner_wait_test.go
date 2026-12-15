@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/archguard/domainrules"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,7 +17,9 @@ type scan func(*Projection)
 
 func (s scan) ReadWaits(_ context.Context, p *Projection) { s(p) }
 func blocker(p Projection) string {
-	return Pointer(p, func(_, _, _, b string, _ time.Time) string { return b }, "task", "", "", "", "", "user", "check", time.Time{}, time.Time{})
+	item := NewHandoff("task", "", "", "", time.Time{}, time.Time{})
+	item.Wait("user", "check")
+	return Pointer(p, item, func(_, _, _, b string, _ time.Time) string { return b })
 }
 
 func TestIncompleteWait(t *testing.T) {
@@ -71,4 +74,21 @@ func TestSixFullSections(t *testing.T) {
 	if len(got) > 6144 || !utf8.ValidString(got) || strings.Count(got, "另有 ") != 7 || !strings.Contains(got, "todo_list") {
 		t.Fatal(got)
 	}
+}
+
+func TestDomainRules(t *testing.T) { domainrules.Check(t) }
+
+func TestWorkerAndA2AAlternatives(t *testing.T) {
+	p := Read(t.Context(), scan(func(p *Projection) {
+		p.Worker("agent", proto.Session{State: proto.StateNeedsYou}, false, false)
+		p.Worker("awaiting", proto.Session{}, true, false)
+		p.Worker("unread", proto.Session{AwaitsReply: true}, false, true)
+		p.Worker("working", proto.Session{State: proto.StateWorking}, false, false)
+		p.A2A("auth", "auth_required")
+		p.A2A("working", "working")
+	}))
+	if len(p.cards) != 4 || p.ids["working"] {
+		t.Fatal(p)
+	}
+	p.AuditSummary("waiting for user approval", func(string, ...any) { t.Fatal("backed wait triggered audit") })
 }

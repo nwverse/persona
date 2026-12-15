@@ -221,16 +221,20 @@ func (s *Service) stampCardlessClaimLocked(ctx context.Context, g superviseSigna
 	return v, err
 }
 
+func cardlessPendingAsk(t Todo, a acceptAsk, ok bool) bool {
+	return ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero()
+}
+
 func (s *Service) cardlessAskStops(t Todo, readableRequired bool) (stops, retry bool) {
 	if readableRequired {
 		a, readable, ok := s.askCopyReadable(t.ID)
 		if !readable {
 			return false, true
 		}
-		return ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero(), false
+		return cardlessPendingAsk(t, a, ok), false
 	}
 	a, ok := s.askCopy(t.ID)
-	return ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero(), false
+	return cardlessPendingAsk(t, a, ok), false
 }
 
 // cardlessConditions applies the current card and worker gates shared by admission and crash recovery.

@@ -1,12 +1,15 @@
 package truth
 
 import (
+	"fmt"
 	"html"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -94,9 +97,15 @@ func Assemble(language, id string, data prompts.CompactRecovery, budget int, ded
 	add(data.Waits, &d.Waits, capLive, false, 0)
 	add(data.Active, &d.Active, capLive, true, 1)
 	add(rules, &d.Rules, available*12/100, false, 2)
-	add(data.Decisions, &d.Decisions, available*19/100, false, 3)
+	decisionCap := available * 19 / 100
+	// A deduplicated checkpoint can reuse unused live and rule space for
+	// verbatim decisions, preserving the existing long-quote allowance.
+	if dedup {
+		decisionCap = min(available*53/100, budget-len(render())-available*21/100)
+	}
+	add(data.Decisions, &d.Decisions, decisionCap, false, 3)
 	add(data.Pins, &d.Pins, available*9/100, false, 4)
-	add(data.State, &d.State, min(1536, budget-len(render())-128), true, 5)
+	add(data.State, &d.State, min(available*25/100, budget-len(render())-128), true, 5)
 	add(data.Legacy, &d.Legacy, min(768, budget-len(render())), true, 6)
 	return render()
 }
@@ -144,4 +153,26 @@ func Notes(notes string) string {
 		return len(html.EscapeString(textfmt.ClipBytes(notes, budget))) > maxBytes
 	})
 	return textfmt.ClipBytes(notes, firstTooLong-1)
+}
+
+// Decisions retains the original words and provenance of each user choice.
+func Decisions(out *prompts.CompactRecovery, decisions []db.TodoDecisionRow, normalizeMemoryLine func(string) string) map[string]bool {
+	slices.SortFunc(decisions, func(a, b db.TodoDecisionRow) int {
+		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	seenDecisions := map[string]bool{}
+	for _, r := range decisions {
+		if r.SupersededBy != "" || r.Source != db.DecisionManual && r.Source != db.DecisionThread && r.Source != db.DecisionCard {
+			continue
+		}
+		seenDecisions[normalizeMemoryLine(r.Choice)] = true
+		out.Decisions = append(out.Decisions, prompts.RecoveryEntry{
+			Source: fmt.Sprintf("todo/%s/decision/%s source=%s %s/%s/%s at=%s", r.TodoID, r.ID, r.Source, r.SourceMachine, r.SourceSession, r.SourceMessage, r.CreatedAt.Format(time.RFC3339)),
+			Text:   r.Choice,
+		})
+	}
+	return seenDecisions
 }

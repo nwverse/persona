@@ -3,11 +3,9 @@ package assistant
 import (
 	"context"
 	"fmt"
-
 	"io"
 	"os"
 	"slices"
-
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +30,7 @@ func recoveryTodoInScope(t Todo, session string, main bool) bool {
 // compactRecoverySource reads only records in this managed conversation's scope. Agent outcomes are deliberately
 // excluded from user decisions. Thread/card/manual choices retain their own durable provenance.
 func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) compactRecoveryData {
-	var out compactRecoveryData
+	out := compactRecoveryData{Unknown: "scope"}
 	if p.SessionID == "" || len(p.RecoveryID) > 128 {
 		return out
 	}
@@ -48,8 +46,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	var todos []Todo
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
-
-		if isWorker && t.ID == worker.ID || !isWorker && recoveryTodoInScope(*t, p.SessionID, main) {
+		if isWorker && (t.ID == worker.ID || isAskTodo(t.ID) && t.Origin == p.SessionID) || !isWorker && recoveryTodoInScope(*t, p.SessionID, main) {
 			todos = append(todos, copyTodoLocked(t))
 		}
 	}
@@ -64,7 +61,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
-	waits := truth.Read(ctx, waitHost{s, todos, p.MachineID, p.SessionID, loadErr})
+	waits := truth.Read(ctx, waitHost{s, todos, p.MachineID, p.SessionID, loadErr, hidden})
 	waits.Apply(&out)
 	slugs := []string{}
 	lead := p.SessionID
@@ -140,23 +137,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			s.logf("compact recovery: recent decisions unavailable")
 		}
 	}
-	slices.SortFunc(decisions, func(a, b db.TodoDecisionRow) int {
-		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
-	seenDecisions := map[string]bool{}
-	for _, r := range decisions {
-		if r.SupersededBy != "" || r.Source != db.DecisionManual && r.Source != db.DecisionThread && r.Source != db.DecisionCard {
-			continue
-		}
-		seenDecisions[normalizeMemoryLine(r.Choice)] = true
-		out.Decisions = append(out.Decisions, prompts.RecoveryEntry{
-			Source: fmt.Sprintf("todo/%s/decision/%s source=%s %s/%s/%s at=%s", r.TodoID, r.ID, r.Source, r.SourceMachine, r.SourceSession, r.SourceMessage, r.CreatedAt.Format(time.RFC3339)),
-			Text:   r.Choice,
-		})
-	}
+	seenDecisions := truth.Decisions(&out, decisions, normalizeMemoryLine)
 	if !isWorker {
 		projectSlug := ""
 		if leader {
@@ -341,6 +322,7 @@ type waitHost struct {
 	todos        []Todo
 	machine, sid string
 	loadErr      error
+	hidden       map[string]bool
 }
 
 func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
@@ -356,10 +338,13 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	s.askTodos.Unlock()
 	open := map[string]bool{}
 	lists := machineSessions{}
-	refs := map[a2aRef]string{{h.machine, h.sid}: h.sid}
+	refs := map[a2aRef][]string{{h.machine, h.sid}: {h.sid}}
+	cfg := s.settings(ctx)
 	s.accept.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
+		s.accept.mu.Unlock()
 		p.Missing("acceptance")
+		return
 	}
 	s.accept.mu.Unlock()
 	for _, t := range h.todos {
@@ -369,15 +354,10 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		if t.CancelledAt != nil {
 			continue
 		}
-		if stops, retry := s.cardlessAskStops(t, true); retry {
+		if a, readable, ok := s.askCopyReadable(t.ID); !readable {
 			p.Missing("acceptance")
-		} else if stops {
-			a, ok := s.askCopy(t.ID)
-			if !ok {
-				p.Missing("acceptance")
-			} else {
-				p.Acceptance(t.ID, decideAsk(&a), a.ForBriefing)
-			}
+		} else if cardlessPendingAsk(t, a, ok) && a.RecheckAt.IsZero() && !ownerDecisionReturned(t.Supervision) && !acceptAskEndedForPolicy(&a, t, cfg.OrchestrationPolicy) {
+			p.Acceptance(t.ID, decideAsk(&a), heldForBriefing(&a))
 		}
 		if t.DoneAt != nil {
 			continue
@@ -392,7 +372,8 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		}
 		for _, a := range t.Agents {
 			if a.ReleasedAt == nil && a.DismissedAt == nil {
-				refs[a2aRef{a.MachineID, a.SessionID}] = t.ID
+				ref := a2aRef{a.MachineID, a.SessionID}
+				refs[ref] = append(refs[ref], t.ID)
 			}
 		}
 		for _, c := range agents {
@@ -403,7 +384,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	for _, a := range askround.SnapshotLines(questions, time.UTC, time.Now(), len(questions), func(id string) bool { return open[id] }, func(askTodo) bool { return false }) {
 		p.Ask(a.TodoID)
 	}
-	main := s.settings(ctx).Main
+	main := cfg.Main
 	if main != "" {
 		items, plans, err := s.feed(ctx, main, time.Now().Add(-7*24*time.Hour))
 		if err != nil {
@@ -415,7 +396,8 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 			}
 		}
 		for _, plan := range plans {
-			if plan.State == planOpen && (plan.Conversation == h.sid || slices.Contains(planSnapshotRow(plan, time.UTC).Supervisors, h.sid)) {
+			supervisors := planSnapshotRow(plan, time.UTC).Supervisors
+			if plan.State == planOpen && !h.hidden[plan.Conversation] && (h.sid == main || plan.Conversation == h.sid || slices.Contains(supervisors, h.sid)) && !slices.ContainsFunc(supervisors, func(id string) bool { return h.hidden[id] }) {
 				p.Plan(plan.ID)
 			}
 		}
@@ -425,19 +407,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		p.Missing("a2a")
 		return
 	}
-	for ref, id := range refs {
-		if ref.Machine == "" || ref.Session == "" {
-			p.Missing("a2a")
-			continue
-		}
-		for _, state := range []string{"input_required", "auth_required"} {
-			rows, err := st.A2AList(ctx, a2aSessionCaller(ref).Owner, ref.Machine, ref.Session, "", state, "", true, nil, 101)
-			if err != nil || len(rows) >= 101 {
-				p.Missing("a2a")
-			}
-			for _, r := range rows {
-				p.A2A(id, r.State)
-			}
-		}
+	for ref, ids := range refs {
+		p.ReadA2A(ctx, st, a2aSessionCaller(ref).Owner, ref.Machine, ref.Session, ids)
 	}
 }
