@@ -679,7 +679,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
             if (id === NAV_SEARCH_CHATS) {
               const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
               return (
-                // ui-placement-ok: projected sidebar search
+                // projected sidebar search
                 <button
                   key={id}
                   type="button"
@@ -701,7 +701,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
             if (id === NAV_OPEN_SPLIT) {
               const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
               return (
-                // ui-placement-ok: projected split-view action
+                // projected split-view action
                 <button
                   key={id}
                   type="button"
@@ -1187,7 +1187,7 @@ function NavGrid({ pages, more = [], activeKey, go, onNavigate }: { pages: NavPa
         );
       })}
       {more.length > 0 && (
-        // ui-placement-ok: keeps tucked navigation pages reachable
+        // keeps tucked navigation pages reachable
         <button
           type="button"
           onClick={(e) => setMenuEl(menuEl ? null : e.currentTarget)}
@@ -1204,7 +1204,7 @@ function NavGrid({ pages, more = [], activeKey, go, onNavigate }: { pages: NavPa
         </button>
       )}
       {menuEl && (
-        // ui-placement-ok: lists the tucked navigation pages
+        // lists the tucked navigation pages
         <Menu anchor={menuEl} onClose={() => setMenuEl(null)} align="right" width={220} header={t("sidebar.more_pages")} items={morePagesMenu(more, activeKey, onNavigate)} />
       )}
     </nav>
@@ -1242,7 +1242,7 @@ function CampSegments<T extends string>({ options, value, onChange, label, class
       {options.map((o, i) => {
         const on = o.id === value;
         return (
-          // ui-placement-ok: switches tabs within the current sidebar view
+          // switches tabs within the current sidebar view
           <button
             key={o.id}
             type="button"
