@@ -1,8 +1,20 @@
 # Lessons: extension settings lifecycle
 
+- GitHub settings display a snapshot of Inbox mutes (#32388). Sending it back with an unrelated CI change
+  can erase another device’s edits. Keep the writes separate. Applying a mute files open messages, so rolling
+  back a connector preference cannot undo an early Inbox write.
+
+- When a standard built-in keeps its module's connector address, count all catalog entries for that
+  resource ID (#32188). Checking only entries with a module lifecycle misses a second extension card
+  that can show the program as running while the account is signed out.
+
 - When moving a connector into a standard built-in (#31852), replay the chosen account and preferences
   before its first poll. Drain the old watcher before starting the replacement. Restoring the legacy
   connector in that interval starts a second producer with access to the same sealed checkpoint.
+
+- Test upgrades with the old market manifest (#32363). Giving the new manifest an old version number
+  misses the case where the registry accepts an installation but the runtime refuses its connector.
+  After a settings write, reopen the same store without the built-in and check the package and its grants.
 
 - A Messages ROWID belongs to one Mac (#31852). Bind a legacy cursor to its original Mac before the
   first selection change, even if syncing has yet to start. Keep each Mac's position in the same
