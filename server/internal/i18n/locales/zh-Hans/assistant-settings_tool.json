@@ -504,5 +504,7 @@
   "title_cross_space_borrow": "允许主对话临时借阅隐私空间",
   "change_cross_space_borrow": "允许主对话临时借阅隐私空间：{before} → {after}",
   "title_rework_escalation": "打回时自动升级模型",
-  "change_rework_escalation": "打回时自动升级模型：{before} → {after}。梯子对后续任务评审生效。"
+  "change_rework_escalation": "打回时自动升级模型：{before} → {after}。梯子对后续任务评审生效。",
+  "title_terminal_cooldown": "终端模型不可用冷却",
+  "change_terminal_cooldown": "终端模型冷却：{changes}。对后续模型不可用暂停生效。"
 }
