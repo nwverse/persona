@@ -16,6 +16,8 @@ enum class PhoneSource(@StringRes val title: Int, @StringRes val detail: Int, in
     Device(R.string.phonetools_source_device, R.string.phonetools_source_device_detail, "device", "设备信息"),  // i18n-ignore: named so in tool results for the model
     Notifications(R.string.phonetools_source_notifications, R.string.phonetools_source_notifications_detail, "notifications", "通知"),  // i18n-ignore: named so in tool results for the model
     Calls(R.string.phonetools_source_calls, R.string.phonetools_source_calls_detail, "calls", "电话"),  // i18n-ignore: named so in tool results for the model
+    Messages(R.string.phonetools_source_messages, R.string.phonetools_source_messages_detail, "messages", "短信"),  // i18n-ignore: named so in tool results for the model
+    Alarms(R.string.phonetools_source_alarms, R.string.phonetools_source_alarms_detail, "alarms", "闹钟"),  // i18n-ignore: named so in tool results for the model
 }
 
 /** A confirmation's text, written out with the resources of the language the phone shows. */
@@ -42,6 +44,7 @@ internal object PhoneToolCatalog {
     val confirmedWriteNames = setOf(
         "phone_calendar_create_event", "phone_calendar_update_event", "phone_calendar_delete_event",
         "phone_contacts_create", "phone_contacts_update", "phone_call_start",
+        "phone_alarm_create", "phone_timer_start", "phone_alarm_cancel",
     )
     /**
      * The hub's phoneConfirmedTools (server/internal/hub/hub.go), including tools only iOS offers today, so the check
@@ -358,6 +361,42 @@ internal object PhoneToolCatalog {
                 "kind" to string("phone (default), facetime or facetime_audio.", listOf("phone", "facetime", "facetime_audio")),
                 "name" to string("Who is being called, shown on the approval card."),
             ), listOf("number"), foreground = true, confirmation = { args -> CallTool.confirmation(args) }),
+        // No Persona card, as on iOS: the user sends (or not) in the messages app, which is the decision (MessagesTool.kt).
+        tool("phone_messages_compose",
+            "Open the iPhone's message compose sheet (SMS / iMessage) with the recipients and text filled in. The user " +
+                "reviews it and taps Send themselves, or cancels: the result is sent, cancelled or failed, and nothing is " +
+                "sent without them. Resolve the recipient's number with phone_contacts_search first, and ask when a " +
+                "contact has several numbers. Persona must be open on the iPhone. It cannot read messages or message history.",
+            PhoneSource.Messages, mapOf(
+                "recipients" to array("Phone numbers or iMessage email addresses, at least one.",
+                    string("A phone number or email address.")),
+                "body" to string("The message text."),
+            ), listOf("recipients", "body"), foreground = true),
+        // The clock app sets them after Persona's card (AlarmsTool.kt); iOS uses AlarmKit. Android cannot read the clock's
+        // alarms back, so phone_alarms_list, phone_alarm_pause and phone_alarm_resume stay iOS only.
+        tool("phone_alarm_create",
+            "Set an alarm that rings like the Clock app's, even in silent mode or Focus. `time` is either HH:mm " +
+                "(24-hour, the next time it comes, or on the `repeat` days) or an ISO 8601 date and time with a " +
+                "timezone for one exact moment. The user must approve on the phone. Returns the alarm's id.",
+            PhoneSource.Alarms, mapOf(
+                "time" to string("HH:mm (24-hour), or ISO 8601 date-time with a timezone."),
+                "repeat" to array("Days it repeats on, with HH:mm: mon, tue, wed, thu, fri, sat, sun. Default: once.",
+                    string("A weekday.", AlarmRequest.WEEKDAYS)),
+                "label" to string("What the alarm is for, shown when it rings."),
+            ), listOf("time"), foreground = true, confirmation = { args -> AlarmsTool.alarmConfirmation(args) }),
+        tool("phone_timer_start",
+            "Start a countdown timer that rings when it ends, even in silent mode or Focus. The user must approve on " +
+                "the phone. Returns the timer's id (pause, resume and cancel it with that id).",
+            PhoneSource.Alarms, mapOf(
+                "seconds" to integer("Length in seconds, 1–86400.", 1, 86_400),
+                "label" to string("What the timer is for."),
+            ), listOf("seconds"), foreground = true, confirmation = { args -> AlarmsTool.timerConfirmation(args) }),
+        tool("phone_alarm_cancel",
+            "Cancel (delete) an alarm or timer Persona set: pass its id from phone_alarms_list. The user must approve " +
+                "on the phone.",
+            PhoneSource.Alarms, mapOf(
+                "id" to string("Alarm or timer id from phone_alarms_list."),
+            ), listOf("id"), foreground = true, confirmation = { args -> AlarmsTool.cancelConfirmation(args) }),
         tool("phone_notify",
             "Post a notification on the phone. Use it to tell the user about something that happened while they were not " +
                 "looking (a long task finished, a build failed). delay_seconds schedules it a few seconds or minutes later; " +

@@ -9,11 +9,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 )
 
 const (
-	Channel          = "larkx"
+	// Channel is the visitor-DM channel id; the neutral port owns the literal.
+	Channel          = guestdm.Channel
 	guestVersion     = 1
 	modeOff          = "off"
 	modeShadow       = "shadow"
@@ -81,12 +82,10 @@ type message struct {
 	Files    []json.RawMessage `json:"files"`
 }
 
-// Host is the manager surface needed by admission and hand-over.
-type Host interface {
-	ConfigRaw() json.RawMessage
-	Audit(action, reason string, fields map[string]any)
-	CallAssistant(ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error
-}
+// Host is the manager surface needed by admission and hand-over. It is the
+// neutral guestdm port, aliased so this component's call sites and tests keep
+// their package-local name.
+type Host = guestdm.Host
 
 // Service owns process-local duplicate, busy and rate-limit state.
 type Service struct {
