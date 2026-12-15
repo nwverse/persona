@@ -44,7 +44,8 @@ func TestLarkxDMGuestTurnGolden(t *testing.T) {
 func TestLarkxDMGuestTurnWorkspaceSection(t *testing.T) {
 	got := RenderLarkxDMGuestTurn(LarkxDMGuestTurn{Language: "English", Max: 3000, RequestID: "om_ws",
 		Question: "read the handler", Workspace: true, WorkspaceTools: []string{"workspace_code_read", "workspace_log_read"}})
-	for _, want := range []string{"Scoped read-only research tools", "workspace_code_read", "workspace_log_read", "up to 6 times", "om_ws"} {
+	for _, want := range []string{"Scoped read-only research tools", "workspace_code_read", "workspace_log_read", "up to 6 times", "om_ws",
+		"at most 15 minutes", "split it into several", "If no workspace read succeeds", "no live evidence"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("workspace prompt missing %q", want)
 		}
