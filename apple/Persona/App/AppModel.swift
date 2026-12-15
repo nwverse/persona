@@ -4753,8 +4753,13 @@ final class AppModel {
         // WatchSync drops unchanged content; repeated calls still drive its freshness resend and the widget writer.
         summariesChanged()
         var effortSettled = false
+        var withdrawnSettled = false
         for (old, new) in olds {
             for session in new {
+                if let withdrawn = session.withdrawnQueuedIDs, !withdrawn.isEmpty,
+                   chats[session.key]?.settleWithdrawnQueued(withdrawn) == true {
+                    withdrawnSettled = true
+                }
                 if let effort = session.pendingEffort {
                     if effortRequests[session.key] == nil { updateOutboxEffort(session.key, to: effort) }
                     if session.effortChangeFailed == true, visibleSession == session.key,
@@ -4777,6 +4782,7 @@ final class AppModel {
             notifyTransitions(old: old, new: new)
             AgentSync.shared.sessions(new)
         }
+        if withdrawnSettled { saveOutbox() }
         if effortSettled { flushOutbox() }
         #if canImport(PersonaAgentSwitch)
         if observeAgentSwitch, !olds.isEmpty {

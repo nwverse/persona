@@ -5,6 +5,7 @@ import persona.core.contracts.HubScope
 import persona.core.contracts.ImagePayload
 import persona.core.contracts.Item
 import persona.core.contracts.MessageEcho
+import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.MessageEvidence
 import persona.core.contracts.api.MessageRequest
@@ -451,7 +452,12 @@ class OutboxMessageSender(
                 else -> Unit
             } }
         }
-        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { sessions.collect(receiptState::sessions) }
+        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            sessions.collect { list ->
+                receiptState.sessions(list)
+                settleWithdrawnQueued(list)
+            }
+        }
         scope.launch {
             connection.state.collect { if (it != persona.core.contracts.api.ConnectionState.Online) receiptState.reconnect() }
         }
@@ -730,6 +736,39 @@ class OutboxMessageSender(
                     wake.trySend(Unit)
                 }
             }
+        }
+    }
+
+    /**
+     * Settles local outbox bubbles for Persona-sent messages removed from a native runtime queue before ever executing
+     * (`withdrawn_queued_ids`, #32509). Unlike transcript echoes, these messages never ran, so no authoritative delivery
+     * event is published.
+     */
+    private suspend fun settleWithdrawnQueued(sessions: List<Session>) {
+        val withdrawnBySession = buildMap<SessionKey, Set<String>> {
+            for (session in sessions) {
+                val ids = session.withdrawnQueuedIds.orEmpty()
+                    .mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }
+                    .toHashSet()
+                if (ids.isNotEmpty()) put(session.key, ids)
+            }
+        }
+        if (withdrawnBySession.isEmpty()) return
+        lifecycle.withLock {
+            if (!job.isActive) return@withLock
+            val withdrawnSettleStates = reconcilable + dispatchable + OutboxState.Refused
+            var anyMoved = false
+            for (entry in store.entries.first()) {
+                if (entry.state !in withdrawnSettleStates) continue
+                val ids = withdrawnBySession[entry.session] ?: continue
+                if (entry.clientMessageId.lowercase() !in ids && entry.opId?.lowercase()?.let { it in ids } != true) continue
+                if (store.transition(entry.clientMessageId, withdrawnSettleStates, OutboxState.Shown)) {
+                    inlineImages.remove(entry.clientMessageId)
+                    unstall(entry.clientMessageId)
+                    anyMoved = true
+                }
+            }
+            if (anyMoved) wake.trySend(Unit)
         }
     }
 

@@ -31,6 +31,13 @@ extension ChatStore {
 
     /// Only fresh session changes terminate a local attempt; an old idle/failure snapshot is not its result.
     func updateSendFeedback(_ session: Session, previous: Session?) {
+        if var feedback = sendFeedback, feedback.phase != .finished,
+           let withdrawn = session.withdrawnQueuedIDs,
+           withdrawn.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(feedback.id.uuidString) == .orderedSame }) {
+            feedback.finish(feedback.id)
+            sendFeedback = feedback
+            return
+        }
         // Runtime snapshots do not decide whether an in-flight request was accepted.
         guard var feedback = sendFeedback, feedback.phase == .processing else { return }
         let terminal = (session.status == .blocked || session.status == .offline) && session.status != previous?.status

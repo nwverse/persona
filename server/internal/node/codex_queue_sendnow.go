@@ -4,14 +4,15 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // codexQueueListPage is one `thread/queue/list` result page.
 type codexQueueListPage struct {
-	Data       []codexQueueEntry `json:"data"`
-	NextCursor string            `json:"nextCursor"`
+	Data       []codexqueue.Entry `json:"data"`
+	NextCursor string             `json:"nextCursor"`
 }
 
 // codexQueueMaxPages bounds how many queue pages a Send-now reconcile scans. A personal Codex
@@ -73,7 +74,7 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 	}
 	if want == "" && len(entries) > 0 {
 		// The session snapshot may be stale right after a queue push; the persistent list is authoritative.
-		want = entries[0].text()
+		want = entries[0].Text()
 	}
 	entry, perr := planCodexQueuedNow(want, entries)
 	if perr != nil {
@@ -83,33 +84,36 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 	if err := c.wire.call(ctx, "turn/steer", map[string]any{
 		"threadId":       t.id,
 		"expectedTurnId": turnID,
-		"input":          codexSteerInput(entry.text()),
+		"input":          codexSteerInput(entry.Text()),
 	}, nil); err != nil {
 		return err
+	}
+	if cid := entry.ClientMsgID(); cid != "" {
+		n.markCodexQueuedConsumed(id, cid)
 	}
 
 	if err := c.wire.call(ctx, "thread/queue/delete", map[string]any{
 		"threadId":           t.id,
-		"queuedSubmissionId": entry.ID,
+		"queuedSubmissionId": entry.ID(),
 	}, nil); err != nil {
-		return codexQueueRemovalUncertain(entry.ID, err)
+		return codexQueueRemovalUncertain(entry.ID(), err)
 	}
 	// Confirm over EVERY page, not just the first: the deleted id can only be proven gone once the
 	// whole cursor chain has been read.
 	_, after, lerr := codexQueueListAll(ctx, c, t.id)
 	if lerr != nil {
-		return codexQueueRemovalUncertain(entry.ID, lerr)
+		return codexQueueRemovalUncertain(entry.ID(), lerr)
 	}
 	for _, e := range after {
-		if e.ID == entry.ID {
-			return codexQueueRemovalUncertain(entry.ID, nil)
+		if e.ID() == entry.ID() {
+			return codexQueueRemovalUncertain(entry.ID(), nil)
 		}
 	}
 	// The steer consumed the entry: drop the projected row at once instead of waiting for
 	// thread/queue/changed or the cache TTL.
 	texts := make([]string, 0, len(after))
 	for _, e := range after {
-		if tx := e.text(); tx != "" {
+		if tx := e.Text(); tx != "" {
 			texts = append(texts, tx)
 		}
 	}
@@ -157,8 +161,8 @@ func codexQueueList(ctx context.Context, c *codexRemote, threadID, cursor string
 // codexQueueListAll follows nextCursor until the queue is exhausted and returns every entry. It
 // refuses past codexQueueMaxPages instead of truncating, because a truncated list cannot prove
 // match uniqueness.
-func codexQueueListAll(ctx context.Context, c *codexRemote, threadID string) (codexQueueListPage, []codexQueueEntry, error) {
-	var all []codexQueueEntry
+func codexQueueListAll(ctx context.Context, c *codexRemote, threadID string) (codexQueueListPage, []codexqueue.Entry, error) {
+	var all []codexqueue.Entry
 	cursor := ""
 	var first codexQueueListPage
 	for pageIndex := 0; pageIndex < codexQueueMaxPages; pageIndex++ {

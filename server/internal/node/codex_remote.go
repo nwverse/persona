@@ -24,6 +24,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -1387,6 +1388,7 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			queueErr := c.wire.call(ctx, "thread/queue/add", queueParams, &ack)
 			if queueErr == nil && ack.QueuedSubmission.ID != "" {
 				markSendQueued(ctx)
+				n.noteCodexQueued(id, c.spec.Home, t.id, clientID, codexqueue.SourceWire)
 				n.appendCodexQueueText(t.id, text)
 				n.refreshCodexQueueFromWire(c, t.id)
 				n.notifyCodex()

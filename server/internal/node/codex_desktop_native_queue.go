@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/codexqueue"
 )
 
 func missingCodexDesktopBus(err error) bool {
@@ -285,6 +287,7 @@ func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSou
 	}
 	if pending {
 		markSendQueued(ctx)
+		n.noteCodexQueued(n.codexSessionIDFor(src.home, src.thread), src.home, src.thread, id, codexqueue.SourceSQLite)
 		return nil
 	}
 	params := map[string]any{"threadId": src.thread, "clientUserMessageId": id, "input": input}
@@ -309,6 +312,7 @@ func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSou
 		return uncertain(errors.New("Codex returned no matching message receipt"))
 	}
 	markSendQueued(ctx)
+	n.noteCodexQueued(n.codexSessionIDFor(src.home, src.thread), src.home, src.thread, id, codexqueue.SourceSQLite)
 	n.notifyCodex()
 	return nil
 }
@@ -404,6 +408,7 @@ func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codex
 		return uncertain(fmt.Errorf("Codex queue returned no matching message receipt: %s", diagnostic))
 	}
 	markSendQueued(ctx)
+	n.noteCodexQueued(n.codexSessionIDFor(src.home, src.thread), src.home, src.thread, id, codexqueue.SourceSQLite)
 	n.notifyCodex()
 	return nil
 }

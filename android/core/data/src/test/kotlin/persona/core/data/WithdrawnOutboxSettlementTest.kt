@@ -122,6 +122,51 @@ class WithdrawnOutboxSettlementTest {
         sender.close()
     }
 
+    @Test fun withdrawnQueuedIdOnSessionSettlesOutboxAndClosesReceipt() = runTest {
+        val connection = FakeConnection().apply {
+            lastHello = Hello(hubId = "hub", features = listOf("message_send_state"), messageSendState = 1)
+            currentHello.value = SocketHello(1, lastHello!!)
+        }
+        val workingRow = Session(key.machineId, key.sessionId, status = "working", state = "working", queued = listOf("Delete me in Codex"))
+        val sessions = MutableStateFlow(listOf(workingRow))
+        val transport = object : MessageTransport {
+            override val readyToSend = MutableStateFlow(true)
+            override val supportsClientOps = true
+            override suspend fun send(request: MessageRequest) = MessageTransportResult.Accepted
+        }
+        val store = MemoryOutboxStore()
+        val sender = OutboxMessageSender(HubScope("hub", "gen"), store, transport, backgroundScope) { at.toEpochMilli() }
+        sender.connectSendReceipts(connection, sessions)
+
+        sender.send(key, "Delete me in Codex", "msg-codex-queued-del")
+        runCurrent()
+        connection.events.emit(
+            MessageSendStateEvent(key.machineId, key.sessionId, "msg-codex-queued-del", "processing", at.toString(), socketGeneration = 1),
+        )
+        runCurrent()
+        assertEquals(OutboxState.Sent, store.state("msg-codex-queued-del"))
+        assertTrue(sender.outbox.value.any { it.clientMessageId == "msg-codex-queued-del" })
+        assertTrue(sender.sendReceipts.value.any { it.clientMessageId == "msg-codex-queued-del" && it.processing })
+
+        // User deletes the queued message inside Codex App; node reports it via withdrawn_queued_ids.
+        sessions.value = listOf(
+            workingRow.copy(queued = emptyList(), withdrawnQueuedIds = listOf("MSG-CODEX-QUEUED-DEL")),
+        )
+        runCurrent()
+
+        assertEquals(OutboxState.Shown, store.state("msg-codex-queued-del"))
+        assertTrue(sender.outbox.value.isEmpty())
+        assertTrue(sender.sendReceipts.value.isEmpty())
+
+        // A late socket frame must never reopen the receipt.
+        connection.events.emit(
+            MessageSendStateEvent(key.machineId, key.sessionId, "msg-codex-queued-del", "processing", at.plusSeconds(1).toString(), socketGeneration = 1),
+        )
+        runCurrent()
+        assertTrue(sender.sendReceipts.value.isEmpty())
+        sender.close()
+    }
+
     @Test fun withdrawnItemDoesNotStartRecordedTurn() {
         val withdrawnUser = Item("u1#0", 1, role = "user", kind = "text", text = "Withdrawn", withdrawn = true)
         assertFalse(withdrawnUser.startsRecordedTurn)
