@@ -121,7 +121,7 @@ func runFor(t *testing.T, svc *assistant.Service, d time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := startRunCtx(svc, ctx)
-	time.Sleep(d)
+	time.Sleep(d) // sleep-ok: bounded wait for Run's one synchronous startup supervision sweep; the public Service exposes no sweep-completion signal
 	cancel()
 	<-stopped
 }

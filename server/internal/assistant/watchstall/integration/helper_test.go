@@ -149,7 +149,8 @@ func sweepUntil(t *testing.T, st *stallStore, done func(map[string]ledgerInciden
 		if time.Now().After(deadline) {
 			t.Fatalf("condition not met; ledger=%s", mustJSON(t, ledger(t, st)))
 		}
-		time.Sleep(20 * time.Millisecond)
+		// Each sweepOnce already runs a full Service startup sweep (a bounded run), so no
+		// extra fixed delay is needed between fresh passes.
 	}
 }
 
