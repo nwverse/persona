@@ -34,6 +34,7 @@ func TestOrcaBackendWorkspaceLaunchCwd(t *testing.T) {
 			n, _, o, procs, home := orcaNode(t)
 			home = resolved(t, home)
 			n.home, n.dir = home, filepath.Join(home, ".persona")
+			writeNodeClaudeSettings(t, n.dir, n.bin)
 			n.shellSettled, n.readyPoll = true, time.Millisecond
 			n.claudeStart, n.claudeReady = 5*time.Second, 5*time.Second
 			h := n.hosts.Get(host.Orca).(*orcaHost)
@@ -178,6 +179,7 @@ func TestBackendWorkspaceLaunchAndRepositoryRouting(t *testing.T) {
 			// /var: take the home resolved, as workspaceTemp does for the other backend workspace tests.
 			home = resolved(t, home)
 			n.home, n.dir = home, filepath.Join(home, ".persona")
+			writeNodeClaudeSettings(t, n.dir, n.bin)
 			var urls []string
 			for _, branch := range tc.branches {
 				urls = append(urls, workspaceRemote(t, branch))
@@ -339,6 +341,7 @@ func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
 	n, f, home, _ := piHerdrNode(t)
 	home = resolved(t, home)
 	n.home, n.dir = home, filepath.Join(home, ".persona")
+	writeNodeClaudeSettings(t, n.dir, n.bin)
 	source := localWorkspaceSource(t, n, workspaceRemote(t, "trunk"), "")
 	plan := localWorkspacePlan(t, n, source, "")
 	req := taskworkspace.Request{WorkspaceID: "ws_retry", OperationID: "op_retry", UseID: "launch_slot", Plan: plan, TaskDispatch: true}
@@ -442,6 +445,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		n, f, home, runtimeHost := piHerdrNode(t)
 		home = resolved(t, home)
 		n.home, n.dir = home, filepath.Join(home, ".persona")
+		writeNodeClaudeSettings(t, n.dir, n.bin)
 		n.shellSettled, n.readyPoll = true, time.Millisecond
 		withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
 
@@ -536,6 +540,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		n, f, home, _ := piHerdrNode(t)
 		home = resolved(t, home)
 		n.home, n.dir = home, filepath.Join(home, ".persona")
+		writeNodeClaudeSettings(t, n.dir, n.bin)
 		n.shellSettled, n.readyPoll = true, time.Millisecond
 		withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
 
@@ -610,6 +615,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		n, _, home, _ := piHerdrNode(t)
 		home = resolved(t, home)
 		n.home, n.dir = home, filepath.Join(home, ".persona")
+		writeNodeClaudeSettings(t, n.dir, n.bin)
 		source := localWorkspaceSource(t, n, workspaceRemote(t, "trunk"), "")
 		plan := localWorkspacePlan(t, n, source, "")
 		req := taskworkspace.Request{
@@ -677,6 +683,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		n, f, home, rh := piHerdrNode(t)
 		home = resolved(t, home)
 		n.home, n.dir = home, filepath.Join(home, ".persona")
+		writeNodeClaudeSettings(t, n.dir, n.bin)
 		plan := workspacePlan(t, home, repository.LayoutContainer)
 		req := taskworkspace.Request{
 			WorkspaceID:  wsID,

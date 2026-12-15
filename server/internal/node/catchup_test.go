@@ -134,6 +134,7 @@ func testNode(t testing.TB) (*Node, string) {
 	if err := os.MkdirAll(n.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	writeNodeClaudeSettings(t, n.dir, n.bin)
 	return n, home
 }
 
