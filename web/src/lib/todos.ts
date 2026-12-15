@@ -22,6 +22,7 @@ import { foldedState } from "./child-sessions";
 import { foldRows, homeKey } from "./folded-rows";
 import { splitAgentSessions, type AgentGroup, type AgentMutes } from "./agent-groups";
 import { supervisorHeld } from "./supervisor-held";
+import { isBlockingBackground } from "./types";
 import type { AgentState, Interaction, Machine, Question, Session } from "./types";
 import type { Route } from "./router";
 import { byTime } from "./times";
@@ -1015,7 +1016,7 @@ function byDate(a: Session, b: Session): number {
 
 function sessionRank(s: Session, mutes: AgentMutes): number {
   const state = activityOf(s);
-  const waiting = ["idle", "unknown"].includes(state) && Boolean(s.loop || s.background?.length || s.subagents?.some((a) => a.running));
+  const waiting = ["idle", "unknown"].includes(state) && Boolean(s.loop || s.background?.some(isBlockingBackground) || s.subagents?.some((a) => a.running));
   const isMuted = mutes.sessions.includes(`${s.machine_id}/${s.session_id}`) || Boolean(s.space_name && mutes.spaces.includes(`${s.machine_id}/${s.space_name}`));
   if (state === "needs_you") return 0;
   if (isMuted && (state === "working" || state === "unread" || waiting)) return 4;

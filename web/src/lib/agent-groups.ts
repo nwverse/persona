@@ -2,6 +2,7 @@ import { t } from "../i18n";
 import { activityOf, byAttention, stateOf, viewOf } from "./format";
 import { unseen } from "./seen-outbox";
 import { hubWaits } from "./work";
+import { isBlockingBackground } from "./types";
 import type { StatusMarkState, Machine, Session } from "./types";
 import { byTime } from "./times";
 import { phaseName } from "./state-labels";
@@ -183,7 +184,7 @@ export function buildSpaces(live: Session[], machines: Machine[]): { spaces: Spa
 
 export function isWaiting(s: Session): boolean {
   const waiting = typeof s.waiting === "boolean" ? s.waiting
-    : Boolean(s.loop || s.background?.length || s.subagents?.some((a) => a.running) || s.workflows?.some((w) => w.running) || hubWaits(s.work));
+    : Boolean(s.loop || s.background?.some(isBlockingBackground) || s.subagents?.some((a) => a.running) || s.workflows?.some((w) => w.running) || hubWaits(s.work));
   return ["idle", "unknown"].includes(activityOf(s)) && waiting;
 }
 

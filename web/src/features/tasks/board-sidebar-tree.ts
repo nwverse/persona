@@ -24,6 +24,7 @@ import {
   todoStatus,
   type Todo,
 } from "../../lib/todos";
+import { isBlockingBackground } from "../../lib/types";
 import type { Machine, Session } from "../../lib/types";
 import { boardRowStatus, boardSectionToTriageSection } from "./board-row-status";
 import { repoGatePRLook } from "./repo-gate";
@@ -33,7 +34,7 @@ function defaultSessionCompare(mutes: AgentMutes) {
     const st = activityOf(s);
     const waiting =
       (st === "idle" || st === "unknown") &&
-      Boolean(s.loop || s.background?.length || s.subagents?.some((a) => a.running));
+      Boolean(s.loop || s.background?.some(isBlockingBackground) || s.subagents?.some((a) => a.running));
     const isMuted =
       mutes.sessions.includes(`${s.machine_id}/${s.session_id}`) ||
       Boolean(s.space_name && mutes.spaces.includes(`${s.machine_id}/${s.space_name}`));

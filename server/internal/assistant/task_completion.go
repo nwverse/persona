@@ -254,18 +254,20 @@ func backgroundLeftOver(c proto.Session, reportedDone bool, reportAt time.Time) 
 	if backgroundStalledShellOnly(c) {
 		return true
 	}
-	if !reportedDone || len(c.Background) == 0 || backgroundIsWork(c) {
+	if !reportedDone || backgroundIsWork(c) {
 		return false
 	}
-	return !slices.ContainsFunc(c.Background, func(b proto.BackgroundTask) bool {
-		if b.Kind != proto.BackgroundTaskKindShell {
-			return true
+	leftOver := false
+	for b := range c.BlockingBackground() {
+		if b.Kind != proto.BackgroundTaskKindShell || !reportAt.IsZero() && !b.StartedAt.IsZero() && b.StartedAt.After(reportAt) {
+			return false
 		}
-		if !reportAt.IsZero() && !b.StartedAt.IsZero() && b.StartedAt.After(reportAt) {
-			return true
+		if !b.MovedFromForeground && !c.BackgroundWaiting && c.BackgroundStalledSince == 0 {
+			return false
 		}
-		return !b.MovedFromForeground && !c.BackgroundWaiting && c.BackgroundStalledSince == 0
-	})
+		leftOver = true
+	}
+	return leftOver
 }
 
 // taskReportedDone: agent c reported task t done (report_to_supervisor kind done) in the round under way, after the

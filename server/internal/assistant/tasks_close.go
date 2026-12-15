@@ -164,20 +164,7 @@ func retirableAfter(s proto.Session, doneAt, now time.Time, idle time.Duration) 
 }
 
 func taskAgentHasUnfinishedWork(c proto.Session) bool {
-	if len(c.Queued) > 0 || len(c.Background) > 0 || c.Loop != nil || len(c.Ports) > 0 {
-		return true
-	}
-	for _, sa := range c.Subagents {
-		if sa.Running {
-			return true
-		}
-	}
-	for _, w := range c.Workflows {
-		if w.Running {
-			return true
-		}
-	}
-	return false
+	return len(c.Queued) > 0 || backgroundRunning(c) || c.Loop != nil || len(c.Ports) > 0
 }
 
 // closeDoneTaskAgents stops eligible agents of done tasks; refused remembers the sessions a node would not close,
