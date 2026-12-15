@@ -85,10 +85,19 @@ class Catalog:
                             if role != "bindings" or self.placements.setdefault(client, path) != path:
                                 raise ValueError(f"{PATH}: ambiguous placement binding for {client}")
                             continue
-                        self.locations.setdefault(path, set()).add(prefix)
+                        self.locations.setdefault((path, name), set()).add((*prefix, role))
                         self.roles.setdefault(path, {}).setdefault(role, set()).add(name)
         if self.roles.keys() & set(self.placements.values()):
             raise ValueError(f"{PATH}: ambiguous placement binding")
+
+    def location(self, path, symbol):
+        """Distinguish two suppliers with the same name in different declared roles."""
+        return ", ".join("/".join(filter(None, (*prefix, symbol)))
+                         for prefix in sorted(self.locations.get((path, symbol), ())))
+
+    def consumers(self, client):
+        return {path for (path, _), bindings in self.locations.items()
+                if native_source(path) and any(prefix[0] == client for prefix in bindings)}
 
     @property
     def builders(self):
