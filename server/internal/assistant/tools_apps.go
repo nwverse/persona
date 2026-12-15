@@ -10,15 +10,19 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The tools on what the hub keeps: its interaction queue (interaction_answer) and its inbox (inbox_draft), apps that
 // take and return data (app.call interactions / inbox). The arguments, the rules and what the model reads are here.
-// The tools on the knowledge base (kb_*) are kbtools.go's.
+// The tools on the knowledge base (kb_*) are internal/assistant/kbtools's; the root's side of them is here too: toolKB,
+// their Host adapter and kb_list's rank of an entry.
 
 func orDash(s string) string {
 	if s == "" {
@@ -27,8 +31,54 @@ func orDash(s string) string {
 	return s
 }
 
-// kbListRank is how kb_list (kbtools.go) shows an entry's importance and relevance. It stays in this file with its
-// Chinese label, which the i18n ratchet counts here (internal/i18n/hardcoded-baseline.json).
+// ---- kb_* (internal/assistant/kbtools) ----
+
+// toolKB runs kb tool name (kb_search, kb_list, kb_get or kb_update) with args (internal/assistant/kbtools); tools.go
+// and fleet_events.go call it. The tools hold no state, so each call makes them on the Service, a Service a test builds
+// as a literal too.
+func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
+	return kbtools.New(kbToolsHost{s}).Tool(ctx, name, args)
+}
+
+// kbToolsHost is the kb tools' Host: the Service it forwards to, held in a field (platform_host.go says why). It
+// answers the two platform.Base methods the Host names itself rather than embedding the whole base.
+type kbToolsHost struct{ s *Service }
+
+var _ kbtools.Host = kbToolsHost{}
+
+func (h kbToolsHost) Lang(ctx context.Context) i18n.Lang          { return h.s.lang(ctx) }
+func (h kbToolsHost) Location(ctx context.Context) *time.Location { return h.s.location(ctx) }
+
+func (h kbToolsHost) Knowledge(ctx context.Context) (*kb.Engine, error) {
+	return h.s.knowledge.Get(ctx)
+}
+
+func (h kbToolsHost) OutwardReader(ctx context.Context) bool { return isOutwardReader(ctx) }
+
+// CheckWrite runs the check withKBWriteCheck gave ctx (tools.go) on the words kb_update args write.
+func (h kbToolsHost) CheckWrite(ctx context.Context, args json.RawMessage) error {
+	if check := kbWriteCheckOf(ctx); check != nil {
+		if text := kbUpdateText(args); text != "" {
+			return check(text)
+		}
+	}
+	return nil
+}
+
+func (h kbToolsHost) MinutesActionLines(ctx context.Context, id string, m *kb.Minutes) string {
+	return h.s.minutesActionLines(ctx, id, m)
+}
+
+func (h kbToolsHost) RecapActionLines(ctx context.Context, id string, rc *kb.DayRecap) string {
+	return h.s.recapActionLines(ctx, id, rc)
+}
+
+func (h kbToolsHost) ListRank(importance string, relevance int) string {
+	return kbListRank(importance, relevance)
+}
+
+// kbListRank is how kb_list shows an entry's importance and relevance (the Host's ListRank). It stays in this file
+// with its Chinese label, which the i18n ratchet counts here (internal/i18n/hardcoded-baseline.json).
 func kbListRank(importance string, relevance int) string {
 	return fmt.Sprintf("[%s 相关%d]", orDash(importance), relevance)
 }

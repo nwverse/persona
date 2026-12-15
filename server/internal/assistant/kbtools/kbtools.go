@@ -1,4 +1,4 @@
-package assistant
+package kbtools
 
 import (
 	"context"
@@ -14,13 +14,14 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
-// The tools on the knowledge base, which is the assistant's own (kb_*, kb.go): kb_search, kb_list, kb_get and
-// kb_update. The arguments, the rules and what the model reads are here.
+// The tools on the knowledge base, which is the assistant's own (kb_*, internal/assistant/knowledge): kb_search,
+// kb_list, kb_get and kb_update. The arguments, the rules and what the model reads are here.
 
 // ---- kb_* (prompts/mcp/kb) ----
 
-func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	e, err := s.knowledge.Get(ctx)
+// Tool runs the kb tool name (kb_search, kb_list, kb_get or kb_update) with args, and is what the model reads of it.
+func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage) (string, error) {
+	e, err := c.host.Knowledge(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -38,7 +39,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		}
 		messages, limit := a.Messages == nil || *a.Messages, min(a.Limit, 200)
 		var skipPath func(rel string) bool
-		if isOutwardReader(ctx) {
+		if c.host.OutwardReader(ctx) {
 			skipPath = knowledge.DocSkipPath(e, knowledge.DocSensitive)
 		}
 		if meetingtools.IsRoomScope(ctx) {
@@ -47,15 +48,15 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		var out string
 		switch {
 		case a.Kind == "":
-			out = e.SearchTieredText(a.Query, messages, limit, skipPath, profileSkip(ctx)...)
+			out = e.SearchTieredText(a.Query, messages, limit, skipPath, c.profileSkip(ctx)...)
 		case knowledge.RPCKind(a.Kind):
-			out = e.SearchKindText(a.Query, a.Kind, messages, limit, skipPath, profileSkip(ctx)...)
+			out = e.SearchKindText(a.Query, a.Kind, messages, limit, skipPath, c.profileSkip(ctx)...)
 		default:
 			return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
 		}
 		if out == "" {
 			// A neutral, localized line: it can be relayed to the owner, so it never names the store's disk path.
-			l := s.lang(ctx)
+			l := c.host.Lang(ctx)
 			if strings.TrimSpace(a.Query) == "" {
 				return i18n.T(l, "assistant-kb_tools.search_empty_no_query"), nil
 			}
@@ -72,7 +73,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			a.Limit = 30
 		}
 		items := e.List(a.Kind, a.Tag)
-		if a.Kind == kb.KindDoc && isOutwardReader(ctx) {
+		if a.Kind == kb.KindDoc && c.host.OutwardReader(ctx) {
 			filtered := items[:0]
 			for _, it := range items {
 				if !knowledge.DocSensitive(it.Sensitive, it.Category) {
@@ -85,13 +86,13 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			items = meetingtools.FilterRoomKBItems(e, a.Kind, items)
 		}
 		if a.Kind == kb.KindRecording {
-			items = s.recordingLines(ctx, e, items, a.Limit)
+			items = c.recordingLines(ctx, e, items, a.Limit)
 		}
 		if len(items) > a.Limit {
 			items = items[:a.Limit]
 		}
 		if a.Kind == kb.KindMeeting || a.Kind == kb.KindEvent { // when it is (or was), so "last week's" can be told
-			loc := s.location(ctx)
+			loc := c.host.Location(ctx)
 			for i, x := range items {
 				if !x.Updated.IsZero() {
 					items[i].Extra = strings.TrimSpace(x.Updated.In(loc).Format("2006-01-02 15:04") + " " + x.Extra)
@@ -99,16 +100,16 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			}
 		}
 		if len(items) == 0 {
-			return i18n.T(s.lang(ctx), "assistant-kb_tools.list_empty"), nil
+			return i18n.T(c.host.Lang(ctx), "assistant-kb_tools.list_empty"), nil
 		}
 		var b strings.Builder
-		lang := s.lang(ctx)
+		lang := c.host.Lang(ctx)
 		for _, x := range items {
 			if (a.Kind == kb.KindTopic || a.Kind == kb.KindPerson) && x.Importance == "" && x.Relevance == 0 {
 				fmt.Fprintf(&b, "- %s · %s %s %s%s", x.ID, x.Name,
 					strings.Join(x.Tags, ","), x.Extra, prefix(" — ", x.OneLine))
 			} else {
-				fmt.Fprintf(&b, "- %s · %s %s %s %s%s", x.ID, x.Name, kbListRank(x.Importance, x.Relevance),
+				fmt.Fprintf(&b, "- %s · %s %s %s %s%s", x.ID, x.Name, c.host.ListRank(x.Importance, x.Relevance),
 					strings.Join(x.Tags, ","), x.Extra, prefix(" — ", x.OneLine))
 			}
 			knowledge.WriteProjectReview(&b, lang, x.ProjectMode, x.Freshness, x.Sources, true)
@@ -128,14 +129,14 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			Offset      int    `json:"offset"`
 		}
 		_ = json.Unmarshal(args, &a)
-		outward := isOutwardReader(ctx)
+		outward := c.host.OutwardReader(ctx)
 		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, outward, knowledge.DocSensitive)
 		return knowledge.RenderKBGetTool(
 			e, a.Kind, a.ID, a.Section, a.From, a.To, a.RecentChars,
-			a.Limit, a.MaxBytes, a.Offset, outward, allowEntity, s.location(ctx), s.lang(ctx),
-			func(id string, m *kb.Minutes) string { return s.minutesActionLines(ctx, id, m) },
-			func(id string, rc *kb.DayRecap) string { return s.recapActionLines(ctx, id, rc) },
-			func(kind, id string) string { return s.recordingsAt(ctx, e, kind, id) },
+			a.Limit, a.MaxBytes, a.Offset, outward, allowEntity, c.host.Location(ctx), c.host.Lang(ctx),
+			func(id string, m *kb.Minutes) string { return c.host.MinutesActionLines(ctx, id, m) },
+			func(id string, rc *kb.DayRecap) string { return c.host.RecapActionLines(ctx, id, rc) },
+			func(kind, id string) string { return c.recordingsAt(ctx, e, kind, id) },
 		)
 	case "kb_update":
 		if e.Store.ReadOnly() {
@@ -155,12 +156,8 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if a.AckTimelineThrough == nil && a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
 			a.LockLists = new(false)
 		}
-		if check := kbWriteCheckOf(ctx); check != nil {
-			if text := kbUpdateText(args); text != "" {
-				if err := check(text); err != nil {
-					return "", err
-				}
-			}
+		if err := c.host.CheckWrite(ctx, args); err != nil {
+			return "", err
 		}
 		ignored := kb.UserUnsupported(a.Kind, a.UserUpdate)
 		var undo *kb.UserUpdate
@@ -196,7 +193,7 @@ func prefix(p, s string) string {
 // recordingsAt is what kb_get adds to calendar item kind/id (meetings or events, id as stored): the recordings matched
 // to it (kb.Engine.RecordingsAt: by time, as their calendar item or their imported meeting, #8872, or one of its other
 // join entries, #28748), which hold its minutes; "" when there are none.
-func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id string) string {
+func (c *Component) recordingsAt(ctx context.Context, e *kb.Engine, kind, id string) string {
 	var at []kb.Entry
 	for _, r := range e.RecordingsAt(kind, id) {
 		if meetingtools.IsRoomScope(ctx) && !meetingtools.RoomRecordingAllowed(e, string(r.ID)) {
@@ -209,7 +206,7 @@ func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id strin
 	}
 	var b strings.Builder
 	b.WriteString("\nRecorded at it (kb_get kind=recordings for the minutes and the transcript):\n")
-	for _, x := range s.recordingLines(ctx, e, at, 10) {
+	for _, x := range c.recordingLines(ctx, e, at, 10) {
 		fmt.Fprintf(&b, "- %s · %s %s\n", x.ID, x.Name, x.Extra)
 	}
 	return b.String()
@@ -217,8 +214,8 @@ func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id strin
 
 // recordingLines is kb_list's first limit recordings newest first (what "the meeting just now" asks for), each saying
 // when it started, for how long, and whether it has minutes.
-func (s *Service) recordingLines(ctx context.Context, e *kb.Engine, items []kb.Entry, limit int) []kb.Entry {
-	loc := s.location(ctx)
+func (c *Component) recordingLines(ctx context.Context, e *kb.Engine, items []kb.Entry, limit int) []kb.Entry {
+	loc := c.host.Location(ctx)
 	sort.SliceStable(items, func(i, j int) bool { return items[i].Updated.After(items[j].Updated) })
 	items = items[:min(limit, len(items))]
 	for i, x := range items {
@@ -251,8 +248,8 @@ func (s *Service) recordingLines(ctx context.Context, e *kb.Engine, items []kb.E
 
 // profileSkip is what kb_search passes over for the conversation of ctx: the lines of the private parts of
 // profiles for one that writes to other people, so they do not take up its limit; nothing for the others.
-func profileSkip(ctx context.Context) []func(string) bool {
-	if isOutwardReader(ctx) {
+func (c *Component) profileSkip(ctx context.Context) []func(string) bool {
+	if c.host.OutwardReader(ctx) {
 		return []func(string) bool{kb.PrivateProfileLine}
 	}
 	return nil
