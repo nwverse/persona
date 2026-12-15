@@ -1,5 +1,6 @@
 """MOCK_TODO_VIEW (scripts/mock/todo_view_mock.py, #10465): the To-dos view a hub with the redesign's stage 1 serves,
 from the design prototype's to-dos. Every answer holds to schema/wire/todo-view.schema.json; the counts are the rows'
+import mock_process
 sections counted as spec/fixtures/todo-counts/README.md counts them, and the prototype's own numbers (todos.js
 EXPECTED, read with Node); the places add up; an unchanged list answers 304; the writes move the views; an older hub
 (old) answers 405 and lists none of stage 1's fields; today's answers (accept, Don't handle, retry, a tick on a failed
@@ -76,12 +77,7 @@ class Hub:
         return self.log.read().decode(errors="replace")[-2000:]
 
     def stop(self):
-        self.process.terminate()
-        try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait(timeout=5)
+        mock_process.stop(self.process)
         self.log.close()
 
     def call(self, path, method="GET", body=None, headers=None):
