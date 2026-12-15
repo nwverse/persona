@@ -51,6 +51,8 @@ import persona.core.contracts.Machine
 import persona.core.contracts.Question
 import persona.core.contracts.Resolution
 import persona.core.contracts.ScreenDialog
+import persona.core.contracts.WEB_PUBLISH_TOOL
+import persona.core.contracts.parseArtifactConfirmPayload
 import persona.core.contracts.parseTime
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
@@ -115,7 +117,20 @@ internal fun InteractionPanel(
         blockedReason.takeUnless { answerSession?.canAnswerInteraction(request) == true }
     val body: @Composable (Interaction, Boolean) -> Unit = { request, complete ->
         val reviewModel = remember(request) { SessionReviewPresentation.cardOf(request) }
-        if (reviewModel != null) {
+        val webPublishPayload = remember(request) {
+            if (request.kind == "question" && request.toolName == WEB_PUBLISH_TOOL) {
+                parseArtifactConfirmPayload(request.toolInput)
+            } else {
+                null
+            }
+        }
+        if (webPublishPayload != null) {
+            ArtifactDraftCard(
+                interactionId = request.id,
+                initialPayload = webPublishPayload,
+                full = complete,
+            )
+        } else if (reviewModel != null) {
             SessionReviewCard(
                 interaction = request,
                 model = reviewModel,
@@ -165,8 +180,29 @@ internal fun InteractionPanel(
         for (request in PendingStack.order(requests, scrolling, first)) key(request.id) {
             val folded = folds.isFolded(request.id)
             val reviewModel = remember(request) { SessionReviewPresentation.cardOf(request) }
-            val headline = reviewModel?.title?.takeIf(String::isNotBlank) ?: request.cardTitle()
+            val webPublishPayload = remember(request) {
+                if (request.kind == "question" && request.toolName == WEB_PUBLISH_TOOL) {
+                    parseArtifactConfirmPayload(request.toolInput)
+                } else {
+                    null
+                }
+            }
+            val headline = webPublishPayload?.title?.takeIf(String::isNotBlank)
+                ?: reviewModel?.title?.takeIf(String::isNotBlank)
+                ?: request.cardTitle()
             val reviewKicker = reviewModel?.let { sessionReviewKicker(it) }
+            val webPublishKicker = webPublishPayload?.let { payload ->
+                stringResource(
+                    if (payload.isUpdate) persona.core.designsystem.R.string.designsystem_web_publishing_card_update_kicker
+                    else persona.core.designsystem.R.string.designsystem_web_publishing_card_kicker,
+                )
+            }
+            val foldPreview = if (webPublishPayload != null) {
+                webPublishPayload.summary?.takeIf(String::isNotBlank)
+                    ?: request.summary?.takeIf(String::isNotBlank)
+            } else {
+                request.foldPreview()?.text()
+            }?.takeUnless { headline.contains(it) }
             // A card with its line is at most the stack's height; its form scrolls inside it.
             Column(Modifier.heightIn(max = cardMaxHeight).testTag("pending-card-${request.id}"), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
                 labels[request.id]?.let { StackLabelLine(it) }
@@ -175,11 +211,12 @@ internal fun InteractionPanel(
                     headline = headline, expires = RequestExpiry.label(request.expiresAt, now)?.text(),
                     modifier = Modifier.weight(1f, fill = false),
                     collapsed = folded, onCollapsedChange = { fold -> folds.set(request.id, fold); onFold(request, fold) },
-                    preview = request.foldPreview()?.text()?.takeUnless { headline.contains(it) }, onExpand = { full = request.id },
+                    preview = foldPreview, onExpand = { full = request.id },
                     headerActions = { closeCard(request) },
                     // an approval says it waits for the user, in the chat as on the web and iOS (#4883)
                     kicker = when {
                         request.isSupervisorHeld -> stringResource(R.string.chat_delegate_supervisor_held)
+                        webPublishKicker != null -> webPublishKicker
                         reviewKicker != null -> reviewKicker
                         request.isCommandInputPermission -> stringResource(R.string.chat_command_input_kicker)
                         request.kind == "permission" && !request.isSecretRun -> stringResource(DecisionKind.Tool.labelRes)
@@ -195,7 +232,12 @@ internal fun InteractionPanel(
         }
     }
     requests.firstOrNull { it.id == full }?.let { request ->
-        val fullTitle = SessionReviewPresentation.cardOf(request)?.title?.takeIf(String::isNotBlank) ?: request.cardTitle()
+        val webPublishTitle = if (request.kind == "question" && request.toolName == WEB_PUBLISH_TOOL) {
+            parseArtifactConfirmPayload(request.toolInput)?.title?.takeIf(String::isNotBlank)
+        } else null
+        val fullTitle = webPublishTitle
+            ?: SessionReviewPresentation.cardOf(request)?.title?.takeIf(String::isNotBlank)
+            ?: request.cardTitle()
         JSheet(onDismiss = { full = null }, title = fullTitle) {
             Column(Modifier.fillMaxHeight().imePadding()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -228,6 +270,7 @@ internal fun Interaction.isLocalDiscard(blocked: String?): Boolean =
 private fun Interaction.cardTitle(): String = when {
     isCommandInputPermission -> stringResource(R.string.chat_command_input_waiting)
     dialog?.commandAsk != null -> stringResource(R.string.chat_command_ask_title, agentDisplayName ?: "Claude")
+    kind == "permission" && !isSecretRun && !isSecretHandoff -> semanticPermissionTitle(this)
     kind == "question" && format == "markdown" -> headline.text().let { title ->
         remember(title) { plainMarkdown(questionDisplayMarkdown(title).replace(QUESTION_MARKUP_BOUNDARY, "")) }
     }
@@ -365,24 +408,7 @@ internal fun InteractionForm(
                 canAllow = AnswerBuilder.build(interaction, AnswerAction.Allow, draft.copy(values = fieldValues), context).allowed,
                 onDeny = { act(AnswerAction.Deny) }, onAllow = { act(AnswerAction.Allow, draft.copy(values = fieldValues)) },
                 modifier = Modifier.padding(top = Tokens.Space.s)) else {
-                // "Always" is never offered when sender_options or voice-lint hard blocks are present or edited_text is modified.
-                val textEdited = interaction.hasEditableText && OutboundDraftHash.isTextChanged(interaction.editableText, draft.editedText)
-                val showAlways = interaction.offersAlways && !textEdited
-                DecisionButtons(
-                    primary = JAction(stringResource(R.string.chat_request_allow), enabled = enabled(AnswerAction.Allow)) { act(AnswerAction.Allow) },
-                    secondary = JAction(stringResource(R.string.chat_request_deny), enabled = enabled(AnswerAction.Deny)) { act(AnswerAction.Deny) },
-                    more = buildList {
-                        interaction.ownerApprovalPhrase?.let { phrase ->
-                            add(JAction(stringResource(R.string.chat_request_owner_reply, phrase),
-                                enabled = enabled(AnswerAction.OwnerReply)) { act(AnswerAction.OwnerReply) })
-                        }
-                        if (showAlways) add(JAction(interaction.alwaysActionLabel.text(),
-                            enabled = enabled(AnswerAction.Always)) { act(AnswerAction.Always) })
-                    },
-                )
-                interaction.alwaysScopeDetail?.takeIf { showAlways }?.let {
-                    Text(stringResource(R.string.chat_request_always_allows, it.text()), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-                }
+                PermissionDecisionFooter(interaction, draft, ::enabled) { act(it) }
             }
             "plan" -> {
                 val recordedApproval = when (val mode = interaction.recordedPlanThen) {
@@ -516,6 +542,7 @@ internal fun InteractionForm(
                 }
                 PermissionVoiceLintBanner(interaction, draft, update, editable && !supervisorHeld)
                 PermissionRequestSummary(interaction)
+                PermissionApprovalSummaryLine(interaction)
                 if (!supervisorHeld) PermissionSenderPicker(interaction, draft, update, editable)
                 if (!supervisorHeld && !interaction.hasFieldsForm) PermissionEditableTextSection(interaction, draft, update, editable)
                 interaction.toolInput?.let { input ->
@@ -609,11 +636,22 @@ internal fun InteractionForm(
         }
         // The assistant's own secret cards have no terminal to go to and nothing to hand back (#1137, #3962).
         // A supervisor-held card is read-only: no hand back or answer path until escalated (#17453).
-        if (!supervisorHeld && !interaction.isSecretRun && !interaction.isSecretHandoff) Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            if (onTerminal != null || showTerminalHelp) JTextButton(if (onTerminal != null) RequestExpiry.terminalLabel.text() else stringResource(R.string.chat_request_terminal_help),
-                { password = ""; if (onTerminal != null) onTerminal() else terminalHelp = true })
-            if (!interaction.noHandBack && ApprovalPolicy.actions(AnswerEntry.Conversation, interaction.kind, false).any { it.id == ApprovalAction.Dismiss }) {
-                JTextButton(stringResource(R.string.chat_request_dismiss), { act(AnswerAction.Dismiss) }, enabled = enabled(AnswerAction.Dismiss))
+        if (!supervisorHeld && !interaction.isSecretRun && !interaction.isSecretHandoff) {
+            @OptIn(ExperimentalLayoutApi::class)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+                verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            ) {
+                if (onTerminal != null || showTerminalHelp) JTextButton(
+                    if (onTerminal != null) RequestExpiry.terminalLabel.text() else stringResource(R.string.chat_request_terminal_help),
+                    { password = ""; if (onTerminal != null) onTerminal() else terminalHelp = true },
+                )
+                if (!interaction.noHandBack && ApprovalPolicy.actions(AnswerEntry.Conversation, interaction.kind, false).any { it.id == ApprovalAction.Dismiss }) {
+                    LeaveToComputerButton(
+                        enabled = enabled(AnswerAction.Dismiss),
+                        onClick = { act(AnswerAction.Dismiss) },
+                    )
+                }
             }
         }
     }
