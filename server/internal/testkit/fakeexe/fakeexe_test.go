@@ -75,6 +75,20 @@ func TestAFakeWrittenAgainRunsItsNewScript(t *testing.T) {
 	}
 }
 
+func TestAFakesScriptCanBeEditedInPlace(t *testing.T) {
+	program := Write(t, filepath.Join(bin(t), "tool"), "#!/bin/sh\necho one\n")
+	b, err := os.ReadFile(Script(program))
+	if err != nil || !strings.Contains(string(b), "echo one") {
+		t.Fatalf("script of %s = %q, %v", program, b, err)
+	}
+	if err := os.WriteFile(Script(program), []byte(strings.Replace(string(b), "echo one", "echo two", 1)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(program).Output(); err != nil || string(out) != "two\n" {
+		t.Fatalf("fake after the edit = %q, %v", out, err)
+	}
+}
+
 func TestAFakeStartsWithTheLineThatNamesWhatRunsIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tool")
 	if got := commandLine([]string{`C:\Program Files\Git\bin\sh.exe`, "-e", `a\"b\`}); got != `"C:\Program Files\Git\bin\sh.exe" "-e" "a\\\"b\\"` {

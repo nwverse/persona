@@ -106,6 +106,18 @@ func WriteMode(t testing.TB, path, script string, mode os.FileMode) string {
 	return exe
 }
 
+// Script is the file that holds the script of the fake tool at path (what Write returned, or the path given to it):
+// <name>.fake on Windows, the fake itself elsewhere. A test that edits a fake's script in place reads and writes it.
+func Script(path string) string {
+	if runtime.GOOS != "windows" {
+		return path
+	}
+	if strings.EqualFold(filepath.Ext(path), ".exe") {
+		path = strings.TrimSuffix(path, filepath.Ext(path))
+	}
+	return path + ".fake"
+}
+
 // windowsCommand is the Windows command (a list) for a script whose first line is #!<line>: Git Bash's sh or bash for
 // a shell script, node for #!/usr/bin/env node, with the line's own options after the program.
 func windowsCommand(line string) ([]string, error) {
