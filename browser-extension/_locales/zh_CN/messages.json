@@ -131,10 +131,10 @@
     "message": "网页工具的适用范围"
   },
   "popupUrlRulesModeBlacklist": {
-    "message": "除屏蔽网站外，所有网页都显示"
+    "message": "除已屏蔽网站外的所有网站"
   },
   "popupUrlRulesModeWhitelist": {
-    "message": "仅在允许的网站上显示"
+    "message": "仅限允许的网站"
   },
   "popupUrlRulesListLabel": {
     "message": "每行一条域名或通配符规则"

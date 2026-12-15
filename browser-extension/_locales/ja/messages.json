@@ -131,13 +131,13 @@
     "message": "ページツールを使うサイト"
   },
   "popupUrlRulesModeBlacklist": {
-    "message": "ブロックしたサイト以外のすべてのページ"
+    "message": "ブロックしたサイト以外"
   },
   "popupUrlRulesModeWhitelist": {
-    "message": "許可したサイトでのみ表示"
+    "message": "許可したサイトのみ"
   },
   "popupUrlRulesListLabel": {
-    "message": "1 行につき 1 件のドメインまたはワイルドカード"
+    "message": "ドメインまたはワイルドカードを 1 行に 1 件"
   },
   "popupUrlRulesHint": {
     "message": "例: example.com、*.example.com/*、https://news.site.org/article/*。連携中の Persona アドレスは常にブロックされます。Persona Web には独自の選択コメントがあり、2 つの吹き出しが重なるのを防ぐためです。"
