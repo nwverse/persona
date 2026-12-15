@@ -294,7 +294,7 @@ type Service struct {
 	hubMu       sync.Mutex
 	hub         Hub
 	storeFn     atomic.Pointer[func() Store]
-	entriesDial func(context.Context, any) ([]byte, error)
+	entriesDial entriesRef // the memory ledger's API, made at its first use (entries.go)
 	// memoryEntries is where the memory assembler reads the ledger in tests; nil reads the manager database
 	// (memory_assemble_entry.go).
 	memoryEntries memoryEntrySource
@@ -721,7 +721,7 @@ func New(o Options) *Service {
 	s.originRoutes()
 	s.asides().Routes()
 	s.profileRoutes()
-	s.entriesRoutes()
+	s.entries().Routes()
 	s.skillImportRoutes()
 	s.readiness().Routes()
 	s.availability().AvailabilityRoutes()
@@ -1464,7 +1464,7 @@ func (s *Service) publish(ctx context.Context) { s.publishSnapshot(ctx, true) }
 func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	s.seedFleetSessionViews(ctx)
 	s.pubMu.build.Lock()
-	snap := s.buildSnapshot(ctx)
+	snap := s.snapshot(ctx)
 	s.pubMu.Lock()
 	snap = s.addSnapshotCards(ctx, snap)
 	s.seq++
@@ -1545,8 +1545,8 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	return views, view, titles, partial
 }
 
-// buildSnapshot reads the non-card parts; unreadable parts are left out of a partial snapshot.
-func (s *Service) buildSnapshot(ctx context.Context) Snapshot {
+// snapshot reads the non-card parts; unreadable parts are left out of a partial snapshot.
+func (s *Service) snapshot(ctx context.Context) Snapshot {
 	cfg := s.settings(ctx)
 	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
 	snap := Snapshot{Partial: partial, TasksKernel: true}

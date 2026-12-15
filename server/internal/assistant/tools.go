@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
@@ -1350,7 +1351,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		launcher := s.models().StartLauncher(ctx, picked)
 		alt, note, moved := am, "", false
 		if a.Pool == "" && !proto.IsAgyAccountLauncher(launcher) {
-			alt, note, moved = s.models().HealthDetour(ctx, am, launcher)
+			admCfg := s.admissionSettings(sctx)
+			alt, note, moved = s.models().HealthDetour(ctx, am, launcher, func(cand Device) bool {
+				if key, args, err := admissionline.CheckTaskDedicatedMachine(firstNonEmpty(cand.Name, cand.ID), admCfg, cand.ID, s.canonical, nil); err != nil {
+					s.placementHit(ctx, cand.ID, key, args)
+					return false
+				}
+				return true
+			})
 		}
 		decision.Reason = note
 		if moved {
@@ -1633,7 +1641,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				warning += " The role pipeline was not recorded: " + clip(oneLine(perr.Error()), 160) + "."
 			} else if saved != nil && len(saved.Stages) > 0 {
 				st := saved.Stages[0]
-				s.bindRoleStageSession(ctx, task.ID, 0, am.ID, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), st.Model, a.Cwd, st.ReadOnly, st.Worktree, time.Now())
+				launcher, model, effort := "", st.Model, ""
+				if tierChoice != nil {
+					launcher, model, effort = tierChoice.Tier.Launcher, cmp.Or(tierChoice.Tier.Model, model), tierChoice.Tier.Effort
+				}
+				s.bindRoleStageSession(ctx, task.ID, assistantwire.RolePipelineStageSession{StageIndex: 0,
+					MachineID: assistantwire.RolePipelineMachineID(am.ID), SessionID: assistantwire.RolePipelineSessionID(res.Session.SessionID),
+					Agent: cmp.Or(res.Session.Agent, fit.Snapshot), Launcher: launcher, Model: model, Effort: effort,
+					Cwd: a.Cwd, ReadOnly: st.ReadOnly, Worktree: st.Worktree}, time.Now())
 			}
 		}
 		return finish(fmt.Sprintf("Started on %s in %s: session %s, a task of this conversation (its card is in the conversation; "+
@@ -1718,9 +1733,9 @@ func startResultUnknown(err error) bool {
 		return p.Code == "operation_unknown"
 	}
 	var re *rpc.Error
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+	return nodeDelivered(err) != "none" && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
 		errors.Is(err, rpc.ErrClosed) || errors.As(err, &re) &&
-		(re.Message == rpc.ErrClosed.Error() || re.Code == proto.CodeStartOutcomeUnknown)
+		(re.Message == rpc.ErrClosed.Error() || re.Code == proto.CodeStartOutcomeUnknown))
 }
 
 // linkStartedAgentTask attaches a confirmed session to its prepared task. If the user closed that card while the start

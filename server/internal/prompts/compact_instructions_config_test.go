@@ -28,8 +28,8 @@ func TestCompactSizeClause(t *testing.T) {
 		lang, want0, want4k, want16k string
 	}{
 		{"en", "(no cap)", "(<=4 KB)", "(<=16 KB)"},
-		{"", "（不设上限）", "（≤4KB）", "（≤16KB）"},
-		{"zh-Hans", "（不设上限）", "（≤4KB）", "（≤16KB）"},
+		{"", "（不设上限，勿改用英文）", "（≤4KB，勿改用英文）", "（≤16KB，勿改用英文）"},
+		{"zh-Hans", "（不设上限，勿改用英文）", "（≤4KB，勿改用英文）", "（≤16KB，勿改用英文）"},
 		{"ja", "（上限なし）", "（4KB以内）", "（16KB以内）"},
 	} {
 		if got := CompactSizeClause(tc.lang, 0); got != tc.want0 {
@@ -47,7 +47,7 @@ func TestCompactSizeClause(t *testing.T) {
 func TestConfiguredCompactInstructionsZeroCapKeepsSections(t *testing.T) {
 	// A zero ceiling changes only the size clause; the required sections stay.
 	zh := RenderConfiguredCompactInstructions(CompactInstructionsConfig{Language: "zh-Hans", Mode: CompactModeDefault, MaxBytes: 0})
-	for _, want := range []string{"（不设上限）", "用户原话决定", "等用户"} {
+	for _, want := range []string{"（不设上限，勿改用英文）", "用户原话决定", "等用户"} {
 		if !strings.Contains(zh, want) {
 			t.Fatalf("zero-cap Chinese render missing %q:\n%s", want, zh)
 		}
