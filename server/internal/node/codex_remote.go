@@ -296,13 +296,16 @@ func (c *codexRemote) run() {
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, diag)
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
-	socket, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: client})
-	cancel()
-	if resp != nil && resp.Body != nil {
-		resp.Body.Close()
-	}
+	socket, status, returned, err := dialCodex(c.ctx, target, client)
 	if err != nil {
+		if status != 0 {
+			c.n.codices.mu.Lock()
+			lines := c.n.codices.noteRejected(c.spec.Endpoint, status, returned)
+			c.n.codices.mu.Unlock()
+			for _, l := range lines {
+				fmt.Fprintf(os.Stderr, "node: %s\n", l)
+			}
+		}
 		diag := codexDiagUnreachable
 		if c.spec.Endpoint == codexControlEndpoint(c.spec.Home) && codexDaemonSocketGone(c.spec.Home) != nil {
 			diag = codexDiagSocketGone
@@ -312,8 +315,11 @@ func (c *codexRemote) run() {
 	}
 	socket.SetReadLimit(64 << 20)
 	c.mu.Lock()
-	c.socket = socket
+	c.socket = socket // before any other wait, so a concurrent close() closes it
 	c.mu.Unlock()
+	c.n.codices.mu.Lock()
+	c.n.codices.noteReached(c.spec.Endpoint) // the handshake was accepted: later refusals start a new count
+	c.n.codices.mu.Unlock()
 	wire := &codexConn{pending: map[int64]chan codexReply{}, ended: c.done}
 	wire.writeMessage = func(b []byte) error {
 		ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
@@ -337,7 +343,7 @@ func (c *codexRemote) run() {
 			}
 		}
 	}()
-	ctx, cancel = context.WithTimeout(c.ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 	var init struct {
 		CodexHome string `json:"codexHome"`
 	}
@@ -765,8 +771,8 @@ dispatch:
 		}
 		public := c.n.registerCodex(c.spec.Home, raw, path)
 		c.mu.Unlock()
-		t.id, t.publicID, t.title, t.cwd = raw, public, firstNonEmpty(d.Name, d.Preview), d.Cwd
-		t.path = d.Path
+		t.id, t.publicID, t.title, t.cwd = raw, public, firstNonEmpty(d.Name, d.Preview), stripWinExtendedPath(d.Cwd)
+		t.path = stripWinExtendedPath(d.Path)
 		if d.Model != "" { // an app-server that reports a thread's settings (older ones do not: keep what join said)
 			t.model, t.effort = d.Model, d.Effort
 		}
@@ -972,10 +978,15 @@ func (n *Node) codexSourceOwner(src codexSource) (*codexRemote, remoteThread, er
 // codexSharedRemote returns an unambiguous ready shared app-server connection for home, preferring the official
 // control socket when multiple instances exist. Returns nil when none is connected or selection is ambiguous.
 func (n *Node) codexSharedRemote(home string) *codexRemote {
+	return n.codexSharedRemoteIn(home, nil)
+}
+
+// codexSharedRemoteIn is codexSharedRemote sharing the list pass's canonicalized home path.
+func (n *Node) codexSharedRemoteIn(home string, pass *codexListPass) *codexRemote {
 	if n == nil || n.codices == nil || home == "" {
 		return nil
 	}
-	home = canonicalCodexHome(home, n.home)
+	home = canonicalCodexHomeIn(home, n.home, pass)
 	if home == "" {
 		return nil
 	}
@@ -1129,12 +1140,12 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 	if title := firstNonEmpty(d.Name, d.Preview); title != "" {
 		t.title = title
 	}
-	if d.Cwd != "" {
-		t.cwd = d.Cwd
+	if threadCwd := stripWinExtendedPath(d.Cwd); threadCwd != "" {
+		t.cwd = threadCwd
 	} else if t.cwd == "" {
-		t.cwd = cwd
+		t.cwd = stripWinExtendedPath(cwd)
 	}
-	t.path = firstNonEmpty(d.Path, t.path, src.path)
+	t.path = firstNonEmpty(stripWinExtendedPath(d.Path), t.path, src.path)
 	if m := firstNonEmpty(reply.Model, d.Model); m != "" && (!eventsArrived || t.model == "") {
 		t.model, t.effort = m, firstNonEmpty(reply.Effort, d.Effort)
 	}
@@ -1245,8 +1256,8 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 			current.serviceTierRevision++
 		}
 		current.revision++
-		if reply.Thread.Path != "" {
-			current.path = reply.Thread.Path
+		if threadPath := stripWinExtendedPath(reply.Thread.Path); threadPath != "" {
+			current.path = threadPath
 		}
 		if m := firstNonEmpty(reply.Model, reply.Thread.Model); m != "" {
 			current.model, current.effort = m, firstNonEmpty(reply.Effort, reply.Thread.Effort)
@@ -1426,7 +1437,7 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			model := firstNonEmpty(pModel, current.Model, t.model)
 			effort := firstNonEmpty(pEffort, current.Effort, t.effort)
 			if model == "" {
-				path := firstNonEmpty(current.Path, t.path)
+				path := firstNonEmpty(stripWinExtendedPath(current.Path), t.path)
 				if st, err := os.Stat(path); err == nil {
 					meta := n.metaNow(path, st)
 					model, effort = meta.model, firstNonEmpty(effort, meta.effort)
@@ -1864,4 +1875,24 @@ func (c *codexRemote) message(m codexMessage) {
 func remoteInteractionID(machine, instance, generation, thread string, id json.RawMessage) string {
 	h := sha256.Sum256([]byte(machine + "\x00" + instance + "\x00" + generation + "\x00" + thread + "\x00" + codexRequestKey(id)))
 	return "codex-" + hex.EncodeToString(h[:])
+}
+
+// dialCodex opens the WebSocket to an app-server endpoint through validateCodexEndpoint's target and client. status is
+// the HTTP status of a refused handshake (0 when none came back); returned is when the dial returned, taken before any
+// lock so a refusal is dated when it happened. The client is made per attempt, so its idle connections are closed
+// here: a refused handshake's connection would otherwise sit in that unreachable pool for the life of the process,
+// one per retry (5 s for a WebSocket endpoint, codex_backoff.go).
+func dialCodex(ctx context.Context, target string, client *http.Client) (socket *websocket.Conn, status int, returned time.Time, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	socket, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: client})
+	returned = time.Now()
+	cancel()
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+	client.CloseIdleConnections() // a hijacked (successful) WebSocket is not idle, so it is kept
+	if err != nil && resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+		status = resp.StatusCode
+	}
+	return socket, status, returned, err
 }

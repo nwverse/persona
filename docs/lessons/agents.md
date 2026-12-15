@@ -23,6 +23,17 @@ confirmation. The node fetches empty catalogs again so a transient empty respons
 the legacy proxy return an empty list when discovery finds zero tools. Guest and Inbox workers complete
 attestation before any Persona MCP setup.
 
+## agy's own model retries live only in its transcript (#30411)
+
+When agy's model stream stops, agy waits and retries by itself, and the ACP updates say nothing in between. The
+transcript has an `ERROR_MESSAGE` whose `error` (not `content`) reads `API error (attempt N): …`, after a
+`PLANNER_RESPONSE` with status `ERROR`. Over about 72 hours on one hub, agy logged 99 of them, and every run of them
+ended in a successful retry. The cut-off ones usually came 150–175 s into the request; agy's own stream idle timeout
+is 5 minutes. A stream that only slows down leaves no error at all. Before blaming Persona for a reply that stops
+moving, read these steps; the native log under `/tmp/persona-agy-*` is deleted with its process. A Persona
+conversation on the web shows live status only in the turn capsule (the dock bar is off there), so a new live state
+must reach the capsule too.
+
 ## A node that has just started has not looked yet: no live Agent is not a stopped one (#25955)
 
 A node restart (an update) leaves the host's server and the Agents in its panes running, but the new node's agent
@@ -395,6 +406,10 @@ the new snapshot decides whether the record still belongs to the pane's Agent.
   evidence only, not deployment or proof that a real account-sealed conversation has disappeared from Needs you.
 - Keep permanent compaction errors separate from retryable tool-search refusals when merging error handling.
   Preserve both wire codes and both failed-turn tests; loading all tools can fix tool search, not account-sealed context.
+- A scheduled wake into a nearly full Agent conversation asks that runtime to compact first, as `agent_send` does, and
+  its send then waits past the compaction (15 minutes, not the ordinary 90 seconds). A refusal that names a permanent
+  cause (a bare 400 or `INVALID_ARGUMENT`, an input context overflow, an image limit, a sign-in) records the cause once
+  and stops the wake, instead of replaying the unchanged request every minute (#32334).
 
 
 ## A deferred action on an agent belongs to its process, not its session id (#10296)

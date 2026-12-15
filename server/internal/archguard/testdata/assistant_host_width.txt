@@ -20,8 +20,11 @@ knowledge             30   # embeds platform.Base
 topics                28   # embeds platform.Base, platform.Routes
 webpublishadapt       27   # embeds nothing
 memorydream           25   # embeds platform.Base, platform.Routes
+agentswitch           22   # embeds nothing
 logicalhistory        22   # embeds platform.Base, platform.Routes
 convswitch            21   # embeds platform.Base, platform.Routes
+trackapi              20   # embeds nothing
+task/supervisionpolicy 20   # embeds nothing
 feed                  19   # embeds platform.Base
 approvaldurable       18   # embeds platform.Base
 autofresh             18   # embeds platform.Base
@@ -38,6 +41,7 @@ undelivered           15   # embeds platform.Base, platform.Routes
 platform.Base         16   # the shared base every component's Host embeds (internal/assistant/platform)
 secondopinionadapt    12   # embeds nothing
 platform.Store        14   # the assistant's durable state, the store interface the root once declared itself
+spaceclose            14   # embeds nothing
 secrets               13   # embeds platform.Base
 task/recovery         13   # embeds platform.Base
 task/workspace        13   # embeds platform.Base, platform.Routes
@@ -45,12 +49,13 @@ agentnaming           12   # embeds platform.Base, platform.Routes, platform.Ses
 larkagentmodel        12   # embeds platform.Base
 aside                 11   # embeds platform.Base, platform.Routes
 mcpdiscovery          11   # embeds nothing
-notifygate            11   # embeds platform.Base
+notifygate            10   # embeds platform.Base
 readiness             11   # embeds platform.Base, platform.Routes
 healthtell            10   # embeds platform.Base, platform.Routes
 durablehistory        9    # embeds platform.Base, platform.Routes
 pageroutine           9    # embeds platform.Base
 secretfill            9    # embeds platform.Base
+task/taskfiles        9    # embeds nothing
 ownerwords/progress   8    # embeds triage.Host
 searchindex           8    # embeds platform.Base, platform.Routes
 suggestnext           8    # embeds platform.Base
@@ -109,3 +114,4 @@ questionreads         1    # embeds platform.Base, platform.Routes
 askround              0    # embeds platform.Base
 savedplaces           0    # embeds platform.Base, platform.Routes
 settings              0    # embeds labsHost, tierHost, toolHost, approvalHost
+matter/truth          1    # embeds nothing

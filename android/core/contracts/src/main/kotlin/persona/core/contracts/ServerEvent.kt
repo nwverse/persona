@@ -73,6 +73,8 @@ data class Hello(
     @SerialName("min_app_build") val minAppBuild: Int? = null,
     /** Dedicated hub-owned receipt protocol version; an extension's feature string cannot establish trust. */
     @SerialName("message_send_state") val messageSendState: Int? = null,
+    /** Dedicated hub-owned to-do write receipt protocol version (`todo_send_state`, #10465 / #25289). */
+    @SerialName("todo_send_state") val todoSendState: Int? = null,
     /** The pictures a message may carry; older hubs use the same documented defaults, not a four-picture cap. */
     @SerialName("image_limits") val imageLimits: ImageLimitsTable? = null,
     /** True when the authenticated socket session is read-only (`wsHello.read_only`). */
@@ -138,6 +140,25 @@ data class MessageSendStateEvent(
     @SerialName("session_id") val sessionId: String,
     @SerialName("client_msg_id") val clientMessageId: String,
     @WireEnum("processing", "delivered", "failed", "unknown", "kept") val state: String,
+    @WireTime val at: String,
+    /** Stamped by the authenticated socket, never read from or written to JSON. */
+    @kotlinx.serialization.Transient val socketGeneration: Long? = null,
+) : ServerEvent
+
+/** Feature name declared in `?features=` and `client_hello.features` to receive `todo_send_state` frames. */
+const val TodoSendStateFeature = "todo_send_state"
+
+/**
+ * Hub transport receipt for a to-do write sent with `X-Persona-Op-Id` (`todo_send_state`, #10465 / #25289).
+ * A recorded answer returned as `delivered: "pending"` receives `unknown` first, then settles once to
+ * `delivered` or `failed` for the same [clientOpId] when the manager reports `todo.answer_delivery`.
+ */
+@KeepGeneratedSerializer
+@Serializable(with = TodoSendStateEventSerializer::class)
+data class TodoSendStateEvent(
+    @SerialName("todo_id") val todoId: String,
+    @SerialName("client_op_id") val clientOpId: String,
+    @WireEnum("processing", "delivered", "failed", "unknown") val state: String,
     @WireTime val at: String,
     /** Stamped by the authenticated socket, never read from or written to JSON. */
     @kotlinx.serialization.Transient val socketGeneration: Long? = null,
@@ -259,6 +280,8 @@ data class NotifyEvent(
     /** An extension's page and declared notification buttons; absent on older hubs and ordinary alerts. */
     @SerialName("extension_notification") val extensionNotification: ExtensionNotification? = null,
     @SerialName("delivery_id") val deliveryId: String? = null,
+    /** An optional hub-validated app path this push opens (e.g. `/reviews/2026-W49`, #19485); absent on older hubs. */
+    val link: String? = null,
 ) : ServerEvent
 
 /**
@@ -373,6 +396,13 @@ data class AssistantSettingsChangedEvent(
  */
 @Serializable
 data class AssistantWatchesEvent(val manager: String? = null) : ServerEvent
+
+/** Broadcast when an assistant notification record is created or acknowledged (`assistant_notifications`). */
+@Serializable
+data class AssistantNotificationsEvent(val manager: String? = null) : ServerEvent
+
+/** Broadcast when the hub's push grading switch or held pushes change (`push_grading`). */
+data object PushGradingEvent : ServerEvent
 
 @Serializable
 data class ModelProfileChangedEvent(val manager: String? = null) : ServerEvent
@@ -502,6 +532,13 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                     require(parseTime(it.at) != null)
                 }
             }
+            "todo_send_state" -> {
+                require((obj["state"] as? JsonPrimitive)?.content in setOf("processing", "delivered", "failed", "unknown"))
+                input.json.decodeFromJsonElement<TodoSendStateEvent>(obj).also {
+                    require(it.todoId.isNotBlank() && it.clientOpId.isNotBlank())
+                    require(parseTime(it.at) != null)
+                }
+            }
             "sessions_list" -> input.json.decodeFromJsonElement<SessionsListEvent>(obj).also {
                 require(it.revision.isNotEmpty()) { "A list hint has a revision" }
             }
@@ -573,6 +610,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "assistant_watches" -> AssistantWatchesEvent(
                 manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
             )
+            "assistant_notifications" -> AssistantNotificationsEvent(
+                manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+            )
+            "push_grading" -> PushGradingEvent
             "model_profile" -> input.json.decodeFromJsonElement<ModelProfileChangedEvent>(obj)
             "persona_session_filter" -> PersonaSessionFilterEvent(
                 machineId = (obj["machine_id"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
@@ -615,6 +656,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is SessionRowEvent -> "session" to output.json.encodeToJsonElement(value)
             is SessionsEvent -> "sessions" to output.json.encodeToJsonElement(value)
             is MessageSendStateEvent -> "message_send_state" to output.json.encodeToJsonElement(value)
+            is TodoSendStateEvent -> "todo_send_state" to output.json.encodeToJsonElement(value)
             is SessionsListEvent -> "sessions_list" to output.json.encodeToJsonElement(value)
             is MachinesEvent -> "machines" to output.json.encodeToJsonElement(value)
             is RevsEvent -> "revs" to output.json.encodeToJsonElement(value)
@@ -674,6 +716,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is AssistantWatchesEvent -> "assistant_watches" to buildJsonObject {
                 value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
             }
+            is AssistantNotificationsEvent -> "assistant_notifications" to buildJsonObject {
+                value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
+            }
+            PushGradingEvent -> "push_grading" to JsonObject(emptyMap())
             is ModelProfileChangedEvent -> "model_profile" to output.json.encodeToJsonElement(value)
             is PersonaSessionFilterEvent -> "persona_session_filter" to buildJsonObject {
                 value.machineId?.takeIf(String::isNotBlank)?.let { put("machine_id", it) }
@@ -754,6 +800,7 @@ object HubMeshSerializer : WireSerializer<HubMesh>(HubMesh.generatedSerializer()
 object MeshHubSerializer : WireSerializer<MeshHub>(MeshHub.generatedSerializer())
 object ItemsEventSerializer : WireSerializer<ItemsEvent>(ItemsEvent.generatedSerializer())
 object MessageSendStateEventSerializer : WireSerializer<MessageSendStateEvent>(MessageSendStateEvent.generatedSerializer())
+object TodoSendStateEventSerializer : WireSerializer<TodoSendStateEvent>(TodoSendStateEvent.generatedSerializer())
 object SessionsEventSerializer : WireSerializer<SessionsEvent>(SessionsEvent.generatedSerializer())
 object MachinesEventSerializer : WireSerializer<MachinesEvent>(MachinesEvent.generatedSerializer())
 object RevsEventSerializer : WireSerializer<RevsEvent>(RevsEvent.generatedSerializer())

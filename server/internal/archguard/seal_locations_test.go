@@ -31,15 +31,16 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/extmgr/bots.go":                                    1, // bots.feishu
 		"internal/extmgr/bots_register.go":                           2, // bots.feishu: the registration's device code and app secret
 		"internal/extmgr/larksync_host.go":                           1, // larkSyncHost.SealSecret: bots.feishu.sync, .sync.bots and .sync.bindings (user tokens)
+		"internal/extmgr/larkmeeting_host.go":                        1, // larkMeetingHost.SealSecret: bots.feishu.meeting_joins (a waiting join's meeting password)
 		"internal/extmgr/connectors.go":                              1, // connector_secrets
 		"internal/extmgr/secret_kept.go":                             1, // secrets.launcher_kept: the launcher and extension secrets a provider gave
 		"internal/extmgr/secret_words.go":                            1, // secrets.described: references' words a provider gave
 		"internal/extmgr/extension_market_edit.go":                   1, // plugin_markets.token_sealed
 		"internal/extmgr/extension_market_routes.go":                 1, // plugin_markets.token_sealed
 		"internal/extension/registry_settings.go":                    1, // plugin_secrets
-		"internal/modules/mail/store.go":                             4, // its box, encrypt and its calls: mail_accounts
-		"internal/modules/mail/oauth.go":                             1, // the OAuth state, in the sign-in URL only
-		"internal/modules/mail/microsoft.go":                         1, // mail.microsoft_client
+		"internal/extmgr/mailhost/store.go":                          2, // rewrap mail_accounts and mail.microsoft_client for the process pipe and back
+		"extensions/mail/store.go":                                   1, // transport box for accounts, Microsoft settings and sign-in state
+		"extensions/mail/program/box.go":                             1, // AES-GCM with only the derived Mail key
 		"internal/devices/sharing.go":                                2, // its box and sealShareToken: agent_shares.token_sealed
 		// other keys
 		"internal/assistant/knowledge/kb_owner.go":             1, // handles.key's cipher for the owner record
@@ -61,7 +62,7 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 	seal := regexp.MustCompile(`\.Seal\(|[sS]ealKey\(|\.encrypt\(|SealWith(AAD)?\(|secretkey\.New`)
 	got := map[string]int{}
 	root := filepath.Join("..", "..")
-	for _, dir := range []string{"internal", "cmd"} {
+	for _, dir := range []string{"internal", "cmd", "extensions"} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return err

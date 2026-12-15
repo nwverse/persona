@@ -14,7 +14,9 @@ On computers with **botmux**, its sessions appear alongside the selected engine 
 
 A computer can **enable several engines at once**, any combination of herdr, Herdr App, Orca, Tern, Rex, Paseo, Cindy and T3 Code, or none at all, plus a **default engine**:
 where new sessions started from the phone go. A retired session resumes in its previous terminal host while that host remains enabled;
-an explicit host selection overrides it. Other offline sessions use the default host. Each single choice above is a special case of a set: herdr is `{herdr}`, and
+an explicit host selection overrides it. If an [optional driver](#optional-terminal-drivers) is missing or switched off,
+an implicit resume of its saved pane returns `engine_missing`. Other offline sessions use the default host.
+Each single choice above is a special case of a set. Herdr is `{herdr}`, and
 "herdr + Herdr App" is `{herdr, herdr-core}` with herdr the default. API and storage: `docs/protocol/protocol.md` "Engines" ("Host sets").
 The web is wired: the machine page's Engine section is a checklist with "Make default", New Agent has "Open in", and a session live in
 two hosts shows "Also open in …" above the composer (iOS too, #17056). New Agent's launchers are the chosen host's (#19313): picking another engine in
@@ -491,9 +493,12 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
 
 ## Optional terminal drivers
 
-For maintainers packaging Tern and Rex, each CLI and its host form an independent, trusted driver package shipped
-inside the node. Both are omitted with `persona_without_engines_extra` or `persona_core_only`. **Neither counts as
-a zero-glue marketplace extension.** Orca remains a core engine.
+Maintainers can omit Tern and Rex from the node build. Both ship as trusted in-process drivers by default.
+Their CLI clients, `terncli` and `rexcli`, share a standalone Go 1.25 module in `server/extensions/engines-extra`
+and depend only on the standard library. The `ternhost` and `rexhost` adapters in `server/internal/modules/engines-extra`
+keep terminal access inside the node. **Neither driver counts as a zero-glue marketplace extension.** Both build tags
+(`persona_without_engines_extra` and `persona_core_only`) omit the adapters and clients from server commands.
+Herdr and Orca remain available in both builds.
 
 The composition root in `server/internal/modules/all/node/enginesextra.go` registers two functions per kind through
 `server/internal/node/engineport`. The driver packages have no dependency on the node.
@@ -505,9 +510,10 @@ The composition root in `server/internal/modules/all/node/enginesextra.go` regis
   capabilities on the original instance. Both drivers watch changes, launch commands in panes, rename spaces and
   slots, close panes and identify foreground programs. Only Rex can also split panes and close whole slots.
 
-The node chooses the host for start and resume, retains saved `tern:` and `rex:block:` pane IDs and refuses a missing
-engine without redirecting input. Its per-host context cancels the watcher when the module is disabled. Detaching
-views and streams leaves saved sessions and other hosts intact. Older nodes need no new feature or wire message.
+The node retains saved `tern:` and `rex:block:` pane IDs. When a driver is absent or switched off, the node refuses
+input and implicit resumes for those panes even if the current host set contains only core engines.
+Switching the module off detaches its views, streams and watchers while other sessions stay live. Re-enabling it
+restores the selected drivers. Older nodes keep their single-engine IDs and need no new feature or wire message.
 
 The public `NodeRuntime` in `sdk/go/wire/wire_gen.go` describes a packaged program. The node manages its lease,
 RPC and events in `server/internal/node/plugins_run.go` and allows only the hub callbacks listed by
@@ -519,9 +525,13 @@ process-control methods.
 
 ## Tern
 
-[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` command line (`server/internal/modules/engines-extra/terncli`,
-`server/internal/modules/engines-extra/ternhost`, wired through `server/internal/node/engineport`, #2154): nothing else to install, and `tern` is found on PATH, in `~/.local/bin` or in the app bundle
-(`/Applications/Tern.app/Contents/MacOS/tern`), so a node with only the system's PATH (launchd, systemd) finds it too.
+[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` CLI (#2154).
+The client in `server/extensions/engines-extra/terncli` uses only the Go standard library. Maintainers can build
+and test it offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
+`server/internal/modules/engines-extra/ternhost` uses the same client through the existing node registration.
+
+The client looks for `tern` on PATH, then in `~/.local/bin`, then on macOS in the system or user Tern app bundle.
+This lets a node running under launchd or systemd find Tern even with only the system PATH.
 
 - **Spaces, slots, panes**: Tern's sessions are spaces and their tabs slots; every terminal block is a pane, `tern:<block id>` (the number Tern
   puts in the block's processes as `TERN_PANE`, which hooks read: `nodeclient.HookPane`). Browser and file blocks are not panes. Every open window is
@@ -635,6 +645,20 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   note in front of their own words (#31309). The node's echo matching reads a line's words without the note, and the line it ties to
   a send Persona made is served without it: the send's record says who sent it (the owner, or its `message_source`). The transcript
   keeps the note. Anywhere else the note stays: before another agent's own words it is the only sign that the owner did not write them.
+- **Read in T3 Code** (`node/t3codestatus`): a finished thread is listed `done` (Unread) until it was read, and T3 Code keeps a read
+  mark of its own: a watermark on each thread (`lastVisitedAt`), a thread being Done there while its latest run ended after it. Its
+  desktop and web clients move the watermark while the thread is on screen in a window that is visible and has the focus, so a thread
+  left open behind another window is not read. Its MCP tools and command line do not list the watermark, so the bridge reads it,
+  read-only, from the server's state database, with the end of the run `t3_thread_list` names as the thread's latest. A thread visited
+  at or after that end is listed `idle`: a thread read in T3 Code is not Unread in Persona, and a turn read there before its finished
+  notification is due is not pushed, as with a herdr tab that was focused (`docs/protocol/agent-states.md`, "Seen"). The run is the one
+  the list names, not the thread's last in the database: T3 Code compacts an idle thread in a run of its own, which ends after the
+  watermark and which it does not count as the latest. A client with the thread in view as a run ends moves the watermark to that very
+  time, so equal is read. A thread never visited, a run that has not ended and a time the bridge cannot read are listed as before, and
+  Persona's own record of what was seen decides. A visit changes nothing the list answers, so the watermarks are read again whenever a
+  listed thread's latest run or status changed, and otherwise every 10 seconds. While the database cannot be read (no sqlite3, another
+  schema) nothing new is read: the runs an earlier read found read stay read, every other is listed as before, and the node's log says
+  so once. The other way is not built: a thread seen in Persona is still Done in T3 Code.
 - **Waiting on the user**: a run that asks a question or wants an approval keeps running in T3 Code, and its thread's status says only
   `running`; T3 Code's `waiting` means background work the run still holds. So for each live thread the bridge reads `pendingRequestCount`
   (`t3_thread_read`, as T3 Code's own command line does), and a thread with one or more is Needs you; `waiting` with none is working. A server
@@ -802,6 +826,16 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
     `t3code_send_now_access`. A message taken out that could not be sent again fails as not known to be delivered.
   - T3 Code itself lets held messages a client other than its web or phone app queued (Persona's among them) go once a later turn on
     the thread ends without being interrupted; a message the owner sends from T3 Code's app lets the whole held queue go.
+  - **What a held queue looks like** (#31310): Stop also ends the thread's Claude session and the background commands and Monitors it
+    ran, and the thread's Claude transcript, which has no notification for them until the next session begins, kept them running.
+    The stopped thread showed as working in the background and its held queue as waiting on a command long gone, with a timer from
+    its start. T3 Code lists the background work it still holds for each thread (`t3_thread_list`'s `pendingBackgroundTasks`, by
+    Claude's task ids). Once no run of a thread is live, its row names them (`background_held`, [runtimes.md](runtimes.md)), and the
+    node ends the transcript's background commands and Monitors not among them, so the thread is no longer working and the queue
+    waits on nothing. While a run is live the transcript alone says, as before (T3 Code learns of a task a moment after Claude writes
+    it); a T3 Code that does not list the field changes nothing. With nothing running, the web's queue panel says the queue is
+    **Paused** and that **Send now** continues it, rather than "Queued, not sent yet" (`QueuePanel.tsx`; for any runtime session
+    with `caps.queue_send_now` whose queue is kept while it is not working, needs the user or is offline).
 - **Interrupting and closing**: Stop is `t3_thread_interrupt` with `stop: true`, T3 Code's `thread.stop`: the turn ends, the
   thread's delegated tasks stop and its queue is held (listed and sent with Send now, above). The bridge's session's ceiling allows
   it only for threads at approval-required; a thread above it is stopped with a full-access session signed in for that stop

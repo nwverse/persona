@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/mailwire"
@@ -30,10 +31,10 @@ func (m integrationMail) ListAccounts() ([]mailwire.MailAccount, error) {
 }
 
 func TestIntegrationServiceRegistrationsDoNotReadMailAccounts(t *testing.T) {
-	needsMailModule(t)
-	h := newTestManager(t)
+	h := newTestManagerWithModules(t, moduleswitch.Set{})
 	reads := 0
 	h.mail = integrationMail{accounts: []mailwire.MailAccount{{Status: "ok"}}, onRead: func() { reads++ }}
+	registerMailFixture(t, h)
 	services := h.IntegrationServiceRegistrations(t.Context())
 	if reads != 0 {
 		t.Fatalf("registration lookup read mail accounts %d times", reads)
@@ -51,10 +52,10 @@ func TestIntegrationServiceRegistrationsDoNotReadMailAccounts(t *testing.T) {
 }
 
 func TestIntegrationMailAccountErrorPreservesSources(t *testing.T) {
-	needsMailModule(t)
 	h := New(Options{Dir: t.TempDir()})
 	h.bots.loaded = true
 	h.mail = integrationMail{accounts: []mailwire.MailAccount{{Status: "ok"}, {Status: "error"}}}
+	registerMailFixture(t, h)
 	close(h.started)
 	for _, service := range h.IntegrationServices(t.Context()) {
 		if service.ID == "mail" && service.ExternalSources && service.Availability == integrationUnavailable(assistantwire.IntegrationReasonRuntimeError) {
@@ -68,7 +69,6 @@ func TestIntegrationServiceReadsFollowProviderSwitches(t *testing.T) {
 	if !botport.InBuild() {
 		t.Skip("Lark is outside this build")
 	}
-	needsMailModule(t)
 	for _, tt := range []struct {
 		name     string
 		off      []string
@@ -89,6 +89,7 @@ func TestIntegrationServiceReadsFollowProviderSwitches(t *testing.T) {
 				mail.err = errors.New("provider diagnostic")
 			}
 			h.mail = mail
+			registerMailFixture(t, h)
 			close(h.started)
 			services := h.IntegrationServices(t.Context())
 			if len(services) != 2 || services[0].ModuleFeature != "module.lark" || services[0].Availability.State != tt.wantLark ||
@@ -325,7 +326,7 @@ func (identifiedCatalogConnector) ExtensionIdentity() (connector.ExtensionIdenti
 }
 
 func TestCapabilityCatalogGitHubProvenance(t *testing.T) {
-	h := newTestManager(t)
+	h := newTestManagerWithModules(t, moduleswitch.Set{})
 	startTestExtensions(t, h)
 	readGitHub := func() assistantwire.IntegrationConnectorRead {
 		t.Helper()
@@ -341,7 +342,7 @@ func TestCapabilityCatalogGitHubProvenance(t *testing.T) {
 		t.Fatal("GitHub connector is absent")
 		return assistantwire.IntegrationConnectorRead{}
 	}
-	if h.githubConnector() != nil {
+	if _, compiled := builtinext.LookupProgram("github"); compiled {
 		if row := readGitHub(); !row.Builtin || row.OwnerExtension != "" || row.Module != "github" {
 			t.Fatalf("built-in GitHub was not recognized: %+v", row)
 		}

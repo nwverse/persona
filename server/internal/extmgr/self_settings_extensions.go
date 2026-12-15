@@ -15,7 +15,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,7 +56,7 @@ func (h *Manager) extensionSettings() []selfSetting {
 				"get reports its current enabled state and any active dependents or pack members; "+
 				"set turns it on or off after phone approval", name, id, name),
 			value: `true or false, or {"enabled": false, "cascade": true} (set cascade true when disabling an extension that other enabled extensions depend on)`,
-			get:   func(context.Context) (string, error) { return h.extensionEnabledText(id) },
+			get:   func(ctx context.Context) (string, error) { return h.extensionEnabledText(ctx, id) },
 			set: func(ctx context.Context, v json.RawMessage) (*selfChange, error) {
 				return h.setExtensionEnabled(ctx, id, enabledTitle, v)
 			},
@@ -120,7 +122,7 @@ func (h *Manager) packOffRestorable(ids []string) []DependentView {
 }
 
 // extensionEnabledText is get's answer for extension.<id>.enabled.
-func (h *Manager) extensionEnabledText(id string) (string, error) {
+func (h *Manager) extensionEnabledText(ctx context.Context, id string) (string, error) {
 	p := h.extensions.reg.Snapshot(id)
 	if p == nil {
 		return "", fmt.Errorf("no extension %s", id)
@@ -148,6 +150,10 @@ func (h *Manager) extensionEnabledText(id string) (string, error) {
 		}
 		if deps := h.extensions.dependentsOf(targetIDs); len(deps) > 0 {
 			fmt.Fprintf(&b, "\nEnabled extensions depending on it: %s (disabling requires {\"enabled\": false, \"cascade\": true}).", formatDependentViews(deps))
+		}
+		// What else stops with it, as the settings' confirmations say it (bots_tokens.go botTokenTurnOffWarnings).
+		for _, w := range h.botTokenTurnOffWarnings(ctx, targetIDs, i18n.En) {
+			fmt.Fprintf(&b, "\nDisabling it: %s", w)
 		}
 	}
 	return b.String(), nil
@@ -218,6 +224,7 @@ func (h *Manager) setExtensionEnabled(ctx context.Context, id, title string, v j
 	lines := []string{changeSummary(l, title, extensionEnabledStateText(l, p.Record.Enabled), extensionEnabledStateText(l, enabled))}
 	var packMembers []DependentView
 	var deps []DependentView
+	var offWarnings []string
 	if !enabled {
 		targetIDs := []string{id}
 		if isPack {
@@ -245,6 +252,10 @@ func (h *Manager) setExtensionEnabled(ctx context.Context, id, title string, v j
 			}
 			lines = append(lines, i18n.T(l, "hub-self_settings_extensions.enabled_cascade_off", i18n.Args{"names": joinDependentNames(deps, sep)}))
 		}
+		// The card says what else stops with it, in the owner's words, as the settings' turn-off confirmation does (the
+		// Lark bot's tokens, bots_tokens.go botTokenTurnOffWarnings); the tool's answer says it to the assistant.
+		lines = append(lines, h.botTokenTurnOffWarnings(ctx, targetIDs, l)...)
+		offWarnings = h.botTokenTurnOffWarnings(ctx, targetIDs, i18n.En)
 	} else if isPack {
 		expected.packOff = slices.Clone(p.Record.PackOff)
 		if restorable := h.packOffRestorable(p.Record.PackOff); len(restorable) > 0 {
@@ -253,7 +264,14 @@ func (h *Manager) setExtensionEnabled(ctx context.Context, id, title string, v j
 	}
 	name := extensionDisplayName(p)
 	key := extensionSettingPrefix + id + extensionEnabledSuffix
-	return &selfChange{
+	var identity func() (string, string)
+	if !isPack && !cascade && len(deps) == 0 && !p.Record.InstalledAt.IsZero() && !p.Record.UpdatedAt.IsZero() {
+		expected.revision = switchRevision(p)
+		identity = func() (string, string) {
+			return p.Record.InstalledAt.UTC().String() + "/" + p.Record.Version, expected.revision
+		}
+	}
+	return &selfChange{switchIdentity: identity,
 		summary: strings.Join(lines, "\n"),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
 			warnings, swErr := h.switchExtensionCore(ctx, id, enabled, cascade, actorAssistant, actorAssistant, i18n.En, l, &expected)
@@ -276,6 +294,9 @@ func (h *Manager) setExtensionEnabled(ctx context.Context, id, title string, v j
 			also = append(also, deps...)
 			if len(also) > 0 {
 				out += " Also disabled: " + formatDependentViews(also) + "."
+			}
+			for _, w := range offWarnings {
+				out += " Warning: " + w
 			}
 			return out, nil
 		},
@@ -480,7 +501,7 @@ func sameValue(a, b json.RawMessage) bool {
 // setExtensionSettings is set's card: the fields that change, before → after, checked first.
 func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*selfChange, error) {
 	var patch map[string]json.RawMessage
-	if err := json.Unmarshal(v, &patch); err != nil || patch == nil {
+	if err := json.Unmarshal(v, &patch); err != nil || patch == nil || connector.HasRepeatedField(v) {
 		return nil, errors.New(`value must be an object of the fields to change, like {"<field>": <value>}`)
 	}
 	p := h.extensions.reg.Snapshot(id)
@@ -523,7 +544,11 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	beforeRaw, _ := json.Marshal(patchedBefore)
 	afterRaw, _ := json.Marshal(patchedAfter)
 	preview := h.extensionChangePreview(l, title, fields, before, next)
-	return &selfChange{
+	var runtime *runtimePatch
+	if assessment := h.assessRuntimePatch(p, patchedAfter, raw); len(patch) == len(patchedAfter) && assessment.tier == autonomy.Tier1InternalReversible {
+		runtime = &runtimePatch{h, id, assessment}
+	}
+	return &selfChange{runtime: runtime,
 		summary:        strings.Join(lines, "\n"),
 		preview:        preview,
 		proposalDigest: settingProposalDigest(extensionSettingPrefix+id, "set", string(beforeRaw), string(afterRaw)),
@@ -774,4 +799,20 @@ func (h *Manager) fieldValueText(l i18n.Lang, f extension.Field, v json.RawMessa
 		return name
 	}
 	return s
+}
+
+func switchRevision(p *extension.Extension) string {
+	return p.Record.InstalledAt.UTC().String() + "/" + p.Record.Version + "/" + p.Record.UpdatedAt.UTC().String()
+}
+
+// RestoreScopedSwitch uses the same serialized, non-cascading comparison as a live switch.
+func (h *Manager) RestoreScopedSwitch(ctx context.Context, id, rev string, enabled bool) error {
+	if rev == "" {
+		return approval.ErrStale
+	}
+	_, err := h.switchExtensionCore(ctx, id, !enabled, false, actorAssistant, actorAssistant, i18n.En, h.userLang(), &extensionSwitchExpectation{enabled: enabled, revision: rev})
+	if err != nil {
+		return err
+	}
+	return nil
 }

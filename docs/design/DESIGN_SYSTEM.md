@@ -76,6 +76,20 @@ in the confirmation; each saved set has Undo on its exercise page. The home card
 for working sets over the last seven owner-local days including today, excluding warm-ups and undone sets; empty
 days remain zero bars, with no future days. No new visual token or client component is added.
 
+### Web health dashboard trial
+
+Audience: people using Health to plan a workout or review a recent session. The trial in Settings › Labs
+requires the Web Health workspace trial and a hub that returns the keyed strength dashboard sections.
+Turning it off restores the existing dashboard and health item order. On desktop the dashboard can grow
+between 24 and 30 rem around a 36% target, with at least 560 CSS pixels left for chat. Tablet and
+phone use the existing overlay and full-screen presentations.
+
+The dashboard draws the hub's plan, session metrics, chart and exercise rows with Persona View. The
+header holds Manage and Close, with a Back button while a detail is open. Detail return restores the
+panel scroll and the focused action. The chart and records retain the hub's counting rules. The phone
+summary uses the hub's pending, plan or latest-session title. The layout switch and the paired Labs
+miniatures update immediately, including with Reduce Motion.
+
 ## 1. Purpose, scope and sources of truth
 
 This is the project-level design specification. It describes what the code uses today. Apple (iOS first, then watchOS, macOS, visionOS) is the reference implementation. Web and Android are checked against it. Where the code and an older doc disagree, the code wins and the disagreement is listed in section 8.
@@ -2155,11 +2169,11 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   its engine, so it asks nothing.
 - "Switch Agent?" (web, #5054, `web/src/views/chat/EngineSwitchDialog.tsx`, `docs/web/web.md` "Switching an Agent between
   Claude Code and Codex"): a pick of the other engine's model asks first, unless that engine is already the waiting
-  switch's (Cindy's rule). Persona's `Dialog` with no title bar (named by `labelledBy` / `describedBy`), 400 px wide,
-  padding 16: the title 18 / 28 medium `ink`, the text 16 / 24 `ink-2` 8 px under it, a "Don't remind me again" checkbox
-  (13 px, a 14 px native box in the accent) 16 px under that, the footer 24 px lower, right-aligned with a 10 px gap:
-  **Switch Agent** (primary) first, then **Keep Current Agent** (secondary), each at least 96 px and one line. A sheet on
-  phones; Escape, the backdrop and Back keep things as they were. The model panel stays open under it (held below the
+  switch's (Cindy's rule). Laid out as every other confirmation (`ui/confirm.tsx`, #32076): Persona's `Dialog` at its
+  default width with its title bar (the 14 px semibold title and the close button), the text in `text-meta` `ink-2` with
+  relaxed leading, a "Don't remind me again" checkbox (`text-meta`, a 14 px native box) 12 px under it, and the shared
+  footer: **Keep Current Agent** (secondary), then **Switch Agent** (primary), the primary action last. A sheet on
+  phones; the close button, Escape, the backdrop and Back keep things as they were. The model panel stays open under it (held below the
   backdrop) and closes once the switch is recorded. The pending pill names the engine and the target model with that
   model's own effort.
 - Android engine handoff (#5302, `docs/android/android.md` “Switching between Claude Code and Codex”): Glass
@@ -4134,7 +4148,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Icons | SF Symbols | Hugeicons free set, converted (`web/src/ui/icon-library`) | Phosphor, by meaning (`spec/icons/meanings.json`) | web has no map |
 | Text size setting | Small/Standard/Large | same ratios | none | missing on Android |
 | Sidebar session preview | Long-press menu | Fine-pointer hover card (#15342) | Preview in the action sheet | platform-specific disclosure |
-| Task and its conversation side by side | Outside scope of #30043 | Three panes on wide windows, task row hover card (#30043) | Outside scope of #30043 | Web layout |
+| Task and its conversation side by side | Outside scope of #30043 | Three panes on wide windows, task row hover card (#30043) | Three panes on wide windows, detail folds first at medium width (#30174) | Web layout |
 | Composer references | Picker results use each client's existing composer | Inline references at the caret (#15409) | Picker results use each client's existing composer | platform-specific editing |
 | Chat question rail | Outside scope of #15813 | Dense scroll track and on-demand preview and jump | Outside scope of #15813 | Web interaction |
 | Extension page setup | Outside scope of #16553 | Missing settings and a link to that installation's settings on a direct page visit | Outside scope of #16553 | Web deep-link recovery |
