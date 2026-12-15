@@ -25,9 +25,7 @@ import (
 // briefing's time, the main conversation (it supervises everything) is told the day before's count: how many, how many
 // of each kind, and how many were none of the six, by source. Every push that is none of the six is a bug. The report
 // goes to the main conversation without waking it (relay_later.go) and is never pushed to the owner. The ledger only
-// records: which cards are pushed is decided where they are made.
-//
-// The six kinds (plus two non-decision buckets):
+// records: which cards are pushed is decided where they are made. The six kinds (plus two non-decision buckets):
 //
 //	1 goals and direction: whether to do it, what it should become, what counts as good, how directions trade off
 //	2 what only the owner knows: their preferences, the facts of their life and of the people in it
@@ -187,22 +185,23 @@ var cardCategories = map[string]int{
 	cardOwnerDirection:        cardCatDirection,
 
 	// 7, owner-subscribed alerts and reminders: neither one of the six decisions nor a platform defect.
-	cardTodoRemind:        cardCatSubscribed, // a reminder the owner set
-	cardHealthWater:       cardCatSubscribed, // a reminder the owner switched on
-	cardPageAlert:         cardCatSubscribed, // a watch page alert the owner switched on
-	cardExternalWatch:     cardCatSubscribed, // an external source watch rule the owner created
-	cardMinutesReady:      cardCatSubscribed, // the minutes of a recording the owner made
-	cardWeeklyReview:      cardCatSubscribed, // the weekly review the owner scheduled
-	cardDayRecap:          cardCatSubscribed, // the recap the owner subscribed to
-	cardBriefFallback:     cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
-	cardNodeUpdateFailed:  cardCatSubscribed, // the automatic computer updates the owner switched on, when one failed
-	cardAgentDone:         cardCatSubscribed, // the owner's own "done" pushes setting
-	cardAgentCardsToOwner: cardCatSubscribed, // the owner's own "Agents' cards come straight to me" setting (#20354)
-	cardNotifyScheduled:   cardCatSubscribed, // an owner-subscribed scheduled or watch task's notify_user
-	cardNotifyOwnerAsked:  cardCatSubscribed, // a one-time notify_user verified against the owner's own request in chat
-	cardStaleTodoOwner:    cardCatSubscribed, // the configurable stale-to-do owner escalation: a reminder with a deep link, not a decision card (#25944)
-	cardOwnerAccepted:     cardCatSubscribed, // the owner asked for the work themselves: its acceptance is the one push about it (#27015)
-	cardKBOutage:          cardCatSubscribed, // an owner alert when knowledge base processing has been failing for an hour
+	cardTodoRemind:                      cardCatSubscribed, // a reminder the owner set
+	cardHealthWater:                     cardCatSubscribed, // a reminder the owner switched on
+	cardPageAlert:                       cardCatSubscribed, // a watch page alert the owner switched on
+	cardExternalWatch:                   cardCatSubscribed, // an external source watch rule the owner created
+	cardMinutesReady:                    cardCatSubscribed, // the minutes of a recording the owner made
+	platform.CardSourceTerminalCooldown: cardCatSubscribed, // opt-in terminal model cooldown alert (#32524)
+	cardWeeklyReview:                    cardCatSubscribed, // the weekly review the owner scheduled
+	cardDayRecap:                        cardCatSubscribed, // the recap the owner subscribed to
+	cardBriefFallback:                   cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
+	cardNodeUpdateFailed:                cardCatSubscribed, // the automatic computer updates the owner switched on, when one failed
+	cardAgentDone:                       cardCatSubscribed, // the owner's own "done" pushes setting
+	cardAgentCardsToOwner:               cardCatSubscribed, // the owner's own "Agents' cards come straight to me" setting (#20354)
+	cardNotifyScheduled:                 cardCatSubscribed, // an owner-subscribed scheduled or watch task's notify_user
+	cardNotifyOwnerAsked:                cardCatSubscribed, // a one-time notify_user verified against the owner's own request in chat
+	cardStaleTodoOwner:                  cardCatSubscribed, // the configurable stale-to-do owner escalation: a reminder with a deep link, not a decision card (#25944)
+	cardOwnerAccepted:                   cardCatSubscribed, // the owner asked for the work themselves: its acceptance is the one push about it (#27015)
+	cardKBOutage:                        cardCatSubscribed, // an owner alert when knowledge base processing has been failing for an hour
 
 	// 0, none of the six: a bug each time it reaches the owner.
 	cardConfirmOutbound:    cardCatNone, // work handed to another Agent: nobody outside sees it, the owner's identity is not used
