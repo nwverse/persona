@@ -792,7 +792,8 @@ function keepsTypingFocus(el: HTMLElement | null): boolean {
 /** Focuses a menu panel without losing the words selected on the page. WebKit (and jsdom) drop the page's selection
  *  when an element takes the focus, Chromium keeps it; a menu about those words (the selection menu, Copy) needs them
  *  still selected, so a selection the focus dropped is put back. A selection inside a field is the field's own. */
-function focusKeepingSelection(panel: HTMLElement) {
+function focusKeepingSelection(panel: HTMLElement | null) {
+  if (!panel) return;
   const sel = document.getSelection();
   const kept: Range[] = [];
   for (let i = 0; sel && !sel.isCollapsed && i < sel.rangeCount; i++) kept.push(sel.getRangeAt(i).cloneRange());
@@ -851,7 +852,7 @@ function MenuPanel({
   // It moves to a submenu as that opens and back to its parent as that closes; a re-render keeps the focus where a
   // pointer or a key put it. No delayed focus can land after the menu has closed.
   useLayoutEffect(() => {
-    if (takeFocus && pos.visibility !== "hidden" && ref.current) focusKeepingSelection(ref.current);
+    if (takeFocus && pos.visibility !== "hidden") focusKeepingSelection(ref.current);
   }, [takeFocus, pos.visibility]);
   // only lines to read (#4054): a popover that explains something, not a menu to choose from
   const reading = items.length > 0 && items.every((it) => it.note);
