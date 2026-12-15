@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -669,7 +670,7 @@ func (b *runtimeRegistry) agyWorkObserveSessionsLocked(h *runtimeConn, agent str
 		}
 		// An acknowledged cancel ends on the first non-working status the companion pushes, even when StatusWorking
 		// was never seen and the export settle window has not passed.
-		if e.sawWorking || e.cancelled || !listed {
+		if e.sawWorking || nodekit.CancelledTurnEnds(e.cancelled, listed && (status == proto.StatusWorking || status == proto.StatusBlocked)) || !listed {
 			e.active, e.sawWorking, e.cancelled = false, false, false
 			e.endedAt = now
 		}

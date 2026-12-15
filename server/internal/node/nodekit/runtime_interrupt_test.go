@@ -27,3 +27,19 @@ func TestRuntimeInterruptAnswer(t *testing.T) {
 		t.Fatalf("cancelling answer = %v", cancelling)
 	}
 }
+
+func TestCancelledTurnEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		cancelled, working bool
+		want               bool
+	}{
+		{"no acknowledged cancel", false, true, false},
+		{"cancel still working", true, true, false},
+		{"cancel on a non-working status", true, false, true},
+	} {
+		if got := CancelledTurnEnds(tc.cancelled, tc.working); got != tc.want {
+			t.Errorf("%s: CancelledTurnEnds(%v, %v) = %v, want %v", tc.name, tc.cancelled, tc.working, got, tc.want)
+		}
+	}
+}

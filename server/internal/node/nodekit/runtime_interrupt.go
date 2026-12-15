@@ -18,3 +18,9 @@ func InterruptAnswer(err error, settled bool) any {
 	}
 	return map[string]any{"ok": true, "state": "cancelling"}
 }
+
+// CancelledTurnEnds reports whether a companion status ends a turn whose cancel was acknowledged.
+// A working status still belongs to the unwinding turn; any other status says the turn is gone.
+func CancelledTurnEnds(cancelled, workingOrBlocked bool) bool {
+	return cancelled && !workingOrBlocked
+}
