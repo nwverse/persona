@@ -51,6 +51,8 @@ func TestSettingCardExpiringUnansweredIsNoDecline(t *testing.T) {
 	settingCardWait, approvalWaitingWindow = 100*time.Millisecond, 100*time.Millisecond
 	t.Cleanup(func() { settingCardWait, approvalWaitingWindow = old, oldWaiting })
 	a := newAskRig(t)
+	a.f.setSessions("mac")
+	a.f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Turn on interject"})
 	setSettings(t, a.s, func(v *Settings) { v.Main, v.Leaders = "main-1", []string{"s1"} })
 
 	if out := resultOf(t, setFrom(a.s, "s1"), 5*time.Second); !strings.HasPrefix(out, interjectKey+" is true") || !interjectOn(t, a.s) {

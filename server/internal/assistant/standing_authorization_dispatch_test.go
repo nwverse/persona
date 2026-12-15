@@ -82,6 +82,7 @@ func TestStandingAuthorizationTaskPlanDispatch(t *testing.T) {
 			grant.MachineID = test.machine
 			saveDispatchAuthorizations(t, database, grant)
 			s, f := newQuietServiceOn(t, database)
+			f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Proceed"})
 			t.Cleanup(func() { settleService(t, s) })
 			mockGitStatusRoot(f, "/code/app/server", "/code/app")
 			task := PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and test the change.", Machine: "box",

@@ -753,6 +753,34 @@ func (s *Service) movePlanVersion(ctx context.Context, p *TaskPlan, from string,
 	return st.UpdateTaskPlan(ctx, p.ID, from, p.State, raw, p.UpdatedAt)
 }
 
+func (s *Service) movePlanWithStandingRevision(ctx context.Context, p *TaskPlan, from string, previous *time.Time, expectedRev int64) (bool, error) {
+	if writer, ok := s.store().(interface {
+		UpdateTaskPlanWithSettingRevision(context.Context, string, string, string, json.RawMessage, time.Time, *time.Time, string, int64) (bool, error)
+	}); ok {
+		if from == planOpen && p.State != planOpen {
+			defer func() {
+				// callers inspect moved before broadcast; planPushOver runs on success below
+			}()
+		}
+		p.UpdatedAt = time.Now().UTC()
+		moved, err := writer.UpdateTaskPlanWithSettingRevision(ctx, p.ID, from, p.State, marshalPlanTasks(p.Tasks), p.UpdatedAt, previous, standingAuthorizationsKey, expectedRev)
+		if moved && err == nil && from == planOpen && p.State != planOpen {
+			s.planPushOver(p.ID)
+		}
+		return moved, err
+	}
+	s.standingMu.Lock()
+	defer s.standingMu.Unlock()
+	list, err := s.standingAuthorizations(ctx)
+	if err != nil {
+		return false, err
+	}
+	if list.Revision != expectedRev {
+		return false, db.ErrSettingRevisionConflict
+	}
+	return s.movePlanVersion(ctx, p, from, previous)
+}
+
 func (s *Service) publishTaskPlan(ctx context.Context, p *TaskPlan) {
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 }
@@ -760,24 +788,54 @@ func (s *Service) publishTaskPlan(ctx context.Context, p *TaskPlan) {
 // patchPlanTask edits one task of a started plan; an edit that changes nothing is neither written nor broadcast.
 // The edit lock keeps siblings intact and broadcasts (one-way) in write order; change must not call the hub or a node.
 func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, change func(*PlanTask)) error {
+	return s.patchPlanTaskOpts(ctx, planID, i, nil, change)
+}
+
+func (s *Service) patchPlanTaskWithStandingRevision(ctx context.Context, planID string, i int, expectedRev int64, change func(*PlanTask)) error {
+	return s.patchPlanTaskOpts(ctx, planID, i, &expectedRev, change)
+}
+
+func (s *Service) patchPlanTaskOpts(ctx context.Context, planID string, i int, standingRev *int64, change func(*PlanTask)) error {
 	s.tasks.planEdits.acquire(planID)
 	defer s.tasks.planEdits.release(planID)
+	editRaw := func(data json.RawMessage) (json.RawMessage, error) {
+		var task storedPlanTask
+		if err := json.Unmarshal(data, &task); err != nil {
+			return nil, err
+		}
+		task.run, task.startAttempt = task.Run, task.StartAttempt
+		change(&task.PlanTask)
+		s.todos.confirmedPlacements.InvalidateIfPending(task.TodoID, task.Placement != nil && task.Placement.isPending())
+		task.Run, task.StartAttempt = task.run, task.startAttempt
+		return json.Marshal(task)
+	}
+	if standingRev != nil {
+		if store, ok := s.store().(interface {
+			EditStartedPlanTaskWithSettingRevision(context.Context, string, int, string, int64, func(json.RawMessage) (json.RawMessage, error)) (*db.TaskPlanRow, bool, error)
+		}); ok {
+			row, changed, err := store.EditStartedPlanTaskWithSettingRevision(ctx, planID, i, standingAuthorizationsKey, *standingRev, editRaw)
+			if errors.Is(err, db.ErrTaskPlanNotFound) {
+				return errPlanNotFound
+			}
+			if err == nil && changed {
+				s.publishTaskPlan(ctx, planFromRow(*row))
+			}
+			return err
+		}
+		s.standingMu.Lock()
+		defer s.standingMu.Unlock()
+		list, err := s.standingAuthorizations(ctx)
+		if err != nil {
+			return err
+		}
+		if list.Revision != *standingRev {
+			return db.ErrSettingRevisionConflict
+		}
+	}
 	if store, ok := s.store().(interface {
 		EditStartedPlanTask(context.Context, string, int, func(json.RawMessage) (json.RawMessage, error)) (*db.TaskPlanRow, bool, error)
 	}); ok {
-		row, changed, err := store.EditStartedPlanTask(ctx, planID, i, func(data json.RawMessage) (json.RawMessage, error) {
-			var task storedPlanTask
-			if err := json.Unmarshal(data, &task); err != nil {
-				return nil, err
-			}
-			task.run = task.Run
-			task.startAttempt = task.StartAttempt
-			change(&task.PlanTask)
-			s.todos.confirmedPlacements.InvalidateIfPending(task.TodoID, task.Placement != nil && task.Placement.isPending())
-			task.Run = task.run
-			task.StartAttempt = task.startAttempt
-			return json.Marshal(task)
-		})
+		row, changed, err := store.EditStartedPlanTask(ctx, planID, i, editRaw)
 		if errors.Is(err, db.ErrTaskPlanNotFound) {
 			return errPlanNotFound
 		}

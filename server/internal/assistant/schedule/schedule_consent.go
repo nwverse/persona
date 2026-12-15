@@ -95,11 +95,10 @@ var commonRoutineNouns = []string{
 }
 
 // IsUnattended reports whether (machine, session) is currently executing in an
-// unattended or non-owner context (scheduled round, external watch wake,
-// handover, inbox, page routine, or guest conversation). A scheduled prompt
-// still identifies the current turn after a restart clears the live round.
+// unattended, non-owner, or unverifiable context (scheduled round, external watch wake,
+// handover, inbox, page routine, guest conversation, or non-interactive/unknown turn).
 func (c *Component) IsUnattended(ctx context.Context, machine, session string) bool {
-	return c.recurringCallUnattended(ctx, machine, session) || c.TurnProvenance(ctx, machine, session) == TurnScheduled
+	return c.recurringCallUnattended(ctx, machine, session) || c.TurnProvenance(ctx, machine, session) != TurnInteractive
 }
 
 // recurringCallUnattended checks live activity only. verifiedOwnerTurn calls

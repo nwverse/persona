@@ -236,7 +236,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.MemoryTopic = nil                                     // the hub's: the plan's own confirmation decision sets it (below)
 		t.ConfirmOutbound = nil
 		t.RequestGate, t.Queue = "", nil
-		requestedTerminalCleanup = requestedTerminalCleanup || t.CloseTabOnAccept || t.TerminalCleanup != "" || t.TerminalTarget != (taskTerminalTarget{})
+		requestedTerminalCleanup = requestedTerminalCleanup || t.CloseTabOnAccept || t.TerminalCleanup != "" || t.TerminalTarget != (taskTerminalTarget{}) || t.TerminalAuthorized
 		t.CloseTabOnAccept, t.TerminalTarget, t.TerminalCleanup = false, taskTerminalTarget{}, ""
 		t.TerminalAuthorized = false
 		// The hub's too: the scheduled round this plan comes from is the hub's to tell (scheduledRoundOf, #8045).
@@ -611,13 +611,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	turnProv := schedule.TurnUnknown
 	if scope == nil {
 		turnProv = s.schedule().TurnProvenance(ctx, machine, sessionID)
+		ctx = schedule.WithTurnProvenance(ctx, machine, sessionID, turnProv)
 	}
 	hasWritable := slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return !t.Readonly && !s.pureReadOnlyRolePipeline(ctx, t) })
-	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && turnProv != schedule.TurnInteractive {
+	if scope == nil && turnProv != schedule.TurnInteractive {
 		for i := range a.Tasks {
-			if turnProv == schedule.TurnScheduled || !a.Tasks[i].Readonly && !s.pureReadOnlyRolePipeline(ctx, a.Tasks[i]) {
-				a.Tasks[i].UserRequested = false
-			}
+			a.Tasks[i].UserRequested = false
 		}
 	}
 	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.handedOver(sessionID) {
@@ -669,12 +668,13 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if inRound {
 		granted = func() func(PlanTask) bool { return s.scheduleGrantCover(ctx, round, machine, sessionID) }
 	}
-	standingRevoked, standingRev := false, int64(0)
-	if scope == nil {
-		standingRevoked, standingRev = standingRevocationBlocksAutoStart(ctx, s, p.Tasks)
+	standingRevoked, standingRev := standingRevocationBlocksAutoStart(ctx, s, p.Tasks)
+	if scope != nil && standingRevoked {
+		return "", errors.New("standing authorization was revoked for a target directory; ask the owner to confirm this work in the main conversation")
 	}
 	step := planOwnerStep(p.Tasks)
 	hardGate := policy.ConfirmOutbound || step != "" || standingRevoked || requestedTerminalCleanup ||
+		(scope == nil && hasWritable && turnProv == schedule.TurnUnknown) ||
 		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
 			return task.RequestGate != "" || task.continuationNeedsOwner(orchestrates)
 		})
@@ -709,8 +709,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 	}
 	showPlan := func(ctx context.Context, plan *TaskPlan) { s.appendPlanFeed(ctx, sessionID, plan, now) }
-	if scope != nil { // no card: a leader's workers start at once, as part of the task the user let start
-		started, err := s.startPlan(ctx, p.ID, nil, false)
+	if scope != nil { // no card: a leader's workers start at once, subject to the same standing-revocation gate
+		started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{standingRev: standingRev, checkStanding: true}, planStartOptions{})
 		if err != nil {
 			return "", err
 		}
@@ -738,7 +738,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			shareTurn = &turn
 		}
 	}
-	if !automatic {
+	waitCard := func() (string, error) {
 		if shareTurn != nil {
 			s.recordTaskPlanShareOrigin(ctx, p.ID, shareTurn.Issuer(), shareTurn.OwnerSubject())
 		}
@@ -758,14 +758,11 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		b.WriteString(s.planReceiptNotes(ctx, p.Tasks, reuse+dups, conflictHints))
 		b.WriteString(quotaPreviewNotes(s.lang(ctx), p.Tasks, quotaPreviews))
 		if _, talking := s.ownersPresent(time.Now())[sessionID]; talking {
-			// The owner is talking in this very conversation: the card is in front of them, a push would only repeat it.
 			return b.String(), nil
 		}
-		// Blocked plans stay in the feed. Only an actual owner decision warrants a phone notification.
 		if step == "" {
 			return b.String(), nil
 		}
-		// A real owner step below the answer is easy to miss: push its typed card as well.
 		titles := make([]string, 0, len(p.Tasks))
 		for _, t := range p.Tasks {
 			titles = append(titles, t.Title)
@@ -787,9 +784,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		s.push(withCard(ctx, planCardSource(step)), Notification{CardID: p.ID, Subtitle: machineName, DeviceID: here, SessionID: sessionID, Title: title, Body: body})
 		if lead != "" || s.supervisionRoleOf(ctx, sessionID).IsLeader() {
 			s.lreports.plansDue.Store(true)
-			s.directionsSoon() // a leader's plan waiting for Start is a decision for the owner (leader_reports.go)
+			s.directionsSoon()
 		}
 		return b.String(), nil
+	}
+	if !automatic {
+		return waitCard()
 	}
 	var startOpts planStartOptions
 	if shareTurn != nil {
@@ -797,6 +797,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		startOpts.shareDelegation = &req
 	}
 	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement, standingRev: standingRev, checkStanding: true}, startOpts)
+	if replacement == nil && errors.Is(err, errStandingRequiresCard) {
+		return waitCard()
+	}
 	if replacement == nil {
 		if err == nil {
 			showPlan(ctx, started)

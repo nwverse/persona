@@ -23,7 +23,10 @@ import (
 
 const standingAuthorizationsKey = "assistant.standing_authorizations"
 
-var errStandingConflict = errors.New("standing authorizations changed; read the current revision and try again")
+var (
+	errStandingConflict     = errors.New("standing authorizations changed; read the current revision and try again")
+	errStandingRequiresCard = errors.New("standing authorizations changed; owner confirmation is required")
+)
 
 // StandingAuthorization is a user-approved computer/directory grant or explicit message scope.
 // Conditions are retained verbatim; only independently verified conditions permit automatic answers.
@@ -78,7 +81,9 @@ func (s *Service) standingForDirectory(ctx context.Context, machine, cwd string)
 	if !path.IsAbs(cwd) || strings.Contains(cwd, "\\") {
 		return out, nil
 	}
-	cwd = path.Clean(cwd)
+	if !strings.Contains(cwd, "/../") && !strings.HasSuffix(cwd, "/..") {
+		cwd = path.Clean(cwd)
+	}
 	for _, grant := range list.Authorizations {
 		if grant.Messages != nil {
 			continue
@@ -121,6 +126,10 @@ func normalizeDelegationTargets(list *StandingAuthorizations) {
 }
 
 func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizations, now time.Time) (StandingAuthorizations, error) {
+	return prepareStandingChangeOpts(before, in, now, false)
+}
+
+func prepareStandingChangeOpts(before StandingAuthorizations, in StandingAuthorizations, now time.Time, clearRevoked bool) (StandingAuthorizations, error) {
 	if in.Revision != before.Revision {
 		return StandingAuthorizations{}, errStandingConflict
 	}
@@ -128,7 +137,11 @@ func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizati
 	if len(in.Authorizations) > 64 {
 		return StandingAuthorizations{}, errors.New("at most 64 standing authorizations are allowed")
 	}
-	out := StandingAuthorizations{Revision: before.Revision + 1, Authorizations: []StandingAuthorization{}, RevokedScopes: slices.Clone(before.RevokedScopes)}
+	baseRevoked := before.RevokedScopes
+	if clearRevoked {
+		baseRevoked = nil
+	}
+	out := StandingAuthorizations{Revision: before.Revision + 1, Authorizations: []StandingAuthorization{}, RevokedScopes: slices.Clone(baseRevoked)}
 	seen := map[string]bool{}
 	normalizeDelegationTargets(&in)
 	var added, removed []StandingAuthorization
@@ -161,7 +174,13 @@ func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizati
 			removed = append(removed, old)
 		}
 	}
-	out.RevokedScopes = cardpolicy.UpdateRevokedScopes(before.RevokedScopes, standingDirPairs(removed), standingDirPairs(added), nil)
+	addedDir := standingDirPairs(added)
+	out.RevokedScopes = cardpolicy.UpdateRevokedScopes(baseRevoked, standingDirPairs(removed), addedDir, nil)
+	if len(addedDir) > 0 {
+		if err := cardpolicy.CheckRevokedScopeCapacity(out.RevokedScopes, len(standingDirPairs(out.Authorizations))); err != nil {
+			return StandingAuthorizations{}, err
+		}
+	}
 	return out, nil
 }
 
@@ -218,8 +237,9 @@ func standingAuthorizationCard(l i18n.Lang, removed, added []StandingAuthorizati
 
 func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawMessage) (*ownChange, error) {
 	var wire struct {
-		Revision       *int64                   `json:"revision"`
-		Authorizations *[]StandingAuthorization `json:"authorizations"`
+		Revision           *int64                   `json:"revision"`
+		Authorizations     *[]StandingAuthorization `json:"authorizations"`
+		ClearRevokedScopes bool                     `json:"clear_revoked_scopes,omitempty"`
 	}
 	if err := json.Unmarshal(value, &wire); err != nil {
 		return nil, err
@@ -235,11 +255,12 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 	if _, ok := s.store().(standingCASStore); !ok {
 		return nil, errors.New("standing authorizations need a persistent revision-aware database")
 	}
-	after, err := prepareStandingChange(before, in, time.Now())
+	after, err := prepareStandingChangeOpts(before, in, time.Now(), wire.ClearRevokedScopes)
 	if err != nil {
 		return nil, err
 	}
-	if reflect.DeepEqual(before.Authorizations, after.Authorizations) {
+	clearedRevoked := wire.ClearRevokedScopes && len(before.RevokedScopes) > 0
+	if reflect.DeepEqual(before.Authorizations, after.Authorizations) && !clearedRevoked {
 		return &ownChange{summary: "Standing authorizations are unchanged."}, nil
 	}
 	oldJSON, _ := json.MarshalIndent(before, "", "  ")
@@ -263,7 +284,11 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 		}
 	}
 	cardGroup := func(l i18n.Lang) settings.CardDiffGroup {
-		return standingAuthorizationCard(l, removed, added, names)
+		g := standingAuthorizationCard(l, removed, added, names)
+		if clearedRevoked {
+			g.Fields = append(g.Fields, settings.CardDiffField{Label: settings.DiffLabel(l, "removed"), Before: fmt.Sprintf("revoked history (%d)", len(before.RevokedScopes))})
+		}
+		return g
 	}
 	return &ownChange{
 		applyChecksProposal: true,
@@ -300,7 +325,11 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 			s.standingMu.Lock()
 			defer s.standingMu.Unlock()
 			save := after
-			save.RevokedScopes = enrichStandingRevocations(ctx, s, before.RevokedScopes, removed, added)
+			baseRevoked := before.RevokedScopes
+			if wire.ClearRevokedScopes {
+				baseRevoked = nil
+			}
+			save.RevokedScopes = enrichStandingRevocations(ctx, s, baseRevoked, removed, added)
 			if err := s.saveStandingAuthorizations(ctx, before.Revision, save); err != nil {
 				if errors.Is(err, errStandingConflict) {
 					return "", fmt.Errorf("%w: %w", approvalops.ErrStale, err)
@@ -390,22 +419,39 @@ func enrichStandingRevocations(ctx context.Context, s *Service, base []cardpolic
 	return cardpolicy.UpdateRevokedScopes(base, standingDirPairs(removed), standingDirPairs(added), func(m, d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, m, d) })
 }
 
+func standingTaskPaths(t PlanTask, extra ...string) []string {
+	var repos []string
+	targetDir := ""
+	if t.WorkspaceResolved != nil {
+		targetDir = t.WorkspaceResolved.TargetDir
+		for _, repo := range t.WorkspaceResolved.Repositories {
+			repos = append(repos, repo.AbsolutePath)
+		}
+	}
+	return cardpolicy.StandingTaskPaths(t.containerWorkspace(), t.scratchWorkspace() || t.spaceWorkspace(), t.Cwd, taskRunDir(t), targetDir, repos, extra)
+}
+
+func standingRevocationBlocksTask(ctx context.Context, s *Service, t PlanTask, extra ...string) (bool, int64, error) {
+	list, err := s.standingAuthorizations(ctx)
+	if err != nil {
+		return true, 0, err
+	}
+	if len(list.RevokedScopes) == 0 || t.Skipped || t.Machine == "" {
+		return false, list.Revision, nil
+	}
+	return cardpolicy.MatchRevokedScopes(list.RevokedScopes, t.Machine, standingTaskPaths(t, extra...), func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) }) != cardpolicy.ScopeNoMatch, list.Revision, nil
+}
+
 func standingRevocationBlocksAutoStart(ctx context.Context, s *Service, tasks []PlanTask) (bool, int64) {
 	list, err := s.standingAuthorizations(ctx)
 	if err != nil || len(list.RevokedScopes) == 0 {
 		return err != nil, list.Revision
 	}
 	for _, t := range tasks {
-		if t.Skipped {
+		if t.Skipped || t.Machine == "" {
 			continue
 		}
-		paths := []string{t.Cwd, taskRunDir(t)}
-		if t.WorkspaceResolved != nil {
-			for _, repo := range t.WorkspaceResolved.Repositories {
-				paths = append(paths, repo.AbsolutePath)
-			}
-		}
-		if cardpolicy.MatchRevokedScopes(list.RevokedScopes, t.Machine, paths, func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) }) != cardpolicy.ScopeNoMatch {
+		if cardpolicy.MatchRevokedScopes(list.RevokedScopes, t.Machine, standingTaskPaths(t), func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) }) != cardpolicy.ScopeNoMatch {
 			return true, list.Revision
 		}
 	}

@@ -566,6 +566,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := s.checkRequestStart(ctx, *t); err != nil {
 		return "", "", err
 	}
+	sourceCwd, sourceRunDir := t.Cwd, taskRunDir(*t)
 	if err := s.admitTaskWorkspace(ctx, t); err != nil {
 		return "", "", err
 	}
@@ -575,6 +576,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				s.releaseUnusedBackendStart(ctx, t)
 			}
 		}()
+	}
+	if !t.OwnerStarted {
+		blocked, _, revErr := standingRevocationBlocksTask(ctx, s, *t, sourceCwd, sourceRunDir)
+		if revErr != nil {
+			return "", "", fmt.Errorf("read standing authorizations: %w", revErr)
+		}
+		if blocked {
+			return "", "", errors.New("standing authorization was revoked for the launch directory; owner confirmation is required")
+		}
 	}
 	if t.rememberKind { // "start these directly": the machine and repository that run, now that admission fixed them
 		t.rememberKind = false

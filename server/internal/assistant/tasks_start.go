@@ -335,28 +335,41 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			return nil, err
 		}
 	}
-	if automatic != nil && automatic.checkStanding {
-		if blocked, curRev := standingRevocationBlocksAutoStart(ctx, s, p.Tasks); blocked || curRev != automatic.standingRev {
-			return nil, planInvalid{errors.New("standing authorizations changed; owner confirmation is required")}
-		}
-	}
-	p.State = planStarted
 	for i := range p.Tasks {
 		if p.Tasks[i].Skipped {
 			continue
 		}
 		p.Tasks[i].OwnerStarted = ownerStarts(ctx)
-		// Remembered by startTaskAgent once admission fixed the folder that runs: its repository is the kind, never
-		// the one the plan was made from when the workspace is in another (#8259).
 		if irreversible {
 			continue
 		}
 		p.Tasks[i].rememberKind = remember
 		if schedule.ScheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmOutbound {
-			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule // added once admission fixed the folder (startTaskAgent)
+			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule
 		}
 	}
-	ok, err := s.movePlanVersion(ctx, p, from, retryVersion)
+	var ok bool
+	if automatic != nil && automatic.checkStanding {
+		for attempt := 0; attempt < 2; attempt++ {
+			blocked, curRev := standingRevocationBlocksAutoStart(ctx, s, p.Tasks)
+			if blocked {
+				return nil, planInvalid{errStandingRequiresCard}
+			}
+			p.State = planStarted
+			ok, err = s.movePlanWithStandingRevision(ctx, p, from, retryVersion, curRev)
+			if errors.Is(err, db.ErrSettingRevisionConflict) {
+				p.State = from
+				if attempt == 0 {
+					continue
+				}
+				return nil, planInvalid{errStandingRequiresCard}
+			}
+			break
+		}
+	} else {
+		p.State = planStarted
+		ok, err = s.movePlanVersion(ctx, p, from, retryVersion)
+	}
 	if err != nil {
 		return nil, err
 	}

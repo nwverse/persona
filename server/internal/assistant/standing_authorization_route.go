@@ -1,12 +1,9 @@
 package assistant
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"path"
 	"slices"
 	"strconv"
@@ -14,127 +11,17 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The small deterministic fast path avoids a model call for plain confirmations. Natural cards use the complete-action judge.
-var standingRequest = lazyre.New(`(?i)^(?:(?:should|may|can) i |please |是否|可以|请)?(merge|push|deploy-test|deploy-production|send|delete|spend|合并|推送|部署测试|部署生产|发送|删除|花钱)(?:\s+(?:(?:the|this) )?(?:pr|branch|changes|message|files|money))?(?:\s+(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*))?\s*(?:now|现在)?[?.？。!！]?$`) // i18n-ignore: matched requests
-
-var standingConfirmationLabel = lazyre.New(`(?i)^(yes|no|continue|not now|cancel|approve|proceed|是|否|继续|暂不|取消|批准|はい|いいえ|続行|キャンセル)(?: \(recommended\))?$`) // i18n-ignore: matched option labels
-
-var standingConfirmationHeader = lazyre.New(`(?i)^(confirm|confirmation|approval|merge|push|确认|审批|合并|推送|確認|承認)$`) // i18n-ignore: matched question headers
-
-func standingCardCandidate(ix proto.Interaction) bool {
-	if ix.Kind != proto.IxQuestion && ix.Kind != proto.IxPlan {
-		return false
-	}
-	if ix.Kind == proto.IxQuestion && (len(ix.Questions) == 0 || ix.ToolName == "ask_user" || proto.HasDuplicateQuestionText(ix.Questions)) {
-		return false
-	}
-	if ix.Kind == proto.IxPlan && strings.TrimSpace(ix.Plan) == "" {
-		return false
-	}
-	if ix.Secret || len(ix.Fields) > 0 || ix.Elicitation != nil {
-		return false
-	}
-	if len(ix.ToolInput) > 0 {
-		var input struct {
-			Questions []struct {
-				Question        string                 `json:"question"`
-				Header          string                 `json:"header"`
-				MultiSelect     *bool                  `json:"multiSelect"`
-				MultiSelectWire *bool                  `json:"multi_select"`
-				Options         []proto.QuestionOption `json:"options"`
-			} `json:"questions"`
-			Plan string `json:"plan"`
-		}
-		decoder := json.NewDecoder(bytes.NewReader(ix.ToolInput))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
-			return false
-		}
-		if ix.Kind == proto.IxPlan && input.Plan != ix.Plan {
-			return false
-		}
-		if ix.Kind == proto.IxQuestion {
-			questions := make([]proto.Question, 0, len(input.Questions))
-			for _, q := range input.Questions {
-				multiple := false
-				if q.MultiSelect != nil {
-					multiple = *q.MultiSelect
-				}
-				if q.MultiSelectWire != nil {
-					if q.MultiSelect != nil && *q.MultiSelect != *q.MultiSelectWire {
-						return false
-					}
-					multiple = *q.MultiSelectWire
-				}
-				questions = append(questions, proto.Question{Question: q.Question, Header: q.Header, MultiSelect: multiple, Options: q.Options})
-			}
-			a, _ := json.Marshal(questions)
-			b, _ := json.Marshal(ix.Questions)
-			if !bytes.Equal(a, b) {
-				return false
-			}
-		}
-	}
-	return true
-}
+func standingCardCandidate(ix proto.Interaction) bool { return cardpolicy.StandingCardCandidate(ix) }
 
 func standingInteractionAction(ix proto.Interaction) (action, target, question string, ok bool) {
-	if !standingCardCandidate(ix) {
-		return
-	}
-	switch ix.Kind {
-	case proto.IxQuestion:
-		if len(ix.Questions) != 1 || ix.Questions[0].MultiSelect || ix.ToolName == "ask_user" {
-			return
-		}
-		q := ix.Questions[0]
-		if q.Header != "" && !standingConfirmationHeader.MatchString(q.Header) {
-			return
-		}
-		// Option descriptions can carry additional operations. Do not silently pick one of them.
-		for _, option := range q.Options {
-			if option.Description != "" || option.Action != "" || !standingConfirmationLabel.MatchString(strings.TrimSpace(option.Label)) {
-				return
-			}
-		}
-		question = q.Question
-	case proto.IxPlan:
-		question = ix.Plan
-	default:
-		return
-	}
-	if ix.Summary != "" && strings.TrimSpace(ix.Summary) != strings.TrimSpace(question) || ix.Reason != "" {
-		return
-	}
-	match := standingRequest.FindStringSubmatch(strings.TrimSpace(question))
-	if len(match) == 0 {
-		return
-	}
-	action = strings.ToLower(match[1])
-	target = match[2]
-	switch action {
-	case "合并": // i18n-ignore: matched action
-		action = "merge"
-	case "推送": // i18n-ignore: matched action
-		action = "push"
-	case "部署测试": // i18n-ignore: matched action
-		action = "deploy-test"
-	case "部署生产": // i18n-ignore: matched action
-		action = "deploy-production"
-	case "发送": // i18n-ignore: matched action
-		action = "send"
-	case "删除": // i18n-ignore: matched action
-		action = "delete"
-	case "花钱": // i18n-ignore: matched action
-		action = "spend"
-	}
-	return action, target, question, true
+	return cardpolicy.StandingInteractionAction(ix)
 }
 
 type standingResolution struct {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -165,7 +166,7 @@ var (
 func ruleAction(question, choice string) (action string, yes, ok bool) {
 	question = strings.TrimSpace(question)
 	choice = strings.ToLower(strings.TrimSpace(ruleRecommendedSuffix.ReplaceAllString(strings.TrimSpace(choice), "")))
-	if m := standingRequest.FindStringSubmatch(question); len(m) > 0 {
+	if m := cardpolicy.StandingRequestSubmatch(question); len(m) > 0 {
 		action = ruleActionNames[strings.ToLower(m[1])]
 		switch {
 		case !slices.Contains(ruleActions, action):
@@ -347,7 +348,7 @@ func ruleMessageSendRuns(events []db.WorkEvent) map[string]*ruleMessageSendRun {
 // since a grant's quote is read to later agents as what the owner said.
 func ruleQuote(question, choice string) string {
 	question, choice = strings.TrimSpace(question), clip(oneLine(choice), 120)
-	if standingRequest.MatchString(question) {
+	if len(cardpolicy.StandingRequestSubmatch(question)) > 0 {
 		return clip(oneLine(question), 300) + " → " + choice
 	}
 	return choice

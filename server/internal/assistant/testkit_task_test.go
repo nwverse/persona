@@ -902,6 +902,7 @@ func repositoryDuplicateService(t *testing.T, links ...string) (*Service, *fakeH
 	t.Helper()
 	database := taskRecoveryDatabase(t) // a copy of the migrated template: these tests are about the plan, not the schema
 	s, f := newQuietServiceOn(t, database)
+	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Proceed"})
 	s.briefsOptional = false
 	todo, err := s.createTodo(t.Context(), "Repair the parser", "Existing work", "conv1", "")
 	if err != nil {
@@ -1539,12 +1540,13 @@ func pureCoreJSON[T any](t *testing.T, data []byte) T {
 
 func workspaceQueueService(t *testing.T, database *db.DB) (*Service, *fakeHub) {
 	t.Helper()
-	f := newFakeHub()
+	f := newFakeHub().withMachine()
 	f.devices = []Device{
 		{ID: "server", Name: "Server", Home: "/home/me", Online: true, Reachable: true},
 		{ID: "box", Name: "Box", Home: "/home/me", Online: true, Reachable: true},
 	}
 	f.sessions["server"], f.sessions["box"] = nil, nil
+	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Proceed"})
 	f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
 	f.ownModels = true
 	f.nodes = map[string]nodeAnswer{
@@ -1569,7 +1571,7 @@ func workspaceQueueService(t *testing.T, database *db.DB) (*Service, *fakeHub) {
 		s = newStorelessService(t, f)
 	}
 	s.briefsOptional = true
-	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
 	return s, f
 }
 

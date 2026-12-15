@@ -575,14 +575,26 @@ func planCall(it proto.Item) bool {
 	return ok && i > 0 && compat.IsMCPServer(strings.TrimPrefix(rest[:i], "plugin_")) && compat.Tool(rest[i+2:]) == "task_plan"
 }
 
-// scheduledTurn: the latest turn in items began with a scheduled task's prompt (no owner's message started it).
+// scheduledTurn: the latest turn in items began with a scheduled/automated prompt (no owner's message started it).
 func scheduledTurn(items []proto.Item) bool {
 	_, turn := splitLastTurn(items)
-	if len(turn) == 0 {
-		return false
+	return len(turn) > 0 && isScheduledTurnFirstItem(turn[0])
+}
+
+func isScheduledTurnFirstItem(first proto.Item) bool {
+	if first.Wake {
+		return true
 	}
-	src := prompts.ItemSource(turn[0])
-	return src != nil && (src.Kind == proto.SourcePatrol || src.Kind == proto.SourceFollowup)
+	if src := prompts.ItemSource(first); src != nil {
+		switch src.Kind {
+		case proto.SourcePatrol, proto.SourceFollowup, proto.SourceScheduledTask,
+			proto.SourceAutoContinue, proto.SourceWeeklyReview, proto.SourceOwnerWordsProgress,
+			proto.SourceMeeting, proto.SourceExtension, proto.SourceNotice,
+			proto.SourceSideConversation, proto.SourceSupervision:
+			return true
+		}
+	}
+	return first.Injected != nil && prompts.ItemSource(first) == nil
 }
 
 // ScheduleGrantKinds are the kinds the live grant of t, whose round task_plan is called in, lets start without the
@@ -629,34 +641,74 @@ var (
 	TurnScheduled   = TurnProvenance{2}
 )
 
+type turnProvenanceCtxKey struct{}
+
+type cachedTurnProvenance struct {
+	machine string
+	session string
+	prov    TurnProvenance
+}
+
+// WithTurnProvenance caches one turn-provenance lookup on ctx for downstream checks within the same request.
+func WithTurnProvenance(ctx context.Context, machine, session string, prov TurnProvenance) context.Context {
+	return context.WithValue(ctx, turnProvenanceCtxKey{}, cachedTurnProvenance{machine: machine, session: session, prov: prov})
+}
+
 // TurnProvenance classifies the latest turn of session on machine as TurnScheduled (active round or
-// scheduled prompt), TurnInteractive (verified non-empty, non-truncated ordinary user prompt), or
-// TurnUnknown (unreadable, empty, or truncated transcript).
+// definite scheduled/automated prompt, even on a capped page), TurnInteractive (verified non-empty,
+// complete, non-truncated ordinary user prompt), or TurnUnknown (unreadable, empty, partial/fallback,
+// truncated, or unrecognized source).
 func (c *Component) TurnProvenance(ctx context.Context, machine, session string) TurnProvenance {
 	if session == "" {
 		return TurnUnknown
 	}
+	if cached, ok := ctx.Value(turnProvenanceCtxKey{}).(cachedTurnProvenance); ok && cached.machine == machine && cached.session == session {
+		return cached.prov
+	}
 	if c.roundUnderWay(machine, session) || c.CleanRoundSession(session) {
 		return TurnScheduled
 	}
-	items, ok := c.host.LastTurnItems(ctx, machine, session)
-	if !ok || len(items) == 0 || len(items) >= sharedelegation.HandoffTurnMost {
+	var res struct {
+		Items    []proto.Item `json:"items"`
+		Partial  bool         `json:"partial"`
+		Fallback bool         `json:"fallback"`
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{
+		"session_id": session, "turns": 1, "lazy_images": true,
+	}, &res); err != nil {
 		return TurnUnknown
 	}
-	_, turn := splitLastTurn(items)
+	if len(res.Items) == 0 {
+		return TurnUnknown
+	}
+	_, turn := splitLastTurn(res.Items)
 	if len(turn) == 0 {
 		return TurnUnknown
 	}
 	first := turn[0]
+	// Preserve definite unattended / scheduled provenance BEFORE treating a 2,000-item page cap as unknown.
+	if !res.Partial && !res.Fallback && isScheduledTurnFirstItem(first) {
+		return TurnScheduled
+	}
+	if res.Partial || res.Fallback || len(res.Items) >= sharedelegation.HandoffTurnMost {
+		return TurnUnknown
+	}
 	if first.Role != "user" || first.Queued || (first.Kind != proto.KindText && first.Kind != proto.KindImage) {
 		return TurnUnknown
 	}
 	if first.Kind == proto.KindText && strings.TrimSpace(first.Text) == "" {
 		return TurnUnknown
 	}
-	src := prompts.ItemSource(first)
-	if first.Wake || (src != nil && (src.Kind == proto.SourcePatrol || src.Kind == proto.SourceFollowup)) {
+	if isScheduledTurnFirstItem(first) {
 		return TurnScheduled
+	}
+	if first.Source != nil || first.Injected != nil || first.From != "" || first.Task != nil || prompts.ItemSource(first) != nil {
+		if src := prompts.ItemSource(first); src != nil && src.Kind == proto.SourceConversation && first.From == "" && first.Task == nil && first.Injected == nil {
+			return TurnInteractive
+		}
+		return TurnUnknown
 	}
 	return TurnInteractive
 }

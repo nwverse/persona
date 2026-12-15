@@ -48,6 +48,7 @@ func taskHandoffTestFixture(t *testing.T, agent string) (*Service, *fakeHub, *ta
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.sessions["box"] = nil
+	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Proceed"})
 	f.launcherList = []proto.Launcher{{Name: "test-runner", Agent: agent, Source: "zshrc"}}
 	h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{
 		"box": {OS: "linux", Executable: "/opt/task tools/persona-node"},

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -61,13 +62,26 @@ func (s *guidedPgStore) CompareSetting(ctx context.Context, key string, rev int6
 	return s.Store.CompareSetting(ctx, key, rev, v)
 }
 
+type guidedStartCall struct {
+	Machine string
+	Cwd     string
+	Prompt  string
+	Session string
+}
+
 type guidedPgHub struct {
 	*fleetTestHub
-	mu          sync.Mutex
-	gitStatus   func(machine, cwd string) (proto.RepositoryIdentity, error)
-	itemsFn     func(machine, session string) ([]proto.Item, error)
-	startPrompt []string
-	startedCh   chan struct{}
+	mu               sync.Mutex
+	gitStatus        func(machine, cwd string) (proto.RepositoryIdentity, error)
+	itemsFn          func(machine, session string) ([]proto.Item, error)
+	itemsRawFn       func(machine, session string) (json.RawMessage, error)
+	worktreeCreateFn func(machine string, params json.RawMessage) (proto.WorktreeCreateResult, error)
+	worktreeStatusFn func(machine, cwd string) (proto.WorktreeStatus, error)
+	workspaceResFn   func(machine, path string) (proto.Workspace, error)
+	startPrompt      []string
+	startCalls       []guidedStartCall
+	startedCh        chan struct{}
+	nextStartSeq     int
 }
 
 func newGuidedPgHub() *guidedPgHub {
@@ -116,8 +130,12 @@ func (h *guidedPgHub) DeviceCall(ctx context.Context, call assistant.DeviceCall)
 		}
 		_ = json.Unmarshal(call.Params, &p)
 		h.mu.Lock()
+		rawFn := h.itemsRawFn
 		fn := h.itemsFn
 		h.mu.Unlock()
+		if rawFn != nil {
+			return rawFn(call.Device, p.SessionID)
+		}
 		if fn == nil {
 			return nil, errors.New("session.items unavailable")
 		}
@@ -126,6 +144,62 @@ func (h *guidedPgHub) DeviceCall(ctx context.Context, call assistant.DeviceCall)
 			return nil, err
 		}
 		return json.Marshal(map[string]any{"items": items})
+	case "fs.stat":
+		var p struct {
+			Paths []string `json:"paths"`
+		}
+		_ = json.Unmarshal(call.Params, &p)
+		stats := make([]map[string]string, 0, len(p.Paths))
+		for _, dir := range p.Paths {
+			stats = append(stats, map[string]string{"path": dir, "kind": "dir"})
+		}
+		return json.Marshal(map[string]any{"stats": stats})
+	case "worktree.prepare":
+		return json.Marshal(map[string]any{"path": "/code/app/.worktrees"})
+	case "worktree.create":
+		h.mu.Lock()
+		fn := h.worktreeCreateFn
+		h.mu.Unlock()
+		if fn != nil {
+			res, err := fn(call.Device, call.Params)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(res)
+		}
+		return h.fleetTestHub.DeviceCall(ctx, call)
+	case "worktree.status":
+		var p struct {
+			Cwd string `json:"cwd"`
+		}
+		_ = json.Unmarshal(call.Params, &p)
+		h.mu.Lock()
+		fn := h.worktreeStatusFn
+		h.mu.Unlock()
+		if fn != nil {
+			res, err := fn(call.Device, p.Cwd)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(res)
+		}
+		return h.fleetTestHub.DeviceCall(ctx, call)
+	case "workspace.resolve":
+		var p struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal(call.Params, &p)
+		h.mu.Lock()
+		fn := h.workspaceResFn
+		h.mu.Unlock()
+		if fn != nil {
+			res, err := fn(call.Device, p.Path)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(res)
+		}
+		return h.fleetTestHub.DeviceCall(ctx, call)
 	case "workspace.naming.resolve":
 		var src workspacenaming.Source
 		if err := json.Unmarshal(call.Params, &src); err != nil {
@@ -141,16 +215,35 @@ func (h *guidedPgHub) DeviceCall(ctx context.Context, call assistant.DeviceCall)
 		}
 		_ = json.Unmarshal(call.Params, &p)
 		h.mu.Lock()
+		h.nextStartSeq++
+		sid := fmt.Sprintf("agent_started_%d", h.nextStartSeq)
 		h.startPrompt = append(h.startPrompt, p.Prompt)
+		h.startCalls = append(h.startCalls, guidedStartCall{Machine: call.Device, Cwd: p.Cwd, Prompt: p.Prompt, Session: sid})
 		h.mu.Unlock()
+		h.fleetTestHub.mu.Lock()
+		h.fleetTestHub.started = append(h.fleetTestHub.started, call.Device+":"+p.Cwd)
+		h.fleetTestHub.sessions[call.Device] = append(h.fleetTestHub.sessions[call.Device], proto.Session{
+			SessionID: sid, MachineID: call.Device, Cwd: p.Cwd, Status: proto.StatusWorking, PermissionMode: "bypassPermissions",
+		})
+		h.fleetTestHub.mu.Unlock()
 		select {
 		case h.startedCh <- struct{}{}:
 		default:
 		}
-		return h.fleetTestHub.DeviceCall(ctx, call)
+		return json.Marshal(map[string]any{"session": proto.Session{
+			SessionID: sid, MachineID: call.Device, Cwd: p.Cwd, Status: proto.StatusWorking, PermissionMode: "bypassPermissions",
+		}})
 	default:
 		return h.fleetTestHub.DeviceCall(ctx, call)
 	}
+}
+
+func (h *guidedPgHub) starts() []guidedStartCall {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]guidedStartCall, len(h.startCalls))
+	copy(out, h.startCalls)
+	return out
 }
 
 func (h *guidedPgHub) prompts() []string {
@@ -351,6 +444,10 @@ func TestGuidedActiveStandingAuthStillAllowsAuditedAutoStartPostgres(t *testing.
 	if !strings.Contains(hub.prompts()[0], grant.ID) {
 		t.Fatalf("dispatched prompt omitted active standing authorization %s:\n%s", grant.ID, hub.prompts()[0])
 	}
+	var auditRaw json.RawMessage
+	if ok, err := st.Store.Setting(t.Context(), autonomy.AuditStorageKey, &auditRaw); err != nil || !ok || len(auditRaw) == 0 {
+		t.Fatalf("expected persisted autonomy audit entry, ok=%v err=%v raw=%s", ok, err, string(auditRaw))
+	}
 }
 
 // Item 3: Revoked targets block ALL release paths (user_requested, production main supervisor) while
@@ -458,59 +555,63 @@ func TestGuidedStandingRevocationAtomicWriteAndConsistentReadPostgres(t *testing
 		t.Fatalf("atomic DELETE did not commit both registry and revoked scope: %+v", saved)
 	}
 
-	// Concurrent revocation between planning read and automatic admission must fail closed without starting.
-	st2, _ := openGuidedPgStore(t)
+	// Deterministic race (Item B): DELETE A completes synchronously INSIDE the final identity
+	// lookup of A (after the second standing registry read). Conditional DB admission must serialize
+	// with the revocation so A never starts and remains an open waiting card.
+	st2, db2 := openGuidedPgStore(t)
 	hub2 := newGuidedPgHub()
-	hub2.gitStatus = hub.gitStatus
 	seedStandingRow(t, st2, 1, g1, g2)
 	s2 := newGuidedPgService(t, st2, hub2)
-	var revOnce sync.Once
+	hub2.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+		return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+	}
+	// First DELETE B (rev 2) so machine "box" has a recorded revocation and A must run identity lookup.
+	if w := deleteStandingHTTP(t, s2, g2.ID); w.Code != http.StatusOK {
+		t.Fatalf("DELETE B = %d %s", w.Code, w.Body)
+	}
+	var regReads atomic.Int32
+	var deletedA atomic.Bool
 	st2.mu.Lock()
 	st2.onSettingRead = func(key string) {
 		if key == "assistant.standing_authorizations" {
-			revOnce.Do(func() {
-				go func() {
-					_ = deleteStandingHTTP(t, s2, g1.ID)
-				}()
-			})
+			regReads.Add(1)
 		}
 	}
 	st2.mu.Unlock()
-	// Also test deterministic race: revoke g1 right after first plan read (before startPlanWithReleaseOptions recheck).
-	st3, _ := openGuidedPgStore(t)
-	hub3 := newGuidedPgHub()
-	hub3.gitStatus = hub.gitStatus
-	seedStandingRow(t, st3, 1, g1, g2)
-	s3 := newGuidedPgService(t, st3, hub3)
-	reads := 0
-	st3.mu.Lock()
-	st3.onSettingRead = func(key string) {
-		if key != "assistant.standing_authorizations" {
-			return
+	hub2.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+		if cwd == "/code/app" && regReads.Load() >= 2 && deletedA.CompareAndSwap(false, true) {
+			plans, err := db2.TaskPlans(context.Background(), "chat-1")
+			if err != nil || len(plans) != 1 || plans[0].State != "open" {
+				t.Errorf("expected single open plan before concurrent DELETE A, err=%v plans=%+v", err, plans)
+			}
+			if w := deleteStandingHTTP(t, s2, g1.ID); w.Code != http.StatusOK {
+				t.Errorf("concurrent DELETE A = %d %s", w.Code, w.Body)
+			}
 		}
-		reads++
-		if reads == 2 {
-			// Mutate revision in Postgres right before admission recheck.
-			st3.mu.Lock()
-			st3.onSettingRead = nil
-			st3.mu.Unlock()
-			sc, _ := cardpolicy.NewRevokedScope("box", "/code/app", nil)
-			_ = st3.Store.PutSetting(context.Background(), "assistant.standing_authorizations", assistant.StandingAuthorizations{
-				Revision:       2,
-				Authorizations: []assistant.StandingAuthorization{g2},
-				RevokedScopes:  []cardpolicy.RevokedScope{sc},
-			})
-		}
+		return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
 	}
-	st3.mu.Unlock()
-	res, text := callTaskPlan(t, s3, "chat-1", map[string]any{
-		"title": "Concurrent revoke race", "prompt": "Fix", "machine": "box", "cwd": "/code/app",
+	res, text := callTaskPlan(t, s2, "chat-1", map[string]any{
+		"title": "Race DELETE during final lookup", "prompt": "Fix", "machine": "box", "cwd": "/code/app",
 	})
-	if !res.IsError && !strings.Contains(text, "needs the user's Start") {
-		t.Fatalf("concurrent revocation still auto-started: err=%v text=%s", res.IsError, text)
+	if !deletedA.Load() {
+		t.Fatalf("race hook did not trigger DELETE A during final identity lookup (reads=%d)", regReads.Load())
 	}
-	if len(hub3.prompts()) != 0 {
-		t.Fatalf("agent started despite concurrent standing revocation: %d", len(hub3.prompts()))
+	if res.IsError || !strings.Contains(text, "needs the user's Start") {
+		t.Fatalf("expected waiting Start card after concurrent DELETE A, got err=%v text=%s", res.IsError, text)
+	}
+	if len(hub2.starts()) != 0 {
+		t.Fatalf("agent started despite DELETE A completing during final identity lookup: %+v", hub2.starts())
+	}
+	plans, err := db2.TaskPlans(t.Context(), "chat-1")
+	if err != nil || len(plans) != 1 || plans[0].State != "open" {
+		t.Fatalf("expected plan to remain open in Postgres after DELETE race, err=%v plans=%+v", err, plans)
+	}
+	saved2 := assistant.StandingAuthorizations{}
+	if _, err := st2.Store.Setting(t.Context(), "assistant.standing_authorizations", &saved2); err != nil {
+		t.Fatal(err)
+	}
+	if saved2.Revision != 3 || len(saved2.Authorizations) != 0 || len(saved2.RevokedScopes) != 2 {
+		t.Fatalf("expected rev 3 with 0 active and 2 revoked scopes, got %+v", saved2)
 	}
 }
 
@@ -691,5 +792,679 @@ func TestGuidedTurnProvenanceThreeStatePostgres(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func runToolWithCardAllow(t *testing.T, s *assistant.Service, hub *fleetTestHub, call assistant.ToolCall) (proto.ToolResult, proto.Interaction, bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan proto.ToolResult, 1)
+	go func() {
+		done <- s.Tool(ctx, call)
+	}()
+	select {
+	case res := <-done:
+		return res, proto.Interaction{}, false
+	case card := <-hub.cards:
+		yes := true
+		raw, _ := json.Marshal(proto.Resolution{Allow: &yes})
+		_, _ = s.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: raw})
+		select {
+		case res := <-done:
+			return res, card, true
+		case <-ctx.Done():
+			t.Fatalf("tool %s did not return after approving card %s", call.Name, card.ID)
+			return proto.ToolResult{}, card, true
+		}
+	case <-ctx.Done():
+		t.Fatalf("tool %s timed out waiting for result or card", call.Name)
+		return proto.ToolResult{}, proto.Interaction{}, false
+	}
+}
+
+// Item A: All automatic start entry points share the same gate:
+// (1) leader spawning a worker in a revoked directory is refused;
+// (2) deferred machine placement rejects a revoked candidate machine/path;
+// (3) terminal_authorized:true alone holds on the owner Start card;
+// (4) unverified user_requested is stripped even on read-only tasks.
+func TestGuidedAllAutoStartEntriesEnforceRevocationAndTerminalGatePostgres(t *testing.T) {
+	t.Run("leader_worker_revoked_target_refused", func(t *testing.T) {
+		st, _ := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+		}
+		s := newGuidedPgService(t, st, hub)
+
+		res, text := callTaskPlan(t, s, "main-1", map[string]any{
+			"title": "Lead refactor", "prompt": "Coordinate workers", "machine": "box", "cwd": "/code/app", "role": "leader",
+		})
+		if res.IsError || !strings.Contains(text, "without asking") {
+			t.Fatalf("expected leader auto-start, err=%v text=%s", res.IsError, text)
+		}
+		waitForStarts(t, hub, 1)
+		leaderSession := hub.starts()[0].Session
+
+		callLeaderMCP := func(args any) proto.ToolResult {
+			rawArgs, _ := json.Marshal(args)
+			reqRaw, _ := json.Marshal(map[string]any{
+				"session_id": leaderSession, "name": "task_plan", "args": json.RawMessage(rawArgs), "assistant": false,
+			})
+			out, handled, err := s.NodeRequest(t.Context(), "box", "mcp.call", reqRaw)
+			if err != nil || !handled {
+				t.Fatalf("leader mcp.call: handled=%v err=%v", handled, err)
+			}
+			b, _ := json.Marshal(out)
+			var r proto.ToolResult
+			if err := json.Unmarshal(b, &r); err != nil {
+				t.Fatalf("unmarshal mcp.call result: %v (%s)", err, string(b))
+			}
+			return r
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			reqRaw, _ := json.Marshal(map[string]any{"session_id": leaderSession, "assistant": false})
+			if out, handled, err := s.NodeRequest(t.Context(), "box", "mcp.tools", reqRaw); err == nil && handled {
+				b, _ := json.Marshal(out)
+				if strings.Contains(string(b), `"task_plan"`) {
+					break
+				}
+			}
+		}
+
+		gRev := assistant.StandingAuthorization{
+			ID: "sa_second", MachineID: "box", Directory: "/code/second",
+			Actions: []string{"merge"}, Conditions: []string{}, Quote: "Merge second", Source: "Main", Reversible: true,
+		}
+		seedStandingRow(t, st, 1, gRev)
+		if w := deleteStandingHTTP(t, s, gRev.ID); w.Code != http.StatusOK {
+			t.Fatalf("DELETE sa_second = %d %s", w.Code, w.Body)
+		}
+
+		wRes := callLeaderMCP(map[string]any{"tasks": []map[string]any{{
+			"title": "Worker in revoked repo", "prompt": "Edit second", "role": "worker",
+			"machine": "box", "cwd": "/code/second", "done_when": []string{"done"},
+		}}})
+		if !wRes.IsError {
+			t.Fatalf("leader spawned worker in revoked /code/second: %s", toolText(wRes))
+		}
+		if len(hub.starts()) != 1 {
+			t.Fatalf("expected only leader start (1), got %d starts: %+v", len(hub.starts()), hub.starts())
+		}
+
+		cRes := callLeaderMCP(map[string]any{"tasks": []map[string]any{{
+			"title": "Worker in clean repo", "prompt": "Edit other", "role": "worker",
+			"machine": "box", "cwd": "/code/other", "done_when": []string{"done"},
+		}}})
+		if cRes.IsError {
+			t.Fatalf("leader worker in clean /code/other failed: %s", toolText(cRes))
+		}
+		waitForStarts(t, hub, 2)
+	})
+
+	t.Run("deferred_placement_rejects_revoked_candidate", func(t *testing.T) {
+		st, database := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+		}
+		hub.worktreeStatusFn = func(machine, cwd string) (proto.WorktreeStatus, error) {
+			return proto.WorktreeStatus{Path: cwd, Branch: "main"}, nil
+		}
+		hub.workspaceResFn = func(machine, p string) (proto.Workspace, error) {
+			return proto.Workspace{ID: p, Cwd: p, Available: true}, nil
+		}
+		gRev := assistant.StandingAuthorization{
+			ID: "sa_repo", MachineID: "box", Directory: "/home/example/repo",
+			Actions: []string{"merge"}, Conditions: []string{}, Quote: "Merge repo", Source: "Main", Reversible: true,
+		}
+		seedStandingRow(t, st, 1, gRev)
+		s := newGuidedPgService(t, st, hub)
+		if w := deleteStandingHTTP(t, s, gRev.ID); w.Code != http.StatusOK {
+			t.Fatalf("DELETE sa_repo = %d %s", w.Code, w.Body)
+		}
+
+		pollReq := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/placement/pending", nil)
+		pollReq.Header.Set("X-Persona-Role", "extension")
+		pollReq.Header.Set(assistant.ExtensionHeader, "sched-ext")
+		pollW := httptest.NewRecorder()
+		s.ServeHTTP(pollW, pollReq)
+		if pollW.Code != http.StatusOK {
+			t.Fatalf("GET placement/pending = %d %s", pollW.Code, pollW.Body)
+		}
+
+		res, text := callTaskPlan(t, s, "main-1", map[string]any{
+			"title": "Deferred repo edit", "prompt": "Implement feature", "cwd": "~/repo",
+			"why": "Any available worker",
+		})
+		if res.IsError || !strings.Contains(text, "without asking") {
+			t.Fatalf("expected deferred placement queue, err=%v text=%s", res.IsError, text)
+		}
+		plans, err := database.TaskPlans(t.Context(), "main-1")
+		if err != nil || len(plans) != 1 {
+			t.Fatalf("TaskPlans: err=%v plans=%+v", err, plans)
+		}
+		var tasks []struct {
+			TodoID string `json:"todo_id"`
+			Queue  *struct {
+				Placement *struct {
+					Version int `json:"version"`
+				} `json:"placement"`
+			} `json:"queue"`
+		}
+		if err := json.Unmarshal(plans[0].Tasks, &tasks); err != nil || len(tasks) != 1 || tasks[0].TodoID == "" {
+			t.Fatalf("unmarshal queued task: err=%v raw=%s", err, string(plans[0].Tasks))
+		}
+		todoID := tasks[0].TodoID
+		ver := 1
+		if tasks[0].Queue != nil && tasks[0].Queue.Placement != nil && tasks[0].Queue.Placement.Version > 0 {
+			ver = tasks[0].Queue.Placement.Version
+		}
+		// Wait briefly for any immediate hub-fallback attempt to settle its version before assigning.
+		readLiveVersion := func() int {
+			if ps, err := database.TaskPlans(t.Context(), "main-1"); err == nil && len(ps) == 1 {
+				var ts []struct {
+					Queue *struct {
+						Placement *struct {
+							Version int `json:"version"`
+						} `json:"placement"`
+					} `json:"queue"`
+				}
+				if json.Unmarshal(ps[0].Tasks, &ts) == nil && len(ts) == 1 && ts[0].Queue != nil && ts[0].Queue.Placement != nil && ts[0].Queue.Placement.Version > 0 {
+					return ts[0].Queue.Placement.Version
+				}
+			}
+			return ver
+		}
+		assignOnce := func(machine, reason string) *httptest.ResponseRecorder {
+			v := readLiveVersion()
+			for range 5 {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign",
+					strings.NewReader(fmt.Sprintf(`{"machine":%q,"reason":%q,"version":%d}`, machine, reason, v)))
+				req.Header.Set("X-Persona-Role", "full")
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, req)
+				if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "placement_version_mismatch") {
+					return w
+				}
+				var conflict struct {
+					CurrentVersion int `json:"current_version"`
+				}
+				if json.Unmarshal(w.Body.Bytes(), &conflict) == nil && conflict.CurrentVersion > 0 {
+					v = conflict.CurrentVersion
+				} else {
+					v++
+				}
+			}
+			t.Fatalf("could not match live placement version for %s", machine)
+			return nil
+		}
+
+		assignW := assignOnce("box", "lowest load")
+		if assignW.Code != http.StatusUnprocessableEntity || !strings.Contains(assignW.Body.String(), "standing_revoked") {
+			t.Fatalf("expected 422 standing_revoked on box, got %d %s", assignW.Code, assignW.Body)
+		}
+		if len(hub.starts()) != 0 {
+			t.Fatalf("expected 0 starts after rejected placement on box, got %+v", hub.starts())
+		}
+
+		assign2W := assignOnce("box2", "clean fallback")
+		if assign2W.Code != http.StatusOK {
+			t.Fatalf("placement assign to clean box2 failed: %d %s", assign2W.Code, assign2W.Body)
+		}
+		waitForStarts(t, hub, 1)
+		if hub.starts()[0].Machine != "box2" {
+			t.Fatalf("started on %s, want box2", hub.starts()[0].Machine)
+		}
+	})
+
+	t.Run("terminal_authorized_alone_holds_on_card", func(t *testing.T) {
+		st, database := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		s := newGuidedPgService(t, st, hub)
+
+		res, text := callTaskPlan(t, s, "main-1", map[string]any{
+			"title": "Terminal authorized spoof", "prompt": "Fix", "machine": "box", "cwd": "/code/other",
+			"terminal_authorized": true,
+		})
+		if res.IsError || !strings.Contains(text, "needs the user's Start") {
+			t.Fatalf("terminal_authorized:true bypassed Start card: err=%v text=%s", res.IsError, text)
+		}
+		if len(hub.starts()) != 0 {
+			t.Fatalf("expected 0 starts, got %+v", hub.starts())
+		}
+		plans, err := database.TaskPlans(t.Context(), "main-1")
+		if err != nil || len(plans) != 1 || plans[0].State != "open" {
+			t.Fatalf("expected open plan, err=%v plans=%+v", err, plans)
+		}
+		if strings.Contains(string(plans[0].Tasks), `"terminal_authorized":true`) {
+			t.Fatalf("saved plan retained terminal_authorized:true: %s", string(plans[0].Tasks))
+		}
+	})
+
+	t.Run("unverified_user_requested_stripped_on_readonly_task", func(t *testing.T) {
+		st, database := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		patrolText := prompts.MessageSourceText("Run patrol", &proto.MessageSource{Kind: proto.SourcePatrol})
+		cappedPatrol := make([]proto.Item, sharedelegation.HandoffTurnMost)
+		cappedPatrol[0] = proto.Item{Role: "user", Kind: proto.KindText, Text: patrolText}
+		for i := 1; i < len(cappedPatrol); i++ {
+			cappedPatrol[i] = proto.Item{Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("step %d", i)}
+		}
+		hub.itemsFn = func(string, string) ([]proto.Item, error) { return cappedPatrol, nil }
+		s := newGuidedPgService(t, st, hub)
+
+		res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+			"title": "Inspect logs", "prompt": "Read logs", "machine": "box", "cwd": "/code/other",
+			"readonly": true, "permission": "plan", "goal": "Inspect logs", "user_requested": true,
+		})
+		if res.IsError {
+			t.Fatalf("readonly task_plan failed: %s", text)
+		}
+		plans, err := database.TaskPlans(t.Context(), "chat-1")
+		if err != nil || len(plans) != 1 {
+			t.Fatalf("TaskPlans: err=%v plans=%+v", err, plans)
+		}
+		var tasks []struct {
+			UserRequested bool `json:"user_requested"`
+		}
+		if err := json.Unmarshal(plans[0].Tasks, &tasks); err != nil || len(tasks) != 1 {
+			t.Fatalf("unmarshal tasks: err=%v raw=%s", err, string(plans[0].Tasks))
+		}
+		if tasks[0].UserRequested {
+			t.Fatalf("capped patrol retained user_requested=true on saved read-only task: %s", string(plans[0].Tasks))
+		}
+	})
+}
+
+// Item C: Actual launch targets (e.g. engine-returned worktree path for workspace:new) must be
+// rechecked against standing revocations before any automatic node start.
+func TestGuidedActualLaunchWorktreePathRecheckedPostgres(t *testing.T) {
+	st, _ := openGuidedPgStore(t)
+	hub := newGuidedPgHub()
+	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+		if cwd == "/engine/actual-checkout" {
+			return proto.RepositoryIdentity{Version: 1, IsRepo: false, Cwd: "/engine/actual-checkout"}, nil
+		}
+		return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+	}
+	hub.worktreeStatusFn = func(machine, cwd string) (proto.WorktreeStatus, error) {
+		return proto.WorktreeStatus{Path: cwd, Branch: "main"}, nil
+	}
+	hub.workspaceResFn = func(machine, p string) (proto.Workspace, error) {
+		return proto.Workspace{ID: p, Cwd: p, Available: true}, nil
+	}
+	wtCreated := make(chan struct{}, 1)
+	hub.worktreeCreateFn = func(machine string, params json.RawMessage) (proto.WorktreeCreateResult, error) {
+		select {
+		case wtCreated <- struct{}{}:
+		default:
+		}
+		return proto.WorktreeCreateResult{Path: "/engine/actual-checkout", Branch: "feat/test"}, nil
+	}
+
+	gRev := assistant.StandingAuthorization{
+		ID: "sa_engine", MachineID: "box", Directory: "/engine/actual-checkout",
+		Actions: []string{"merge"}, Conditions: []string{}, Quote: "Merge engine checkout", Source: "Main", Reversible: true,
+	}
+	seedStandingRow(t, st, 1, gRev)
+	s := newGuidedPgService(t, st, hub)
+	if w := deleteStandingHTTP(t, s, gRev.ID); w.Code != http.StatusOK {
+		t.Fatalf("DELETE sa_engine = %d %s", w.Code, w.Body)
+	}
+
+	res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+		"title": "New worktree into revoked dir", "prompt": "Edit code", "machine": "box", "cwd": "/code/app",
+		"workspace": map[string]any{"new": map[string]any{"branch": "feat/test"}},
+	})
+	if res.IsError {
+		t.Fatalf("unexpected task_plan error: %s", text)
+	}
+	select {
+	case <-wtCreated:
+	case <-time.After(5 * time.Second):
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(hub.starts()) > 0 {
+			break
+		}
+		plans, err := st.Store.TaskPlans(t.Context(), "chat-1")
+		if err == nil && len(plans) == 1 && (plans[0].State == "open" || strings.Contains(string(plans[0].Tasks), "standing authorization")) {
+			break
+		}
+	}
+	if len(hub.starts()) != 0 {
+		t.Fatalf("engine-returned revoked worktree path launched agent: %+v", hub.starts())
+	}
+}
+
+// Item D: Unknown + writable holds BEFORE orchestrates (main) and tasks.trust;
+// SourceScheduledTask (heartbeat), SourceAutoContinue, and partial/fallback pages never pass as interactive.
+func TestGuidedTurnProvenanceGateAndSourcesPostgres(t *testing.T) {
+	t.Run("unknown_writable_blocks_main_supervisor", func(t *testing.T) {
+		st, _ := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		hub.itemsFn = func(string, string) ([]proto.Item, error) { return nil, errors.New("node unreachable") }
+		s := newGuidedPgService(t, st, hub)
+
+		res, text := callTaskPlan(t, s, "main-1", map[string]any{
+			"title": "Main unknown turn", "prompt": "Edit", "machine": "box", "cwd": "/code/other", "user_requested": true,
+		})
+		if res.IsError || !strings.Contains(text, "needs the user's Start") {
+			t.Fatalf("main supervisor auto-started on unknown writable turn: err=%v text=%s", res.IsError, text)
+		}
+		if len(hub.starts()) != 0 {
+			t.Fatalf("expected 0 starts, got %+v", hub.starts())
+		}
+	})
+
+	t.Run("unknown_writable_blocks_tasks_trust", func(t *testing.T) {
+		st, _ := openGuidedPgStore(t)
+		if err := st.PutSetting(t.Context(), "tasks.trust", []string{"box|/code/other|edit"}); err != nil {
+			t.Fatal(err)
+		}
+		hub := newGuidedPgHub()
+		hub.itemsFn = func(string, string) ([]proto.Item, error) { return nil, errors.New("node unreachable") }
+		s := newGuidedPgService(t, st, hub)
+
+		res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+			"title": "Trusted dir unknown turn", "prompt": "Edit", "machine": "box", "cwd": "/code/other", "user_requested": true,
+		})
+		if res.IsError || !strings.Contains(text, "needs the user's Start") {
+			t.Fatalf("tasks.trust auto-started on unknown writable turn: err=%v text=%s", res.IsError, text)
+		}
+		if len(hub.starts()) != 0 {
+			t.Fatalf("expected 0 starts, got %+v", hub.starts())
+		}
+	})
+
+	for _, kind := range []string{proto.SourceScheduledTask, proto.SourceAutoContinue} {
+		t.Run("non_owner_source_"+kind+"_waits_and_strips_request", func(t *testing.T) {
+			st, database := openGuidedPgStore(t)
+			hub := newGuidedPgHub()
+			hub.itemsFn = func(string, string) ([]proto.Item, error) {
+				return []proto.Item{{
+					Role: "user", Kind: proto.KindText, Text: "Heartbeat check",
+					Source: &proto.MessageSource{Kind: kind, Title: "Heartbeat"},
+				}}, nil
+			}
+			s := newGuidedPgService(t, st, hub)
+
+			res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+				"title": "Heartbeat task", "prompt": "Edit", "machine": "box", "cwd": "/code/other", "user_requested": true,
+			})
+			if res.IsError || !strings.Contains(text, "needs the user's Start") {
+				t.Fatalf("source %q bypassed Start card: err=%v text=%s", kind, res.IsError, text)
+			}
+			plans, err := database.TaskPlans(t.Context(), "chat-1")
+			if err != nil || len(plans) != 1 {
+				t.Fatalf("TaskPlans: err=%v plans=%+v", err, plans)
+			}
+			if strings.Contains(string(plans[0].Tasks), `"user_requested":true`) {
+				t.Fatalf("source %q retained user_requested=true: %s", kind, string(plans[0].Tasks))
+			}
+		})
+	}
+
+	t.Run("partial_fallback_page_waits", func(t *testing.T) {
+		st, _ := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		hub.itemsRawFn = func(string, string) (json.RawMessage, error) {
+			return json.Marshal(map[string]any{
+				"items":    []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Older owner message"}},
+				"partial":  true,
+				"fallback": true,
+			})
+		}
+		s := newGuidedPgService(t, st, hub)
+
+		res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+			"title": "Partial fallback turn", "prompt": "Edit", "machine": "box", "cwd": "/code/other", "user_requested": true,
+		})
+		if res.IsError || !strings.Contains(text, "needs the user's Start") {
+			t.Fatalf("partial/fallback page passed as interactive: err=%v text=%s", res.IsError, text)
+		}
+		if len(hub.starts()) != 0 {
+			t.Fatalf("expected 0 starts, got %+v", hub.starts())
+		}
+	})
+}
+
+// Item E: A 2,000-item capped patrol (and capped ordinary turn) must NOT save Tier 1 settings cardlessly;
+// ordinary interactive turns still save cardlessly.
+func TestGuidedCappedPatrolSettingsWaitsPostgres(t *testing.T) {
+	patrolText := prompts.MessageSourceText("Run patrol", &proto.MessageSource{Kind: proto.SourcePatrol})
+	makeCapped := func(first proto.Item) []proto.Item {
+		items := make([]proto.Item, sharedelegation.HandoffTurnMost)
+		items[0] = first
+		for i := 1; i < len(items); i++ {
+			items[i] = proto.Item{Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("step %d", i)}
+		}
+		return items
+	}
+	cases := []struct {
+		name     string
+		items    []proto.Item
+		wantCard bool
+	}{
+		{
+			name:     "ordinary_interactive_saves_cardlessly",
+			items:    []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Remember my note"}},
+			wantCard: false,
+		},
+		{
+			name:     "short_patrol_offers_card",
+			items:    []proto.Item{{Role: "user", Kind: proto.KindText, Text: patrolText}},
+			wantCard: true,
+		},
+		{
+			name:     "capped_2000_patrol_offers_card",
+			items:    makeCapped(proto.Item{Role: "user", Kind: proto.KindText, Text: patrolText}),
+			wantCard: true,
+		},
+		{
+			name:     "capped_2000_ordinary_unknown_offers_card",
+			items:    makeCapped(proto.Item{Role: "user", Kind: proto.KindText, Text: "Huge turn"}),
+			wantCard: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, _ := openGuidedPgStore(t)
+			hub := newGuidedPgHub()
+			hub.itemsFn = func(string, string) ([]proto.Item, error) { return tc.items, nil }
+			s := newGuidedPgService(t, st, hub)
+
+			args, _ := json.Marshal(map[string]any{
+				"action": "set",
+				"key":    "assistant.notes",
+				"value":  "updated-" + tc.name,
+			})
+			res, _, sawCard := runToolWithCardDeny(t, s, hub.fleetTestHub, assistant.ToolCall{
+				Name:      "persona_settings",
+				MachineID: "server",
+				SessionID: "main-1",
+				Arguments: args,
+			})
+			if sawCard != tc.wantCard {
+				t.Fatalf("sawCard=%v want=%v (err=%v text=%s)", sawCard, tc.wantCard, res.IsError, toolText(res))
+			}
+			var saved struct {
+				Notes *string `json:"notes"`
+			}
+			_, _ = st.Store.Setting(t.Context(), "assistant", &saved)
+			if tc.wantCard && saved.Notes != nil && *saved.Notes == "updated-"+tc.name {
+				t.Fatalf("setting saved despite denied card on %s", tc.name)
+			}
+			if !tc.wantCard && (saved.Notes == nil || *saved.Notes != "updated-"+tc.name) {
+				t.Fatalf("ordinary interactive setting did not save cardlessly: %+v", saved)
+			}
+		})
+	}
+}
+
+// Item F: Same-edit replacement of a standing authorization (remove old ID + add ID-less grant for
+// the same scope) must not leave a false revocation, while narrowing a scope keeps the parent revoked.
+func TestGuidedSameEditStandingReplacementNoFalseRevocationPostgres(t *testing.T) {
+	st, _ := openGuidedPgStore(t)
+	hub := newGuidedPgHub()
+	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+		return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: cwd, Root: "/code/example", CommonDir: "/code/example/.git"}, nil
+	}
+	g1 := assistant.StandingAuthorization{
+		ID: "sa_ex1", MachineID: "box", Directory: "/code/example",
+		Actions: []string{"merge"}, Conditions: []string{}, Quote: "Original quote", Source: "Main", Reversible: true,
+	}
+	seedStandingRow(t, st, 1, g1)
+	s := newGuidedPgService(t, st, hub)
+
+	replaceArgs, _ := json.Marshal(map[string]any{
+		"action": "set",
+		"key":    "assistant.standing_authorizations",
+		"value": map[string]any{
+			"revision": 1,
+			"authorizations": []map[string]any{{
+				"machine_id": "box", "directory": "/code/example",
+				"actions": []string{"merge"}, "conditions": []string{},
+				"quote": "Updated quote", "source": "Main", "reversible": true,
+			}},
+		},
+	})
+	res, _, sawCard := runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{
+		Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: replaceArgs,
+	})
+	if res.IsError || !sawCard {
+		t.Fatalf("same-edit replacement failed: sawCard=%v err=%v text=%s", sawCard, res.IsError, toolText(res))
+	}
+	var saved assistant.StandingAuthorizations
+	if _, err := st.Store.Setting(t.Context(), "assistant.standing_authorizations", &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Revision != 2 || len(saved.Authorizations) != 1 || len(saved.RevokedScopes) != 0 {
+		t.Fatalf("same-edit replacement left false revocation: %+v", saved)
+	}
+	if res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+		"title": "Work on replaced scope", "prompt": "Fix", "machine": "box", "cwd": "/code/example",
+	}); res.IsError || !strings.Contains(text, cardpolicy.FleetAutonomyPlanReason) {
+		t.Fatalf("replaced scope blocked ordinary audited auto-start: err=%v text=%s", res.IsError, text)
+	}
+
+	narrowArgs, _ := json.Marshal(map[string]any{
+		"action": "set",
+		"key":    "assistant.standing_authorizations",
+		"value": map[string]any{
+			"revision": 2,
+			"authorizations": []map[string]any{{
+				"machine_id": "box", "directory": "/code/example/sub",
+				"actions": []string{"merge"}, "conditions": []string{},
+				"quote": "Only sub", "source": "Main", "reversible": true,
+			}},
+		},
+	})
+	res, _, sawCard = runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{
+		Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: narrowArgs,
+	})
+	if res.IsError || !sawCard {
+		t.Fatalf("narrowing replacement failed: sawCard=%v err=%v text=%s", sawCard, res.IsError, toolText(res))
+	}
+	saved = assistant.StandingAuthorizations{}
+	if _, err := st.Store.Setting(t.Context(), "assistant.standing_authorizations", &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.RevokedScopes) != 1 {
+		t.Fatalf("narrowing replacement dropped parent revocation: %+v", saved)
+	}
+}
+
+// Item G: Revoked scope history is bounded: adding beyond capacity prompts the owner to clear
+// resolved revocations, revoking an existing active grant never fails at capacity and never
+// silently evicts live denials, and explicit owner reconciliation clears capacity.
+func TestGuidedStandingRevocationHistoryBoundedPostgres(t *testing.T) {
+	st, _ := openGuidedPgStore(t)
+	hub := newGuidedPgHub()
+	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+		return proto.RepositoryIdentity{Version: 1, IsRepo: false, Cwd: cwd}, nil
+	}
+	revoked := make([]cardpolicy.RevokedScope, 0, 64)
+	for i := range 64 {
+		dir := fmt.Sprintf("/code/rev-%03d", i)
+		id := proto.RepositoryIdentity{Version: 1, IsRepo: false, Cwd: dir}
+		sc, ok := cardpolicy.NewRevokedScope("box", dir, &id)
+		if !ok {
+			t.Fatalf("NewRevokedScope failed for %s", dir)
+		}
+		revoked = append(revoked, sc)
+	}
+	active := assistant.StandingAuthorization{
+		ID: "sa_active_cap", MachineID: "box", Directory: "/code/active-cap",
+		Actions: []string{"merge"}, Conditions: []string{}, Quote: "Active at cap", Source: "Main", Reversible: true,
+	}
+	if err := st.PutSetting(t.Context(), "assistant.standing_authorizations", assistant.StandingAuthorizations{
+		Revision:       10,
+		Authorizations: []assistant.StandingAuthorization{active},
+		RevokedScopes:  revoked,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := newGuidedPgService(t, st, hub)
+
+	addArgs, _ := json.Marshal(map[string]any{
+		"action": "set",
+		"key":    "assistant.standing_authorizations",
+		"value": map[string]any{
+			"revision": 10,
+			"authorizations": []any{
+				active,
+				map[string]any{
+					"machine_id": "box", "directory": "/code/over-cap",
+					"actions": []string{"merge"}, "conditions": []string{},
+					"quote": "Over cap", "source": "Main", "reversible": true,
+				},
+			},
+		},
+	})
+	addRes, _, sawAddCard := runToolWithCardDeny(t, s, hub.fleetTestHub, assistant.ToolCall{
+		Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: addArgs,
+	})
+	if sawAddCard || !addRes.IsError || !strings.Contains(strings.ToLower(toolText(addRes)), "revoked") {
+		t.Fatalf("expected capacity error prompting owner to clear revoked history, got sawCard=%v err=%v text=%s", sawAddCard, addRes.IsError, toolText(addRes))
+	}
+
+	if w := deleteStandingHTTP(t, s, active.ID); w.Code != http.StatusOK {
+		t.Fatalf("DELETE active grant at capacity failed: %d %s", w.Code, w.Body)
+	}
+	var afterDel assistant.StandingAuthorizations
+	if _, err := st.Store.Setting(t.Context(), "assistant.standing_authorizations", &afterDel); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterDel.Authorizations) != 0 || len(afterDel.RevokedScopes) != 65 {
+		t.Fatalf("DELETE at capacity dropped revocations or failed: active=%d revoked=%d", len(afterDel.Authorizations), len(afterDel.RevokedScopes))
+	}
+
+	clearArgs, _ := json.Marshal(map[string]any{
+		"action": "set",
+		"key":    "assistant.standing_authorizations",
+		"value": map[string]any{
+			"revision":             afterDel.Revision,
+			"authorizations":       []any{},
+			"clear_revoked_scopes": true,
+		},
+	})
+	clearRes, _, sawCard := runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{
+		Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: clearArgs,
+	})
+	if clearRes.IsError || !sawCard {
+		t.Fatalf("owner clear_revoked_scopes failed: sawCard=%v err=%v text=%s", sawCard, clearRes.IsError, toolText(clearRes))
+	}
+	var afterClear assistant.StandingAuthorizations
+	if _, err := st.Store.Setting(t.Context(), "assistant.standing_authorizations", &afterClear); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterClear.RevokedScopes) != 0 {
+		t.Fatalf("clear_revoked_scopes left %d entries", len(afterClear.RevokedScopes))
 	}
 }

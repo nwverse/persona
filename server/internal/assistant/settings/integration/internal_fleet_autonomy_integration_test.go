@@ -406,6 +406,16 @@ func (h *fleetTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall
 		h.mu.Unlock()
 		return json.RawMessage(`{"session_id":"agent_started_1"}`), nil
 	case "session.items":
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(call.Params, &p)
+		h.mu.Lock()
+		known := slices.ContainsFunc(h.sessions[call.Device], func(s proto.Session) bool { return s.SessionID == p.SessionID })
+		h.mu.Unlock()
+		if !known {
+			return json.RawMessage(`{"items":[]}`), nil
+		}
 		return json.RawMessage(`{"items":[{"role":"user","kind":"text","text":"Run the tests"}]}`), nil
 	default:
 		return h.batchTestHub.DeviceCall(ctx, call)

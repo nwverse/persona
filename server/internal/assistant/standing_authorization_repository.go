@@ -18,8 +18,11 @@ func (s *Service) standingScopeMatches(ctx context.Context, machine, directory, 
 	if !validStandingDirectory(directory) || !path.IsAbs(cwd) || strings.Contains(cwd, "\\") {
 		return false, nil
 	}
-	if cwd = path.Clean(cwd); cwd == directory {
-		return true, nil
+	if !strings.Contains(cwd, "/../") && !strings.HasSuffix(cwd, "/..") {
+		cwd = path.Clean(cwd)
+		if cwd == directory {
+			return true, nil
+		}
 	}
 	grant, ok1 := readStandingIdentity(ctx, s, machine, directory)
 	task, ok2 := readStandingIdentity(ctx, s, machine, cwd)

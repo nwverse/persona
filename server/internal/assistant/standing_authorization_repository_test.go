@@ -170,6 +170,7 @@ func TestStandingAuthorizationWorktreeDispatch(t *testing.T) {
 				grant.Directory = fixture.main
 				saveDispatchAuthorizations(t, database, grant)
 				s, f := newQuietServiceOn(t, database)
+				f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Proceed"})
 				t.Cleanup(func() { settleService(t, s) })
 				standingFixtureNode(t, f)
 				if scope.name == "unavailable_nested_repository" {

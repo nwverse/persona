@@ -65,9 +65,58 @@ func TestRevokedStandingScopesThreeState(t *testing.T) {
 	if kept := ClearRegrantedScope(loaded, "box", "/wt/app/sub", &wtID); len(kept) != 1 {
 		t.Fatalf("narrower regrant cleared root revocation: %+v", kept)
 	}
+	// Moved symlink regrant with a DIFFERENT physical identity must NOT silently clear the prior physical denial.
+	movedLinkID := proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: "/real/other", Root: "/real/other", CommonDir: "/real/other/.git"}
+	if kept := ClearRegrantedScope(loaded, "box", "/code/app", &movedLinkID); len(kept) != 1 {
+		t.Fatalf("repointed symlink with different physical identity cleared prior revocation: %+v", kept)
+	}
 	wtRootID := proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: "/wt/app", Root: "/wt/app", CommonDir: "/real/app/.git"}
 	if cleared := ClearRegrantedScope(loaded, "box", "/wt/app", &wtRootID); len(cleared) != 0 {
 		t.Fatalf("regrant did not clear revoked scope: %+v", cleared)
+	}
+
+	// Physical containment is preserved even when .git is moved aside (task reports IsRepo: false inside revoked repo root).
+	movedGitChild := proto.RepositoryIdentity{Version: 1, IsRepo: false, Cwd: "/real/app/sub"}
+	if got := MatchRevokedScopes(loaded, "box", []string{"/alias/app-sub"}, func(string) (proto.RepositoryIdentity, bool) {
+		return movedGitChild, true
+	}); got != ScopeMatch {
+		t.Fatalf("physical child after .git moved aside = %v, want ScopeMatch", got)
+	}
+	// Independent sibling clone and same-prefix sibling remain ScopeNoMatch.
+	siblingClone := proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: "/real/app-clone", Root: "/real/app-clone", CommonDir: "/real/app-clone/.git"}
+	if got := MatchRevokedScopes(loaded, "box", []string{"/real/app-clone"}, func(string) (proto.RepositoryIdentity, bool) {
+		return siblingClone, true
+	}); got != ScopeNoMatch {
+		t.Fatalf("independent sibling clone = %v, want ScopeNoMatch", got)
+	}
+	// Missing required path on a machine with revocations returns ScopeUnknown (never skipped).
+	if got := MatchRevokedScopes(loaded, "box", []string{""}, read); got != ScopeUnknown {
+		t.Fatalf("empty required path on revoked machine = %v, want ScopeUnknown", got)
+	}
+	if got := MatchRevokedScopes(loaded, "box", nil, read); got != ScopeUnknown {
+		t.Fatalf("no target paths on revoked machine = %v, want ScopeUnknown", got)
+	}
+	// Invalid repository identity (cwd outside root) fails closed as ScopeUnknown.
+	badID := proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: "/outside", Root: "/real/other", CommonDir: "/real/other/.git"}
+	if got := MatchRevokedScopes(loaded, "box", []string{"/outside"}, func(string) (proto.RepositoryIdentity, bool) {
+		return badID, true
+	}); got != ScopeUnknown {
+		t.Fatalf("inconsistent repo identity = %v, want ScopeUnknown", got)
+	}
+	// Same-edit replacement of identical (machine, dir) produces no false revocation even when offline (read == nil).
+	if updated := UpdateRevokedScopes(nil, [][2]string{{"box", "/code/app"}}, [][2]string{{"box", "/code/app"}}, nil); len(updated) != 0 {
+		t.Fatalf("same-edit replacement left false revocation: %+v", updated)
+	}
+	// Verified compaction subsumes narrower revoked scopes when a broader parent is revoked.
+	subID := proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: "/real/app/sub", Root: "/real/app", CommonDir: "/real/app/.git"}
+	subScope, _ := NewRevokedScope("box", "/code/app/sub", &subID)
+	compacted := AppendRevokedScope(AppendRevokedScope(nil, subScope), sc)
+	if len(compacted) != 1 {
+		t.Fatalf("expected broader scope to compact narrower scope, got %d: %+v", len(compacted), compacted)
+	}
+	// Capacity bound rejects additions past MaxRevokedScopes.
+	if err := CheckRevokedScopeCapacity(make([]RevokedScope, MaxRevokedScopes), 1); err == nil {
+		t.Fatal("expected capacity error when revoked + active exceeds MaxRevokedScopes")
 	}
 }
 

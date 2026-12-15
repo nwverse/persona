@@ -163,6 +163,7 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 // settings skip pushing, and the card ledger records 0 "none of the six" entries.
 func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
+	e.f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Update setting"})
 	ctx := t.Context()
 	setSettings(t, e.s, func(v *Settings) { v.Main = "other" })
 
@@ -612,6 +613,7 @@ func TestOutboundSettingsApprovalStampsDecisionClass(t *testing.T) {
 // still push to the phone and record categories 1 and 2 with 0 settings_change bugs.
 func TestMemoryStandingBytesAndExtensionSettingsZeroCategoryZero(t *testing.T) {
 	e, ctx := newRouteEnv(t, nil, true), context.Background()
+	e.f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Update memory bytes"})
 	rawArgs, _ := json.Marshal(map[string]any{"action": "set", "key": memoryExtensionStandingSettingKey, "value": 16384})
 	res := e.s.toolPersonaSettings(ctx, ToolCall{MachineID: "server", SessionID: "conv1"}, rawArgs)
 	if got := e.s.settings(ctx).MemoryExtensionStandingBytes; res.IsError || len(e.s.pendingQuestions()) != 0 || got == nil || *got != 16384 {

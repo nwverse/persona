@@ -33,6 +33,7 @@ func TestRememberedKindCoversItsFolderTreeOverTheBus(t *testing.T) {
 	taskSettleDelay = func(NotifyConfig) time.Duration { return 0 }
 	t.Cleanup(func() { taskSettleDelay = old })
 	box := connectTaskNode(t, h, "box")
+	box.items = []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Proceed"}}
 	m := h.machineByID("box")
 	m.mu.Lock()
 	m.info.Home, m.info.HomeReal = "/home/me", "/data/home/me"
