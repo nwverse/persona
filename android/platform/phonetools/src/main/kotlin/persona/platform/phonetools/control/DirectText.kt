@@ -53,15 +53,59 @@ internal fun safeTextTarget(type: Int, label: String): Boolean {
     }
 }
 
-internal fun List<AccessibilityWindowInfo>.textWindow(owner: String): Int? {
-    // Only application windows can own the editor. The IME window can also report isFocused while the
-    // keyboard is up, and some launchers/system overlays expose more than one focused window; requiring
-    // a single globally-focused window made text entry fail whenever the keyboard was visible.
-    val ownerWindows = filter {
-        it.id >= 0 && it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive &&
+internal fun List<AccessibilityWindowInfo>.ownerApplicationWindows(owner: String): List<AccessibilityWindowInfo> =
+    filter {
+        it.id >= 0 && it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
             it.root?.packageName?.toString() == owner
     }
-    return ownerWindows.firstOrNull { it.isFocused }?.id
+
+/**
+ * Stable ownership anchor for the editor that receives text.
+ *
+ * Window `isFocused`/`isActive` are not reliable focus signals while an IME is open on some OEM
+ * builds (observed on Xiaomi/HyperOS Android 16): the IME window can be the only window reporting
+ * focused, or the owner application window can report `isFocused=false` even though its editor has
+ * focus and the keyboard is up. Requiring the owner window to be focused/active therefore left the
+ * text target unbuilt and every input failed before writing. Focus is re-validated at write time on
+ * the live node and the IME InputConnection (with readback), so here we only pick a stable owner
+ * application window: focused first, then active, then topmost by layer, then lowest id.
+ */
+internal fun List<AccessibilityWindowInfo>.textWindow(owner: String): Int? =
+    ownerApplicationWindows(owner)
+        .sortedWith(
+            compareByDescending<AccessibilityWindowInfo> { it.isFocused }
+                .thenByDescending { it.isActive }
+                .thenByDescending { it.layer }
+                .thenBy { it.id },
+        )
+        .firstOrNull()
+        ?.id
+
+/** True when [windowId] is one of this owner's application windows (focus may move between them). */
+internal fun List<AccessibilityWindowInfo>.isOwnerApplicationWindow(owner: String, windowId: Int): Boolean =
+    ownerApplicationWindows(owner).any { it.id == windowId }
+
+/** Compact, text-free window topology for a hand-off reason when no target can be established. */
+internal fun List<AccessibilityWindowInfo>.windowFocusSummary(owner: String? = null): String {
+    val items = joinToString(separator = ",") { w ->
+        val kind = when (w.type) {
+            AccessibilityWindowInfo.TYPE_APPLICATION -> "app"
+            AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "ime"
+            AccessibilityWindowInfo.TYPE_SYSTEM -> "sys"
+            AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "ovl"
+            else -> "t${w.type}"
+        }
+        val pkg = w.root?.packageName?.toString()?.let { it.takeLast(14) } ?: "-"
+        buildString {
+            append(w.id).append(':').append(kind)
+            append(if (w.isFocused) "F" else "-")
+            append(if (w.isActive) "A" else "-")
+            append(':').append(pkg)
+        }
+    }
+    val base = "wins[$items]"
+    val withOwner = if (owner != null) "$base owner=${owner.takeLast(18)}" else base
+    return withOwner.take(200)
 }
 
 internal suspend fun PhoneControlAccessibilityService.activeEditor(): EditorInfo? {
@@ -176,7 +220,7 @@ internal suspend fun PhoneControlAccessibilityService.commitFocusedText(
         // Replacing the whole field leaves the cursor at the end and no surrounding text.
         val exact = around.selectionStart == expected.length && around.selectionEnd == expected.length &&
             expected.contentEquals(around.text)
-        return exact && windowsOnDisplay(displayId).textWindow(owner) == windowId && authorize(risk)
+        return exact && windowsOnDisplay(displayId).isOwnerApplicationWindow(owner, windowId) && authorize(risk)
     }
 
     // Already showing the requested value (e.g. a previous attempt landed): verify, do not write again.
@@ -190,7 +234,7 @@ internal suspend fun PhoneControlAccessibilityService.commitFocusedText(
         if (!authorize(risk) || !PhoneControlGateState.isMasterEnabled() ||
             PhoneControlAccessibilityService.instance.value !== this@commitFocusedText ||
             !ime.currentInputStarted || !editorStillCurrent(current) ||
-            windowsOnDisplay(displayId).textWindow(owner) != windowId ||
+            !windowsOnDisplay(displayId).isOwnerApplicationWindow(owner, windowId) ||
             freshScreen()?.hasPasswordField == true
         ) return@withContext false
         currentCoroutineContext().ensureActive()

@@ -117,7 +117,11 @@ internal class AndroidScreenController(
                 collected.topPackage
                     ?: runCatching { a11y.rootInActiveWindow?.packageName?.toString() }.getOrNull()
             }
-            windowId = topPkg?.let { windows.textWindow(it) }
+            // Anchor to the window that actually owns the focused editable field when the tree
+            // exposes one; window isFocused can be false on the owner app while the IME holds focus
+            // (OEM behavior). Fall back to the owner application-window heuristic otherwise.
+            windowId = collected.nodes.firstOrNull { it.element.editable && it.element.focused }?.node?.windowId
+                ?: topPkg?.let { windows.textWindow(it) }
             // A screen in transition can briefly report nothing: retry a couple of times before answering empty.
             if (collected.nodes.isNotEmpty() || !topPkg.isNullOrBlank() || attempt >= EMPTY_TREE_RETRY_COUNT) break
             attempt++
@@ -275,10 +279,20 @@ internal class AndroidScreenController(
         authorize: (ActionRiskContext) -> Boolean,
     ): ActionOutcome = withContext(Dispatchers.IO) {
         val failed = ActionOutcome.Failed("Text target unavailable or changed; hand to user")
-        val target = textTarget?.takeIf { it.snapshotId == snapshotId } ?: return@withContext failed
-        val nodes = nodeCache[snapshotId] ?: return@withContext failed
         val a11y = requireA11y()
         val targetDisplay = activeDisplayId
+        val target = textTarget?.takeIf { it.snapshotId == snapshotId }
+        if (target == null) {
+            // Surface the real window topology through the extension's now-preserved detail so an
+            // OEM focus quirk (e.g. the IME being the only focused window) is diagnosable remotely.
+            val topology = runCatching { a11y.windowsOnDisplay(targetDisplay).windowFocusSummary() }
+                .getOrDefault("windows_unavailable")
+            return@withContext ActionOutcome.Failed(
+                "Text target unavailable or changed; hand to user [target_not_built $topology]",
+            )
+        }
+        val nodes = nodeCache[snapshotId]
+            ?: return@withContext ActionOutcome.Failed("Text target unavailable or changed; hand to user [node_cache_missing]")
         val onVirtual = isOnVirtualDisplay()
         val vd = virtualDisplay
         val actionContext = coroutineContext
@@ -287,7 +301,7 @@ internal class AndroidScreenController(
             serviceProvider() === a11y && PhoneControlGateState.isMasterEnabled() && authorize(risk)
         fun freshScreen(requireUiHash: Boolean = true): CollectedScreen? {
             val windows = a11y.windowsOnDisplay(targetDisplay)
-            if (windows.textWindow(target.owner) != target.windowId) return null
+            if (!windows.isOwnerApplicationWindow(target.owner, target.windowId)) return null
             val w = if (onVirtual && vd != null) vd.currentWidth else context.resources.displayMetrics.widthPixels
             val h = if (onVirtual && vd != null) vd.currentHeight else context.resources.displayMetrics.heightPixels
             val collected = ScreenTreeCollector.collect(windows, w, h, context.packageName)
@@ -300,12 +314,31 @@ internal class AndroidScreenController(
             return collected.takeIf { !requireUiHash || it.uiHash == target.uiHash }
         }
         fun fail(reason: String): ActionOutcome = ActionOutcome.Failed(reason)
+        // The verified IME-connection write is the generic CJK/custom-view path. It resolves the live
+        // editor itself and enforces owner, sensitivity, gate and readback, so it is safe to use as a
+        // fallback whenever the node path cannot prove writability from the accessibility flags.
+        suspend fun imeWrite(): Boolean =
+            Build.VERSION.SDK_INT >= 33 &&
+                a11y.commitFocusedText(target.owner, target.windowId, targetDisplay, text, ::allowed) {
+                    freshScreen(requireUiHash = false)
+                }
         try {
             val node = if (ref != null) {
                 editableTarget(nodes, ref, { it.acceptsDirectText() }, ::findEditableDescendant)
-                    ?: return@withContext fail("input target ref not found or not editable")
             } else {
                 nodes.singleOrNull { it.element.editable && it.element.focused }?.node
+            }
+            if (node == null) {
+                // A custom search field can expose no editable/SET_TEXT node (the #30876 class) while
+                // the live IME editor is still the requested owner field. Try the verified IME path
+                // before the strict editor-identity search path below.
+                if (imeWrite()) {
+                    delay(TEXT_SETTLE_MS)
+                    return@withContext ActionOutcome.Ok("Entered text via IME")
+                }
+                if (ref != null) {
+                    return@withContext fail("input target ref not found or not editable and IME commit unverified")
+                }
             }
             val outcome = if (node != null) {
                 // A named target is re-validated node-by-node below; the whole-tree hash also covers
@@ -319,17 +352,27 @@ internal class AndroidScreenController(
                     return@withContext fail("another editable field took focus")
                 }
                 fun valid(): Boolean {
-                    if (!node.refresh() || node.windowId != target.windowId || node.packageName?.toString() != target.owner ||
+                    if (!node.refresh() || node.packageName?.toString() != target.owner ||
+                        !a11y.windowsOnDisplay(targetDisplay).isOwnerApplicationWindow(target.owner, node.windowId) ||
                         !node.isEnabled || !node.isVisibleToUser || !node.acceptsDirectText() || node.isSensitiveField() ||
-                        !safeTextTarget(node.inputType, node.targetLabel()) ||
-                        a11y.windowsOnDisplay(targetDisplay).textWindow(target.owner) != target.windowId
+                        !safeTextTarget(node.inputType, node.targetLabel())
                     ) return false
                     return allowed(ActionRiskContext("input_text", node.targetLabel(), node.viewIdResourceName.orEmpty(),
                         target.owner, screen.visibleTexts, screen.hasPasswordField))
                 }
                 // ACTION_SET_TEXT already replaces the entire value. Do not clear separately:
                 // a failed second action would leave the original field empty.
-                if (!valid() || !node.isFocused) return@withContext fail("input target not writable or not focused")
+                if (!valid()) return@withContext fail("input target validation failed")
+                if (!node.isFocused) {
+                    // The node focus flag can be stale on OEM builds while the IME editor is the live
+                    // target. The IME path resolves that editor itself and re-checks owner, sensitivity,
+                    // gate and readback, so it is a safe verified fallback instead of a hard stop.
+                    if (imeWrite()) {
+                        delay(TEXT_SETTLE_MS)
+                        return@withContext ActionOutcome.Ok("Entered text via IME")
+                    }
+                    return@withContext fail("input target not focused and IME commit unverified")
+                }
                 val setOk = a11y.setNodeText(node, text, clearFirst = false) { valid() && node.isFocused }
                 if (!setOk) {
                     when {
