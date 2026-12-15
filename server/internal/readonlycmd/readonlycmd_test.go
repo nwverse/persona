@@ -1016,3 +1016,11 @@ func TestReadOnlyInspection(t *testing.T) {
 		}
 	}
 }
+
+func TestReadOnlyRejectsAmbiguousInput(t *testing.T) {
+	for _, raw := range []string{`{"command":"rm file","command":"docker ps"}`, `{"command":"ps","Command":"rm file"}`, `{"command":"ps","shell":"other"}`, `{"command":"ps","env":{}}`, `{"command":"ps","cmd":"rm file"}`} {
+		if Safe([]byte(raw), "/code/app") {
+			t.Error(raw)
+		}
+	}
+}

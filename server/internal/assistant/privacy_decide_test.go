@@ -16,7 +16,7 @@ import (
 // while the health space (whose default category is health) still confirms every hand-off including to its own child.
 func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	ctx := context.Background()
-	s, f, _ := infoUseService(t)
+	s, f, store := infoUseService(t)
 	s.noInfoTag = false
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "qa-machine", "qa-main" })
 	f.setSessions("qa-machine",
@@ -62,7 +62,11 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	if ok, _, err := s.confirmOutbound(ctx, "qa-machine", "qa-main", "task_create", "Local task", "summary", nil); err != nil || !ok {
 		t.Fatalf("local task: %v %v", ok, err)
 	}
+	if err := store.AddInfoCategories(ctx, db.InfoCategoryConversation, "qa-main", []string{"legal_id"}, db.InfoCategoryByUser, ""); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct{ source, machine, target, tool, text string }{
+		{"qa-main", "", "", "task_create", "Placeholder ID TEST-0001"},
 		{"qa-plain-1", "box", "stranger-agent", "agent_send", "Placeholder ID TEST-0001"},
 		{"qa-health-1", "box", "child-health", "agent_send", "Sleep duration 7h"},
 		{"qa-health-1", "", "", "task_create", "Sleep duration 7h"},

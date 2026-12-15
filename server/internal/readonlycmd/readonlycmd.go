@@ -5,13 +5,13 @@ package readonlycmd
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/shellread"
 	"path"
 	"path/filepath"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/shellcmd"
+	"github.com/nwverse/persona/server/internal/shellread"
 )
 
 // Safe reports whether a Bash permission request is a
@@ -26,9 +26,9 @@ func (policy scope) safe(raw json.RawMessage, cwd string) bool {
 	if len(raw) == 0 {
 		return false
 	}
-	var input map[string]json.RawMessage
+	value, ok := shellread.InputCommand(raw, false)
 	var command string
-	if json.Unmarshal(raw, &input) != nil || input["cmd"] != nil || input["env"] != nil || input["shell"] != nil || json.Unmarshal(input["command"], &command) != nil {
+	if !ok || json.Unmarshal(value, &command) != nil {
 		return false
 	}
 	cmd := strings.Trim(command, " \t\n")

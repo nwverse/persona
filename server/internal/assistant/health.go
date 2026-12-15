@@ -444,7 +444,9 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 		return true, "", nil // fresh confirmation covers these words, never an isolated track boundary
 	}
 	boundary := privacy.BoundaryOutside()
-	local := tool == "task_create" && targetMachine == "" && targetSession == "" && space == "" && known && machine != "" && s.isAssistantConversation(ctx, machine, self)
+	// Empty targets are outside by default. Only local task storage and a verified
+	// managed workspace have an implicit destination on the same machine.
+	local := (tool == "task_create" && targetMachine == "" || (tool == "agent_start" || tool == "todo_create") && targetMachine == machine) && targetSession == "" && space == "" && known && machine != "" && s.isAssistantConversation(ctx, machine, self)
 	if tool == "a2a_send" && targetMachine != "" && targetSession != "" && !newDescendant {
 		local = s.sameOwnerInternalAgentSend(ctx, machine, self, Device{ID: targetMachine}, proto.Session{SessionID: targetSession})
 	}

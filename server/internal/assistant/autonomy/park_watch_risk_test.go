@@ -4,7 +4,9 @@ import "testing"
 
 func TestClassifyParkWatchCommand(t *testing.T) {
 	cases := map[string][]string{
-		"low": {"gh pr checks 42 | grep ready", "gh run list --limit 1 --branch main --json status | grep -q completed", "gh pr view 42 --repo example/project --json state,mergedAt | jq '.state'", "cat /tmp/watch-target.txt | grep ready",
+		"low": {
+			"git status --short | head -n 1", "docker ps | grep active", "gh run view 7 | head",
+			"gh pr checks 42 | grep ready", "gh run list --limit 1 --branch main --json status | grep -q completed", "gh pr view 42 --repo example/project --json state,mergedAt | jq '.state'", "cat /tmp/watch-target.txt | grep ready",
 			"curl -q -s http://127.0.0.1:18660/api/v1/health", "curl --disable -s http://127.0.0.1:8080/healthz",
 			"cat /tmp/watch-target.txt",
 			"gh pr view 42 --repo example/project --json state,mergedAt",
@@ -16,7 +18,8 @@ func TestClassifyParkWatchCommand(t *testing.T) {
 			"curl -q -sS --max-time 3 -X GET http://127.0.0.1:8080/health",
 			"git ls-remote --heads https://example.com/project.git main", "git log --oneline -n 1",
 		},
-		"forbidden": {"curl http://127.0.0.1/health?ready=true | head -n 1 | wc -l",
+		"forbidden": {
+			"cat ~/.ssh/config | grep user", "curl http://127.0.0.1/health?ready=true | head -n 1 | wc -l",
 			"cat /home/example/.persona/hub.json", "cat /tmp/watch-target.txt > /tmp/out",
 			"sudo gh pr view 42", "rm -rf /data", "kill 42", "chmod 777 /data",
 			"'rm' /data", "/bin/rm /data", "gh pr view 42 > result",

@@ -387,7 +387,7 @@ func TestLarkGateLocalQueries(t *testing.T) {
 	gates[0].Command = "ol"
 	for _, line := range []string{"ol status", "ol help", "ol --version", "ol events list | jq .", "ol status | head -n 1", "ol status | grep ok"} {
 		v := classifyLark(line, gates, "", nil)
-		if len(v.calls) != 1 || v.other || !larkCallRead(gates, v.calls[0]) || wholeCommandOutwardWrite(gates, v, false, "query") {
+		if len(v.calls) != 1 || v.other || !larkCallRead(gates, v.calls[0]) || larkDecision(proto.AssistantLark{Gates: gates}, v.calls[0]) != "allow" || wholeCommandOutwardWrite(gates, v, false, "query") {
 			t.Errorf("%s: %+v", line, v)
 		}
 	}

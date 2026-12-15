@@ -2,12 +2,13 @@ package autonomy
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/shellread"
 	"net/url"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/shellread"
 )
 
 // ClassifyParkWatchCommand recognizes a deliberately small shell grammar, not a
@@ -167,6 +168,12 @@ func parkWatchSecret(word string) bool {
 		word = strings.ToLower(decoded)
 	}
 	word = path.Clean(word)
+	for _, part := range strings.Split(word, "/") {
+		switch part {
+		case ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".git-credentials":
+			return true
+		}
+	}
 	if word == ".persona/hub.json" || word == ".lark-cli" || strings.HasPrefix(word, ".lark-cli/") || strings.Contains(word, "/.persona/hub.json") || strings.Contains(word, "/.lark-cli") || strings.Contains(word, "/proc/") && strings.HasSuffix(word, "/environ") {
 		return true
 	}

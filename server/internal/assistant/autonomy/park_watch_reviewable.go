@@ -1,9 +1,10 @@
 package autonomy
 
 import (
-	"github.com/nwverse/persona/server/internal/shellread"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/shellread"
 )
 
 // parkWatchQuery is one program's read-only queries a reviewer may approve: its subcommand paths and the options they

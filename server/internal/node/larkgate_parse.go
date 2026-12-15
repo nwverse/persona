@@ -2,7 +2,6 @@ package node
 
 import (
 	"errors"
-	"github.com/nwverse/persona/server/internal/shellread"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
+	"github.com/nwverse/persona/server/internal/shellread"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -1667,7 +1667,7 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 				return larkCall{}, "", false
 			}
 		}
-		return larkCall{Method: "GET", Path: "/local/" + strings.Join(args, "/")}, "", true
+		return larkCall{localQuery: true, Method: "LOCAL", Path: "/local/" + strings.Join(args, "/")}, "", true
 	}
 	// A literal method is part of the call's identity: even a previously
 	// assigned variable could change before a loop invokes it. A literal GET
