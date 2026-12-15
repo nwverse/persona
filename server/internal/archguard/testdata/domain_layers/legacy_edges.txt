@@ -24,7 +24,6 @@ internal/chatsearch imports internal/transcript
 internal/chatsearch imports unicode/utf16
 internal/conversationlog imports encoding/json
 internal/conversationlog imports errors
-internal/conversationlog imports github.com/nwverse/persona/sdk/go/wire
 internal/conversationlog imports internal/proto
 internal/db (test) imports internal/conversationlog
 internal/db imports internal/conversationlog
