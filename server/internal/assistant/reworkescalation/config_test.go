@@ -99,6 +99,24 @@ func TestLoadMissingAndCorrupt(t *testing.T) {
 	}
 }
 
+func TestDocumentNormalizesMissingToEmptyObject(t *testing.T) {
+	raw, err := Document(context.Background(), nil)
+	if err != nil || string(raw) != `{}` {
+		t.Fatalf("nil store document = %q, %v", raw, err)
+	}
+	for _, store := range []memSettingStore{{}, {found: true, raw: json.RawMessage(`null`)}, {found: true, raw: json.RawMessage(`  `)}} {
+		raw, err := Document(context.Background(), store)
+		if err != nil || string(raw) != `{}` {
+			t.Fatalf("missing/null document = %q, %v", raw, err)
+		}
+	}
+	saved := json.RawMessage(`{"enabled":true}`)
+	raw, err = Document(context.Background(), memSettingStore{found: true, raw: saved})
+	if err != nil || string(raw) != string(saved) {
+		t.Fatalf("saved document = %q, %v", raw, err)
+	}
+}
+
 func TestEqualSemanticDocuments(t *testing.T) {
 	base, err := Parse(json.RawMessage(`{"enabled":true}`))
 	if err != nil {
