@@ -1450,15 +1450,12 @@ func deferredScopeLedgerError(ledger bool, deferredScope string) error {
 	return taskapp.DeferredScopeLedgerError(ledger, deferredScope)
 }
 
+// followUpDecisionPiece permits an authorized supervisor of an ordinary supervised parent to open needs_user on a linked child.
 func followUpDecisionPiece(s *Service, ctx context.Context, self string, child Todo) bool {
 	if child.DoneAt != nil || child.Supervision != nil {
 		return false
 	}
-	candidates := append([]string(nil), child.After...)
-	if child.PartOf != "" {
-		candidates = append(candidates, child.PartOf)
-	}
-	for _, parentID := range candidates {
+	for _, parentID := range taskapp.LinkedParentIDs(child.PartOf, child.After) {
 		parent, ok := s.todoNow(parentID)
 		if taskapp.FollowUpDecisionPieceAllowed(ok, parent.DoneAt != nil,
 			parent.Supervision != nil && parent.Supervision.Investigation != nil, parent.Supervision != nil,
@@ -1469,27 +1466,22 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child T
 	return false
 }
 
+// validateFollowUpDisposition checks follow-up linkage and explicit follow_up_mode readiness inside the write lock.
 func validateFollowUpDisposition(s *Service, parent Todo, followUpID, mode string) (Todo, error) {
 	followUp, ok := s.todoNow(followUpID)
 	linked := ok && (followUp.PartOf == parent.ID || slices.Contains(followUp.After, parent.ID))
 	ask, hasAsk := s.askCopy(followUp.ID)
 	validDecision := ok && hasAsk && decideAsk(&ask) && !ask.Superseded && !acceptAskStale(&ask, followUp)
-	fState := ""
-	if ok {
-		fState = followUp.Supervision.state(followUp)
-	}
-	hasOpenDecision := validDecision && followUp.DoneAt == nil && fState == reviewNeedsUser &&
-		decisionOpen(&ask, followUp) && ask.RecheckAt.IsZero() && !ownerDecisionReturned(followUp.Supervision)
+	fState := followUp.Supervision.state(followUp)
+	hasOpenDecision := validDecision && followUp.DoneAt == nil && fState == reviewNeedsUser && decisionOpen(&ask, followUp) && ask.RecheckAt.IsZero() && !ownerDecisionReturned(followUp.Supervision)
 	hasAnsweredDecision := validDecision && !ask.AcceptedAt.IsZero() && !ask.ByAssistant && !ask.BySupervisor
 	hasActiveAgent := ok && slices.ContainsFunc(followUp.Agents, func(a TodoAgent) bool { return a.active() })
-	hasActiveSup := ok && followUp.DoneAt == nil && followUp.Supervision != nil && followUp.Supervision.Supervisor != "" &&
-		(fState == "" || fState == "working" || fState == reviewPending || fState == reviewRework || fState == reviewUserCheck)
-	hasSchedule := ok && (followUp.RemindAt != nil || followUp.DueAt != nil || followUp.DueDate != "" || followUp.SomedayUntil != nil)
+	hasActiveSup := ok && followUp.DoneAt == nil && followUp.Supervision != nil && followUp.Supervision.Supervisor != "" && taskapp.IsActiveSupervisionState(fState)
+	hasSchedule := ok && taskapp.HasScheduleTime(followUp.RemindAt, followUp.DueAt, followUp.DueDate, followUp.SomedayUntil)
 	hasPark := ok && followUp.Supervision != nil && fState == reviewParked && followUp.Supervision.parking() != nil
-	err := taskapp.ValidateFollowUpDisposition(mode, parent.ID, followUpID, ok, linked,
+	return followUp, taskapp.ValidateFollowUpDisposition(mode, parent.ID, followUpID, ok, linked,
 		ok && followUp.DoneAt != nil, ok && followUp.Cancelled(), ok && followUp.StartError != "",
 		hasOpenDecision, hasAnsweredDecision, hasActiveAgent, ok && followUp.PlanID != "", hasActiveSup, hasSchedule, hasPark)
-	return followUp, err
 }
 
 // feedReview is a review in the conversation's feed: ref the todo id, body reviewFeedBody.

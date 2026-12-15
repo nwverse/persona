@@ -325,7 +325,13 @@ func TestMovedReviewHelpers(t *testing.T) {
 	if got := taskapp.ReviewReply("note", checks); !strings.Contains(got, "C1: missing") {
 		t.Fatalf("ReviewReply = %q", got)
 	}
-	if got := taskapp.ReviewRecommendations([]string{"Suggested next steps:\n- Fix the label bug"}); len(got) != 1 || got[0] != "Fix the label bug" {
-		t.Fatalf("ReviewRecommendations = %#v", got)
+	if got := taskapp.LinkedParentIDs("p1", []string{"p2"}); len(got) != 2 || got[0] != "p2" || got[1] != "p1" {
+		t.Fatalf("LinkedParentIDs = %#v", got)
+	}
+	if !taskapp.IsActiveSupervisionState("working") || taskapp.IsActiveSupervisionState("needs_user") {
+		t.Fatal("IsActiveSupervisionState mismatch")
+	}
+	if !taskapp.HasScheduleTime(nil, nil, "2026-12-20", nil) || taskapp.HasScheduleTime(nil, nil, "", nil) {
+		t.Fatal("HasScheduleTime mismatch")
 	}
 }

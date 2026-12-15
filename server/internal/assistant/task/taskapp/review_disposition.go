@@ -4,11 +4,10 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -237,45 +236,22 @@ func ReviewSupersededReason(verdict, reason, note, decisionReason string, checks
 	return ""
 }
 
-// Recognize explicit recommendation labels. Prose is advisory evidence and never blocks acceptance.
-var (
-	nextStepLine         = lazyre.New(`(?i)^(?:suggested next steps?|recommended next steps?|next steps?|recommendations?|next|建议(?:的)?下一步|下一步(?:建议)?|建议|次のステップ|提案)(?:[[:space:]]*[:：][[:space:]]*(.*))?$`) // i18n-ignore: labels found in agent reports
-	recommendationLine   = lazyre.New(`(?i)(?:^|[。！？][[:space:]]*|[.!?][[:space:]]+)(?:I recommend[[:space:]]+|建议[[:space:]]*)([^。！？]+)`)                                                                   // i18n-ignore: recommendation wording in agent reports
-	recommendationBullet = lazyre.New(`^(?:[-*]|[0-9]+[.)])[[:space:]]+(.+)$`)
-)
-
-// ReviewRecommendations extracts explicit advisory recommendation items from review/report prose.
-func ReviewRecommendations(texts []string) []string {
-	var actions []string
-	for _, text := range texts {
-		inSection := false
-		for _, raw := range strings.Split(text, "\n") {
-			line := strings.TrimSpace(raw)
-			bullet := recommendationBullet.FindStringSubmatch(line)
-			if len(bullet) != 0 {
-				line = bullet[1]
-			}
-			line = strings.TrimLeft(strings.ReplaceAll(line, "**", ""), "# ")
-			action := ""
-			label, prose := nextStepLine.FindStringSubmatch(line), recommendationLine.FindStringSubmatch(line)
-			switch {
-			case len(label) != 0:
-				action = label[1]
-				inSection = strings.TrimSpace(action) == ""
-			case len(prose) != 0:
-				action = prose[1]
-			case line == "":
-				continue
-			case inSection && len(bullet) != 0:
-				action = line
-			default:
-				inSection = false
-			}
-			action = strings.Trim(action, " \t*。.") // i18n-ignore: punctuation in source recommendations
-			if action != "" && !slices.Contains(actions, action) {
-				actions = append(actions, action)
-			}
-		}
+// LinkedParentIDs returns the candidate parent IDs (part_of and after) for a linked child to-do.
+func LinkedParentIDs(partOf string, after []string) []string {
+	out := append([]string(nil), after...)
+	if partOf != "" {
+		out = append(out, partOf)
 	}
-	return actions
+	return out
+}
+
+// IsActiveSupervisionState reports whether an effective supervision state indicates active
+// supervised execution or review rather than waiting on the owner, parked, or terminal.
+func IsActiveSupervisionState(state string) bool {
+	return state == "" || state == "working" || state == reviewPendingState || state == "rework" || state == UserCheckState
+}
+
+// HasScheduleTime reports whether a follow-up to-do carries an explicit reminder, due, or someday time.
+func HasScheduleTime(remindAt, dueAt *time.Time, dueDate string, somedayUntil *time.Time) bool {
+	return remindAt != nil || dueAt != nil || dueDate != "" || somedayUntil != nil
 }
