@@ -19,16 +19,21 @@ import SwiftUI
     }
     /// The list's offset, watched for a kept hold (`keepHeld`).
     private var listWatch: NSKeyValueObservation?
+    private(set) lazy var jumps = ChatJumpRun()
     private var attachment: ObjectIdentifier?
 
     func attach(_ list: UIScrollView, owner: ObjectIdentifier) {
-        if self.list !== list { release() }
+        if self.list !== list {
+            if jumps.running { jumps.cancel() }
+            release()
+        }
         attachment = owner
         self.list = list
     }
 
     func detach(owner: ObjectIdentifier) {
         guard attachment == owner else { return }
+        if jumps.running { jumps.cancel() }
         release()
         list = nil
         attachment = nil
