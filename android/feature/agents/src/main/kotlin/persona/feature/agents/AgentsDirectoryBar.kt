@@ -14,6 +14,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.runtime.LaunchedEffect
+import persona.core.moduleapi.SecondaryAction.DirectoryIncludeHidden
+import persona.core.moduleapi.SecondaryPlacement
+import persona.core.moduleapi.SecondaryPlacementRegion
+import persona.core.moduleapi.rememberSecondaryPlacement
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
@@ -23,10 +28,21 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.sort.AgentQuickFilter
 import persona.core.domain.sort.isNestedSubtask
 
+@Composable
+internal fun rememberDirectoryPlacement(model: AgentsViewModel, includeHidden: Boolean): SecondaryPlacement {
+    val directory = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentsDirectory)
+    // A window change can remove the toggle while the temporary filter is active.
+    if (includeHidden && !directory.shown(DirectoryIncludeHidden)) {
+        LaunchedEffect(model) { model.setIncludeHidden(false) }
+    }
+    return directory
+}
+
 internal fun LazyListScope.agentsDirectoryBarItem(
     sidebar: Boolean,
     page: AgentsPageState,
-    onToggleIncludeHidden: (() -> Unit)?,
+    placement: SecondaryPlacement,
+    onToggleIncludeHidden: () -> Unit,
 ) {
     if (sidebar || !page.loaded) return
     val count = if (page.pagination.paged && page.settings.quick == AgentQuickFilter.All &&
@@ -40,7 +56,7 @@ internal fun LazyListScope.agentsDirectoryBarItem(
         AgentsDirectoryBar(
             sessionCount = count,
             includeHidden = page.includeHidden,
-            onToggleIncludeHidden = onToggleIncludeHidden,
+            onToggleIncludeHidden = onToggleIncludeHidden.takeIf { placement.pinned(DirectoryIncludeHidden) },
         )
     }
 }
