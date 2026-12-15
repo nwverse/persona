@@ -208,20 +208,10 @@ type hookSignals struct {
 	now        time.Time
 }
 
-type hookVerdict = nodekit.HookVerdict
-
-const (
-	hookSilent  = nodekit.HookSilent
-	hookWorking = nodekit.HookWorking
-	hookResting = nodekit.HookResting
-)
-
-func judgeHookTurn(s hookSignals) hookVerdict {
-	return nodekit.JudgeHookTurn(nodekit.HookObservation{
-		Open: s.turn.open(), Stopped: s.turn.stopped, Spinner: s.spinner, Waiting: s.waiting, HasFile: s.hasFile,
-		TurnOpen: s.turnOpen, TurnClosed: s.turnClosed, PromptAt: s.turn.promptAt,
-		StopAt: s.turn.stopAt, FileMod: s.fileMod, Now: s.now,
-	}, claudeFresh)
+func judgeHookTurn(s hookSignals) nodekit.HookVerdict {
+	observation := nodekit.ObserveHookTurn(s.turn.open(), s.turn.stopped, s.turn.promptAt, s.turn.stopAt,
+		s.spinner, s.waiting, s.hasFile, s.fileMod, s.turnOpen, s.turnClosed, s.now)
+	return nodekit.JudgeHookTurn(observation, claudeFresh)
 }
 
 var stopSignature = nodekit.StopSignature

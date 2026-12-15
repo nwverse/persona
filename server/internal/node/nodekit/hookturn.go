@@ -19,18 +19,23 @@ const (
 
 // HookObservation is the runtime evidence for one working-state judgment.
 type HookObservation struct {
-	Open, Stopped, Spinner, Waiting, HasFile, TurnOpen, TurnClosed bool
-	PromptAt, StopAt, FileMod, Now                                 time.Time
+	open, stopped, spinner, waiting, hasFile, turnOpen, turnClosed bool
+	promptAt, stopAt, fileMod, now                                 time.Time
 }
 
-// HookVerdict is what the hooks make of the session.
-type HookVerdict int
+// ObserveHookTurn gathers the hook, terminal and transcript observations of a turn.
+func ObserveHookTurn(open, stopped bool, promptAt, stopAt time.Time, spinner, waiting, hasFile bool,
+	fileMod time.Time, turnOpen, turnClosed bool, now time.Time) HookObservation {
+	return HookObservation{open: open, stopped: stopped, promptAt: promptAt, stopAt: stopAt, spinner: spinner,
+		waiting: waiting, hasFile: hasFile, fileMod: fileMod, turnOpen: turnOpen, turnClosed: turnClosed, now: now}
+}
 
-const (
-	HookSilent  HookVerdict = iota // the hooks have no say: the heuristics decide
-	HookWorking                    // a turn is running
-	HookResting                    // no turn is running: the host's word stands, nothing upgrades it to working
-)
+// HookVerdict can confirm that the turn is working or require the host's resting status.
+// Its zero value leaves the status to the normal heuristics.
+type HookVerdict struct{ working, resting bool }
+
+func (v HookVerdict) Working() bool { return v.working }
+func (v HookVerdict) Resting() bool { return v.resting }
 
 // JudgeHookTurn decides from the hooks' counters, with the transcript and title only to catch what the hooks cannot
 // say:
@@ -45,37 +50,37 @@ const (
 //     open turn written after the Stop, then the heuristics of claudeStatus apply to it.
 //   - nothing counted yet: silent.
 func JudgeHookTurn(s HookObservation, fresh time.Duration) HookVerdict {
-	if !s.Open && !s.Stopped {
-		return HookSilent
+	if !s.open && !s.stopped {
+		return HookVerdict{}
 	}
-	if s.Open {
-		if s.HasFile && s.TurnClosed && !s.FileMod.Before(s.PromptAt) {
-			return HookResting // the turn closed in the transcript after the prompt: finished or interrupted
+	if s.open {
+		if s.hasFile && s.turnClosed && !s.fileMod.Before(s.promptAt) {
+			return HookVerdict{resting: true} // the turn closed in the transcript after the prompt: finished or interrupted
 		}
-		if s.Spinner {
-			return HookWorking
+		if s.spinner {
+			return HookVerdict{working: true}
 		}
-		last := s.PromptAt
-		if s.HasFile && s.FileMod.After(last) {
-			last = s.FileMod
+		last := s.promptAt
+		if s.hasFile && s.fileMod.After(last) {
+			last = s.fileMod
 		}
 		limit := 2 * fresh
-		if s.Waiting {
+		if s.waiting {
 			limit = hookQuietWaiting
 		}
-		if s.Now.Sub(last) >= limit {
-			return HookResting
+		if s.now.Sub(last) >= limit {
+			return HookVerdict{resting: true}
 		}
-		return HookWorking
+		return HookVerdict{working: true}
 	}
-	if !s.Stopped {
-		return HookSilent
+	if !s.stopped {
+		return HookVerdict{}
 	}
-	if s.HasFile && s.TurnOpen && s.FileMod.After(s.StopAt.Add(hookStopGrace)) &&
-		(s.Spinner || s.Now.Sub(s.FileMod) < fresh) {
-		return HookWorking
+	if s.hasFile && s.turnOpen && s.fileMod.After(s.stopAt.Add(hookStopGrace)) &&
+		(s.spinner || s.now.Sub(s.fileMod) < fresh) {
+		return HookVerdict{working: true}
 	}
-	return HookResting
+	return HookVerdict{resting: true}
 }
 
 // StopSignature identifies the reply a Stop ended the turn with ("" for none): the hub does not push the same

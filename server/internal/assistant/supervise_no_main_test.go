@@ -20,7 +20,7 @@ func TestReadonlyStopAlertsAssignedSupervisorDuringWork(t *testing.T) {
 	f.known["side1"] = true
 	f.setSessions("server", proto.Session{SessionID: "side1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	f.setSessions("box", proto.Session{SessionID: "child", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking})
-	setSettings(t, s, func(v *Settings) { v.MachineID, v.Leaders = "server", []string{"side1"} })
+	spaceSupervised(s, "fixture-space", "side1")
 	const todo = "todo_readonly_stop"
 	putTodo(s, Todo{ID: todo, Title: "Read-only test", Origin: "side1", Phase: assistantwire.TaskPhaseWorking,
 		Supervision: &Supervision{Supervisor: "side1", SupervisorSource: "plan", DoneWhen: []string{"inspect"}},

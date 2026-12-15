@@ -10,16 +10,6 @@ import (
 	"time"
 )
 
-// ReportBody is the payload of a supervisor's report feed item.
-type ReportBody struct {
-	Kind     string   `json:"kind"`
-	Text     string   `json:"text"`
-	Evidence []string `json:"evidence,omitempty"`
-	Step     int      `json:"step,omitempty"`
-	Steps    int      `json:"steps,omitempty"`
-	Later    bool     `json:"later,omitempty"`
-}
-
 const ReadonlyStopKey = "readonly-stop:"
 
 // DigestDue selects the first deliverable signal from a batch.

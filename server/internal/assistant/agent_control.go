@@ -1109,7 +1109,7 @@ func criteriaWords(list []string, v *Supervision) string {
 	return strconv.Quote(strings.Join(list, "; "))
 }
 
-type reportBody = supervisequeue.ReportBody
+type reportBody = assistantwire.FeedReportBody
 
 // Report kinds an agent sends its supervisor.
 const (
