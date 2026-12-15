@@ -554,6 +554,8 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 				s.a2aConsumeHopAnswer(ctx, c.Ref.Session)
 			}
 			if out.Wake && c.Ref.Machine != "" && c.Ref.Session != "" && to.Session != "" {
+				// Retiring the sender's pending agent_send wait avoids a duplicate turn-end wake
+				// when an outside session replies directly through a2a_send (#16407).
 				s.dismissAgentSendReplyTarget(to.Session, SessionRef{MachineID: c.Ref.Machine, SessionID: c.Ref.Session}, s.a2aWakes.clock())
 			}
 		}
