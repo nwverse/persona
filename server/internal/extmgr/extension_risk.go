@@ -3,6 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -33,11 +34,12 @@ func AssessExtensionPatch(p *extension.Extension, patch map[string]json.RawMessa
 	}
 	before := savedSettings(p.Record.Config)
 	old := map[string]json.RawMessage{}
-	for k, v := range patch {
-		if k == "enabled" {
+	for _, k := range slices.Sorted(maps.Keys(patch)) {
+		v := patch[k]
+		if k == "enabled" && len(patch) == 1 {
 			return ExtensionPatchAssessment{tier: autonomy.Tier2OwnerSixClassSoft, reason: "enabled"}
 		}
-		if k == "" || slices.Contains(iphoneOwnFields, k) || proto.SecretKey(k) {
+		if k == "" || k == "enabled" || slices.Contains(iphoneOwnFields, k) || proto.SecretKey(k) {
 			return deny("protected_field")
 		}
 		found := false
@@ -104,6 +106,9 @@ func (h *Manager) RestoreExtensionConfig(ctx context.Context, id, revision strin
 }
 
 func (h *Manager) writeRuntimePatch(ctx context.Context, id, revision string, before, after json.RawMessage, undo bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	reg := h.extensions.reg
 	p := reg.Snapshot(id)
 	if p == nil || p.ReadOnly() || revision == "" {

@@ -1010,8 +1010,10 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	if !class.Valid() {
 		class = proto.SettingDecisionClass(o.Key, action, false)
 	}
-	if _, historyOK := s.fleetStore().(resolvedInteractionInserter); historyOK && change.reversible != nil && settings.SettingRiskTier(o.Key, action, sensitive, class == proto.DecisionDirection || class == proto.DecisionOwnerKnows) == settings.Tier1InternalReversible && s.trustedInternalCaller(ctx, call.MachineID, call.SessionID) {
-		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, action, settings.InternalFleetAutonomyKey, class, cardSummary, change.reversible)
+	tier := settings.SettingRiskTier(o.Key, action, sensitive, class == proto.DecisionDirection || class == proto.DecisionOwnerKnows)
+	if _, ok := s.fleetStore().(resolvedInteractionInserter); ok && change.reversible != nil && tier == settings.Tier1InternalReversible && s.trustedInternalCaller(ctx, call.MachineID, call.SessionID) {
+		source := settings.ReversibleSource(o.Key, s.reversibleSettingsEnabled(ctx), s.hello(ctx).Assistant.InternalFleetAutonomy)
+		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, action, source, class, cardSummary, change.reversible)
 	}
 	footer := settingcard.Text(ctx, l, title, o.Key, class, sensitive)
 	shown := settings.CardToolInput(toolName, o.Key, title, action, value, change.approvalPreview(l, title, footer, sensitive), sensitive)

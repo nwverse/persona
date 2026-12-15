@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mailwire"
@@ -597,6 +598,9 @@ func (h *Manager) toolPersonaSettings(ctx context.Context, machineID, sessionID 
 }
 
 func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID string, args json.RawMessage) (string, error) {
+	if connector.HasRepeatedField(args) {
+		return "", errors.New("duplicate setting argument")
+	}
 	var a struct {
 		Action string          `json:"action"`
 		Key    string          `json:"key"`

@@ -650,17 +650,25 @@ func toolText(r proto.ToolResult) string {
 	return strings.Join(parts, "\n")
 }
 
-func TestFleetAutonomyDefaultOffZeroRegression(t *testing.T) {
-	s, hub, _, _, _, _ := newFleetHarness(t, false)
-	// Setting edit still requires card.
-	_, card, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
+func seedGuidedOwner(t *testing.T, store interface {
+	PutSetting(context.Context, string, any) error
+}, session string) {
+	t.Helper()
+	if err := store.PutSetting(t.Context(), "assistant.origins", map[string]any{session: map[string]any{"machine_id": "server", "origin": "user", "by": "start", "at": time.Now().UTC()}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGuidedTier1WithoutFleetSwitch(t *testing.T) {
+	s, hub, store, _, _, _ := newFleetHarness(t, false)
+	res, card, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "persona_settings",
 		MachineID: "server",
 		SessionID: "main-1",
 		Arguments: json.RawMessage(`{"action":"set","key":"assistant.notes","value":"Updated note"}`),
 	})
-	if !gotCard || card.ToolName != "persona_settings" {
-		t.Fatalf("default-off assistant.notes must require card, got card=%v (%+v)", gotCard, card)
+	if res.IsError || gotCard || store.auditCount() != 1 {
+		t.Fatalf("expected audited internal note, got %v %v", res, card)
 	}
 	// Non-chain idle agent close still requires card.
 	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
@@ -672,15 +680,15 @@ func TestFleetAutonomyDefaultOffZeroRegression(t *testing.T) {
 	if !gotCard {
 		t.Fatal("default-off non-chain agent_archive(close=true) must require card")
 	}
-	// Recurring schedule without explicit user request still requires card.
-	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
+	// Internal schedules are also eligible without the legacy switch.
+	res, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
 		SessionID: "main-1",
 		Arguments: json.RawMessage(`{"title":"Status check","prompt":"Check status","cron":"*/30 * * * *","push":"asked"}`),
 	})
-	if !gotCard {
-		t.Fatal("default-off schedule_routine must require card")
+	if res.IsError || gotCard || store.auditCount() != 2 {
+		t.Fatalf("expected audited internal schedule, got %v %v", res, card)
 	}
 	// Watch source without explicit user request still requires card.
 	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
@@ -1228,7 +1236,8 @@ func TestFleetAutonomyPermanentHardLocks(t *testing.T) {
 }
 
 func TestFleetAutonomyTaskPlanPillarB(t *testing.T) {
-	s, hub, _, trust, _, _ := newFleetHarness(t, true)
+	s, hub, store, trust, _, _ := newFleetHarness(t, true)
+	seedGuidedOwner(t, store, "chat-1")
 
 	// 1. Ordinary non-supervisor conversation dispatches writable task on confirmed box (not in tasks.trust).
 	res := s.Tool(t.Context(), assistant.ToolCall{

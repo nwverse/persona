@@ -685,20 +685,23 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		granted = func() func(PlanTask) bool { return s.scheduleGrantCover(ctx, round, machine, sessionID) }
 	}
 	step := planOwnerStep(p.Tasks)
-	needsOwner := policy.ConfirmOutbound || step != "" ||
+	hardGate := policy.ConfirmOutbound || step != "" ||
 		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
-			return task.RequestGate != "" || task.ReadonlyScopeChange || task.continuationNeedsOwner(orchestrates)
+			return task.RequestGate != "" || task.continuationNeedsOwner(orchestrates)
 		})
+	readonlyChange := slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange })
+	needsOwner := hardGate || readonlyChange
 	var autoStartReasons []string
 	if scope == nil && !needsOwner && !orchestrates {
 		autoStartReasons = s.planAutoStartReasons(ctx, p.Tasks, granted)
 	}
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
-	readonlyChange := slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange })
+	auditedFleet := false
 	if scope == nil && !automatic {
-		eligible := (!needsOwner || readonlyChange && orchestrates && step == "" && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange && !t.ReadonlyOwnerApproved })) && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.continuationNeedsOwner(orchestrates) }) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
+		fresh := orchestrates && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange && !t.ReadonlyOwnerApproved })
+		eligible := !hardGate && (!readonlyChange || fresh) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
 		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, p, eligible) {
-			automatic = true
+			automatic, auditedFleet = true, eligible
 			if readonlyChange {
 				ctx = taskapp.WithAuditedStart(ctx, machine)
 			}
@@ -837,6 +840,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			reason = "released by you as their supervisor"
 		} else if !orchestrates && i < len(autoStartReasons) {
 			reason = autoStartReasons[i]
+		} else if auditedFleet {
+			reason = cardpolicy.FleetAutonomyPlanReason
 		} else if !orchestrates {
 			reason = "autonomous policy"
 		}

@@ -191,3 +191,14 @@ func fleetSetting(key string) bool {
 		return false
 	}
 }
+
+// ReversibleSource keeps the original opt-in in history when it actually applies.
+func ReversibleSource(key string, display, fleet bool) string {
+	if display && ReversibleSettingAutoApproved(key) {
+		return AutoApproveReversibleSettingsKey
+	}
+	if fleet && InternalFleetAutoApproved(key) {
+		return InternalFleetAutonomyKey
+	}
+	return OrchestrationPolicyKey
+}

@@ -14,9 +14,8 @@ const (
 	// for strictly internal, reversible operations across the owner's confirmed paired computers.
 	InternalFleetAutonomyKey = "assistant.internal_fleet_autonomy"
 
-	// FleetAutonomyPlanReason is recorded as the task_plan automatic-start reason when authorized by
-	// assistant.internal_fleet_autonomy.
-	FleetAutonomyPlanReason = "owner internal fleet autonomy (manager.json)"
+	// FleetAutonomyPlanReason explains a verified, audited internal dispatch.
+	FleetAutonomyPlanReason = "audited internal dispatch"
 
 	// FleetAutonomyMinScheduleMinutes is the minimum recurring cadence (in minutes) eligible for cardless internal
 	// schedules without an explicit until bound.

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -306,7 +307,7 @@ func evaluatePersonaSettingsCard(ix proto.Interaction) GateDecision {
 	if len(trimmed) == 0 {
 		return denyGate("missing_settings_payload")
 	}
-	if trimmed[0] != '{' {
+	if trimmed[0] != '{' || connector.HasRepeatedField(trimmed) {
 		return denyGate("unparseable_settings_payload")
 	}
 	var payload settingsCardPayload
@@ -517,11 +518,13 @@ func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep str
 
 // EvaluateParkWatch decides whether a non-forbidden park_watch command may execute without an approval card.
 func EvaluateParkWatch(caller TrustDecision, risk, machine, command string) GateDecision {
-	if caller.CanAudit() && !caller.Allowed() && risk != "low" {
-		return denyGate("policy_not_autonomous")
-	}
-	if !caller.Allowed() && !(caller.CanAudit() && risk == "low" && strings.TrimSpace(command) != "") {
-		return denyGate(caller.Reason())
+	if !caller.Allowed() {
+		if !caller.CanAudit() {
+			return denyGate(caller.Reason())
+		}
+		if risk != "low" || strings.TrimSpace(command) == "" {
+			return denyGate("policy_not_autonomous")
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(risk)) {
 	case "low", "high":
