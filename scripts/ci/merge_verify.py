@@ -71,7 +71,7 @@ DEFAULT_HEAVY_PACKAGES = frozenset({
 })
 
 # Environment variables scrubbed from `go test` so tests never touch a live Persona profile or production Postgres.
-SCRUB_PREFIXES = ("PERSONA_", "JARVIS_", "PG")
+SCRUB_PREFIXES = ("PERSONA_", "PG")
 SCRUB_KEYS = {
     "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CODEX_CONFIG_DIR",
     "BASH_ENV", "ENV", "ZDOTDIR",
