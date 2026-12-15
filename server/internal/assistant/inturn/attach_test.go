@@ -101,3 +101,14 @@ func TestTakeFittingKeepsFilteredEntriesAndDropsExpired(t *testing.T) {
 		t.Fatalf("filtered entry was lost or expired entry kept: %q", rest)
 	}
 }
+
+func TestAppendFittingMixedDelivery(t *testing.T) {
+	held := []string{"card"}
+	want := Merge([]string{"card", "relay"})
+	if got, ok := AppendFitting(held, "relay", len(want)-1); ok || Merge(got) != "card" {
+		t.Fatalf("lost the card or ignored numbering: %v", got)
+	}
+	if got, ok := AppendFitting(held, "relay", len(want)); !ok || Merge(got) != want {
+		t.Fatalf("exact fit rejected: %v", got)
+	}
+}

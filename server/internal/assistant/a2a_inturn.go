@@ -45,16 +45,13 @@ func (s *Service) a2aHoldInTurn(ctx context.Context, t *a2aTask, i int, to, from
 		text: a2aPrompt(t, &event, from, string(s.lang(ctx)), "")})
 }
 
-// holdConversationInTurn holds a queued conversation_send relay for the receiver's next in-turn tool block;
-// showing the note claims the durable queue entry and renders the same text as end-of-turn delivery.
+// Only verified quotes need a book entry to suppress their separate owner notice.
 func (s *Service) holdConversationInTurn(ctx context.Context, to string, msg relayMsg) {
-	if to == "" || msg.Tool != "conversation_send" {
+	if msg.Quote == nil || to == "" || msg.Tool != "conversation_send" {
 		return
 	}
-	once := relayMsgID(to, msg)
-	m := msg
-	w := s.quoteWords(ctx, msg.Quote)
-	s.a2aInTurn.Hold(to, convinturn.Key(once), msg.At, inTurnNote{at: msg.At, text: relayText(msg, w), conv: &m})
+	text := relayText(msg, s.quoteWords(ctx, msg.Quote))
+	s.a2aInTurn.Hold(to, convinturn.Key(relayMsgID(to, msg)), msg.At, inTurnNote{at: msg.At, text: text, conv: &msg})
 }
 
 // a2aAttachInTurn adds to res, the result of a tool call by assistant conversation session, what is kept for it that it
@@ -115,6 +112,28 @@ func (s *Service) inTurnBlock(ctx context.Context, session string, includeConv b
 			}
 		}
 	}
+	// Ordinary relays already have a durable queue. Claim from it at tool return so a
+	// restart or an enqueue racing the tool cannot strand them until the turn ends.
+	if includeConv && s.queuedFor(session) > 0 {
+		words := s.quoteWords(ctx, nil)
+		fitted := texts
+		claimed := s.takeQueued(session, true, func(m relayMsg) bool {
+			if m.Tool != "conversation_send" || m.Quote != nil || !m.Due.IsZero() || !m.TriedAt.IsZero() ||
+				m.DeliveryQueued || m.NoWake || m.DeferredWake || m.Withdrawn || !m.DoubtedAt.IsZero() {
+				return false
+			}
+			var ok bool
+			fitted, ok = inturn.AppendFitting(fitted, relayText(m, words), maxBytes)
+			return ok
+		})
+		if len(claimed) > 0 {
+			texts = fitted
+			for _, m := range claimed {
+				s.relayDelivered(ctx, session, m)
+			}
+			s.publish(ctx)
+		}
+	}
 	return inturn.Merge(texts)
 }
 
@@ -161,7 +180,7 @@ func (s *Service) takeInTurnForWake(ctx context.Context, st a2aStore, session st
 			var dropped []relayMsg
 			queued := !n.relayed
 			if n.relayed {
-				dropped = s.takeQueued(session, func(m relayMsg) bool {
+				dropped = s.takeQueued(session, false, func(m relayMsg) bool {
 					return m.CardRouted && m.Card == n.card && m.At.Equal(n.at)
 				})
 				queued = len(dropped) > 0

@@ -67,8 +67,8 @@ func (b *Book[T]) TakeFitting(to string, now time.Time, accept func(T) bool, tex
 			rest = append(rest, n)
 			continue
 		}
-		candidate := append(slices.Clone(texts), textOf(n.v))
-		if len(Merge(candidate)) > maxBytes {
+		candidate, fits := AppendFitting(texts, textOf(n.v), maxBytes)
+		if !fits {
 			blocked = true
 			rest = append(rest, n)
 			continue
@@ -82,4 +82,16 @@ func (b *Book[T]) TakeFitting(to string, now time.Time, accept func(T) bool, tex
 		b.notes[to] = rest
 	}
 	return taken
+}
+
+// AppendFitting accounts for the same numbering and header for book entries and durable relays.
+func AppendFitting(texts []string, text string, maxBytes int) ([]string, bool) {
+	if len(text) > maxBytes {
+		return texts, false
+	}
+	candidate := append(slices.Clone(texts), text)
+	if len(Merge(candidate)) > maxBytes {
+		return texts, false
+	}
+	return candidate, true
 }

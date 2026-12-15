@@ -81,65 +81,65 @@ func TestDeliveredReportIsNotAttachedAgain(t *testing.T) {
 	}
 }
 
-// A queued parent-chain conversation_send reaches the running turn via its next tool call, claimed once.
+// Both senders use the normal authorization path. Only the receiver can consume the persisted queue.
 func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
-	s, f := newQuietService(t)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	ctx := t.Context()
+	st := &memStore{}
+	s, f := newQuietServiceOn(t, st)
+	ctx := context.WithValue(t.Context(), ownerConfirmedKey{}, true)
+	target := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Agent: "claude", Space: "qa-notes", Status: proto.StatusWorking}
+	lead := target
+	lead.SessionID, lead.Status = "lead", proto.StatusIdle
 	f.mu.Lock()
-	f.known["conv2"] = true
+	f.known["conv2"], f.known["lead"] = true, true
 	f.mu.Unlock()
-	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking, Agent: "claude"}, proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Agent: "claude"})
-	args, _ := json.Marshal(map[string]any{"id": "conv1", "text": "Parent alert: the baseline moved, wrap up the research."})
-	receipt, err := s.toolConversationSend(ctx, "conv2", args)
-	if err != nil {
-		t.Fatalf("toolConversationSend: %v", err)
+	f.setSessions("server", target, lead, proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+	for _, from := range []string{"conv1", "lead"} {
+		args, _ := json.Marshal(map[string]string{"id": "conv2", "text": "Alert from " + from})
+		if receipt, err := s.toolConversationSend(ctx, from, args); err != nil || !strings.Contains(receipt, "is running") {
+			t.Fatalf("send from %s: %q, %v", from, receipt, err)
+		}
 	}
-	if !strings.Contains(receipt, "is running") {
-		t.Fatalf("running-turn receipt: %s", receipt)
+	if s.queuedFor("conv2") != 2 || f.sentTo("conv2") != 0 {
+		t.Fatal("busy receiver should have two pending messages and no new turn")
 	}
-	if n := s.queuedFor("conv1"); n != 1 {
-		t.Fatalf("queuedFor(conv1)=%d want 1", n)
-	}
+	// A new manager has no in-memory notes. A failed claim must leave both messages available.
+	r, h := newQuietServiceOn(t, st)
+	h.setSessions("server", target)
+	small := proto.TextResult("ok", false)
 	large := proto.TextResult(strings.Repeat("x", inturn.MaxInlineToolResultBytes+1), false)
-	if out := s.a2aAttachInTurn(ctx, "conv1", large); len(out.Content) != 1 || s.queuedFor("conv1") != 1 {
-		t.Fatalf("the oversized result consumed the relay: content=%+v queued=%d", out.Content, s.queuedFor("conv1"))
+	if len(r.a2aAttachInTurn(ctx, "lead", small).Content) != 1 || len(r.a2aAttachInTurn(ctx, "conv2", large).Content) != 1 {
+		t.Fatal("wrong recipient or oversized result took the messages")
 	}
-	out := s.a2aAttachInTurn(ctx, "conv1", proto.TextResult("tool-ok", false))
-	if len(out.Content) != 2 || out.Content[0].Text != "tool-ok" {
-		t.Fatalf("tool block plus one relay block: %+v", out.Content)
+	st.FailPuts(errors.New("write unavailable"))
+	if len(r.a2aAttachInTurn(ctx, "conv2", small).Content) != 1 || r.queuedFor("conv2") != 2 {
+		t.Fatal("failed save consumed a message")
 	}
-	block := out.Content[1].Text
-	if !strings.Contains(block, "Parent alert") || !strings.Contains(block, "baseline moved") {
-		t.Fatalf("relay text: %s", block)
+	st.FailPuts(nil)
+	out := r.a2aAttachInTurn(ctx, "conv2", small)
+	if len(out.Content) != 2 || out.Content[0].Text != "ok" || strings.Count(out.Content[1].Text, "Alert from conv1") != 1 ||
+		strings.Count(out.Content[1].Text, "Alert from lead") != 1 || strings.Contains(out.Content[1].Text, inturn.OwnerNoticePrefix) {
+		t.Fatalf("expected each ordinary message once after the result: %+v", out.Content)
 	}
-	if n := s.queuedFor("conv1"); n != 0 {
-		t.Fatalf("relay not claimed in-turn: queued=%d", n)
+	if r.queuedFor("conv2") != 0 || len(r.a2aAttachInTurn(ctx, "conv2", small).Content) != 1 {
+		t.Fatal("claimed messages still pending")
 	}
-	if again := s.a2aAttachInTurn(ctx, "conv1", proto.TextResult("again", false)); len(again.Content) != 1 {
-		t.Fatalf("relay shown twice: %+v", again.Content)
+	done := target
+	done.Status = proto.StatusDone
+	h.setSessions("server", done)
+	r.ownerRoundsSeen([]proto.Session{done})
+	r.drainRelays("server", []proto.Session{done})
+	if h.sentTo("conv2") != 0 {
+		t.Fatal("claimed relay redelivered by drain")
 	}
-	done := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusDone}
-	f.setSessions("server", done)
-	s.ownerRoundsSeen([]proto.Session{done})
-	s.drainRelays("server", []proto.Session{done})
-	if got := f.sentTo("conv1"); got != 0 {
-		t.Fatalf("claimed relay redelivered by drain: %d sends", got)
+	r.queueRelay("conv2", relayMsg{From: "lead", Tool: "conversation_send", Text: "Deliver at turn end.", At: time.Now().UTC()})
+	if len(r.a2aAttachInTurn(ctx, "conv2", large).Content) != 1 || r.queuedFor("conv2") != 1 {
+		t.Fatal("oversized result consumed the fallback relay")
 	}
-	// A relay skipped because the result was large stays queued and goes out with the normal turn-end drain once.
-	msg := relayMsg{From: "conv2", FromTitle: "Parent", Tool: "conversation_send", Text: "Second alert: deliver at turn end.", At: time.Now().UTC()}
-	s.queueRelay("conv1", msg)
-	s.holdConversationInTurn(ctx, "conv1", msg)
-	if out := s.a2aAttachInTurn(ctx, "conv1", large); len(out.Content) != 1 || s.queuedFor("conv1") != 1 {
-		t.Fatalf("the oversized result consumed the second relay: content=%+v queued=%d", out.Content, s.queuedFor("conv1"))
-	}
-	s.drainRelays("server", []proto.Session{done})
-	waitFor(t, "skipped relay delivered at turn end", func() bool {
-		return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0
-	})
-	s.drainRelays("server", []proto.Session{done})
-	if got := f.sentTo("conv1"); got != 1 {
-		t.Fatalf("turn-end relay delivered more than once: %d sends", got)
+	r.drainRelays("server", []proto.Session{done})
+	waitFor(t, "turn-end delivery", func() bool { return h.sentTo("conv2") == 1 && r.queuedFor("conv2") == 0 })
+	r.drainRelays("server", []proto.Session{done})
+	if h.sentTo("conv2") != 1 {
+		t.Fatal("turn-end relay delivered twice")
 	}
 }
 
@@ -148,7 +148,6 @@ func TestInTurnBlockWakePathLeavesConversationRelays(t *testing.T) {
 	ctx := t.Context()
 	msg := relayMsg{From: "conv2", FromTitle: "Parent", Tool: "conversation_send", Text: "keep me for a tool call" + strings.Repeat("y", inturn.MaxInlineToolResultBytes+1), At: time.Now().UTC()}
 	s.queueRelay("conv1", msg)
-	s.holdConversationInTurn(ctx, "conv1", msg)
 	if merged := s.inTurnBlock(ctx, "conv1", false, 1<<20); merged != "" {
 		t.Fatalf("inTurnBlock(includeConv=false) must not take conv relays: %q", merged)
 	}
