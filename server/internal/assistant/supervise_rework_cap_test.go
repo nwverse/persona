@@ -246,7 +246,6 @@ func TestTaskReviewOverallSafetyValve(t *testing.T) {
 func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 	now := time.Now().UTC()
 
-	// 1. Persisted external_input after 1 stalled round restores stalled=1.
 	v1 := &Supervision{
 		Supervisor:          "conv1",
 		Round:               2,
@@ -274,7 +273,6 @@ func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 		t.Fatalf("reload substantive_new: got %+v", got)
 	}
 
-	// 3. Legacy row written before two-track accounting (empty ReworkKind and 0 StalledReworkRounds) restores stalled=Round.
 	legacy := &Supervision{
 		Supervisor: "conv1",
 		Round:      2,
@@ -292,7 +290,6 @@ func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 		t.Fatalf("reload synthetic round: got %+v", got)
 	}
 
-	// 5. After a terminal accepted review and startSupervisionRound reset, counters are 0.
 	s, _, todo := newSupervisedService(t)
 	ctx := context.Background()
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
@@ -318,7 +315,6 @@ func TestTaskLeaderReworkKindTwoTrackCap(t *testing.T) {
 		return s.mcpCall(context.Background(), "box", "s1", "task_review", raw, false)
 	}
 
-	// Invalid rework_kind is rejected.
 	if res := review(map[string]any{"todo_id": w.ID, "verdict": "rework", "rework_kind": "invalid", "note": "x"}); !res.IsError {
 		t.Fatalf("expected error for invalid rework_kind: %+v", res)
 	}
@@ -349,12 +345,13 @@ func TestTaskLeaderReworkKindTwoTrackCap(t *testing.T) {
 }
 
 func TestTaskReviewEscalatesToNextCandidate(t *testing.T) {
+	ctx := context.Background()
 	st := restartHistoryStore{&profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
-	setCollaborationRoles(t, s, true)
+	setCollaborationRoles(t, s, false)
 	f.zshrc = map[string][]proto.Launcher{"box": {{Name: "first"}, {Name: "second"}}}
 	saveTier(t, s, "deep", models.ModelTier{CandidatePolicy: models.CandidatePolicyOrdered, Candidates: []models.TierCandidate{{Launcher: "first", Model: "m1"}, {Launcher: "second", Model: "m2", Effort: "low"}}})
-	if err := st.PutSetting(context.Background(), reworkescalation.SettingKey, json.RawMessage(`{"enabled":true}`)); err != nil {
+	if err := st.PutSetting(ctx, reworkescalation.SettingKey, json.RawMessage(`{"enabled":true}`)); err != nil {
 		t.Fatal(err)
 	}
 	st.SetModelRoutings([]db.ModelRoutingRow{{TodoID: todo.ID, Active: true, Tier: "deep", Candidate: 0, Of: 2, Launcher: "first", Model: "m1"}})
@@ -369,5 +366,8 @@ func TestTaskReviewEscalatesToNextCandidate(t *testing.T) {
 	waitFor(t, "candidate-2", func() bool { return len(startsOf(f)) > b })
 	if got := launchOf(startsOf(f)[b]); got != [3]string{"second", "m2", "low"} {
 		t.Fatalf("start %v", got)
+	}
+	if r, err := st.LatestModelRouting(ctx, todo.ID); err != nil || r == nil || r.Candidate != 1 || r.Of != 2 || r.Tier != "deep" || r.SessionID == "" {
+		t.Fatalf("candidate not recorded for the replacement: %+v, %v", r, err)
 	}
 }
