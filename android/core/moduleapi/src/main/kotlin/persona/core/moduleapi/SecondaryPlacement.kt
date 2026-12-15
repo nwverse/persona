@@ -98,6 +98,9 @@ enum class SecondaryAction(
     TerminalNew(SecondaryPlacementRegion.Terminal, "new", Pinned),
     TerminalSettings(SecondaryPlacementRegion.Terminal, "settings", Pinned),
     TerminalWrap(SecondaryPlacementRegion.Terminal, "wrap"),
+    TerminalFind(SecondaryPlacementRegion.Terminal, "find", Hidden),
+    TerminalLineInput(SecondaryPlacementRegion.Terminal, "line-input", Hidden),
+    TerminalShortcuts(SecondaryPlacementRegion.Terminal, "shortcuts", Hidden),
     FileViewMode(SecondaryPlacementRegion.FilePreview, "view-mode"),
     FileReload(SecondaryPlacementRegion.FilePreview, "preview-reload"),
     FileHidden(SecondaryPlacementRegion.FileBrowser, "hidden-files"),
@@ -110,6 +113,11 @@ enum class SecondaryAction(
     WorkspaceGit(SecondaryPlacementRegion.FileWorkspace, "workspace-git", Pinned),
     GitRefresh(SecondaryPlacementRegion.FileWorkspace, "git-refresh", Pinned),
     GitHistory(SecondaryPlacementRegion.FileWorkspace, "git-history", Pinned),
+    WorkspaceReview(SecondaryPlacementRegion.FileWorkspace, "workspace-review", Hidden),
+    GitBranches(SecondaryPlacementRegion.FileWorkspace, "git-branches", Hidden),
+    GitStashes(SecondaryPlacementRegion.FileWorkspace, "git-stashes", Hidden),
+    GitPush(SecondaryPlacementRegion.FileWorkspace, "git-push", Hidden),
+    GitStageAll(SecondaryPlacementRegion.FileWorkspace, "git-stage-all", Hidden),
     LinkCopy(SecondaryPlacementRegion.LinkPreview, "copy-link"),
     LinkOpen(SecondaryPlacementRegion.LinkPreview, "open-tab");
 
