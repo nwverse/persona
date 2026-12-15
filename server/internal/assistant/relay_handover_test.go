@@ -398,8 +398,8 @@ func TestAGoneHandoverEndsBeforeItsMessageLeavesTheQueue(t *testing.T) {
 	}
 }
 
-// handoverOrderStore notes, each time the relay queue is saved without the watched hand-over's message, what the
-// hand-overs saved before say of it (its putSetting is a memOver's).
+// handoverOrderStore is the memory store's putSetting, through a memOver: it notes, each time the relay queue is saved
+// without the watched hand-over's message, what the hand-overs saved before say of it.
 type handoverOrderStore struct {
 	memStore *memStore
 	mu       sync.Mutex

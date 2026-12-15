@@ -1129,8 +1129,8 @@ func TestCardCancelledWhileToldLeavesNoCardOnTheHub(t *testing.T) {
 	waitFor(t, "the hub to hold no card", func() bool { return len(ft.hubCards()) == 0 })
 }
 
-// hookedHub runs hook (when set) before its fake hub takes each tell (tell is a hubOver's), so a test can have something
-// happen right before the hub gets a card or its end.
+// hookedHub is the fake hub's tell, through a hubOver: it runs hook (when set) before the fake hub takes each tell, so a
+// test can have something happen right before the hub gets a card or its end.
 type hookedHub struct {
 	fakeHub *fakeHub
 	hook    func(event string, params any)
