@@ -34,9 +34,6 @@ const maxGuestTools = 8
 // maxMeetingGuestTools bounds MCP tools for a meeting room guest (meeting tools + scoped work lookups).
 const maxMeetingGuestTools = 24
 
-const maxLarkxDMGuestTools = 24 // private-DM visitor cap; keep in sync with assistant/larkxdm.StartToolNames
-const guestLarkxDM = "larkx_dm" // mirrors assistant/larkxdm.GuestKind
-
 // meetingGuestDefaultBuiltinTools is the default read-only web search built-in exposed to Claude Code meeting
 // rooms; WebFetch is added only when the hub explicitly grants guest.web_read=true.
 // Local filesystem, shell, edit, agent, and skill tools remain stripped.
@@ -52,11 +49,8 @@ var guestToolName = lazyre.New(`^[a-z][a-z0-9_]{0,63}$`)
 // (they go into --allowedTools).
 func checkGuestToolsForKind(kind string, tools []string) error {
 	limit := maxGuestTools
-	switch kind {
-	case guestMeeting:
+	if kind == guestMeeting || kind == "larkx_dm" { // larkx_dm mirrors assistant/larkxdm.GuestKind; same 24 cap
 		limit = maxMeetingGuestTools
-	case guestLarkxDM:
-		limit = maxLarkxDMGuestTools
 	}
 	if len(tools) == 0 || len(tools) > limit {
 		return fmt.Errorf("a guest conversation takes 1 to %d tools", limit)

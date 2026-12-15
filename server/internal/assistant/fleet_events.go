@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
-	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -591,23 +590,11 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args())
 			}
 			if key, dm, err := larkxDMGuestOf(s, ctx, machine, p.SessionID()); err == nil && dm {
-				switch {
-				case p.Name() == larkxdm.ReplyTool:
-					return larkxDMReplyCall(s, ctx, key, p.SessionID(), p.Name(), p.Args())
-				case strings.HasPrefix(p.Name(), "workspace_"):
-					// The bounded workspace research tools keep their dedicated budget/revision/scope gate.
-					return (&s.guests.dm).WorkspaceRead(ctx, key, p.SessionID(), p.Name(), p.Args())
-				case larkxdm.IsReadOnlyTool(p.Name()):
-					// The curated standard read-only hub tools are assistant-owned tools, so dispatch as the
-					// assistant on the caller's own session id: guestRefuses above and assistantCaller resolve the
-					// guest book by that id. Do not remap to the runtime session here, or the guest lookup fails.
-					res := s.mcpCallWithOrigin(ctx, machine, p.SessionID(), p.Name(), p.Args(), true, p.Origin())
-					res = s.a2aAttachInTurn(ctx, p.SessionID(), res)
-					return res
-				default:
-					// Any other name is not part of this guest kind's surface; guestRefuses normally rejects it first.
-					return proto.TextResult("unknown tool "+p.Name(), true)
-				}
+				return s.guests.dm.Dispatch(ctx, key, p.SessionID(), p.Name(), p.Args(), p.Origin(),
+					func(ctx context.Context, session, name string, args json.RawMessage, origin string) proto.ToolResult {
+						res := s.mcpCallWithOrigin(ctx, machine, session, name, args, true, origin)
+						return s.a2aAttachInTurn(ctx, session, res)
+					})
 			}
 			if key, group, err := s.groupGuestOf(ctx, machine, p.SessionID()); err == nil && group {
 				lark := s.larkModule()

@@ -505,14 +505,8 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		params["config_dir"] = p.ConfigDir
 	}
 	if p.GuestTools != nil {
-		// The node starts it with no built-in tools and only these of Persona's (node/assistant_guest.go). The
-		// larkx_dm kind carries the larger curated read-only tier limit; send it only when the list exceeds the
-		// universal 8-tool cap, so reply-only guests keep working on nodes that do not know the kind yet.
-		guestParam := map[string]any{"tools": p.GuestTools}
-		if p.GuestLarkxDM != "" && len(p.GuestTools) > maxGuestTools {
-			guestParam["kind"] = larkxdm.GuestKind
-		}
-		params["guest"] = guestParam
+		// The node starts it with no built-in tools and only these of Persona's (node/assistant_guest.go).
+		params["guest"] = larkxdm.StartGuestParam(p.GuestLarkxDM, p.GuestTools)
 	}
 	if p.NewSessionID != "" {
 		params["new_session_id"] = p.NewSessionID // node/assistant_guest.go: under this id, once
