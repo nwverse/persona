@@ -303,7 +303,7 @@ describe("the working chat's outgoing queue", () => {
   const sending = (row: Element) => row.querySelector('[role="status"]');
   const previews = (row: Element) => [...row.querySelectorAll("[data-queue-photo-thumb]")].map((img) => img.getAttribute("src"));
   const preview = (i: number) => `data:image/png;base64,${photos[i].data}`;
-  const bodies: { text: string; client_msg_id: string }[] = [];
+  const bodies: { text: string; client_msg_id: string; steer?: boolean }[] = [];
   const replies: ((r: Response) => void)[] = [];
   const editQueue = vi.fn<(keep: number[]) => Response | Promise<Response>>();
   let previousSession: Session | undefined;

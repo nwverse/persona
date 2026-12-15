@@ -78,9 +78,10 @@ beforeEach(async () => {
   document.body.append(host);
   root = createRoot(host);
 });
-afterEach(() => {
+afterEach(async () => {
   act(() => root.unmount());
   captured.assistant = undefined;
+  (await import("../../lib/store")).reset();
   host.remove();
   vi.unstubAllGlobals();
 });
@@ -379,6 +380,59 @@ describe("follow-up delivery while a reply is running", () => {
     expectQueue();
   });
 
+  it("hides the composer follow-up toggle when idle or guarded, and syncs PUT /assistant when flipped during a busy turn", async () => {
+    const toggle = () => host.querySelector<HTMLButtonElement>('[data-testid="composer-follow-up-mode"]');
+    const puts: Record<string, unknown>[] = [];
+    let putResult: () => Response = () => new Response(JSON.stringify({ manager: "assistant", interject_background: true }), { status: 200 });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path.endsWith("/assistant") && init?.method === "PUT") {
+        puts.push(JSON.parse(String(init.body)));
+        return putResult();
+      }
+      if (path.endsWith("/assistant")) {
+        return new Response(JSON.stringify(captured.assistant ?? { manager: "assistant", interject_background: false }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }));
+
+    // Idle composer: toggle is absent (keeps default idle screen uncluttered).
+    setPreference(false);
+    captured.session = { ...working, status: "idle", state: "idle", assistant: false, agent: "claude" };
+    await draw();
+    expect(toggle()).toBeNull();
+
+    // Busy working Agent: toggle shows Queue and flips optimistically to Steer on click, saving PUT /assistant.
+    captured.session = { ...working, assistant: false, agent: "claude", capabilities: { send: true, queue_edit: true, queue_send_now: true } };
+    await draw();
+    expect(toggle()?.getAttribute("data-follow-up-mode")).toBe("queue");
+    expect(toggle()?.getAttribute("aria-pressed")).toBe("false");
+    putResult = () => {
+      captured.assistant = { machine_id: "hub", conversations: [], interject_background: true };
+      return new Response(JSON.stringify({ interject_background: true }), { status: 200 });
+    };
+    await act(async () => toggle()!.click());
+    await flush();
+    expect(puts).toEqual([{ interject_background: true }]);
+    await draw();
+    expect(toggle()?.getAttribute("data-follow-up-mode")).toBe("immediate");
+    expect(toggle()?.getAttribute("aria-pressed")).toBe("true");
+    expectImmediate();
+
+    // Rejection rolls back cleanly and notifies via toast.
+    putResult = () => new Response(JSON.stringify({ error: "Denied" }), { status: 403 });
+    await act(async () => toggle()!.click());
+    await flush();
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining("Denied"), "error");
+    expect(toggle()?.getAttribute("data-follow-up-mode")).toBe("immediate");
+
+    // Safety-guarded needs_you hides the toggle and forces Queue mode.
+    captured.session = { ...captured.session, status: "blocked", state: "needs_you" };
+    await draw();
+    expect(toggle()).toBeNull();
+    expectQueue();
+  });
+
   it("keeps a different Assistant manager's preference out of this conversation", async () => {
     captured.session = { ...working, manager: "work" };
     captured.assistant = { manager: "assistant", machine_id: "hub", conversations: [], interject_background: true };
@@ -391,9 +445,12 @@ describe("follow-up delivery while a reply is running", () => {
     captured.session = { ...working, assistant: false, agent: "codex", source_kind: "codex_app_server", capabilities: { send: true } };
     await draw();
     expectImmediate();
+    // Direct Codex peer without queue capability must not show a contradictory Queue toggle.
+    expect(host.querySelector('[data-testid="composer-follow-up-mode"]')).toBeNull();
     captured.session = { ...captured.session, capabilities: { send: true, queue_send_now: true } };
     await draw();
     expectQueue();
+    expect(host.querySelector('[data-testid="composer-follow-up-mode"]')?.getAttribute("data-follow-up-mode")).toBe("queue");
   });
 });
 

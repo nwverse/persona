@@ -189,6 +189,7 @@ function ComposerBody({
   needsYou,
   deliveryMode = "send",
   canSteer,
+  followUpMode,
   disabled,
   commands = AGENT_COMMANDS,
   onSend = async () => false,
@@ -230,6 +231,12 @@ function ComposerBody({
   deliveryMode?: FollowUpDeliveryMode;
   /** Whether Cmd/Ctrl+Enter can override this busy turn's follow-up mode via the single `steer` wire field. */
   canSteer?: boolean;
+  /** Subtle busy-turn toggle between Queue and Steer (synced with PUT /api/v1/assistant). Omitted when idle or guarded. */
+  followUpMode?: {
+    steer: boolean;
+    busy?: boolean;
+    onToggle: () => void;
+  };
   disabled?: boolean;
   commands?: Command[];
   /** False: it did not go and nothing shows it (the chat keeps one that failed as a failed bubble, true), so the words go
@@ -1803,6 +1810,36 @@ function ComposerBody({
               </>
             );
           })()}
+          {followUpMode && !editor && !blocked && !disabled && (
+            // ui-placement-ok: toggles busy follow-up delivery between Queue and Steer
+            <button
+              type="button"
+              data-testid="composer-follow-up-mode"
+              data-follow-up-mode={followUpMode.steer ? "immediate" : "queue"}
+              aria-pressed={followUpMode.steer}
+              aria-label={followUpMode.steer ? t("chat-composer.follow_up_steer_tip") : t("chat-composer.follow_up_queue_tip")}
+              title={followUpMode.steer ? t("chat-composer.follow_up_steer_tip") : t("chat-composer.follow_up_queue_tip")}
+              disabled={followUpMode.busy}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={followUpMode.onToggle}
+              className={cx(
+                "touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-label font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-60",
+                followUpMode.steer
+                  ? "border-accent/40 bg-accent-tint text-accent-ink enabled:hover:opacity-90"
+                  : "border-line bg-inset text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
+              )}
+            >
+              <Icon
+                name={followUpMode.steer ? "zap" : "clock"}
+                size={12}
+                stroke={2}
+                className={cx("shrink-0", !followUpMode.steer && "text-ink-3")}
+              />
+              <span className="@max-[420px]/composer:hidden">
+                {followUpMode.steer ? t("chat-composer.follow_up_steer_short") : t("chat-composer.follow_up_queue_short")}
+              </span>
+            </button>
+          )}
           {showStop && <StopButton stopping={stopping} onStop={onStop!} />}
           {editor || (showStop && !typed) ? null : roundAction ? (
             // ui-placement-ok: module action occupying the delivery slot
