@@ -39,9 +39,10 @@ class QuotaWidgetTest {
     @Test fun removedWidgetsDoNotStartBackgroundWorkFromStaleBroadcasts() {
         val widget = QuotaWidget()
         assertTrue(QuotaWidget.ids(context).isEmpty())
-        for (action in listOf(QuotaWidget.REFRESH, QuotaWidget.NEXT_PAGE, AppWidgetManager.ACTION_APPWIDGET_UPDATE)) {
+        for (action in listOf(QuotaWidget.REFRESH, QuotaWidget.NEXT_PAGE, AppWidgetManager.ACTION_APPWIDGET_UPDATE,
+            AppWidgetManager.ACTION_APPWIDGET_OPTIONS_CHANGED)) {
             widget.onReceive(context, Intent(action).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 7))
-            assertNull(widget.goAsync())
+            assertFalse(shadowOf(widget).wentAsync())
         }
     }
 
