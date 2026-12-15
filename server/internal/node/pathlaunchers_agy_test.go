@@ -15,6 +15,7 @@ import (
 )
 
 func TestAgyPathLaunchers(t *testing.T) {
+	skipPOSIXOnWindows(t, "agy wrapper scripts on PATH (#! and the executable bit)")
 	bin := t.TempDir()
 	a := filepath.Join(bin, "agy-a")
 	b := filepath.Join(bin, "agy-b")
@@ -113,6 +114,7 @@ alias agy-prefix='export AGY_ACCOUNT=a && agy'
 }
 
 func TestAgyWrapperModelsAndWorkAgentCommand(t *testing.T) {
+	skipPOSIXOnWindows(t, "agy wrapper scripts on PATH (#! and the executable bit)")
 	t.Setenv("AGY_ACCOUNT", "")
 	n, home := testNode(t)
 	t.Setenv("HOME", home)
@@ -269,7 +271,7 @@ exit 0
 		writeFile(t, filepath.Join(home, rc), "export PATH=\"$HOME/.local/bin\"\n")
 	}
 	t.Setenv("HOME", home)
-	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	t.Setenv("PATH", strings.Join([]string{bin, "/usr/bin", "/bin"}, string(os.PathListSeparator))) // agy.exe on Windows
 	withShellLaunchers(t)
 	launcherCache.Lock()
 	oldCodex, oldAliases, oldSettings, oldScripts := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts

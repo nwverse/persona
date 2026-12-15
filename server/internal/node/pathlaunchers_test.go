@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 const scriptKey = "sk-test-0123456789abcdefghij"
@@ -30,10 +31,16 @@ exec claude --settings "$HOME/.claude/providers/demo.settings.json" \
   --effort max "$@"
 `
 
+// writeScript writes body to path; a fake tool (a body starting with #!) through fakeexe, so that Windows starts it
+// as <path>.exe and never hands an extensionless script to PowerShell (#32726).
 func writeScript(t *testing.T, path, body string, mode os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
+	}
+	if strings.HasPrefix(body, "#!") {
+		fakeexe.WriteMode(t, path, body, mode)
+		return
 	}
 	if err := os.WriteFile(path, []byte(body), mode); err != nil {
 		t.Fatal(err)
@@ -206,6 +213,7 @@ cc_fn() { echo not claude; }
 // A launcher the shell finds as a file is reported by the probe, never run: whether the list has it as a script or
 // not (a ~/.zshrc helper still printing the name of a function since replaced by a script, a list not read yet).
 func TestProbeReportsAFileWithoutRunningIt(t *testing.T) {
+	skipPOSIXOnWindows(t, "the launcher probe in bash and zsh login shells")
 	bin := t.TempDir()
 	ran := filepath.Join(t.TempDir(), "ran")
 	writeScript(t, filepath.Join(bin, "claude-demo"), "#!/bin/sh\ntouch "+ran+"\nexec claude \"$@\"\n", 0o755)
