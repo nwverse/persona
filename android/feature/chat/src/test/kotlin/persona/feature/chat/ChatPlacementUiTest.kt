@@ -152,6 +152,9 @@ class ChatPlacementUiTest {
             selected = null
             apply(menuOrder.copy(entries = listOf(UIPlacementEntry(select.id, visibility = UIPlacementVisibility.Pinned))))
         }
+        fun leftOf(action: String) = replyAction(action).fetchSemanticsNode().boundsInRoot.left
+        assertTrue(leftOf("selectmessages") < leftOf("copy"))
+        assertTrue(leftOf("copy") < leftOf("more"))
         replyAction("selectmessages").performClick()
         rule.runOnIdle { assertEquals(reply, selected); regular.value = true }
         replyAction("selectmessages").assertDoesNotExist()

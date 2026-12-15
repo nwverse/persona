@@ -83,6 +83,11 @@ private data class FooterButton(
     val promoted: JAction? = null, val usage: ReplyUsageView? = null,
 )
 
+private fun QuickAction.asButton() = FooterButton(placement, quick = this)
+
+private val PlacementAction.canPromoteFromMenu: Boolean
+    get() = defaultVisibility == UIPlacementVisibility.More || this == SecondaryAction.SelectMessages
+
 private fun ChatActionPlacement.footerButtons(
     native: List<QuickAction>,
     target: MessageTarget,
@@ -93,22 +98,19 @@ private fun ChatActionPlacement.footerButtons(
         action.placement?.takeIf {
             choice(it) == UIPlacementVisibility.Pinned ||
                 (action == QuickAction.Translate && choice(it) == UIPlacementVisibility.More)
-        }?.let { FooterButton(it, quick = action) }
+        }?.let { action.asButton() }
     }
-    fun isPromoted(slot: PlacementAction) =
-        (slot.defaultVisibility == UIPlacementVisibility.More || slot == SecondaryAction.SelectMessages) &&
-            choice(slot) == UIPlacementVisibility.Pinned
-    val hasPromotions = MessageFooterAction.actions.any(::isPromoted)
+    val hasPromotions = MessageFooterAction.actions.any {
+        it.canPromoteFromMenu && choice(it) == UIPlacementVisibility.Pinned
+    }
     val promoted = if (hasPromotions) menu.actionRows?.invoke(target).orEmpty().mapNotNull { (action, row) ->
-        val slot = action.placement
-        if (isPromoted(slot)) {
-            FooterButton(slot, promoted = row)
-        } else null
+        action.placement.takeIf { slot ->
+            slot.canPromoteFromMenu && choice(slot) == UIPlacementVisibility.Pinned
+        }?.let { FooterButton(it, promoted = row) }
     } else emptyList()
-    val arranged = order(buttons + promoted + listOfNotNull(usage?.let { FooterButton(MessageFooterAction.TurnUsage, usage = it) })) {
-        it.placement?.id
-    }
-    return if (QuickAction.More in native) arranged + FooterButton(null, quick = QuickAction.More) else arranged
+    val usageButton = usage?.let { FooterButton(MessageFooterAction.TurnUsage, usage = it) }
+    val more = QuickAction.More.takeIf { it in native }?.asButton()
+    return order(buttons + promoted + listOfNotNull(usageButton, more)) { it.placement?.id }
 }
 
 /**
