@@ -27,6 +27,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -459,8 +460,8 @@ class CoreTasksPanesUiTest {
 
         // Switching to another task in the list resets/refreshes the session pane to that task's primary Agent.
         rule.onNodeWithTag("core-task-row-task-2").performClick()
-        rule.waitForIdle()
-        rule.onNodeWithText("Read receipts fire automatically when the pane displays the session.").assertIsDisplayed()
+        val secondTaskMessage = rule.onNodeWithText("Read receipts fire automatically when the pane displays the session.")
+        rule.waitUntil(5_000) { secondTaskMessage.isDisplayed() }
         assertEquals(agentTask2.key, shownCallbacks.last())
     }
 
