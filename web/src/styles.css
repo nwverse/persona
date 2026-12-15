@@ -1172,6 +1172,18 @@ a.path-link { text-decoration-color: transparent; }
    its own opaque background (the CodeBlock head inherits the block's), and --sticky-top offsets a scroll area's own
    sticky header exactly as for [data-code-head]. */
 .code-sticky-head { position: sticky; top: var(--sticky-top, 0px); z-index: 2; }
+/* An opened outermost work summary's header (views/chat/WorkGroup.tsx) stays at the top of the chat while the summary's
+   steps scroll under it, and leaves with its last step (#32808, work-head.ts). Opaque over the steps, whose code heads
+   stop under it (--sticky-top); a hover dims its words, never its fill. Stuck, it spans its row (a running summary's
+   capsule drops its outline) with Collapse at its end, and draws an edge under it. Only in a chat: an exported copy of
+   the summary draws its header where it is, without Collapse. */
+[data-chat-scroll] [data-work-group][data-pin] > button { position: sticky; top: 0; z-index: 3; background: var(--page); }
+[data-chat-scroll] [data-work-group][data-pin] > button:is(:hover, :active) { opacity: 1; }
+[data-chat-scroll] [data-work-group][data-pin] > button:hover > * { opacity: .8; }
+[data-chat-scroll] [data-work-group][data-stuck] > button { box-shadow: 0 6px 0 var(--page), 0 7px 0 var(--line); }
+[data-chat-scroll] [data-work-group][data-stuck] > button.turn-capsule:is(*, :hover, :active) { width: 100%; border-color: transparent; border-radius: 0; background: var(--page); }
+[data-work-collapse] { display: none; }
+[data-chat-scroll] [data-work-group][data-stuck] > button [data-work-collapse] { display: flex; }
 /* Inline code (#2984, #9477): no background, border or padding; 0.94 em, where the monospaced letters sit as large as the
    words beside them. Code in links normally inherits their color, with themed capsules in ui/markdown-links.css.
    A little room where it meets a CJK letter, none beside a space or CJK punctuation (ReplyBlocks.tsx rehypeLinkedCode
