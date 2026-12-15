@@ -1,13 +1,13 @@
-Send email after phone approval (clear subject, text, optional html). Replies: set in_reply_to to original Message-ID and append it to space-separated references. attachments: same-account mail_read parts; confirm files and all recipients separately; never retry an uncertain send. Use verified names/links, plain words over raw IDs/enums (if unnamed, role + ID once; never invent names).{{template "shared/mcp_language" .}}
+Send after phone approval (clear subject, text, optional html). Replies: in_reply_to=Message-ID, append to space-separated references. attachments: same-account mail_read parts; confirm files and all recipients separately; never retry uncertain sends. Use verified names/links and plain words over raw IDs/enums (unnamed: role+ID once; never invent names). Keep exact IDs for logs, search or on request.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
   "properties": {
     "account_id": {"type": "string"},
-    "to": {"$ref": "#/$defs/addrs"},
-    "cc": {"$ref": "#/$defs/addrs"},
-    "bcc": {"$ref": "#/$defs/addrs"},
+    "to": {"$ref": "#/$defs/list"},
+    "cc": {"$ref": "#/$defs/list"},
+    "bcc": {"$ref": "#/$defs/list"},
     "attachments": {
       "type": "array",
       "items": {
@@ -31,7 +31,7 @@ Send email after phone approval (clear subject, text, optional html). Replies: s
   },
   "required": ["account_id", "to", "subject", "text"],
   "$defs": {
-    "addrs": {
+    "list": {
       "type": "array",
       "items": {
         "type": "object",
