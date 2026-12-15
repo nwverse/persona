@@ -69,6 +69,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/artifacts/{id}/state
 -                    DELETE /api/v1/artifacts/{id}/state/item
 -                    DELETE /api/v1/assistant-shares/{share_id}
+-                    DELETE /api/v1/assistant/autonomy/grants/{id}
 -                    DELETE /api/v1/assistant/conversations/{id}
 -                    DELETE /api/v1/assistant/conversations/{id}/always/{hash}
 -                    DELETE /api/v1/assistant/conversations/{id}/model
@@ -878,6 +879,8 @@ tasks.schedule       POST /api/v1/assistant/placement/{todo_id}/defer
 -                    POST /api/v1/assistant/settings/copy
 -                    POST /api/v1/assistant/settings/copy/preview
 -                    POST /api/v1/assistant/settings/model-led-bundle
+-                    POST /api/v1/assistant/settings/pref-scope/drift
+-                    POST /api/v1/assistant/settings/pref-scope/resolve
 -                    POST /api/v1/assistant/starred
 -                    POST /api/v1/assistant/starred/import
 -                    POST /api/v1/assistant/starred/import/preview
