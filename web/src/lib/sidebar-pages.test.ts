@@ -92,7 +92,7 @@ describe("inList", () => {
 
 describe("arrangePages", () => {
   it("keeps an unchosen Core page out of every surface, even when ordered or marked top", () => {
-    const catalog = [{ k: "home" }, { k: "future", top: true }, { k: "optional" }, { k: "module", modulePage: true }, { k: "settings" }];
+    const catalog = [{ k: "home" }, { k: "future", top: true }, { k: "optional" }, { k: "p:-pages/future" }, { k: "module", modulePage: true }, { k: "settings" }];
     for (const prefs of [NONE, parsePrefs('{"order":["future","home"],"hidden":["inbox"]}')]) {
       const plan = arrangePages(catalog, prefs);
       expect(keys(plan.shown)).toEqual(["home"]);

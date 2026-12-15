@@ -7,6 +7,8 @@ export const isExtensionPage = (k: string) => k.startsWith("p:");
 const existingPages = new Set(["settings", "home", "inbox", "messages", "starred", "workspace-board", "todos", "review-center", "tasks", "routines", "kb", "machines", "published"]);
 
 export function sidebarPageEnabled({ k, modulePage }: { k: string; modulePage?: boolean }, prefs?: SidebarPrefs): boolean {
-  return existingPages.has(k) || isExtensionPage(k) || !!modulePage
-    || !!prefs && (prefs.shown.includes(k) || prefs.hidden.includes(k) || Object.hasOwn(prefs.assign ?? {}, k));
+  // The hub also uses the extension slot for its reserved owners. Only existing Dashboards qualify there.
+  if (isExtensionPage(k) && (!k.startsWith("p:-") || /^p:-pages\/(index|pg_[0-9a-f]{16})$/.test(k))) return true;
+  if (existingPages.has(k) || modulePage) return true;
+  return !!prefs && (prefs.shown.includes(k) || prefs.hidden.includes(k) || Object.hasOwn(prefs.assign ?? {}, k));
 }
