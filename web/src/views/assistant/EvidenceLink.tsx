@@ -47,38 +47,52 @@ function evidenceLink(raw: string | undefined, todoId: string): DecisionEvidence
   // on the current origin so the authenticated API fetch keeps the session; do not hand the
   // absolute URL to a new tab that would lack the token.
   const reportRoute = reportLinkRoute(parsed.pathname, parsed.search);
-  if (reportRoute) {
-    return { href: `${BASE}${routePath(reportRoute)}`, label: t("report.title"), icon: "doc", external: false, route: reportRoute };
-  }
-  const cleanPath = (target ? target.pathname : parsed.pathname).replace(/\/+$/, "");
-  const stripped = stripBase(cleanPath).replace(/\/+$/, "");
-  const selfEncoded = `/todos/${encodeURIComponent(todoId)}`;
-  const selfRaw = `/todos/${todoId}`;
-  if (!parsed.search && !parsed.hash && (cleanPath === selfEncoded || cleanPath === selfRaw || stripped === selfEncoded || stripped === selfRaw)) {
-    return undefined;
-  }
-  const inApp = target ? parse(target.pathname || "/", target.search) : undefined;
-  const route = inApp && inApp.name !== "not-found" ? inApp : undefined;
-  const external = !route;
 
   let label: string;
   let icon: IconName = "link";
-  const pr = /\/pull\/(\d+)(?:\/|$)/.exec(parsed.pathname);
-  const mr = /\/(?:-\/)?merge_requests\/(\d+)(?:\/|$)/.exec(parsed.pathname);
-  const issue = /\/(?:-\/)?issues\/(\d+)(?:\/|$)/.exec(parsed.pathname);
-  if (pr) {
-    label = `PR #${pr[1]}`;
-    icon = "pullRequest";
-  } else if (mr) {
-    label = `MR !${mr[1]}`;
-    icon = "pullRequest";
-  } else if (issue) {
-    label = `Issue #${issue[1]}`;
+  let external: boolean;
+  let route: Route | undefined;
+
+  if (reportRoute) {
+    label = t("report.title");
+    icon = "doc";
+    external = false;
+    route = reportRoute;
   } else {
-    // never the host (#23243): it is long and says little; the address is the link's tooltip
-    label = t("assistant-decisionrow.open_link");
+    const cleanPath = (target ? target.pathname : parsed.pathname).replace(/\/+$/, "");
+    const stripped = stripBase(cleanPath).replace(/\/+$/, "");
+    const selfEncoded = `/todos/${encodeURIComponent(todoId)}`;
+    const selfRaw = `/todos/${todoId}`;
+    if (!parsed.search && !parsed.hash && (cleanPath === selfEncoded || cleanPath === selfRaw || stripped === selfEncoded || stripped === selfRaw)) {
+      return undefined;
+    }
+    const inApp = target ? parse(target.pathname || "/", target.search) : undefined;
+    route = inApp && inApp.name !== "not-found" ? inApp : undefined;
+    external = !route;
+
+    const pr = /\/pull\/(\d+)(?:\/|$)/.exec(parsed.pathname);
+    const mr = /\/(?:-\/)?merge_requests\/(\d+)(?:\/|$)/.exec(parsed.pathname);
+    const issue = /\/(?:-\/)?issues\/(\d+)(?:\/|$)/.exec(parsed.pathname);
+    if (pr) {
+      label = `PR #${pr[1]}`;
+      icon = "pullRequest";
+    } else if (mr) {
+      label = `MR !${mr[1]}`;
+      icon = "pullRequest";
+    } else if (issue) {
+      label = `Issue #${issue[1]}`;
+    } else {
+      // never the host (#23243): it is long and says little; the address is the link's tooltip
+      label = t("assistant-decisionrow.open_link");
+    }
   }
-  return { href: target && route ? `${BASE}${target.path}` : parsed.href, label, icon, external, route };
+  return {
+    href: reportRoute ? `${BASE}${routePath(reportRoute)}` : target && route ? `${BASE}${target.path}` : parsed.href,
+    label,
+    icon,
+    external,
+    route,
+  };
 }
 
 export function EvidenceLink({ link, label, todoId, verification = false, chip }: { link?: string; label?: string; todoId: string; verification?: boolean; /** A capsule, as a decision card's meta line draws it (#23243), in the fill that stands out from what it sits on. */ chip?: "field" | "surface" }) {

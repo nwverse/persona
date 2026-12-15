@@ -4,6 +4,5 @@
   "failed": "Could not load the report: {error}",
   "not_found": "This report is no longer available.",
   "back_to_task": "Back to task",
-  "download": "Download",
   "retry": "Retry"
 }

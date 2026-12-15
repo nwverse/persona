@@ -19,6 +19,12 @@ export function ReportPage({ route }: { route: ReportRoute }) {
   const [attempt, setAttempt] = useState(0);
   const manager = route.manager ?? defaultManager();
 
+  const goBack = useCallback(() => {
+    navigate({ name: "todos", id: route.todoId }, true);
+  }, [route.todoId]);
+
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+
   const load = useCallback(async () => {
     const ac = new AbortController();
     setPhase({ kind: "loading" });
@@ -43,32 +49,17 @@ export function ReportPage({ route }: { route: ReportRoute }) {
     void load();
   }, [load]);
 
-  const download = useCallback(() => {
-    if (phase.kind !== "ready") return;
-    const url = URL.createObjectURL(new Blob([phase.text], { type: phase.mime }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${route.reportId}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }, [phase, route.reportId]);
-
   return (
     <main className="mx-auto flex min-h-dvh w-full max-w-3xl flex-col bg-bg px-4 py-6 sm:px-8">
       <header className="mb-4 flex items-center justify-between gap-3">
         <button
           type="button"
-          onClick={() => navigate({ name: "todos", id: route.todoId }, true)}
+          onClick={goBack}
           className="inline-flex min-w-0 items-center gap-1.5 rounded-control text-label font-medium text-accent-ink hover:underline"
         >
           <Icon name="back" size={14} />
           <span className="truncate">{t("report.back_to_task")}</span>
         </button>
-        {phase.kind === "ready" && (
-          <Button tone="secondary" icon="download" onClick={download}>
-            {t("report.download")}
-          </Button>
-        )}
       </header>
 
       {phase.kind === "loading" && (
@@ -84,10 +75,10 @@ export function ReportPage({ route }: { route: ReportRoute }) {
             {phase.notFound ? t("report.not_found") : t("report.failed", { error: phase.message })}
           </p>
           <div className="flex flex-wrap justify-center gap-2">
-            <Button tone="primary" onClick={() => setAttempt((n) => n + 1)}>
+            <Button tone="primary" onClick={retry}>
               {t("report.retry")}
             </Button>
-            <Button tone="secondary" onClick={() => navigate({ name: "todos", id: route.todoId }, true)}>
+            <Button tone="secondary" onClick={goBack}>
               {t("report.back_to_task")}
             </Button>
           </div>
