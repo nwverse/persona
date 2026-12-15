@@ -2890,8 +2890,8 @@ export struct Conversation {
   }
   private runMessageAction(message: ChatMessage, id: string, entry?: RepeatItem<ConversationLine>, pinned: boolean = false): void {
     if (!this.active || message.ownerTarget !== this.model.target()) return;
-    const position = this.messagePlacements.visibility.get(id);
-    const offered = pinned ? position === 'pinned' : id === 'core/message.translate' ? this.showMenuTranslation(message) : position === 'more';
+    const offered = pinned ? this.messagePlacements.visibility.get(id) === 'pinned' :
+      id === 'core/message.translate' ? this.showMenuTranslation(message) : this.messageMore(id);
     if (!offered || !this.messageAction(message, id)?.enabled) return;
     if (pinned && (id === 'core/message.fork' || id.startsWith('core/message.rewind-'))) this.captureRevisionMenuLease(message);
     switch (id) {
