@@ -534,6 +534,80 @@ func TestHistoryReadsEvictsOldestAtCapacity(t *testing.T) {
 	}
 }
 
+// A retired runtime's ids are opaque strings, not something the hub parses or resolves. History keeps them verbatim,
+// reports an unavailable machine as one degraded source instead of failing the request, and never merges the rows
+// into the live list or asks a node for anything beyond the history page.
+func TestSessionsHistoryRetiredRuntimeIDsStayReadOnly(t *testing.T) {
+	h := newTestHub(t)
+	now := time.Now().UTC()
+	online := proto.Session{SessionID: "online-1", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now.Add(-time.Minute)}
+	retired := func(id string, at time.Time) sessionhistory.Row {
+		return sessionhistory.Row{
+			Session: proto.Session{SessionID: id, Status: proto.StatusOffline, State: proto.StateUnread, UpdatedAt: at},
+			Source:  sessionhistory.SourceRuntime, Runtime: "retired-runtime",
+		}
+	}
+	m, asked := historyNode(t, h, "ma", nodeHistory([]sessionhistory.Row{
+		retired("ext.ses_retired_001", now.Add(-2*time.Minute)),
+		retired("enkeep.ses_offline_001", now.Add(-3*time.Minute)),
+		{Session: online, Source: sessionhistory.SourceClaude},
+	}))
+	m.mu.Lock()
+	m.sessions = []proto.Session{online}
+	m.mu.Unlock()
+	h.sessionsChanged(m)
+	before := runtimePage(t, h, "summary=1&limit=50")
+
+	offline := newMachine(h, MachineConfig{ID: "mb", Name: "mb", Kind: "local"}) // no node connected
+	h.machines, h.byID["mb"] = append(h.machines, offline), offline
+
+	srv := httptest.NewServer(h.routes())
+	t.Cleanup(srv.Close)
+	path := "/api/v1/sessions?include_inactive=1&limit=50&since=" + now.Add(-24*time.Hour).Format(time.RFC3339Nano)
+	code, body := historyGet(t, srv, h.cfg.Token, path)
+	if code != http.StatusOK {
+		t.Fatalf("history with a retired runtime and an offline machine: %d %s", code, body)
+	}
+	var resp historyResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, row := range resp.Sessions {
+		got[row.Session.SessionID] = true
+		if row.Session.MachineID != "ma" || row.Session.Manager != h.machineOwner("ma") {
+			t.Fatalf("history identity not stamped: %+v", row.Session)
+		}
+	}
+	for _, id := range []string{"ext.ses_retired_001", "enkeep.ses_offline_001", "online-1"} {
+		if !got[id] {
+			t.Errorf("history omitted %q: %v", id, got)
+		}
+	}
+	offlineSource := false
+	for _, source := range resp.History.Sources {
+		if source.Machine == "mb" && source.Reason == sessionhistory.ReasonOffline {
+			offlineSource = true
+		}
+	}
+	if !offlineSource || resp.History.Complete {
+		t.Fatalf("offline machine must be an explicit incomplete source: complete=%v sources=%+v", resp.History.Complete, resp.History.Sources)
+	}
+
+	after := runtimePage(t, h, "summary=1&limit=50")
+	if after.Total != before.Total || len(after.Sessions) != 1 || after.Sessions[0].SessionID != "online-1" {
+		t.Fatalf("history changed the live list: before=%+v after=%+v", before, after)
+	}
+	if after.Sessions[0].State == proto.StateUnread {
+		t.Fatalf("the online session became unread from a history read: %+v", after.Sessions[0])
+	}
+	for _, method := range asked() {
+		if method != "sessions.history" {
+			t.Fatalf("history read caused node method %q; only sessions.history is allowed", method)
+		}
+	}
+}
+
 // A history grant expires after historyReadKeep; the live-list path is unaffected by the map.
 func TestHistoryReadsExpiry(t *testing.T) {
 	r := &historyReads{}

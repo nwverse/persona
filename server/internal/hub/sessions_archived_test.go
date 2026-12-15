@@ -147,6 +147,86 @@ func TestArchivedExactLookupSearchAndInfoOverlay(t *testing.T) {
 	}
 }
 
+// Archived rows keep their opaque external-runtime ids and remain readable from the hub snapshot when the node no
+// longer holds the session or is disconnected. The fallback is read-only: exact lookup does not call the node and
+// /info asks only for session.info, never for a send, start, watch or seen receipt.
+func TestArchivedRetiredRuntimeIDAnswersFromSnapshotOffline(t *testing.T) {
+	h := newTestHub(t)
+	changedAt := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	ids := []string{"ext.ses_retired_001", "enkeep.ses_offline_001"}
+	archivedRow := func(mid, sid string) proto.Session {
+		return proto.Session{
+			MachineID: mid, SessionID: sid, Title: "Retired runtime history", Agent: "runtime",
+			Status: proto.StatusOffline, State: proto.StateOffline, Archived: true,
+			ArchiveChangedAt: &changedAt, ReadOnlyReason: "Runtime disconnected",
+			UpdatedAt: changedAt.Add(-time.Hour),
+		}
+	}
+
+	box, asked := historyNode(t, h, "box", func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.info" {
+			return nil, &rpc.Error{Code: proto.NotFoundUnknownSession, Message: "the runtime no longer holds this session"}
+		}
+		return nil, &rpc.Error{Code: "unknown_method", Message: method}
+	})
+	boxRows := []proto.Session{archivedRow("box", ids[0]), archivedRow("box", ids[1])}
+	box.setArchived(assistantwire.AssistantID, boxRows)
+	online := proto.Session{MachineID: "box", SessionID: "online-1", Title: "Online", Agent: "claude",
+		Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: changedAt}
+	box.mu.Lock()
+	box.sessions = []proto.Session{online}
+	box.mu.Unlock()
+	h.sessionsChanged(box)
+
+	away := newMachine(h, MachineConfig{ID: "away", Name: "away", Kind: "local"}) // disconnected, no rpc peer
+	h.machines, h.byID["away"] = append(h.machines, away), away
+	away.setArchived(assistantwire.AssistantID, []proto.Session{archivedRow("away", ids[0])})
+
+	assertReadable := func(mid, sid string) {
+		t.Helper()
+		query := "summary=0&limit=50&machine_id=" + url.QueryEscape(mid) + "&session_id=" + url.QueryEscape(sid) + "&include_archived=1"
+		page := runtimePage(t, h, query)
+		if page.Total != 1 || len(page.Sessions) != 1 || page.Sessions[0].SessionID != sid || !page.Sessions[0].Archived {
+			t.Fatalf("archived exact lookup %s/%s = %+v", mid, sid, page)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+mid+"/"+url.PathEscape(sid)+"/info", nil)
+		req.SetPathValue("mid", mid)
+		req.SetPathValue("sid", sid)
+		w := httptest.NewRecorder()
+		h.extensionReadable(h.withMachine(h.sessionInfo))(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("archived /info %s/%s: %d %s", mid, sid, w.Code, w.Body)
+		}
+		var info proto.Session
+		if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil {
+			t.Fatal(err)
+		}
+		if info.SessionID != sid || !info.Archived || info.Title != "Retired runtime history" || info.ReadOnlyReason != "Runtime disconnected" {
+			t.Fatalf("archived /info %s/%s = %+v", mid, sid, info)
+		}
+	}
+
+	for _, sid := range ids {
+		assertReadable("box", sid)
+	}
+	assertReadable("away", ids[0])
+
+	onlinePage := runtimePage(t, h, "summary=0&limit=50&machine_id=box&session_id=online-1&include_archived=1")
+	if onlinePage.Total != 1 || len(onlinePage.Sessions) != 1 || onlinePage.Sessions[0].SessionID != "online-1" || onlinePage.Sessions[0].Archived {
+		t.Fatalf("online session affected by retired archived rows: %+v", onlinePage)
+	}
+	if calls := asked(); len(calls) != len(ids) {
+		t.Fatalf("node methods = %v, want one session.info per connected archived read", calls)
+	} else {
+		for _, method := range calls {
+			if method != "session.info" {
+				t.Fatalf("archived fallback caused node method %q; calls=%v", method, calls)
+			}
+		}
+	}
+}
+
 func TestRelayHTTPForwardsSanitizedClientHeader(t *testing.T) {
 	h := newTestHub(t)
 	h.cfg.Token = "master-token"
