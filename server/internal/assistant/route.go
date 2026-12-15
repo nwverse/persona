@@ -633,6 +633,7 @@ func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine,
 		if nextArchives = maps.Clone(rows); nextArchives == nil {
 			nextArchives = map[string]*convArchived{}
 		}
+		convpins.DropPin(&v.PinnedConversations, oldID)
 		nextArchives[oldID] = &convArchived{MachineID: oldMachine, At: now, By: titleByUser}
 		return nil
 	}, profileEditOptions{
