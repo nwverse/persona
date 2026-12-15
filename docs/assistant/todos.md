@@ -529,6 +529,9 @@ Supervision, decisions, blockers, settings, labels, and live Agent state can cha
 without a to-do edit, and time alone can change a row's placement. The manager checks these dependencies
 before reuse and does not keep an incomplete read. When changing the list projection, account for any new
 input or time boundary in `server/internal/assistant/todo_list_cache.go`, or do not cache the affected response.
+The manager aggregates lookup and retention outcomes under fixed labels such as `revision`, `view`, `deadline`,
+`input`, `store`, `incomplete`, `size` and `changed`, counts evictions, and logs at most one `todo list cache`
+summary per minute. The labels and numeric counts never contain query values, to-do ids, version hashes or errors.
 
 Dependency readiness uses to-do completion, required acceptance, bound PR observations, and explicit blocker resolution.
 Legacy `unlock_stage`, `unlock_contracts`, and stage-blocker conditions remain readable as context. An approved `after`
@@ -1541,7 +1544,10 @@ For an owner decision, add a child to-do with `part_of` set to the investigation
 that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays
 answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history
 as question `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by
-`owner_drop_decision_id`. An authenticated owner app can answer through `/accept`, the to-do ask route or the explicit
+`owner_drop_decision_id`. One owner answer can drop several findings when the question lists them explicitly,
+`Drop investigation findings <id>, <id>?` (each ID once, at most 30); every listed finding references the same decision
+ID, and a finding the question does not list, including one reported after the answer, stays open. No word stands for
+all findings. An authenticated owner app can answer through `/accept`, the to-do ask route or the explicit
 batch route. An individual Feishu or Lark button works when the active bot connection uses verified TLS from the
 official platform and the server verifies the paired owner and chat. Grouped bot confirmation excludes these cards.
 Unverified answers, chat replies, extensions, `task_decided` and automatic defaults leave the decision open for a
