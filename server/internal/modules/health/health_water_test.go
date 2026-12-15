@@ -333,7 +333,7 @@ func TestHealthWaterStaleAndExpiredSnooze(t *testing.T) {
 		t.Errorf("expired snooze was not advanced: got %v, want >= %v", gotState.Snooze, before.Add(30*time.Minute))
 	}
 
-	impSvc, _, _ := importHarness(t, false)
+	impSvc, _, _ := importHarness(t)
 	recent := waterTestTime("2026-11-16T10:00:00Z")
 	if err := impSvc.store().PutSetting(context.Background(), waterReminderKey, waterReminderState{Last: recent}); err != nil {
 		t.Fatal(err)
