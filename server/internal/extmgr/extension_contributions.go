@@ -99,10 +99,11 @@ func (h *Manager) contributionRoutes(api *http.ServeMux) {
 			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such contribution"))
 			return
 		}
-		switch {
-		case p.ReadOnly():
-			writeErrCode(w, http.StatusConflict, "read_only", i18n.Err("hub-extension_contributions.read_only", i18n.Args{"id": p.Record.ID}))
+		if code, err := p.ReadOnlyError(); err != nil {
+			writeExtensionResponseError(w, r, http.StatusConflict, code, err)
 			return
+		}
+		switch {
 		case p.Full.SwitchedElsewhere(point, cid):
 			connectorID := cid
 			if point == "channel" {

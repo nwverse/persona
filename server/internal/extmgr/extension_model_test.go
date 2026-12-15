@@ -359,3 +359,27 @@ func TestPackTurnOnAllReportsRefusals(t *testing.T) {
 		}
 	}
 }
+
+func TestSwitchExtensionIdentityConflictReturnsClearCode(t *testing.T) {
+	h, phone, _ := marketHub(t)
+	const id = "sample-conflict"
+	reg := h.extensions.reg
+	reg.AllowBuiltinHandoff(id)
+	if err := reg.AddStandardBuiltin(&extension.Manifest{ID: id, Version: "2.0.0"}, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	row := extension.Record{ID: id, Source: extension.SourceInstalled, Version: "1.0.0", Enabled: true,
+		Manifest: []byte(`{"manifest_version":1,"id":"sample-conflict","name":"Sample","version":"1.0.0"}`)}
+	if err := h.store.(*marketTestStore).PutExtension(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	status, out := call(t, h.routes(), "PUT", "/api/v1/extensions/"+id+"/-/enabled", phone, `{"enabled":true}`)
+	msg := fmt.Sprint(out["error"])
+	if status != 409 || out["code"] != "identity_conflict" || strings.Contains(msg, "manager.json") ||
+		!strings.Contains(msg, "personad extension uninstall "+id+" --purge") {
+		t.Fatalf("unexpected switch response: %d %v", status, out)
+	}
+}
