@@ -246,14 +246,15 @@ export function useNavPages() {
   const omitted = useSidebarOmitted();
   const syncedVisibility = useSyncedSidebarVisibility();
   const hiddenNavPages = syncedVisibility ? omitted : readSidebarOmitted([...local]);
-  const { sections, more, keys: order } = arrangeSections(all, useSidebarPrefs(), hiddenNavPages);
+  const prefs = useSidebarPrefs();
+  const { sections, more, keys: order } = arrangeSections(all, prefs, hiddenNavPages);
   const pages = sections.flatMap((s) => s.pages);
   // the start page this load opened on, if it is not there after all, gives way to the main chat (lib/start-page.ts);
   // To-dos split opens Tasks (lib/todos-split.ts)
   const starredKnown = stars !== undefined;
   useStartPageCheck((k) => all.some((p) => p.k === k) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
 
-  return { phase, online, total, main, pages, sections, more, order, all, starredKnown, hiddenNavPages, syncedVisibility, sidePanels };
+  return { phase, online, total, main, pages, sections, more, order, all, prefs, starredKnown, hiddenNavPages, syncedVisibility, sidePanels };
 }
 
 /** The pages under "More" as menu rows (the phone's grid, the rail): a choice opens the page, then `onNavigate`

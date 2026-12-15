@@ -15,6 +15,8 @@
 // mobile tab bar. More appears only while it holds pages.
 import { useSyncExternalStore } from "react";
 import { feedCacheScope, scopedKey } from "./feed-cache";
+import { isExtensionPage, sidebarPageEnabled } from "./sidebar-eligibility";
+export { sidebarPageEnabled } from "./sidebar-eligibility";
 import { isProtectedNavPage } from "./sidebar-display";
 
 const KEY = "sidebar.pages";
@@ -36,8 +38,6 @@ export type PageGroup = { id: string; title?: string };
 export type SidebarPrefs = { order: string[]; shown: string[]; hidden: string[]; more?: boolean; groups?: PageGroup[]; assign?: Record<string, string>; removed?: string[] };
 
 const NONE: SidebarPrefs = { order: [], shown: [], hidden: [] };
-
-const isExtensionPage = (k: string) => k.startsWith("p:");
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x !== "") : []);
 
@@ -100,15 +100,6 @@ export function ordered(keys: readonly string[], order: readonly string[]): stri
     out.splice(next === undefined ? out.length : out.indexOf(next), 0, k);
   });
   return out;
-}
-
-// Freeze existing Core destinations independently of NAV_PAGES. A new catalog entry, top flag or
-// order written by a reorder is not consent. Module and extension owners supply their own candidates.
-const existingPages = new Set(["home", "inbox", "messages", "starred", "workspace-board", "todos", "review-center", "tasks", "routines", "kb", "machines", "published"]);
-
-export function sidebarPageEnabled({ k, modulePage }: { k: string; modulePage?: boolean }, prefs: SidebarPrefs): boolean {
-  return isProtectedNavPage(k) || existingPages.has(k) || isExtensionPage(k) || !!modulePage
-    || prefs.shown.includes(k) || prefs.hidden.includes(k) || Object.hasOwn(prefs.assign ?? {}, k);
 }
 
 /** A page entry (or bare key) accepted by `inList`. */

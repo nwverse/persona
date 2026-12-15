@@ -67,7 +67,7 @@ export interface PaletteContext {
   pane?: { mid: string; sid: string };
 }
 
-export interface PaletteCommand {
+export interface PaletteCommand extends PaletteEligibility {
   /** Unique among commands; a provider's own ids are prefixed by the provider. */
   id: string;
   title: string;
@@ -123,6 +123,17 @@ export function contextCommands(ctx: PaletteContext): PaletteCommand[] {
   return out;
 }
 
+// Eligibility comes from the owning feature. A handler or default shortcut alone must not
+// advertise a new command. Keep shipped commands searchable under their existing conditions.
+type PaletteEligibility = { paletteEnabled?: boolean };
+
+const existingShortcuts = [
+  "jump", "commands", "help", "settings", "persona", "open-terminal", "machine", "left-sidebar", "maximize",
+  "terminal-chat", "terminal-mode", "right-panel", "focus-input", "focus-card", "prev-tab", "next-tab",
+  "sidebar-grouping", "locate-in-sidebar", "prev-row", "next-row", "collapse-tree", "expand-tree",
+];
+const existingCommands = ["app:previous-chat", "app:new-agent", "app:new-conversation", "app:open-split-stage"];
+
 export interface AppCommandInput {
   bindings: Bindings;
   /** Which commands have a handler here (shortcuts.ts handlerOf). */
@@ -131,7 +142,7 @@ export interface AppCommandInput {
   /** The machines, in the order ⌘1–9 counts them. */
   machines: { id: string; name: string }[];
   /** Localized commands and scope headings, supplied by the lazy palette's shortcut-labels.ts. */
-  shortcuts: readonly LabeledShortcutDef[];
+  shortcuts: readonly (LabeledShortcutDef & PaletteEligibility)[];
   scopeLabels: Readonly<Record<ShortcutScope, string>>;
   /** Commands that have no shortcut ("New agent…"). */
   extra?: PaletteCommand[];
@@ -142,7 +153,7 @@ export interface AppCommandInput {
 export function appCommands(input: AppCommandInput): PaletteCommand[] {
   const out: PaletteCommand[] = [];
   for (const def of input.shortcuts) {
-    if (!input.available(def.id)) continue;
+    if (!(def.paletteEnabled ?? existingShortcuts.includes(def.id)) || !input.available(def.id)) continue;
     const chord = input.bindings[def.id] ?? def.chord;
     const section = input.scopeLabels[def.scope];
     if (chord.endsWith(`+${DIGITS}`)) {
@@ -153,7 +164,10 @@ export function appCommands(input: AppCommandInput): PaletteCommand[] {
     }
     out.push({ id: `app:${def.id}`, title: def.label, section, icon: def.icon, chord, run: () => input.run(def.id) });
   }
-  return [...out, ...(input.extra ?? [])];
+  for (const command of input.extra ?? []) {
+    if (command.paletteEnabled ?? existingCommands.includes(command.id)) out.push(command);
+  }
+  return out;
 }
 
 /** The keycaps of a command's chord ([] without one). */
@@ -279,6 +293,11 @@ export interface PlaceInput {
   run?: () => void;
   /** More words that find it, space-separated (inbox mail lark…). */
   words?: string;
+}
+
+/** Fixed destinations are opt-in. Navigation and extension providers supply their own eligibility. */
+export function palettePlaceEnabled(place: Pick<PlaceInput, "key"> & PaletteEligibility): boolean {
+  return place.paletteEnabled ?? ["persona", "history", "inbox-history", "shell", "terminals"].includes(place.key);
 }
 
 export interface PlaceHit {

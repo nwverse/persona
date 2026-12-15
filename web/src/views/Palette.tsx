@@ -10,8 +10,10 @@ import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/me
 import { createPortal } from "react-dom";
 import { ago, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../lib/format";
 import { useHerdrTabName } from "../lib/agents-display";
-import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
+import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, palettePlaceEnabled, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
 import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../lib/inbox";
+import { sidebarPageEnabled } from "../lib/sidebar-eligibility";
+import type { SidebarPrefs } from "../lib/sidebar-pages";
 import { useNavPages, type NavPage } from "./Sidebar";
 import type { UIPlace } from "../lib/extension-ui-slots";
 import { toggleExtensionPanel } from "../lib/panel";
@@ -180,7 +182,7 @@ function markSnippetParts(snippet: string, ranges: readonly [number, number][]):
   return out.length ? out : [[snippet, false]];
 }
 
-export type PaletteNavPage = Pick<NavPage, "k" | "label" | "icon" | "navIconUrl" | "to">;
+export type PaletteNavPage = Pick<NavPage, "k" | "modulePage" | "label" | "icon" | "navIconUrl" | "to">;
 export type PaletteRecentChats = { entries: string[]; current: string };
 export type PaletteSavedSearches = ReturnType<typeof useSavedSearches>;
 export type PaletteRuntimeSearch = ReturnType<typeof useRuntimeSearch>;
@@ -306,6 +308,7 @@ interface PaletteSources {
   searchOn: boolean;
   inboxItems: readonly InboxItem[];
   pages: readonly PaletteNavPage[];
+  sidebarPrefs?: SidebarPrefs;
   sidePanels: readonly PaletteSidePanel[];
   recentChats: PaletteRecentChats;
   bindings: Bindings;
@@ -408,7 +411,7 @@ function DefaultPaletteSources(props: PaletteProps) {
   const several = useScope().several;
   const defaultBindings = useBindings();
   const defaultInboxItems = useInbox((s) => s.items);
-  const { all: defaultPages, sidePanels: defaultSidePanels } = useNavPages();
+  const { all: defaultPages, prefs: sidebarPrefs, sidePanels: defaultSidePanels } = useNavPages();
   const features = props.features ?? defaultFeatures;
   const pins = props.pins ?? defaultPins;
   const todosSupported = props.todosSupported ?? defaultTodosSupported;
@@ -442,6 +445,7 @@ function DefaultPaletteSources(props: PaletteProps) {
         searchOn: Boolean(props.searchAssistant) || features.includes("assistant_search"),
         inboxItems: props.inboxItems ?? defaultInboxItems,
         pages: props.pages ?? defaultPages,
+        sidebarPrefs,
         sidePanels: props.sidePanels ?? defaultSidePanels ?? NO_SIDE_PANELS,
         recentChats: props.recentChats ?? defaultRecentChats,
         bindings: props.bindings ?? defaultBindings,
@@ -622,7 +626,7 @@ function PaletteView({
 }: PaletteViewProps) {
   const {
     route, listShown, q, hasControlledQuery, setQ, sessions, assistant, machines, pins, interactions,
-    completeList, panesOn, searchOn, inboxItems, pages, sidePanels, recentChats, bindings, preferTab, owner, manager, epoch, revision, controlledScope, isDeleted, features,
+    completeList, panesOn, searchOn, inboxItems, pages: candidates, sidePanels, recentChats, bindings, preferTab, owner, manager, epoch, revision, controlledScope, isDeleted, features,
   } = sources;
   const homeOn = features.includes(HOME_FEATURE);
   const account = JSON.stringify([owner, epoch]);
@@ -707,12 +711,14 @@ function PaletteView({
   const applyAgentListFilter = onFilterAgentList ?? filterAgentList;
   // the pages come anew each render: kept by what they are, so the list (and the highlight under it) stays put
   const hasAssistant = Boolean(assistant);
+  // Omission affects only the sidebar. A placement qualifies a new page even if the user later omits its row.
+  const pages = candidates.filter((p) => sidebarPageEnabled(p, sources.sidebarPrefs));
   const pagesKey = pages.map((p) => [p.k, p.label, p.icon, p.navIconUrl ?? "", formatHref(p.to)].join("\u0001")).join("\n");
   const sidePanelsKey = sidePanels.map((p) => [p.extension, p.id, p.title, p.extension_name ?? "", p.manager ?? ""].join("\u0001")).join("\n");
   const places = useMemo<PlaceInput[]>(
     () => [
       ...(hasAssistant ? [{ key: "persona", title: t("palette.place_persona"), icon: "home" as const, to: { name: "persona" } as Route }, { key: "history", title: t("sidebar.all_chats"), icon: "list" as const, to: { name: "history" } as Route }] : []),
-      ...pages.map((p) => ({ key: p.k, title: p.label, icon: p.icon, ...(p.navIconUrl ? { navIconUrl: p.navIconUrl } : {}), to: p.to })),
+      ...pages.map((p) => ({ paletteEnabled: true, key: p.k, title: p.label, icon: p.icon, ...(p.navIconUrl ? { navIconUrl: p.navIconUrl } : {}), to: p.to })),
       // the Inbox's History tab, which was the Notifications page (#22964): "Notifications" still finds it
       ...(pages.some((p) => p.k === "inbox") ? [{ key: "inbox-history", title: t("palette.place_inbox_history"), icon: "bell" as const, to: { name: "inbox", view: "history" } as Route }] : []),
       // the Terminal page (/shell) where the hub opens My terminals; else the Terminals list (#4754), to open one and type
@@ -721,6 +727,7 @@ function PaletteView({
       // an extension's side panel pages (docs/extensions/extensions.md "Side panel pages"): opened beside the page, not
       // instead of it; found by their own title too
       ...sidePanels.map((p) => ({
+        paletteEnabled: true,
         key: `side-panel:${p.extension}/${p.id}`,
         title: t("extensions-extensionslots.side_panel_place", { title: p.title }),
         icon: "sidebar" as const,
@@ -728,7 +735,7 @@ function PaletteView({
         run: () => toggleExtensionPanel(p.extension, p.id, p.manager),
         words: [p.title, p.extension_name].filter(Boolean).join(" "),
       })),
-    ].map((p) => ({ ...p, words: [("words" in p ? p.words : "") as string, agentSearch?.placeWords(p.key) ?? ""].filter(Boolean).join(" ") })),
+    ].filter(palettePlaceEnabled).map((p) => ({ ...p, words: [("words" in p ? p.words : "") as string, agentSearch?.placeWords(p.key) ?? ""].filter(Boolean).join(" ") })),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `pages` and `sidePanels` are new each render; their keys say what they hold
     [hasAssistant, pagesKey, sidePanelsKey, panesOn, homeOn, agentSearch],
   );
@@ -872,7 +879,7 @@ function PaletteView({
       ...(back ? [{ id: "app:previous-chat", title: t("palette.previous_chat"), detail: chatTitle(back.s, back.to.name === "persona", false, preferTab), section: SCOPE_LABEL.global, icon: "undo" as const, keywords: "back previous last recent 返回 上一个 最近", run: () => go(back.to) }] : []), // i18n-ignore: search words in both languages, as PLACE_WORDS
       { id: "app:new-agent", title: t("palette.new_agent"), section: SCOPE_LABEL.global, icon: "plus", keywords: "new agent", run: onNewAgent },
       { id: "app:new-conversation", title: t("palette.new_conversation"), section: SCOPE_LABEL.global, icon: "chat", keywords: "persona new", run: () => go({ name: "persona-new" }) },
-      ...(homeOn && agentSearch ? agentSearch.terminalCommands(machines, machinePanes, SCOPE_LABEL.global, go) : []),
+      ...(homeOn && agentSearch ? agentSearch.terminalCommands(machines, machinePanes, SCOPE_LABEL.global, go).map((cmd) => ({ ...cmd, paletteEnabled: true })) : []),
       { id: "app:open-split-stage", title: t("palette.open_split_stage"), section: SCOPE_LABEL.global, icon: "grid", keywords: "split stage multi pane 分屏 多屏", run: () => go({ name: "split" }) }, // i18n-ignore: bilingual command search keywords
     ];
     const ctxCmds = controlledContextCommands === undefined
