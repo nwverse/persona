@@ -50,7 +50,7 @@ func (c *choices) setAuto(on bool) { c.Auto = &on }
 // the caller and written over by the next change).
 func readChoices(dir string) (choices, error) {
 	var c choices
-	b, err := os.ReadFile(filepath.Join(dir, ChoicesFile))
+	b, err := readFile(filepath.Join(dir, ChoicesFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return c, nil
 	}
@@ -67,7 +67,7 @@ func writeChoices(dir string, c choices) error { return writeJSON(filepath.Join(
 
 // ReadStatus is the last check's result as claude-plugin.status.json keeps it (dir: the data directory).
 func ReadStatus(dir string) (*proto.ClaudePlugin, error) {
-	b, err := os.ReadFile(filepath.Join(dir, StatusFile))
+	b, err := readFile(filepath.Join(dir, StatusFile))
 	if err != nil {
 		return nil, err
 	}
@@ -120,9 +120,40 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := retryBusy(func() error { return replaceFile(tmp, path) }); err != nil {
 		return err
 	}
 	cleanup = false
 	return nil
+}
+
+// The files here are replaced whole (writeFileAtomic) while others read them without claude-plugin.lock: the resident
+// node's keeper, a node that is not resident, the doctor, `persona-link status`. A rename replaces a file under its
+// readers, who keep the one they opened (replaceFile and readShared make Windows do the same, replace_windows.go). A
+// handle that does not allow that (busy: on Windows, a reader that is not this package's) is waited for a moment.
+
+// busyTries bounds those tries: with pauseBusy's waits, about 0.4 s in all before the error is returned.
+const busyTries = 10
+
+// pauseBusy waits before try (1-based) of a busy file: 1 ms, doubling up to 128 ms. Tests replace it.
+var pauseBusy = func(try int) { time.Sleep(time.Millisecond << min(try-1, 7)) }
+
+// retryBusy runs op until it succeeds, fails for another reason than a busy file, or busyTries are spent.
+func retryBusy(op func() error) error {
+	err := op()
+	for try := 1; err != nil && busy(err) && try < busyTries; try++ {
+		pauseBusy(try)
+		err = op()
+	}
+	return err
+}
+
+// readFile reads a file writeFileAtomic replaces (readShared, through retryBusy).
+func readFile(path string) ([]byte, error) {
+	var b []byte
+	err := retryBusy(func() (err error) {
+		b, err = readShared(path)
+		return err
+	})
+	return b, err
 }
