@@ -39,6 +39,7 @@ import { TERMINAL_LABS_FIELD, TERMINAL_LOCAL_OUTPUT_FIELD, terminalLabsSource, t
 import { Icon } from "../../ui/icons";
 import { Button, Dialog, Loading } from "../../ui/atoms";
 import { ConfigurationForm, ConfigurationFormView } from "./configuration/ConfigurationForm";
+import { CollaborationWorkspacePreview, type CollaborationWorkspacePreviewField } from "./CollaborationWorkspacePreviews";
 import { VisualCardStylePreview, VisualDensityPreview } from "./VisualAnswerPreviews";
 import { HEALTH_DASHBOARD_ID, healthDashboardLabsSource } from "../../lib/labs-health-dashboard";
 import { HealthDashboardPreview } from "./HealthDashboardPreview";
@@ -246,6 +247,9 @@ function CollaborationWorkspaceLab({ manager, fresh }: { manager: string; fresh:
       ctl={ctl}
       tocTitle={labTocTitle}
       fieldBadge={fresh ? { id: "collaboration_roles", content: <Pill tone="accent">{t("settings-labs.new_badge")}</Pill> } : undefined}
+      fieldExtra={(field) => WORKSPACE_FIELDS.includes(field.id as WorkspaceField)
+        ? <CollaborationWorkspacePreview field={field.id as CollaborationWorkspacePreviewField} on={valueOf(field.id as WorkspaceField) === true} />
+        : undefined}
       beforeFields={(
         <div data-collaboration-workspace-summary className="px-4 py-2.5">
           <p className="text-submeta leading-snug text-ink-3">{t("settings-labs.collaboration_workspace_intro")}</p>

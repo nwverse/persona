@@ -355,6 +355,18 @@ describe("Settings › Labs", () => {
       expect(cards[0].querySelector("[data-collaboration-workspace-status]")?.textContent)
         .toBe(t("settings-labs.collaboration_workspace_status_off"));
       expect(cards[0].querySelector("[data-collaboration-roles-link]")).toBeNull();
+      for (const field of ["collaboration_roles", "workspace_checkpoint_rewind", "worktree_build_cache"]) {
+        const preview = cards[0].querySelector<HTMLElement>(`[data-settings-preview="${field}"]`)!;
+        expect(preview, field).not.toBeNull();
+        expect(preview.getAttribute("data-preview-value")).toBe("off");
+        const before = preview.querySelector<HTMLElement>('[data-preview-option="before"]')!;
+        const after = preview.querySelector<HTMLElement>('[data-preview-option="after"]')!;
+        expect(before.getAttribute("aria-current")).toBe("true");
+        expect(before.className).toContain("ring-1");
+        expect(before.className).toContain("ring-accent");
+        expect(after.getAttribute("aria-current")).toBeNull();
+        expect(after.className).toContain("border-line");
+      }
     } finally {
       act(() => chooseManager(null));
     }
@@ -381,16 +393,30 @@ describe("Settings › Labs", () => {
       const workspace = () => host.querySelector<HTMLElement>('[data-configuration="assistant-collaboration-workspace"]')!;
       const toggle = (field: string) => workspace().querySelector<HTMLButtonElement>(`[data-configuration-field="${field}"] [role="switch"]`)!;
       const status = () => workspace().querySelector("[data-collaboration-workspace-status]")?.textContent;
+      const preview = (field: string) => workspace().querySelector<HTMLElement>(`[data-settings-preview="${field}"]`)!;
+      const previewValue = (field: string) => preview(field).getAttribute("data-preview-value");
+      const currentOption = (field: string) => preview(field).querySelector<HTMLElement>('[aria-current="true"]')?.getAttribute("data-preview-option");
       expect(toggle("collaboration_roles").getAttribute("aria-checked")).toBe("false");
       expect(toggle("workspace_checkpoint_rewind").getAttribute("aria-checked")).toBe("false");
       expect(toggle("worktree_build_cache").getAttribute("aria-checked")).toBe("false");
 
       await click(toggle("collaboration_roles"));
       expect(status()).toBe(t("settings-labs.collaboration_workspace_status", { count: 1 }));
+      expect(previewValue("collaboration_roles")).toBe("on");
+      expect(previewValue("workspace_checkpoint_rewind")).toBe("off");
+      expect(previewValue("worktree_build_cache")).toBe("off");
+      expect(currentOption("collaboration_roles")).toBe("after");
+      expect(currentOption("workspace_checkpoint_rewind")).toBe("before");
       await click(toggle("workspace_checkpoint_rewind"));
       expect(status()).toBe(t("settings-labs.collaboration_workspace_status", { count: 2 }));
+      expect(previewValue("collaboration_roles")).toBe("on");
+      expect(previewValue("workspace_checkpoint_rewind")).toBe("on");
+      expect(previewValue("worktree_build_cache")).toBe("off");
+      expect(currentOption("workspace_checkpoint_rewind")).toBe("after");
       await click(toggle("worktree_build_cache"));
       expect(status()).toBe(t("settings-labs.collaboration_workspace_status", { count: 3 }));
+      expect(previewValue("worktree_build_cache")).toBe("on");
+      expect(currentOption("worktree_build_cache")).toBe("after");
       expect(writes).toEqual([
         { collaboration_roles: true, expected_collaboration_roles: false },
         { workspace_checkpoint_rewind: true, expected_workspace_checkpoint_rewind: false },
@@ -422,12 +448,16 @@ describe("Settings › Labs", () => {
       const status = () => workspace().querySelector("[data-collaboration-workspace-status]")?.textContent;
       const enable = workspace().querySelector<HTMLButtonElement>("[data-collaboration-workspace-enable]")!;
       const disable = workspace().querySelector<HTMLButtonElement>("[data-collaboration-workspace-disable]")!;
+      const previewValues = () => ["collaboration_roles", "workspace_checkpoint_rewind", "worktree_build_cache"]
+        .map((field) => workspace().querySelector(`[data-settings-preview="${field}"]`)?.getAttribute("data-preview-value"));
       expect(disable.disabled).toBe(true);
       await click(enable);
       expect(status()).toBe(t("settings-labs.collaboration_workspace_status", { count: 3 }));
+      expect(previewValues()).toEqual(["on", "on", "on"]);
       expect(enable.disabled).toBe(true);
       await click(disable);
       expect(status()).toBe(t("settings-labs.collaboration_workspace_status_off"));
+      expect(previewValues()).toEqual(["off", "off", "off"]);
       expect(writes).toEqual([
         {
           collaboration_roles: true, expected_collaboration_roles: false,
@@ -440,6 +470,39 @@ describe("Settings › Labs", () => {
           worktree_build_cache: false, expected_worktree_build_cache: true,
         },
       ]);
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("shows all three previews and the summary at their target while a shortcut write is still on the way", async () => {
+    let resolvePut!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { resolvePut = resolve; });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") return pending;
+      return Response.json({ manager: "example", collaboration_roles: false, workspace_checkpoint_rewind: false, worktree_build_cache: false });
+    });
+    chooseManager("example");
+    try {
+      await render();
+      const workspace = () => host.querySelector<HTMLElement>('[data-configuration="assistant-collaboration-workspace"]')!;
+      const previewValue = (field: string) => workspace().querySelector(`[data-settings-preview="${field}"]`)?.getAttribute("data-preview-value");
+      const enable = workspace().querySelector<HTMLButtonElement>("[data-collaboration-workspace-enable]")!;
+      act(() => enable.click());
+      expect(workspace().querySelector("[data-collaboration-workspace-status]")?.textContent)
+        .toBe(t("settings-labs.collaboration_workspace_status", { count: 3 }));
+      expect(["collaboration_roles", "workspace_checkpoint_rewind", "worktree_build_cache"].map(previewValue))
+        .toEqual(["on", "on", "on"]);
+      expect(enable.disabled).toBe(true);
+      await act(async () => {
+        resolvePut(Response.json({ manager: "example", collaboration_roles: true, workspace_checkpoint_rewind: true, worktree_build_cache: true }));
+      });
+      await settle();
+      expect(["collaboration_roles", "workspace_checkpoint_rewind", "worktree_build_cache"].map(previewValue))
+        .toEqual(["on", "on", "on"]);
     } finally {
       act(() => chooseManager(null));
     }
