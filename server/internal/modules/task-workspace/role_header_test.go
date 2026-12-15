@@ -13,25 +13,20 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
-type spyWorkspacePort struct {
-	modapi.WorkspaceConfigPort
+type stubOrchestration struct {
 	modapi.WorkspaceOrchestrationPort
-	modapi.WorkspaceGovernancePort
-	calls      *atomic.Int64
-	passTarget bool
+}
+type stubGovernance struct{ modapi.WorkspaceGovernancePort }
+
+type spyWorkspaceConfig struct {
+	modapi.WorkspaceConfigPort
+	calls *atomic.Int64
 }
 
-func (p *spyWorkspacePort) CheckTarget(w http.ResponseWriter, _ *http.Request) bool {
+func (p *spyWorkspaceConfig) CheckTarget(w http.ResponseWriter, _ *http.Request) bool {
 	p.calls.Add(1)
-	if !p.passTarget {
-		w.WriteHeader(http.StatusTeapot)
-		return false
-	}
-	return true
-}
-
-func (p *spyWorkspacePort) WriteError(w http.ResponseWriter, _ error) {
-	http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+	w.WriteHeader(http.StatusTeapot)
+	return false
 }
 
 type spyTaskPort struct {
@@ -156,15 +151,14 @@ func (h *customHost) AddHubRoute(pattern string, handler http.HandlerFunc) error
 
 func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 	var calls atomic.Int64
-	wp := &spyWorkspacePort{calls: &calls}
 	h := &customHost{
 		mux:   http.NewServeMux(),
 		tasks: &spyTaskPort{calls: &calls},
 		todos: &spyTodoPort{
 			calls:         &calls,
-			config:        wp,
-			orchestration: wp,
-			governance:    wp,
+			config:        &spyWorkspaceConfig{calls: &calls},
+			orchestration: stubOrchestration{},
+			governance:    stubGovernance{},
 		},
 		words: &spyWordsPort{
 			calls:    &calls,
@@ -312,18 +306,17 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 }
 
 func TestWorkspaceRoutesRequireTargetAndService(t *testing.T) {
-	var checks, otherChecks atomic.Int64
-	config := &spyWorkspacePort{calls: &checks}
-	service := &spyWorkspacePort{calls: &otherChecks}
+	var checks atomic.Int64
+	config := &spyWorkspaceConfig{calls: &checks}
 	for _, tc := range []struct {
 		name       string
 		todos      *spyTodoPort
 		want       int
 		wantChecks int64
 	}{
-		{"no target", &spyTodoPort{orchestration: service, governance: service}, http.StatusServiceUnavailable, 0},
+		{"no target", &spyTodoPort{orchestration: stubOrchestration{}, governance: stubGovernance{}}, http.StatusServiceUnavailable, 0},
 		{"no service", &spyTodoPort{config: config}, http.StatusServiceUnavailable, 0},
-		{"target refused", &spyTodoPort{config: config, orchestration: service, governance: service}, http.StatusTeapot, 1},
+		{"target refused", &spyTodoPort{config: config, orchestration: stubOrchestration{}, governance: stubGovernance{}}, http.StatusTeapot, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &customHost{mux: http.NewServeMux(), todos: tc.todos}
@@ -331,14 +324,14 @@ func TestWorkspaceRoutesRequireTargetAndService(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, path := range []string{"/hierarchy/example", "/decisions/groups"} {
-				before, otherBefore := checks.Load(), otherChecks.Load()
+				before := checks.Load()
 				rec := httptest.NewRecorder()
 				h.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, modapi.TaskWorkspacePath+path, nil))
 				if rec.Code != tc.want {
 					t.Errorf("GET %s = %d, want %d", path, rec.Code, tc.want)
 				}
-				if got, other := checks.Load()-before, otherChecks.Load()-otherBefore; got != tc.wantChecks || other != 0 {
-					t.Errorf("GET %s target checks = (%d, %d), want (%d, 0)", path, got, other, tc.wantChecks)
+				if got := checks.Load() - before; got != tc.wantChecks {
+					t.Errorf("GET %s target checks = %d, want %d", path, got, tc.wantChecks)
 				}
 			}
 		})

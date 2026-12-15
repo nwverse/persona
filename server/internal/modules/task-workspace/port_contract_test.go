@@ -21,7 +21,6 @@ import (
 // In particular the owner's entire queue and the personal checklist are not
 // dependencies of the board. Method values passed to jobs and routes count too.
 func TestWorkspacePortContracts(t *testing.T) {
-	const httpMethods = "CheckTarget WriteError"
 	api, module, info := workspaceTypes(t)
 	for _, port := range []struct {
 		name, selected, declaredOnly string
@@ -32,17 +31,17 @@ func TestWorkspacePortContracts(t *testing.T) {
 			name: "WorkspaceConfigPort",
 			selected: `Manager Directions Direction CreateDirection RenameDirection EditDirectionNotes EndDirection
 				Profile EditProfile AttentionPrefs SaveAttentionPrefs ProposeDirectionNotes ProposeProfile ProposeAttentionPrefs`,
-			declaredOnly: httpMethods,
+			declaredOnly: "CheckTarget WriteError",
 		},
 		{
 			name:         "WorkspaceOrchestrationPort",
 			selected:     "Hierarchy SetParent SplitTask MergeTasks WriteConflicts MergeTrain",
-			declaredOnly: httpMethods,
+			declaredOnly: "WriteError",
 		},
 		{
 			name:         "WorkspaceGovernancePort",
 			selected:     "DecisionGroups AnswerDecision Reorganize Retitle TaskTimeline ConfirmWrite",
-			declaredOnly: httpMethods,
+			declaredOnly: "WriteError",
 		},
 		{
 			name:         "OwnerUtterancePort",
