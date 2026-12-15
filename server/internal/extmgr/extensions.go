@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	sdkmail "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -30,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -666,6 +668,9 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if _, compiled := builtinext.LookupProgram(githubwire.ID); !compiled {
 		reg.HoldModule(githubwire.ID, !h.modules().On(githubwire.ID))
 	}
+	if _, compiled := builtinext.LookupProgram(mailID); !compiled {
+		reg.HoldModule(mailID, !h.modules().On(mailID))
+	}
 	h.addStandardBuiltins(reg)
 	reg.Bootstraps = h.opts.BuiltinBootstraps
 	loadErr := reg.Load(ctx)
@@ -1058,7 +1063,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		ps.restoreUpgradeBackup(id, *restore)
 	}
 	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(id)
-	if id == githubwire.ID && ps.reg.ModuleHeld(id) {
+	if (id == githubwire.ID || id == mailID) && ps.reg.ModuleHeld(id) {
 		return nil, nil
 	}
 	if p == nil {
@@ -1337,6 +1342,12 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	m := p.Manifest
 	id := p.Record.ID
 	s := host.Spec{ID: id, Name: m.Name, Logf: ps.hostLogf(), PrivateOutput: p.Record.Granted.Secrets != nil}
+	if claimsMail(m) {
+		if ps.h == nil || !ps.h.trustedMail(ctx, p) {
+			return s, extension.ErrIdentity
+		}
+		s.PrivateOutput = true
+	}
 	if st := ps.stats.of(id); st != nil {
 		s.Observe = st
 	}
@@ -1603,6 +1614,9 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		if !sameExtensionRevision(ps.reg.SnapshotExact(id), p) {
 			return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "retired extension runtime"}
 		}
+		if id == mailID && strings.HasPrefix(method, "mailstore.") {
+			return ps.mailStoreCall(ctx, hp, p, method, params)
+		}
 		if strings.HasPrefix(method, "storage.") {
 			// Keep this process's captured epoch/grants. Re-resolving after the
 			// preliminary fence could lend a retired run the replacement's scope.
@@ -1766,7 +1780,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		for kind, d := range c.KindDescriptions {
 			extensionKinds.Store(c.ID+"/"+kind, d)
 		}
-		if c.ID == githubwire.ID || p.Record.Source == extension.SourceBuiltin && !p.Record.UsesPublicRuntime() {
+		if c.ID == mailID || c.ID == githubwire.ID || p.Record.Source == extension.SourceBuiltin && !p.Record.UsesPublicRuntime() {
 			extensionConnectors.Delete(c.ID)
 		} else if c.ID == imessagewire.ID && ps.h != nil && ps.h.approvedIMessageReader(p.Record, p.Manifest) {
 			extensionConnectors.Delete(c.ID)
@@ -1786,6 +1800,10 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		cfg.RecallNotBefore = hp.recallNotBefore // the program is not asked about a send before this install, whoever asks
 		if c.ID == githubwire.ID && p.Record.Granted.GhLogin && ps.h != nil {
 			cfg.GhToken = ps.h.ghTokenFor
+		}
+		if c.ID == mailID {
+			cfg.Manifest.InboxSwitch = true
+			cfg.Bridge = ps.h.mailClient(hp)
 		}
 		conn := proc.New(cfg)
 		byID[c.ID] = conn
@@ -1851,7 +1869,7 @@ func connectorManifest(c extension.ConnectorItem) connector.Manifest {
 		Unlisted: c.Unlisted, ConfirmAlways: c.ConfirmAlways, WritePolicies: c.WritePolicies,
 		VisibleWrites: c.VisibleWrites, HandlePrefixes: c.HandlePrefixes, Autolinks: c.Autolinks,
 		PollSeconds: c.PollSeconds, Kinds: c.Kinds, ArchiveSources: c.ArchiveSources,
-		MetaDescription: c.MetaDescription, CLI: c.CLI}.Of()
+		HistoryPageLimit: c.HistoryPageLimit, MetaDescription: c.MetaDescription, CLI: c.CLI}.Of()
 	slices.Sort(m.Capabilities)
 	return m
 }
@@ -2121,5 +2139,89 @@ func (h *Manager) syncGitHubConnector() bool {
 		}
 	}
 	h.extensions.apply(h.ctx, githubwire.ID)
+	return true
+}
+
+const mailID = "mail"
+
+// The manager's stable service follows the currently admitted installation.
+// Connector actions and archive calls additionally pin their original runtime.
+func (h *Manager) mailClient(bound *hubExtension) hostedMail {
+	client := mailhost.NewClient(func(ctx context.Context, method string, in, out any) error {
+		ps := h.extensions
+		if ps == nil || h.connectors == nil || !h.connectors.Enabled(mailID) {
+			return mailhost.ErrUnavailable
+		}
+		hp := ps.runtimeAt(mailID)
+		if hp == nil || bound != nil && bound != hp || hp.proc == nil || len(hp.conns) != 1 || h.connectors.Get(mailID) != hp.conns[0] {
+			return mailhost.ErrUnavailable
+		}
+		p := ps.reg.SnapshotExact(mailID)
+		if !h.trustedMail(ctx, p) || !hp.recordUpdatedAt.Equal(p.Record.UpdatedAt) {
+			return mailhost.ErrUnavailable
+		}
+		err := hp.proc.Call(ctx, method, in, out)
+		// Keep an acknowledged write even if retirement raced its reply.
+		// Stale archive reads cannot publish a new checkpoint.
+		if err == nil && method == "connector.archive.changes" && ps.runtimeAt(mailID) != hp {
+			return mailhost.ErrUnavailable
+		}
+		return err
+	})
+	return hostedMail{h: h, Client: client}
+}
+
+func (c hostedMail) BindRun(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+	hp := c.h.extensions.runtimeAt(mailID)
+	if hp == nil || hp.proc == nil {
+		return nil, nil, false
+	}
+	return hp.proc.BindRun(ctx)
+}
+
+func (h *Manager) mailAvailable() bool {
+	return h.mail != nil && h.connectors != nil && h.connectors.Enabled(mailID) && h.connectors.Get(mailID) != nil
+}
+
+func (h *Manager) startMail() {
+	_, ok := h.store.(mailStore)
+	if !ok {
+		return
+	}
+	h.mail = h.mailClient(nil)
+}
+
+func (ps *extensions) mailStoreCall(ctx context.Context, hp *hubExtension, p *extension.Extension, method string, raw json.RawMessage) (any, error) {
+	h := ps.h
+	db, ok := h.store.(mailStore)
+	if !ok || h.mail == nil || !h.trustedMail(ctx, p) {
+		return nil, extension.ErrIdentity
+	}
+	ch := h.connectorChange(mailID)
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if ps.runtimeAt(mailID) != hp || !hp.proc.OwnsInvocation(ctx) || !h.connectors.Enabled(mailID) || !sameExtensionRevision(ps.reg.SnapshotExact(mailID), p) {
+		return nil, extension.ErrIdentity
+	}
+	cfg := sdkmail.RuntimeConfig{
+		GoogleClientID:    sdkmail.OAuthClientID(h.cfg.Google.ClientID),
+		GoogleProxy:       h.cfg.Google.Proxy,
+		MicrosoftClientID: sdkmail.OAuthClientID(h.cfg.Microsoft.ClientID),
+		MicrosoftRedirect: h.cfg.Microsoft.RedirectURI,
+	}
+	return mailhost.StoreCall(ctx, h.cfg.dir, db, h.secret, cfg, method, raw)
+}
+
+func (h *Manager) syncMailConnector() bool {
+	if h.ctx == nil || h.ctx.Err() != nil || h.extensions == nil {
+		return false
+	}
+	reg := h.extensions.reg
+	off := !h.modules().On(mailID)
+	if reg == nil || reg.ModuleHeld(mailID) == off {
+		return false
+	}
+	reg.HoldModule(mailID, off)
+	h.extensions.apply(h.ctx, mailID)
 	return true
 }

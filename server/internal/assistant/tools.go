@@ -937,8 +937,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		params["steer"] = true // agent_send interjections steer a running turn mid-turn instead of waiting in a local queue
 		params["message_source"] = prompts.SentSource(self, text)
 		if me, ok := s.session(ctx, machine, self); ok {
-			// who wrote it: an outside Claude's inbox and the card of a message it holds name them (#25790, #25941)
-			params["relay_from"], params["relay_from_session"], params["relay_from_runtime"] = agentLabel(me), self, models.KindName(me.Agent)
+			// who wrote it: an outside Claude's inbox and the card of a message it holds name them (#25790, #25941, #16407)
+			params["relay_from"], params["relay_from_machine"], params["relay_from_session"], params["relay_from_runtime"] = agentLabel(me), cmp.Or(machine, me.MachineID), self, models.KindName(me.Agent)
 		}
 		inputID := ""
 		switch {
@@ -1195,9 +1195,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		dispatch := PlanTask{Cwd: a.Cwd, Machine: a.Machine, Workspace: a.Workspace}
 		if err := s.normalizeDispatchWorkspace(ctx, machine, self, &dispatch); err != nil {
 			return "", fmt.Errorf("%w; no agent was started", err)
-		}
-		if dispatch.spaceWorkspace() && a.Machine != "" && s.canonical(a.Machine) != s.canonical(dispatch.Machine) {
-			return "", i18n.Err("assistant-tasks_workspace.space_host_required")
 		}
 		if a.Machine == "" || dispatch.spaceWorkspace() {
 			a.Machine = dispatch.Machine

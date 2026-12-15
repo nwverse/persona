@@ -1,6 +1,11 @@
 package persona.feature.assistant.artifacts
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -11,11 +16,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
@@ -24,10 +32,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import persona.core.contracts.Artifact
 import persona.core.contracts.ArtifactDraft
 import persona.core.contracts.ArtifactDraftDetailResponse
+import persona.core.contracts.ArtifactStateExportResult
+import persona.core.contracts.ArtifactStateScopeTarget
 import persona.core.contracts.ArtifactsApiException
 import persona.core.contracts.api.ArtifactsApi
 import persona.core.designsystem.FeedbackStyle
@@ -58,6 +71,7 @@ import persona.core.domain.artifacts.PublishedPagesStore
 import persona.core.domain.artifacts.formatArtifactBytes
 import persona.feature.chat.ArtifactNetworkTag
 import persona.feature.chat.ArtifactOriginLine
+import persona.feature.chat.artifactApiErrorMessage
 import persona.core.designsystem.R as DesignR
 
 /**
@@ -70,6 +84,8 @@ fun PublishedPagesScreen(
     hubOrigins: () -> Set<String> = { emptySet() },
     onBack: (() -> Unit)? = null,
     onOpenExternalUrl: ((String) -> Unit)? = null,
+    onOpenOwnerUrl: ((String) -> Unit)? = null,
+    onExportJsonFile: (suspend (ArtifactStateExportResult) -> Boolean)? = null,
 ) {
     if (api == null) {
         JListPage(
@@ -92,55 +108,155 @@ fun PublishedPagesScreen(
     LaunchedEffect(store) { store.load(isRefresh = false) }
 
     PublishedPagesScreenContent(
+        api = api,
         store = store,
         state = state,
         hubOrigin = hubOrigin,
         hubOrigins = hubOrigins,
         onBack = onBack,
         onOpenExternalUrl = onOpenExternalUrl,
+        onOpenOwnerUrl = onOpenOwnerUrl,
+        onExportJsonFile = onExportJsonFile,
     )
 }
 
 @Composable
 internal fun PublishedPagesScreenContent(
+    api: ArtifactsApi,
     store: PublishedPagesStore,
     state: PublishedPagesState,
     hubOrigin: String = "",
     hubOrigins: () -> Set<String> = { emptySet() },
     onBack: (() -> Unit)? = null,
     onOpenExternalUrl: ((String) -> Unit)? = null,
+    onOpenOwnerUrl: ((String) -> Unit)? = null,
+    onExportJsonFile: (suspend (ArtifactStateExportResult) -> Boolean)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val feedback = LocalAppFeedback.current
     val copy = rememberCopy()
+    val toolbarColor = PersonaTheme.palette.surfaceOpaque.toArgb()
 
     var actionError by remember { mutableStateOf<String?>(null) }
     var extendingArtifact by remember { mutableStateOf<Artifact?>(null) }
     var versionsArtifact by remember { mutableStateOf<Artifact?>(null) }
     var revokingArtifact by remember { mutableStateOf<Artifact?>(null) }
+    var dataArtifactId by remember { mutableStateOf<String?>(null) }
+    var deletingArtifactId by remember { mutableStateOf<String?>(null) }
+    var deleteBusy by remember { mutableStateOf(false) }
+    var deleteExportBusy by remember { mutableStateOf(false) }
+    var deleteExported by remember { mutableStateOf(false) }
+    var deleteError by remember { mutableStateOf<String?>(null) }
+    var signOutAllOpen by remember { mutableStateOf(false) }
+    var signOutAllBusy by remember { mutableStateOf(false) }
+    var signOutAllError by remember { mutableStateOf<String?>(null) }
     var uploadOpen by remember { mutableStateOf(false) }
+    var updatingArtifact by remember { mutableStateOf<Artifact?>(null) }
+    var previewTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var reviewDraft by remember { mutableStateOf<ArtifactDraftDetailResponse?>(null) }
 
+    var pendingExportPayload by remember { mutableStateOf<ArtifactStateExportResult?>(null) }
+    var pendingExportDeferred by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
+
+    val exportDocumentLauncher = if (LocalActivityResultRegistryOwner.current != null) {
+        rememberLauncherForActivityResult(
+            ActivityResultContracts.CreateDocument("application/json"),
+        ) { uri: Uri? ->
+            val payload = pendingExportPayload
+            val deferred = pendingExportDeferred
+            pendingExportPayload = null
+            pendingExportDeferred = null
+            if (payload == null || deferred == null) return@rememberLauncherForActivityResult
+            if (uri == null) {
+                val _ = deferred.complete(false)
+                return@rememberLauncherForActivityResult
+            }
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val out = context.contentResolver.openOutputStream(uri)
+                            ?: throw java.io.IOException("Unable to open output stream")
+                        out.use { it.write(payload.bytes) }
+                    }
+                    val _ = deferred.complete(true)
+                } catch (cancelled: CancellationException) {
+                    deferred.cancel(cancelled)
+                    throw cancelled
+                } catch (error: Exception) {
+                    val _ = deferred.completeExceptionally(error)
+                }
+            }
+        }
+    } else {
+        null
+    }
+
     val linkCopiedText = stringResource(DesignR.string.designsystem_web_publishing_link_copied)
-    val linkKeyUnavailableText = stringResource(DesignR.string.designsystem_web_publishing_link_key_unavailable)
     val unsafeOriginText = stringResource(DesignR.string.designsystem_web_publishing_preview_unsafe_origin)
+    val unsafeSignInUrlText = stringResource(DesignR.string.designsystem_web_publishing_sign_in_unsafe_url)
     val previewUnavailableText = stringResource(DesignR.string.designsystem_web_publishing_preview_unavailable)
-    val expiryUpdatedText = stringResource(DesignR.string.designsystem_web_publishing_expiry_updated)
     val autoUpdateOffText = stringResource(DesignR.string.designsystem_web_publishing_auto_update_disabled_toast)
-    val revokedToastText = stringResource(DesignR.string.designsystem_web_publishing_revoked_toast)
     val republishedToastText = stringResource(DesignR.string.designsystem_web_publishing_republished_toast)
-    val publishedToastText = stringResource(DesignR.string.designsystem_web_publishing_published_toast)
     val draftDeclinedText = stringResource(DesignR.string.designsystem_web_publishing_draft_declined)
+    val signedOutAllToastText = stringResource(DesignR.string.designsystem_web_publishing_sign_out_all_pages_toast)
+    val permanentDeletedToastText = stringResource(DesignR.string.designsystem_web_publishing_permanent_deleted_toast)
+    val exportedToastText = stringResource(DesignR.string.designsystem_web_publishing_state_exported_toast)
 
     fun reportFailure(error: Throwable) {
-        val message = when {
-            error is ArtifactsApiException && error.isLinkKeyUnavailable -> linkKeyUnavailableText
-            else -> error.message ?: error::class.simpleName.orEmpty()
-        }
+        val message = publishedPageErrorMessage(context, error)
         actionError = message
         feedback?.notice(message, FeedbackStyle.Error)
+    }
+
+    fun isSafePreviewUrl(rawUrl: String): Boolean {
+        if (rawUrl.isBlank()) return false
+        return ArtifactOriginSecurity.isSafePreviewUrl(
+            rawUrl,
+            hubOrigin = hubOrigin,
+            allowedPublishingOrigin = state.config?.publicOrigin.orEmpty(),
+            hubOrigins = hubOrigins(),
+        )
+    }
+
+    suspend fun exportJsonFile(export: ArtifactStateExportResult): Boolean {
+        if (onExportJsonFile != null) {
+            return onExportJsonFile(export)
+        }
+        val launcher = exportDocumentLauncher
+        if (launcher == null) {
+            return withContext(Dispatchers.IO) {
+                shareExportedJsonViaFileProvider(context, export)
+            }
+        }
+        val previous = pendingExportDeferred
+        if (previous != null && !previous.isCompleted) {
+            val _ = previous.complete(false)
+        }
+        val deferred = CompletableDeferred<Boolean>()
+        pendingExportPayload = export
+        pendingExportDeferred = deferred
+        return try {
+            try {
+                launcher.launch(sanitizeExportFileName(export.filename))
+            } catch (_: ActivityNotFoundException) {
+                if (pendingExportDeferred === deferred) {
+                    pendingExportPayload = null
+                    pendingExportDeferred = null
+                }
+                val _ = deferred.complete(false)
+                return withContext(Dispatchers.IO) {
+                    shareExportedJsonViaFileProvider(context, export)
+                }
+            }
+            deferred.await()
+        } finally {
+            if (pendingExportDeferred === deferred) {
+                pendingExportPayload = null
+                pendingExportDeferred = null
+            }
+        }
     }
 
     fun launchAction(block: suspend () -> Unit) {
@@ -155,36 +271,59 @@ internal fun PublishedPagesScreenContent(
         }
     }
 
-    fun openSafeUrl(rawUrl: String, allowClaim: Boolean) {
+    fun openSafeUrl(rawUrl: String, isClaimUrl: Boolean) {
         if (rawUrl.isBlank()) {
             actionError = previewUnavailableText
             return
         }
         val allowedOrigin = state.config?.publicOrigin.orEmpty()
         val allHubOrigins = hubOrigins()
-        val safe = ArtifactOriginSecurity.isSafePreviewUrl(
-            rawUrl,
-            hubOrigin = hubOrigin,
-            allowedPublishingOrigin = allowedOrigin,
-            hubOrigins = allHubOrigins,
-        ) || (
-            allowClaim && ArtifactOriginSecurity.isSafeClaimUrl(
+        val safe = if (isClaimUrl) {
+            ArtifactOriginSecurity.isSafeClaimUrl(
                 rawUrl,
                 hubOrigin = hubOrigin,
                 allowedPublishingOrigin = allowedOrigin,
                 hubOrigins = allHubOrigins,
             )
+        } else {
+            ArtifactOriginSecurity.isSafePreviewUrl(
+                rawUrl,
+                hubOrigin = hubOrigin,
+                allowedPublishingOrigin = allowedOrigin,
+                hubOrigins = allHubOrigins,
             )
+        }
         if (!safe) {
-            actionError = unsafeOriginText
-            feedback?.notice(unsafeOriginText, FeedbackStyle.Error)
+            val message = if (isClaimUrl) unsafeSignInUrlText else unsafeOriginText
+            actionError = message
+            feedback?.notice(message, FeedbackStyle.Error)
             return
         }
         actionError = null
-        if (onOpenExternalUrl != null) {
+        if (isClaimUrl) {
+            val ownerHandler = onOpenOwnerUrl ?: onOpenExternalUrl
+            if (ownerHandler != null) {
+                ownerHandler(rawUrl)
+            } else {
+                try {
+                    openUrlInCustomTabOrBrowser(
+                        context = context,
+                        url = rawUrl,
+                        toolbarColor = toolbarColor,
+                        disableShare = true,
+                    )
+                } catch (error: Exception) {
+                    reportFailure(error)
+                }
+            }
+        } else if (onOpenExternalUrl != null) {
             onOpenExternalUrl(rawUrl)
         } else {
-            runCatching { uriHandler.openUri(rawUrl) }.onFailure(::reportFailure)
+            try {
+                uriHandler.openUri(rawUrl)
+            } catch (error: Exception) {
+                reportFailure(error)
+            }
         }
     }
 
@@ -194,15 +333,19 @@ internal fun PublishedPagesScreenContent(
             putExtra(Intent.EXTRA_TEXT, url)
             putExtra(Intent.EXTRA_SUBJECT, title)
         }
-        runCatching { context.startActivity(Intent.createChooser(intent, title)) }.onFailure(::reportFailure)
+        try {
+            context.startActivity(Intent.createChooser(intent, title))
+        } catch (error: Exception) {
+            reportFailure(error)
+        }
     }
 
-    val cardActions = remember(store, state.config, hubOrigin, hubOrigins, onOpenExternalUrl) {
+    val cardActions = remember(store, state.config, hubOrigin, hubOrigins, onOpenExternalUrl, onOpenOwnerUrl, toolbarColor) {
         PublishedPageCardActions(
             onOpenPage = { artifact ->
                 launchAction {
-                    val url = store.fetchOwnerOpenUrl(artifact)
-                    openSafeUrl(url, allowClaim = true)
+                    val target = store.fetchOwnerOpenTarget(artifact)
+                    openSafeUrl(target.url, isClaimUrl = target.isClaimUrl)
                 }
             },
             onCopyLink = { artifact ->
@@ -222,8 +365,24 @@ internal fun PublishedPagesScreenContent(
             onOpenPreview = { artifact ->
                 launchAction {
                     val url = store.fetchPreviewUrl(artifact.artifactId)
-                    openSafeUrl(url, allowClaim = false)
+                    if (url.isBlank()) {
+                        actionError = previewUnavailableText
+                    } else if (!isSafePreviewUrl(url)) {
+                        actionError = unsafeOriginText
+                        feedback?.notice(unsafeOriginText, FeedbackStyle.Error)
+                    } else {
+                        actionError = null
+                        previewTarget = artifact.title to url
+                    }
                 }
+            },
+            onOpenData = { artifact ->
+                actionError = null
+                dataArtifactId = artifact.artifactId
+            },
+            onUploadNewVersion = { artifact ->
+                actionError = null
+                updatingArtifact = artifact
             },
             onExtendExpiry = { artifact -> extendingArtifact = artifact },
             onDisableAutoUpdate = { artifact ->
@@ -241,6 +400,12 @@ internal fun PublishedPagesScreenContent(
                     actionError = null
                     feedback?.notice(republishedToastText, FeedbackStyle.Success)
                 }
+            },
+            onPermanentDelete = { artifact ->
+                actionError = null
+                deleteError = null
+                deleteExported = false
+                deletingArtifactId = artifact.artifactId
             },
             onCopyUrl = { url -> copy(url, linkCopiedText) },
             onShareUrl = { url, title -> shareUrl(url, title) },
@@ -362,6 +527,10 @@ internal fun PublishedPagesScreenContent(
                         origin = state.config?.publicOrigin.orEmpty(),
                         onQueryChange = store::setQuery,
                         onFilterChange = store::setFilter,
+                        onSignOutAllPages = {
+                            signOutAllError = null
+                            signOutAllOpen = true
+                        },
                     )
                 }
                 val visible = state.filteredArtifacts
@@ -393,18 +562,186 @@ internal fun PublishedPagesScreenContent(
         }
     }
 
+    val dataArtifact = dataArtifactId?.let { id -> state.artifacts.firstOrNull { it.artifactId == id } }
+    val deletingArtifact = deletingArtifactId?.let { id -> state.artifacts.firstOrNull { it.artifactId == id } }
+
+    PublishedPagesOverlays(
+        api = api,
+        store = store,
+        state = state,
+        extendingArtifact = extendingArtifact,
+        versionsArtifact = versionsArtifact,
+        revokingArtifact = revokingArtifact,
+        dataArtifact = dataArtifact,
+        deletingArtifact = deletingArtifact,
+        deleteBusy = deleteBusy,
+        deleteExportBusy = deleteExportBusy,
+        deleteExported = deleteExported,
+        deleteError = deleteError,
+        signOutAllOpen = signOutAllOpen,
+        signOutAllBusy = signOutAllBusy,
+        signOutAllError = signOutAllError,
+        previewTarget = previewTarget,
+        uploadOpen = uploadOpen,
+        updatingArtifact = updatingArtifact,
+        reviewDraft = reviewDraft,
+        isSafePreviewUrl = ::isSafePreviewUrl,
+        onOpenSafeUrl = ::openSafeUrl,
+        onCopyUrl = { url -> copy(url, linkCopiedText) },
+        onShareUrl = ::shareUrl,
+        onExportJson = ::exportJsonFile,
+        onLaunchAction = ::launchAction,
+        onDismissExtend = { extendingArtifact = null },
+        onDismissVersions = { versionsArtifact = null },
+        onDismissRevoke = { revokingArtifact = null },
+        onDismissData = { dataArtifactId = null },
+        onExportBeforeDelete = { target ->
+            if (!deleteExportBusy && !deleteBusy) {
+                deleteExportBusy = true
+                deleteError = null
+                scope.launch {
+                    try {
+                        val exported = store.exportState(target.artifactId, ArtifactStateScopeTarget.All)
+                        val saved = exportJsonFile(exported)
+                        if (saved) {
+                            deleteExported = true
+                            feedback?.notice(exportedToastText, FeedbackStyle.Success)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        deleteError = publishedPageExportErrorMessage(context, error)
+                    } finally {
+                        deleteExportBusy = false
+                    }
+                }
+            }
+        },
+        onConfirmPermanentDelete = { target ->
+            if (!deleteBusy && !deleteExportBusy) {
+                deleteBusy = true
+                deleteError = null
+                scope.launch {
+                    try {
+                        val _ = store.permanentDelete(target)
+                        deletingArtifactId = null
+                        deleteExported = false
+                        feedback?.notice(permanentDeletedToastText, FeedbackStyle.Success)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        deleteError = publishedPageErrorMessage(context, error)
+                        if (error is ArtifactsApiException &&
+                            (error.isRevisionConflict || error.isNotRevoked || error.isNotFound)
+                        ) {
+                            store.load(isRefresh = true)
+                        }
+                    } finally {
+                        deleteBusy = false
+                    }
+                }
+            }
+        },
+        onDismissPermanentDelete = {
+            if (!deleteBusy && !deleteExportBusy) {
+                deletingArtifactId = null
+                deleteError = null
+            }
+        },
+        onConfirmSignOutAll = {
+            if (!signOutAllBusy) {
+                signOutAllBusy = true
+                signOutAllError = null
+                scope.launch {
+                    try {
+                        val _ = store.revokeAllOwnerSessions()
+                        signOutAllOpen = false
+                        feedback?.notice(signedOutAllToastText, FeedbackStyle.Success)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        signOutAllError = publishedPageErrorMessage(context, error)
+                    } finally {
+                        signOutAllBusy = false
+                    }
+                }
+            }
+        },
+        onDismissSignOutAll = {
+            if (!signOutAllBusy) {
+                signOutAllOpen = false
+                signOutAllError = null
+            }
+        },
+        onDismissPreview = { previewTarget = null },
+        onDismissUpload = {
+            uploadOpen = false
+            updatingArtifact = null
+        },
+        onDismissReview = { reviewDraft = null },
+    )
+}
+
+@Composable
+private fun PublishedPagesOverlays(
+    api: ArtifactsApi,
+    store: PublishedPagesStore,
+    state: PublishedPagesState,
+    extendingArtifact: Artifact?,
+    versionsArtifact: Artifact?,
+    revokingArtifact: Artifact?,
+    dataArtifact: Artifact?,
+    deletingArtifact: Artifact?,
+    deleteBusy: Boolean,
+    deleteExportBusy: Boolean,
+    deleteExported: Boolean,
+    deleteError: String?,
+    signOutAllOpen: Boolean,
+    signOutAllBusy: Boolean,
+    signOutAllError: String?,
+    previewTarget: Pair<String, String>?,
+    uploadOpen: Boolean,
+    updatingArtifact: Artifact?,
+    reviewDraft: ArtifactDraftDetailResponse?,
+    isSafePreviewUrl: (String) -> Boolean,
+    onOpenSafeUrl: (String, Boolean) -> Unit,
+    onCopyUrl: (String) -> Unit,
+    onShareUrl: (String, String) -> Unit,
+    onExportJson: suspend (ArtifactStateExportResult) -> Boolean,
+    onLaunchAction: (suspend () -> Unit) -> Unit,
+    onDismissExtend: () -> Unit,
+    onDismissVersions: () -> Unit,
+    onDismissRevoke: () -> Unit,
+    onDismissData: () -> Unit,
+    onExportBeforeDelete: (Artifact) -> Unit,
+    onConfirmPermanentDelete: (Artifact) -> Unit,
+    onDismissPermanentDelete: () -> Unit,
+    onConfirmSignOutAll: () -> Unit,
+    onDismissSignOutAll: () -> Unit,
+    onDismissPreview: () -> Unit,
+    onDismissUpload: () -> Unit,
+    onDismissReview: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val feedback = LocalAppFeedback.current
+    val expiryUpdatedText = stringResource(DesignR.string.designsystem_web_publishing_expiry_updated)
+    val revokedToastText = stringResource(DesignR.string.designsystem_web_publishing_revoked_toast)
+    val publishedToastText = stringResource(DesignR.string.designsystem_web_publishing_published_toast)
+    val draftDeclinedText = stringResource(DesignR.string.designsystem_web_publishing_draft_declined)
+
     extendingArtifact?.let { target ->
         ArtifactExpirySheet(
             artifact = target,
             busy = state.busyArtifactId == target.artifactId,
             onSelectDays = { days ->
-                launchAction {
+                onLaunchAction {
                     store.extendExpiry(target, days)
-                    extendingArtifact = null
+                    onDismissExtend()
                     feedback?.notice(expiryUpdatedText, FeedbackStyle.Success)
                 }
             },
-            onDismiss = { extendingArtifact = null },
+            onDismiss = onDismissExtend,
         )
     }
 
@@ -417,7 +754,7 @@ internal fun PublishedPagesScreenContent(
                 val restoredText = context.getString(DesignR.string.designsystem_web_publishing_restored_toast, version)
                 feedback?.notice(restoredText, FeedbackStyle.Success)
             },
-            onDismiss = { versionsArtifact = null },
+            onDismiss = onDismissVersions,
         )
     }
 
@@ -426,58 +763,147 @@ internal fun PublishedPagesScreenContent(
             artifact = target,
             busy = state.busyArtifactId == target.artifactId,
             onConfirm = {
-                launchAction {
+                onLaunchAction {
                     store.revoke(target)
-                    revokingArtifact = null
+                    onDismissRevoke()
                     feedback?.notice(revokedToastText, FeedbackStyle.Success)
                 }
             },
-            onDismiss = { revokingArtifact = null },
+            onDismiss = onDismissRevoke,
+        )
+    }
+
+    dataArtifact?.let { target ->
+        PublishedPageDataSheet(
+            api = api,
+            artifact = target,
+            onArtifactUpdated = store::syncArtifact,
+            onUsageChanged = store::updateArtifactStateSummary,
+            onRefreshArtifacts = { store.load(isRefresh = true) },
+            onExportJson = onExportJson,
+            onDismiss = onDismissData,
+        )
+    }
+
+    deletingArtifact?.let { target ->
+        PermanentDeleteArtifactDialog(
+            artifact = target,
+            deleteBusy = deleteBusy,
+            exportBusy = deleteExportBusy,
+            exported = deleteExported,
+            error = deleteError,
+            onExportFirst = { onExportBeforeDelete(target) },
+            onConfirmDelete = { onConfirmPermanentDelete(target) },
+            onDismiss = onDismissPermanentDelete,
+        )
+    }
+
+    if (signOutAllOpen) {
+        SignOutAllPagesDialog(
+            busy = signOutAllBusy,
+            error = signOutAllError,
+            onConfirm = onConfirmSignOutAll,
+            onDismiss = onDismissSignOutAll,
+        )
+    }
+
+    previewTarget?.let { (previewTitle, previewUrl) ->
+        ArtifactPreviewSheet(
+            title = previewTitle,
+            previewUrl = previewUrl,
+            safeToEmbed = isSafePreviewUrl(previewUrl),
+            onOpenInBrowser = { url -> onOpenSafeUrl(url, false) },
+            onDismiss = onDismissPreview,
         )
     }
 
     val uploadConfig = state.config
-    if (uploadOpen && uploadConfig != null) {
-        ArtifactUploadSheet(
-            config = uploadConfig,
-            onCreateDraft = { bytes, contentType, title, summary, network, allowDownloads, expiresInDays ->
-                store.createUploadDraft(
-                    bytes = bytes,
-                    contentType = contentType,
-                    title = title,
-                    summary = summary,
-                    networkLevel = network,
-                    allowDownloads = allowDownloads,
-                    expiresInDays = expiresInDays,
-                )
-            },
-            onDraftCreated = { detail ->
-                uploadOpen = false
-                reviewDraft = detail
-            },
-            onDismiss = { uploadOpen = false },
-        )
+    if ((uploadOpen || updatingArtifact != null) && uploadConfig != null) {
+        val target = updatingArtifact
+        key(target?.artifactId ?: "new-page") {
+            ArtifactUploadSheet(
+                config = uploadConfig,
+                targetArtifact = target,
+                isPreviewUrlSafe = isSafePreviewUrl,
+                onCreateFileDraft = { bytes, contentType, title, summary, network, allowDownloads, expiresInDays, targetId, draftId ->
+                    store.createUploadDraft(
+                        bytes = bytes,
+                        contentType = contentType,
+                        title = title,
+                        summary = summary,
+                        networkLevel = network,
+                        allowDownloads = allowDownloads,
+                        expiresInDays = expiresInDays,
+                        targetArtifactId = targetId,
+                        draftId = draftId,
+                    )
+                },
+                onCreateJsonDraft = { html, title, summary, network, allowDownloads, suggestedExpiryDays, targetId, draftId ->
+                    store.createJsonDraft(
+                        html = html,
+                        title = title,
+                        summary = summary,
+                        networkLevel = network,
+                        allowDownloads = allowDownloads,
+                        suggestedExpiryDays = suggestedExpiryDays,
+                        targetArtifactId = targetId,
+                        draftId = draftId,
+                    )
+                },
+                onPublishDraft = { detail, expiryChoice ->
+                    store.publishDraft(detail.draft, expiryChoice, autoUpdate = false)
+                },
+                onDiscardDraft = { draftId, revision ->
+                    scope.launch { store.discardOwnerDraft(draftId, revision) }
+                },
+                onOpenUrl = { url -> onOpenSafeUrl(url, false) },
+                onCopyUrl = onCopyUrl,
+                onShareUrl = onShareUrl,
+                onPublished = { published ->
+                    val toastText = if (target != null) {
+                        context.getString(
+                            DesignR.string.designsystem_web_publishing_version_published_toast,
+                            published.currentVersion,
+                        )
+                    } else {
+                        publishedToastText
+                    }
+                    feedback?.notice(toastText, FeedbackStyle.Success)
+                },
+                onDismiss = onDismissUpload,
+            )
+        }
     }
 
     reviewDraft?.let { detail ->
         PendingDraftReviewSheet(
             initialDetail = detail,
-            onOpenPreview = { url -> openSafeUrl(url, allowClaim = false) },
+            isPreviewUrlSafe = isSafePreviewUrl,
+            onOpenPreview = { url -> onOpenSafeUrl(url, false) },
             onPublish = { current, choice, autoUpdate ->
                 store.publishDraft(current.draft, choice, autoUpdate = autoUpdate)
             },
             onDecline = { current ->
                 store.declineDraft(current.draft)
             },
-            onPublished = {
-                reviewDraft = null
-                feedback?.notice(publishedToastText, FeedbackStyle.Success)
+            onPublished = { published ->
+                val wasUpdate = !detail.draft.targetArtifactId.isNullOrBlank()
+                onDismissReview()
+                val toastText = if (wasUpdate) {
+                    context.getString(
+                        DesignR.string.designsystem_web_publishing_version_published_toast,
+                        published.currentVersion,
+                    )
+                } else {
+                    publishedToastText
+                }
+                feedback?.notice(toastText, FeedbackStyle.Success)
             },
             onDeclined = {
-                reviewDraft = null
+                onDismissReview()
                 feedback?.notice(draftDeclinedText, FeedbackStyle.Info)
             },
-            onDismiss = { reviewDraft = null },
+            onDismiss = onDismissReview,
         )
     }
 }
@@ -491,13 +917,29 @@ private fun PublishedPagesFilters(
     origin: String,
     onQueryChange: (String) -> Unit,
     onFilterChange: (ArtifactFilter) -> Unit,
+    onSignOutAllPages: () -> Unit,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth().padding(bottom = Tokens.Space.s),
         verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
     ) {
-        if (origin.isNotBlank()) {
-            JTag(text = origin, tone = Tone.Neutral)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (origin.isNotBlank()) {
+                JTag(text = origin, tone = Tone.Neutral)
+            }
+            JButton(
+                text = stringResource(DesignR.string.designsystem_web_publishing_sign_out_all_pages_action),
+                onClick = onSignOutAllPages,
+                kind = JButtonKind.Secondary,
+                size = JButtonSize.Small,
+                icon = PersonaIcons.locked,
+                modifier = Modifier.testTag("published-pages-revoke-all"),
+            )
         }
         JSearchField(
             query = query,
@@ -509,6 +951,7 @@ private fun PublishedPagesFilters(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
             verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             JChip(
                 text = stringResource(DesignR.string.designsystem_web_publishing_filter_all),

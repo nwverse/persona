@@ -27,10 +27,10 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
-	"github.com/nwverse/persona/server/internal/extmgr/mailport"
+
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/mailwire"
+
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -65,15 +65,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	}
 	defer close(h.stopped)
 	h.ctx = ctx
-	if ms, ok := h.store.(mailStore); ok && mailport.Factory(h.modules()) != nil {
-		var err error
-		if h.mail, err = mailport.Factory(h.modules())(mailwire.Config{DataDir: h.cfg.dir, SecretKey: h.secretKeyPath(), Store: ms,
-			GoogleClientID: h.cfg.Google.ClientID, GoogleProxy: h.cfg.Google.Proxy,
-			MicrosoftClientID: h.cfg.Microsoft.ClientID, MicrosoftRedirect: h.cfg.Microsoft.RedirectURI}); err != nil {
-			h.logf("mail disabled: %v", err)
-			h.mail = nil
-		}
-	}
+	h.startMail()
 	h.initAgents()
 	h.startConnectorGate(ctx) // the connectors' registry, with the gate's rules: connector_gate and the user's own
 	h.migrateWeChatState(ctx) // into the channels' state before the assistant and the WeChat program read it
@@ -127,6 +119,7 @@ func (h *Manager) publishReady() {
 	h.moduleUpdates.Lock()
 	defer h.moduleUpdates.Unlock()
 	h.syncGitHubConnector()
+	h.syncMailConnector()
 	close(h.started)
 }
 
@@ -225,6 +218,7 @@ func (h *Manager) ready(ctx context.Context) bool {
 // routes are the routes the hub relays here (extwire.Routes), as the hub had them.
 func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.botRoutes(api)
+	h.larkMeetingJoinRoutes(api) // the meeting the owner sends the bot into (bots_meeting_join.go)
 	h.todoConfirmationRoutes(api)
 	h.agentRoutes(api)
 	h.connectorRoutes(api)
@@ -875,6 +869,7 @@ func (h *Manager) report() extwire.Report {
 	}
 	if ps := h.extensions; ps != nil {
 		r.PushGradingDeclared = true
+		r.VoiceExtensionsDeclared = true
 		// The alert categories with their switches go to the hub in the default language; the per-request route
 		// answers the same rows localized for the caller (#13402).
 		r.NotifyCategoriesDeclared = true
@@ -887,6 +882,9 @@ func (h *Manager) report() extwire.Report {
 				r.PushGradingExtensions = append(r.PushGradingExtensions, p.Record.ID)
 			}
 			hp := ps.get(p.Record.ID)
+			if hp != nil && hp.kind == "voice" {
+				r.VoiceExtensions = append(r.VoiceExtensions, p.Record.ID)
+			}
 			if hp == nil || hp.proc == nil || hp.proxy == nil {
 				continue
 			}
@@ -895,6 +893,7 @@ func (h *Manager) report() extwire.Report {
 			}
 		}
 		slices.Sort(r.PushGradingExtensions)
+		slices.Sort(r.VoiceExtensions)
 		r.Modules = h.reportModules() // the modules approved installed extensions supply (module_providers.go)
 	}
 	for _, m := range h.machinesNow() {

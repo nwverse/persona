@@ -11,13 +11,18 @@ import persona.core.contracts.Artifact
 import persona.core.contracts.ArtifactConfig
 import persona.core.contracts.ArtifactDraft
 import persona.core.contracts.ArtifactDraftDetailResponse
+import persona.core.contracts.ArtifactDraftJsonRequest
 import persona.core.contracts.ArtifactDraftPublishRequest
 import persona.core.contracts.ArtifactDraftStatus
 import persona.core.contracts.ArtifactNetworkLevel
+import persona.core.contracts.ArtifactPermanentDeleteResponse
+import persona.core.contracts.ArtifactStateExportResult
+import persona.core.contracts.ArtifactStateScopeTarget
 import persona.core.contracts.ArtifactUpdateRequest
 import persona.core.contracts.ArtifactVersion
 import persona.core.contracts.ArtifactsApiException
 import persona.core.contracts.api.ArtifactsApi
+import persona.core.contracts.api.HubCodedFailure
 
 /** Headless UI state for the Published Pages management screen. */
 data class PublishedPagesState(
@@ -43,6 +48,23 @@ data class PublishedPagesState(
 
     val filteredArtifacts: List<Artifact>
         get() = filterArtifacts(artifacts, filter, query)
+}
+
+/**
+ * Ephemeral target resolved for "Open page as owner".
+ *
+ * Never persist or log [url]: when [isClaimUrl] is true it carries a one-time short-lived owner claim token.
+ */
+class OwnerOpenTarget(
+    val url: String,
+    val isClaimUrl: Boolean,
+) {
+    override fun toString(): String = "OwnerOpenTarget(isClaimUrl=$isClaimUrl, url=<redacted>)"
+
+    override fun equals(other: Any?): Boolean =
+        other is OwnerOpenTarget && url == other.url && isClaimUrl == other.isClaimUrl
+
+    override fun hashCode(): Int = 31 * url.hashCode() + isClaimUrl.hashCode()
 }
 
 /** Result of a single draft publish attempt, distinguishing `409 draft_changed` from generic errors. */
@@ -95,7 +117,8 @@ class PublishedPagesStore(
                         api.listDrafts()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
-                    } catch (_: ArtifactsApiException) {
+                    } catch (error: Exception) {
+                        if (error is HubCodedFailure && error.status == 401) throw error
                         emptyList()
                     }
                 }
@@ -145,15 +168,86 @@ class PublishedPagesStore(
     suspend fun fetchPreviewUrl(artifactId: String): String =
         withBusy(artifactId) { api.mintPreviewToken(artifactId).previewUrl }
 
-    suspend fun fetchOwnerOpenUrl(artifact: Artifact): String = withBusy(artifact.artifactId) {
+    /**
+     * Resolves an ephemeral browser URL to open [artifact] as its owner.
+     *
+     * Prefers `POST /api/v1/artifacts/owner-session` (`claim_url`); falls back to the public link
+     * only on older Hubs that answer `404`/`405` for the owner-session endpoint.
+     */
+    suspend fun fetchOwnerOpenTarget(artifact: Artifact): OwnerOpenTarget = withBusy(artifact.artifactId) {
         val claimUrl = try {
             api.mintOwnerSession(artifact.artifactId).claimUrl
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: ArtifactsApiException) {
-            null
+        } catch (error: ArtifactsApiException) {
+            if (error.isUnavailableEndpoint) null else throw error
         }
-        claimUrl?.takeIf(String::isNotBlank) ?: api.getArtifactLink(artifact.artifactId).url
+        val cleanClaim = claimUrl?.takeIf(String::isNotBlank)
+        if (cleanClaim != null) {
+            OwnerOpenTarget(url = cleanClaim, isClaimUrl = true)
+        } else {
+            OwnerOpenTarget(url = api.getArtifactLink(artifact.artifactId).url, isClaimUrl = false)
+        }
+    }
+
+    suspend fun fetchOwnerOpenUrl(artifact: Artifact): String = fetchOwnerOpenTarget(artifact).url
+
+    suspend fun revokeAllOwnerSessions(): Long = api.revokeAllOwnerSessions().revoked
+
+    suspend fun permanentDelete(artifact: Artifact): ArtifactPermanentDeleteResponse = withBusy(artifact.artifactId) {
+        val result = api.permanentDeleteArtifact(artifact.artifactId, artifact.revision)
+        mutableState.update { state ->
+            state.copy(
+                artifacts = state.artifacts.filterNot { it.artifactId == artifact.artifactId },
+                pendingDrafts = state.pendingDrafts.filterNot { it.targetArtifactId == artifact.artifactId },
+                republishedLinks = state.republishedLinks - artifact.artifactId,
+            )
+        }
+        result
+    }
+
+    suspend fun setOwnerStateLocked(artifact: Artifact, locked: Boolean): Artifact = withBusy(artifact.artifactId) {
+        val updated = api.updateArtifact(
+            id = artifact.artifactId,
+            patch = ArtifactUpdateRequest(
+                expectedRevision = artifact.revision,
+                ownerStateLocked = locked,
+            ),
+        )
+        replaceArtifact(updated)
+        updated
+    }
+
+    suspend fun exportState(
+        artifactId: String,
+        scope: ArtifactStateScopeTarget = ArtifactStateScopeTarget.All,
+    ): ArtifactStateExportResult = api.exportArtifactState(artifactId, scope)
+
+    fun syncArtifact(updated: Artifact) {
+        replaceArtifact(updated)
+    }
+
+    fun updateArtifactStateSummary(
+        artifactId: String,
+        stateBytes: Long,
+        stateKeyCount: Int,
+        locked: Boolean,
+    ) {
+        mutableState.update { state ->
+            state.copy(
+                artifacts = state.artifacts.map { artifact ->
+                    if (artifact.artifactId == artifactId) {
+                        artifact.copy(
+                            stateBytes = stateBytes,
+                            stateKeyCount = stateKeyCount,
+                            ownerStateLocked = locked,
+                        )
+                    } else {
+                        artifact
+                    }
+                },
+            )
+        }
     }
 
     suspend fun extendExpiry(artifact: Artifact, days: Int): Artifact = withBusy(artifact.artifactId) {
@@ -224,24 +318,74 @@ class PublishedPagesStore(
         summary: String?,
         networkLevel: ArtifactNetworkLevel,
         allowDownloads: Boolean,
-        expiresInDays: Int,
+        expiresInDays: Int?,
         targetArtifactId: String? = null,
+        draftId: String? = null,
     ): ArtifactDraftDetailResponse {
-        val created = api.createDraftUpload(
-            bytes = bytes,
-            contentType = contentType,
-            title = title,
-            summary = summary?.trim()?.takeIf(String::isNotEmpty),
-            networkLevel = networkLevel,
-            allowDownloads = allowDownloads,
-            expiresInDays = expiresInDays,
-            targetArtifactId = targetArtifactId,
-        )
-        mutableState.update { state ->
-            val without = state.pendingDrafts.filterNot { it.draftId == created.draft.draftId }
-            state.copy(pendingDrafts = listOf(created.draft) + without)
+        val isUpdate = !targetArtifactId.isNullOrBlank()
+        val effectiveSummary = if (isUpdate) summary?.trim() else summary?.trim()?.takeIf(String::isNotEmpty)
+        val created = saveDraftReusingExisting(draftId) { reuseId ->
+            api.createDraftUpload(
+                bytes = bytes,
+                contentType = contentType,
+                title = title,
+                summary = effectiveSummary,
+                networkLevel = networkLevel,
+                allowDownloads = allowDownloads,
+                expiresInDays = expiresInDays,
+                targetArtifactId = targetArtifactId?.takeIf(String::isNotBlank),
+                draftId = reuseId,
+            )
         }
+        upsertPendingDraft(created.draft)
         return created
+    }
+
+    suspend fun createJsonDraft(
+        html: String,
+        title: String,
+        summary: String?,
+        networkLevel: ArtifactNetworkLevel,
+        allowDownloads: Boolean,
+        suggestedExpiryDays: Int?,
+        targetArtifactId: String? = null,
+        draftId: String? = null,
+    ): ArtifactDraftDetailResponse {
+        val isUpdate = !targetArtifactId.isNullOrBlank()
+        val effectiveSummary = if (isUpdate) summary?.trim() else summary?.trim()?.takeIf(String::isNotEmpty)
+        val created = saveDraftReusingExisting(draftId) { reuseId ->
+            api.createDraftJson(
+                ArtifactDraftJsonRequest(
+                    draftId = reuseId,
+                    title = title,
+                    summary = effectiveSummary,
+                    networkLevel = networkLevel,
+                    allowDownloads = allowDownloads,
+                    targetArtifactId = targetArtifactId?.takeIf(String::isNotBlank),
+                    suggestedExpiryDays = suggestedExpiryDays,
+                    html = html,
+                ),
+            )
+        }
+        upsertPendingDraft(created.draft)
+        return created
+    }
+
+    /**
+     * Best-effort cleanup of an uncommitted `owner_upload` draft when the user cancels or closes the
+     * upload flow without publishing. Always propagates [CancellationException].
+     */
+    suspend fun discardOwnerDraft(draftId: String, expectedRevision: Long) {
+        if (draftId.isBlank()) return
+        try {
+            api.declineDraft(draftId, expectedRevision)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Silent best-effort cleanup when closing an uncommitted upload draft.
+        } finally {
+            removePendingDraft(draftId)
+        }
     }
 
     suspend fun publishDraft(
@@ -295,6 +439,32 @@ class PublishedPagesStore(
     suspend fun declineDraft(draft: ArtifactDraft) {
         api.declineDraft(draft.draftId, draft.revision)
         removePendingDraft(draft.draftId)
+    }
+
+    private suspend fun saveDraftReusingExisting(
+        existingDraftId: String?,
+        save: suspend (reuseDraftId: String?) -> ArtifactDraftDetailResponse,
+    ): ArtifactDraftDetailResponse {
+        val reuseId = existingDraftId?.takeIf(String::isNotBlank) ?: return save(null)
+        return try {
+            save(reuseId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: ArtifactsApiException) {
+            if (error.isDraftChanged || error.isNotFound) {
+                removePendingDraft(reuseId)
+                save(null)
+            } else {
+                throw error
+            }
+        }
+    }
+
+    private fun upsertPendingDraft(draft: ArtifactDraft) {
+        mutableState.update { state ->
+            val without = state.pendingDrafts.filterNot { it.draftId == draft.draftId }
+            state.copy(pendingDrafts = listOf(draft) + without)
+        }
     }
 
     private fun replaceArtifact(updated: Artifact) {

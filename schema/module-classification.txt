@@ -61,6 +61,7 @@ go server/extensions/engines-extra/... engines-extra
 go server/extensions/github/... github
 go server/extensions/imessage/... imessage
 go server/extensions/knowledge-history/... knowledge-history
+go server/extensions/lark/... lark
 go server/extensions/mail/... mail
 go server/extensions/office/... office
 go server/extensions/openai-speech openai-speech
@@ -363,6 +364,7 @@ go server/internal/assistant/platform/platformtest core
 go server/internal/assistant/ports core
 go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
+go server/internal/assistant/matter/truth core
 go server/internal/assistant/promisecheck core
 go server/internal/assistant/promisecheck/promisecheckadapt core
 go server/internal/assistant/prwait core
@@ -576,7 +578,7 @@ go server/internal/extension/serve core
 go server/internal/extension/sourcevalidate core
 go server/internal/extension/uistream core
 go server/internal/extmgr core
-go server/internal/extmgr/mailport core
+go server/internal/extmgr/mailhost core
 go server/internal/extmgr/storage core
 go server/internal/extwire core
 go server/internal/githubwire core
@@ -591,9 +593,12 @@ go server/internal/hub/clientop/clientoptest core
 go server/internal/hub/federation core
 go server/internal/hub/httpauth core
 go server/internal/hub/publicshare core
+go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core
 go server/internal/hub/reviewshares/reviewtest core
+go server/internal/hub/rewind core
 go server/internal/hub/storeguard core
+go server/internal/hub/todocreate core
 go server/internal/hub/transcripttext core
 go server/internal/hubcli core
 go server/internal/hubclient core
@@ -640,6 +645,7 @@ go server/internal/netaddr core
 go server/internal/netproxy core
 go server/internal/netshape core
 go server/internal/node core
+go server/internal/node/checkpointrewind core
 go server/internal/node/clipshare core
 go server/internal/node/diskmap core
 go server/internal/node/engineport core
@@ -724,6 +730,7 @@ go server/internal/shareproxy core
 go server/internal/shellcmd core
 go server/internal/shellread core
 go server/internal/slowlinksoak core
+go server/internal/spendcap core
 go server/internal/startdir core
 go server/internal/startdir/settle core
 go server/internal/streams core

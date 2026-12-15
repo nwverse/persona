@@ -62,7 +62,7 @@ ci_run_step() {
                 if expanded:
                     for module in ("office", "screen-share", "phone-extra", "recording", "lark"):
                         (modules / module).mkdir()
-                    for extension in ("github", "imessage"):
+                    for extension in ("github", "imessage", "mail"):
                         (root / "server/extensions" / extension).mkdir()
                 with self.subTest(expanded=expanded):
                     together = actual_checks(trace("server.sh", "all"))
@@ -76,7 +76,13 @@ ci_run_step() {
                     self.assertTrue(all(n == 1 for n in together.values()))
                     where = {label: lane for lane, label, *_ in remote}
                     self.assertEqual(where["Core-only and module-less builds"], "node")
-                    self.assertEqual(where["Builds without the mail module"], "node")
+                    mail_step = "Builds without the mail module"
+                    self.assertEqual(where.get(mail_step), "node" if expanded else None)
+                    if expanded:
+                        cmd, = [cmd for _, label, _, _, cmd in remote if label == mail_step]
+                        for required in ("persona_without_mail", "go build -tags", "./internal/modules/all/...",
+                                         "./internal/mailwire/...", "./internal/extmgr/mailhost/..."):
+                            self.assertIn(required, cmd)
                     self.assertEqual(where["Builds without the speech modules"], "core-node")
                     self.assertEqual(where["Core-only hub smoke"], "build")
                     self.assertEqual(where["Core-only install from packages"], "core-other")
@@ -90,8 +96,8 @@ ci_run_step() {
                         self.assertRegex(command, rf"\b{tag}\b")
                     for label, lane in (("Builds without the recording module", "node"),
                                         ("Builds without the Lark module", "core-node"),
-                                        ("Messages stays out of trimmed commands", "core-node"),
-                                        ("Builds without the connector modules", "core-node")):
+                                        ("Messages stays out of trimmed commands", "managers"),
+                                        ("Builds without the connector modules", "managers")):
                         self.assertEqual(where.get(label), lane if expanded else None)
                     for rows in (remote, local):
                         self.assertEqual(sum(label == "Postgres readiness" for _, label, *_ in rows), 6)
@@ -120,7 +126,7 @@ ci_run_step() {
 
             def labels():
                 steps.write_text("")
-                subprocess.run(["bash", str(root / "scripts/ci/server.sh"), "core-node"], cwd=root, env=env,
+                subprocess.run(["bash", str(root / "scripts/ci/server.sh"), "managers"], cwd=root, env=env,
                                check=True, capture_output=True, text=True, timeout=30)
                 return [line.split("\t", 1)[0] for line in steps.read_text().splitlines()]
 
@@ -135,6 +141,39 @@ ci_run_step() {
             got = labels()
             self.assertIn("Messages stays out of trimmed commands", got)
             self.assertIn("Builds without the connector modules", got)
+
+    def test_module_link_imports_stay_in_external_test_packages_for_build_cache_sharing(self):
+        # Keeping `import _ ".../internal/modules/all"` in external `_test` packages prevents every
+        # `persona_without_<id>` build tag from invalidating the compiled internal/assistant and internal/extmgr
+        # packages across module-less CI steps (#22221).
+        modules_all = '"github.com/nwverse/persona/server/internal/modules/all"'
+        for rel_dir, expected_ext_pkg in (("server/internal/assistant", "assistant_test"),
+                                          ("server/internal/extmgr", "extmgr_test")):
+            directory = ROOT / rel_dir
+            link_file = directory / "modules_link_test.go"
+            link_text = link_file.read_text(encoding="utf-8")
+            self.assertRegex(link_text, rf"(?m)^package {expected_ext_pkg}\b")
+            self.assertIn(modules_all, link_text)
+            for path in sorted(directory.glob("*_test.go")):
+                text = path.read_text(encoding="utf-8")
+                if modules_all not in text:
+                    continue
+                match = re.search(r"(?m)^package\s+(\w+)", text)
+                self.assertIsNotNone(match, path.name)
+                self.assertEqual(match.group(1), expected_ext_pkg,
+                                 f"{rel_dir}/{path.name} imports internal/modules/all in package {match.group(1)}; "
+                                 f"keep it in {expected_ext_pkg} so persona_without_* tags share the build cache")
+        # None of the core-node/managers module-less tags may fork server/internal/assistant's file set.
+        shared_tags = re.compile(
+            r"\bpersona_without_(?:volc|voice|lark|github|imessage)\b")
+        for path in sorted((ROOT / "server/internal/assistant").glob("*.go")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("package "):
+                    break
+                if line.startswith("//go:build "):
+                    self.assertIsNone(shared_tags.search(line),
+                                      f"server/internal/assistant/{path.name} has {line!r}, which forces a separate "
+                                      "full compile of internal/assistant for that module tag")
 
 
 if __name__ == "__main__":
