@@ -692,7 +692,8 @@ async function showMain(): Promise<BrowserWindow | undefined> {
 }
 
 async function showSetup(): Promise<void> {
-  if (quitting) return;
+  // A second instance can queue a link during startup. Let startup open the window once its preferences are ready.
+  if (quitting || !entries) return;
   const isSettings = Boolean(mainWindow && !mainWindow.isDestroyed());
   if (!isSettings) setBadge(undefined, 0);
   if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.show(); setupWindow.focus(); return; }
