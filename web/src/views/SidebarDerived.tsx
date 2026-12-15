@@ -22,7 +22,7 @@ import { conversationGroups, groupConversations, useGroupPreview, withPendingTag
 import { groupProfileCurrent } from "../lib/conversation-groups-scope";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { useRecentCount } from "../lib/sidebar-recent";
-import { activeDirectionId, applyPinnedOrder, savePinnedOrder, useOrderedSidebarDirections, usePinnedOrder } from "../lib/sidebar-directions";
+import { activeDirectionId, applyPinnedOrder, useOrderedSidebarDirections, usePinnedOrder } from "../lib/sidebar-directions";
 import { useSidebarEngaged } from "../lib/sidebar-engaged";
 import { useDirectionsOrder } from "../lib/sidebar-time-sort";
 import { useHeldPersonaChats } from "./use-held-persona-chats";
@@ -32,7 +32,7 @@ import { sidebarLeaders } from "./sidebar-persona-order";
 import { conversationDirectionCounts, directionExternal, directionHint, directionLabel, useDirectionNames, useLeaderCounts } from "../lib/direction-names";
 import { conversationDirections, hasConversationHomes, hasDirectionChildren, secretaryDirection, useDirectionTree } from "../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
-import { resolveSidebarDirections, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "./SidebarDirections";
+import { DirectionDragGrip, resolveSidebarDirections, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "./SidebarDirections";
 import { conversationPage } from "../lib/conversation-page";
 import { href, navigate, onLinkClick, routePath, showsSession, type Route } from "../lib/router";
 import { useScrollMemory } from "../lib/scroll-memory";
@@ -600,7 +600,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     }
     const draw = (leading?: React.ReactNode) => {
       const row = chatRow(c, false, { leading, pinned, noNativeDrag });
-      return dragHeaderProps ? <div data-direction-drag-handle={c.session_id} {...dragHeaderProps}>{row}</div> : row;
+      return dragHeaderProps ? <div data-direction-drag-handle={c.session_id} {...dragHeaderProps}><DirectionDragGrip />{row}</div> : row;
     };
     return conversationTreeEnabled || reserveSlot
       ? <SidebarConversationRow key={c.session_id} id={c.session_id} name={conversationTitle(c)} node={conversationTreeEnabled ? conversationTrees.get(c.session_id) : undefined} reserveSlot={reserveSlot} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} row={draw} />
@@ -615,12 +615,15 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     }).catch(() => {});
   }, []);
   const onReorderOrthogonalPins = useCallback((visibleOrder: string[]) => {
-    savePinnedOrder(manager, visibleOrder);
-    const dirOnly = visibleOrder.filter((id) => leaders.includes(id));
-    if (directionsOrder === "manual" && dirOnly.length > 1) {
-      onReorderDirections(dirOnly);
-    }
-  }, [manager, leaders, directionsOrder, onReorderDirections]);
+    void import("../lib/leader-order-save").then((m) => {
+      m.savePinnedOrder(manager, visibleOrder);
+      const dirOnly = visibleOrder.filter((id) => leaders.includes(id));
+      if (directionsOrder === "manual" && dirOnly.length > 1) {
+        const merged = m.mergeHiddenLeaders(dirOnly, getState().assistant?.leaders);
+        return m.saveLeaderOrder(merged);
+      }
+    }).catch(() => {});
+  }, [manager, leaders, directionsOrder]);
   const directionName = (d: SidebarDirectionEntry) =>
     directionLabel(directionNames, d.id, d.conversation ? conversationTitle(d.conversation) : t("lib-format.untitled_session"));
   const directionRow = (d: SidebarDirectionEntry) => (leading: React.ReactNode) => {

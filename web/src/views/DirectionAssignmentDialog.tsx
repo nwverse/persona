@@ -422,7 +422,7 @@ function DirectionAssignmentDialogView({
                             tone="inset"
                           />
                         )}
-                        <div role="list" className="flex max-h-[180px] flex-col gap-0.5 overflow-y-auto">
+                        <div role="list" className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto">
                           {filteredDirections.length === 0 ? (
                             <p className="py-2 text-center text-label text-ink-3">{t("sidebar.no_match")}</p>
                           ) : (

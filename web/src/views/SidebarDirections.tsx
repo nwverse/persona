@@ -55,7 +55,7 @@ type DragHeaderProps = DirectionDragHeaderProps;
 /** The grip that makes a reorderable pinned direction's whole-header drag discoverable. Decorative on purpose: the
  *  header itself is the drag surface and its ⋯ menu carries labeled Move up / Move down actions for keyboards and
  *  screen readers; styles.css floats this in the indent gutter, hidden until hover/focus on precise pointers. */
-function DirectionDragGrip() {
+export function DirectionDragGrip() {
   return <span aria-hidden className="direction-drag-grip"><Icon name="grip" size={12} /></span>;
 }
 

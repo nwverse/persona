@@ -51,13 +51,13 @@ import { useGroupPreview } from "../lib/conversation-groups";
 import { groupProfileCurrent } from "../lib/conversation-groups-scope";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { type AlwaysKind, useRecentCount } from "../lib/sidebar-recent";
-import { activeDirectionId, applyPinnedOrder, savePinnedOrder, useOrderedSidebarDirections, usePinnedOrder } from "../lib/sidebar-directions";
+import { activeDirectionId, applyPinnedOrder, useOrderedSidebarDirections, usePinnedOrder } from "../lib/sidebar-directions";
 import { useDirectionsOrder } from "../lib/sidebar-time-sort";
 import { useTagGroupFolds } from "../lib/use-tag-group-folds";
 import { countsLabel, conversationDirectionCounts, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../lib/direction-names";
 import { conversationDirections, hasConversationHomes, hasDirectionChildren, secretaryDirection, useDirectionTree } from "../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
-import { sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "./SidebarDirections";
+import { DirectionDragGrip, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "./SidebarDirections";
 import { conversationPage } from "../lib/conversation-page";
 import { href, navigate, onLinkClick, routePath, showsSession, type Route } from "../lib/router";
 import { useScrollMemory } from "../lib/scroll-memory";
@@ -304,24 +304,18 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const conversationNodes = conversationDirections(unifiedTree);
   const conversationTrees = useMemo(() => new Map(conversationNodes.map((node) => [node.id, node])), [conversationNodes]);
   const orthogonal = conversationPinsOrthogonal(assistant);
-  const treeRunningIds = useMemo(() => {
-    const ids = new Set(conversationNodes.filter((node) => node.running).map((node) => node.id));
+  const { treeRunningIds, treeNeedsYouIds } = useMemo(() => {
+    const running = new Set(conversationNodes.filter((node) => node.running).map((node) => node.id));
+    const needsYou = new Set<string>();
     if (orthogonal) {
       for (const node of directionTree?.directions ?? []) {
-        if (!node.secretary && node.running) ids.add(node.id);
+        if (node.secretary) continue;
+        if (node.running) running.add(node.id);
+        if ((node.counts?.needs_you ?? 0) > 0) needsYou.add(node.id);
       }
     }
-    return ids;
+    return { treeRunningIds: running, treeNeedsYouIds: needsYou };
   }, [conversationNodes, orthogonal, directionTree]);
-  const treeNeedsYouIds = useMemo(() => {
-    const ids = new Set<string>();
-    if (orthogonal) {
-      for (const node of directionTree?.directions ?? []) {
-        if (!node.secretary && (node.counts?.needs_you ?? 0) > 0) ids.add(node.id);
-      }
-    }
-    return ids;
-  }, [orthogonal, directionTree]);
   const hasConversationChildren = (c: Session) => hasDirectionChildren(conversationTrees.get(c.session_id));
   const mainBackground = useMemo(
     () => conversationTreeEnabled ? mainDirectionCounts(secretary, { waiting: mainWaitingItems, ownAsks: mainOwnAsks, count: mainWaitingCount }, conversationNodes) : undefined,
@@ -567,17 +561,21 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     }).catch(() => {});
   }, []);
   const onReorderOrthogonalPins = useCallback((visibleOrder: string[]) => {
-    savePinnedOrder(manager, visibleOrder);
-    const dirOnly = visibleOrder.filter((id) => leaders.includes(id));
-    if (directionsOrder === "manual" && dirOnly.length > 1) {
-      onReorderDirections(dirOnly);
-    }
-  }, [manager, leaders, directionsOrder, onReorderDirections]);
+    void import("../lib/leader-order-save").then((m) => {
+      m.savePinnedOrder(manager, visibleOrder);
+      const dirOnly = visibleOrder.filter((id) => leaders.includes(id));
+      if (directionsOrder === "manual" && dirOnly.length > 1) {
+        const merged = m.mergeHiddenLeaders(dirOnly, getState().assistant?.leaders);
+        return m.saveLeaderOrder(merged);
+      }
+    }).catch(() => {});
+  }, [manager, leaders, directionsOrder]);
   const directionName = (d: SidebarDirectionEntry) => directionLabel(directionNames, d.id, d.conversation ? conversationTitle(d.conversation) : t("lib-format.untitled_session"));
-  const directionRow = (d: SidebarDirectionEntry) => (leading: React.ReactNode) => {
+  const directionRow = (d: SidebarDirectionEntry, toOverride?: Route, dragOverride?: boolean) => (leading: React.ReactNode) => {
+    const noDrag = dragOverride ?? (orthogonal ? orthogonalPinnedEntries.length > 1 : canReorderDirections);
     if (d.conversation) {
       const c = d.conversation;
-      return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={conversationPage(c.session_id, c.machine_id, c.manager)} go={go} label={directionName(d)} isDirection={orthogonal} directionId={d.id} hint={directionHint(counts.get(c.session_id), t) || undefined} hintFull showState={false} workingMark={counts.get(c.session_id)?.running ?? false} keepTrailing leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={orthogonal ? orthogonalPinnedEntries.length > 1 : canReorderDirections} />;
+      return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={toOverride ?? conversationPage(c.session_id, c.machine_id, c.manager)} go={go} label={directionName(d)} isDirection={orthogonal} directionId={d.id} hint={directionHint(counts.get(c.session_id), t) || undefined} hintFull showState={false} workingMark={counts.get(c.session_id)?.running ?? false} keepTrailing leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noDrag} />;
     }
     const { machine_id: mid, session_id: sid } = d.external ?? {};
     const key = mid && sid ? `s:${mid}/${sid}` : `j:${d.id}`;
@@ -591,7 +589,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       state: "idle",
       assistant: !mid || !sid,
     };
-    return <SessionRow key={d.id} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={mid && sid ? { name: "session", mid, sid } : null} go={go} label={label} isDirection={orthogonal} directionId={d.id} hint={directionHint(counts.get(d.id), t) || undefined} hintFull showState={false} workingMark={counts.get(d.id)?.running ?? false} keepTrailing leading={leading} noNativeDrag={orthogonal ? orthogonalPinnedEntries.length > 1 : canReorderDirections} />;
+    return <SessionRow key={d.id} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={mid && sid ? { name: "session", mid, sid } : null} go={go} label={label} isDirection={orthogonal} directionId={d.id} hint={directionHint(counts.get(d.id), t) || undefined} hintFull showState={false} workingMark={counts.get(d.id)?.running ?? false} keepTrailing leading={leading} noNativeDrag={noDrag} />;
   };
 
   // a chat's counts (in progress, waiting on you) stay beside its ⋯ (#6214); a plain chat's time gives way to it on hover
@@ -600,46 +598,8 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     const temporary = !waiting && !pinned && id === activeOffWindowId;
     const to = conversationPage(id, c.machine_id, c.manager, undefined, temporary && c.machine_id !== assistantMachine);
     if (orthogonal && isLeader(id)) {
-      const label = directionLabel(directionNames, id, conversationTitle(c));
-      return (
-        <SidebarDirectionRow
-          key={id}
-          id={id}
-          name={label}
-          reserveSlot={reserveSlot}
-          directionTree={directionTree ?? null}
-          isHiddenFiledSession={isHiddenFiledSession}
-          dragHeaderProps={dragHeaderProps}
-          reg={reg}
-          hover={hover}
-          go={go}
-          onNavigate={onNavigate}
-          row={(leading) => (
-            <SessionRow
-              key={id}
-              s={c}
-              k={`j:${id}`}
-              reg={reg}
-              hover={hover}
-              active={activeKey === `j:${id}`}
-              to={to}
-              go={go}
-              label={label}
-              isDirection
-              directionId={id}
-              hint={directionHint(counts.get(id), t) || undefined}
-              hintFull
-              keepTrailing
-              showState={false}
-              workingMark={counts.get(id)?.running ?? false}
-              leading={leading}
-              onMenu={onConvMenu}
-              menuLabel={t("conversation-menu.actions")}
-              noNativeDrag={noNativeDrag}
-            />
-          )}
-        />
-      );
+      const entry: SidebarDirectionEntry = { id, conversation: c };
+      return <SidebarDirectionRow key={id} id={id} name={directionName(entry)} reserveSlot={reserveSlot} directionTree={directionTree ?? null} isHiddenFiledSession={isHiddenFiledSession} dragHeaderProps={dragHeaderProps} reg={reg} hover={hover} go={go} onNavigate={onNavigate} row={directionRow(entry, to, noNativeDrag)} />;
     }
     const node = conversationTrees.get(id);
     const label = conversationTitle(c);
@@ -648,7 +608,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       const row = (
         <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={waiting || temporary || pinned ? undefined : id} directionId={node?.id} workingMark={node?.running} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} />
       );
-      return dragHeaderProps ? <div data-direction-drag-handle={id} {...dragHeaderProps}>{row}</div> : row;
+      return dragHeaderProps ? <div data-direction-drag-handle={id} {...dragHeaderProps}><DirectionDragGrip />{row}</div> : row;
     };
     return conversationTreeEnabled || reserveSlot ? (
       <SidebarConversationRow key={id} id={id} name={label} node={conversationTreeEnabled ? node : undefined} reserveSlot={reserveSlot} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} row={draw} />
