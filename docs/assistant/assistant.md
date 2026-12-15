@@ -824,7 +824,10 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
   the active turn immediately (marking steered user items `queued: true` so the active turn does not split) and Claude 2.1.139+
   moves foreground work to the background. Users can also force immediate delivery on individual queued items via **Send now**
   (`session.queue.send_now`), which prefers non-destructive steering on Antigravity when eligible and falls back to cancelling
-  the active turn when options change or an approval ask is open.
+  the active turn when options change or an approval ask is open. When Antigravity's turn is over but background work holds
+  its request open, a message with other options cannot join it: the refusal says `reason: background_tasks` and the node
+  lists the tasks. A Persona message is then kept by the hub and offers **Stop background tasks and send**; a queued one's
+  Send now asks first, and `stop_background: true` ends the held request and sends the queue's head as a new turn (#32474).
 - **A round the owner did not start is always preempted** (#4926, `assistant/owner_preempt.go`). The default in one sentence:
   Persona answers you first when you write into a round you did not start. On a round of the background supervisor
   ([unified-entry.md](unified-entry.md) "Each round starts clean"), your message first waits for the round's turn to end, up to

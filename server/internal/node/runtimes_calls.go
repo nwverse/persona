@@ -273,6 +273,7 @@ type runtimeCallParams struct {
 	Steer             bool                      `json:"steer"`
 	Force             bool                      `json:"force"`
 	SessionID         string                    `json:"session_id"`
+	StopBackground    bool                      `json:"stop_background"` // session.queue.send_now: stop background work and send (#32474)
 	Text              string                    `json:"text"`
 	Images            []proto.Image             `json:"images,omitempty"`
 	SinceSeq          int                       `json:"since_seq"`
@@ -888,10 +889,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		defer n.invalidateRuntimeReadFlights(p.SessionID)
 		sentAt := time.Now()
 		finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
-		_, err := call(method, map[string]any{"session_id": p.SessionID})
+		_, err := call(method, map[string]any{"session_id": p.SessionID, "stop_background": p.StopBackground})
 		finishAgy(err, false)
 		if err != nil {
-			return nil, err, true
+			return nil, n.runtimeBackgroundRefusal(ctx, p.SessionID, err), true
 		}
 		if h.agent() == agyAgent && n.clearAgyStopped(p.SessionID, sentAt) {
 			n.publishSessionsSoon()
