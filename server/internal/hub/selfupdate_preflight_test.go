@@ -102,12 +102,23 @@ func TestExplicitClientFloorRequiresConfirmationAndLeavesControlsReachable(t *te
 func TestUpgradeRequestBeforeHello(t *testing.T) {
 	u := newTestHub(t).upd
 	ctx := context.WithValue(t.Context(), principalKey{}, principal{ID: "phone"})
-	for _, c := range []requestClient{{Build: 8, ClientProtocol: 2, MinHubProtocol: 1}, {Build: 7, ClientProtocol: 2}, {Build: 8}} {
-		c.Platform, c.Version = "android", "1"
+	for _, test := range []struct {
+		request                  requestClient
+		wantProtocol, wantMinHub int
+	}{
+		{requestClient{Version: "1", Build: 8, ClientProtocol: 2, MinHubProtocol: 1}, 2, 1},
+		{requestClient{Version: "1", Build: 7, ClientProtocol: 2}, 2, 0},
+		{requestClient{Version: "1", Build: 7, MinHubProtocol: 1}, 0, 1},
+		{requestClient{Version: "1", Build: 8}, 0, 0},
+		{requestClient{Version: "2", Build: 7}, 0, 0},
+		{requestClient{Version: "1", Build: 7}, 1, 1},
+	} {
+		c := test.request
+		c.Platform = "android"
 		apps := map[string]assistantwire.ClientApp{"phone": {Platform: "android", Version: "1", Build: "7", ClientProtocol: 1, MinHubProtocol: 1}}
 		var got assistantwire.ClientApp
 		u.visitUpgradeClients(context.WithValue(ctx, requestClientKey{}, c), apps, func(_ string, a assistantwire.ClientApp, _, _ bool) { got = a })
-		if got.Build != fmt.Sprint(c.Build) || got.ClientProtocol != c.ClientProtocol || got.MinHubProtocol != c.MinHubProtocol {
+		if got.Version != c.Version || got.Build != fmt.Sprint(c.Build) || got.ClientProtocol != test.wantProtocol || got.MinHubProtocol != test.wantMinHub {
 			t.Fatalf("request %+v became %+v", c, got)
 		}
 	}
