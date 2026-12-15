@@ -586,7 +586,34 @@ loginToggle.addEventListener("change", async () => {
   }
 });
 
-void window.desktopSetup.getHub().then(async ({ address, connectionFailed, mode, platform, locale, strings }) => {
+function renderShortcuts(shortcuts) {
+  const card = document.querySelector("#desktop-shortcuts");
+  const template = document.querySelector("#shortcut-row");
+  for (const { key, title, hint, enabled } of shortcuts) {
+    const row = template.content.cloneNode(true);
+    const toggle = row.querySelector("input");
+    const error = row.querySelector("[role=alert]");
+    row.querySelector(".toggle-title").textContent = t(title);
+    row.querySelector(".toggle-hint").textContent = t(hint);
+    toggle.checked = enabled;
+    toggle.addEventListener("change", async () => {
+      const next = toggle.checked;
+      toggle.disabled = true;
+      error.textContent = "";
+      try {
+        await window.desktopSetup.setShortcut(key, next);
+      } catch {
+        toggle.checked = !next;
+        error.textContent = t("shortcut_save_failed");
+      } finally {
+        toggle.disabled = false;
+      }
+    });
+    card.append(row);
+  }
+}
+
+void window.desktopSetup.getHub().then(async ({ address, connectionFailed, mode, platform, locale, strings, shortcuts }) => {
   field.value = address || "";
   words = strings || {};
   document.documentElement.lang = locale || "en";
@@ -602,6 +629,7 @@ void window.desktopSetup.getHub().then(async ({ address, connectionFailed, mode,
     element.setAttribute("aria-label", t(element.dataset.i18nAriaLabel));
   }
 
+  renderShortcuts(shortcuts);
   if (mode === "settings") {
     currentMode = "settings";
     currentTab = "hub";
