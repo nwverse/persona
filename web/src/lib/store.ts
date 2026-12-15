@@ -158,6 +158,8 @@ export interface State {
   todoFirstSeen: Record<string, number>;
   /** When the explicit refetch for an unknown todo id last completed successfully. */
   todoRefetchDone: Record<string, number>;
+  /** Ids the list left out that GET /todos/{id} answered 404 for: deleted on the hub, the only proof a card may say so. */
+  todoGone: Record<string, true>;
   todosError: string | null;
   spacesSupported: boolean;
 }
@@ -195,6 +197,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoRefreshing: false,
     todoFirstSeen: {},
     todoRefetchDone: {},
+    todoGone: {},
     todosError: null,
     spacesSupported: supported,
   };
@@ -2599,6 +2602,7 @@ export function ensureTodo(id: string, writeSeq?: number): Promise<void> {
         for (const [missing, seq] of ids) {
           if (!read || state.todos.some((todo) => todo.id === missing)) continue;
           set({ todoRefetchDone: { ...state.todoRefetchDone, [missing]: Date.now() } });
+          lookUpTodo(missing);
           if ((!seq || state.todoWriteSeq === 0) && !todoEnsureTimers.has(missing) && !legacySecondRead.has(missing)) {
             legacySecondRead.add(missing);
             scheduleLegacyEnsure(missing, seq);
@@ -2609,6 +2613,26 @@ export function ensureTodo(id: string, writeSeq?: number): Promise<void> {
     });
   }
   return ensureLoop ?? Promise.resolve();
+}
+
+// The list holds every open to-do but only the newest closed ones (TODO_LIST_CLOSED_LIMIT, by creation), so a row it
+// leaves out may be closed long after it was made, not deleted. One read of the row settles it: the row joins the older
+// closed history, or a 404 marks it gone. A failed read decides nothing and is asked again by the next ensureTodo.
+const todoLookups = new Set<string>();
+
+function lookUpTodo(id: string) {
+  if (todoLookups.has(id) || state.todoGone[id]) return;
+  todoLookups.add(id);
+  const owner = credentialOwner();
+  api<{ todo?: Todo }>(`/todos/${encodeURIComponent(id)}`, { isAuthContextCurrent: () => owner === credentialOwner() }).then(({ todo }) => {
+    if (owner !== credentialOwner() || todo?.id !== id) return;
+    if (todo.manager) noteItemManager(`/todos/${encodeURIComponent(id)}`, todo.manager);
+    const { todos, olderClosedTodos } = confirmedTodoCache();
+    if (todos.some((x) => x.id === id)) return;
+    publishTodoCache({ todos: [...todos, todo], ...(isClosedForHistory(todo) && { olderClosedTodos: [...olderClosedTodos, todo] }) });
+  }, (reason) => {
+    if (owner === credentialOwner() && reason instanceof ApiError && reason.status === 404) set({ todoGone: { ...state.todoGone, [id]: true } });
+  }).finally(() => todoLookups.delete(id));
 }
 
 function scheduleLegacyEnsure(id: string, writeSeq?: number) {
@@ -2626,6 +2650,7 @@ function scheduleLegacyEnsure(id: string, writeSeq?: number) {
 function clearTodoEnsureTimers() {
   for (const timer of todoEnsureTimers.values()) clearTimeout(timer);
   todoEnsureTimers.clear();
+  todoLookups.clear();
   legacySecondRead.clear();
   pendingEnsure.clear();
 }
