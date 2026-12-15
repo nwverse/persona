@@ -32,12 +32,6 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
   gate on Windows (#20658). Hand paths over as arguments (`python3 - "$dir" <<'PY'` and `sys.argv`), open JSON with
   `encoding="utf-8"` (Windows Python's default is the ANSI code page), and read a value a gate depends on in a step
   whose failure stops the script, never inside a test.
-- **Python reads and writes text in the ANSI code page**: `open()`, `read_text()`, `write_text()` and
-  `subprocess.run(…, text=True)` without an encoding use the locale's (GBK on a Chinese Windows), and `python -I`
-  ignores `PYTHONUTF8`. On such a machine `privacy_check.py` could not read a PR body with a `’` in it and
-  `test_doc_sections.py` wrote its fixtures in GBK, so `merge-pr.sh` refused merges it should make (#32430). Pass
-  `encoding="utf-8"` to all of them (`errors="replace"` for output that is only shown), and give a Python child whose
-  output you read `-X utf8`. `scripts/test/test_gate_text_encoding.py` checks every script `merge-pr.sh` runs and its tests.
 - **Java and Gradle search System32 first too**: an `Exec` task's `commandLine("bash", …)` or `ProcessBuilder("bash")`
   starts WSL's `bash.exe` for the same reason, and Python's `subprocess.run(["tar", …])` gets Windows' own `tar.exe`
   (bsdtar). That one is right for a `C:\` path; Git Bash's GNU tar reads `C:/…` as a remote host (`Cannot connect to C:
