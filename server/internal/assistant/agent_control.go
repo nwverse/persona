@@ -1227,9 +1227,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if a.ReportID == "" || a.ReportTask == "" {
 			return "", errNoSupervisor
 		}
-		a.Kind, a.Text = upReportBlocked, supervisequeue.ReadonlyStopText(s.lang(ctx), a.ReadonlyStopDetails)
+		a.Kind, a.Text = assistantwire.WorkerReportBlocked, supervisequeue.ReadonlyStopText(s.lang(ctx), a.ReadonlyStopDetails)
 	}
-	if !a.ValidKind() {
+	if !a.Kind.Valid() {
 		return "", fmt.Errorf("kind must be progress, question, blocked or done")
 	}
 	if a.Kind == upReportBlocked {
@@ -1286,7 +1286,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if phase != "" || a.PR != "" {
 			return "", errors.New("task runtime fields belong to the task report, outside a handoff receipt")
 		}
-		res, err := s.reportTaskHandoff(ctx, machine, session, *a.Handoff, a.Kind, text, a.Evidence, now)
+		res, err := s.reportTaskHandoff(ctx, machine, session, *a.Handoff, string(a.Kind), text, a.Evidence, now)
 		if err == nil {
 			if a.Kind == upReportDone {
 				s.noteSpawnedDone(machine, session, now)
@@ -1345,7 +1345,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		// report advances the pipeline, sends it back for rework, or is refused; the report itself goes on. Every
 		// done/blocked report must pass here even without contract fields, so a Summary stage advances and a
 		// Commit/Artifact/Verdict stage refuses the missing field instead of waking the supervisor.
-		out := s.rolePipelineReport(ctx, t, a.Kind, a.Head, a.ArtifactRef, a.Verdict, text, a.Evidence, nil, now)
+		out := s.rolePipelineReport(ctx, t, string(a.Kind), a.Head, a.ArtifactRef, a.Verdict, text, a.Evidence, nil, now)
 		if out.Handled {
 			if out.Refused {
 				return out.Note, nil
@@ -1364,7 +1364,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 				return out.Note + " Continue with the next stage when its prompt arrives; stop if you cannot go on.", nil
 			}
 			if out.NeedsUser {
-				a.Kind = upReportBlocked
+				a.Kind = assistantwire.WorkerReportBlocked
 			}
 		}
 	}
@@ -1412,7 +1412,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			fullReport = a.Wait.Reason + "\n" + fullReport
 			text = clip(a.Wait.Reason+"\n"+text, 2000)
 		}
-		a.Kind, phase, a.Wait = upReportBlocked, assistantwire.TaskPhaseWorking, nil
+		a.Kind, phase, a.Wait = assistantwire.WorkerReportBlocked, assistantwire.TaskPhaseWorking, nil
 	}
 	signalText := fullReport
 	if a.Kind == upReportDone && phase == assistantwire.TaskPhaseWaiting && a.Wait != nil &&
@@ -1442,7 +1442,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		// progress; only its eventual due signal uses the blocked-wait path.
 		block, _ = newTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
 	}
-	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
+	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, string(a.Kind), phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
 			if st := s.store(); rejectionKey != "" && st != nil {
 				// Claim the notice under the receipt lock before raising it. The report itself can still succeed
@@ -1507,8 +1507,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	// A task leader's worker has no owner briefing to wait for: its report goes to the leader at once, urgent or not.
 	// Immersive attention mode takes a question that set no urgent and is not about the matter in focus as one that
 	// can wait (attention.go); an explicit urgent:true always goes at once.
-	saidLater := a.Urgent != nil && !*a.Urgent
-	byMode := a.Urgent == nil && a.Kind == upReportQuestion && s.attentionDefersQuestion(ctx, t, machine, session)
+	saidLater := a.Urgent == assistantwire.WorkerReportUrgencyLater
+	byMode := a.Urgent == assistantwire.WorkerReportUrgencyDefault && a.Kind == upReportQuestion && s.attentionDefersQuestion(ctx, t, machine, session)
 	notUrgent := (saidLater || byMode) && !s.agentSupervised(t)
 	if notUrgent && a.Kind == upReportQuestion {
 		answer, queued := s.reportLater(ctx, t, machine, session, text, evidence, byMode, now)
@@ -1517,13 +1517,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			return answer + receipt, nil
 		}
 		prefix := answer // it goes as an urgent one: the answer says so first
-		res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, false)
+		res, err := s.reportNowSignal(ctx, t, machine, session, string(a.Kind), text, signalText, evidence, step, steps, now, false)
 		if err == nil {
 			s.clearSpawnedDone(machine, session)
 		}
 		return prefix + res + receipt, err
 	}
-	res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, immediate)
+	res, err := s.reportNowSignal(ctx, t, machine, session, string(a.Kind), text, signalText, evidence, step, steps, now, immediate)
 	if err == nil {
 		if a.Kind == upReportDone {
 			s.noteSpawnedDone(machine, session, now)
