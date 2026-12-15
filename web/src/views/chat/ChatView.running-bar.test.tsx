@@ -336,7 +336,8 @@ describe("follow-up delivery while a reply is running", () => {
     ["a new effort", { model_pick: { launcher: "agy", model: "model-a", effort: "high" } }],
     ["a launcher switch", { pending_switch: { launcher: "other" } }],
     ["a pending permission change", { bypass_pending: true }],
-    ["a runtime without interjection support", { agent: "other", source_kind: "runtime" }],
+    ["a guest chat", { guest: true }],
+    ["an inbox chat", { origin: "inbox" }],
   ])("keeps queue delivery during %s with immediate delivery enabled", async (_reason, patch) => {
     captured.session = { ...working, ...patch };
     setPreference(true);
@@ -351,12 +352,29 @@ describe("follow-up delivery while a reply is running", () => {
     expectQueue(t("chat-chatview.queue_placeholder_background"));
   });
 
-  it("sends immediately on native Claude and queues when it is on the Agent SDK", async () => {
-    captured.session = { ...working, agent: "claude", source_kind: undefined, launcher: "claude" };
+  it("sends immediately across Assistant runtimes (native Claude, Agent SDK, Codex, generic runtime) when enabled", async () => {
+    setPreference(true);
+    for (const patch of [
+      { agent: "claude", source_kind: undefined, launcher: "claude" },
+      { agent: "claude", runtime: "agentsdk" },
+      { agent: "codex", source_kind: "runtime" },
+      { agent: "other", source_kind: "runtime" },
+    ]) {
+      captured.session = { ...working, ...patch };
+      await draw();
+      expectImmediate();
+    }
+  });
+
+  it("switches busy Agent sessions between Queue and Steer with the unified preference", async () => {
+    captured.session = { ...working, assistant: false, agent: "claude", capabilities: { send: true, queue_edit: true, queue_send_now: true } };
+    setPreference(false);
+    await draw();
+    expectQueue();
     setPreference(true);
     await draw();
     expectImmediate();
-    captured.session = { ...captured.session, runtime: "agentsdk" };
+    captured.session = { ...captured.session, status: "blocked", state: "needs_you" };
     await draw();
     expectQueue();
   });
