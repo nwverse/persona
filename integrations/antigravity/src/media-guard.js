@@ -102,7 +102,7 @@ function inspectImage(buf) {
     : { ok: true }
 }
 
-function readMediaFile(path, read = readSync) {
+function readMediaFile(path, read, maxBytes) {
   const fd = openSync(path, 'r')
   try {
     const st = fstatSync(fd)
@@ -112,7 +112,7 @@ function readMediaFile(path, read = readSync) {
     const headOff = readRange(fd, head, 0, headLen, read)
     const h = head.subarray(0, headOff)
     if (isImage(h)) {
-      if (st.size > MAX_READ_BYTES) return { kind: 'image', size: st.size, oversized: true }
+      if (st.size > Math.min(MAX_READ_BYTES, maxBytes)) return { kind: 'image', size: st.size }
       if (headOff < headLen || st.size === headLen) return { kind: 'image', buf: h, size: st.size }
       const buf = Buffer.alloc(st.size)
       head.copy(buf, 0, 0, headOff)
@@ -145,28 +145,25 @@ function conversationKey(payload, env = process.env) {
   return CONV_ID_RE.test(envId) ? envId.toLowerCase() : ''
 }
 
-function budgetFile(state, convKey) {
-  return join(state, `${convKey}.budget`)
-}
-
-function withBudgetLock(lockPath, fn) {
+function withBudgetLock(state, key, fn) {
+  const file = join(state, `${key}.budget`)
+  const lockPath = file + '.lock'
   const deadline = Date.now() + LOCK_WAIT_MS
   let fd = -1
   while (fd < 0) {
     try {
       fd = openSync(lockPath, 'wx', 0o600)
     } catch (err) {
-      if (err?.code !== 'EEXIST') return fn()
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) { rmSync(lockPath, { force: true }); continue }
-      } catch { continue }
-      if (Date.now() >= deadline) return fn()
+      if (err?.code !== 'EEXIST' || Date.now() >= deadline) throw err
+      const lock = statSync(lockPath, { throwIfNoEntry: false })
+      if (!lock) continue
+      if (Date.now() - lock.mtimeMs > LOCK_STALE_MS) { rmSync(lockPath, { force: true }); continue }
       Atomics.wait(SLEEP_BUF, 0, 0, 5)
     }
   }
   try {
     closeSync(fd)
-    return fn()
+    return fn(file)
   } finally {
     rmSync(lockPath, { force: true })
   }
@@ -175,15 +172,18 @@ function withBudgetLock(lockPath, fn) {
 function readBudget(file) {
   try {
     const [c, b] = readFileSync(file, 'utf8').trim().split(' ').map(Number)
-    if (Number.isFinite(c) && c >= 0 && Number.isFinite(b) && b >= 0) return { count: c, bytes: b }
-  } catch {}
-  return { count: 0, bytes: 0 }
+    if (!Number.isSafeInteger(c) || c < 0 || !Number.isSafeInteger(b) || b < 0) throw new Error('Invalid media budget')
+    return { count: c, bytes: b }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err
+    return { count: 0, bytes: 0 }
+  }
 }
 
-function writeBudget(file, count, bytes) {
+function atomic(file, data) {
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   try {
-    writeFileSync(tmp, `${count} ${bytes}\n`, { mode: 0o600 })
+    writeFileSync(tmp, data, { mode: 0o600 })
     renameSync(tmp, file)
   } finally {
     rmSync(tmp, { force: true })
@@ -191,36 +191,31 @@ function writeBudget(file, count, bytes) {
 }
 
 function budgetDeny(path, size, kind, count, bytes, maxImages, maxBytes) {
-  if (kind === 'image') {
-    return {
-      decision: 'deny',
-      reason: `${path} (${fmtBytes(size)}) would exceed this conversation's image payload budget (${count}/${maxImages} images, ${fmtBytes(bytes)}/${fmtBytes(maxBytes)}). Loading too many large images or mixed inline media into one Antigravity conversation causes 24 MiB inline media budget errors or 10-minute model stream idle timeouts. Do not read more full-resolution images here: inspect them in a short-lived subagent, downscale or combine them into a smaller contact sheet, or start a fresh context.`,
-    }
-  }
+  const image = kind === 'image'
+  const label = image ? 'image' : 'inline media'
+  const advice = image ? 'Downscale or make a contact sheet' : 'Extract text, metadata, or smaller frames'
   return {
     decision: 'deny',
-    reason: `${path} (${fmtBytes(size)}) would exceed this conversation's inline media payload budget (${count}/${maxImages} media files, ${fmtBytes(bytes)}/${fmtBytes(maxBytes)}). Loading large videos, audio, PDFs, or mixed media into one Antigravity conversation exceeds the 24 MiB inline media limit and blocks later prompts and /compact. Do not read this file directly here: extract metadata, text, or smaller frames with shell tools, use a short-lived subagent, or start a fresh context.`,
+    reason: `${path} (${fmtBytes(size)}) would exceed this conversation's ${label} payload budget (${count}/${maxImages} ${image ? 'images' : 'media files'}, ${fmtBytes(bytes)}/${fmtBytes(maxBytes)}). ${advice}, use a short-lived subagent, or start a fresh context.`,
   }
 }
 
 function checkMediaBudget(path, size, kind, state, convKey, limits) {
   const { maxImages, maxBytes } = limits
-  if (!convKey || typeof state !== 'string' || !state) {
-    return size > maxBytes ? budgetDeny(path, size, kind, 0, 0, maxImages, maxBytes) : PASS
-  }
+  if (size > maxBytes) return budgetDeny(path, size, kind, 0, 0, maxImages, maxBytes)
+  if (!convKey || !state) return PASS
   try {
     mkdirSync(state, { recursive: true, mode: 0o700 })
-    const file = budgetFile(state, convKey)
-    return withBudgetLock(`${file}.lock`, () => {
+    return withBudgetLock(state, convKey, file => {
       const { count, bytes } = readBudget(file)
       if (count + 1 > maxImages || bytes + size > maxBytes) {
         return budgetDeny(path, size, kind, count, bytes, maxImages, maxBytes)
       }
-      writeBudget(file, count + 1, bytes + size)
+      atomic(file, `${count + 1} ${bytes + size}\n`)
       return PASS
     })
   } catch {
-    return PASS
+    return { decision: 'deny', reason: 'Media budget unavailable. Try again later.' }
   }
 }
 
@@ -229,9 +224,7 @@ function clearMediaBudget(state, conversationId) {
     if (typeof state !== 'string' || !state || typeof conversationId !== 'string') return
     const key = conversationId.trim().toLowerCase()
     if (!CONV_ID_RE.test(key)) return
-    const file = budgetFile(state, key)
-    rmSync(file, { force: true })
-    rmSync(`${file}.lock`, { force: true })
+    withBudgetLock(state, key, file => rmSync(file, { force: true }))
   } catch {}
 }
 
@@ -239,34 +232,26 @@ function decide(payload, state, read = readSync, opts) {
   try {
     const args = payload?.toolCall?.args || {}
     const path = ['Path', 'AbsolutePath', 'path', 'file_path'].map((k) => args[k]).find((v) => typeof v === 'string' && v)
-    const media = path && readMediaFile(path, read)
-    if (!media) return PASS
     const env = opts?.env ?? process.env
     const limits = {
       maxImages: posInt(opts?.maxImages ?? env?.PERSONA_AGY_MEDIA_MAX_IMAGES, MEDIA_BUDGET_DEFAULTS.maxImages),
       maxBytes: posInt(opts?.maxBytes ?? env?.PERSONA_AGY_MEDIA_MAX_BYTES, MEDIA_BUDGET_DEFAULTS.maxBytes),
     }
-    const convKey = conversationKey(payload, env)
-    if (media.kind !== 'image' || media.oversized) return checkMediaBudget(path, media.size, media.kind, state, convKey, limits)
-    const buf = media.buf
+    const media = path && readMediaFile(path, read, limits.maxBytes)
+    if (!media) return PASS
+    const { buf, size, kind } = media
+    const reserve = () => checkMediaBudget(path, size, kind, state, conversationKey(payload, env), limits)
+    if (!buf) return reserve()
     const found = inspectImage(buf)
-    if (found.ok) return found.mime ? checkMediaBudget(path, buf.length, 'image', state, convKey, limits) : PASS
-    let reason = `${path} is a ${found.mime} picture that is ${found.reason === 'truncated' ? 'cut short (truncated)' : 'damaged'}. The model service rejects it, and in this conversation it would fail every later request, so it was not opened. The file is kept unchanged. Tell the user the picture is incomplete and go on without it.`
+    if (found.ok) return reserve()
+    let reason = `${path} is a ${found.mime} picture that is ${found.reason === 'truncated' ? 'cut short (truncated)' : 'damaged'}. It would block later requests. The file is kept unchanged. Tell the user and continue without it.`
     if (found.scan && typeof state === 'string' && state) {
       try {
         const copy = join(state, `${createHash('sha256').update(buf).digest('hex').slice(0, 32)}.partial.jpg`)
         const want = buf.length + 2
         if (!hasCopy(copy, want)) {
-          try {
-            mkdirSync(state, { recursive: true, mode: 0o700 })
-            const tmp = `${copy}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-            try {
-              writeFileSync(tmp, Buffer.concat([buf, Buffer.from([255, 217])]), { mode: 0o600 })
-              renameSync(tmp, copy)
-            } finally {
-              rmSync(tmp, { force: true })
-            }
-          } catch {}
+          mkdirSync(state, { recursive: true, mode: 0o700 })
+          atomic(copy, Buffer.concat([buf, Buffer.from([255, 217])]))
         }
         if (hasCopy(copy, want)) reason += ` The part that arrived is readable as a separate copy: ${copy}`
       } catch {}
@@ -294,10 +279,6 @@ function installMediaGuard({ agyDir, script, node = process.execPath, platform =
     const hooks = { PreToolUse: [{ matcher: 'read_file|view_file', hooks: [{ type: 'command', command, timeout: 10 }] }] }
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     mkdirSync(join(dir, 'lib'), { recursive: true, mode: 0o700 })
-    const atomic = (file, data) => {
-      const tmp = `${file}.${process.pid}.tmp`
-      try { writeFileSync(tmp, data, { mode: 0o600 }); renameSync(tmp, file) } finally { rmSync(tmp, { force: true }) }
-    }
     const source = readFileSync(script)
     const library = readFileSync(join(dirname(script), 'lib', 'media-guard.js'))
     if (!existsSync(installed) || !readFileSync(installed).equals(source)) atomic(installed, source)
