@@ -7,9 +7,17 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var listMarker = lazyre.New(`^(?:[0-9]+[.)、]\s*|[-*]\s+)(.+)$`)                                                                                                                                                                                   // i18n-ignore: list punctuation
-var listOwner = lazyre.New(`(?i)我(?:们)?(?:接下来|将|会|来|负责|待办|要|的待办|的下一步|补做|继续|计划|还需|再)|待我|\b(?:i|we)(?:['’]ll| will| need to| plan to)\b|\b(?:my|our) (?:next steps|to-do)\b|私(?:たち)?が|こちらで`)                                                        // i18n-ignore: first-person commitments
-var listExcluded = lazyre.New(`(?i)你|您|用户|出行前待办|主管|对方|他人|方案|选项|对比|备选|已完成|已处理|今日完成|做完|\b(?:you|your|supervisor|agent|options?|alternatives?|comparison|completed|done|finished|example|not)\b|あなた|ユーザー|上司|報告|提案|選択肢|比較|案[A-ZＡ-Ｚ]|完了|済み|しません|[?？]`) // i18n-ignore: non-commitment headings
+var listMarker = lazyre.New(`^(?:[0-9]+[.)、]\s*|[-*]\s+)(.+)$`) // i18n-ignore: list punctuation
+
+var listOwner = lazyre.New(`(?i)我(?:们)?(?:接下来|将|会|来|负责|待办|要|的待办|的下一步|补做|继续|计划|还需|再)|待我|\b(?:i|we)(?:['’]ll| will| need to| plan to)\b|\b(?:my|our) (?:next steps|to-do)\b|私(?:たち)?が|こちらで`) // i18n-ignore: first-person commitments
+
+// Match who is assigned the work. A beneficiary or collaborator can also
+// appear in a first-person promise.
+var userChecklist = lazyre.New(`(?i)[你您](?:要|需要|可以|来|的待办|自己|自行)|请[你您]|用户(?:需|待办|自行)|出行前待办|\byou (?:should|need|can|may|must)\b|\byour checklist\b|あなたが|ユーザー(?:が|のタスク)`) // i18n-ignore: user assignments
+
+var reportedPlan = lazyre.New(`(?i)主管(?:建议|汇报|表示|计划|报告)|(?:对方|他人)计划|agent\s*报告|\b(?:supervisor|agent) (?:reported|suggested|plans)\b|上司(?:の報告|が提案)`) // i18n-ignore: attributed plans
+
+var listExcluded = lazyre.New(`(?i)方案对比|备选方案|以下方案|列(?:出)?方案|选项|对比(?:以下|备选|方案)|已完成|已处理|今日完成|做完|\b(?:options?|alternatives?|comparison|completed|done|finished|example|not)\b|選択肢|比較|案[A-ZＡ-Ｚ]|完了|済み|しません|[?？]`) // i18n-ignore: non-commitment headings
 
 func reminderTurn(items []proto.Item) bool {
 	for _, it := range items {
@@ -62,7 +70,8 @@ func listPromises(reply string) []string {
 		}
 		flush()
 		lead := strings.ToLower(promiseUnquoted(line))
-		owned = listOwner.MatchString(lead) && !listExcluded.MatchString(line) &&
+		owned = listOwner.MatchString(lead) && !userChecklist.MatchString(line) &&
+			!reportedPlan.MatchString(line) && !listExcluded.MatchString(line) &&
 			!conditionalPromisePattern.MatchString(lead) && !promiseNegated(lead)
 	}
 	flush()

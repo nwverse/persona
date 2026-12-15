@@ -130,16 +130,19 @@ func promiseActionInTurn(items []proto.Item) bool {
 	return actionCount(items, false) > 0
 }
 
-// List coverage is narrower than the legacy advisory. Dispatch and needs_user
-// still suppress that advisory, but do not count as recorded list items.
+// Count each successful call once, even when a transcript repeats its result.
+// A plan can cover several items. Starting a worker alone only suppresses
+// the legacy advisory.
 func actionCount(items []proto.Item, list bool) int {
-	calls := map[string]bool{}
+	calls := map[string]int{}
 	success := map[string]bool{}
+	total := 0
 	for _, it := range items {
-		if it.Kind == proto.KindToolResult && !it.IsError && calls[it.ToolUseID] {
+		if it.Kind == proto.KindToolResult && !it.IsError && !success[it.ToolUseID] && calls[it.ToolUseID] > 0 {
 			success[it.ToolUseID] = true
+			total += calls[it.ToolUseID]
 		}
-		if it.Kind != proto.KindToolUse {
+		if it.Kind != proto.KindToolUse || it.ToolUseID == "" {
 			continue
 		}
 		name, input := it.ToolName, it.ToolInput
@@ -152,14 +155,20 @@ func actionCount(items []proto.Item, list bool) int {
 			name = name[i+2:]
 		}
 		switch name {
-		case "task_create", "task_spawn", "agent_start":
+		case "task_spawn", "agent_start":
 			if list {
 				continue
 			}
 			fallthrough
-		case "todo_create", "task_plan", "schedule_followup", "schedule_routine", "ask_user":
-			if it.ToolUseID != "" {
-				calls[it.ToolUseID] = true
+		case "task_create", "todo_create", "schedule_followup", "schedule_routine", "ask_user":
+			calls[it.ToolUseID] = 1
+		case "task_plan":
+			var plan struct {
+				Tasks []json.RawMessage `json:"tasks"`
+			}
+			calls[it.ToolUseID] = 1
+			if list && json.Unmarshal(input, &plan) == nil {
+				calls[it.ToolUseID] = max(1, len(plan.Tasks))
 			}
 		case "todo_update":
 			var a struct {
@@ -167,25 +176,25 @@ func actionCount(items []proto.Item, list bool) int {
 			}
 			// Due/title/notes changes do not record this new promise. A non-empty remind is an explicit future
 			// follow-up; an empty string clears an existing reminder and therefore does not count.
-			if json.Unmarshal(input, &a) == nil && a.Remind != nil && strings.TrimSpace(*a.Remind) != "" && it.ToolUseID != "" {
-				calls[it.ToolUseID] = true
+			if json.Unmarshal(input, &a) == nil && a.Remind != nil && strings.TrimSpace(*a.Remind) != "" {
+				calls[it.ToolUseID] = 1
 			}
 		case "task_review":
 			var a struct {
 				Verdict string `json:"verdict"`
 				Until   string `json:"until"`
 			}
-			if json.Unmarshal(input, &a) == nil && it.ToolUseID != "" &&
-				(!list && a.Verdict == "needs_user" || a.Verdict == "parked" && strings.TrimSpace(a.Until) != "") {
-				calls[it.ToolUseID] = true
+			if json.Unmarshal(input, &a) == nil &&
+				(a.Verdict == "needs_user" || a.Verdict == "parked" && strings.TrimSpace(a.Until) != "") {
+				calls[it.ToolUseID] = 1
 			}
 		case "agent_send":
-			if !list && agentSendHasTask(input) && it.ToolUseID != "" {
-				calls[it.ToolUseID] = true
+			if agentSendHasTask(input) {
+				calls[it.ToolUseID] = 1
 			}
 		}
 	}
-	return len(success)
+	return total
 }
 
 // agentSendHasTask mirrors givenTask: an empty task object is a plain reply, while malformed or unknown task fields
