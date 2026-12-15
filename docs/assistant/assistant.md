@@ -823,7 +823,8 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
   (**Queue**, the default) or ask to change course immediately (**Steer**). The setting is `interject_background`
   on `GET/PUT /api/v1/assistant`, stored as `assistant.interject_background` and initially false. The manager applies
   it to Assistant sends. Agent clients express the same preference or a one-message override with `steer` on
-  `session.send` ([protocol.md](../protocol/protocol.md) "Follow-up delivery"). Older clients can keep omitting it.
+  `session.send` ([protocol.md](../protocol/protocol.md) "Follow-up delivery"). In a Codex Assistant chat, omitting
+  the field preserves the existing mid-turn merge. Explicit `false` queues the message instead.
 - **While replying**, Codex can merge input into the running turn and Antigravity can steer an unchanged-option
   follow-up. The Assistant companion also receives a short context note while working. Ordinary Agent messages
   carry no Assistant note. Claude Code 2.1.139+ can move foreground work into the background. On other engines,

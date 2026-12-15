@@ -420,8 +420,12 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	thread.status = proto.StatusWorking
 	c.threads[remoteRaw] = thread
 	c.mu.Unlock()
-	err := n.send(context.Background(), id, "合成插话", nil, sendOpts{})
-	if err == nil || f.count("thread/queue/add") != 4 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
+	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "wait", "steer": false})
+	if err == nil || f.count("thread/queue/add") != 4 || f.count("turn/steer") != 0 {
+		t.Fatalf("explicit Queue fell through to steer: %v", err)
+	}
+	err = n.send(context.Background(), id, "合成插话", nil, sendOpts{})
+	if err == nil || f.count("thread/queue/add") != 5 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
 		t.Fatalf("steer fallback: %v", err)
 	}
 	if err := n.interruptCodex(context.Background(), id); err != nil {

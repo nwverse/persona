@@ -1448,9 +1448,9 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			if !errors.As(err, &rejected) {
 				return err
 			}
-			// Older servers may lack the queue method. Never fall through
-			// to a steer across a pending card.
-			if blocked {
+			// Only legacy sends without a waiting card can fall back to
+			// steer on servers that lack the queue method.
+			if blocked || explicitQueue(ctx) {
 				return refusal("codex_refused", rejected.Error(), nil)
 			}
 		}

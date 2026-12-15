@@ -543,9 +543,10 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	if !terminal {
 		row, _ = m.session(sid)
 	}
-	// The manager may already show a card that has not reached the node yet.
+	// The manager may already show a card that has not reached the node.
+	// Explicit Queue also overrides Codex Assistant's legacy mid-turn steer.
 	if row.BlocksSteer() {
-		delete(p, "steer")
+		p["steer"] = false
 		delete(p, "interject_background")
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), sendWait(p, row))

@@ -340,8 +340,8 @@ func codexSandboxPolicy(mode, memDir string) map[string]any {
 	return codexPolicySpec(mode).sandboxPolicy(memDir)
 }
 
-// deliver hands a user message to the thread: a new turn when idle, steered into the running turn otherwise. live is
-// the <persona-context> block it starts with ("" for none; assistant_context.go).
+// deliver starts an idle thread or sends a follow-up to the active thread.
+// live is the optional <persona-context> block (assistant_context.go).
 func (c *codexConn) deliver(ctx context.Context, live, text string, images []proto.Image, skills ...assistantskills.Entry) error {
 	n := c.p.ownerOr(c.n)
 	input := []map[string]any{}
@@ -380,7 +380,8 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		}
 	}
 	if turn != "" {
-		if waiting || c.p.compactionInProgress() || n.steerBlocked(sessionID) {
+		// Older Assistant sends omit the choice and merge into the live turn.
+		if explicitQueue(ctx) || waiting || c.p.compactionInProgress() || n.steerBlocked(sessionID) {
 			return c.queueInput(ctx, thread, input)
 		}
 		err := c.call(ctx, "turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": turn}, nil)
@@ -391,7 +392,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 			return nil
 		}
 		if !codexNoActiveTurn(err) {
-			return err
+			return codexSendError(err)
 		}
 	}
 	_, effort := n.modesOf(sessionID)

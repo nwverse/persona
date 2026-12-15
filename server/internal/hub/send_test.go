@@ -424,8 +424,9 @@ func TestSessionSendSteer(t *testing.T) {
 		{"steer", machinePath, `,"steer":true`, proto.Session{}, true},
 		{"existing route", sendPath, `,"steer":true`, proto.Session{}, true},
 		{"normalized key", sendPath, `,"Steer":true`, proto.Session{}, true},
-		{"needs you", machinePath, `,"steer":true`, proto.Session{State: proto.StateNeedsYou}, nil},
-		{"approval", sendPath, `,"steer":true,"interject_background":true`, proto.Session{PendingInteractions: 1}, nil},
+		{"needs you", machinePath, `,"steer":true`, proto.Session{State: proto.StateNeedsYou}, false},
+		{"approval", sendPath, `,"steer":true,"interject_background":true`, proto.Session{PendingInteractions: 1}, false},
+		{"card with legacy send", sendPath, "", proto.Session{PendingInteractions: 1}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)

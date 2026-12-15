@@ -230,10 +230,13 @@ func runtimeOrchestratorFrom(ctx context.Context) *proto.OrchestratorConfig {
 type runtimeInterjectKey struct{}
 
 func withRuntimeInterject(ctx context.Context, interject bool) context.Context {
-	if !interject {
-		return ctx
-	}
-	return context.WithValue(ctx, runtimeInterjectKey{}, true)
+	return context.WithValue(ctx, runtimeInterjectKey{}, interject)
+}
+
+// An explicit Queue forbids the legacy Codex steer fallback. The hub also
+// sets it when a pending card is visible there before it reaches the node.
+func explicitQueue(ctx context.Context) bool {
+	return ctx.Value(runtimeInterjectKey{}) == false
 }
 
 func runtimeInterjectFrom(ctx context.Context) bool {

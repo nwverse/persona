@@ -232,19 +232,43 @@ func TestSteerClaudeAgent(t *testing.T) {
 	}
 }
 
-func TestSteerAssistantCodexQueuesBehindApproval(t *testing.T) {
-	n := codexTestNode(t)
-	p, c, f := newFakeCodex(t, n, t.TempDir())
-	p.id, c.threadID, c.turnID = testThread, testThread, "active"
-	c.asks["approval"] = func() {}
-	f.mu.Lock()
-	f.results["thread/queue/add"] = map[string]any{"queuedSubmission": map[string]string{"id": "held"}}
-	f.mu.Unlock()
-	ctx, queued := withSendQueued(t.Context())
-	if err := c.deliver(ctx, "", "next", nil); err != nil {
-		t.Fatal(err)
-	}
-	if !*queued || len(f.sent("thread/queue/add")) != 1 || len(f.sent("turn/steer")) != 0 || len(f.sent("turn/start")) != 0 {
-		t.Fatal("follow-up did not wait behind the approval")
+func TestSteerAssistantCodex(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		choice                    any
+		approval, queue, rejected bool
+	}{
+		{name: "legacy"},
+		{name: "active", choice: true},
+		{name: "explicit queue", choice: false, queue: true},
+		{name: "approval", choice: true, approval: true, queue: true},
+		{name: "wrong turn", choice: true, rejected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := codexTestNode(t)
+			p, c, f := newFakeCodex(t, n, t.TempDir())
+			p.id, c.threadID, c.turnID = testThread, testThread, "active"
+			if tc.approval {
+				c.asks["approval"] = func() {}
+			}
+			f.mu.Lock()
+			f.results["thread/queue/add"] = map[string]any{"queuedSubmission": map[string]string{"id": "held"}}
+			if tc.rejected {
+				f.errors = map[string]string{"turn/steer": "wrong turn"}
+			}
+			f.mu.Unlock()
+			ctx, queued := withSendQueued(t.Context())
+			if choice, ok := tc.choice.(bool); ok {
+				ctx = withRuntimeInterject(ctx, choice)
+			}
+			err := c.deliver(ctx, "", "next", nil)
+			if (err != nil) != tc.rejected || (tc.rejected && !maybeDelivered(err)) {
+				t.Fatalf("delivery error = %v", err)
+			}
+			adds, steers := len(f.sent("thread/queue/add")), len(f.sent("turn/steer"))
+			if *queued != tc.queue || adds+steers != 1 || (adds == 1) != tc.queue || len(f.sent("turn/start")) != 0 {
+				t.Fatalf("queued = %v, queue requests = %d, steers = %d", *queued, adds, steers)
+			}
+		})
 	}
 }
