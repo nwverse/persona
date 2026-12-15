@@ -33,7 +33,7 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | A-L05 | Connector formats | connector/larkcli/applink.go, connector/larkcli/clizone.go, connector/larkcli/threads.go, connector/larkcli/options.go | Preserve links, wall times, chat and thread IDs and option formats. Reads, visibility and option writes stay with the active connector. |
 | A-L05 | Connector formats | larkcli/outbound_card.go | Markdown, mentions, card limits and text fallback for the approved outbound payload. |
 | A-L06 | Bot codecs | feishubot/frame.go, feishubot/botcard.go, feishubot/cardkit.go, feishubot/image.go | Adapt the bot codecs. The client still validates images, authenticates, writes and retries. |
-| A-L06 | Bot codecs | extensions/lark/botcodec/frame.go, extensions/lark/botcodec/botcard.go, extensions/lark/botcodec/cardkit.go, extensions/lark/botcodec/image.go | Encode and decode frames, format card references and writes with stable sequence keys, and build image forms. |
+| A-L06 | Bot codecs | extensions/lark/botcodec/frame.go, extensions/lark/botcodec/botcard.go, extensions/lark/botcodec/cardkit.go, extensions/lark/botcodec/image.go, extensions/lark/botcodec/internal/wire/types.go | Encode and decode frames, format card references and writes with stable sequence keys, and build image forms. |
 | A-L07 | Sync algorithms | larksync/limiter.go, larksync/linked_queue.go, larksync/markdown.go, larksync/urls.go, larksync/names_progress.go | Quota calculations, queue ordering and compaction, rendering, fingerprints and progress encoding. The existing run owns waiting, fetching and persisted cursors. |
 | B-L01 | Inbox visibility | connector/larkcli/larkcli.go, connector/larkcli/inbox.go, connector/larkcli/inbox_addressed.go, connector/larkcli/inbox_replay.go | One active source per account. Preserve seen IDs, topics, sender checks and self-echo suppression. Explicit replay leaves live progress intact. |
 | B-L01 | Inbox visibility | connector/larkcli/reply_visibility.go, connector/larkcli/recall.go, connector/larkcli/images.go, connector/larkcli/release.go | Apply managed exclusions to reads, recheck media and recall identity, deduplicate trusted release cards. |
@@ -228,8 +228,9 @@ the node's confirmation path for suspected outbound writes.
 | B-L06 | feishubot/register.go | NewRegistrar, Registrar.WithHost, Registrar.Begin, Registrar.BeginWith, Registrar.Poll | Register one app or add scopes to that app, then poll its ticket. |
 | B-L06 | feishubot/configure.go | Client.AutoConfigure, Client.ConfigureMeeting | Configure callbacks and meeting scopes for that app. |
 | B-L06 | feishubot/user_access.go | Client.WithConsole, Client.ConfigureUserAccess | Configure user scopes on the correct cloud. |
-| A-L06 | feishubot/frame.go | Frame.Header, Frame.Marshal, UnmarshalFrame | Delegate the existing event envelope to the codec. |
-| A-L06 | extensions/lark/botcodec/frame.go | PayloadType.Valid, Frame.Header, Frame.HeaderInt, Frame.Marshal, UnmarshalFrame | Preserve the frame bytes and header order, including unknown payload types. |
+| A-L06 | feishubot/frame.go | UnmarshalFrame | Keep the client entry point and alias the frame and header types. |
+| A-L06 | extensions/lark/botcodec/internal/wire/types.go | PayloadType.Valid | Identify known payload types without discarding future values. |
+| A-L06 | extensions/lark/botcodec/frame.go | Frame.Header, Frame.HeaderInt, Frame.Marshal, UnmarshalFrame | Preserve the frame bytes and header order, including unknown payload types. |
 | A-L06 | extensions/lark/botcodec/botcard.go | CardEntityContent | Encode a card entity reference as interactive message content. |
 | A-L06 | extensions/lark/botcodec/cardkit.go | CardCreate, CardUpdate, CardStream, CardSettings | Format card writes with escaped element paths and stable keys for each sequence. |
 | A-L06 | extensions/lark/botcodec/image.go | ImageUpload | Format the filename and multipart body with the detected extension. |

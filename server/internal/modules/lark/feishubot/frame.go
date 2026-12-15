@@ -5,7 +5,7 @@ package feishubot
 
 import "github.com/nwverse/persona/server/extensions/lark/botcodec"
 
-type Frame botcodec.Frame
+type Frame = botcodec.Frame
 type Header = botcodec.Header
 
 const (
@@ -13,13 +13,4 @@ const (
 	frameData    = botcodec.FrameData
 )
 
-func (f *Frame) Header(key string) string { return (*botcodec.Frame)(f).Header(key) }
-
-func (f *Frame) headerInt(key string) (int, bool) { return (*botcodec.Frame)(f).HeaderInt(key) }
-
-func (f *Frame) Marshal() []byte { return (*botcodec.Frame)(f).Marshal() }
-
-func UnmarshalFrame(b []byte) (*Frame, error) {
-	f, err := botcodec.UnmarshalFrame(b)
-	return (*Frame)(f), err
-}
+func UnmarshalFrame(b []byte) (*Frame, error) { return botcodec.UnmarshalFrame(b) }

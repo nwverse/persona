@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/url"
 	"strconv"
+
+	"github.com/nwverse/persona/server/extensions/lark/botcodec/internal/wire"
 )
 
 // CardKit embeds Card JSON 2.0 as a string in both create and update.
@@ -17,12 +19,7 @@ func CardCreate(card string) []byte {
 	return b
 }
 
-// CardWrite pairs the escaped path relative to the cards endpoint with
-// its JSON body. The UUID uses the original, unescaped card ID.
-type CardWrite struct {
-	Path string
-	Body []byte
-}
+type CardWrite = wire.CardWrite
 
 // CardUpdate encodes a replacement for the entire card.
 func CardUpdate(id, card string, seq int64) CardWrite {

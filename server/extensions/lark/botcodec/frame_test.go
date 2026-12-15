@@ -12,7 +12,7 @@ import (
 func TestFrameBytes(t *testing.T) {
 	const wire = "088001102a18ffffffffffffffffff0120012a0c0a04747970651204636172642a080a0373756d1201322a080a037365711201303204757466383a046a736f6e42004a057472616365"
 	want := &Frame{SeqID: 128, LogID: 42, Service: -1, Method: FrameData,
-		Headers:         []Header{{"type", "card"}, {"sum", "2"}, {"seq", "0"}},
+		Headers:         []Header{{Key: "type", Value: "card"}, {Key: "sum", Value: "2"}, {Key: "seq", Value: "0"}},
 		PayloadEncoding: "utf8", PayloadType: PayloadJSON, Payload: []byte{}, LogIDNew: "trace"}
 	if got := hex.EncodeToString(want.Marshal()); got != wire {
 		t.Fatalf("frame = %s, want %s", got, wire)

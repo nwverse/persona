@@ -7,44 +7,24 @@ package botcodec
 import (
 	"errors"
 	"strconv"
+
+	"github.com/nwverse/persona/server/extensions/lark/botcodec/internal/wire"
 )
 
-// PayloadType is field 7 of a frame. Keep unrecognized values verbatim so
-// acknowledgements echo the original envelope even for newer peers.
-type PayloadType string
+type PayloadType = wire.PayloadType
+type Header = wire.Header
 
 const (
-	PayloadUnspecified PayloadType = ""
-	PayloadJSON        PayloadType = "json"
+	PayloadUnspecified = wire.PayloadUnspecified
+	PayloadJSON        = wire.PayloadJSON
+	FrameControl       = wire.FrameControl
+	FrameData          = wire.FrameData
 )
-
-func (p PayloadType) Valid() bool {
-	return p == PayloadUnspecified || p == PayloadJSON
-}
 
 // Frame is one message on the long connection (pbbp2.Frame in the official SDKs), protobuf on the wire. The SDK's
 // generated code would pull in gogo/protobuf; the message is small enough to encode by hand, field for field in the
 // order the SDK writes them.
-type Frame struct {
-	SeqID           uint64
-	LogID           uint64
-	Service         int32
-	Method          int32 // FrameControl | FrameData
-	Headers         []Header
-	PayloadEncoding string
-	PayloadType     PayloadType
-	Payload         []byte
-	LogIDNew        string
-}
-
-type Header struct {
-	Key, Value string
-}
-
-const (
-	FrameControl = 0
-	FrameData    = 1
-)
+type Frame wire.Frame
 
 // Header returns the value of a header, or "".
 func (f *Frame) Header(key string) string {
