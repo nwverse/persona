@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -736,19 +737,34 @@ func workerArgs(extra map[string]any) json.RawMessage {
 	return raw
 }
 
+func assertTaskPlanAudited(t testing.TB, s *Service, planID string) {
+	t.Helper()
+	list, err := s.autonomyEngine().List(t.Context(), s.store(), autonomy.NewListFilter(20))
+	if err != nil || !slices.ContainsFunc(list.Entries, func(e assistantwire.AutonomousAuditEntry) bool {
+		return e.ActionKind == assistantwire.AutonomousActionTaskPlan && e.Target == planID
+	}) {
+		t.Fatalf("missing task_plan audit entry for %s: %+v (err=%v)", planID, list.Entries, err)
+	}
+}
+
+func startOrAssertAuditedPlan(t testing.TB, s *Service, res string) {
+	t.Helper()
+	if id := planIDRe.FindString(res); strings.Contains(res, "without asking") {
+		assertTaskPlanAudited(t, s, id)
+	} else if _, err := s.startPlan(context.Background(), id, nil, false); err != nil {
+		t.Fatalf("%s: %v", res, err)
+	}
+}
+
 // startTaskLeader makes a task leader of the main conversation's task (its agent s1 on box, listed and idle) and waits for
 // the link.
 func startTaskLeader(t *testing.T, s *Service, f *fakeHub) Todo {
 	t.Helper()
-	ctx := context.Background()
-	res, err := s.toolTaskPlan(ctx, "conv1", leaderPlanArgs("leader"))
+	res, err := s.toolTaskPlan(context.Background(), "conv1", leaderPlanArgs("leader"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A writable task waits for the user's Start on its card.
-	if _, err := s.startPlan(ctx, planIDRe.FindString(res), nil, false); err != nil {
-		t.Fatalf("%s: %v", res, err)
-	}
+	startOrAssertAuditedPlan(t, s, res)
 	waitFor(t, "the leader's link", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Title: "leader",
 		Status: proto.StatusIdle, UpdatedAt: time.Now()})
@@ -1055,7 +1071,7 @@ func restartHubWithStore(t *testing.T, store Store) (*Service, *fakeHub) {
 // restartTask is a writable task on box with extra (its launcher, tier, model, effort, continues…) merged in.
 func restartTask(extra map[string]any) json.RawMessage {
 	task := map[string]any{"title": "Fix the build", "prompt": "Fix the build", "machine": "box", "cwd": "/Users/me/code/app",
-		"why": "the repository is on box", "done_when": []string{"CI is green"}}
+		"why": "the repository is on box", "done_when": []string{"CI is green"}, "owner_step": ownerStepOutward}
 	for k, v := range extra {
 		task[k] = v
 	}

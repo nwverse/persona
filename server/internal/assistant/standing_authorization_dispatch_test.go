@@ -49,6 +49,22 @@ func assertDispatchAuthorization(t *testing.T, text string, grant StandingAuthor
 	}
 }
 
+func mockGitStatusRoot(f *fakeHub, sub, root string) {
+	f.answerNode("git.status", func(_ string, args json.RawMessage) (any, error) {
+		var p struct {
+			Cwd string `json:"cwd"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		r := p.Cwd
+		if r == sub {
+			r = root
+		}
+		return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: p.Cwd, Root: r, CommonDir: r + "/.git"}, nil
+	})
+}
+
 func TestStandingAuthorizationTaskPlanDispatch(t *testing.T) {
 	for _, test := range []struct {
 		name, directory, machine string
@@ -67,19 +83,7 @@ func TestStandingAuthorizationTaskPlanDispatch(t *testing.T) {
 			saveDispatchAuthorizations(t, database, grant)
 			s, f := newQuietServiceOn(t, database)
 			t.Cleanup(func() { settleService(t, s) })
-			f.answerNode("git.status", func(_ string, args json.RawMessage) (any, error) {
-				var params struct {
-					Cwd string `json:"cwd"`
-				}
-				if err := json.Unmarshal(args, &params); err != nil {
-					return nil, err
-				}
-				root := params.Cwd
-				if root == "/code/app/server" {
-					root = "/code/app"
-				}
-				return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: params.Cwd, Root: root, CommonDir: root + "/.git"}, nil
-			})
+			mockGitStatusRoot(f, "/code/app/server", "/code/app")
 			task := PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and test the change.", Machine: "box",
 				Cwd: test.directory, Permission: "bypassPermissions", UserRequested: true}
 			if _, err := s.toolTaskPlan(t.Context(), "conv1", readonlyTaskArgs(t, task)); err != nil {
@@ -110,6 +114,10 @@ func TestStandingAuthorizationTaskPlanReadsAtStart(t *testing.T) {
 			s, f := newQuietServiceOn(t, database)
 			t.Cleanup(func() { settleService(t, s) })
 			task := PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and test the change.", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions"}
+			if !revoke {
+				// Without an existing grant, an ordinary reversible dispatch auto-starts; hold the card to test adding a grant before Start.
+				task.OwnerStep = ownerStepOutward
+			}
 			if _, err := s.toolTaskPlan(t.Context(), "conv1", readonlyTaskArgs(t, task)); err != nil {
 				t.Fatal(err)
 			}
@@ -130,6 +138,24 @@ func TestStandingAuthorizationTaskPlanReadsAtStart(t *testing.T) {
 			assertDispatchAuthorization(t, text, grant, !revoke)
 		})
 	}
+	t.Run("revoked_before_plan_waits", func(t *testing.T) {
+		database := taskRecoveryDatabase(t)
+		grant, other := dispatchAuthorization(), dispatchAuthorization()
+		other.ID, other.Directory = "auth_other", "/code/other"
+		saveDispatchAuthorizations(t, database, grant, other)
+		s, f := newQuietServiceOn(t, database)
+		t.Cleanup(func() { settleService(t, s) })
+		if w := request(s, "DELETE", "/api/v1/assistant/standing-authorizations/"+grant.ID, ""); w.Code != 200 {
+			t.Fatalf("revoke %s: %d %s", grant.ID, w.Code, w.Body)
+		}
+		task := PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and test the change.", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions"}
+		if res, err := s.toolTaskPlan(t.Context(), "conv1", readonlyTaskArgs(t, task)); err != nil || strings.Contains(res, "without asking") {
+			t.Fatalf("revoked standing authorization auto-started: %q, %v", res, err)
+		}
+		if plans, err := s.conversationPlans(t.Context(), "conv1"); err != nil || len(plans) != 1 || plans[0].State != planOpen || len(f.started()) != 0 {
+			t.Fatalf("expected waiting plan after revocation: plans=%+v err=%v starts=%v", plans, err, f.started())
+		}
+	})
 }
 
 func TestStandingAuthorizationAgentSendTaskDispatch(t *testing.T) {

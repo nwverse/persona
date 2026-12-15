@@ -187,7 +187,7 @@ func testPureCoreWorkspace(t *testing.T) {
 		struct{ id, url string }{"repo_api", "https://github.com/example/api"},
 	)
 	h := workspaceTestHarnessOn(st, e.s, e.f)
-	const args = `{"tasks":[{"title":"Coordinate a release","prompt":"Check both repositories","role":"worker","machine":"box","permission":"bypassPermissions","why":"Both repositories are on this computer","done_when":["Both release checks pass"],"workspace":{"container":{"selected_repo_ids":["repo_web","repo_api"],"host":"herdr"}}}]}`
+	const args = `{"tasks":[{"title":"Coordinate a release","prompt":"Check both repositories","role":"worker","machine":"box","permission":"bypassPermissions","owner_step":"outward","why":"Both repositories are on this computer","done_when":["Both release checks pass"],"workspace":{"container":{"selected_repo_ids":["repo_web","repo_api"],"host":"herdr"}}}]}`
 	_, err := e.s.toolTaskPlan(ctx, "conv1", json.RawMessage(args))
 	mustDo(t, err)
 	plan := readonlyFeedPlan(t, e.s, "conv1")

@@ -98,7 +98,7 @@ var commonRoutineNouns = []string{
 // unattended or non-owner context (scheduled round, external watch wake,
 // handover, inbox, page routine, or guest conversation).
 func (c *Component) IsUnattended(ctx context.Context, machine, session string) bool {
-	return c.recurringCallUnattended(ctx, machine, session)
+	return c.recurringCallUnattended(ctx, machine, session) || c.InScheduledTurn(ctx, machine, session)
 }
 
 // recurringCallUnattended reports whether the calling conversation is in an

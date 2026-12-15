@@ -206,6 +206,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		dispatchSession = scope.task.Origin
 	}
 	quotaPreviews := make([]string, len(a.Tasks))
+	requestedTerminalCleanup := false
 	for i := range a.Tasks {
 		t := &a.Tasks[i]
 		t.WaitInputID = ""
@@ -234,6 +235,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.MemoryTopic = nil                                     // the hub's: the plan's own confirmation decision sets it (below)
 		t.ConfirmOutbound = nil
 		t.RequestGate, t.Queue = "", nil
+		requestedTerminalCleanup = requestedTerminalCleanup || t.CloseTabOnAccept || t.TerminalCleanup != "" || t.TerminalTarget != (taskTerminalTarget{})
 		t.CloseTabOnAccept, t.TerminalTarget, t.TerminalCleanup = false, taskTerminalTarget{}, ""
 		t.TerminalAuthorized = false
 		// The hub's too: the scheduled round this plan comes from is the hub's to tell (scheduledRoundOf, #8045).
@@ -675,7 +677,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	auditedFleet := false
 	if scope == nil && !automatic {
 		fresh := orchestrates && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange && !t.ReadonlyOwnerApproved })
-		eligible := !hardGate && (!readonlyChange || fresh) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
+		eligible := !hardGate && !requestedTerminalCleanup && (!readonlyChange || fresh) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
 		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, p, eligible) {
 			automatic, auditedFleet = true, eligible
 			if readonlyChange {
@@ -1223,10 +1225,8 @@ func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID s
 }
 
 func (s *Service) planFleetAutonomyAllowed(ctx context.Context, machine, sessionID, space string, tasks []PlanTask) bool {
-	if len(tasks) == 0 || strings.TrimSpace(space) != "" || !s.trustedInternalCaller(ctx, machine, sessionID) {
-		return false
-	}
-	if !s.planCapabilityCovers(ctx, machine, sessionID, tasks) {
+	if len(tasks) == 0 || strings.TrimSpace(space) != "" || !s.trustedInternalCaller(ctx, machine, sessionID) ||
+		!s.planCapabilityCovers(ctx, machine, sessionID, tasks) || standingBlocksAutoStart(ctx, s, tasks) {
 		return false
 	}
 	homes := s.trustHomes(ctx)

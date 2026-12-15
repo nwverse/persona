@@ -11,18 +11,17 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentcomm"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const standingAuthorizationsKey = "assistant.standing_authorizations"
+const standingAuthorizationsKey, standingRevokedKey = "assistant.standing_authorizations", "assistant.standing_authorizations_revoked"
 
 var errStandingConflict = errors.New("standing authorizations changed; read the current revision and try again")
 
@@ -97,48 +96,15 @@ func (s *Service) standingForDirectory(ctx context.Context, machine, cwd string)
 	return out, nil
 }
 
-func validStandingDirectory(dir string) bool {
-	return path.IsAbs(dir) && dir == path.Clean(dir) && dir != "/" &&
-		strings.Count(dir, "/") >= 2 && !strings.ContainsAny(dir, "*?[]{}\\\n\r\x00")
-}
+func validStandingDirectory(dir string) bool { return cardpolicy.ValidStandingDirectory(dir) }
 
 func checkStandingGrant(grant StandingAuthorization) error {
 	if grant.Messages != nil {
 		if err := checkMessageAuthorization(grant); err != nil {
 			return err
 		}
-	} else {
-		if grant.MachineID == "" || strings.TrimSpace(grant.MachineID) != grant.MachineID ||
-			len(grant.MachineID) > 200 || strings.ContainsAny(grant.MachineID, "*?/\\\n\r\x00") {
-			return errors.New("machine_id must name one computer")
-		}
-		if !validStandingDirectory(grant.Directory) || len(grant.Directory) > 2000 {
-			return errors.New("directory must be a specific absolute directory without wildcards")
-		}
 	}
-	if len(grant.Actions) == 0 || len(grant.Actions) > 7 {
-		return errors.New("actions must contain one or more supported actions")
-	}
-	seen := map[string]bool{}
-	for _, action := range grant.Actions {
-		if !slices.Contains([]string{"merge", "push", "deploy-test", "deploy-production", "send", "delete", "spend"}, action) || seen[action] {
-			return fmt.Errorf("unsupported or duplicate action %q", action)
-		}
-		seen[action] = true
-	}
-	if len(grant.Conditions) > 20 {
-		return errors.New("at most 20 conditions are allowed")
-	}
-	for _, condition := range grant.Conditions {
-		if strings.TrimSpace(condition) == "" || utf8.RuneCountInString(condition) > 1000 {
-			return errors.New("conditions must contain 1–1000 characters")
-		}
-	}
-	if strings.TrimSpace(grant.Quote) == "" || utf8.RuneCountInString(grant.Quote) > 4000 ||
-		strings.TrimSpace(grant.Source) == "" || utf8.RuneCountInString(grant.Source) > 1000 {
-		return errors.New("quote (1–4000 characters) and source (1–1000 characters) are required")
-	}
-	return nil
+	return cardpolicy.CheckStandingGrantFields(grant.Messages != nil, grant.MachineID, grant.Directory, grant.Actions, grant.Conditions, grant.Quote, grant.Source)
 }
 
 // prepareStandingChange never changes an existing grant in place. A changed scope gets a new identity and approval.
@@ -333,30 +299,16 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 				}
 				return "", err
 			}
+			recordRevokedStanding(ctx, s.store(), removed)
 			return s.getStandingAuthorizations(ctx)
 		}}, nil
 }
 
-// standingChangeDecisionClass classifies a standing_authorizations change by the highest-risk
-// newly added or modified grant, falling back to goals/direction for revocations or routine grants.
 func standingChangeDecisionClass(before, after []StandingAuthorization) proto.DecisionClass {
 	class := proto.DecisionDirection
 	for _, grant := range after {
-		if slices.ContainsFunc(before, func(old StandingAuthorization) bool { return reflect.DeepEqual(old, grant) }) {
-			continue
-		}
-		if grant.Messages != nil {
-			class = proto.HigherDecisionClass(class, proto.DecisionOutward)
-		}
-		if !grant.Reversible {
-			class = proto.HigherDecisionClass(class, proto.DecisionIrreversible)
-		}
-		for _, act := range grant.Actions {
-			if c := proto.ConnectorVerbDecisionClass(connector.WriteVerb(act)); c.Valid() {
-				class = proto.HigherDecisionClass(class, c)
-			} else if c := proto.ConnectorVerbDecisionClass(act); c.Valid() {
-				class = proto.HigherDecisionClass(class, c)
-			}
+		if !slices.ContainsFunc(before, func(old StandingAuthorization) bool { return reflect.DeepEqual(old, grant) }) {
+			class = cardpolicy.StandingGrantDecisionClass(class, grant.Messages != nil, grant.Reversible, grant.Actions)
 		}
 	}
 	return class
@@ -405,8 +357,53 @@ func (s *Service) standingAuthorizationRoutes() {
 				apierr.Write(w, status, i18n.Err(key))
 				return
 			}
+			recordRevokedStanding(r.Context(), s.store(), before.Authorizations[i:i+1])
 			before = after
 		}
 		apierr.WriteJSON(w, map[string]any{"ok": true, "revision": before.Revision})
 	})
+}
+
+func recordRevokedStanding(ctx context.Context, st Store, removed []StandingAuthorization) {
+	if st == nil {
+		return
+	}
+	var scopes []string
+	_, _ = st.Setting(ctx, standingRevokedKey, &scopes)
+	changed := false
+	for _, g := range removed {
+		if g.Messages == nil {
+			var added bool
+			if scopes, added = cardpolicy.AppendRevokedStandingScope(scopes, g.MachineID, g.Directory); added {
+				changed = true
+			}
+		}
+	}
+	if changed {
+		_ = st.PutSetting(ctx, standingRevokedKey, scopes)
+	}
+}
+
+func standingBlocksAutoStart(ctx context.Context, s *Service, tasks []PlanTask) bool {
+	list, err := s.standingAuthorizations(ctx)
+	var revoked []string
+	if err != nil || list.Revision > 0 && len(list.Authorizations) == 0 {
+		return true
+	}
+	if st := s.store(); st != nil {
+		if _, err := st.Setting(ctx, standingRevokedKey, &revoked); err != nil {
+			return true
+		}
+	}
+	match := func(m, g, d string) (bool, error) { return s.standingScopeMatches(ctx, m, g, d) }
+	for _, t := range tasks {
+		for _, dir := range []string{t.Cwd, taskRunDir(t)} {
+			if !t.Skipped {
+				if grants, err := s.standingForDirectory(ctx, t.Machine, dir); err != nil || len(grants) > 0 || cardpolicy.MatchesRevokedStanding(revoked, t.Machine, dir, match) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
