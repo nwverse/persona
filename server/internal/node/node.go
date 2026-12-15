@@ -3088,7 +3088,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ctx = context.WithValue(ctx, sendTraceKey{}, opts.ClientMsgID)
 		ctx = withSupervisionDelivery(ctx, p.MessageSource)
 		// claudepeer.go: who wrote it, for the relay head of an outside Claude's inbox and the card of a message it holds
-		ctx = withRelayFrom(ctx, dialogwire.HeldSend{From: opts.RelayFrom, FromRuntime: opts.RelayFromRuntime, FromSession: opts.RelayFromSession})
+		ctx = withRelayFrom(ctx, dialogwire.HeldSend{From: opts.RelayFrom, FromRuntime: opts.RelayFromRuntime, FromSession: opts.RelayFromSession}, opts.RelayFromMachine)
 		ctx, waits := withComputerWait(ctx)    // claudebg.go: an outside Claude took it behind a dialog
 		ctx, queued := withSendQueued(ctx)     // codex_desktop_queue.go: it waits behind the turn under way
 		ctx, compacted := withCompactNote(ctx) // compact_before_send.go: compacted first, or held for it (#11137)
@@ -3251,26 +3251,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 		return n.rewind(ctx, p.SessionID, o)
-	case "checkpoint.list": // the session's turn checkpoints, for the rewind menu (checkpoint.go)
-		if p.SessionID == "" {
-			return nil, errors.New("checkpoint.list needs session_id")
-		}
-		points, err := n.listCheckpoints(ctx, p.SessionID, p.Cwd)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"checkpoints": points}, nil
-	case "checkpoint.restore": // one turn's working tree back, after its conversation was rewound (checkpoint.go)
-		var a struct {
-			Turn int64 `json:"turn"`
-		}
-		if err := json.Unmarshal(params, &a); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		if p.SessionID == "" || a.Turn <= 0 {
-			return nil, errors.New("checkpoint.restore needs session_id and a positive turn")
-		}
-		return n.restoreCheckpoint(ctx, p.SessionID, a.Turn, p.Cwd)
 	case "session.branches": // read-only Claude JSONL abandoned branch summaries (#18238)
 		branches, err := n.sessionBranches(p.SessionID)
 		if err != nil {

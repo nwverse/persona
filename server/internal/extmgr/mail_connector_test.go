@@ -11,6 +11,11 @@ import (
 	"testing"
 	"time"
 
+	portable "github.com/nwverse/persona/server/extensions/mail"
+	"github.com/nwverse/persona/server/extensions/mail/program"
+	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/serve"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/mailwire"
 )
 
@@ -233,4 +238,51 @@ type failingMail struct{ *pagedMail }
 
 func (failingMail) ListMessages(context.Context, mailwire.ListOptions) (*mailwire.ListResult, error) {
 	return nil, errors.New("login failed")
+}
+
+type testArchive struct {
+	*portable.Archive
+	Mail
+}
+
+const mailArchivePage = portable.ArchivePageSize
+const mailArchivePages = portable.ArchivePageLimit
+
+func (m *pagedMail) OpenArchive(cursor string) mailwire.Archive {
+	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
+}
+
+func (m *folderMail) OpenArchive(cursor string) mailwire.Archive {
+	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
+}
+
+func (m *multiReceiptMail) OpenArchive(cursor string) mailwire.Archive {
+	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
+}
+
+func (m failingMail) OpenArchive(cursor string) mailwire.Archive {
+	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
+}
+
+func (m *healthTestMail) OpenArchive(cursor string) mailwire.Archive {
+	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
+}
+
+// Exercise the same archive reader against injected account failures.
+func (c mailConnector) Changes(ctx context.Context, cursor string, _ int) ([]connector.ChatBatch, string, bool, error) {
+	round := c.h.startMailSync(kbMailPoll)
+	out, err := program.CollectArchive(ctx, c.h.mail.(program.ArchiveSource), cursor)
+	if err != nil {
+		return nil, cursor, false, err
+	}
+	data, err := json.Marshal(out.ConnectorChangesResult)
+	if err != nil {
+		return nil, cursor, false, err
+	}
+	var decoded serve.ChangesResult
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return nil, cursor, false, err
+	}
+	err = c.h.recordArchive(ctx, round, out.Accounts, out.Notes, connectorwire.SyncReadCode(out.Failure))
+	return decoded.Batches, out.Next, out.More, err
 }

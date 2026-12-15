@@ -249,8 +249,8 @@ assistant.ask        GET /api/v1/assistant/capabilities
 -                    GET /api/v1/assistant/capabilities/{kind}/{id}
 -                    GET /api/v1/assistant/captures
 -                    GET /api/v1/assistant/cli-capabilities
--                    GET /api/v1/assistant/conversation-projects
 -                    GET /api/v1/assistant/collaboration-roles
+-                    GET /api/v1/assistant/conversation-projects
 -                    GET /api/v1/assistant/conversation-switches/{batch}
 -                    GET /api/v1/assistant/conversations/{id}/always
 spaces               GET /api/v1/assistant/conversations/{id}/categories
@@ -641,6 +641,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/screen
 -                    GET /api/v1/settings/collab/lark
 -                    GET /api/v1/settings/fleet-autonomy
 -                    GET /api/v1/settings/inbox-twin
+-                    GET /api/v1/settings/spending-cap
 -                    GET /api/v1/settings/web-fonts
 -                    GET /api/v1/sharing/site
 -                    GET /api/v1/skills
@@ -1175,6 +1176,7 @@ agents.control       POST /api/v1/sessions/{mid}/{sid}/seen
 -                    POST /api/v1/sessions/{mid}/{sid}/share-preview
 -                    POST /api/v1/sessions/{mid}/{sid}/start/continue
 -                    POST /api/v1/sessions/{mid}/{sid}/unarchive
+-                    POST /api/v1/settings/spending-cap/reset
 -                    POST /api/v1/skills/import
 -                    POST /api/v1/subscriptions
 -                    POST /api/v1/subscriptions/-/dry-run
@@ -1230,12 +1232,12 @@ todos.write          POST /api/v1/todos/{id}/decisions
 -                    POST /api/v1/todos/{id}/evidence/refresh
 -                    POST /api/v1/todos/{id}/handoff
 -                    POST /api/v1/todos/{id}/merge
--                    POST /api/v1/todos/{id}/reconcile/confirm
--                    POST /api/v1/todos/{id}/reconcile/dismiss
 -                    POST /api/v1/todos/{id}/pipeline
 -                    POST /api/v1/todos/{id}/pipeline/cancel
 -                    POST /api/v1/todos/{id}/pipeline/hot-swap
 -                    POST /api/v1/todos/{id}/pipeline/receipt
+-                    POST /api/v1/todos/{id}/reconcile/confirm
+-                    POST /api/v1/todos/{id}/reconcile/dismiss
 -                    POST /api/v1/todos/{id}/retry
 -                    POST /api/v1/todos/{id}/send-result
 -                    POST /api/v1/todos/{id}/split
@@ -1288,8 +1290,8 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    PUT /api/v1/assistant/capabilities/mcp-servers
 -                    PUT /api/v1/assistant/capabilities/pinning
 -                    PUT /api/v1/assistant/capabilities/tool-surface
--                    PUT /api/v1/assistant/conversation-groups
 -                    PUT /api/v1/assistant/collaboration-roles
+-                    PUT /api/v1/assistant/conversation-groups
 spaces               PUT /api/v1/assistant/conversations/{id}/categories
 -                    PUT /api/v1/assistant/conversations/{id}/group
 -                    PUT /api/v1/assistant/conversations/{id}/model
@@ -1426,6 +1428,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/settings/collab/lark
 -                    PUT /api/v1/settings/fleet-autonomy
 -                    PUT /api/v1/settings/inbox-twin
+-                    PUT /api/v1/settings/spending-cap
 -                    PUT /api/v1/settings/web-fonts
 -                    PUT /api/v1/sharing/site
 -                    PUT /api/v1/subscriptions/{id}

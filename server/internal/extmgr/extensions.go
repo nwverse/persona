@@ -662,10 +662,12 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	for _, m := range modapi.ExtensionModules() {
 		reg.HoldModule(string(m.ID), !h.modules().On(string(m.ID)))
 	}
-	// Remember the compiled slot on trimmed builds as well, so the
-	// previous built-in row stays dormant until an official installation.
-	if !h.standardGitHub() {
+	// Also hold a retained GitHub installation when this build has no embedded copy.
+	if _, compiled := builtinext.LookupProgram(githubwire.ID); !compiled {
 		reg.HoldModule(githubwire.ID, !h.modules().On(githubwire.ID))
+	}
+	if _, compiled := builtinext.LookupProgram(mailID); !compiled {
+		reg.HoldModule(mailID, !h.modules().On(mailID))
 	}
 	h.addStandardBuiltins(reg)
 	reg.Bootstraps = h.opts.BuiltinBootstraps
@@ -1059,7 +1061,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		ps.restoreUpgradeBackup(id, *restore)
 	}
 	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(id)
-	if id == githubwire.ID && ps.reg.ModuleHeld(id) {
+	if (id == githubwire.ID || id == mailID) && ps.reg.ModuleHeld(id) {
 		return nil, nil
 	}
 	if p == nil {
@@ -1338,6 +1340,12 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	m := p.Manifest
 	id := p.Record.ID
 	s := host.Spec{ID: id, Name: m.Name, Logf: ps.hostLogf(), PrivateOutput: p.Record.Granted.Secrets != nil}
+	if claimsMail(m) {
+		if ps.h == nil || !ps.h.trustedMail(ctx, p) {
+			return s, extension.ErrIdentity
+		}
+		s.PrivateOutput = true
+	}
 	if st := ps.stats.of(id); st != nil {
 		s.Observe = st
 	}
@@ -1604,6 +1612,9 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		if !sameExtensionRevision(ps.reg.SnapshotExact(id), p) {
 			return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "retired extension runtime"}
 		}
+		if id == mailID && strings.HasPrefix(method, "mailstore.") {
+			return ps.mailStoreCall(ctx, hp, p, method, params)
+		}
 		if strings.HasPrefix(method, "storage.") {
 			// Keep this process's captured epoch/grants. Re-resolving after the
 			// preliminary fence could lend a retired run the replacement's scope.
@@ -1767,7 +1778,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		for kind, d := range c.KindDescriptions {
 			extensionKinds.Store(c.ID+"/"+kind, d)
 		}
-		if c.ID == githubwire.ID || p.Record.Source == extension.SourceBuiltin && !p.Record.UsesPublicRuntime() {
+		if c.ID == mailID || c.ID == githubwire.ID || p.Record.Source == extension.SourceBuiltin && !p.Record.UsesPublicRuntime() {
 			extensionConnectors.Delete(c.ID)
 		} else if c.ID == imessagewire.ID && ps.h != nil && ps.h.approvedIMessageReader(p.Record, p.Manifest) {
 			extensionConnectors.Delete(c.ID)
@@ -1787,6 +1798,11 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		cfg.RecallNotBefore = hp.recallNotBefore // the program is not asked about a send before this install, whoever asks
 		if c.ID == githubwire.ID && p.Record.Granted.GhLogin && ps.h != nil {
 			cfg.GhToken = ps.h.ghTokenFor
+		}
+		if c.ID == mailID {
+			client := ps.h.mailClient(hp)
+			cfg.Manifest.InboxSwitch = true
+			cfg.Bridge = hostedMail{mailConnector: mailConnector{h: ps.h, service: client}, client: client}
 		}
 		conn := proc.New(cfg)
 		byID[c.ID] = conn
@@ -2099,4 +2115,28 @@ func (ps *extensions) connectorSwitched(ctx context.Context, id string, on bool)
 // that module switched off (builtinext.ProgramOff), so it does not start, as in a build without the module.
 func errModuleProgramOff(name string) error {
 	return i18n.Err("hub-extensions.module_program_off", i18n.Args{"name": name})
+}
+
+// syncGitHubConnector reconciles the live registry with this manager's published module switch.
+// Called under moduleUpdates at startup and on live changes.
+func (h *Manager) syncGitHubConnector() bool {
+	if h.ctx == nil || h.ctx.Err() != nil || h.extensions == nil {
+		return false
+	}
+
+	reg := h.extensions.reg
+	off := !h.modules().On(githubwire.ID)
+	if reg == nil || reg.ModuleHeld(githubwire.ID) == off {
+		return false
+	}
+	reg.HoldModule(githubwire.ID, off)
+	if !off {
+		// A config write invokes the registry's runtime callback synchronously.
+		p := reg.SnapshotExact(githubwire.ID)
+		if p != nil && h.trustedGitHub(p.Record, p.Full) && h.migrateGitHubConfig(h.ctx, githubwire.ID) {
+			return true
+		}
+	}
+	h.extensions.apply(h.ctx, githubwire.ID)
+	return true
 }
