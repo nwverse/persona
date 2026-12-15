@@ -215,7 +215,7 @@ func TestSpaceSupervisorReadonlyReview(t *testing.T) {
 			}
 			now := time.Now().UTC().Add(-time.Minute)
 			hub.sessions = append(hub.sessions, proto.Session{MachineID: "server", SessionID: worker, Space: space, Agent: "claude", Cwd: "/example", Status: proto.StatusDone, UpdatedAt: now})
-			service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Logf: t.Logf})
+			service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }})
 			// Seed a started assignment so review must resolve its execution binding after transfer.
 			tasks, err := json.Marshal([]assistant.PlanTask{{Title: criterion, TodoID: todo, Machine: "server", Readonly: true, UserRequested: true, Audience: tc.audience}})
 			check(err)
@@ -272,8 +272,11 @@ func TestSpaceSupervisorReadonlyReview(t *testing.T) {
 				"checks": []assistantwire.ReviewCheck{{Criterion: criterion, Met: true, Evidence: evidence}}})
 			row, err := store.GetTodo(ctx, todo)
 			check(err)
-			if row.Origin != tc.origin || row.Audience != tc.audience || (row.DoneAt != nil) != tc.accept || r.IsError == tc.accept {
+			if row == nil || row.Origin != tc.origin || row.Audience != tc.audience || (row.DoneAt != nil) != tc.accept || r.IsError == tc.accept {
 				t.Fatalf("review: %+v, task: %+v", r, row)
+			}
+			if tc.accept && row.DoneBy != db.DoneByReview {
+				t.Fatalf("expected a completed review, got %q", row.DoneBy)
 			}
 			if !tc.accept && (len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, "the owner needs this task's result")) {
 				t.Fatalf("unexpected refusal: %+v", r)
