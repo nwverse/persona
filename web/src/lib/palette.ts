@@ -307,8 +307,12 @@ export function palettePages(candidates: readonly PaletteNavPage[], prefs?: Side
 }
 
 /** Fixed destinations are opt-in. Navigation and extension providers supply their own eligibility. */
-export function palettePlaceEnabled(place: Pick<PlaceInput, "key"> & PaletteEligibility): boolean {
-  return place.paletteEnabled ?? ["persona", "history", "inbox-history", "shell", "terminals"].includes(place.key);
+const existingPlaces = ["persona", "history", "inbox-history", "shell", "terminals"];
+
+export function palettePlaces(candidates: readonly PlaceInput[], placeWords?: (key: string) => string): PlaceInput[] {
+  return candidates
+    .filter((p) => p.paletteEnabled ?? existingPlaces.includes(p.key))
+    .map((p) => ({ ...p, words: [p.words, placeWords?.(p.key)].filter(Boolean).join(" ") }));
 }
 
 export interface PlaceHit {

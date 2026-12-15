@@ -10,7 +10,7 @@ import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/me
 import { createPortal } from "react-dom";
 import { ago, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../lib/format";
 import { useHerdrTabName } from "../lib/agents-display";
-import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, palettePages, palettePlaceEnabled, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PaletteNavPage, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
+import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, palettePages, palettePlaces, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PaletteNavPage, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
 import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../lib/inbox";
 import type { SidebarPrefs } from "../lib/sidebar-pages";
 import { useNavPages } from "./Sidebar";
@@ -712,9 +712,9 @@ function PaletteView({
   const hasAssistant = Boolean(assistant);
   const pages = palettePages(candidates, sources.sidebarPrefs);
   const pagesKey = JSON.stringify(pages);
-  const sidePanelsKey = sidePanels.map((p) => [p.extension, p.id, p.title, p.extension_name ?? "", p.manager ?? ""].join("\u0001")).join("\n");
-  const places = useMemo<PlaceInput[]>(
-    () => [
+  const sidePanelsKey = JSON.stringify(sidePanels, ["extension", "id", "title", "extension_name", "manager"]);
+  const places = useMemo(
+    () => palettePlaces([
       ...(hasAssistant ? [{ key: "persona", title: t("palette.place_persona"), icon: "home" as const, to: { name: "persona" } as Route }, { key: "history", title: t("sidebar.all_chats"), icon: "list" as const, to: { name: "history" } as Route }] : []),
       ...pages,
       // the Inbox's History tab, which was the Notifications page (#22964): "Notifications" still finds it
@@ -724,16 +724,16 @@ function PaletteView({
         : panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
       // an extension's side panel pages (docs/extensions/extensions.md "Side panel pages"): opened beside the page, not
       // instead of it; found by their own title too
-      ...sidePanels.map((p) => ({
+      ...sidePanels.map((p): PlaceInput => ({
         paletteEnabled: true,
         key: `side-panel:${p.extension}/${p.id}`,
         title: t("extensions-extensionslots.side_panel_place", { title: p.title }),
-        icon: "sidebar" as const,
-        to: { name: "extension", extension: p.extension, ui: p.id } as Route,
+        icon: "sidebar",
+        to: { name: "extension", extension: p.extension, ui: p.id },
         run: () => toggleExtensionPanel(p.extension, p.id, p.manager),
         words: [p.title, p.extension_name].filter(Boolean).join(" "),
       })),
-    ].filter(palettePlaceEnabled).map((p) => ({ ...p, words: [("words" in p ? p.words : "") as string, agentSearch?.placeWords(p.key) ?? ""].filter(Boolean).join(" ") })),
+    ], agentSearch?.placeWords),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `pages` and `sidePanels` are new each render; their keys say what they hold
     [hasAssistant, pagesKey, sidePanelsKey, panesOn, homeOn, agentSearch],
   );

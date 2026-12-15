@@ -9,7 +9,7 @@ import {
   IDLE_PANES,
   inboxHits,
   orderGroups,
-  palettePlaceEnabled,
+  palettePlaces,
   placeHits,
   type PlaceInput,
   openPalette,
@@ -114,9 +114,12 @@ describe("context commands (the hook other modules register into)", () => {
 });
 
 it("admits existing fixed places and new ones only when their owner opts in", () => {
-  expect(palettePlaceEnabled({ key: "history" })).toBe(true);
-  expect(palettePlaceEnabled({ key: "future" })).toBe(false);
-  expect(palettePlaceEnabled({ key: "future", paletteEnabled: true })).toBe(true);
+  const history: PlaceInput = { key: "history", title: "History", icon: "list", to: { name: "history" } };
+  const future = { ...history, key: "future", title: "New", words: "details" };
+  expect(palettePlaces([history, future]).map((p) => p.key)).toEqual(["history"]);
+  expect(palettePlaces([{ ...future, paletteEnabled: true }], () => "alias")).toEqual([
+    expect.objectContaining({ key: "future", words: "details alias" }),
+  ]);
 });
 
 describe("registered commands", () => {
