@@ -1017,11 +1017,11 @@ export function firstScreenOverBudget(bytes: [string, number][], budget = FIRST_
 // And +155 B (163 B of idle growth) for extension side panel pages (#29519): the idle Palette's Go to lists each `side_panel` page as "<title>
 // in side panel" and opens it beside the current page (panel kind `extension`, lib/panel.ts). Main 8a96db733 sends
 // 47,026 B at idle and the same tree with #29519 47,189 B, in one Linux environment. 31 B of room on top: 47,189 + 31 = 47,220.
-// Then -90 B once a Windows build confirmed #25311 (#25313): main c5fb8c922f sends 47,099 B at idle on Windows 11 and
-// on Linux, both with Node v24.11.1 (first screen identical too; core-only 47,032 / 47,042 B). Since #25311 the
-// windows-desktop-release and Linux release runs on the same commit differ by at most 15 B either way. 31 B of room on
-// top: 47,099 + 31 = 47,130.
-export const IDLE_TIER_BUDGET = 47_130;
+// Then -69 B once a Windows build confirmed #25311 (#25313): main cfde5bee48 sends 47,120 B at idle on Windows 11 and
+// on Linux, both with Node v24.11.1, first screen identical too (main c5fb8c922f: 47,099 B on both, core-only 47,032 /
+// 47,042 B). Since #25311 the windows-desktop-release and Linux release runs on the same commit differ by at most 15 B
+// either way. 31 B of room on top: 47,120 + 31 = 47,151.
+export const IDLE_TIER_BUDGET = 47_151;
 
 const gzip = promisify(gzipCompress);
 
