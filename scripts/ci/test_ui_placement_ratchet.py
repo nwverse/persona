@@ -85,13 +85,15 @@ class GuardTests(unittest.TestCase):
         path, = [path for path, text in catalog_sources(self.root).items() if before in text]
         self.replace(path, before, after)
 
-    def test_page_controls_do_not_affect_either_gate(self):
+    @unittest.skipUnless((ROOT / "web/node_modules/typescript/lib/typescript.js").exists(), "requires trusted TypeScript")
+    def test_page_controls_are_incremental_only(self):
+        self.write("web/package-lock.json", (ROOT / "web/package-lock.json").read_text())
         self.git("init", "-qb", "main")
         base = self.commit("Register the current placements")
         self.write(HOST, "export const view = <><button /><IconButton /></>;")
         self.assertEqual(self.run_guard("--base", base)[0], 0)
         head = self.commit("Add page-local controls")
-        self.assertEqual(changed_ratchets.check(self.root, base, head)[0], [])
+        self.assertIn("IconButton", str(changed_ratchets.check(self.root, base, head)[0]))
 
     def test_fixture_only_change_checks_the_candidate_not_the_checkout(self):
         self.git("init", "-qb", "main")
