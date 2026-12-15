@@ -172,7 +172,7 @@ func listCodexQueueTexts(c *codexRemote, threadID string) ([]string, error) {
 	}
 	texts := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if tx := e.text(); tx != "" {
+		if tx := e.Text(); tx != "" {
 			texts = append(texts, tx)
 		}
 	}
