@@ -87,7 +87,7 @@ class DeployedCommitsTest(unittest.TestCase):
         run = self.run_script("--out", str(out), "--commit", self.deployed, "--no-open-prs", "--go-overlay", str(overlay))
         self.assertEqual(run.returncode, 0, run.stderr)
         replacements = {Path(target).name: Path(src) for target, src in json.loads(overlay.read_text())["Replace"].items()}
-        self.assertEqual(replacements["deployed-commits.txt"], out)
+        self.assertEqual(replacements["deployed-commits.txt"].resolve(), out.resolve())
         self.assertIn("//go:embed deployed-commits.txt", replacements["release_history_data.go"].read_text())
         self.assertTrue(out.read_text().splitlines()[2].startswith(self.deployed + " "))
 

@@ -86,6 +86,13 @@ func addReleaseHistory(t *testing.T, files map[string][]byte, head, history stri
 const changelogReleaseVersion = "0.14.0"
 const changelogReleaseBuild int64 = 202612080925
 
+func requireShellReleaseFixture(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the release binaries are shell scripts")
+	}
+}
+
 // ChangelogUpgrade serves a release and tracks the expected history across a handover retry.
 type ChangelogUpgrade struct {
 	Source         *updatetest.Releases
@@ -98,6 +105,7 @@ type ChangelogUpgrade struct {
 
 func NewChangelogUpgrade(t *testing.T) *ChangelogUpgrade {
 	t.Helper()
+	requireShellReleaseFixture(t)
 	source := updatetest.NewReleases(t)
 	build := update.Make(changelogReleaseVersion, update.Release, fmt.Sprint(changelogReleaseBuild), source.GitHub())
 	build.Commit = strings.Repeat("b", 40)
@@ -174,6 +182,7 @@ func (u *ChangelogUpgrade) CheckChangelog(t *testing.T, handler http.Handler, to
 // CheckUnavailableHistory runs the actual Hub install against releases with absent or invalid history.
 func CheckUnavailableHistory(t *testing.T, install func(t *testing.T, source *updatetest.Releases) (target, updateDir string)) {
 	t.Helper()
+	requireShellReleaseFixture(t)
 	const version, build = changelogReleaseVersion, changelogReleaseBuild
 	head := strings.Repeat("b", 40)
 	history := update.DeployedCommitsHeader + "\n# repo: example/persona\n" + head + " feat: New release (#42)\n"
