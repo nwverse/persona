@@ -1831,17 +1831,14 @@ struct Index {
       const nextMode = this.environment.dark ? 1 : 2;
       try {
         const saved = await this.model.setAppearance(nextMode);
-        if (saved && this.model.appearance === nextMode) {
-          this.environment.dark = nextMode === 2;
-        }
+        if (saved && this.model.appearance === nextMode) this.environment.dark = nextMode === 2;
       } catch (_) {}
     } else if (id === 'action:liveview_preview') {
       if (!this.liveView.enabled) return;
       this.liveView.publishSample('needsYou').then((ok: boolean) => {
-        if (ok) {
-          Haptics.success();
-          toastCenter.success(tr('live_view_published_toast'));
-        }
+        if (!ok) return;
+        Haptics.success();
+        toastCenter.success(tr('live_view_published_toast'));
       }).catch(() => {});
       this.openSettings('notifications');
     } else if (id === 'action:open_starred') {
