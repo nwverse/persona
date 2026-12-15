@@ -1,4 +1,4 @@
-package chatsearch_test
+package searchtext_test
 
 import (
 	"encoding/json"
@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/chatsearch"
+	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,15 +37,15 @@ func TestSearchHistory(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			item := proto.Item{Kind: proto.KindText, Role: c.role, Text: c.text}
-			body, ok := chatsearch.IndexText(item)
-			if !ok || body != c.index || chatsearch.Fold(body) != c.folded {
-				t.Fatalf("indexed %q (%v), folded %q", body, ok, chatsearch.Fold(body))
+			body, ok := searchtext.IndexText(item)
+			if !ok || body != c.index || searchtext.Fold(body) != c.folded {
+				t.Fatalf("indexed %q (%v), folded %q", body, ok, searchtext.Fold(body))
 			}
-			words := chatsearch.Words(c.query)
-			if !chatsearch.Holds(c.folded, words) {
+			words := searchtext.Words(c.query)
+			if !searchtext.Matches(body, words) {
 				t.Fatalf("missing match for %q", words)
 			}
-			snippet, ranges := chatsearch.Snippet(body, words)
+			snippet, ranges := searchtext.Snippet(body, words)
 			if snippet != c.snippet || !reflect.DeepEqual(ranges, c.ranges) {
 				t.Fatalf("got %q %v, want %q %v", snippet, ranges, c.snippet, c.ranges)
 			}
@@ -63,7 +63,7 @@ func TestSearchHiddenHistory(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &it); err != nil {
 			t.Fatal(err)
 		}
-		if got, ok := chatsearch.IndexText(it); ok || got != "" {
+		if got, ok := searchtext.IndexText(it); ok || got != "" {
 			t.Errorf("indexed %q (%v) from %s", got, ok, raw)
 		}
 	}
@@ -72,7 +72,7 @@ func TestSearchHiddenHistory(t *testing.T) {
 func TestSearchQueryLimitPrecedesNormalization(t *testing.T) {
 	q := strings.Repeat("😀", 199) + "ﬃx"
 	want := strings.Repeat("😀", 199) + "ffi"
-	if got := chatsearch.Words("  " + q); !reflect.DeepEqual(got, []string{want}) {
+	if got := searchtext.Words("  " + q); !reflect.DeepEqual(got, []string{want}) {
 		t.Fatalf("words %q", got)
 	}
 }
