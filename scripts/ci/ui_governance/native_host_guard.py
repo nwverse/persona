@@ -272,7 +272,7 @@ COLLECTIONS = FILTERED | {'menus', 'destinationMenuItems', 'pinnedChatActions', 
 POSITIONAL_ACTIONS = {'hoverDeckPill': (2, 3), 'shortcut': (1, 4), 'setOnClickPendingIntent': (0, 1),
                       'CapsuleControl': (1, 2)}
 HOST_CONTROLS = {'MenuRow', 'SidebarPageEntry', 'SidebarPageRow', 'SidebarMoreToggleRow', 'JMenu',
-                 'selectable', 'startActivityAndCollapse', 'setContentIntent', 'addAction'}
+                 'selectable', 'AssistPickerChip', 'startActivityAndCollapse', 'setContentIntent', 'addAction'}
 
 
 def actions(path, source, start, end, scope, binding=''):

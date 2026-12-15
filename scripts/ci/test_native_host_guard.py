@@ -78,6 +78,8 @@ class NativeHosts(unittest.TestCase):
             ('apple/Vision/App/VisionShell.swift', 'Button(action: openNext)', 'Button(action: showAll)', 'visionos/'),
             ('apple/PersonaWidgets/PersonaControls.swift', 'OpenPersonaAgentsIntent()', 'OpenFilesIntent()', 'apple-widgets/'),
             ('apple/PersonaLink/App/Sources/PersonaLink/MenuView.swift', 'model.reconnect()', 'model.inspect()', 'persona-link/'),
+            ('android/app/src/main/java/persona/android/assist/AssistOverlaySheet.kt',
+             'onClick = onSelectMainConversation', 'onClick = jump', 'AssistConversationStrip'),
             ('android/spacepro/src/main/kotlin/persona/spacepro/ui/SpatialQuickSwitcher.kt',
              'role = Role.Button, onClick = onClick', 'role = Role.Button, onClick = share', 'android-spacepro/'),
             ('android/platform/shortcuts/src/main/kotlin/persona/platform/shortcuts/ShortcutPublisher.kt',

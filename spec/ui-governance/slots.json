@@ -689,7 +689,7 @@
       "surface": "assistant-overlay",
       "adapter": "compose",
       "binding": {
-        "android/app/src/main/java/persona/android/assist/AssistOverlaySheet.kt": {"bindings": ["AssistModelPickerIsland", "AssistLockedIsland"]}
+        "android/app/src/main/java/persona/android/assist/AssistOverlaySheet.kt": {"bindings": ["AssistModelPickerIsland", "AssistConversationStrip", "AssistLockedIsland"]}
       }
     },
     {
