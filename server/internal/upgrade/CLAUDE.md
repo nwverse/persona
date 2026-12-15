@@ -1,43 +1,31 @@
 # Upgrade policy
 
-Start with [the package guide](doc.go) and `TestUpgradeInventory`. Change the declaration named in the
-inventory, then review the exact snapshot printed by `TestReleasePolicySnapshot` on a mismatch.
-The snapshot is release evidence. Never edit it to override compiled policy.
+Start with [doc.go](doc.go) and `TestUpgradeInventory`. Change the owning declaration and review the
+snapshot printed by `TestReleasePolicySnapshot`. Keep decisions and bilingual text in [release_policy.go](release_policy.go).
 
-## Guardrails
-
-- Preserve N-1 compatibility. Keep format 1, generation 1 readable and writable on both tracks, and both
-  cutovers off during bridge preparation. Never activate a cutover in an ordinary PR.
-- Never raise either client minimum (`MinClientProtocol` or `MinAppBuild`) together with a database read or
-  write minimum, a new cutover or an advancing cutover target in one PR or stable release.
+- Preserve N-1, format 1 and generation 1 reads and writes on both tracks during bridge preparation.
+- Never combine a higher `MinClientProtocol` or `MinAppBuild` with a higher database read or write minimum
+  or a new or advancing cutover in one PR or stable release.
 - Call `db.ApplyControlledMigration` only from `internal/upgrade` after preflight and explicit permission.
-- Keep policy decisions and the bilingual opening in [release_policy.go](release_policy.go).
-  Release tooling supplies evidence and carries the generated text unchanged.
 
 ## Maintenance procedures
 
-1. **Add an incompatible database step.** Append a step and immutable SQL in `db`. Register it in
-   `db.MigrationSteps` with its track, ID, predecessor, cutoff, milestones, transform and assertion.
-   Check the registry, catalog freeze, multi-hop planning and fresh versus upgraded schemas. Leave
-   activation and minimum generations for separate review.
-2. **Deprecate an interface or field.** Record its exact provider, identifier, replacement, consumer list
-   and removal conditions in the [rolling-upgrade checklist](../../../docs/protocol/rolling-upgrade-compatibility.md).
-   Mark the adapter with `Deprecated:`. Check apps, CLI, extensions, SDKs, configuration and scripts.
-   Migrate consumers before removal and retain a regression test.
-3. **Prepare a higher client minimum.** Verify stable bridge adoption, coverage of all five clients and
-   remaining consumers. Exercise refusal, signed links, old-client upgrades and recovery. Change the
-   protocol floor in `proto` separately, check the prior stable snapshot and record the accepted release.
+1. **Add an incompatible step.** Append immutable SQL and register the step in `db.MigrationSteps`.
+   Check the catalog freeze, multi-hop planning and fresh versus upgraded schemas. Leave activation off.
+2. **Deprecate an interface or field.** Record the provider, consumers and removal conditions in the
+   [compatibility checklist](../../../docs/protocol/rolling-upgrade-compatibility.md). Mark the adapter
+   deprecated, migrate consumers before removal and retain regression tests.
+3. **Raise the client minimum.** Verify bridge adoption, five-client coverage, signed links, refusal and
+   recovery. Change the floor in `proto` separately and check against the previous stable snapshot.
 4. **Publish a bridge or activate a cutover.** Follow the [release checklist](../../../docs/operations/hub-update.md#bridge-stable-release-readiness-checklist).
-   Use `bridge=self` and the same plan for manifest and verify across editions and signed rebuilds.
-   Verify N-1 installation, updates, restart, reads, writes and restore before pinning the anchor separately.
-   A later activation uses `bridge=required` and needs a dedicated review, the
-   [cutover drill](../../../docs/operations/testing.md#controlled-upgrade-cutover-drill), stopped writers,
-   a full backup, per-step permission and standalone Manager recovery evidence.
+   Use `bridge=self` and the same plan for manifest and verify. Pin the anchor only after N-1 acceptance.
+   Activate later with `bridge=required`, dedicated review, a [recovery drill](../../../docs/operations/testing.md#controlled-upgrade-cutover-drill),
+   stopped writers, a full backup and per-step permission.
 
 ## Verify
 
-Run from the repository root. Set `PERSONA_TEST_DATABASE_URL` to a disposable cluster with database
-creation privileges and put matching PostgreSQL tools on PATH for the database and recovery tests.
+From the repository root, use a disposable `PERSONA_TEST_DATABASE_URL` with database creation privileges
+and matching PostgreSQL tools on PATH.
 
 ```sh
 (
