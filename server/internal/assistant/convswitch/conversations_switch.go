@@ -799,12 +799,6 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 		}
 		return true
 	}
-	// A listed replacement is scoped to the same launcher. The launcher-only
-	// pick path also supports custom IDs absent from the channel declaration.
-	if item.ListedPick && item.Target.Launcher == current.Launcher {
-		done, _ := s.runConversationSwitchInPlace(ctx, item, models.SwitchLive, row.Agent)
-		return done
-	}
 	if item.FreshSegment && batch.AutoFresh == nil {
 		if row.Archived || c != nil && (c.Deleted || c.Switch != nil) {
 			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the conversation is no longer available for a fresh segment"
@@ -834,7 +828,13 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 			return true
 		}
 	}
-	if level := s.host.Models().ExecDecl(ctx).ClassifySwitch(current, target); !item.FreshSegment && level != models.SwitchHandoff {
+	level := s.host.Models().ExecDecl(ctx).ClassifySwitch(current, target)
+	// An external adapter or remembered custom ID can lack a declared execution edge.
+	// An explicitly listed replacement on that same launcher still uses its validated pick.
+	if item.ListedPick && level == models.SwitchHandoff && target.Launcher == current.Launcher && target.Machine == current.Machine {
+		level = models.SwitchLive
+	}
+	if !item.FreshSegment && level != models.SwitchHandoff {
 		if done, handoff := s.runConversationSwitchInPlace(ctx, item, level, row.Agent); !handoff {
 			return done
 		}

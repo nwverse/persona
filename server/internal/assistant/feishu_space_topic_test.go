@@ -205,9 +205,12 @@ func TestFeishuModelTopicStart(t *testing.T) {
 	start := func(thread string, spec proto.ExecutionSpec) error {
 		return h.StartRun(ctx, rt, target, thread, "first", nil, "", "", map[string]string{"chat": testChat, "thread": thread}, &spec)
 	}
+	e.f.agentModels = map[string][]proto.AgentModel{"gw": {{ID: "m1", Efforts: []string{"high"}}, {ID: "cool"}}}
 	e.s.models().RecordModelCapacityCooldown(ctx, "server", "gw", "", "cool", "side", "capacity", time.Now())
 	for thread, spec := range map[string]proto.ExecutionSpec{
-		"bad": {Runtime: "missing"}, "effort": {Channel: "gw", Model: "m1", Effort: "invalid"}, "cooling": {Channel: "gw", Model: "cool"},
+		"bad":     {Runtime: "missing"},
+		"effort":  {Channel: "gw", Model: "m1", Effort: "low"},
+		"cooling": {Channel: "gw", Model: "cool"},
 	} {
 		if err := start(thread, spec); err == nil || e.f.sent() != 0 {
 			t.Fatalf("%s: invalid start accepted", thread)

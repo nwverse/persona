@@ -130,7 +130,7 @@ func TestChatChannelOnlyManaged(t *testing.T) {
 	caps := MergeRuntimeCaps(BuiltinRuntimeCaps(), nil)
 	d := ExecDecl{Runtimes: caps, Channels: RunnableRuntimes(map[string]proto.ChannelSupply{
 		"responses": {Name: "responses", Kind: proto.ChannelManaged, Endpoints: []proto.WireProtocol{proto.ProtocolOpenAIResponses}},
-		"messages":  {Name: "messages", Kind: proto.ChannelManaged, Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, ModelPolicy: proto.ModelPolicyFixed, Models: []proto.ChannelModel{{Canonical: "m2"}}},
+		"messages":  {Name: "messages", Kind: proto.ChannelManaged, Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyFixed}, Models: []proto.ChannelModel{{Canonical: "m2"}}},
 	}, caps), Aliases: []ExecAlias{{Name: "next", Spec: proto.ExecutionSpec{Channel: "responses", Runtime: "codex"}}, {Name: "other", Spec: proto.ExecutionSpec{Channel: "messages", Runtime: "claude"}}}}
 	base := proto.ExecutionSpec{Runtime: "claude", Channel: "old", Model: "m1", Effort: "high"}
 	for channel, runtime := range map[string]string{"responses": "codex", "messages": "claude"} {
