@@ -714,6 +714,7 @@ func stoppedTaskLeader(t *testing.T) (*Service, *fakeHub, Todo) {
 }
 
 var planIDRe = regexp.MustCompile(`plan_[0-9a-f]+`)
+var outsideDataTurn = autonomy.WithExternalDataTurnContext // in such a turn a plan waits for Start, a setting for its card (#32259)
 
 // leaderPlanArgs is a main-conversation task_plan for one writable task leader.
 func leaderPlanArgs(role string) json.RawMessage {
@@ -1071,7 +1072,7 @@ func restartHubWithStore(t *testing.T, store Store) (*Service, *fakeHub) {
 // restartTask is a writable task on box with extra (its launcher, tier, model, effort, continues…) merged in.
 func restartTask(extra map[string]any) json.RawMessage {
 	task := map[string]any{"title": "Fix the build", "prompt": "Fix the build", "machine": "box", "cwd": "/Users/me/code/app",
-		"why": "the repository is on box", "done_when": []string{"CI is green"}, "owner_step": ownerStepOutward}
+		"why": "the repository is on box", "done_when": []string{"CI is green"}}
 	for k, v := range extra {
 		task[k] = v
 	}
@@ -1082,7 +1083,7 @@ func restartTask(extra map[string]any) json.RawMessage {
 // planRestartTask plans task in conv1 and answers its plan's id.
 func planRestartTask(t *testing.T, s *Service, extra map[string]any) string {
 	t.Helper()
-	res, err := s.toolTaskPlan(context.Background(), "conv1", restartTask(extra))
+	res, err := s.toolTaskPlan(outsideDataTurn(context.Background()), "conv1", restartTask(extra))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1093,10 +1094,8 @@ func planRestartTask(t *testing.T, s *Service, extra map[string]any) string {
 // until its start is over, and answers the to-do and what its session.start carried.
 func startRestartPlan(t *testing.T, s *Service, f *fakeHub, id string, failure error) (string, map[string]any) {
 	t.Helper()
-	f.mu.Lock()
-	f.failStart = failure
-	before := len(f.starts)
-	f.mu.Unlock()
+	f.setFailStart(failure)
+	before := len(startsOf(f))
 	if _, err := s.startPlan(context.Background(), id, nil, false); err != nil {
 		t.Fatal(err)
 	}

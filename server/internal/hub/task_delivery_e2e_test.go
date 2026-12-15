@@ -60,7 +60,7 @@ func TestTaskDeliveryTrackingOverTheBus(t *testing.T) {
 		return []proto.Session{{SessionID: "main-1", Cwd: convDir, Title: "Persona", UpdatedAt: now},
 			{SessionID: "side-2", Cwd: convDir, Title: "Side chat", UpdatedAt: now.Add(-time.Minute)}}
 	})
-	n.known["main-1"], n.known["side-2"] = true, true
+	n.known["main-1"], n.known["side-2"], n.items = true, true, []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Verify side delivery"}}
 	taskNode := connectTaskNode(t, h, "box")
 	taskNode.nextID = "agent-old-1"
 	// Leave the legacy switch off: a live side chat supervises its own dispatched work, never a new background stream.
