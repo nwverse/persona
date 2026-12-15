@@ -71,6 +71,7 @@ type chatData struct {
 
 // startedRun is a run the chat asked the core to start for a message (Host.StartRun).
 type startedRun struct {
+	start     *proto.ExecutionSpec
 	rt        assistantwire.ChatResolved
 	t         assistantwire.ChatTarget
 	messageID string
@@ -216,7 +217,7 @@ func (s *Service) Allowed(l i18n.Lang, f assistantwire.FeishuFeatures, t assista
 func (s *Service) StartRun(_ context.Context, rt assistantwire.ChatResolved, t assistantwire.ChatTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string, start *proto.ExecutionSpec) error {
 	d := s.ch()
 	s.tmu.Lock()
-	d.started = append(d.started, startedRun{rt: rt, t: t, messageID: messageID, text: text, images: images, probe: probe,
+	d.started = append(d.started, startedRun{rt: rt, t: t, start: start, messageID: messageID, text: text, images: images, probe: probe,
 		reaction: reaction, ext: ext})
 	s.tmu.Unlock()
 	return nil

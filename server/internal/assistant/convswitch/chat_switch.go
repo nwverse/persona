@@ -38,14 +38,14 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 	refused := chatResult(ConversationSwitchItem{})
 	unavailable := assistantwire.ChatModelSwitchResult{Outcome: assistantwire.ChatRefused, ReasonKey: "assistant-feishu_cards.model_unavailable"}
 	st, ok := c.host.Store().(ports.LogicalSwitchStore)
-	if !ok || machine == "" || sid == "" || (t.Kind != assistantwire.ChatMain && t.Kind != assistantwire.ChatPersona) || strings.TrimSpace(q.MessageID) == "" {
+	if !ok || machine == "" || sid == "" || (t.Kind != assistantwire.ChatMain && t.Kind != assistantwire.ChatPersona) || strings.TrimSpace(string(q.MessageID)) == "" {
 		return unavailable, nil
 	}
 	if q.Reset && (!proto.ExecutionSpec(q.Patch).IsZero() || q.ListedLauncher != "") {
 		return refused, nil
 	}
 	ctx = models.WithLauncherPurpose(ctx, "assistant")
-	op := chatOperationID(q.MessageID)
+	op := chatOperationID(string(q.MessageID))
 	c.Lock()
 	defer c.Unlock()
 	state, _, err := c.Load(ctx)
@@ -68,18 +68,20 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 			}
 		}
 	}
+	missing := false
 	resolve := func(ctx context.Context, m, id string) (proto.Session, error) {
 		row, found := c.host.Session(ctx, m, id)
 		if !found || row.Archived || !row.Assistant || row.IsDeleted() || row.PaneID != "" {
+			missing = true
 			return proto.Session{}, i18n.Err("assistant-feishu_cards.model_unavailable")
 		}
 		row.MachineID = m
 		return row, nil
 	}
-	if _, err = resolve(ctx, machine, sid); err != nil {
+	item := c.PlanItem(ctx, state, st, machine, sid, models.ConversationExecution{}, false, nil, resolve)
+	if missing {
 		return unavailable, nil
 	}
-	item := c.PlanItem(ctx, state, st, machine, sid, models.ConversationExecution{}, false, nil, resolve)
 	if item.Outcome == Refused {
 		return chatResult(item), nil
 	}
@@ -89,6 +91,9 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 		var alternatives []proto.ExecutionSpec
 		item.Target, alternatives, err = c.host.Models().ChatTargetExecution(ctx, q, item.Before)
 		if err != nil {
+			if reason, ok := err.(*i18n.Message); ok && strings.HasPrefix(reason.Key, "assistant-feishu_cards.model_") {
+				refused.ReasonKey = reason.Key
+			}
 			refused.Alternatives = alternatives
 			return refused, nil
 		}

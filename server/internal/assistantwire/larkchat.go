@@ -214,9 +214,11 @@ type ChatModelCatalog struct {
 // ChatModelPatch leaves unspecified dimensions to the execution resolver.
 type ChatModelPatch proto.ExecutionSpec
 
+type ChatMessageID string
+
 type ChatModelSwitchReq struct {
 	Target         ChatTarget
-	MessageID      string
+	MessageID      ChatMessageID
 	Patch          ChatModelPatch
 	Reset          bool
 	ListedLauncher string // the legacy command stays on this connection

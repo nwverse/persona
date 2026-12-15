@@ -154,7 +154,8 @@ func TestBotModelsReceiptsAndTarget(t *testing.T) {
 	f := newFakeHub()
 	s := newTestService(t, f)
 	s.ch().main = "main"
-	s.chat().setBotCurrent(botTarget{Kind: targetPersona, MachineID: "server", SessionID: "selected"})
+	s.chat().setBotCurrent(botTarget{Kind: targetMain})
+	s.chat().rememberBotThread("parent", botTarget{Kind: targetPersona, MachineID: "server", SessionID: "selected"}, "")
 	f.answerApp(AppFeishu, FeishuText, func(json.RawMessage) (any, error) { return struct{}{}, nil })
 	s.ch().catalog = func(q assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error) {
 		if q.Target.SessionID != "selected" {
@@ -169,7 +170,7 @@ func TestBotModelsReceiptsAndTarget(t *testing.T) {
 			}
 			return assistantwire.ChatModelSwitchResult{Outcome: outcome}, nil
 		}
-		s.chat().botModels(t.Context(), FeishuFeatures{Main: true}, "om_change", "/modelchange", "m1", "", "")
+		s.chat().botModels(t.Context(), FeishuFeatures{Main: true}, "om_change", "/modelchange", "m1", "", "parent")
 		notes := f.appParams(AppFeishu, FeishuText)
 		if len(notes) == 0 || notes[len(notes)-1]["text"] != i18n.T(s.chat().botLang(t.Context()), "assistant-feishu_cards."+key) {
 			t.Fatalf("%s: %v", outcome, notes)

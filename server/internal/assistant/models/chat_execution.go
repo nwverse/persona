@@ -68,7 +68,7 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 		if err != nil {
 			return out, err
 		}
-		out.Default = !fixed
+		out.Default = !fixed || c.FollowsDefaults(ctx, machine, sid)
 		if !fixed {
 			p = ModelPick{}
 		}
@@ -111,16 +111,16 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 		out.Current = out.Current.Inherit(a.Spec)
 	}
 	out.Choices = d.Verdicts(machine, lang)
-	checked := map[[2]string]bool{}
+	checked := map[[2]string]string{}
 	for i := range out.Choices {
 		v := &out.Choices[i]
 		key := [2]string{d.launcherFor(v.Spec.Runtime, v.Spec.Channel), v.Spec.Model}
 		if _, done := checked[key]; !done && v.Level != proto.CombinationBlocked {
-			checked[key] = c.chatReady(ctx, machine, key[0], key[1])
+			checked[key] = c.chatBlockKey(ctx, machine, key[0], key[1])
 		}
-		if v.Level != proto.CombinationBlocked && !checked[key] {
+		if v.Level != proto.CombinationBlocked && checked[key] != "" {
 			v.Recommended = false
-			v.Reasons = append([]proto.CombinationReason{{Code: proto.ReasonChannelNotReady, Dimension: "channel", Text: i18n.T(lang, "assistant-feishu_cards.model_refused")}}, v.Reasons...)
+			v.Reasons = append([]proto.CombinationReason{{Code: proto.ReasonChannelNotReady, Dimension: "channel", Text: i18n.T(lang, checked[key])}}, v.Reasons...)
 			v.Level = proto.CombinationBlocked
 			v.Alternatives = d.alternatives(v.Spec, machine)
 		}
@@ -132,24 +132,30 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 	return out, nil
 }
 
-func (c *Component) chatReady(ctx context.Context, machine, l, m string) bool {
-	if l == "" {
-		return false
+// chatBlockKey keeps a model-specific cooldown separate from an unusable connection.
+func (c *Component) chatBlockKey(ctx context.Context, machine, launcher, model string) string {
+	if launcher == "" {
+		return "assistant-feishu_cards.model_refused"
 	}
-	if _, bad := c.LauncherUnusable(ctx, machine, l); bad {
-		return false
+	if h, bad := c.LauncherUnusable(ctx, machine, launcher); bad {
+		if h.Kind == ErrKindAuth || h.Kind == ErrKindNotLoggedIn {
+			return "assistant-feishu_cards.model_signin"
+		}
+		return "assistant-feishu_cards.model_connection"
 	}
-	if _, bad := c.ModelQuotaUnavailable(ctx, machine, l, m); bad {
-		return false
+	if _, bad := c.ModelQuotaUnavailable(ctx, machine, launcher, model); bad {
+		return "assistant-feishu_cards.model_cooling"
 	}
-	_, cooling := c.ModelCapacityCooldown(ctx, machine, l, "", m, time.Now())
-	return !cooling
+	if _, cooling := c.ModelCapacityCooldown(ctx, machine, launcher, "", model, time.Now()); cooling {
+		return "assistant-feishu_cards.model_cooling"
+	}
+	return ""
 }
 
 func (c *Component) chatAlternatives(ctx context.Context, d ExecDecl, machine string, specs []proto.ExecutionSpec) []proto.ExecutionSpec {
 	var out []proto.ExecutionSpec
 	for _, s := range specs {
-		if v := d.Judge(s, machine); !v.Blocked() && c.chatReady(ctx, machine, v.Launcher, v.Spec.Model) {
+		if v := d.Judge(s, machine); !v.Blocked() && c.chatBlockKey(ctx, machine, v.Launcher, v.Spec.Model) == "" {
 			out = append(out, v.Spec)
 			if len(out) == maxAlternatives {
 				break
@@ -266,8 +272,11 @@ func (c *Component) ChatStart(ctx context.Context, machine string, p assistantwi
 	if v.Blocked() {
 		return p, v.Err()
 	}
-	if v.Spec.Runtime == "" || v.Spec.Channel == "" || !c.chatReady(ctx, machine, v.Launcher, v.Spec.Model) {
+	if v.Spec.Runtime == "" || v.Spec.Channel == "" || v.Launcher == "" {
 		return p, i18n.Err("assistant-feishu_cards.model_refused")
+	}
+	if key := c.chatBlockKey(ctx, machine, v.Launcher, v.Spec.Model); key != "" {
+		return p, i18n.Err(key)
 	}
 	p.MachineID, p.Runtime, p.Channel, p.Model, p.Effort, p.RequireLauncher = machine, v.Spec.Runtime, v.Spec.Channel, v.Spec.Model, v.Spec.Effort, true
 	return p, nil
@@ -302,11 +311,16 @@ func (c *Component) ChatTargetExecution(ctx context.Context, q assistantwire.Cha
 		}
 	}
 	v := d.chatResolve(before.Machine, base, patch)
-	if v.Blocked() || q.ListedLauncher != "" && v.Launcher != q.ListedLauncher ||
-		!c.chatReady(ctx, before.Machine, v.Launcher, v.Spec.Model) ||
-		c.ModelPickRefusal(ctx, before.Machine, v.Launcher, c.host.Lang(ctx), false) != nil ||
-		c.PickedModelEffortRefusal(ctx, before.Machine, v.Launcher, v.Spec.Model, v.Spec.Effort) != nil {
-		return before, c.chatAlternatives(ctx, d, before.Machine, d.alternatives(v.Spec, before.Machine)), i18n.Err("assistant-feishu_cards.model_refused")
+	key := "assistant-feishu_cards.model_refused"
+	if !v.Blocked() && (q.ListedLauncher == "" || v.Launcher == q.ListedLauncher) {
+		key = c.chatBlockKey(ctx, before.Machine, v.Launcher, v.Spec.Model)
+		if key == "" && (c.ModelPickRefusal(ctx, before.Machine, v.Launcher, c.host.Lang(ctx), false) != nil ||
+			c.PickedModelEffortRefusal(ctx, before.Machine, v.Launcher, v.Spec.Model, v.Spec.Effort) != nil) {
+			key = "assistant-feishu_cards.model_refused"
+		}
+	}
+	if key != "" {
+		return before, c.chatAlternatives(ctx, d, before.Machine, d.alternatives(v.Spec, before.Machine)), i18n.Err(key)
 	}
 	before.Launcher, before.Runtime, before.Channel, before.Model, before.Effort = v.Launcher, v.Spec.Runtime, v.Spec.Channel, v.Spec.Model, v.Spec.Effort
 	return before, nil, nil
