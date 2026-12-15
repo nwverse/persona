@@ -39,7 +39,7 @@ enum class SecondaryPlacementRegion(private val surface: String) {
     val namespace = surface.substringBefore('.')
     val actions by lazy { SecondaryAction.entries.filter { it.surface == this } }
     val region by lazy {
-        val defaults = actions.associate { it.id to it.defaultVisibility }
+        val defaults = actions.associate { it.id to it.nativeVisibility }
         UIPlacementRegion(UIPlacementRegionID("core/$surface"), defaults.keys, nativeVisibility = defaults)
     }
 }
@@ -142,25 +142,32 @@ enum class SecondaryAction(
     PageData(SecondaryPlacementRegion.PublishedCard, "manage-data", Hidden),
     PageDelete(SecondaryPlacementRegion.PublishedCard, "permanent-delete", Hidden),
     StopBackgroundAndSend(SecondaryPlacementRegion.Delivery, "stop-background-and-send", Hidden),
-    // These actions already shipped in native menus. Keep their positions until this window adopts a binding.
-    AgentShare(SecondaryPlacementRegion.AgentRow, "row-share", More),
-    AgentFork(SecondaryPlacementRegion.AgentRow, "row-fork", More),
-    FileTerminalHere(SecondaryPlacementRegion.FileBrowser, "open-terminal-here", More),
-    FileFolderZip(SecondaryPlacementRegion.FileBrowser, "download-folder-zip", More),
-    FileCompress(SecondaryPlacementRegion.FileBrowser, "compress", More),
-    FileBrowserShare(SecondaryPlacementRegion.FileBrowser, "browser-share", More),
-    FilePreviewShare(SecondaryPlacementRegion.FilePreview, "preview-share", More),
-    LinkOpenApp(SecondaryPlacementRegion.LinkPreview, "open-app", More),
-    LinkShare(SecondaryPlacementRegion.LinkPreview, "share", More);
+    AgentShare(SecondaryPlacementRegion.AgentRow, "row-share", Hidden),
+    AgentFork(SecondaryPlacementRegion.AgentRow, "row-fork", Hidden),
+    FileTerminalHere(SecondaryPlacementRegion.FileBrowser, "open-terminal-here", Hidden),
+    FileFolderZip(SecondaryPlacementRegion.FileBrowser, "download-folder-zip", Hidden),
+    FileCompress(SecondaryPlacementRegion.FileBrowser, "compress", Hidden),
+    FileBrowserShare(SecondaryPlacementRegion.FileBrowser, "browser-share", Hidden),
+    FilePreviewShare(SecondaryPlacementRegion.FilePreview, "preview-share", Hidden),
+    LinkOpenApp(SecondaryPlacementRegion.LinkPreview, "open-app", Hidden),
+    LinkShare(SecondaryPlacementRegion.LinkPreview, "share", Hidden);
 
     override val id = UIPlacementID("core/${surface.namespace}.$name")
+
+    // The Hub recommends new bindings hidden. These menus shipped before their bindings existed.
+    // Preserve only those original native positions while the window has no accepted binding.
+    internal val nativeVisibility: UIPlacementVisibility get() = when (this) {
+        AgentShare, AgentFork, FileTerminalHere, FileFolderZip, FileCompress, FileBrowserShare,
+        FilePreviewShare, LinkOpenApp, LinkShare -> More
+        else -> defaultVisibility
+    }
 }
 
 class SecondaryPlacement(snapshot: UIPlacementSnapshot?, form: UIPlacementFormFactor, surface: SecondaryPlacementRegion) {
     private val projection = snapshot?.project(surface.region, form)
     private val choices = projection?.entries.orEmpty().associate { it.id to it.visibility }
 
-    fun choice(action: SecondaryAction): UIPlacementVisibility = choices[action.id] ?: action.defaultVisibility
+    fun choice(action: SecondaryAction): UIPlacementVisibility = choices[action.id] ?: action.nativeVisibility
     fun pinned(action: SecondaryAction) = choice(action) == Pinned
     fun more(action: SecondaryAction) = choice(action) == More
     fun shown(action: SecondaryAction) = choice(action) != Hidden
