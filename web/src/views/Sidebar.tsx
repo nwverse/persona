@@ -354,6 +354,13 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     const row = e.currentTarget as HTMLElement;
     setAllChats((cur) => (cur ? null : row));
   };
+  // Search chats in the Persona chats menu (#32810): the same panel, hung off the menu's button, its search field taking
+  // the keys as it opens; a phone's drawer opens the chats page instead, as View all chats does there
+  const searchChats = useCallback((anchor: HTMLElement) => {
+    if (!narrow) return setAllChats(anchor);
+    navigate({ name: "history" });
+    onNavigate?.();
+  }, [narrow, onNavigate]);
   const listedChats = useMemo(() => allConversations.filter((c) => c.session_id !== assistant?.main && !isBackgroundSupervisor(assistant, c.session_id)), [allConversations, assistant]);
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
   const publicPlacements = usePublicUIPlacements();
@@ -541,7 +548,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     ...(showRecentSection && !(hasRecentGroup && recentFolded) ? recent.map((c) => c.session_id) : []),
   ];
   const leaderTotal = visibleSectionCounts(counts, showDirectionsSubsection ? directions.map((d) => d.id) : externalDirections.map((d) => d.id), visibleChatIds);
-  if (allChats && (personaFolded || (hasRecentGroup && recentFolded) || !convPlacement.showViewAll)) setAllChats(null);
+  // the panel goes with the row that opened it: View all chats (folded away or hidden) or the menu's button (hidden)
+  if (allChats && (allChats.hasAttribute("data-sidebar-row-display-btn")
+    ? !convPlacement.actions.includes(NAV_CONVERSATION_DISPLAY)
+    : personaFolded || (hasRecentGroup && recentFolded) || !convPlacement.showViewAll)) setAllChats(null);
   const { nav, track, reg, hover, hoverOver, highlight } = useSidebarGlide(activeKey, { request: locate.request, onSettled: locate.markRevealed, opening });
   const historyRef = useMemo(() => reg("history"), [reg]);
   const go = useGo(onNavigate);
@@ -773,6 +783,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
             title={<span className={SECTION_TITLE}>{t("sidebar.persona_chats")}</span>}
             folded={personaFolded}
             onToggle={togglePersona}
+            chevronOnHover={convPlacement.actions.includes(NAV_CONVERSATION_DISPLAY)}
             // the main chat, first and pinned: never folded away with the other chats
             pinned={!narrow && (
               <div className="mb-1">
@@ -796,7 +807,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 {personaFolded && <UnreadTally n={unreadDrawn} />}
                 {convPlacement.actions.map((id) =>
                   id === NAV_CONVERSATION_DISPLAY ? (
-                    <SidebarRowDisplayButton key={id} placementId={id} />
+                    <SidebarRowDisplayButton key={id} placementId={id} onSearch={searchChats} />
                   ) : (
                     <SectionAdd key={id} placementId={id} icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
                   ),

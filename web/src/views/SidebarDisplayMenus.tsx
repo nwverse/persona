@@ -27,12 +27,16 @@ import { projectSidebarConversations, SIDEBAR_CONVERSATIONS_REGION } from "./sid
 const directionsOrderLabel = (value: DirectionsOrder) => t(`ui-look.directions_order_${value}`);
 const timeSortLabel = (value: SidebarTimeSortMode) => t(`ui-look.sidebar_time_sort_${value}`);
 
+/** The Persona chats menu (#32810): Search chats when the sidebar offers its All chats panel, then the row display
+ *  options under their own heading, as they were before the menu took other actions. */
 export function SidebarRowDisplayMenu({
   anchor,
   onClose,
+  onSearch,
 }: {
   anchor: HTMLElement;
   onClose: () => void;
+  onSearch?: () => void;
 }) {
   const layout = useDisplayLayout();
   const prefs = useSidebarRowDisplay(layout && projectSidebarConversations(layout.base, layout.formFactor).rowDisplay);
@@ -87,7 +91,10 @@ export function SidebarRowDisplayMenu({
     && maxDirections === DIRECTIONS_MAX_VISIBLE_DEFAULT
     && directionsOrder === DIRECTIONS_ORDER_DEFAULT
     && isDefaultTimeSort(timeSort);
+  const actions: MenuItem[] = onSearch ? [{ key: "search", label: t("sidebar-display.search_chats"), icon: "search", onSelect: onSearch }] : [];
   const items: MenuItem[] = [
+    ...actions,
+    { key: "row-header", label: t("sidebar-display.row_header"), heading: true, divider: actions.length > 0, onSelect: () => {} },
     ...rows.map(({ key, labelKey, icon, placementId }) => ({
       key, label: t(labelKey), icon, checkbox: true, checked: prefs[key], keepOpen: true,
       onSelect: () => layout ? void saveDisplayEdits(layout, [edit(placementId, !prefs[key])]) : toggleSidebarRowDisplayOption(key),
@@ -144,5 +151,5 @@ export function SidebarRowDisplayMenu({
       onSelect: reset,
     },
   ];
-  return <Menu anchor={anchor} onClose={onClose} align="right" width={256} header={t("sidebar-display.row_header")} items={items} />;
+  return <Menu anchor={anchor} onClose={onClose} align="right" width={256} items={items} />;
 }
