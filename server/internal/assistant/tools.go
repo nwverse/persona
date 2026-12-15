@@ -1975,8 +1975,13 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		ToolName: "ask_user", ToolInput: args, ContextView: a.ContextView, DecisionClass: askUserDecisionClass(a.WhyOwner, a.OwnerAction),
 		CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
 	}
-	// A validated explicit todo_id wins over the active-session default so the answer lands on the named task.
-	if todoID, ok := s.bindExplicitAskTodo(ctx, machine, sessionID, a.TodoID); ok {
+	// An explicit todo_id is validated, not silently dropped: it must name an open task this session may act on.
+	// When omitted, askround falls back to the session's active task. A rejected id errors before any card is sent.
+	if explicit := strings.TrimSpace(a.TodoID); explicit != "" {
+		todoID, ok := s.bindExplicitAskTodo(ctx, machine, sessionID, explicit)
+		if !ok {
+			return "", fmt.Errorf("ask_user todo_id %q does not name an open task this session can bind to", explicit)
+		}
 		ix.TodoID = wireids.TodoID(todoID)
 	}
 	if len(a.Questions) > 0 {

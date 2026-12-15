@@ -463,10 +463,12 @@ func (s *Service) bindExplicitAskTodo(ctx context.Context, machine, session, exp
 		return "", false
 	}
 	t, ok := s.todoNow(id)
-	if !ok || t.DoneAt != nil || t.Cancelled() || t.Supervision == nil {
+	if !ok || t.DoneAt != nil || t.Cancelled() {
 		return "", false
 	}
-	if s.canReviewLedger(ctx, session, t, t.Supervision) {
+	// A task may not yet have a supervision ledger row; canReviewLedger handles a nil ledger, and the active-agent
+	// match below still binds the calling worker.
+	if t.Supervision != nil && s.canReviewLedger(ctx, session, t, t.Supervision) {
 		return id, true
 	}
 	for _, a := range t.Agents {
