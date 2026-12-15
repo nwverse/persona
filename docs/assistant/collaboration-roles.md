@@ -30,11 +30,48 @@ manager:
 }
 ```
 
-The catalog (`GET /api/v1/assistant/collaboration-roles`) names the generic roles — `@codeinsight` (read-only
-investigation), `@dev` and `@fast` (implementation in an isolated worktree), `@review` (review of the exact commit) —
-and the standard runtime each starts on. A stage's defaults follow its kind: investigate is read-only and hands on an
-artifact; implement isolates the worktree and hands on a commit; review names the exact commit and a `pass` or
-`changes` verdict. The last stage must be a review.
+The catalog (`GET /api/v1/assistant/collaboration-roles`) is a read-only projection of the live worker roles of
+`GET /api/v1/model-roles` (Settings › Models › Collaboration roles). Those roles are the one source: each entry's
+`@handle`, display name, description, delegation mode, read-only constraint, real launcher/runtime/channel/model/
+effort and ordered candidate chain all come from it, and the system `@supervise` role is left out because it cannot
+be dispatched. Nothing is hardcoded per handle. A stage's defaults follow its kind: investigate is read-only and
+hands on an artifact; implement isolates the worktree and hands on a commit; verify hands on a verdict; review names
+the exact commit and a `pass` or `changes` verdict.
+
+A worker role may carry optional stage defaults of its own (all omitted by older clients, and omitted means "follow
+the handle and kind"):
+
+| Field | Meaning |
+| --- | --- |
+| `pipeline_kind` | The stage kind this role takes in a pipeline: investigate, design, implement, verify, review or custom. |
+| `pipeline_worktree` | Run the stage in its own worktree. An implement stage takes one unless the role sets this to false; the server writes false when the role is read-only or the kind is review/verify. |
+| `pipeline_contract` | The default contract: `artifact`, `commit`, `verdict` and/or `summary`. Empty follows the kind. |
+
+Without them, a handle names its defaults: `codeinsight` investigates, `review` reviews, `qa`/`verify` verify,
+`architect`/`design` design, another read-only role investigates, and another writable role implements in a worktree.
+These defaults apply to the pipeline projection only; the role's stored `readonly` remains its hard dispatch
+constraint everywhere.
+
+The retired `PUT /api/v1/assistant/collaboration-roles` and the `collaboration_role_catalog` settings field stay for
+N-1 clients. The PUT accepts the old body and answers the projection without storing a second catalog; the settings
+field decodes and is written back untouched but is never read as a role source.
+
+### Where it appears
+
+A task with a pipeline shows one quiet stage line at the top of its chat (TaskPanel, the standalone Agent page and the
+task detail). A task without a pipeline draws nothing at all: no banner, no empty state and, when the task list
+already says it has none, no loading strip and no pipeline request. The plan card keeps the "single Agent / role
+pipeline" choice, and `task_plan.role_pipeline` can start one directly.
+
+When the current stage's Agent of an active pipeline stops without a receipt (cut off by an error, held by a usage
+limit, or never started), the stage line, the compact rail and the direction card say the task's own status in the
+task's word and tone, as the task's row and header do, and mark that stage stopped. The document itself stays
+`running`: nothing is inferred from an Agent stopping, and the pipeline's own word returns when the Agent continues.
+
+Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
+menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
+running Agent, the dialog says that starting sends Stage 1's instructions to that same Agent; the Start button is the
+confirmation. There is no permanent button in the chat header.
 
 ### Receipts and progression
 
@@ -86,6 +123,35 @@ A conversation rewind that fails or is blocked leaves every file untouched. A re
 files that differ and removes the untracked files created after the turn. It uses a private index throughout: HEAD,
 branches, the real index, commit history and unrelated repositories are never modified. The answer carries the restored
 files, their counts and the backup ref; the rewound prompt goes back into the composer.
+
+### Checkpoint worktree forks
+
+The same hidden checkpoint is also a generic fork primitive rather than a fixed Best-of-N flow. On the node,
+`ForkToWorktree` proves the turn's `refs/persona/checkpoints/<session>/<turn>` commit exists, creates an isolated managed
+worktree under the repository's worktrees directory (`forks/fork-<token>`) on its own branch, and materializes the
+checkpoint snapshot through a private `GIT_INDEX_FILE`; the source worktree, HEAD, index and branches are never
+touched. `DiscardWorktree` accepts only a path proved to be a Persona-managed fork worktree, removes it with
+`git worktree remove` and deletes its temporary branch; it is idempotent and refuses the main worktree, unmanaged
+directories and mismatched branches.
+
+The manager component `server/internal/assistant/checkpointfork` records each candidate in `checkpoint_forks` with its
+source session and turn, candidate session, worktree path, branch, optional parent to-do and closed state (`active`,
+`adopted`, `discarded`), so candidates survive restarts. All routes require the `workspace_checkpoint_rewind` switch and
+a full-access device:
+
+| Route | Meaning |
+| --- | --- |
+| `POST /api/v1/sessions/{mid}/{sid}/checkpoints/fork` | Fork a turn (default: the latest checkpoint) into a managed worktree and start a candidate session. Optional `role` resolves through the unified `/model-roles` catalog when `collaboration_roles` is on, so its launcher, runtime, channel, model, effort and read-only boundary apply; optional `prompt`, `branch`, `title`, `parent_todo_id` and `idempotency_key` are accepted. The candidate receives a compact handoff naming the source, turn, checkpoint hash, worktree and branch. |
+| `POST /api/v1/sessions/{mid}/{sid}/checkpoints/fork/resolve` | `action: "adopt"` marks the candidate adopted and links its parent task when present; `discard_siblings: true` stops and cleans the other active candidates of the same source checkpoint. `action: "discard"` stops the candidate and removes its managed worktree and branch. |
+| `GET /api/v1/sessions/{mid}/{sid}/checkpoints/fork` | The candidate record when the session is a fork candidate. |
+
+The SuperAgent tool `workspace_fork` exposes the same generic primitive (`fork`, `adopt`, `discard`) to Main and
+Direction conversations. Its description and schema are injected only while `workspace_checkpoint_rewind` is on; with
+the switch off the tool is absent and default prompt bytes are unchanged. The web client adds **Fork from checkpoint**
+to the checkpoint action menu (an isolated worktree is created and the new candidate session opens), with an optional
+role selector read from the enabled `/model-roles` catalog and an optional first instruction, and shows a minimal
+adopt / discard bar at the top of a candidate session whose discard asks for confirmation. When the switch is off none
+of these requests are made and the menu and bundle stay unchanged.
 
 When the switch is off, no checkpoint read is made, the menu shows its existing two choices, and the first screen
 bundle is unchanged: both the checkpoint loader and the role pipeline UI are loaded on demand.

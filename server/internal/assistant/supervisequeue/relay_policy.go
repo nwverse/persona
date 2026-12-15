@@ -46,6 +46,9 @@ const (
 
 // ReplyInDoubt reports whether a failed send may have landed without a clear answer.
 func ReplyInDoubt(err error) bool {
+	if callerror.Delivered(err) == "none" {
+		return false
+	}
 	var re *rpc.Error
 	return errors.Is(err, rpc.ErrDropped) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.As(err, &re) && (re.Code == assistantwire.CodeAssistantInDoubt ||
@@ -195,6 +198,13 @@ func DeliveryQueuedGap(elapsed, lookGap, maxWait time.Duration) time.Duration {
 		}
 	}
 	return gap
+}
+
+// HoldForSession keeps supervision out of a stalled context and avoids continuing
+// a request the runtime may still be holding. Recheck on the next session update.
+func HoldForSession(row *proto.Session, supervision, continuation bool) bool {
+	return supervision && row.TurnErrorCode == proto.TurnErrorContextStalled ||
+		continuation && row.Status == proto.StatusBlocked
 }
 
 // DecisionWaiting reports whether a queued relay waits on a decision.
