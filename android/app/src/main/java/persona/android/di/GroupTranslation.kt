@@ -142,6 +142,7 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
         agentShares = agentShares?.inGroup(names),
         review = review?.inGroup(names),
         skillCatalog = skillCatalog?.inGroup(names),
+        artifacts = artifacts?.inGroup(names),
     )
 }
 
@@ -181,6 +182,101 @@ internal fun SkillCatalogApi.inGroup(names: GroupNames): SkillCatalogApi {
             manager: String?,
         ): SkillCatalogResponse? =
             source.assistantSkills(names.rawMachine(machineId), sessionId, launcher, manager)
+    }
+}
+
+internal fun ArtifactsApi.inGroup(names: GroupNames): ArtifactsApi {
+    if (names.plain) return this
+    val source = this
+    fun translateArtifact(a: Artifact): Artifact = a.copy(
+        sourceMachineId = a.sourceMachineId?.takeIf(String::isNotBlank)?.let(names::machineId),
+        autoUpdateMachineId = a.autoUpdateMachineId?.takeIf(String::isNotBlank)?.let(names::machineId),
+    )
+    fun translateDraft(d: ArtifactDraft): ArtifactDraft = d.copy(
+        sourceMachineId = d.sourceMachineId?.takeIf(String::isNotBlank)?.let(names::machineId),
+    )
+    return object : ArtifactsApi {
+        override suspend fun getConfig() = source.getConfig()
+        override suspend fun listArtifacts() = source.listArtifacts().let { res ->
+            res.copy(artifacts = res.artifacts.map(::translateArtifact))
+        }
+        override suspend fun getArtifactLink(id: String) = source.getArtifactLink(id)
+        override suspend fun mintPreviewToken(id: String) = source.mintPreviewToken(id)
+        override suspend fun updateArtifact(id: String, patch: ArtifactUpdateRequest) =
+            translateArtifact(source.updateArtifact(id, patch))
+        override suspend fun listVersions(id: String) = source.listVersions(id)
+        override suspend fun restoreVersion(id: String, version: Int, expectedRevision: Long) =
+            translateArtifact(source.restoreVersion(id, version, expectedRevision))
+        override suspend fun revokeArtifact(id: String, expectedRevision: Long) =
+            translateArtifact(source.revokeArtifact(id, expectedRevision))
+        override suspend fun republishArtifact(id: String, expectedRevision: Long, expiresInDays: Int) =
+            translateArtifact(source.republishArtifact(id, expectedRevision, expiresInDays))
+        override suspend fun listDrafts() = source.listDrafts().map(::translateDraft)
+        override suspend fun getDraft(draftId: String) = source.getDraft(draftId).let { res ->
+            res.copy(draft = translateDraft(res.draft))
+        }
+        override suspend fun createDraftJson(request: ArtifactDraftJsonRequest) =
+            source.createDraftJson(request).let { res -> res.copy(draft = translateDraft(res.draft)) }
+        override suspend fun createDraftUpload(
+            bytes: ByteArray,
+            contentType: String,
+            title: String,
+            summary: String?,
+            networkLevel: ArtifactNetworkLevel?,
+            allowDownloads: Boolean?,
+            expiresInDays: Int?,
+            targetArtifactId: String?,
+            draftId: String?,
+        ) = source.createDraftUpload(
+            bytes = bytes,
+            contentType = contentType,
+            title = title,
+            summary = summary,
+            networkLevel = networkLevel,
+            allowDownloads = allowDownloads,
+            expiresInDays = expiresInDays,
+            targetArtifactId = targetArtifactId,
+            draftId = draftId,
+        ).let { res -> res.copy(draft = translateDraft(res.draft)) }
+        override suspend fun publishDraft(draftId: String, request: ArtifactDraftPublishRequest) =
+            translateArtifact(source.publishDraft(draftId, request))
+        override suspend fun declineDraft(draftId: String, expectedRevision: Long) =
+            translateDraft(source.declineDraft(draftId, expectedRevision))
+        override suspend fun mintOwnerSession(artifactId: String) = source.mintOwnerSession(artifactId)
+        override suspend fun revokeAllOwnerSessions(): ArtifactOwnerSessionsRevokeAllResponse =
+            source.revokeAllOwnerSessions()
+        override suspend fun permanentDeleteArtifact(
+            id: String,
+            expectedRevision: Long,
+        ): ArtifactPermanentDeleteResponse = source.permanentDeleteArtifact(id, expectedRevision)
+        override suspend fun listArtifactState(
+            id: String,
+            scope: ArtifactStateScope,
+            prefix: String?,
+            limit: Int?,
+            cursor: String?,
+            includeValues: Boolean,
+        ): ArtifactStateListResponse =
+            source.listArtifactState(id, scope, prefix, limit, cursor, includeValues)
+        override suspend fun getArtifactStateItem(
+            id: String,
+            scope: ArtifactStateScope,
+            key: String,
+        ): ArtifactStateItem = source.getArtifactStateItem(id, scope, key)
+        override suspend fun deleteArtifactStateItem(
+            id: String,
+            scope: ArtifactStateScope,
+            key: String,
+            ifMatchRevision: Long?,
+        ): Boolean = source.deleteArtifactStateItem(id, scope, key, ifMatchRevision)
+        override suspend fun clearArtifactState(
+            id: String,
+            scope: ArtifactStateScopeTarget,
+        ): Int = source.clearArtifactState(id, scope)
+        override suspend fun exportArtifactState(
+            id: String,
+            scope: ArtifactStateScopeTarget,
+        ): ArtifactStateExportResult = source.exportArtifactState(id, scope)
     }
 }
 
@@ -254,6 +350,8 @@ internal fun ChatActions.inGroup(names: GroupNames): ChatActions {
             source.retryUndelivered(names.rawSession(session), messageId)
         override suspend fun deleteUndelivered(session: Session, messageId: String) =
             source.deleteUndelivered(names.rawSession(session), messageId)
+        override suspend fun stopBackgroundAndSendUndelivered(session: Session, messageId: String) =
+            source.stopBackgroundAndSendUndelivered(names.rawSession(session), messageId)
         override suspend fun info(session: Session) = source.info(names.rawSession(session))
         override suspend fun completeRow(session: Session) = source.completeRow(names.rawSession(session))?.let(names::session)
         override suspend fun completeRow(session: Session, includeArchived: Boolean) =
@@ -468,6 +566,14 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun unarchiveConversation(session: SessionKey) = source.unarchiveConversation(names.raw(session))
         override suspend fun deleteConversation(session: SessionKey) = source.deleteConversation(names.raw(session))
         override suspend fun setConversationTags(session: SessionKey, tags: List<String>) = source.setConversationTags(names.raw(session), tags)
+        override suspend fun conversationProject(session: SessionKey) =
+            source.conversationProject(names.raw(session))?.let { view ->
+                view.copy(machineId = view.machineId.takeIf(String::isNotBlank)?.let(names::machineId).orEmpty())
+            }
+        override suspend fun setConversationProject(session: SessionKey, project: String) =
+            source.setConversationProject(names.raw(session), project).let { view ->
+                view.copy(machineId = view.machineId.takeIf(String::isNotBlank)?.let(names::machineId).orEmpty())
+            }
         override suspend fun saveConversationGroups(
             groups: List<ConversationGroup>,
             expected: List<ConversationGroup>,
@@ -574,6 +680,20 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
             source.updateRepository(id, input)
         override suspend fun deleteRepository(id: String) = source.deleteRepository(id)
         override suspend fun restoreRepository(id: String, receipt: String) = source.restoreRepository(id, receipt)
+        override suspend fun capabilityUsage(window: CapabilityWindow, scene: CapabilityScene) =
+            source.capabilityUsage(window, scene)
+        override suspend fun capabilityPinning() = source.capabilityPinning()
+        override suspend fun updateCapabilityPinning(update: CapabilityPinUpdate) =
+            source.updateCapabilityPinning(update)
+        override suspend fun toolVisibility() = source.toolVisibility()
+        override suspend fun updateToolVisibility(policies: ToolVisibilityPolicies) =
+            source.updateToolVisibility(policies)
+        override suspend fun toolSurface() = source.toolSurface()
+        override suspend fun updateToolSurface(mode: ToolSurfaceMode, expectedMode: ToolSurfaceMode) =
+            source.updateToolSurface(mode, expectedMode)
+        override suspend fun managedMcpServers() = source.managedMcpServers()
+        override suspend fun updateManagedMcpServer(update: McpServerUpdate) =
+            source.updateManagedMcpServer(update)
     }
 }
 

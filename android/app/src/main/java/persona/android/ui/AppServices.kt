@@ -15,6 +15,7 @@ import persona.android.PersonaApp
 import persona.android.di.ConnectionRuntime
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.*
 import persona.core.data.*
 import persona.core.demo.DemoHub
 import persona.core.demo.fromAssets
@@ -88,6 +89,10 @@ class ShellSession(
     val panes: TerminalPanes? = null,
     /** Selected hub group standing authorizations (for Core Task communication grants); null in demo mode. */
     val standingAuthorizations: StandingAuthorizationsSource? = null,
+    /** Short-lived single-resource URL signer (`POST /api/v1/auth/url-sign`) for components without Authorization headers; null in demo mode. */
+    val urlSigner: HubUrlSigner? = null,
+    /** Selected hub group Web Publishing API (`/api/v1/artifacts*`); null in demo mode. */
+    val artifactsApi: ArtifactsApi? = null,
 ) {
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
@@ -241,7 +246,8 @@ class AppServices @Inject constructor(
                     personalTodosApi = stack.personalTodosApi, assistantModulesApi = stack.assistantModulesApi,
                     capabilitiesCatalogApi = stack.capabilitiesCatalogApi,
                     integrationsProjectionApi = stack.integrationsProjectionApi, panes = shell.panes,
-                    standingAuthorizations = standingAuthorizations)
+                    standingAuthorizations = standingAuthorizations, urlSigner = HubUrlSigner(socket),
+                    artifactsApi = stack.artifactsApi)
                 try {
                     coroutineScope {
                         launch {
@@ -411,6 +417,13 @@ internal class OnlyWithRoute(private val delegate: KnowledgeRepository, private 
     override suspend fun setTopicsCurationEnabled(enabled: Boolean) = routed { delegate }.setTopicsCurationEnabled(enabled)
     override suspend fun liveMeetingRoom(id: String) = routed { delegate }.liveMeetingRoom(id)
     override suspend fun setMeetingAttendance(id: String, role: MeetingAttendanceRole) = routed { delegate }.setMeetingAttendance(id, role)
+    override suspend fun stopRecording(id: String) = routed { delegate }.stopRecording(id)
+    override suspend fun recordingsNow() = routed { delegate }.recordingsNow()
+    override suspend fun larkUpcomingMeetings() = routed { delegate }.larkUpcomingMeetings()
+    override suspend fun larkCalendarGrant() = routed { delegate }.larkCalendarGrant()
+    override suspend fun joinLarkMeeting(request: LarkMeetingJoinRequest) = routed { delegate }.joinLarkMeeting(request)
+    override suspend fun larkMeetingJoinStatus(recordingId: LarkJoinRecordingID) = routed { delegate }.larkMeetingJoinStatus(recordingId)
+    override suspend fun configureFeishuMeetingPermissions() = routed { delegate }.configureFeishuMeetingPermissions()
 }
 
 @Module

@@ -66,6 +66,8 @@ type ConnectorItem struct {
 	// KindDescriptions tell the models what each kind of its inbox things is (the "kind: ..." line in the inbox's prompts), by
 	// kind: a plugin's connector says it itself (a built-in one has prompts/inbox/kinds/<id>.md).
 	KindDescriptions map[string]string `json:"kind_descriptions,omitempty"`
+	// HistoryPageLimit caps archive.history reads. Zero leaves sizing to the profile.
+	HistoryPageLimit int `json:"history_page_limit,omitempty"`
 	// ArchiveSources are other names its archive files conversations under (connector.Manifest.ArchiveSources).
 	ArchiveSources []string `json:"archive_sources,omitempty"`
 	// MetaDescription says what its inbox events' meta is, for the model that relates new messages to them: required
@@ -963,6 +965,16 @@ var Points = map[string]Point{
 			}
 		}
 		return p.ID, nil
+	}},
+	// lark_token_providers: the access tokens of the user's Feishu / Lark apps instead of the app secret, for the apps
+	// whose token source is the contribution (lark_tokens.tenant / lark_tokens.user / lark_tokens.endpoint,
+	// docs/extensions/lark-token-providers.md).
+	"lark_token_providers": {Name: "lark_token_providers", Namespace: "lark_tokens", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var p LarkTokenProviderItem
+		if err := strict(raw, &p); err != nil {
+			return "", err
+		}
+		return string(p.ID), checkLarkTokenProvider(p)
 	}},
 	// repository_providers: a code-hosting source for the repository catalog and a to-do's repositories and links on the
 	// exact hosts it names (repo.parse / repo.check / repo.link / repo.describe, docs/extensions/repository-providers.md).

@@ -17,6 +17,7 @@ import persona.core.domain.diff.WordSpan
 import persona.core.domain.diff.foldUnchanged
 import persona.core.domain.isInterjectContext
 import persona.core.domain.lines.WorkItem
+import persona.core.domain.lines.isApprovalDenied
 import persona.core.domain.messageText
 import persona.core.domain.parseContexts
 import persona.core.domain.AttachedFile
@@ -74,12 +75,33 @@ internal data class MessageModel(
     }.joinToString("\n\n")
 }
 
+private val legacyCompactionRecoveryTitles = setOf(
+    "Compaction recovery",
+    "压缩恢复块", // i18n-ignore: canonical persisted prompt title
+    "圧縮後の復元", // i18n-ignore: canonical persisted prompt title
+)
+
+/**
+ * Whether [this] is a hub compaction-recovery block rather than user-picked context (#27061, #27124).
+ * Drops both the explicit `compaction-recovery` kind and the legacy `context` header with a nonblank
+ * `checkpoint`, absent `url`, and either an absent or canonical recovery title.
+ */
+internal fun MessageContext.isCompactionRecoveryContext(): Boolean {
+    val normalizedKind = kind.ifBlank { "context" }
+    if (normalizedKind == "compaction-recovery") return true
+    if (normalizedKind != "context" || url != null) return false
+    val checkpoint = attributes["checkpoint"]?.trim()
+    if (checkpoint.isNullOrEmpty()) return false
+    return title.isEmpty() || title in legacyCompactionRecoveryTitles
+}
+
 internal fun messageModel(raw: String, from: String? = null, user: Boolean = false): MessageModel {
-    // The hub's interject note is model instructions, never a quote chip in the owner's bubble (#6595); parseContexts
-    // already strips the block from the written text, so only drop it from the rendered contexts.
+    // The hub's interject note and compaction recovery blocks are model instructions, never quote chips or
+    // forwarded/exported user quotes (#6595, #27124).
     val (parsedContexts, rawWritten) = parseContexts(raw)
     val contexts = parsedContexts.filterNot {
         it.isInterjectContext() ||
+            it.isCompactionRecoveryContext() ||
             it.kind == SkillContextRef.KIND_SKILL_INSTRUCTIONS ||
             (user && EngineChanges.fromContext(it, collaborationRoles = true) != null)
     }
@@ -92,9 +114,9 @@ internal fun messageModel(raw: String, from: String? = null, user: Boolean = fal
     val parts = buildList {
         var offset = 0
         fun plain(value: String) {
-            val shown = messageText(value)
+            val shown = messageText(value, files = user)
             images += shown.images
-            files += shown.files
+            files += if (user) shown.files else replyPathsInText(shown.text, shown.images)
             shown.text.takeIf { it.isNotBlank() }?.let { add(MessagePart.Text(it)) }
         }
         messageTag.findAll(text).forEach { match ->
@@ -113,7 +135,8 @@ internal fun messageModel(raw: String, from: String? = null, user: Boolean = fal
     }
     val photos = images.distinct()
     val sent = attached.map { it.path }.toSet()
-    return MessageModel(parts, photos, files.distinct().filterNot { it in photos || it in sent }.take(6), contexts, fromCard = card != null, attached = attached, cardTag = card?.second)
+    val fileLimit = if (user) 6 else REPLY_FILE_CANDIDATE_LIMIT
+    return MessageModel(parts, photos, files.distinct().filterNot { it in photos || it in sent }.take(fileLimit), contexts, fromCard = card != null, attached = attached, cardTag = card?.second)
 }
 
 internal fun messageParts(text: String, from: String? = null): List<MessagePart> = messageModel(text, from).parts
@@ -555,7 +578,9 @@ internal fun WorkItem.Folded.stepCount(): Int = item.fold?.let { it.tools + it.t
  * what the header says, "Waiting for you", with no time: nothing is at work.
  */
 internal fun workSummary(res: Resources, line: ChatLine.Work, recordedDuration: Long?, now: Instant? = null,
-    waiting: Boolean = false, names: ToolNames = ToolNames()): String {
+    waiting: Boolean = false, names: ToolNames = ToolNames(), awaitingSteps: Set<String> = emptySet()): String {
+    val awaitingTools = if (awaitingSteps.isEmpty()) 0 else line.steps.count { it is WorkItem.Tool && it.call.id in awaitingSteps }
+    if (line.live && awaitingTools > 0) return res.getString(R.string.chat_approval_step_waiting)
     if (line.live && waiting) return res.getString(R.string.chat_chrome_status_needs_you)
     // As iOS's work line (#4339 C5): while it runs, the step it is on ("Reading a.kt +2 · 39 s"), else "Working 39 s ·
     // Tools 2 · Thinking 1"; done, "Tools 3 · Thinking 1 · 1m 20s".
@@ -570,11 +595,20 @@ internal fun workSummary(res: Resources, line: ChatLine.Work, recordedDuration: 
             .joinToString(" · ")
     }
     val parts = counts + listOfNotNull(recordedDuration?.takeIf { it >= 0 }?.let { workDuration(res, it) })
-    var summary = if (parts.isEmpty()) res.getString(R.string.chat_work_done) else parts.joinToString(" · ")
-    if (line.knownFailedTools > 0)
-        summary = res.getQuantityString(R.plurals.chat_work_failed, line.knownFailedTools, summary, line.knownFailedTools)
-    if (line.unresolvedTools > 0)
-        summary = res.getQuantityString(R.plurals.chat_work_unresolved, line.unresolvedTools, summary, line.unresolvedTools)
+    var summary = if (parts.isEmpty()) {
+        if (awaitingTools > 0) res.getString(R.string.chat_approval_step_waiting) else res.getString(R.string.chat_work_done)
+    } else parts.joinToString(" · ")
+    val deniedTools = line.steps.count { it is WorkItem.Tool && it.call.id !in awaitingSteps && it.call.isApprovalDenied() }
+    val failedTools = line.steps.count { it is WorkItem.Tool && it.call.id !in awaitingSteps && it.call.failed && !it.call.isApprovalDenied() }
+    val unresolvedTools = line.steps.count { it is WorkItem.Tool && it.call.id !in awaitingSteps && it.call.running }
+    if (awaitingTools > 0 && parts.isNotEmpty())
+        summary = res.getQuantityString(R.plurals.chat_approval_work_waiting, awaitingTools, summary, awaitingTools)
+    if (deniedTools > 0)
+        summary = res.getQuantityString(R.plurals.chat_approval_work_declined, deniedTools, summary, deniedTools)
+    if (failedTools > 0)
+        summary = res.getQuantityString(R.plurals.chat_work_failed, failedTools, summary, failedTools)
+    if (unresolvedTools > 0)
+        summary = res.getQuantityString(R.plurals.chat_work_unresolved, unresolvedTools, summary, unresolvedTools)
     return summary
 }
 

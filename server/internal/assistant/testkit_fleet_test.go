@@ -985,7 +985,6 @@ func (o *fleetOver) UpdateTaskPlan(ctx context.Context, id, from, to string, tas
 	return o.fleetMem.UpdateTaskPlan(ctx, id, from, to, tasks, at)
 }
 
-// fleetTest is a manager with the fleet on: s, its devices d, its hub f, its store st.
 type fleetTest struct {
 	t      *testing.T
 	s      *Service
@@ -993,6 +992,10 @@ type fleetTest struct {
 	f      *fakeHub
 	st     *fleetMem
 	cancel context.CancelFunc
+}
+
+func (s *Service) snapshot(ctx context.Context) Snapshot {
+	return s.addSnapshotCards(ctx, s.buildSnapshot(ctx))
 }
 
 func (s *Service) fleetTakeSnapshot(snap Snapshot) {
@@ -1012,7 +1015,6 @@ func newFleetTest(t *testing.T, modulesOff ...string) *fleetTest {
 	return &fleetTest{t: t, s: s, d: d, f: f, st: st}
 }
 
-// newFleetTestNoStore is newFleetTest without a database.
 func newFleetTestNoStore(t *testing.T) *fleetTest {
 	t.Helper()
 	f := newFakeHub()
@@ -1021,8 +1023,6 @@ func newFleetTestNoStore(t *testing.T) *fleetTest {
 	s := New(Options{Hub: f, Logf: testLogf(t), Devices: d})
 	return &fleetTest{t: t, s: s, d: d, f: f}
 }
-
-// event is a node's event on machine as the devices hand it over.
 func (ft *fleetTest) event(machine, name string, params any) bool {
 	b, _ := json.Marshal(params)
 	return ft.s.NodeEvent(machine, name, b)
@@ -1360,7 +1360,7 @@ func (m *memA2AStore) A2ACount(ctx context.Context, owner, machine, session, con
 	return len(rows), err
 }
 
-func (m *memA2AStore) A2AUpdate(_ context.Context, r db.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
+func (m *memA2AStore) A2AUpdate(_ context.Context, r *db.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old, ok := m.rows[r.ID]
@@ -1368,7 +1368,7 @@ func (m *memA2AStore) A2AUpdate(_ context.Context, r db.A2ARow, _ time.Time, _ *
 		return false, nil
 	}
 	r.Revision++
-	m.rows[r.ID] = r
+	m.rows[r.ID] = *r
 	return true, nil
 }
 
@@ -1714,6 +1714,18 @@ type planMemStore struct {
 	pmu   sync.Mutex
 	plans map[string]db.TaskPlanRow
 	feed  []db.FeedRow
+	onPut func(key string, v any) // sees each PutSetting before memStore writes it (nil: none)
+	// onTaskPlan runs first in each TaskPlan, and onTaskPlansByID in each TaskPlansByID, which fails with its error
+	// (nil: none).
+	onTaskPlan      func(ctx context.Context)
+	onTaskPlansByID func(ctx context.Context, ids []string) error
+}
+
+func (m *planMemStore) PutSetting(ctx context.Context, key string, v any) error {
+	if m.onPut != nil {
+		m.onPut(key, v)
+	}
+	return m.memStore.PutSetting(ctx, key, v)
 }
 
 func (m *planMemStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
@@ -1723,7 +1735,10 @@ func (m *planMemStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error
 	return nil
 }
 
-func (m *planMemStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
+func (m *planMemStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error) {
+	if m.onTaskPlan != nil {
+		m.onTaskPlan(ctx)
+	}
 	m.pmu.Lock()
 	defer m.pmu.Unlock()
 	p, ok := m.plans[id]
@@ -1745,7 +1760,12 @@ func (m *planMemStore) TaskPlans(_ context.Context, conversation string) ([]db.T
 	return out, nil
 }
 
-func (m *planMemStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+func (m *planMemStore) TaskPlansByID(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	if m.onTaskPlansByID != nil {
+		if err := m.onTaskPlansByID(ctx, ids); err != nil {
+			return nil, err
+		}
+	}
 	m.pmu.Lock()
 	defer m.pmu.Unlock()
 	var out []db.TaskPlanRow

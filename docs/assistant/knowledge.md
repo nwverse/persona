@@ -296,6 +296,12 @@ no model set up for it (no provider with a key for the step's purpose) is neithe
 again` once a call for that purpose gets an answer (a failed call is no answer) (#10435; before, such a lane logged "1 model call(s), 1 failed" every 2 minutes). While the
 assistant is not connected, the knowledge base closes once no lane runs; a lane started goes on to the end of its run, as a round did.
 
+After a lane run with a real model failure, the manager sends one P1 owner notice if a model use has been failing for
+at least an hour. The notice names the uses still failing and shows the latest short error. New failing uses join the
+same outage. An answer clears its use, as do six hours without a successful or failed call for that use. Paused,
+unconfigured, and cancelled calls do not reset that clock. The outage ends once every use clears. The manager saves
+the failure times and notice receipt in `assistant.kb_outage` so they survive a restart.
+
 1. **Archive**: every 2 minutes (5 seconds after a Lark live event), inspect the 100 recently active chats in Lark's Messages list, reading only when the list timestamp is newer than the last archive.
    Fetch incrementally by cursor (`afterPosition`); a newly seen chat starts with its latest 100 messages. Append to that day's `messages/*.md` (dates and times in the user's timezone, see "Time zones" below).
    Download images / files / rich-text images to `attachments/<date>/` (up to 20 MB each), leaving `[附件](相对路径)` ("attachment; relative path") in the line; record Lark document links in `docs/`.
@@ -598,8 +604,8 @@ import's own files). The checkpoint therefore answers in a build without the kno
 (`persona_without_knowledge_history`, the legacy `persona_without_knowledge_ui`, `persona_core_only`) or with the
 module switched off (as `knowledge-history`, or as `knowledge-ui`, which switches the import off too) for an import
 the host still holds on disk; with no binding, plan or approval it answers `permission_denied` as for an unselected
-provider. `kb.sent_markers` still goes through the built-in importer's seam while the driver is the in-tree module,
-so it refuses without that module until the import runs as an installed provider (K3–K5 of #16266). Lines an import
+provider. `kb.sent_markers` requires the importer to remain active through the ledger read.
+Lines an import
 already wrote stay in the day files and are read like any other. The marks themselves are the core's: they come from
 the sent ledger and the day files, so an extension's `kb.day` with `sent.read` is marked with or without the module
 (`docs/extensions/extensions.md`, "Messages sent as the user").
@@ -610,8 +616,12 @@ A chat source that can read a conversation backwards hands its older history to 
 so a chat's messages from before it began come in through this separate, read-only import (connector side: `docs/protocol/connector-protocol.md` "History"). The host writes
 the imported pages through `server/internal/kb/history.go`. It uses `server/internal/kb/history_consent.go` for both the driver's consent checks and the provider checkpoint.
 The approval, revocation and widening rules stay in `server/internal/kb/historyconsent`, and its adapter owns the plan and STOP files.
-The module runs the driver in `server/extensions/knowledge-history` to pick chats, pace reads and resume interrupted imports.
-The host adapter in `server/internal/modules/knowledge-history/kbhistory` backs up the open archive before each run.
+The built-in and signed package run the same scheduling program from `server/extensions/knowledge-history`.
+The program chooses the next sources from anonymous status records. It has no KB grant.
+The manager runs the shared driver for pacing, chat selection and recovery, using the trusted adapter in
+`server/internal/knowledgeuihost/historyadapt` to back up the open archive. A replacement process must
+start a new round from the saved plan, anchor journal and chat checkpoints. Disabling or removing the
+program cancels its work and leaves the archive and sent ledger in place.
 The assistant's `kb_history_*` tools control the import. It is **off by default**.
 
 #### Writing
@@ -727,11 +737,19 @@ again. A change that reads less needs no approval and applies from the next page
      later adds the years before), then grouped by chat. Search hits carry the mine/mention flags and position but no `sender_type`. A year is the fallback
      unit but its search is split into newest-first natural-month periods in the store zone, clipped to the year's exact bounds; each period keeps its own
      cursor, hits and partial flag while the year keeps its old aggregate fields. A file from before periods is read without migration: a completed year
-     stays done, an unfinished year without a cursor expands into months, and one with a cursor continues as a single inherited window. An oversized cursor is
-     discarded before it is sent, and an oversized next cursor or a cursor/request rejection splits the window (wide legacy windows by month, smaller ones by
-     bisection) and restarts the children from their first page. At 24 hours wide a rejected period becomes partial instead of splitting forever; the year
+     stays done, an unfinished year without a cursor expands into months, and one with a cursor continues as a single inherited window.
+     Each window records its page count, peak cursor size and earliest and latest hit times. At 256 KiB of cursor data or after a window splits,
+     the driver divides unopened windows longer than ten days into roughly ten-day sections. The adjacent older year starts with sections of up to
+     15 days. Preventive subdivision alone does not trigger subdivision in further years. Boundaries cover every second exactly once.
+     A cursor over 512 KiB is never sent. An oversized cursor or a rejected window splits the search by month or bisection and restarts the children
+     from their first page. When every page certifies `monotonic_order: "desc"` and all hit times are valid and nonincreasing,
+     the importer keeps the newer prefix as complete. It searches through one second past the oldest hit again to protect ties.
+     Missing declarations, rewinds, unknown times and legacy cursors without a proof retain the full window.
+     A rejected period at most 24 hours wide becomes partial. The year
      aggregates that into the same fallback as before. Authorization, unreadable, timeout and rate-limit outcomes keep their existing handling. Repeated hits
-     from overlapping windows are merged by chat and position, with mine/mention classes combined, so a rescan does not append or write them twice.
+     from overlapping windows merge by chat and position. The journal writes only new or enriched hits alongside search progress.
+     Search logs count new keys (`new`), merges that add information (`upgraded`) and the returned cursor length (`cursor_bytes`).
+     Zero counts are omitted. Logs exclude the cursor itself and message content.
   2. In each chat, the window around every anchor is read: the `mine` context positions on each side of the owner's own message and the `mentions` context
      positions on each side of one that only mentions the owner (zero leaves that anchor at its own position). Around the anchor first (`around`), then `before` or `after` until covered. Windows that overlap or touch merge, and positions already
      kept are never asked for again (the state keeps the ranges covered). A message read that is the owner's or mentions the owner becomes an anchor too, since a
@@ -762,24 +780,52 @@ under way starts over when the selection widens it (what was written stays; a pa
 One request is in flight at any time, the driver's and the tools' alike (a shared mutex); a stop never cancels it (its context ends only on its own timeout). Every wait is
 drawn afresh, and the chat order is shuffled each run; after 20–200 pages (drawn) the driver moves to another chat. Each source keeps two independent pacing tracks:
 
-- **Remote track** (`profile`, defaulting to `careful`): governs remote calendar-year `connectors.history_anchors`, `connectors.archive_media`, `connectors.history_chats`, and every `connectors.history` page read whose active fill mode is not `"local"`. It is never accelerated by `history_fill: "local"`.
-- **Local track** (`local`): governs `connectors.history` page reads only while the connector's active fill mode is confirmed `"local"` (from `history_fill: "local"` or a page's `fill`), even when `profile` is explicitly set to `careful` or `standard` to protect remote calls. When the connector also declares `history_local_anchors` and the anchor cache is not yet done, the local track first runs a fast local-only anchor seed (`connectors.history_anchors` with `fill: "local"`, omitting `chat`/`since`/`until`) persisted under `local_seed` in `history/anchors-<source>.json`, immediately feeding newly discovered hits into incremental personal chat scheduling while the remote track continues completing the calendar-year anchor search. If a local-seed response without error or `pace` omits `fill: "local"`, its duration observation is charged immediately to the remote track and local seeding is disabled for the remainder of the run (without marking `local_seed.done`). Any `connectors.history` response reporting a non-local `fill` immediately routes subsequent `connectors.history` calls back to the remote track.
+- **Remote track** (`profile`, defaulting to `careful`): governs remote calendar-year `connectors.history_anchors`, `connectors.archive_media`, `connectors.history_chats`, and admission for every `connectors.history` read that might contact the source. It is never accelerated by `history_fill: "local"`.
+- **Local track** (`local`): accounts for successful pages marked `local_only: true` without a pace hint. It also governs all page reads while the connector's active fill mode is confirmed `"local"` (from `history_fill: "local"` or a page's `fill`), even when `profile` is set to `careful`, `standard` or `steady` to protect remote calls. When the connector also declares `history_local_anchors` and the anchor cache is not yet done, the local track first runs a fast local-only anchor seed (`connectors.history_anchors` with `fill: "local"`, omitting `chat`/`since`/`until`) persisted under `local_seed` in `history/anchors-<source>.json`, immediately feeding newly discovered hits into incremental personal chat scheduling while the remote track continues completing the calendar-year anchor search. If a local-seed response without error or `pace` omits `fill: "local"`, its duration observation is charged immediately to the remote track and local seeding is disabled for the remainder of the run (without marking `local_seed.done`). Any `connectors.history` response reporting a non-local `fill` immediately routes subsequent `connectors.history` calls back to the remote track.
 
-Three generic profiles:
+The importer waits for the first remote interval and starts a new cooldown after each remote call. A certified cache hit
+keeps the paid interval available. Consecutive hits observe local pacing and leave remote batches and latency samples alone.
+Quiet periods, rests and pauses still block requests that might contact the source. During discovery, a mixed-source turn
+yields after three remote pages or 50 local pages, whichever comes first, subject to the chat switch limit.
+The call log records the charged `track` as `local` or `remote`.
 
-| | `standard` | `careful` (the remote default) | `local` |
-| --- | --- | --- | --- |
-| Between calls | 3–8 s, uniform | 2–6 s skewed to the short end, 5% of the time 10–20 s | 0.08–0.22 s, skewed to the short end |
-| Batch, then a rest | 50–150 calls, 2–10 min | 40–120 calls, 3–15 min | 500–1000 calls, 3–9 s |
-| Long rest | none | 30–90 min every 2–4 h | none |
-| Quiet periods | none | 1–2 a day of 1–3 h, drawn afresh each day (user's zone) | none |
-| Default page limit | 50 | 50 | 200 |
-| Between images | 3–8 s | 6–15 s | 1–3 s |
-| Slow-response backoff | 2 s floor, 5 s very slow, 60 s cap, 10–20 min repeated rest, 30 min very-slow rest, 30 min watch (`STOP`) | same as `standard` | 3 s floor, 15 s very slow, 5 s cap, 10–30 s repeated rest, 30 s very-slow rest, watch disabled (no `very_slow_twice` `STOP`) |
+Choose a pacing profile for each source. The default stays `careful`. For a large backlog on a source that supports larger pages, opt into `steady`.
 
-`local` is for an explicitly local-only history page read that does not call a remote rate-limited API. Remote-profile interval, rest and quiet overrides stay on the remote track, while `page_limit` (capped at `connectorwire.HistoryMost`), `switch_chat_pages` and `slow_factor` still apply safely to the local track; an explicit `profile: "local"` applies all of its overrides to both tracks. STOP, `pace.stop`, source `retry_after` pauses, slowness backoff and the source's disk gate keep their highest priority in every profile. Every value can be overridden per source (`kb.history` in `docs/operations/config.md`). Images are each a call of their own (`connectors.archive_media`) on the remote track; a source that hands an image over in chunks paces those itself (the hub returns the whole image). Set `media: false` on a source to skip history attachment fetches entirely; omitted or `true` keeps downloading them when the connector offers media.
+| | `standard` | `careful` (remote default) | `steady` | `local` |
+| --- | --- | --- | --- | --- |
+| Between calls | 3–8 s, uniform | 2–6 s, usually short, 5% at 10–20 s | 1.5–3.5 s, usually short, 3% at 6–12 s | 0.08–0.22 s, usually short |
+| Batch, then a rest | 50–150 calls, 2–10 min | 40–120 calls, 3–15 min | 100–200 calls, 1.5–4.5 min | 500–1000 calls, 3–9 s |
+| Long rest | none | 30–90 min every 2–4 h | none | none |
+| Quiet periods | none | 1–2 a day of 1–3 h, drawn daily in the user's zone | none | none |
+| Default page limit | 50 | 50 | 90 | 200 |
+| Between images | 3–8 s | 6–15 s | 3–8 s | 1–3 s |
+| Slow floor / very slow | 2 s / 5 s | 2 s / 5 s | 4 s / 10 s | 5 s / 15 s |
+| Interval cap | 60 s | 60 s | 60 s | 2 s |
+| Rest after repeated slow calls | 10–20 min | 10–20 min | 5–10 min | 10–30 s |
+| Rest after a very slow call | 30 min | 30 min | 15 min | 30 s |
 
-**Slowness**: each track measures its own method baselines — the median of a day's first 20 `ok` calls (images apart from pages), recomputed daily — and applies its profile's slow-response parameters. Deferred pages still count toward batches and trigger the same safety checks. A call is slow above max(3 × baseline, slow floor). Set `kb.history.sources.<source>.slow_floor_ms` to 1–60000 ms to change the floor on the next call. It cannot exceed an explicitly positive `very_slow_ms`. Zero or omission keeps the profile default. On remote profiles (`careful` and `standard`), the floor defaults to 2 s, and a page, list or anchor search is very slow above the source threshold (`very_slow_ms`, default 5000 ms) whatever its baseline (well under the 8 s a source's main-queue timeout trips at, so a source that is slow from the start of the day still trips it); an image, whose baseline is higher by nature, is very slow above max(3 × baseline, source threshold). One slow call doubles the interval (never past the profile's interval cap — 60 s on remote profiles, 2 s on `local` — unless the profile's own drawn base interval is longer); three among the last 20 rest for the profile's repeated-slow rest (10–20 minutes on remote profiles, 10–30 s on `local`) and then go at the slowest pace; every 25 consecutive normal calls reduce the remote multiplier by 20% (every 10 halve it locally). Restoring after at least two hours without calls applies one recovery step, respecting the slow-start floor. Older snapshots without a call time retain their multiplier. A very slow call rests for the profile's very-slow rest (30 minutes on remote profiles; 30 s on `local` above 15 s, with a 5 s slow floor). On remote profiles, another very slow call within 30 minutes after that rest stops the import (`very_slow_twice`; the watch starts after the rest, or the rest itself would use it up); on `local`, the watch is disabled (`0`) so transient local I/O jitter backs off briefly without writing `STOP`. `kb_history_resume` with
+A first page or directional read uses the full page limit. An automatic remote `around` read asks for at most 50 messages because a source may
+fetch additional context on both sides. A positive connector `history_page_limit` supplies the remote default for history pages
+and bounds both tracks, including explicit requests. One-message probes stay at one. Anchor search keeps its own profile limit. The next call picks up changes to
+`page_limit` (maximum 200). The implicit local track keeps 200 even with a smaller remote setting. It shares `switch_chat_pages` and `slow_factor`.
+An explicit `profile: "local"` shares all overrides across both tracks and is intended for local-only sources.
+
+STOP, `pace.stop`, source `retry_after` pauses, slowness backoff and the source's disk gate keep their highest priority in every profile. Every value can be overridden per source (`kb.history` in `docs/operations/config.md`). Images are each a call of their own (`connectors.archive_media`) on the remote track; a source that hands an image over in chunks paces those itself (the hub returns the whole image). Set `media: false` on a source to skip history attachment fetches entirely; omitted or `true` keeps downloading them when the connector offers media.
+
+**Slowness** follows the median of each method's first 20 successful calls each day on each track. One-message probes still count toward batches
+and backoff but stay out of the baseline. A call is slow above the greater of three times the baseline and the slow floor. Images also use three
+times their own baseline as a lower bound on the very slow threshold. The next call picks up overrides to `slow_floor_ms` and `very_slow_ms`.
+
+Only successful history pages returning more than 50 messages scale both thresholds by `min(returned / 50, 2.5)`. The scaled very slow threshold
+is capped at the greater of 30 seconds and the configured very slow threshold. Divide the sample duration by the same factor before computing the median. Empty, small, deferred and failed pages,
+source pacing responses and other methods keep their original thresholds.
+
+One slow call doubles the interval up to the profile cap unless the drawn base interval is already longer. Three slow calls among the last 20
+trigger a rest and the slowest pace. On `steady`, the third slow call instead doubles the multiplier with a minimum of 4 and the same cap.
+Each run of 25 normal calls on `careful` or `standard`, or 15 on `steady`, reduces the multiplier by 20%. Ten normal local calls halve it.
+Restoring after two hours without calls applies one recovery step while respecting the slow-start floor. Snapshots without a call time retain
+their multiplier. Another very slow call within 30 minutes after the very slow rest stops remote imports (`very_slow_twice`). Local reads
+disable this watch and still back off. `kb_history_resume` with
 `slow` holds the slowest pace for two hours from the first call after it on both tracks (not from the approval: a quiet period or a rest may come first). After a stop the import itself
 caused, doubling every interval and rest is `slow_factor: 2` on the source (`docs/operations/config.md`).
 
@@ -1001,10 +1047,12 @@ live snapshot kept repeating them (#9427). State is the source's fact, so it com
 - **The chat's state.** A connector may report a chat's `state` (`open`, `merged`, `closed`) and `state_at` with any batch (`kbwire.SourceChat`, the extension schema's
   `ConnectorArchiveChat`). `Ingest` keeps them in the chat's `meta.json` (`state`, `state_at`), also from a batch without new lines, and only for a chat it already has.
   A change marks the chat's projects dirty, so they are rewritten. It is not the owner's `done` flag, and the selection does not read it.
-- **GitHub** (`modules/github/archive_state.go`) sends every thread it reads with its state. A change since the state it last sent (the cursor keeps the ended ones per thread,
+- **GitHub** (`server/extensions/github/archive_state.go`) sends every thread it reads with its state. A change since the state it last sent (the cursor keeps the ended ones per thread,
   forgotten with the thread after 90 days) adds one system line, merged at the merge time, closed at the close time, reopened at the thread's update. The line's ID is the state and
   its time (`state-merged-<unix>`), so a replay or a cursor that starts over adds it once. The line is what compression reads, so the chat's summary follows. A cursor from before
   states were sent reads each thread it knows once (`recheck`, one request each, paused while the quota is low), so pull requests merged before then are recorded too.
+  The reader returns a proposed cursor with each successful page. The knowledge base saves it only after ingesting all batches on that page.
+  If reading or ingestion fails, the next attempt starts from the last saved cursor and reuses the same chat and message IDs.
 - **Project rewrites** list each linked chat's state as a fact next to its summary (`prompts/kb/project_input.md`). A rewrite no longer moves a `done` project back to active
   or paused; news still revives it (`evolveProject`), as before.
 - **Finished projects.** After the rewrites, each knowledge-base round finishes, without a model (`kb.FinishProjects`), a project that is `active` or `paused`, not `long`,

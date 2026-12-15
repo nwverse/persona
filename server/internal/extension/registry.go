@@ -142,9 +142,21 @@ type Extension struct {
 // WebBundleSnapshot returns a verified page from the installed package, when present.
 func (p *Extension) WebBundleSnapshot(pageID string) *WebBundleSnapshot { return p.webBundles[pageID] }
 
-// ReadOnly: hub.json's, changed there only.
+// ReadOnly reports whether registry edits are blocked.
 func (p *Extension) ReadOnly() bool {
-	return p.bootstrapFailed || p.Record.Source == SourceHubJSON || errors.Is(p.problemErr, ErrIdentity)
+	return p.readOnlyCode() != ""
+}
+
+func (p *Extension) readOnlyCode() string {
+	switch {
+	case errors.Is(p.problemErr, ErrIdentity):
+		return "identity_conflict"
+	case p.bootstrapFailed:
+		return "bootstrap_failed"
+	case p.Record.Source == SourceHubJSON:
+		return "read_only"
+	}
+	return ""
 }
 
 // ProblemText is the compatibility problem in the client's language, when a translation is available.
@@ -318,7 +330,7 @@ func (r *Registry) AddStandardBuiltin(m *Manifest, enabled bool, translations Tr
 	if _, err := CheckEngines(m, r.build); err != nil {
 		return err
 	}
-	if err := CheckTriageRules(m); err != nil {
+	if err := r.checkTriageRules(m, Source{Kind: SourceBuiltin}, false); err != nil {
 		return err
 	}
 	return r.addBuiltin(m, "", enabled, translations, true)
@@ -412,21 +424,7 @@ func (r *Registry) Load(ctx context.Context) error {
 			r.loadBuiltinRow(cur, row)
 			mutation.finishLocked()
 		case row.Source == SourceInstalled && cur != nil && cur.Record.Source == SourceBuiltin && r.handoffs[row.ID]:
-			// A pre-existing, unrelated install keeps its own slot. It has no
-			// authority to restore or expose a built-in under its identity.
-			next := r.loadInstalledRow(ctx, row)
-			if _, module := r.moduleHolds[row.ID]; module && cur.Record.standardBuiltin && !row.BuiltinPredecessor {
-				delete(r.handoffs, row.ID)
-				r.extensions[row.ID] = next
-				continue
-			}
-			r.yielded[row.ID] = cur
-			if !row.VerifiedBuiltinPredecessor() || r.keptOff[row.ID] != nil {
-				next.Problem = ErrIdentity.Error()
-				next.problemErr = ErrIdentity
-				next.Record.Enabled = false
-			}
-			r.extensions[row.ID] = next
+			r.loadHandoff(ctx, cur, row)
 		case row.Source == SourceInstalled && cur == nil:
 			mutation := r.settingsWriteLocked(row.ID)
 			r.extensions[row.ID] = r.loadInstalledRow(ctx, row)
@@ -922,4 +920,36 @@ func (m *settingsMutation) changed(c Change) {
 	if m.registry.OnChange != nil {
 		m.registry.OnChange(c)
 	}
+}
+
+// loadHandoff restores the signed successor and keeps the compiled rollback target. The caller holds r.mu.
+func (r *Registry) loadHandoff(ctx context.Context, cur *Extension, row Record) {
+	// A pre-existing, unrelated install keeps its own slot. It has no
+	// authority to restore or expose a built-in under its identity.
+	next := r.loadInstalledRow(ctx, row)
+	if _, module := r.moduleHolds[row.ID]; module && cur.Record.standardBuiltin && !row.BuiltinPredecessor {
+		delete(r.handoffs, row.ID)
+		r.extensions[row.ID] = next
+		return
+	}
+	r.yielded[row.ID] = cur
+	if !row.VerifiedBuiltinPredecessor() || r.keptOff[row.ID] != nil {
+		next.Problem = ErrIdentity.Error()
+		next.problemErr = ErrIdentity
+		next.Record.Enabled = false
+		if r.Logf != nil {
+			// Stored provenance is diagnostic only. It cannot authorize a handoff.
+			source := "unofficial_or_unsigned"
+			market := FromMarket(row.Origin)
+			if market != "" && row.Origin == "market:"+market+"/"+row.ID && row.MarketKey != "" &&
+				(row.MarketKey == Official.SigningKey || slices.Contains(Official.PreviousSigningKeys, row.MarketKey)) {
+				source = "official_market"
+				if !row.BuiltinPredecessor {
+					source = "legacy_official_market"
+				}
+			}
+			r.Logf("extension identity_conflict id=%q source=%s disabled=true recovery=%q", row.ID, source, "personad extension uninstall "+row.ID+" --purge")
+		}
+	}
+	r.extensions[row.ID] = next
 }

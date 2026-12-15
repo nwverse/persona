@@ -181,7 +181,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			return nil, planInvalid{errors.New("close_tab_on_accept requires a new to-do from this plan")}
 		}
 		if task.Parent == "" { // Recheck waiting cards against the current to-do before resolving permissions.
-			if err := s.takeOver(ctx, p.Conversation, task, false); err != nil {
+			takeCtx := ctx
+			if ownerStarts(ctx) && task.ProposalDigest != "" && task.ReuseTodo != "" {
+				takeCtx = context.WithValue(ctx, ownerBackendTodoKey{}, task.ReuseTodo)
+			}
+			if err := s.takeOver(takeCtx, p.Conversation, task, false); err != nil {
 				return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
 			}
 		}
@@ -391,7 +395,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if t.ReuseTodo != "" {
 			// The todo is already there with its own title, notes and task card in the conversation's feed (a Lark topic
 			// opened it): the task runs on it, and nothing is made or shown twice.
-			todo, err = s.takeTodoForTask(ctx, p.ID, p.Conversation, t)
+			takeCtx := ctx
+			if ownerStarts(ctx) && t.ProposalDigest != "" {
+				takeCtx = context.WithValue(ctx, ownerBackendTodoKey{}, t.ReuseTodo)
+			}
+			todo, err = s.takeTodoForTask(takeCtx, p.ID, p.Conversation, t)
 			if err != nil {
 				t.Error = err.Error()
 				s.rejectPlannedHandoff(ctx, t, err)
@@ -476,6 +484,43 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		t.TodoID = todo.ID
 		t.TodoWriteSeq = s.trevision.writes.Load()
+		// A plan that asked for a collaboration-role pipeline creates its durable document as part of the same start.
+		// A newly launched Stage 0 uses that stage's prompt, runtime and model as the Agent's first message; a reused,
+		// already linked to-do gets the prompt through the production dispatch path.
+		if spec, enabled := rolePipelineStartRequest(t.RolePipeline, s.collaborationRoles(ctx)); enabled && s.rolePipelineOn(ctx) {
+			var saved *assistantwire.RolePipeline
+			if t.ReuseTodo == "" {
+				saved, err = s.createRolePipelineDocument(ctx, todo, spec, time.Now())
+			} else {
+				saved, err = s.createRolePipeline(ctx, todo, spec, time.Now())
+			}
+			if err != nil {
+				t.Error = err.Error()
+				s.logf("task %s: create its collaboration pipeline: %v", todo.ID, err)
+				held := t.ReuseTodo
+				if held == "" && t.InboxItem != "" {
+					held = todo.ID
+				}
+				s.releaseTakenTodo(held)
+				continue
+			}
+			if t.ReuseTodo == "" && saved != nil && len(saved.Stages) > 0 {
+				stage := saved.Stages[0]
+				t.rolePrompt, t.roleInitial = stage.Prompt, true
+				if stage.Runtime != "" {
+					t.Runtime, t.Launcher = stage.Runtime, ""
+				}
+				if stage.Model != "" {
+					t.Model = stage.Model
+				}
+				if stage.ReadOnly {
+					t.Readonly, t.Permission = true, "plan"
+				}
+				if stage.Worktree && !t.usesPreparedWorkspace() && (t.Workspace == nil || t.Workspace.Mode != workspaceNew) {
+					t.Workspace = &TaskWorkspace{Mode: workspaceNew}
+				}
+			}
+		}
 		if t.RequestGate != "" {
 			// Persist the approved edges, including edges inherited from a reused to-do.
 			t.After = cleanIDs(slices.Concat(t.After, todo.After))
@@ -1753,6 +1798,12 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		// (#6540) reaches here after taskStartTimeout, and a database write on that context fails at once, which
 		// would fail the task although its agent is running. The link gets its own time, like the bookkeeping below.
 		linkCtx, linkCancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+		if t.roleInitial {
+			if p, perr := s.loadRolePipeline(linkCtx, t.TodoID); perr == nil && p != nil && len(p.Stages) > 0 {
+				stage := p.Stages[0]
+				s.bindRoleStageSession(linkCtx, t.TodoID, 0, mid, sid, t.startedAgent, stage.Model, t.Cwd, stage.ReadOnly, t.Workspace != nil && t.Workspace.Mode == workspaceNew, time.Now())
+			}
+		}
 		if t.TerminalTarget.Machine != "" {
 			if saveErr := s.patchPlanTask(linkCtx, planID, i, func(pt *PlanTask) {
 				if pt.TodoID == t.TodoID && pt.CloseTabOnAccept && pt.TerminalCleanup == "" && pt.TerminalTarget.Machine == "" {

@@ -61,13 +61,10 @@ func (s *Service) mcpCatalog(ctx context.Context, assistant bool) ([]proto.Tool,
 	tools := append(s.phoneTools(ctx), agents...)
 	if !assistant {
 		tools = append(tools, toolsNamed(resourceToolNames)...)
-	}
-	if !assistant {
 		tools = append(tools, s.knowledge.FolderTools(ctx)...)
 		tools = append(tools, s.AgentTools()...)       // report_to_supervisor, todo_decisions, todo_decision_add, todo_bind_thread (agentToolNames)
 		tools = append(tools, s.dispatchTools(ctx)...) // dispatch_start, dispatch_read, when agents.dispatch is on (dispatch.go)
-	}
-	if assistant {
+	} else {
 		tools = append(tools, s.Tools(ctx)...)
 		tools = append(tools, assistantOnly...)
 		tools = s.borrow().Args(ctx, tools) // conversation_read's borrow_space, while it is on (spaceborrow; the switch is borrowHost.Enabled)
@@ -283,7 +280,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = append(tools, s.ownerConversationTools(ctx, machine, session)...)
 			tools = append(tools, s.inboxReconcileTools(ctx, machine, session)...)
 			tools = exttools.FilterMainSpace(s.guardTools(ctx, machine, session, tools), s.ext, s.agentCallerSpace(ctx, machine, session))
-			if tool, ok := s.sessionReviews.scoped.Tool(ctx); ok && s.agentCallerSpace(ctx, machine, session) == "" {
+			if tool, ok := s.sessionReviews.scoped.AssistantTool(ctx); ok && s.agentCallerSpace(ctx, machine, session) == "" {
 				tools = append(tools, tool)
 			}
 			tools = append(tools, s.spaceTools(ctx, machine, session)...) // space_state_update (track_space_md.go)
@@ -314,7 +311,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = roundTools(tools)
 		}
 		tools = foldadapt.FilterBaselineIfFolding(s.ToolFoldingOn(ctx), tools, s.toolFoldingScene(ctx, machine, session, assistant, false, tools), s.ToolFoldingSensitiveMode(ctx), s.ext, visibility.Allowlist)
-		return tools, nil
+		return s.origins.publishing.WithNative(ctx, tools, visibility), nil
 	}
 	// A plain guest's persisted allowlist names connector tools as they were when the guest was created. Intersect
 	// the listed tools with the connectors that currently offer each name, so a connector removed or a name rebound
@@ -363,6 +360,12 @@ func (s *Service) mcpCall(ctx context.Context, machine, session, name string, ar
 
 // mcpCallWithOrigin also takes the node's attested conversation origin. It is needed before assistant.send returns: the manager's origin book is written from the returned session afterwards.
 func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool, origin string) proto.ToolResult {
+	if alias := webpublishadapt.Alias(name); alias != "" {
+		if _, err := s.toolVisibilityRefusal(ctx, machine, session, alias, assistant); err != nil || !s.origins.publishing.OffersNative(ctx, name) {
+			return proto.TextResult("unknown tool "+name, true)
+		}
+		name = alias
+	}
 	ctx = s.moduleRuntime.Capture(ctx)
 	if extwire.IsWebBundleReviewSession(session) {
 		return proto.TextResult(i18n.T(s.lang(ctx), "web-bundle.restricted_session"), true)
@@ -443,9 +446,6 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	// dispatch are not two independent authorization decisions a registry rebind can race.
 	_, callerGuest, guestErr := s.guestOf(ctx, machine, session)
 	ctx = connector.WithToolCallScope(ctx, callerSpace == "" && !callerGuest, callerGuest)
-	if webpublishadapt.Native(name) {
-		return proto.TextResult("unknown tool "+name, true)
-	}
 	extTool, extResult, extRefused := exttools.BeforeCall(s.ext, assistant, name, callerSpace)
 	if extRefused {
 		tooltelemetry.RecognizeTool(ctx, name)
@@ -612,7 +612,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			return proto.TextResult(err.Error(), true)
 		}
 		if autoPhoneOK {
-			s.recordAutonomousPhoneWrite(ctx, autoPhone, name, res.IsError)
+			s.autonomyEngine().RecordPhone(ctx, s.store(), autoPhone, res.IsError)
 		}
 		if name == "phone_notify" && !res.IsError {
 			if phoneNotifyDecision.ConsumeQuoteKey != "" {

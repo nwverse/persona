@@ -49,37 +49,6 @@ func ProposalDigest(key, action, before, after string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// SensitiveKey reports whether key names a password, key, token, secret or credential setting whose
-// plaintext must never appear in approval card summaries, diffs or ToolInput.
-func SensitiveKey(key string) bool {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return false
-	}
-	// Numeric context-window token thresholds and direction prompts are non-sensitive.
-	switch key {
-	case "assistant.idle_auto_compact_tokens", "assistant.agy_idle_auto_compact_tokens", "assistant.main_auto_compact_tokens":
-		return false
-	case "mail.accounts":
-		return true
-	}
-	if _, ok := DirectionPromptID(key); ok {
-		return false
-	}
-	if _, ok := DirectionAutoReviewPolicyID(key); ok {
-		return false
-	}
-	if proto.SecretKey(key) {
-		return true
-	}
-	for _, seg := range strings.FieldsFunc(key, func(r rune) bool { return r == '.' || r == '/' || r == ':' }) {
-		if proto.SecretKey(seg) {
-			return true
-		}
-	}
-	return false
-}
-
 // ChangedExcerpt returns the changed span with surrounding context when either side exceeds the 120-rune
 // summary clip, so compact clients (iOS, Android, push) see edits past the leading prefix instead of identical
 // truncated heads. Inputs are valid UTF-8.
@@ -199,18 +168,8 @@ func CardToolInput(toolName, key, title, action string, value json.RawMessage, p
 	return shown
 }
 
-// AutoApproveReversibleSettingsKey is the administrator switch recorded in the decision history.
+// AutoApproveReversibleSettingsKey is the owner switch recorded in the decision history.
 const AutoApproveReversibleSettingsKey = "assistant.auto_approve_reversible_settings"
-
-// ReversibleSettingAutoApproved is the complete allowlist. Adding a setter descriptor alone cannot bypass a card.
-func ReversibleSettingAutoApproved(key string) bool {
-	switch key {
-	case "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits":
-		return true
-	default:
-		return false
-	}
-}
 
 type approvalHost interface {
 	AskSetting(context.Context, proto.Interaction) (proto.Resolution, error)

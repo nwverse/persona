@@ -3,6 +3,11 @@ package persona.core.hub
 import persona.core.contracts.HubScope
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.LarkCalendarGrant
+import persona.core.contracts.generated.LarkJoinRecordingID
+import persona.core.contracts.generated.LarkMeetingJoin
+import persona.core.contracts.generated.LarkMeetingJoinRequest
+import persona.core.contracts.generated.LarkUpcomingMeetings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +28,17 @@ import okhttp3.OkHttpClient
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+private const val MAX_RECORDING_AUDIO_CHUNK_BYTES = 10 * 1024 * 1024
+
+/** Formats recording audio offset in decimal seconds accepted by the hub's `audioAt` validator (digits and at most one `.`). */
+internal fun formatAudioOffset(seconds: Double): String {
+    if (seconds == 0.0) return "0"
+    val formatted = String.format(Locale.US, "%.4f", seconds).trimEnd('0').trimEnd('.')
+    return if (formatted.isEmpty()) "0" else formatted
+}
 
 class HttpKnowledgeRepository(
     override val scope: HubScope,
@@ -209,6 +225,149 @@ class HttpKnowledgeRepository(
         }
         checkScope()
         return decodeMeetingLiveRoomState(decoded)
+    }
+
+    override suspend fun putRecording(id: String, upload: RecordingUploadRequest): RecordingPutResponse {
+        checkScope()
+        val body = JsonCodec.encodeToString(RecordingUploadRequest.serializer(), upload)
+        val request = Request.Builder()
+            .url(url("recordings", recording(id)).withRequestManager())
+            .header("Authorization", "Bearer $token")
+            .put(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        val answer = http.newCall(request).awaitResponse().use { response ->
+            checkScope()
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            response.body?.string() ?: throw HubFailure(HubError.Protocol)
+        }
+        val decoded = withContext(dispatcher) {
+            try { JsonCodec.decodeFromString(RecordingPutResponse.serializer(), answer) }
+            catch (error: SerializationException) { throw HubFailure(HubError.Protocol, cause = error) }
+        }
+        checkScope()
+        return decoded
+    }
+
+    override suspend fun putRecordingAudio(id: String, atSeconds: Double, pcm16Bytes: ByteArray): RecordingAudioPutResponse {
+        require(atSeconds.isFinite() && atSeconds >= 0.0) { "Audio offset must be finite and non-negative" }
+        require(pcm16Bytes.size % 2 == 0) { "PCM16 audio payload must contain whole 16-bit samples" }
+        require(pcm16Bytes.size <= MAX_RECORDING_AUDIO_CHUNK_BYTES) { "Audio chunk exceeds 10 MiB hub limit" }
+        checkScope()
+        val formattedAt = formatAudioOffset(atSeconds)
+        val request = Request.Builder()
+            .url(
+                url("recordings", recording(id), "audio").newBuilder()
+                    .addQueryParameter("at", formattedAt)
+                    .build()
+                    .withRequestManager(),
+            )
+            .header("Authorization", "Bearer $token")
+            .put(pcm16Bytes.toRequestBody("application/octet-stream".toMediaType()))
+            .build()
+        val answer = http.newCall(request).awaitResponse().use { response ->
+            checkScope()
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            response.body?.string() ?: throw HubFailure(HubError.Protocol)
+        }
+        val decoded = withContext(dispatcher) {
+            try { JsonCodec.decodeFromString(RecordingAudioPutResponse.serializer(), answer) }
+            catch (error: SerializationException) { throw HubFailure(HubError.Protocol, cause = error) }
+        }
+        checkScope()
+        return decoded
+    }
+
+    override suspend fun appendRecordingSegments(
+        id: String,
+        append: RecordingSegmentsAppendRequest,
+    ): RecordingSegmentsAppendResponse {
+        checkScope()
+        val body = JsonCodec.encodeToString(RecordingSegmentsAppendRequest.serializer(), append)
+        val request = Request.Builder()
+            .url(url("recordings", recording(id), "segments").withRequestManager())
+            .header("Authorization", "Bearer $token")
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        val answer = http.newCall(request).awaitResponse().use { response ->
+            checkScope()
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            response.body?.string() ?: throw HubFailure(HubError.Protocol)
+        }
+        val decoded = withContext(dispatcher) {
+            try { JsonCodec.decodeFromString(RecordingSegmentsAppendResponse.serializer(), answer) }
+            catch (error: SerializationException) { throw HubFailure(HubError.Protocol, cause = error) }
+        }
+        checkScope()
+        return decoded
+    }
+
+    override suspend fun recordingStates(): RecordingSyncStateResponse = get(url("recordings"))
+
+    override suspend fun deleteRecording(id: String): Boolean {
+        checkScope()
+        val request = Request.Builder()
+            .url(url("recordings", recording(id)).withRequestManager())
+            .header("Authorization", "Bearer $token")
+            .delete()
+            .build()
+        val answer = http.newCall(request).awaitResponse().use { response ->
+            checkScope()
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            response.body?.string() ?: throw HubFailure(HubError.Protocol)
+        }
+        val decoded = withContext(dispatcher) {
+            try { JsonCodec.decodeFromString(RecordingDeleteResponse.serializer(), answer) }
+            catch (error: SerializationException) { throw HubFailure(HubError.Protocol, cause = error) }
+        }
+        checkScope()
+        return decoded.deleted
+    }
+
+    override suspend fun stopRecording(id: String): RecordingStopResponse {
+        val answer = postResult<RecordingStopResponse>(url("recordings", recording(id), "stop"), buildJsonObject {})
+        return answer
+    }
+
+    override suspend fun recordingsNow(): RecordingsNowResponse =
+        get(url("recordings").newBuilder().addQueryParameter("now", "1").build())
+
+    override suspend fun larkUpcomingMeetings(): LarkUpcomingMeetings =
+        get(url("meetings", "lark", "upcoming"))
+
+    override suspend fun larkCalendarGrant(): LarkCalendarGrant =
+        postResult(url("meetings", "lark", "calendar-grant"), buildJsonObject {})
+
+    override suspend fun joinLarkMeeting(request: LarkMeetingJoinRequest): LarkMeetingJoin {
+        val body = buildJsonObject {
+            put("meeting_no", JsonPrimitive(request.meetingNo))
+            request.password?.let { put("password", JsonPrimitive(it)) }
+            request.eventId?.let { put("event_id", JsonPrimitive(it.raw)) }
+        }
+        return postResult(url("meetings", "lark", "join"), body)
+    }
+
+    override suspend fun larkMeetingJoinStatus(recordingId: LarkJoinRecordingID): LarkMeetingJoin =
+        get(url("meetings", "lark", "join", recording(recordingId.raw)))
+
+    override suspend fun configureFeishuMeetingPermissions(): FeishuMeetingConfigureResponse {
+        checkScope()
+        val longHttp = http.newBuilder().readTimeout(40L, TimeUnit.SECONDS).build()
+        val request = Request.Builder()
+            .url(url("bots", "feishu", "meetings", "configure").withRequestManager())
+            .header("Authorization", "Bearer $token")
+            .post("{}".toRequestBody("application/json".toMediaType()))
+            .build()
+        val answer = longHttp.newCall(request).awaitResponse().use { response ->
+            checkScope()
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            response.body?.string() ?: throw HubFailure(HubError.Protocol)
+        }
+        val decoded = withContext(dispatcher) {
+            try { JsonCodec.decodeFromString(FeishuMeetingConfigureResponse.serializer(), answer) }
+            catch (error: SerializationException) { throw HubFailure(HubError.Protocol, cause = error) }
+        }
+        checkScope()
+        return decoded
     }
 
     private fun decodeMeetingLiveRoomState(raw: JsonObject): MeetingLiveRoomState {

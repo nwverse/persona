@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
+	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
@@ -51,7 +52,9 @@ func (h *Manager) addStandardBuiltin(reg *extension.Registry, desc builtinext.St
 	if err != nil {
 		return err
 	}
-	if builtinext.ProgramOff(h.modules(), desc.Subcommand) {
+	off := builtinext.ProgramOff(h.modules(), desc.Subcommand)
+	liveSwitch := manifest.ID == githubwire.ID || manifest.ID == mailID
+	if off && !liveSwitch {
 		reg.HoldModule(manifest.ID, true)
 		return nil
 	}
@@ -70,11 +73,21 @@ func (h *Manager) addStandardBuiltin(reg *extension.Registry, desc builtinext.St
 	}
 	manifest.Runtime.Command = extension.Command{Path: "personad"}
 	manifest.Runtime.Args = []string{desc.Subcommand}
-	if err := reg.AddStandardBuiltin(manifest, desc.EnabledByDefault, translations); err != nil {
+	if manifest.ID == imessageExtensionID {
+		err = addIMessageBuiltin(reg, manifest)
+	} else {
+		err = reg.AddStandardBuiltin(manifest, desc.EnabledByDefault, translations)
+	}
+	if err != nil {
 		return err
 	}
 	if !desc.DisableBuiltinHandoff {
 		reg.AllowBuiltinHandoff(manifest.ID)
+	}
+	// An off hold blocks registration. Record it afterward so a live enable can restore the built-in.
+	// An on hold lets loadHandoff distinguish the owner's existing install from a built-in handoff.
+	if liveSwitch {
+		reg.HoldModule(manifest.ID, off)
 	}
 	return nil
 }

@@ -309,6 +309,13 @@ as a session not running, also while the runtime is away, and the manager shows 
 (`docs/protocol/protocol.md`). At most 32 count, ids Claude itself uses only; a row without a `transcript` names none, and an older node
 ignores the field.
 
+A row with a `transcript` whose turn is over may also carry `background_held`: the ids of the background tasks the runtime still holds for
+that session (Claude's task ids; `[]` for none). The transcript has a background command or Monitor running until its
+`<task-notification>`, which never comes when the runtime ended the session that ran it (Stop in T3 Code, #31310); node ends the
+transcript's running background commands and Monitors not among these ids, as it ends gone ones in a terminal. A row without the
+field, and one listed `working` or `blocked`, leaves the transcript to say alone; at most 64 ids count, and an older node ignores the
+field.
+
 Three things stay the runtime's word on such a row. Its own `background` list is kept beside the background tasks the transcript shows (#4494): work the runtime started for the
 session outside Claude Code. If both sources name the same task ID, it counts once and the transcript keeps its richer local details
 (including its output file, #9320). Its `model` decides the context window when it names a 1M variant (`…[1m]`, #4496): Claude Code writes the id without the suffix into the
@@ -1309,6 +1316,9 @@ a stable path. This keeps the process workspace entry in Antigravity's prompt st
 session still receives its own workspace directory, and a fresh `persona-agy-*/native.log` stays discoverable by the
 node's usage probe. The launch path is released with the worker. Session creation, shared Agent workers, Inbox and
 Guest workers, and launches that cannot safely reserve the stable path use a fresh temporary launch directory.
+If that temporary directory is deleted or replaced while its `agy` keeps running, the worker is stale: the runtime
+replaces it as soon as no turn or background work runs on it, and until then the client recreates the directory (only as a
+new directory of its own) so Persona MCP receipts still work; the native log does not come back (#32251).
 
 Before any cold ACP start, or native CLI model discovery, the companion waits for other recently started active turns
 and native RUNNING conversations in its data directory to settle (idle pending permission prompts never block cold

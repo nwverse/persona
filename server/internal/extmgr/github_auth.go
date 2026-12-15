@@ -1,15 +1,18 @@
 package extmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
-	gh "github.com/nwverse/persona/server/extensions/github"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connector/serve"
@@ -25,7 +28,11 @@ import (
 
 const githubAuthKey = "github_auth"
 
-type githubAuth = gh.AuthSource
+// The manager keeps the source choice even in builds without the GitHub module.
+type githubAuth struct {
+	Source  string `json:"source"`
+	Machine string `json:"machine,omitempty"`
+}
 
 // githubMachine is a computer GitHub's token can come from, with its gh login as GitHub sees it.
 type githubMachine struct {
@@ -45,26 +52,7 @@ type githubAuthView struct {
 	Missing     []githubwire.RequiredScope `json:"missing,omitempty"`
 }
 
-// githubConnector is the hub's own GitHub connector while it runs (not while an extension took its place).
-func (h *Manager) githubConnector() githubwire.Connector {
-	c, _ := h.connectors.Get("github").(githubwire.Connector)
-	return c
-}
-
-// ownGitHub is the hub's own GitHub connector, running or set aside for an extension's (connectors_migrate.go): it
-// still checks each computer's gh login for the page.
-func (h *Manager) ownGitHub() githubwire.Connector {
-	if c := h.githubConnector(); c != nil {
-		return c
-	}
-	if v, ok := h.migrated.Load("github"); ok {
-		c, _ := v.(githubwire.Connector)
-		return c
-	}
-	return nil
-}
-
-// githubExtension is an extension's GitHub connector when one took the hub's place (#2830).
+// githubExtension returns the active GitHub program for the legacy account routes.
 func (h *Manager) githubExtension() *proc.Conn {
 	c, _ := h.connectors.Get("github").(*proc.Conn)
 	return c
@@ -84,30 +72,10 @@ func (h *Manager) githubChoice(ctx context.Context) (githubAuth, bool) {
 			return a, true
 		}
 	}
-	var machine string
-	if h.cfg.GitHub != nil {
-		machine = h.cfg.GitHub.Auth.FromMachine
+	if cfg := h.cfg.GitHub; cfg.Configured() {
+		return githubAuth{Source: githubwire.SourceMachine, Machine: cfg.Auth.FromMachine}, false
 	}
-	return gh.DefaultSource(machine), false
-}
-
-// restoreGitHubSource applies a choice made while an extension owned the connector slot.
-func (h *Manager) restoreGitHubSource(ctx context.Context) {
-	c := h.githubConnector()
-	if c == nil {
-		return
-	}
-	if a, chosen := h.githubChoice(ctx); chosen && (c.Source() != a.Source || c.MachineID() != a.Machine) {
-		h.applyGitHubSource(ctx, c, a)
-	}
-}
-
-func (h *Manager) applyGitHubSource(ctx context.Context, c githubwire.Connector, a githubAuth) {
-	if a.Source == githubwire.SourceMachine && a.Machine != "" {
-		c.UseMachine(ctx, a.Machine, h.machineName(a.Machine), h.ghToken(a.Machine))
-		return
-	}
-	c.UseDevice()
+	return githubAuth{Source: githubwire.SourceDevice}, false
 }
 
 // applyGitHubExtensionSource gives an extension's GitHub connector the user's choice (or hub.json's default); the
@@ -122,39 +90,39 @@ func (h *Manager) applyGitHubExtensionSource(ctx context.Context, c *proc.Conn, 
 	return c.SetAuth(ctx, src)
 }
 
-// githubExtensionTaken sets an extension's GitHub connector up as the hub's own was: the user's sign-in choice, and
-// the inbox settings the hub's own had (hub.json's github.inbox) when the user never changed them.
+// Replay the existing owner choice and legacy defaults before the first poll.
 func (h *Manager) githubExtensionTaken(ctx context.Context, c *proc.Conn, cs connectorSettings) {
 	a, _ := h.githubChoice(ctx)
+	if a.Source == "" {
+		return
+	}
 	if _, err := h.applyGitHubExtensionSource(ctx, c, a); err != nil {
 		h.logf("github: the extension's sign-in source: %v", err)
 	}
 	if _, chosen := cs.Options["github"]; chosen || !c.Manifest().Has(connector.CapOptions) {
 		return
 	}
-	if own := h.ownGitHub(); own != nil {
-		if err := c.SetOptions(own.Options()); err != nil {
+	if cfg := h.cfg.GitHub; cfg != nil {
+		raw, _ := json.Marshal(cfg.Inbox)
+		if err := c.SetOptions(raw); err != nil {
 			h.logf("github: the extension's inbox settings: %v", err)
 		}
 	}
 }
 
-// githubAuthNow is what the page shows: every machine's gh login, asked at once (a few seconds at most). c checks the
-// logins (the hub's own connector, also while an extension's runs); ext, when set, says the choice and the scopes.
-func (h *Manager) githubAuthNow(ctx context.Context, c githubwire.Connector, ext *proc.Conn) githubAuthView {
-	v := githubAuthView{Source: c.Source(), Machine: c.MachineID(), Machines: []githubMachine{}}
-	v.Scopes, v.ScopesKnown = c.Scopes()
-	if ext != nil {
-		av, err := ext.Auth(ctx)
-		if err != nil {
-			a, _ := h.githubChoice(ctx)
-			av = serve.AuthView{Source: a.Source, Machine: a.Machine}
-		}
-		v.Source, v.Machine, v.Scopes, v.ScopesKnown = av.Source, av.Machine, av.Scopes, av.ScopesKnown
+// The owner page lists all computers. Only the selected computer's credential
+// may cross the process boundary via ghTokenFor.
+func (h *Manager) githubAuthNow(ctx context.Context, c *proc.Conn) githubAuthView {
+	av, err := c.Auth(ctx)
+	if err != nil || av.Source == "" {
+		a, _ := h.githubChoice(ctx)
+		av = serve.AuthView{Source: a.Source, Machine: a.Machine}
 	}
+	v := githubAuthView{Source: av.Source, Machine: av.Machine, Scopes: av.Scopes, ScopesKnown: av.ScopesKnown}
 	if v.ScopesKnown {
-		v.Missing = c.MissingScopes(v.Scopes)
+		v.Missing = githubMissingScopes(ctx, v.Scopes)
 	}
+	host, proxy := h.githubExtensionSettings(c)
 	ms := h.machinesNow()
 	out := make([]githubMachine, len(ms))
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -172,7 +140,7 @@ func (h *Manager) githubAuthNow(ctx context.Context, c githubwire.Connector, ext
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out[i].MachineLogin = c.Probe(ctx, h.ghToken(m.cfg.ID))
+			out[i].MachineLogin = h.probeGitHubLogin(ctx, host, proxy, h.ghToken(m.cfg.ID))
 		}()
 	}
 	wg.Wait()
@@ -180,16 +148,86 @@ func (h *Manager) githubAuthNow(ctx context.Context, c githubwire.Connector, ext
 	return v
 }
 
+func githubMissingScopes(ctx context.Context, scopes []string) []githubwire.RequiredScope {
+	if slices.Contains(scopes, "repo") {
+		return nil
+	}
+	lang := i18n.From(ctx)
+	write := i18n.T(lang, "connector-github.no_write")
+	if slices.Contains(scopes, "public_repo") {
+		write = i18n.T(lang, "connector-github.public_write")
+	}
+	missing := []githubwire.RequiredScope{{Scope: "repo", Affects: []string{
+		i18n.T(lang, "connector-github.private_read"), i18n.T(lang, "connector-github.private_checks"), write,
+	}}}
+	if !slices.Contains(scopes, "notifications") {
+		missing = append(missing, githubwire.RequiredScope{Scope: "notifications", Affects: []string{i18n.T(lang, "connector-github.no_notifications")}})
+	}
+	return missing
+}
+
+func (h *Manager) probeGitHubLogin(ctx context.Context, host, proxy string, fetch githubwire.TokenSource) githubwire.MachineLogin {
+	host = githubAuthHost(host)
+	token, err := fetch(ctx, host)
+	switch {
+	case errors.Is(err, githubwire.ErrOffline), errors.Is(err, githubwire.ErrNoMachine):
+		return githubwire.MachineLogin{State: "offline"}
+	case errors.Is(err, githubwire.ErrNoGh):
+		return githubwire.MachineLogin{State: "no_gh"}
+	case errors.Is(err, githubwire.ErrNodeTooOld):
+		return githubwire.MachineLogin{State: "too_old"}
+	case errors.Is(err, githubwire.ErrNotSignedIn):
+		return githubwire.MachineLogin{State: "not_signed_in"}
+	case err != nil:
+		return githubwire.MachineLogin{State: "error", Error: githubwire.Scrub(err.Error())}
+	}
+	root := h.githubExtAPIRoot()
+	if host != "github.com" {
+		root = "https://" + host + "/api/v3"
+	}
+	client, err := h.githubExtClient(proxy, root)
+	if err != nil {
+		return githubwire.MachineLogin{State: "error", Error: githubwire.Scrub(err.Error())}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"/user", nil)
+	if err != nil {
+		return githubwire.MachineLogin{State: "error", Error: githubwire.Scrub(err.Error())}
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return githubwire.MachineLogin{State: "error", Error: githubwire.Scrub(err.Error())}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return githubwire.MachineLogin{State: "not_signed_in"}
+	}
+	var user struct{ Login string }
+	if resp.StatusCode >= 300 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&user) != nil {
+		return githubwire.MachineLogin{State: "error", Error: resp.Status}
+	}
+	m := githubwire.MachineLogin{State: "signed_in", Account: user.Login}
+	if len(resp.Header.Values("X-OAuth-Scopes")) > 0 {
+		for _, s := range strings.Split(resp.Header.Get("X-OAuth-Scopes"), ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				m.Scopes = append(m.Scopes, s)
+			}
+		}
+		m.Missing = githubMissingScopes(ctx, m.Scopes)
+	}
+	return m
+}
+
 var errNoGitHub = errors.New("no GitHub connector")
 
 func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/connectors/github/auth", func(w http.ResponseWriter, r *http.Request) {
-		c := h.ownGitHub()
+		c := h.githubExtension()
 		if c == nil {
 			writeErr(w, http.StatusNotFound, errNoGitHub)
 			return
 		}
-		writeJSON(w, h.githubAuthNow(r.Context(), c, h.githubExtension()))
+		writeJSON(w, h.githubAuthNow(r.Context(), c))
 	})
 	// Choose where the token comes from: {"source": "machine", "machine": "<id>"} or {"source": "device"}. Choosing
 	// one leaves the other (the device flow's token is forgotten when a computer is chosen).
@@ -211,7 +249,7 @@ func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 		}
 		ch := h.connectorChange(githubwire.ID)
 		ch.mu.Lock()
-		c := h.ownGitHub()
+		c := h.githubExtension()
 		if c == nil {
 			ch.mu.Unlock()
 			writeErr(w, http.StatusNotFound, errNoGitHub)
@@ -225,13 +263,7 @@ func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 			}
 		}
 		h.clearGitHubExtToken()
-		ext := h.githubExtension()
-		var err error
-		if ext != nil {
-			_, err = h.applyGitHubExtensionSource(r.Context(), ext, a)
-		} else {
-			h.applyGitHubSource(r.Context(), c, a)
-		}
+		_, err := h.applyGitHubExtensionSource(r.Context(), c, a)
 		ch.mu.Unlock()
 		detail := map[string]any{"source": a.Source}
 		if a.Machine != "" {
@@ -242,19 +274,25 @@ func (h *Manager) githubAuthRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
-		writeJSON(w, h.githubAuthNow(r.Context(), c, ext))
+		writeJSON(w, h.githubAuthNow(r.Context(), c))
 	})
 }
 
-// ghTokenFor answers an extension's credentials.gh_token (one granted gh_login, the GitHub connector that took the
-// hub's place): the token of machine's gh login, as the hub's own connector reads it. The token goes to that program
-// only, never to a log; why there is none goes as the connector protocol's codes.
+func githubAuthHost(host string) string {
+	return strings.ToLower(cmp.Or(host, "github.com"))
+}
+
+// ghTokenFor gives the admitted program the selected computer's credential
+// for the configured host. Recheck the grant after the computer answers.
 func (h *Manager) ghTokenFor(ctx context.Context, machine, host string) (string, error) {
-	host = gh.Host(host)
+	host = githubAuthHost(host)
 	allowed := func() bool {
 		a, _ := h.githubChoice(ctx)
+		if a.Source != githubwire.SourceMachine || machine == "" || a.Machine != machine {
+			return false
+		}
 		configured, _ := h.githubExtensionSettings(h.connectors.Get(githubwire.ID))
-		return gh.AllowsMachine(a, machine, host, configured)
+		return githubAuthHost(configured) == host
 	}
 	denied := &rpc.Error{Code: serve.CodeNotPermitted, Message: i18n.T(i18n.From(ctx), "http-status.forbidden")}
 	if !allowed() {
@@ -289,25 +327,23 @@ const githubMigratedKey = "github.migrated_to_extension"
 // githubInstall names one install of an extension: its id and when it was installed, in Unix seconds as the database
 // keeps it. A built-in extension cannot be uninstalled: its id is enough.
 func githubInstall(p *extension.Extension) string {
-	if p.Record.Source == extension.SourceBuiltin || p.Record.InstalledAt.IsZero() {
+	if p.Record.Source == extension.SourceBuiltin || p.Record.VerifiedBuiltinPredecessor() || p.Record.InstalledAt.IsZero() {
 		return p.Record.ID
 	}
 	return fmt.Sprintf("%s@%d", p.Record.ID, p.Record.InstalledAt.Unix())
 }
 
-// migrateGitHubConfig moves manager.json's github.proxy and github.auth.host into the settings of the extension whose
-// connector took the hub's place, once per install of it (githubMigratedKey), for keys the user has not set there: its
-// GitHub traffic goes the way the hub's own did. The extension restarts with them (a config change). A failure is
-// logged and tried at the next start.
-func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
+// Copy legacy host and proxy defaults once per install, preserving any choice
+// the owner has already made. A settings write restarts the program.
+func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) bool {
 	gh := h.cfg.GitHub
 	if gh == nil || (gh.Proxy == "" && gh.Auth.Host == "") || h.store == nil || h.extensions == nil || h.extensions.reg == nil {
-		return
+		return false
 	}
 	reg := h.extensions.reg
 	p := reg.Snapshot(extensionID)
 	if p == nil {
-		return
+		return false
 	}
 	saved, revision := reg.ConfigSnapshot(p)
 	cfg := map[string]any{}
@@ -331,12 +367,12 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
 		switch d := done.(type) {
 		case string:
 			if d == githubInstall(p) {
-				return
+				return false
 			}
 		case bool: // written before installs were told apart
 			for key := range moves {
 				if d && held(key) {
-					return
+					return false
 				}
 			}
 		}
@@ -352,9 +388,9 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
 		raw, _ := json.Marshal(cfg)
 		if _, err := reg.SaveConfig(ctx, extensionID, raw, "hub", true, revision); err != nil {
 			h.logf("github: moving manager.json's github.proxy / auth.host into the extension's settings: %v", err)
-			return
+			return false
 		}
-		h.logf("github: manager.json's github.proxy / auth.host moved into 设置 › 扩展 › %s", p.Full.Name)
+		h.logf("github: manager.json's github.proxy / auth.host moved into the settings for %s", p.Full.Name)
 	}
 	if cur := reg.Snapshot(extensionID); cur != nil {
 		p = cur
@@ -362,4 +398,5 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context, extensionID string) {
 	if err := h.store.PutSetting(ctx, githubMigratedKey, githubInstall(p)); err != nil {
 		h.logf("github: marking the move done: %v", err)
 	}
+	return moved
 }

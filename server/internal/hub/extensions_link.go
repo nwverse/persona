@@ -64,6 +64,8 @@ type extLink struct {
 	kept      map[string]keptAnswer // GET path?query → its last answer
 	// calls are the requests being relayed, by caller, so a revoked device's end (extension_calls.go).
 	calls relayedCalls
+	// voiceCalls tracks active live voice WebSockets per (manager, extension, paired device) (voice_origin.go).
+	voiceCalls liveVoiceCalls
 	// relays are the relay streams kept open to each manager between requests (extensions_relays.go).
 	relays               relayPools
 	webBundleOwnerProofs sync.Map // proof -> webBundleOwnerAdmission
@@ -722,6 +724,10 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	// Kept under its caller's credential: revoking a device ends its WebSockets and streams (extension_calls.go).
 	r, done := h.trackRelayed(r)
 	defer done()
+	if !admin {
+		doneVoice := h.trackLiveVoiceCall(origCtx, r, id)
+		defer doneVoice()
+	}
 	var rec *keptRecorder
 	if keep {
 		rec = &keptRecorder{ResponseWriter: w, status: http.StatusOK}
@@ -1115,7 +1121,7 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 		if a.Level == assistantwire.LevelP0 || a.Level == assistantwire.LevelP2 {
 			level = a.Level
 		}
-		h.push.sendFromPolicy(from, pushPolicy{kind: kindAlert, level: level, manager: from},
+		h.push.sendFromPolicy(from, pushPolicy{kind: kindAlert, level: level, relatedKey: a.CollapseID, manager: from},
 			func(l i18n.Lang) map[string]any { return localizedPayload(a.Payloads, l) }, managerCollapseID(from, a.CollapseID), nil, quietNone, nil, nil)
 		out = map[string]any{}
 	case extwire.HubPushBackground:

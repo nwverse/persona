@@ -15,6 +15,7 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
+import persona.core.contracts.GroupKeys
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Item
 import persona.core.contracts.Session
@@ -33,6 +34,7 @@ import persona.core.contracts.api.*
 import persona.core.navigation.SettingsPageRoute
 import persona.core.navigation.SettingsPage
 import persona.core.navigation.ChatRoute
+import persona.core.navigation.HomeTerminalRoute
 import persona.core.navigation.Navigator
 import persona.core.navigation.TerminalRoute
 import persona.core.navigation.ModelProviderRoute
@@ -89,6 +91,12 @@ data class ChatAppBindings(
     val translationSettings: TranslationSettings? = null,
     /** Skill catalog queries scoped to this hub group's connection; null when unavailable. */
     val skillCatalog: SkillCatalogApi? = null,
+    /** Terminal panes API for Put in terminal on shell code blocks; null when unavailable. */
+    val terminalPanes: TerminalPanes? = null,
+    /** Web Publishing API scoped to this hub group's connection; null when unavailable. */
+    val artifacts: ArtifactsApi? = null,
+    /** Normalized Hub origins (primary + alternates) belonging to this hub group for preview origin isolation. */
+    val artifactsHubOrigins: () -> Set<String> = { emptySet() },
 )
 
 interface ChatWiringSource {
@@ -211,6 +219,7 @@ fun ChatDestination(
     onLatestItemChanged: ((Item?) -> Unit)? = null,
     archives: persona.core.contracts.api.AgentArchives? = null,
     onArchivedRestored: ((SessionKey) -> Unit)? = null,
+    terminalPanes: TerminalPanes? = null,
 ) {
     val context = LocalContext.current.applicationContext
     val services = remember(context) { EntryPointAccessors.fromApplication(context, ChatServices::class.java) }
@@ -318,9 +327,39 @@ fun ChatDestination(
     val activeReview = resolveChatReviewApi(wiring?.review, LocalReviewApi.current, historyReadOnly)
     val translationSettings = wiring?.translationSettings
     val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
+    val managerGroup = persona.core.designsystem.LocalManagerGroup.current
+    val existingArtifactsHost = LocalArtifactsChatHost.current
+    val currentWiring = wiring
+    val resolvedArtifactsHost = remember(currentWiring?.artifacts, currentWiring?.artifactsHubOrigins, currentWiring?.scope?.path, existingArtifactsHost, navigator) {
+        val api = currentWiring?.artifacts
+        val groupScopePath = currentWiring?.scope?.path.orEmpty()
+        when {
+            api != null -> {
+                val sameHub = existingArtifactsHost != null &&
+                    (existingArtifactsHost.hubScopePath.isBlank() || existingArtifactsHost.hubScopePath == groupScopePath)
+                val groupOrigins = currentWiring.artifactsHubOrigins
+                ArtifactsChatHost(
+                    api = api,
+                    hubOrigin = if (sameHub) existingArtifactsHost.hubOrigin else "",
+                    hubOrigins = {
+                        buildSet {
+                            addAll(groupOrigins())
+                            if (sameHub) addAll(existingArtifactsHost.currentHubOrigins())
+                        }
+                    },
+                    hubScopePath = groupScopePath,
+                    publishingOrigin = if (sameHub) existingArtifactsHost.publishingOrigin else "",
+                    onOpenPublishedPages = { navigator.navigate(persona.core.navigation.PublishedPagesRoute) },
+                    onOpenExternalUrl = existingArtifactsHost?.onOpenExternalUrl,
+                )
+            }
+            else -> existingArtifactsHost
+        }
+    }
     androidx.compose.runtime.CompositionLocalProvider(
         LocalUsageRead provides wiring?.usage,
         LocalReviewApi provides activeReview,
+        LocalArtifactsChatHost provides resolvedArtifactsHost,
         persona.core.moduleapi.LocalUIPlacementState provides wiring?.uiPlacements?.state,
         LocalSavedPromptDraftOwner provides roleSession?.let {
             savedPromptDraftOwner(wiring?.scope?.hubId, it.manager?.takeIf(String::isNotBlank) ?: managerChoice.defaultId)
@@ -386,6 +425,17 @@ fun ChatDestination(
                     replyTranslationMode = translationPrefs?.replyMode ?: ReplyTranslationMode.Bilingual,
                     onReplyTranslationModeChange = translationSettings?.let { settings ->
                         { mode -> settings.update { it.copy(replyMode = mode) } }
+                    },
+                    terminalPanes = (terminalPanes ?: wiring?.terminalPanes).takeUnless { historyReadOnly },
+                    onOpenHomeTerminal = if (historyReadOnly) null else ({ mid, tid ->
+                        navigator.navigate(HomeTerminalRoute(machineId = mid, terminal = tid))
+                    }),
+                    onOpenTerminal = if (historyReadOnly) null else { key ->
+                        val hubNamespace = GroupKeys.namespaceOf(session.machineId) ?: managerGroup
+                        val scoped = if (hubNamespace.isNullOrBlank() || GroupKeys.namespaceOf(key.machineId) != null) key
+                            else GroupKeys.key(key, hubNamespace)
+                        if (onTerminal != null) onTerminal(scoped)
+                        else navigator.navigate(TerminalRoute(scoped.machineId, scoped.sessionId))
                     }),
                 renderStyle = style,
                 embedded = embedded, showTopBar = showTopBar,
