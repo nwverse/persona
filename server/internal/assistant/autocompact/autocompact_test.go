@@ -25,8 +25,8 @@ type deviceCall struct {
 	live           bool // ctx was not done
 }
 
-// fakeHost answers the Host from its fields and records, in order, every call it gets: calls names each with its
-// arguments, devices keeps each Call whole and logs each log line.
+// fakeHost answers the Host from its fields and records every call it gets: calls names each, in order, with its
+// arguments (a Logf with its whole line), and devices keeps each Call whole.
 type fakeHost struct {
 	mu           sync.Mutex
 	policy       maincompact.Policy
@@ -46,7 +46,6 @@ type fakeHost struct {
 
 	calls   []string
 	devices []deviceCall
-	logs    []string
 }
 
 func (h *fakeHost) note(format string, args ...any) {
@@ -83,7 +82,7 @@ func (h *fakeHost) Call(ctx context.Context, device, method string, params, out 
 func (h *fakeHost) Logf(format string, args ...any) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.logs = append(h.logs, fmt.Sprintf(format, args...))
+	h.note("Logf %s", fmt.Sprintf(format, args...))
 }
 
 func (h *fakeHost) Settings(context.Context) View {
@@ -239,6 +238,18 @@ func idleChecks(sid string) []string {
 	return []string{"BackgroundRunning " + sid, "QueuedFor " + sid, "MeetingTurnNow box " + sid, "PendingQuestions", "FleetOn"}
 }
 
+// started is the log line of a compaction of sid (role tag) started on an overThreshold row.
+func started(tag, sid string) string {
+	return fmt.Sprintf("Logf assistant %s %s: automatic idle compaction started (context 70000/1048576 tokens (threshold 60000))", tag, sid)
+}
+
+// compacted are the Host calls of a settled turn of sid (role tag) on box that compacts its overThreshold row, with
+// turn-end compaction off.
+func compacted(sid, tag string) []string {
+	calls := append([]string{"Settings", "Role box " + sid, "ReadSession box " + sid}, idleChecks(sid)...)
+	return append(calls, "Call box "+assistantwire.DeviceAssistantCompact, started(tag, sid))
+}
+
 func TestNoteInputAndTurnEndedFollowTheRole(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
@@ -305,6 +316,7 @@ func TestScheduleWaitsTheSettleDelayCappedAtTurnEnd(t *testing.T) {
 			if want := []string{"mine box main"}; !reflect.DeepEqual(got, want) {
 				t.Fatalf("settled ran with %q, want %q", got, want)
 			}
+			wantCalls(t, "the settled run", f.h.took(), nil)
 		})
 	}
 }
@@ -318,14 +330,9 @@ func TestTurnSettledCompactsAnOverThresholdIdleConversation(t *testing.T) {
 			f := newFixture(t)
 			f.setSession(overThreshold(tc.sid))
 			f.c.TurnSettled(ctx, box, tc.sid)
-			wantCalls(t, "a settled turn", f.h.took(), append(append([]string{"Settings", "Role box " + tc.sid, "ReadSession box " + tc.sid},
-				idleChecks(tc.sid)...), "Call box "+assistantwire.DeviceAssistantCompact))
+			wantCalls(t, "a settled turn", f.h.took(), compacted(tc.sid, tc.tag))
 			if want := []deviceCall{compactCall(tc.sid)}; !reflect.DeepEqual(f.h.devices, want) {
 				t.Fatalf("device calls %+v, want %+v", f.h.devices, want)
-			}
-			want := []string{fmt.Sprintf("assistant %s %s: automatic idle compaction started (context 70000/1048576 tokens (threshold 60000))", tc.tag, tc.sid)}
-			if !reflect.DeepEqual(f.h.logs, want) {
-				t.Fatalf("logs %q, want %q", f.h.logs, want)
 			}
 			if !f.book.InFlight(maincompact.NewRef(box, tc.sid)) {
 				t.Fatal("the compaction is not tracked in flight")
@@ -356,9 +363,10 @@ func TestTurnSettledCompactsAnOverThresholdIdleConversation(t *testing.T) {
 		f.h.callErr = errors.New("node gone")
 		f.setSession(overThreshold("main"))
 		f.c.TurnSettled(ctx, box, "main")
-		want := []string{"assistant main main: automatic idle compaction skipped: node gone"}
-		if !reflect.DeepEqual(f.h.logs, want) {
-			t.Fatalf("logs %q, want %q", f.h.logs, want)
+		wantCalls(t, "a failed call", f.h.took(), append(append([]string{"Settings", "Role box main", "ReadSession box main"},
+			idleChecks("main")...), "Call box "+assistantwire.DeviceAssistantCompact, "Logf assistant main main: automatic idle compaction skipped: node gone"))
+		if want := []deviceCall{compactCall("main")}; !reflect.DeepEqual(f.h.devices, want) {
+			t.Fatalf("device calls %+v, want %+v", f.h.devices, want)
 		}
 		if f.book.InFlight(maincompact.NewRef(box, "main")) {
 			t.Fatal("a failed compaction is tracked in flight")
@@ -440,22 +448,22 @@ func TestHasPendingInteractionMatchesTheSessionOrWhatFoldsUnderIt(t *testing.T) 
 			if got := f.c.HasPendingInteraction(box, "main"); got != tc.want {
 				t.Fatalf("as a question: %v, want %v", got, tc.want)
 			}
-			wantCalls := []string{"PendingQuestions"}
+			want := []string{"PendingQuestions"}
 			if !tc.want {
-				wantCalls = append(wantCalls, "FleetOn")
+				want = append(want, "FleetOn")
 			}
-			if got := f.h.took(); !reflect.DeepEqual(got, wantCalls) {
-				t.Fatalf("as a question: Host calls %q, want %q", got, wantCalls)
-			}
+			wantCalls(t, "as a question", f.h.took(), want)
 
 			f.h.questions, f.h.fleet, f.h.interactions = nil, true, []proto.Interaction{tc.ix}
 			if got := f.c.HasPendingInteraction(box, "main"); got != tc.want {
 				t.Fatalf("as a fleet interaction: %v, want %v", got, tc.want)
 			}
+			wantCalls(t, "as a fleet interaction", f.h.took(), []string{"PendingQuestions", "FleetOn", "PendingInteractions"})
 			f.h.fleet = false
 			if f.c.HasPendingInteraction(box, "main") {
 				t.Fatal("a fleet interaction counted without the fleet")
 			}
+			wantCalls(t, "a fleet interaction without the fleet", f.h.took(), []string{"PendingQuestions", "FleetOn"})
 		})
 	}
 }
@@ -496,6 +504,10 @@ func TestBeforeRelayWaitsOnlyWithTurnEndCompactionOn(t *testing.T) {
 		if wait, hold, tracked := f.c.BeforeRelay(ctx, box, "main"); wait != 0 || hold || tracked {
 			t.Fatalf("BeforeRelay = %v %v %v, want 0 false false", wait, hold, tracked)
 		}
+		wantCalls(t, "a busy conversation", f.h.took(), []string{
+			"Settings", "Role box main", "Settings", "Role box main", "ReadSession box main",
+			"BackgroundRunning main", "MeetingTurnNow box main",
+		})
 		if len(f.h.devices) != 0 {
 			t.Fatalf("device calls %+v for a busy conversation", f.h.devices)
 		}
@@ -512,7 +524,7 @@ func TestBeforeRelayWaitsOnlyWithTurnEndCompactionOn(t *testing.T) {
 		wantCalls(t, "a compaction before a relay", f.h.took(), []string{
 			"Settings", "Role box main", "Settings", "Role box main", "ReadSession box main",
 			"BackgroundRunning main", "MeetingTurnNow box main", "PendingQuestions", "FleetOn",
-			"Call box " + assistantwire.DeviceAssistantCompact,
+			"Call box " + assistantwire.DeviceAssistantCompact, started("main", "main"),
 		})
 		if want := []deviceCall{compactCall("main")}; !reflect.DeepEqual(f.h.devices, want) {
 			t.Fatalf("device calls %+v, want %+v", f.h.devices, want)
@@ -526,7 +538,10 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		row := overThreshold("main")
 		f.setSession(row)
 		f.c.TurnSettled(context.Background(), box, "main")
-		f.h.took()
+		wantCalls(t, "the compaction", f.h.took(), compacted("main", "main"))
+		if want := []deviceCall{compactCall("main")}; !reflect.DeepEqual(f.h.devices, want) {
+			t.Fatalf("device calls %+v, want %+v", f.h.devices, want)
+		}
 		done := row
 		done.Rev, done.ContextTokens = 21, 12_000
 		done.Compaction = &proto.Compaction{State: proto.CompactionDone, StartedAt: f.now}
@@ -541,7 +556,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		f := newFixture(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		f.c.NoteTurnEnded(ctx, box, "main")
-		f.h.took()
+		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
 		row := overThreshold("main")
 		f.c.ObserveSessions(ctx, box, []string{"side", "main"}, []proto.Session{row})
 		wantCalls(t, "a row that grew", f.h.took(), []string{"SettleDelay", "Settings"})
@@ -556,8 +571,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		cancel() // the delayed check outlives the session list's context
 		f.setSession(row)
 		f.pending[0].fn()
-		wantCalls(t, "the delayed check", f.h.took(), append(append([]string{"Settings", "Role box main", "ReadSession box main"},
-			idleChecks("main")...), "Call box "+assistantwire.DeviceAssistantCompact))
+		wantCalls(t, "the delayed check", f.h.took(), compacted("main", "main"))
 		if want := []deviceCall{compactCall("main")}; !reflect.DeepEqual(f.h.devices, want) {
 			t.Fatalf("device calls %+v, want %+v", f.h.devices, want)
 		}
@@ -567,20 +581,26 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		f := newFixture(t)
 		ctx := context.Background()
 		f.c.NoteTurnEnded(ctx, box, "main")
+		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
 		under := overThreshold("main")
 		under.ContextTokens = 20_000
 		f.c.ObserveSessions(ctx, box, []string{"main"}, []proto.Session{under})
+		wantCalls(t, "a row under the threshold", f.h.took(), []string{"SettleDelay", "Settings"})
 		if len(f.pending) != 1 {
 			t.Fatalf("scheduled %d checks, want 1", len(f.pending))
 		}
 		f.setSession(under)
 		f.pending[0].fn()
+		wantCalls(t, "the delayed check", f.h.took(), append(append([]string{"Settings", "Role box main", "ReadSession box main"},
+			idleChecks("main")...),
+			"Logf assistant main main: automatic idle compaction skipped (context 20000/1048576 tokens below threshold 60000; incremental output 0 tokens; output fallback suppressed)"))
 		if len(f.h.devices) != 0 {
 			t.Fatalf("device calls %+v under the threshold", f.h.devices)
 		}
 		grew := under
 		grew.Rev, grew.ContextTokens = 21, 21_000
 		f.c.ObserveSessions(ctx, box, []string{"main"}, []proto.Session{grew})
+		wantCalls(t, "a row that grew after the check", f.h.took(), []string{"SettleDelay", "Settings"})
 		if len(f.pending) != 2 {
 			t.Fatalf("scheduled %d checks after the first ran, want 2", len(f.pending))
 		}
@@ -589,7 +609,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 	t.Run("a conversation the list lacks", func(t *testing.T) {
 		f := newFixture(t)
 		f.c.NoteTurnEnded(context.Background(), box, "main")
-		f.h.took()
+		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
 		f.c.ObserveSessions(context.Background(), box, []string{"main"}, []proto.Session{overThreshold("side")})
 		wantCalls(t, "a list without the conversation", f.h.took(), nil)
 		if len(f.pending) != 0 {
@@ -615,8 +635,12 @@ func TestTheBookAsksTheNodeAndTheHost(t *testing.T) {
 	if err := h.Compact(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
+	wantCalls(t, "a probe and a compaction", f.h.took(), []string{
+		"Call box " + assistantwire.DeviceSessionItems, "Call box " + assistantwire.DeviceAssistantCompact,
+	})
+	probe := deviceCall{device: box, method: assistantwire.DeviceSessionItems, params: map[string]any{"session_id": "main", "limit": 200, "lazy_images": true}, deadline: true, live: true}
 	want := []deviceCall{
-		{device: box, method: assistantwire.DeviceSessionItems, params: map[string]any{"session_id": "main", "limit": 200, "lazy_images": true}, deadline: true, live: true},
+		probe,
 		{device: box, method: assistantwire.DeviceAssistantCompact, params: map[string]any{"session_id": "main", "compact_origin": "auto"}, live: true},
 	}
 	if !reflect.DeepEqual(f.h.devices, want) {
@@ -627,13 +651,17 @@ func TestTheBookAsksTheNodeAndTheHost(t *testing.T) {
 	if items, err := h.ProbeItems(ctx, ref, 200); err == nil || items != nil {
 		t.Fatalf("a failed probe gave %+v, %v", items, err)
 	}
+	wantCalls(t, "a failed probe", f.h.took(), []string{"Call box " + assistantwire.DeviceSessionItems})
+	want = append(want, probe)
+	if !reflect.DeepEqual(f.h.devices, want) {
+		t.Fatalf("device calls\n got %+v\nwant %+v", f.h.devices, want)
+	}
 
 	f.setSession(overThreshold("main"))
 	if sess, ok := h.ReadSession(ctx, ref); !ok || sess.SessionID != "main" {
 		t.Fatalf("ReadSession = %+v, %v", sess, ok)
 	}
+	wantCalls(t, "a session read", f.h.took(), []string{"ReadSession box main"})
 	h.Logf("note %d", 1)
-	if want := []string{"note 1"}; !reflect.DeepEqual(f.h.logs, want) {
-		t.Fatalf("logs %q, want %q", f.h.logs, want)
-	}
+	wantCalls(t, "a log line", f.h.took(), []string{"Logf note 1"})
 }
