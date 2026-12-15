@@ -256,6 +256,7 @@ func TestAgentNotesDispatchPaths(t *testing.T) {
 					block, _, closed := strings.Cut(block, "</persona-agent-notes>")
 					if !ok || !closed || strings.Count(prompt, "<persona-agent-notes>") != 1 ||
 						!strings.Contains(block, "Read the acceptance criteria.") || !strings.Contains(block, "Check the repository.") ||
+						!strings.Contains(block, "persona_tools_search") || !strings.Contains(block, "persona_tool_call") ||
 						strings.Contains(block, "Index-only content.") || strings.Contains(block, strings.Repeat("x", 100)) {
 						t.Fatalf("unexpected notes block: %q", block)
 					}
