@@ -532,9 +532,8 @@ class TasksKernelScreensTest {
             available = true
             placement.value = agentPlacement(TaskWorkspace, UIPlacementVisibility.More)
         }
-        rule.onNodeWithTag("core-tasks-open-workspace").assertDoesNotExist()
-        rule.onNodeWithContentDescription("More actions").performClick()
-        rule.onNodeWithText("Workspace").performClick()
+        // Both visible choices share the single host row.
+        rule.onNodeWithTag("core-tasks-open-workspace").performClick()
         assertEquals(2, opened)
     }
 

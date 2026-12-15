@@ -177,7 +177,7 @@ fun CoreTasksScreen(
     val filter by controller.filter.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
     var revealSearch by rememberSaveable { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) }
+    var searchMenu by remember { mutableStateOf(false) }
     val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.TasksBoard)
     val searchVisible = placement.pinned(TaskFind) || placement.more(TaskFind) && revealSearch
     val activeQuery = if (searchVisible) query else ""
@@ -212,20 +212,11 @@ fun CoreTasksScreen(
         refreshing = refreshing,
         onRefresh = { scope.launch { controller.refresh() } },
         actions = {
-            val menu = placement.menu(buildList {
-                if (placement.more(TaskFind)) {
-                    add(TaskFind to JAction(searchLabel, PersonaIcons.search, checked = revealSearch) {
-                        revealSearch = !revealSearch
-                    })
-                }
-                if (onOpenTaskWorkspace != null && placement.more(TaskWorkspace)) {
-                    add(TaskWorkspace to JAction(stringResource(R.string.agents_tasks_kernel_workspace_title),
-                        PersonaIcons.workflow, onClick = onOpenTaskWorkspace))
-                }
-            })
-            if (menu.isNotEmpty()) Box {
-                JIconButton(PersonaIcons.moreMenu, moreLabel, { menuOpen = true })
-                JMenu(menuOpen, { menuOpen = false }, menu)
+            if (placement.more(TaskFind)) Box {
+                JIconButton(PersonaIcons.moreMenu, moreLabel, { searchMenu = true })
+                JMenu(searchMenu, { searchMenu = false }, listOf(JAction(searchLabel, PersonaIcons.search, checked = revealSearch) {
+                    revealSearch = !revealSearch
+                }))
             }
             if (onOpenPersonalTodos != null) {
                 JIconButton(
@@ -245,7 +236,7 @@ fun CoreTasksScreen(
             }
         },
     ) {
-        if (onOpenTaskWorkspace != null && placement.pinned(TaskWorkspace)) {
+        if (onOpenTaskWorkspace != null && placement.shown(TaskWorkspace)) {
             item(key = "core-tasks-workspace-entry") {
                 JGroupItem(GroupPosition.Single) {
                     JRow(
