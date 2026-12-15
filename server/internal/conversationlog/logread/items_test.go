@@ -1,4 +1,4 @@
-package conversationlog
+package logread
 
 import (
 	"encoding/json"
@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,24 +21,24 @@ func TestBoundPreservesNormalizedContentAndBoundsAllFields(t *testing.T) {
 		{"full", base, true},
 		{"truncated", func() proto.Item { it := base; it.FullSize = 90000; return it }(), false},
 		{"lazy attachment", proto.Item{ID: "image-1", Seq: 4, Kind: proto.KindImage, Image: &proto.Image{Mime: "image/png", Lazy: true}}, false},
-		{"large multibyte output", func() proto.Item { it := base; it.Text = strings.Repeat("界", MaxItemBytes); return it }(), false},
-		{"large tool input", proto.Item{ID: "tool-1", Seq: 5, Kind: proto.KindToolUse, ToolInput: json.RawMessage(`{"value":"` + strings.Repeat("x", MaxItemBytes) + `"}`)}, false},
+		{"large multibyte output", func() proto.Item { it := base; it.Text = strings.Repeat("界", logwire.MaxItemBytes); return it }(), false},
+		{"large tool input", proto.Item{ID: "tool-1", Seq: 5, Kind: proto.KindToolUse, ToolInput: json.RawMessage(`{"value":"` + strings.Repeat("x", logwire.MaxItemBytes) + `"}`)}, false},
 		{"large nested metadata", func() proto.Item {
 			it := base
-			it.Source = &proto.MessageSource{Kind: "conversation", Title: strings.Repeat("x", MaxItemBytes)}
+			it.Source = &proto.MessageSource{Kind: "conversation", Title: strings.Repeat("x", logwire.MaxItemBytes)}
 			return it
 		}(), false},
 		{"escaped previews and metadata", func() proto.Item {
 			it := base
 			escaped := strings.Repeat("\x00", 512)
-			it.Text = strings.Repeat("\x00", MaxItemBytes)
+			it.Text = strings.Repeat("\x00", logwire.MaxItemBytes)
 			it.ToolName = strings.Repeat("\x00", 256)
 			it.ToolUseID, it.ClientMsgID, it.From = escaped, escaped, escaped
 			it.Source = &proto.MessageSource{Kind: "conversation", ConversationID: escaped, Title: escaped}
 			it.Injected = &proto.Injected{Kind: "context", Title: escaped, Machine: escaped, TodoID: escaped, Line: it.Text}
 			return it
 		}(), false},
-		{"inline attachment", proto.Item{ID: "image-2", Seq: 6, Kind: proto.KindImage, Image: &proto.Image{Mime: "image/png", Data: strings.Repeat("a", MaxItemBytes)}}, false},
+		{"inline attachment", proto.Item{ID: "image-2", Seq: 6, Kind: proto.KindImage, Image: &proto.Image{Mime: "image/png", Data: strings.Repeat("a", logwire.MaxItemBytes)}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before, _ := json.Marshal(tc.item)
@@ -46,7 +47,7 @@ func TestBoundPreservesNormalizedContentAndBoundsAllFields(t *testing.T) {
 				t.Fatal(err)
 			}
 			raw, err := json.Marshal(got.Item)
-			if err != nil || len(raw) > MaxItemBytes || got.Complete != tc.complete || got.Item.ID != tc.item.ID || got.Item.Seq != tc.item.Seq || !utf8.ValidString(got.Item.Text) {
+			if err != nil || len(raw) > logwire.MaxItemBytes || got.Complete != tc.complete || got.Item.ID != tc.item.ID || got.Item.Seq != tc.item.Seq || !utf8.ValidString(got.Item.Text) {
 				t.Fatalf("bounded bytes=%d complete=%v reference=%s/%d err=%v", len(raw), got.Complete, got.Item.ID, got.Item.Seq, err)
 			}
 			after, _ := json.Marshal(tc.item)
@@ -61,20 +62,20 @@ func TestBoundPreservesNormalizedContentAndBoundsAllFields(t *testing.T) {
 }
 
 func TestCoverageDoesNotHideMissingRanges(t *testing.T) {
-	ranges := MergeRanges(nil, Range{10, 20})
-	ranges = MergeRanges(ranges, Range{0, 5})
+	ranges := MergeRanges(nil, logwire.Range{From: 10, Through: 20})
+	ranges = MergeRanges(ranges, logwire.Range{From: 0, Through: 5})
 	if Covers(ranges, 0, 20) {
 		t.Fatal("gap is not covered")
 	}
-	ranges = MergeRanges(ranges, Range{5, 10})
+	ranges = MergeRanges(ranges, logwire.Range{From: 5, Through: 10})
 	if len(ranges) != 1 || !Covers(ranges, 0, 20) {
 		t.Fatalf("adjacent ranges: %+v", ranges)
 	}
-	ranges = MergeRanges(ranges, Range{3, 8})
+	ranges = MergeRanges(ranges, logwire.Range{From: 3, Through: 8})
 	if len(ranges) != 1 || Covers(ranges, 0, 21) {
 		t.Fatalf("overlap: %+v", ranges)
 	}
-	if !Covers(MergeRanges(nil, Range{0, 0}), 0, 0) {
+	if !Covers(MergeRanges(nil, logwire.Range{From: 0, Through: 0}), 0, 0) {
 		t.Fatal("successful empty history lost")
 	}
 }
