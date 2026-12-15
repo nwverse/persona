@@ -149,6 +149,10 @@
       "builders": ["AssistantTopBar", "assistantHeaderActions"],
       "bindings": ["JTopBar.actions"]
     },
+    "android/feature/assistant/src/main/kotlin/persona/feature/assistant/SidebarPageSections.kt": {
+      "builders": ["buildSidebarPageEntries"],
+      "bindings": ["sidebarPageSections"]
+    },
     "android/feature/assistant/src/main/kotlin/persona/feature/assistant/SidebarDrawerHeader.kt": {
       "containers": ["SidebarDrawerTopBar"],
       "bindings": ["NarrowSidebarHead", "NarrowSidebarHeaderTrailing", "WideSidebarHead"]
