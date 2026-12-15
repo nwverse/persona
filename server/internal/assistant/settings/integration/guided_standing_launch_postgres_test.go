@@ -37,16 +37,26 @@ func startPlanHTTP(t *testing.T, s *assistant.Service, planID string) *httptest.
 	return w
 }
 
+func pollGuidedUntil(timeout time.Duration, cond func() bool) bool {
+	tick := time.NewTicker(15 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.Now().Add(timeout)
+	for {
+		if cond() {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		<-tick.C
+	}
+}
+
 func waitForStart(t *testing.T, hub *guidedPgHub, want int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(hub.starts()) >= want {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
+	if !pollGuidedUntil(5*time.Second, func() bool { return len(hub.starts()) >= want }) {
+		t.Fatalf("timed out waiting for %d start(s), got %d (%+v)", want, len(hub.starts()), hub.starts())
 	}
-	t.Fatalf("timed out waiting for %d start(s), got %d (%+v)", want, len(hub.starts()), hub.starts())
 }
 
 // Item A: An inline retry after a definite refusal (e.g. CodeStartGoalUnsupported) is a new launch
@@ -98,10 +108,9 @@ func TestGuidedInlineRetryRechecksRevocationAndRebuildsPromptPostgres(t *testing
 	}
 
 	var holdPlan *db.TaskPlanRow
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	pollGuidedUntil(5*time.Second, func() bool {
 		if len(hub.starts()) > 0 {
-			break
+			return true
 		}
 		plans, err := database.TaskPlans(t.Context(), "chat-1")
 		if err == nil {
@@ -113,11 +122,8 @@ func TestGuidedInlineRetryRechecksRevocationAndRebuildsPromptPostgres(t *testing
 				}
 			}
 		}
-		if holdPlan != nil && deletedOnFirst.Load() {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return holdPlan != nil && deletedOnFirst.Load()
+	})
 	if !deletedOnFirst.Load() {
 		t.Fatalf("first start attempt did not run or DELETE sa_a failed (attempts=%d)", attempts.Load())
 	}
@@ -208,10 +214,9 @@ func TestGuidedLateLaunchRaceAndDurableHoldCardPostgres(t *testing.T) {
 	}
 
 	var holdPlan *db.TaskPlanRow
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	pollGuidedUntil(5*time.Second, func() bool {
 		if len(hub.starts()) > 0 {
-			break
+			return true
 		}
 		plans, err := database.TaskPlans(t.Context(), "chat-1")
 		if err == nil {
@@ -223,11 +228,8 @@ func TestGuidedLateLaunchRaceAndDurableHoldCardPostgres(t *testing.T) {
 				}
 			}
 		}
-		if holdPlan != nil && deletedLate.Load() && wtRemoved.Load() {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return holdPlan != nil && deletedLate.Load() && wtRemoved.Load()
+	})
 	if !wtCreated.Load() || !deletedLate.Load() {
 		t.Fatalf("hook did not execute as expected: wtCreated=%v deletedLate=%v", wtCreated.Load(), deletedLate.Load())
 	}
@@ -303,18 +305,13 @@ func TestGuidedMissingRegistryRowSerializesWithAdmissionPostgres(t *testing.T) {
 	}()
 
 	// Wait until UpdateTaskPlanWithSettingRevision is actually blocked on the task_plans row lock.
-	deadline := time.Now().Add(5 * time.Second)
-	blocked := false
-	for time.Now().Before(deadline) {
+	blocked := pollGuidedUntil(5*time.Second, func() bool {
 		var count int
-		if qerr := pool.QueryRow(ctx,
+		qerr := pool.QueryRow(ctx,
 			`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%UPDATE task_plans%' AND cardinality(pg_blocking_pids(pid)) > 0`,
-		).Scan(&count); qerr == nil && count > 0 {
-			blocked = true
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		).Scan(&count)
+		return qerr == nil && count > 0
+	})
 	if !blocked {
 		t.Fatal("UpdateTaskPlanWithSettingRevision never reached the task_plans row lock")
 	}
@@ -1034,24 +1031,21 @@ func TestGuidedLateHoldDoesNotReopenStartedSiblingPostgres(t *testing.T) {
 
 	var holdPlan *db.TaskPlanRow
 	var origPlan *db.TaskPlanRow
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	pollGuidedUntil(5*time.Second, func() bool {
 		plans, err := database.TaskPlans(t.Context(), "chat-1")
-		if err == nil && len(plans) == 2 {
-			for i := range plans {
-				cp := plans[i]
-				if cp.State == "open" {
-					holdPlan = &cp
-				} else if cp.State == "started" {
-					origPlan = &cp
-				}
-			}
-			if holdPlan != nil && origPlan != nil {
-				break
+		if err != nil || len(plans) != 2 {
+			return false
+		}
+		for i := range plans {
+			cp := plans[i]
+			if cp.State == "open" {
+				holdPlan = &cp
+			} else if cp.State == "started" {
+				origPlan = &cp
 			}
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		return holdPlan != nil && origPlan != nil
+	})
 	if holdPlan == nil || origPlan == nil {
 		plans, _ := database.TaskPlans(t.Context(), "chat-1")
 		t.Fatalf("expected 1 started original plan + 1 open hold plan for task 2 only, got %+v", plans)

@@ -1174,6 +1174,8 @@ func TestGuidedActualLaunchWorktreePathRecheckedPostgres(t *testing.T) {
 		t.Fatal("timed out waiting for unused worktree.remove on late hold")
 	}
 	var holdPlan *db.TaskPlanRow
+	tick := time.NewTicker(15 * time.Millisecond)
+	defer tick.Stop()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		plans, err := database.TaskPlans(t.Context(), "chat-1")
@@ -1189,7 +1191,7 @@ func TestGuidedActualLaunchWorktreePathRecheckedPostgres(t *testing.T) {
 		if holdPlan != nil {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		<-tick.C
 	}
 	if len(hub.starts()) != 0 {
 		t.Fatalf("engine-returned revoked worktree path launched agent: %+v", hub.starts())
