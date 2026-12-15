@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,7 +19,7 @@ const (
 	Tier3HardRedLine        = settings.Tier3HardRedLine
 )
 
-type AuthDisposition uint8
+type AuthDisposition = assistantwire.AuthDisposition
 
 const (
 	DispositionDeny AuthDisposition = iota

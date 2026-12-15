@@ -3,11 +3,12 @@ package settings
 import (
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // RiskTier is shared by settings and the authorization engine.
-type RiskTier uint8
+type RiskTier = assistantwire.RiskTier
 
 const (
 	TierUnknown RiskTier = iota
