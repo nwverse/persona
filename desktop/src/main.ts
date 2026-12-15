@@ -183,7 +183,7 @@ async function applySessionPin(window: BrowserWindow, owner: HubAddress): Promis
 }
 
 function drawAppMenu(): void {
-  const applicationMenu = appMenuTemplate(process.platform, app.name, desktopStrings, { locateInSidebar }, entries);
+  const applicationMenu = appMenuTemplate(process.platform, app.name, desktopStrings, entries, { locateInSidebar });
   if (applicationMenu) Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu));
 }
 

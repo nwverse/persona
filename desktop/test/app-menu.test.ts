@@ -199,7 +199,7 @@ test("the macOS menu preserves every default role and localizes Locate without a
     assert.ok(locateLabel);
     const locateInSidebar = t.mock.fn();
     const entries = new EntryPreferences("darwin", { update: async () => {} });
-    const render = () => appMenuTemplate("darwin", "persona-desktop", strings, { locateInSidebar }, entries);
+    const render = () => appMenuTemplate("darwin", "persona-desktop", strings, entries, { locateInSidebar });
     assert.deepEqual(dump(render()!), expectedMenu(LABELS[locale]));
     await entries.setShortcut("locateInSidebar", true);
     const template = render();
@@ -230,7 +230,7 @@ test("an application menu template exists on macOS only", async () => {
   const strings = await loadStrings(locales, "en");
   for (const platform of ["win32", "linux", "darwin"] as const) {
     const entries = new EntryPreferences(platform, { update: async () => {} }, { locateInSidebar: true });
-    const menu = appMenuTemplate(platform, "persona-desktop", strings, { locateInSidebar() {} }, entries);
+    const menu = appMenuTemplate(platform, "persona-desktop", strings, entries, { locateInSidebar() {} });
     assert.equal(Boolean(menu), platform === "darwin");
   }
 });

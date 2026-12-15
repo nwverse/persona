@@ -7,8 +7,8 @@ export function appMenuTemplate(
   platform: NodeJS.Platform,
   appName: string,
   strings: DesktopStrings,
-  actions: { readonly locateInSidebar: () => void },
   entries: EntryPreferences,
+  actions: { readonly locateInSidebar: () => void },
 ): MenuItemConstructorOptions[] | null {
   if (platform !== "darwin") return null;
   const showLocate = entries.enabled("locateInSidebar");
