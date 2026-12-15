@@ -84,6 +84,7 @@ func (s *Service) ownerBackendPlan(ctx context.Context, id string, in backendSta
 	return started, err
 }
 
+// planProposalHost bridges assistant.Service onto task/planproposal's narrow Host interface.
 type planProposalHost struct {
 	platform.Routes
 	platform.Request
@@ -124,6 +125,8 @@ func (h planProposalHost) WriteBackendWorkspaceError(w http.ResponseWriter, err 
 	backendWorkspaceError(w, err)
 }
 
+// proposeTodoPlan validates eligibility, dispatch guards, launch resolution, privacy, and persists an open TaskPlan.
+// Proposals never auto-start Agents; only explicit owner Start can launch work on the to-do.
 func (s *Service) proposeTodoPlan(ctx context.Context, req assistantwire.TaskPlanProposalExec) (assistantwire.TaskPlanProposalResult, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return assistantwire.TaskPlanProposalResult{}, errTodosUnavailable
@@ -234,6 +237,7 @@ func (s *Service) buildProposedPlanTask(ctx, checkCtx context.Context, convMachi
 	return tasks[0], nil
 }
 
+// resolveProposedTaskMachine runs Persona Core's unified launch.Resolve / start_defaults and workspace checks.
 func (s *Service) resolveProposedTaskMachine(ctx context.Context, conv string, task *PlanTask) error {
 	if task.Machine == "" {
 		if s.autoTaskUsesAssistantWorkspace(ctx, task) {
