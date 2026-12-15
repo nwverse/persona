@@ -78,7 +78,7 @@ func reconcileHub(t *testing.T, inBubble bool, machines ...string) (*Service, *f
 	return newServiceOnOpts(t, f, nil, Options{Hub: ctxStartHub(f)}), f
 }
 
-// ctxStartHub is f whose slowStart session.start waits out its context outside the fake's lock: a goroutine queued on
+// ctxStartHub returns f with a slowStart session.start that waits out its context outside the fake's lock: a goroutine queued on
 // that lock (tellInboxNeedsYou's Tell) is not durably blocked, so a bubble's clock would never reach the deadline.
 func ctxStartHub(f Hub) *hubOver {
 	return &hubOver{Hub: f, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {

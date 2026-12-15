@@ -827,7 +827,7 @@ func newBlockingService(t *testing.T, bh *blockingHub) *Service {
 	return withSettings(t, bh.Hub.(*fakeHub), New(Options{Hub: &hubOver{Hub: bh.Hub, deviceCall: bh.deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 }
 
-// blockingHub wraps fakeHub to allow holding specific node RPCs open without holding fakeHub.mu.
+// blockingHub's deviceCall, handed to a hubOver over fakeHub, holds specific node RPCs open without holding fakeHub.mu.
 type blockingHub struct {
 	Hub    Hub
 	mu     sync.Mutex
