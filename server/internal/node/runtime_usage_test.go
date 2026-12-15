@@ -119,7 +119,8 @@ func TestDaemonUsageReportNamespace(t *testing.T) {
 }
 
 func TestRuntimeUsageFileAgentBoundary(t *testing.T) {
-	got, want := (&Node{}).usageAgents(), usagemeter.FileAgents()
+	n, _ := testNode(t)
+	got, want := n.usageAgents(), usagemeter.FileAgents()
 	slices.Sort(got)
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
