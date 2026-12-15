@@ -35,4 +35,12 @@ func TestChannelPaceEnumsValid(t *testing.T) {
 	if ChannelPaceReason("bogus").Valid() {
 		t.Error("unknown reason should be invalid")
 	}
+	for _, m := range []ChannelPaceMode{ChannelPaceModeDefault, ChannelPaceModeEnabled, ChannelPaceModeDisabled} {
+		if !m.Valid() {
+			t.Errorf("mode %q should be valid", m)
+		}
+	}
+	if ChannelPaceMode("bogus").Valid() {
+		t.Error("unknown mode should be invalid")
+	}
 }

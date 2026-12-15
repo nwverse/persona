@@ -35,8 +35,6 @@ func (c *fakeClock) Advance(d time.Duration) time.Time {
 
 func zeroRand(int64) int64 { return 0 }
 
-func boolPtr(v bool) *bool { return &v }
-
 func TestIsolatedTransient429StaysInPacingAndDeduplicates(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
 	coord := channelpace.New(clk.Now, zeroRand)
@@ -300,7 +298,7 @@ func TestBackwardCompatibleSwitchesAndNoPrematureFailover(t *testing.T) {
 	key := assistantwire.ChannelPaceKey{Channel: "pool:main:claude", Model: "claude-sonnet"}
 
 	// Disabled policy bypasses recording and always admits.
-	disabled := &assistantwire.ChannelPacePolicy{Enabled: boolPtr(false)}
+	disabled := &assistantwire.ChannelPacePolicy{Mode: assistantwire.ChannelPaceModeDisabled}
 	st := coord.RecordRateLimit(key, "s1", clk.Now(), 60*time.Second, disabled, clk.Now())
 	if st.State != assistantwire.ChannelPaceNormal {
 		t.Fatalf("disabled policy recorded state: %+v", st)
@@ -319,7 +317,7 @@ func TestBackwardCompatibleSwitchesAndNoPrematureFailover(t *testing.T) {
 	}
 
 	// Opt-in DispatchPacing=true paces concurrent burst dispatches in normal state.
-	optIn := &assistantwire.ChannelPacePolicy{DispatchPacing: boolPtr(true), PacingIntervalMs: 1500}
+	optIn := &assistantwire.ChannelPacePolicy{DispatchPacing: true, PacingIntervalMs: 1500}
 	d0 := coord.Acquire(key, optIn, clk.Now())
 	d1 := coord.Acquire(key, optIn, clk.Now())
 	if d0.Action != assistantwire.ChannelPaceAdmit || d1.Action != assistantwire.ChannelPaceDefer {

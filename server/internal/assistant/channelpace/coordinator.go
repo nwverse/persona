@@ -45,12 +45,12 @@ type resolvedPolicy struct {
 
 // PolicyEnabled reports whether shared channel 429 coordination is active for policy.
 func PolicyEnabled(policy *assistantwire.ChannelPacePolicy) bool {
-	return policy == nil || policy.Enabled == nil || *policy.Enabled
+	return policy == nil || policy.Mode != assistantwire.ChannelPaceModeDisabled
 }
 
 // DispatchPacingEnabled reports whether opt-in per-channel pacing applies to non-429 concurrent dispatches.
 func DispatchPacingEnabled(policy *assistantwire.ChannelPacePolicy) bool {
-	return policy != nil && policy.DispatchPacing != nil && *policy.DispatchPacing
+	return policy != nil && policy.DispatchPacing
 }
 
 func resolvePolicy(policy *assistantwire.ChannelPacePolicy) resolvedPolicy {

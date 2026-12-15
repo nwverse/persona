@@ -103,14 +103,33 @@ type ChannelPaceStatus struct {
 	CooldownTrips  int64            `json:"cooldown_trips,omitempty"`
 }
 
+// ChannelPaceMode selects whether shared channel HTTP 429 coordination is active.
+type ChannelPaceMode string
+
+const (
+	ChannelPaceModeDefault  ChannelPaceMode = ""
+	ChannelPaceModeEnabled  ChannelPaceMode = "enabled"
+	ChannelPaceModeDisabled ChannelPaceMode = "disabled"
+)
+
+// Valid reports whether m is a known channel pacing mode.
+func (m ChannelPaceMode) Valid() bool {
+	switch m {
+	case ChannelPaceModeDefault, ChannelPaceModeEnabled, ChannelPaceModeDisabled:
+		return true
+	default:
+		return false
+	}
+}
+
 // ChannelPacePolicy configures tiered HTTP 429 pacing, shared channel cooldown, and half-open probe recovery.
 // Zero values select safe backward-compatible defaults.
 type ChannelPacePolicy struct {
-	// Enabled toggles shared channel 429 pacing and cooldown coordination (unset: true).
-	Enabled *bool `json:"enabled,omitempty"`
+	// Mode toggles shared channel 429 pacing and cooldown coordination (empty or "enabled": active; "disabled": off).
+	Mode ChannelPaceMode `json:"mode,omitempty"`
 	// DispatchPacing opts concurrent non-429 wakes and task starts into gentle per-channel pacing when the channel
-	// is cooling or recovering (unset: false).
-	DispatchPacing *bool `json:"dispatch_pacing,omitempty"`
+	// is cooling or recovering (default: false).
+	DispatchPacing bool `json:"dispatch_pacing,omitempty"`
 	// CooldownTriggerCount is the number of distinct transient 429 observations within BurstWindowSeconds required
 	// to arm a shared channel cooldown. Default 2 so isolated single 429s stay in Tier 1 pacing on the primary model.
 	CooldownTriggerCount int `json:"cooldown_trigger_count,omitempty"`
