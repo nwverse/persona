@@ -875,7 +875,7 @@ func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key
 	}
 	proposal := ch.card(l)
 	digest := ch.effectiveDigest(o.Key, action, proposal)
-	sensitive := isSensitiveSettingKey(o.Key) || (ch.preview != nil && ch.preview.redacted)
+	sensitive := settings.SensitiveKey(o.Key) || (ch.preview != nil && ch.preview.redacted)
 	title := settingCardTitle(o, l)
 	cardSummary := proposal
 	if sensitive {
@@ -984,7 +984,7 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	l := s.lang(ctx)
 	proposal := change.card(l)
 	expectedDigest := change.effectiveDigest(o.Key, action, proposal)
-	sensitive := isSensitiveSettingKey(o.Key) || (change.preview != nil && change.preview.redacted)
+	sensitive := settings.SensitiveKey(o.Key) || (change.preview != nil && change.preview.redacted)
 	title := settingCardTitle(o, l)
 	cardSummary := proposal
 	if sensitive {

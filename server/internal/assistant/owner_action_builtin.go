@@ -90,7 +90,7 @@ func (s *Service) prepareOwnerBuiltin(ctx context.Context, machine, session, too
 		proposal := change.card(s.lang(ctx))
 		digest := change.effectiveDigest(a.Key, a.Action, proposal)
 		display := proposal
-		if isSensitiveSettingKey(a.Key) || (change.preview != nil && change.preview.redacted) {
+		if settings.SensitiveKey(a.Key) || (change.preview != nil && change.preview.redacted) {
 			display = settings.RedactSensitiveSummary(settingCardTitle(setting, s.lang(ctx)), a.Action)
 		}
 		return ownerBuiltinPreparation{display: display, digest: digest, revision: change.revision,
