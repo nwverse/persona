@@ -192,14 +192,14 @@ func FormatJudgeStopDetail(verdictWord, reason string, rawReasonOnly, deliveryHe
 	}
 	detail := verdictWord
 	if reason != "" {
-		detail += "：" + reason
+		detail += "：" + reason // i18n-ignore: supervisor prompt
 	}
 	if deliveryHeld {
-		detail += "（" + deliveryLabel
+		detail += "（" + deliveryLabel // i18n-ignore: supervisor prompt
 		if deliveryGate != "" {
 			detail += "，卡在「" + deliveryGate + "」" // i18n-ignore: supervisor prompt
 		}
-		detail += "）"
+		detail += "）" // i18n-ignore: supervisor prompt
 	}
 	return detail
 }
