@@ -1,6 +1,6 @@
 {
-  "retry_stopped": "连续两次触发同类只读拒绝，本轮已停止。恢复时请使用 Read、Grep、Glob 或已验证的检查命令。请勿重试被拒操作或将其交给另一个执行者。",
-  "supervisor_alert": "只读执行者连续两次被拒，已停止本轮。工具：{tool}。原因：{reason}。可使用 Read、Grep、Glob 或已验证的检查命令继续。",
+  "retry_stopped": "连续触发同类只读拒绝，本轮已停止。恢复时请使用 Read、Grep、Glob 或已验证的检查命令。请勿重试被拒操作或将其交给另一个执行者。",
+  "supervisor_alert": "只读执行者连续触发同类拒绝，已停止本轮。工具：{tool}。原因：{reason}。可使用 Read、Grep、Glob 或已验证的检查命令继续。",
   "unknown_tool": "未知工具",
   "category_write_denied": "工具会修改状态",
   "category_deny_shell_syntax": "Shell 语法",

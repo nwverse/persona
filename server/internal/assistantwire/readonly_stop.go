@@ -5,6 +5,24 @@ import "encoding/json"
 // NodeReadonlyStop carries a node-generated read-only stop through the worker report outbox.
 const NodeReadonlyStop = "agent.readonly_stop"
 
+// ReadonlyRetryLimitKey is the settings key for the hard stop on consecutive read-only refusals.
+const ReadonlyRetryLimitKey = "assistant.readonly_retry_limit"
+
+const DefaultReadonlyRetryLimit = 4
+
+// ValidReadonlyRetryLimit leaves room for three sibling tools in one assistant message.
+func ValidReadonlyRetryLimit(value int) bool { return value >= DefaultReadonlyRetryLimit }
+
+func EffectiveReadonlyRetryLimit(value int) int { return max(value, DefaultReadonlyRetryLimit) }
+
+// AgentRuntimeSettings carries the manager's partial node configuration.
+type AgentRuntimeSettings struct {
+	AgyIdleCompaction          AgyIdleCompaction `json:"agy_idle_compaction"`
+	WorktreeBuildCache         bool              `json:"worktree_build_cache"`
+	ReadonlyRetryLimit         int               `json:"readonly_retry_limit"`
+	PendingInteractionSessions *[]string         `json:"pending_interaction_sessions,omitempty"`
+}
+
 type ReadonlyStopTool string
 
 const (

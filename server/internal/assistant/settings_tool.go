@@ -364,6 +364,8 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry(readonlyModeKey, getSet),
 			get: func(ctx context.Context) (string, error) { return readonlyModeOf(s.settings(ctx)), nil },
 			set: s.setReadonlyMode},
+		{Setting: settings.ManagerEntry(assistantwire.ReadonlyRetryLimitKey, getSet),
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(readonlyRetryLimit(s.settings(ctx))), nil }, set: s.setReadonlyRetryLimit},
 		{Setting: settings.ManagerEntry(orchestrationPolicyKey, getSet),
 			get: func(ctx context.Context) (string, error) { return orchestrationPolicyOf(s.settings(ctx)), nil },
 			set: s.setOrchestrationPolicy},

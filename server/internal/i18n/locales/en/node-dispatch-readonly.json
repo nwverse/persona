@@ -1,6 +1,6 @@
 {
-  "retry_stopped": "Stopped after two consecutive read-only refusals. Resume with Read, Grep, Glob, or verified inspection commands. Do not retry the denied action or give it to another worker.",
-  "supervisor_alert": "A read-only worker stopped after two consecutive refusals. Tool: {tool}. Reason: {reason}. Continue with Read, Grep, Glob, or verified inspection commands.",
+  "retry_stopped": "Stopped after repeated read-only refusals. Resume with Read, Grep, Glob, or verified inspection commands. Do not retry the denied action or give it to another worker.",
+  "supervisor_alert": "A read-only worker stopped after repeated refusals. Tool: {tool}. Reason: {reason}. Continue with Read, Grep, Glob, or verified inspection commands.",
   "unknown_tool": "unknown tool",
   "category_write_denied": "mutating tool",
   "category_deny_shell_syntax": "shell syntax",

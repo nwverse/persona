@@ -46,7 +46,7 @@ func TestReadonlyTurnRefusals(t *testing.T) {
 	check("child", "4", first, false, false)
 	check("child", "5", same, true, true)
 	check("child", "5", same, true, false)
-	check("sibling", "2", other, true, false)
+	check("sibling", "2", other, true, true)
 	turn = Turn{}
 	check("child", "6", first, false, false)
 }
@@ -103,6 +103,7 @@ func TestReadonlyTurnStopsOnlyAcrossAssistantMessages(t *testing.T) {
 
 func TestReadonlyTurnRequiresKnownMessageBoundary(t *testing.T) {
 	var turn Turn
+	turn.SetLimit(8)
 	key := DenialKey{tool: "Write", reason: "write_denied"}
 	for i, batch := range []string{"", "message-a", "", "message-b"} {
 		use := string(rune('a' + i))
@@ -112,5 +113,47 @@ func TestReadonlyTurnRequiresKnownMessageBoundary(t *testing.T) {
 	}
 	if stop, alert := turn.Refuse("", "e", recordedTool("e", "message-c"), key); !stop || !alert {
 		t.Fatalf("known boundary: stop=%v alert=%v", stop, alert)
+	}
+}
+
+func TestReadonlyStopsOnSixthCallAfterDelayedBoundary(t *testing.T) {
+	var turn Turn
+	turn.SetLimit(8) // Show that the recovered boundary works before the cap.
+	find := RefusalKey("Bash", Evaluate("Bash", json.RawMessage(`{"command":"find . -fprint /dev/null"}`), t.TempDir(), nil), nil)
+	calls := []struct {
+		key      DenialKey
+		messages ToolMessages
+	}{
+		{DenialKey{tool: "Bash", reason: "deny_shell_syntax"}, ToolMessages{}},
+		{DenialKey{tool: "Bash", reason: "deny_shell_syntax"}, recordedTool("1", "first")},
+		{find, recordedTool("2", "second")},
+		{find, ToolMessages{byUse: map[string]string{"3": "shared", "4": "shared"}, latest: "shared"}},
+		{find, ToolMessages{byUse: map[string]string{"3": "shared", "4": "shared"}, latest: "shared"}},
+		{find, ToolMessages{byUse: map[string]string{"4": "shared", "5": "next"}, latest: "next"}},
+	}
+	for i, call := range calls {
+		use := string(rune('1' + i))
+		want := i == len(calls)-1
+		if stop, alert := turn.Refuse("child", use, call.messages, call.key); stop != want || alert != want {
+			t.Fatalf("call %s: stop=%v alert=%v, want %v", use, stop, alert, want)
+		}
+	}
+}
+
+func TestReadonlyThreeSiblingsAndHardLimit(t *testing.T) {
+	var turn Turn
+	key := DenialKey{tool: "PowerShell", reason: "write_denied"}
+	for i, use := range []string{"a", "b", "c", "d", "e"} {
+		wantStop := i >= 3
+		if stop, alert := turn.Refuse("child", use, recordedTool(use, "shared"), key); stop != wantStop || alert != (i == 3) {
+			t.Fatalf("call %d: stop=%v alert=%v", i+1, stop, alert)
+		}
+	}
+	turn.Reset()
+	turn.SetLimit(5)
+	for i, use := range []string{"a", "b", "c", "d", "e"} {
+		if stop, alert := turn.Refuse("child", use, ToolMessages{}, key); stop != (i == 4) || alert {
+			t.Fatalf("call %d after reset: stop=%v alert=%v", i+1, stop, alert)
+		}
 	}
 }

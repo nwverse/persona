@@ -3,19 +3,15 @@ package node
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 )
 
-// Turn state from Persona's own hooks (docs/protocol/agent-states.md "Hook turn signals").
-//
-// A session that runs Persona's hooks tells the node when a turn starts (UserPromptSubmit) and ends (Stop). Counting them
-// is a stronger sign than anything the node can read off the terminal or the transcript: a turn is open while prompts
-// outnumber the Stops that answered them. A session without hooks (started outside Persona) never gets here and keeps
-// the heuristics of claudeStatus. The counters live in memory: after a node restart a session is hookless until its
-// next hook event, which is the safe direction (the heuristics decide meanwhile).
+// Hooks mark a turn open while prompts outnumber the Stops that answered them.
+// Without those in-memory signals, claudeStatus uses terminal and transcript heuristics.
 
 // Tunables of the judgement.
 const (
@@ -50,11 +46,11 @@ func (t hookTurn) seen() bool { return t.prompts > 0 || t.stopped }
 // open: a prompt came that no Stop has answered.
 func (t hookTurn) open() bool { return t.prompts > t.completed }
 
-// hookTurns keeps hookTurn per session. The zero value and a nil pointer are both usable (a node built without it
-// has no hook state).
+// hookTurns keeps hook state per session and supports a nil receiver.
 type hookTurns struct {
-	mu sync.Mutex
-	m  map[string]*hookTurn
+	mu         sync.Mutex
+	m          map[string]*hookTurn
+	retryLimit atomic.Int64
 }
 
 // maxHookTurns: when this many sessions are tracked, the ones quiet for hookTurnStale are dropped on the next insert.
@@ -95,7 +91,8 @@ func (h *hookTurns) agent(id string, pid int, start string, now time.Time) {
 	defer h.mu.Unlock()
 	t := h.entry(id, now)
 	if t.pid != 0 && (t.pid != pid || t.start != start) {
-		*t = hookTurn{touched: now}
+		t.readonly.Reset()
+		*t = hookTurn{touched: now, readonly: t.readonly}
 	}
 	if t.pid == 0 {
 		t.bypass = start != "" && processAlive(pid, start) && claudeCanBypass(pid)
@@ -137,7 +134,7 @@ func (h *hookTurns) prompt(id string, now time.Time) {
 	t := h.entry(id, now)
 	t.prompts++
 	t.promptAt = now
-	t.readonly = readonlyguard.Turn{}
+	t.readonly.Reset()
 }
 
 func (h *hookTurns) readonlyDenied(id, agent, use string, messages readonlyguard.ToolMessages, key readonlyguard.DenialKey, now time.Time) (stop, alert bool) {
@@ -146,7 +143,9 @@ func (h *hookTurns) readonlyDenied(id, agent, use string, messages readonlyguard
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.entry(id, now).readonly.Refuse(agent, use, messages, key)
+	turn := &h.entry(id, now).readonly
+	turn.SetLimit(int(h.retryLimit.Load()))
+	return turn.Refuse(agent, use, messages, key)
 }
 
 func (h *hookTurns) readonlyProgress(id, agent string) {
