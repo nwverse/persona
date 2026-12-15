@@ -30,6 +30,7 @@ func globalAgentBuckets() []assistantwire.UIPlacementBucket {
 				web("core/agents.row-open-split", more),
 				hostedPlacement("core/agents.row-pin", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/agents.row-rename", more, "web", "android", "harmony", "ios"),
+				web("core/agents.row-auto-rename", hidden),
 				hostedPlacement("core/agents.row-mute", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/agents.row-hand-off", more, "web", "android", "ios"),
 				hostedPlacement("core/agents.row-link-todo", more, "web", "android", "ios"),
