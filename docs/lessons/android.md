@@ -226,6 +226,9 @@ ran into these:
 - **Ghostty's header declares its API `__declspec(dllimport)` for a Windows target** unless `GHOSTTY_STATIC` is defined;
   linking the static archive into the host DLL then fails with `undefined symbol: __declspec(dllimport) ghostty_…`. Zig
   also names a Windows target's static library `ghostty-vt-static.lib`, not `libghostty-vt.a`.
+- **KSP refuses a processor argument with whitespace**, and `:core:data` passes `room.schemaLocation` as an absolute
+  path, so a checkout under `C:\Users\<first last>` fails while Gradle stores the configuration cache:
+  `Processor arguments not in the format \S+=\S+`. Other modules' KSP runs there fine. Build through a `subst` drive.
 - **The build scripts stay bash 3.2**: on macOS Gradle runs `/bin/bash`, which has no `mapfile`, `readarray` or
   associative arrays. A function that runs the right compiler works in both.
 - **Check the other hosts with stubs**: a change made for Windows should leave the macOS and Linux commands as they were.

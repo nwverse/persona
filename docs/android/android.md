@@ -1067,8 +1067,10 @@ a Windows computer needs:
 - **curl and tar**, which Windows 10 and later ship. The first Terminal VT build downloads the pinned Zig (its
   `x86_64-windows` zip), Ghostty's source and its dependencies into `%LOCALAPPDATA%\persona\terminal-vt` and checks
   their SHA-256; the JVM tests' host library is a DLL that Zig's `zig cc` builds.
-- **A checkout path without spaces**: KSP fails when the project path holds one, as in a profile like `C:\Users\<first last>`.
-  Map the checkout to a free drive letter with `subst` and build from there.
+- **A checkout path without spaces**: `:core:data` hands Room its schema directory as a KSP processor argument, and KSP
+  refuses an argument with whitespace in it (`Processor arguments not in the format \S+=\S+: room.schemaLocation=…`).
+  That holds on every host, but a Windows profile such as `C:\Users\<first last>` puts a space in every checkout's
+  path. Map the checkout to a free drive letter with `subst` and build from there.
 
 ```powershell
 subst R: "<checkout>"                       # any free drive letter
