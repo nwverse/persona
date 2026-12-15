@@ -21,3 +21,10 @@ func ItemID(sourceID, recordKey string) string {
 	sum := sha1.Sum([]byte(thread + "\n" + recordKey))
 	return SourceID + ":" + hex.EncodeToString(sum[:8])
 }
+
+// ConnectorItemID mirrors the root's connectorInboxItemID formula for any
+// source, so the root's id helper can be a one-line forward and call sites stay.
+func ConnectorItemID(source, thread, last string) string {
+	sum := sha1.Sum([]byte(thread + "\n" + last))
+	return source + ":" + hex.EncodeToString(sum[:8])
+}

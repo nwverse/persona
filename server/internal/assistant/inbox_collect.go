@@ -419,76 +419,33 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	return changed
 }
 
-// inboxrun wiring (#32702): the component owns parsing, execution and verdicts;
-// the root only adapts the inbox book and settings store.
+// inboxrun wiring (#32702): the component owns execution, parsing, rules and
+// verdicts; the root only hands rounds to the inbox collection path.
 func (s *Service) inboxRunLoop(ctx context.Context) {
-	inboxrun.NewRunner(inboxRunHost{s}).Loop(ctx, func(c context.Context) (inboxrun.Config, error) {
-		return inboxrun.LoadConfig(c, s.store())
-	})
+	inboxrun.NewRunner(inboxRunHost{s}).LoopWithStore(ctx, s.Store())
 }
 
 type inboxRunHost struct{ s *Service }
 
-func (h inboxRunHost) Store() inboxrun.KV      { return h.s.store() }
+func (h inboxRunHost) Store() inboxrun.KV      { return h.s.Store() }
 func (h inboxRunHost) Logf(f string, a ...any) { h.s.logf(f, a...) }
-func (h inboxRunHost) LastSourceRuns(ctx context.Context) map[string]time.Time {
-	return inboxrun.LastRunTimes(ctx, h.s.store())
+func (h inboxRunHost) ApplyRound(ctx context.Context, r assistantwire.InboxRound) error {
+	return h.s.InboxCollected(ctx, r)
+}
+func (h inboxRunHost) Exists(source, thread, last string) bool {
+	id := connectorInboxItemID(source, thread, last)
+	h.s.inbox.mu.Lock()
+	defer h.s.inbox.mu.Unlock()
+	return h.s.inbox.items[id] != nil
+}
+func (h inboxRunHost) Done(ctx context.Context, id string) error {
+	_, err := h.s.setInboxDone(ctx, id, true, false)
+	return err
 }
 
-func (h inboxRunHost) CollectThings(ctx context.Context, sourceID, name string, things []connector.InboxThing) ([]inboxrun.CollectedItem, error) {
-	if err := h.s.inboxReady(ctx); err != nil {
-		return nil, err
-	}
-	b := &h.s.inbox
-	idOf := func(t connector.InboxThing) string { return connectorInboxItemID(sourceID, t.Thread, t.Last) }
-	b.mu.Lock()
-	existed := make(map[string]bool, len(things))
-	for _, t := range things {
-		existed[idOf(t)] = b.items[idOf(t)] != nil
-	}
-	b.mu.Unlock()
-	round := assistantwire.InboxRound{Round: "inboxrun:" + name, Sources: []assistantwire.InboxSource{{ID: sourceID, Name: name, Things: things}}}
-	if err := h.s.InboxCollected(ctx, round); err != nil {
-		return nil, err
-	}
-	return inboxrun.CollectedFromThings(things, existed, func(_, thread, last string) string {
-		return connectorInboxItemID(sourceID, thread, last)
-	}), nil
-}
-
-func (h inboxRunHost) ApplyVerdict(ctx context.Context, id, action, note string) error {
-	if action == inboxrun.VerdictDone {
-		_, err := h.s.setInboxDone(ctx, id, true, false)
-		return err
-	}
-	if action == inboxrun.VerdictFYI {
-		return h.s.setInboxRunFYI(ctx, id, note)
-	}
-	return nil
-}
-
-func (s *Service) setInboxRunFYI(ctx context.Context, id, note string) error {
-	b := &s.inbox
-	b.mu.Lock()
-	it, ok := b.items[id]
-	if !ok {
-		b.mu.Unlock()
-		return errNoInboxItem
-	}
-	w := beginWrite(it)
-	it.Tier, it.Reason, it.Urgent, it.ResponseTier = TierFYI, clip(oneLine(note), 300), false, ""
-	b.settle(w)
-	b.mu.Unlock()
-	if failed := s.saveWrites(ctx, []*inboxWrite{w}, "a run-script fyi verdict"); failed[id] {
-		return errInboxNotPersisted
-	}
-	return nil
-}
-
-// inboxRunSettings binds the registration and audit ring into persona_settings.
 func (s *Service) inboxRunSettings() []ownSetting {
 	cfg := ownSetting{Setting: settings.InboxAutomationEntry(inboxrun.ConfigKey, []string{"get", "set"}),
-		get: func(ctx context.Context) (string, error) { return inboxrun.ConfigJSON(ctx, s.store()) },
+		get: func(ctx context.Context) (string, error) { return inboxrun.ConfigJSON(ctx, s.Store()) },
 		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 			c, err := inboxrun.PrepareConfig(raw)
 			if err != nil {
@@ -497,7 +454,7 @@ func (s *Service) inboxRunSettings() []ownSetting {
 			return &ownChange{decisionClass: proto.DecisionInPerson, cardText: func(l i18n.Lang) string {
 				return i18n.T(l, "assistant-settings_tool.inbox_run_change", i18n.Args{"summary": inboxrun.CardSummary(c)})
 			}, apply: func(ctx context.Context) (string, error) {
-				if err := inboxrun.SavePrepared(ctx, s.store(), c); err != nil {
+				if err := inboxrun.SavePrepared(ctx, s.Store(), c); err != nil {
 					return "", err
 				}
 				s.settingsChanged(ctx)
@@ -505,6 +462,6 @@ func (s *Service) inboxRunSettings() []ownSetting {
 			}}, nil
 		}}
 	audit := ownSetting{Setting: settings.InboxAutomationEntry(inboxrun.AuditKey, []string{"get"}),
-		get: func(ctx context.Context) (string, error) { return inboxrun.AuditJSON(ctx, s.store(), 50) }}
+		get: func(ctx context.Context) (string, error) { return inboxrun.AuditJSON(ctx, s.Store(), 50) }}
 	return []ownSetting{cfg, audit}
 }

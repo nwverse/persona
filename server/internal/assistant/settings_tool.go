@@ -668,7 +668,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
-	settings = append(settings, s.inboxRunSettings()...) // inboxrun command sources + run-script rules (#32702)
+	settings = append(settings, s.inboxRunSettings()...)
 	settings = append(settings, s.labsOwnSettings()...)
 	if s.managerIdentity() == assistantwire.AssistantID {
 		settings = append(settings, s.webFontSetting("sans"), s.webFontSetting("mono"))

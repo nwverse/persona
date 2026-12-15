@@ -92,12 +92,15 @@ type itemPayload struct {
 
 // collectedItem is one thing after the root applied it to the inbox.
 type collectedItem struct {
-	ID      string `json:"id"`
-	Title   string `json:"title"`
-	Preview string `json:"preview"`
-	Body    string `json:"body"`
-	Tags    []tag  `json:"tags"`
-	New     bool   `json:"new"`
+	ID         string `json:"id"`
+	Thread     string `json:"thread"`
+	Last       string `json:"last"`
+	SourceName string `json:"source_name"`
+	Title      string `json:"title"`
+	Preview    string `json:"preview"`
+	Body       string `json:"body"`
+	Tags       []tag  `json:"tags"`
+	New        bool   `json:"new"`
 }
 
 // auditEntry is one source-run or script-run audit record.

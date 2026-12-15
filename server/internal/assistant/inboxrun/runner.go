@@ -6,26 +6,63 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
-// Host is what the component needs from the root assistant package. The root
-// implements it with thin adapters over the inbox book and settings store.
+// Host is what the component needs from the root assistant package. Only the
+// inbox round entry point and one existence probe touch the root book; the
+// root adapter is a handful of one-line methods.
 type Host interface {
 	// Store returns the durable settings KV (the manager store).
 	Store() KV
-	// LastSourceRuns returns the latest source_run time per source id, used for
-	// interval throttling so the component needs no Service field.
-	LastSourceRuns(ctx context.Context) map[string]time.Time
-	// CollectThings applies one source's things through the normal Inbox
-	// collection path (dedup, persistence, deterministic rule tier) and reports
-	// the resulting items.
-	CollectThings(ctx context.Context, sourceID, name string, things []connectorwire.InboxThing) ([]CollectedItem, error)
-	// ApplyVerdict files (done), FYIs (fyi) or elevates (escalate) one item. A
-	// script failure also calls this with escalate.
-	ApplyVerdict(ctx context.Context, itemID, action, note string) error
+	// ApplyRound applies one inbox round through the normal collection path
+	// (dedup, persistence, deterministic rule tier).
+	ApplyRound(ctx context.Context, round assistantwire.InboxRound) error
+	// Exists reports whether the item for one source move is already in the book.
+	Exists(sourceID, thread, last string) bool
+	// Done files one item through the owner-archive path, including its
+	// exclusive spawned to-dos.
+	Done(ctx context.Context, itemID string) error
 	// Logf records a diagnostic line.
 	Logf(format string, args ...any)
+}
+
+// applyRound runs one named source round and reports the resulting items, with
+// New set from a pre-collection existence probe.
+func (r *Runner) applyRound(ctx context.Context, sourceID, name string, things []connectorwire.InboxThing) ([]CollectedItem, error) {
+	existed := make(map[string]bool, len(things))
+	for _, t := range things {
+		existed[ConnectorItemID(sourceID, t.Thread, t.Last)] = r.host.Exists(sourceID, t.Thread, t.Last)
+	}
+	round := assistantwire.InboxRound{Round: "inboxrun:" + name, Sources: []assistantwire.InboxSource{{ID: sourceID, Name: name, Things: things}}}
+	if err := r.host.ApplyRound(ctx, round); err != nil {
+		return nil, err
+	}
+	items := CollectedFromThings(things, existed, ConnectorItemID)
+	for i := range items {
+		items[i].SourceName = name
+	}
+	return items, nil
+}
+
+// applyVerdict settles one item: done uses the owner-archive path (so its
+// exclusive spawned to-dos settle too), fyi re-presents a tier-only round
+// through collection, escalate leaves the item on the normal user/AI path.
+func (r *Runner) applyVerdict(ctx context.Context, it CollectedItem, action, note string) error {
+	switch action {
+	case VerdictDone:
+		return r.host.Done(ctx, it.ID)
+	case VerdictFYI:
+		things := VerdictThings(it, action, note)
+		name := it.SourceName
+		if name == "" {
+			name = "run-script"
+		}
+		return r.host.ApplyRound(ctx, assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: SourceID, Name: name, Things: things}}})
+	default:
+		return nil
+	}
 }
 
 // Runner runs command sources and script rules. It is stateless: interval
@@ -49,7 +86,7 @@ func (r *Runner) RunDue(ctx context.Context, cfg Config) int {
 		return 0
 	}
 	now := r.now().UTC()
-	lastRuns := r.host.LastSourceRuns(ctx)
+	lastRuns := LastRunTimes(ctx, r.host.Store())
 	ran := 0
 	for _, src := range cfg.Sources {
 		if !src.Enabled {
@@ -100,7 +137,7 @@ func (r *Runner) RunSource(ctx context.Context, cfg Config, src CommandSource) {
 		return
 	}
 	things := ToThings(src, records, started)
-	items, err := r.host.CollectThings(ctx, SourceID, src.Name, things)
+	items, err := r.applyRound(ctx, SourceID, src.Name, things)
 	if err != nil {
 		_ = AppendAudit(ctx, r.host.Store(), AuditEntry{
 			Kind: "source_run", RefID: src.ID, RefName: src.Name, OK: false,
@@ -181,7 +218,7 @@ func (r *Runner) runScriptFor(ctx context.Context, rule *Rule, sc Script, it Col
 		// Fail closed: the item stays on the normal user/AI path.
 		verdict.Action = VerdictEscalate
 	}
-	applyErr := r.host.ApplyVerdict(ctx, it.ID, verdict.Action, note)
+	applyErr := r.applyVerdict(ctx, it, verdict.Action, note)
 	detail := note
 	if applyErr != nil {
 		detail = clip(fmt.Sprintf("%s; apply: %v", detail, applyErr), 512)
@@ -213,6 +250,12 @@ func (r *Runner) Loop(ctx context.Context, load func(context.Context) (Config, e
 			r.tick(ctx, load)
 		}
 	}
+}
+
+// LoopWithStore runs Loop, loading the registration from kv on every tick. It
+// keeps the root wiring to a single call.
+func (r *Runner) LoopWithStore(ctx context.Context, kv KV) {
+	r.Loop(ctx, func(c context.Context) (Config, error) { return LoadConfig(c, kv) })
 }
 
 func (r *Runner) tick(ctx context.Context, load func(context.Context) (Config, error)) {

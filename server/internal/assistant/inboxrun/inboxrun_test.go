@@ -146,3 +146,18 @@ func TestItemIDStableAndDistinct(t *testing.T) {
 		t.Fatalf("ids: %q %q %q", a, b, c)
 	}
 }
+
+func TestVerdictThingsRoundTrip(t *testing.T) {
+	it := CollectedItem{Thread: "command/k1", Last: "k1", Tags: []Tag{{Key: "repo", Value: "o/r", Name: "o/r"}}}
+	done := VerdictThings(it, VerdictDone, "  merged  ")
+	if len(done) != 1 || done[0].Done != "read" || done[0].Thread != it.Thread || len(done[0].Tags) != 1 {
+		t.Fatalf("done things: %+v", done)
+	}
+	fyi := VerdictThings(it, VerdictFYI, "note")
+	if len(fyi) != 1 || string(fyi[0].Tier) != "fyi" || fyi[0].Why != "note" || len(fyi[0].Tags) != 1 {
+		t.Fatalf("fyi things: %+v", fyi)
+	}
+	if got := VerdictThings(it, VerdictEscalate, ""); got != nil {
+		t.Fatalf("escalate must produce no round, got %+v", got)
+	}
+}

@@ -51,6 +51,24 @@ func ToThings(src CommandSource, records []Record, now time.Time) []connectorwir
 	return things
 }
 
+// VerdictThings re-presents one decided item through the normal collection
+// path: done archives it (DoneRead, over without the user), fyi lowers it to
+// FYI with the note as reason. Escalate returns nil: the item stays on its
+// deterministic action tier and hence the normal user/AI path.
+func VerdictThings(it CollectedItem, action, note string) []connectorwire.InboxThing {
+	// Carry the existing tags so applyConnector's exact-move comparison does
+	// not treat the verdict round as a tag removal and wipe the item's tags.
+	tags := toWireTags(it.Tags)
+	switch action {
+	case VerdictDone:
+		return []connectorwire.InboxThing{{Thread: it.Thread, Last: it.Last, Done: connectorwire.DoneRead, Why: clip(note, 300), Tags: tags}}
+	case VerdictFYI:
+		return []connectorwire.InboxThing{{Thread: it.Thread, Last: it.Last, Tier: connectorwire.TierFYI, Why: clip(note, 300), Tags: tags}}
+	default:
+		return nil
+	}
+}
+
 func mergeTags(a, b []Tag) []Tag {
 	seen := map[string]bool{}
 	var out []Tag
@@ -86,7 +104,7 @@ func CollectedFromThings(things []connectorwire.InboxThing, existed map[string]b
 	out := make([]CollectedItem, 0, len(things))
 	for _, t := range things {
 		id := idOf(SourceID, t.Thread, t.Last)
-		ci := CollectedItem{ID: id, Title: t.Title, Preview: t.Preview, Body: t.Context, New: !existed[id]}
+		ci := CollectedItem{ID: id, Thread: t.Thread, Last: t.Last, Title: t.Title, Preview: t.Preview, Body: t.Context, New: !existed[id]}
 		for _, tg := range t.Tags {
 			ci.Tags = append(ci.Tags, Tag{Key: tg.Key, Value: tg.Value, Name: tg.Name})
 		}
