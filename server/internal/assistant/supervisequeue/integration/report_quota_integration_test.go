@@ -92,11 +92,10 @@ func (s *reportQuotaStore) reportCount() int { s.mu.Lock(); defer s.mu.Unlock();
 
 func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResult) {
 	t.Helper()
-	st, _, report := reportClientFor(t, "mcp.call")
-	return st, report
+	return reportClientFor(t, "mcp.call")
 }
 
-func reportClientFor(t *testing.T, method string) (*reportQuotaStore, *backlogHub, func(string) proto.ToolResult) {
+func reportClientFor(t *testing.T, method string) (*reportQuotaStore, func(string) proto.ToolResult) {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -131,6 +130,7 @@ func reportClientFor(t *testing.T, method string) (*reportQuotaStore, *backlogHu
 	hub := &backlogHub{sessions: []proto.Session{lead, worker}, transcript: map[string][]proto.Item{}}
 	if method == assistantwire.NodeReadonlyStop {
 		base.supervision[0].Supervisor = "dispatch-conv"
+		base.supervision[0].SupervisorSource = "plan"
 		hub.sessions = append(hub.sessions, proto.Session{SessionID: "dispatch-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	}
 	svc := assistant.New(assistant.Options{
@@ -162,11 +162,11 @@ func reportClientFor(t *testing.T, method string) (*reportQuotaStore, *backlogHu
 		return res
 	}
 
-	return st, hub, report
+	return st, report
 }
 
-func TestReadonlyStopAlertsAssignedSupervisorDuringWork(t *testing.T) {
-	st, hub, report := reportClientFor(t, assistantwire.NodeReadonlyStop)
+func TestReadonlyStopRecordsOnceForAssignedSupervisorDuringWork(t *testing.T) {
+	st, report := reportClientFor(t, assistantwire.NodeReadonlyStop)
 	raw, _ := json.Marshal(map[string]any{
 		"report_id": "10000000-0000-4000-8000-000000000004", "report_todo_id": "todo_agy_quota",
 		"reported_at": time.Now().UTC(), "readonly_tool": "Bash", "readonly_reason": "deny_shell_syntax",
@@ -177,22 +177,18 @@ func TestReadonlyStopAlertsAssignedSupervisorDuringWork(t *testing.T) {
 			t.Fatalf("stop report: %+v", res)
 		}
 	}
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if st.reportCount() == 1 && len(hub.snapshotSends()) > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.reports) != 1 {
+		t.Fatalf("expected one durable feed entry, got %d", len(st.reports))
 	}
-	var notices []recordedSend
-	for _, send := range hub.snapshotSends() {
-		if strings.Contains(send.Text, "two consecutive refusals") {
-			notices = append(notices, send)
-		}
-	}
-	if len(notices) != 1 || notices[0].SessionID != "dispatch-conv" ||
-		!strings.Contains(notices[0].Text, "Bash") || !strings.Contains(notices[0].Text, "shell syntax") ||
-		strings.Contains(notices[0].Text, "private-input") || st.reportCount() != 1 {
-		t.Fatalf("expected one sanitized alert and one feed entry, got %+v and %d", notices, st.reportCount())
+	row := st.reports[0]
+	var body assistantwire.FeedReportBody
+	if err := json.Unmarshal(row.Body, &body); err != nil || row.Conversation != "dispatch-conv" ||
+		body.Kind != "blocked" || !strings.Contains(body.Text, "two consecutive refusals") ||
+		!strings.Contains(body.Text, "Bash") || !strings.Contains(body.Text, "shell syntax") ||
+		strings.Contains(body.Text, "private-input") || len(body.Evidence) != 0 {
+		t.Fatalf("expected a sanitized stop report in the assigned supervisor's feed, got %+v (%v)", row, err)
 	}
 }
 
