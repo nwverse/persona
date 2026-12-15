@@ -454,7 +454,7 @@ func TestSentMailboxWithoutListExtended(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	sent, err := s.sentMailbox(ctx, srv.testAccount())
+	sent, err := s.imap().SentMailbox(ctx, srv.testAccount())
 	if err != nil {
 		t.Fatalf("sentMailbox: %v", err)
 	}
@@ -902,7 +902,7 @@ func TestListMessagesBeforeUIDOne(t *testing.T) {
 		IMAPPort:     ln.Addr().(*net.TCPAddr).Port,
 		IMAPSecurity: "none",
 	}
-	uids, err := s.gmailSearch(ctx, gmailAcct, "INBOX", "from:alice@example.com", 1)
+	uids, err := s.imap().GmailSearch(ctx, gmailAcct, "INBOX", "from:alice@example.com", 1)
 	if err != nil {
 		t.Fatalf("gmailSearch(beforeUID=1): %v", err)
 	}
