@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -15,10 +16,12 @@ import (
 // OwnerProposal). Handing text to one's own custody descendant stays inside the boundary even when tagged sensitive,
 // while the health space (whose default category is health) still confirms every hand-off including to its own child.
 func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
 	s, f, store := infoUseService(t)
 	s.noInfoTag = false
-	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "qa-machine", "qa-main" })
+	f.setHello(func(h *Hello) { h.Assistant.MachineID, h.Assistant.Machines = "qa-machine", []string{"qa-machine"} })
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.MainMachineID, v.Main = "qa-machine", "qa-machine", "qa-main" })
 	f.setSessions("qa-machine",
 		proto.Session{SessionID: "qa-main", MachineID: "qa-machine", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "qa-plain-1", MachineID: "qa-machine", Assistant: true, Space: "qa-plain", Status: proto.StatusIdle},
@@ -32,8 +35,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	s.recordSubagentLink("box", "child-plain", "qa-machine", "qa-plain-1", proto.SubagentOriginA2A)
 	s.recordSubagentLink("box", "child-health", "qa-machine", "qa-health-1", proto.SubagentOriginA2A)
 
-	// 1. Tagging failure/timeout in ordinary space -> uses default (general), no card, consistent across repeats
-	// (even outside the custody boundary).
+	// A tagging timeout in an ordinary space uses the general default.
 	f.mu.Lock()
 	f.infoTagFails = true
 	f.mu.Unlock()
@@ -60,7 +62,8 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	}
 
 	if ok, _, err := s.confirmOutbound(ctx, "qa-machine", "qa-main", "task_create", "Local task", "summary", nil); err != nil || !ok {
-		t.Fatalf("local task: %v %v", ok, err)
+		space, known := s.selfSpace(context.Background(), "qa-main")
+		t.Fatalf("local task: allowed=%v err=%v space=%q known=%v", ok, err, space, known)
 	}
 	if err := store.AddInfoCategories(ctx, db.InfoCategoryConversation, "qa-main", []string{"legal_id"}, db.InfoCategoryByUser, ""); err != nil {
 		t.Fatal(err)
