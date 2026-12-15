@@ -237,8 +237,9 @@ func TestInsertTodoDecisionLongCardQuestions(t *testing.T) {
 	if err != nil || len(inserted) != 1 {
 		t.Fatalf("second question: inserted %d, err=%v", len(inserted), err)
 	}
-	second.ID = "another_retry"
-	if _, inserted, err := d.CommitTodoAnswer(ctx, id, []TodoDecisionRow{second}, nil, at); err != nil || len(inserted) != 0 {
+	retry = second
+	retry.ID = "another_retry"
+	if _, inserted, err := d.CommitTodoAnswer(ctx, id, []TodoDecisionRow{retry}, nil, at); err != nil || len(inserted) != 0 {
 		t.Fatalf("duplicate answer: inserted %d, err=%v", len(inserted), err)
 	}
 	rows, err := d.ListTodoDecisions(ctx, id, true)
