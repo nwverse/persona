@@ -5,16 +5,14 @@ import (
 	"errors"
 	"net"
 	"os"
-	"path/filepath"
 	"runtime"
-	"strings"
-	"sync"
-	"time"
 	"unsafe"
 
 	"github.com/tailscale/go-winio"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/nwverse/persona/server/internal/node/codexdesktop"
 )
 
 // The Codex App's bus on Windows (codex_desktop.go): the App's main process (ChatGPT.exe, package OpenAI.Codex) serves
@@ -34,58 +32,23 @@ func codexDesktopBusAvailable(home string) bool {
 	return home != "" && codexPipeUp(codexDesktopPipe) && codexGlobalStateExists(home)
 }
 
-var getCodexPackageFamily = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetPackageFamilyName")
-
-// Windows can keep old copies of the CLI around after an update. Match the
-// running GUI's package to the registered codex:// handler before using its CLI.
-func codexPackageFamily(pid uint32) string {
-	if getCodexPackageFamily.Find() != nil {
-		return ""
-	}
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return ""
-	}
-	defer windows.CloseHandle(h)
-	var buf [256]uint16
-	n := uint32(len(buf))
-	r, _, _ := getCodexPackageFamily.Call(uintptr(h), uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&buf[0])))
-	if r != 0 {
-		return ""
-	}
-	return windows.UTF16ToString(buf[:])
-}
-
-func codexQueuePackageMatches(handler, family string) bool {
-	name, app, ok := strings.Cut(handler, "!")
-	return ok && app != "" && strings.HasPrefix(strings.ToLower(name), "openai.codex_") && strings.EqualFold(name, family)
-}
-
 func runningCodexDesktopCLI(home string) string {
 	user, err := os.UserHomeDir()
 	if err != nil || !codexQueueDefaultHome(home, user) || !codexGlobalStateExists(home) {
 		return ""
 	}
 	handler := assocString("codex", assocStrAppID)
-	var session uint32
-	if handler == "" || windows.ProcessIdToSessionId(uint32(os.Getpid()), &session) != nil {
+	if handler == "" {
 		return ""
 	}
 	for _, p := range scanCodexProcesses() {
 		if !p.desktop || p.endpoint != "" || (p.home != "" && !codexQueueDefaultHome(p.home, user)) {
 			continue
 		}
-		var sid uint32
-		if windows.ProcessIdToSessionId(uint32(p.pid), &sid) != nil || sid != session {
-			continue
-		}
-		exe, err := processExecPath(p.pid)
-		if err != nil || !strings.EqualFold(filepath.Base(exe), "ChatGPT.exe") || !codexQueuePackageMatches(handler, codexPackageFamily(uint32(p.pid))) {
-			continue
-		}
-		cli := filepath.Join(filepath.Dir(exe), "resources", "codex.exe")
-		if st, err := os.Stat(cli); err == nil && st.Mode().IsRegular() {
-			return cli
+		if exe, err := processExecPath(p.pid); err == nil {
+			if cli := codexdesktop.BundledCLI(handler, uint32(p.pid), exe); cli != "" {
+				return cli
+			}
 		}
 	}
 	return ""
@@ -101,36 +64,8 @@ var codexDesktopQueueCLI = func(home string) string {
 	return ""
 }
 
-// codexPipeUp says whether the named pipe exists, from the pipe namespace's listing: opening it (os.Stat does, through
-// CreateFile) would take one of the App's free instances for a moment, or connect to it. Kept a few seconds, as the
-// session list asks once per App thread every second.
-func codexPipeUp(name string) bool {
-	codexPipeSeen.Lock()
-	defer codexPipeSeen.Unlock()
-	if codexPipeSeen.name == name && time.Since(codexPipeSeen.at) < codexPipeTTL {
-		return codexPipeSeen.up
-	}
-	p, err := windows.UTF16PtrFromString(name)
-	up := false
-	if err == nil {
-		var d windows.Win32finddata
-		if h, err := windows.FindFirstFile(p, &d); err == nil {
-			windows.FindClose(h)
-			up = true
-		}
-	}
-	codexPipeSeen.name, codexPipeSeen.at, codexPipeSeen.up = name, time.Now(), up
-	return up
-}
-
-const codexPipeTTL = 2 * time.Second
-
-var codexPipeSeen struct {
-	sync.Mutex
-	name string
-	at   time.Time
-	up   bool
-}
+var codexPipeSeen codexdesktop.PipeProbe
+var codexPipeUp = codexPipeSeen.Up
 
 func dialCodexDesktopBus(ctx context.Context, _ string) (net.Conn, error) {
 	return winio.DialPipeContext(ctx, codexDesktopPipe)

@@ -20,6 +20,7 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/node/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -391,10 +392,7 @@ func verifyCodexSeedSettings(ctx context.Context, home, thread, model, effort st
 		return fmt.Errorf("read Codex Desktop settings: %w", err)
 	}
 	saved, ok := rows[thread]
-	if !ok || (model != "" && saved.Model != model) || (effort != "" && saved.Effort != effort) {
-		return errors.New("Codex Desktop did not save the requested model or reasoning effort")
-	}
-	return nil
+	return codexdesktop.CheckSettings(ok, model, effort, saved.Model, saved.Effort)
 }
 
 // Apply settings only while creating a new thread, before the desktop owns it.
