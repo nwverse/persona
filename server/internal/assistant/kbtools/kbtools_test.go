@@ -189,6 +189,12 @@ func TestKBListRanksAndStamps(t *testing.T) {
 	if got := h.tool(t, ctx, "kb_list", `{"kind":"meetings"}`); got != i18n.T("en", "assistant-kb_tools.list_empty") {
 		t.Fatalf("kb_list of an empty kind in English: %q", got)
 	}
+	if err := h.e.Store.PutItem(&kb.Item{Kind: kb.KindMeeting, ID: "mt-retro", Title: "Retro", At: when}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.tool(t, ctx, "kb_list", `{"kind":"meetings"}`); got != "- mt-retro · Retro <|0>  2026-12-04 04:00\n" {
+		t.Fatalf("kb_list meetings: %q", got)
+	}
 }
 
 // A conversation that writes to other people lists and reads no sensitive document (a sensitive one, or one of a
@@ -377,6 +383,17 @@ func TestKBUnderARoomScope(t *testing.T) {
 	if got := h.tool(t, room, "kb_search", `{"query":"OrchardToken","messages":false}`); strings.Contains(got, "orchard") {
 		t.Fatalf("a room's search: %q", got)
 	}
+	if got := h.tool(t, ctx, "kb_get", `{"kind":"recordings","id":"rec-private"}`); !strings.Contains(got, "Private") {
+		t.Fatalf("the owner's kb_get of a private recording: %q", got)
+	}
+	if got := h.tool(t, room, "kb_get", `{"kind":"recordings","id":"rec-public"}`); !strings.Contains(got, "Public") {
+		t.Fatalf("a room's kb_get of a recording marked not private: %q", got)
+	}
+	for _, args := range []string{`{"kind":"recordings","id":"rec-private"}`, `{"kind":"projects","id":"orchard"}`} {
+		if out, err := New(h).Tool(room, "kb_get", json.RawMessage(args)); !errors.Is(err, kb.ErrNotFound) {
+			t.Fatalf("a room's kb_get %s: %q %v", args, out, err)
+		}
+	}
 }
 
 // kb_update: what it writes is checked first (the Host's check, with the update's arguments as they came), a refused
@@ -489,20 +506,67 @@ func TestKBSearchPrivateProfileForAnOutwardReader(t *testing.T) {
 	if out := h.tool(t, ctx, "kb_search", `{"query":"chats/dm-a","kind":"people","messages":false}`); !strings.Contains(out, "may be leaving soon") {
 		t.Fatalf("the owner's kb_search:\n%s", out)
 	}
+	if out := h.tool(t, ctx, "kb_search", `{"query":"chats/dm-a","messages":false}`); !strings.Contains(out, "may be leaving soon") {
+		t.Fatalf("the owner's kb_search of every kind:\n%s", out)
+	}
 	h.outward = true
-	out := h.tool(t, ctx, "kb_search", `{"query":"chats/dm-a","kind":"people","messages":false,"limit":2}`)
-	for _, p := range []string{"too slow to answer", "may be leaving soon", "asked about other teams"} {
-		if strings.Contains(out, p) {
-			t.Errorf("an outward reader found %q:\n%s", p, out)
+	for _, args := range []string{
+		`{"query":"chats/dm-a","kind":"people","messages":false,"limit":2}`,
+		`{"query":"chats/dm-a","messages":false,"limit":2}`, // every kind
+	} {
+		out := h.tool(t, ctx, "kb_search", args)
+		for _, p := range []string{"too slow to answer", "may be leaving soon", "asked about other teams"} {
+			if strings.Contains(out, p) {
+				t.Errorf("an outward reader's kb_search %s found %q:\n%s", args, p, out)
+			}
+		}
+		for _, w := range []string{"leads the sample project", "send the sample notes"} {
+			if !strings.Contains(out, w) {
+				t.Errorf("an outward reader's kb_search %s lost %q:\n%s", args, w, out)
+			}
+		}
+		if strings.Count(out, "\n") != 2 {
+			t.Errorf("the private lines took up kb_search %s's limit:\n%s", args, out)
 		}
 	}
-	for _, w := range []string{"leads the sample project", "send the sample notes"} {
-		if !strings.Contains(out, w) {
-			t.Errorf("an outward reader lost %q:\n%s", w, out)
+}
+
+// kb_search reads the chats' messages unless it is told not to, and answers with at most 40 lines when it is given
+// no limit, and with at most 200 whatever limit it is given.
+func TestKBSearchMessagesAndLimits(t *testing.T) {
+	h := newHost(t)
+	ctx := context.Background()
+	at := time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC)
+	c := &kb.Chat{ID: kb.ChatID("lark", "f1"), Source: "lark", SourceID: "f1", Kind: "group", Name: "Launch group", Created: at}
+	if err := h.e.Store.PutChat(c); err != nil {
+		t.Fatal(err)
+	}
+	lines := make([]kb.Line, 0, 210)
+	for i := range 210 {
+		lines = append(lines, kb.Line{At: at.Add(time.Duration(i) * time.Minute), Sender: "Example Sender", Text: fmt.Sprintf("RolloutToken step %d", i)})
+	}
+	if err := h.e.Store.AppendMessages(c, lines); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args string
+		want int
+	}{
+		{`{"query":"RolloutToken"}`, 40},
+		{`{"query":"RolloutToken","messages":true,"limit":3}`, 3},
+		{`{"query":"RolloutToken","limit":500}`, 200},
+		{`{"query":"RolloutToken","kind":"chats"}`, 40},
+		{`{"query":"RolloutToken","kind":"chats","limit":500}`, 200},
+	} {
+		out := h.tool(t, ctx, "kb_search", tc.args)
+		if n, m := strings.Count(out, "\n"), strings.Count(out, "chats/lark-f1/messages/"); n != tc.want || m != tc.want {
+			t.Errorf("kb_search %s: %d lines, %d of them messages, want %d:\n%s", tc.args, n, m, tc.want, out)
 		}
 	}
-	if strings.Count(out, "\n") != 2 {
-		t.Errorf("the private lines took up the limit:\n%s", out)
+	for _, args := range []string{`{"query":"RolloutToken","messages":false}`, `{"query":"RolloutToken","kind":"chats","messages":false}`} {
+		if got := h.tool(t, ctx, "kb_search", args); got != i18n.T(i18n.Default, "assistant-kb_tools.search_empty", i18n.Args{"query": "RolloutToken"}) {
+			t.Errorf("kb_search %s: %q", args, got)
+		}
 	}
 }
 
