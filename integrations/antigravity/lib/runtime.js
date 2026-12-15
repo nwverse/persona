@@ -999,7 +999,7 @@ function rememberLiveBase(rawId, transcript, opts, mapped) {
   const turn = transcript.live;
   if (turn && mapped.capturedState && turn === liveOverlay(toPersonaId(rawId)) &&
       opts.sentMsgVersion === sentMsgVersionOf(rawId)) {
-    const base = trimTailItems(mapped.capturedItems, MAX_ROLLING_TAIL_ITEMS, MAX_ROLLING_TAIL_ENTRY_BYTES - 4096);
+    const base = trimTailItems(mapped.capturedItems, MAX_ROLLING_TAIL_ENTRY_BYTES - 4096);
     saveRollingTail(rawId, {
       ...base, bytes: base.bytes + 4096, live: new WeakRef(turn), sentMsgVersion: opts.sentMsgVersion,
       history: transcript.history, offset: transcript.immutablePrefix, windowBaseState: mapped.capturedState,
@@ -1363,40 +1363,7 @@ function deleteRollingTail(rawId) {
 function saveRollingTail(rawId, entry) {
   deleteRollingTail(rawId);
   if (stopped || archived.has(rawId) || !entry) return;
-  // Refuse active entries only if their minimal cursor exceeds the cap.
-  if (entry.bytes > MAX_ROLLING_TAIL_ENTRY_BYTES) {
-    const winBytes = stepsWeightRange(entry.cursor?.windowSteps || []) + stepsWeightRange(entry.cursor?.trailingSteps || []);
-    const fitted = fitRollingTailEntry(entry.windowBaseItems || [], entry.items || [], winBytes, {
-      prefixMaxSeq: entry.windowBasePrefixMaxSeq || 0,
-      minSeq: entry.windowBaseMinSeq ?? Infinity,
-      complete: !!entry.windowBaseComplete,
-      prefixPagePrompts: entry.windowBasePrefixPagePrompts || 0,
-      prefixPromptDistance: entry.windowBasePrefixPromptDistance || 0,
-    }, {
-      prefixMaxSeq: entry.prefixMaxSeq || 0,
-      minSeq: entry.minSeq ?? Infinity,
-      complete: !!entry.complete,
-      prefixPagePrompts: entry.prefixPagePrompts || 0,
-      prefixPromptDistance: entry.prefixPromptDistance || 0,
-    });
-    if (!fitted || fitted.bytes > MAX_ROLLING_TAIL_ENTRY_BYTES) return;
-    entry = {
-      ...entry,
-      windowBaseItems: fitted.base.items,
-      windowBasePrefixMaxSeq: fitted.base.prefixMaxSeq,
-      windowBaseMinSeq: fitted.base.minSeq,
-      windowBaseComplete: fitted.base.complete,
-      windowBasePrefixPagePrompts: fitted.base.prefixPagePrompts,
-      windowBasePrefixPromptDistance: fitted.base.prefixPromptDistance,
-      items: fitted.full.items,
-      prefixMaxSeq: fitted.full.prefixMaxSeq,
-      minSeq: fitted.full.minSeq,
-      complete: fitted.full.complete,
-      prefixPagePrompts: fitted.full.prefixPagePrompts,
-      prefixPromptDistance: fitted.full.prefixPromptDistance,
-      bytes: fitted.bytes,
-    };
-  }
+  if (entry.bytes > MAX_ROLLING_TAIL_ENTRY_BYTES) return;
   const tier = incTierOf(rawId);
   for (let pass = 0; pass <= tier && (rollingTails.size >= MAX_ROLLING_TAILS || rollingTailBytes + entry.bytes > MAX_ROLLING_TAIL_TOTAL_BYTES); pass++) {
     for (const [k] of rollingTails) {
@@ -1617,32 +1584,23 @@ function isTailUserBoundary(items, i) {
   return !(prev?.role === "user" && (prev?.kind === "text" || prev?.kind === "image") && prev?.seq === it.seq);
 }
 
-function trimTailItems(
-  items,
-  maxItems,
-  maxBytes,
-  prevPrefixMaxSeq = 0,
-  prevMinSeq = Infinity,
-  prevComplete = true,
-  prevPrefixPagePrompts = 0,
-  prevPrefixPromptDistance = 0,
-  softBytes = maxBytes,
-) {
+function trimTailItems(items, maxBytes, prev = {}, { softBytes = maxBytes, shared } = {}) {
   let first = items.length;
   let count = 0;
   let totalBytes = 0;
   let tailPrompts = 0;
-  while (first > 0 && count < maxItems) {
+  while (first > 0 && count < MAX_ROLLING_TAIL_ITEMS) {
     const seq = items[first - 1]?.seq;
     let start = first;
     let groupBytes = 0;
     while (start > 0 && items[start - 1]?.seq === seq) {
       start--;
-      groupBytes += itemWeight(items[start]);
+      // The prefix and the latest page share item objects. A second array
+      // still owns one pointer per item, plus the weight of unshared items.
+      groupBytes += (shared ? 8 : 0) + (shared?.has(items[start]) ? 0 : itemWeight(items[start]));
     }
     const groupLen = first - start;
-    if (count > 0 && (count + groupLen > maxItems || totalBytes + groupBytes > maxBytes)) break;
-    if (count === 0 && totalBytes + groupBytes > maxBytes) break;
+    if (totalBytes + groupBytes > maxBytes || (count && count + groupLen > MAX_ROLLING_TAIL_ITEMS)) break;
     if (count > 0 && totalBytes + groupBytes > softBytes &&
         (tailPrompts >= ROLLING_TAIL_TARGET_TURNS || count >= ROLLING_TAIL_TARGET_TURN_ITEMS)) {
       break;
@@ -1655,10 +1613,8 @@ function trimTailItems(
     totalBytes += groupBytes;
   }
   const tail = first === 0 ? items : items.slice(first);
-  const complete = prevComplete && first === 0;
-  let prefixMaxSeq = prevPrefixMaxSeq;
-  let minSeq = prevMinSeq;
-  let prefixPagePrompts = prevPrefixPagePrompts;
+  const complete = (prev.complete ?? true) && first === 0;
+  let { prefixMaxSeq = 0, minSeq = Infinity, prefixPagePrompts = 0 } = prev;
   let lastDroppedPrompt = -1;
   for (let i = 0; i < first; i++) {
     const it = items[i];
@@ -1674,26 +1630,12 @@ function trimTailItems(
   }
   const prefixPromptDistance = lastDroppedPrompt >= 0
     ? first - lastDroppedPrompt
-    : (prevPrefixPromptDistance > 0 ? prevPrefixPromptDistance + first : 0);
+    : (prev.prefixPromptDistance > 0 ? prev.prefixPromptDistance + first : 0);
   for (let i = 0; i < tail.length; i++) {
     const s = tail[i]?.seq;
     if (typeof s === "number" && s < minSeq) minSeq = s;
   }
   return { items: tail, complete, prefixMaxSeq, minSeq, prefixPagePrompts, prefixPromptDistance, bytes: totalBytes };
-}
-
-function extraBaseItemBytes(baseItems, fullItems) {
-  if (!Array.isArray(baseItems) || !baseItems.length || baseItems === fullItems) return 0;
-  let extra = baseItems.length * 8;
-  if (!Array.isArray(fullItems) || !fullItems.length) {
-    for (let i = 0; i < baseItems.length; i++) extra += itemWeight(baseItems[i]);
-    return extra;
-  }
-  const shared = new Set(fullItems);
-  for (let i = 0; i < baseItems.length; i++) {
-    if (!shared.has(baseItems[i])) extra += itemWeight(baseItems[i]);
-  }
-  return extra;
 }
 
 function collectTailExtFiles(allItems, tailItems) {
@@ -1720,98 +1662,19 @@ function collectTailExtFiles(allItems, tailItems) {
   return map;
 }
 
-function trimUnsharedBasePrefix(baseItems, fullItems, maxExtraBytes, prev) {
-  const shared = new Set(fullItems);
-  let extra = baseItems === fullItems || !baseItems.length ? 0 : baseItems.length * 8;
-  const unsharedMask = new Uint8Array(baseItems.length);
-  if (extra > 0) {
-    for (let i = 0; i < baseItems.length; i++) {
-      if (!shared.has(baseItems[i])) {
-        unsharedMask[i] = 1;
-        extra += itemWeight(baseItems[i]);
-      }
-    }
-  }
-  if (extra <= maxExtraBytes) {
-    return {
-      items: baseItems,
-      complete: prev.complete,
-      prefixMaxSeq: prev.prefixMaxSeq,
-      minSeq: prev.minSeq,
-      prefixPagePrompts: prev.prefixPagePrompts,
-      prefixPromptDistance: prev.prefixPromptDistance,
-      extraBytes: extra,
-    };
-  }
-  let drop = 0;
-  while (drop < baseItems.length && extra > maxExtraBytes) {
-    const seq = baseItems[drop]?.seq;
-    while (drop < baseItems.length && baseItems[drop]?.seq === seq) {
-      extra -= 8;
-      if (unsharedMask[drop]) extra -= itemWeight(baseItems[drop]);
-      drop++;
-    }
-  }
-  let prefixMaxSeq = prev.prefixMaxSeq;
-  let minSeq = prev.minSeq;
-  let prefixPagePrompts = prev.prefixPagePrompts;
-  let lastDroppedPrompt = -1;
-  for (let i = 0; i < drop; i++) {
-    const it = baseItems[i];
-    const s = it?.seq;
-    if (typeof s === "number") {
-      if (s > prefixMaxSeq) prefixMaxSeq = s;
-      if (s < minSeq) minSeq = s;
-    }
-    if (isTailUserBoundary(baseItems, i) && isPagePrompt(it)) {
-      prefixPagePrompts++;
-      lastDroppedPrompt = i;
-    }
-  }
-  const prefixPromptDistance = lastDroppedPrompt >= 0
-    ? drop - lastDroppedPrompt
-    : (prev.prefixPromptDistance > 0 ? prev.prefixPromptDistance + drop : 0);
-  const kept = drop === 0 ? baseItems : baseItems.slice(drop);
-  for (let i = 0; i < kept.length; i++) {
-    const s = kept[i]?.seq;
-    if (typeof s === "number" && s < minSeq) minSeq = s;
-  }
-  return {
-    items: kept,
-    complete: prev.complete && drop === 0,
-    prefixMaxSeq,
-    minSeq,
-    prefixPagePrompts,
-    prefixPromptDistance,
-    extraBytes: extraBaseItemBytes(kept, fullItems),
-  };
-}
-
-function fitRollingTailEntry(slidRawItems, mappedRawItems, winBytes, basePrev, fullPrev = basePrev) {
-  const avail = MAX_ROLLING_TAIL_ENTRY_BYTES - 4096 - winBytes;
+function fitRollingTailEntry(baseItems, items, cursor, prev) {
+  const overhead = 4096 + stepsWeightRange(cursor.windowSteps) + stepsWeightRange(cursor.trailingSteps);
+  const avail = MAX_ROLLING_TAIL_ENTRY_BYTES - overhead;
   if (avail < 0) return null;
-  const softAvail = Math.max(0, Math.min(avail, SOFT_ROLLING_TAIL_ENTRY_BYTES - 4096 - winBytes));
-  const ptrReserve = slidRawItems === mappedRawItems && basePrev === fullPrev
-    ? 0 : Math.min(Math.floor(avail / 16), Math.min(MAX_ROLLING_TAIL_ITEMS, slidRawItems.length) * 8);
-  let full = trimTailItems(mappedRawItems, MAX_ROLLING_TAIL_ITEMS, Math.max(0, avail - ptrReserve),
-    fullPrev.prefixMaxSeq, fullPrev.minSeq, fullPrev.complete,
-    fullPrev.prefixPagePrompts, fullPrev.prefixPromptDistance, Math.max(0, softAvail - ptrReserve));
-  if (slidRawItems === mappedRawItems && basePrev === fullPrev) {
-    return { base: full, full, baseExtra: 0, bytes: 4096 + full.bytes + winBytes };
-  }
-  const baseTrim = trimTailItems(slidRawItems, MAX_ROLLING_TAIL_ITEMS, avail,
-    basePrev.prefixMaxSeq, basePrev.minSeq, basePrev.complete,
-    basePrev.prefixPagePrompts, basePrev.prefixPromptDistance, softAvail);
-  let base = trimUnsharedBasePrefix(baseTrim.items, full.items, Math.max(0, avail - full.bytes), baseTrim);
-  let baseExtra = base.extraBytes;
-  if (full.bytes + baseExtra > avail) {
-    full = trimTailItems(mappedRawItems, MAX_ROLLING_TAIL_ITEMS, Math.max(0, avail - base.items.length * 8),
-      fullPrev.prefixMaxSeq, fullPrev.minSeq, fullPrev.complete,
-      fullPrev.prefixPagePrompts, fullPrev.prefixPromptDistance, Math.max(0, softAvail - base.items.length * 8));
-    base = trimUnsharedBasePrefix(baseTrim.items, full.items, Math.max(0, avail - full.bytes), baseTrim);
-    baseExtra = base.extraBytes;
-  }
-  return { base, full, baseExtra, bytes: 4096 + full.bytes + baseExtra + winBytes };
+  const soft = Math.max(0, SOFT_ROLLING_TAIL_ENTRY_BYTES - overhead);
+  const reserve = baseItems === items ? 0 :
+    Math.min(Math.floor(avail / 16), Math.min(MAX_ROLLING_TAIL_ITEMS, baseItems.length) * 8);
+  const full = trimTailItems(items, avail - reserve, prev, { softBytes: Math.max(0, soft - reserve) });
+  if (baseItems === items) return { ...full, windowBase: full, bytes: overhead + full.bytes };
+
+  const prefix = trimTailItems(baseItems, avail, prev, { softBytes: soft });
+  const windowBase = trimTailItems(prefix.items, avail - full.bytes, prefix, { shared: new Set(full.items) });
+  return { ...full, windowBase, bytes: overhead + full.bytes + windowBase.bytes };
 }
 
 function tailWindowSlideOffset(committed, maxSteps = 32, maxBytes = 256 * 1024) {
@@ -1912,14 +1775,7 @@ function seedRollingTail(rawId, raw, fullCursor, mapped, exported, revisionRecor
   } else {
     return;
   }
-  const winBytes = stepsWeightRange(cursor.windowSteps) + stepsWeightRange(cursor.trailingSteps);
-  const fitted = fitRollingTailEntry(windowBaseRawItems, mapped.rawItems, winBytes, {
-    prefixMaxSeq: 0,
-    minSeq: Infinity,
-    complete: true,
-    prefixPagePrompts: 0,
-    prefixPromptDistance: 0,
-  });
+  const fitted = fitRollingTailEntry(windowBaseRawItems, mapped.rawItems, cursor);
   if (!fitted) return;
   const windowBaseMeta = computeStepMeta(null, raw.steps, 0, cursor.windowStartIndex, 0);
   const meta = cursor.windowStartIndex < raw.steps.length
@@ -1930,21 +1786,10 @@ function seedRollingTail(rawId, raw, fullCursor, mapped, exported, revisionRecor
     revisionRecord: revisionRecord || touchTranscriptRevision(cursor.target),
     sentMsgVersion: sentMsgVersionOf(rawId),
     windowBaseState,
-    windowBaseItems: fitted.base.items,
-    windowBasePrefixMaxSeq: fitted.base.prefixMaxSeq,
-    windowBaseMinSeq: fitted.base.minSeq,
-    windowBaseComplete: fitted.base.complete,
-    windowBasePrefixPagePrompts: fitted.base.prefixPagePrompts,
-    windowBasePrefixPromptDistance: fitted.base.prefixPromptDistance,
+    ...fitted,
     windowBaseMeta,
-    items: fitted.full.items,
     pendingReply: mapped.pendingReply ?? null,
     toSeq: mapped.toSeq,
-    prefixMaxSeq: fitted.full.prefixMaxSeq,
-    minSeq: fitted.full.minSeq,
-    complete: fitted.full.complete,
-    prefixPagePrompts: fitted.full.prefixPagePrompts,
-    prefixPromptDistance: fitted.full.prefixPromptDistance,
     meta,
     branch: raw.branch || "",
     revision: raw.revision || "",
@@ -1952,7 +1797,6 @@ function seedRollingTail(rawId, raw, fullCursor, mapped, exported, revisionRecor
     exportedHistory: exported.history,
     updates: raw.updates || {},
     sourceRevision: raw.updateVersion || 0,
-    bytes: fitted.bytes,
   });
 }
 
@@ -1996,7 +1840,7 @@ async function advanceRollingTailAsync(rawId, opts = {}) {
       ...(isSteeredInput ? { isSteeredInput } : {}),
       stepOffset: entry.cursor.windowStartIndex,
       resumeState: entry.windowBaseState,
-      resumeItems: entry.windowBaseItems,
+      resumeItems: entry.windowBase.items,
       turnEnded: false,
       ...(slideBy > 0 ? { captureStateAt: slideBy } : {}),
       captureEndState: true,
@@ -2008,7 +1852,7 @@ async function advanceRollingTailAsync(rawId, opts = {}) {
     const meta = computeStepMeta(entry.windowBaseMeta, res.allWindowSteps, 0, res.allWindowSteps.length, entry.cursor.windowStartIndex);
     let nextCursor = res.cursor;
     let nextBaseState = entry.windowBaseState;
-    let slidRawItems = entry.windowBaseItems;
+    let slidRawItems = entry.windowBase.items;
     let nextBaseMeta = entry.windowBaseMeta;
     if (slideBy > 0 && mapped.capturedState) {
       const evicted = nextCursor.windowSteps.slice(0, slideBy);
@@ -2022,15 +1866,7 @@ async function advanceRollingTailAsync(rawId, opts = {}) {
         windowSteps: nextCursor.windowSteps.slice(slideBy),
       };
     }
-    const winBytes = stepsWeightRange(nextCursor.windowSteps) + stepsWeightRange(nextCursor.trailingSteps);
-    const prevBasePrefix = {
-      prefixMaxSeq: entry.windowBasePrefixMaxSeq,
-      minSeq: entry.windowBaseMinSeq,
-      complete: entry.windowBaseComplete,
-      prefixPagePrompts: entry.windowBasePrefixPagePrompts || 0,
-      prefixPromptDistance: entry.windowBasePrefixPromptDistance || 0,
-    };
-    const fitted = fitRollingTailEntry(slidRawItems, mapped.rawItems, winBytes, prevBasePrefix, prevBasePrefix);
+    const fitted = fitRollingTailEntry(slidRawItems, mapped.rawItems, nextCursor, entry.windowBase);
     if (!fitted) {
       if (rollingTails.get(rawId) === entry) deleteRollingTail(rawId);
       return null;
@@ -2041,21 +1877,10 @@ async function advanceRollingTailAsync(rawId, opts = {}) {
       revisionRecord: touchTranscriptRevision(nextCursor.target) || entry.revisionRecord,
       sentMsgVersion: entry.sentMsgVersion,
       windowBaseState: nextBaseState,
-      windowBaseItems: fitted.base.items,
-      windowBasePrefixMaxSeq: fitted.base.prefixMaxSeq,
-      windowBaseMinSeq: fitted.base.minSeq,
-      windowBaseComplete: fitted.base.complete,
-      windowBasePrefixPagePrompts: fitted.base.prefixPagePrompts,
-      windowBasePrefixPromptDistance: fitted.base.prefixPromptDistance,
+      ...fitted,
       windowBaseMeta: nextBaseMeta,
-      items: fitted.full.items,
       pendingReply: mapped.pendingReply ?? null,
       toSeq: mapped.toSeq,
-      prefixMaxSeq: fitted.full.prefixMaxSeq,
-      minSeq: fitted.full.minSeq,
-      complete: fitted.full.complete,
-      prefixPagePrompts: fitted.full.prefixPagePrompts,
-      prefixPromptDistance: fitted.full.prefixPromptDistance,
       meta,
       branch: res.branch || "",
       revision: res.revision || "",
@@ -2063,7 +1888,6 @@ async function advanceRollingTailAsync(rawId, opts = {}) {
       exportedHistory: incExportedHistory(rawId, res.compact, res.branch, res.generation),
       updates: res.updates || {},
       sourceRevision: res.updateVersion || 0,
-      bytes: fitted.bytes,
     };
     saveRollingTail(rawId, updated);
     return updated;
