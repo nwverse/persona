@@ -26,14 +26,17 @@ const ProjectPlansDirectory = ".persona/plans"
 // ShouldDeny reports whether a tool call must be refused before execution on a readonly dispatch.
 // Only provably read-only Bash inspection passes; every mutating built-in and PowerShell fails closed.
 func ShouldDeny(toolName string, toolInput json.RawMessage, cwd string, stateDirs ...string) bool {
+	return !Evaluate(toolName, toolInput, cwd, nil, stateDirs...).Allowed
+}
+
+func Evaluate(toolName string, toolInput json.RawMessage, cwd string, external readonlycmd.ExternalClassifier, stateDirs ...string) readonlycmd.Verdict {
 	switch toolName {
 	case "Bash":
-		return !readonlycmd.SafeForDispatch(toolInput, cwd, stateDirs...)
+		return readonlycmd.EvaluateForDispatch(toolInput, cwd, external, stateDirs...)
 	case "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit", "ExitPlanMode":
-		return true
-	default:
-		return false
+		return readonlycmd.Verdict{Code: "write_denied", Subject: toolName}
 	}
+	return readonlycmd.Verdict{Allowed: true}
 }
 
 // PrepareProjectPlansDirectory creates the session-local plan directory and ignores its contents in Git, so moving

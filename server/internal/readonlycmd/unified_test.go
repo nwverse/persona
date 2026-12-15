@@ -1,0 +1,28 @@
+package readonlycmd
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestUnifiedDispatch(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, ".claude", "worktrees", "demo", "src")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for want, lines := range map[bool][]string{
+		true:  {"git status", "git diff -- source.go", "git -h", "git status -h", "git ls-remote origin", "git config --list", "git config --get user.name", "LC_ALL=C grep -n foo source.go | sed -n '1,10p'", "rg foo | awk '{print $1}'", "cat source.go", "find . -name '*.go'", "tree -L 2 .", "yq '.a' data.yaml", "jq '.items[] | .name' data.json", "which git", "type git", "command -V git", "docker logs --tail 5 app", "docker compose ps", "kubectl get pods -A", "lsof -nP -iTCP:80 -sTCP:LISTEN", "personad version", "personad node doctor", "gh api /repos/o/r/issues", "gh api -X GET repos/o/r", "gh api --method=HEAD https://api.github.com/repos/o/r"},
+		false: {"git status --help", "git help checkout", "git -c core.pager=x --version", "git config --file ../outside --list", "git config --file .env --list", "git -C ~/.ssh status", "git -C ~/.persona log", "cat .env", "cat .claude/config", "cat ../other", "cat ../../other/file", "cat ~/.claude/credentials.json", "tool --help && rm -rf /", "sed -i s/a/b/ f", "sed -n '1w out' f", "sed -n '1e sh'", "awk 'BEGIN{system(1)}'", "awk '{print > out}'", "awk '{getline}'", "jq --rawfile k .env .", "jq env", "yq -i '.a=1' f", "yq 'load(x)'", "ps auxe", "docker rm app", "docker logs -f app", "kubectl get secret -o yaml", "kubectl get pods,secrets", "kubectl get sec/a", "kubectl get --raw /api", "kubectl logs -f pod", "kubectl --kubeconfig ~/.kube/prod get pods", "tree -l", "tree -o out", "lsof -r", "personad node doctor --fix", "gh api /repos/o/r -f title=x", "gh api /x -F body=@file", "gh api /x --input data", "gh api -X DELETE /x", "gh api https://example.com/x"},
+	} {
+		for _, line := range lines {
+			raw, _ := json.Marshal(map[string]string{"command": line})
+			v := EvaluateForDispatch(raw, root, nil)
+			if v.Allowed != want {
+				t.Errorf("%s: %+v", line, v)
+			}
+		}
+	}
+}

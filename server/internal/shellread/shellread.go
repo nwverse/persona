@@ -274,3 +274,71 @@ func InputCommand(raw json.RawMessage, allowCmd bool) (json.RawMessage, bool) {
 	}
 	return command, command != nil
 }
+
+// Static requires literal arguments throughout the complete command list.
+func Static(line string) bool { _, ok := SplitStatic(line); return ok }
+
+func SplitStatic(line string) ([][]string, bool) {
+	if len(line) > maxCommandBytes || strings.ContainsAny(line, "\x00\r") || strings.Contains(line, "\\\n") {
+		return nil, false
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(line), "")
+	if err != nil {
+		return nil, false
+	}
+	var out [][]string
+	var visit func(*syntax.Stmt) bool
+	visit = func(st *syntax.Stmt) bool {
+		if st.Background || st.Coprocess {
+			return false
+		}
+		for _, r := range st.Redirs {
+			if !redirectReads(r) || r.Op == syntax.RdrIn || r.Op == syntax.DplIn {
+				return false
+			}
+		}
+		switch c := st.Cmd.(type) {
+		case *syntax.BinaryCmd:
+			switch c.Op {
+			case syntax.AndStmt, syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
+				return visit(c.X) && visit(c.Y)
+			}
+		case *syntax.CallExpr:
+			for _, a := range c.Assigns {
+				if a.Name == nil || a.Append || a.Index != nil || a.Array != nil || a.Naked {
+					return false
+				}
+				k := a.Name.Value
+				if !readOnlyEnv[k] && !strings.HasPrefix(k, "LC_") && k != "NO_COLOR" && k != "CLICOLOR" {
+					return false
+				}
+				if a.Value != nil {
+					v, p, ok := literal(a.Value)
+					if !ok || p != noPattern || strings.ContainsAny(v, "/~") {
+						return false
+					}
+				}
+			}
+			var words []string
+			for _, w := range c.Args {
+				v, p, ok := literal(w)
+				if !ok || p != noPattern {
+					return false
+				}
+				words = append(words, v)
+			}
+			if len(words) == 0 || !BareName(words[0]) {
+				return false
+			}
+			out = append(out, words)
+			return true
+		}
+		return false
+	}
+	for _, st := range file.Stmts {
+		if !visit(st) {
+			return nil, false
+		}
+	}
+	return out, len(out) > 0
+}

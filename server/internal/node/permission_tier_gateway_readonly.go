@@ -2,6 +2,7 @@ package node
 
 import (
 	"fmt"
+	"github.com/nwverse/persona/server/internal/shellread"
 	"path/filepath"
 	"strings"
 
@@ -15,8 +16,6 @@ import (
 var (
 	gwCmdNameRe = lazyre.New(`^[A-Za-z0-9._-]+$`)
 	gwDigitsRe  = lazyre.New(`^[0-9]+$`)
-	gwPsColsRe  = lazyre.New(`^[A-Za-z0-9_,=%:-]+$`)
-	gwPsPIDsRe  = lazyre.New(`^[0-9]+(?:,[0-9]+)*$`)
 )
 
 func (g *permissionTierGateway) proveReadOnlySegment(call *syntax.CallExpr, isPipedStage bool, req gatewayRequest, enforceOp bool) *gatewayFinding {
@@ -93,7 +92,7 @@ func (g *permissionTierGateway) proveReadOnlySegment(call *syntax.CallExpr, isPi
 			}
 			return nil
 		}
-		if proveGateReadOnlyCall(gate, gateIdx, args, req, func(int) bool { return allLiteral }) {
+		if proveGateReadOnlyArgs(gate, gateIdx, args, req, func(int) bool { return allLiteral }) {
 			return nil
 		}
 		return &gatewayFinding{
@@ -107,7 +106,7 @@ func (g *permissionTierGateway) proveReadOnlySegment(call *syntax.CallExpr, isPi
 
 	// 2. lark-cli read-only commands.
 	if cmd == "lark-cli" {
-		if proveLarkCLIReadOnly(args, req) {
+		if proveLarkCLIReadOnlyArgs(args, req) {
 			return nil
 		}
 		return &gatewayFinding{
@@ -208,7 +207,7 @@ func failArgProof(cmd, reason string) *gatewayFinding {
 	}
 }
 
-func proveGateReadOnlyCall(gate proto.CommandGate, gateIdx int, args []string, req gatewayRequest, literal func(int) bool) bool {
+func proveGateReadOnlyArgs(gate proto.CommandGate, gateIdx int, args []string, req gatewayRequest, literal func(int) bool) bool {
 	if len(args) < 2 {
 		return false
 	}
@@ -253,7 +252,7 @@ func proveGateReadOnlyCall(gate proto.CommandGate, gateIdx int, args []string, r
 	return larkCallRead(req.config.Gates, c) && larkDecision(req.config, c) == "allow" && larkCallCanBypass(req.config.Gates, c)
 }
 
-func proveLarkCLIReadOnly(args []string, req gatewayRequest) bool {
+func proveLarkCLIReadOnlyArgs(args []string, req gatewayRequest) bool {
 	if len(args) == 0 {
 		return false
 	}
@@ -270,57 +269,10 @@ func proveLarkCLIReadOnly(args []string, req gatewayRequest) bool {
 	return larkDecision(req.config, c) == "allow"
 }
 
-func proveWhichArgs(args []string) bool {
-	if len(args) == 0 || len(args) > 16 {
-		return false
-	}
-	seenName := false
-	for _, a := range args {
-		if a == "-a" && !seenName {
-			continue
-		}
-		if strings.HasPrefix(a, "-") || !gwCmdNameRe.MatchString(a) {
-			return false
-		}
-		seenName = true
-	}
-	return seenName
+func proveWhichArgs(a []string) bool { return shellread.CommandLookup(append([]string{"which"}, a...)) }
+func proveCommandVArgs(a []string) bool {
+	return shellread.CommandLookup(append([]string{"command"}, a...))
 }
-
-func proveCommandVArgs(args []string) bool {
-	if len(args) < 2 {
-		return false
-	}
-	i := 0
-	lookup := false
-	for i < len(args) {
-		a := args[i]
-		if a == "--" {
-			i++
-			break
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		isLookup, valid := isCommandLookupFlag(a)
-		if !valid {
-			return false
-		}
-		lookup = lookup || isLookup
-		i++
-	}
-	names := args[i:]
-	if !lookup || len(names) == 0 || len(names) > 16 {
-		return false
-	}
-	for _, a := range names {
-		if strings.HasPrefix(a, "-") || !gwCmdNameRe.MatchString(a) {
-			return false
-		}
-	}
-	return true
-}
-
 func proveLSArgs(args []string) bool {
 	// Non-recursive display flags only (no -R / --recursive).
 	const shortAllowed = "laAh1dtrFS"
@@ -402,38 +354,7 @@ func proveFindArgs(args []string) bool {
 	return true
 }
 
-func provePsArgs(args []string) bool {
-	if len(args) == 0 {
-		return true
-	}
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch a {
-		case "aux", "ax", "-ef", "-e", "-f", "-A", "--no-headers":
-			continue
-		case "-o":
-			if i+1 >= len(args) || !gwPsColsRe.MatchString(args[i+1]) {
-				return false
-			}
-			i++
-		case "-p":
-			if i+1 >= len(args) || !gwPsPIDsRe.MatchString(args[i+1]) {
-				return false
-			}
-			i++
-		default:
-			if val, ok := strings.CutPrefix(a, "-o"); ok && val != "" && gwPsColsRe.MatchString(val) {
-				continue
-			}
-			if val, ok := strings.CutPrefix(a, "-p"); ok && val != "" && gwPsPIDsRe.MatchString(val) {
-				continue
-			}
-			// Reject BSD `e` (environment dump, e.g., `ps auxe`, `ps eww`, `ps e`) and all other unknown flags.
-			return false
-		}
-	}
-	return true
-}
+func provePsArgs(a []string) bool { return shellread.ProcessQuery(append([]string{"ps"}, a...)) }
 
 // proveStdinHeadTailArgs permits head/tail ONLY with line/byte count options and zero file operands.
 func proveStdinHeadTailArgs(args []string, isTail bool) bool {
@@ -474,142 +395,7 @@ func proveStdinHeadTailArgs(args []string, isTail bool) bool {
 	return true
 }
 
-var (
-	gwJqSafeIdentRe  = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	gwJqSafeBuiltins = map[string]bool{
-		"keys": true, "keys_unsorted": true, "length": true, "type": true,
-		"values": true, "empty": true, "first": true, "last": true,
-		"reverse": true, "sort": true, "unique": true, "add": true,
-		"min": true, "max": true, "tonumber": true, "tostring": true,
-		"not": true, "ascii_downcase": true, "ascii_upcase": true,
-		"flatten": true, "to_entries": true, "from_entries": true,
-	}
-)
-
-// proveStdinJqArgs permits jq ONLY as a pure stdin filter with safe output
-// formatting flags (no -n/--null-input, no -L/--library-path, no file flags),
-// zero file operands, and a strictly allowlisted read-only filter expression.
-func proveStdinJqArgs(args []string) bool {
-	// Deliberately excludes -n/--null-input, -L/--library-path, -f/--from-file,
-	// --rawfile, --slurpfile, --argfile, --arg, --argjson.
-	const shortBool = "rceSMas"
-	afterEnd := false
-	filterSeen := false
-	for _, a := range args {
-		if !afterEnd && a == "--" {
-			afterEnd = true
-			continue
-		}
-		if !afterEnd && !filterSeen && strings.HasPrefix(a, "--") {
-			switch a {
-			case "--raw-output", "--compact-output", "--exit-status", "--sort-keys",
-				"--monochrome-output", "--ascii-output", "--slurp":
-				continue
-			default:
-				return false
-			}
-		}
-		if !afterEnd && !filterSeen && strings.HasPrefix(a, "-") && len(a) > 1 {
-			for j := 1; j < len(a); j++ {
-				if !strings.ContainsRune(shortBool, rune(a[j])) {
-					return false
-				}
-			}
-			continue
-		}
-		if !filterSeen {
-			if !isSafeJqFilterExpr(a) {
-				return false
-			}
-			filterSeen = true
-			continue
-		}
-		// Any positional argument after the filter is a file operand: rejected for Tier 0.
-		return false
-	}
-	return filterSeen
-}
-
-// isSafeJqFilterExpr enforces a strict allowlisted pure read-only jq subset
-// (field/index traversal and pure read-only builtins separated by `|`).
-// Rejects all module imports/includes (with or without whitespace), quotes,
-// semicolons, `::`, `$` variables, and unsafe builtins.
-func isSafeJqFilterExpr(expr string) bool {
-	expr = strings.TrimSpace(expr)
-	if expr == "" || len(expr) > 256 {
-		return false
-	}
-	// Reject quotes, semicolons, module separators, variables, escapes, control chars.
-	if strings.ContainsAny(expr, `"'`+";$\\`\n\r\x00") || strings.Contains(expr, "::") {
-		return false
-	}
-	// Every stage must be either an allowlisted pure read-only builtin or a strict
-	// `.field` / `[index]` JSON path (where identifiers after `.` are object keys,
-	// not jq builtin calls such as `env`, `error`, `debug`, or `input`).
-	for _, stage := range strings.Split(expr, "|") {
-		stage = strings.TrimSpace(stage)
-		if stage == "" {
-			return false
-		}
-		if gwJqSafeBuiltins[stage] {
-			continue
-		}
-		if !isSafeJqFieldPath(stage) {
-			return false
-		}
-	}
-	return true
-}
-
-// isSafeJqFieldPath accepts pure JSON path projections such as `.`, `.name`,
-// `.data.id`, `.items[]`, `.items[0].name`, `.a?.b`.
-func isSafeJqFieldPath(s string) bool {
-	if s == "." {
-		return true
-	}
-	if !strings.HasPrefix(s, ".") {
-		return false
-	}
-	i := 0
-	for i < len(s) {
-		switch s[i] {
-		case '.':
-			i++
-			if i == len(s) {
-				return false
-			}
-			if s[i] == '[' {
-				continue
-			}
-			start := i
-			for i < len(s) && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_') {
-				i++
-			}
-			if i == start || !gwJqSafeIdentRe.MatchString(s[start:i]) {
-				return false
-			}
-		case '[':
-			i++
-			if i < len(s) && s[i] == ']' {
-				i++
-			} else {
-				start := i
-				for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-					i++
-				}
-				if i == start || i >= len(s) || s[i] != ']' {
-					return false
-				}
-				i++
-			}
-		case '?':
-			i++
-		default:
-			return false
-		}
-	}
-	return true
-}
+func proveStdinJqArgs(a []string) bool { return shellread.StreamFilter(append([]string{"jq"}, a...)) }
 
 // proveStdinCatArgs permits cat ONLY as a stdin passthrough with display flags and zero file operands.
 func proveStdinCatArgs(args []string) bool {
