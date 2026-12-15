@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentGrouping, type AgentMutes, awaitsReply, buildAgentGroups, hostsOf, isWaiting, isQuiet, justFinished, replyAsk, sessionHost, splitAgentSessions } from "./agent-groups";
+import { agentGrouping, type AgentMutes, awaitsReply, buildAgentGroups, hostsOf, isWaiting, isQuiet, justFinished, replyAsk, sessionHost, splitAgentSessions, todoSessionOrder } from "./agent-groups";
 import { byAttention } from "./format";
 import type { AgentState, Machine, Session } from "./types";
 
@@ -148,7 +148,10 @@ describe("Just finished (#9751)", () => {
 describe("waiting in the background (#6045)", () => {
   it("leaves a finished session with only a daemon out of waiting", () => {
     const daemon = session("preview", "idle", { background: [{ id: "serve", kind: "shell", daemon: true }] });
+    const finite = session("report", "idle", { background: [{ id: "build", kind: "shell" }] });
+    const idle = session("idle", "idle", { updated_at: date(2) });
     expect(isWaiting(daemon)).toBe(false);
+    expect(ids([daemon, idle, finite].sort(todoSessionOrder(mutes)))).toEqual(["report", "idle", "preview"]);
   });
 
   it("keeps background waits under Working after active turns", () => {
