@@ -20,13 +20,14 @@ module_e2e = _load("module_e2e_for_test", CI_DIR / "module-e2e.py")
 
 
 class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
-    def test_module_extensions_finds_standard_imessage_and_volc(self):
+    def test_module_extensions_finds_standard_programs(self):
         extensions = smoke.module_extensions()
         self.assertEqual(extensions.get("imessage"), ["imessage"])
+        self.assertEqual(extensions.get("mail"), ["mail"])
         self.assertEqual(extensions.get("volc"), ["volc"])
 
-    def test_module_connectors_finds_standard_github(self):
-        self.assertEqual(smoke.module_connectors(), {"github": ["github"]})
+    def test_module_connectors_finds_standard_github_and_mail(self):
+        self.assertEqual(smoke.module_connectors(), {"github": ["github"], "mail": ["mail"]})
 
     def test_module_ids_match_all_builtin_kernel_modules(self):
         ids = set(smoke.module_ids())
