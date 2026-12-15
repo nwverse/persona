@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- Test upgrades with the old market manifest (#32363). Giving the new manifest an old version number
+  misses the case where the registry accepts an installation but the runtime refuses its connector.
+  After a settings write, reopen the same store without the built-in and check the package and its grants.
+
 - When moving a connector into a standard built-in (#31852), replay the chosen account and preferences
   before its first poll. Drain the old watcher before starting the replacement. Restoring the legacy
   connector in that interval starts a second producer with access to the same sealed checkpoint.
