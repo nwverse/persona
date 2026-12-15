@@ -460,8 +460,21 @@ struct ChatView: View {
                 canShowSubagentInChat(target)
             }
         )
-        _ = childOpener.set { childKey in
+        _ = childOpener.set { [overviewUI] childKey in
             overviewUI.openDetail(.session(childKey), fromOverview: false)
+        }
+    }
+
+    /// These row and menu actions capture the mounted chat (including its pin). Drop them when its page leaves.
+    private var releaseChatHandlers: () -> Void {
+        { [actions, overviewUI, cardSources, menu] in
+            actions.set(.init())
+            overviewUI.onOpenOutput = nil
+            overviewUI.onShowInChat = nil
+            overviewUI.canShowInChat = nil
+            cardSources.open = nil
+            menu.fork = nil
+            menu.selectable = { _ in false }
         }
     }
 
@@ -481,7 +494,7 @@ struct ChatView: View {
         // Every row's memo below (RowMemo) is this chat's: item ids repeat across chats (#372). Outermost, so the
         // sheets this page presents (a tool's detail) are inside it too.
         base
-            .background { DismissReader(holder: dismissChat) }
+            .background { DismissReader(holder: dismissChat, release: releaseChatHandlers) }
             .background { SessionReviewMenuObserver(style: style, session: session, reviewModel: sessionReview) }
             .environment(\.rowMemoScope, RowMemo.scope(shownKey))
             // A tap on a word of a message looks it up while a text_lookup extension answers (#10977).
@@ -971,10 +984,16 @@ struct ChatView: View {
             rememberReadPosition()
         }
         .onTabVisibility(sceneAware: true, appear: {
+            registerScrollCallbacks()
             scratch.presentationActive = true
             scratch.reading.beginVisit()
         }, disappear: {
             scratch.presentationActive = false
+            pin.unregisterCallbacks()
+            #if DEBUG
+            if ScrollTrace.enabled { ScrollTrace.shared.stop(owner: ObjectIdentifier(pin)) }
+            #endif
+            pinRising = false
             scratch.startMendTask?.cancel()
             scratch.startMendTask = nil
             scratch.missingRowTask?.cancel()
@@ -1724,9 +1743,9 @@ struct ChatView: View {
         Haptics.tap()
         let wasOpen = run ? isRunOpen(id) : isOpen(id)
         #if DEBUG
-        UnfoldTrace.shared.begin("\(run ? "run" : "work") \(wasOpen ? "fold" : "open")", height: { [pin] in pin.contentHeight },
-                                 drawn: { Self.drawnTop(id) }) { [pin] in
-            pin.screenY(id)
+        UnfoldTrace.shared.begin("\(run ? "run" : "work") \(wasOpen ? "fold" : "open")", height: { [weak pin] in pin?.contentHeight },
+                                 drawn: { Self.drawnTop(id) }) { [weak pin] in
+            pin?.screenY(id)
         }
         #endif
         // Its steps fade in as they appear, unless the list is at its newest end: the steps come in there first and the
@@ -1745,8 +1764,8 @@ struct ChatView: View {
         let line = id.components(separatedBy: "/run-")[0] // a run's id is "<work line>/run-<first call>"
         let wasOpen = isRunOpen(id)
         #if DEBUG
-        UnfoldTrace.shared.begin("run \(wasOpen ? "fold" : "open")", height: { [pin] in pin.contentHeight },
-                                 drawn: { Self.drawnTop(id) }) { [pin] in pin.screenY(id) }
+        UnfoldTrace.shared.begin("run \(wasOpen ? "fold" : "open")", height: { [weak pin] in pin?.contentHeight },
+                                 drawn: { Self.drawnTop(id) }) { [weak pin] in pin?.screenY(id) }
         #endif
         Haptics.tap()
         if !wasOpen { revealUntil[line] = max(revealUntil[line] ?? .distantPast, .now.addingTimeInterval(Theme.Motion.revealTime)) }
@@ -2804,18 +2823,66 @@ struct ChatView: View {
     /// ↓ shows: the follow state says so, once the chat has settled on entry.
     private var arrowShows: Bool { follow.arrow && settled && !pinRising }
 
+    private func registerScrollCallbacks() {
+        pin.letGo = { [position = $position] in position.wrappedValue = ScrollPosition(idType: String.self) }
+        pin.onRising = { [rising = $pinRising] in rising.wrappedValue = $0 }
+        pin.toggled = { [weak pin, follow = $follow, scratch] closing in
+            guard let pin else { return (false, false) }
+            let how = Self.setFollow(follow, pin: pin) { $0.toggledRow(closing: closing, atNewest: scratch.atNewest) }
+            return (keep: how != .moment, rise: how == .rising)
+        }
+        pin.landed = { [weak pin, follow = $follow] in
+            guard let pin, follow.wrappedValue.anchored else { return }
+            Self.setFollow(follow, pin: pin) { $0.follow() }
+        }
+        #if DEBUG && (os(iOS) || os(visionOS))
+        // The page measurements move the list's scroll view themselves (`PagePerf`): tell the chat a finger is on
+        // it, as a drag does (`onScrollPhaseChange`), or it keeps following the newest end and puts its stored
+        // position back whenever rows come in, and the list never gets far (#4970).
+        PagePerf.touchers[ObjectIdentifier(pin)] = { [pin] list, down in
+            guard pin.list === list else { return }
+            if down {
+                scratch.userDragging = true
+                scratch.lastUserScroll = .now
+                entry = nil
+                userScrolled = true
+                setFollow { $0.touched() }
+                pin.letGo?()
+                pin.release() // as a finger lets go of a kept header: it would put the list back (`ChatPin.keepHeld`)
+            } else {
+                scratch.userDragging = false
+                setFollow { $0.released() }
+                syncPlanLineShown()
+            }
+        }
+        #endif
+        #if DEBUG
+        guard ScrollTrace.enabled else { return }
+        ScrollTrace.shared.start(owner: ObjectIdentifier(pin), list: { [pin] in pin.list }) { [store, scratch, pin, follow = $follow, frozen = $frozen, position = $position] in
+            Self.traceLine(follow: follow.wrappedValue, frozen: frozen.wrappedValue, scratch: scratch, store: store,
+                           position: position.wrappedValue) + " sv \(pin.traceFrame) pin \(pin.traceHeld)"
+        }
+        #endif
+    }
+
     /// Changes the follow state; written back only if it changed (the geometry reports every frame of a scroll, and
     /// each write would evaluate the page again).
     private func setFollow(_ change: (inout ChatFollow) -> Void) {
-        var next = follow
-        change(&next)
-        guard next != follow else { return }
+        Self.setFollow($follow, pin: pin, change)
+    }
+
+    private static func setFollow<Result>(_ follow: Binding<ChatFollow>, pin: ChatPin,
+                                          _ change: (inout ChatFollow) -> Result) -> Result {
+        var next = follow.wrappedValue
+        let result = change(&next)
+        guard next != follow.wrappedValue else { return result }
         // Out of a kept hold (↓, sending, the user's scrolling, a jump to a saved place): the pin lets go of the header
         // too; into another hold (folded, another line opened), what was tapped settles first.
-        if follow.anchored, !next.anchored || next.mode == .landing {
+        if follow.wrappedValue.anchored, !next.anchored || next.mode == .landing {
             if next.mode == .holding { pin.unkeep() } else { pin.release() }
         }
-        follow = next
+        follow.wrappedValue = next
+        return result
     }
 
     /// An anchored header (`changeWork`) lost: the steps under it laid out all at once and the lazy list then measured
@@ -3759,8 +3826,8 @@ struct ChatView: View {
             .screenProbe("unfold", page: style == .assistant ? "assistant" : "agents", UnfoldTrace.shared.results)
             .onAppear {
                 UnfoldTrace.shared.idle(after: 6)
-                UnfoldTrace.shared.newestGap = { [pin] in pin.measuredNewestGap }
-                UnfoldTrace.shared.riseTop = { [pin] in pin.riseTop }
+                UnfoldTrace.shared.newestGap = { [weak pin] in pin?.measuredNewestGap }
+                UnfoldTrace.shared.riseTop = { [weak pin] in pin?.riseTop }
             }
     }
     #endif
@@ -4664,52 +4731,9 @@ struct ChatView: View {
         }
         #endif
         let hooked = base
-        .onAppear {
-            pin.letGo = { [position = $position] in position.wrappedValue = ScrollPosition(idType: String.self) }
-            pin.onRising = { [rising = $pinRising] in rising.wrappedValue = $0 }
-            pin.toggled = { [follow = $follow, scratch] closing in
-                var next = follow.wrappedValue
-                let how = next.toggledRow(closing: closing, atNewest: scratch.atNewest)
-                if next != follow.wrappedValue { follow.wrappedValue = next }
-                return (keep: how != .moment, rise: how == .rising)
-            }
-            pin.landed = { [follow = $follow, pin] in
-                var next = follow.wrappedValue
-                guard next.anchored else { return }
-                next.follow()
-                follow.wrappedValue = next
-                pin.release()
-            }
-            #if DEBUG && (os(iOS) || os(visionOS))
-            // The page measurements move the list's scroll view themselves (`PagePerf`): tell the chat a finger is on
-            // it, as a drag does (`onScrollPhaseChange`), or it keeps following the newest end and puts its stored
-            // position back whenever rows come in, and the list never gets far (#4970).
-            PagePerf.touchers[ObjectIdentifier(pin)] = { [pin] list, down in
-                guard pin.list === list else { return }
-                if down {
-                    scratch.userDragging = true
-                    scratch.lastUserScroll = .now
-                    entry = nil
-                    userScrolled = true
-                    setFollow { $0.touched() }
-                    pin.letGo()
-                    pin.release() // as a finger lets go of a kept header: it would put the list back (`ChatPin.keepHeld`)
-                } else {
-                    scratch.userDragging = false
-                    setFollow { $0.released() }
-                    syncPlanLineShown()
-                }
-            }
-            #endif
-        }
         #if DEBUG
         .onAppear {
             if let fixture = streamScrollFixture { startHandoffTrace(fixture) }
-            guard ScrollTrace.enabled else { return }
-            ScrollTrace.shared.start(list: { [pin] in pin.list }) { [store, scratch, pin, follow = $follow, frozen = $frozen, position = $position] in
-                Self.traceLine(follow: follow.wrappedValue, frozen: frozen.wrappedValue, scratch: scratch, store: store,
-                               position: position.wrappedValue) + " sv \(pin.traceFrame) pin \(pin.traceHeld)"
-            }
         }
         .onDisappear { streamScrollFixture?.handoff.stop() }
         #endif
@@ -11100,16 +11124,22 @@ nonisolated struct ChatRowsShown: Encodable, Equatable {
     var action: DismissAction?
 }
 
-struct DismissReader: View {
+/// The page owns its row actions until unmount, including while a pushed detail still uses them.
+private struct DismissReader: UIViewRepresentable {
     let holder: DismissHolder
+    let release: () -> Void
     @Environment(\.dismiss) private var dismiss
 
-    var body: some View {
-        let _ = holder.action = dismiss
-        Color.clear
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+    func makeCoordinator() -> () -> Void { release }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        return view
     }
+
+    func updateUIView(_ view: UIView, context: Context) { holder.action = dismiss }
+    static func dismantleUIView(_ view: UIView, coordinator: () -> Void) { coordinator() }
 }
 
 /// The identifier of a chat's leading button while it opens the sidebar (#8603): not the symbol's, so a test tells it
