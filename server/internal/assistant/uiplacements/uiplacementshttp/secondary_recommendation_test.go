@@ -160,7 +160,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		},
 		{
 			region:  "core/tasks.board-toolbar",
-			android: "board-find=pinned open-detail=pinned",
+			android: "board-find=pinned open-detail=pinned open-workspace=hidden",
 			harmony: "board-find=pinned open-detail=pinned",
 			ios:     "board-find=pinned open-detail=pinned",
 		},
@@ -175,7 +175,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 			android: `
 				directory-search=more directory-filters=pinned directory-grouping=pinned directory-sort=more
 				directory-style=more directory-new-agent=pinned directory-terminal-history=more
-				directory-new-in-group=pinned directory-group-actions=more`,
+				directory-new-in-group=pinned directory-group-actions=more directory-include-hidden=hidden`,
 			harmony: `
 				directory-search=more directory-filters=pinned directory-grouping=pinned directory-style=more
 				directory-new-agent=pinned directory-new-in-group=more directory-group-actions=more`,
@@ -193,7 +193,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 			android: `
 				row-seen=more row-attach=more row-pin=more row-rename=more row-mute=more row-hand-off=more
 				row-link-todo=more row-unlink-todo=more row-copy-folder=more row-copy-resume=more row-archive=more
-				row-close=more row-delete=more`,
+				row-close=more row-delete=more row-share=hidden row-fork=hidden`,
 			harmony: "row-seen=more row-pin=more row-rename=more row-mute=more row-close=more row-delete=more",
 			ios: `
 				row-seen=more row-attach=more row-pin=more row-rename=more row-mute=more row-hand-off=more
@@ -235,7 +235,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		},
 		{
 			region:  "core/files.preview-toolbar",
-			android: "view-mode=more preview-reload=more",
+			android: "view-mode=more preview-reload=more preview-share=hidden",
 			harmony: `
 				view-mode=pinned edit=pinned preview-port=pinned archive-entry-download=pinned
 				archive-filter=pinned`,
@@ -245,7 +245,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		},
 		{
 			region:  "core/files.browser-toolbar",
-			android: "hidden-files=more download=more rename=more move=more copy-path=more delete=more",
+			android: "hidden-files=more download=more rename=more move=more copy-path=more delete=more open-terminal-here=hidden download-folder-zip=hidden compress=hidden browser-share=hidden",
 			harmony: `
 				hidden-files=more new-folder=more new-text=more upload=more open=more download=more rename=more
 				move=more copy-to=more copy-path=more delete=more`,
@@ -266,7 +266,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		},
 		{
 			region:  "core/web-and-document-preview.toolbar",
-			android: "copy-link=more open-tab=more",
+			android: "copy-link=more open-tab=more open-app=hidden share=hidden",
 			ios:     "copy-link=more open-tab=more",
 		},
 
@@ -275,6 +275,9 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		{region: "core/devices.actions"},
 		{region: "core/projects.spaces-actions"},
 		{region: "core/messages.workspace-toolbar", android: "new-collaboration=hidden collaboration-mentions=hidden"},
+		{region: "core/todos.calendar-options", android: "device-events=hidden"},
+		{region: "core/published.card-actions", android: "manage-data=hidden permanent-delete=hidden"},
+		{region: "core/conversation.delivery-actions", android: "stop-background-and-send=hidden"},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
 			harmonyRegular := tc.harmony
