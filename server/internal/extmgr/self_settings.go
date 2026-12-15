@@ -203,6 +203,7 @@ type selfSetting struct {
 
 // selfChange is a change waiting for the phone: what the card says, what it asks for, and how it is made.
 type selfChange struct {
+	runtime        *runtimePatch
 	summary        string
 	fields         []proto.Field
 	preview        *settingPreview
@@ -647,7 +648,7 @@ func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID stri
 	deniedText := "The user declined the change: nothing changed."
 	unansweredText := prompts.RenderSettingUnanswered()
 	durable := buildSettingDurable(machineID, sessionID, a.Action, s.key, a.ID, a.Value, proposal, expectedDigest, sensitive, ix, replacement, deniedText, unansweredText)
-	outcome, err := h.waitPrepared(ctx, ix, approval.Operation{
+	op := approval.Operation{
 		Replacement: replacement,
 		Denied:      deniedText,
 		Unanswered:  unansweredText,
@@ -699,7 +700,11 @@ func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID stri
 			}
 			return fresh.apply(ctx, r.Values)
 		},
-	})
+	}
+	if change.runtime != nil && a.Action == "set" && !sensitive {
+		op.ExtensionConfig = change.runtime
+	}
+	outcome, err := h.waitPrepared(ctx, ix, op)
 	return outcome.Text, err
 }
 

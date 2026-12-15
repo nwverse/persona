@@ -367,7 +367,14 @@ func (r *Registry) SaveConfigPreserving(ctx context.Context, id string, raw json
 	return cleared, err
 }
 
-func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveEntryLists, preserveObjectLists bool, expected *string) (cleared []string, err error) {
+// SaveRuntimeConfig returns the exact commit revision while the operation lock is held.
+func (r *Registry) SaveRuntimeConfig(ctx context.Context, id string, raw json.RawMessage, expected string) (string, error) {
+	var committed string
+	_, err := r.saveConfig(ctx, id, raw, "assistant", true, true, &expected, &committed)
+	return committed, err
+}
+
+func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveEntryLists, preserveObjectLists bool, expected *string, committed ...*string) (cleared []string, err error) {
 	p, err := r.editableSnapshot(id)
 	if err != nil {
 		return nil, err
@@ -399,6 +406,9 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	}
 	if err := r.stillChecked(p, checked); err != nil {
 		return nil, err
+	}
+	if len(committed) > 0 && (p.Schema.hasMeetingSwitch() || len(prepared.deleted) > 0 || (r.BoundSecrets != nil && len(r.BoundSecrets(p, r.Config(p), p.Schema.Effective(prepared.raw))) > 0)) {
+		return nil, ErrSettingsMoved
 	}
 	if expected != nil && sameJSON(prepared.raw, prepared.base) {
 		return nil, nil
@@ -457,6 +467,9 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	r.mu.Lock()
 	p.Record.Config = prepared.raw
 	p.Record.UpdatedAt = revision
+	if len(committed) > 0 {
+		*committed[0] = configRevision(p)
+	}
 	r.mu.Unlock()
 	return finish(nil)
 }

@@ -35,7 +35,7 @@ type TodoGuard func(id string) (private, active bool)
 // or a todo_complete / todo_delete whose to-do still has a live Agent or external run: closing those stays the
 // owner's decision. privacySpaceOutbound is asked only once the checks before it pass.
 func EvaluateTodoManage(caller TrustDecision, ix proto.Interaction, todoID string, privacySpaceOutbound func() bool, guard TodoGuard) GateDecision {
-	if !caller.Allowed() {
+	if !caller.Allowed() && !(caller.CanAudit() && canonicalInnerTool(ix.ToolName) == "todo_reopen") {
 		return denyGate(caller.Reason())
 	}
 	if ix.Kind != proto.IxPermission {

@@ -20,12 +20,12 @@ const InternalFleetAutonomyKey = cardpolicy.InternalFleetAutonomyKey
 // eligible for audited cardless updates when manager.json sets assistant.internal_fleet_autonomy to true.
 // Adding a setter descriptor alone never bypasses an approval card; permanent human/external/spend/irreversible/
 // authority-expansion keys are explicitly excluded.
-func InternalFleetAutoApproved(key string) bool {
+func fleetSetting(key string) bool {
 	key = strings.TrimSpace(key)
 	if key == "" || SensitiveKey(key) {
 		return false
 	}
-	if ReversibleSettingAutoApproved(key) {
+	if displaySetting(key) {
 		return !strings.HasPrefix(key, "labs.")
 	}
 	if _, ok := DirectionPromptID(key); ok {

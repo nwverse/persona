@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/approval"
 	"strings"
 	"sync"
 	"unicode"
@@ -147,9 +148,10 @@ func HasAuthLink(ix proto.Interaction) bool {
 // privacySpaceOutbound is asked only once the checks before it pass: its answer takes a session lookup per machine,
 // which a caller outside autonomous mode, refused first, never pays for (#25771 asked it of every prepared card
 // before the card was registered).
-func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpaceOutbound func() bool, routineCommandRisk func(string) string) GateDecision {
+func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpaceOutbound func() bool, routineCommandRisk func(string) string, prepared ...approval.Operation) GateDecision {
 	privacySpaceOutbound = sync.OnceValue(privacySpaceOutbound) // a phone_* card asks it again in EvaluatePhoneWrite
-	if !caller.Allowed() {
+	runtimePatch := len(prepared) == 1 && prepared[0].ExtensionConfig != nil && ix.ToolName == settings.ToolName && !ix.OutwardWrite
+	if !caller.Allowed() && !(runtimePatch && caller.CanAudit()) {
 		return denyGate(caller.Reason())
 	}
 	if ix.Kind != proto.IxPermission {
@@ -174,6 +176,10 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 	case "":
 		return denyGate("missing_tool_name")
 	case settings.ToolName:
+		if runtimePatch {
+			id, _, _, _ := prepared[0].ExtensionConfig.Snapshot()
+			return allowGate(assistantwire.AutonomousActionPersonaSettings, "extension."+id, "runtime_patch")
+		}
 		return evaluatePersonaSettingsCard(ix)
 	case "schedule_followup":
 		return allowGate(assistantwire.AutonomousActionScheduleFollowup, extractScheduleTarget(ix.ToolInput), "autonomous_schedule_followup")
@@ -485,7 +491,7 @@ func AutonomousCardResolution(kind string) proto.Resolution {
 // Irreversible work, privacy-space cross-boundary confirmations and explicit RequireAcceptedAfter
 // prerequisites always wait for the owner.
 func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep string, hasRequestGate bool) GateDecision {
-	if !caller.Allowed() {
+	if !caller.Allowed() && !(caller.CanAudit() && ownerStep == "") {
 		return denyGate(caller.Reason())
 	}
 	if confirmsOutbound {
@@ -507,7 +513,7 @@ func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep str
 
 // EvaluateParkWatch decides whether a non-forbidden park_watch command may execute without an approval card.
 func EvaluateParkWatch(caller TrustDecision, risk, machine, command string) GateDecision {
-	if !caller.Allowed() {
+	if !caller.Allowed() && !(caller.CanAudit() && risk == "low" && strings.TrimSpace(command) != "") {
 		return denyGate(caller.Reason())
 	}
 	switch strings.ToLower(strings.TrimSpace(risk)) {
@@ -530,7 +536,7 @@ func EvaluateParkWatch(caller TrustDecision, risk, machine, command string) Gate
 
 // EvaluateRoutineCheck decides whether a schedule_routine run_if command may be approved without a card.
 func EvaluateRoutineCheck(caller TrustDecision, command string, riskFn func(string) string) GateDecision {
-	if !caller.Allowed() {
+	if !caller.Allowed() && !(caller.CanAudit() && riskFn != nil && riskFn(strings.TrimSpace(command)) == "low") {
 		return denyGate(caller.Reason())
 	}
 	cmd := strings.TrimSpace(command)

@@ -1010,17 +1010,8 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	if !class.Valid() {
 		class = proto.SettingDecisionClass(o.Key, action, false)
 	}
-	autoSwitch := ""
-	switch {
-	case action == "set" && !s.autonomousOrchestration(ctx) && s.reversibleSettingsEnabled(ctx) && reversibleSettingAutoApproved(o.Key) && change.reversible != nil:
-		autoSwitch = autoApproveReversibleSettingsKey
-	case (action == "set" || action == "add" || action == "remove") && change.reversible != nil && !sensitive &&
-		(class == proto.DecisionDirection || class == proto.DecisionOwnerKnows) &&
-		settings.InternalFleetAutoApproved(o.Key) && s.internalFleetAutonomyCallerOK(ctx, call.MachineID, call.SessionID):
-		autoSwitch = settings.InternalFleetAutonomyKey
-	}
-	if autoSwitch != "" {
-		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, action, autoSwitch, class, cardSummary, change.reversible)
+	if change.reversible != nil && settings.SettingRiskTier(o.Key, action, sensitive, class == proto.DecisionDirection || class == proto.DecisionOwnerKnows) == settings.Tier1InternalReversible && s.trustedInternalCaller(ctx, call.MachineID, call.SessionID) {
+		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, action, settings.InternalFleetAutonomyKey, class, cardSummary, change.reversible)
 	}
 	footer := settingcard.Text(ctx, l, title, o.Key, class, sensitive)
 	shown := settings.CardToolInput(toolName, o.Key, title, action, value, change.approvalPreview(l, title, footer, sensitive), sensitive)
@@ -1063,16 +1054,19 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	return settings.Confirm(ctx, settingsHost{s, s}, card, op)
 }
 
+func (s *Service) trustedInternalCaller(ctx context.Context, machine, session string) bool {
+	return s.autonomousCaller(ctx, machine, session).CanAudit() && !s.sessionSpacePolicyBlocked(ctx, machine, session) && s.eligibleInternalCaller(ctx, machine, session)
+}
 func (s *Service) internalFleetAutonomyCallerOK(ctx context.Context, machine, session string) bool {
-	if !s.hello(ctx).Assistant.InternalFleetAutonomy {
-		return false
-	}
+	return s.hello(ctx).Assistant.InternalFleetAutonomy && s.eligibleInternalCaller(ctx, machine, session)
+}
+func (s *Service) eligibleInternalCaller(ctx context.Context, machine, session string) bool {
 	space := s.agentCallerSpace(ctx, machine, session)
 	if space == "" {
 		space, _ = s.selfSpace(ctx, session)
 	}
 	return cardpolicy.FleetCallerEligible(cardpolicy.NewFleetCallerInput(
-		s.hello(ctx).Assistant.InternalFleetAutonomy, machine, session,
+		true, machine, session,
 		s.machineTrust(ctx, machine), s.schedule().IsUnattended(ctx, machine, session),
 		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.isInboxModelCall(ctx, machine, session, ""),
 		s.isAsideModelCall(ctx, machine, session, ""), s.meetingTurnNow(machine, session), space,

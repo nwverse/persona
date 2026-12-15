@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"net/http"
 	"reflect"
 	"slices"
@@ -691,20 +692,16 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	var autoStartReasons []string
 	if scope == nil && !needsOwner && !orchestrates {
 		autoStartReasons = s.planAutoStartReasons(ctx, p.Tasks, granted)
-		if autoStartReasons == nil && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks) {
-			autoStartReasons = make([]string, len(p.Tasks))
-			for i := range autoStartReasons {
-				autoStartReasons[i] = cardpolicy.FleetAutonomyPlanReason
-			}
-			s.logf("task plan %s: auto-start (%s)", p.ID, cardpolicy.FleetAutonomyPlanReason)
-		}
 	}
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
-	var autonomousPlanCaller *autonomyPlanAudit
-	if scope == nil {
-		var autoPlanOK bool
-		if autonomousPlanCaller, autoPlanOK = s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, p.Tasks); autoPlanOK {
+	readonlyChange := slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange })
+	if scope == nil && !automatic {
+		eligible := (!needsOwner || readonlyChange && orchestrates) && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.continuationNeedsOwner(orchestrates) }) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
+		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, p, eligible) {
 			automatic = true
+			if readonlyChange {
+				ctx = taskapp.WithAuditedStart(ctx, machine)
+			}
 		}
 	}
 	var replacement *TaskPlan
@@ -814,9 +811,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		startOpts.shareDelegation = &req
 	}
 	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement}, startOpts)
-	if err == nil && autonomousPlanCaller != nil {
-		s.recordAutonomousTaskPlan(ctx, autonomousPlanCaller, started)
-	}
 	if replacement == nil {
 		if err == nil {
 			showPlan(ctx, started)
@@ -1282,7 +1276,7 @@ func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID s
 }
 
 func (s *Service) planFleetAutonomyAllowed(ctx context.Context, machine, sessionID, space string, tasks []PlanTask) bool {
-	if len(tasks) == 0 || strings.TrimSpace(space) != "" || !s.internalFleetAutonomyCallerOK(ctx, machine, sessionID) {
+	if len(tasks) == 0 || strings.TrimSpace(space) != "" || !s.trustedInternalCaller(ctx, machine, sessionID) {
 		return false
 	}
 	if !s.planCapabilityCovers(ctx, machine, sessionID, tasks) {

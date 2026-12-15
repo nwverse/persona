@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"io"
 	"maps"
 	"slices"
@@ -535,7 +536,11 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	beforeRaw, _ := json.Marshal(patchedBefore)
 	afterRaw, _ := json.Marshal(patchedAfter)
 	preview := h.extensionChangePreview(l, title, fields, before, next)
-	return &selfChange{
+	var runtime *runtimePatch
+	if assessment := AssessExtensionPatch(p, patchedAfter); len(patch) == len(patchedAfter) && assessment.tier == autonomy.Tier1InternalReversible {
+		runtime = &runtimePatch{h, id, assessment}
+	}
+	return &selfChange{runtime: runtime,
 		summary:        strings.Join(lines, "\n"),
 		preview:        preview,
 		proposalDigest: settingProposalDigest(extensionSettingPrefix+id, "set", string(beforeRaw), string(afterRaw)),

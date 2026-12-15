@@ -170,7 +170,17 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 		}
 		if t.ReadonlyOwnerApproved {
 			t.ReadonlyScopeChange = false
-		} else if !planning {
+		} else if m := taskapp.AuditedStartMachine(ctx); planning || m != "" {
+			if planning {
+				m = s.conversationMachine(ctx, conversation, "")
+			}
+			pred, ok := s.todoPredecessor(ctx, todo)
+			_, stopped, _, lookupErr := s.todoAgentStopPresenceRow(ctx, pred.agent)
+			t.ReadonlyOwnerApproved = taskapp.ReadonlyContinuationMode(ok && pred.planReadonly && !todoHasActiveAgent(todo) && lookupErr == nil && stopped, t.Continues == id && t.Reroute == nil && pred.agent.MachineID == t.Machine, s.planSupervisorOrchestrates(ctx, m, conversation, []PlanTask{*t}), s.trustedInternalCaller(ctx, m, conversation))
+			if !planning && !t.ReadonlyOwnerApproved {
+				return i18n.Err("assistant-tasks.readonly_scope_owner", i18n.Args{"todo": id})
+			}
+		} else {
 			return i18n.Err("assistant-tasks.readonly_scope_owner", i18n.Args{"todo": id})
 		}
 	}
