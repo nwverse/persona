@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"math"
 	"os"
@@ -629,6 +630,23 @@ func (n *Node) forgetMissingAgyMeta(key string, cached *agyMetaEntry, err error)
 	}
 }
 
+func (n *Node) agyVerifiedSnapshot(snapKey, rel string) *agyParsed {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.agySnapshots == nil {
+		return nil
+	}
+	if snap, _ := n.agySnapshots.peek(snapKey); snap != nil && snap.files != nil {
+		if p := snap.primary; snap.files.source == rel && p != nil && !p.unverifiedAppend {
+			return p
+		}
+		if p := snap.full; rel == agyFullTranscriptPath && p != nil && !p.unverifiedAppend {
+			return p
+		}
+	}
+	return nil
+}
+
 func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, rel, key string, cached *agyMetaEntry, files agyMetaFiles) (agySessionMeta, bool) {
 	root, err := agyBrain(dir, conversation)
 	if err != nil {
@@ -656,13 +674,23 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 		return cached.meta, true
 	}
 
-	raw, err := root.ReadFile(rel)
-	if err != nil {
-		return agySessionMeta{}, false
+	var steps []agyStep
+	var completeRead bool
+	if parsed := n.agyVerifiedSnapshot(filepath.Join(dir, conversation), rel); parsed != nil && agyExportReusable(info, now) && sameAgyExport(info, parsed.file) {
+		steps, completeRead = parsed.fold.steps, parsed.length > 0 && int64(parsed.length) == info.Size()
+	} else {
+		raw, err := root.ReadFile(rel)
+		if err != nil {
+			return agySessionMeta{}, false
+		}
+		end := bytes.LastIndexByte(raw, '\n') + 1
+		completeRead = end > 0 && end == len(raw) && int64(end) == info.Size()
+		if parsed != nil && parsed.length == end && sha256.Sum256(raw[:end]) == parsed.digestSum {
+			steps = parsed.fold.steps
+		} else {
+			steps = parseAgyStepsMeta(raw[:end], conversation)
+		}
 	}
-	end := bytes.LastIndexByte(raw, '\n') + 1
-	completeRead := end > 0 && end == len(raw) && int64(end) == info.Size()
-	steps, _ := parseAgySteps(raw[:end], conversation)
 	usage := extractAgyUsage(steps)
 	usage.turn = summarizeAgyTurn(steps)
 	usage.modTime = info.ModTime().UTC()
