@@ -19,7 +19,6 @@ var handWrittenFakes = map[string]int{
 	"archive_test.go":                              1,
 	"assistant_codex_rewind_test.go":               1,
 	"assistant_codex_shell_test.go":                2,
-	"assistant_cold_start_test.go":                 6,
 	"assistant_config_dir_resume_test.go":          1,
 	"assistant_config_dir_test.go":                 1,
 	"assistant_control_test.go":                    1,
