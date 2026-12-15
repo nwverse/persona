@@ -123,31 +123,6 @@ jobs:
             android/**/build/reports/lint-results*
             android/**/build/reports/tests/
             android/**/build/test-results/
-      - name: Bind the test result to the exact merge result
-        if: always()
-        env:
-          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
-          EVIDENCE_OUTCOME: ${{ steps.evidence.outcome }}
-          JOB_STATUS: ${{ job.status }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/android-source-evidence"
-          python3 scripts/ci/android_result.py bind \
-            --commit '${{ steps.source.outputs.commit }}' \
-            --lane '${{ matrix.lane }}' \
-            --checks-outcome "$CHECKS_OUTCOME" \
-            --evidence-outcome "$EVIDENCE_OUTCOME" \
-            --job-status "$JOB_STATUS" \
-            --run-id '${{ github.run_id }}' \
-            --run-attempt '${{ github.run_attempt }}' \
-            --output "$RUNNER_TEMP/android-source-evidence/receipt-${{ matrix.lane }}.json"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: android-source-receipt-${{ inputs.commit || github.sha }}-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/android-source-evidence/receipt-${{ matrix.lane }}.json
-          if-no-files-found: error
-          retention-days: 2
       - name: Check the Gradle download cache budget
         id: gradle-cache-budget
         # Lint and tests can fail after Gradle has downloaded dependencies.
@@ -189,6 +164,32 @@ jobs:
             ~/.gradle/caches/modules-2/metadata-*
             ~/.gradle/wrapper/dists
           key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
+      - name: Bind the test result to the exact merge result
+        # Capture job.status after the cache steps, which can fail.
+        if: always()
+        env:
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+          EVIDENCE_OUTCOME: ${{ steps.evidence.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/android-source-evidence"
+          python3 scripts/ci/android_result.py bind \
+            --commit '${{ steps.source.outputs.commit }}' \
+            --lane '${{ matrix.lane }}' \
+            --checks-outcome "$CHECKS_OUTCOME" \
+            --evidence-outcome "$EVIDENCE_OUTCOME" \
+            --job-status "$JOB_STATUS" \
+            --run-id '${{ github.run_id }}' \
+            --run-attempt '${{ github.run_attempt }}' \
+            --output "$RUNNER_TEMP/android-source-evidence/receipt-${{ matrix.lane }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-source-receipt-${{ inputs.commit || github.sha }}-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/android-source-evidence/receipt-${{ matrix.lane }}.json
+          if-no-files-found: error
+          retention-days: 2
   # Outside the lane matrix, so a lost lane runner cannot also take the result publisher with it.
   result:
     name: Android exact-source result

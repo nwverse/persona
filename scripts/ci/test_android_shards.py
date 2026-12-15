@@ -150,7 +150,14 @@ class ShardTests(unittest.TestCase):
         steps = lane.split("\n      - ")[1:]
         setup = next(step for step in steps if step.startswith("uses: gradle/actions/setup-gradle@v4\n"))
         restore = next(step for step in steps if "\n        id: gradle-deps\n" in step)
-        save = steps[-1]
+        save = next(step for step in steps if step.startswith("name: Save shared Gradle downloads\n"))
+        budget = next(step for step in steps if "\n        id: gradle-cache-budget\n" in step)
+        binding = next(step for step in steps if step.startswith("name: Bind the test result to the exact merge result\n"))
+        evidence = next(step for step in steps if "\n        id: evidence\n" in step)
+        self.assertLess(steps.index(evidence), steps.index(budget))
+        self.assertLess(steps.index(budget), steps.index(save))
+        self.assertLess(steps.index(save), steps.index(binding),
+                        "The receipt must capture job.status after the Gradle cache save")
         self.assertIn("          cache-disabled: true", setup.splitlines())
         self.assertNotRegex(restore, r"(?m)^\s+(if|restore-keys):")
         paths = (
@@ -165,9 +172,7 @@ class ShardTests(unittest.TestCase):
         key = restore.split("\n          key: ", 1)[1].splitlines()[0]
         self.assertNotIn("matrix.", key)
         self.assertNotIn("github.sha", key)
-        self.assertIn("\n          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}\n", save)
-        budget = steps[-2]
-        self.assertIn("\n        id: gradle-cache-budget\n", budget)
+        self.assertIn("          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}", save.splitlines())
         self.assertIn(
             "\n        if: >-\n"
             "          ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&\n"
