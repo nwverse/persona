@@ -581,7 +581,10 @@ func TestDistBudget(t *testing.T) {
 	// and #32543 only the runtime-sdk directory part, and `byDirectory`/`pack` writes each directory as its own
 	// gzip stream, so the two measured deltas add exactly (478,966 + 137 + 86 = 479,189 B); the fixed-length
 	// 16-char part hashes leave index.json the same size. This is the exact combined ceiling, not a headroom raise.
-	const budget = 479_189
+	// A person's Stop acknowledged before the turn ends: the Antigravity runtime's two-phase interrupt, its cancelled
+	// settle fence, the zero-drain cancel path in prompt-session, and the runtime-sdk forwarding state "cancelling"
+	// add 237 B packed (479,189 B -> 479,426 B, measured with Go 1.27.4 rather than weakening the gate).
+	const budget = 479_426
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
