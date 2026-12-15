@@ -1604,6 +1604,12 @@ windows or any main-only automatic policy.
   if turn `result` arrives first without a boundary, `failed` with Claude Code's original error (e.g. "Not enough messages to compact" for short chats).
   Claude Code's stream-json can report cancellation as local command output just before an empty result, so the node uses that notice to explain the failure.
   10 minutes without result, process exit, or node restart means `failed` (`reapAssistants` checks each minute). Automatic compaction triggered within a turn doesn't change it.
+- If manual or idle compaction fails with a bare upstream `400 INVALID_ARGUMENT` or an input context or payload limit,
+  the manager can start one new segment in the same idle Assistant chat. Main, direction lead and side chats keep their
+  history, role, machine, launcher and model. This uses the existing `fresh_segment` handoff and its safety checks,
+  even when routine idle rotation is off (the default). Disabled segments, pending work or input, and cooldowns still
+  block the switch. A refused handoff leaves the failure visible and does not retry that compaction. Cancellations,
+  transient errors and other failures do not trigger recovery.
 - The manager excludes standalone compaction from work-turn tracking, including when a runtime reports Working during the operation.
   Supervised tasks retain their waits through compaction. Transcript `/compact` and boundary remain "Compact context" / "Context compacted" notices;
   clients draw one divider per compaction: "Content above compacted · Manual · Nk tokens before compaction".
@@ -3868,9 +3874,11 @@ items. Each report also carries read-only `settled` (`true` once no item is `rea
 optional `note`, and each non-preview item exposes read-only `phase` projected from the underlying switch operation
 (`preparing`, `prepared`, `active`, `accepted`, `rejected`, `in_doubt`, or `accepted`/`rejected` for synchronously
 settled items). A forward request with `fresh_segment: true` explicitly selects the handoff path even when every execution
-dimension is unchanged, including on `agy`. It prepares an empty new segment under the same public conversation. A fresh
-item requires strict idleness: active or starting work, a blocked turn, background work, queued input, running
-compaction or a pending interaction returns `refused` with `code: "busy"` instead of entering the ordinary busy queue.
+dimension is unchanged, including on `agy`. It prepares an empty new segment under the same public conversation. An
+explicit request during a running turn queues until the turn ends. If the conversation requests its own rotation,
+it should finish the turn after reporting that the switch is queued. The batch checks again before starting the
+handoff. Starting work, a blocked turn, background work, queued input, running compaction or a pending interaction
+still returns `refused` with `code: "busy"`. Automatic rotations remain idle-only.
 The per-item intent is durable, so `restore_batch_id` also makes a real handoff segment toward the saved before-image
 rather than turning a same-execution restore into an in-place pick. Omitting `fresh_segment` preserves the ordinary
 classifier and queue behavior.

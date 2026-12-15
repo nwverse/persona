@@ -85,13 +85,39 @@ class GuardTests(unittest.TestCase):
         path, = [path for path, text in catalog_sources(self.root).items() if before in text]
         self.replace(path, before, after)
 
-    def test_page_controls_do_not_affect_either_gate(self):
+    @unittest.skipUnless((ROOT / "web/node_modules/typescript/lib/typescript.js").exists(), "requires trusted TypeScript")
+    def test_legacy_catalog_to_live_slots_in_git(self):
+        self.git("init", "-qb", "main")
+        legacy = {
+            "web": slots.local().web,
+            "apple": {"apple/Persona/Views/Chat/MessageMenu.swift": {"builders": ["actions"]}},
+            "macos": {"apple/Mac/Sources/PersonaMac/StatusMenu.swift": {"containers": ["update"]}},
+            "android": {
+                parity.ANDROID_CHAT + "ChatScreen.kt": {"builders": ["ChatPageTopBar"]},
+                parity.ANDROID_CHAT + "ChatUndeliveredBubble.kt": {"bindings": ["UndeliveredMarkButton"]},
+            },
+            "harmony": {"harmony/entry/src/main/ets/components/ShellHoverDeck.ets": {"containers": ["build"]}},
+        }
+        self.write(slots.PATH, json.dumps(legacy))
+        base = self.commit("Keep the legacy header graph and native slots")
+        self.write(slots.PATH, (ROOT / slots.PATH).read_text(encoding="utf-8"))
+        head = self.commit("Migrate the slot catalog")
+        for mode in ("--ui-only", "--pr-static"):
+            with self.subTest(mode=mode):
+                args = ["--root", str(self.root), "--base", base, "--head", head, mode]
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(changed_ratchets.main(args), 0, errors.getvalue())
+        code, output = self.run_guard("--base", base)
+        self.assertEqual(code, 0, output)
+
+    def test_page_controls_are_incremental_only(self):
+        self.write("web/package-lock.json", (ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
         self.git("init", "-qb", "main")
         base = self.commit("Register the current placements")
         self.write(HOST, "export const view = <><button /><IconButton /></>;")
         self.assertEqual(self.run_guard("--base", base)[0], 0)
         head = self.commit("Add page-local controls")
-        self.assertEqual(changed_ratchets.check(self.root, base, head)[0], [])
+        self.assertIn("IconButton", str(changed_ratchets.check(self.root, base, head)[0]))
 
     def test_fixture_only_change_checks_the_candidate_not_the_checkout(self):
         self.git("init", "-qb", "main")
@@ -371,6 +397,40 @@ class GuardTests(unittest.TestCase):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_slot_roles_survive_client_specific_adapters(self):
+        data = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        self.assertEqual(set(data), {"slots"})
+        catalog = slots.local()
+        self.assertIsNotNone(catalog.web)
+        for client in ("apple", "android", "harmony"):
+            self.assertIn(client, catalog.placements)
+        row = next(row for row in data["slots"] if row["client"] == "watchos")
+        roles = row["binding"]["apple/PersonaWatch/PersonaWatchApp.swift"]
+        roles["builders"] = roles.pop("bindings")
+        self.assertIn("bindings / WatchSyncButton", str(catalog.losses(slots.Catalog(json.dumps(data)))))
+        with self.assertRaises(ValueError):
+            slots.Catalog('{"slots":[{"client":"watchos","surface":"quick","binding":{}}]}')
+
+    def test_unknown_client_never_reads_harmony_declarations(self):
+        from unittest.mock import patch
+        from ui_governance import parity as impl
+        files = {path: (ROOT / path).read_text(encoding="utf-8") for path in ratchet.parity_paths(ROOT)}
+        files.update(catalog_sources(ROOT))
+        path = CATALOG + "recommendation_chat.go"
+        files[path] = files[path].replace('"harmony"', '"watchos"')
+        with self.assertRaisesRegex(parity.PlacementError, 'watchos'):
+            parity.snapshot(files)
+        key = parity.Key("core/watch", "core/watch.shortcuts", "watchos", "compact")
+
+        def watch(sources, host, size):
+            yield key.region, sources["watch"], parity.Default(True, "hidden")
+
+        with patch.dict(impl.SCOPES, {("watchos", "compact"): watch}):
+            files["watch"] = key.entry_id
+            clients = impl.client_projection(files, [])
+            self.assertEqual([k for k in clients if k.host == "watchos"], [key])
+            self.assertTrue(any(k.host == "watchos" and v.supported for k, v in impl.server_projection(files).items()))
+
     def test_public_catalog_matches_go_projection_in_every_scope(self):
         expected = {}
         for line in (ROOT / CATALOG / "testdata/public_projections.golden").read_text(encoding="utf-8").splitlines():
@@ -381,12 +441,12 @@ class InventoryTests(unittest.TestCase):
                     expected[parity.Key(region, entry, *scope.split(":"))] = visibility
         actual = parity.server_projection(catalog_sources(ROOT))
         self.assertEqual({key: value.default_visibility for key, value in actual.items() if value.supported}, expected)
-        self.assertEqual(len({key[2:] for key in expected}), 9)
+        self.assertEqual({key[2:] for key in expected}, set(parity.SCOPES))
         triples = {(key.host, key.region, key.entry_id) for key in expected}
         self.assertIn(("web", "core/conversation.header", "core/conversation.chat-width"), triples)
-        self.assertEqual(len({region for _, region, _ in triples}), 39)
-        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 348)
-        self.assertEqual(len(triples), 652)
+        self.assertEqual(len({region for _, region, _ in triples}), 42)
+        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 356)
+        self.assertEqual(len(triples), 660)
 
     def test_collaboration_is_opt_in_on_android_and_keeps_the_web_toolbar(self):
         defaults = parity.server_projection(catalog_sources(ROOT))

@@ -158,6 +158,8 @@ export interface State {
   todoFirstSeen: Record<string, number>;
   /** When the explicit refetch for an unknown todo id last completed successfully. */
   todoRefetchDone: Record<string, number>;
+  /** Ids the list left out that GET /todos/{id} answered 404 for: deleted on the hub, the only proof a card may say so. */
+  todoGone: Record<string, true>;
   todosError: string | null;
   spacesSupported: boolean;
 }
@@ -195,6 +197,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoRefreshing: false,
     todoFirstSeen: {},
     todoRefetchDone: {},
+    todoGone: {},
     todosError: null,
     spacesSupported: supported,
   };
@@ -1032,8 +1035,6 @@ export function connect() {
     opened = true;
     socketOpenedAt = Date.now(); // a direction tree read since then serves this hello (lib/direction-tree.ts)
     sendHello(sock);
-    retry = 0;
-    fastTries = 0;
     lastMessage = Date.now();
     lastPing = Date.now();
   };
@@ -1071,6 +1072,8 @@ export function connect() {
       }
       refreshOnHello = refresh;
       authenticatedSocket = sock;
+      retry = 0;
+      fastTries = 0;
       refusals = 0;
       refusedUntil = 0;
       cancelLinkProbe();
