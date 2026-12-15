@@ -411,3 +411,75 @@ func TestSendToAssistantReturnsDialogTerminal(t *testing.T) {
 		t.Fatal("a definite refusal must not be queued again")
 	}
 }
+
+func TestSessionSendSteer(t *testing.T) {
+	const machinePath = "/api/v1/machines/box/sessions/s1/send"
+	for _, tc := range []struct {
+		name, path, fields string
+		row                proto.Session
+		want               any
+	}{
+		{"omitted", sendPath, "", proto.Session{}, nil},
+		{"queue", machinePath, `,"steer":false`, proto.Session{}, false},
+		{"steer", machinePath, `,"steer":true`, proto.Session{}, true},
+		{"existing route", sendPath, `,"steer":true`, proto.Session{}, true},
+		{"normalized key", sendPath, `,"Steer":true`, proto.Session{}, true},
+		{"needs you", machinePath, `,"steer":true`, proto.Session{State: proto.StateNeedsYou}, nil},
+		{"approval", sendPath, `,"steer":true,"interject_background":true`, proto.Session{PendingInteractions: 1}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHub(t)
+			h.store = newSentStore()
+			sends := make(chan json.RawMessage, 2)
+			pipeNodeRPC(t, h, "box", func(_ context.Context, method string, params json.RawMessage) (any, error) {
+				if method == "session.send" {
+					sends <- params
+				}
+				return map[string]bool{"ok": true}, nil
+			})
+			m := h.byID["box"]
+			tc.row.SessionID = "s1"
+			m.mu.Lock()
+			m.sessions = []proto.Session{tc.row}
+			m.mu.Unlock()
+			mux := h.routes()
+			for _, path := range []string{tc.path, sendPath} {
+				if code, out := call(t, mux, "POST", path, h.cfg.Token, `{"client_msg_id":"follow-up","text":"next"`+tc.fields+`}`); code != 200 {
+					t.Fatalf("send: %d %v", code, out)
+				}
+			}
+			if len(sends) != 1 {
+				t.Fatalf("got %d sends for one message", len(sends))
+			}
+			var p map[string]any
+			if err := json.Unmarshal(<-sends, &p); err != nil || p["session_id"] != "s1" || p["steer"] != tc.want || p["Steer"] != nil || p["interject_background"] != nil {
+				t.Fatalf("session.send = %v, err = %v", p, err)
+			}
+		})
+	}
+	h := newTestHub(t)
+	pipeNode(t, h, "box", func(context.Context) error { t.Error("invalid steer reached node"); return nil })
+	if code, _ := call(t, h.routes(), "POST", machinePath, h.cfg.Token, `{"text":"next","steer":"true"}`); code != http.StatusBadRequest {
+		t.Fatalf("invalid steer returned %d", code)
+	}
+}
+
+func TestSteerRefusalLeavesMessageUnsent(t *testing.T) {
+	for _, code := range []string{"steer_interrupt_failed", "steer_timeout"} {
+		t.Run(code, func(t *testing.T) {
+			var sends atomic.Int32
+			h, m, manager := undeliveredHub(t, func(context.Context) error {
+				sends.Add(1)
+				return &rpc.Error{Code: code, Message: "Could not stop the turn", Data: json.RawMessage(`{"delivered":"none"}`)}
+			})
+			w := sendAs(h, m, `{"text":"next","client_msg_id":"steer","steer":true}`)
+			var out map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != http.StatusConflict || out["code"] != code || out["delivered"] != "none" || sends.Load() != 1 || len(manager.keeps()) != 0 {
+				t.Fatalf("status %d, response %v, sends %d, held %d", w.Code, out, sends.Load(), len(manager.keeps()))
+			}
+		})
+	}
+}

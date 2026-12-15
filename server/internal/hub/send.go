@@ -144,6 +144,12 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if !ok {
 		return
 	}
+	if raw, present := p["steer"]; present {
+		if _, ok := raw.(bool); !ok {
+			writeErrCode(w, http.StatusBadRequest, "invalid_steer", i18n.Err("hub-send.invalid_steer"))
+			return
+		}
+	}
 	if id, _ := p["client_msg_id"].(string); strings.HasPrefix(id, assistantwire.FirstMessageIDPrefix) || strings.HasPrefix(id, proto.A2ADeliveryPrefix) || strings.HasPrefix(id, proto.SegmentOnceIDPrefix) {
 		// Reserve first-message and internal relay IDs for server delivery.
 		writeErrCode(w, http.StatusBadRequest, "client_msg_id_reserved", i18n.Err("hub-send.reserved_id"))
@@ -460,6 +466,11 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		// One of the assistant's conversations: it says what the message runs on (and, the first one to a new main
 		// conversation started empty, what the old one left before it).
 		asked, _ := p["model"].(string)
+		// An explicit Queue choice overrides the saved preference for this
+		// message. The manager still decides whether the owner preempts a background round.
+		if p["steer"] == false {
+			p["interject_background"] = false
+		}
 		asSent = keepableMessage(p)
 		sendCtx := r.Context()
 		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
@@ -531,6 +542,11 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	row := s
 	if !terminal {
 		row, _ = m.session(sid)
+	}
+	// The manager may already show a card that has not reached the node yet.
+	if row.BlocksSteer() {
+		delete(p, "steer")
+		delete(p, "interject_background")
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), sendWait(p, row))
 	defer cancel()
