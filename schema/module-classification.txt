@@ -152,6 +152,7 @@ go server/internal/assistant/askround core
 go server/internal/assistant/askround/askroundwire core
 go server/internal/assistant/askround/integration core
 go server/internal/assistant/attachments core
+go server/internal/assistant/attentiondecay core
 go server/internal/assistant/attentionmetrics core
 go server/internal/assistant/attentionmetrics/integration core
 go server/internal/assistant/attentionmode core
@@ -179,6 +180,7 @@ go server/internal/assistant/cardreceipt core
 go server/internal/assistant/channelimages core
 go server/internal/assistant/channelroute core
 go server/internal/chatsearch core
+go server/internal/assistant/checkup core
 go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexgoal core
@@ -616,6 +618,7 @@ go server/internal/kbcli core
 go server/internal/kbwire core
 go server/internal/knowledgeuihost core
 go server/internal/knowledgeuihost/historyadapt knowledge-history
+go server/internal/larkcommentwire core
 go server/internal/larkhost core
 go server/internal/larkmeetingwire core
 go server/internal/larksyncwire core
@@ -667,6 +670,7 @@ go server/internal/node/readonlyguard core
 go server/internal/node/runtimeextras core
 go server/internal/node/screenport core
 go server/internal/node/sessionsearch core
+go server/internal/node/t3codestatus core
 go server/internal/node/transcripttail core
 go server/internal/nodeclient core
 go server/internal/nodecmd core
