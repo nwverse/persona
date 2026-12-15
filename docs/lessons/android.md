@@ -1,5 +1,12 @@
 # Lessons: Android
 
+## A pane that fits has no priority on a smaller screen (#32644)
+
+The Tasks workspace saved both fold flags as false on first use and after reopening a conversation. Those flags
+alone cannot tell which pane the user wants beside the list when only one fits. Keep detail visible for that old
+default. Remember a request to show the conversation when the user makes it, and never write a choice on resize.
+Test both directions across the width boundary and restore the saved state after each explicit choice.
+
 ## A responsive widget knows its page size at the point of the tap
 
 The launcher picks a RemoteViews variant from the size map. Passing the widget ID alone makes it easy to advance
@@ -115,6 +122,10 @@ and make one harmless call (a `delete` of a file that is not there) so it takes 
 nothing creates another one later. `Robolectric.setupContentProvider(FileProvider::class.java, authority)` is not that: it builds a bare `ProviderInfo`
 and `FileProvider.attachInfo` throws `Provider must grant uri permissions`. And before choosing a wait for a file a page deletes, read where it deletes:
 the camera's cancel callback does it at once on the main thread, while `discard` runs on `Dispatchers.IO`.
+
+A test that only shares a file needs the same setup (`useChatFileProvider` in `:feature:chat`): `getUriForFile` reads `sCache`, so after any
+earlier test in the same JVM had used the provider, `MediaShare.shareImageFiles` found no root for `ChatExportTest`'s PNGs and returned false. It
+showed only on Windows, where the test classes run in name order and `ChatComposerStateTest` comes first (#32440).
 
 ## Selecting a message's words in place: what `SelectionContainer` leaves to you (#4210 T5)
 
@@ -234,6 +245,34 @@ ran into these:
 - **Check the other hosts with stubs**: a change made for Windows should leave the macOS and Linux commands as they were.
   Running origin/main's script and the changed one with stub `cargo`, `rustup`, NDK tools and Python helpers that record
   their arguments and environment, then diffing the two records, shows that without an NDK or Rust installed.
+
+## Robolectric tests on a Windows host (#32440)
+
+Robolectric runs Android and androidx code on the host's `java.io.File`, whose paths use `\` on Windows, while code
+written for a device may assume `/`:
+
+- **androidx `FileProvider` counts a file as inside a root only when its path starts with the root plus `/`**
+  (`SimplePathStrategy.belongsToRoot`). On Windows `getUriForFile` finds no root ("Failed to find configured root that
+  contains") and every open or delete through the provider throws "Resolved path jumped beyond configured root": 48
+  `:feature:chat` tests failed. The module registers `ShadowFileProviderPathStrategy` for all its tests in
+  `src/test/resources/persona/feature/chat/robolectric.properties`; it hands androidx's own check both paths with `\`
+  written as `/`, and passes them unchanged where the separator already is `/`. Another module whose tests go through a
+  `FileProvider` on Windows needs the same registration.
+- **The framework's `AtomicFile` cannot replace its file on Windows** (#32501): `finishWrite` moves `<name>.new` over the
+  file with `File.renameTo`, which on Windows refuses an existing target, and only logs `E/AtomicFile: Failed to rename …`.
+  So under Robolectric every write after the first was dropped and the file kept its first contents (`AdaptiveProbeTest`
+  failed 5 of 9, `ChatComposerAdaptiveProbeTest` timed out waiting for its evidence). A device, Linux and macOS replace
+  the file, so product code is fine. `ShadowAtomicFile` moves the file over the target on Windows and calls the
+  framework's own `rename` everywhere else. It lives in `android/build-logic/robolectric-shadows`, which the Android
+  conventions compile into every module's tests and register for every `persona.*` test (`persona/robolectric.properties`;
+  Robolectric adds up the shadows of every package level). Put a shadow there when framework code misbehaves on a host
+  for every module; an androidx class that only one module's tests reach can keep its shadow in that module.
+- **Compare a host path as a `File`, not as text**: a `file:` URI of a Windows path reads `file:///C:%5C…%5CDownload/name`,
+  so `endsWith("/Download/name")` never matches; `File(URI(uri.toString()))` is the file on every host.
+- **Robolectric cannot load its native runtime from a Maven repository path with a space**, the default under
+  `C:\Users\<first last>`: graphics tests fail with "Unable to load Robolectric native runtime library", caused by a
+  `NoSuchFileException` for the android-all jar under `…\<first>%20<last>\.m2\…`. Give the test JVM the same repository by
+  its 8.3 short path, for example `JAVA_TOOL_OPTIONS=-Dmaven.repo.local=<short path of %USERPROFILE%\.m2\repository>`.
 
 ## Reusing an onboarding checklist for ordinary settings (#5233)
 

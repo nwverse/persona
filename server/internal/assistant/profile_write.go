@@ -37,7 +37,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	response := func() assistantView {
 		out := s.view(ctx, false)
-		out.ConversationPinsSupported = convpins.Supported(r, settings.Conditional(s.store()))
+		out.ConversationPinCapabilities = convpins.Capabilities(r, settings.Conditional(s.store()))
 		return out
 	}
 	var in struct {
@@ -48,10 +48,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		ConversationTagFilters       json.RawMessage                   `json:"conversation_tag_filters"`
 		LeaderOrder                  *[]string                         `json:"leader_order"`
 		ExpectedWorkGuide            *bool                             `json:"expected_work_guide"`
-		ExpectedTodosV2              *bool                             `json:"expected_todos_v2"`
-		TasksKernel                  *bool                             `json:"tasks_kernel"`
-		ExpectedTasksKernel          *bool                             `json:"expected_tasks_kernel"`
-		ExpectedIntegrationsV2       *bool                             `json:"expected_integrations_v2"`
+		ExpectedTodosV2              *bool                             `json:"expected_todos_v2"`        // Deprecated: Legacy write check (assistant.expected-todos-v2).
+		TasksKernel                  *bool                             `json:"tasks_kernel"`             // Deprecated: Legacy write input (assistant.tasks-kernel).
+		ExpectedTasksKernel          *bool                             `json:"expected_tasks_kernel"`    // Deprecated: Legacy write check (assistant.tasks-kernel).
+		ExpectedIntegrationsV2       *bool                             `json:"expected_integrations_v2"` // Deprecated: Legacy write check (assistant.expected-integrations-v2).
 		ExpectedAgentsHighlights     *bool                             `json:"expected_agents_highlights"`
 		ExpectedTimelineHighlights   *bool                             `json:"expected_timeline_highlights"`
 		ExpectedReadableWorkRows     *bool                             `json:"expected_readable_work_rows"`
@@ -96,6 +96,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.PinnedConversations = nil
+	in.PinnedDirectionsMigrated = false
 	if jsonHasKey(raw, "conversation_groups") && settings.Conditional(s.store()) {
 		if s.tagEditor().PutLegacyGroupList(w, r, raw, s.prefs.profile.Expire) {
 			apierr.WriteJSON(w, response())
