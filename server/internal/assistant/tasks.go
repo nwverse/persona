@@ -163,8 +163,10 @@ type PlanTask struct {
 	Why       string `json:"why,omitempty"`
 	// OwnerStarted: the owner tapped Start on the plan's card (POST …/start), as against the hub starting it without
 	// asking; the hub's, never what a tool call or an edit says. What a suggested rule counts (rule_suggest.go, #4929).
-	OwnerStarted  bool   `json:"owner_started,omitempty"`
-	LaunchClaimID string `json:"launch_claim_id,omitempty"`
+	OwnerStarted        bool     `json:"owner_started,omitempty"`
+	LaunchClaimID       string   `json:"launch_claim_id,omitempty"`
+	StandingHoldPlanID  string   `json:"standing_hold_plan_id,omitempty"`
+	StandingHoldTargets []string `json:"standing_hold_targets,omitempty"`
 	// MemoryTopic: the categories the plan's words were tagged with when they made it wait for the owner's Start
 	// (task_plan's confirmation decision, #13532): a start carries a sensitive memory entry only when it is OwnerStarted
 	// and this carries every one of the entry's categories (memory_handoff.go). The hub's: set when the plan is made,
@@ -786,14 +788,20 @@ func (s *Service) publishTaskPlan(ctx context.Context, p *TaskPlan) {
 // patchPlanTask edits one task of a started plan; an edit that changes nothing is neither written nor broadcast.
 // The edit lock keeps siblings intact and broadcasts (one-way) in write order; change must not call the hub or a node.
 func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, change func(*PlanTask)) error {
-	return s.patchPlanTaskOpts(ctx, planID, i, nil, change)
+	_, err := s.patchPlanTaskOptsChecked(ctx, planID, i, nil, func(pt *PlanTask) error { change(pt); return nil })
+	return err
 }
 
 func (s *Service) patchPlanTaskWithStandingRevision(ctx context.Context, planID string, i int, expectedRev int64, change func(*PlanTask)) error {
-	return s.patchPlanTaskOpts(ctx, planID, i, &expectedRev, change)
+	_, err := s.patchPlanTaskOptsChecked(ctx, planID, i, &expectedRev, func(pt *PlanTask) error { change(pt); return nil })
+	return err
 }
 
-func (s *Service) patchPlanTaskOpts(ctx context.Context, planID string, i int, standingRev *int64, change func(*PlanTask)) error {
+func (s *Service) claimPlanTaskWithStandingRevision(ctx context.Context, planID string, i int, expectedRev int64, change func(*PlanTask) error) (bool, error) {
+	return s.patchPlanTaskOptsChecked(ctx, planID, i, &expectedRev, change)
+}
+
+func (s *Service) patchPlanTaskOptsChecked(ctx context.Context, planID string, i int, standingRev *int64, change func(*PlanTask) error) (bool, error) {
 	s.tasks.planEdits.acquire(planID)
 	defer s.tasks.planEdits.release(planID)
 	editRaw := func(data json.RawMessage) (json.RawMessage, error) {
@@ -802,7 +810,9 @@ func (s *Service) patchPlanTaskOpts(ctx context.Context, planID string, i int, s
 			return nil, err
 		}
 		task.run, task.startAttempt = task.Run, task.StartAttempt
-		change(&task.PlanTask)
+		if err := change(&task.PlanTask); err != nil {
+			return nil, err
+		}
 		s.todos.confirmedPlacements.InvalidateIfPending(task.TodoID, task.Placement != nil && task.Placement.isPending())
 		task.Run, task.StartAttempt = task.run, task.startAttempt
 		return json.Marshal(task)
@@ -813,21 +823,21 @@ func (s *Service) patchPlanTaskOpts(ctx context.Context, planID string, i int, s
 		}); ok {
 			row, changed, err := store.EditStartedPlanTaskWithSettingRevision(ctx, planID, i, standingAuthorizationsKey, *standingRev, editRaw)
 			if errors.Is(err, db.ErrTaskPlanNotFound) {
-				return errPlanNotFound
+				return false, errPlanNotFound
 			}
 			if err == nil && changed {
 				s.publishTaskPlan(ctx, planFromRow(*row))
 			}
-			return err
+			return changed, err
 		}
 		s.standingMu.Lock()
 		defer s.standingMu.Unlock()
 		list, err := s.standingAuthorizations(ctx)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if list.Revision != *standingRev {
-			return db.ErrSettingRevisionConflict
+			return false, db.ErrSettingRevisionConflict
 		}
 	}
 	if store, ok := s.store().(interface {
@@ -835,27 +845,30 @@ func (s *Service) patchPlanTaskOpts(ctx context.Context, planID string, i int, s
 	}); ok {
 		row, changed, err := store.EditStartedPlanTask(ctx, planID, i, editRaw)
 		if errors.Is(err, db.ErrTaskPlanNotFound) {
-			return errPlanNotFound
+			return false, errPlanNotFound
 		}
 		if err == nil && changed {
 			s.publishTaskPlan(ctx, planFromRow(*row))
 		}
-		return err
+		return changed, err
 	}
 	p, err := s.loadPlan(ctx, planID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if i < 0 || i >= len(p.Tasks) || p.State != planStarted {
-		return nil
+		return false, nil
 	}
-	change(&p.Tasks[i])
+	if err := change(&p.Tasks[i]); err != nil {
+		return false, err
+	}
 	s.todos.confirmedPlacements.InvalidateIfPending(p.Tasks[i].TodoID, p.Tasks[i].Placement != nil && p.Tasks[i].Placement.isPending())
-	if ok, err := s.movePlan(ctx, p, planStarted); err != nil || !ok {
-		return err
+	ok, err := s.movePlan(ctx, p, planStarted)
+	if err != nil || !ok {
+		return false, err
 	}
 	s.publishTaskPlan(ctx, p)
-	return nil
+	return true, nil
 }
 
 // appendFeed adds an item to a conversation's feed and tells the clients.

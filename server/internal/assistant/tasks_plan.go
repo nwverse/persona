@@ -232,8 +232,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.CoveredBy, t.Skipped = nil, false
 		t.HandoffID, t.HandoffOperationID, t.handoffLauncherSwitch = "", "", false
 		t.WorkspaceResolved, t.ReservedTodoID, t.WorkspaceInferred = nil, "", false
-		t.OwnerStarted, t.OwnerRequestedVerified, t.OwnerDelivery, t.LaunchClaimID = false, false, false, "" // the hub's: only the owner's Start / verified turn sets them
-		t.MemoryTopic = nil                                                                                  // the hub's: the plan's own confirmation decision sets it (below)
+		t.OwnerStarted, t.OwnerRequestedVerified, t.OwnerDelivery, t.LaunchClaimID, t.StandingHoldPlanID, t.StandingHoldTargets = false, false, false, "", "", nil // the hub's: only the owner's Start / verified turn sets them
+		t.MemoryTopic = nil                                                                                                                                        // the hub's: the plan's own confirmation decision sets it (below)
 		t.ConfirmOutbound = nil
 		t.RequestGate, t.Queue = "", nil
 		requestedTerminalCleanup = requestedTerminalCleanup || t.CloseTabOnAccept || t.TerminalCleanup != "" || t.TerminalTarget != (taskTerminalTarget{}) || t.TerminalAuthorized
@@ -616,9 +616,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	hasWritable := slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return !t.Readonly && !s.pureReadOnlyRolePipeline(ctx, t) })
 	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) {
 		// Separate owner-facing result delivery from dispatch authority before clearing unverified requests.
-		if turnProv != schedule.TurnScheduled {
-			for i := range a.Tasks {
-				a.Tasks[i].OwnerDelivery = a.Tasks[i].UserRequested
+		for i := range a.Tasks {
+			if a.Tasks[i].UserRequested && (a.Tasks[i].Readonly || turnProv != schedule.TurnScheduled) {
+				a.Tasks[i].OwnerDelivery = true
 			}
 		}
 		switch {
@@ -626,19 +626,24 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			for i := range a.Tasks {
 				a.Tasks[i].UserRequested = false
 			}
-		case s.handedOver(sessionID):
-			s.heldOutsideOwnKinds(ctx, machine, sessionID, a.Tasks)
-			for i := range a.Tasks {
-				a.Tasks[i].OwnerRequestedVerified = a.Tasks[i].UserRequested && a.Tasks[i].Brief != nil && s.handedWords(sessionID, a.Tasks[i].Brief.Request)
-			}
 		case turnProv == schedule.TurnInteractive && s.verifiedOwnerRequestTurn(ctx, machine, sessionID):
 			for i := range a.Tasks {
 				a.Tasks[i].OwnerRequestedVerified = a.Tasks[i].UserRequested
 			}
 		default:
+			var currentReq *BriefRequest
+			var loadedCurrent bool
 			for i := range a.Tasks {
-				verifiedHandover := a.Tasks[i].UserRequested && a.Tasks[i].Brief != nil && s.handedWords(sessionID, a.Tasks[i].Brief.Request)
-				a.Tasks[i].UserRequested, a.Tasks[i].OwnerRequestedVerified = verifiedHandover, verifiedHandover
+				t := &a.Tasks[i]
+				verified := t.UserRequested && t.Brief != nil && s.handedWords(sessionID, t.Brief.Request)
+				if !verified && t.UserRequested && t.Continues != "" {
+					if !loadedCurrent {
+						origin := s.briefOrigin(ctx, machine, sessionID)
+						currentReq, loadedCurrent = origin.Request, true
+					}
+					verified = s.handedWords(sessionID, currentReq)
+				}
+				t.UserRequested, t.OwnerRequestedVerified = verified, verified
 			}
 		}
 	}
@@ -701,10 +706,20 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
 	auditedFleet := false
+	var pending *TaskPlan
+	if scope == nil && !standingRevoked && !requestedTerminalCleanup {
+		pending = s.pendingPlanForRelease(ctx, p)
+	}
 	if scope == nil && !automatic && !standingRevoked && !requestedTerminalCleanup {
 		fresh := orchestrates && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange && !t.ReadonlyOwnerApproved })
 		eligible := !hardGate && (!hasWritable || turnProv == schedule.TurnInteractive) && (!readonlyChange || fresh) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
-		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, p, eligible) {
+		auditPlan := p
+		if pending != nil {
+			cp := *p
+			cp.ID = pending.ID
+			auditPlan = &cp
+		}
+		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, auditPlan, eligible) {
 			automatic, auditedFleet = true, eligible
 			if readonlyChange {
 				ctx = taskapp.WithAuditedStart(ctx, machine)
@@ -712,11 +727,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 	}
 	var replacement *TaskPlan
-	if automatic {
-		if pending := s.pendingPlanForRelease(ctx, p); pending != nil {
-			p.ID, p.CreatedAt, p.UpdatedAt = pending.ID, pending.CreatedAt, pending.UpdatedAt
-			replacement = p
-		}
+	if automatic && pending != nil {
+		p.ID, p.CreatedAt, p.UpdatedAt = pending.ID, pending.CreatedAt, pending.UpdatedAt
+		replacement = p
 	}
 	if replacement == nil {
 		if err := s.savePlan(ctx, p); err != nil {

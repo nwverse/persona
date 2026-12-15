@@ -2,6 +2,8 @@ package cardpolicy
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -266,9 +268,44 @@ func StandingQuestionHasNoOptions(ix proto.Interaction, question string) bool {
 
 // Quoted paths stay whole: unsupported quoting, shell expansion and ambiguous paths remain manual.
 var (
-	standingPathToken   = lazyre.New("\"[^\"]*\"|'[^']*'|`[^`]*`|[^\\s\"'`()<>;,!?。；，！？]+") // i18n-ignore: punctuation separates paths in incoming text
-	standingPRReference = lazyre.New(`(?i)https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*|(?:\bPR\s*#?|#)([1-9][0-9]*)`)
+	standingPathToken    = lazyre.New("\"[^\"]*\"|'[^']*'|`[^`]*`|[^\\s\"'`()<>;,!?。；，！？]+") // i18n-ignore: punctuation separates paths in incoming text
+	standingPRReference  = lazyre.New(`(?i)https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*|(?:\bPR\s*#?|#)([1-9][0-9]*)`)
+	standingTaskReadonly = lazyre.New(`(?i)read[- ]only|只读|読み取り専用`)                             // i18n-ignore: task constraints
+	standingTaskNegation = lazyre.New(`(?i)\b(?:no|not|never|don't|without)\b|不|别|勿|禁止|しない|せず`) // i18n-ignore: task constraints
+	standingStopAtPR     = lazyre.New(`(?i)stop at (?:a |the )?pr|停在.*pr|只.*pr`)                // i18n-ignore: task constraints
+	standingTaskClauses  = lazyre.New(`[.;!?\n。；！？]`)                                           // i18n-ignore: clause punctuation
+	standingNoConflicts  = lazyre.New(`(?i)no (?:merge )?conflicts|without (?:asking|confirmation|further review)`)
 )
+
+// StandingTaskForbids reports whether task text or decision prose explicitly forbids action.
+func StandingTaskForbids(text, action string) bool {
+	if standingTaskReadonly.MatchString(text) || action != "push" && standingStopAtPR.MatchString(text) {
+		return true
+	}
+	words := map[string][]string{
+		"read":              {"read", "inspect", "读取", "查看", "読み"},                                         // i18n-ignore: matched actions
+		"verify":            {"verify", "test", "check", "验证", "测试", "確認", "テスト"},                          // i18n-ignore: matched actions
+		"edit":              {"edit", "modify", "write", "change", "编辑", "修改", "写入", "変更"},                 // i18n-ignore: matched actions
+		"merge":             {"merge", "合并", "合入", "マージ"},                                                  // i18n-ignore: matched actions
+		"push":              {"push", "推送", "推到", "プッシュ"},                                                  // i18n-ignore: matched actions
+		"deploy-test":       {"deploy", "test", "部署", "发布", "测试", "テスト", "デプロイ"},                           // i18n-ignore: matched actions
+		"deploy-production": {"deploy", "production", "release", "部署", "发布", "线上", "生产", "本番", "デプロイ"},     // i18n-ignore: matched actions
+		"send":              {"send", "message", "reply", "comment", "发", "发送", "回复", "评论", "送信"},          // i18n-ignore: matched actions
+		"delete":            {"delete", "remove", "删除", "删", "削除"},                                         // i18n-ignore: matched actions
+		"spend":             {"spend", "pay", "purchase", "buy", "购买", "花钱", "付费", "续费", "充值", "支払", "購入"}, // i18n-ignore: matched actions
+	}[action]
+	for _, clause := range standingTaskClauses.Split(strings.ToLower(text), -1) {
+		clause = standingNoConflicts.ReplaceAllString(clause, "")
+		if standingTaskNegation.MatchString(clause) {
+			for _, w := range words {
+				if strings.Contains(clause, w) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // StandingCardPaths extracts candidate filesystem paths mentioned in ix, returning false on unsupported quoting or shell syntax.
 func StandingCardPaths(ix proto.Interaction) ([]string, bool) {
@@ -543,6 +580,26 @@ func StandingDecodeFreeformAnswers(ix proto.Interaction, raw map[string]json.Raw
 func StandingAllQuestionsHaveOptions(ix proto.Interaction) bool {
 	for _, q := range ix.Questions {
 		if len(q.Options) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// StandingHoldPlanID derives a deterministic plan ID for one launch-time standing hold so recovery
+// recreates the same owner Start card idempotently without ever producing duplicate open cards.
+func StandingHoldPlanID(planID string, index int, todoID string) string {
+	sum := sha256.Sum256([]byte(planID + "\x00" + strconv.Itoa(index) + "\x00" + todoID))
+	return "plan_hold_" + hex.EncodeToString(sum[:6])
+}
+
+// StandingTargetsConfirmed reports whether every non-empty actual path falls within the confirmed target set.
+func StandingTargetsConfirmed(confirmed, actual []string) bool {
+	if len(confirmed) == 0 || len(actual) == 0 {
+		return false
+	}
+	for _, p := range actual {
+		if p == "" || !slices.Contains(confirmed, p) {
 			return false
 		}
 	}

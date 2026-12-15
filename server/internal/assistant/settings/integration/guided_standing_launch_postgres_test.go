@@ -134,6 +134,24 @@ func TestGuidedInlineRetryRechecksRevocationAndRebuildsPromptPostgres(t *testing
 		plans, _ := database.TaskPlans(t.Context(), "chat-1")
 		t.Fatalf("expected durable open hold plan after inline retry refusal, got plans=%+v", plans)
 	}
+	// Verify the original started plan slot retired its launch attempt and durably linked holdPlan.ID.
+	allPlans, err := database.TaskPlans(t.Context(), "chat-1")
+	if err != nil || len(allPlans) != 2 {
+		t.Fatalf("expected 1 started + 1 open plan, err=%v plans=%+v", err, allPlans)
+	}
+	for _, pl := range allPlans {
+		if pl.State == "started" {
+			var origTasks []struct {
+				StartOpID          string `json:"start_op_id"`
+				LaunchClaimID      string `json:"launch_claim_id"`
+				StandingHoldPlanID string `json:"standing_hold_plan_id"`
+			}
+			if err := json.Unmarshal(pl.Tasks, &origTasks); err != nil || len(origTasks) != 1 ||
+				origTasks[0].StartOpID != "" || origTasks[0].LaunchClaimID != "" || origTasks[0].StandingHoldPlanID != holdPlan.ID {
+				t.Fatalf("original started slot did not retire attempt and bind hold plan %s: err=%v raw=%s", holdPlan.ID, err, string(pl.Tasks))
+			}
+		}
+	}
 
 	// Owner explicitly tapping Start on the hold card launches cleanly and without stale sa_a in prompt.
 	if w := startPlanHTTP(t, s, holdPlan.ID); w.Code != http.StatusOK {
@@ -337,11 +355,21 @@ func TestGuidedMissingRegistryRowSerializesWithAdmissionPostgres(t *testing.T) {
 		writeDone <- nil
 	}()
 
-	// CompareSetting must NOT commit while admission is in flight on the missing key.
-	select {
-	case werr := <-writeDone:
-		t.Fatalf("CompareSetting committed concurrently with in-flight expectedRev=0 admission (missing-row lock gap): err=%v", werr)
-	case <-time.After(150 * time.Millisecond):
+	// Confirm CompareSetting is actively blocked on the key advisory lock while admission is in flight.
+	advisoryBlocked := pollGuidedUntil(5*time.Second, func() bool {
+		var count int
+		qerr := pool.QueryRow(ctx,
+			`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%pg_advisory_xact_lock%' AND cardinality(pg_blocking_pids(pid)) > 0`,
+		).Scan(&count)
+		return qerr == nil && count > 0
+	})
+	if !advisoryBlocked {
+		select {
+		case werr := <-writeDone:
+			t.Fatalf("CompareSetting committed concurrently with in-flight expectedRev=0 admission (missing-row lock gap): err=%v", werr)
+		default:
+			t.Fatal("CompareSetting never blocked on pg_advisory_xact_lock while admission held the shared key lock")
+		}
 	}
 
 	// Release the task_plans row lock; admission finishes cleanly, then CompareSetting commits.
@@ -693,7 +721,7 @@ func TestGuidedRevocationCapacityLosslessAndRecoveryPostgres(t *testing.T) {
 
 		grants := make([]map[string]any, 0, 24)
 		for i := range 24 {
-			dir := fmt.Sprintf("/code/%02d-%s", i, strings.Repeat("x", 192))
+			dir := fmt.Sprintf("/code/%02d-%s", i, strings.Repeat("x", 320))
 			grants = append(grants, map[string]any{
 				"machine_id": "box", "directory": dir,
 				"actions": []string{"merge"}, "conditions": []string{},
@@ -709,6 +737,74 @@ func TestGuidedRevocationCapacityLosslessAndRecoveryPostgres(t *testing.T) {
 		})
 		if sawCard || !res.IsError {
 			t.Fatalf("24 long repo grants (>16384B projected revocations) should fail byte reservation at grant time: sawCard=%v err=%v text=%s", sawCard, res.IsError, toolText(res))
+		}
+	})
+
+	t.Run("short_alias_to_long_path_stays_within_16kib", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			offline bool
+			pad     int
+		}{
+			{"short_online_then_222_pad", false, 222},
+			{"short_offline_then_222_pad", true, 222},
+			{"short_online_then_900_pad_overflow", false, 900},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				st, _ := openGuidedPgStore(t)
+				hub := newGuidedPgHub()
+				var moved atomic.Bool
+				hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+					if !moved.Load() && tc.offline {
+						return proto.RepositoryIdentity{}, errors.New("offline at grant")
+					}
+					if moved.Load() {
+						cwd = "/data/" + strings.Repeat("x", tc.pad) + cwd
+					}
+					return proto.RepositoryIdentity{
+						Version: 1, PathResolved: true, IsRepo: true,
+						Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git",
+					}, nil
+				}
+				s := newGuidedPgService(t, st, hub)
+
+				grants := make([]map[string]any, 0, 24)
+				for i := range 24 {
+					grants = append(grants, map[string]any{
+						"machine_id": "box", "directory": fmt.Sprintf("/code/%02d", i),
+						"actions": []string{"merge"}, "conditions": []string{},
+						"quote": "Merge", "source": "Main", "reversible": true,
+					})
+				}
+				args, _ := json.Marshal(map[string]any{
+					"action": "set", "key": "assistant.standing_authorizations",
+					"value": map[string]any{"revision": 0, "authorizations": grants},
+				})
+				res, _, sawCard := runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{
+					Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: args,
+				})
+				if res.IsError || !sawCard {
+					t.Fatalf("approve 24 short aliases failed: sawCard=%v err=%v text=%s", sawCard, res.IsError, toolText(res))
+				}
+				moved.Store(true)
+				var cur assistant.StandingAuthorizations
+				if _, err := st.Store.Setting(t.Context(), "assistant.standing_authorizations", &cur); err != nil {
+					t.Fatal(err)
+				}
+				for _, g := range cur.Authorizations {
+					if w := deleteStandingHTTP(t, s, g.ID); w.Code != http.StatusOK {
+						t.Fatalf("DELETE %s = %d %s", g.ID, w.Code, w.Body)
+					}
+				}
+				var after assistant.StandingAuthorizations
+				if _, err := st.Store.Setting(t.Context(), "assistant.standing_authorizations", &after); err != nil {
+					t.Fatal(err)
+				}
+				raw, _ := json.Marshal(after.RevokedScopes)
+				if len(after.Authorizations) != 0 || len(after.RevokedScopes) < 24 || len(raw) > cardpolicy.MaxRevokedScopesBytes {
+					t.Fatalf("expanded alias revocations out of bounds: active=%d revoked=%d bytes=%d", len(after.Authorizations), len(after.RevokedScopes), len(raw))
+				}
+			})
 		}
 	})
 
@@ -951,6 +1047,21 @@ func TestGuidedOwnerResultExplicitHumanGatesHoldOnUnknownProvenancePostgres(t *t
 				t.Fatalf("ListTodos: err=%v todos=%+v", err, todos)
 			}
 			todoID := todos[0].ID
+			if todos[0].Audience != "" {
+				t.Fatalf("owner-facing read-only task downgraded to audience=%q", todos[0].Audience)
+			}
+			plans, err := database.TaskPlans(t.Context(), "chat-1")
+			if err != nil || len(plans) != 1 {
+				t.Fatalf("TaskPlans: err=%v plans=%+v", err, plans)
+			}
+			var savedTasks []struct {
+				UserRequested          bool `json:"user_requested"`
+				OwnerRequestedVerified bool `json:"owner_requested_verified"`
+				OwnerDelivery          bool `json:"owner_delivery"`
+			}
+			if err := json.Unmarshal(plans[0].Tasks, &savedTasks); err != nil || len(savedTasks) != 1 || savedTasks[0].UserRequested || savedTasks[0].OwnerRequestedVerified || !savedTasks[0].OwnerDelivery {
+				t.Fatalf("unexpected dispatch/delivery fields on unknown-turn task: err=%v tasks=%+v", err, savedTasks)
+			}
 
 			// Establish explicit human gate (either user_check or needs_user).
 			checks := []map[string]any{{"criterion": "checks pass", "met": true, "evidence": "Both checksums match"}}
@@ -1141,6 +1252,584 @@ func TestGuidedRuleGrantAlwaysClearsRevocationPostgres(t *testing.T) {
 	})
 	if res.IsError || !strings.Contains(text, cardpolicy.FleetAutonomyPlanReason) {
 		t.Fatalf("regranted scope via Always still blocked audited auto-start: err=%v text=%s", res.IsError, text)
+	}
+	waitForStart(t, hub, 1)
+	if got := hub.prompts(); len(got) != 1 || !strings.Contains(got[0], saved.Authorizations[0].ID) {
+		t.Fatalf("launched prompt omitted Always-regranted standing authorization %s: %+v", saved.Authorizations[0].ID, got)
+	}
+	plans, err := database.TaskPlans(t.Context(), "chat-1")
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("TaskPlans after Always regrant: err=%v plans=%+v", err, plans)
+	}
+	var auditRaw json.RawMessage
+	if ok, err := st.Store.Setting(t.Context(), autonomy.AuditStorageKey, &auditRaw); err != nil || !ok || !strings.Contains(string(auditRaw), plans[0].ID) {
+		t.Fatalf("expected audit naming plan %s after Always regrant: ok=%v err=%v raw=%s", plans[0].ID, ok, err, string(auditRaw))
+	}
+}
+
+// Item 2: Explicit human gates (user_check and needs_user) on a read-only task started from a
+// conversation relay or followup turn must reject a second bare acceptance without an owner answer.
+func TestGuidedOwnerResultExplicitHumanGatesHoldOnRelayAndFollowupPostgres(t *testing.T) {
+	sources := []struct {
+		name string
+		src  *proto.MessageSource
+	}{
+		{"conversation_relay", &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "peer"}},
+		{"followup", &proto.MessageSource{Kind: proto.SourceFollowup, Title: "Follow-up"}},
+	}
+	for _, sc := range sources {
+		for _, verdict := range []string{"user_check", "needs_user"} {
+			t.Run(sc.name+"/"+verdict, func(t *testing.T) {
+				st, database := openGuidedPgStore(t)
+				hub := newGuidedPgHub()
+				hub.itemsFn = func(string, string) ([]proto.Item, error) {
+					return []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Follow up", Source: sc.src}}, nil
+				}
+				s := newGuidedPgService(t, st, hub)
+
+				res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+					"title": "Compare two samples", "prompt": "Compare checksums", "machine": "box", "cwd": "/code/app",
+					"readonly": true, "permission": "plan", "goal": "Compare samples", "user_requested": true,
+				})
+				if res.IsError {
+					t.Fatalf("readonly task_plan failed: %s", text)
+				}
+				waitForStart(t, hub, 1)
+				todos, err := database.ListTodos(t.Context())
+				if err != nil || len(todos) != 1 || todos[0].Audience != "" {
+					t.Fatalf("ListTodos: err=%v todos=%+v", err, todos)
+				}
+				todoID := todos[0].ID
+				checks := []map[string]any{{"criterion": "checks pass", "met": true, "evidence": "Both checksums match"}}
+				var reviewFields map[string]any
+				if verdict == "user_check" {
+					reviewFields = map[string]any{"todo_id": todoID, "verdict": "accepted", "user_check": true, "checks": checks, "note": "Both checksums match."}
+				} else {
+					reviewFields = map[string]any{
+						"todo_id": todoID, "verdict": "needs_user", "prior_decision": "none", "new_context": "comparison ready",
+						"why_owner": "priority", "reason": "Keep or compare again?", "recommend": "Keep",
+						"options":         []map[string]any{{"label": "Keep", "leads_to": "Finish"}, {"label": "Compare again", "leads_to": "Check next"}},
+						"cost_of_waiting": "Stays open.",
+					}
+				}
+				raw1, _ := json.Marshal(reviewFields)
+				if r1 := s.Tool(t.Context(), assistant.ToolCall{Name: "task_review", MachineID: "server", SessionID: "main-1", Arguments: raw1}); r1.IsError {
+					t.Fatalf("first task_review failed: %s", toolText(r1))
+				}
+				raw2, _ := json.Marshal(map[string]any{"todo_id": todoID, "verdict": "accepted", "checks": checks})
+				r2 := s.Tool(t.Context(), assistant.ToolCall{Name: "task_review", MachineID: "server", SessionID: "main-1", Arguments: raw2})
+				if !r2.IsError || !strings.Contains(toolText(r2), "bare accepted refused") {
+					t.Fatalf("bare accept closed %s on %s: err=%v text=%s", verdict, sc.name, r2.IsError, toolText(r2))
+				}
+				if row, err := database.GetTodo(t.Context(), todoID); err != nil || row == nil || row.DoneAt != nil {
+					t.Fatalf("explicit %s gate closed: err=%v row=%+v", verdict, err, row)
+				}
+			})
+		}
+	}
+}
+
+// Item 4 (B1 + B2): Stale plan slot todo mismatch must refuse launch, and DELETE during prompt
+// grant-matching lookup must be caught before the atomic claim so zero starts carry stale grants.
+func TestGuidedStaleClaimAndPromptFreezeBeforeClaimPostgres(t *testing.T) {
+	t.Run("stale_slot_todo_mismatch_refused", func(t *testing.T) {
+		st, database := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+		}
+		s := newGuidedPgService(t, st, hub)
+
+		var attempts atomic.Int32
+		hub.onSessionStart = func(machine string, params json.RawMessage) (json.RawMessage, error, bool) {
+			if attempts.Add(1) == 1 {
+				plans, err := database.TaskPlans(t.Context(), "chat-1")
+				if err == nil && len(plans) == 1 {
+					var tasks []map[string]any
+					if json.Unmarshal(plans[0].Tasks, &tasks) == nil && len(tasks) == 1 {
+						tasks[0]["todo_id"] = "todo_mutated_concurrently"
+						delete(tasks[0], "launch_claim_id")
+						rawTasks, _ := json.Marshal(tasks)
+						_, _ = database.UpdateTaskPlan(t.Context(), plans[0].ID, "started", "started", rawTasks, time.Now().UTC())
+					}
+				}
+				return nil, &rpc.Error{Code: proto.CodeStartGoalUnsupported, Message: "goal unsupported"}, true
+			}
+			return nil, nil, false
+		}
+
+		res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+			"title": "Stale slot test", "prompt": "Fix", "machine": "box", "cwd": "/code/app",
+			"launcher": "codex", "done_when": []string{"checks pass"},
+		})
+		if res.IsError {
+			t.Fatalf("task_plan error: %s", text)
+		}
+		if !pollGuidedUntil(5*time.Second, func() bool {
+			todos, err := database.ListTodos(t.Context())
+			return err == nil && len(todos) == 1 && (todos[0].StartError != "" || len(hub.starts()) > 0)
+		}) {
+			t.Fatal("timed out waiting for stale claim refusal")
+		}
+		if len(hub.starts()) != 0 {
+			t.Fatalf("stale slot claim mismatch still launched node: %+v", hub.starts())
+		}
+	})
+
+	t.Run("delete_during_prompt_grant_lookup_blocks_before_claim", func(t *testing.T) {
+		st, database := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		hub.worktreeStatusFn = func(machine, cwd string) (proto.WorktreeStatus, error) {
+			return proto.WorktreeStatus{Path: cwd, Branch: "main"}, nil
+		}
+		hub.workspaceResFn = func(machine, p string) (proto.Workspace, error) {
+			return proto.Workspace{ID: p, Cwd: p, Available: true}, nil
+		}
+		var wtCreated atomic.Bool
+		hub.worktreeCreateFn = func(machine string, params json.RawMessage) (proto.WorktreeCreateResult, error) {
+			wtCreated.Store(true)
+			return proto.WorktreeCreateResult{Path: "/engine/actual-checkout", Branch: "feat/freeze"}, nil
+		}
+		gRepo := assistant.StandingAuthorization{
+			ID: "sa_engine_freeze", MachineID: "box", Directory: "/engine/repo",
+			Actions: []string{"merge"}, Conditions: []string{}, Quote: "Merge engine repo", Source: "Main", Reversible: true,
+		}
+		seedStandingRow(t, st, 1, gRepo)
+		s := newGuidedPgService(t, st, hub)
+
+		var inHook atomic.Bool
+		var deletedDuringPrompt atomic.Bool
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			if cwd == "/engine/actual-checkout" && wtCreated.Load() && !deletedDuringPrompt.Load() && inHook.CompareAndSwap(false, true) {
+				defer inHook.Store(false)
+				// Trigger DELETE during prompt grant matching (before DB launch claim commits).
+				if w := deleteStandingHTTP(t, s, gRepo.ID); w.Code == http.StatusOK {
+					deletedDuringPrompt.Store(true)
+				}
+			}
+			if cwd == "/engine/repo" || cwd == "/engine/actual-checkout" {
+				return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: "/engine/repo/.git"}, nil
+			}
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+		}
+
+		res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+			"title": "Prompt freeze race", "prompt": "Edit", "machine": "box", "cwd": "/code/app",
+			"workspace": map[string]any{"new": map[string]any{"branch": "feat/freeze"}},
+		})
+		if res.IsError {
+			t.Fatalf("task_plan error: %s", text)
+		}
+		var holdPlan *db.TaskPlanRow
+		pollGuidedUntil(5*time.Second, func() bool {
+			if len(hub.starts()) > 0 {
+				return true
+			}
+			plans, err := database.TaskPlans(t.Context(), "chat-1")
+			if err == nil {
+				for i := range plans {
+					if plans[i].State == "open" {
+						cp := plans[i]
+						holdPlan = &cp
+						return true
+					}
+				}
+			}
+			return false
+		})
+		if !deletedDuringPrompt.Load() {
+			t.Fatal("DELETE did not run during prompt grant lookup")
+		}
+		if len(hub.starts()) != 0 {
+			t.Fatalf("launch proceeded with stale grant after DELETE during prompt lookup: %+v", hub.starts())
+		}
+		if holdPlan == nil {
+			t.Fatal("expected durable open hold plan after prompt-lookup DELETE race")
+		}
+	})
+}
+
+// Item 5 (C1 + C2 + C4): Delayed HTTP 429 backoff retry creates a durable hold card without failing
+// the todo; approving hold card for A never launches drifted revoked target B; legacy node returning
+// unverified IsRepo=false during DELETE preserves the live grant's verified Git repo identity.
+func TestGuidedDelayedRetryHoldTargetDriftAndLegacyDeletePostgres(t *testing.T) {
+	t.Run("delayed_429_backoff_retry_creates_durable_hold_card", func(t *testing.T) {
+		st, database := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+		}
+		gA := assistant.StandingAuthorization{ID: "sa_429_a", MachineID: "box", Directory: "/code/app", Actions: []string{"merge"}, Conditions: []string{}, Quote: "Merge app", Source: "Main", Reversible: true}
+		gB := assistant.StandingAuthorization{ID: "sa_429_b", MachineID: "box", Directory: "/code/other", Actions: []string{"merge"}, Conditions: []string{}, Quote: "Merge other", Source: "Main", Reversible: true}
+		seedStandingRow(t, st, 1, gA, gB)
+		s := newGuidedPgService(t, st, hub)
+		if w := deleteStandingHTTP(t, s, gB.ID); w.Code != http.StatusOK {
+			t.Fatalf("DELETE gB = %d", w.Code)
+		}
+
+		var attempts atomic.Int32
+		hub.onSessionStart = func(machine string, params json.RawMessage) (json.RawMessage, error, bool) {
+			if attempts.Add(1) == 1 {
+				if w := deleteStandingHTTP(t, s, gA.ID); w.Code != http.StatusOK {
+					t.Errorf("DELETE gA = %d", w.Code)
+				}
+				return nil, errors.New("HTTP 429 too many requests"), true
+			}
+			return nil, nil, false
+		}
+
+		res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+			"title": "Backoff hold test", "prompt": "Fix", "machine": "box", "cwd": "/code/app",
+			"launcher": "codex", "done_when": []string{"checks pass"},
+		})
+		if res.IsError {
+			t.Fatalf("task_plan error: %s", text)
+		}
+		var holdPlan *db.TaskPlanRow
+		pollGuidedUntil(45*time.Second, func() bool {
+			plans, err := database.TaskPlans(t.Context(), "chat-1")
+			if err != nil {
+				return false
+			}
+			for i := range plans {
+				if plans[i].State == "open" {
+					cp := plans[i]
+					holdPlan = &cp
+					return true
+				}
+			}
+			return false
+		})
+		if len(hub.starts()) != 0 {
+			t.Fatalf("delayed retry launched revoked target: %+v", hub.starts())
+		}
+		if holdPlan == nil {
+			t.Fatal("expected durable open hold plan after delayed backoff retry hit revocation")
+		}
+		todos, err := database.ListTodos(t.Context())
+		if err != nil || len(todos) != 1 || todos[0].DoneAt != nil || todos[0].StartError != "" {
+			t.Fatalf("delayed hold wrongly failed todo: err=%v todos=%+v", err, todos)
+		}
+	})
+
+	t.Run("owner_start_for_A_does_not_launch_drifted_revoked_B", func(t *testing.T) {
+		st, database := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		hub.worktreeStatusFn = func(machine, cwd string) (proto.WorktreeStatus, error) {
+			return proto.WorktreeStatus{Path: cwd, Branch: "main"}, nil
+		}
+		hub.workspaceResFn = func(machine, p string) (proto.Workspace, error) {
+			return proto.Workspace{ID: p, Cwd: p, Available: true}, nil
+		}
+		var wtCount atomic.Int32
+		hub.worktreeCreateFn = func(machine string, params json.RawMessage) (proto.WorktreeCreateResult, error) {
+			if wtCount.Add(1) == 1 {
+				return proto.WorktreeCreateResult{Path: "/engine/actual-checkout", Branch: "feat/drift"}, nil
+			}
+			return proto.WorktreeCreateResult{Path: "/engine/other-revoked", Branch: "feat/drift"}, nil
+		}
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+		}
+		gA := assistant.StandingAuthorization{ID: "sa_drift_a", MachineID: "box", Directory: "/engine/actual-checkout", Actions: []string{"merge"}, Conditions: []string{}, Quote: "Merge A", Source: "Main", Reversible: true}
+		gB := assistant.StandingAuthorization{ID: "sa_drift_b", MachineID: "box", Directory: "/engine/other-revoked", Actions: []string{"merge"}, Conditions: []string{}, Quote: "Merge B", Source: "Main", Reversible: true}
+		seedStandingRow(t, st, 1, gA, gB)
+		s := newGuidedPgService(t, st, hub)
+		if w := deleteStandingHTTP(t, s, gA.ID); w.Code != http.StatusOK {
+			t.Fatalf("DELETE gA = %d", w.Code)
+		}
+		if w := deleteStandingHTTP(t, s, gB.ID); w.Code != http.StatusOK {
+			t.Fatalf("DELETE gB = %d", w.Code)
+		}
+
+		res, text := callTaskPlan(t, s, "chat-1", map[string]any{
+			"title": "Drift test", "prompt": "Edit", "machine": "box", "cwd": "/code/app",
+			"workspace": map[string]any{"new": map[string]any{"branch": "feat/drift"}},
+		})
+		if res.IsError {
+			t.Fatalf("task_plan error: %s", text)
+		}
+		var holdA *db.TaskPlanRow
+		pollGuidedUntil(5*time.Second, func() bool {
+			plans, err := database.TaskPlans(t.Context(), "chat-1")
+			if err == nil {
+				for i := range plans {
+					if plans[i].State == "open" {
+						cp := plans[i]
+						holdA = &cp
+						return true
+					}
+				}
+			}
+			return false
+		})
+		if holdA == nil {
+			t.Fatal("missing hold plan for A")
+		}
+
+		// Owner taps Start on A's card, but second worktree.create returns revoked B -> must NOT launch B!
+		if w := startPlanHTTP(t, s, holdA.ID); w.Code != http.StatusOK {
+			t.Fatalf("owner Start on holdA = %d %s", w.Code, w.Body)
+		}
+		var holdB *db.TaskPlanRow
+		pollGuidedUntil(5*time.Second, func() bool {
+			if len(hub.starts()) > 0 {
+				return true
+			}
+			plans, err := database.TaskPlans(t.Context(), "chat-1")
+			if err == nil {
+				for i := range plans {
+					if plans[i].State == "open" && plans[i].ID != holdA.ID {
+						cp := plans[i]
+						holdB = &cp
+						return true
+					}
+				}
+			}
+			return false
+		})
+		if len(hub.starts()) != 0 {
+			t.Fatalf("owner approval for A launched drifted revoked target B: %+v", hub.starts())
+		}
+		if holdB == nil {
+			t.Fatal("expected new durable open hold card specifically for drifted target B")
+		}
+	})
+
+	t.Run("legacy_node_non_repo_during_delete_preserves_saved_repo_identity", func(t *testing.T) {
+		st, _ := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		var legacyDelete atomic.Bool
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			if cwd == "/code/current" {
+				if legacyDelete.Load() {
+					return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, Cwd: "/real/A"}, nil
+				}
+				return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: "/real/A", Root: "/real/A", CommonDir: "/real/A/.git"}, nil
+			}
+			if cwd == "/wt/A" {
+				return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: "/wt/A", Root: "/wt/A", CommonDir: "/real/A/.git"}, nil
+			}
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, NonRepoVerified: true, Cwd: cwd}, nil
+		}
+		s := newGuidedPgService(t, st, hub)
+
+		grantArgs, _ := json.Marshal(map[string]any{
+			"action": "set", "key": "assistant.standing_authorizations",
+			"value": map[string]any{
+				"revision": 0,
+				"authorizations": []map[string]any{{
+					"machine_id": "box", "directory": "/code/current",
+					"actions": []string{"merge"}, "conditions": []string{},
+					"quote": "Merge current", "source": "Main", "reversible": true,
+				}},
+			},
+		})
+		res, _, sawCard := runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{
+			Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: grantArgs,
+		})
+		if res.IsError || !sawCard {
+			t.Fatalf("grant failed: sawCard=%v err=%v text=%s", sawCard, res.IsError, toolText(res))
+		}
+		var saved assistant.StandingAuthorizations
+		_, _ = st.Store.Setting(t.Context(), "assistant.standing_authorizations", &saved)
+
+		legacyDelete.Store(true)
+		if w := deleteStandingHTTP(t, s, saved.Authorizations[0].ID); w.Code != http.StatusOK {
+			t.Fatalf("DELETE = %d %s", w.Code, w.Body)
+		}
+		legacyDelete.Store(false)
+
+		planRes, planText := callTaskPlan(t, s, "chat-1", map[string]any{
+			"title": "External worktree after legacy DELETE", "prompt": "Edit", "machine": "box", "cwd": "/wt/A",
+		})
+		if planRes.IsError || !strings.Contains(planText, "needs the user's Start") || len(hub.starts()) != 0 {
+			t.Fatalf("legacy unverified non-repo during DELETE erased repo identity and launched /wt/A: err=%v text=%s starts=%+v", planRes.IsError, planText, hub.starts())
+		}
+	})
+}
+
+// Item 7 (G2 + G3): Online alias repoint before DELETE, same-edit replacement after repointing,
+// offline grant+DELETE+repoint+reapprove, and target drift during an open approval card.
+func TestGuidedAliasLifecycleAndApprovalDriftPostgres(t *testing.T) {
+	t.Run("online_move_before_delete_and_same_edit_repoint_keep_A_blocked", func(t *testing.T) {
+		for _, sameEdit := range []bool{false, true} {
+			name := "online_delete"
+			if sameEdit {
+				name = "same_edit_repoint"
+			}
+			t.Run(name, func(t *testing.T) {
+				st, _ := openGuidedPgStore(t)
+				hub := newGuidedPgHub()
+				var target atomic.Value
+				target.Store("A")
+				hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+					switch cwd {
+					case "/code/current":
+						if target.Load().(string) == "A" {
+							return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: "/real/A", Root: "/real/A", CommonDir: "/real/A/.git"}, nil
+						}
+						return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: "/real/B", Root: "/real/B", CommonDir: "/real/B/.git"}, nil
+					case "/wt/A":
+						return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: "/wt/A", Root: "/wt/A", CommonDir: "/real/A/.git"}, nil
+					default:
+						return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, NonRepoVerified: true, Cwd: cwd}, nil
+					}
+				}
+				s := newGuidedPgService(t, st, hub)
+
+				grantA, _ := json.Marshal(map[string]any{
+					"action": "set", "key": "assistant.standing_authorizations",
+					"value": map[string]any{
+						"revision": 0,
+						"authorizations": []map[string]any{{
+							"machine_id": "box", "directory": "/code/current",
+							"actions": []string{"merge"}, "conditions": []string{},
+							"quote": "Merge current", "source": "Main", "reversible": true,
+						}},
+					},
+				})
+				res, _, sawCard := runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{
+					Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: grantA,
+				})
+				if res.IsError || !sawCard {
+					t.Fatalf("grant A failed: %s", toolText(res))
+				}
+				var saved assistant.StandingAuthorizations
+				_, _ = st.Store.Setting(t.Context(), "assistant.standing_authorizations", &saved)
+
+				// Repoint /code/current -> B while online BEFORE removing A.
+				target.Store("B")
+				if !sameEdit {
+					if w := deleteStandingHTTP(t, s, saved.Authorizations[0].ID); w.Code != http.StatusOK {
+						t.Fatalf("DELETE = %d %s", w.Code, w.Body)
+					}
+				} else {
+					replaceArgs, _ := json.Marshal(map[string]any{
+						"action": "set", "key": "assistant.standing_authorizations",
+						"value": map[string]any{
+							"revision": saved.Revision,
+							"authorizations": []map[string]any{{
+								"machine_id": "box", "directory": "/code/current",
+								"actions": []string{"merge"}, "conditions": []string{},
+								"quote": "Merge current B", "source": "Main", "reversible": true,
+							}},
+						},
+					})
+					repRes, _, repCard := runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{
+						Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: replaceArgs,
+					})
+					if repRes.IsError || !repCard {
+						t.Fatalf("same-edit replace failed: %s", toolText(repRes))
+					}
+				}
+
+				planRes, planText := callTaskPlan(t, s, "chat-1", map[string]any{
+					"title": "External worktree of A", "prompt": "Edit", "machine": "box", "cwd": "/wt/A",
+				})
+				if planRes.IsError || !strings.Contains(planText, "needs the user's Start") || len(hub.starts()) != 0 {
+					t.Fatalf("/wt/A bypassed protection after %s: err=%v text=%s starts=%+v", name, planRes.IsError, planText, hub.starts())
+				}
+			})
+		}
+	})
+
+	t.Run("target_drift_during_approval_rejects_stale_and_preserves_B_denial", func(t *testing.T) {
+		st, _ := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		var currentTarget atomic.Value
+		currentTarget.Store("A")
+		var previewCalls atomic.Int32
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			switch cwd {
+			case "/real/B":
+				return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: "/real/B", Root: "/real/B", CommonDir: "/real/B/.git"}, nil
+			case "/code/current":
+				if previewCalls.Add(1) >= 2 {
+					// After preview finishes, alias drifts from A to revoked B before apply runs!
+					currentTarget.Store("B")
+				}
+				if currentTarget.Load().(string) == "A" {
+					return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: "/real/A", Root: "/real/A", CommonDir: "/real/A/.git"}, nil
+				}
+				return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: "/real/B", Root: "/real/B", CommonDir: "/real/B/.git"}, nil
+			default:
+				return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, NonRepoVerified: true, Cwd: cwd}, nil
+			}
+		}
+		gB := assistant.StandingAuthorization{ID: "sa_b_drift", MachineID: "box", Directory: "/real/B", Actions: []string{"merge"}, Conditions: []string{}, Quote: "Merge B", Source: "Main", Reversible: true}
+		seedStandingRow(t, st, 1, gB)
+		s := newGuidedPgService(t, st, hub)
+		if w := deleteStandingHTTP(t, s, gB.ID); w.Code != http.StatusOK {
+			t.Fatalf("DELETE gB = %d", w.Code)
+		}
+
+		// Propose /code/current (preview resolves A; apply resolves B -> must fail stale and preserve /real/B denial!).
+		proposeArgs, _ := json.Marshal(map[string]any{
+			"action": "set", "key": "assistant.standing_authorizations",
+			"value": map[string]any{
+				"revision": 2,
+				"authorizations": []map[string]any{{
+					"machine_id": "box", "directory": "/code/current",
+					"actions": []string{"merge"}, "conditions": []string{},
+					"quote": "Merge current", "source": "Main", "reversible": true,
+				}},
+			},
+		})
+		res, _, sawCard := runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{
+			Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: proposeArgs,
+		})
+		if !sawCard {
+			t.Fatalf("expected approval card, got err=%v text=%s", res.IsError, toolText(res))
+		}
+		var saved assistant.StandingAuthorizations
+		_, _ = st.Store.Setting(t.Context(), "assistant.standing_authorizations", &saved)
+		if saved.Revision != 2 || len(saved.Authorizations) != 0 || len(saved.RevokedScopes) != 1 {
+			t.Fatalf("approval drift mutated registry or erased B denial: %+v", saved)
+		}
+		planRes, planText := callTaskPlan(t, s, "chat-1", map[string]any{
+			"title": "Work on B after drift", "prompt": "Edit", "machine": "box", "cwd": "/real/B",
+		})
+		if planRes.IsError || !strings.Contains(planText, "needs the user's Start") || len(hub.starts()) != 0 {
+			t.Fatalf("/real/B launched after drifted approval: err=%v text=%s starts=%+v", planRes.IsError, planText, hub.starts())
+		}
+	})
+}
+
+// Reused waiting card auditability: when an open waiting card is reused cleanly by audited release,
+// the persisted autonomy audit entry must name the actual reused plan ID.
+func TestGuidedReusedPlanAuditRecordsActualPlanIDPostgres(t *testing.T) {
+	st, database := openGuidedPgStore(t)
+	hub := newGuidedPgHub()
+	hub.itemsFn = func(string, string) ([]proto.Item, error) {
+		return []proto.Item{{ID: "msg-audit-reuse-1", Role: "user", Kind: proto.KindText, Text: "Fix login crash"}}, nil
+	}
+	s := newGuidedPgService(t, st, hub)
+
+	firstRes, firstText := callTaskPlan(t, s, "chat-1", map[string]any{
+		"title": "Fix login crash", "prompt": "Fix the login crash", "machine": "box", "cwd": "/code/app",
+		"done_when": []string{"Regression test passes"}, "terminal_authorized": true,
+	})
+	if firstRes.IsError || !strings.Contains(firstText, "needs the user's Start") {
+		t.Fatalf("expected initial open card: err=%v text=%s", firstRes.IsError, firstText)
+	}
+	plansBefore, err := database.TaskPlans(t.Context(), "chat-1")
+	if err != nil || len(plansBefore) != 1 || plansBefore[0].State != "open" {
+		t.Fatalf("plans before reuse: err=%v plans=%+v", err, plansBefore)
+	}
+	origID := plansBefore[0].ID
+
+	secondRes, secondText := callTaskPlan(t, s, "chat-1", map[string]any{
+		"title": "Fix login crash", "prompt": "Reproduce and fix the login crash", "machine": "box", "cwd": "/code/app",
+		"done_when": []string{"Regression test passes"},
+	})
+	if secondRes.IsError || !strings.Contains(secondText, cardpolicy.FleetAutonomyPlanReason) {
+		t.Fatalf("clean reuse failed: err=%v text=%s", secondRes.IsError, secondText)
+	}
+	waitForStart(t, hub, 1)
+	var auditRaw json.RawMessage
+	if ok, err := st.Store.Setting(t.Context(), autonomy.AuditStorageKey, &auditRaw); err != nil || !ok || !strings.Contains(string(auditRaw), origID) {
+		t.Fatalf("reused plan audit did not record actual reused plan ID %s: ok=%v err=%v raw=%s", origID, ok, err, string(auditRaw))
 	}
 }
 

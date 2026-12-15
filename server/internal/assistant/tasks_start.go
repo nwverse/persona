@@ -1754,6 +1754,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 		}()
 	}
+	if errors.As(err, &holdErr) {
+		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr)
+		return
+	}
 	if waitForReconnect(err) {
 		return
 	}

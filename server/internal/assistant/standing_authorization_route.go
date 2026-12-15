@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -223,36 +222,8 @@ func (s *Service) persistStandingInteraction(p *pending, r proto.Resolution, a *
 	return s.finishQuestionPersistence(p, err)
 }
 
-// Explicit task limits are narrower than a standing grant. Unclear prohibitions keep approval manual.
-var standingTaskReadonly = lazyre.New(`(?i)read[- ]only|只读|読み取り専用`)                             // i18n-ignore: task constraints
-var standingTaskNegation = lazyre.New(`(?i)\b(?:no|not|never|don't|without)\b|不|别|勿|禁止|しない|せず`) // i18n-ignore: task constraints
-var standingStopAtPR = lazyre.New(`(?i)stop at (?:a |the )?pr|停在.*pr|只.*pr`)                    // i18n-ignore: task constraints
-var standingTaskClauses = lazyre.New(`[.;!?\n。；！？]`)                                            // i18n-ignore: clause punctuation
-var standingNoConflicts = lazyre.New(`(?i)no (?:merge )?conflicts|without (?:asking|confirmation|further review)`)
-
 func standingTaskForbids(text, action string) bool {
-	if standingTaskReadonly.MatchString(text) || action != "push" && standingStopAtPR.MatchString(text) {
-		return true
-	}
-	words := map[string][]string{
-		"read":              {"read", "inspect", "读取", "查看", "読み"},                                         // i18n-ignore: matched actions
-		"verify":            {"verify", "test", "check", "验证", "测试", "確認", "テスト"},                          // i18n-ignore: matched actions
-		"edit":              {"edit", "modify", "write", "change", "编辑", "修改", "写入", "変更"},                 // i18n-ignore: matched actions
-		"merge":             {"merge", "合并", "合入", "マージ"},                                                  // i18n-ignore: matched actions
-		"push":              {"push", "推送", "推到", "プッシュ"},                                                  // i18n-ignore: matched actions
-		"deploy-test":       {"deploy", "test", "部署", "发布", "测试", "テスト", "デプロイ"},                           // i18n-ignore: matched actions
-		"deploy-production": {"deploy", "production", "release", "部署", "发布", "线上", "生产", "本番", "デプロイ"},     // i18n-ignore: matched actions
-		"send":              {"send", "message", "reply", "comment", "发", "发送", "回复", "评论", "送信"},          // i18n-ignore: matched actions
-		"delete":            {"delete", "remove", "删除", "删", "削除"},                                         // i18n-ignore: matched actions
-		"spend":             {"spend", "pay", "purchase", "buy", "购买", "花钱", "付费", "续费", "充值", "支払", "購入"}, // i18n-ignore: matched actions
-	}[action]
-	for _, clause := range standingTaskClauses.Split(strings.ToLower(text), -1) {
-		clause = standingNoConflicts.ReplaceAllString(clause, "")
-		if standingTaskNegation.MatchString(clause) && containsAnyText(clause, words) {
-			return true
-		}
-	}
-	return false
+	return cardpolicy.StandingTaskForbids(text, action)
 }
 
 func (s *Service) standingTaskAllows(ctx context.Context, task Todo, action string) bool {

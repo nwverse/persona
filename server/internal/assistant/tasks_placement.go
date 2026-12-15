@@ -582,9 +582,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			var hold *standingLaunchHoldError
 			if errors.As(err, &hold) && t.WorkspaceResolved != nil && t.WorkspaceResolved.Path != "" {
 				rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				_ = s.call(rctx, t.Machine, "worktree.remove", map[string]any{"path": t.WorkspaceResolved.Path}, nil)
+				remErr := s.call(rctx, t.Machine, "worktree.remove", map[string]any{"path": t.WorkspaceResolved.Path}, nil)
 				rcancel()
-				hold.releasedWorktree = true
+				if remErr == nil {
+					hold.releasedWorktree = true
+				} else {
+					s.logf("task %s: release unused worktree %s: %v", t.TodoID, t.WorkspaceResolved.Path, remErr)
+				}
 			}
 		}()
 	}
@@ -950,11 +954,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				return err
 			}
 		}
-		standingSnapshot, err := s.prepareStandingLaunchAttempt(ctx, t, sourceCwd, sourceRunDir)
-		if err != nil {
-			return err
-		}
-		builtPrompt, err := buildPrompt(standingSnapshot)
+		builtPrompt, err := s.prepareStandingLaunchAttempt(ctx, t, sourceCwd, sourceRunDir, buildPrompt)
 		if err != nil {
 			return err
 		}

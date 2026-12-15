@@ -28,6 +28,7 @@ const standingAuthorizationsKey = "assistant.standing_authorizations"
 var (
 	errStandingConflict     = errors.New("standing authorizations changed; read the current revision and try again")
 	errStandingRequiresCard = errors.New("standing authorizations changed; owner confirmation is required")
+	errLaunchClaimMismatch  = errors.New("planned launch target changed before dispatch")
 )
 
 // StandingAuthorization is a user-approved computer/directory grant or explicit message scope.
@@ -174,7 +175,7 @@ func prepareStandingChangeWith(before, in StandingAuthorizations, now time.Time,
 			grant.Identity = nil
 			grant.ID, grant.GrantedAt = "sa_"+randomHex(12), now.UTC()
 			if grant.Messages == nil && read != nil {
-				if id, ok := read(grant.MachineID, grant.Directory); ok && cardpolicy.ValidRepoIdentity(id) {
+				if id, ok := read(grant.MachineID, grant.Directory); ok && cardpolicy.ValidCapturedIdentity(id) {
 					cp := id
 					grant.Identity = &cp
 				}
@@ -211,11 +212,9 @@ func (s *Service) saveStandingAuthorizations(ctx context.Context, expected int64
 	if !ok {
 		return errors.New("standing authorizations need a persistent revision-aware database")
 	}
-	updated, err := st.CompareSetting(ctx, standingAuthorizationsKey, expected, after)
-	if err != nil {
+	if updated, err := st.CompareSetting(ctx, standingAuthorizationsKey, expected, after); err != nil {
 		return err
-	}
-	if !updated {
+	} else if !updated {
 		return errStandingConflict
 	}
 	return nil
@@ -257,6 +256,29 @@ func standingAuthorizationCard(l i18n.Lang, removed, added []StandingAuthorizati
 	return group
 }
 
+func standingGrantDiff(before, after []StandingAuthorization) (removed, added []StandingAuthorization, machines []string) {
+	has := func(gs []StandingAuthorization, id string) bool {
+		return slices.ContainsFunc(gs, func(g StandingAuthorization) bool { return g.ID == id })
+	}
+	for _, g := range before {
+		if g.MachineID != "" {
+			machines = append(machines, g.MachineID)
+		}
+		if !has(after, g.ID) {
+			removed = append(removed, g)
+		}
+	}
+	for _, g := range after {
+		if g.MachineID != "" {
+			machines = append(machines, g.MachineID)
+		}
+		if !has(before, g.ID) {
+			added = append(added, g)
+		}
+	}
+	return removed, added, machines
+}
+
 func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawMessage) (*ownChange, error) {
 	var wire struct {
 		Revision            *int64                            `json:"revision"`
@@ -270,7 +292,6 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 	if wire.Revision == nil || wire.Authorizations == nil {
 		return nil, errors.New("value must contain revision and authorizations")
 	}
-	in := StandingAuthorizations{Revision: *wire.Revision, Authorizations: *wire.Authorizations}
 	before, err := s.standingAuthorizations(ctx)
 	if err != nil {
 		return nil, err
@@ -278,8 +299,7 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 	if _, ok := s.store().(standingCASStore); !ok {
 		return nil, errors.New("standing authorizations need a persistent revision-aware database")
 	}
-	cachedRead := newStandingIdentityReader(ctx, s)
-	after, removedSelected, err := prepareStandingChangeWith(before, in, time.Now(), wire.ClearRevokedScopes, wire.RemoveRevokedScopes, cachedRead)
+	after, removedSelected, err := prepareStandingChangeWith(before, StandingAuthorizations{Revision: *wire.Revision, Authorizations: *wire.Authorizations}, time.Now(), wire.ClearRevokedScopes, wire.RemoveRevokedScopes, newStandingIdentityReader(ctx, s))
 	if err != nil {
 		return nil, err
 	}
@@ -289,43 +309,23 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 	}
 	oldJSON, _ := json.MarshalIndent(before, "", "  ")
 	newJSON, _ := json.MarshalIndent(after, "", "  ")
-	machines := make([]string, 0, len(before.Authorizations)+len(after.Authorizations))
-	for _, grant := range append(slices.Clone(before.Authorizations), after.Authorizations...) {
-		if grant.MachineID != "" {
-			machines = append(machines, grant.MachineID)
-		}
-	}
+	removed, added, machines := standingGrantDiff(before.Authorizations, after.Authorizations)
 	names := s.machineApprovalNames(ctx, machines)
-	var removed, added []StandingAuthorization
-	for _, grant := range before.Authorizations {
-		if !slices.ContainsFunc(after.Authorizations, func(g StandingAuthorization) bool { return g.ID == grant.ID }) {
-			removed = append(removed, grant)
-		}
-	}
-	for _, grant := range after.Authorizations {
-		if !slices.ContainsFunc(before.Authorizations, func(g StandingAuthorization) bool { return g.ID == grant.ID }) {
-			added = append(added, grant)
-		}
-	}
 	cardGroup := func(l i18n.Lang) settings.CardDiffGroup {
 		g := standingAuthorizationCard(l, removed, added, names)
 		if clearedRevoked {
 			g.Fields = append(g.Fields, settings.CardDiffField{Label: settings.DiffLabel(l, "removed"), Before: fmt.Sprintf("revoked history (%d)", len(before.RevokedScopes))})
-		} else {
-			for _, sc := range removedSelected {
-				g.Fields = append(g.Fields, settings.CardDiffField{Label: settings.DiffLabel(l, "removed"), Before: "revoked scope " + sc.Label()})
-			}
+		}
+		for _, sc := range removedSelected {
+			g.Fields = append(g.Fields, settings.CardDiffField{Label: settings.DiffLabel(l, "removed"), Before: "revoked scope " + sc.Label()})
 		}
 		return g
 	}
 	return &ownChange{
 		applyChecksProposal: true,
 		decisionClass:       standingChangeDecisionClass(before.Authorizations, after.Authorizations),
-		preview: &settingChangePreview{
-			before: redactJSONForPreview(oldJSON),
-			after:  redactJSONForPreview(newJSON),
-		},
-		proposalDigest: settingProposalDigest(standingAuthorizationsKey, "set", string(oldJSON), string(newJSON)),
+		preview:             &settingChangePreview{before: redactJSONForPreview(oldJSON), after: redactJSONForPreview(newJSON)},
+		proposalDigest:      settingProposalDigest(standingAuthorizationsKey, "set", string(oldJSON), string(newJSON)),
 		cardDiff: func(l i18n.Lang) *settings.CardDiff {
 			return settings.NewCardDiff(l, []settings.CardDiffGroup{cardGroup(l)})
 		},
@@ -342,48 +342,38 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 			}
 			return cardpolicy.StandingFormatCardLines(group.Title, group.Note, settings.DiffLabel(l, "added"), msgScopes, fields)
 		}, apply: func(ctx context.Context) (string, error) {
-			applyRead := newStandingIdentityReader(ctx, s)
-			s.standingMu.Lock()
-			defer s.standingMu.Unlock()
-			save := after
-			save.Authorizations = slices.Clone(after.Authorizations)
-			for i := range save.Authorizations {
-				g := &save.Authorizations[i]
-				if g.Messages == nil && g.Identity == nil {
-					if id, ok := applyRead(g.MachineID, g.Directory); ok && cardpolicy.ValidRepoIdentity(id) {
-						cp := id
-						g.Identity = &cp
-					}
-				}
-			}
-			baseRevoked := before.RevokedScopes
-			if wire.ClearRevokedScopes {
-				baseRevoked = nil
-			} else if len(wire.RemoveRevokedScopes) > 0 {
-				baseRevoked, _ = cardpolicy.RemoveRevokedScopes(baseRevoked, wire.RemoveRevokedScopes)
-			}
-			addedDir := standingDirPairs(added)
-			save.RevokedScopes = cardpolicy.UpdateRevokedScopesWithSnapshots(baseRevoked, standingRevokedInputs(removed), addedDir, applyRead)
-			if len(addedDir) > 0 {
-				if err := cardpolicy.CheckRevokedScopeCapacity(save.RevokedScopes, cardpolicy.BuildActiveDirScopes(standingRevokedInputs(save.Authorizations), applyRead)); err != nil {
-					return "", err
-				}
-			}
-			if err := s.saveStandingAuthorizations(ctx, before.Revision, save); err != nil {
-				if errors.Is(err, errStandingConflict) {
-					return "", fmt.Errorf("%w: %w", approvalops.ErrStale, err)
-				}
-				return "", err
-			}
-			return s.getStandingAuthorizations(ctx)
+			return s.applyStandingAuthorizationsChange(ctx, before, after, removed, added, wire.ClearRevokedScopes, wire.RemoveRevokedScopes)
 		}}, nil
+}
+
+func (s *Service) applyStandingAuthorizationsChange(ctx context.Context, before, after StandingAuthorizations, removed, added []StandingAuthorization, clearRevoked bool, removeRevoked []cardpolicy.RevokedScopeSelector) (string, error) {
+	applyRead := newStandingIdentityReader(ctx, s)
+	s.standingMu.Lock()
+	defer s.standingMu.Unlock()
+	save := after
+	save.Authorizations = slices.Clone(after.Authorizations)
+	nextRevoked, err := cardpolicy.VerifyAndApplyStandingApproval(
+		before.RevokedScopes, standingRevokedInputs(removed), standingRevokedInputs(added),
+		standingRevokedInputs(save.Authorizations), clearRevoked, removeRevoked, applyRead, approvalops.ErrStale,
+	)
+	if err != nil {
+		return "", err
+	}
+	save.RevokedScopes = nextRevoked
+	if err := s.saveStandingAuthorizations(ctx, before.Revision, save); err != nil {
+		if errors.Is(err, errStandingConflict) {
+			return "", fmt.Errorf("%w: %w", approvalops.ErrStale, err)
+		}
+		return "", err
+	}
+	return s.getStandingAuthorizations(ctx)
 }
 
 func standingChangeDecisionClass(before, after []StandingAuthorization) proto.DecisionClass {
 	class := proto.DecisionDirection
-	for _, grant := range after {
-		if !slices.ContainsFunc(before, func(old StandingAuthorization) bool { return grantEqualModuloIdentity(old, grant) }) {
-			class = cardpolicy.StandingGrantDecisionClass(class, grant.Messages != nil, grant.Reversible, grant.Actions)
+	for _, g := range after {
+		if !slices.ContainsFunc(before, func(old StandingAuthorization) bool { return grantEqualModuloIdentity(old, g) }) {
+			class = cardpolicy.StandingGrantDecisionClass(class, g.Messages != nil, g.Reversible, g.Actions)
 		}
 	}
 	return class
@@ -462,7 +452,6 @@ func readStandingIdentity(ctx context.Context, s *Service, machine, dir string) 
 	}
 	return out, true
 }
-
 func enrichStandingRevocations(ctx context.Context, s *Service, base []cardpolicy.RevokedScope, removed, added []StandingAuthorization) []cardpolicy.RevokedScope {
 	return cardpolicy.UpdateRevokedScopesWithSnapshots(base, standingRevokedInputs(removed), standingDirPairs(added), newStandingIdentityReader(ctx, s))
 }
@@ -504,6 +493,7 @@ func standingRevocationBlocksAutoStart(ctx context.Context, s *Service, tasks []
 
 type standingLaunchHoldError struct {
 	machine, target, sourceCwd string
+	targets                    []string
 	releasedWorktree           bool
 }
 
@@ -511,66 +501,70 @@ func (e *standingLaunchHoldError) Error() string {
 	return "standing authorization was revoked for the launch directory; owner confirmation is required"
 }
 
-// prepareStandingLaunchAttempt checks standing revocations and atomically claims the resolved target
-// and fresh launch attempt against the checked registry revision before every real launch attempt.
-func (s *Service) prepareStandingLaunchAttempt(ctx context.Context, t *PlanTask, sourceCwd, sourceRunDir string) (StandingAuthorizations, error) {
+// prepareStandingLaunchAttempt checks standing revocations, builds and freezes the launch prompt from
+// that snapshot, and atomically claims the resolved target against the checked registry revision before
+// every real launch attempt. All node identity RPCs run before the conditional database claim.
+func (s *Service) prepareStandingLaunchAttempt(ctx context.Context, t *PlanTask, sourceCwd, sourceRunDir string, buildPrompt func(StandingAuthorizations) (string, error)) (string, error) {
 	list, err := s.standingAuthorizations(ctx)
-	if err != nil || t.OwnerStarted {
-		if err != nil {
-			return StandingAuthorizations{}, fmt.Errorf("read standing authorizations: %w", err)
-		}
-		return list, nil
+	if err != nil {
+		return "", fmt.Errorf("read standing authorizations: %w", err)
 	}
-	hold := &standingLaunchHoldError{machine: t.Machine, target: taskRunDir(*t), sourceCwd: sourceCwd}
+	actualTargets := standingTaskPaths(*t)
+	if t.OwnerStarted && (len(t.StandingHoldTargets) == 0 || cardpolicy.StandingTargetsConfirmed(t.StandingHoldTargets, actualTargets)) {
+		return buildPrompt(list)
+	}
+	hold := &standingLaunchHoldError{machine: t.Machine, target: taskRunDir(*t), sourceCwd: sourceCwd, targets: actualTargets}
 	for attempt := range 2 {
 		if standingRevocationBlocksTaskFromList(ctx, s, list, *t, sourceCwd, sourceRunDir) {
-			return StandingAuthorizations{}, hold
+			return "", hold
 		}
-		claimID := "lc_" + randomHex(8)
+		builtPrompt, berr := buildPrompt(list)
+		if berr != nil {
+			return "", berr
+		}
+		claimID, changed := "lc_"+randomHex(8), false
 		if t.planID != "" {
-			err = s.patchPlanTaskWithStandingRevision(ctx, t.planID, t.planIndex, list.Revision, func(pt *PlanTask) {
-				if pt.TodoID == t.TodoID || pt.TodoID == "" {
-					pt.Cwd, pt.Repo, pt.WorkspaceResolved, pt.LaunchClaimID = t.Cwd, t.Repo, t.WorkspaceResolved, claimID
+			changed, err = s.claimPlanTaskWithStandingRevision(ctx, t.planID, t.planIndex, list.Revision, func(pt *PlanTask) error {
+				if (t.TodoID != "" && pt.TodoID != t.TodoID) || (pt.Machine != "" && t.Machine != "" && pt.Machine != t.Machine) || pt.StandingHoldPlanID != "" || (pt.run != nil && t.run != nil && *pt.run != *t.run) {
+					return errLaunchClaimMismatch
 				}
+				pt.Cwd, pt.Repo, pt.WorkspaceResolved, pt.LaunchClaimID = t.Cwd, t.Repo, t.WorkspaceResolved, claimID
+				return nil
 			})
 		}
-		if t.planID == "" || errors.Is(err, errPlanNotFound) {
+		if t.planID == "" || (errors.Is(err, errPlanNotFound) && list.Revision == 0 && len(list.RevokedScopes) == 0) {
 			s.standingMu.Lock()
 			cur, rerr := s.standingAuthorizations(ctx)
 			s.standingMu.Unlock()
 			if rerr != nil {
-				return StandingAuthorizations{}, fmt.Errorf("read standing authorizations: %w", rerr)
+				return "", fmt.Errorf("read standing authorizations: %w", rerr)
 			}
-			if err = nil; cur.Revision != list.Revision {
+			if changed, err = true, nil; cur.Revision != list.Revision {
 				err = db.ErrSettingRevisionConflict
 			}
 		}
 		if errors.Is(err, db.ErrSettingRevisionConflict) && attempt == 0 {
 			if list, err = s.standingAuthorizations(ctx); err != nil {
-				return StandingAuthorizations{}, fmt.Errorf("read standing authorizations: %w", err)
+				return "", fmt.Errorf("read standing authorizations: %w", err)
 			}
 			continue
 		}
 		if errors.Is(err, db.ErrSettingRevisionConflict) {
-			return StandingAuthorizations{}, hold
+			return "", hold
 		}
 		if err != nil {
-			return StandingAuthorizations{}, err
+			return "", err
+		}
+		if !changed {
+			return "", errLaunchClaimMismatch
 		}
 		t.LaunchClaimID = claimID
-		return list, nil
+		return builtPrompt, nil
 	}
-	return StandingAuthorizations{}, hold
+	return "", hold
 }
 
-// createStandingHoldPlan converts a launch-time standing hold into a durable open owner Start card
-// scoped only to this task and its actual resolved target, without reopening started siblings.
-func (s *Service) createStandingHoldPlan(ctx context.Context, planID, conversation string, i int, t PlanTask, hold *standingLaunchHoldError) {
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
-	defer cancel()
-	if t.Queue != nil && !t.reconnectReplay {
-		s.clearAdmissionQueue(wctx, planID, i, t.TodoID)
-	}
+func (s *Service) buildStandingHoldTask(ctx context.Context, conversation string, t PlanTask, target string, targets []string, releasedWorktree bool, sourceCwd string) (string, PlanTask) {
 	holdConv := conversation
 	if t.Parent != "" {
 		if parent, ok := s.todoNow(t.Parent); ok && parent.Origin != "" {
@@ -578,28 +572,74 @@ func (s *Service) createStandingHoldPlan(ctx context.Context, planID, conversati
 		}
 	}
 	if holdConv == "" {
-		holdConv = s.settings(wctx).Main
+		holdConv = s.settings(ctx).Main
 	}
 	holdTask := t
 	holdTask.ReuseTodo, holdTask.TodoID, holdTask.ReservedTodoID, holdTask.MachinePolicy = t.TodoID, "", "", machineFixed
-	holdTask.Queue, holdTask.Placement, holdTask.StartOpID, holdTask.startAttempt, holdTask.WorkspaceError, holdTask.LaunchClaimID = nil, nil, "", nil, nil, ""
+	holdTask.Queue, holdTask.Placement, holdTask.StartOpID, holdTask.startAttempt, holdTask.WorkspaceError, holdTask.LaunchClaimID, holdTask.StandingHoldPlanID = nil, nil, "", nil, nil, "", ""
+	holdTask.StandingHoldTargets = slices.Clone(targets)
 	holdTask.Error, holdTask.ErrorCode, holdTask.ErrorArgs, holdTask.RetryWith = "", "", nil, nil
 	holdTask.OwnerStarted, holdTask.UserRequested, holdTask.OwnerRequestedVerified = false, false, false
-	if hold.releasedWorktree && hold.sourceCwd != "" {
-		holdTask.Cwd, holdTask.WorkspaceResolved = hold.sourceCwd, nil
+	if releasedWorktree && sourceCwd != "" {
+		holdTask.Cwd, holdTask.WorkspaceResolved = sourceCwd, nil
 	} else if t.usesPreparedWorkspace() {
 		holdTask.WorkspaceResolved = nil
 	}
-	holdTask.noteWhy(fmt.Sprintf("Owner confirmation required for %s:%s", t.Machine, firstNonEmpty(hold.target, t.Cwd)))
-	now := time.Now().UTC()
-	holdPlan := &TaskPlan{ID: "plan_" + randomHex(6), Conversation: holdConv, Tasks: []PlanTask{holdTask}, State: planOpen, CreatedAt: now, UpdatedAt: now}
-	if err := s.savePlan(wctx, holdPlan); err != nil {
-		s.logf("task %s: save standing hold plan: %v", t.TodoID, err)
+	holdTask.noteWhy(fmt.Sprintf("Owner confirmation required for %s:%s", t.Machine, firstNonEmpty(target, t.Cwd)))
+	return holdConv, holdTask
+}
+
+func (s *Service) createStandingHoldPlan(ctx context.Context, planID, conversation string, i int, t PlanTask, hold *standingLaunchHoldError) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+	defer cancel()
+	holdID, targets := cardpolicy.StandingHoldPlanID(planID, i, t.TodoID), hold.targets
+	if len(targets) == 0 {
+		targets = standingTaskPaths(t)
+	}
+	holdConv, holdTask := s.buildStandingHoldTask(wctx, conversation, t, hold.target, targets, hold.releasedWorktree, hold.sourceCwd)
+	if planID != "" {
+		_ = s.patchPlanTask(wctx, planID, i, func(pt *PlanTask) {
+			if pt.TodoID == t.TodoID || pt.TodoID == "" {
+				pt.StartOpID, pt.startAttempt, pt.LaunchClaimID, pt.Queue = "", nil, "", nil
+				pt.StandingHoldPlanID, pt.StandingHoldTargets = holdID, slices.Clone(targets)
+				if hold.releasedWorktree && hold.sourceCwd != "" {
+					pt.Cwd, pt.WorkspaceResolved = hold.sourceCwd, nil
+				}
+			}
+		})
+	}
+	if t.Queue != nil {
+		s.todosChanged(wctx)
+	}
+	s.saveStandingHoldPlanIfAbsent(wctx, holdID, holdConv, holdTask)
+}
+
+func (s *Service) saveStandingHoldPlanIfAbsent(ctx context.Context, holdID, conv string, holdTask PlanTask) {
+	if existing, err := s.loadPlan(ctx, holdID); err == nil && existing != nil {
 		return
 	}
-	s.appendPlanFeed(wctx, holdConv, holdPlan, now)
-	s.broadcastEvent(wctx, assistantwire.TaskPlanEvent[*TaskPlan]{
-		Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(wctx, s.planWithSuggestion(wctx, holdPlan, s.lang(wctx))),
-	})
-	s.scheduleOpenPlanSuspectedRefresh(holdConv)
+	now := time.Now().UTC()
+	holdPlan := &TaskPlan{ID: holdID, Conversation: conv, Tasks: []PlanTask{holdTask}, State: planOpen, CreatedAt: now, UpdatedAt: now}
+	if err := s.savePlan(ctx, holdPlan); err != nil {
+		s.logf("task %s: save standing hold plan %s: %v", holdTask.ReuseTodo, holdID, err)
+		return
+	}
+	s.appendPlanFeed(ctx, conv, holdPlan, now)
+	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, s.planWithSuggestion(ctx, holdPlan, s.lang(ctx)))})
+	s.scheduleOpenPlanSuspectedRefresh(conv)
+}
+
+func (s *Service) ensureStandingHoldPlan(ctx context.Context, p *TaskPlan, i int, pt PlanTask) {
+	if existing, err := s.loadPlan(ctx, pt.StandingHoldPlanID); pt.StandingHoldPlanID == "" || (err == nil && existing != nil) {
+		return
+	}
+	if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || len(todo.Agents) > 0 {
+		return
+	}
+	target := pt.Cwd
+	if len(pt.StandingHoldTargets) > 0 {
+		target = pt.StandingHoldTargets[0]
+	}
+	holdConv, holdTask := s.buildStandingHoldTask(ctx, p.Conversation, pt, target, pt.StandingHoldTargets, false, "")
+	s.saveStandingHoldPlanIfAbsent(ctx, pt.StandingHoldPlanID, holdConv, holdTask)
 }
