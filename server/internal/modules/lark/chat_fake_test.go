@@ -52,6 +52,8 @@ type chatData struct {
 	pendingIx      func(id string) (proto.Interaction, bool)
 	deadline       func(ix proto.Interaction) (time.Time, bool)
 	gone           func(ix proto.Interaction) bool
+	wakeText       func(string)
+	askAnswer      func(string) (string, bool)
 	routes         []assistantwire.ChatTarget
 	startErr       error
 	todoOf         func(chat, thread string) (assistantwire.ChatTodo, bool)
@@ -522,9 +524,16 @@ func (s *Service) TopicDecision(_ context.Context, todoID, _, text, messageID st
 	return assistantwire.DecisionNoted
 }
 
-func (s *Service) TopicWake(context.Context, string, string, string, string) {}
+func (s *Service) TopicWake(_ context.Context, _, _, text, _ string) {
+	if f := s.ch().wakeText; f != nil {
+		f(text)
+	}
+}
 
-func (s *Service) AskTodoTopicAnswer(context.Context, string, string) (string, bool) {
+func (s *Service) AskTodoTopicAnswer(_ context.Context, _, text string) (string, bool) {
+	if f := s.ch().askAnswer; f != nil {
+		return f(text)
+	}
 	return "", false
 }
 func (s *Service) SettleAskClaim(_ context.Context, todoID string, ok bool) {

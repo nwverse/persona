@@ -1,6 +1,7 @@
 package lark
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"fmt"
 	"slices"
@@ -31,7 +32,12 @@ func reservedModelWord(word string) bool {
 	if modelVerb(word) {
 		return false
 	}
-	return slices.Contains(botCommandNames, word) || agentCommandNames[word] ||
+	switch word {
+	case "/主对话", "/新对话", "/停止", "/停", "/状态", "/帮助", "/对话", "/开工", "/进展", "/总览", "/拍板", "/待拍板", // i18n-ignore: bot commands
+		"/工作台", "/主页", "/今日", "/今天", "/收件箱": // i18n-ignore: workbench commands
+		return true
+	}
+	return strings.Contains(strings.TrimPrefix(word, "/"), "/") || slices.Contains(botCommandNames, word) || agentCommandNames[word] ||
 		slices.Contains([]string{"/agent", "/compact", "/home", "/today", "/inbox", "/decision", "/todo", "/ai", "/topics", "/roundtable", "/review"}, word)
 }
 
@@ -45,6 +51,9 @@ func channelSelector(id string) string {
 }
 
 func modelWord(word string) string {
+	if rest, ok := strings.CutPrefix(word, "/／"); ok {
+		return "/" + rest
+	}
 	if strings.HasPrefix(word, "//") {
 		return word[1:]
 	}
@@ -90,7 +99,12 @@ func modelCommandFor(words string, cat assistantwire.ChatModelCatalog) (modelCom
 			args = args[2:]
 			break
 		}
-		if !c.consume(token, cat) {
+		// Without a separator, a shortcut leaves words such as "default" and runtime names in the body.
+		key := strings.ToLower(token)
+		if c.alias != "" && !strict && !slices.Contains(cat.Efforts, key) && !channelToken(key) && !strings.HasPrefix(key, "--") {
+			break
+		}
+		if !c.consume(key, cat) {
 			if strict || strings.HasPrefix(token, "--") {
 				c.problem = invalidModel
 			}
@@ -119,8 +133,11 @@ func (c *modelCommand) set(dst *string, value string) bool {
 	return true
 }
 
-func (c *modelCommand) consume(token string, cat assistantwire.ChatModelCatalog) bool {
-	key := strings.ToLower(token)
+func channelToken(key string) bool {
+	return strings.HasPrefix(key, "@") || strings.HasPrefix(key, "ch:") || strings.HasPrefix(key, "via:") || strings.HasPrefix(key, "channel:")
+}
+
+func (c *modelCommand) consume(key string, cat assistantwire.ChatModelCatalog) bool {
 	switch {
 	case slices.Contains([]string{"default", "reset", "默认", "重置"}, key): // i18n-ignore: command spellings
 		if c.reset || !c.patch.IsZero() || c.alias != "" {
@@ -130,10 +147,11 @@ func (c *modelCommand) consume(token string, cat assistantwire.ChatModelCatalog)
 		return true
 	case slices.Contains(cat.Efforts, key):
 		return c.set(&c.patch.Effort, key)
-	case strings.HasPrefix(key, "@") || strings.HasPrefix(key, "ch:") || strings.HasPrefix(key, "via:") || strings.HasPrefix(key, "channel:"):
+	case channelToken(key):
 		id := strings.TrimPrefix(key, "@")
 		if !strings.HasPrefix(key, "@") {
 			_, id, _ = strings.Cut(key, ":")
+			id = strings.TrimPrefix(id, "@")
 		}
 		var match string
 		for _, v := range cat.Choices {
@@ -147,6 +165,9 @@ func (c *modelCommand) consume(token string, cat assistantwire.ChatModelCatalog)
 			}
 		}
 		if match == "" {
+			if strings.HasPrefix(key, "@") {
+				return false
+			}
 			c.problem = invalidModel
 			return true
 		}
@@ -184,7 +205,7 @@ func (c *modelCommand) resolveAlias(aliases []assistantwire.ChatModelAlias) {
 		if c.patch.Runtime != "" && c.patch.Runtime != a.Runtime || c.patch.Channel != "" && c.patch.Channel != a.Channel {
 			continue
 		}
-		if !chosen.IsZero() && chosen != a {
+		if !chosen.IsZero() && (chosen.Runtime != a.Runtime || chosen.Model != a.Model) {
 			c.problem = conflictingModel
 			return
 		}
@@ -194,5 +215,7 @@ func (c *modelCommand) resolveAlias(aliases []assistantwire.ChatModelAlias) {
 		c.problem = conflictingModel
 		return
 	}
-	c.patch = c.patch.Inherit(chosen)
+	// Let the hub keep or select a healthy channel unless explicitly pinned.
+	c.patch.Runtime = cmp.Or(c.patch.Runtime, chosen.Runtime)
+	c.patch.Model = chosen.Model
 }

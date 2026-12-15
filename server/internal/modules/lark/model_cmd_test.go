@@ -1,8 +1,11 @@
 package lark
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -32,7 +35,7 @@ func TestModelCommand(t *testing.T) {
 		"／模型 ULTRA @connection-one m1 Claude -- high  value\nnext", // i18n-ignore: command input
 		"/model claude m1 via:connection-one ultra\nhigh  value\nnext",
 		"/fable ultra claude " + channelSelector(want.Channel) + " -- high  value\nnext",
-		"/model ultra opus -- high  value\nnext",
+		"/model ultra opus channel:" + channelSelector(want.Channel) + " -- high  value\nnext",
 	} {
 		c, ok := modelCommandFor(text, cat)
 		if !ok || c.problem != "" || c.patch != want || c.body != "high  value\nnext" {
@@ -41,7 +44,7 @@ func TestModelCommand(t *testing.T) {
 	}
 	for _, name := range []string{"fable", "opus", "sonnet", "haiku", "claude"} {
 		c, ok := modelCommandFor("/"+name+" explain this", cat)
-		if !ok || c.patch != cat.Choices[0].Spec || c.body != "explain this" {
+		if !ok || c.patch != (proto.ExecutionSpec{Runtime: "claude", Model: "m1"}) || c.body != "explain this" {
 			t.Fatal(c)
 		}
 	}
@@ -65,7 +68,7 @@ func TestModelCommand(t *testing.T) {
 			t.Fatal(c)
 		}
 	}
-	for _, text := range []string{"/model low", "/model bogus", "/model high auto", "/model high bogus -- hello", "/model reset m1", "/model @unknown", "/opus m2", "/model -- hello", "/rt hello"} {
+	for _, text := range []string{"/model low", "/model bogus", "/model high auto", "/model high bogus -- hello", "/model reset m1", "/model @unknown", "/opus m2 -- hello", "/model -- hello", "/rt hello"} {
 		if c, ok := modelCommandFor(text, cat); !ok || c.problem == "" {
 			t.Fatalf("%q: %+v", text, c)
 		}
@@ -80,13 +83,14 @@ func TestModelCommand(t *testing.T) {
 }
 
 type modelChat struct {
-	s       *Service
-	ev      botcard.MessageEvent
-	st      FeishuStatus
-	notes   []string
-	queries []assistantwire.ChatModelQuery
-	changes []assistantwire.ChatModelSwitchReq
-	outcome assistantwire.ChatSwitchOutcome
+	mediaErr error
+	s        *Service
+	ev       botcard.MessageEvent
+	st       FeishuStatus
+	notes    []string
+	queries  []assistantwire.ChatModelQuery
+	changes  []assistantwire.ChatModelSwitchReq
+	outcome  assistantwire.ChatSwitchOutcome
 }
 
 func newModelChat(t *testing.T) *modelChat {
@@ -122,8 +126,9 @@ func newModelChat(t *testing.T) *modelChat {
 		m.notes = append(m.notes, p.Text)
 		return struct{}{}, nil
 	})
+	f.answerApp(AppFeishu, FeishuSave, func(json.RawMessage) (any, error) { return map[string]any{"path": "sample"}, m.mediaErr })
 	f.answerApp(AppFeishu, FeishuResource, func(json.RawMessage) (any, error) {
-		return map[string]any{"data": []byte("sample"), "mime": "image/png"}, nil
+		return map[string]any{"data": []byte("sample"), "mime": "image/png"}, m.mediaErr
 	})
 	return m
 }
@@ -228,27 +233,213 @@ func TestModelPrivateTarget(t *testing.T) {
 	}
 }
 
-func TestModelTodoDecision(t *testing.T) {
+func newModelTodo(t *testing.T) *modelChat {
 	m := newModelChat(t)
 	d := m.s.ch()
-	d.todoOf = func(string, string) (assistantwire.ChatTodo, bool) { return assistantwire.ChatTodo{ID: "todo"}, true }
+	d.todoOf = func(string, string) (assistantwire.ChatTodo, bool) {
+		return assistantwire.ChatTodo{ID: "todo", Title: "Example task"}, true
+	}
 	d.sessions = map[string][]proto.Session{"server": {{SessionID: "side"}}}
 	d.routes = []botTarget{{Kind: targetPersona, SessionID: "side"}}
-	var decisions []string
+	d.hello.Locale = "en"
+	return m
+}
+
+func TestModelTodoDecision(t *testing.T) {
+	m := newModelTodo(t)
+	d := m.s.ch()
+	var decisions, wakes, answers []string
 	d.decision = func(_, text, _ string) string {
 		decisions = append(decisions, text)
 		return assistantwire.DecisionNoted
 	}
+	d.wakeText = func(text string) { wakes = append(wakes, text) }
+	d.askAnswer = func(text string) (string, bool) { answers = append(answers, text); return "", false }
 	m.send("/rt", false)
 	m.send("/model high", false)
+	m.send("/model unknown", false)
+	if len(decisions) != 0 || len(d.started) != 0 || len(m.changes) != 1 {
+		t.Fatal(decisions, d.started, m.changes)
+	}
 	m.send("/opus hello", false)
+	m.send("//model hello", false)
 	m.send("ordinary", false)
-	if len(decisions) != 1 || decisions[0] != "ordinary" || len(m.changes) != 2 || len(d.started) != 2 {
-		t.Fatal(decisions, m.changes, d.started)
+	want := []string{"hello", "/model hello", "ordinary"}
+	if !slices.Equal(decisions, want) || !slices.Equal(wakes, want) || !slices.Equal(answers, want) || len(m.changes) != 2 || len(d.started) != len(want) {
+		t.Fatal(decisions, wakes, answers, m.changes, d.started)
+	}
+	for i, r := range d.started {
+		if r.rt.Session.SessionID != "side" || !strings.Contains(r.text, "Example task") || !strings.Contains(r.text, "recorded") || !strings.HasSuffix(stripContext(r.text), "\n"+want[i]) {
+			t.Fatal(r)
+		}
 	}
 	d.routes = append([]botTarget{{Kind: targetAgent, MachineID: "server", SessionID: "agent"}}, d.routes...)
 	m.send("/model high", false)
-	if len(decisions) != 2 || len(m.changes) != 2 {
+	if len(decisions) != 4 || decisions[3] != "/model high" || len(m.changes) != 2 {
 		t.Fatal(decisions, m.changes)
+	}
+}
+
+func TestModelTodoAnswer(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		m := newModelTodo(t)
+		d := m.s.ch()
+		m.outcome = assistantwire.ChatSwitching
+		closed, settled := false, false
+		d.askAnswer = func(text string) (string, bool) { return "Answer: " + text, true }
+		d.closeAsk = func(context.Context, string) error { closed = true; return nil }
+		d.settleAsk = func(_ string, ok bool) {
+			settled = true
+			if ok == fail {
+				t.Fatal(ok)
+			}
+		}
+		if fail {
+			d.startErr = errors.New("internal failure")
+		}
+		m.send("/opus yes", false)
+		if !settled || closed == fail || len(d.started) != 1 || d.started[0].rt.Session.SessionID != "side" || stripContext(d.started[0].text) != "Answer: yes" {
+			t.Fatal(closed, settled, d.started)
+		}
+		if strings.Contains(strings.Join(m.notes, " "), "internal failure") {
+			t.Fatal(m.notes)
+		}
+	}
+}
+
+func TestModelTodoImage(t *testing.T) {
+	m := newModelTodo(t)
+	var decision string
+	m.s.ch().decision = func(_, text, _ string) string { decision = text; return assistantwire.DecisionNoted }
+	m.send("/opus hello", true)
+	runs := m.s.ch().started
+	if !strings.HasPrefix(decision, "hello") || len(runs) != 1 || len(runs[0].images) != 1 || runs[0].rt.Session.SessionID != "side" || !strings.Contains(runs[0].text, "Example task") {
+		t.Fatal(decision, runs)
+	}
+}
+
+func TestModelTodoWithheld(t *testing.T) {
+	m := newModelTodo(t)
+	d := m.s.ch()
+	d.decision = func(_, text, _ string) string { t.Fatal(text); return "" }
+	for _, o := range []assistantwire.ChatSwitchOutcome{assistantwire.ChatQueued, assistantwire.ChatRefused} {
+		m.outcome = o
+		m.send("/opus hello", true)
+	}
+	d.decision = func(_, text, _ string) string { return assistantwire.DecisionTodoGone }
+	m.outcome = assistantwire.ChatSwitched
+	m.send("/opus hello", false)
+	if len(d.started) != 0 || len(m.changes) != 3 {
+		t.Fatal(d.started, m.changes)
+	}
+}
+
+func TestModelAliasChannels(t *testing.T) {
+	cat := sampleCatalog()
+	other := cat.Aliases[0]
+	other.Spec.Channel = "another"
+	cat.Aliases = append(cat.Aliases, other)
+	cat.Choices = append(cat.Choices, proto.CombinationVerdict{Spec: other.Spec})
+	for _, text := range []string{"/opus", "/model opus high"} {
+		c, ok := modelCommandFor(text, cat)
+		if !ok || c.problem != "" || c.patch.Channel != "" || c.patch.Model != "m1" || c.patch.Runtime != "claude" || c.body != "" || strings.HasSuffix(text, "high") != (c.patch.Effort == "high") {
+			t.Fatal(c)
+		}
+	}
+	other.Spec.Model = "m3"
+	other.Spec.Channel = "third"
+	cat.Aliases = append(cat.Aliases, other)
+	cat.Choices = append(cat.Choices, proto.CombinationVerdict{Spec: other.Spec})
+	if c, _ := modelCommandFor("/opus", cat); c.problem != conflictingModel {
+		t.Fatal(c)
+	}
+	if c, _ := modelCommandFor("/opus @third", cat); c.patch.Channel != "third" || c.patch.Model != "m3" || c.problem != "" {
+		t.Fatal(c)
+	}
+	if c, _ := modelCommandFor("/opus @connection-two", cat); c.problem != conflictingModel {
+		t.Fatal(c)
+	}
+}
+
+func TestModelBodyBoundary(t *testing.T) {
+	cat := sampleCatalog()
+	for text, body := range map[string]string{
+		"/opus @Alice please check":        "@Alice please check",
+		"/model high @dataclass usage":     "@dataclass usage",
+		"/opus default config is broken":   "default config is broken",
+		"/opus claude code is slow":        "claude code is slow",
+		"/opus m2":                         "m2",
+		"/opus high @connection-one hello": "hello",
+	} {
+		if c, ok := modelCommandFor(text, cat); !ok || c.problem != "" || c.body != body {
+			t.Fatalf("%s: %+v", text, c)
+		}
+	}
+	for _, text := range []string{"/model @unknown", "/model high @unknown -- hello", "/opus ch:unknown", "/model high via:unknown", "/model high channel:unknown"} {
+		if c, _ := modelCommandFor(text, cat); c.problem != invalidModel {
+			t.Fatalf("%s: %+v", text, c)
+		}
+	}
+	if c, _ := modelCommandFor("／／model high", cat); !c.literal || c.body != "／model high" {
+		t.Fatal(c)
+	}
+	m := newModelChat(t)
+	for _, text := range []string{"/usr/local/bin", "/工作台", "/帮助", "/停止", "/agent"} { // i18n-ignore: command inputs
+		m.send(text, false)
+	}
+	if len(m.queries) != 0 {
+		t.Fatal(m.queries)
+	}
+}
+
+func TestModelCatalogRows(t *testing.T) {
+	cat := sampleCatalog()
+	cat.Aliases = nil
+	cat.Switching = true
+	a, b := cat.Choices[0], cat.Choices[1]
+	a.Spec.Effort = "low"
+	b.Reasons = []proto.CombinationReason{{Text: "Sign in again."}}
+	b.Alternatives = []proto.ExecutionSpec{a.Spec, a.Spec}
+	cat.Choices = []proto.CombinationVerdict{a, b}
+	for _, e := range []string{"medium", "high", "high"} {
+		a.Spec.Effort = e
+		b.Spec.Effort = e
+		b.Alternatives = []proto.ExecutionSpec{a.Spec}
+		cat.Choices = append(cat.Choices, a, b)
+	}
+	got := renderModelCatalog(i18n.Lang("en"), cat)
+	for _, part := range []string{"low/medium/high", "Sign in again.", "Shortcuts: –", "Transferring"} {
+		if strings.Count(got, part) != 1 {
+			t.Fatalf("%s: %s", part, got)
+		}
+	}
+	if strings.Count(got, "• ") != 2 || strings.Count(got, "→ ") != 3 || strings.Contains(got, "connection-") {
+		t.Fatal(got)
+	}
+}
+
+func TestModelSpaceTodoPolicy(t *testing.T) {
+	m := newModelChat(t)
+	m.st.TopicTodoModes = map[string]assistantwire.TopicTodoMode{testChat: assistantwire.TopicAlwaysTodo}
+	m.ev.Message.RootID = "root"
+	m.send("/opus hello", false)
+	if len(m.queries) != 0 || len(m.s.ch().started) != 0 || len(m.notes) != 1 {
+		t.Fatal(m.queries, m.notes)
+	}
+}
+
+func TestModelMediaFailure(t *testing.T) {
+	m := newModelChat(t)
+	m.mediaErr = errors.New("private transport detail")
+	m.send("/opus", true)
+	if len(m.notes) != 1 || !strings.Contains(m.notes[0], "attachments") || strings.Contains(m.notes[0], "private transport detail") || strings.Contains(m.notes[0], "choice is unavailable") || len(m.s.ch().started) != 0 {
+		t.Fatal(m.notes)
+	}
+	m.ev.Message.MessageID = "video"
+	m.ev.Message.MessageType = "post"
+	m.ev.Message.Content = `{"content":[[{"tag":"text","text":"/opus"},{"tag":"media","file_key":"sample"}]]}`
+	m.s.chat().feishuMessage(m.ev, m.st, "")
+	if len(m.queries) != 2 || len(m.notes) != 2 || !strings.Contains(m.notes[1], "attachments") || len(m.s.ch().started) != 0 {
+		t.Fatal(m.notes, m.queries)
 	}
 }

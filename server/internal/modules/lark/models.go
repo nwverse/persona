@@ -1,6 +1,7 @@
 package lark
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -103,24 +104,45 @@ func (s core) botModels(ctx context.Context, f FeishuFeatures, messageID, cmd, m
 	s.botNote(ctx, messageID, b.String())
 }
 
-// handleModel consumes only explicit commands and exact catalog aliases. Keep the
-// resolved session pinned between the switch and delivery, including for main.
+type modelDelivery struct {
+	target botTarget
+	rt     resolvedTarget
+	body   string
+	start  *proto.ExecutionSpec
+}
+
 func (s core) handleModel(ctx context.Context, ev botcard.MessageEvent, content botcard.Content, t botTarget, topic *feishuTopic, f FeishuFeatures) bool {
+	d, matched := s.prepareModel(ctx, ev, content, t, topic, f)
+	if d == nil {
+		return matched
+	}
+	content.Text = d.body
+	l := s.botLang(ctx)
+	if err := s.sendResolved(i18n.With(ctx, l), &ev, content, d.target, topic, d.rt, d.start); err != nil {
+		s.logf("bots: model send: %v", err)
+		s.botNoteTo(ctx, topic.target(), ev.Message.MessageID, modelSendFailure(l, err, len(content.Media) > 0))
+	}
+	return true
+}
+
+// A matched command with no delivery has already been answered. Otherwise
+// callers can wrap the body for a to-do without resolving the target again.
+func (s core) prepareModel(ctx context.Context, ev botcard.MessageEvent, content botcard.Content, t botTarget, topic *feishuTopic, f FeishuFeatures) (*modelDelivery, bool) {
 	words := content.Text
 	if topic != nil {
 		words = openingCommandWords(ev, content)
 	}
 	if ev.Message.MessageType == "post" && len(content.Media) > 0 {
-		// Inline images can touch the preceding command without a space.
-		words = strings.ReplaceAll(words, "[图片]", " [图片]") // i18n-ignore: botcard media marker
+		// Inline media can touch the preceding command without a space.
+		words = strings.NewReplacer("[图片]", " [图片]", "[视频]", " [视频]").Replace(words) // i18n-ignore: botcard media marker
 	}
 	word, _, ok := parseBotCommand(words)
 	if !ok {
-		return false
+		return nil, false
 	}
 	verb := modelWord(word)
 	if reservedModelWord(verb) {
-		return false
+		return nil, false
 	}
 	l := s.botLang(ctx)
 	id := ev.Message.MessageID
@@ -134,15 +156,15 @@ func (s core) handleModel(ctx context.Context, ev botcard.MessageEvent, content 
 	if t.Agent() {
 		if word == "/rt" && topic == nil {
 			note(i18n.T(l, "assistant-feishu_cards.model_unavailable"))
-			return true
+			return nil, true
 		}
-		return false
+		return nil, false
 	}
 	if err := s.botAllowed(l, f, t); err != nil {
 		if explicit {
 			note(err.Error())
 		}
-		return explicit
+		return nil, explicit
 	}
 	ctx = i18n.With(ctx, l)
 	rt, err := s.resolveBotTarget(ctx, t)
@@ -155,31 +177,31 @@ func (s core) handleModel(ctx context.Context, ev botcard.MessageEvent, content 
 		if explicit {
 			note(i18n.T(l, "assistant-feishu_cards.model_unavailable"))
 		}
-		return explicit
+		return nil, explicit
 	}
 	c, matched := modelCommandFor(words, cat)
 	if !matched {
-		return false
+		return nil, false
 	}
 	payload := c.body != "" || len(content.Media) > 0
 	switch {
 	case c.problem != "":
 		note(i18n.T(l, c.problem))
-		return true
+		return nil, true
 	case c.query:
 		if payload {
 			note(i18n.T(l, "assistant-feishu_cards.model_invalid"))
 		} else {
 			note(renderModelCatalog(l, cat))
 		}
-		return true
+		return nil, true
 	}
 	var start *proto.ExecutionSpec
 	if !c.literal {
 		if rt.IsNew {
 			if !payload {
 				note(i18n.T(l, "assistant-feishu_cards.model_first"))
-				return true
+				return nil, true
 			}
 			if !c.reset {
 				start = &c.patch
@@ -196,19 +218,29 @@ func (s core) handleModel(ctx context.Context, ev botcard.MessageEvent, content 
 			}
 			note(reply)
 			if !allowed || !payload {
-				return true
+				return nil, true
 			}
 		}
 	}
-	content.Text = c.body
-	if err := s.sendResolved(ctx, &ev, content, t, topic, rt, start); err != nil {
-		text := i18n.T(l, "assistant-feishu_cards.model_unsent")
-		if start != nil {
-			text = i18n.T(l, modelErrorKey(err)) + "\n" + text
+	return &modelDelivery{target: t, rt: rt, body: c.body, start: start}, true
+}
+
+// Transport errors can contain private paths or provider responses.
+func modelSendFailure(l i18n.Lang, err error, media bool) string {
+	var m *i18n.Message
+	text := i18n.T(l, "assistant-feishu_cards.model_unsent")
+	if errors.As(err, &m) {
+		if strings.HasPrefix(m.Key, "assistant-feishu_cards.model_") {
+			return i18n.T(l, m.Key) + "\n" + text
 		}
-		note(text)
+		if len(m.Args) == 0 {
+			return clip(oneLine(m.Text(l)), 200) + "\n" + text
+		}
 	}
-	return true
+	if media {
+		return i18n.T(l, "assistant-feishu_cards.model_media_failed") + "\n" + text
+	}
+	return text
 }
 
 func modelErrorKey(err error) string {
@@ -262,7 +294,7 @@ func renderModelCatalog(l i18n.Lang, cat assistantwire.ChatModelCatalog) string 
 		state += " · " + i18n.T(l, "assistant-feishu_cards.model_running")
 	}
 	if cat.Switching {
-		state += " · " + i18n.T(l, "assistant-feishu_cards.model_switching")
+		state += " · " + i18n.T(l, "assistant-feishu_cards.model_transferring")
 	}
 	var names []string
 	for _, a := range cat.Aliases {
@@ -272,21 +304,70 @@ func renderModelCatalog(l i18n.Lang, cat assistantwire.ChatModelCatalog) string 
 		}
 	}
 	var b strings.Builder
-	b.WriteString(i18n.T(l, "assistant-feishu_cards.model_summary", i18n.Args{"state": state, "current": modelSpecText(cat.Current), "efforts": strings.Join(cat.Efforts, " / "), "aliases": strings.Join(names, " ")}))
+	b.WriteString(i18n.T(l, "assistant-feishu_cards.model_summary", i18n.Args{"state": state, "current": modelSpecText(cat.Current), "efforts": strings.Join(cat.Efforts, " / "), "aliases": cmp.Or(strings.Join(names, " "), "–")}))
+	for _, row := range modelRows(cat.Choices) {
+		spec := row.spec
+		spec.Effort = strings.Join(row.efforts, "/")
+		line := "\n• " + modelSpecText(spec)
+		if row.blocked {
+			reason := cmp.Or(row.reason, i18n.T(l, "assistant-feishu_cards.model_blocked"))
+			line += " · " + reason + modelAlternatives(row.alts)
+		}
+		if b.Len()+len(line) > 16000 {
+			return b.String() + "\n" + i18n.T(l, "assistant-feishu_cards.model_list_truncated")
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+type modelRow struct {
+	spec    proto.ExecutionSpec
+	blocked bool
+	efforts []string
+	reason  string
+	alts    []proto.ExecutionSpec
+}
+
+// Keep catalog order within each group and list usable choices first.
+func modelRows(choices []proto.CombinationVerdict) []modelRow {
+	var rows []modelRow
 	for _, blocked := range []bool{false, true} {
-		for _, v := range cat.Choices {
+		index := map[proto.ExecutionSpec]int{}
+		for _, v := range choices {
 			if (v.Level == proto.CombinationBlocked) != blocked {
 				continue
 			}
-			line := "\n• " + modelSpecText(v.Spec)
-			if blocked {
-				line += " · " + i18n.T(l, "assistant-feishu_cards.model_blocked") + modelAlternatives(v.Alternatives)
+			spec := v.Spec
+			spec.Effort = ""
+			i, ok := index[spec]
+			if !ok {
+				i = len(rows)
+				index[spec] = i
+				rows = append(rows, modelRow{spec: spec, blocked: blocked})
 			}
-			if b.Len()+len(line) > 16000 {
-				return b.String() + "\n" + i18n.T(l, "assistant-feishu_cards.model_list_truncated")
+			row := &rows[i]
+			if e := v.Spec.Effort; e != "" && !slices.Contains(row.efforts, e) {
+				row.efforts = append(row.efforts, e)
 			}
-			b.WriteString(line)
+			if !blocked {
+				continue
+			}
+			if len(v.Reasons) > 0 && row.reason == "" {
+				row.reason = strings.TrimSpace(v.Reasons[0].Text)
+				if spec.Channel != "" {
+					row.reason = strings.ReplaceAll(row.reason, spec.Channel, channelSelector(spec.Channel))
+				}
+			}
+			for _, alt := range v.Alternatives {
+				if len(row.alts) == 3 {
+					break
+				}
+				if !slices.Contains(row.alts, alt) {
+					row.alts = append(row.alts, alt)
+				}
+			}
 		}
 	}
-	return b.String()
+	return rows
 }
