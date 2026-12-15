@@ -458,14 +458,14 @@ func TestCapturePortEndToEndFakeTranscriptionDialect(t *testing.T) {
 		t.Fatalf("ActiveCaptures after complete: %+v %v", active, err)
 	}
 
-	// Wait for the real final pass (replay through the fake dialect) and the KBWake-triggered minutes round.
-	waitUntil(t, "final pass and minutes ready", func() bool {
+	// MinutesReady is published before the writer removes the audio and records AudioGoneAt.
+	waitUntil(t, "final pass, minutes and audio cleanup", func() bool {
 		r, ok := env.host.eng.Store.Recording(id)
 		if !ok || r.Conv == nil || r.Conv.Transcription == nil {
 			return false
 		}
 		return r.Conv.Transcription.State == recordingwire.TranscriptionFinal &&
-			r.MinutesState == recordingwire.MinutesReady
+			r.MinutesState == recordingwire.MinutesReady && !r.Conv.Transcription.AudioGoneAt.IsZero()
 	})
 
 	// Verify final transcript, minutes prompt input, persisted capture block, and audio cleanup.
