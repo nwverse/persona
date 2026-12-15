@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -70,7 +71,7 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 		{"assistant.agy_idle_auto_compact", "true"},
 		{"assistant.agy_idle_auto_compact_minutes", "10"},
 		{"assistant.agy_idle_auto_compact_tokens", "200000"},
-		{assistantwire.ReadonlyRetryLimitKey, "4"},
+		{settings.ReadonlyRetryLimitKey, "4"},
 	} {
 		if got, isErr := tool(fmt.Sprintf(`{"action":"get","key":%q}`, c.key)); isErr || got != c.want {
 			t.Fatalf("%s default: got %q err=%v want %q", c.key, got, isErr, c.want)
@@ -80,7 +81,7 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 		{"assistant.agy_idle_auto_compact", "null"},
 		{"assistant.agy_idle_auto_compact_minutes", "0"},
 		{"assistant.agy_idle_auto_compact_tokens", "9999"},
-		{assistantwire.ReadonlyRetryLimitKey, "3"},
+		{settings.ReadonlyRetryLimitKey, "3"},
 	} {
 		if out, isErr := tool(fmt.Sprintf(`{"action":"set","key":%q,"value":%s}`, c.key, c.value)); !isErr || strings.TrimSpace(out) == "" {
 			t.Fatalf("invalid %s=%s: %q error=%v", c.key, c.value, out, isErr)

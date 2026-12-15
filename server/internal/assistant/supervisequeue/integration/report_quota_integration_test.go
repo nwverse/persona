@@ -185,7 +185,7 @@ func TestReadonlyStopRecordsOnceForAssignedSupervisorDuringWork(t *testing.T) {
 	row := st.reports[0]
 	var body assistantwire.FeedReportBody
 	if err := json.Unmarshal(row.Body, &body); err != nil || row.Conversation != "dispatch-conv" ||
-		body.Kind != "blocked" || !strings.Contains(body.Text, "two consecutive refusals") ||
+		body.Kind != "blocked" || !strings.Contains(body.Text, "stopped after repeated refusals") ||
 		!strings.Contains(body.Text, "Bash") || !strings.Contains(body.Text, "shell syntax") ||
 		strings.Contains(body.Text, "private-input") || len(body.Evidence) != 0 {
 		t.Fatalf("expected a sanitized stop report in the assigned supervisor's feed, got %+v (%v)", row, err)

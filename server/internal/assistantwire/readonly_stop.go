@@ -5,9 +5,6 @@ import "encoding/json"
 // NodeReadonlyStop carries a node-generated read-only stop through the worker report outbox.
 const NodeReadonlyStop = "agent.readonly_stop"
 
-// ReadonlyRetryLimitKey is the settings key for the hard stop on consecutive read-only refusals.
-const ReadonlyRetryLimitKey = "assistant.readonly_retry_limit"
-
 const DefaultReadonlyRetryLimit = 4
 
 // ValidReadonlyRetryLimit leaves room for three sibling tools in one assistant message.

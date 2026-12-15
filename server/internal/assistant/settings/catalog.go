@@ -26,6 +26,7 @@ const (
 	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
 	AgentNotesDispatchBytesKey = "assistant.agent_notes_dispatch_bytes"
 	AgentBackgroundSearchKey   = "assistant.agent_background_search"
+	ReadonlyRetryLimitKey      = "assistant.readonly_retry_limit"
 	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
 	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
 	CrossSpaceBorrowKey = "assistant.cross_space_borrow_enabled"
@@ -274,7 +275,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies to new task starts and retries, not running agents. Switch back to sandbox to restore the default",
 			Value: "sandbox or prompt",
 		},
-		assistantwire.ReadonlyRetryLimitKey: {
+		ReadonlyRetryLimitKey: {
 			Title: "Read-only refusal limit",
 			About: "stop a read-only Agent after this many consecutive identical kinds of refusals, even when its message boundaries are delayed; default 4",
 			Value: "a whole number of at least 4",
@@ -1082,7 +1083,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.agy_idle_auto_compact_tokens":        "title_agy_idle_auto_compact_tokens",
 	"assistant.idle_release_minutes":                "title_idle_release_minutes",
 	"assistant.readonly_mode":                       "title_readonly_mode",
-	assistantwire.ReadonlyRetryLimitKey:             "title_readonly_retry_limit",
+	ReadonlyRetryLimitKey:                           "title_readonly_retry_limit",
 	"assistant.orchestration_policy":                "title_orchestration_policy",
 	"assistant.leader_acceptance_prompt":            "title_leader_acceptance_prompt",
 	"assistant.auto_review_focus_prompt":            "title_auto_review_focus_prompt",
