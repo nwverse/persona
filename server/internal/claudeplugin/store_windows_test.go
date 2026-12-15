@@ -129,8 +129,8 @@ func TestWriteStatusWaitsForAnotherReader(t *testing.T) {
 	}
 }
 
-// A reader that keeps the file: the replace gives up after busyTries with Windows' error, the old status stays whole and
-// no temporary file is left.
+// A reader that keeps the file: the replace gives up after replaceTries with Windows' error, the old status stays whole
+// and no temporary file is left.
 func TestWriteStatusGivesUpOnAReaderThatStays(t *testing.T) {
 	dir := t.TempDir()
 	if err := writeVersion(t, dir, "0.1.0"); err != nil {
@@ -142,8 +142,8 @@ func TestWriteStatusGivesUpOnAReaderThatStays(t *testing.T) {
 	if err == nil || !busy(err) {
 		t.Fatalf("writeStatus with a reader that stays: %v, want a busy file", err)
 	}
-	if *pauses != busyTries-1 {
-		t.Fatalf("%d pauses, want %d", *pauses, busyTries-1)
+	if *pauses != replaceTries-1 {
+		t.Fatalf("%d pauses, want %d", *pauses, replaceTries-1)
 	}
 	release()
 	if v := statusVersion(t, dir); v != "0.1.0" {
@@ -186,6 +186,18 @@ func TestReadsWaitForAnExclusiveHolder(t *testing.T) {
 		}
 		if *pauses == 0 {
 			t.Fatal("the read never met the holder")
+		}
+	})
+
+	// A holder that stays: the read gives up after readTries, far sooner than a replace.
+	t.Run("holder_stays", func(t *testing.T) {
+		holdExclusive(t, filepath.Join(dir, StatusFile))
+		pauses := onBusyPause(t, func() {})
+		if _, err := ReadStatus(dir); err == nil || !busy(err) {
+			t.Fatalf("ReadStatus with a holder that stays: %v, want a busy file", err)
+		}
+		if *pauses != readTries-1 {
+			t.Fatalf("%d pauses, want %d", *pauses, readTries-1)
 		}
 	})
 }
