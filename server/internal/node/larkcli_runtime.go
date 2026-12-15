@@ -62,8 +62,11 @@ func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req s
 		len(req.Input) > 1<<20 || json.Unmarshal(req.Input, &in) != nil || !filepath.IsAbs(in.Cwd) {
 		return refuse("node-larkgate.runtime_denied")
 	}
-	cfg := n.assistantLark(ctx)
-	if n.assistantLarkInvalid() || cfg.CLI == nil {
+	if guest, _, _, _, _ := n.guestSessionInfo(req.SessionID, in.Cwd); guest {
+		return refuse("node-larkgate.runtime_denied")
+	}
+	cfg, known := n.assistantLarkKnown(ctx)
+	if !known || n.assistantLarkInvalid() || cfg.CLI == nil {
 		return refuse("node-larkgate.readonly_unavailable")
 	}
 	bin := n.larkCLIBin(cfg.CLI)
@@ -73,7 +76,11 @@ func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req s
 	if reason := proveLarkCLIReadOnlyArgs(in.Args, gatewayRequest{config: cfg, risk: n.larkCLIRisk(cfg)}, true); reason != "" {
 		return refuse(reason)
 	}
-	if ctx.Err() != nil {
+	// Resolution and risk probes can outlive a policy refresh.
+	n.mu.Lock()
+	current := !n.larkCfgInvalid && n.larkCfg.CLI == cfg.CLI
+	n.mu.Unlock()
+	if !current || ctx.Err() != nil {
 		return refuse("node-larkgate.readonly_unavailable")
 	}
 	return nodeproto.CLIApproval{Allow: true, Bin: bin, Prefix: larkCLIProfile(cfg.CLI)}

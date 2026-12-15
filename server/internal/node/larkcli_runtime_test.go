@@ -52,7 +52,7 @@ func runtimeCLIRig(t *testing.T, mode string, space, remote bool) (*Node, *fakeH
 	writeExecutable(t, real, code)
 	n.larkCfg = proto.AssistantLark{CLI: &proto.LarkCLI{Bin: real, Profile: "work"}}
 	n.larkCfgAt = time.Now().Add(time.Hour)
-	n.larkRisks = map[string]string{"work\x00docs +update": "write", "work\x00docs list": "read", "work\x00docs get": "read", "work\x00docs search": "read", "work\x00im +messages-send": "write", "work\x00drive files delete": "high-risk-write", "work\x00docs dangerous": "high-risk-write", "work\x00custom unknown": ""}
+	n.larkRisks = map[string]string{"work\x00im +chat-messages-list": "read", "work\x00docs +update": "write", "work\x00docs list": "read", "work\x00docs get": "read", "work\x00docs search": "read", "work\x00im +messages-send": "write", "work\x00drive files delete": "high-risk-write", "work\x00docs dangerous": "high-risk-write", "work\x00custom unknown": ""}
 	n.procs[testThread] = &assistantProc{id: testThread, agent: "claude", cwd: cwd, exited: make(chan struct{})}
 	n.noteModes(testThread, mode, "")
 	exe, err := os.Executable()
@@ -125,14 +125,13 @@ func TestLarkCLIRuntimeSendScript(t *testing.T) {
 
 func TestLarkCLIReadonlySocket(t *testing.T) {
 	n, hub, _, _, _ := runtimeCLIRig(t, proto.ModeBypass, false, false)
-	t.Setenv("PERSONA_HOME", n.dir)
+	t.Setenv("PERSONA_HOME", shortTempDir(t))
 	t.Setenv("PERSONA_LARK_CLI_GATE", "")
-	n.larkRisks["work\x00im +chat-messages-list"] = "read"
 	n.larkCfg.Rules = []proto.LarkRule{{Method: "CLI", Path: "/docs/get", Action: "deny"}, {Method: "CLI", Path: "/docs/list", Action: "confirm"}}
 	if _, err := n.listenOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"--help", "--version", "im +chat-messages-list", "docs get", "docs list", "im +messages-send", "auth login", "im +messages-resources-download", "--profile other docs search", "docs search -o out", "docs search --output=out", "custom unknown"} {
+	for _, command := range []string{"--help", "--version", "im +chat-messages-list", "docs get", "docs list", "im +messages-send", "auth login", "im +messages-resources-download", "--profile other docs search", "docs search -o out", "docs search --output=out", "im +chat-messages-list --download-resources", "docs search -qo out", "custom unknown"} {
 		want := command == "--help" || command == "--version" || command == "im +chat-messages-list"
 		var stderr strings.Builder
 		if code := nodeclient.RunLarkCLI(t.Context(), strings.Fields("-- "+command), nil, io.Discard, &stderr); (code == 0) != want || len(hub.interactions()) != 0 {

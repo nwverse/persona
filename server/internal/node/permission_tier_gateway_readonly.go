@@ -266,12 +266,14 @@ func proveLarkCLIReadOnlyArgs(args []string, req gatewayRequest, actual bool) st
 	}
 	for _, a := range args {
 		key, _, _ := strings.Cut(a, "=")
-		if key == "-o" || key == "--output" || strings.HasPrefix(a, "-o") || key == "--profile" {
+		if key == "--output" || key == "--output-dir" || key == "--output-name" || key == "--download-resources" || key == "--profile" ||
+			(strings.HasPrefix(key, "-") && !strings.HasPrefix(key, "--") && strings.Contains(key, "o")) {
 			return "node-larkgate.readonly_required"
 		}
 	}
 	c, deny, ok := parseLarkCLIArgs(args, req.risk, req.remote, actual)
-	if !ok || deny != "" || c.Risk == larkCLIMissing || larkInvalidClientIDReason(c) != "" || !c.cliRead() || !larkCallRead(req.config.Gates, c) || c.isCLIResourceDownload() {
+	if !ok || deny != "" || c.Risk == larkCLIMissing || larkInvalidClientIDReason(c) != "" ||
+		!c.cliRead() || !larkCallRead(req.config.Gates, c) || c.isCLIResourceDownload() {
 		return "node-larkgate.readonly_required"
 	}
 	if larkDecision(req.config, c) != "allow" {
