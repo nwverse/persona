@@ -27,6 +27,9 @@
           "archiveCloseItems": "items"
         },
         "web/src/views/assistant/AssistantChat.tsx": { "useAssistantMenu": "items" },
+        "web/src/views/chat/ComposerPanel.tsx": { "panelActions": "actions" },
+        "web/src/views/chat/SessionReviewMenuItem.tsx": { "reviewMenuItems": "items" },
+        "web/src/views/chat/TimelineHighlightsMenuItem.tsx": { "highlightsMenuItems": "items" },
         "web/src/views/chat/MessageActions.tsx": {
           "messageActions": "out",
           "messageContextActions": "out"
@@ -76,8 +79,6 @@
         "web/src/views/chat/ChatHeaderActions.tsx": ["ChatHeaderActions", "ChatHeaderActionItem"],
         "web/src/views/chat/Composer.tsx": ["ComposerBody", "OverflowDictationButton"],
         "web/src/views/chat/ComposerPanel.tsx": ["ComposerPanelView"],
-        "web/src/views/chat/SessionReviewMenuItem.tsx": ["SessionReviewMenuItem"],
-        "web/src/views/chat/TimelineHighlightsMenuItem.tsx": ["TimelineHighlightsMenuItem"],
         "web/src/views/chat/ComposerPinnedTool.tsx": ["ComposerPinnedTool"],
         "web/src/views/chat/MessageActions.tsx": ["MessageActions"],
         "web/src/views/chat/ReplyBar.tsx": ["MessageMenu", "ReplyBar", "TouchReplyBar"]

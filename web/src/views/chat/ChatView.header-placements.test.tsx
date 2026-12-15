@@ -272,8 +272,8 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     applyCompleteSessions([assistantSession], []);
     const project = t("assistant-conversation-project.menu");
     const team = t("chat-chatview.team");
-    const render = (actions: React.ReactElement) => act(() => root.render(
-      <Header session={assistantSession} assistant title="Planning" siblings={[]} onInterrupt={() => {}}
+    const render = (actions: React.ComponentProps<typeof Header>["actions"]) => act(() => root.render(
+      <Header session={assistantSession} machineName="Computer" assistant title="Planning" siblings={[]} onInterrupt={() => {}}
         team={{ open: false, needs: false, onToggle: vi.fn() }} actions={actions} />,
     ));
     const supplied = <ChatHeaderContribution source="space-actions"><button>History</button></ChatHeaderContribution>;
@@ -310,7 +310,7 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
   it("rejects unknown panel commands and preserves the callbacks of projected commands", async () => {
     const select = vi.fn();
     const items = ["open-window", "unregistered"].map((key) => ({ key, label: key, onSelect: select }));
-    act(() => root.render(<Header session={agentSession} title="Task" siblings={[]} onInterrupt={() => {}}
+    act(() => root.render(<Header session={agentSession} machineName="Computer" title="Task" siblings={[]} onInterrupt={() => {}}
       panel={{ kind: "task", items, onClose: vi.fn() }} />));
     await flush();
     await openMoreMenu();

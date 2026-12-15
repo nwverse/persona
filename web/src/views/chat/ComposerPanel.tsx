@@ -162,7 +162,7 @@ export interface ComposerPanelHandle {
   key: (key: string) => boolean;
 }
 
-type Entry = { kind: "action"; action: PanelAction; label: string; icon: IconName; hint?: string; checked?: boolean } | { kind: "row"; row: MentionRow };
+type Entry = { kind: "action"; key: PanelAction; label: string; icon: IconName; hint?: string; checked?: boolean } | { kind: "row"; row: MentionRow };
 
 const NO_SESSIONS: Record<string, Session[]> = {};
 const NO_ROWS: Session[] = [];
@@ -599,6 +599,19 @@ function rowPlacement(kind: MentionRow["kind"]): ComposerPlusMenuEntryID | undef
   if (kind === "skill") return "core/composer.reference-skill";
 }
 
+function panelActions(layout: ComposerLayoutPlan, attach: ComposerPanelProps["attach"], plan: ComposerPanelProps["plan"]) {
+  const actions: Extract<Entry, { kind: "action" }>[] = [];
+  for (const id of layout.plusMenuOrder) {
+    if (layout.visibility[id] !== "more") continue;
+    if (id === "core/composer.attach-local" && attach) {
+      actions.push({ kind: "action", key: "attach", label: t(attach === "files" ? "chat-composerpanel.add_files" : "chat-composerpanel.add_images"), icon: "clip", hint: attach === "files" ? t("chat-composerpanel.add_files_hint") : undefined });
+    } else if (id === "core/composer.attach-plan" && plan) {
+      actions.push({ kind: "action", key: "plan", label: modeTitle("plan"), icon: permissionModeLook("plan").icon, checked: plan.on });
+    }
+  }
+  return actions;
+}
+
 function ComposerPanelView({
   from,
   source,
@@ -632,16 +645,8 @@ function ComposerPanelView({
   const rolesFirst = from === "at" && empty && rows.some((row) => row.kind === "role");
 
   const entries = useMemo<Entry[]>(() => {
-    const actions: Extract<Entry, { kind: "action" }>[] = [];
     const layout = plusPlacements ?? nativeMenu;
-    for (const id of layout.plusMenuOrder) {
-      if (layout.visibility[id] !== "more") continue;
-      if (id === "core/composer.attach-local" && attach) {
-        actions.push({ kind: "action", action: "attach", label: t(attach === "files" ? "chat-composerpanel.add_files" : "chat-composerpanel.add_images"), icon: "clip", hint: attach === "files" ? t("chat-composerpanel.add_files_hint") : undefined });
-      } else if (id === "core/composer.attach-plan" && plan) {
-        actions.push({ kind: "action", action: "plan", label: modeTitle("plan"), icon: permissionModeLook("plan").icon, checked: plan.on });
-      }
-    }
+    const actions = panelActions(layout, attach, plan);
 
     // The + menu accepts only registered categories. Keep individual matches and the typed @ picker in source order.
     const orderedRows = plusPlacements ? rows.filter(({ kind }) => {
@@ -700,7 +705,7 @@ function ComposerPanelView({
   const fallbackListId = useId();
   const resolvedListId = listId ?? fallbackListId;
 
-  const itemKey = (e: Entry) => e.kind === "action" ? e.action : e.row.id;
+  const itemKey = (e: Entry) => e.kind === "action" ? e.key : e.row.id;
   const [selection, setSelection] = useState<{ query: string; id: string }>();
   const current = Math.max(0, selection?.query === q ? entries.findIndex(e => itemKey(e) === selection.id) : 0);
   const setActive = (index: number) => setSelection({ query: q, id: itemKey(entries[index]) });
@@ -712,7 +717,7 @@ function ComposerPanelView({
     else onPick({ kind: "browse", insert });
   };
   const choose = (e: Entry) => {
-    if (e.kind === "action") return onPick({ kind: "action", action: e.action });
+    if (e.kind === "action") return onPick({ kind: "action", action: e.key });
     // Scheduled file inputs accept regular files within the execution folder.
     if (source?.referenceFiles && e.row.kind === "file" && e.row.dir) return browse(e.row.insert);
     onPick({ kind: "row", row: e.row });
@@ -776,7 +781,7 @@ function ComposerPanelView({
     if (e.kind === "action") {
       return (
         // ui-placement-ok: renders the composer's attachment and plan picker actions
-        <button key={`action:${e.action}`} {...common} data-panel-action={e.action} aria-checked={e.checked === undefined ? undefined : e.checked} title={e.hint} className="relative flex h-9 w-full items-center gap-2 rounded-control px-2.5 text-left text-sm text-ink [@media(pointer:coarse)]:h-11">
+        <button key={`action:${e.key}`} {...common} data-panel-action={e.key} aria-checked={e.checked === undefined ? undefined : e.checked} title={e.hint} className="relative flex h-9 w-full items-center gap-2 rounded-control px-2.5 text-left text-sm text-ink [@media(pointer:coarse)]:h-11">
           <Icon name={e.icon} size={14} stroke={2} className="shrink-0" />
           <span className="min-w-0 flex-1 truncate">{e.label}</span>
           {e.checked && <Icon name="check" size={13} stroke={2.5} className="shrink-0 text-ink" />}

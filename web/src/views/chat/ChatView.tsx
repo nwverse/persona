@@ -5413,6 +5413,7 @@ export const Header = memo(function Header({
   const compactHeaderWidth = logicalWidth > 0 && logicalWidth < 640;
   const projected = projectedPlacements?.[compactHeaderWidth ? "compact" : "regular"];
   const fixed = projected?.fixed ?? bundledFixedHeader;
+  const paneEyebrow = fixed.controls.has("panel-lead") && chrome?.eyebrow;
   const pageActions = !chrome && actions?.type === ChatHeaderContribution && fixed.controls.has(actions.props.source) && actions;
   const menu = useMenu();
   // the ⋯ menu's Rename…, Rename space… and Delete… open dialogs from a chunk of their own: on its way once it opens (#10382)
@@ -5954,6 +5955,7 @@ export const Header = memo(function Header({
         ...(onContinueTakeover && takeoverLabels
           ? [{ key: "takeover-continue", label: takeoverLabels.continueNew, icon: "compose" as const, disabled: takeoverBusy, onSelect: onContinueTakeover }]
           : []),
+        ...overflowMenuItems,
         ...sessionReviewItems,
         // a run of a comparison (#8916): back to its runs' page
         ...(compare ? [{ key: "compare", label: compare.label, icon: "branch" as const, onSelect: () => navigate({ name: "compare", id: compare.id }) }] : []),
@@ -5967,11 +5969,11 @@ export const Header = memo(function Header({
         ...(session.cwd ? [{ key: "cwd", label: t("chat-chatview.copy_folder"), icon: "folder" as const, onSelect: () => copyText(session.cwd) }] : []),
         ...(allowed.includes("resume") ? [{ key: "resume", label: t("chat-chatview.copy_resume_command"), icon: "terminal" as const, onSelect: () => copyText(resumeCommand(session)) }] : []),
       ]
-    : [];
-  // Only the resolver can supply movable actions. Keep the richer Archive and Delete rows in their original group.
+    : overflowMenuItems;
+  // Preserve source order. Only the resolver can supply movable rows, even when another caller reuses their keys.
   const menuItems = [
-    ...own.filter(({ key }) => key === "stop" || key === "back-to-chat" || fixed.menu.has(key)),
-    ...overflowMenuItems,
+    ...own.filter((item) => item.key === "stop" || item.key === "back-to-chat" ||
+      fixed.menu.has(item.key) || overflowMenuItems.includes(item)),
     ...archiveMenuItems,
   ];
   const panelItems = (chrome?.items ?? []).filter((item) => isPanelMenuItem(item) && fixed.menu.has(item.key));
@@ -6051,8 +6053,8 @@ export const Header = memo(function Header({
         {chrome && panelHeader.backButton}
         {fixed.controls.has("panel-lead") && chrome?.lead}
       </div>
-      <EyebrowStack eyebrow={chrome?.eyebrow}>
-      <div data-chat-title-row className={cx("flex min-w-0", !chrome?.eyebrow && "flex-1", "items-center gap-0.5", Boolean(topCenter) && "max-lg:hidden")}>
+      <EyebrowStack eyebrow={paneEyebrow}>
+      <div data-chat-title-row className={cx("flex min-w-0", !paneEyebrow && "flex-1", "items-center gap-0.5", Boolean(topCenter) && "max-lg:hidden")}>
         {pinned && !assistant && <span role="img" aria-label={t("chat-chatview.pinned")} title={t("chat-chatview.pinned")} className="mr-1 flex shrink-0 text-ink-3"><Icon name="pin" size={13} /></span>}
         {session?.loop && !assistant && <LoopMark session={session} now={now} onOpen={() => openBackgroundPanel(session.machine_id, session.session_id)} />}
         {session && !assistant && <AgentDeviceMark session={session} machineName={machineName} />}

@@ -37,6 +37,38 @@ function isNotGitError(error: unknown): boolean {
   return /not a git repository/i.test(errorText(error));
 }
 
+function reviewMenuItems(
+  reviewers: SessionReviewStatus["reviewers"] = [],
+  defaultLauncher: SessionReviewStatus["default_launcher"],
+  detail: string | undefined,
+  start: (opts?: SessionReviewStartOptions) => Promise<void>,
+) {
+  const disabled = Boolean(detail);
+  const items: ReviewItem[] = [{
+    key: "session-review",
+    label: reviewT("this_work"),
+    icon: "pullRequest",
+    disabled,
+    detail,
+    onSelect: () => start(),
+  }];
+  const defaultInReviewers = reviewers.some((option) => option.launcher === defaultLauncher);
+  if (disabled || reviewers.length === 0 || (reviewers.length === 1 && defaultInReviewers)) return items;
+  items.push({
+    key: "session-review-with",
+    label: reviewT("review_with"),
+    icon: "pullRequest",
+    children: reviewers.map((option) => ({
+      key: `session-review-with-${option.launcher}`,
+      label: option.label,
+      tag: defaultLauncher === option.launcher ? reviewT("default_tag") : undefined,
+      onSelect: () => start({ launcher: option.launcher }),
+    })),
+    onSelect: () => {},
+  });
+  return items;
+}
+
 /** Loads the explicit session-review menu item only when ⋯ opens, keeping its API and words off the first screen. */
 export function SessionReviewMenuItem({ session, busy: starting, ix: interactions, onItem }: {
   session?: Session;
@@ -101,32 +133,10 @@ export function SessionReviewMenuItem({ session, busy: starting, ix: interaction
       setStartingReview(false);
     }
   }, [disabled, mid, sid]);
-  const items = useMemo<ReviewItem[]>(() => {
-    const primary: ReviewItem = {
-      key: "session-review",
-      label: reviewT("this_work"),
-      icon: "pullRequest",
-      disabled,
-      detail,
-      onSelect: () => start(),
-    };
-    const reviewers = status?.reviewers ?? [];
-    const defaultInReviewers = reviewers.some((option) => option.launcher === status?.default_launcher);
-    if (disabled || reviewers.length === 0 || (reviewers.length === 1 && defaultInReviewers)) return [primary];
-    const picker: ReviewItem = {
-      key: "session-review-with",
-      label: reviewT("review_with"),
-      icon: "pullRequest",
-      children: reviewers.map((option) => ({
-        key: `session-review-with-${option.launcher}`,
-        label: option.label,
-        tag: status?.default_launcher === option.launcher ? reviewT("default_tag") : undefined,
-        onSelect: () => start({ launcher: option.launcher }),
-      })),
-      onSelect: () => {},
-    };
-    return [primary, picker];
-  }, [detail, disabled, start, status?.default_launcher, status?.reviewers]);
+  const items = useMemo(
+    () => reviewMenuItems(status?.reviewers, status?.default_launcher, detail, start),
+    [status?.reviewers, status?.default_launcher, detail, start],
+  );
   useLayoutEffect(() => {
     onItem(enabled ? items : []);
     return () => onItem([]);

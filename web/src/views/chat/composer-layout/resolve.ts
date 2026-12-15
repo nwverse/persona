@@ -10,7 +10,6 @@ import {
   COMPOSER_STATUS_BAR_REGION, COMPOSER_STATUS_QUOTA, COMPOSER_STATUS_SOURCE, COMPOSER_STATUS_WORKSPACE,
   type ComposerStatusBarEntryID,
 } from "../composer-status-bar-placements";
-
 import { attachmentsMenuPlacementBinding, composerTrailingPlacementBinding, fixedChatKeys } from "../fixed-chat-placements";
 
 const meter = "core/composer.context-meter";
