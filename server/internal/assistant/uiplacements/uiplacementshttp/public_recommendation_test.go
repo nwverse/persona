@@ -131,6 +131,9 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 	webRegions := []assistantwire.UIPlacementRegionID{
 		"core/navigation.sidebar-conversations", "core/navigation.sidebar-hover-card",
 		"core/navigation.sidebar-agents", "core/navigation.sidebar-footer", "core/message.more",
+		"core/conversation.header-actions",
+		"core/conversation.header-overflow",
+		"core/composer.attachments-menu", "core/composer.trailing-actions",
 		"core/composer.status-bar", "core/conversation.chrome", "core/conversation.task-tray", "core/usage.popover",
 	}
 	webItems := []assistantwire.UIPlacementID{
