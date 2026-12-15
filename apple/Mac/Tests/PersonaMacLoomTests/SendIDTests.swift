@@ -66,8 +66,9 @@ final class SendIDTests: XCTestCase {
                 let libs = profile.libraries()
                 var posts: [Value] = []
                 libs.implement("hub.clientID") { _ in .string("one") }
+                let hasQuestion = screen == "session" && choice == .bool(false)
                 libs.implement("hub.followUpSteer") { args in
-                    XCTAssertEqual(args, [.string("m"), .string("s"), .bool(false)])
+                    XCTAssertEqual(args, [.string("m"), .string("s"), .bool(hasQuestion)])
                     return choice
                 }
                 libs.implementAsync("hub.post") { args, call in
@@ -85,6 +86,7 @@ final class SendIDTests: XCTestCase {
                 } else {
                     rt.set("params", .record(["mid": .string("m"), "sid": .string("s")]))
                 }
+                if hasQuestion { rt.set("cards", .list([.record(["kind": .string("question")])])) }
                 rt.set("draft", .string("follow up"))
                 XCTAssertTrue(rt.handle("send"))
                 spin { !posts.isEmpty && rt.value(of: "sending") == .bool(false) }

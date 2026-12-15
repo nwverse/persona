@@ -15,7 +15,6 @@ state info = ["cwd": ""]
 state title = ""
 state items = []
 state cards = []
-state otherCardWaits = false
 state draft = ""
 state error = ""
 state sending = false
@@ -48,9 +47,7 @@ on appear() {
         if row != nil { app.selectPromptConversation(params.mid, params.sid, row.manager ?? "") }
         title = row?.title ?? info.title ?? ""
         items = filter(r[1].items ?? [], it => bubble(it))
-        let requests = filter(r[2].interactions ?? [], c => ownCard(c))
-        cards = filter(requests, c => c.kind == "permission")
-        otherCardWaits = count(requests) > count(cards)
+        cards = filter(r[2].interactions ?? [], c => ownCard(c))
         error = ""
         scroll.to("items", "bottom")
     } catch err {
@@ -83,7 +80,7 @@ exclusive on send() {
     let text = trim(draft)
     if text != "" {
         sending = true
-        let steer = hub.followUpSteer(params.mid, params.sid, otherCardWaits || count(cards) > 0)
+        let steer = hub.followUpSteer(params.mid, params.sid, count(cards) > 0)
         let id = hub.clientID()
         let body = steer == nil ? ["text": text, "client_msg_id": id] : ["text": text, "client_msg_id": id, "steer": steer]
         try {
@@ -111,7 +108,7 @@ Page(title: title != "" ? title : params.sid, subtitle: "\(params.mid) · \(info
         }
     }
     if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }
-    for c in slice(cards, 0, 20) key c.id {
+    for c in slice(filter(cards, c => c.kind == "permission"), 0, 20) key c.id {
         HStack(spacing: 8) {
             Pill(text: l10n("Card.Permission"), tone: "orange")
             Text(c.summary ?? c.tool_name ?? "").lineLimit(2).grow()
