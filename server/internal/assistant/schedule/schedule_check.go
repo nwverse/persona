@@ -59,6 +59,9 @@ func (c *Component) ApproveRoutineCheck(ctx context.Context, machine, self strin
 	if err != nil {
 		return false, err
 	}
+	if risk, _ := autonomy.ClassifyParkWatchCommand(check.Command); risk == "low" {
+		return true, nil
+	}
 	return c.routineChecks.Wait(ctx, machine, self, string(input), c.host.SettingCardWait(), func(ctx context.Context) (bool, error) {
 		now := time.Now().UTC()
 		reply, err := c.host.Ask(ctx, proto.Interaction{

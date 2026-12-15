@@ -25,6 +25,9 @@ func programReads(name string, args []string) bool {
 	if name == "" || strings.ContainsAny(name, `/\`) {
 		return false
 	}
+	if name == "docker" || name == "ps" {
+		return ProcessQuery(append([]string{name}, args...))
+	}
 	if plainReaders[name] {
 		return true
 	}

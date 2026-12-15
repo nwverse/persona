@@ -1045,7 +1045,7 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 			return proto.TextResult(name+" is not offered in this conversation", true), true
 		}
 		by := asker{machine, session}
-		if t.item.Access == wire.MCPToolAccessWrite {
+		if t.item.Access != wire.MCPToolAccessRead {
 			// A write tool always goes through describe → the owner's card → one-shot do (assistant main space only;
 			// offered never resolves a write for an Agent caller).
 			return h.callMCPWrite(ctx, by, t, args), true

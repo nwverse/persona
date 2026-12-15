@@ -2,6 +2,7 @@ package node
 
 import (
 	"errors"
+	"github.com/nwverse/persona/server/internal/shellread"
 	"io"
 	"os"
 	"path/filepath"
@@ -1660,6 +1661,14 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 		out := expandKnownVars(s, vars)
 		return out, !strings.Contains(out, "$")
 	}
+	if g.Command == "ol" && len(env) == 0 && (len(args) == 1 && slices.Contains([]string{"status", "events", "help", "--help", "--version"}, args[0]) || slices.Equal(args, []string{"events", "list"})) {
+		for i := range args {
+			if literal == nil || !literal(i) {
+				return larkCall{}, "", false
+			}
+		}
+		return larkCall{Method: "GET", Path: "/local/" + strings.Join(args, "/")}, "", true
+	}
 	// A literal method is part of the call's identity: even a previously
 	// assigned variable could change before a loop invokes it. A literal GET
 	// can keep variables in its query, but an unresolved route could hide a
@@ -1897,6 +1906,9 @@ func hasCurlDataFile(val string) bool {
 // isLarkFilter reports whether words invokes a pure output-only filter from larkFilters, rejecting
 // flags that write files, execute programs, or mutate system state (#8413).
 func isLarkFilter(words []string) bool {
+	if len(words) > 0 && slices.Contains([]string{"sed", "awk", "rg", "cat", "jq", "head", "grep"}, words[0]) {
+		return shellread.StreamFilter(words)
+	}
 	if len(words) == 0 || !larkFilters[words[0]] {
 		return false
 	}

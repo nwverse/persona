@@ -5,6 +5,7 @@ package readonlycmd
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/shellread"
 	"path"
 	"path/filepath"
 	"strings"
@@ -32,7 +33,7 @@ func (policy scope) safe(raw json.RawMessage, cwd string) bool {
 		return false
 	}
 	cmd := strings.Trim(in.Command, " \t\n")
-	if cmd == "" {
+	if cmd == "" || !shellread.Static(cmd) {
 		return false
 	}
 	segs, ok := shellcmd.Split(cmd)
@@ -141,9 +142,28 @@ func (policy scope) safeReadonlySegment(words []string, cwd string) bool {
 		return true
 	}
 	if words[0] == "find" {
-		return policy.local() && policy.safeFind(words[1:], cwd)
+		return policy.safeFind(words[1:], cwd)
 	}
 	switch words[0] {
+	case "ps", "docker":
+		return shellread.ProcessQuery(words)
+	case "jq":
+		if shellread.StreamFilter(words) {
+			return true
+		}
+		return len(words) >= 3 && shellread.StreamFilter(words[:len(words)-1]) && !strings.HasPrefix(words[len(words)-1], "-") && policy.readPath(words[len(words)-1], cwd, false)
+	case "which":
+		return len(words) == 2 && !strings.HasPrefix(words[1], "-") && !strings.ContainsAny(words[1], "/.")
+	case "df", "du", "readlink", "realpath":
+		for _, arg := range words[1:] {
+			if (words[0] == "du" || words[0] == "df") && (arg == "-h" || arg == "-s" || arg == "-sh") {
+				continue
+			}
+			if strings.HasPrefix(arg, "-") || !policy.readPath(arg, cwd, words[0] == "du") {
+				return false
+			}
+		}
+		return words[0] != "du" || policy.readPath(".", cwd, true)
 	case "git":
 		return policy.safeReadonlyGit(words[1:], cwd)
 	case "gh":
