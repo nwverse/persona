@@ -1895,9 +1895,11 @@ func isLarkFilter(words []string) bool {
 	switch words[0] {
 	case "head":
 		return proveStdinHeadTailArgs(words[1:], false)
-	case "sed", "awk", "rg", "cat", "jq", "grep":
+	case "sed", "awk", "cat", "jq", "grep":
 		return shellread.StreamFilter(words)
 	}
+	// rg can search the working tree without a file operand. Leave it to the
+	// local read policy, which also checks the command supplying its input.
 	return larkFilters[words[0]] && isSafeFilterInvocation(words[0], words[1:])
 }
 
