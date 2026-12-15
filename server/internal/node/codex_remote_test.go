@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -837,9 +838,12 @@ func TestCodexRemotePrivateUnixWebSocket(t *testing.T) {
 	if f.count("initialize") != 1 || f.count("thread/resume") != 0 {
 		t.Fatal("Unix transport did not initialize exactly once")
 	}
-	_ = os.Chmod(socket, 0666)
-	if _, _, err := validateCodexEndpoint("unix://" + socket); err == nil {
-		t.Fatal("accepted insecure socket")
+	// Windows has no mode bits: privateSocket reads the access list there (codex_remote_windows.go), which chmod leaves.
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(socket, 0666)
+		if _, _, err := validateCodexEndpoint("unix://" + socket); err == nil {
+			t.Fatal("accepted insecure socket")
+		}
 	}
 	for _, endpoint := range []string{"ws://example.com:80", "ws://127.0.0.1:80/?token=secret", "ws://user:pass@127.0.0.1:80"} {
 		if _, _, err := validateCodexEndpoint(endpoint); err == nil {
