@@ -46,6 +46,7 @@ const (
 
 // ConversationSwitchItem is one conversation's switch in a batch: its before-image, its target and how it went.
 type ConversationSwitchItem struct {
+	ResetPick      bool                         `json:"reset_pick,omitempty"`
 	Machine        string                       `json:"machine"`
 	ConversationID string                       `json:"conversation_id"`
 	ExpectedEpoch  int64                        `json:"expected_epoch"`
@@ -781,6 +782,27 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 	if epoch != item.ExpectedEpoch || !s.host.Models().SameExecutionNow(ctx, current, item.Before) || (automaticRestore && !limitFallbackOwnsEpoch(state, batch.RestoreOf, epoch)) {
 		item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the conversation changed independently; its newer settings were left untouched"
 		return true
+	}
+	if row.Archived && strings.HasPrefix(item.OperationID, "fb_sw_") {
+		item.Outcome, item.Phase = Refused, "rejected"
+		return true
+	}
+	if item.ResetPick {
+		if err := s.host.Models().ResetConversationPick(ctx, item.ConversationID); err != nil {
+			if conversationSwitchBusyError(err) {
+				return false
+			}
+			item.Outcome, item.Phase, item.Reason = Refused, "rejected", err.Error()
+		} else {
+			item.Outcome, item.Phase = Switched, "accepted"
+		}
+		return true
+	}
+	// External adapters have no runtime/channel declaration. A replacement on the same adapter
+	// still goes through the normal in-place scope and credential checks.
+	if proto.IsExternalLauncher(current.Launcher) && item.Target.Launcher == current.Launcher && strings.HasPrefix(item.OperationID, "fb_sw_") {
+		done, _ := s.runConversationSwitchInPlace(ctx, item, models.SwitchLive, row.Agent)
+		return done
 	}
 	if item.FreshSegment && batch.AutoFresh == nil {
 		if row.Archived || c != nil && (c.Deleted || c.Switch != nil) {

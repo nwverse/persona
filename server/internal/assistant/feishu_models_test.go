@@ -3,25 +3,28 @@
 package assistant
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestFeishuModelCommands(t *testing.T) {
-	needsLarkLayer(t) // the chat is the lark module's
-	ctx := context.Background()
-	s, f := pickFixture(t)
+	needsLarkLayer(t)
+	ctx := t.Context()
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, todoTestDB(t))
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}})
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gw"})
+	setSettings(t, s, func(v *Settings) { v.Main = "main" })
+	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "gw"}, proto.Session{SessionID: "side", Assistant: true, Launcher: "gw"})
 	f.agentModels = map[string][]proto.AgentModel{"gw": {{ID: "m1"}, {ID: "m2"}}}
 	var note string
 	f.answerApp(AppFeishu, FeishuText, func(raw json.RawMessage) (any, error) {
-		var p struct {
-			Text string `json:"text"`
-		}
+		var p struct{ Text string }
 		_ = json.Unmarshal(raw, &p)
 		note = p.Text
 		return map[string]any{}, nil
@@ -47,24 +50,21 @@ func TestFeishuModelCommands(t *testing.T) {
 		t.Fatal("unknown model was saved")
 	}
 	command("/modelchange m2")
-	pick, ok := s.models().ModelPickOf(ctx, "server", "main")
-	if !ok || pick.Launcher != "gw" || pick.Model != "m2" {
+	if pick, ok := s.models().ModelPickOf(ctx, "server", "main"); !ok || pick.Launcher != "gw" || pick.Model != "m2" {
 		t.Fatalf("pick: %+v %v; note %q", pick, ok, note)
 	}
 	p, err := send(t, s, "main", map[string]any{})
 	if err != nil || p["model"] != "m2" {
 		t.Fatalf("next message: %v %v", p, err)
 	}
-	s.larkModule().SetTarget(botTarget{Kind: targetAgent, MachineID: "server", SessionID: "agent"})
-	command("/modelchange m1")
-	pick, _ = s.models().ModelPickOf(ctx, "server", "main")
-	if pick.Model != "m2" {
-		t.Fatalf("agent target changed main: %+v", pick)
-	}
-	s.larkModule().SetTarget(botTarget{Kind: targetPersona, MachineID: "server", SessionID: "side"})
-	command("/modelchange m1")
-	pick, _ = s.models().ModelPickOf(ctx, "server", "main")
-	if pick.Model != "m2" {
-		t.Fatalf("side target changed main: %+v", pick)
+	for _, kind := range []string{targetAgent, targetPersona} {
+		s.larkModule().SetTarget(botTarget{Kind: kind, MachineID: "server", SessionID: "side"})
+		command("/modelchange m1")
+		if p, _ := s.models().ModelPickOf(ctx, "server", "main"); p.Model != "m2" {
+			t.Fatalf("%s changed main: %+v", kind, p)
+		}
+		if p, ok := s.models().ModelPickOf(ctx, "server", "side"); ok != (kind == targetPersona) || ok && p.Model != "m1" {
+			t.Fatalf("%s: %+v %v %s", kind, p, ok, note)
+		}
 	}
 }
