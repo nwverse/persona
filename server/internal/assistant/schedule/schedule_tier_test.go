@@ -159,3 +159,8 @@ func TestScheduleModelVariantAndTierDispatch(t *testing.T) {
 		}
 	}
 }
+
+// The execution declaration used by FinishModel reads admission groups on resume.
+func (*modelsHostSK) AdmissionLauncherGroups(context.Context) ([]models.LauncherGroup, bool) {
+	return nil, false
+}
