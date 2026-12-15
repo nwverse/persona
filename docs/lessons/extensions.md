@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- When moving a connector into a standard built-in (#31852), replay the chosen account and preferences
+  before its first poll. Drain the old watcher before starting the replacement. Restoring the legacy
+  connector in that interval starts a second producer with access to the same sealed checkpoint.
+
 - A Messages ROWID belongs to one Mac (#31852). Bind a legacy cursor to its original Mac before the
   first selection change, even if syncing has yet to start. Keep each Mac's position in the same
   checkpoint as the archived page. Test a switch with an outstanding read and an admitted commit.
@@ -15,6 +19,10 @@
 - A signed package can supply a settings switch without inheriting a built-in installation (#31852).
   Verify its declared contributions and market before projecting or writing the switch. Keep archive access
   tied to the original installation, and check for a local rollback target even after a verified handoff.
+
+- A single call to an HTTP client can send a POST twice on a 307 or 308 redirect (#31852).
+  For an approved comment or review, count requests at the receiving server and reject redirects
+  even on the same origin. Keep signed log downloads working through GET redirects.
 
 - After a GitHub connector handback, the same slot can hold a different login at the same epoch (#31852).
   Compare the saved sign-in on reload, retire conflicting epochs, and check the selected computer and
@@ -223,6 +231,13 @@
   the declared directory's components before discovery. Open files without following links when reading the payload
   because a development folder can change between discovery and opening.
 
+## Draining a Messages reader
+
+When changing Macs or providers, close admission and join outstanding node reads before stopping the
+connector process. Stopping it first cancels its RPC contexts and can make the switch finish while a read
+is still pending. `TestIMessageInFlightSwitchPostgres` holds a real request at the synthetic Mac and
+checks the retired reply against the archive fence.
+
 ## Settings recovery and connector identity
 
 - A failed initial settings read is unknown state, not a fresh install (#12676). Decode into a temporary defaulted value, publish only on success, and gate both mutations and status reports until then; reporting an empty owner can make a downstream manager clear valid pairing state. A later successful lookup must also restart the saved enabled transport, with one shared retry cooldown across readers and writers.
@@ -238,6 +253,10 @@
 - Manual Lark pairing has two settings writes: committing the owner/code, then enriching the contact name (#12703). Publish success audits, greetings and assistant notifications only after the owner/code write succeeds; on failure restore the pending code and allow a fresh message with the same text immediately. If only the name write fails, restore that name while retaining the durable owner. Use the real bot event path with independently failing writes to test both contracts.
 
 ## Message intake and recalls
+
+- GitHub can return 304 for page one while a later notification page still needs a retry (#31852).
+  After a failed page or unfinished detail reads, fetch the list unconditionally. Keep the stamps of
+  committed threads so the retry only fetches missing details. Test with an unchanged Last-Modified value.
 
 - Register pending owner messages before waiting on their inbound predecessor (#12644). A handed-message history cannot recognize a recall of a message still waiting in that queue. Bind both pending cancellation and handed recall evidence to the bot identity, owner, chat and message; serialize the cancellation-to-handoff transition under the same lock, and keep pending records until their handlers finish rather than evicting them with bounded history. Deduplicate pending references and reserve their queue position in one short lock even after the recent-id ring evicts them; release only the reservation owned by that handler and refresh the existing bounded recent history on completion. Bind the production connection callback to its source generation, and check that source and any supplied envelope App ID under the admission/recall lock; same-app credential refreshes retain stable pending references. After local cancellation, retain its exact source in bounded recent history with a canceled state, distinct from a handoff: the assistant recall wire carries only an id, so losing that source makes a wrong DM look unknown. Ownership evidence does not grant receive permission: reapply the current topic and mention policy after the wait. Reproduce the window with real inbound events and a fake assistant blocked inside the first handoff, then use a normal next message as the completion barrier.
 
@@ -302,3 +321,12 @@ as extension and manager so switching computers starts a new render, including a
 The FreeRDP library in Guacamole 1.6.0 compares the SHA-256 fingerprint against colon-separated hex bytes.
 Normalize the pin when reading the operator configuration. A successful WebSocket handshake precedes RDP
 certificate validation. Verify that a wrong pin fails and that the correct pin delivers a desktop frame.
+
+## GitHub program handoff
+
+- Keep the Inbox cursor batch in the encrypted connector checkpoint. Publish only after a successful save.
+  On restart, merge and prune obsolete cursors before comparing the result to the stored batch.
+  A replay of the same messages should require no write.
+- A GitHub secondary limit can arrive as HTTP 403 with only a message in the response body.
+  Classify the response locally, keep the thread eligible for retry and pass the retry delay through
+  the snapshot error. Never forward the upstream message, which may echo credentials.

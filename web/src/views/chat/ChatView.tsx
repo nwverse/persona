@@ -2,6 +2,7 @@
 import { useAssistantIdentity } from "../../lib/assistant-identity";
 import { useRpgRoleIcons, type RpgRole } from "../../ui/RpgRoleIcon";
 import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
+import { SessionDetailNotice } from "../../ui/SessionDetailNotice";
 import { defaultManager, LinkManager, useShownManager } from "../../lib/manager-choice";
 import { ReviewSourceContext } from "../../ui/review-source-context";
 import { decisionLaterKey } from "../../lib/assistant-entries";
@@ -13,13 +14,14 @@ import type { TextAnchor } from "../../lib/comments";
 import { attentionReason, copyableSessionId, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
 import { conversationPage } from "../../lib/conversation-page";
+import { formerMainMenuItems, useFormerMainChats } from "../../lib/former-main";
 import { navigate, subscribeRoute, syncRouteAfterReplace, type SessionView } from "../../lib/router";
 import { canShowTerminal, composerSlot, otherView, terminalWaits, useSessionView, viewOnlyRow } from "../../lib/session-view";
 import { invalidateOverviewPanel } from "../../lib/use-shortcuts";
 import { runShortcut } from "../../lib/shortcuts";
 import { resumeInTerminal, terminalResume } from "../../lib/agent-resume";
 import { openLink } from "../../lib/links";
-import { closePanel, getPanel, openPanel, togglePanel, usePanel, useSidePanelHeader, type Panel } from "../../lib/panel";
+import { closePanel, getPanel, openPanel, preloadSidePanel, togglePanel, usePanel, useSidePanelHeader, type Panel } from "../../lib/panel";
 import { backgroundPanelOf, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, WORKFLOWS_COMMAND } from "../../lib/background-panel";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../lib/mesh";
 import { sidebarRail, sidebarShown, useLayout } from "../../lib/layout";
@@ -29,7 +31,6 @@ import { canMarkAgentSeen, flipPin, interruptAgent } from "../../lib/agent-actio
 import { isPinned } from "../../lib/pins";
 import { acknowledgeLaunch } from "../../lib/new-agent";
 import { useRuntimeSession } from "../../lib/runtime-session";
-import { SessionDetailNotice } from "../../ui/SessionDetailNotice";
 import { asBackgroundSupervisorCard, isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../lib/background-supervisor";
 import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markRead, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
@@ -1194,7 +1195,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [dispatchReIntent],
   );
   const mountRewindEdit = Boolean(
-    reMounted || reIntent || composerLockedByHistory || (tr.tailBranches && tr.tailBranches.length > 0) ||
+    reMounted || reIntent || composerLockedByHistory || (tr.tailBranches && tr.tailBranches.length > 0) || assistantInfo?.workspace_checkpoint_rewind ||
     outbox.some((e) => e.afterRewind) ||
     earlier.liveItems.some((it) => it.branch_group && it.branch_group.total > 1),
   );
@@ -5531,6 +5532,7 @@ export const Header = memo(function Header({
       id: CONVERSATION_TASKS,
       pressed: placement.checked,
       checked: placement.checked,
+      onIntent: preloadSidePanel,
       onSelect: tasks,
       ...(workspace && assistant && toWorkspace(tasks)),
     });
@@ -5902,7 +5904,31 @@ export const Header = memo(function Header({
   const laidOut = isAgentMenu || Boolean(assistant && session);
   // a task panel's Agent lists every item in the same sections, the panel's commands among them (the user, 2026-12-11)
   const taskAgentMenu = Boolean(session && !session.assistant && !assistant && !main && chrome?.kind === "task");
-  const sessionItems = !menuLayout ? own : isAgentMenu ? menuLayout.groupAgentMenu(own) : laidOut ? menuLayout.groupAssistantMenu(own) : own;
+  const mainContextMenuOn = useStore((s) => Boolean(
+    assistant && main && s.assistant?.main_context_menu
+    && (!session?.manager || !s.assistant?.manager || s.assistant.manager === session.manager),
+  ));
+  const { items: priorMainSessions, loading: priorMainsLoading } = useFormerMainChats(
+    Boolean(menu.anchor && mainContextMenuOn),
+    session?.manager,
+    session?.session_id,
+  );
+  const priorMainItems = useMemo(
+    () => formerMainMenuItems(priorMainSessions, session?.manager),
+    [priorMainSessions, session?.manager],
+  );
+  const sessionItems = !menuLayout
+    ? own
+    : isAgentMenu
+      ? menuLayout.groupAgentMenu(own)
+      : laidOut
+        ? menuLayout.groupAssistantMenu(
+            own,
+            mainContextMenuOn
+              ? { mainContextMenu: true, priorMains: priorMainItems, priorMainsLoading }
+              : undefined,
+          )
+        : own;
   const items = menuLayout && taskAgentMenu
     ? menuLayout.listAgentMenu(own, panelItems)
     : panelItems.length && sessionItems.length

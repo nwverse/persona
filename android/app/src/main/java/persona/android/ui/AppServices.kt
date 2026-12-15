@@ -88,6 +88,10 @@ class ShellSession(
     val panes: TerminalPanes? = null,
     /** Selected hub group standing authorizations (for Core Task communication grants); null in demo mode. */
     val standingAuthorizations: StandingAuthorizationsSource? = null,
+    /** Short-lived single-resource URL signer (`POST /api/v1/auth/url-sign`) for components without Authorization headers; null in demo mode. */
+    val urlSigner: HubUrlSigner? = null,
+    /** Selected hub group Web Publishing API (`/api/v1/artifacts*`); null in demo mode. */
+    val artifactsApi: ArtifactsApi? = null,
 ) {
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
@@ -241,7 +245,8 @@ class AppServices @Inject constructor(
                     personalTodosApi = stack.personalTodosApi, assistantModulesApi = stack.assistantModulesApi,
                     capabilitiesCatalogApi = stack.capabilitiesCatalogApi,
                     integrationsProjectionApi = stack.integrationsProjectionApi, panes = shell.panes,
-                    standingAuthorizations = standingAuthorizations)
+                    standingAuthorizations = standingAuthorizations, urlSigner = HubUrlSigner(socket),
+                    artifactsApi = stack.artifactsApi)
                 try {
                     coroutineScope {
                         launch {
