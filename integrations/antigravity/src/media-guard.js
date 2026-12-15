@@ -106,20 +106,19 @@ function readMediaFile(path, read, maxBytes) {
   const fd = openSync(path, 'r')
   try {
     const st = fstatSync(fd)
-    if (!st.isFile() || !st.size) return
-    const headLen = Math.min(st.size, 12)
+    const { size } = st
+    if (!st.isFile() || !size) return
+    const headLen = Math.min(size, 12)
     const head = Buffer.alloc(headLen)
     const headOff = readRange(fd, head, 0, headLen, read)
     const h = head.subarray(0, headOff)
-    if (isImage(h)) {
-      if (st.size > Math.min(MAX_READ_BYTES, maxBytes)) return { kind: 'image', size: st.size }
-      if (headOff < headLen || st.size === headLen) return { kind: 'image', buf: h, size: st.size }
-      const buf = Buffer.alloc(st.size)
-      head.copy(buf, 0, 0, headOff)
-      return { kind: 'image', buf: buf.subarray(0, readRange(fd, buf, headOff, st.size, read)), size: st.size }
-    }
-    if (isInlineMedia(h, path)) return { kind: 'media', size: st.size }
-    return
+    const image = isImage(h)
+    if (!image && !isInlineMedia(h, path)) return
+    if (!image || size > Math.min(MAX_READ_BYTES, maxBytes)) return { image, size }
+    if (headOff < headLen || size === headLen) return { image, size, buf: h }
+    const buf = Buffer.alloc(size)
+    head.copy(buf)
+    return { image, size, buf: buf.subarray(0, readRange(fd, buf, headOff, size, read)) }
   } finally {
     closeSync(fd)
   }
@@ -130,29 +129,22 @@ function posInt(value, fallback) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback
 }
 
-function fmtBytes(n) {
-  return n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MiB` : `${Math.max(1, Math.round(n / 1024))} KiB`
-}
-
-function conversationKey(payload, env = process.env) {
-  const direct = [payload?.conversationId, payload?.conversation_id, payload?.cascadeId, payload?.sessionId, payload?.session_id]
-    .find((v) => typeof v === 'string' && CONV_ID_RE.test(v.trim()))
-  if (direct) return direct.trim().toLowerCase()
+function conversationKey(payload, env) {
   const transcript = payload?.transcriptPath || payload?.transcript_path
-  const fromPath = typeof transcript === 'string' && BRAIN_UUID_RE.exec(transcript)?.[1]
-  if (fromPath) return fromPath.toLowerCase()
-  const envId = typeof env?.ANTIGRAVITY_CONVERSATION_ID === 'string' ? env.ANTIGRAVITY_CONVERSATION_ID.trim() : ''
-  return CONV_ID_RE.test(envId) ? envId.toLowerCase() : ''
+  for (const id of [payload?.conversationId, payload?.conversation_id, payload?.cascadeId, payload?.sessionId,
+    payload?.session_id, typeof transcript === 'string' && BRAIN_UUID_RE.exec(transcript)?.[1], env?.ANTIGRAVITY_CONVERSATION_ID]) {
+    if (typeof id === 'string' && CONV_ID_RE.test(id.trim())) return id.trim().toLowerCase()
+  }
 }
 
 function withBudgetLock(state, key, fn) {
   const file = join(state, `${key}.budget`)
   const lockPath = file + '.lock'
   const deadline = Date.now() + LOCK_WAIT_MS
-  let fd = -1
-  while (fd < 0) {
+  for (;;) {
     try {
-      fd = openSync(lockPath, 'wx', 0o600)
+      closeSync(openSync(lockPath, 'wx', 0o600))
+      break
     } catch (err) {
       if (err?.code !== 'EEXIST' || Date.now() >= deadline) throw err
       const lock = statSync(lockPath, { throwIfNoEntry: false })
@@ -162,21 +154,9 @@ function withBudgetLock(state, key, fn) {
     }
   }
   try {
-    closeSync(fd)
     return fn(file)
   } finally {
     rmSync(lockPath, { force: true })
-  }
-}
-
-function readBudget(file) {
-  try {
-    const [c, b] = readFileSync(file, 'utf8').trim().split(' ').map(Number)
-    if (!Number.isSafeInteger(c) || c < 0 || !Number.isSafeInteger(b) || b < 0) throw new Error('Invalid media budget')
-    return { count: c, bytes: b }
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err
-    return { count: 0, bytes: 0 }
   }
 }
 
@@ -190,27 +170,20 @@ function atomic(file, data) {
   }
 }
 
-function budgetDeny(path, size, kind, count, bytes, maxImages, maxBytes) {
-  const image = kind === 'image'
-  const label = image ? 'image' : 'inline media'
-  const advice = image ? 'Downscale or make a contact sheet' : 'Extract text, metadata, or smaller frames'
-  return {
+function checkMediaBudget(path, { image, size }, state, key, { maxImages, maxBytes }) {
+  const deny = (count, bytes) => ({
     decision: 'deny',
-    reason: `${path} (${fmtBytes(size)}) would exceed this conversation's ${label} payload budget (${count}/${maxImages} ${image ? 'images' : 'media files'}, ${fmtBytes(bytes)}/${fmtBytes(maxBytes)}). ${advice}, use a short-lived subagent, or start a fresh context.`,
-  }
-}
-
-function checkMediaBudget(path, size, kind, state, convKey, limits) {
-  const { maxImages, maxBytes } = limits
-  if (size > maxBytes) return budgetDeny(path, size, kind, 0, 0, maxImages, maxBytes)
-  if (!convKey || !state) return PASS
+    reason: `${path} (${size} bytes) exceeds the ${image ? 'image' : 'inline media'} payload budget (${count}/${maxImages} ${image ? 'images' : 'files'}, ${bytes}/${maxBytes} bytes). Use a contact sheet or a subagent.`,
+  })
+  if (size > maxBytes) return deny(0, 0)
+  if (!key || !state) return PASS
   try {
     mkdirSync(state, { recursive: true, mode: 0o700 })
-    return withBudgetLock(state, convKey, file => {
-      const { count, bytes } = readBudget(file)
-      if (count + 1 > maxImages || bytes + size > maxBytes) {
-        return budgetDeny(path, size, kind, count, bytes, maxImages, maxBytes)
-      }
+    return withBudgetLock(state, key, file => {
+      const used = statSync(file, { throwIfNoEntry: false }) ? readFileSync(file, 'utf8').trim() : '0 0'
+      if (!/^\d+ \d+$/.test(used)) throw new Error()
+      const [count, bytes] = used.split(' ').map(Number)
+      if (count >= maxImages || bytes + size > maxBytes) return deny(count, bytes)
       atomic(file, `${count + 1} ${bytes + size}\n`)
       return PASS
     })
@@ -221,10 +194,8 @@ function checkMediaBudget(path, size, kind, state, convKey, limits) {
 
 function clearMediaBudget(state, conversationId) {
   try {
-    if (typeof state !== 'string' || !state || typeof conversationId !== 'string') return
-    const key = conversationId.trim().toLowerCase()
-    if (!CONV_ID_RE.test(key)) return
-    withBudgetLock(state, key, file => rmSync(file, { force: true }))
+    const key = conversationKey({ conversationId })
+    if (state && key) withBudgetLock(state, key, file => rmSync(file, { force: true }))
   } catch {}
 }
 
@@ -239,12 +210,10 @@ function decide(payload, state, read = readSync, opts) {
     }
     const media = path && readMediaFile(path, read, limits.maxBytes)
     if (!media) return PASS
-    const { buf, size, kind } = media
-    const reserve = () => checkMediaBudget(path, size, kind, state, conversationKey(payload, env), limits)
-    if (!buf) return reserve()
-    const found = inspectImage(buf)
-    if (found.ok) return reserve()
-    let reason = `${path} is a ${found.mime} picture that is ${found.reason === 'truncated' ? 'cut short (truncated)' : 'damaged'}. It would block later requests. The file is kept unchanged. Tell the user and continue without it.`
+    const { buf } = media
+    const found = buf && inspectImage(buf)
+    if (!found || found.ok) return checkMediaBudget(path, media, state, conversationKey(payload, env), limits)
+    let reason = `${path} is a ${found.mime} picture that is ${found.reason === 'truncated' ? 'cut short (truncated)' : 'damaged'}. File kept unchanged. Tell the user and skip it.`
     if (found.scan && typeof state === 'string' && state) {
       try {
         const copy = join(state, `${createHash('sha256').update(buf).digest('hex').slice(0, 32)}.partial.jpg`)
@@ -253,7 +222,7 @@ function decide(payload, state, read = readSync, opts) {
           mkdirSync(state, { recursive: true, mode: 0o700 })
           atomic(copy, Buffer.concat([buf, Buffer.from([255, 217])]))
         }
-        if (hasCopy(copy, want)) reason += ` The part that arrived is readable as a separate copy: ${copy}`
+        if (hasCopy(copy, want)) reason += ` Partial image readable as a separate copy: ${copy}`
       } catch {}
     }
     return { decision: 'deny', reason }

@@ -525,6 +525,21 @@ test('a busy budget never admits an uncounted image or loses the current reserva
   assert.equal(read().decision, 'deny')
 })
 
+test('an unreadable reservation cannot reset the image budget (#31201)', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-image-budget-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'photo.jpg')
+  const conversationId = '11111111-2222-4333-8444-555555555555'
+  const budget = join(dir, conversationId + '.budget')
+  writeFileSync(file, jpeg)
+  writeFileSync(budget, '2 ')
+  const read = () => decide({ conversationId, toolCall: { name: 'read_file', args: { Path: file } } }, dir)
+  assert.equal(read().decision, 'deny')
+  assert.equal(readFileSync(budget, 'utf8'), '2 ')
+  clearMediaBudget(dir, conversationId)
+  assert.equal(read().decision, 'ask')
+})
+
 test('parallel media-guard hooks serialize per-conversation image budget enforcement without races (#31201)', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-media-guard-parallel-budget-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
