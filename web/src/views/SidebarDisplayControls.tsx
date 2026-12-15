@@ -47,7 +47,7 @@ export const SidebarRowDisplayButton = memo(function SidebarRowDisplayButton({
         }}
         className={cx(
           TRIGGER_BASE,
-          "size-6 rounded-chip [@media(pointer:coarse)]:size-11",
+          "size-6 pointer-coarse:size-7 rounded-chip",
           open ? "bg-hover-2 text-ink" : "bg-field text-ink-2 hover:bg-hover-2 hover:text-ink",
           className,
         )}
