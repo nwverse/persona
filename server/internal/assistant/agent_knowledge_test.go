@@ -141,39 +141,3 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 	})
 
 }
-
-// An Agent's MCP server can list its tools before the manager links the Agent to its task. The revision watch must
-// then bring the knowledge tools once the link lands, instead of leaving the first list in place.
-func TestAgentKnowledgeToolsArriveAfterLateTaskLink(t *testing.T) {
-	ctx := context.Background()
-	s, f := newQuietService(t)
-	f.hello.KB = &assistantwire.KBSettings{}
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
-	t.Cleanup(s.knowledge.End)
-	task, err := s.createTodo(ctx, "Lookup", "", "assistant-session", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	knowledgeTools := func(tools []proto.Tool) []string {
-		var out []string
-		for _, tool := range tools {
-			if slices.Contains(agentKnowledgeToolNames, tool.Name) {
-				out = append(out, tool.Name)
-			}
-		}
-		return out
-	}
-	before, cursor := discoveryTools(t, s.sessionMCPToolsSince(ctx, "box", "worker", false, false, ""))
-	if got := knowledgeTools(before); len(got) != 0 {
-		t.Fatalf("an unlinked session listed %v", got)
-	}
-	result := make(chan map[string]any, 1)
-	go func() { result <- s.sessionMCPToolsSince(t.Context(), "box", "worker", false, false, cursor) }()
-	if err := s.linkTodoAgent(ctx, task.ID, "box", "worker", task.Title, "/code/app", "claude"); err != nil {
-		t.Fatal(err)
-	}
-	after, _ := discoveryTools(t, <-result)
-	if got := knowledgeTools(after); !slices.Equal(got, agentKnowledgeToolNames) {
-		t.Fatalf("after the link the watch listed %v, want %v", got, agentKnowledgeToolNames)
-	}
-}

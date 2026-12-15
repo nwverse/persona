@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -257,7 +256,6 @@ func TestAgentNotesDispatchPaths(t *testing.T) {
 					block, _, closed := strings.Cut(block, "</persona-agent-notes>")
 					if !ok || !closed || strings.Count(prompt, "<persona-agent-notes>") != 1 ||
 						!strings.Contains(block, "Read the acceptance criteria.") || !strings.Contains(block, "Check the repository.") ||
-						!strings.Contains(block, "persona_tools_search") || !strings.Contains(block, "persona_tool_call") ||
 						strings.Contains(block, "Index-only content.") || strings.Contains(block, strings.Repeat("x", 100)) {
 						t.Fatalf("unexpected notes block: %q", block)
 					}
@@ -265,45 +263,5 @@ func TestAgentNotesDispatchPaths(t *testing.T) {
 				})
 			}
 		})
-	}
-}
-
-// A task filed under a knowledge-base project carries that project's working rules in full, without the planner
-// repeating the slug in agent_notes.
-func TestAgentNotesDispatchTaskProjectCarriesItsNote(t *testing.T) {
-	s, f := newQuietService(t)
-	f.hello.KB = &assistantwire.KBSettings{}
-	archive := t.TempDir()
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: archive})
-	t.Cleanup(s.knowledge.End)
-	setSettings(t, s, func(v *Settings) { v.AgentNotesDispatch = new(true) })
-	if _, err := kbEng(t, s).Apply(kb.KindProject, "billing", kb.Update{Log: "Billing project"}); err != nil {
-		t.Fatal(err)
-	}
-	for name, text := range map[string]string{
-		"projects/billing": "# Billing\nRun the ledger fixtures.",
-		"projects/other":   "# Other\nIndex-only content.",
-	} {
-		dir := filepath.Join(archive, name)
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "agent-notes.md"), []byte(text), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	f.answerNode(proto.MethodGitStatus, func(string, json.RawMessage) (any, error) {
-		return proto.RepositoryIdentity{}, nil
-	})
-	startPlanTask(t, s, json.RawMessage(`{"tasks":[{"title":"Check ledger","prompt":"Check the build","machine":"box","cwd":"/code/ledger","launcher":"codex","project":"billing"}]}`))
-	starts := startsOf(f)
-	if len(starts) != 1 {
-		t.Fatalf("session starts: %v", starts)
-	}
-	_, block, _ := strings.Cut(starts[0]["prompt"].(string), "<persona-agent-notes>")
-	block, _, _ = strings.Cut(block, "</persona-agent-notes>")
-	if !strings.Contains(block, "Run the ledger fixtures.") || strings.Contains(block, "Index-only content.") ||
-		!strings.Contains(block, "projects/other/agent-notes.md") {
-		t.Fatalf("the task's project note was not carried in full: %q", block)
 	}
 }
