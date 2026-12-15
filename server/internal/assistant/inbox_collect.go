@@ -485,43 +485,26 @@ func (s *Service) setInboxRunFYI(ctx context.Context, id, note string) error {
 	return nil
 }
 
-// inboxRunSettings binds the registration and its audit ring into persona_settings.
+// inboxRunSettings binds the registration and audit ring into persona_settings.
 func (s *Service) inboxRunSettings() []ownSetting {
 	cfg := ownSetting{Setting: settings.InboxAutomationEntry(inboxrun.ConfigKey, []string{"get", "set"}),
-		get: func(ctx context.Context) (string, error) {
-			c, err := inboxrun.LoadConfig(ctx, s.store())
-			if err != nil {
-				return "", err
-			}
-			b, _ := json.Marshal(c)
-			return string(b), nil
-		},
+		get: func(ctx context.Context) (string, error) { return inboxrun.ConfigJSON(ctx, s.store()) },
 		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-			c, err := inboxrun.DecodeConfig(raw)
+			c, err := inboxrun.PrepareConfig(raw)
 			if err != nil {
-				return nil, err
-			}
-			if err := inboxrun.ValidateConfig(c); err != nil {
 				return nil, err
 			}
 			return &ownChange{decisionClass: proto.DecisionInPerson, cardText: func(l i18n.Lang) string {
-				return i18n.T(l, "assistant-settings_tool.inbox_run_change", i18n.Args{"sources": fmt.Sprint(len(c.Sources)), "scripts": fmt.Sprint(len(c.Scripts)), "rules": fmt.Sprint(len(c.Rules))})
+				return i18n.T(l, "assistant-settings_tool.inbox_run_change", i18n.Args{"summary": inboxrun.CardSummary(c)})
 			}, apply: func(ctx context.Context) (string, error) {
-				if err := inboxrun.SaveConfig(ctx, s.store(), c); err != nil {
+				if err := inboxrun.SavePrepared(ctx, s.store(), c); err != nil {
 					return "", err
 				}
 				s.settingsChanged(ctx)
-				return "Inbox command-source/run-script registration saved.", nil
+				return "Inbox automation registration saved.", nil
 			}}, nil
 		}}
 	audit := ownSetting{Setting: settings.InboxAutomationEntry(inboxrun.AuditKey, []string{"get"}),
-		get: func(ctx context.Context) (string, error) {
-			e, err := inboxrun.RecentAudit(ctx, s.store(), 50)
-			if err != nil {
-				return "", err
-			}
-			b, _ := json.Marshal(e)
-			return string(b), nil
-		}}
+		get: func(ctx context.Context) (string, error) { return inboxrun.AuditJSON(ctx, s.store(), 50) }}
 	return []ownSetting{cfg, audit}
 }
