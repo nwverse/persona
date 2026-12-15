@@ -92,35 +92,38 @@ func (c *Component) ResolveLauncherModelEffort(ctx context.Context, machine, lau
 	}
 }
 
-// normalizeAgyVariantOn projects a choice for an Antigravity runtime. The
-// assistant catalog may still be cold before the first picker request.
-func (c *Component) normalizeAgyVariantOn(ctx context.Context, machine, launcher, runtime, model, effort string, clampUnsupported bool) (string, string) {
-	model, effort = strings.TrimSpace(model), strings.TrimSpace(effort)
+// agyVariantOn projects from the assistant catalog, warming it on a cold
+// lookup. Switches also need the offered rows to explain a rejected target.
+func (c *Component) agyVariantOn(ctx context.Context, machine, launcher, runtime, model, effort string, clamp bool) (proto.CatalogModelMatch, []proto.AgentModel) {
 	if model == "" || !c.launcherIsAgy(ctx, machine, launcher, runtime) {
-		return model, effort
+		return proto.CatalogModelMatch{}, nil
 	}
 	ctx = WithLauncherPurpose(ctx, "assistant")
+	opts := proto.CatalogResolveOptions{AllowDefaultEffort: true, ClampUnsupported: clamp}
 	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
-	if len(rows) == 0 && machine != "" && launcher != "" {
+	if len(rows) > 0 {
+		match := proto.ResolveCatalogModelEffort(rows, model, effort, opts)
+		if match.Matched || match.EffortUnsupported || !clamp {
+			return match, rows
+		}
+	}
+	if machine != "" && launcher != "" {
 		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		if res, err := c.AskLauncherModels(probe, machine, launcher, false); err == nil && res.Locked == "" {
-			rows = res.Models
+		match, res, err := c.ResolveLauncherModelEffort(probe, machine, launcher, model, effort, opts)
+		if err == nil && res.Locked == "" {
+			return match, res.Models
 		}
 	}
-	if len(rows) == 0 {
-		if resolved, ok := proto.ResolveEffortVariantModel(model, effort); ok {
-			return resolved, ""
-		}
-		return model, effort
-	}
-	match := proto.ResolveCatalogModelEffort(rows, model, effort, proto.CatalogResolveOptions{
-		AllowDefaultEffort: true, ClampUnsupported: clampUnsupported,
-	})
+	return proto.CatalogModelMatch{}, nil
+}
+
+func (c *Component) normalizeAgyVariantOn(ctx context.Context, machine, launcher, runtime, model, effort string) (string, string) {
+	match, _ := c.agyVariantOn(ctx, machine, launcher, runtime, model, effort, false)
 	if match.Matched {
 		return match.ConcreteModel, match.WireEffort
 	}
-	return model, effort
+	return strings.TrimSpace(model), strings.TrimSpace(effort)
 }
 
 // EffectiveRequestedModel projects a conversation's persisted pick into the effective requested model ID used for
@@ -191,7 +194,7 @@ func (c *Component) ResolveSegmentModeUpdate(ctx context.Context, machine, launc
 	if baseModel == "" {
 		return reqModel, reqEffort
 	}
-	nextModel, nextEffort := c.normalizeAgyVariantOn(ctx, machine, launcher, cmp.Or(engine, launcher), baseModel, effort, false)
+	nextModel, nextEffort := c.normalizeAgyVariantOn(ctx, machine, launcher, cmp.Or(engine, launcher), baseModel, effort)
 	if nextModel == baseModel && nextEffort == effort {
 		return reqModel, reqEffort
 	}

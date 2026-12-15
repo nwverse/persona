@@ -193,6 +193,9 @@ func TestAgySharedChannelColdCatalog(t *testing.T) {
 						t.Fatalf("switch = %+v, %v", out, e)
 					}
 				}
+				if _, _, err := c.ProjectSwitchSpec(ctx, "server", name, proto.ExecutionSpec{Model: "missing", Effort: "medium"}); err == nil {
+					t.Fatal("unknown switch target accepted")
+				}
 				return
 			case "logical":
 				delete(p, "effort")

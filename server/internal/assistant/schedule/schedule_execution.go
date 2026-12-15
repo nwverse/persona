@@ -355,8 +355,11 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	if err := c.validateTaskExecutionModel(ctx, p, effective, known); err != nil {
 		return nil, err
 	}
-	if err := c.checkTaskModelCapabilities(ctx, p.MachineID, effective); err != nil {
-		return nil, err
+	// ResolveTaskTier already checked the selected candidate on this machine.
+	if t.Tier == "" || effective.Model == "" {
+		if err := c.checkTaskModelCapabilities(ctx, p.MachineID, effective); err != nil {
+			return nil, err
+		}
 	}
 	if t.Cwd != "" {
 		var result struct {

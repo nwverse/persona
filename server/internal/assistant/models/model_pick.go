@@ -378,7 +378,7 @@ func (c *Component) pickEffortSet(ctx context.Context, machine, sid, effort stri
 		if !had || p.MachineID != machine {
 			return nil, false
 		}
-		nextModel, nextEffort := c.normalizeAgyVariantOn(ctx, machine, p.Launcher, p.Runtime, p.Model, effort, false)
+		nextModel, nextEffort := c.normalizeAgyVariantOn(ctx, machine, p.Launcher, p.Runtime, p.Model, effort)
 		if nextModel == p.Model && nextEffort == p.Effort {
 			return nil, false
 		}
@@ -766,7 +766,12 @@ func (c *Component) ResolvePickedModelEffort(ctx context.Context, machine, launc
 func (c *Component) pickedModelRefusal(ctx context.Context, machine, launcher, model string, params map[string]any) error {
 	turn, hasTurn := params["exec"].(proto.ExecTurn)
 	effort, _ := params["effort"].(string)
-	match, err := c.ResolvePickedModelEffort(ctx, machine, launcher, cmp.Or(turn.WireModel, model), cmp.Or(effort, turn.Spec.Effort))
+	// A channel projection may have clamped the wire effort. Validate the
+	// original choice unless this send explicitly replaced it.
+	if turn.Spec.Effort != "" && (effort == "" || effort == turn.WireEffort) {
+		effort = turn.Spec.Effort
+	}
+	match, err := c.ResolvePickedModelEffort(ctx, machine, launcher, cmp.Or(turn.WireModel, model), effort)
 	if err != nil || !match.Folded || params == nil {
 		return err
 	}
@@ -1148,7 +1153,7 @@ func (c *Component) KeepStartPick(ctx context.Context, sess *proto.Session, laun
 	if !hasRoute {
 		model = ranModel
 	}
-	model, effort = c.normalizeAgyVariantOn(ctx, sess.MachineID, sess.Launcher, cmp.Or(runtime, sess.Agent), model, effort, false)
+	model, effort = c.normalizeAgyVariantOn(ctx, sess.MachineID, sess.Launcher, cmp.Or(runtime, sess.Agent), model, effort)
 	p := ModelPick{MachineID: sess.MachineID, Launcher: sess.Launcher, Model: model, Effort: effort, Runtime: runtime, Channel: channel, At: time.Now().UTC(), Source: assistantwire.ModelPickSourceStart}
 	if err := c.SetModelPick(ctx, sess.SessionID, &p); err != nil {
 		c.host.Logf("[%s] %s: keep the model it started on: %v", sess.MachineID, textfmt.Short(sess.SessionID), err)

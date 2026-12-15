@@ -279,7 +279,7 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 	// conversation picks, attribution and older clients.
 	if machine, _ := params["machine_id"].(string); machine != "" && b.Model != "" && !ExternalProvider(b.Provider) {
 		turn, hasTurn := params["exec"].(proto.ExecTurn)
-		model, effort := c.normalizeAgyVariantOn(ctx, machine, name, turn.Spec.Runtime, b.Model, b.Effort, false)
+		model, effort := c.normalizeAgyVariantOn(ctx, machine, name, turn.Spec.Runtime, b.Model, b.Effort)
 		if model != b.Model || effort != b.Effort {
 			b.Model, b.Effort = model, effort
 			params["model"] = model

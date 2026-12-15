@@ -125,7 +125,7 @@ func TestScheduleModelVariantAndTierDispatch(t *testing.T) {
 	}
 	putTierProfiles(t, c, "economy", map[string]models.ModelTier{"bulk": {Launcher: name, Model: model, Effort: effort}}, nil)
 	host := &variantDispatchHost{Host: c.host}
-	c.host = host
+	dispatch := New(host)
 	for _, tier := range []string{"", "bulk"} {
 		task.Tier = tier
 		if tier != "" {
@@ -138,7 +138,7 @@ func TestScheduleModelVariantAndTierDispatch(t *testing.T) {
 			t.Fatalf("resolve tier %q: %v", tier, err)
 		}
 		host.started = TaskExecution{}
-		_, _, err = c.startScheduledConversation(ctx, task, task, "Summarize", ex, false, false, &scheduledDispatchTracker{})
+		_, _, err = dispatch.startScheduledConversation(ctx, task, task, "Summarize", ex, false, false, &scheduledDispatchTracker{})
 		if err != nil || host.started.Model != "sample-medium" || host.started.Effort != "" {
 			t.Fatalf("start tier %q: %+v, %v", tier, host.started, err)
 		}
