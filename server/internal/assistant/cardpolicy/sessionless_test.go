@@ -42,3 +42,17 @@ func TestSessionlessOwnerAnswerError(t *testing.T) {
 		t.Fatalf("plan error should say plan: %q", plan.Error())
 	}
 }
+
+func TestOwnershipMismatchError(t *testing.T) {
+	sessionless := proto.Interaction{ID: "ix_1", Kind: proto.IxPermission}
+	msg := OwnershipMismatchError(sessionless).Error()
+	if !strings.Contains(msg, "only the owner") || strings.Contains(msg, "belongs to another agent") {
+		t.Fatalf("sessionless mismatch should be owner-only: %q", msg)
+	}
+	owned := proto.Interaction{ID: "ix_2", Kind: proto.IxPermission, MachineID: "hub", SessionID: "agent-1"}
+	msg = OwnershipMismatchError(owned).Error()
+	if !strings.Contains(msg, "belongs to another agent") || !strings.Contains(msg, "machine=hub") ||
+		!strings.Contains(msg, "session_id=agent-1") {
+		t.Fatalf("ordinary mismatch must keep wording: %q", msg)
+	}
+}

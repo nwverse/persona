@@ -354,11 +354,6 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 	}
 	am, c, err := s.findAgent(ctx, a.Machine, a.SessionID)
 	if err != nil {
-		// An approval raised by an unattributed connector/MCP call has no session of its own, so the agent lookup
-		// cannot name it. Tell the supervisor where the decision lives instead of surfacing the opaque lookup error.
-		if ix, ok := s.sessionlessOwnerCard(ctx, strings.TrimSpace(a.InteractionID)); ok {
-			return "", cardpolicy.SessionlessOwnerAnswerError(ix)
-		}
 		return "", err
 	}
 	if c.Assistant || c.SessionID == self {
@@ -387,12 +382,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		return "", fmt.Errorf("interaction %s is a %s, only the user can answer it in the app", ix.ID, ix.Kind)
 	}
 	if ix.MachineID != am.ID || ix.SessionID != c.SessionID {
-		// A sessionless owner card cannot match any named agent; give the actionable owner-only
-		// refusal instead of the misleading "belongs to another agent" (issue #32885).
-		if cardpolicy.IsSessionlessOwnerDecision(ix) {
-			return "", cardpolicy.SessionlessOwnerAnswerError(ix)
-		}
-		return "", fmt.Errorf("interaction %s belongs to another agent: machine=%s session_id=%s", ix.ID, ix.MachineID, ix.SessionID)
+		return "", cardpolicy.OwnershipMismatchError(ix)
 	}
 	if time.Now().After(ix.ExpiresAt) {
 		return "", fmt.Errorf("interaction %s expired", ix.ID)
@@ -587,27 +577,6 @@ func interactionEnded(id, status string) error {
 		return fmt.Errorf("interaction %s was cancelled", id)
 	}
 	return fmt.Errorf("no pending interaction %s (use agents_list)", id)
-}
-
-// sessionlessOwnerCard reports whether id is a pending owner decision card that has no originating session: a write
-// raised by an unattributed connector/MCP call (the node could not bind it to a pane). Such a card is intentionally not
-// answerable by a supervisor or via interaction_answer; the owner decides it in the app. It returns false when the id
-// is empty, unknown, already ended, or belongs to a session.
-func (s *Service) sessionlessOwnerCard(ctx context.Context, id string) (proto.Interaction, bool) {
-	if id == "" {
-		return proto.Interaction{}, false
-	}
-	if ix, ok := s.pendingIx(id); ok && cardpolicy.IsSessionlessOwnerDecision(ix) {
-		return ix, true
-	}
-	var got struct {
-		Interaction proto.Interaction `json:"interaction"`
-		OK          bool              `json:"ok"`
-	}
-	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsGet, map[string]any{"interaction_id": id}, &got); err != nil || !got.OK {
-		return proto.Interaction{}, false
-	}
-	return got.Interaction, cardpolicy.IsSessionlessOwnerDecision(got.Interaction)
 }
 
 var (

@@ -2,7 +2,6 @@
 // card lifecycle, internal review, and escalation chain.
 //
 //persona:layer library
-
 package cardpolicy
 
 import (
@@ -29,4 +28,14 @@ func SessionlessOwnerAnswerError(ix proto.Interaction) error {
 		kind = "plan"
 	}
 	return fmt.Errorf("interaction %s is a sessionless owner %s from an unattributed connector call: only the owner can decide it in the Persona app's Needs you; a supervisor cannot answer it with interaction_answer", ix.ID, kind)
+}
+
+// OwnershipMismatchError builds the interaction_answer refusal when the named agent/session is not the card's owner.
+// A sessionless owner card gets the actionable owner-app message instead of the misleading "belongs to another agent"
+// (issue #32885); every other mismatch keeps the historical wording with the card's own machine/session.
+func OwnershipMismatchError(ix proto.Interaction) error {
+	if IsSessionlessOwnerDecision(ix) {
+		return SessionlessOwnerAnswerError(ix)
+	}
+	return fmt.Errorf("interaction %s belongs to another agent: machine=%s session_id=%s", ix.ID, ix.MachineID, ix.SessionID)
 }
