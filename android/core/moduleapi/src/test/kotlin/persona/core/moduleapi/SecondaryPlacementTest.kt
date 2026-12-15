@@ -87,9 +87,10 @@ class SecondaryPlacementTest {
             val surface = action.surface
             val region = surface.region
             val peer = surface.actions.first()
-            val menu = listOf(action to "tool", null to "back", peer to "peer")
             val legacy = snapshot(baseline = emptyList())
             val native = SecondaryPlacement(legacy, form, surface)
+            val menu = listOf(native.bind(action, "tool"), null to "back", peer to "peer")
+            assertEquals(Hidden, action.defaultVisibility)
             assertEquals(listOf("tool", "back", "peer"), native.menu(menu))
             val move = requireNotNull(legacy.moveBefore(region, form, peer.id, action.id)).patch(legacy)
             val keep = move.operations.filterIsInstance<UIPlacementSetVisibility>().single()
@@ -101,6 +102,12 @@ class SecondaryPlacementTest {
             assertEquals(listOf("peer", "back", "tool"), SecondaryPlacement(selected, form, surface).menu(menu))
             assertEquals(listOf("back", "peer"), SecondaryPlacement(snapshot(), form, surface).menu(menu))
         }
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun previewCannotBindTheBrowserShareAction() {
+        val preview = SecondaryPlacement(snapshot(), UIPlacementFormFactor.Compact, SecondaryPlacementRegion.FilePreview)
+        preview.bind(SecondaryAction.FileBrowserShare, "share")
     }
 
     @Test fun everyRegionKeepsNativeChoicesWithAndWithoutAnAcceptedRecommendation() {

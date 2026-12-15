@@ -142,11 +142,11 @@ internal fun FilePreview(
                 enabled = !downloadBusy,
             ) { downloads.saveAs(downloadTarget) })
             if (file != null && FileShare.canShare(file)) {
-                add(FilePreviewShare to JAction(
+                add(placement.bind(FilePreviewShare, JAction(
                     stringResource(R.string.files_share),
                     PersonaIcons.share,
                     enabled = !downloadBusy,
-                ) { downloads.share(downloadTarget) })
+                ) { downloads.share(downloadTarget) }))
             }
         }
         add(FileReload to JAction(stringResource(R.string.files_refresh), PhIcons.ArrowClockwise, separatorBefore = true) { controller.reload() })

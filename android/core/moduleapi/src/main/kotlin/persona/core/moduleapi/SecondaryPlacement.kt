@@ -163,7 +163,7 @@ enum class SecondaryAction(
     }
 }
 
-class SecondaryPlacement(snapshot: UIPlacementSnapshot?, form: UIPlacementFormFactor, surface: SecondaryPlacementRegion) {
+class SecondaryPlacement(snapshot: UIPlacementSnapshot?, form: UIPlacementFormFactor, private val surface: SecondaryPlacementRegion) {
     private val projection = snapshot?.project(surface.region, form)
     private val choices = projection?.entries.orEmpty().associate { it.id to it.visibility }
 
@@ -173,6 +173,12 @@ class SecondaryPlacement(snapshot: UIPlacementSnapshot?, form: UIPlacementFormFa
     fun shown(action: SecondaryAction) = choice(action) != Hidden
 
     fun order(actions: List<SecondaryAction>) = projection?.order(actions) { it.id } ?: actions
+
+    /** A tool bound to another region would silently ignore this menu's user choices. */
+    fun <T> bind(action: SecondaryAction, item: T): Pair<SecondaryAction, T> {
+        require(action.surface == surface)
+        return action to item
+    }
 
     /** A native contextual menu has one surface for both visible buckets. A null key is owned by the host. */
     fun <T> menu(actions: List<Pair<SecondaryAction?, T>>): List<T> =
