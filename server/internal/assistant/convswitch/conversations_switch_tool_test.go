@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -45,5 +46,23 @@ func TestFreshSegmentRechecksTheTurnBeforeHandoff(t *testing.T) {
 	row.Status, row.State = proto.StatusIdle, proto.StateIdle
 	if got := c.readiness(&item, row); got != Ready {
 		t.Fatalf("idle turn: %s", got)
+	}
+}
+
+func TestLogicalSwitchRequestFreshSegmentExecutionResolution(t *testing.T) {
+	req := LogicalSwitchRequest{OperationID: "op-1", ExpectedEpoch: 1, FreshSegment: true}
+	if !req.NeedsFreshSegmentExecution() {
+		t.Fatal("fresh_segment without machine/launcher should require server-first execution resolution")
+	}
+	cur := models.ConversationExecution{
+		Machine: "server", Runtime: "agy", Channel: "agy", Launcher: "gem-agy", Model: "test-model", Effort: "high", PermissionMode: "default",
+	}
+	req.ApplyFreshSegmentExecution(cur)
+	if req.MachineID != "server" || req.Launcher != "gem-agy" || req.Runtime != "agy" || req.Channel != "agy" ||
+		req.Model != "test-model" || req.Effort != "high" || req.PermissionMode != "default" {
+		t.Fatalf("ApplyFreshSegmentExecution mismatch: %+v", req)
+	}
+	if req.NeedsFreshSegmentExecution() {
+		t.Fatal("resolved fresh_segment request should no longer require resolution")
 	}
 }
