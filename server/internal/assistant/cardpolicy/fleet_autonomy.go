@@ -1,6 +1,7 @@
 package cardpolicy
 
 import (
+	"encoding/json"
 	"path"
 	"slices"
 	"strings"
@@ -243,7 +244,7 @@ func NewInternalScheduleInput(
 }
 
 // InternalScheduleEligible reports whether a recurring schedule creation or edit is strictly internal and safe
-// for audited cardless execution under assistant.internal_fleet_autonomy.
+// for audited execution by a verified internal caller.
 func InternalScheduleEligible(in InternalScheduleInput) bool {
 	if !in.callerOK || !in.targetMachineConfirmed {
 		return false
@@ -291,4 +292,12 @@ func ConfirmedFleetMachine(machine string, trusted, hasDevice bool, machines []s
 		return false
 	}
 	return hasDevice || slices.Contains(machines, machine)
+}
+
+// TaintedFallback identifies a server-recorded downgrade for the decision ledger only.
+func TaintedFallback(input json.RawMessage) bool {
+	var meta struct {
+		Fallback bool `json:"tier1_fallback_tainted"`
+	}
+	return json.Unmarshal(input, &meta) == nil && meta.Fallback
 }

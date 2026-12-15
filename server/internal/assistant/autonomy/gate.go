@@ -151,7 +151,7 @@ func HasAuthLink(ix proto.Interaction) bool {
 func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpaceOutbound func() bool, routineCommandRisk func(string) string, prepared ...approval.Operation) GateDecision {
 	privacySpaceOutbound = sync.OnceValue(privacySpaceOutbound) // a phone_* card asks it again in EvaluatePhoneWrite
 	runtimePatch := len(prepared) == 1 && prepared[0].ExtensionConfig != nil && ix.ToolName == settings.ToolName && !ix.OutwardWrite
-	if !caller.Allowed() && !(runtimePatch && caller.CanAudit()) {
+	if !caller.Allowed() && !(caller.CanAudit() && (runtimePatch || len(prepared) == 0 && displayChange(ix))) {
 		return denyGate(caller.Reason())
 	}
 	if ix.Kind != proto.IxPermission {
@@ -212,7 +212,7 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 // may execute cardlessly under autonomous mode. privacySpaceOutbound is asked as EvaluatePreparedCard asks it.
 func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink bool, privacySpaceOutbound func() bool) GateDecision {
 	privacySpaceOutbound = sync.OnceValue(privacySpaceOutbound) // as in EvaluatePreparedCard
-	if !caller.Allowed() {
+	if !caller.Allowed() && !(caller.CanAudit() && displayChange(ix)) {
 		return denyGate(caller.Reason())
 	}
 	if ix.Kind != proto.IxPermission {
@@ -536,7 +536,7 @@ func EvaluateParkWatch(caller TrustDecision, risk, machine, command string) Gate
 
 // EvaluateRoutineCheck decides whether a schedule_routine run_if command may be approved without a card.
 func EvaluateRoutineCheck(caller TrustDecision, command string, riskFn func(string) string) GateDecision {
-	if !caller.Allowed() && !(caller.CanAudit() && riskFn != nil && riskFn(strings.TrimSpace(command)) == "low") {
+	if !caller.Allowed() && !caller.CanAudit() {
 		return denyGate(caller.Reason())
 	}
 	cmd := strings.TrimSpace(command)
@@ -546,7 +546,11 @@ func EvaluateRoutineCheck(caller TrustDecision, command string, riskFn func(stri
 	if riskFn == nil {
 		return denyGate("missing_routine_command_risk_checker")
 	}
-	if reason := denyRoutineCommandRisk(riskFn(cmd)); reason != "" {
+	risk := riskFn(cmd)
+	if !caller.Allowed() && risk != "low" {
+		return denyGate("owner_check_required")
+	}
+	if reason := denyRoutineCommandRisk(risk); reason != "" {
 		return denyGate(reason)
 	}
 	return allowGate(assistantwire.AutonomousActionRoutineCheck, clipRunes(oneLine(cmd), 80), "autonomous_routine_check")

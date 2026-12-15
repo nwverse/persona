@@ -244,13 +244,16 @@ func (s *Service) isPrivacySpaceOutbound(ctx context.Context, ix proto.Interacti
 	return s.ixPolicy(ctx, ix).ConfirmOutbound || s.sessionSpacePolicyBlocked(ctx, ix.MachineID, ix.SessionID)
 }
 
-func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, bool, error) {
+func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix *proto.Interaction, op approvalops.Operation) (approvalops.Outcome, bool, error) {
 	caller := s.autonomousCaller(ctx, ix.MachineID, ix.SessionID)
-	gate := autonomy.EvaluatePreparedCard(caller, ix, func() bool { return s.isPrivacySpaceOutbound(ctx, ix) }, func(cmd string) string { r, _ := classifyParkWatchCommand(cmd); return r }, op)
+	gate := autonomy.EvaluatePreparedCard(caller, *ix, func() bool { return s.isPrivacySpaceOutbound(ctx, *ix) }, func(cmd string) string { r, _ := classifyParkWatchCommand(cmd); return r }, op)
 	if !gate.Allowed() {
+		if op.ExtensionConfig != nil && !caller.Trusted() {
+			autonomy.MarkTaintedFallback(ix)
+		}
 		return approvalops.Outcome{}, false, nil
 	}
-	out, err := autonomy.ExecutePreparedCard(ctx, s.autonomyEngine(), s.store(), caller, gate, ix, op, s.autonomyCaptureHooks())
+	out, err := autonomy.ExecutePreparedCard(ctx, s.autonomyEngine(), s.store(), caller, gate, *ix, op, s.autonomyCaptureHooks())
 	return out, true, err
 }
 
@@ -260,6 +263,11 @@ func (s *Service) tryAutonomousHubCard(ctx context.Context, ix proto.Interaction
 
 func (s *Service) tryAutonomousAgentCard(ctx context.Context, ix proto.Interaction, confirmsOutbound bool) (proto.Resolution, bool) {
 	return autonomy.ExecuteAgentCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), func() bool { return confirmsOutbound || s.isPrivacySpaceOutbound(ctx, ix) })
+}
+
+type autonomyPlanAudit struct {
+	caller autonomy.TrustDecision
+	gate   autonomy.GateDecision
 }
 
 func (s *Service) tryAutonomousPhoneWrite(ctx context.Context, machine, session, name string, args json.RawMessage) (*autonomyPlanAudit, bool) {

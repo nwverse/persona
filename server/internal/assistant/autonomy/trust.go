@@ -102,8 +102,8 @@ func (c CallerContext) WithOwnerConversation(v bool) CallerContext {
 
 // TrustDecision is the fail-closed outcome of EvaluateCaller.
 type TrustDecision struct {
-	policy    string
-	trusted   bool
+	policy string
+
 	allowed   bool
 	role      assistantwire.AutonomousCallerRole
 	reason    string
@@ -112,7 +112,9 @@ type TrustDecision struct {
 }
 
 // Allowed reports whether the caller belongs to a trusted internal session chain under autonomous mode.
-func (d TrustDecision) Allowed() bool { return d.allowed }
+func (d TrustDecision) Allowed() bool {
+	return d.allowed && settings.IsAutonomousOrchestration(d.policy)
+}
 
 // Role returns the verified internal caller role when Allowed is true.
 func (d TrustDecision) Role() assistantwire.AutonomousCallerRole { return d.role }

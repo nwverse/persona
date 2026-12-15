@@ -1,6 +1,10 @@
 package autonomy
 
-import "github.com/nwverse/persona/server/internal/assistant/settings"
+import (
+	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/proto"
+)
 
 type RiskTier = settings.RiskTier
 
@@ -25,11 +29,10 @@ const (
 func EvaluateCallerTrust(c CallerContext) TrustDecision {
 	d := verifyCaller(c)
 	d.policy = c.policy
-	d.trusted = d.allowed
-	d.allowed = d.trusted && settings.IsAutonomousOrchestration(c.policy)
+
 	return d
 }
-func (d TrustDecision) Trusted() bool  { return d.trusted }
+func (d TrustDecision) Trusted() bool  { return d.allowed }
 func (d TrustDecision) Policy() string { return d.policy }
 
 func Authorize(trust TrustDecision, policy string, tier RiskTier) AuthDisposition {
@@ -51,4 +54,22 @@ func Authorize(trust TrustDecision, policy string, tier RiskTier) AuthDispositio
 }
 func (d TrustDecision) CanAudit() bool {
 	return Authorize(d, d.policy, Tier1InternalReversible) == DispositionAllowAuditedReversible
+}
+
+// A hub card has no prepared rollback callback. Only the fixed display subset
+// can be proven reversible without the setter's payload checks.
+func displayChange(ix proto.Interaction) bool {
+	if ix.ToolName != settings.ToolName || ix.OutwardWrite || ix.DecisionClass != "" && ix.DecisionClass != proto.DecisionDirection && ix.DecisionClass != proto.DecisionOwnerKnows {
+		return false
+	}
+	var item settingsCardPayload
+	return json.Unmarshal(ix.ToolInput, &item) == nil && item.Action == "set" && !item.Redacted && len(item.Changes) == 0 && settings.ReversibleSettingAutoApproved(item.Key)
+}
+
+func MarkTaintedFallback(ix *proto.Interaction) {
+	var data map[string]json.RawMessage
+	if json.Unmarshal(ix.ToolInput, &data) == nil && data != nil {
+		data["tier1_fallback_tainted"] = json.RawMessage("true")
+		ix.ToolInput, _ = json.Marshal(data)
+	}
 }

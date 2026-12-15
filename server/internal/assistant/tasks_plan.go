@@ -696,7 +696,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
 	readonlyChange := slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange })
 	if scope == nil && !automatic {
-		eligible := (!needsOwner || readonlyChange && orchestrates) && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.continuationNeedsOwner(orchestrates) }) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
+		eligible := (!needsOwner || readonlyChange && orchestrates && step == "" && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange && !t.ReadonlyOwnerApproved })) && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.continuationNeedsOwner(orchestrates) }) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
 		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, p, eligible) {
 			automatic = true
 			if readonlyChange {
