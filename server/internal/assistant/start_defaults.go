@@ -740,7 +740,7 @@ func (s *Service) applyStartGoal(t *PlanTask, d StartDefaults, ruled bool, agent
 		s.logf("task %s: this start cannot take a goal; starting without the default goal", t.TodoID)
 		return false
 	}
-	text := prompts.RenderTaskGoal(t.DoneWhen)
+	text := prompts.RenderTaskGoalWithFeedback(t.DoneWhen, t.reworkGoalFeedback)
 	if utf8.RuneCountInString(text) > proto.StartGoalMax {
 		s.logf("task %s: goal longer than %d runes, no /goal set", t.TodoID, proto.StartGoalMax)
 		return false

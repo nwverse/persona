@@ -1468,7 +1468,7 @@ func (s *Service) ReworkProfile(ctx context.Context) (*models.ModelProfile, erro
 }
 
 func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, nextIndex, _ int) error {
-	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt}
+	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt, rework: true}
 	var pick *models.TierPick
 	var err error
 	if nextIndex >= 0 && !s.collaborationRolesEnabled(ctx) {

@@ -1156,7 +1156,15 @@ func RenderTaskDoneWhen(criteria []string) string {
 // RenderTaskGoal is a task's done_when as one checkable condition, for the Claude Code or Codex /goal typed after the
 // task's first message (docs/integrations/agent-goal.md "A goal set at the start"): one line, trimmed.
 func RenderTaskGoal(criteria []string) string {
-	return strings.TrimSpace(render("assistant/task_goal", struct{ Criteria []string }{criteria}))
+	return RenderTaskGoalWithFeedback(criteria, "")
+}
+
+// RenderTaskGoalWithFeedback keeps the current rework instructions in the goal set after the replacement's first message.
+func RenderTaskGoalWithFeedback(criteria []string, feedback string) string {
+	return strings.TrimSpace(render("assistant/task_goal", struct {
+		Criteria []string
+		Feedback string
+	}{criteria, strings.Join(strings.Fields(feedback), " ")}))
 }
 
 // Relay is a message one assistant conversation sends another (conversation_send / conversation_new): what was
