@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"sync"
@@ -66,6 +67,20 @@ type todoListReply struct {
 	status  int
 	header  http.Header
 	body    []byte
+}
+
+type todoListCapture struct {
+	parent http.ResponseWriter
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (capture *todoListCapture) Header() http.Header         { return capture.header }
+func (capture *todoListCapture) Unwrap() http.ResponseWriter { return capture.parent }
+func (capture *todoListCapture) WriteHeader(status int)      { capture.status = status }
+func (capture *todoListCapture) Write(body []byte) (int, error) {
+	return capture.body.Write(body)
 }
 
 type todoListResponseCache struct {
@@ -145,6 +160,14 @@ func (s *Service) todoListVersion(ctx context.Context, store todoListSourceStore
 	return todolist.NewVersion(revision.rows, revision.categories, view, storeVersion), err
 }
 
+// cachedTodoListCurrent returns the first guard that prevents reuse. Its order is the
+// original cache decision order: absence and the cheap in-process versions, the projection
+// deadline and checks, then the source-version read and its final stability checks.
+//
+// The result is a fixed todolist label, never the version, query or error. In particular,
+// cold means no entry at lookup: the cache keeps no evicted query tombstone, so evictions
+// are counted separately instead of being attributed to a later request whose key is gone.
+
 func (s *Service) cachedTodoListCurrent(ctx context.Context, store todoListSourceStore, cached *todoListReply) string {
 	var cachedVersion todolist.Version
 	if cached != nil {
@@ -215,9 +238,9 @@ func (s *Service) serveCachedTodoList(w http.ResponseWriter, r *http.Request, ke
 		return
 	}
 	inputs := todolist.NewInputs(false)
-	capture := todolist.NewCapture(w)
+	capture := &todoListCapture{parent: w, header: make(http.Header)}
 	build(capture, todolist.WithInputs(ctx, inputs))
-	reply := &todoListReply{version: version, inputs: inputs, status: capture.Status(), header: capture.Header(), body: capture.Body()}
+	reply := &todoListReply{version: version, inputs: inputs, status: capture.status, header: capture.header, body: capture.body.Bytes()}
 	storeReason = todolist.ReplyStoreReason(reply.status, len(reply.body), todoListCacheBytes, inputs.Incomplete(), ctx.Err() != nil)
 	if storeReason == "" {
 		after, afterErr := s.todoListVersion(ctx, store)

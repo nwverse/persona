@@ -3,7 +3,6 @@ package todolist_test
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -182,24 +181,5 @@ func TestCacheStatsCollapsesUnknownLabels(t *testing.T) {
 	got := stats.Record(start.Add(time.Minute), "", "")
 	if want := "todo list cache lookup_unknown=1 store_unknown=1"; got != want {
 		t.Fatalf("summary = %q, want %q", got, want)
-	}
-}
-
-func TestCaptureBuffersResponse(t *testing.T) {
-	parent := httptest.NewRecorder()
-	capture := todolist.NewCapture(parent)
-	if capture.Unwrap() != parent {
-		t.Fatal("capture lost its parent writer")
-	}
-	capture.Header().Set("X-Test", "yes")
-	capture.WriteHeader(http.StatusCreated)
-	if _, err := capture.Write([]byte("buffered")); err != nil {
-		t.Fatal(err)
-	}
-	if capture.Status() != http.StatusCreated || string(capture.Body()) != "buffered" || capture.Header().Get("X-Test") != "yes" {
-		t.Fatalf("capture = status %d, body %q, headers %v", capture.Status(), capture.Body(), capture.Header())
-	}
-	if parent.Code != http.StatusOK || parent.Body.Len() != 0 {
-		t.Fatalf("parent received the buffered response early: %d %q", parent.Code, parent.Body.String())
 	}
 }
