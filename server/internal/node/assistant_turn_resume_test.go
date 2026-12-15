@@ -72,7 +72,7 @@ func TestTurnResumeCurrentVerifiesBoundaryAndDeadProcess(t *testing.T) {
 	}
 }
 
-func TestTurnResumeCurrentRefusesDanglingToolAndWrongOwner(t *testing.T) {
+func TestTurnResumeCurrentAcceptsDanglingToolButRefusesWrongOwner(t *testing.T) {
 	f := cliTest(t)
 	n := f.n
 	ctx := context.Background()
@@ -85,8 +85,9 @@ func TestTurnResumeCurrentRefusesDanglingToolAndWrongOwner(t *testing.T) {
 	waitTurnResumeTestRunner(t, n, id)
 	after, seq, hash := turnResumeTranscript(t, n, id, true)
 	req := &turnResumeRequest{OwnerID: "owner-1", After: after, Checkpoint: int64(seq), OwnerHash: hash, ClaimToken: "claim"}
-	if err := n.turnResumeCurrent(ctx, id, req); err == nil {
-		t.Fatal("dangling tool accepted")
+	// The unknown-result call is named in the continuation prompt; it is not a hard refusal.
+	if err := n.turnResumeCurrent(ctx, id, req); err != nil {
+		t.Fatalf("dangling tool should be accepted with a caution note: %v", err)
 	}
 	after, seq, hash = turnResumeTranscript(t, n, id, false)
 	wrong := &turnResumeRequest{OwnerID: "owner-1", After: after, Checkpoint: int64(seq), OwnerHash: make([]byte, 32), ClaimToken: "claim"}

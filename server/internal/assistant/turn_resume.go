@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -79,6 +80,59 @@ type turnResumePage struct {
 	HasMore bool         `json:"has_more"`
 }
 
+// turnResumeScopePages bounds how many exchange pages the recovery reads to find the owner's
+// interrupted input after Persona-generated rounds (supervisor reports, context snapshots) that
+// were inserted after the kill.
+const turnResumeScopePages = 6
+
+// fetchTurnResumeScope reads exchange pages from the tail until the owner's delivery id (or its
+// hash-verified text) is in scope or the page history is exhausted. A single turns:1 page can be
+// entirely an inserted supervisor round and hide the interrupted owner turn.
+func (s *Service) fetchTurnResumeScope(ctx context.Context, machineID, physicalSession string) ([]proto.Item, bool, bool) {
+	var merged []proto.Item
+	seenID := map[string]bool{}
+	beforeSeq := 0
+	for range turnResumeScopePages {
+		params := map[string]any{
+			"session_id": physicalSession, "turns": 3, "lazy_images": true, "fold_work": false,
+		}
+		if beforeSeq > 0 {
+			params["before_seq"] = beforeSeq
+		}
+		raw, err := s.logicalPhysical(readOnlyPhysical(ctx), machineID, DeviceSessionItems, params)
+		if err != nil {
+			return nil, false, false
+		}
+		var page turnResumePage
+		if json.Unmarshal(raw, &page) != nil || len(page.Items) == 0 {
+			return nil, false, false
+		}
+		for _, it := range page.Items {
+			key := it.ID
+			if key == "" {
+				key = fmt.Sprintf("%d:%s:%s", it.Seq, it.Kind, it.ToolUseID)
+			}
+			if seenID[key] {
+				continue
+			}
+			seenID[key] = true
+			merged = append(merged, it)
+		}
+		if !page.HasMore {
+			sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
+			return merged, false, true
+		}
+		oldest := page.Items[0].Seq
+		if oldest <= 0 || (beforeSeq > 0 && oldest >= beforeSeq) {
+			sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
+			return merged, true, true
+		}
+		beforeSeq = oldest
+	}
+	sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
+	return merged, true, true
+}
+
 func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 	ledger := s.turnLedger()
 	if ledger == nil {
@@ -131,22 +185,16 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 			return
 		}
 	}
-	raw, err = s.logicalPhysical(readOnlyPhysical(ctx), active.MachineID, DeviceSessionItems, map[string]any{
-		"session_id": active.SessionID, "turns": 1, "lazy_images": true, "fold_work": false,
-	})
-	if err != nil {
-		return
-	}
-	var page turnResumePage
-	if json.Unmarshal(raw, &page) != nil {
+	pageItems, hasMore, pageOK := s.fetchTurnResumeScope(ctx, active.MachineID, active.SessionID)
+	if !pageOK {
 		return
 	}
 	var boundary transcript.TurnResumeBoundary
 	var reason transcript.TurnResumeReason
 	if t.State == db.TurnResuming {
-		boundary, reason = transcript.AssessTurnResumeSettled(page.Items, t.ClientMsgID, int(t.CheckpointSeq), t.OwnerTextHash)
+		boundary, reason = transcript.AssessTurnResumeSettled(pageItems, t.ClientMsgID, int(t.CheckpointSeq), t.OwnerTextHash)
 	} else {
-		boundary, reason = transcript.AssessTurnResume(page.Items, page.HasMore, t.ClientMsgID, t.OwnerTextHash)
+		boundary, reason = transcript.AssessTurnResume(pageItems, hasMore, t.ClientMsgID, t.OwnerTextHash)
 	}
 	switch reason {
 	case transcript.TurnResumeAlreadyAnswered:
@@ -162,12 +210,12 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 			}
 			return
 		}
-	case transcript.TurnResumeDanglingTool, transcript.TurnResumeUnsafeTool,
+	case transcript.TurnResumeUnsafeTool,
 		transcript.TurnResumeNoOwner, transcript.TurnResumeBadBoundary, transcript.TurnResumeStopped:
 		s.turnManual(ctx, t, string(reason))
 		return
 	default:
-		return // newer input, already answered or a cut page: let normal settle finish/supersede it
+		return // truncated/cut page or an unclassified state: retry on the next scan, do not burn the budget
 	}
 	if boundary.LastItemID() == "" || boundary.LastSeq() <= 0 {
 		s.turnManual(ctx, t, "missing checkpoint identity")
@@ -195,9 +243,18 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 		return
 	}
 	ctx = context.WithValue(ctx, turnResumeDispatchKey{}, &turnResumeDispatch{fence: fence, token: token})
+	dangling := make([]prompts.AssistantAnswerAgainDangling, 0, len(boundary.DanglingCalls()))
+	for _, call := range boundary.DanglingCalls() {
+		dangling = append(dangling, prompts.AssistantAnswerAgainDangling{Name: call.Name(), Summary: call.Summary()})
+	}
+	resumeText := prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{
+		Language:    s.lang(ctx).Name(),
+		Interrupted: true,
+		Dangling:    dangling,
+	})
 	params := map[string]any{
 		"session_id":          t.Session,
-		"text":                prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: s.lang(ctx).Name()}),
+		"text":                resumeText,
 		"is_main":             false,
 		"answer_again_after":  publicLastItemID,
 		"owner_client_msg_id": t.ClientMsgID,
@@ -205,6 +262,7 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 		"checkpoint_seq":      boundary.LastSeq(),
 		"claim_token":         token,
 		"once_id":             "turn-resume-" + token,
+		"resume_kind":         "interrupted",
 	}
 	if active.Launcher != "" {
 		params["launcher"] = active.Launcher

@@ -32,38 +32,38 @@ func TestAssessTurnResumePureModelRequest(t *testing.T) {
 	}
 }
 
-func TestAssessTurnResumeCompleteReadOnlyBatch(t *testing.T) {
-	items := resumeToolBatch(resumeOwnerItems(), "mcp__persona__kb_search", "Read")
-	boundary, reason := AssessTurnResume(items, false, "owner-1")
-	if reason != TurnResumeEligible || boundary.ToolCalls() != 2 || !boundary.ReadOnly() {
-		t.Fatalf("complete read-only batch: reason=%q boundary=%+v", reason, boundary)
-	}
-}
-
-func TestAssessTurnResumeDanglingTool(t *testing.T) {
-	items := resumeToolBatch(resumeOwnerItems(), "kb_search")
-	items = items[:len(items)-1]
-	if _, reason := AssessTurnResume(items, false, "owner-1"); reason != TurnResumeDanglingTool {
-		t.Fatalf("dangling tool reason = %q", reason)
-	}
-}
-
-func TestAssessTurnResumeUnknownAndWriteToolsNeedManual(t *testing.T) {
-	for _, name := range []string{"Bash", "Write", "mcp__other__kb_search", "mcp__persona__kb_update"} {
+func TestAssessTurnResumeCompleteBatchAnyTool(t *testing.T) {
+	// A recorded tool_result proves completion. The tool name is no longer an
+	// eligibility gate: --resume keeps the result and never executes the call again.
+	for _, name := range []string{"mcp__persona__kb_search", "Read", "Bash", "Write", "mcp__other__kb_update"} {
 		t.Run(name, func(t *testing.T) {
 			items := resumeToolBatch(resumeOwnerItems(), name)
-			if _, reason := AssessTurnResume(items, false, "owner-1"); reason != TurnResumeUnsafeTool {
-				t.Fatalf("unsafe tool %s reason = %q", name, reason)
+			boundary, reason := AssessTurnResume(items, false, "owner-1")
+			if reason != TurnResumeEligible || boundary.ToolCalls() != 1 || len(boundary.DanglingCalls()) != 0 {
+				t.Fatalf("complete batch %s: reason=%q boundary=%+v", name, reason, boundary)
 			}
 		})
 	}
 }
 
-func TestAssessTurnResumeNewInputAndStop(t *testing.T) {
+func TestAssessTurnResumeDanglingToolIsResumableWithNote(t *testing.T) {
+	items := resumeToolBatch(resumeOwnerItems(), "Bash")
+	items = items[:len(items)-1]
+	boundary, reason := AssessTurnResume(items, false, "owner-1")
+	if reason != TurnResumeEligible {
+		t.Fatalf("dangling tool should be resumable with a caution note, got reason=%q", reason)
+	}
+	calls := boundary.DanglingCalls()
+	if len(calls) != 1 || calls[0].Name() != "Bash" {
+		t.Fatalf("dangling calls=%+v", calls)
+	}
+}
+
+func TestAssessTurnResumeNewOwnerInputAndStop(t *testing.T) {
 	newer := resumeToolBatch(resumeOwnerItems(), "kb_search")
 	newer = append(newer, proto.Item{ID: "u2#0", Seq: 20, Role: "user", Kind: proto.KindText, Text: "never mind", ClientMsgID: "owner-2"})
 	if _, reason := AssessTurnResume(newer, false, "owner-1"); reason != TurnResumeNewInput {
-		t.Fatalf("new input reason = %q", reason)
+		t.Fatalf("new owner input reason = %q", reason)
 	}
 	stopped := append(resumeOwnerItems(), proto.Item{ID: "n#0", Seq: 11, Kind: proto.KindNotice, Text: InterruptedNotice})
 	if _, reason := AssessTurnResume(stopped, false, "owner-1"); reason != TurnResumeStopped {
@@ -74,6 +74,28 @@ func TestAssessTurnResumeNewInputAndStop(t *testing.T) {
 		Text: "API error: intentional interrupted model request (retrying)"})
 	if _, reason := AssessTurnResume(apiInterrupted, false, "owner-1"); reason != TurnResumeEligible {
 		t.Fatalf("API interruption reason = %q, want eligible", reason)
+	}
+}
+
+// Persona-generated lines inserted after the kill (supervisor reports, context
+// snapshots, system notices) must not preempt the owner's interrupted turn.
+func TestAssessTurnResumeIgnoresInsertedPersonaRounds(t *testing.T) {
+	items := resumeToolBatch(resumeOwnerItems(), "Bash")
+	items = append(items,
+		proto.Item{ID: "sup#0", Seq: 13, Role: "user", Kind: proto.KindText,
+			Text: "🔔 任务「x」完成了：report", Injected: &proto.Injected{Kind: proto.InjectedTaskNotice, State: "done"}},
+		proto.Item{ID: "sup-a#0", Seq: 14, Role: "assistant", Kind: proto.KindText, Text: "supervisor handled it"},
+		proto.Item{ID: "ctx#0", Seq: 15, Role: "user", Kind: proto.KindText, Text: "<persona-context>\n快照</persona-context>"},
+	)
+	boundary, reason := AssessTurnResume(items, false, "owner-1")
+	if reason != TurnResumeEligible {
+		t.Fatalf("inserted persona rounds blocked resume: reason=%q", reason)
+	}
+	if boundary.LastSeq() != 12 || boundary.LastItemID() != "utool-Bash#0" {
+		t.Fatalf("checkpoint moved into inserted round: %+v", boundary)
+	}
+	if boundary.HasFinalAnswer() {
+		t.Fatal("supervisor's answer must not close the owner turn")
 	}
 }
 
@@ -100,7 +122,7 @@ func TestAssessTurnResumeOwnerTextHashAfterRestart(t *testing.T) {
 func TestAssessTurnResumeSettledAcceptsOneContinuationThenAnswer(t *testing.T) {
 	items := resumeToolBatch(resumeOwnerItems(), "mcp__persona__kb_search")
 	checkpoint := items[len(items)-1].Seq
-	prompt := prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "English"})
+	prompt := prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "English", Interrupted: true})
 	if prompts.ParseInjected(prompt) == nil {
 		t.Fatal("test prompt is not recognized as an injected answer_again")
 	}
@@ -111,5 +133,15 @@ func TestAssessTurnResumeSettledAcceptsOneContinuationThenAnswer(t *testing.T) {
 	boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil)
 	if reason != TurnResumeAlreadyAnswered || !boundary.HasFinalAnswer() {
 		t.Fatalf("settled continuation: reason=%q boundary=%+v", reason, boundary)
+	}
+}
+
+func TestAssessTurnResumePreDispatchSeesContinuationPromptAsNewInput(t *testing.T) {
+	items := resumeToolBatch(resumeOwnerItems(), "mcp__persona__kb_search")
+	checkpoint := items[len(items)-1].Seq
+	prompt := prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "English", Interrupted: true})
+	items = append(items, proto.Item{ID: "prompt#0", Seq: checkpoint + 1, Role: "user", Kind: proto.KindText, Text: prompt})
+	if _, reason := AssessTurnResume(items, false, "owner-1"); reason != TurnResumeNewInput {
+		t.Fatalf("existing continuation before claim reason=%q, want NewInput", reason)
 	}
 }

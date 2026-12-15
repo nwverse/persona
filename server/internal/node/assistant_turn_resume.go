@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -67,7 +69,7 @@ func (n *Node) turnResumeCurrent(ctx context.Context, id string, req *turnResume
 	if err := n.refresh(id, f); err != nil {
 		return err
 	}
-	items, hasMore, _ := f.PageTurns(0, 1, 2000)
+	items, hasMore := n.turnResumeScopeItems(id, f)
 	items = n.echoes.tag(id, echoInTranscript, items)
 	boundary, reason := transcript.AssessTurnResume(items, hasMore, req.OwnerID, req.OwnerHash)
 	if reason != transcript.TurnResumeEligible || boundary.LastItemID() != req.After {
@@ -77,6 +79,45 @@ func (n *Node) turnResumeCurrent(ctx context.Context, id string, req *turnResume
 		return changed("the transcript moved since the manager checkpoint")
 	}
 	return nil
+}
+
+// turnResumeScopeItems pages exchange windows back far enough to find the owner's interrupted
+// segment. Persona context snapshots and supervisor rounds inserted after the kill each count
+// as a page prompt for PageTurns, so a single turns:1 page can hide the owner input entirely.
+func (n *Node) turnResumeScopeItems(id string, f *transcript.File) ([]proto.Item, bool) {
+	const maxPages = 6
+	var merged []proto.Item
+	seen := map[string]bool{}
+	beforeSeq := 0
+	hasMore := false
+	for range maxPages {
+		page, more, _ := f.PageTurns(beforeSeq, 3, 2000)
+		hasMore = more
+		if len(page) == 0 {
+			break
+		}
+		for _, it := range page {
+			key := it.ID
+			if key == "" {
+				key = fmt.Sprintf("%d:%s:%s", it.Seq, it.Kind, it.ToolUseID)
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			merged = append(merged, it)
+		}
+		if !more {
+			break
+		}
+		oldest := page[0].Seq
+		if oldest <= 0 || (beforeSeq > 0 && oldest >= beforeSeq) {
+			break
+		}
+		beforeSeq = oldest
+	}
+	sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
+	return merged, hasMore
 }
 
 func turnResumeToolDenied(ctx context.Context, id string) (any, bool) {

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,6 +81,49 @@ func TestTurnResumeManagerDispatchesOnce(t *testing.T) {
 	s.recoverOneTurn(t.Context(), turn)
 	if calls != 1 {
 		t.Fatalf("second scan dispatched again: calls=%d", calls)
+	}
+}
+
+func TestTurnResumeManagerIgnoresSupervisorRoundAndWriteTools(t *testing.T) {
+	s, f, d, _ := logicalPair(t, "claude")
+	activatePair(t, d)
+	turn := turnResumeManagerRow(t, d, "owner-1")
+	page := turnResumePage{Items: []proto.Item{
+		{ID: "u10#0", Seq: 10, Role: "user", Kind: proto.KindText, Text: "owner question", ClientMsgID: "owner-1"},
+		{ID: "a11#0", Seq: 11, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call-1", ToolName: "mcp__persona__kb_search"},
+		{ID: "r12#0", Seq: 12, Role: "user", Kind: proto.KindToolResult, ToolUseID: "call-1", Text: "result"},
+	}}
+	// A completed Bash call and a Persona supervisor round inserted after the kill.
+	page.Items = append(page.Items,
+		proto.Item{ID: "bash-a#0", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call-write", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"git push"}`)},
+		proto.Item{ID: "bash-r#0", Seq: 14, Role: "user", Kind: proto.KindToolResult, ToolUseID: "call-write", Text: "done"},
+		proto.Item{ID: "sup#0", Seq: 15, Role: "user", Kind: proto.KindText,
+			Text: "🔔 任务「x」完成了", Injected: &proto.Injected{Kind: proto.InjectedTaskNotice, State: "done"}},
+	)
+	f.answerNode("assistant.execution", func(string, json.RawMessage) (any, error) {
+		return proto.AssistantExecution{State: proto.ExecutionStopped, Harness: "claude"}, nil
+	})
+	f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) { return page, nil })
+	calls := 0
+	f.answerNode(assistantwire.DeviceAssistantResumeTurn, func(_ string, raw json.RawMessage) (any, error) {
+		calls++
+		var p map[string]any
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		text, _ := p["text"].(string)
+		if !strings.Contains(text, "部署重启") && !strings.Contains(text, "interrupted") {
+			t.Fatalf("resume prompt lacks restart wording: %q", text)
+		}
+		after, _ := p["answer_again_after"].(string)
+		if !strings.HasSuffix(after, "bash-r#0") {
+			t.Fatalf("checkpoint must stay at the owner segment, got %v", p["answer_again_after"])
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	s.recoverOneTurn(t.Context(), turn)
+	if calls != 1 {
+		t.Fatalf("supervisor round/write tool blocked dispatch: calls=%d", calls)
 	}
 }
 
