@@ -39,6 +39,9 @@ type Host interface {
 	Logf(format string, args ...any)
 	NewSessionID() string
 	StartGuest(ctx context.Context, machine, id, key, prompt string) error
+	// StartResearchGuest starts a native research session with the reply tool plus granted read tools and the
+	// dedicated larkx.guest model purpose.
+	StartResearchGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string) error
 	SendOnce(ctx context.Context, machine, session, text, clientMessageID string) error
 	KnowsSession(ctx context.Context, key, requestSession, session string) bool
 	Audit(ctx context.Context, action, reason string, turn assistantwire.LarkxDMGuestTurn, session string)

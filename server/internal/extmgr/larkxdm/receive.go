@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/guestworkspace"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -225,13 +226,26 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 		h.Audit("refused", why, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		return true, nil
 	}
+	expiresAt := time.Now().Add(30 * time.Minute)
 	turn := assistantwire.LarkxDMGuestTurn{
 		RequestID: assistantwire.LarkxDMRequestID(m.ID), MessageID: assistantwire.LarkxDMRequestID(m.ID),
 		ChatID: assistantwire.LarkxDMRequestChatID(m.ChatID), SenderID: assistantwire.LarkxDMSenderID(m.Guest.SenderID),
 		Question: strings.TrimSpace(m.Text), Mode: cfg.mode, ProjectSlugs: cfg.projects, TopicSlugs: cfg.topics,
 		MemoryFiles: cfg.memory, MainSummaries: cfg.mainSummaries, OwnerNote: cfg.ownerNote, Review: cfg.review,
 		OnReviewError: cfg.reviewError, MaxAnswer: cfg.answerMax, IdleHours: cfg.idleHours,
-		ExpiresAt: time.Now().Add(30 * time.Minute),
+		ExpiresAt: expiresAt,
+	}
+	// An exact-pair workspace grant upgrades the turn to the native research guest with bounded read tools.
+	if wh, ok := h.(WorkspaceHost); ok {
+		if revision, tools, autoSend, granted := s.WorkspaceBinding(ctx, wh, m.Guest.SenderID, m.ChatID, m.ID); granted {
+			if turn.Mode != modeShadow {
+				turn.Mode = modeConfirm
+			}
+			turn.WorkspaceRevision = revision
+			turn.WorkspaceTools = tools
+			turn.WorkspaceAutoSend = autoSend
+			turn.ExpiresAt = time.Now().Add(guestworkspace.GuestDuration + 20*time.Second)
+		}
 	}
 	h.Audit("triggered", "", map[string]any{
 		"chat_id": m.ChatID, "sender_id": m.Guest.SenderID, "request_id": m.ID, "mode": cfg.mode,

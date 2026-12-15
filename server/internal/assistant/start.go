@@ -450,7 +450,14 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	} else if p.Cwd != "" {
 		cwd = p.Cwd
 	} else if p.GuestTools != nil {
-		cwd, err = s.guestPrepare(ctx, machine) // its own directory: none of the assistant's instructions, memory or skills
+		workspaceGuest := false
+		for _, name := range p.GuestTools {
+			if strings.HasPrefix(name, "workspace_") {
+				workspaceGuest = true
+				break
+			}
+		}
+		cwd, err = s.guestPrepare(ctx, machine, workspaceGuest) // its own directory: none of the assistant's instructions, memory or skills
 	} else {
 		cwd, err = s.prepareSpace(ctx, machine, p.Space)
 	}
@@ -764,7 +771,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		} else if p.GuestGroup != "" {
 			err = s.guestSetGroup(ctx, machine, guestID, p.GuestGroup, p.GuestTools)
 		} else if p.GuestLarkxDM != "" {
-			err = s.guestSetLarkxDM(ctx, machine, guestID, p.GuestLarkxDM)
+			err = s.guestSetLarkxDM(ctx, machine, guestID, p.GuestLarkxDM, p.GuestTools)
 		} else {
 			err = s.guestSet(ctx, machine, guestID, p.GuestTools)
 		}

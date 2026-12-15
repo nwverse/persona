@@ -305,10 +305,21 @@ func anyStrings(v any) []string {
 func TestGoldenGuestClaudeMD(t *testing.T) {
 	f, s, _ := guestService(t)
 	f.hello.Owner = "示例用户"
-	if _, err := s.guestPrepare(context.Background(), "server"); err != nil {
+	if _, err := s.guestPrepare(context.Background(), "server", false); err != nil {
 		t.Fatal(err)
 	}
 	golden(t, "guest_claude_md", f.guestPrepared[0]["claude_md"].(string))
+}
+
+func TestGuestPrepareWorkspaceClaudeMDPermitsReadTools(t *testing.T) {
+	f, s, _ := guestService(t)
+	if _, err := s.guestPrepare(context.Background(), "server", true); err != nil {
+		t.Fatal(err)
+	}
+	md := f.guestPrepared[0]["claude_md"].(string)
+	if !strings.Contains(md, "workspace_*") || strings.Contains(md, "通常只有一个回复工具") {
+		t.Fatalf("workspace guest CLAUDE.md did not permit the read tools:\n%s", md)
+	}
 }
 
 // While the record of guests cannot be read, a conversation's tools are refused (the guest's could be any), but the user's own conversations keep their snapshot and their picks: the node keeps those from a guest by itself.

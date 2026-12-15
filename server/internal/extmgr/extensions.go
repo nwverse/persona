@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
@@ -745,6 +746,15 @@ func (ps *extensions) changed(c extension.Change) {
 		ps.h.scheduleRegistryChanged(ps.runtimeContext(nil), c)
 	}
 	if ps.h != nil {
+		ps.h.larkxDMLimits.CancelWorkspace(c.ID)
+		if c.Old != nil && c.Old.Record.ID != c.ID {
+			ps.h.larkxDMLimits.CancelWorkspace(c.Old.Record.ID)
+		}
+		if c.ID == larkxdm.Channel || c.ID == larkxdm.WorkspaceProviderID ||
+			(c.Old != nil && (c.Old.Record.ID == larkxdm.Channel || c.Old.Record.ID == larkxdm.WorkspaceProviderID)) {
+			// Off the registry change path: the assistant rechecks revisions and stops native guest processes.
+			go ps.h.notifyLarkxWorkspaceRevoked()
+		}
 		prune := c.Old != nil && c.Old.Full != nil && len(c.Old.Full.WebBundleItems()) != 0
 		if c.Kind == "enabled" && !prune {
 			next := ps.reg.Snapshot(c.ID)

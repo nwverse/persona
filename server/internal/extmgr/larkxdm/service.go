@@ -28,22 +28,24 @@ const (
 )
 
 type config struct {
-	enabled       bool
-	mode          string
-	senders       map[string]bool
-	chats         map[string]bool
-	projects      []string
-	topics        []string
-	memory        []string
-	mainSummaries []string
-	ownerNote     string
-	review        string
-	reviewError   string
-	hourly        int
-	daily         int
-	questionMax   int
-	answerMax     int
-	idleHours     int
+	enabled          bool
+	mode             string
+	senders          map[string]bool
+	chats            map[string]bool
+	projects         []string
+	topics           []string
+	memory           []string
+	mainSummaries    []string
+	ownerNote        string
+	review           string
+	reviewError      string
+	hourly           int
+	daily            int
+	questionMax      int
+	answerMax        int
+	idleHours        int
+	workspaceEnabled bool
+	workspaceGrants  []workspaceGrant
 }
 
 type descriptor struct {
@@ -79,11 +81,12 @@ type Host interface {
 
 // Service owns process-local duplicate, busy and rate-limit state.
 type Service struct {
-	mu      sync.Mutex
-	seen    map[string]time.Time
-	hours   map[string][]time.Time
-	days    map[string][]time.Time
-	running map[string]bool
+	mu        sync.Mutex
+	seen      map[string]time.Time
+	hours     map[string][]time.Time
+	days      map[string][]time.Time
+	running   map[string]bool
+	workspace map[context.Context]context.CancelFunc
 }
 
 // HasGuestMarker selects the separate path before ordinary owner receive can reject or accept it.

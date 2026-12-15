@@ -77,7 +77,8 @@ const guestKindBotHandoff = "bot_handoff"
 // read-only connector tools the owner listed, kept for guestKeep like any guest.
 const guestKindBotGroup = "bot_group"
 
-// guestKindLarkxDM is an allowlisted visitor in a one-to-one larkx chat. Its only tool is larkx_guest_reply.
+// guestKindLarkxDM is an allowlisted visitor in a one-to-one larkx chat. It offers larkx_guest_reply and, for
+// an authorized workspace research turn, the bounded read-only workspace_* tools.
 const guestKindLarkxDM = larkxdm.GuestKind
 
 type guestBook struct {
@@ -141,9 +142,13 @@ func (s *Service) guestSetGroup(ctx context.Context, machine, id, group string, 
 	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: slices.Clone(tools), Kind: guestKindBotGroup, Group: group})
 }
 
-// guestSetLarkxDM registers a private-DM visitor before the node discovers its single reply tool.
-func (s *Service) guestSetLarkxDM(ctx context.Context, machine, id, key string) error {
-	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: []string{larkxdm.ReplyTool}, Kind: guestKindLarkxDM, LarkxDM: key})
+// guestSetLarkxDM registers a private-DM visitor before the node discovers its tools. The tool list is the
+// reply tool plus any authorized bounded workspace reads for this research turn.
+func (s *Service) guestSetLarkxDM(ctx context.Context, machine, id, key string, tools []string) error {
+	if len(tools) == 0 {
+		tools = []string{larkxdm.ReplyTool}
+	}
+	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: slices.Clone(tools), Kind: guestKindLarkxDM, LarkxDM: key})
 }
 
 // guestAdoptRuntime mirrors the pre-registered placeholder guest record onto the live runtime session ID
@@ -425,10 +430,10 @@ func (s *Service) checkGuest(ctx context.Context, g *GuestSpec) error {
 }
 
 // guestPrepare makes a guest conversation's directory on machine and says where it is. A node that does not know
-// guest conversations refuses: nothing starts there.
-func (s *Service) guestPrepare(ctx context.Context, machine string) (string, error) {
+// guest conversations refuses: nothing starts there. workspace marks a scoped research guest that has read tools.
+func (s *Service) guestPrepare(ctx context.Context, machine string, workspace bool) (string, error) {
 	hello := s.hello(ctx)
-	md := prompts.RenderAssistantGuestClaudeMD(prompts.AssistantGuestClaudeMD{Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Language: answerLanguage(hello.Locale)})
+	md := prompts.RenderAssistantGuestClaudeMD(prompts.AssistantGuestClaudeMD{Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Language: answerLanguage(hello.Locale), Workspace: workspace})
 	var prep struct {
 		Cwd string `json:"cwd"`
 	}
@@ -553,11 +558,28 @@ func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[st
 
 func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string) error {
 	s := h.s
-	if err := s.guestSetLarkxDM(ctx, machine, id, key); err != nil {
+	if err := s.guestSetLarkxDM(ctx, machine, id, key, nil); err != nil {
 		return err
 	}
 	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: []string{larkxdm.ReplyTool},
 		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx"})
+	if err != nil {
+		_ = s.guestDrop(context.WithoutCancel(ctx), id)
+		return err
+	}
+	if sess.SessionID != id {
+		return errors.New("guest session id changed")
+	}
+	return nil
+}
+
+func (h larkxDMHost) StartResearchGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string) error {
+	s := h.s
+	if err := s.guestSetLarkxDM(ctx, machine, id, key, tools); err != nil {
+		return err
+	}
+	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: tools,
+		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
 	if err != nil {
 		_ = s.guestDrop(context.WithoutCancel(ctx), id)
 		return err
@@ -630,4 +652,28 @@ func (h larkxDMHost) ReviewModel(ctx context.Context, system, question, answer s
 	return out.Action, out.Reason, nil
 }
 
+func (h larkxDMHost) AppCall(ctx context.Context, app, method string, params, out any) error {
+	return h.s.appCall(ctx, app, method, params, out)
+}
+
+// StopGuestSession stops the guest node process for a revoked native research session. A missing/retired session
+// counts as success; a transport failure returns false so the durable pending flag is retried.
+func (h larkxDMHost) StopGuestSession(ctx context.Context, machine, session string) bool {
+	s := h.s
+	if machine == "" || session == "" {
+		return true
+	}
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := s.call(stopCtx, machine, deviceSessionStop, map[string]any{"session_id": session}, nil); err != nil {
+		if retirementPaneMissing(err) {
+			return true
+		}
+		s.logf("larkx dm: stop revoked guest %s on %s failed (revision checks still fail closed): %v", session, machine, err)
+		return false
+	}
+	return true
+}
+
 var _ larkxdm.Host = larkxDMHost{}
+var _ larkxdm.WorkspaceHost = larkxDMHost{}

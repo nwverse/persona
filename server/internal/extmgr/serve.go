@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -968,6 +969,9 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 	defer h.containPanic()
 	var extAgentTools, extAssistantTools []proto.Tool
 	for _, t := range h.offeredTools(ctx) {
+		if string(t.item.ID) == larkxdm.WorkspaceProviderTool {
+			continue
+		}
 		def := h.toolDef(ctx, t)
 		if t.agents {
 			extAgentTools = append(extAgentTools, def)
@@ -1005,6 +1009,9 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 // CallTool runs a node's MCP call when it is one of these (handled false: none of them). A card it asks belongs to
 // machine's conversation session; ctx ending (the node's caller went away) withdraws it.
 func (h *Manager) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (result proto.ToolResult, handled bool) {
+	if name == larkxdm.WorkspaceProviderTool {
+		return proto.TextResult("workspace provider requires a scoped visitor request", true), true
+	}
 	if !h.startedNow() {
 		return proto.ToolResult{}, false
 	}
