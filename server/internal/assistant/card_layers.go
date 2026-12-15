@@ -214,6 +214,7 @@ var cardCategories = map[string]int{
 	cardAskUser:            cardCatNone, // a conversation's own question: not by kind; one of the six goes through a decision
 	cardManagerQuestion:    cardCatNone, // the manager's own question card
 	cardToolPermission:     cardCatNone, // the manager's own tool approval
+	cardTier1Fallback:      cardCatNone,
 	cardSettingsChange:     cardCatNone, // the main conversation's own settings change (a merge or deploy grant registered for the owner)
 	cardRepositoryAdd:      cardCatNone, // registering a repository: the main conversation's own bookkeeping
 	cardSubscriptionSave:   cardCatNone, // saving a subscription the owner asked for: asking again is not theirs

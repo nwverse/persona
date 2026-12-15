@@ -335,7 +335,7 @@ func (r *Registry) SetConfigClearing(ctx context.Context, id string, raw json.Ra
 // SaveConfig commits a draft at its expected revision and checks it under the operation lock. An empty revision
 // never matches a saved configuration.
 func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected string) ([]string, error) {
-	if program := r.Snapshot(id); program != nil && program.Schema.hasMeetingSwitch() {
+	if program := r.Snapshot(id); program != nil && program.Schema.HasMeetingSwitch() {
 		var err error
 		raw, _, err = meetingDraft(raw)
 		if err != nil {
@@ -350,7 +350,7 @@ func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessag
 func (r *Registry) SaveConfigPreserving(ctx context.Context, id string, raw json.RawMessage, actor string, preserveEntryLists, preserveObjectLists bool, expected string) ([]string, error) {
 	program := r.Snapshot(id)
 	var want *bool
-	if program != nil && program.Schema.hasMeetingSwitch() {
+	if program != nil && program.Schema.HasMeetingSwitch() {
 		var err error
 		raw, want, err = meetingDraft(raw)
 		if err != nil {
@@ -407,7 +407,7 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	if err := r.stillChecked(p, checked); err != nil {
 		return nil, err
 	}
-	if committed != nil && (p.Schema.hasMeetingSwitch() || len(prepared.deleted) > 0 || (r.BoundSecrets != nil && len(r.BoundSecrets(p, r.Config(p), p.Schema.Effective(prepared.raw))) > 0)) {
+	if committed != nil && (p.Schema.HasMeetingSwitch() || len(prepared.deleted) > 0 || (r.BoundSecrets != nil && len(r.BoundSecrets(p, r.Config(p), p.Schema.Effective(prepared.raw))) > 0)) {
 		return nil, ErrSettingsMoved
 	}
 	if expected != nil && sameJSON(prepared.raw, prepared.base) {
@@ -806,7 +806,7 @@ var ErrSettingsMoved = i18n.Err("extension-status.settings_moved")
 // address is changing is given to the extension together with the proposed configuration.
 func (r *Registry) checkConfigSettings(ctx context.Context, p *Extension, prepared preparedConfig) (*settingsChecked, error) {
 	checked := &settingsChecked{config: r.Config(p), manifest: slices.Clone(p.Record.Manifest), provider: p}
-	if !p.Manifest.SettingsCheck || r.SettingsCheck == nil || p.Schema.hasMeetingSwitch() && sameJSON(prepared.raw, prepared.base) {
+	if !p.Manifest.SettingsCheck || r.SettingsCheck == nil || p.Schema.HasMeetingSwitch() && sameJSON(prepared.raw, prepared.base) {
 		return checked, nil
 	}
 	secrets, err := r.Secrets(ctx, p.Record.ID)

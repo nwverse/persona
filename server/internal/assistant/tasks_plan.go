@@ -511,6 +511,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 						t.preservePermission = true
 					}
 				}
+				if t.ReadonlyScopeChange {
+					t.ReadonlyOwnerApproved = s.freshReadonlyContinuation(ctx, machine, sessionID, prevTodo, t)
+				}
 				if err := s.checkContinuationBlockers(ctx, prevTodo, t.Machine, t.Permission, t.Readonly, providerSwitch, t.ReadonlyOwnerApproved); err != nil {
 					return "", fmt.Errorf("task %d: %w", i+1, err)
 				}

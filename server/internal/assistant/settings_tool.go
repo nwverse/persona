@@ -1011,7 +1011,8 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 		class = proto.SettingDecisionClass(o.Key, action, false)
 	}
 	tier := settings.SettingRiskTier(o.Key, action, sensitive, class == proto.DecisionDirection || class == proto.DecisionOwnerKnows)
-	if _, ok := s.fleetStore().(resolvedInteractionInserter); ok && change.reversible != nil && tier == settings.Tier1InternalReversible && s.trustedInternalCaller(ctx, call.MachineID, call.SessionID) {
+	if _, ok := s.fleetStore().(resolvedInteractionInserter); ok && change.reversible != nil && tier == settings.Tier1InternalReversible &&
+		!s.autonomousOrchestration(ctx) && s.trustedInternalCaller(ctx, call.MachineID, call.SessionID) {
 		source := settings.ReversibleSource(o.Key, s.reversibleSettingsEnabled(ctx), s.hello(ctx).Assistant.InternalFleetAutonomy)
 		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, action, source, class, cardSummary, change.reversible)
 	}

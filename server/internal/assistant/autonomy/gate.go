@@ -180,7 +180,7 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 		if runtimePatch {
 			id, _, _, _ := prepared[0].ExtensionConfig.Snapshot()
 			var item settingsCardPayload
-			if id == "" || json.Unmarshal(ix.ToolInput, &item) != nil || item.Key != "extension."+id || item.Action != "set" || item.Redacted || len(item.Changes) != 0 {
+			if id == "" || connector.HasRepeatedField(ix.ToolInput) || json.Unmarshal(ix.ToolInput, &item) != nil || item.Key != "extension."+id || item.Action != "set" || item.Redacted || len(item.Changes) != 0 {
 				return denyGate("extension_proposal_mismatch")
 			}
 			return allowGate(assistantwire.AutonomousActionPersonaSettings, "extension."+id, "runtime_patch")
@@ -518,6 +518,7 @@ func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep str
 
 // EvaluateParkWatch decides whether a non-forbidden park_watch command may execute without an approval card.
 func EvaluateParkWatch(caller TrustDecision, risk, machine, command string) GateDecision {
+	risk = strings.ToLower(strings.TrimSpace(risk))
 	if !caller.Allowed() {
 		if !caller.CanAudit() {
 			return denyGate(caller.Reason())
@@ -526,7 +527,7 @@ func EvaluateParkWatch(caller TrustDecision, risk, machine, command string) Gate
 			return denyGate("policy_not_autonomous")
 		}
 	}
-	switch strings.ToLower(strings.TrimSpace(risk)) {
+	switch risk {
 	case "low", "high":
 	case "forbidden":
 		return denyGate("forbidden_park_watch_command")
@@ -556,7 +557,7 @@ func EvaluateRoutineCheck(caller TrustDecision, command string, riskFn func(stri
 	if riskFn == nil {
 		return denyGate("missing_routine_command_risk_checker")
 	}
-	risk := riskFn(cmd)
+	risk := strings.ToLower(strings.TrimSpace(riskFn(cmd)))
 	if !caller.Allowed() && risk != "low" {
 		return denyGate("owner_check_required")
 	}

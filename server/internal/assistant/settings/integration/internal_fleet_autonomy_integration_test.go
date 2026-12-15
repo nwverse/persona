@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1546,5 +1547,35 @@ func TestFleetAutonomyAdmissionTimeWindowsAndCAS(t *testing.T) {
 	var afterStale assistantwire.AdmissionSettings
 	if _, err := store.Setting(t.Context(), "assistant.admission", &afterStale); err != nil || afterStale.DirectionCap == nil || *afterStale.DirectionCap != 9 {
 		t.Fatalf("concurrent admission value was overwritten: err=%v got=%+v", err, afterStale)
+	}
+}
+
+func TestGuidedTier1AutonomousSettingKeepsEngineRollback(t *testing.T) {
+	s, hub, store, _, _, _ := newFleetHarness(t, true)
+	if err := store.PutSetting(t.Context(), "assistant", map[string]any{"machine_id": "server", "main": "main-1", "orchestration_policy": "autonomous", "auto_approve_reversible_settings": true, "recent_task_chats": false}); err != nil {
+		t.Fatal(err)
+	}
+	res, _, card := runToolWithCardDeny(t, s, hub, assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: json.RawMessage(`{"action":"set","key":"assistant.recent_task_chats","value":true}`)})
+	if res.IsError || card || store.auditCount() != 0 {
+		t.Fatalf("autonomous setting took the wrong path: %+v card=%v", res, card)
+	}
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), method, "/api/v1/assistant/autonomy/audit"+path, nil)
+		req.Header.Set(assistant.RoleHeader, "full")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		return rec
+	}
+	var list assistantwire.AutonomousAuditList
+	rec := request("GET", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list.Entries) != 1 || !list.Entries[0].Reversible || list.Entries[0].Tier != "autonomous" {
+		t.Fatalf("missing reversible audit: %s", rec.Body)
+	}
+	if rb := request("POST", "/"+string(list.Entries[0].ID)+"/rollback"); rb.Code != 200 {
+		t.Fatalf("rollback failed: %s", rb.Body)
+	}
+	var restored assistant.Settings
+	if ok, err := store.Setting(t.Context(), "assistant", &restored); err != nil || !ok || restored.RecentTaskChats == nil || *restored.RecentTaskChats {
+		t.Fatalf("setting not restored: %v", err)
 	}
 }

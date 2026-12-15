@@ -2,7 +2,8 @@ package autonomy
 
 import (
 	"context"
-
+	"encoding/json"
+	"errors"
 	"testing"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
@@ -101,6 +102,63 @@ func TestGuidedTier1ReopenDoesNotResume(t *testing.T) {
 	for _, raw := range []string{`{"id":"item","resume":true}`, `{"id":"item","session_id":"old"}`, `{"id":"item","machine":"computer"}`, `{"id":"item","resume":true,"resume":false}`} {
 		if EvaluateTodoManage(d, todoCard("todo_reopen", raw), "item", privacy(false), guard).Allowed() {
 			t.Fatal(raw)
+		}
+	}
+}
+
+type failedConfigCommit struct{ calls int }
+
+func (*failedConfigCommit) Snapshot() (string, string, json.RawMessage, json.RawMessage) {
+	return "example", "base", json.RawMessage(`{"limit":1}`), json.RawMessage(`{"limit":2}`)
+}
+
+func (op *failedConfigCommit) Commit(context.Context) (string, error) {
+	op.calls++
+	return "", approvalops.ErrStale
+}
+
+func TestGuidedTier1PreparedFailureFinalizesAudit(t *testing.T) {
+	d := EvaluateCallerTrust(NewCallerContext("guided", "machine", "session").WithRoles(true, false, false, false))
+	for _, runtime := range []bool{false, true} {
+		engine, store := NewEngine(), newMemSettingStore()
+		ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "persona_settings", ToolInput: []byte(`{"action":"set","key":"assistant.main_background_folded"}`)}
+		gate := EvaluatePreparedCard(d, ix, privacy(false), nil)
+		op := approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) { return "", approvalops.ErrStale }}
+		if runtime {
+			patch := &failedConfigCommit{}
+			op.ExtensionConfig = patch
+			ix.ToolInput = []byte(`{"action":"set","key":"extension.other","key":"extension.example"}`)
+			if EvaluatePreparedCard(d, ix, privacy(false), nil, op).Allowed() {
+				t.Fatal("duplicate key accepted")
+			}
+			ix.ToolInput = []byte(`{"action":"set","key":"extension.example"}`)
+			gate = EvaluatePreparedCard(d, ix, privacy(false), nil, op)
+			if _, err := ExecutePreparedCard(t.Context(), engine, failingStore{}, d, gate, ix, op, CaptureHooks{}); err == nil || patch.calls != 0 {
+				t.Fatal("commit attempted without audit")
+			}
+		}
+		if !gate.Allowed() {
+			t.Fatal(gate.Reason())
+		}
+		if _, err := ExecutePreparedCard(t.Context(), engine, store, d, gate, ix, op, CaptureHooks{}); !errors.Is(err, approvalops.ErrStale) {
+			t.Fatal(err)
+		}
+		list, err := engine.List(t.Context(), store, NewListFilter(2))
+		if err != nil || len(list.Entries) != 1 || list.Entries[0].AfterSummary != "failed" || list.Entries[0].Reversible {
+			t.Fatalf("runtime=%v audit=%+v err=%v", runtime, list, err)
+		}
+	}
+}
+
+func TestGuidedTier1NormalizedRiskAndProtectedTools(t *testing.T) {
+	d := EvaluateCallerTrust(NewCallerContext("guided", "machine", "session").WithRoles(true, false, false, false))
+	if !EvaluateParkWatch(d, " LOW ", "machine", "pwd").Allowed() || !EvaluateRoutineCheck(d, "pwd", func(string) string { return " Low " }).Allowed() {
+		t.Fatal("low risk was not normalized")
+	}
+	for _, name := range []string{"phone_home_control", "phone_health_request_access", "mail_send", "message_send"} {
+		ix := proto.Interaction{Kind: proto.IxPermission, ToolName: name}
+		if EvaluatePreparedCard(d, ix, privacy(false), nil).Allowed() || EvaluateHubCard(d, ix, false, privacy(false)).Allowed() {
+			t.Fatal(name)
 		}
 	}
 }

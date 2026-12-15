@@ -3,7 +3,9 @@ package autonomy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -279,16 +281,28 @@ func ExecutePreparedCard(
 	if engine == nil || st == nil || !gate.Allowed() {
 		return approvalops.Outcome{}, ErrRollbackUnavailable
 	}
-	if op.ExtensionConfig != nil && gate.Reason() == "runtime_patch" {
-		id, base, b, a := op.ExtensionConfig.Snapshot()
+	runtimePatch := op.ExtensionConfig != nil && gate.Reason() == "runtime_patch"
+	if runtimePatch {
 		in = NewAuditInput(caller, gate.ActionKind(), ix.ToolName, target, "Extension runtime settings")
-		entry, err := engine.Record(ctx, st, in.WithBeforeAfter("requested", "authorized"))
-		if err != nil {
-			return approvalops.Outcome{}, err
+	}
+	entry, err := engine.Record(ctx, st, in.WithBeforeAfter("requested", "authorized"))
+	if err != nil {
+		return approvalops.Outcome{}, err
+	}
+	failed := func(cause error) (approvalops.Outcome, error) {
+		// A canceled request must not prevent finalizing an already recorded decision.
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if auditErr := engine.complete(finish, st, entry.ID, in.WithBeforeAfter("requested", "failed")); auditErr != nil {
+			return approvalops.Outcome{}, errors.Join(cause, auditErr)
 		}
+		return approvalops.Outcome{}, cause
+	}
+	if runtimePatch {
+		id, base, b, a := op.ExtensionConfig.Snapshot()
 		rev, err := op.ExtensionConfig.Commit(ctx)
 		if err != nil {
-			return approvalops.Outcome{}, err
+			return failed(err)
 		}
 		spec := NewExtensionConfigRollbackSpec(id, base, rev, b, a)
 		if spec == nil {
@@ -297,14 +311,9 @@ func ExecutePreparedCard(
 		err = engine.complete(ctx, st, entry.ID, in.WithRollback(spec).WithBeforeAfter("previous configuration", "updated"))
 		return approvalops.Outcome{Text: target + " updated."}, err
 	}
-	entry, err := engine.Record(ctx, st, in.WithBeforeAfter("requested", "authorized"))
+	text, err := op.Apply(ctx, AutonomousCardResolution(proto.IxPermission))
 	if err != nil {
-		return approvalops.Outcome{}, err
-	}
-	autoRes := AutonomousCardResolution(proto.IxPermission)
-	text, err := op.Apply(ctx, autoRes)
-	if err != nil {
-		return approvalops.Outcome{}, err
+		return failed(err)
 	}
 
 	var beforeSum, afterSum string

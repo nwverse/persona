@@ -32,6 +32,9 @@ func AssessExtensionPatch(p *extension.Extension, patch map[string]json.RawMessa
 	if p == nil || p.Schema == nil || len(patch) == 0 {
 		return deny("missing_schema_or_patch")
 	}
+	if p.Schema.HasMeetingSwitch() {
+		return deny("meeting_consent")
+	}
 	before := savedSettings(p.Record.Config)
 	old := map[string]json.RawMessage{}
 	for _, k := range slices.Sorted(maps.Keys(patch)) {
@@ -82,6 +85,18 @@ func AssessExtensionPatch(p *extension.Extension, patch map[string]json.RawMessa
 	b, _ := json.Marshal(old)
 	a, _ := json.Marshal(patch)
 	return ExtensionPatchAssessment{tier: autonomy.Tier1InternalReversible, reason: "runtime_scalar", before: b, after: a, baseRevision: p.Record.UpdatedAt.UTC().Format(time.RFC3339Nano)}
+}
+
+// assessRuntimePatch uses the same effective configuration as the registry's
+// commit check. A write that unbinds credentials needs owner review up front.
+func (h *Manager) assessRuntimePatch(p *extension.Extension, patch map[string]json.RawMessage, next json.RawMessage) ExtensionPatchAssessment {
+	assessment := AssessExtensionPatch(p, patch)
+	reg := h.extensions.reg
+	if assessment.tier == autonomy.Tier1InternalReversible && reg.BoundSecrets != nil &&
+		len(reg.BoundSecrets(p, reg.Config(p), p.Schema.Effective(next))) != 0 {
+		return ExtensionPatchAssessment{tier: autonomy.Tier3HardRedLine, reason: "bound_secrets"}
+	}
+	return assessment
 }
 
 type runtimePatch struct {

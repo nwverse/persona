@@ -84,3 +84,33 @@ func TestGuidedTier1ExtensionOwnerOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestGuidedTier1MeetingAndSecretBindingRequireApproval(t *testing.T) {
+	schema, err := extension.ParseSchema([]byte(`{"type":"object","properties":{"hours":{"type":"integer"}},"x-speech-provider":{"credential":"token","meeting_transcription":"listen"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !schema.HasMeetingSwitch() || AssessExtensionPatch(&extension.Extension{Schema: schema}, savedSettings([]byte(`{"hours":10}`))).Tier() != autonomy.Tier3HardRedLine {
+		t.Fatal("meeting consent was not protected")
+	}
+	h := extensionSettingsHub(t)
+	h.extensions.reg.BoundSecrets = func(_ *extension.Extension, old, next json.RawMessage) []string {
+		if string(savedSettings(old)["hours"]) == "8" && string(savedSettings(next)["hours"]) == "10" {
+			return []string{"bound"}
+		}
+		return nil
+	}
+	called := false
+	h.opts.AskPrepared = func(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+		called = true
+		d := autonomy.EvaluateCallerTrust(autonomy.NewCallerContext("guided", "server", "s1").WithRoles(true, false, false, false))
+		if op.ExtensionConfig != nil || autonomy.EvaluatePreparedCard(d, ix, func() bool { return false }, nil, op).Allowed() {
+			t.Fatal("bound secret change admitted for runtime commit")
+		}
+		return approval.Outcome{Text: op.Denied}, nil
+	}
+	_, err = h.toolPersonaSettings(t.Context(), "server", "s1", []byte(`{"action":"set","key":"extension.example-chat","value":{"hours":10}}`))
+	if err != nil || !called || string(savedSettings(h.extensions.reg.Snapshot("example-chat").Record.Config)["hours"]) != "8" {
+		t.Fatalf("expected unchanged config and approval, asked=%v err=%v", called, err)
+	}
+}

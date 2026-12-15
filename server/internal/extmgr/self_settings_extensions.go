@@ -538,7 +538,7 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	afterRaw, _ := json.Marshal(patchedAfter)
 	preview := h.extensionChangePreview(l, title, fields, before, next)
 	var runtime *runtimePatch
-	if assessment := AssessExtensionPatch(p, patchedAfter); len(patch) == len(patchedAfter) && assessment.tier == autonomy.Tier1InternalReversible {
+	if assessment := h.assessRuntimePatch(p, patchedAfter, raw); len(patch) == len(patchedAfter) && assessment.tier == autonomy.Tier1InternalReversible {
 		runtime = &runtimePatch{h, id, assessment}
 	}
 	return &selfChange{runtime: runtime,
