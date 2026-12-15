@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/operations/backup"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -208,7 +208,7 @@ func Address(t *testing.T) string {
 	}
 	for range 100 {
 		address := fmt.Sprintf("127.0.0.1:%d", low+rand.IntN(high-low+1))
-		if listener, err := net.Listen("tcp", address); err == nil {
+		if listener, err := osproc.Listen("tcp", address); err == nil {
 			listener.Close()
 			return address
 		}
