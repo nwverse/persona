@@ -541,17 +541,15 @@ func TestSessionsHistoryRetiredRuntimeIDsStayReadOnly(t *testing.T) {
 	h := newTestHub(t)
 	now := time.Now().UTC()
 	online := proto.Session{SessionID: "online-1", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now.Add(-time.Minute)}
-	retired := func(id string, at time.Time) sessionhistory.Row {
-		return sessionhistory.Row{
-			Session: proto.Session{SessionID: id, Status: proto.StatusOffline, State: proto.StateUnread, UpdatedAt: at},
-			Source:  sessionhistory.SourceRuntime, Runtime: "retired-runtime",
-		}
+	rows := historyRows(t, sessionhistory.SourceRuntime,
+		proto.Session{SessionID: "ext.ses_retired_001", Status: proto.StatusOffline, State: proto.StateUnread, UpdatedAt: now.Add(-2 * time.Minute)},
+		proto.Session{SessionID: "enkeep.ses_offline_001", Status: proto.StatusOffline, State: proto.StateUnread, UpdatedAt: now.Add(-3 * time.Minute)},
+	)
+	for i := range rows {
+		rows[i].Runtime = "retired-runtime"
 	}
-	m, asked := historyNode(t, h, "ma", nodeHistory([]sessionhistory.Row{
-		retired("ext.ses_retired_001", now.Add(-2*time.Minute)),
-		retired("enkeep.ses_offline_001", now.Add(-3*time.Minute)),
-		{Session: online, Source: sessionhistory.SourceClaude},
-	}))
+	rows = append(rows, historyRows(t, sessionhistory.SourceClaude, online)...)
+	m, asked := historyNode(t, h, "ma", nodeHistory(rows))
 	m.mu.Lock()
 	m.sessions = []proto.Session{online}
 	m.mu.Unlock()
