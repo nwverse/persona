@@ -10,8 +10,8 @@ var sub = lazyre.New("^[A-Za-z0-9_+][A-Za-z0-9_+-]{0,63}$")
 
 func BareName(s string) bool { return bare.MatchString(s) }
 
-const MetaDenyList = "git op sh bash zsh dash fish ksh csh tcsh env exec eval sudo su doas xargs nohup setsid chroot nsenter shutdown reboot halt poweroff kill pkill killall osascript powershell pwsh cmd source busybox timeout nice time watch ssh scp rsync rm mv cp mkdir touch tee dd chmod chown ln curl wget make npm npx pip pip3 go cargo bun deno vim vi emacs open start systemctl service mount umount printf echo cd export unset alias read trap exit return break continue set shift umask ulimit"
-const ShortHelpDenyList = "ls df du sort tail head grep rg cat find wc ps command type which lsof tree sed awk jq yq"
+const MetaDenyList = "git op sh bash zsh dash fish ksh csh tcsh env exec eval sudo su doas xargs nohup setsid chroot nsenter shutdown reboot halt poweroff kill pkill killall osascript powershell pwsh cmd source busybox timeout nice time watch ssh scp rsync rm mv cp mkdir touch tee dd chmod chown ln curl wget make npm npx pip pip3 bun deno vim vi emacs open start systemctl service mount umount printf echo cd export unset alias read trap exit return break continue set shift umask ulimit"
+const ShortHelpDenyList = "uptime hostname docker kubectl uname date whoami nproc id basename dirname uniq cut tr nl diff cmp comm paste tac rev fold fmt expand unexpand stat sha1sum sha256sum sha512sum md5sum shasum pwd egrep fgrep readlink realpath ls df du sort tail head grep rg cat find wc ps command type which lsof tree sed awk jq yq"
 const HelpSubcmdDenyList = ShortHelpDenyList + " tar zip unzip gzip gunzip file man less more"
 
 func listed(list, name string) bool { return strings.Contains(" "+list+" ", " "+name+" ") }
@@ -20,12 +20,15 @@ func MetadataQuery(w []string) bool {
 		return false
 	}
 	cmd := strings.ToLower(w[0])
-	if listed(MetaDenyList, cmd) {
+	if listed(MetaDenyList, cmd) || cmd == "hostname" {
 		return false
 	}
 	last := w[len(w)-1]
 	if len(w) == 2 && (last == "--version" || last == "--help") {
 		return true
+	}
+	if listed("go cargo", cmd) && w[1] != "help" {
+		return false
 	}
 	if strings.HasPrefix(cmd, "python") || listed("node nodejs ruby perl php lua", cmd) || listed(HelpSubcmdDenyList, cmd) {
 		return false

@@ -278,7 +278,10 @@ func InputCommand(raw json.RawMessage, allowCmd bool) (json.RawMessage, bool) {
 // Static requires literal arguments throughout the complete command list.
 func Static(line string) bool { _, ok := SplitStatic(line); return ok }
 
-func SplitStatic(line string) ([][]string, bool) {
+func SplitStatic(line string) ([][]string, bool) { return SplitPipeline(line, StreamFilter) }
+
+// SplitPipeline applies the caller's stdin policy to each downstream stage.
+func SplitPipeline(line string, filter func([]string) bool) ([][]string, bool) {
 	if len(line) > maxCommandBytes || strings.ContainsAny(line, "\x00\r") || strings.Contains(line, "\\\n") {
 		return nil, false
 	}
@@ -293,15 +296,38 @@ func SplitStatic(line string) ([][]string, bool) {
 			return false
 		}
 		for _, r := range st.Redirs {
-			if !redirectReads(r) || r.Op == syntax.RdrIn || r.Op == syntax.DplIn {
+			if !redirectReads(r) {
+				return false
+			}
+			fd := ""
+			if r.N != nil {
+				fd = r.N.Value
+			}
+			switch r.Op {
+			case syntax.RdrOut, syntax.RdrAll:
+				if fd != "" && fd != "1" && fd != "2" {
+					return false
+				}
+			case syntax.DplOut:
+				target, _, _ := literal(r.Word)
+				if !(fd == "2" && target == "1" || (fd == "" || fd == "1") && target == "2") {
+					return false
+				}
+			default:
 				return false
 			}
 		}
 		switch c := st.Cmd.(type) {
 		case *syntax.BinaryCmd:
 			switch c.Op {
-			case syntax.AndStmt, syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
+			case syntax.AndStmt, syntax.OrStmt:
 				return visit(c.X) && visit(c.Y)
+			case syntax.Pipe, syntax.PipeAll:
+				if !visit(c.X) {
+					return false
+				}
+				start := len(out)
+				return visit(c.Y) && filter(out[start])
 			}
 		case *syntax.CallExpr:
 			for _, a := range c.Assigns {
@@ -322,7 +348,8 @@ func SplitStatic(line string) ([][]string, bool) {
 			var words []string
 			for _, w := range c.Args {
 				v, p, ok := literal(w)
-				if !ok || p != noPattern {
+				// Git ancestry notation is literal in Bash.
+				if !ok || p != noPattern && !(len(words) > 0 && words[0] == "git" && p == innerPattern && strings.Contains(v, "~") && !strings.ContainsAny(v, "*?[#^")) {
 					return false
 				}
 				words = append(words, v)

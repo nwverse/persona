@@ -263,7 +263,7 @@ func proveLarkCLIReadOnlyArgs(args []string, req gatewayRequest) bool {
 		}
 	}
 	c, deny, ok := parseLarkCLIWithOpts(args, req.risk, larkDownloadOpts{remote: req.remote})
-	if !ok || deny != "" || !c.cliRead() || c.isCLIResourceDownload() {
+	if !ok || deny != "" || !c.cliRead() || !larkCallRead(req.config.Gates, c) || c.isCLIResourceDownload() {
 		return false
 	}
 	return larkDecision(req.config, c) == "allow"

@@ -38,7 +38,7 @@ func (policy scope) evaluate(raw json.RawMessage, cwd string, external ExternalC
 	if !ok || json.Unmarshal(value, &line) != nil {
 		return syntax
 	}
-	segments, ok := shellread.SplitStatic(line)
+	segments, ok := shellread.SplitPipeline(line, stdinStage)
 	if !ok {
 		return syntax
 	}
@@ -1835,4 +1835,27 @@ func readonlyCredentialSegment(seg string) bool {
 		return true
 	}
 	return false
+}
+
+// Additional stdin consumers still pass through the full argument checks.
+func stdinStage(w []string) bool {
+	a := w[1:]
+	switch w[0] {
+	case "personad":
+		return len(a) == 3 && a[0] == "tool" && isReadonlyPersonaTool(a[1]) && a[2] == "-"
+	case "rev", "tr":
+		return w[0] == "tr" || len(a) == 0
+	case "paste":
+		return len(a) == 3 && a[0] == "-sd" && a[2] == "-"
+	case "expand", "unexpand":
+		return len(a) == 3 && a[0] == "-a" && a[1] == "-t"
+	case "sort", "uniq", "cut", "nl":
+		for _, flag := range a {
+			if !strings.HasPrefix(flag, "-") {
+				return false
+			}
+		}
+		return true
+	}
+	return shellread.StreamFilter(w)
 }

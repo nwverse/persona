@@ -20,11 +20,11 @@ func StreamFilter(w []string) bool {
 		return len(a) == 0 || len(a) == 1 && match("-[clwm]+", a[0])
 	case "head", "tail":
 		return len(a) == 0 || len(a) == 2 && a[0] == "-n" && match("[0-9]+", a[1]) || len(a) == 1 && match("-n?[0-9]+", a[0])
-	case "grep", "egrep", "rg":
-		for len(a) > 1 && match("-[iqvncFw]+", a[0]) {
+	case "grep", "egrep", "fgrep", "rg":
+		for len(a) > 1 && match("-[iqvncFEw]+", a[0]) {
 			a = a[1:]
 		}
-		return len(a) == 1 && a[0] != "" && !strings.HasPrefix(a[0], "-") && !strings.ContainsAny(a[0], "*?[")
+		return len(a) == 1 && a[0] != "" && !strings.HasPrefix(a[0], "-")
 	case "jq":
 		return stdinJq(a)
 	case "sed":

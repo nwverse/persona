@@ -277,6 +277,9 @@ func ContainerQuery(w []string) bool {
 	if len(w) < 2 || w[0] != "docker" {
 		return false
 	}
+	if w[1] == "network" || w[1] == "volume" {
+		return len(w) == 3 && w[2] == "ls"
+	}
 	if w[1] == "compose" {
 		return len(w) == 3 && w[2] == "ps"
 	}

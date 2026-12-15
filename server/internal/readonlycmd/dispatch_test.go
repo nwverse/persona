@@ -246,7 +246,11 @@ func TestDispatchProtectedPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		if file == "safe.txt" {
-			deny(root, "cat \x27"+target+"/config\x27")
+			deny(root, "cat '"+target+"/config'")
+			raw, _ := json.Marshal(map[string]string{"command": "rg needle '" + dir + "'"})
+			if !SafeForDispatch(raw, root, state) {
+				t.Error("non-following scan rejected a nested symlink")
+			}
 			continue
 		}
 		for _, cmd := range []string{"grep -rn needle ", "grep -d recurse needle ", "rg -n needle ", "find ", "ls -laR "} {
