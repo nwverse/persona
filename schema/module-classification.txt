@@ -61,6 +61,7 @@ go server/extensions/engines-extra/... engines-extra
 go server/extensions/github/... github
 go server/extensions/imessage/... imessage
 go server/extensions/knowledge-history/... knowledge-history
+go server/extensions/mail/... mail
 go server/extensions/office/... office
 go server/extensions/openai-speech openai-speech
 go server/extensions/second-opinion second-opinion
@@ -78,6 +79,7 @@ go sdk/go core
 go sdk/go/ext core
 go sdk/go/exttest core
 go sdk/go/history core
+go sdk/go/mailwire core
 go sdk/go/textfmt core
 go sdk/go/wire core
 go server/cmd/briefing briefing
@@ -442,8 +444,10 @@ go server/internal/assistant/task/recovery core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
 go server/internal/assistant/task/routes core
 go server/internal/assistant/task/supervision core
+go server/internal/assistant/task/supervisionpolicy core
 go server/internal/assistant/task/taskapp core
 go server/internal/assistant/task/taskapp/integration core
+go server/internal/assistant/task/taskfiles core
 go server/internal/assistant/task/workspace core
 go server/internal/assistant/threadguard core
 go server/internal/assistant/titleguard core
@@ -479,6 +483,7 @@ go server/internal/assistant/toolnodewait core
 go server/internal/assistant/tooltelemetry core
 go server/internal/assistant/topics core
 go server/internal/assistant/topicsnapshot core
+go server/internal/assistant/trackapi core
 go server/internal/assistant/trackdispatch core
 go server/internal/assistant/trackdispatch/integration core
 go server/internal/assistant/translatesegment core
@@ -534,6 +539,7 @@ go server/internal/component core
 go server/internal/configuration core
 go server/internal/connector core
 go server/internal/connector/conformance core
+go server/internal/connector/conformance/githubtest core
 go server/internal/connector/conformance/imessagetest core
 go server/internal/connector/proc core
 go server/internal/connector/serve core
@@ -572,7 +578,6 @@ go server/internal/extension/serve core
 go server/internal/extension/sourcevalidate core
 go server/internal/extension/uistream core
 go server/internal/extmgr core
-go server/internal/extmgr/githubport core
 go server/internal/extmgr/mailport core
 go server/internal/extmgr/storage core
 go server/internal/extwire core
