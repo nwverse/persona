@@ -33,6 +33,7 @@ internal/nodegraphwire
 internal/nodeproto
 internal/noderunner/runnerproto
 internal/proto
+internal/readonlycmd/readonlywire
 internal/recordingwire
 internal/relayproto
 internal/repositorywire

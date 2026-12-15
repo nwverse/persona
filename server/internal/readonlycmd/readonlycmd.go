@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/readonlycmd/readonlywire"
 	"github.com/nwverse/persona/server/internal/shellread"
 	"slices"
 )
@@ -22,10 +23,11 @@ func Safe(raw json.RawMessage, cwd string) bool {
 	return Evaluate(raw, cwd, nil).Allowed
 }
 
-type Verdict struct {
-	Allowed       bool
-	Code, Subject string
-}
+// Verdict is the shared result of an inspection.
+type Verdict = readonlywire.Verdict
+
+// ExternalClassifier reports whether a configured tool owns the decision.
+// A handled denial must never fall through to generic metadata queries.
 type ExternalClassifier func(cmd string, args []string, cwd string) (handled, allowed bool)
 
 func Evaluate(raw json.RawMessage, cwd string, external ExternalClassifier) Verdict {
