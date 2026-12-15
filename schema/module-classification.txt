@@ -187,6 +187,7 @@ go server/internal/assistant/channelpace core
 go server/internal/assistant/channelroute core
 go server/internal/chatsearch core
 go server/internal/chatsearch/searchtext core
+go server/internal/assistant/checkpointfork core
 go server/internal/assistant/checkup core
 go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
@@ -427,6 +428,7 @@ go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/settings/integration core
 go server/internal/assistant/settingsmeta core
+go server/internal/assistant/setuproutes core
 go server/internal/assistant/sharedelegation core
 go server/internal/assistant/sharedresources core
 go server/internal/assistant/sidebar core
@@ -632,6 +634,7 @@ go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core
 go server/internal/hub/reviewshares/reviewtest core
 go server/internal/hub/rewind core
+go server/internal/hub/setuproutestest core
 go server/internal/hub/storeguard core
 go server/internal/hub/todocreate core
 go server/internal/hub/todoids core
