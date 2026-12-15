@@ -833,6 +833,9 @@ type codexListPass struct {
 	agentKinds map[string]string
 	// agyMetas holds compact-first CLI metadata by conversation, including misses, for this rebuild.
 	agyMetas map[string]agyMetaResult
+	// agyTitleBooks pins parsed conversation_metadata.json books by path for one list rebuild so
+	// recently updated metadata is not re-read and unmarshaled once per untitled agy pane.
+	agyTitleBooks map[string]*agyTitleBook
 	// liveClaudes holds a single liveClaudes() scan for the whole pass so decorateIn and claudeSessions
 	// do not re-glob and re-stat every sessions/<pid>.json for each row in the list (#19312).
 	liveClaudesSet bool
@@ -843,8 +846,10 @@ type codexListPass struct {
 	// probes + resolution) even though the root set is fixed for the pass; with
 	// hundreds of rows and many ephemeral roots that is a metadata-syscall
 	// storm per rebuild (#27051).
-	claudeProjectDirsSet bool
-	claudeProjectDirs    []string
+	claudeExistingDirsSet bool
+	claudeExistingDirs    []string
+	claudeProjectDirsSet  bool
+	claudeProjectDirs     []string
 	// claudeTranscriptIndex maps a session id (<id>.jsonl base) to every main
 	// transcript path carrying that id across the projects roots, built once per
 	// rebuild from cached directory entries. Per-row literal globs otherwise
