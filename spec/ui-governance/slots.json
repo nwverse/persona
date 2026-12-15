@@ -188,6 +188,12 @@
     },
     "android/feature/assistant/src/main/kotlin/persona/feature/assistant/artifacts/PublishedPageCard.kt": {
       "bindings": ["PublishedPageShortcuts"]
+    },
+    "android/feature/chat/src/main/kotlin/persona/feature/chat/ChatDeliveryBanner.kt": {
+      "bindings": ["DeliveryBannerBackgroundBlockedSection"]
+    },
+    "android/feature/chat/src/main/kotlin/persona/feature/chat/ChatUndeliveredBubble.kt": {
+      "bindings": ["UndeliveredBubble", "UndeliveredMarkButton"]
     }
   },
   "harmony": {
