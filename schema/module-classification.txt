@@ -593,6 +593,7 @@ go server/internal/hub/clientop/clientoptest core
 go server/internal/hub/federation core
 go server/internal/hub/httpauth core
 go server/internal/hub/publicshare core
+go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core
 go server/internal/hub/reviewshares/reviewtest core
 go server/internal/hub/storeguard core
@@ -726,6 +727,7 @@ go server/internal/shareproxy core
 go server/internal/shellcmd core
 go server/internal/shellread core
 go server/internal/slowlinksoak core
+go server/internal/spendcap core
 go server/internal/startdir core
 go server/internal/startdir/settle core
 go server/internal/streams core

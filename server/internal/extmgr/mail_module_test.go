@@ -14,9 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
-
-	// The built-in modules, as the manager links them: the mail module provides itself to mailport.
-	_ "github.com/nwverse/persona/server/internal/modules/all"
 )
 
 // needsMailModule skips a test of the mail module's behaviour when the build leaves it out (persona_without_mail,
@@ -89,4 +86,15 @@ func TestManagerWithoutMail(t *testing.T) {
 	if code, body := callReq(t, h.routes(), req, h.cfg.Token); code != http.StatusNotFound {
 		t.Errorf("GET /api/v1/mail/accounts without mail: %d %v, want 404", code, body)
 	}
+}
+
+// Tests that inject an in-memory account service use a local connector.
+// Production only registers the standard program via attachExtensions.
+func (h *Manager) registerConnectors() {
+	if h.mail != nil {
+		if err := h.addConnector(mailConnector{h: h}); err != nil {
+			h.logf("mail fixture: %v", err)
+		}
+	}
+	h.registerConfiguredConnectors()
 }
