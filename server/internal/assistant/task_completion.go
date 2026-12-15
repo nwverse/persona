@@ -243,10 +243,11 @@ func (s *Service) withPersonWait(agents []proto.Session) []proto.Session {
 	return agents
 }
 
-// backgroundLeftOver (#16418): c's turn is over and all it still has running are background commands nothing waits
-// for: the node found them stalled (backgroundStalledShellOnly), or, after a done report (reportedDone at reportAt),
-// each started no later than reportAt and only waits, was moved from the foreground by the timeout, or stalled. Never
-// while its own turn is working (state working without background_working), nor with a subagent, a workflow or a Monitor.
+// backgroundLeftOver reports whether a finished turn left only shells that
+// no longer hold up the task (#16418). The node can establish a stall directly.
+// After a done report, each remaining shell must have started by then or have
+// an unknown start, and must be waiting, stalled or moved by a foreground timeout.
+// Daemons never count as leftover shells and can run alongside them.
 func backgroundLeftOver(c proto.Session, reportedDone bool, reportAt time.Time) bool {
 	if c.State == proto.StateWorking && !c.BackgroundWorking {
 		return false
@@ -259,7 +260,10 @@ func backgroundLeftOver(c proto.Session, reportedDone bool, reportAt time.Time) 
 	}
 	leftOver := false
 	for b := range c.BlockingBackground() {
-		if b.Kind != proto.BackgroundTaskKindShell || !reportAt.IsZero() && !b.StartedAt.IsZero() && b.StartedAt.After(reportAt) {
+		if b.Kind != proto.BackgroundTaskKindShell {
+			return false
+		}
+		if !reportAt.IsZero() && !b.StartedAt.IsZero() && b.StartedAt.After(reportAt) {
 			return false
 		}
 		if !b.MovedFromForeground && !c.BackgroundWaiting && c.BackgroundStalledSince == 0 {

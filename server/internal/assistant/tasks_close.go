@@ -164,7 +164,12 @@ func retirableAfter(s proto.Session, doneAt, now time.Time, idle time.Duration) 
 }
 
 func taskAgentHasUnfinishedWork(c proto.Session) bool {
-	return len(c.Queued) > 0 || backgroundRunning(c) || c.Loop != nil || len(c.Ports) > 0
+	// An open port can still serve the user after the turn finishes. Keep that
+	// protection against automatic retirement even for a daemon.
+	if len(c.Queued) > 0 || c.Loop != nil || len(c.Ports) > 0 {
+		return true
+	}
+	return backgroundRunning(c)
 }
 
 // closeDoneTaskAgents stops eligible agents of done tasks; refused remembers the sessions a node would not close,

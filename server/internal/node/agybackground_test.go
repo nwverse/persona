@@ -113,7 +113,8 @@ func TestAgyRuntimeBackgroundWaitingFromQuietShell(t *testing.T) {
 	)
 	starts := agyBackgroundStep(1, "RUNNING", started, 1, "Check report output", "") +
 		agyBackgroundStep(2, "RUNNING", started, 2, "Format the report", "") +
-		agyBackgroundStep(3, "RUNNING", started, 3, "Preview", "") + agyBackgroundStep(4, "RUNNING", started, 4, "Cron: hourly", "")
+		agyBackgroundStep(3, "RUNNING", started, 3, "Preview", "") +
+		agyBackgroundStep(4, "RUNNING", started, 4, "Cron: hourly", "")
 	starts = strings.ReplaceAll(starts, fmt.Sprintf(`,"created_at":%q`, started), "")
 	finished := at.Add(time.Minute)
 	outcome := fmt.Sprintf(`{"step_index":5,"type":"SYSTEM_MESSAGE","status":"DONE","content":%q}`+"\n",
