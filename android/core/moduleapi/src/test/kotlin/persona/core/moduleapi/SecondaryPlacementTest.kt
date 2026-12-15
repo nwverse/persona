@@ -112,8 +112,7 @@ class SecondaryPlacementTest {
     @Test fun newAndroidActionsAreOptInForEachWindowEvenWithAnExistingWebLayout() {
         val actions = listOf(
             SecondaryAction.InboxCollaboration, SecondaryAction.NewCollaboration, SecondaryAction.CollaborationMentions,
-            SecondaryAction.WorkspaceReview, SecondaryAction.GitBranches, SecondaryAction.GitStashes,
-            SecondaryAction.GitPush, SecondaryAction.GitStageAll,
+            SecondaryAction.WorkspaceReview,
         )
         for (action in actions) {
             val region = action.surface.region
@@ -136,6 +135,25 @@ class SecondaryPlacementTest {
                     assertEquals(window == form, placement.shown(action))
                 }
             }
+        }
+    }
+
+    @Test fun cachedGitPinsNeedAnAndroidBindingOnTheCurrentHub() {
+        val surface = SecondaryPlacementRegion.FileWorkspace
+        val oldWorkspace = UIPlacementBucket(UIPlacementScope("global"), surface.region.id, entries = listOf(
+            UIPlacementEntry(SecondaryAction.WorkspaceGit.id, host, Pinned),
+            UIPlacementEntry(SecondaryAction.WorkspaceReview.id, UIPlacementBinding(hosts = listOf("web", "ios")), Pinned),
+        ))
+        val actions = listOf(SecondaryAction.WorkspaceReview, SecondaryAction.GitBranches, SecondaryAction.GitStashes,
+            SecondaryAction.GitPush, SecondaryAction.GitStageAll)
+        for (form in UIPlacementFormFactor.entries) {
+            val pins = UIPlacementBucket(form.clientScope, surface.region.id, entries = actions.map { UIPlacementEntry(it.id, visibility = Pinned) })
+            val enabled = snapshot(overrides = listOf(pins))
+            val older = enabled.copy(recommendation = UIPlacementRecommendation("older", listOf(oldWorkspace)))
+            val fallback = SecondaryPlacement(older, form, surface)
+            assertTrue(fallback.pinned(SecondaryAction.WorkspaceGit))
+            assertTrue(actions.all(SecondaryPlacement(enabled, form, surface)::pinned))
+            assertFalse(actions.any(fallback::shown))
         }
     }
 
