@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/recordingwire"
 
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,7 +18,21 @@ import (
 
 // Routes registers the module's HTTP routes; engine is the knowledge base for a route.
 func (s *Recordings) Routes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
-	s.recordingRoutes(engine)
+	s.recordingRoutes(func(w http.ResponseWriter, r *http.Request) *recordingRequest {
+		e := engine(w, r)
+		if e == nil {
+			return nil
+		}
+		return &recordingRequest{
+			sync:         e,
+			read:         kb.RecordingCore(e),
+			readDayRecap: e.ReadDayRecap,
+			writers:      writersOf(e),
+			put: func(id string, u recordingwire.RecordingUpload) (recordingwire.RecordingPut, error) {
+				return s.putKBRecording(e, id, u)
+			},
+		}
+	})
 }
 
 // AudioSocket serves GET /api/v1/recordings/{id}/audio.
@@ -47,10 +62,43 @@ func writersOf(e *kb.Engine) *writers.Writers {
 	return writers.New(kb.RecordingCore(e), nil)
 }
 
-func (s *Recordings) AttendResume(e *kb.Engine)                    { s.attendResume(e) }
-func (s *Recordings) FinalPasses(ctx context.Context)              { s.finalPasses(ctx) }
-func (s *Recordings) RoomsSweep(ctx context.Context, e *kb.Engine) { s.meetingRoomsSweep(ctx, e) }
-func (s *Recordings) HubSweep(e *kb.Engine)                        { s.hubSweep(e) }
+// Bind the transcript read and writes to the same knowledge base for a live or final pass.
+func transcriptionOf(e *kb.Engine) transcriptionStore {
+	return transcriptionStore{read: kb.RecordingCore(e), writers: writersOf(e), hubTranscript: e.HubTranscript}
+}
+
+const askProjectKind = kb.KindProject
+
+func followupOf(e *kb.Engine) followupStore {
+	return followupStore{
+		writers:     writersOf(e),
+		readMinutes: kb.RecordingCore(e).ReadMinutes,
+		photoTexts:  e.PhotoTexts,
+		segments:    e.Store.RecordingSegments,
+	}
+}
+
+func meetingDocsOf(e *kb.Engine) meetingDocs {
+	return meetingDocs{
+		withoutPrivateProfile: kb.WithoutPrivateProfile,
+		sensitiveDocs: func(yield func(id, url string) bool) {
+			if e == nil || e.Store == nil {
+				return
+			}
+			for _, entry := range e.List(kb.KindDoc, "") {
+				it, ok := e.Store.Item(kb.KindDoc, entry.ID)
+				if !ok || (!it.Sensitive && !kbwire.IsSensitiveCategory(it.Category)) {
+					continue
+				}
+				if !yield(it.ID, it.URL) {
+					return
+				}
+			}
+		},
+	}
+}
+
+func (s *Recordings) FinalPasses(ctx context.Context) { s.finalPasses(ctx) }
 
 // TranscriptionChanged: the meeting transcription the owner chose, or whether it is ready, changed: the live jobs of
 // a choice no longer standing are ended (transcriptionJobsCheck), never under the caller's locks.

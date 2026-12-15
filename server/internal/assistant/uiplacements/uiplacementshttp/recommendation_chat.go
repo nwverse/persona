@@ -63,6 +63,7 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.delete", more),
 				web("core/conversation.move-direction", more),
 				web("core/conversation.background-activity", more),
+				web("core/conversation.direction-handoff", hidden),
 			},
 		},
 		{
@@ -162,6 +163,10 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/message.rewind-conversation", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/message.rewind-code", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/message.delete", more, "web", "android", "ios"),
+				hostedPlacement("core/message.select-messages", hidden, "android"),
+				hostedPlacement("core/message.export-image", hidden, "android"),
+				hostedPlacement("core/message.ask-on-side", hidden, "harmony"),
+				hostedPlacement("core/message.send-to-main", hidden, "harmony"),
 			},
 		},
 		{
@@ -209,6 +214,11 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/composer.reference-skill", more),
 				web("core/composer.permission-mode", pinned),
 				web("core/composer.follow-up-mode", hidden),
+				hostedPlacement("core/composer.reference-knowledge", hidden, "harmony"),
+				hostedPlacement("core/composer.reference-todo", hidden, "harmony"),
+				hostedPlacement("core/composer.reference-inbox", hidden, "harmony"),
+				hostedPlacement("core/composer.ask-on-side", hidden, "harmony"),
+				hostedPlacement("core/composer.mention", hidden, "harmony"),
 			},
 		},
 		{

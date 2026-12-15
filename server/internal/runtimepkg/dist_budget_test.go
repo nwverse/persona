@@ -588,7 +588,12 @@ func TestDistBudget(t *testing.T) {
 	// `media_budget_exceeded` in `integrations/antigravity/{src,lib}/errors.js` and `lib/map.js`, and retaining
 	// completed live tool steps on failed turns in `integrations/antigravity/lib/runtime.js` (#32515) add 982 B
 	// packed over origin/main (481,052 B on ba6f25deb5 -> 482,034 B, exact measured size).
-	const budget = 482_034
+	// A person's Stop acknowledged before the turn ends: the Antigravity runtime's two-phase interrupt, its cancelled
+	// settle fence, the zero-drain cancel path in prompt-session, and the runtime-sdk forwarding state "cancelling"
+	// add 62 B packed (482,034 B -> 482,096 B, measured with Go 1.27.4 rather than weakening the gate).
+	// Implementing OpenCode companion `driver.check` (`launchers.check`) and graceful ACP effort/variant fallback
+	// in `integrations/opencode/lib/companion.js` (#32795) adds 3,289 B packed (482,096 B -> 485,385 B, exact measured size).
+	const budget = 485_385
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
