@@ -337,6 +337,7 @@ go server/internal/assistant/northstar core
 go server/internal/assistant/notifygate core
 go server/internal/assistant/notifylog core
 go server/internal/assistant/onboardpreset core
+go server/internal/assistant/onboarding core
 go server/internal/assistant/outboundonce core
 go server/internal/assistant/outboundreceipt core
 go server/internal/assistant/overviewdigest core
@@ -589,6 +590,7 @@ go server/internal/extension/egress core
 go server/internal/extension/host core
 go server/internal/extension/hostmodule core
 go server/internal/extension/hubrelay core
+go server/internal/extension/negotiation core
 go server/internal/extension/sandbox core
 go server/internal/extension/serve core
 go server/internal/extension/sourcevalidate core

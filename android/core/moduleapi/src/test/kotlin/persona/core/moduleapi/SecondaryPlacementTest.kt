@@ -47,6 +47,7 @@ class SecondaryPlacementTest {
         "files.browser-toolbar" to "| hidden-files download rename move copy-path delete",
         "files.workspace-tabs" to "workspace-browser workspace-git git-refresh git-history || workspace-review git-branches git-stashes git-push git-stage-all",
         "web-and-document-preview.toolbar" to "| copy-link open-tab",
+        "message.footer" to "|| select-messages export-image",
         "todos.calendar-options" to "|| device-events",
         "published.card-actions" to "|| manage-data permanent-delete",
         "conversation.delivery-actions" to "|| stop-background-and-send",
@@ -101,7 +102,7 @@ class SecondaryPlacementTest {
             assertTrue(compact.pinned(second))
             assertEquals(listOf("second", "back or retry", "another contextual choice", "first"), compact.menu(native))
             val regular = SecondaryPlacement(configured, UIPlacementFormFactor.Regular, surface)
-            val expected = native.filter { it.first?.defaultVisibility != Hidden }.map { it.second }
+            val expected = native.filter { (action, _) -> action?.defaultVisibility != Hidden }.map { it.second }
             assertEquals(expected, regular.menu(native))
             val hidden = SecondaryPlacement(snapshot(overrides = listOf(override.copy(entries = surface.actions.map {
                 UIPlacementEntry(it.id, visibility = Hidden)
@@ -115,7 +116,7 @@ class SecondaryPlacementTest {
     @Test fun newAndroidActionsAreOptInForEachWindowEvenWithAnExistingWebLayout() {
         val actions = listOf(
             SecondaryAction.InboxCollaboration, SecondaryAction.NewCollaboration, SecondaryAction.CollaborationMentions,
-            SecondaryAction.WorkspaceReview,
+            SecondaryAction.WorkspaceReview, SecondaryAction.SelectMessages, SecondaryAction.ExportImage,
             SecondaryAction.TaskWorkspace, SecondaryAction.DirectoryIncludeHidden, SecondaryAction.CalendarDeviceEvents,
             SecondaryAction.PageData, SecondaryAction.PageDelete, SecondaryAction.StopBackgroundAndSend,
         )

@@ -98,6 +98,8 @@
     <string name="settings_layout_show">显示</string>
     <string name="settings_layout_move_to_more">移至更多</string>
     <string name="settings_layout_restore_page">恢复%1$s默认设置</string>
+    <string name="settings_layout_action_select_messages">多选消息</string>
+    <string name="settings_layout_action_export_image">将所选消息导出为图片</string>
     <string name="settings_layout_page_calendar">待办日历菜单</string>
     <string name="settings_layout_page_published">已发布页面卡片</string>
     <string name="settings_layout_page_delivery">消息发送快捷操作</string>
