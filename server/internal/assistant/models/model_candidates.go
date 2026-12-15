@@ -379,10 +379,14 @@ func (s *Component) runCandidates(ctx context.Context, purpose, who string, c Ch
 				}
 			} else if termDecision == purposeRouteFallback {
 				outcome = "terminal_cooldown"
-				err = s.terminalCooldown.CooldownError(termKey)
-				if err == nil {
-					err = ai.ModelUnavailableError()
+				cdErr := s.terminalCooldown.CooldownError(termKey)
+				if cdErr == nil {
+					cdErr = ai.ModelUnavailableError()
 				}
+				// Code the skip as model_unavailable here: a one-candidate chain returns this error straight to the
+				// RPC peer, and rpc only stamps a non-empty code for an *rpc.Error (otherwise the closed wire code
+				// set arrives empty). Multi-candidate attempts read the same code via attemptOf.
+				err = &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: "model.complete: " + cand.model + ": " + cdErr.Error()}
 			} else {
 				decision, probeToken := s.purposeHealth.Acquire(candKey)
 				if decision == PurposeRouteProbe {

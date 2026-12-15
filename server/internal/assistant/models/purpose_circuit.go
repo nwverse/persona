@@ -761,15 +761,37 @@ func (e *terminalCooldownError) Unwrap() []error {
 	return []error{ErrTerminalModelCooldown, ai.ModelUnavailableError()}
 }
 
-// TerminalCooldownError reports the active cooldown error for a key, nil when not cooling down.
+// TerminalCooldownError reports the active cooldown error for a key, nil when not cooling down. A half-open probe
+// still in flight counts as cooling down too: concurrent resolves must fail/fallback instead of sending a second
+// request to the unproven pair (the single admitted probe is the only request allowed).
 func (b *terminalCooldownBook) CooldownError(key terminalCooldownKey) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e := b.entries[key]
-	if e == nil || e.state != assistantwire.PurposeCircuitOpen || !b.clock().Before(e.openUntil) {
+	if e == nil {
 		return nil
 	}
-	return &terminalCooldownError{until: e.openUntil}
+	now := b.clock()
+	switch e.state {
+	case assistantwire.PurposeCircuitOpen:
+		if now.Before(e.openUntil) {
+			return &terminalCooldownError{until: e.openUntil}
+		}
+	case assistantwire.PurposeCircuitHalfOpen:
+		if !e.probing {
+			return nil
+		}
+		probeEnd := e.probeStarted.Add(b.probeLimit())
+		if !e.probeStarted.IsZero() && !now.Before(probeEnd) {
+			return nil // the probe lease expired; the next Acquire admits a fresh probe
+		}
+		until := e.openUntil
+		if probeEnd.After(now) {
+			until = probeEnd
+		}
+		return &terminalCooldownError{until: until}
+	}
+	return nil
 }
 
 // IsTerminalModelCooldown reports whether err is a terminal-cooldown skip (not the upstream 400 itself).

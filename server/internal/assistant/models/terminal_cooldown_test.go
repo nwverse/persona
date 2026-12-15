@@ -98,6 +98,30 @@ func TestTerminalCooldownBookFailedProbeReopens(t *testing.T) {
 	}
 }
 
+// While the single half-open probe is in flight, a concurrent resolve must still see the pair as cooling down:
+// CooldownError is non-nil so the resolve path fails/fallbacks instead of sending a second request.
+func TestTerminalCooldownBookCooldownErrorDuringProbe(t *testing.T) {
+	now := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
+	book := terminalCooldownBook{Now: func() time.Time { return now }}
+	key := terminalCooldownKey{Provider: "p", Model: "m"}
+	book.Trip(key)
+	now = now.Add(ModelTerminalCooldownDefault + time.Second)
+	if d, _ := book.Acquire(key); d != PurposeRouteProbe {
+		t.Fatalf("expired acquire = %v, want probe", d)
+	}
+	if err := book.CooldownError(key); err == nil {
+		t.Fatal("CooldownError during the in-flight probe must be non-nil (concurrent call must not send)")
+	}
+	if !book.CoolingDown(key) {
+		t.Fatal("CoolingDown during probe must be true")
+	}
+	// Once the probe lease times out, CooldownError clears so the next Acquire may start a fresh probe.
+	now = now.Add(book.probeLimit() + time.Second)
+	if err := book.CooldownError(key); err != nil {
+		t.Fatalf("after probe lease expiry CooldownError = %v, want nil", err)
+	}
+}
+
 // Releasing an in-flight probe (local hold, cancellation, panic) makes the next acquire probe again immediately.
 func TestTerminalCooldownBookReleaseProbe(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
