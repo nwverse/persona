@@ -3,12 +3,15 @@ package settings
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
+
+var errCompactNoStore = errors.New("no database on this manager")
 
 // Compact instructions owner settings (#32648). The additional instruction appended to /compact (and the equivalent
 // Codex/Antigravity compact prompts) is configurable without changing the upstream default:
@@ -193,6 +196,31 @@ func PersistCompactSet(ctx context.Context, st CompactStore, cs compactSet) erro
 		return st.PutSetting(ctx, cs.key, cs.intValue)
 	}
 	return st.PutSetting(ctx, cs.key, cs.after)
+}
+
+// CompactWrite prepares a persona_settings write for one compact key. It returns a no-op summary when unchanged
+// (card is nil); otherwise card renders the approval text and apply persists and runs afterWrite. The root layer
+// wraps these in its ownChange; no exported record type is added to the application package.
+func CompactWrite(ctx context.Context, st CompactStore, key string, raw json.RawMessage, lang i18n.Lang, afterWrite func(context.Context)) (summary string, card func(i18n.Lang) string, apply func(context.Context) (string, error), err error) {
+	if st == nil {
+		return "", nil, nil, errCompactNoStore
+	}
+	cs, err := PrepareCompactSet(ctx, st, key, raw)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if !cs.Changed() {
+		return cs.UnchangedText(lang, key), nil, nil, nil
+	}
+	return "", cs.CardText, func(ctx context.Context) (string, error) {
+		if err := PersistCompactSet(ctx, st, cs); err != nil {
+			return "", err
+		}
+		if afterWrite != nil {
+			afterWrite(ctx)
+		}
+		return cs.SavedText(lang, key), nil
+	}, nil
 }
 
 // ValidateCompactInstructionsCustom trims and validates owner text.

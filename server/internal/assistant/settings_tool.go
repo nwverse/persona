@@ -2686,19 +2686,13 @@ func (s *Service) compactSetting(key string, get func(prompts.CompactInstruction
 			if s.store() == nil {
 				return nil, errors.New("no database on this manager")
 			}
-			cs, err := settings.PrepareCompactSet(ctx, s.store(), key, raw)
+			summary, card, apply, err := settings.CompactWrite(ctx, s.store(), key, raw, s.lang(ctx), s.settingsChanged)
 			if err != nil {
 				return nil, err
 			}
-			if !cs.Changed() {
-				return &ownChange{summary: cs.UnchangedText(s.lang(ctx), key)}, nil
+			if card == nil {
+				return &ownChange{summary: summary}, nil
 			}
-			return &ownChange{cardText: cs.CardText, apply: func(ctx context.Context) (string, error) {
-				if err := settings.PersistCompactSet(ctx, s.store(), cs); err != nil {
-					return "", err
-				}
-				s.settingsChanged(ctx)
-				return cs.SavedText(s.lang(ctx), key), nil
-			}}, nil
+			return &ownChange{cardText: card, apply: apply}, nil
 		}}
 }
