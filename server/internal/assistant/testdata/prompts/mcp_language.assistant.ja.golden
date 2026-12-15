@@ -3071,7 +3071,7 @@
   },
   {
     "name": "conversations_switch",
-    "description": "Preview switches. `fresh_segment` needs idle (else `busy`); busy chats wait. Returns batch/restore IDs. Handoff switches run asynchronously: `switching`/`queued` (`settled: false`) is not done—poll `batch_id` until `outcome: \"switched\"` (`settled: true`, `phase: \"accepted\"`); report `refused` (`phase: \"rejected\"`) with `reason`.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Preview switches. `fresh_segment` queues behind a turn. Pending decisions block it. If queued here, end this turn. Poll `batch_id` later for `outcome: \"switched\"` (`settled: true`, `phase: \"accepted\"`); report `refused` (`phase: \"rejected\"`) with `reason`.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -3416,7 +3416,7 @@
         },
         "preview_parents": {
           "type": "boolean",
-          "description": "Read-only parent candidates + evidence"
+          "description": "Parent candidates + evidence"
         },
         "tasks": {
           "type": "array",
@@ -3453,14 +3453,15 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; true: no project/direction memory in prompt"
+                "description": "default false; no project/direction memory in prompt"
               },
               "pool": {
                 "type": "string",
                 "description": "id/alias"
               },
               "machine": {
-                "type": "string"
+                "type": "string",
+                "description": "omit for auto placement"
               },
               "machine_policy": {
                 "type": "string",
@@ -3468,7 +3469,7 @@
                   "fixed",
                   "flexible"
                 ],
-                "description": "default fixed"
+                "description": "fixed (default) or flexible (overflow)"
               },
               "placement_constraints": {
                 "type": "object",
@@ -3738,7 +3739,7 @@
               },
               "user_requested": {
                 "type": "boolean",
-                "description": "only if user's last message asked"
+                "description": "if user's last message asked"
               },
               "owner_step": {
                 "type": "string",
@@ -3750,7 +3751,7 @@
               },
               "why": {
                 "type": "string",
-                "description": "コンピュータ・ディレクトリ・モデルの理由（日本語）。"
+                "description": "ディレクトリ・モデルの理由（日本語）。"
               },
               "done_when": {
                 "type": "array",
@@ -3778,11 +3779,11 @@
               },
               "continues": {
                 "type": "string",
-                "description": "same delivery; original todo id + continues_why"
+                "description": "original todo id + continues_why"
               },
               "scope_revision": {
                 "type": "string",
-                "description": "exact task_scope revision"
+                "description": "task_scope revision"
               },
               "continues_why": {
                 "type": "string",
@@ -3832,7 +3833,7 @@
               },
               "audience": {
                 "type": "string",
-                "description": "autonomous: caller; human: owner review",
+                "description": "autonomous: caller; human: owner",
                 "enum": [
                   "human",
                   "autonomous"
