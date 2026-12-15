@@ -431,10 +431,7 @@ type agentParkWatchRequest struct {
 }
 
 func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session string, input agentParkWatchRequest, reason string, now time.Time) (string, error) {
-	if t.DoneAt != nil || t.Supervision == nil {
-		return "", errors.New("watch requires your open supervised task")
-	}
-	if taskapp.OwnerDecisionHeld(t.Supervision.state(t)) {
+	if t.DoneAt != nil || t.Supervision == nil || taskapp.OwnerDecisionHeld(t.Supervision.state(t)) {
 		return "", errors.New("watch requires your open supervised task without a pending owner decision or owner verification")
 	}
 	evidence := &ParkEvidence{Kind: "watch", Target: input.Target, Wake: input.Wake, NextActor: nextActorExternal, Watch: &input.Condition}

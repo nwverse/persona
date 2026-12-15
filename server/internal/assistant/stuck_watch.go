@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -52,18 +53,16 @@ const (
 
 // stuckIncident is one stuck stretch of one to-do: what was told, to whom and when.
 type stuckIncident struct {
-	Key         string    `json:"key"`
-	Cause       string    `json:"cause"`
-	Supervisor  string    `json:"supervisor,omitempty"`
-	Detail      string    `json:"detail,omitempty"`
-	WokeAt      time.Time `json:"woke_at"`
-	EscalatedAt time.Time `json:"escalated_at,omitzero"`
-	HandledAt   time.Time `json:"handled_at,omitzero"`
-	ReceivedAt  time.Time `json:"received_at,omitzero"`
-	QueuedAt    time.Time `json:"queued_at,omitzero"`
-	// EscalateAfterSeconds pins the supervisor-no-action window for this stretch. Zero falls back
-	// to stuckEscalateAfter; watch stalls use the configurable watch_stall_escalate_minutes.
-	EscalateAfterSeconds int `json:"escalate_after_seconds,omitempty"`
+	Key                  string    `json:"key"`
+	Cause                string    `json:"cause"`
+	Supervisor           string    `json:"supervisor,omitempty"`
+	Detail               string    `json:"detail,omitempty"`
+	WokeAt               time.Time `json:"woke_at"`
+	EscalatedAt          time.Time `json:"escalated_at,omitzero"`
+	HandledAt            time.Time `json:"handled_at,omitzero"`
+	ReceivedAt           time.Time `json:"received_at,omitzero"`
+	QueuedAt             time.Time `json:"queued_at,omitzero"`
+	EscalateAfterSeconds int       `json:"escalate_after_seconds,omitempty"` // watch-stall window; 0 = stuckEscalateAfter
 }
 
 func (inc stuckIncident) matchesWake(g superviseSignal) bool {
@@ -216,6 +215,24 @@ type stuckCase struct {
 	minutes int
 	// detail optionally overrides the generated cause detail (watch stalls carry bounds and reading).
 	detail string
+}
+
+// watchStallCase adapts the component's neutral park evaluation to the root ledger case. It is the only root-specific
+// extraction: the guard rules, bounds and prose live in watchstall.
+func (s *Service) watchStallCase(ctx context.Context, t Todo, now time.Time) (stuckCase, bool) {
+	if t.Supervision == nil || t.DoneAt != nil {
+		return stuckCase{}, false
+	}
+	p := t.Supervision.parking()
+	if p == nil || p.Evidence == nil {
+		return stuckCase{}, false
+	}
+	c, ok := watchstall.EvaluateWatch(s.settings(ctx).Settings, p.WatchStopped, p.Evidence.Kind,
+		p.Evidence.Watch, p.WatchObservation, p.At, p.Until, now)
+	if !ok {
+		return stuckCase{}, false
+	}
+	return stuckCase{cause: c.Cause, since: c.Since, key: c.Key, minutes: int(c.Elapsed.Minutes()), detail: c.Detail}, true
 }
 
 // stuckHandledAt is the latest time its supervisor did something with the task: a review of any verdict (rework,
@@ -468,7 +485,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 		// (stuckOf returns early); the watch stall guard fills that gap with its own max-wait and
 		// unchanged-reading bounds. It only runs when the generic path found nothing, so one
 		// to-do keeps one ledger incident.
-		if wc, wok := s.watchStallCaseFor(ctx, t, now); wok {
+		if wc, wok := s.watchStallCase(ctx, t, now); wok {
 			cases = append(cases, found{t: t, c: wc, sup: s.effectiveSupervisor(ctx, cfg, t)})
 		}
 	}
@@ -498,8 +515,8 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 					detail = stuckDetail(t, c, retries[t.ID])
 				}
 				inc = &stuckIncident{Key: c.key, Cause: c.cause, Supervisor: f.sup, WokeAt: now.UTC(), Detail: detail}
-				if isWatchStallCause(c.cause) {
-					inc.EscalateAfterSeconds = int(s.watchStallEscalateAfter(ctx) / time.Second)
+				if watchstall.IsCause(c.cause) {
+					inc.EscalateAfterSeconds = int(watchstall.EscalateDuration(s.settings(ctx).Settings) / time.Second)
 				}
 				if doc.Incidents == nil {
 					doc.Incidents = map[string]*stuckIncident{}
@@ -589,7 +606,7 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 	// gates do not apply to a parked command watch.
 	watchCause := false
 	s.readStuckLedger(ctx, func(doc *stuckLedger) {
-		if inc := doc.Incidents[g.Todo]; inc != nil && isWatchStallCause(inc.Cause) {
+		if inc := doc.Incidents[g.Todo]; inc != nil && watchstall.IsCause(inc.Cause) {
 			watchCause = true
 		}
 	})
@@ -626,10 +643,10 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 	if !holds {
 		return false
 	}
-	if isWatchStallCause(cause) {
+	if watchstall.IsCause(cause) {
 		// Re-validate against the live watch round: a hit, a stop, a newer park or a reading that
 		// moved must suppress the queued reminder even if the ledger has not been pruned yet.
-		_, still := s.watchStallCaseFor(ctx, t, time.Now())
+		_, still := s.watchStallCase(ctx, t, time.Now())
 		return still
 	}
 	if cause != stuckNotStarted && cause != stuckOverdue {

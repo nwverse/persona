@@ -557,26 +557,6 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(parkWatchAutoApproveOn(s.settings(ctx))), nil
 			},
 			set: s.setParkWatchAutoApprove},
-		{Setting: settings.ManagerEntry("assistant.watch_stall_guard", getSet),
-			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(watchstall.GuardOn(watchStallConfig(s.settings(ctx)))), nil
-			},
-			set: s.setWatchStallGuard},
-		{Setting: settings.ManagerEntry("assistant.watch_max_wait_minutes", getSet),
-			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(watchstall.MaxWaitMinutes(watchStallConfig(s.settings(ctx)))), nil
-			},
-			set: s.setWatchMaxWaitMinutes},
-		{Setting: settings.ManagerEntry("assistant.watch_stall_after_minutes", getSet),
-			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(watchstall.StallAfterMinutes(watchStallConfig(s.settings(ctx)))), nil
-			},
-			set: s.setWatchStallAfterMinutes},
-		{Setting: settings.ManagerEntry("assistant.watch_stall_escalate_minutes", getSet),
-			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(int(s.watchStallEscalateAfter(ctx) / time.Minute)), nil
-			},
-			set: s.setWatchStallEscalateMinutes},
 		{Setting: settings.ManagerEntry("assistant.background_supervisor_keeps_context", getSet),
 			get: func(ctx context.Context) (string, error) {
 				return fmt.Sprint(backgroundKeepsContext(s.settings(ctx))), nil
@@ -695,7 +675,43 @@ func (s *Service) allOwnSettings() []ownSetting {
 	}
 	settings = append(settings, s.staleTodoOwnSettings()...)
 	settings = append(settings, s.idleAutoRotateSettings(getSet)...)
+	settings = append(settings, s.watchStallSettings(getSet)...)
 	return append(settings, communicationSetting)
+}
+
+// watchStallSettings wires the watchstall keys to the root profile fields; bounds/defaults live in watchstall.
+func (s *Service) watchStallSettings(a []string) []ownSetting {
+	c := func(ctx context.Context) watchstall.Settings { return s.settings(ctx).Settings }
+	g := ownSetting{Setting: settings.ManagerEntry("assistant.watch_stall_guard", a),
+		get: func(ctx context.Context) (string, error) { return fmt.Sprint(watchstall.GuardOn(c(ctx))), nil },
+		set: func(ctx context.Context, r json.RawMessage) (*ownChange, error) {
+			return s.setBoolSetting(ctx, r, func(ctx context.Context) bool { return watchstall.GuardOn(c(ctx)) }, "assistant.watch_stall_guard is unchanged",
+				func(l i18n.Lang, b, x string) string {
+					return i18n.T(l, "assistant-settings_tool.change_watch_stall_guard", i18n.Args{"before": b, "after": x})
+				},
+				func(v *Settings) **bool { return &v.WatchStallGuard }, "assistant.watch_stall_guard is %v from the next supervision pass; hit and repeated-failure watch wakes are unchanged.")
+		}}
+	type r struct {
+		k, bad, same, ch, sv string
+		lo, hi               int
+		get                  func(watchstall.Settings) int
+		f                    func(*Settings) **int
+	}
+	rs := []r{
+		{"assistant.watch_max_wait_minutes", "assistant-settings_tool.bad_watch_max_wait_minutes", "assistant-settings_tool.watch_max_wait_minutes_unchanged", "assistant-settings_tool.change_watch_max_wait_minutes", "assistant-settings_tool.watch_max_wait_minutes_saved", 0, watchstall.MaxWaitMaxMinutes, watchstall.MaxWaitMinutes, func(v *Settings) **int { return &v.WatchMaxWaitMinutes }},
+		{"assistant.watch_stall_after_minutes", "assistant-settings_tool.bad_watch_stall_after_minutes", "assistant-settings_tool.watch_stall_after_minutes_unchanged", "assistant-settings_tool.change_watch_stall_after_minutes", "assistant-settings_tool.watch_stall_after_minutes_saved", 0, watchstall.StallAfterMaxMinutes, watchstall.StallAfterMinutes, func(v *Settings) **int { return &v.WatchStallAfterMinutes }},
+		{"assistant.watch_stall_escalate_minutes", "assistant-settings_tool.bad_watch_stall_escalate_minutes", "assistant-settings_tool.watch_stall_escalate_minutes_unchanged", "assistant-settings_tool.change_watch_stall_escalate_minutes", "assistant-settings_tool.watch_stall_escalate_minutes_saved", watchstall.EscalateMinMinutes, watchstall.EscalateMaxMinutes, func(x watchstall.Settings) int { return int(watchstall.EscalateDuration(x) / time.Minute) }, func(v *Settings) **int { return &v.WatchStallEscalateMinutes }},
+	}
+	out := []ownSetting{g}
+	for _, x := range rs {
+		x := x
+		out = append(out, ownSetting{Setting: settings.ManagerEntry(x.k, a),
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(x.get(c(ctx))), nil },
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setIntSetting(ctx, raw, func(n int) bool { return n >= x.lo && n <= x.hi }, x.bad, x.get(c(ctx)), true, x.same, x.ch, false, x.f, x.sv)
+			}})
+	}
+	return out
 }
 
 func (s *Service) labsOwnSettings() []ownSetting {
