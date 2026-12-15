@@ -205,6 +205,21 @@ class AgentSharesContractTest {
         assertTrue(httpsCreate.contains(""""show_tools":true"""))
         assertFalse(httpsCreate.contains("acknowledgement"))
 
+        // Omitting title keeps the key out of the JSON body so the hub uses its own fallback.
+        val untitledCreate = AgentShareJson.encodeToString(
+            ShareCreateRequest.serializer(),
+            ShareCreateRequest(
+                clientRequestId = "req-2",
+                machine = "m1",
+                sessionId = "s1",
+                title = null,
+                snapshotId = "snap-1",
+                snapshotVersion = "v1",
+                selection = ShareSelection.All,
+            ),
+        )
+        assertFalse(untitledCreate.contains(""""title""""))
+
         val withUrl = read("share", ShareMetadata.serializer()).copy(
             publicUrl = "https://share.example.test/share/${"b".repeat(64)}",
             openAt = "latest",
@@ -224,5 +239,71 @@ class AgentSharesContractTest {
         assertTrue(enrichedCatalog.automatedSummaryWarning)
         assertTrue(enrichedCatalog.requiresInsecureTransportAck)
         assertEquals("HTTP warning", enrichedCatalog.transportWarning)
+    }
+
+    @Test fun targetKindNormalizesEmptyAndUnknownToAgentAndSpeakerFieldsDecodeAcrossPayloads() {
+        assertEquals(ShareTargetKind.Assistant, ShareTargetKind.fromWire("assistant"))
+        assertEquals(ShareTargetKind.Assistant, ShareTargetKind.fromWire(" assistant "))
+        assertEquals(ShareTargetKind.Agent, ShareTargetKind.fromWire("agent"))
+        assertEquals(ShareTargetKind.Agent, ShareTargetKind.fromWire(""))
+        assertEquals(ShareTargetKind.Agent, ShareTargetKind.fromWire("   "))
+        assertEquals(ShareTargetKind.Agent, ShareTargetKind.fromWire(null))
+        assertEquals(ShareTargetKind.Agent, ShareTargetKind.fromWire("something-new"))
+
+        val assistantCatalog = AgentShareJson.decodeFromString(
+            ShareCatalog.serializer(),
+            """{"can_share":true,"complete":true,"target_kind":"assistant","agent_label":"Nova","messages":[]}""",
+        )
+        assertEquals("assistant", assistantCatalog.targetKind)
+        assertEquals("Nova", assistantCatalog.agentLabel)
+
+        val legacyCatalog = AgentShareJson.decodeFromString(
+            ShareCatalog.serializer(),
+            """{"can_share":true,"complete":true,"messages":[]}""",
+        )
+        assertNull(legacyCatalog.targetKind)
+        assertNull(legacyCatalog.agentLabel)
+
+        val assistantPreview = AgentShareJson.decodeFromString(
+            SharePreview.serializer(),
+            """{"preview_id":"pv-1","expires_at":"2099-01-01T00:00:00Z","policy_version":1,"selected_count":2,"omitted_count":0,"target_kind":"assistant","agent_label":"Nova","messages":[]}""",
+        )
+        assertEquals("assistant", assistantPreview.targetKind)
+        assertEquals("Nova", assistantPreview.agentLabel)
+
+        val sealedPage = AgentShareJson.decodeFromString(
+            ShareMessages.serializer(),
+            """{"revision":3,"content_version":4,"target_kind":"assistant","agent_label":"Nova","messages":[]}""",
+        )
+        assertEquals("assistant", sealedPage.targetKind)
+        assertEquals("Nova", sealedPage.agentLabel)
+
+        val detail = AgentShareJson.decodeFromString(
+            ShareDetail.serializer(),
+            """{"share":{"share_id":"s-1","revision":3,"content_version":4,"selection":{"mode":"all","count":2},"include_future":false,"show_tools":false,"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z","expires_at":"2026-12-10T00:00:00Z","status":"active","publication_status":"frozen","target_kind":"assistant","agent_label":"Nova"},"can_widen":true,"target_kind":"assistant","agent_label":"Nova"}""",
+        )
+        assertEquals("assistant", detail.targetKind)
+        assertEquals("Nova", detail.agentLabel)
+        assertEquals("assistant", detail.share.targetKind)
+        assertEquals("Nova", detail.share.agentLabel)
+
+        // Update preview request encodes share_id, expected_revision, and expected_content_version without snapshot fields.
+        val updatePreview = AgentShareJson.encodeToString(
+            SharePreviewRequest.serializer(),
+            SharePreviewRequest(
+                operation = "update",
+                includeFuture = false,
+                showTools = false,
+                shareId = "s-1",
+                expectedRevision = 3L,
+                expectedContentVersion = 4L,
+            ),
+        )
+        assertTrue(updatePreview.contains(""""operation":"update""""))
+        assertTrue(updatePreview.contains(""""share_id":"s-1""""))
+        assertTrue(updatePreview.contains(""""expected_revision":3"""))
+        assertTrue(updatePreview.contains(""""expected_content_version":4"""))
+        assertFalse(updatePreview.contains("snapshot_id"))
+        assertFalse(updatePreview.contains("selection"))
     }
 }
