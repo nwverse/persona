@@ -1140,7 +1140,11 @@ class PublishedPagesScreenTest {
         rule.onNodeWithTag("artifact-more-art_rev_data").assertDoesNotExist()
         rule.runOnIdle { placement.value = pagePlacement(SecondaryAction.PageDelete, UIPlacementVisibility.More) }
         rule.onNodeWithTag("artifact-permanent-delete-art_rev_data").assertDoesNotExist()
-        rule.onNodeWithTag("artifact-more-art_rev_data").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("artifact-more-art_rev_data").performScrollTo().assertIsDisplayed().performClick()
+        rule.onNodeWithTag("artifact-permanent-delete-art_rev_data").assertIsDisplayed().performClick()
+        rule.onNodeWithTag("permanent-delete-data-warning").assertIsDisplayed()
+        rule.onNodeWithText("Cancel").performClick()
+        rule.onNodeWithTag("permanent-delete-data-warning").assertDoesNotExist()
         rule.runOnIdle { placement.value = pagePlacement(SecondaryAction.PageDelete) }
         rule.onNodeWithTag("artifact-data-art_rev_data").assertDoesNotExist()
         rule.onNodeWithTag("artifact-permanent-delete-art_rev_data").performScrollTo().performClick()

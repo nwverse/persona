@@ -23,6 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.moduleapi.LocalUIPlacementState
 import persona.core.moduleapi.SecondaryAction
 import persona.core.contracts.UIPlacementEditorState
@@ -204,6 +205,16 @@ class NewAgentDefaultsAndDirectoryTest {
         rule.waitUntil(5_000) { !model.page.value.includeHidden }
         rule.onNodeWithTag("agents-include-hidden").assertDoesNotExist()
         rule.onAllNodesWithText("Secret folder run").assertCountEquals(0)
+
+        rule.runOnIdle {
+            placement.value = agentPlacement(SecondaryAction.DirectoryIncludeHidden, UIPlacementVisibility.More)
+        }
+        rule.onNodeWithTag("agents-include-hidden").assertDoesNotExist()
+        rule.onNodeWithTag("agents-directory-more").performClick()
+        rule.onNodeWithTag("agents-include-hidden").assertIsDisplayed().performClick()
+        rule.waitUntil(5_000) { model.page.value.includeHidden }
+        rule.onNodeWithTag("agents-include-hidden").assertDoesNotExist()
+        rule.onNodeWithText("Secret folder run").assertIsDisplayed()
 
         // Verify singular pluralization ("1 session").
         val res = rule.activity.resources

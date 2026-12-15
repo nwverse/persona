@@ -203,13 +203,17 @@
       "bindings": ["CalendarOptionsButton"]
     },
     "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsDirectoryBar.kt": {
+      "builders": ["agentsDirectoryBarItem"],
       "bindings": ["AgentsDirectoryBar"]
     },
     "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsScreen.kt": {
       "builders": ["AgentsListSettingsMenu"]
     },
     "android/feature/assistant/src/main/kotlin/persona/feature/assistant/artifacts/PublishedPageCard.kt": {
-      "bindings": ["PublishedPageShortcuts"]
+      "bindings": ["PublishedPageCard"]
+    },
+    "android/core/moduleapi/src/main/kotlin/persona/core/moduleapi/SecondaryPlacementActions.kt": {
+      "bindings": ["SecondaryPlacementActions"]
     },
     "android/feature/chat/src/main/kotlin/persona/feature/chat/ChatDeliveryBanner.kt": {
       "bindings": ["DeliveryBannerBackgroundBlockedSection"]

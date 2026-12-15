@@ -18,14 +18,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.foundation.layout.Box
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import persona.core.designsystem.JAction
-import persona.core.designsystem.JIconButton
-import persona.core.designsystem.JMenu
+import persona.core.moduleapi.SecondaryPlacementActions
 import persona.core.moduleapi.SecondaryAction.PageData
 import persona.core.moduleapi.SecondaryAction.PageDelete
 import persona.core.moduleapi.SecondaryPlacementRegion
@@ -280,56 +273,50 @@ internal fun PublishedPageCard(
                         enabled = !busy,
                     )
                 }
-                PublishedPageShortcuts(artifact, isRevoked, busy, actions)
+                val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.PublishedCard)
+                val shortcuts = if (isRevoked) listOf(PageData, PageDelete) else listOf(PageData)
+                SecondaryPlacementActions(placement, shortcuts, Modifier.testTag("artifact-more-${artifact.artifactId}"), enabled = !busy) { key, dismiss ->
+                    when (key) {
+                        PageData -> {
+                            val onOpenData = {
+                                dismiss()
+                                actions.onOpenData(artifact)
+                            }
+                            val label = if (artifact.stateKeyCount > 0) {
+                                stringResource(DesignR.string.designsystem_web_publishing_data_action_count, artifact.stateKeyCount)
+                            } else {
+                                stringResource(DesignR.string.designsystem_web_publishing_data_action)
+                            }
+                            JButton(
+                                text = label,
+                                onClick = onOpenData,
+                                modifier = Modifier.testTag("artifact-data-${artifact.artifactId}"),
+                                kind = JButtonKind.Secondary,
+                                size = JButtonSize.Small,
+                                icon = PersonaIcons.space,
+                                enabled = !busy,
+                            )
+                        }
+                        PageDelete -> {
+                            val onPermanentDelete = {
+                                dismiss()
+                                actions.onPermanentDelete(artifact)
+                            }
+                            JButton(
+                                text = stringResource(DesignR.string.designsystem_web_publishing_permanent_delete_action),
+                                onClick = onPermanentDelete,
+                                modifier = Modifier.testTag("artifact-permanent-delete-${artifact.artifactId}"),
+                                kind = JButtonKind.Destructive,
+                                size = JButtonSize.Small,
+                                icon = PersonaIcons.delete,
+                                enabled = !busy,
+                            )
+                        }
+                        else -> Unit
+                    }
+                }
             }
         }
-    }
-}
-
-@Composable
-private fun PublishedPageShortcuts(
-    artifact: Artifact,
-    isRevoked: Boolean,
-    busy: Boolean,
-    actions: PublishedPageCardActions,
-) {
-    val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.PublishedCard)
-    val shortcuts = buildMap {
-        if (placement.shown(PageData)) {
-            val label = if (artifact.stateKeyCount > 0) {
-                stringResource(DesignR.string.designsystem_web_publishing_data_action_count, artifact.stateKeyCount)
-            } else {
-                stringResource(DesignR.string.designsystem_web_publishing_data_action)
-            }
-            put(PageData, JAction(label, PersonaIcons.space, enabled = !busy) { actions.onOpenData(artifact) })
-        }
-        if (isRevoked && placement.shown(PageDelete)) {
-            put(PageDelete, JAction(
-                stringResource(DesignR.string.designsystem_web_publishing_permanent_delete_action),
-                PersonaIcons.delete, destructive = true, enabled = !busy,
-            ) { actions.onPermanentDelete(artifact) })
-        }
-    }
-    val ordered = placement.order(shortcuts.keys.toList())
-    for (key in ordered.filter(placement::pinned)) {
-        val action = shortcuts.getValue(key)
-        val tag = if (key == PageData) "artifact-data" else "artifact-permanent-delete"
-        JButton(
-            text = action.label,
-            onClick = action.onClick,
-            modifier = Modifier.testTag("$tag-${artifact.artifactId}"),
-            kind = if (action.destructive) JButtonKind.Destructive else JButtonKind.Secondary,
-            size = JButtonSize.Small,
-            icon = action.icon,
-            enabled = action.enabled,
-        )
-    }
-    val more = ordered.filter(placement::more).map(shortcuts::getValue)
-    if (more.isNotEmpty()) Box {
-        var open by remember { mutableStateOf(false) }
-        JIconButton(PersonaIcons.moreMenu, stringResource(DesignR.string.designsystem_more), { open = true },
-            Modifier.testTag("artifact-more-${artifact.artifactId}"), enabled = !busy)
-        JMenu(open, { open = false }, more, multilineActions = true)
     }
 }
 
