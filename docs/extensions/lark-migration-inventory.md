@@ -26,15 +26,18 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | --- | --- | --- | --- |
 | A-L02 | Command classification | larkgate/gate.go | Adapt the classifier to the node port. Keep shortcut policy and access decisions on the host. |
 | A-L02 | Command classification | extensions/lark/larkgate/gate.go, extensions/lark/larkgate/family.go, extensions/lark/larkgate/rules.go, extensions/lark/larkgate/outbound.go | Classify routes, risk, actor hints, families and outbound actions. Render confirmation cards. |
-| A-L03 | CLI execution | larkcli/runner.go, larkcli/proc_unix.go, larkcli/proc_windows.go, larkcli/cliwire.go, larkcli/status_cache.go | Bound each subprocess invocation. Preserve cancellation, process cleanup, output decoding and profile-scoped cache invalidation. |
-| A-L03 | CLI execution | larkcli/image.go | Download a validated resource into private temporary storage and clean up on every outcome. |
+| A-L03 | CLI execution | larkcli/runner.go, larkcli/cliwire.go, larkcli/status_cache.go, larkcli/image.go | Bind the executable, arguments and resolved profile on the host. Adapt the result to the host contract. |
+| A-L03 | CLI execution | extensions/lark/larkcli/runner.go, extensions/lark/larkcli/proc_unix.go, extensions/lark/larkcli/proc_windows.go | Bound each host-selected invocation and clean up its process group on timeout or cancellation. |
+| A-L03 | CLI execution | extensions/lark/larkcli/cliwire.go, extensions/lark/larkcli/status_cache.go, extensions/lark/larkcli/image.go | Decode output, isolate cached reads by profile and remove private downloads on every outcome. |
 | A-L04 | Identity and login | larkauth/larkauth.go, larkauth/configure.go, larkauth/device.go, larkauth/token.go, larkcli/auth.go | OAuth redirect, challenge, device flow, identity, exchange, refresh and CLI expiry decoding. Keep the existing holder of each grant. |
 | A-L04 | Identity and login | extmgr/larkcli_profile.go | Profile choice, recovery and connector replacement. Extract identity logic only. The manager cancels pending login and preserves enabled and feed settings. |
 | A-L05 | Connector formats | connector/larkcli/applink.go, connector/larkcli/clizone.go, connector/larkcli/threads.go, connector/larkcli/options.go | Preserve links, wall times, chat and thread IDs and option formats. Reads, visibility and option writes stay with the active connector. |
 | A-L05 | Connector formats | larkcli/outbound_card.go | Markdown, mentions, card limits and text fallback for the approved outbound payload. |
 | A-L06 | Bot codecs | feishubot/frame.go, feishubot/botcard.go, feishubot/cardkit.go, feishubot/image.go | Adapt the bot codecs. The client still validates images, authenticates, writes and retries. |
 | A-L06 | Bot codecs | extensions/lark/botcodec/frame.go, extensions/lark/botcodec/botcard.go, extensions/lark/botcodec/cardkit.go, extensions/lark/botcodec/image.go, extensions/lark/botcodec/internal/wire/types.go | Encode and decode frames, format card references and writes with stable sequence keys, and build image forms. |
-| A-L07 | Sync algorithms | larksync/limiter.go, larksync/linked_queue.go, larksync/markdown.go, larksync/urls.go, larksync/names_progress.go | Quota calculations, queue ordering and compaction, rendering, fingerprints and progress encoding. The existing run owns waiting, fetching and persisted cursors. |
+| A-L07 | Sync algorithms | larksync/limiter.go, larksync/linked_queue.go, larksync/markdown.go, larksync/urls.go, larksync/names_progress.go | Adapt sync inputs and keep waits, fetching, run control and persisted cursors with the active binding. |
+| A-L07 | Sync algorithms | extensions/lark/syncalgo/internal/wire/links.go, extensions/lark/syncalgo/internal/wire/names.go | Define the queue, candidate and progress formats shared with the active run. |
+| A-L07 | Sync algorithms | extensions/lark/syncalgo/limiter.go, extensions/lark/syncalgo/linked_queue.go, extensions/lark/syncalgo/markdown.go, extensions/lark/syncalgo/urls.go, extensions/lark/syncalgo/names_progress.go | Calculate quotas, order and compact links, render documents, identify links and messages, and encode progress. |
 | B-L01 | Inbox visibility | connector/larkcli/larkcli.go, connector/larkcli/inbox.go, connector/larkcli/inbox_addressed.go, connector/larkcli/inbox_replay.go | One active source per account. Preserve seen IDs, topics, sender checks and self-echo suppression. Explicit replay leaves live progress intact. |
 | B-L01 | Inbox visibility | connector/larkcli/reply_visibility.go, connector/larkcli/recall.go, connector/larkcli/images.go, connector/larkcli/release.go | Apply managed exclusions to reads, recheck media and recall identity, deduplicate trusted release cards. |
 | B-L01 | Inbox visibility | extmgr/lark_avatar_pages.go, extmgr/lark_avatars.go, extmgr/lark_image.go | One account-scoped gateway projection for avatars and fallback image reads. Never mix accounts or shadow the connector's tool. |
@@ -146,7 +149,10 @@ the node's confirmation path for suspected outbound writes.
 | B-L01 | larkcli/runner.go | Runner.Search, Runner.SearchLimit | Bound the search to the current profile. |
 | B-L02 | larkcli/runner.go | Runner.SendText, Runner.SendTextAs, Runner.ReplyText, Runner.ReplyTextAs, ValidChatID, ValidMessageID, SentMessageID | Bind the outgoing payload to a chat or parent and return the sent ID. |
 | B-L01 | larkcli/runner.go | Runner.DeleteMessageAs | Use the authorized sender for recall. |
-| A-L03 | larkcli/runner.go | loginLineWriter.Write, loginLineWriter.Flush, cappedBuffer.Write | Bound login and command output. |
+| A-L03 | extensions/lark/larkcli/runner.go | Bind, Captured, Result.Started, Result.Truncated, Result.Stdout, Result.Stderr, Command.Run, Command.Lookup, Command.StartLogin, loginLineWriter.Write, loginLineWriter.Flush, cappedBuffer.Write | Bound login, lookup and command output. |
+| A-L03 | extensions/lark/larkcli/cliwire.go | CompareVersion, DecodeData, UnwrapData, FailureKind.Valid, FailureKind.String, sourceType.UnmarshalText, sourceType.Valid, sourceSubtype.UnmarshalText, sourceSubtype.Valid, ClassifyFailure, ScopesFromMessage, ErrorCode, HasJSONError, ContainsAny | Decode versions and envelopes and classify failures without returning raw diagnostics. |
+| A-L03 | extensions/lark/larkcli/status_cache.go | NewStatusCache, NewChatKey, ReadVersion, ReadAuth, ReadChat, ReadMembers, Invalidate | Share bounded probes and discard stale writes across account changes. |
+| A-L03 | extensions/lark/larkcli/image.go | DownloadImage | Validate the resource, bound the read and remove the private directory. |
 | A-L03 | larkcli/image.go | Runner.DownloadImage | Fetch only the authorized message and image key. |
 | A-L03 | larkcli/status_cache.go | Runner.Version, Runner.AuthStatus, Runner.FreshAuthStatus | Share probes and invalidate on login, logout or profile change. |
 | A-L04 | larkauth/larkauth.go | NewUserAuth, UserAuth.AuthorizeURL, Challenge | Build an authorization request with a proof challenge. |
@@ -192,8 +198,15 @@ the node's confirmation path for suspected outbound writes.
 | Step | Site | Entries | Responsibility |
 | --- | --- | --- | --- |
 | A-L07 | larksync/linked_queue.go | Syncer.ExtractDocLinks, Syncer.MergePendingLinks | Merge link candidates in the active run. |
-| A-L07 | larksync/markdown.go | docxBlock.UnmarshalJSON, mdWriter.String | Decode rich blocks and render bounded Markdown. |
 | A-L07 | larksync/urls.go | TokenFromURL, MessageFingerprint | Preserve URL tokens and message fingerprints. |
+| A-L07 | extensions/lark/syncalgo/limiter.go | FamilyRates, Bucket.Reserve, Backoff | Compute per-family debt and retry delays. |
+| A-L07 | extensions/lark/syncalgo/internal/wire/links.go | LinkStatus.Valid, ObjectType.Valid | Identify known retry states and cloud object types without discarding newer cursor values. |
+| A-L07 | extensions/lark/syncalgo/linked_queue.go | ExternalLinks, MergePendingLinks, ParsePendingLinksState, MarshalPendingLinksState, AuthEpoch, LinkRetryDelay | Merge historical links and preserve the queue format and authorization epoch. |
+| A-L07 | extensions/lark/syncalgo/linked_queue.go | NewLinkRules, LinkRules.CanonicalEntries, LinkRules.Entries, LinkRules.CompactEntries, LinkRules.Signals, LinkRules.CompactSignals | Preserve discovery order and legacy signal defaults. |
+| A-L07 | extensions/lark/syncalgo/linked_queue.go | LinkRules.Upsert, LinkRules.ResolveWiki, CollectAndTrimPendingLinks, ReadyLinks | Match aliases, cap the queue and order due links. |
+| A-L07 | extensions/lark/syncalgo/markdown.go | DocxBlock.UnmarshalJSON, mdWriter.String, RenderDocx, MarkdownTable, RecordsTable, Bound | Decode rich blocks and render bounded Markdown. |
+| A-L07 | extensions/lark/syncalgo/urls.go | TokenFromURL, DocLinkFromURL, TrimLinkURL, MessageFingerprint | Recognize cloud links and match messages across readers. |
+| A-L07 | extensions/lark/syncalgo/names_progress.go | ParseNamesProgress, Tried, Mark, ScanFor, KeepScan, EncodeNamesProgress | Resume member pages and expire old lookup misses. |
 | B-L03 | larksync/larksync.go | NewSyncer, Syncer.Run | Read one binding from its existing cursors. |
 | B-L04 | larksync/larksync.go | Syncer.ResolveUserNames, Syncer.ResolveNamesWithFallback, Syncer.Media | Resolve names and attachments within the same grant. |
 | B-L05 | larksync/service.go | NewService, Service.PrimaryTier | Share the primary bot and expose its access tier. |
