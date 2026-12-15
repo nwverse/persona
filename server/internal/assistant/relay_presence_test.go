@@ -832,3 +832,27 @@ func TestRelayQueueTimeoutAlertOnce(t *testing.T) {
 		t.Fatal("sameRelayHeadContent must ignore QueueAlerted")
 	}
 }
+
+func TestStalledContextHoldsSupervisionUntilRecovery(t *testing.T) {
+	s, f := newQuietService(t)
+	stopHolds(t, s)
+	c := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle,
+		TurnErrorCode: proto.TurnErrorContextStalled, TurnErrorKind: proto.TurnErrorUser}
+	msg := relayMsg{From: superviseTool, Tool: superviseTool, Text: "Check progress", At: time.Now().UTC()}
+	if !s.directRelayBlocked(t.Context(), "server", c, true, c.SessionID, msg) {
+		t.Fatal("a new supervision digest could enter the stalled conversation")
+	}
+	s.queueRelay(c.SessionID, msg)
+	s.drainRelays("server", []proto.Session{c})
+	s.relays.mu.Lock()
+	draining := s.relays.draining[c.SessionID]
+	s.relays.mu.Unlock()
+	if draining || s.queuedFor(c.SessionID) != 1 || f.sentTo(c.SessionID) != 0 {
+		t.Fatal("the queued digest must wait for recovery")
+	}
+	c.TurnErrorCode, c.TurnErrorKind = "", ""
+	s.drainRelays("server", []proto.Session{c})
+	waitFor(t, "digest delivered after recovery", func() bool {
+		return f.sentTo(c.SessionID) == 1 && s.queuedFor(c.SessionID) == 0
+	})
+}
