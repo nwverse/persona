@@ -99,10 +99,7 @@ func TestLarkGate(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(cwd, "msg.json"), []byte(`{"text":"来自文件"}`), 0o600)
 	const host = "api.example.test:8443"
 	skill := "/home/me/.persona/assistant/.claude/skills/example/scripts/ex.sh"
-	for _, tc := range []struct {
-		cmd  string
-		want string // allow | confirm | deny | other
-	}{
+	for _, tc := range []struct{ cmd, want string }{
 		// Reads.
 		{`ex GET /health`, "allow"},
 		{`ex GET '/conversations?scope=unread&limit=20'`, "allow"},
@@ -118,6 +115,9 @@ func TestLarkGate(t *testing.T) {
 		{`ex POST /search/page '{"query":"周报","tab":"messages"}'`, "allow"},
 		{`ex GET /media/abc -o /tmp/a.png`, "allow"},
 		{`ex GET /me > /tmp/me.json`, "allow"},
+		{`ex GET /me; echo "$(jq -r .title doc.json)"`, "allow"},
+		{`ex GET /me; echo "$(jq -r .title auth.json)"`, "other"},
+		{`ex GET /me; echo "$(head -c 1 "$file")"`, "other"},
 		{`F=7123; ex GET "/conversations/$F/messages"`, "allow"},
 		// Only the user sees these.
 		{`ex POST /conversations/7123/read-position '{"maxPosition":42}'`, "allow"},
