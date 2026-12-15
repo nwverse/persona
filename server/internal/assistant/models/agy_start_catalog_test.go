@@ -260,3 +260,66 @@ func TestAgySharedChannelColdCatalog(t *testing.T) {
 		})
 	}
 }
+
+func TestPickedModelEffortOnlyUnavailableFixedCatalog(t *testing.T) {
+	c, h, store := modelService(t)
+	ctx := t.Context()
+	ch := sharedVariantChannel()
+	ch.ModelPolicy = &proto.ModelPolicy{Mode: proto.ModelPolicyFixed}
+	if err := store.PutSetting(ctx, ExecChannelsKey, []StoredChannel{ch}); err != nil {
+		t.Fatal(err)
+	}
+	for _, failure := range []error{context.DeadlineExceeded, nil} {
+		h.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+			return proto.LauncherModels{}, failure
+		})
+		if _, err := c.ResolvePickedModelEffort(ctx, "server", "example-agy", "", "medium"); err != nil {
+			t.Fatalf("default with unavailable catalog: %v", err)
+		}
+		if failure != nil {
+			var refusal *rpc.Error
+			if err := c.PickedModelEffortRefusal(ctx, "server", "example-agy", "missing", "medium"); !errors.As(err, &refusal) || refusal.Code != proto.CodeModelNotOffered {
+				t.Fatalf("explicit fixed choice: %v", err)
+			}
+		}
+	}
+}
+
+func TestPickEffortDiscoveryOutsideWriteLock(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		c, h := newPickTestComponent(t)
+		ctx := WithManagedSnapshot(t.Context(), nil)
+		pick := ModelPick{MachineID: "server", Launcher: "agy", Model: "sample-low"}
+		if err := c.SetModelPick(ctx, "chat", &pick); err != nil {
+			t.Fatal(err)
+		}
+		called := false
+		h.onCall = func(ctx context.Context, _, method string, _, out any) error {
+			if method != assistantwire.DeviceLaunchersModels {
+				return assistantwire.ErrNoDevice
+			}
+			called = true
+			if !c.modelPicks.Write.TryLock() {
+				t.Fatal("catalog read held the pick writer")
+			}
+			c.modelPicks.Write.Unlock()
+			if replace {
+				other := pick
+				other.Model = "replacement"
+				if err := c.SetModelPick(ctx, "chat", &other); err != nil {
+					t.Fatal(err)
+				}
+			}
+			*out.(*proto.LauncherModels) = proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{{ID: "sample-low"}, {ID: "sample-high"}}}
+			return nil
+		}
+		c.pickEffortSet(ctx, "server", "chat", "high")
+		want := "sample-high"
+		if replace {
+			want = "replacement"
+		}
+		if got, ok := c.ModelPickOf(ctx, "server", "chat"); !called || !ok || got.Model != want || got.Effort != "" {
+			t.Fatalf("probed=%v pick=%+v, want %q", called, got, want)
+		}
+	}
+}

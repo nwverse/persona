@@ -495,11 +495,17 @@ func (c *Component) loadChannelModels(ctx context.Context, d *ExecDecl, machine,
 		return false
 	}
 	if a, ok := d.Alias(launcher); ok && a.Spec.Runtime == "agy" && rows.Locked == "" {
+		if d.agyCatalogs == nil {
+			d.agyCatalogs = make(map[execModelScope][]proto.AgentModel)
+		}
 		d.agyCatalogs[execModelScope{machine: machine, launcher: launcher}] = rows.Models
 	}
 	supply := hydrateChannelModels(d.Channels[channel], rows.Models)
 	if rows.Locked != "" {
 		supply.ModelPolicy = &proto.ModelPolicy{Mode: proto.ModelPolicyFixed}
+	}
+	if d.machineChannels == nil {
+		d.machineChannels = make(map[string]map[string]proto.ChannelSupply)
 	}
 	if d.machineChannels[machine] == nil {
 		d.machineChannels[machine] = map[string]proto.ChannelSupply{}
@@ -941,10 +947,17 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		if len(d.agyCatalogs[scope]) == 0 && c.loadChannelModels(ctx, &d, targetMachine, wire.LegacyLauncher, wire.Channel, effHost) {
 			wire, rf = resolve()
 		}
-		if rf == nil && !wire.Folded {
-			match := proto.ResolveCatalogModelEffort(d.agyCatalogs[scope], wire.EffectiveModel(), wire.Effort, proto.CatalogResolveOptions{AllowDefaultEffort: true})
+		if rows := d.agyCatalogs[scope]; rf == nil && len(rows) > 0 && wire.EffectiveModel() != "" {
+			model := wire.EffectiveModel()
+			if wire.Folded {
+				model = wire.WireModel
+			}
+			match := proto.ResolveCatalogModelEffort(rows, model, wire.Effort, proto.CatalogResolveOptions{AllowDefaultEffort: true})
 			if match.EffortUnsupported {
 				return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("assistant-models.err_effort_unsupported")
+			}
+			if !match.Matched {
+				return assistantwire.ResolvedLaunchWire{}, pick, c.modelNotOfferedError(ctx, targetMachine, wire.LegacyLauncher, model, availableAgentModelIDs(rows))
 			}
 			if match.Folded {
 				wire.WireModel, wire.WireEffort, wire.Folded = match.ConcreteModel, "", true

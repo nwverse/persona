@@ -162,9 +162,15 @@ func takesTypedModel(res proto.LauncherModels) bool {
 // of a listed model (routed under a prefix, or with/without the 1M marker) counts too (proto.SameLauncherModel), so it
 // is not remembered again as a typed id.
 func ListsModel(res proto.LauncherModels, model string) bool {
-	return proto.ResolveCatalogModelEffort(res.Models, model, "", proto.CatalogResolveOptions{
+	if proto.ResolveCatalogModelEffort(res.Models, model, "", proto.CatalogResolveOptions{
 		AllowDefaultEffort: true, AllowAliasMatch: true,
-	}).Matched
+	}).Matched {
+		return true
+	}
+	// Remembered entries are selectable but cannot establish a variant family.
+	return slices.ContainsFunc(res.Models, func(m proto.AgentModel) bool {
+		return m.Custom && (m.ID == model || proto.SameLauncherModel(model, m.ID))
+	})
 }
 
 // WithCustomModels adds the ids remembered for launcher name on machine to its /model list, after its own entries

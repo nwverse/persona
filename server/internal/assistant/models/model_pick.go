@@ -374,12 +374,18 @@ func (c *Component) pickEffortSet(ctx context.Context, machine, sid, effort stri
 	if !slices.Contains(pickEfforts, effort) {
 		return
 	}
+	before, ok := c.ModelPickOf(ctx, machine, sid)
+	if !ok || before.MachineID != machine {
+		return
+	}
+	// Discovery can reach the node. Do it before serializing pick writes.
+	nextModel, nextEffort := c.normalizeAgyVariantOn(ctx, machine, before.Launcher, before.Runtime, before.Model, effort)
+	if nextModel == before.Model && nextEffort == before.Effort {
+		return
+	}
 	err := c.UpdateModelPick(ctx, sid, func(p ModelPick, had bool) (*ModelPick, bool) {
-		if !had || p.MachineID != machine {
-			return nil, false
-		}
-		nextModel, nextEffort := c.normalizeAgyVariantOn(ctx, machine, p.Launcher, p.Runtime, p.Model, effort)
-		if nextModel == p.Model && nextEffort == p.Effort {
+		// Logical reads annotate Source, while the segment writer omits it.
+		if !had || p.MachineID != machine || p.At != before.At || *p.ProtoPick() != *before.ProtoPick() {
 			return nil, false
 		}
 		p.Model, p.Effort, p.At = nextModel, nextEffort, time.Now().UTC()
@@ -816,6 +822,9 @@ func (c *Component) managedChannelOffersModel(ctx context.Context, launcher, mod
 }
 
 func (c *Component) managedFixedChannelModelRefusal(ctx context.Context, machine, launcher, model string) error {
+	if model == "" {
+		return nil // An effort-only choice follows the launcher's default.
+	}
 	ch, ok := c.managedChannelSupply(ctx, launcher)
 	if !ok {
 		return nil
@@ -1247,7 +1256,7 @@ func (c *Component) ResolveAgentLaunch(ctx context.Context, req LaunchResolveReq
 	resolved, _, err := c.ResolveLaunch(WithPersonStart(ctx), req)
 	if err != nil {
 		var re *rpc.Error
-		if errors.As(err, &re) && (re.Code == proto.CodeLauncherOutOfScope || re.Code == proto.CodeLauncherOwnService) {
+		if errors.As(err, &re) && (re.Code == proto.CodeLauncherOutOfScope || re.Code == proto.CodeLauncherOwnService || re.Code == proto.CodeModelNotOffered) {
 			return assistantwire.ResolvedLaunchWire{}, err
 		}
 		if structured := c.StructuredLaunchRefusal(ctx, req.Draft.Machine, own, err, req.Lang); structured != nil {

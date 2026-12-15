@@ -3,11 +3,14 @@ package schedule
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -163,4 +166,55 @@ func TestScheduleModelVariantAndTierDispatch(t *testing.T) {
 // The execution declaration used by FinishModel reads admission groups on resume.
 func (*modelsHostSK) AdmissionLauncherGroups(context.Context) ([]models.LauncherGroup, bool) {
 	return nil, false
+}
+
+func TestTaskModelEffortOnlyPreflight(t *testing.T) {
+	for _, inherited := range []string{"", "sample"} {
+		f := newFakeHubST().withMachine()
+		f.launcherList = []proto.Launcher{{Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true, Assistant: true}}
+		c := newTestServiceSK(t, f)
+		setTasks(c, Task{ID: "example", ExecutionMachineID: "server", Repeat: RepeatOnce})
+		setModel(t, c, "assistant", assistantwire.ModelBinding{Provider: "launcher.agy", Model: inherited})
+		f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+			return proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{
+				{ID: "sample", Default: true, Efforts: []string{"low"}},
+			}}, nil
+		})
+		effort := "high"
+		var msg *i18n.Message
+		err := c.validateTaskModel(t.Context(), "example", nil, nil, &effort)
+		if !errors.As(err, &msg) || msg.Key != "assistant-models.err_effort_unsupported" {
+			t.Fatalf("inherited %q: %v", inherited, err)
+		}
+	}
+}
+
+func TestTaskModelPreflightAllowsConcurrentWriter(t *testing.T) {
+	f := newFakeHubST().withMachine()
+	f.launcherList = []proto.Launcher{{Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true, Assistant: true}}
+	c := newTestServiceSK(t, f)
+	setTasks(c, Task{ID: "example", ExecutionMachineID: "server", Repeat: RepeatOnce})
+	ctx := t.Context()
+	newer := assistantwire.ModelBinding{Provider: "launcher.agy", Model: "sample-low"}
+	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+		// A competing save must be able to finish before discovery returns.
+		done := make(chan error, 1)
+		go func() { done <- c.host.Models().SaveModel(ctx, "task.example", models.ModelRecord{Binding: newer}) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("catalog read blocked the model writer")
+		}
+		return proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{{ID: "sample-low"}, {ID: "sample-high"}}}, nil
+	})
+	launcher, model, effort := "agy", "sample", "high"
+	if err := c.SetTaskModel(ctx, "example", &launcher, &model, &effort); !errors.Is(err, models.ErrModelConflict) {
+		t.Fatalf("stale save = %v", err)
+	}
+	if got := modelRecordOf(t, c, "task.example"); got.Revision != 1 || got.Binding != newer {
+		t.Fatalf("concurrent save lost: %+v", got)
+	}
 }
