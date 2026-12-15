@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -21,17 +24,82 @@ import (
 // codexDesktopPipe is the App's bus. A variable for tests: none of them may reach the user's App.
 var codexDesktopPipe = `\\.\pipe\codex-ipc`
 
-// codexDesktopAvailable: the App runs in this session (its pipe is there) and keeps its sidebar in home (its
-// .codex-global-state.sqlite or .codex-global-state.json). The pipe is one per session whatever the home, so the
-// state file is what ties it to one.
+// Recent builds expose the native thread queue without the legacy follower pipe.
+// A queue can accept a message, but cannot interrupt a turn on the follower bus.
 func codexDesktopAvailable(home string) bool {
-	if home == "" || !codexPipeUp(codexDesktopPipe) {
-		return false
-	}
-	return codexGlobalStateExists(home)
+	return codexDesktopBusAvailable(home) || codexDesktopQueueCLI(home) != ""
 }
 
-func codexDesktopBusAvailable(home string) bool { return codexDesktopAvailable(home) }
+func codexDesktopBusAvailable(home string) bool {
+	return home != "" && codexPipeUp(codexDesktopPipe) && codexGlobalStateExists(home)
+}
+
+var getCodexPackageFamily = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetPackageFamilyName")
+
+// Windows can keep old copies of the CLI around after an update. Match the
+// running GUI's package to the registered codex:// handler before using its CLI.
+func codexPackageFamily(pid uint32) string {
+	if getCodexPackageFamily.Find() != nil {
+		return ""
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(h)
+	var buf [256]uint16
+	n := uint32(len(buf))
+	r, _, _ := getCodexPackageFamily.Call(uintptr(h), uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&buf[0])))
+	if r != 0 {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:])
+}
+
+func codexQueuePackageMatches(handler, family string) bool {
+	name, app, ok := strings.Cut(handler, "!")
+	return ok && app != "" && strings.HasPrefix(strings.ToLower(name), "openai.codex_") && strings.EqualFold(name, family)
+}
+
+func runningCodexDesktopCLI(home string) string {
+	user, err := os.UserHomeDir()
+	if err != nil || !codexQueueDefaultHome(home, user) || !codexGlobalStateExists(home) {
+		return ""
+	}
+	handler := assocString("codex", assocStrAppID)
+	var session uint32
+	if handler == "" || windows.ProcessIdToSessionId(uint32(os.Getpid()), &session) != nil {
+		return ""
+	}
+	for _, p := range scanCodexProcesses() {
+		if !p.desktop || p.endpoint != "" || (p.home != "" && !codexQueueDefaultHome(p.home, user)) {
+			continue
+		}
+		var sid uint32
+		if windows.ProcessIdToSessionId(uint32(p.pid), &sid) != nil || sid != session {
+			continue
+		}
+		exe, err := processExecPath(p.pid)
+		if err != nil || !strings.EqualFold(filepath.Base(exe), "ChatGPT.exe") || !codexQueuePackageMatches(handler, codexPackageFamily(uint32(p.pid))) {
+			continue
+		}
+		cli := filepath.Join(filepath.Dir(exe), "resources", "codex.exe")
+		if st, err := os.Stat(cli); err == nil && st.Mode().IsRegular() {
+			return cli
+		}
+	}
+	return ""
+}
+
+var codexDesktopQueueCLI = func(home string) string {
+	cli := runningCodexDesktopCLI(home)
+	if cli != "" {
+		if _, err := codexQueueHelp(context.Background(), cli, home); err == nil {
+			return cli
+		}
+	}
+	return ""
+}
 
 // codexPipeUp says whether the named pipe exists, from the pipe namespace's listing: opening it (os.Stat does, through
 // CreateFile) would take one of the App's free instances for a moment, or connect to it. Kept a few seconds, as the

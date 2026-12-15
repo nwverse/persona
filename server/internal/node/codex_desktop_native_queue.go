@@ -37,9 +37,8 @@ type codexQueueProbe struct {
 	retryAt time.Time
 }
 
-var codexDesktopQueueCLI = func(home string) string {
-	// Windows sends through the follower pipe. Listing must use the same transport as sending.
-	if home == "" || runtime.GOOS == "windows" {
+func unixCodexDesktopQueueCLI(home string) string {
+	if home == "" {
 		return ""
 	}
 	userHome, err := os.UserHomeDir()
@@ -217,23 +216,42 @@ func codexQueueThreadCLI(ctx context.Context, cli string, src codexSource) strin
 	return cli
 }
 
+// A codex:// link carries only a thread ID, so it cannot select a different profile.
+func codexQueueDefaultHome(home, user string) bool {
+	target := canonicalCodexHome(home, user)
+	return target != "" && strings.EqualFold(target, canonicalCodexHome(filepath.Join(user, ".codex"), user))
+}
+
 func codexQueueCanOpen(cli, home string) bool {
 	return codexQueueCanOpenIn(cli, home, nil)
 }
 
 func codexQueueCanOpenIn(cli, home string, pass *codexListPass) bool {
 	userHome, err := os.UserHomeDir()
+	if runtime.GOOS == "windows" {
+		return err == nil && cli != "" && codexQueueDefaultHome(home, userHome)
+	}
 	return runtime.GOOS == "darwin" && codexQueueApp(cli) != "" && err == nil &&
 		canonicalCodexHomeIn(home, userHome, pass) == canonicalCodexHomeIn(filepath.Join(userHome, ".codex"), userHome, pass)
 }
 
 func (p *codexListPass) desktopQueueAvailable(src codexSource) bool {
 	cli := p.desktopQueueCLI(src.home)
+	if runtime.GOOS == "windows" {
+		// The pass already checked the profile and GUI once for this home.
+		return cli != "" && rolloutUUID(src.thread)
+	}
 	return cli != "" && (codexQueueCanOpenIn(cli, src.home, p) || codexQueueDesktopWriter(context.Background(), "", src))
 }
 
 // Target the same bundle as the sender CLI even when a second app handles codex:// links.
 var openCodexQueueThread = func(ctx context.Context, cli string, src codexSource) error {
+	if runtime.GOOS == "windows" {
+		if !rolloutUUID(src.thread) || !codexQueueCanOpen(cli, src.home) || !strings.EqualFold(cli, codexDesktopQueueCLI(src.home)) {
+			return errors.New("invalid Windows desktop queue target")
+		}
+		return openCodexThread(src.thread)
+	}
 	// A loaded thread already has an owner to drain the queue. Only open a window
 	// when necessary, so a phone send to another loaded chat leaves the Mac's focus alone.
 	if codexQueueLegacyOwner(ctx, "", src) {
