@@ -504,5 +504,6 @@
   "title_cross_space_borrow": "Let the main conversation borrow from private spaces",
   "change_cross_space_borrow": "“Let the main conversation borrow from private spaces”: {before} → {after}",
   "title_rework_escalation": "Escalate the model on rework",
-  "inbox_run_change": "Inbox automation registration ({sources} source(s), {scripts} script(s), {rules} rule(s))"
+  "inbox_run_change": "Inbox automation registration ({sources} source(s), {scripts} script(s), {rules} rule(s))",
+  "change_rework_escalation": "Rework-driven model escalation: {before} → {after}. The ladder applies to subsequent task reviews."
 }

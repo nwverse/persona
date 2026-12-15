@@ -504,5 +504,6 @@
   "title_cross_space_borrow": "允许主对话临时借阅隐私空间",
   "change_cross_space_borrow": "允许主对话临时借阅隐私空间：{before} → {after}",
   "title_rework_escalation": "打回时自动升级模型",
-  "inbox_run_change": "收件箱自动化登记（{sources} 个命令来源、{scripts} 个脚本、{rules} 条规则）"
+  "inbox_run_change": "收件箱自动化登记（{sources} 个命令来源、{scripts} 个脚本、{rules} 条规则）",
+  "change_rework_escalation": "打回时自动升级模型：{before} → {after}。梯子对后续任务评审生效。"
 }
