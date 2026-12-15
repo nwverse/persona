@@ -942,7 +942,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const endedThrough = live.streamEndedThrough;
   const inputAfterPreview = endedThrough !== undefined && endedThrough > 0 &&
     live.items.some((item) => item.seq > endedThrough && !item.queued && !item.withdrawn && isUserInput(item));
-  const replyPreview = inputAfterPreview ? "" : live.streaming;
+  // A queued bubble can follow the saved copy within the same turn.
+  const progress = assistant && !outgoing && lastSeg?.user?.queued && !lastSeg.answer &&
+    segs.findLast((seg) => seg.answer || (seg.user && !seg.user.queued))?.answer;
+  const savedPreview = progress && !progress.codex_heartbeat_quiet && progress.text?.trim() === live.streaming.trim();
+  const replyPreview = inputAfterPreview || savedPreview ? "" : live.streaming;
   const streamEnded = !inputAfterPreview && (live.streamEnded || state === "needs_you" && Boolean(replyPreview));
   const [awaitNow, setAwaitNow] = useState(() => Date.now());
   // a message whose wait the hub took a stop for (#2450): it is no longer worked on, so Working… and Interrupt go at
