@@ -5,6 +5,8 @@ import { t } from "../i18n";
 import { useSyncExternalStore } from "react";
 import { chordParts, DIGITS, type Bindings, type LabeledShortcutDef, type Platform, type ShortcutScope } from "./shortcuts";
 import type { Route } from "./router";
+import { sidebarPageEnabled } from "./sidebar-eligibility";
+import type { SidebarPrefs } from "./sidebar-pages";
 import type { PaneState, TermSpace } from "./terminals";
 import type { AgentSurface } from "./agent-kind";
 import type { IconName } from "../ui/icons";
@@ -283,7 +285,7 @@ export function textScore(title: string, hay: readonly (string | undefined)[], t
 }
 
 /** A page ⌘K goes to: the sidebar's entries (NavPage), with the other words it answers to. */
-export interface PlaceInput {
+export interface PlaceInput extends PaletteEligibility {
   key: string;
   title: string;
   icon: IconName;
@@ -293,6 +295,15 @@ export interface PlaceInput {
   run?: () => void;
   /** More words that find it, space-separated (inbox mail lark…). */
   words?: string;
+}
+
+export type PaletteNavPage = Pick<PlaceInput, "icon" | "navIconUrl" | "to"> & { k: string; label: string; modulePage?: true };
+
+/** Use the catalog before sidebar omissions. Only project fields that affect navigation or search. */
+export function palettePages(candidates: readonly PaletteNavPage[], prefs?: SidebarPrefs): PlaceInput[] {
+  return candidates.filter((p) => sidebarPageEnabled(p, prefs)).map((p) => ({
+    key: p.k, title: p.label, icon: p.icon, navIconUrl: p.navIconUrl, to: p.to, paletteEnabled: true,
+  }));
 }
 
 /** Fixed destinations are opt-in. Navigation and extension providers supply their own eligibility. */
