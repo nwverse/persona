@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -58,6 +59,11 @@ func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req s
 		return nodeproto.CLIApproval{Reason: i18n.T(i18n.Resolve(req.Locale).Or(i18n.Default), key)}
 	}
 	var in nodeproto.CLIInvocation
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		if pid, err := hookPeerPID(c); err != nil || pid <= 0 {
+			return refuse("node-larkgate.runtime_denied")
+		}
+	}
 	if req.Guest || n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) ||
 		len(req.Input) > 1<<20 || json.Unmarshal(req.Input, &in) != nil || !filepath.IsAbs(in.Cwd) {
 		return refuse("node-larkgate.runtime_denied")
@@ -65,23 +71,35 @@ func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req s
 	if guest, _, _, _, _ := n.guestSessionInfo(req.SessionID, in.Cwd); guest {
 		return refuse("node-larkgate.runtime_denied")
 	}
-	cfg, known := n.assistantLarkKnown(ctx)
-	if !known || n.assistantLarkInvalid() || cfg.CLI == nil {
+	n.assistantLarkKnown(ctx)
+	n.mu.Lock()
+	cfg, gen, valid := n.larkCfg, n.larkCfgGen, !n.larkCfgInvalid && !n.larkCfgAt.IsZero()
+	n.mu.Unlock()
+	if !valid || cfg.CLI == nil || larkGateRules() == nil || ctx.Err() != nil {
 		return refuse("node-larkgate.readonly_unavailable")
 	}
-	bin := n.larkCLIBin(cfg.CLI)
+	bin := n.larkCLIBinIn(ctx, cfg.CLI)
 	if _, err := exec.LookPath(bin); !filepath.IsAbs(bin) || err != nil {
 		return refuse("node-larkgate.readonly_unavailable")
 	}
-	if reason := proveLarkCLIReadOnlyArgs(in.Args, gatewayRequest{config: cfg, risk: n.larkCLIRisk(cfg)}, true); reason != "" {
+	if reason := proveLarkCLIReadOnlyArgs(in.Args, gatewayRequest{config: cfg, risk: n.larkCLIRiskIn(ctx, cfg, true)}, true); reason != "" {
 		return refuse(reason)
 	}
-	// Resolution and risk probes can outlive a policy refresh.
-	n.mu.Lock()
-	current := !n.larkCfgInvalid && n.larkCfg.CLI == cfg.CLI
-	n.mu.Unlock()
-	if !current || ctx.Err() != nil {
+	reply := n.larkCLIReadonlyReply(ctx, cfg, gen, bin)
+	if !reply.Allow {
 		return refuse("node-larkgate.readonly_unavailable")
+	}
+	return reply
+}
+
+// Resolution and risk probes can outlive a policy refresh.
+func (n *Node) larkCLIReadonlyReply(ctx context.Context, cfg proto.AssistantLark, gen uint64, bin string) nodeproto.CLIApproval {
+	n.observeAssistantLarkTransport()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.larkCfgInvalid || n.larkCfgAt.IsZero() || n.larkCfgGen != gen || n.larkCfg.CLI != cfg.CLI ||
+		larkGateRules() == nil || ctx.Err() != nil {
+		return nodeproto.CLIApproval{}
 	}
 	return nodeproto.CLIApproval{Allow: true, Bin: bin, Prefix: larkCLIProfile(cfg.CLI)}
 }

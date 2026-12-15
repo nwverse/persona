@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,7 +55,7 @@ func runtimeCLIRig(t *testing.T, mode string, space, remote bool) (*Node, *fakeH
 	writeExecutable(t, real, code)
 	n.larkCfg = proto.AssistantLark{CLI: &proto.LarkCLI{Bin: real, Profile: "work"}}
 	n.larkCfgAt = time.Now().Add(time.Hour)
-	n.larkRisks = map[string]string{"work\x00im +chat-messages-list": "read", "work\x00docs +update": "write", "work\x00docs list": "read", "work\x00docs get": "read", "work\x00docs search": "read", "work\x00im +messages-send": "write", "work\x00drive files delete": "high-risk-write", "work\x00docs dangerous": "high-risk-write", "work\x00custom unknown": ""}
+	n.larkRisks = map[string]string{"work\x00docs +update": "write", "work\x00docs list": "read", "work\x00docs get": "read", "work\x00docs search": "read", "work\x00im +messages-send": "write", "work\x00drive files delete": "high-risk-write", "work\x00docs dangerous": "high-risk-write", "work\x00custom unknown": ""}
 	n.procs[testThread] = &assistantProc{id: testThread, agent: "claude", cwd: cwd, exited: make(chan struct{})}
 	n.noteModes(testThread, mode, "")
 	exe, err := os.Executable()
@@ -94,12 +97,9 @@ func TestLarkCLIRuntimeReadScript(t *testing.T) {
 	if err != nil || decision != "" || len(hub.interactions()) != 0 {
 		t.Fatalf("script was checked before argv: decision=%q err=%v cards=%d", decision, err, len(hub.interactions()))
 	}
-	if err := runRuntimeScript(t, cwd, base, script); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(calls)
-	if err != nil || !strings.Contains(string(b), "GET") || len(hub.interactions()) != 0 {
-		t.Fatalf("read did not execute without cards: %s %v cards=%d", b, err, len(hub.interactions()))
+	err = runRuntimeScript(t, cwd, base, script)
+	if got := larkCLICalls(t, calls); err != nil || len(got) != 1 || !strings.Contains(got[0], "GET") || len(hub.interactions()) != 0 {
+		t.Fatalf("read did not execute without cards: %s %v cards=%d", got, err, len(hub.interactions()))
 	}
 }
 
@@ -111,11 +111,9 @@ func TestLarkCLIRuntimeSendScript(t *testing.T) {
 	if d, _, err := n.larkCheck(context.Background(), testThread, cwd, command, proto.Interaction{SessionID: testThread, Cwd: cwd}); d != "" || err != nil || len(hub.interactions()) != 0 {
 		t.Fatalf("premature script card: %q %v", d, err)
 	}
-	if err := runRuntimeScript(t, cwd, base, script); err == nil {
-		t.Fatal("denied send executed")
-	}
+	err := runRuntimeScript(t, cwd, base, script)
 	cards := hub.interactions()
-	if len(cards) != 1 || !cards[0].OutwardWrite || strings.Contains(cards[0].Summary, "subprocess") {
+	if err == nil || len(cards) != 1 || !cards[0].OutwardWrite || strings.Contains(cards[0].Summary, "subprocess") {
 		t.Fatalf("need one actual send card: %+v", cards)
 	}
 	if _, err := os.Stat(calls); !os.IsNotExist(err) {
@@ -124,19 +122,80 @@ func TestLarkCLIRuntimeSendScript(t *testing.T) {
 }
 
 func TestLarkCLIReadonlySocket(t *testing.T) {
-	n, hub, _, _, _ := runtimeCLIRig(t, proto.ModeBypass, false, false)
+	n, hub, _, _, calls := runtimeCLIRig(t, proto.ModeBypass, false, false)
 	t.Setenv("PERSONA_HOME", shortTempDir(t))
 	t.Setenv("PERSONA_LARK_CLI_GATE", "")
 	n.larkCfg.Rules = []proto.LarkRule{{Method: "CLI", Path: "/docs/get", Action: "deny"}, {Method: "CLI", Path: "/docs/list", Action: "confirm"}}
+	// Even an upstream read rating must not authorize downloads or exports.
+	writeExecutable(t, n.larkCfg.CLI.Bin, "#!/bin/sh\ncase \"$*\" in\n*' --help') echo 'Risk: read';;\n*) echo \"$*\" >> "+shellQuote(calls)+";;\nesac\n")
+	n.runtimes = newRuntimeRegistry()
 	if _, err := n.listenOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"--help", "--version", "im +chat-messages-list", "docs get", "docs list", "im +messages-send", "auth login", "im +messages-resources-download", "--profile other docs search", "docs search -o out", "docs search --output=out", "im +chat-messages-list --download-resources", "docs search -qo out", "custom unknown"} {
-		want := command == "--help" || command == "--version" || command == "im +chat-messages-list"
+	run := func(command string, want bool) {
+		t.Helper()
 		var stderr strings.Builder
 		if code := nodeclient.RunLarkCLI(t.Context(), strings.Fields("-- "+command), nil, io.Discard, &stderr); (code == 0) != want || len(hub.interactions()) != 0 {
 			t.Fatalf("%s: exit %d, cards %d, %s", command, code, len(hub.interactions()), stderr.String())
 		}
+	}
+	for _, command := range []string{"--help", "--version", "im +chat-messages-list", "docs +search --query -foo", "docs +fetch --keyword -out"} {
+		run(command, true)
+	}
+	for _, command := range []string{
+		"docs get", "docs list", "im +messages-send", "auth login", "im +messages-resources-download", "--profile other docs search",
+		"docs search -o out", "docs search --output=out", "im +chat-messages-list --download-resources", "docs search -qo out",
+		"drive +export", "slides +xml-get", "api GET /items/delete", "api GET /items --params @input", "--unknown=x docs get",
+	} {
+		run(command, false)
+	}
+	if got := larkCLICalls(t, calls); !slices.Equal(got, []string{"--profile work --version", "--profile work im +chat-messages-list", "--profile work docs +search --query -foo", "--profile work docs +fetch --keyword -out"}) {
+		t.Fatalf("executed %q", got)
+	}
+	for guest, cwd := range map[bool]string{false: "relative", true: n.home} {
+		input, _ := json.Marshal(nodeproto.CLIInvocation{Args: []string{"--version"}, Cwd: cwd})
+		raw, err := nodeclient.Dial(t.Context(), nodeclient.Request{Kind: nodeclient.LarkCLIReadonlyKind, Guest: guest, Input: input})
+		var reply nodeproto.CLIApproval
+		if err != nil || json.Unmarshal(raw, &reply) != nil || reply.Allow || reply.Reason == "" || reply.Bin != "" {
+			t.Fatalf("guest=%v: %s %v", guest, raw, err)
+		}
+	}
+	old := hookPeerPID
+	hookPeerPID = func(net.Conn) (int, error) { return 0, nil }
+	run("--version", false)
+	hookPeerPID = old
+	const id = "agy-socket-worker"
+	n.state.put(id, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting})
+	h := n.runtimes.add(nil)
+	h.ready, h.pid, h.procID = true, os.Getppid(), osproc.Identify(os.Getppid())
+	h.hello.Runtime, h.hello.Agent, h.hello.Caps.Assistant, h.hello.Caps.GuestIsolation = agyRuntimeID, agyAgent, true, true
+	h.attestedPIDs = map[string]attestedWorker{id: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}}
+	h.assistantPIDs = map[string]int{id: os.Getpid()}
+	run("--version", false)
+	n.state.put(id, sessionState{Launcher: agyAgent, RuntimeAssistant: true})
+	n.runtimes.demoteAttestedWorker(h, id)
+	run("--version", false)
+}
+
+func TestLarkCLIReadonlyStaleProof(t *testing.T) {
+	n, _, _, _, _ := runtimeCLIRig(t, proto.ModeDefault, false, false)
+	n.observeAssistantLarkTransport()
+	cfg, gen := n.larkCfg, n.larkCfgGen
+	allowed := func() bool { return n.larkCLIReadonlyReply(t.Context(), cfg, gen, cfg.CLI.Bin).Allow }
+	if !allowed() {
+		t.Fatal("current proof rejected")
+	}
+	n.mu.Lock()
+	n.invalidateAssistantLarkLocked()
+	n.larkCfgInvalid, n.larkCfgAt = false, time.Now()
+	n.mu.Unlock()
+	if allowed() {
+		t.Fatal("old generation accepted after refresh")
+	}
+	gen = n.larkCfgGen
+	n.observeAssistantLarkTransportState(n.larkCfgTransport+1, false)
+	if allowed() {
+		t.Fatal("transport change accepted")
 	}
 }
 
@@ -248,8 +307,7 @@ func TestLarkCLIRuntimePreparedEnvironment(t *testing.T) {
 }
 
 func TestLarkCLIRuntimeCodexBypassWithoutCommandCallback(t *testing.T) {
-	approval, _ := codexPolicy(proto.ModeBypass)
-	if approval != "never" {
+	if approval, _ := codexPolicy(proto.ModeBypass); approval != "never" {
 		t.Fatal("test must cover native Codex approvals disabled")
 	}
 	n, hub, cwd, base, calls := runtimeCLIRig(t, proto.ModeBypass, false, false)

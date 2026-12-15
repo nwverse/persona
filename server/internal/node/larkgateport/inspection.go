@@ -239,13 +239,10 @@ func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, 
 		case strings.HasPrefix(a, "--"):
 			flags = append(flags, a)
 			key, _, inline := strings.Cut(a, "=")
-			if inline {
-				continue
-			}
-			if !boolFlags[key] && !valueFlags[key] && !seenWord {
+			if !seenWord && !boolFlags[key] && !valueFlags[key] {
 				leadingUnknown = true
 			}
-			if boolFlags[key] {
+			if inline || cliSwitch(words, key, boolFlags) {
 				continue
 			}
 			if i+1 < len(args) { // a value flag consumes the next token even when it starts with "-"
@@ -254,11 +251,20 @@ func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, 
 			}
 		default: // short flag(s)
 			flags = append(flags, a)
+			if !seenWord {
+				for _, ch := range a[1:] {
+					key := "-" + string(ch)
+					if ch == '=' || valueFlags[key] && !boolFlags[key] {
+						break
+					}
+					if !boolFlags[key] {
+						leadingUnknown = true
+						break
+					}
+				}
+			}
 			if strings.Contains(a, "=") || len(a) > 2 || boolFlags[a] {
 				continue // attached value (-ofile), a boolean cluster (-vh), or a known boolean short flag
-			}
-			if !boolFlags[a] && !valueFlags[a] && !seenWord {
-				leadingUnknown = true
 			}
 			// A bare two-character short flag (-o, -q, or an unknown -x) consumes the next word: Cobra does the
 			// same when the flag has no NoOptDefVal, and an unknown short flag cannot be proven boolean here.
@@ -269,4 +275,10 @@ func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, 
 		}
 	}
 	return words, flags, leadingUnknown
+}
+
+// The generated inventory spans multiple commands. Fetch takes a keyword value
+// even though other commands also register a boolean with that spelling.
+func cliSwitch(words []string, key string, switches map[string]bool) bool {
+	return switches[key] && !(key == "--keyword" && len(words) == 2 && words[0] == "docs" && words[1] == "+fetch")
 }

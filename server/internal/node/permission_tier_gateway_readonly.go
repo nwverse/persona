@@ -261,19 +261,17 @@ func staticGateRequest(args []string) bool {
 }
 
 func proveLarkCLIReadOnlyArgs(args []string, req gatewayRequest, actual bool) string {
-	if len(args) == 0 {
+	if !larkgateport.ReadonlyArgs(args, larkCLIKnownBoolFlags, larkCLIKnownValueFlags, larkCLIRead) {
 		return "node-larkgate.readonly_required"
 	}
-	for _, a := range args {
-		key, _, _ := strings.Cut(a, "=")
-		if key == "--output" || key == "--output-dir" || key == "--output-name" || key == "--download-resources" || key == "--profile" ||
-			(strings.HasPrefix(key, "-") && !strings.HasPrefix(key, "--") && strings.Contains(key, "o")) {
-			return "node-larkgate.readonly_required"
-		}
+	risk := req.readonlyRisk
+	if risk == nil {
+		risk = req.risk
 	}
-	c, deny, ok := parseLarkCLIArgs(args, req.risk, req.remote, actual)
+	c, deny, ok := parseLarkCLIArgs(args, risk, req.remote, actual)
 	if !ok || deny != "" || c.Risk == larkCLIMissing || larkInvalidClientIDReason(c) != "" ||
-		!c.cliRead() || !larkCallRead(req.config.Gates, c) || c.isCLIResourceDownload() {
+		!c.cliRead() || !larkCallRead(req.config.Gates, c) || c.isCLIResourceDownload() || larkDeletionCall(c) ||
+		c.Method == "CLI" && larkCLIKnownWrites[strings.Trim(c.Path, "/")] {
 		return "node-larkgate.readonly_required"
 	}
 	if larkDecision(req.config, c) != "allow" {
