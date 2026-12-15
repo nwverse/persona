@@ -201,7 +201,7 @@ func (s *Service) approveParkWatchOrRecheck(ctx context.Context, ask parkWatchAs
 	}
 	url := strings.TrimSpace(*source)
 	switch {
-	case !parkSourceURL(url):
+	case !parkwatch.SourceURL(url):
 		return errors.New("recheck_url_if_approval_required requires the external job's HTTP(S) source URL")
 	case strings.TrimSpace(target) == "":
 		return errors.New("a scheduled recheck requires an explicit external job target")

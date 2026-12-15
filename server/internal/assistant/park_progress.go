@@ -39,25 +39,6 @@ func latestParkReading(v *Supervision) *TaskReview {
 
 // Evidence prose (including a newly timestamped queue reading) is not a product.
 // Keep explicit artifact declarations and stable URL/path/commit references only.
-func parkReportArtifact(s string) bool {
-	if validWebURL(s) != "" || strings.HasPrefix(s, "/") {
-		return true
-	}
-	kind, ref, ok := strings.Cut(s, " ")
-	if ok && strings.TrimSpace(ref) != "" && slices.Contains([]string{"pr", "commit", "branch", "doc", "build", "url", "file"}, strings.ToLower(kind)) {
-		return true
-	}
-	if len(s) < 7 || len(s) > 64 {
-		return false
-	}
-	for _, c := range s {
-		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
-			return false
-		}
-	}
-	return true
-}
-
 func (v *Supervision) captureParkReading(p Parked, checks []ReviewCheck) *parkWaitReading {
 	prev := latestParkReading(v)
 	reading := &parkWaitReading{Blocker: normalizeParkBlocker(p.Reason), Count: 1}
@@ -80,7 +61,7 @@ func (v *Supervision) captureParkReading(p Parked, checks []ReviewCheck) *parkWa
 	}
 	if v.Progress != nil {
 		for _, e := range v.Progress.Evidence {
-			if e = strings.TrimSpace(e); parkReportArtifact(e) {
+			if e = strings.TrimSpace(e); parkwatch.ReportArtifact(e) {
 				reading.Artifacts = append(reading.Artifacts, e)
 			}
 		}
@@ -107,7 +88,7 @@ func (v *Supervision) captureParkReading(p Parked, checks []ReviewCheck) *parkWa
 		}
 		for _, line := range strings.Split(text, "\n") {
 			key, value, ok := strings.Cut(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- ")), ":")
-			if ok && strings.EqualFold(strings.TrimSpace(key), "Artifact") && parkReportArtifact(strings.TrimSpace(value)) {
+			if ok && strings.EqualFold(strings.TrimSpace(key), "Artifact") && parkwatch.ReportArtifact(strings.TrimSpace(value)) {
 				reading.Artifacts = append(reading.Artifacts, strings.TrimSpace(value))
 			}
 		}
