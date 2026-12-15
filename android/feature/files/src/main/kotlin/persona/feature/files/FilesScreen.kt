@@ -417,7 +417,7 @@ private fun FilesBrowser(
                         canDownload = selectionCanDownload,
                         canCopy = controller.copiesFiles && writable,
                         canMove = controller.editsFiles && writable,
-                        canCompress = controller.zipsFiles && writable,
+                        canCompress = controller.zipsFiles && writable && placement.shown(FileCompress),
                         canTrash = controller.editsFiles && writable,
                         busy = opBusy,
                         onDownload = {

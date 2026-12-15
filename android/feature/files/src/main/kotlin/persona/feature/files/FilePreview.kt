@@ -171,7 +171,7 @@ internal fun FilePreview(
                     busy = downloadBusy,
                     onSaveDefault = downloads.saveDefault,
                     onSaveAs = downloads.saveAs,
-                    onShare = downloads.share,
+                    onShare = downloads.share.takeIf { placement.shown(FilePreviewShare) },
                 )
             }
             if (options.isNotEmpty()) JIconButton(PhIcons.DotsThree, stringResource(R.string.files_preview_options), { menu = true })
