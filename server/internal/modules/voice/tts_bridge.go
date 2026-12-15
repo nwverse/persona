@@ -1432,8 +1432,8 @@ func isTTSJapaneseMarker(r rune) bool {
 
 // observeText updates the turn's inferred language from newly arrived text (ttsBridge.mu held).
 // Any kana or U+3005 locks the turn to "ja" for the rest of the turn; otherwise >= 8 Han runes
-// without kana infers "zh". English-only replies have neither and stay undecided (""), so
-// language is omitted when no earlier turn in the call established one.
+// without kana infers "zh". Turns with neither kana nor Han characters (such as English-only or
+// symbol-only replies) stay undecided ("") with hanCount == 0 and omit language.
 func (t *ttsTurn) observeText(delta string) {
 	if t.lang == "ja" {
 		return
@@ -1453,14 +1453,19 @@ func (t *ttsTurn) observeText(delta string) {
 }
 
 // turnLang returns the language hint to send for a piece of turn t: the turn's own decided
-// language if known, else the previous turn's language in this call, else "".
+// language if known; else the previous turn's language in this call only when the turn has
+// received at least one Han character (so English-only or symbol-only turns do not inherit
+// "ja"/"zh"); else "".
 func (b *ttsBridge) turnLang(t *ttsTurn) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if t.lang != "" {
 		return t.lang
 	}
-	return b.lastLang
+	if t.hanCount > 0 {
+		return b.lastLang
+	}
+	return ""
 }
 
 func (b *ttsBridge) finishTurn(t *ttsTurn, cancelled bool, err error) {

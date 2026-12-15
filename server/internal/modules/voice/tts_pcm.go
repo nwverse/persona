@@ -218,7 +218,12 @@ func (e *ttsFieldRefusal) Error() string {
 	return "tts: the speech endpoint answered with an event stream"
 }
 
-func (e *ttsFieldRefusal) Unwrap() error { return e.status }
+func (e *ttsFieldRefusal) Unwrap() error {
+	if e.status == nil {
+		return nil // an event-stream refusal has no status; a typed nil would make errors.As yield a nil *ttsStatusError
+	}
+	return e.status
+}
 
 func unwrapTTSFieldRefusal(err error) error {
 	var refusal *ttsFieldRefusal
@@ -271,7 +276,7 @@ func ttsNamesLanguage(raw []byte) bool {
 // ttsBadRequest reports whether err is an HTTP 400 or 422 from the endpoint.
 func ttsBadRequest(err error) bool {
 	var status *ttsStatusError
-	return errors.As(err, &status) && (status.status == http.StatusBadRequest || status.status == http.StatusUnprocessableEntity)
+	return errors.As(err, &status) && status != nil && (status.status == http.StatusBadRequest || status.status == http.StatusUnprocessableEntity)
 }
 
 func (c *ttsClient) markStreamRefused() {
@@ -286,8 +291,8 @@ func (c *ttsClient) markLanguageRefused() {
 	}
 }
 
-// ttsResendAcceptedRefusal reports whether a resend without an optional field proves the endpoint
-// refused that field: audio succeeded, or (before the field has ever worked on this client) a
+// ttsResendAcceptedRefusal reports whether a resend without "stream": true proves the endpoint
+// refused it: audio succeeded, or (before "stream": true has ever worked on this client) a
 // non-400/422 HTTP status answered instead.
 func ttsResendAcceptedRefusal(err error, previouslyAccepted bool) bool {
 	if err == nil {
@@ -297,7 +302,27 @@ func ttsResendAcceptedRefusal(err error, previouslyAccepted bool) bool {
 		return false
 	}
 	var status *ttsStatusError
-	return errors.As(err, &status) && !ttsBadRequest(status)
+	return errors.As(err, &status) && status != nil && !ttsBadRequest(status)
+}
+
+// ttsTransientStatus reports whether code is a transient or overload HTTP status (408, 429, or 5xx)
+// that does not prove an omitted field caused an earlier 400/422.
+func ttsTransientStatus(code int) bool {
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
+}
+
+// ttsLangResendAcceptedRefusal reports whether a resend without "language" proves the endpoint
+// refused "language": audio succeeded, or (before "language" has ever worked on this client) a
+// non-400/422, non-transient HTTP status answered instead (408, 429, and 5xx do not drop "language").
+func ttsLangResendAcceptedRefusal(err error, previouslyAccepted bool) bool {
+	if err == nil {
+		return true
+	}
+	if previouslyAccepted {
+		return false
+	}
+	var status *ttsStatusError
+	return errors.As(err, &status) && status != nil && !ttsBadRequest(status) && !ttsTransientStatus(status.status)
 }
 
 // streamPCM posts text to the configured speech URL and invokes onChunk as 2-byte aligned
@@ -312,8 +337,8 @@ func (c *ttsClient) streamPCM(ctx context.Context, text, voice string, onChunk f
 //   - until a request carrying that field has worked on this client, any HTTP 400/422 (or an event
 //     stream for "stream") is retried without it (an endpoint that rejects unknown fields need not
 //     name the field). The field stops being sent for the call only when the endpoint answers the
-//     resend with audio or a status other than 400/422 (a 400/422 means the request, not the field,
-//     was bad; a network error proves nothing);
+//     resend with audio or a non-400/422 status (and for "language", not a transient 408/429/5xx;
+//     a 400/422 means the request, not the field, was bad; a network error proves nothing);
 //   - after that field has worked once, only an event stream (for "stream") or a 400/422 naming the
 //     field is retried, and the field stops being sent only when the resend works.
 func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts ttsPieceOpts, onChunk func(pcm []byte, rate int) error) error {
@@ -345,7 +370,7 @@ func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts tt
 		if ttsResendAcceptedRefusal(plain, streamAccepted) {
 			c.markStreamRefused()
 		}
-		if ttsResendAcceptedRefusal(plain, langAccepted) {
+		if ttsLangResendAcceptedRefusal(plain, langAccepted) {
 			c.markLanguageRefused()
 		}
 		return unwrapTTSFieldRefusal(plain)
@@ -355,7 +380,7 @@ func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts tt
 	// then both, so refusing one field does not needlessly disable the other.
 	if dropStream && dropLang {
 		r1 := c.streamOnce(ctx, text, voice, true, "", c.markLanguageRefused, opts, onChunk)
-		if ttsResendAcceptedRefusal(r1, langAccepted) {
+		if ttsLangResendAcceptedRefusal(r1, langAccepted) {
 			c.markLanguageRefused()
 			return unwrapTTSFieldRefusal(r1)
 		}
@@ -378,6 +403,8 @@ func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts tt
 		}, opts, onChunk)
 		if ttsResendAcceptedRefusal(r3, false) {
 			c.markStreamRefused()
+		}
+		if ttsLangResendAcceptedRefusal(r3, false) {
 			c.markLanguageRefused()
 		}
 		return unwrapTTSFieldRefusal(r3)
@@ -400,7 +427,7 @@ func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts tt
 		c.markStreamRefused()
 		return unwrapTTSFieldRefusal(plain)
 	}
-	if dropLang && ttsResendAcceptedRefusal(plain, langAccepted) {
+	if dropLang && ttsLangResendAcceptedRefusal(plain, langAccepted) {
 		c.markLanguageRefused()
 		return unwrapTTSFieldRefusal(plain)
 	}
@@ -417,9 +444,9 @@ func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts tt
 			}, opts, onChunk)
 			if ttsResendAcceptedRefusal(plain2, streamAccepted) {
 				c.markStreamRefused()
-				if dropLang && ttsResendAcceptedRefusal(plain2, langAccepted) {
-					c.markLanguageRefused()
-				}
+			}
+			if dropLang && ttsLangResendAcceptedRefusal(plain2, langAccepted) {
+				c.markLanguageRefused()
 			}
 			return unwrapTTSFieldRefusal(plain2)
 		}
@@ -430,11 +457,11 @@ func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts tt
 					c.markStreamRefused()
 				}
 			}, opts, onChunk)
-			if ttsResendAcceptedRefusal(plain2, langAccepted) {
+			if ttsLangResendAcceptedRefusal(plain2, langAccepted) {
 				c.markLanguageRefused()
-				if dropStream && ttsResendAcceptedRefusal(plain2, streamAccepted) {
-					c.markStreamRefused()
-				}
+			}
+			if dropStream && ttsResendAcceptedRefusal(plain2, streamAccepted) {
+				c.markStreamRefused()
 			}
 			return unwrapTTSFieldRefusal(plain2)
 		}

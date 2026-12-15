@@ -1442,3 +1442,165 @@ func TestTTSClientLanguageRefusalFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestTTSClientLanguageNamed422ThenEventStream(t *testing.T) {
+	// Strict-schema 422 naming "language" followed by an event-stream answer to "stream": true
+	// must not dereference a typed-nil *ttsStatusError in Unwrap(); it must fall back cleanly to
+	// plain audio and disable both fields for the rest of the call.
+	type sent struct {
+		stream bool
+		lang   string
+	}
+	var mu sync.Mutex
+	var reqs []sent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/audio/speech" {
+			http.NotFound(w, r)
+			return
+		}
+		var req ttsSpeechRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		reqs = append(reqs, sent{req.Stream, req.Language})
+		mu.Unlock()
+		if req.Language != "" {
+			http.Error(w, `{"detail":[{"loc":["body","language"],"msg":"extra fields not permitted"}]}`, http.StatusUnprocessableEntity)
+			return
+		}
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {}\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "audio/pcm")
+		_, _ = w.Write(buildTestPCM(10, 1))
+	}))
+	defer srv.Close()
+
+	cli := newTTSClient(ttsClientConfig{speechURL: srv.URL + "/v1/audio/speech", httpClient: srv.Client()})
+	got := 0
+	if err := cli.streamPiece(context.Background(), "テスト。", "voice-a", ttsPieceOpts{language: "ja"}, func(pcm []byte, _ int) error {
+		got += len(pcm)
+		return nil
+	}); err != nil || got != 20 {
+		t.Fatalf("streamPiece: err=%v, got=%d bytes", err, got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []sent{{true, "ja"}, {true, ""}, {false, ""}}
+	if !slices.Equal(reqs, want) || !cli.streamRefused.Load() || !cli.languageRefused.Load() {
+		t.Fatalf("reqs=%+v (want %+v), streamRefused=%v languageRefused=%v", reqs, want, cli.streamRefused.Load(), cli.languageRefused.Load())
+	}
+}
+
+func TestTTSClientAmbiguous400ThenEventStreamProbe(t *testing.T) {
+	// Ambiguous 400 (no field named) on the first request, then the r1 probe (stream=true, no
+	// language) gets an event stream: must not panic on nil status and must fall back cleanly.
+	type sent struct {
+		stream bool
+		lang   string
+	}
+	var mu sync.Mutex
+	var reqs []sent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/audio/speech" {
+			http.NotFound(w, r)
+			return
+		}
+		var req ttsSpeechRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		reqs = append(reqs, sent{req.Stream, req.Language})
+		mu.Unlock()
+		if req.Language != "" {
+			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+			return
+		}
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {}\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "audio/pcm")
+		_, _ = w.Write(buildTestPCM(10, 1))
+	}))
+	defer srv.Close()
+
+	cli := newTTSClient(ttsClientConfig{speechURL: srv.URL + "/v1/audio/speech", httpClient: srv.Client()})
+	got := 0
+	if err := cli.streamPiece(context.Background(), "テスト。", "voice-a", ttsPieceOpts{language: "ja"}, func(pcm []byte, _ int) error {
+		got += len(pcm)
+		return nil
+	}); err != nil || got != 20 {
+		t.Fatalf("streamPiece: err=%v, got=%d bytes", err, got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []sent{{true, "ja"}, {true, ""}, {false, "ja"}, {false, ""}}
+	if !slices.Equal(reqs, want) || !cli.streamRefused.Load() || !cli.languageRefused.Load() {
+		t.Fatalf("reqs=%+v (want %+v), streamRefused=%v languageRefused=%v", reqs, want, cli.streamRefused.Load(), cli.languageRefused.Load())
+	}
+}
+
+func TestTTSClientLanguageKeptOnTransientResendStatus(t *testing.T) {
+	// A transient 408/429/5xx on the resend without "language" does not prove "language" caused the
+	// earlier 400, so "language" stays enabled for later pieces.
+	for _, tc := range []struct {
+		name         string
+		resendStatus int
+	}{
+		{"400 then 503 on resend", http.StatusServiceUnavailable},
+		{"400 then 429 on resend", http.StatusTooManyRequests},
+		{"400 then 408 on resend", http.StatusRequestTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var langs []string
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/audio/speech" {
+					http.NotFound(w, r)
+					return
+				}
+				var req ttsSpeechRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				calls++
+				n := calls
+				langs = append(langs, req.Language)
+				mu.Unlock()
+				switch n {
+				case 1:
+					http.Error(w, `{"error":"voice not loaded yet"}`, http.StatusBadRequest)
+				case 2:
+					http.Error(w, "overloaded", tc.resendStatus)
+				default:
+					w.Header().Set("Content-Type", "audio/pcm")
+					_, _ = w.Write(buildTestPCM(10, 1))
+				}
+			}))
+			defer srv.Close()
+
+			cli := newTTSClient(ttsClientConfig{speechURL: srv.URL + "/v1/audio/speech", httpClient: srv.Client()})
+			cli.streamAccepted.Store(true) // stream already verified earlier in the call
+			if err := cli.streamPiece(context.Background(), "テスト。", "voice-a", ttsPieceOpts{language: "ja"}, nil); err == nil {
+				t.Fatalf("expected transient HTTP %d error on first piece", tc.resendStatus)
+			}
+			if cli.languageRefused.Load() {
+				t.Fatalf("transient HTTP %d on resend wrongly marked languageRefused=true", tc.resendStatus)
+			}
+			got := 0
+			if err := cli.streamPiece(context.Background(), "テスト。", "voice-a", ttsPieceOpts{language: "ja"}, func(pcm []byte, _ int) error {
+				got += len(pcm)
+				return nil
+			}); err != nil || got != 20 {
+				t.Fatalf("second piece: err=%v, got=%d bytes", err, got)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(langs, []string{"ja", "", "ja"}) || cli.languageRefused.Load() {
+				t.Fatalf("langs=%q languageRefused=%v, want [\"ja\" \"\" \"ja\"] and false", langs, cli.languageRefused.Load())
+			}
+		})
+	}
+}

@@ -1678,7 +1678,31 @@ func TestTTSBridgeReplyLanguageDetectionAndCarryOver(t *testing.T) {
 		t.Fatalf("expected kanji-only piece in japanese reply, got %+v", reqs)
 	}
 
-	// 3. New turn whose first piece is kanji-only and short (< 8 Han, no kana) reuses previous turn's "ja".
+	// 3. English-only and non-Han replies after a Japanese turn have no Han characters, so they
+	// do not inherit "ja" and omit the language field.
+	g3a := b.EnqueueTurn("voice-a")
+	b.Feed(g3a, "Sure, here is the weather for today.")
+	b.EndText(g3a)
+	if ev := waitDone(t, doneCh, 3*time.Second); ev.err != nil || ev.cancelled {
+		t.Fatalf("english-after-ja turn done = %+v", ev)
+	}
+	reqs = takeReqs()
+	if len(reqs) != 1 || reqs[0].hasLang {
+		t.Fatalf("english-after-ja reqs = %+v, want language omitted (no Han chars)", reqs)
+	}
+
+	g3b := b.EnqueueTurn("voice-a")
+	b.Feed(g3b, "2026!")
+	b.EndText(g3b)
+	if ev := waitDone(t, doneCh, 3*time.Second); ev.err != nil || ev.cancelled {
+		t.Fatalf("digits-after-ja turn done = %+v", ev)
+	}
+	reqs = takeReqs()
+	if len(reqs) != 1 || reqs[0].hasLang {
+		t.Fatalf("digits-after-ja reqs = %+v, want language omitted (no Han chars)", reqs)
+	}
+
+	// 4. New turn whose first piece is kanji-only and short (< 8 Han, no kana) reuses previous turn's "ja".
 	g3 := b.EnqueueTurn("voice-a")
 	b.Feed(g3, "了解。")
 	b.EndText(g3)
@@ -1690,7 +1714,7 @@ func TestTTSBridgeReplyLanguageDetectionAndCarryOver(t *testing.T) {
 		t.Fatalf("undecided follow-up reqs = %+v, want language=ja inherited from previous turn", reqs)
 	}
 
-	// 4. Chinese reply right after Japanese (>= 8 Han, no kana) switches to "zh".
+	// 5. Chinese reply right after Japanese (>= 8 Han, no kana) switches to "zh".
 	g4 := b.EnqueueTurn("voice-a")
 	b.Feed(g4, "好的，我马上帮你查一下，结果已经出来了。")
 	b.EndText(g4)
@@ -1707,7 +1731,19 @@ func TestTTSBridgeReplyLanguageDetectionAndCarryOver(t *testing.T) {
 		}
 	}
 
-	// 5. Short undecided kanji-only turn after Chinese reuses "zh".
+	// 6. English-only reply after Chinese still omits language (no Han chars).
+	g5a := b.EnqueueTurn("voice-a")
+	b.Feed(g5a, "All checks passed.")
+	b.EndText(g5a)
+	if ev := waitDone(t, doneCh, 3*time.Second); ev.err != nil || ev.cancelled {
+		t.Fatalf("english-after-zh turn done = %+v", ev)
+	}
+	reqs = takeReqs()
+	if len(reqs) != 1 || reqs[0].hasLang {
+		t.Fatalf("english-after-zh reqs = %+v, want language omitted (no Han chars)", reqs)
+	}
+
+	// 7. Short undecided kanji-only turn after Chinese reuses "zh".
 	g5 := b.EnqueueTurn("voice-a")
 	b.Feed(g5, "好的。")
 	b.EndText(g5)
@@ -1719,7 +1755,7 @@ func TestTTSBridgeReplyLanguageDetectionAndCarryOver(t *testing.T) {
 		t.Fatalf("chinese follow-up reqs = %+v, want language=zh", reqs)
 	}
 
-	// 6. Ideographic iteration mark ('々') also identifies Japanese.
+	// 8. Ideographic iteration mark ('々') also identifies Japanese.
 	g6 := b.EnqueueTurn("voice-a")
 	b.Feed(g6, "人々。")
 	b.EndText(g6)
@@ -1848,5 +1884,81 @@ func TestTTSBridgeNoLanguageSwitchOmitsLanguage(t *testing.T) {
 	defer mu.Unlock()
 	if sawLangKey {
 		t.Fatal("expected language key to be omitted when noLanguage is true")
+	}
+}
+
+func TestTTSBridgeLanguage422ThenEventStreamNoCrash(t *testing.T) {
+	// Regression test through the real ttsBridge goroutine: an endpoint that rejects "language"
+	// with 422 and answers "stream": true with text/event-stream must fall back cleanly to plain
+	// PCM without panicking inside send()'s goroutine.
+	type sent struct {
+		stream bool
+		lang   string
+	}
+	var mu sync.Mutex
+	var reqs []sent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/audio/speech" {
+			http.NotFound(w, r)
+			return
+		}
+		var req ttsSpeechRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		reqs = append(reqs, sent{req.Stream, req.Language})
+		mu.Unlock()
+		if req.Language != "" {
+			http.Error(w, `{"detail":[{"loc":["body","language"],"msg":"extra fields not permitted"}]}`, http.StatusUnprocessableEntity)
+			return
+		}
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {}\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "audio/pcm")
+		w.Header().Set("X-Audio-Sample-Rate", "24000")
+		_, _ = w.Write(buildTestPCM(480, 1))
+	}))
+	defer srv.Close()
+
+	var frames atomic.Int32
+	doneCh := make(chan ttsDoneEvent, 4)
+	b := newTTSBridge(ttsBridgeConfig{
+		client: newTTSClient(ttsClientConfig{
+			speechURL:  srv.URL + "/v1/audio/speech",
+			httpClient: srv.Client(),
+		}),
+		outputRate:     24000,
+		disablePreroll: true,
+		onFrame: func(_ uint64, _ []byte) {
+			frames.Add(1)
+		},
+		onDone: func(gen uint64, cancelled bool, err error) {
+			doneCh <- ttsDoneEvent{gen: gen, cancelled: cancelled, err: err}
+		},
+	})
+	defer b.Close()
+
+	g1 := b.EnqueueTurn("voice-a")
+	b.Feed(g1, "わかりました。")
+	b.EndText(g1)
+	if ev := waitDone(t, doneCh, 5*time.Second); ev.err != nil || ev.cancelled {
+		t.Fatalf("turn 1 done = %+v, want clean fallback without panic", ev)
+	}
+	g2 := b.EnqueueTurn("voice-a")
+	b.Feed(g2, "確認しました。")
+	b.EndText(g2)
+	if ev := waitDone(t, doneCh, 5*time.Second); ev.err != nil || ev.cancelled {
+		t.Fatalf("turn 2 done = %+v", ev)
+	}
+	if frames.Load() < 2 {
+		t.Fatalf("frames = %d, want >= 2", frames.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []sent{{true, "ja"}, {true, ""}, {false, ""}, {false, ""}}
+	if !slices.Equal(reqs, want) {
+		t.Fatalf("reqs = %+v, want %+v", reqs, want)
 	}
 }
