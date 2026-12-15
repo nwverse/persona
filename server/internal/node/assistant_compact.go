@@ -928,8 +928,8 @@ func (n *Node) assistantCompactCommand(id string) string {
 }
 func (n *Node) assistantCompactInstructions(id string) string {
 	if n.peer != nil {
-		if instructions := n.assistantContext(id).CompactInstructions; instructions != "" {
-			return instructions
+		if p := n.assistantContext(id).CompactInstructions; p != nil && *p != "" {
+			return *p
 		}
 	}
 	st, _ := n.state.get(id)

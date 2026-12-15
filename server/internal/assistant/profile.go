@@ -175,14 +175,6 @@ type Settings struct {
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
 	// ExtensionInstructionsMode controls how extension instructions are injected ("inline" default, "indexed" opt-in).
 	ExtensionInstructionsMode string `json:"extension_instructions_mode,omitempty"`
-	// CompactInstructionsMode selects the additional /compact instruction: "default" (shipped template), "custom"
-	// (CompactInstructionsCustom verbatim) or "none" (runtime built-in compact). Empty reads as default (#32648).
-	CompactInstructionsMode string `json:"compact_instructions_mode,omitempty"`
-	// CompactInstructionsCustom is the owner's own compact instruction text used in custom mode.
-	CompactInstructionsCustom string `json:"compact_instructions_custom,omitempty"`
-	// CompactSummaryMaxBytes is the shipped template's size ceiling: nil/4096 the historical 4 KB default, 0 no
-	// ceiling, otherwise bounded [256, 65536].
-	CompactSummaryMaxBytes *int `json:"compact_summary_max_bytes,omitempty"`
 	// OrchestrationPolicy selects the autonomy tier: "guided" (the default) or "autonomous" (opt-in full autonomy,
 	// owner Settings REST only). The retired "model_led" reads as guided (retireModelLedPolicy rewrites it once).
 	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
@@ -1381,9 +1373,6 @@ type assistantView struct {
 	TaskWorkspacePreference         string `json:"task_workspace_preference"`
 	ReadonlyMode                    string `json:"readonly_mode"`
 	ExtensionInstructionsMode       string `json:"extension_instructions_mode"`
-	CompactInstructionsMode         string `json:"compact_instructions_mode"`
-	CompactInstructionsCustom       string `json:"compact_instructions_custom"`
-	CompactSummaryMaxBytes          int    `json:"compact_summary_max_bytes"`
 	OrchestrationPolicy             string `json:"orchestration_policy"`
 	OrchestrationPolicyNotice       string `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
 	MaxReworkRounds                 int    `json:"max_rework_rounds"`
@@ -1608,9 +1597,6 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       settings.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
-		CompactInstructionsMode:         settings.NormalizeCompactInstructionsMode(v.CompactInstructionsMode),
-		CompactInstructionsCustom:       v.CompactInstructionsCustom,
-		CompactSummaryMaxBytes:          settings.NormalizeCompactSummaryMaxBytes(v.CompactSummaryMaxBytes),
 		OrchestrationPolicy:             orchestrationPolicyOf(v),
 		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),

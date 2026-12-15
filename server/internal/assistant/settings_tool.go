@@ -307,18 +307,22 @@ func (s *Service) allOwnSettings() []ownSetting {
 			},
 			set: s.setExtensionInstructionsMode},
 		{Setting: settings.ManagerEntry(settings.CompactInstructionsModeKey, getSet),
-			get: func(ctx context.Context) (string, error) {
-				return settings.NormalizeCompactInstructionsMode(s.settings(ctx).CompactInstructionsMode), nil
-			},
-			set: s.setCompactInstructionsMode},
+			get: func(ctx context.Context) (string, error) { return settings.ReadCompact(ctx, s.store()).Mode, nil },
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setCompactSetting(ctx, settings.CompactInstructionsModeKey, raw)
+			}},
 		{Setting: settings.ManagerEntry(settings.CompactInstructionsCustomKey, getSet),
-			get: func(ctx context.Context) (string, error) { return s.settings(ctx).CompactInstructionsCustom, nil },
-			set: s.setCompactInstructionsCustom},
+			get: func(ctx context.Context) (string, error) { return settings.ReadCompact(ctx, s.store()).Custom, nil },
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setCompactSetting(ctx, settings.CompactInstructionsCustomKey, raw)
+			}},
 		{Setting: settings.ManagerEntry(settings.CompactSummaryMaxBytesKey, getSet),
 			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(settings.NormalizeCompactSummaryMaxBytes(s.settings(ctx).CompactSummaryMaxBytes)), nil
+				return fmt.Sprint(settings.ReadCompact(ctx, s.store()).MaxBytes), nil
 			},
-			set: s.setCompactSummaryMaxBytes},
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setCompactSetting(ctx, settings.CompactSummaryMaxBytesKey, raw)
+			}},
 		s.offByDefaultBoolSetting("assistant.conversation_topics_context", "assistant-settings_tool.change_conversation_topics_context", getSet,
 			func(v *Settings) **bool { return &v.ConversationTopicsContext }),
 		s.offByDefaultBoolSetting("assistant.conversation_topics_auto", "assistant-settings_tool.change_conversation_topics_auto", getSet,
@@ -2693,4 +2697,33 @@ func (s *Service) setModelTiers(ctx context.Context, raw json.RawMessage) (*ownC
 		}
 	}
 	return ch, nil
+}
+
+// setCompactSetting validates and persists one independent-key compact setting (#32648); logic lives in settings.
+func (s *Service) setCompactSetting(ctx context.Context, key string, raw json.RawMessage) (*ownChange, error) {
+	if s.store() == nil {
+		return nil, errors.New("no database on this manager")
+	}
+	cs, err := settings.PrepareCompactSet(ctx, s.store(), key, raw)
+	if err != nil {
+		return nil, err
+	}
+	if !cs.Changed {
+		if cs.UnchangedKey != "" {
+			return &ownChange{summary: i18n.T(s.lang(ctx), cs.UnchangedKey)}, nil
+		}
+		return &ownChange{summary: key + " is unchanged"}, nil
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string {
+		return i18n.T(l, cs.CardKey, i18n.Args(cs.CardArgs))
+	}, apply: func(ctx context.Context) (string, error) {
+		if err := settings.PersistCompactSet(ctx, s.store(), cs); err != nil {
+			return "", err
+		}
+		s.settingsChanged(ctx)
+		if cs.SavedKey != "" {
+			return i18n.T(s.lang(ctx), cs.SavedKey), nil
+		}
+		return key + " is " + cs.After, nil
+	}}, nil
 }

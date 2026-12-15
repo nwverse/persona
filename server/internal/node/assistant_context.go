@@ -607,16 +607,15 @@ func (n *Node) toolsAtStart(id string, tools []string) {
 // contextAnswer is the hub's assistant.context answer (assistantwire.ContextResult).
 type contextAnswer struct {
 	// Local request provenance: intentionally empty guest/public input must never trigger a context fetch.
-	requested              bool
-	requestedRecoveryID    string
-	RecoveryID             string          `json:"recovery_id,omitempty"`
-	Recovery               string          `json:"recovery,omitempty"`
-	CompactInstructions    string          `json:"compact_instructions,omitempty"`
-	CompactInstructionsSet bool            `json:"compact_instructions_set,omitempty"`
-	Text                   string          `json:"text"`
-	Revision               int64           `json:"revision,omitempty"` // the hub's order of its snapshots (assistantwire.ContextResult)
-	ViewErrors             string          `json:"view_errors"`
-	Receipts               json.RawMessage `json:"view_error_receipts"`
+	requested           bool
+	requestedRecoveryID string
+	RecoveryID          string          `json:"recovery_id,omitempty"`
+	Recovery            string          `json:"recovery,omitempty"`
+	CompactInstructions *string         `json:"compact_instructions,omitempty"` // nil = omitted by an older/recovery hub
+	Text                string          `json:"text"`
+	Revision            int64           `json:"revision,omitempty"` // the hub's order of its snapshots (assistantwire.ContextResult)
+	ViewErrors          string          `json:"view_errors"`
+	Receipts            json.RawMessage `json:"view_error_receipts"`
 }
 
 // assistantContext asks the hub for the live snapshot (prompts.AssistantContext) and the view errors to report. The
@@ -659,15 +658,14 @@ func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
 		n.logger.Printf("assistant context: %v", err)
 		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	}
-	// Sync the instruction only when the hub marks the field present: an explicit empty value is the owner's
-	// "none" mode and must clear a previous instruction, while an older hub or a recovery-only answer omits the
-	// marker and the node keeps its last cached instruction (#32648).
-	if res.CompactInstructionsSet {
+	// A non-nil pointer syncs: explicit "" is owner "none" and clears; nil (older/recovery hub) keeps the cache (#32648).
+	if res.CompactInstructions != nil {
+		instructions := *res.CompactInstructions
 		n.state.update(id, func(v *sessionState) bool {
-			if v.CompactInstructions == res.CompactInstructions {
+			if v.CompactInstructions == instructions {
 				return false
 			}
-			v.CompactInstructions = res.CompactInstructions
+			v.CompactInstructions = instructions
 			return true
 		})
 	}
