@@ -419,12 +419,26 @@ var movedClusters = []struct {
 	// the rest were Service methods, which the check does not read, or names the root keeps as forwarders.
 	{"assistant", "assistant/sharedresources", nil, []string{"resourceDB", "resourceParams"}},
 	// The BotMux Owner Union ID (#7891): its read and save, the hand-over to the nodes and the suggestions' route, a
-	// component on platform.Base whose accessor and Host adapter are in agents_display.go, beside the display settings
-	// the id is kept with. The row lists the set's own top-level names, which the package keeps unexported (the
-	// refusal is its ErrUnionID); the rest were Service methods, which the check does not read.
+	// component on platform.Base whose accessor and Host adapter are in agents_display.go, beside those of the display
+	// settings the id is kept with (assistant/agentprefs, the next row). The row lists the set's own top-level names,
+	// which the package keeps unexported (the refusal is its ErrUnionID); the rest were Service methods, which the check
+	// does not read.
 	{"assistant", "assistant/botmuxowner", []string{"agents_botmux_owner"}, []string{"agentsBotmuxOwnerKey",
 		"errBotmuxOwnerUnionID", "botmuxOwnerPush", "botmuxOwnerCandidate", "botmuxOwnerCandidates",
 		"botmuxOwnerCandidatesWait", "botmuxOwnerCandidatesMax"}},
+	// The Agents display settings (#7891): GET and PUT /api/v1/agents/display-settings, the herdr tab name choice and
+	// the cached quiet mode for Agent-introduced Unread, with the fleet book's sub-book of the hub's pins and
+	// deleted-session notes, a component on platform.Base that the fleet book holds in one field. The root keeps
+	// agents_display.go for its side (the accessor, the Host adapter, the forwarders under the old names and the BotMux
+	// Owner Union ID's wire), so the row lists the moved files by their whole names: agents_display_settings.go is the
+	// settings' part of agents_display.go under the component's name for it. It lists the set's own top-level names
+	// that left, which the package keeps unexported (the answer's record is assistantwire.AgentsDisplay); the rest
+	// were Service methods, which the check does not read.
+	{"assistant", "assistant/agentprefs", []string{"agents_display_settings.go", "fleet_deleted.go", "fleet_pins.go"},
+		[]string{"agentsShowBotmuxKey", "agentsUseHerdrTabNameKey", "agentsSortByActivityKey", "agentsShowFilterKey",
+			"agentsKeepSeenUnreadKey", "agentsGroupingKey", "agentsSortKey", "agentsRowStyleKey",
+			"agentsHideAgentIntroducedUnreadKey", "agentsDisplay", "readAgentsListView", "hideAgentIntroSharedTTL",
+			"hubDeletedEqual"}},
 	// The question rail's read marks (#7891, #13021): GET and POST /api/v1/sessions/{mid}/{sid}/question-reads, a
 	// component on platform.Base. The root keeps the file's name, question_reads.go, for its side (the question cancel's
 	// error, the accessor, the Host adapter and the routes' forwarder), so the row has no prefix. It lists the set's own
@@ -686,6 +700,21 @@ var movedClusters = []struct {
 	// which the package keeps unexported; the rest were Service methods, which the check does not read.
 	{"assistant", "assistant/task/supervisionpolicy", nil, []string{"runtimeSessionSupportsSupervisionPolicy",
 		"putDirectLeader"}},
+	// The memory ledger's API (#7891): the owner's and an extension's list of the ledger's entries, the wrong mark,
+	// the RPC answers, the hub's live read grant and the same-machine proof, a component on the Service's entriesDial
+	// field whose Host names what it uses. The root keeps the file's name, entries.go, for its side (entriesRef, the
+	// field's type; the accessor; the Host adapter; and BusHub's two ledger calls with their interfaces), so the row
+	// has no prefix: entries_sources.go and the root's entries tests are other things. It lists the set's own
+	// top-level names that left (entriesStore is the package's Ledger, entriesQuery stays unexported); the rest were
+	// Service methods, which the check does not read.
+	{"assistant", "assistant/entries", nil, []string{"entriesStore", "entriesQuery"}},
+	// The kb tools (#7891): kb_search, kb_list, kb_get and kb_update, a component that holds no state. tools_apps.go
+	// stays, with the interaction and inbox tools and the root's side of the kb tools (toolKB, the Host adapter and
+	// kbListRank, whose Chinese label the i18n baseline counts there); the kb part left it through kbtools.go, which
+	// the move's preparation split off, so that name, by its full name, is the row's prefix. It lists the set's own
+	// top-level names that left, prefix and outward_reader.go's profileSkip; the rest were Service methods, which the
+	// check does not read.
+	{"assistant", "assistant/kbtools", []string{"kbtools.go"}, []string{"prefix", "profileSkip"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

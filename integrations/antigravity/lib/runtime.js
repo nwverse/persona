@@ -29,7 +29,7 @@ import {
   MAX_SHARED_ADMISSION_WAIT_MS,
   resolveSharedAcpMax,
 } from "./start-gate.js";
-import{createTurnLiveTracker,turnOutputTokensFromSteps,turnRetryFromSteps}from"./live-tps.js";import{createSessionStateStore}from"./session-state.js";import{createSummaryStateStore,isAgentIntroducedHead,isOrcaWorkerHead}from"./summary-db.js";import{createFileVersions}from"./file-versions.js";import{fileMtimeMs,historyMs,scanBrainIds}from"./history.js";import{backgroundRow,backgroundStart,extractBackground}from"./background.js";import{daemonBinary,mcpServers,contextOpening,fileTagPattern}from"./compat.js";import{MCP_SERVER_NAMES,wirePackageName}from"../../runtime-sdk/lib/compat.js";import{createHash,randomBytes}from"node:crypto";import{closeSync,constants,existsSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,statSync,writeFileSync}from"node:fs";import{homedir}from"node:os";import{isAbsolute,basename,join,resolve}from"node:path";import"node:sqlite";import{setTimeout as delay}from"node:timers/promises";import{pathToFileURL}from"node:url";import{createRuntime,installCurrent,interactionId,isPagePrompt,page,RpcError,snippet,summaryOf,verifyPackage}from"../../runtime-sdk/index.js";import{isAssistantDir}from"../../runtime-sdk/lib/identity.js";import{AgyAcpClient,sweepOrphanLaunchDirs}from"./acp.js";import{createCompatProbe,incompatibleError}from"./probe.js";import{readMediaImage}from"./media.js";import{discoverModels,EFFORT_SUFFIX,isOrchestratorModel,mapModels}from"./models.js";import{acpErrorLog,acpModelId,isAuthenticationRequired,isInlineMediaBudgetError,isInterruptedErrorText,nativeErrorStep,streamedErrorInfo}from"./errors.js";import{clearMediaBudget,GUARD_PLUGIN}from"./media-guard.js";import{credentialStampReader}from"./sign-in.js";import{quotaFromUsageCli,usageAccountFromQuota}from"./usage.js";import{API_KEY_METHOD,discoverProviderModels,geminiKeyMode,redactLog}from"./provider.js";import{AgyAcpPool,isNativeOAuthChannel,NativeOAuthRecovery,NATIVE_UNSET,normalizeChannel}from"./pool.js";import{isPolicyDir,parsePolicyVersion,POLICY_DIR_NAME,policyDigest,policyDirOf,policyTemplateKey,readPolicy,readPolicyMeta,removePolicy,splitPolicy,splitPolicyNotes,SUPERVISION_ERROR_CODE,sweepOrphanPolicies,syncPolicy}from"./policy.js";import{buildInboxAgyArgs,GUEST_POLICY_ERROR_CODE,INBOX_ORIGIN,INBOX_PERMISSION_MODES,INBOX_POLICY_ERROR_CODE,isGuestToolAllowed,isInboxKnowledgeReadAllowed,isInboxOwnStepsReadAllowed,isInboxPersonaMcpAllowed,isInboxPersonaMcpEnvelope,isInboxToolPermissionDenied,isIsolatedPersonaMcpSchemaReadAllowed,normalizeGuestPolicy,normalizeInboxPolicy,removeInboxSettings,SAFE_TOKEN_RE,writeGuestSettings,writeInboxSettings}from"./inbox-policy.js";import{HUGE_TRANSCRIPT_READ_BYTES,agyModeToPersona,captureTranscriptCursor,cleanAssistantText,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,completedReply,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isUpdateStepsTool,itemWeight,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,abortErr,beginHighWork,clearPagingBrain,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,hasExternalOutput,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,lookupCachedItem,PREFIX,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,releaseColdTranscriptCaches,rememberObservedWake,RUNTIME,saveCheckpointIndex,captureStepIds,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,touchTranscriptRevision,verifiedTranscriptVersion,workspacePathOf}from"./map.js";const UNKNOWN_MODEL=/\bunknown model\b|\bmodel_not_found\b/i,ACCOUNT_TROUBLE=/\b(?:quota|RESOURCE_EXHAUSTED)\b/i,SIGNED_IN_AGAIN="the Antigravity CLI signed in again",ACCOUNT_TROUBLE_REASON="agy reported a quota or sign-in error",SIGNED_OUT=/\b(?:signed out|logged out|not signed in|not logged in|(?:log|sign)[ -]?in required|please (?:sign|log)[ -]?in|invalid_grant|re-?authenticat\w*|refresh[ _-]?token\b.*\b(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh[ _-]?token|revoked\b.*\b(?:log[ -]?in|credentials?))\b/i,AUTO_REFUSAL_NOTICE="agy \u62D2\u7EDD\u4E86 Auto \u6A21\u5F0F\uFF0C\u5DF2\u6539\u7531 Persona \u81EA\u52A8\u6279\u51C6\u6743\u9650\u8BF7\u6C42",AUTO_MODE_REFUSAL=/\bauto(?:\s+mode)?\b.*\b(?:not available|unavailable|unsupported|disabled|not rolled out|sandbox)\b|\b(?:invalid|unknown|unsupported)\s+mode(?:\s*id)?\b/i,AGY_NO_AUTO_MODES=["default","acceptEdits","plan","bypassPermissions"],MODE_NOTICE_STEP="PERSONA_MODE_NOTICE",HISTORY_EPOCH=".persona-history-epoch",STEERED_INPUTS=".persona-steered-inputs",SESSION_MODE=".persona-permission-mode",SESSION_MODEL=".persona-model",PERSONA_DRIVEN=".persona-driven",VALID_MODES=new Set(["default","acceptEdits","plan","auto","bypassPermissions"]),RUNTIME_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,LAUNCHER_RE=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,PREFIX_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/,ASSISTANT_FOR_RE=/^[A-Za-z_][A-Za-z0-9_-]*$/,newToken=()=>randomBytes(4).toString("hex");function previewTitle(preview){const line=cleanUserText(preview).split(/\s*\n/)[0];if(/^Content of \S+:$/.test(line)||contextOpening(line))return"";const chars=[...line];return chars.length>60?chars.slice(0,60).join("").trimEnd()+"\u2026":chars.join("")}
+import{createTurnLiveTracker,turnOutputTokensFromSteps,turnRetryFromSteps}from"./live-tps.js";import{createSessionStateStore}from"./session-state.js";import{createSummaryStateStore,isAgentIntroducedHead,isOrcaWorkerHead}from"./summary-db.js";import{createFileVersions}from"./file-versions.js";import{fileMtimeMs,historyMs,scanBrainIds}from"./history.js";import{backgroundRow,backgroundStart,extractBackground}from"./background.js";import{daemonBinary,mcpServers,contextOpening,fileTagPattern}from"./compat.js";import{MCP_SERVER_NAMES,wirePackageName}from"../../runtime-sdk/lib/compat.js";import{createHash,randomBytes}from"node:crypto";import{closeSync,constants,existsSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,statSync,writeFileSync}from"node:fs";import{homedir}from"node:os";import{isAbsolute,basename,join,resolve}from"node:path";import"node:sqlite";import{setTimeout as delay}from"node:timers/promises";import{pathToFileURL}from"node:url";import{createRuntime,installCurrent,interactionId,isPagePrompt,page,RpcError,snippet,summaryOf,verifyPackage}from"../../runtime-sdk/index.js";import{isAssistantDir}from"../../runtime-sdk/lib/identity.js";import{AgyAcpClient,sweepOrphanLaunchDirs}from"./acp.js";import{createCompatProbe,incompatibleError}from"./probe.js";import{readMediaImage}from"./media.js";import{discoverModels,EFFORT_SUFFIX,isOrchestratorModel,mapModels}from"./models.js";import{acpErrorLog,acpModelId,isAuthenticationRequired,isInlineMediaBudgetError,isInterruptedErrorText,nativeErrorStep,streamedErrorInfo}from"./errors.js";import{clearMediaBudget,GUARD_PLUGIN}from"./media-guard.js";import{credentialStampReader}from"./sign-in.js";import{quotaFromUsageCli,usageAccountFromQuota}from"./usage.js";import{API_KEY_METHOD,discoverProviderModels,geminiKeyMode,redactLog}from"./provider.js";import{AgyAcpPool,isNativeOAuthChannel,NativeOAuthRecovery,NATIVE_UNSET,normalizeChannel}from"./pool.js";import{isPolicyDir,parsePolicyVersion,POLICY_DIR_NAME,policyDigest,policyDirOf,policyTemplateKey,readPolicy,readPolicyMeta,removePolicy,splitPolicy,splitPolicyNotes,SUPERVISION_ERROR_CODE,sweepOrphanPolicies,syncPolicy}from"./policy.js";import{buildInboxAgyArgs,GUEST_POLICY_ERROR_CODE,INBOX_ORIGIN,INBOX_PERMISSION_MODES,INBOX_POLICY_ERROR_CODE,isGuestToolAllowed,isInboxKnowledgeReadAllowed,isInboxOwnStepsReadAllowed,isInboxPersonaMcpAllowed,isInboxPersonaMcpEnvelope,isInboxToolPermissionDenied,isIsolatedPersonaMcpSchemaReadAllowed,normalizeGuestPolicy,normalizeInboxPolicy,removeInboxSettings,SAFE_TOKEN_RE,writeGuestSettings,writeInboxSettings}from"./inbox-policy.js";import{HUGE_TRANSCRIPT_READ_BYTES,agyModeToPersona,captureTranscriptCursor,cleanAssistantText,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,completedReply,repeatedStreamTimeout,stalledContextError,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isUpdateStepsTool,itemWeight,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,abortErr,beginHighWork,clearPagingBrain,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,hasExternalOutput,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,lookupCachedItem,PREFIX,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,releaseColdTranscriptCaches,rememberObservedWake,RUNTIME,saveCheckpointIndex,captureStepIds,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,touchTranscriptRevision,verifiedTranscriptVersion,workspacePathOf}from"./map.js";const UNKNOWN_MODEL=/\bunknown model\b|\bmodel_not_found\b/i,ACCOUNT_TROUBLE=/\b(?:quota|RESOURCE_EXHAUSTED)\b/i,SIGNED_IN_AGAIN="the Antigravity CLI signed in again",ACCOUNT_TROUBLE_REASON="agy reported a quota or sign-in error",SIGNED_OUT=/\b(?:signed out|logged out|not signed in|not logged in|(?:log|sign)[ -]?in required|please (?:sign|log)[ -]?in|invalid_grant|re-?authenticat\w*|refresh[ _-]?token\b.*\b(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh[ _-]?token|revoked\b.*\b(?:log[ -]?in|credentials?))\b/i,AUTO_REFUSAL_NOTICE="agy \u62D2\u7EDD\u4E86 Auto \u6A21\u5F0F\uFF0C\u5DF2\u6539\u7531 Persona \u81EA\u52A8\u6279\u51C6\u6743\u9650\u8BF7\u6C42",AUTO_MODE_REFUSAL=/\bauto(?:\s+mode)?\b.*\b(?:not available|unavailable|unsupported|disabled|not rolled out|sandbox)\b|\b(?:invalid|unknown|unsupported)\s+mode(?:\s*id)?\b/i,AGY_NO_AUTO_MODES=["default","acceptEdits","plan","bypassPermissions"],MODE_NOTICE_STEP="PERSONA_MODE_NOTICE",HISTORY_EPOCH=".persona-history-epoch",STEERED_INPUTS=".persona-steered-inputs",SESSION_MODE=".persona-permission-mode",SESSION_MODEL=".persona-model",PERSONA_DRIVEN=".persona-driven",VALID_MODES=new Set(["default","acceptEdits","plan","auto","bypassPermissions"]),RUNTIME_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,LAUNCHER_RE=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,PREFIX_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/,ASSISTANT_FOR_RE=/^[A-Za-z_][A-Za-z0-9_-]*$/,newToken=()=>randomBytes(4).toString("hex");function previewTitle(preview){const line=cleanUserText(preview).split(/\s*\n/)[0];if(/^Content of \S+:$/.test(line)||contextOpening(line))return"";const chars=[...line];return chars.length>60?chars.slice(0,60).join("").trimEnd()+"\u2026":chars.join("")}
 // A person's Stop is acknowledged once agy took the cancel, not when the turn finishes: the app unlocks at once and the
 // next status push settles the row. Programmatic callers (agent_interrupt, session.close, recovery) keep the full wait.
 const INTERACTIVE_INTERRUPT_SETTLE_MS = 450;
@@ -1047,13 +1047,22 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     rt.compactionSettled(pid);
     rt.sessionsChanged(0);
   }
-  function observeCompaction(rawId, pid, turn, steps, silent) {
+  function observeCompaction(rawId, pid, turn, steps, params, acp) {
+    const silent = params.silent_compaction === true;
     if (turn.compaction && turn.compactionCheckpoint === undefined && Number.isInteger(turn.exportedBaseMax)) {
-      const cp = steps.find(s => s.type === "CHECKPOINT" && s.step_index > turn.exportedBaseMax);
+      const cp = steps.find(s => s.type === "CHECKPOINT" && s.status === "DONE" && s.step_index > turn.exportedBaseMax);
       if (!cp) return;
       turn.compactionCheckpoint = cp.step_index;
-      // A silent prompt can still run tools and acknowledge the checkpoint. Allow input
-      // now, but keep that work classified as maintenance until completion or a steer.
+      // Cancel only the maintenance prompt. A session cancel also stops any concurrent steer.
+      if ((silent || params.compact_only || /^\/compact$/i.test(turn.userText)) &&
+          turn.written && !turn.cancelled && !turn.steering && !turn.hadBackground &&
+          !params.images?.length && !turn.toolActivity && !permissionAsks.get(rawId)?.size &&
+          !steps.some(s => s.step_index > turn.exportedBaseMax && (s.type === "SYSTEM_MESSAGE" ||
+            explicitInput(s) && cleanUserText(s.content) !== turn.userText || s.tool_calls?.length))) {
+        turn.compactStopping = true;
+        turn.cancelDeadline = workClock() + interruptSettleMs;
+        acp.cancel(rawId, "checkpoint");
+      }
       if (silent) rt.compactionCheckpoint(pid);
       else settleCompactionTurn(pid, turn);
     }
@@ -1064,7 +1073,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   }
   const released = turn => turn?.yielded || turn?.bgSettledIndex !== undefined;
   function steerEligible(rawId, runner, entry) {
-    return !runner.turn?.cancelled && !cancelling.has(rawId) && !permissionAsks.get(rawId)?.size &&
+    return !runner.turn?.compactStopping && !runner.turn?.cancelled && !cancelling.has(rawId) && !permissionAsks.get(rawId)?.size &&
       !isCompactCommand(cleanUserText(entry.params.text || "")) && optionsMatchActiveTurn(rawId, runner, entry) &&
       !runner.acp?.mcpPromptIssue?.(rawId);
   }
@@ -1197,8 +1206,8 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     return true;
   }
   function pollForegroundTurn(rawId, pid, turn, acp, exported, now) {
-    const native = activeTurns.get(pid).nativePrompt;
-    if (turn.cancelled) {
+    const runner = activeTurns.get(pid), native = runner.nativePrompt;
+    if (turn.cancelled || turn.compactStopping) {
       if (now >= turn.cancelDeadline) {
         turn.cancelUnconfirmed = true;
         native.settle(false);
@@ -1208,12 +1217,15 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     if (permissionAsks.get(rawId)?.size || rewinding.has(pid) || turn.bgSettledIndex !== undefined) return;
     const verdict = work.foreground(acp, rawId, turn, exported, now, readConversationStates,
       () => backgroundTasks(rawId, exported.steps));
-    if (!verdict) return;
+    const stalled = verdict?.kind === "unknown" && turn.previousDeadline ||
+      exported.branch === turn.exportBranch && repeatedStreamTimeout(exported.steps, turn.exportedBaseMax);
+    if (!verdict && !stalled) return;
     turn.live?.end();
-    if (verdict.kind === "done") {
+    if (verdict?.kind === "done") {
       const completion = verdict.reply;
       rememberForeground(rawId, completion);
       turn.bgSettledIndex = completion.index;
+      turn.previousDeadline = false;
       turn.yielded = false;
       promptFailures.delete(rawId);
       turn.streamingText = completion.replyText;
@@ -1222,15 +1234,17 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     } else {
       turn.yielded = true;
       rt.streamEnd(pid);
-      if (verdict.kind === "unknown") {
+      if (stalled || verdict.kind === "unknown") {
         markStaleWorking(rawId);
-        promptFailures.set(rawId, { input: inputKey(rawId, exported), fields: {
+        promptFailures.set(rawId, { input: inputKey(rawId, exported), deadlineIndex: maxStepIndex(exported.steps), fields: {
           turn_error: unknownOutcomeText(),
           turn_error_kind: "user", turn_error_after_work: promptWork(turn, []),
+          ...stalled && stalledContextError,
         } });
+        if (stalled) runner.parkQueue = turn.failed = true;
       }
     }
-    native.settle();
+    native.settle(!runner.parkQueue);
     rt.sessionsChanged(0);
   }
   function sessionBackground(rawId, steps, native, status) {
@@ -4099,6 +4113,9 @@ function prepareLiveTurn(rawId, turn) {
   const baseRaw = readTranscript(brainDirOf(rawId), true);
   const base = exportedTranscriptOf(rawId, baseRaw);
   const curMax = maxStepIndex(base.steps);
+  const previous = promptFailures.get(rawId);
+  turn.previousDeadline = previous?.deadlineIndex !== undefined && previous.input === inputKey(rawId, base) &&
+    !completedReply(lastRelevantStep(base.steps, previous.deadlineIndex) ?? {});
   const pending = unexportedTurns.get(rawId);
   const priorPending = pending && !pendingReplaced(pending, base.steps, curMax) ? pending.steps : [];
   const baseMax = maxStepIndex([...base.steps, ...priorPending]);
@@ -4227,14 +4244,13 @@ function startQueue(rawId, pid, entry) {
 function promiseForEntry(entry) {
   return new Promise((resolve, reject) => Object.assign(entry, { resolve, reject }));
 }
-function queuedPromptBusy() {
-  return new RpcError("Antigravity session is busy", "busy", { delivered: "none", reason: "agy_prompt_busy", retryable: true });
+function queuedPromptBusy(reason = "background_tasks") { // #32474: background work holds the request open, no room
+  return new RpcError("Antigravity session is busy", "busy", { delivered: "none", reason, retryable: true });
 }
-function markUndeliveredHead(rawId, entry) {
-  const error = queuedPromptBusy();
-  entry.reject?.(error);
+function markUndeliveredHead(pid, entry) { // Not a failed turn. The hub keeps a refused Persona message (as for Claude)
+  if (entry.isAsst && entry.reject) shiftQueue(pid, entry);
+  entry.reject?.(queuedPromptBusy());
   entry.resolve = entry.reject = undefined;
-  promptFailures.set(rawId, { input: inputKey(rawId), fields: { turn_error: error.message, turn_error_kind: "transient", turn_error_after_work: false } });
   rt.sessionsChanged(0);
 }
 // Compaction invalidation is deferred while the native PromptSession stays open so a live continuation can still
@@ -4263,6 +4279,7 @@ async function runQueue(rawId, pid, runner, entry) {
         break;
       }
       if (abandoned()) break;
+      if (queueHead(pid) && repeatedStreamTimeout(exportedTranscriptOf(rawId).steps, runner.turn?.exportedBaseMax)) break;
       syncTranscriptAppend(rawId);
       const done = runner.turn;
       let followUp;
@@ -4286,7 +4303,7 @@ async function runQueue(rawId, pid, runner, entry) {
         ready: () => !runner.finishPending || released(done) || done.cancelled || !runner.acp.proc,
         compatible: head => handoffEligible(rawId, runner, head),
         timeoutMs: interruptSettleMs,
-        expired: head => markUndeliveredHead(rawId, head),
+        expired: head => markUndeliveredHead(pid, head),
       };
       for (;;) {
         runner.waiting = !!native?.open;
@@ -4415,14 +4432,14 @@ prepared||(earlyPrepared||startLive(),turn.pollTimer=setInterval(() => {
     const probe = !turn.yielded && phase;
     const delta = !probe && turn.liveSteps.length && pollTurnExportDeltaSync(rawId, turn);
     const candidate = due && delta && lastRelevantStep(delta.steps, turn.exportedBaseMax);
-    const verifyReply = candidate && completedReply(candidate);
-    const snapshot = delta && !verifyReply ? { exported: { steps: delta.steps, branch: turn.exportBranch } } : readTurnExport(rawId);
+    const verifyTail = candidate && (completedReply(candidate) || candidate.type === "ERROR_MESSAGE");
+    const snapshot = delta && !verifyTail ? { exported: { steps: delta.steps, branch: turn.exportBranch } } : readTurnExport(rawId);
     const { steps } = snapshot.exported;
     calibrateTurnLive(rawId, turn, snapshot.exported);
     syncLiveWake(rawId, pid, turn, false, snapshot, snapshot.raw ? 0 : turn.exportBaseInputs);
     const at = exportProgress(turn, snapshot.exported, now, workEpoch);
     if (at !== undefined) markForeground(rawId, pid, turn, at);
-    observeCompaction(rawId, pid, turn, steps, params.silent_compaction === true);
+    observeCompaction(rawId, pid, turn, steps, params, acp);
     if (due && snapshot.raw || now >= turn.cancelDeadline) {
       pollForegroundTurn(rawId, pid, turn, acp, snapshot.exported, now);
     }
@@ -4468,6 +4485,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     },
     startSteering: recovery ? undefined : send => {
       runner.steer = (steerEntry, delivery) => {
+        turn.steering = true;
         const steerBlocks = buildPromptBlocks(steerEntry.params, steerEntry.images);
         const images = steerBlocks.filter(block => block.type === "image");
         const text = cleanUserText(steerEntry.params.text || "");
@@ -4507,12 +4525,12 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
       }
     },
   });
-  if (semantic) return;
+  if (semantic || turn.compactStopping && (nativeResult?.stopReason === "cancelled" || isInterruptedErrorText(failure?.message))) return;
   if (entry.input?.dispatch && !turn.written) throw unconfirmedQueue();
   if (continuation && !turn.written) {
     turn.failed = true;
     entry.steerFailed = true;
-    if (entry.fromQueue && queueHead(pid) === entry && !turn.cancelled) markUndeliveredHead(rawId, entry);
+    if (entry.fromQueue && queueHead(pid) === entry && !turn.cancelled) markUndeliveredHead(pid, entry);
     return;
   }
   if (recovery && !replaySent && (recoveryBlocked() || recoveryOptionsChanged(recovery.options))) throw recovery.error;
@@ -4586,11 +4604,13 @@ function editQueue({ session_id, keep, expected_queue, expected_unconfirmed }) {
   rt.sessionsChanged(0);
   return { queue, ...(images.some(Boolean) ? { images } : {}) };
 }
-async function sendNow({ session_id }) {
-  const rawId = ownedId(session_id), pid = toPersonaId(rawId), queue = getQueue(pid), head = queue.find(sendable), runner = activeTurns.get(pid);
+async function sendNow({ session_id, stop_background }) {
+  const rawId = ownedId(session_id), pid = toPersonaId(rawId), runner = activeTurns.get(pid);
+  if (stop_background) return runner?.waiting && cancelPrompt(rawId, runner.turn); // Stop them and send: head goes next
+  const queue = getQueue(pid), head = queue.find(sendable);
   if (!head) throw unconfirmedQueue();
   if (!runner) {
-    if (hasLiveWork(pid) || nativeWorking(nativeStateOf(rawId))) throw queuedPromptBusy();
+    if (hasLiveWork(pid) || nativeWorking(nativeStateOf(rawId))) throw queuedPromptBusy("agy_prompt_busy");
     // A restart only restores visibility. Explicit Send Now is the recovery decision.
     const resumed = queue.map(entry => {
       if (!entry.recovered || !sendable(entry)) return entry;
@@ -4605,7 +4625,7 @@ async function sendNow({ session_id }) {
     first.fromQueue = true;
     return startQueue(rawId, pid, first);
   }
-  if (steerHead(rawId, pid, runner, head)) return;
+  if (runner.turn?.compactStopping || steerHead(rawId, pid, runner, head)) return;
   if (runner?.waiting && (!runner.finishPending || released(runner.turn))) {
     if (runner.nativePrompt.open && !handoffEligible(rawId, runner, head)) throw queuedPromptBusy();
     runner.nativePrompt.wake();

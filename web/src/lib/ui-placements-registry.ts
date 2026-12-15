@@ -43,9 +43,8 @@ function managed<const ID extends StableID>(
 }
 
 /**
- * The Web composition inventory, keyed by the region rows in scripts/ci/ui_placement_regions.json.
- * Pending regions describe the existing host's composition. Only migratedHosts identifies a live placements consumer.
- * A migrated region can declare pending entries ahead of their Web host bindings.
+ * Web regions grouped by area. Each migratedHosts path identifies a consumer of that region's binding.
+ * Keep entries awaiting a Web binding in pendingEntries.
  * Named entries represent controls or source families, such as conversation references. The host supplies the actual
  * resources, extension contributions and authorized views. Host-protected paths share one policy and stay reachable
  * through the host in both editable chrome and protected surfaces.
@@ -234,6 +233,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.delete",
         "core/conversation.move-direction",
         "core/conversation.background-activity",
+        "core/conversation.direction-handoff",
         "core/conversation.chat-width",
       ),
       migratedHosts: ["web/src/views/chat/ChatHeaderActions.tsx"],
@@ -667,7 +667,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/tasks.split", "core/tasks.merge", "core/tasks.parent", "core/tasks.subtask", "core/tasks.trace",
         "core/tasks.add-gate", "core/tasks.add-decision", "core/tasks.external-run",
         "core/tasks.done-check", "core/tasks.quiet", "core/tasks.refresh",
-        "core/tasks.delete", "core/tasks.open-deliverables", "core/tasks.handoff", "core/tasks.watch-info"),
+        "core/tasks.delete", "core/tasks.open-deliverables", "core/tasks.handoff", "core/tasks.watch-info",
+        "core/tasks.role-pipeline"),
       migratedHosts: [
         "web/src/views/tasks/TaskDetailView.tsx",
         "web/src/views/tasks/TaskDetailHeaderContext.tsx",
